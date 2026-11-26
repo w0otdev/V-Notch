@@ -1,0 +1,98 @@
+{
+  "wordSpans": [
+    {
+      "name": "leading_and_mixed_ws",
+      "text": "  hello   world\t! ",
+      "expected": [
+        { "start": 2, "len": 8 },
+        { "start": 10, "len": 6 },
+        { "start": 16, "len": 2 }
+      ]
+    },
+    {
+      "name": "empty",
+      "text": "",
+      "expected": []
+    },
+    {
+      "name": "whitespace_only",
+      "text": " \t\r\n\u3000 ",
+      "expected": []
+    }
+  ],
+  "revealPrefix": [
+    { "name": "one_word", "text": "alpha beta gamma", "words": 1, "expectedEnd": 6 },
+    { "name": "two_words", "text": "alpha beta gamma", "words": 2, "expectedEnd": 11 },
+    { "name": "more_than_total", "text": "alpha beta", "words": 5, "expectedEnd": 10 }
+  ],
+  "closeSpans": [
+    { "name": "empty", "markdown": "", "expected": "" },
+    { "name": "unclosed_fence_backtick", "markdown": "```rust\nfn main() {", "expected": "```rust\nfn main() {\n```" },
+    { "name": "unclosed_fence_tilde", "markdown": "~~~py\nprint(1)", "expected": "~~~py\nprint(1)\n~~~" },
+    { "name": "unclosed_inline_code", "markdown": "Use `foo", "expected": "Use `foo`" },
+    { "name": "unclosed_double_tick_trailing_tick", "markdown": "Use ``foo`", "expected": "Use ``foo` ``" },
+    { "name": "unclosed_bold_with_trailing_space", "markdown": "**bold text ", "expected": "**bold text** " },
+    { "name": "nested_bold_outer", "markdown": "**_both", "expected": "**_both_**" },
+    { "name": "nested_italic_outer", "markdown": "*__both", "expected": "*__both__*" },
+    { "name": "url_underscores_ignored", "markdown": "See https://example.com/a_b_c", "expected": "See https://example.com/a_b_c" },
+    { "name": "blank_line_resets_inline", "markdown": "**open\n\nnext", "expected": "**open\n\nnext" }
+  ],
+  "plainTextPreview": [
+    { "name": "empty", "markdown": "", "expected": "" },
+    { "name": "whitespace", "markdown": "   \n\t ", "expected": "" },
+    { "name": "truncated_bold_heading", "markdown": "## Hello **wor", "expected": "Hello wor" },
+    { "name": "link_and_inline_code", "markdown": "Read [docs](https://example.com) and run `cargo test`.", "expected": "Read docs and run cargo test." },
+    { "name": "unclosed_bracket_fallback", "markdown": "Checking [link without close", "expected": "Checking [link without close" }
+  ],
+  "numberFlowSplit": [
+    {
+      "name": "carry_99_to_100",
+      "text": "100",
+      "previous": "99",
+      "expectedParts": [
+        { "key": "n:0:i:2", "char": "1", "digit": 1, "trend": 1, "radix": 10 },
+        { "key": "n:0:i:1", "char": "0", "digit": 0, "trend": 1, "radix": 10 },
+        { "key": "n:0:i:0", "char": "0", "digit": 0, "trend": 1, "radix": 10 }
+      ]
+    },
+    {
+      "name": "clock_countdown",
+      "text": "1:05",
+      "previous": "1:06",
+      "expectedParts": [
+        { "key": "n:0:i:0", "char": "1", "digit": 1, "trend": -1, "radix": 10 },
+        { "key": "s:1:0", "char": ":", "digit": -1, "trend": 0, "radix": 10 },
+        { "key": "n:1:i:1", "char": "0", "digit": 0, "trend": -1, "radix": 6 },
+        { "key": "n:1:i:0", "char": "5", "digit": 5, "trend": -1, "radix": 10 }
+      ]
+    },
+    {
+      "name": "negative_number_inverts_trend",
+      "text": "-10",
+      "previous": "-5",
+      "expectedParts": [
+        { "key": "s:0:0", "char": "-", "digit": -1, "trend": 0, "radix": 10 },
+        { "key": "n:0:i:1", "char": "1", "digit": 1, "trend": -1, "radix": 10 },
+        { "key": "n:0:i:0", "char": "0", "digit": 0, "trend": -1, "radix": 10 }
+      ]
+    },
+    {
+      "name": "decimal_value",
+      "text": "12.34",
+      "previous": "12.30",
+      "expectedParts": [
+        { "key": "n:0:i:1", "char": "1", "digit": 1, "trend": 1, "radix": 10 },
+        { "key": "n:0:i:0", "char": "2", "digit": 2, "trend": 1, "radix": 10 },
+        { "key": "n:0:s:0", "char": ".", "digit": -1, "trend": 1, "radix": 10 },
+        { "key": "n:0:f:0", "char": "3", "digit": 3, "trend": 1, "radix": 10 },
+        { "key": "n:0:f:1", "char": "4", "digit": 4, "trend": 1, "radix": 10 }
+      ]
+    }
+  ],
+  "numberFlowDestination": [
+    { "name": "wrap_up_9_to_0", "current": 9.0, "digit": 0, "trend": 1, "radix": 10, "expected": 10.0 },
+    { "name": "wrap_down_0_to_9", "current": 10.0, "digit": 9, "trend": -1, "radix": 10, "expected": 9.0 },
+    { "name": "radix_6_up", "current": 5.0, "digit": 0, "trend": 1, "radix": 6, "expected": 6.0 },
+    { "name": "neutral_nearest", "current": 18.0, "digit": 1, "trend": 0, "radix": 10, "expected": 21.0 }
+  ]
+}

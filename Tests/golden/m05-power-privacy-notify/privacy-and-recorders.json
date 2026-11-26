@@ -1,0 +1,112 @@
+{
+  "bandicamPathCases": [
+    { "path": "C:\\Videos\\capture.mp4", "expected": true },
+    { "path": "d:\\rec\\clip.AVI", "expected": true },
+    { "path": "E:\\audio\\voice.wAv", "expected": true },
+    { "path": "z:\\a.Mp3", "expected": true },
+    { "path": "C:\\a.mp4", "expected": true },
+    { "path": "C:\\a.m", "expected": false },
+    { "path": "1:\\Videos\\capture.mp4", "expected": false },
+    { "path": "C:/Videos/capture.mp4", "expected": false },
+    { "path": "\\\\server\\share\\capture.mp4", "expected": false },
+    { "path": "relative\\capture.mp4", "expected": false },
+    { "path": "C:\\Videos\\\\capture.mp4", "expected": false },
+    { "path": "C:\\Videos\\.\\capture.mp4", "expected": false },
+    { "path": "C:\\Videos\\..\\capture.mp4", "expected": false },
+    { "path": "C:\\Videos \\capture.mp4", "expected": false },
+    { "path": "C:\\Videos.\\capture.mp4", "expected": false },
+    { "path": "C:\\Videos\\CON.mp4", "expected": false },
+    { "path": "C:\\prn\\capture.mp4", "expected": false },
+    { "path": "C:\\Videos\\AUX.avi", "expected": false },
+    { "path": "C:\\Videos\\nul.wav", "expected": false },
+    { "path": "C:\\Videos\\COM1.mp4", "expected": false },
+    { "path": "C:\\Videos\\lpt9.mp3", "expected": false },
+    { "path": "C:\\Videos\\conin$.mp4", "expected": false },
+    { "path": "C:\\Videos\\conout$.mp4", "expected": false },
+    { "path": "C:\\Videos\\bad<name>.mp4", "expected": false },
+    { "path": "C:\\Videos\\bad\u0001name.mp4", "expected": false },
+    { "path": "C:\\Videos\\capture.mkv", "expected": false },
+    { "path": "", "expected": false }
+  ],
+  "ffmpegCommandCases": [
+    { "command": "", "expected": false },
+    { "command": "   \t  ", "expected": false },
+    { "command": "ffmpeg.exe -f gdigrab -i desktop out.mp4", "expected": true },
+    { "command": "\"C:\\ffmpeg\\bin\\ffmpeg.exe\" -f gdigrab -i \"title=My Window\" out.mp4", "expected": true },
+    { "command": "ffmpeg.exe -f gdigrab -i hwnd=0x1234 out.mp4", "expected": true },
+    { "command": "ffmpeg.exe -f gdigrab -i desktop -frames:v 1 shot.png", "expected": false },
+    { "command": "ffmpeg.exe -f gdigrab -i desktop -vframes 1 shot.png", "expected": false },
+    { "command": "ffmpeg.exe -f gdigrab -i desktop -version", "expected": false },
+    { "command": "ffmpeg.exe -list_devices true -f dshow -i dummy", "expected": false },
+    { "command": "ffmpeg.exe -f dshow -i \"video=Screen-Capture-Recorder\" out.mp4", "expected": true },
+    { "command": "ffmpeg.exe -f dshow -i \"video=Integrated Webcam\" out.mp4", "expected": false },
+    { "command": "ffmpeg.exe -f lavfi -i ddagrab=0 out.mp4", "expected": true },
+    { "command": "ffmpeg.exe -f lavfi -i \"[0:v]scale=1280:720; gfxcapture=output_idx=0\" out.mp4", "expected": true },
+    { "command": "ffmpeg.exe -f lavfi -i myddagrab=0 out.mp4", "expected": false },
+    { "command": "ffmpeg.exe -filter_complex \"ddagrab=framerate=60,hwdownload\" out.mp4", "expected": true },
+    { "command": "ffmpeg.exe -lavfi \"gfxcapture\" out.mp4", "expected": true },
+    { "command": "ffmpeg.exe -i input.mp4 output.mkv", "expected": false }
+  ],
+  "ignoredMicProcessCases": [
+    { "name": "audiodg", "expected": true },
+    { "name": "SVCHOST", "expected": true },
+    { "name": "System", "expected": true },
+    { "name": "Registry", "expected": true },
+    { "name": "Elgato.WaveLink", "expected": true },
+    { "name": "AudioEndpointService", "expected": true },
+    { "name": "MyBackgroundServices", "expected": true },
+    { "name": "helper_svc", "expected": true },
+    { "name": "obs-daemon", "expected": true },
+    { "name": "Discord", "expected": false },
+    { "name": "obs64", "expected": false },
+    { "name": "", "expected": false }
+  ],
+  "normalizeAppNameSliceCases": [
+    { "raw": "C:#Program Files#Discord#Discord.exe", "expected": "Discord.exe" },
+    { "raw": "Prefix#   ", "expected": "Prefix#   " },
+    { "raw": "Microsoft.WindowsCamera_8wekyb3d8bbwe!App", "expected": "Microsoft.WindowsCamera" },
+    { "raw": "_leadingUnderscore", "expected": "_leadingUnderscore" },
+    { "raw": "SimpleApp", "expected": "SimpleApp" },
+    { "raw": "   ", "expected": "   " }
+  ],
+  "minActiveDurationCases": [
+    { "startFileTime": 0, "utcNowTicks": 638500000000000000, "minimumTicks": 20000000, "expected": false },
+    { "startFileTime": -1, "utcNowTicks": 638500000000000000, "minimumTicks": 20000000, "expected": false },
+    { "startFileTime": 2650467744000000000, "utcNowTicks": 638500000000000000, "minimumTicks": 0, "expected": false },
+    { "startFileTime": 133588768000000000, "utcNowTicks": 638500000020000000, "minimumTicks": -1, "expected": false },
+    { "startFileTime": 133588768000000000, "utcNowTicks": 638500000019999999, "minimumTicks": 20000000, "expected": false },
+    { "startFileTime": 133588768000000000, "utcNowTicks": 638500000020000000, "minimumTicks": 20000000, "expected": true },
+    { "startFileTime": 133588768000000000, "utcNowTicks": 638500000050000000, "minimumTicks": 20000000, "expected": true }
+  ],
+  "micGateSequence": [
+    { "hasCandidate": true, "hasActiveSession": true, "peakLevel": 0.005, "deltaMs": 0, "expectedActive": false, "expectedReset": true },
+    { "hasCandidate": true, "hasActiveSession": true, "peakLevel": 0.0125, "deltaMs": 100, "expectedActive": true, "expectedReset": false },
+    { "hasCandidate": true, "hasActiveSession": true, "peakLevel": 0.0, "deltaMs": 1500, "expectedActive": true, "expectedReset": false },
+    { "hasCandidate": true, "hasActiveSession": true, "peakLevel": 0.0, "deltaMs": 1501, "expectedActive": false, "expectedReset": false },
+    { "hasCandidate": true, "hasActiveSession": true, "peakLevel": 0.5, "deltaMs": 1600, "expectedActive": true, "expectedReset": false },
+    { "hasCandidate": false, "hasActiveSession": true, "peakLevel": 0.5, "deltaMs": 1700, "expectedActive": false, "expectedReset": true }
+  ],
+  "mergeActiveAppsCases": {
+    "unsortedDedupLatest": [
+      { "name": "Discord", "fileTime": 100 },
+      { "name": "OBS", "fileTime": 200 },
+      { "name": "discord", "fileTime": 300 },
+      { "name": "Zoom", "fileTime": 50 }
+    ],
+    "expectedUnsortedIndices": [2, 1, 3],
+    "sortedByName": [
+      { "name": "Zoom", "fileTime": 0 },
+      { "name": "discord", "fileTime": 0 },
+      { "name": "OBS", "fileTime": 0 },
+      { "name": "Discord", "fileTime": 0 }
+    ],
+    "expectedSortedIndices": [1, 2, 0]
+  },
+  "captureOverlayCases": [
+    { "className": "ScreenClippingWindowClass", "processName": "other", "borderlessFullscreen": false, "expected": true },
+    { "className": "NormalWindow", "processName": "ScreenClippingHost", "borderlessFullscreen": false, "expected": true },
+    { "className": "Window", "processName": "ShareX", "borderlessFullscreen": true, "expected": true },
+    { "className": "Window", "processName": "ShareX", "borderlessFullscreen": false, "expected": false },
+    { "className": "Window", "processName": "notepad", "borderlessFullscreen": true, "expected": false }
+  ]
+}

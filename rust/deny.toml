@@ -1,0 +1,43 @@
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "cc", reason = "Host has no local cl.exe; pure-Rust or windows-sys only (pin criterion = \"0.7\" because criterion 0.8 drags in alloca 0.4 -> cc 1.11)" },
+    { crate = "alloca", reason = "alloca 0.4 pulls in cc 1.11 (via criterion 0.8); criterion 0.7 has zero cc dependencies on x86_64-pc-windows-msvc" },
+    { crate = "cmake", reason = "Host has no C/C++ build toolchain; dynamic LoadLibraryExW for ML DLLs" },
+    { crate = "bindgen", reason = "No libclang / C++ headers at build time" },
+    { crate = "ring", reason = "Requires C/asm compiler via cc; use RustCrypto + schannel" },
+    { crate = "aws-lc-sys", reason = "Requires cmake/C compiler; use schannel via reqwest native-tls" },
+    { crate = "openssl-sys", reason = "Use Windows native SChannel" },
+    { crate = "ort-sys", reason = "Use dynamic LoadLibraryExW + OrtGetApiBase in vnotch-ffi" },
+    { crate = "llama-cpp-sys-2", reason = "Use dynamic LoadLibraryExW + llama.h C ABI in vnotch-ffi" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

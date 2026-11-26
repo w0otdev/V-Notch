@@ -1,0 +1,50 @@
+{
+  "description": "M04 ProcessPriorityPolicy, FileIconProvider local path probe, extension classification, MSC icon XML parsing, and cache eviction golden dataset.",
+  "processPriorityCases": [
+    { "input": null, "expectedNormalized": "Normal", "expectedIsHigh": false },
+    { "input": "", "expectedNormalized": "Normal", "expectedIsHigh": false },
+    { "input": "High", "expectedNormalized": "High", "expectedIsHigh": true },
+    { "input": "high", "expectedNormalized": "High", "expectedIsHigh": true },
+    { "input": "HIGH", "expectedNormalized": "High", "expectedIsHigh": true },
+    { "input": " High ", "expectedNormalized": "Normal", "expectedIsHigh": false },
+    { "input": "Normal", "expectedNormalized": "Normal", "expectedIsHigh": false },
+    { "input": "RealTime", "expectedNormalized": "Normal", "expectedIsHigh": false }
+  ],
+  "fileIconLocalProbeCases": [
+    { "path": null, "expectedCanProbe": false },
+    { "path": "", "expectedCanProbe": false },
+    { "path": "   ", "expectedCanProbe": false },
+    { "path": "C:\\Windows\\notepad.exe", "expectedCanProbe": true },
+    { "path": "  d:/media/cover.png  ", "expectedCanProbe": true },
+    { "path": "z:\\", "expectedCanProbe": true },
+    { "path": "\\\\fileserver\\share\\doc.pdf", "expectedCanProbe": false },
+    { "path": "C:relative.txt", "expectedCanProbe": false },
+    { "path": "1:\\invalid.txt", "expectedCanProbe": false },
+    { "path": "http://example.com/icon.png", "expectedCanProbe": false },
+    { "path": "C:", "expectedCanProbe": false }
+  ],
+  "fileIconExtCases": [
+    { "ext": ".svg", "isImage": true, "isVideo": false, "isSvg": true, "isExeOrLnk": false, "isMsc": false, "isLnk": false },
+    { "ext": ".PNG", "isImage": true, "isVideo": false, "isSvg": false, "isExeOrLnk": false, "isMsc": false, "isLnk": false },
+    { "ext": ".mp4", "isImage": false, "isVideo": true, "isSvg": false, "isExeOrLnk": false, "isMsc": false, "isLnk": false },
+    { "ext": ".MKV", "isImage": false, "isVideo": true, "isSvg": false, "isExeOrLnk": false, "isMsc": false, "isLnk": false },
+    { "ext": ".exe", "isImage": false, "isVideo": false, "isSvg": false, "isExeOrLnk": true, "isMsc": false, "isLnk": false },
+    { "ext": ".LNK", "isImage": false, "isVideo": false, "isSvg": false, "isExeOrLnk": true, "isMsc": false, "isLnk": true },
+    { "ext": ".msc", "isImage": false, "isVideo": false, "isSvg": false, "isExeOrLnk": false, "isMsc": true, "isLnk": false },
+    { "ext": ".txt", "isImage": false, "isVideo": false, "isSvg": false, "isExeOrLnk": false, "isMsc": false, "isLnk": false },
+    { "ext": "", "isImage": false, "isVideo": false, "isSvg": false, "isExeOrLnk": false, "isMsc": false, "isLnk": false }
+  ],
+  "fileIconMscXmlCases": [
+    { "xml": "<MMC_ConsoleFile><VisualAttributes><Icon Index=\"-12\" File=\"%SystemRoot%\\system32\\mmc.exe\" /></VisualAttributes></MMC_ConsoleFile>", "matched": true, "index": -12, "file": "%SystemRoot%\\system32\\mmc.exe" },
+    { "xml": "<Icon\tIndex=\"0\"   File=\"C:\\Tools\\devmgmt.dll\"/>", "matched": true, "index": 0, "file": "C:\\Tools\\devmgmt.dll" },
+    { "xml": "<Icon Index=\"1\" File=\"\" />", "matched": false, "index": 0, "file": "" },
+    { "xml": "<IconX Index=\"1\" File=\"a.dll\" />", "matched": false, "index": 0, "file": "" },
+    { "xml": "", "matched": false, "index": 0, "file": "" }
+  ],
+  "fileIconEvictCases": [
+    { "currentCount": 0, "maxCacheSize": 64, "expectedRemoveCount": 0 },
+    { "currentCount": 63, "maxCacheSize": 64, "expectedRemoveCount": 0 },
+    { "currentCount": 64, "maxCacheSize": 64, "expectedRemoveCount": 16 },
+    { "currentCount": 100, "maxCacheSize": 3, "expectedRemoveCount": 1 }
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "windowReciprocals": [
+    { "window": 1, "expected": 16777216 },
+    { "window": 3, "expected": 5592406 },
+    { "window": 17, "expected": 986896 },
+    { "window": 513, "expected": 32705 }
+  ],
+  "darkenPixels": [
+    {
+      "name": "10_pixels_avx2_plus_tail",
+      "pixelCount": 10,
+      "inBgra": [200, 100, 50, 180],
+      "factor": 0.5,
+      "expectedBgra": [100, 50, 25, 180]
+    },
+    {
+      "name": "clamped_above_1",
+      "pixelCount": 4,
+      "inBgra": [123, 45, 67, 210],
+      "factor": 2.5,
+      "expectedBgra": [123, 45, 67, 210]
+    },
+    {
+      "name": "clamped_below_0",
+      "pixelCount": 4,
+      "inBgra": [123, 45, 67, 210],
+      "factor": -1.0,
+      "expectedBgra": [0, 0, 0, 210]
+    }
+  ],
+  "fastBlur": [
+    {
+      "name": "uniform_16x16_r2_p2_darken0_5",
+      "pattern": "uniform",
+      "w": 16,
+      "h": 16,
+      "radius": 2,
+      "passes": 2,
+      "darken": 0.5,
+      "bgra": [200, 120, 80, 255],
+      "expectedBgra": [100, 60, 40, 255]
+    },
+    {
+      "name": "vertical_step_16x8_r1_p1",
+      "pattern": "left_right_split",
+      "w": 16,
+      "h": 8,
+      "radius": 1,
+      "passes": 1,
+      "darken": 1.0,
+      "leftChannel": 0,
+      "rightChannel": 200,
+      "expectedRowChannels": [0, 0, 0, 0, 0, 0, 0, 66, 133, 200, 200, 200, 200, 200, 200, 200]
+    },
+    {
+      "name": "wide_multistrip_300x6_uniform",
+      "pattern": "uniform",
+      "w": 300,
+      "h": 6,
+      "radius": 4,
+      "passes": 2,
+      "darken": 0.5,
+      "bgra": [88, 164, 240, 255],
+      "expectedBgra": [44, 82, 120, 255]
+    }
+  ],
+  "subjectAwareBlur": {
+    "brighten": {
+      "inBgra": [100, 150, 220, 123],
+      "factor": 1.5,
+      "expectedBgra": [150, 225, 255, 123]
+    },
+    "composite": {
+      "w": 16,
+      "h": 16,
+      "stride": 64,
+      "bgBgra": [20, 20, 20, 100],
+      "subBgra": [220, 220, 220, 100],
+      "centerX": 0.5,
+      "centerY": 0.5,
+      "subW": 0.25,
+      "subH": 0.25,
+      "expectedCenterBgra": [220, 220, 220, 255],
+      "expectedCornerBgra": [20, 20, 20, 255]
+    },
+    "processUniform": {
+      "w": 16,
+      "h": 16,
+      "stride": 80,
+      "bgra": [100, 100, 100, 90],
+      "centerX": 0.5,
+      "centerY": 0.5,
+      "subW": 0.25,
+      "subH": 0.25,
+      "bgRadius": 2,
+      "subRadius": 1,
+      "bgDarken": 0.5,
+      "subBrighten": 1.5,
+      "expectedCenterBgra": [150, 150, 150, 255],
+      "expectedCornerBgra": [50, 50, 50, 255]
+    }
+  }
+}

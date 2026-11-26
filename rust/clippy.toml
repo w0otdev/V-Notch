@@ -1,0 +1,12 @@
+too-many-lines-threshold = 35
+too-many-arguments-threshold = 4
+cognitive-complexity-threshold = 15
+max-fn-params-bools = 1
+allow-unwrap-in-tests = true
+doc-valid-idents = [
+    "DirectML", "Direct3D", "D3D11", "D3D9Ex", "DXGI", "WASAPI", "SMTC",
+    "WGC", "WinRT", "Win32", "UIAutomation", "ONNX", "YOLOX", "CTranslate2",
+    "SentencePiece", "GGUF", "DPAPI", "AES-GCM", "PBKDF2", "JWT", "SSE",
+    "SSRF", "UTF-8", "UTF-16", "AVX2", "FMA", "CPUID", "Oklab", "FFI",
+    "WPF", "HWND", "AppUserModelID", "SChannel", "WinHTTP", ".."
+]

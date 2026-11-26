@@ -1,0 +1,110 @@
+{
+  "cases": [
+    {
+      "name": "empty_length_0",
+      "length": 0,
+      "isRgba": 1,
+      "alphaMode": 2,
+      "expectedStatus": 0,
+      "inputBase64": "qrvM3Q==",
+      "expectedBase64": "qrvM3Q=="
+    },
+    {
+      "name": "noop_bgra_premultiplied",
+      "length": 36,
+      "isRgba": 0,
+      "alphaMode": 0,
+      "expectedStatus": 0,
+      "inputBase64": "JVqPxAxBdqvzKF2S2g9EecH2K2Co3RJHj8T5Lnar4BVdksf8",
+      "expectedBase64": "JVqPxAxBdqvzKF2S2g9EecH2K2Co3RJHj8T5Lnar4BVdksf8"
+    },
+    {
+      "name": "noop_bgra_alpha_mode_3",
+      "length": 36,
+      "isRgba": 0,
+      "alphaMode": 3,
+      "expectedStatus": 0,
+      "inputBase64": "Sn+06TFmm9AYTYK3/zRpnuYbUIXNAjdstOkeU5vQBTqCt+wh",
+      "expectedBase64": "Sn+06TFmm9AYTYK3/zRpnuYbUIXNAjdstOkeU5vQBTqCt+wh"
+    },
+    {
+      "name": "scalar_only_12_rgba_premul",
+      "length": 12,
+      "isRgba": 1,
+      "alphaMode": 0,
+      "expectedStatus": 0,
+      "inputBase64": "b6TZDlaLwPU9cqfc",
+      "expectedBase64": "2aRvDsCLVvWncj3c"
+    },
+    {
+      "name": "scalar_unaligned_tail_7_rgba_ignore",
+      "length": 7,
+      "isRgba": 1,
+      "alphaMode": 2,
+      "expectedStatus": 0,
+      "inputBase64": "ChQeKN6tvu8=",
+      "expectedBase64": "HhQK/96tvu8="
+    },
+    {
+      "name": "exact_avx2_32_rgba_straight",
+      "length": 32,
+      "isRgba": 1,
+      "alphaMode": 1,
+      "expectedStatus": 0,
+      "inputBase64": "/4BAAP+AQAHIZDJ/yGQygP////4RVd3/AQIDQPp9AcA=",
+      "expectedBase64": "AAAAAAABAQEZMmR/GTJkgP7+/v7dVRH/AQEAQAFevMA="
+    },
+    {
+      "name": "avx2_plus_scalar_tail_44_rgba_ignore",
+      "length": 44,
+      "isRgba": 1,
+      "alphaMode": 2,
+      "expectedStatus": 0,
+      "inputBase64": "ue4jWKDVCj+HvPEmbqPYDVWKv/Q8cabbI1iNwgo/dKnxJluQ2A1Cd7/0KV4=",
+      "expectedBase64": "I+65/wrVoP/xvIf/2KNu/7+KVf+mcTz/jVgj/3Q/Cv9bJvH/Qg3Y/yn0v/8="
+    },
+    {
+      "name": "avx2_plus_unaligned_tail_39_bgra_straight",
+      "length": 39,
+      "isRgba": 0,
+      "alphaMode": 1,
+      "expectedStatus": 0,
+      "inputBase64": "3hNIfcX6L2Ss4RZLk8j9Mnqv5BlhlssASH2y5y9kmc4WS4C1/TJnnA==",
+      "expectedBase64": "bQkjfU1iEmQzQgZLHScyMgwRFhkAAAAAQXGh5yZRfM4QNVu1/TJnnA=="
+    },
+    {
+      "name": "avx2_two_blocks_plus_tail_72_bgra_ignore",
+      "length": 72,
+      "isRgba": 0,
+      "alphaMode": 2,
+      "expectedStatus": 0,
+      "inputBase64": "AzhtouofVInRBjtwuO0iV5/UCT6Gu/AlbaLXDFSJvvM7cKXaIleMwQk+c6jwJVqP1wxBdr7zKF2l2g9EjMH2K3Oo3RJaj8T5",
+      "expectedBase64": "Azht/+ofVP/RBjv/uO0i/5/UCf+Gu/D/baLX/1SJvv87cKX/IleM/wk+c//wJVr/1wxB/77zKP+l2g//jMH2/3Oo3f9aj8T/"
+    },
+    {
+      "name": "nonzero_is_rgba_255_premul",
+      "length": 36,
+      "isRgba": 255,
+      "alphaMode": 0,
+      "expectedStatus": 0,
+      "inputBase64": "KF2Sxw9Eea72K2CV3RJHfMT5LmOr4BVKksf8MXmu4xhglcr/",
+      "expectedBase64": "kl0ox3lED65gK/aVRxLdfC75xGMV4KtK/MeSMeOueRjKlWD/"
+    }
+  ],
+  "invalidCases": [
+    {
+      "name": "negative_length_1",
+      "length": -1,
+      "isRgba": 1,
+      "alphaMode": 0,
+      "expectedStatus": -1
+    },
+    {
+      "name": "negative_length_min",
+      "length": -2147483648,
+      "isRgba": 0,
+      "alphaMode": 2,
+      "expectedStatus": -1
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "explicitPathCases": [
+    { "query": "C:\\Windows", "expected": true },
+    { "query": "C:/Users/Alice", "expected": true },
+    { "query": "\"D:\\Projects\\app\"", "expected": true },
+    { "query": "\\\\server\\share", "expected": true },
+    { "query": "relative\\path", "expected": false },
+    { "query": "notepad", "expected": false },
+    { "query": "", "expected": false }
+  ],
+  "shouldSearchCases": [
+    { "query": "", "expected": false },
+    { "query": " ", "expected": false },
+    { "query": "a", "expected": false },
+    { "query": " a ", "expected": false },
+    { "query": "ab", "expected": true },
+    { "query": "C:\\", "expected": true },
+    { "query": "D:/", "expected": true }
+  ],
+  "fileNameQueryCases": [
+    { "query": "report.pdf", "expected": true },
+    { "query": "\"report.pdf\"", "expected": true },
+    { "query": "a.b", "expected": true },
+    { "query": ".gitignore", "expected": false },
+    { "query": "file.", "expected": false },
+    { "query": "dir\\a.txt", "expected": false },
+    { "query": "a*.txt", "expected": false },
+    { "query": "ab", "expected": false }
+  ],
+  "shouldIncludeCases": [
+    { "name": "normal_document", "kind": "File", "target": "C:\\Users\\Alice\\Documents\\notes.txt", "query": "notes", "expected": true },
+    { "name": "unc_path_blocked", "kind": "File", "target": "\\\\fileserver\\share\\notes.txt", "query": "notes", "expected": false },
+    { "name": "file_uri_unc_blocked", "kind": "File", "target": "file://fileserver/share/notes.txt", "query": "notes", "expected": false },
+    { "name": "hidden_ext_dll_blocked", "kind": "File", "target": "C:\\Tools\\helper.dll", "query": "helper", "expected": false },
+    { "name": "hidden_ext_dll_allowed_on_exact_filename", "kind": "File", "target": "C:\\Tools\\helper.dll", "query": "helper.dll", "expected": true },
+    { "name": "hidden_dir_git_blocked", "kind": "File", "target": "C:\\Repo\\.git\\config", "query": "config", "expected": false },
+    { "name": "hidden_dir_node_modules_blocked", "kind": "File", "target": "C:\\Web\\node_modules\\pkg\\index.js", "query": "index", "expected": false },
+    { "name": "hidden_dir_folder_blocked", "kind": "Folder", "target": "C:\\Web\\node_modules\\pkg", "query": "pkg", "expected": false },
+    { "name": "hidden_dir_exact_filename_allowed", "kind": "File", "target": "C:\\Web\\node_modules\\pkg\\package.json", "query": "package.json", "expected": true },
+    { "name": "explicit_path_prefix_match", "kind": "File", "target": "C:\\Tools\\helper.dll", "query": "C:\\Tools\\helper", "expected": true },
+    { "name": "explicit_path_mismatch", "kind": "File", "target": "C:\\Tools\\helper.dll", "query": "D:\\Tools\\helper", "expected": false }
+  ],
+  "systemCatalogCases": [
+    { "target": "ms-settings:display", "kind": "Settings", "known": true, "requiresConfirm": false },
+    { "target": "vnotch-action:lock", "kind": "SystemAction", "known": true, "requiresConfirm": false },
+    { "target": "vnotch-action:shutdown", "kind": "SystemAction", "known": true, "requiresConfirm": true },
+    { "target": "vnotch-action:restart", "kind": "SystemAction", "known": true, "requiresConfirm": true },
+    { "target": "vnotch-action:hibernate", "kind": "SystemAction", "known": true, "requiresConfirm": true },
+    { "target": "shell:RecycleBinFolder", "kind": "SystemAction", "known": true, "requiresConfirm": false },
+    { "target": "vnotch-action:lock", "kind": "File", "known": false, "requiresConfirm": false },
+    { "target": "vnotch-action:unknown", "kind": "SystemAction", "known": false, "requiresConfirm": false }
+  ],
+  "systemCatalogNativeCases": [
+    { "keywords": "Display;screen;brightness", "expectedFallbackLen": 7 },
+    { "keywords": "Bluetooth", "expectedFallbackLen": 9 },
+    { "keywords": "", "expectedFallbackLen": 0 }
+  ]
+}

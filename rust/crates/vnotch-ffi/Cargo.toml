@@ -1,0 +1,25 @@
+[package]
+name = "vnotch-ffi"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "vnotch_rust"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["ffi-exports"]
+ffi-exports = []
+
+[dependencies]
+vnotch-core = { path = "../vnotch-core" }
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+windows-sys.workspace = true
+
+[lints]
+workspace = true

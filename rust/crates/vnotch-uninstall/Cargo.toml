@@ -1,0 +1,15 @@
+[package]
+name = "vnotch-uninstall"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+vnotch-core = { path = "../vnotch-core" }
+vnotch-ffi = { path = "../vnotch-ffi", default-features = false }
+
+[lints]
+workspace = true

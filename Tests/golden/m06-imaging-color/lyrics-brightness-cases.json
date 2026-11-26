@@ -1,0 +1,34 @@
+{
+  "cases": [
+    {
+      "name": "bright_unchanged",
+      "inBgra": [200, 200, 200, 255],
+      "expectedModified": 0,
+      "expectedBgra": [200, 200, 200, 255]
+    },
+    {
+      "name": "exact_150_threshold_unchanged",
+      "inBgra": [150, 150, 150, 255],
+      "expectedModified": 0,
+      "expectedBgra": [150, 150, 150, 255]
+    },
+    {
+      "name": "transparent_unchanged",
+      "inBgra": [20, 20, 20, 0],
+      "expectedModified": 0,
+      "expectedBgra": [20, 20, 20, 0]
+    },
+    {
+      "name": "dark_gamma_clamped_to_0_45",
+      "inBgra": [30, 60, 90, 255],
+      "expectedModified": 1,
+      "expectedBgra": [97, 133, 160, 255]
+    },
+    {
+      "name": "mid_100_lifts_to_150",
+      "inBgra": [100, 100, 100, 255],
+      "expectedModified": 1,
+      "expectedBgra": [150, 150, 150, 255]
+    }
+  ]
+}

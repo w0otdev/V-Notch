@@ -1,0 +1,168 @@
+{
+  "glyphSelection": [
+    {
+      "volume": "0",
+      "muted": false,
+      "codepoint": 59215,
+      "hex": "0xE74F"
+    },
+    {
+      "volume": "0.01",
+      "muted": false,
+      "codepoint": 59215,
+      "hex": "0xE74F"
+    },
+    {
+      "volume": "0.011",
+      "muted": false,
+      "codepoint": 59795,
+      "hex": "0xE993"
+    },
+    {
+      "volume": "0.329",
+      "muted": false,
+      "codepoint": 59795,
+      "hex": "0xE993"
+    },
+    {
+      "volume": "0.33",
+      "muted": false,
+      "codepoint": 59796,
+      "hex": "0xE994"
+    },
+    {
+      "volume": "0.659",
+      "muted": false,
+      "codepoint": 59796,
+      "hex": "0xE994"
+    },
+    {
+      "volume": "0.66",
+      "muted": false,
+      "codepoint": 59797,
+      "hex": "0xE995"
+    },
+    {
+      "volume": "1",
+      "muted": false,
+      "codepoint": 59797,
+      "hex": "0xE995"
+    },
+    {
+      "volume": "1.5",
+      "muted": false,
+      "codepoint": 59797,
+      "hex": "0xE995"
+    },
+    {
+      "volume": "-0.5",
+      "muted": false,
+      "codepoint": 59215,
+      "hex": "0xE74F"
+    },
+    {
+      "volume": "NaN",
+      "muted": false,
+      "codepoint": 59215,
+      "hex": "0xE74F"
+    },
+    {
+      "volume": "Inf",
+      "muted": false,
+      "codepoint": 59215,
+      "hex": "0xE74F"
+    },
+    {
+      "volume": "0.8",
+      "muted": true,
+      "codepoint": 59215,
+      "hex": "0xE74F"
+    }
+  ],
+  "snapshotStructureKeys": [
+    {
+      "name": "empty",
+      "sessions": [],
+      "outputs": [],
+      "inputs": [],
+      "expectedStructureKey": "|||0|0"
+    },
+    {
+      "name": "system_sounds_only",
+      "sessions": [
+        {
+          "pid": 0,
+          "isSystemSounds": true
+        }
+      ],
+      "outputs": [],
+      "inputs": [],
+      "expectedStructureKey": "|||0|0"
+    },
+    {
+      "name": "unsorted_with_defaults",
+      "sessions": [
+        {
+          "pid": 4020,
+          "isSystemSounds": false
+        },
+        {
+          "pid": 0,
+          "isSystemSounds": true
+        },
+        {
+          "pid": 120,
+          "isSystemSounds": false
+        },
+        {
+          "pid": 880,
+          "isSystemSounds": false
+        }
+      ],
+      "outputs": [
+        {
+          "id": "out-1",
+          "name": "Monitor",
+          "isDefault": false
+        },
+        {
+          "id": "out-2",
+          "name": "Headphones",
+          "isDefault": true
+        }
+      ],
+      "inputs": [
+        {
+          "id": "in-1",
+          "name": "USB Mic",
+          "isDefault": true
+        }
+      ],
+      "expectedStructureKey": "120,880,4020|out-2|in-1|2|1"
+    },
+    {
+      "name": "no_default_devices_present",
+      "sessions": [
+        {
+          "pid": 555,
+          "isSystemSounds": false
+        }
+      ],
+      "outputs": [
+        {
+          "id": "out-a",
+          "name": "First Out",
+          "isDefault": false
+        }
+      ],
+      "inputs": [
+        {
+          "id": "in-a",
+          "name": "First In",
+          "isDefault": false
+        }
+      ],
+      "expectedStructureKey": "555|||1|1"
+    }
+  ]
+}

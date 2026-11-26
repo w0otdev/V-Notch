@@ -16,6 +16,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>V-Notch</AssemblyName>
     <VNotchNativeArtifactPath Condition="'$(VNotchNativeArtifactPath)' == ''">$(MSBuildThisFileDirectory)Native\out\VNotch.Native.dll</VNotchNativeArtifactPath>
+    <VNotchRustArtifactPath Condition="'$(VNotchRustArtifactPath)' == ''">$(MSBuildThisFileDirectory)rust\target\release\vnotch_rust.dll</VNotchRustArtifactPath>
     <RootNamespace>VNotch</RootNamespace>
 
     <PublishSingleFile>true</PublishSingleFile>
@@ -244,6 +245,7 @@ public sealed class MinifyLocaleJsonTask : Task
     <None Remove="Fonts\SF-Pro-Display-*.otf" />
     <Content Include="Fonts\SF-Pro-Display-*.otf" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="$(VNotchNativeArtifactPath)" Link="VNotch.Native.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="$(VNotchRustArtifactPath)" Link="vnotch_rust.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" Condition="Exists('$(VNotchRustArtifactPath)')" />
     <Resource Include="Fonts\segmdl2.ttf" />
     <Resource Include="Assets\logo.png" />
     <Resource Include="Assets\TrayIcons\*.png" />

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>tag:github.com,2008:https://github.com/w0otdev/V-Notch/releases</id>
+  <title>V-Notch Release notes</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/999/v99.5.0-beta.2</id>
+    <updated>2026-11-26T08:00:00Z</updated>
+    <title>v99.5.0-beta.2</title>
+    <content>Preview build notes</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/999/v99.4.0</id>
+    <updated>2026-11-25T12:30:00Z</updated>
+    <title>v99.4.0</title>
+    <content type="html">&lt;h3&gt;&lt;a class="anchor" href="#whats-new"&gt;#&lt;/a&gt;What's New&lt;/h3&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;style&gt;body{color:red}&lt;/style&gt;&lt;ul&gt;&lt;li&gt;&lt;input type="checkbox" checked="checked" /&gt;Signed manifest check&lt;/li&gt;&lt;li&gt;&lt;input type="checkbox" /&gt;Pending item&lt;/li&gt;&lt;/ul&gt;&lt;p&gt;Line 1&amp;amp;Line 2 &quot;quoted&quot; \ slash&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/999/v99.3.0</id>
+    <updated>2026-11-20T09:00:00Z</updated>
+    <title>v99.3.0</title>
+    <content>Stable release</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/999/v99.2.0-missing-date</id>
+    <title>Incomplete entry without updated timestamp</title>
+  </entry>
+</feed>

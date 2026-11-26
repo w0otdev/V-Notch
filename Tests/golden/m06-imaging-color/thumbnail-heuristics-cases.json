@@ -1,0 +1,160 @@
+{
+  "profile24x24": [
+    {
+      "name": "solid_mid_gray_24x24",
+      "pattern": "solid",
+      "bgra": [128, 128, 128, 255],
+      "expectedRejectSimpleFalse": 0,
+      "expectedRejectSimpleTrue": 1
+    },
+    {
+      "name": "solid_light_gray_24x24",
+      "pattern": "solid",
+      "bgra": [230, 230, 230, 255],
+      "expectedRejectSimpleFalse": 1,
+      "expectedRejectSimpleTrue": 1
+    },
+    {
+      "name": "all_transparent_24x24",
+      "pattern": "solid",
+      "bgra": [50, 100, 200, 100],
+      "expectedRejectSimpleFalse": 1,
+      "expectedRejectSimpleTrue": 1
+    },
+    {
+      "name": "rich_gradient_with_20_transparent_pixels",
+      "pattern": "rich_gradient_with_transparent",
+      "transparentCount": 20,
+      "expectedRejectSimpleFalse": 0,
+      "expectedRejectSimpleTrue": 1
+    },
+    {
+      "name": "rich_opaque_gradient_24x24",
+      "pattern": "rich_gradient_with_transparent",
+      "transparentCount": 0,
+      "expectedRejectSimpleFalse": 0,
+      "expectedRejectSimpleTrue": 0
+    }
+  ],
+  "smtcDecisions": [
+    {
+      "name": "soundcloud_unverified_track_changed_reject",
+      "isYouTubeLike": false,
+      "isSoundCloud": true,
+      "isBrowserOrYtPlatform": false,
+      "isBrowserSession": false,
+      "trackChanged": true,
+      "browserSessionChanged": false,
+      "hasVerifiedYt": false,
+      "hasVerifiedSc": false,
+      "likelyScArtwork": false,
+      "recentTrackChange": false,
+      "cachedNull": false,
+      "w": 300,
+      "h": 300,
+      "expected": 0
+    },
+    {
+      "name": "youtube_browser_session_changed_reject",
+      "isYouTubeLike": true,
+      "isSoundCloud": false,
+      "isBrowserOrYtPlatform": true,
+      "isBrowserSession": true,
+      "trackChanged": true,
+      "browserSessionChanged": true,
+      "hasVerifiedYt": false,
+      "hasVerifiedSc": false,
+      "likelyScArtwork": false,
+      "recentTrackChange": false,
+      "cachedNull": false,
+      "w": 400,
+      "h": 400,
+      "expected": 0
+    },
+    {
+      "name": "youtube_wide_video_frame_reject",
+      "isYouTubeLike": true,
+      "isSoundCloud": false,
+      "isBrowserOrYtPlatform": true,
+      "isBrowserSession": false,
+      "trackChanged": false,
+      "browserSessionChanged": false,
+      "hasVerifiedYt": true,
+      "hasVerifiedSc": false,
+      "likelyScArtwork": false,
+      "recentTrackChange": true,
+      "cachedNull": true,
+      "w": 1280,
+      "h": 720,
+      "expected": 0
+    },
+    {
+      "name": "youtube_prefer_verified_lookup_skip",
+      "isYouTubeLike": true,
+      "isSoundCloud": false,
+      "isBrowserOrYtPlatform": true,
+      "isBrowserSession": false,
+      "trackChanged": false,
+      "browserSessionChanged": false,
+      "hasVerifiedYt": false,
+      "hasVerifiedSc": false,
+      "likelyScArtwork": false,
+      "recentTrackChange": false,
+      "cachedNull": false,
+      "w": 512,
+      "h": 512,
+      "expected": 2
+    },
+    {
+      "name": "small_browser_square_icon_skip",
+      "isYouTubeLike": false,
+      "isSoundCloud": false,
+      "isBrowserOrYtPlatform": true,
+      "isBrowserSession": true,
+      "trackChanged": false,
+      "browserSessionChanged": false,
+      "hasVerifiedYt": false,
+      "hasVerifiedSc": false,
+      "likelyScArtwork": false,
+      "recentTrackChange": false,
+      "cachedNull": false,
+      "w": 256,
+      "h": 256,
+      "expected": 2
+    },
+    {
+      "name": "verified_youtube_square_accept",
+      "isYouTubeLike": true,
+      "isSoundCloud": false,
+      "isBrowserOrYtPlatform": true,
+      "isBrowserSession": true,
+      "trackChanged": true,
+      "browserSessionChanged": false,
+      "hasVerifiedYt": true,
+      "hasVerifiedSc": false,
+      "likelyScArtwork": false,
+      "recentTrackChange": false,
+      "cachedNull": false,
+      "w": 512,
+      "h": 512,
+      "expected": 1
+    },
+    {
+      "name": "soundcloud_likely_artwork_accept",
+      "isYouTubeLike": false,
+      "isSoundCloud": true,
+      "isBrowserOrYtPlatform": false,
+      "isBrowserSession": false,
+      "trackChanged": true,
+      "browserSessionChanged": false,
+      "hasVerifiedYt": false,
+      "hasVerifiedSc": false,
+      "likelyScArtwork": true,
+      "recentTrackChange": false,
+      "cachedNull": false,
+      "w": 300,
+      "h": 300,
+      "expected": 1
+    }
+  ]
+}

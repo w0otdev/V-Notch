@@ -1,0 +1,82 @@
+{
+  "sessionScorerCases": [
+    {
+      "name": "spotify_active_os_current_with_full_metadata",
+      "inputs": {
+        "hasTitle": true,
+        "hasArtist": true,
+        "hasThumbnail": true,
+        "artistIsNonGeneric": true,
+        "isSpotify": true,
+        "isMusic": false,
+        "isYouTube": false,
+        "isBrowser": false,
+        "isOsCurrent": true,
+        "dedicatedMusicAppPlaying": false,
+        "isActive": true,
+        "playStartAgeSeconds": 0.0,
+        "latestPlayingAgeSeconds": 0.0,
+        "lastPlayingIdleSeconds": 0.0,
+        "timelineAgeSeconds": 0.0,
+        "timelineBoost": true,
+        "timelinePenalty": false
+      },
+      "expectedScore": 12980
+    },
+    {
+      "name": "browser_youtube_with_timeline_penalty",
+      "inputs": {
+        "hasTitle": true,
+        "hasArtist": false,
+        "hasThumbnail": false,
+        "artistIsNonGeneric": false,
+        "isSpotify": false,
+        "isMusic": false,
+        "isYouTube": true,
+        "isBrowser": true,
+        "isOsCurrent": true,
+        "dedicatedMusicAppPlaying": true,
+        "isActive": true,
+        "playStartAgeSeconds": 45.0,
+        "latestPlayingAgeSeconds": 30.0,
+        "lastPlayingIdleSeconds": 30.0,
+        "timelineAgeSeconds": 20.0,
+        "timelineBoost": false,
+        "timelinePenalty": true
+      },
+      "expectedScore": -400
+    },
+    {
+      "name": "empty_session_zero",
+      "inputs": {
+        "hasTitle": false,
+        "hasArtist": false,
+        "hasThumbnail": false,
+        "artistIsNonGeneric": false,
+        "isSpotify": false,
+        "isMusic": false,
+        "isYouTube": false,
+        "isBrowser": false,
+        "isOsCurrent": false,
+        "dedicatedMusicAppPlaying": false,
+        "isActive": false,
+        "timelineBoost": false,
+        "timelinePenalty": false
+      },
+      "expectedScore": 0
+    }
+  ],
+  "switchArbiterCases": [
+    { "currentIsPremium": true, "bestIsOsCurrent": false, "bestIsRecentLatestPlayback": false, "currentStillPlaying": true, "bestHasFreshTimeline": false, "pendingElapsedSeconds": 3.9, "expectedHold": true },
+    { "currentIsPremium": true, "bestIsOsCurrent": false, "bestIsRecentLatestPlayback": false, "currentStillPlaying": true, "bestHasFreshTimeline": false, "pendingElapsedSeconds": 4.0, "expectedHold": false },
+    { "currentIsPremium": false, "bestIsOsCurrent": false, "bestIsRecentLatestPlayback": false, "currentStillPlaying": true, "bestHasFreshTimeline": false, "pendingElapsedSeconds": 1.4, "expectedHold": true },
+    { "currentIsPremium": false, "bestIsOsCurrent": false, "bestIsRecentLatestPlayback": false, "currentStillPlaying": true, "bestHasFreshTimeline": false, "pendingElapsedSeconds": 1.5, "expectedHold": false },
+    { "currentIsPremium": true, "bestIsOsCurrent": true, "bestIsRecentLatestPlayback": false, "currentStillPlaying": true, "bestHasFreshTimeline": false, "pendingElapsedSeconds": 0.5, "expectedHold": false },
+    { "currentIsPremium": true, "bestIsOsCurrent": false, "bestIsRecentLatestPlayback": true, "currentStillPlaying": true, "bestHasFreshTimeline": false, "pendingElapsedSeconds": 0.5, "expectedHold": false },
+    { "currentIsPremium": true, "bestIsOsCurrent": false, "bestIsRecentLatestPlayback": false, "currentStillPlaying": true, "bestHasFreshTimeline": true, "pendingElapsedSeconds": 0.5, "expectedHold": false }
+  ],
+  "volumeScoringCases": [
+    { "processMatch": true, "metadataMatch": false, "sameSource": true, "pid": 100, "lastPid": 100, "sameSession": true, "state": 1, "expectedScore": 11700.0 },
+    { "processMatch": false, "metadataMatch": true, "sameSource": false, "pid": 200, "lastPid": 100, "sameSession": false, "state": 0, "expectedScore": 200.0 }
+  ]
+}

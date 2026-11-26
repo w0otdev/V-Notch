@@ -1,0 +1,136 @@
+{
+  "rankerCases": [
+    {
+      "name": "popular_app_exact_title",
+      "id": "app:notepad",
+      "kind": "Application",
+      "title": "Notepad.exe",
+      "subtitle": "C:\\Windows\\System32",
+      "target": "C:\\Windows\\System32\\notepad.exe",
+      "query": "notepad",
+      "expectedScore": 1400.0
+    },
+    {
+      "name": "non_popular_app_exact_title",
+      "id": "app:custom",
+      "kind": "Application",
+      "title": "CustomTool.exe",
+      "subtitle": "C:\\Tools",
+      "target": "C:\\Tools\\CustomTool.exe",
+      "query": "customtool",
+      "expectedScore": 1300.0
+    },
+    {
+      "name": "popular_app_prefix_with_target_bonus",
+      "id": "app:vscode",
+      "kind": "Application",
+      "title": "Visual Studio Code",
+      "subtitle": "Application",
+      "target": "C:\\Users\\Dev\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+      "query": "visual",
+      "expectedScore": 1288.0
+    },
+    {
+      "name": "word_boundary_exact",
+      "id": "file:doc1",
+      "kind": "File",
+      "title": "Annual Budget Report.pdf",
+      "subtitle": "C:\\Docs\\Annual Budget Report.pdf",
+      "target": "C:\\Docs\\Annual Budget Report.pdf",
+      "query": "budget",
+      "expectedScore": 850.0
+    },
+    {
+      "name": "word_boundary_prefix",
+      "id": "file:doc2",
+      "kind": "File",
+      "title": "Annual Budget Report.pdf",
+      "subtitle": "C:\\Docs\\Annual Budget Report.pdf",
+      "target": "C:\\Docs\\Annual Budget Report.pdf",
+      "query": "rep",
+      "expectedScore": 800.0
+    },
+    {
+      "name": "title_substring",
+      "id": "file:doc3",
+      "kind": "File",
+      "title": "QuarterlyReport.docx",
+      "subtitle": "C:\\Docs\\QuarterlyReport.docx",
+      "target": "C:\\Docs\\QuarterlyReport.docx",
+      "query": "terly",
+      "expectedScore": 700.0
+    },
+    {
+      "name": "subtitle_substring",
+      "id": "file:doc4",
+      "kind": "File",
+      "title": "readme.md",
+      "subtitle": "C:\\Workspace\\Finances\\readme.md",
+      "target": "C:\\Workspace\\Finances\\readme.md",
+      "query": "finances",
+      "expectedScore": 350.0
+    },
+    {
+      "name": "folder_exact_bonus",
+      "id": "folder:proj",
+      "kind": "Folder",
+      "title": "Projects",
+      "subtitle": "C:\\Projects",
+      "target": "C:\\Projects",
+      "query": "projects",
+      "expectedScore": 1050.0
+    },
+    {
+      "name": "asset_junk_penalty",
+      "id": "file:png",
+      "kind": "File",
+      "title": "icon.png",
+      "subtitle": "C:\\Assets\\icon.png",
+      "target": "C:\\Assets\\icon.png",
+      "query": "con",
+      "expectedScore": 400.0
+    },
+    {
+      "name": "asset_junk_floor_at_10",
+      "id": "file:png_sub",
+      "kind": "File",
+      "title": "sprite.png",
+      "subtitle": "C:\\Asset Folder\\UI\\sprite.png",
+      "target": "C:\\Asset Folder\\UI\\sprite.png",
+      "query": "asset ui",
+      "expectedScore": 10.0
+    },
+    {
+      "name": "asset_junk_cross_space_no_match",
+      "id": "file:png_sub_nomatch",
+      "kind": "File",
+      "title": "sprite.png",
+      "subtitle": "C:\\Asset Folder\\UI\\sprite.png",
+      "target": "C:\\Asset Folder\\UI\\sprite.png",
+      "query": "assetfolder",
+      "expectedScore": 0.0
+    },
+    {
+      "name": "no_match_zero",
+      "id": "file:nomatch",
+      "kind": "File",
+      "title": "notes.txt",
+      "subtitle": "C:\\Docs\\notes.txt",
+      "target": "C:\\Docs\\notes.txt",
+      "query": "zzzzzz",
+      "expectedScore": 0.0
+    }
+  ],
+  "appIndexCases": [
+    {
+      "query": "code",
+      "limit": 3,
+      "expectedOrderedIds": ["app:vscode", "app:codex", "app:decode"]
+    },
+    {
+      "query": "notep",
+      "limit": 5,
+      "expectedOrderedIds": ["app:notepad"]
+    }
+  ]
+}

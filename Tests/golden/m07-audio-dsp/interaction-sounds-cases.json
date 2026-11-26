@@ -1,0 +1,1332 @@
+{
+  "waveSynthesis": [
+    {
+      "cue": 0,
+      "variant": 0,
+      "byteLen": 1984,
+      "riffChunkSize": 1976,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 1940,
+      "sampleCount": 970,
+      "minSample": -10868,
+      "maxSample": 23559,
+      "peakAbs": 23559,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 0
+        },
+        {
+          "index": 64,
+          "value": 266
+        },
+        {
+          "index": 128,
+          "value": 21117
+        },
+        {
+          "index": 256,
+          "value": -7017
+        },
+        {
+          "index": 400,
+          "value": 4206
+        }
+      ],
+      "waveFnv1a64": "F1EDFBB310EACBE0"
+    },
+    {
+      "cue": 1,
+      "variant": 0,
+      "byteLen": 2866,
+      "riffChunkSize": 2858,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 2822,
+      "sampleCount": 1411,
+      "minSample": -18743,
+      "maxSample": 16269,
+      "peakAbs": 18743,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 10752
+        },
+        {
+          "index": 64,
+          "value": -5844
+        },
+        {
+          "index": 128,
+          "value": 12018
+        },
+        {
+          "index": 256,
+          "value": -10139
+        },
+        {
+          "index": 400,
+          "value": 4663
+        }
+      ],
+      "waveFnv1a64": "3759FD638BC3A033"
+    },
+    {
+      "cue": 2,
+      "variant": 0,
+      "byteLen": 2778,
+      "riffChunkSize": 2770,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 2734,
+      "sampleCount": 1367,
+      "minSample": -17941,
+      "maxSample": 15722,
+      "peakAbs": 17941,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 7070
+        },
+        {
+          "index": 64,
+          "value": 7668
+        },
+        {
+          "index": 128,
+          "value": 1426
+        },
+        {
+          "index": 256,
+          "value": 11813
+        },
+        {
+          "index": 400,
+          "value": 4684
+        }
+      ],
+      "waveFnv1a64": "24844BFF2CE862DE"
+    },
+    {
+      "cue": 3,
+      "variant": 0,
+      "byteLen": 2600,
+      "riffChunkSize": 2592,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 2556,
+      "sampleCount": 1278,
+      "minSample": -13784,
+      "maxSample": 13947,
+      "peakAbs": 13947,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 0
+        },
+        {
+          "index": 64,
+          "value": 47
+        },
+        {
+          "index": 128,
+          "value": 13120
+        },
+        {
+          "index": 256,
+          "value": -10731
+        },
+        {
+          "index": 400,
+          "value": 8086
+        }
+      ],
+      "waveFnv1a64": "32F98C89B0D3A041"
+    },
+    {
+      "cue": 4,
+      "variant": 0,
+      "byteLen": 1896,
+      "riffChunkSize": 1888,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 1852,
+      "sampleCount": 926,
+      "minSample": -12323,
+      "maxSample": 20307,
+      "peakAbs": 20307,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 0
+        },
+        {
+          "index": 64,
+          "value": 609
+        },
+        {
+          "index": 128,
+          "value": 19952
+        },
+        {
+          "index": 256,
+          "value": -7596
+        },
+        {
+          "index": 400,
+          "value": -565
+        }
+      ],
+      "waveFnv1a64": "0C835E54180BF27A"
+    },
+    {
+      "cue": 5,
+      "variant": 0,
+      "byteLen": 1542,
+      "riffChunkSize": 1534,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 1498,
+      "sampleCount": 749,
+      "minSample": -10279,
+      "maxSample": 19327,
+      "peakAbs": 19327,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 0
+        },
+        {
+          "index": 64,
+          "value": 932
+        },
+        {
+          "index": 128,
+          "value": 17949
+        },
+        {
+          "index": 256,
+          "value": -9371
+        },
+        {
+          "index": 400,
+          "value": 1946
+        }
+      ],
+      "waveFnv1a64": "A280252739560B9C"
+    },
+    {
+      "cue": 6,
+      "variant": 0,
+      "byteLen": 8864,
+      "riffChunkSize": 8856,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 8820,
+      "sampleCount": 4410,
+      "minSample": -17796,
+      "maxSample": 11191,
+      "peakAbs": 17796,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": -4376
+        },
+        {
+          "index": 64,
+          "value": -15133
+        },
+        {
+          "index": 128,
+          "value": -6907
+        },
+        {
+          "index": 256,
+          "value": -6450
+        },
+        {
+          "index": 400,
+          "value": 9114
+        }
+      ],
+      "waveFnv1a64": "4BD43505CC602526"
+    },
+    {
+      "cue": 7,
+      "variant": 0,
+      "byteLen": 3660,
+      "riffChunkSize": 3652,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 3616,
+      "sampleCount": 1808,
+      "minSample": -11654,
+      "maxSample": 16369,
+      "peakAbs": 16369,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 0
+        },
+        {
+          "index": 64,
+          "value": 295
+        },
+        {
+          "index": 128,
+          "value": 15153
+        },
+        {
+          "index": 256,
+          "value": -7717
+        },
+        {
+          "index": 400,
+          "value": 3758
+        }
+      ],
+      "waveFnv1a64": "FA83BE97CAFED512"
+    },
+    {
+      "cue": 8,
+      "variant": 0,
+      "byteLen": 2690,
+      "riffChunkSize": 2682,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 2646,
+      "sampleCount": 1323,
+      "minSample": -14408,
+      "maxSample": 19286,
+      "peakAbs": 19286,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 0
+        },
+        {
+          "index": 64,
+          "value": 251
+        },
+        {
+          "index": 128,
+          "value": 17318
+        },
+        {
+          "index": 256,
+          "value": -13116
+        },
+        {
+          "index": 400,
+          "value": 6581
+        }
+      ],
+      "waveFnv1a64": "72A8E58C8F8DA31E"
+    },
+    {
+      "cue": 9,
+      "variant": 0,
+      "byteLen": 2336,
+      "riffChunkSize": 2328,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 2292,
+      "sampleCount": 1146,
+      "minSample": -13551,
+      "maxSample": 20412,
+      "peakAbs": 20412,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 0
+        },
+        {
+          "index": 64,
+          "value": 190
+        },
+        {
+          "index": 128,
+          "value": 16724
+        },
+        {
+          "index": 256,
+          "value": -4164
+        },
+        {
+          "index": 400,
+          "value": -622
+        }
+      ],
+      "waveFnv1a64": "984A6D7ECD9D990B"
+    },
+    {
+      "cue": 0,
+      "variant": 5,
+      "byteLen": 1984,
+      "riffChunkSize": 1976,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 1940,
+      "sampleCount": 970,
+      "minSample": -12396,
+      "maxSample": 23015,
+      "peakAbs": 23015,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 0
+        },
+        {
+          "index": 64,
+          "value": 352
+        },
+        {
+          "index": 128,
+          "value": 22976
+        },
+        {
+          "index": 256,
+          "value": -10893
+        },
+        {
+          "index": 400,
+          "value": 4390
+        }
+      ],
+      "waveFnv1a64": "A4F9F1299C04CC0A"
+    },
+    {
+      "cue": 1,
+      "variant": 5,
+      "byteLen": 2866,
+      "riffChunkSize": 2858,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 2822,
+      "sampleCount": 1411,
+      "minSample": -19569,
+      "maxSample": 17194,
+      "peakAbs": 19569,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 14700
+        },
+        {
+          "index": 64,
+          "value": -19448
+        },
+        {
+          "index": 128,
+          "value": -15163
+        },
+        {
+          "index": 256,
+          "value": -11310
+        },
+        {
+          "index": 400,
+          "value": -7116
+        }
+      ],
+      "waveFnv1a64": "B7E1B4B537B4980F"
+    },
+    {
+      "cue": 6,
+      "variant": 5,
+      "byteLen": 8864,
+      "riffChunkSize": 8856,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 8820,
+      "sampleCount": 4410,
+      "minSample": -18614,
+      "maxSample": 11705,
+      "peakAbs": 18614,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": -5116
+        },
+        {
+          "index": 64,
+          "value": -16894
+        },
+        {
+          "index": 128,
+          "value": -2462
+        },
+        {
+          "index": 256,
+          "value": -11477
+        },
+        {
+          "index": 400,
+          "value": 591
+        }
+      ],
+      "waveFnv1a64": "F3111DDB2E24209B"
+    },
+    {
+      "cue": 7,
+      "variant": 5,
+      "byteLen": 3660,
+      "riffChunkSize": 3652,
+      "audioFormat": 1,
+      "channels": 1,
+      "sampleRate": 44100,
+      "byteRate": 88200,
+      "blockAlign": 2,
+      "bitsPerSample": 16,
+      "dataSize": 3616,
+      "sampleCount": 1808,
+      "minSample": -14111,
+      "maxSample": 15152,
+      "peakAbs": 15152,
+      "sampleProbes": [
+        {
+          "index": 0,
+          "value": 0
+        },
+        {
+          "index": 1,
+          "value": 0
+        },
+        {
+          "index": 16,
+          "value": 0
+        },
+        {
+          "index": 32,
+          "value": 0
+        },
+        {
+          "index": 64,
+          "value": 299
+        },
+        {
+          "index": 128,
+          "value": 15006
+        },
+        {
+          "index": 256,
+          "value": -9123
+        },
+        {
+          "index": 400,
+          "value": 4267
+        }
+      ],
+      "waveFnv1a64": "6163A617B44810E7"
+    }
+  ],
+  "classifyAction": [
+    {
+      "name": "",
+      "isTabItem": false,
+      "expectedCue": 0
+    },
+    {
+      "name": "",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "PlainButton",
+      "isTabItem": false,
+      "expectedCue": 0
+    },
+    {
+      "name": "PlainButton",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "CancelBtn",
+      "isTabItem": false,
+      "expectedCue": 0
+    },
+    {
+      "name": "CancelBtn",
+      "isTabItem": true,
+      "expectedCue": 0
+    },
+    {
+      "name": "CloseButton",
+      "isTabItem": false,
+      "expectedCue": 0
+    },
+    {
+      "name": "CloseButton",
+      "isTabItem": true,
+      "expectedCue": 0
+    },
+    {
+      "name": "DismissBanner",
+      "isTabItem": false,
+      "expectedCue": 0
+    },
+    {
+      "name": "DismissBanner",
+      "isTabItem": true,
+      "expectedCue": 0
+    },
+    {
+      "name": "ClearSearchBox",
+      "isTabItem": false,
+      "expectedCue": 4
+    },
+    {
+      "name": "ClearSearchBox",
+      "isTabItem": true,
+      "expectedCue": 4
+    },
+    {
+      "name": "SearchingClear",
+      "isTabItem": false,
+      "expectedCue": 4
+    },
+    {
+      "name": "SearchingClear",
+      "isTabItem": true,
+      "expectedCue": 4
+    },
+    {
+      "name": "StatusPill",
+      "isTabItem": false,
+      "expectedCue": 4
+    },
+    {
+      "name": "StatusPill",
+      "isTabItem": true,
+      "expectedCue": 4
+    },
+    {
+      "name": "RevealKey",
+      "isTabItem": false,
+      "expectedCue": 4
+    },
+    {
+      "name": "RevealKey",
+      "isTabItem": true,
+      "expectedCue": 4
+    },
+    {
+      "name": "NavSettings",
+      "isTabItem": false,
+      "expectedCue": 3
+    },
+    {
+      "name": "NavSettings",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "TabItem1",
+      "isTabItem": false,
+      "expectedCue": 3
+    },
+    {
+      "name": "TabItem1",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "MyIconButton",
+      "isTabItem": false,
+      "expectedCue": 3
+    },
+    {
+      "name": "MyIconButton",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "BackButton",
+      "isTabItem": false,
+      "expectedCue": 3
+    },
+    {
+      "name": "BackButton",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "SectionHeader",
+      "isTabItem": false,
+      "expectedCue": 3
+    },
+    {
+      "name": "SectionHeader",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "DeleteRow",
+      "isTabItem": false,
+      "expectedCue": 8
+    },
+    {
+      "name": "DeleteRow",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "RemoveItem",
+      "isTabItem": false,
+      "expectedCue": 8
+    },
+    {
+      "name": "RemoveItem",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "ClearAll",
+      "isTabItem": false,
+      "expectedCue": 8
+    },
+    {
+      "name": "ClearAll",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "ResetDefaults",
+      "isTabItem": false,
+      "expectedCue": 8
+    },
+    {
+      "name": "ResetDefaults",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "EmptyTrash",
+      "isTabItem": false,
+      "expectedCue": 8
+    },
+    {
+      "name": "EmptyTrash",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "DisconnectBtn",
+      "isTabItem": false,
+      "expectedCue": 8
+    },
+    {
+      "name": "DisconnectBtn",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "SaveBtn",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "SaveBtn",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "ApplyChanges",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "ApplyChanges",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "CopyText",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "CopyText",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "ConfirmDialog",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "ConfirmDialog",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "ApproveRequest",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "ApproveRequest",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "UnlockVault",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "UnlockVault",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "ConnectBtn",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "ConnectBtn",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "ExportData",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "ExportData",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "ImportFile",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "ImportFile",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "DownloadBtn",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "DownloadBtn",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "ReplaceAll",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "ReplaceAll",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "TranslateButton",
+      "isTabItem": false,
+      "expectedCue": 7
+    },
+    {
+      "name": "TranslateButton",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "PlayPause",
+      "isTabItem": false,
+      "expectedCue": 9
+    },
+    {
+      "name": "PlayPause",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "PauseMedia",
+      "isTabItem": false,
+      "expectedCue": 9
+    },
+    {
+      "name": "PauseMedia",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "NextTrack",
+      "isTabItem": false,
+      "expectedCue": 9
+    },
+    {
+      "name": "NextTrack",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "PrevTrack",
+      "isTabItem": false,
+      "expectedCue": 9
+    },
+    {
+      "name": "PrevTrack",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "CountdownStart",
+      "isTabItem": false,
+      "expectedCue": 9
+    },
+    {
+      "name": "CountdownStart",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "CountdownPlus",
+      "isTabItem": false,
+      "expectedCue": 9
+    },
+    {
+      "name": "CountdownPlus",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "CountdownMinus",
+      "isTabItem": false,
+      "expectedCue": 9
+    },
+    {
+      "name": "CountdownMinus",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "StopButton",
+      "isTabItem": false,
+      "expectedCue": 9
+    },
+    {
+      "name": "StopButton",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "MuteButton",
+      "isTabItem": false,
+      "expectedCue": 9
+    },
+    {
+      "name": "MuteButton",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "MenuFile",
+      "isTabItem": false,
+      "expectedCue": 6
+    },
+    {
+      "name": "MenuFile",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "MoreOptions",
+      "isTabItem": false,
+      "expectedCue": 6
+    },
+    {
+      "name": "MoreOptions",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "SettingsButton",
+      "isTabItem": false,
+      "expectedCue": 6
+    },
+    {
+      "name": "SettingsButton",
+      "isTabItem": true,
+      "expectedCue": 3
+    },
+    {
+      "name": "CancelDelete",
+      "isTabItem": false,
+      "expectedCue": 0
+    },
+    {
+      "name": "CancelDelete",
+      "isTabItem": true,
+      "expectedCue": 0
+    },
+    {
+      "name": "ClearSearch",
+      "isTabItem": false,
+      "expectedCue": 4
+    },
+    {
+      "name": "ClearSearch",
+      "isTabItem": true,
+      "expectedCue": 4
+    },
+    {
+      "name": "MenuDelete",
+      "isTabItem": false,
+      "expectedCue": 8
+    },
+    {
+      "name": "MenuDelete",
+      "isTabItem": true,
+      "expectedCue": 3
+    }
+  ],
+  "gateSequence": [
+    {
+      "cue": 0,
+      "nowMs": 1000,
+      "hasOverride": false,
+      "random": 2,
+      "allow": true,
+      "variant": 2,
+      "burstCount": 0
+    },
+    {
+      "cue": 1,
+      "nowMs": 1030,
+      "hasOverride": false,
+      "random": 3,
+      "allow": false,
+      "variant": 0,
+      "burstCount": 0
+    },
+    {
+      "cue": 0,
+      "nowMs": 1070,
+      "hasOverride": false,
+      "random": 4,
+      "allow": false,
+      "variant": 0,
+      "burstCount": 0
+    },
+    {
+      "cue": 0,
+      "nowMs": 1070,
+      "hasOverride": true,
+      "random": 4,
+      "allow": true,
+      "variant": 5,
+      "burstCount": 1
+    },
+    {
+      "cue": 0,
+      "nowMs": 1160,
+      "hasOverride": false,
+      "random": 2,
+      "allow": true,
+      "variant": 2,
+      "burstCount": 2
+    },
+    {
+      "cue": 1,
+      "nowMs": 1230,
+      "hasOverride": false,
+      "random": 1,
+      "allow": true,
+      "variant": 1,
+      "burstCount": 3
+    },
+    {
+      "cue": 2,
+      "nowMs": 1300,
+      "hasOverride": false,
+      "random": 0,
+      "allow": false,
+      "variant": 0,
+      "burstCount": 4
+    },
+    {
+      "cue": 2,
+      "nowMs": 1450,
+      "hasOverride": false,
+      "random": 0,
+      "allow": true,
+      "variant": 0,
+      "burstCount": 0
+    },
+    {
+      "cue": 5,
+      "nowMs": 1540,
+      "hasOverride": false,
+      "random": 1,
+      "allow": true,
+      "variant": 1,
+      "burstCount": 1
+    },
+    {
+      "cue": 5,
+      "nowMs": 1630,
+      "hasOverride": false,
+      "random": 1,
+      "allow": false,
+      "variant": 0,
+      "burstCount": 1
+    },
+    {
+      "cue": 5,
+      "nowMs": 1635,
+      "hasOverride": false,
+      "random": 1,
+      "allow": true,
+      "variant": 2,
+      "burstCount": 2
+    },
+    {
+      "cue": 7,
+      "nowMs": 1765,
+      "hasOverride": false,
+      "random": 5,
+      "allow": true,
+      "variant": 5,
+      "burstCount": 0
+    },
+    {
+      "cue": 7,
+      "nowMs": 1900,
+      "hasOverride": false,
+      "random": 5,
+      "allow": false,
+      "variant": 0,
+      "burstCount": 0
+    },
+    {
+      "cue": 7,
+      "nowMs": 1905,
+      "hasOverride": false,
+      "random": 5,
+      "allow": true,
+      "variant": 0,
+      "burstCount": 0
+    }
+  ]
+}

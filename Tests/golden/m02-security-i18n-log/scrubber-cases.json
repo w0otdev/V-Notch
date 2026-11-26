@@ -1,0 +1,83 @@
+{
+  "description": "M02 SensitiveDataScrubber golden dataset covering JSON fields, query strings, auth headers, cookies, JWTs, API keys, DPAPI blobs, PEM keys, and benign non-secrets.",
+  "cases": [
+    {
+      "name": "json_password_with_spaces",
+      "input": "{\"password\": \"secret with spaces\"}",
+      "expected": "{\"password\": \"[REDACTED]\"}",
+      "secrets": ["secret with spaces"]
+    },
+    {
+      "name": "json_unicode_escaped_password",
+      "input": "{\"\\u0070ass\\u0077ord\":\"private-secret\",\"status\":401}",
+      "expected": "{\"\\u0070ass\\u0077ord\":\"[REDACTED]\",\"status\":401}",
+      "secrets": ["private-secret"]
+    },
+    {
+      "name": "json_api_key_and_tokens",
+      "input": "{\"apiKey\":\"k_1234567890\",\"refresh_token\":\"rt_secret_val\",\"client_secret\":\"cs_secret_val\",\"ok\":true}",
+      "expected": "{\"apiKey\":\"[REDACTED]\",\"refresh_token\":\"[REDACTED]\",\"client_secret\":\"[REDACTED]\",\"ok\":true}",
+      "secrets": ["k_1234567890", "rt_secret_val", "cs_secret_val"]
+    },
+    {
+      "name": "query_string_key_and_access_token",
+      "input": "GET https://api.example.com/v1/items?key=AIzaSyDummyKeyValue1234567890&access_token=tok_abc_123&page=2",
+      "expected": "GET https://api.example.com/v1/items?key=[REDACTED]&access_token=[REDACTED]&page=2",
+      "secrets": ["AIzaSyDummyKeyValue1234567890", "tok_abc_123"]
+    },
+    {
+      "name": "headers_bearer_and_basic",
+      "input": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl\nProxy-Authorization: Basic YWRtaW46c2VjcmV0\nBasic dXNlcjpwYXNz",
+      "expected": "Authorization: Bearer [REDACTED]\nProxy-Authorization: Basic [REDACTED]\nBasic [REDACTED]",
+      "secrets": ["eyJhbGciOiJIUzI1NiJ9", "YWRtaW46c2VjcmV0", "dXNlcjpwYXNz"]
+    },
+    {
+      "name": "cookies_session_and_connect_sid",
+      "input": "Cookie: session=private-session; sp_dc=spotify-cookie-secret; theme=dark\nSet-Cookie: connect.sid=s%3Asession-val.sig; Path=/; HttpOnly",
+      "expected": "Cookie: session=[REDACTED]; sp_dc=[REDACTED]; theme=dark\nSet-Cookie: connect.sid=[REDACTED]; Path=/; HttpOnly",
+      "secrets": ["private-session", "spotify-cookie-secret", "session-val"]
+    },
+    {
+      "name": "standalone_jwts_jws_unsigned_jwe",
+      "input": "jws=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl unsigned=eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjMifQ. jwe=eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..aXY.Y2lwaGVy.dGFn",
+      "expected": "jws=[REDACTED] unsigned=[REDACTED] jwe=[REDACTED]",
+      "secrets": ["c2lnbmF0dXJl", "eyJzdWIiOiIxMjMifQ", "Y2lwaGVy"]
+    },
+    {
+      "name": "provider_tokens_openai_github_aws_google_stripe_slack",
+      "input": "oa1=sk-proj-TestOpenAiSecret123456 oa2=sk-TestShortKey123456 gh1=ghp_1234567890abcdef1234 gh2=github_pat_1234567890abcdef1234 aws=AKIAIOSFODNN7EXAMPLE goog=AIzaSyDummySecretValue123456 stripe=sk_live_1234567890abcd slack=xoxb-1234567890-abcdef",
+      "expected": "oa1=[REDACTED] oa2=[REDACTED] gh1=[REDACTED] gh2=[REDACTED] aws=[REDACTED] goog=AIza[REDACTED] stripe=[REDACTED] slack=[REDACTED]",
+      "secrets": [
+        "TestOpenAiSecret123456",
+        "TestShortKey123456",
+        "ghp_1234567890abcdef1234",
+        "github_pat_1234567890abcdef1234",
+        "AKIAIOSFODNN7EXAMPLE",
+        "SyDummySecretValue123456",
+        "sk_live_1234567890abcd",
+        "xoxb-1234567890-abcdef"
+      ]
+    },
+    {
+      "name": "dpapi_encrypted_blob_value",
+      "input": "stored=enc:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA1234567890==",
+      "expected": "stored=enc:[REDACTED]",
+      "secrets": ["AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA1234567890=="]
+    },
+    {
+      "name": "pem_rsa_private_key",
+      "input": "key: -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestkeymaterial\n-----END RSA PRIVATE KEY----- done",
+      "expected": "key: [REDACTED] done",
+      "secrets": ["MIIEowIBAAKCAQEAtestkeymaterial"]
+    }
+  ],
+  "unchanged": [
+    "basic view enabled; session ended",
+    "Basic dGVzdA==",
+    "version=1.2.3; host=example.com; password control visible",
+    "ordinary_token=visible; mysession=visible; label=secret",
+    "-----BEGIN CERTIFICATE-----\nMIIDXTCCAkWgAwIBAgIJAL\n-----END CERTIFICATE-----",
+    "AKIA12345SHORT",
+    "not.a.jwt.token"
+  ]
+}

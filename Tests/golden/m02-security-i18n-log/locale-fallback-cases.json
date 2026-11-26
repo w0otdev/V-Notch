@@ -1,0 +1,36 @@
+{
+  "description": "M02 LocalizationService & LocalizedPresentation golden dataset covering default culture mapping, RTL flow direction, fallback chains, and JSON merging.",
+  "cultures": [
+    { "language": "en", "expectedCulture": "en-US", "isRtl": false },
+    { "language": "vi", "expectedCulture": "vi-VN", "isRtl": false },
+    { "language": "zh", "expectedCulture": "zh-CN", "isRtl": false },
+    { "language": "pt", "expectedCulture": "pt-BR", "isRtl": false },
+    { "language": "ru", "expectedCulture": "ru-RU", "isRtl": false },
+    { "language": "ar", "expectedCulture": "ar-SA", "isRtl": true },
+    { "language": "ko", "expectedCulture": "ko-KR", "isRtl": false },
+    { "language": "es", "expectedCulture": "es-ES", "isRtl": false },
+    { "language": "fr", "expectedCulture": "fr-FR", "isRtl": false },
+    { "language": "de", "expectedCulture": "de-DE", "isRtl": false },
+    { "language": "ja", "expectedCulture": "ja-JP", "isRtl": false },
+    { "language": "hi", "expectedCulture": "hi-IN", "isRtl": false },
+    { "language": "it", "expectedCulture": "it-IT", "isRtl": false },
+    { "language": "tr", "expectedCulture": "tr-TR", "isRtl": false },
+    { "language": "pl", "expectedCulture": "pl-PL", "isRtl": false },
+    { "language": "nl", "expectedCulture": "nl-NL", "isRtl": false },
+    { "language": "id", "expectedCulture": "id-ID", "isRtl": false }
+  ],
+  "fallbackCases": [
+    { "requestedLanguage": "nonexistent-locale", "expectedLanguage": "en", "key": "common.close", "expectedValue": "Close" },
+    { "requestedLanguage": "vi", "expectedLanguage": "vi", "key": "common.close", "expectedValue": "Đóng" },
+    { "requestedLanguage": "ar", "expectedLanguage": "ar", "key": "common.close", "expectedValue": "إغلاق" },
+    { "requestedLanguage": "vi", "expectedLanguage": "vi", "key": "missing.key.m02.baseline", "expectedValue": "missing.key.m02.baseline" }
+  ],
+  "mergeCases": [
+    {
+      "name": "bom_metadata_skip_identity_skip_and_whitespace_preserve",
+      "initial": { "k1": "Existing", "k2": "Original" },
+      "json": "{\"_metadata\":{\"name\":\"Test\"},\"k1\":\"   \",\"k2\":\"Updated\",\"k3\":\"k3\",\"k4\":\"Added\",\"nested\":{\"a\":1}}",
+      "expected": { "k1": "Existing", "k2": "Updated", "k4": "Added" }
+    }
+  ]
+}

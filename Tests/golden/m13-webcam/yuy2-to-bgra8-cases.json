@@ -1,0 +1,86 @@
+{
+  "cases": [
+    {
+      "name": "zero_pixels",
+      "pixelCount": 0,
+      "expectedStatus": 0,
+      "srcBase64": "",
+      "expectedBase64": ""
+    },
+    {
+      "name": "odd_1_pixel_dangling_v128",
+      "pixelCount": 1,
+      "expectedStatus": 0,
+      "srcBase64": "tMg=",
+      "expectedBase64": "/6O//w=="
+    },
+    {
+      "name": "even_2_pixels_bt601",
+      "pixelCount": 2,
+      "expectedStatus": 0,
+      "srcBase64": "EIDrgA==",
+      "expectedBase64": "AAAA//////8="
+    },
+    {
+      "name": "odd_5_pixels_scalar_dangling_tail",
+      "pixelCount": 5,
+      "expectedStatus": 0,
+      "srcBase64": "e7DlGmKXzAFJfg==",
+      "expectedBase64": "3b0A////Vf+OvgD///8Q/z5DQv8="
+    },
+    {
+      "name": "exact_avx2_8_pixels",
+      "pixelCount": 8,
+      "expectedStatus": 0,
+      "srcBase64": "oNUKP4e88SZuo9gNVYq/9A==",
+      "expectedBase64": "/7tA/6QNAP//vAD///92/7S9AP///zH/ZAD//+Bq//8="
+    },
+    {
+      "name": "avx2_8_plus_odd_1_tail",
+      "pixelCount": 9,
+      "expectedStatus": 0,
+      "srcBase64": "xfovZKzhFkuTyP0yeq/kGWGW",
+      "expectedBase64": "/7qm//8LAP//u2H/ywwA//+8HP///5f/2r0A////Uv+LVl7/"
+    },
+    {
+      "name": "avx2_8_plus_even_4_tail",
+      "pixelCount": 12,
+      "expectedStatus": 0,
+      "srcBase64": "6h9UidEGO3C47SJXn9QJPoa78CVtotcM",
+      "expectedBase64": "Ov///wBuXv8A/8f/AG8Y//+6gv/xDAD//7s9/6ENAP//vAD///9z/7G9AP///y7/"
+    },
+    {
+      "name": "exact_avx2_16_pixels",
+      "pixelCount": 16,
+      "expectedStatus": 0,
+      "srcBase64": "D0R5rvYrYJXdEkd8xPkuY6vgFUqSx/wxea7jGGCVyv8=",
+      "expectedBase64": "AABI/wFsxP9g////AG1//xH/6P8Abjr//7qj//8LAP//u17/xwwA//+8Gf///5X/170A////T/+HAP///2n//w=="
+    },
+    {
+      "name": "avx2_16_plus_even_2_tail",
+      "pixelCount": 18,
+      "expectedStatus": 0,
+      "srcBase64": "NGme0xtQhboCN2yh6R5TiNAFOm+37CFWntMIPYW67yRsodYL",
+      "expectedBase64": "AACv/3dr//8AAGn/J2zl/wAAJP8AbaD/N////wBuW/8A/8T/AG8W//+6f//tDAD//7s6/54NAP/9vAD///9x/669AP///yz/"
+    },
+    {
+      "name": "avx2_16_plus_odd_3_tail",
+      "pixelCount": 19,
+      "expectedStatus": 0,
+      "srcBase64": "WY7D+EB1qt8nXJHGDkN4rfUqX5TcEUZ7w/gtYqrfFEmRxvsweK0=",
+      "expectedBase64": "cQD//+1p//8iAND/nWr//wAAi/9Oa///AABG/wBswf9d////AG18/w7/5f8Abjf//7qg//8LAP//u1v/xAwA//+8Fv///5L/1Gd5/w=="
+    }
+  ],
+  "invalidCases": [
+    {
+      "name": "negative_pixel_count",
+      "pixelCount": -1,
+      "expectedStatus": -1
+    },
+    {
+      "name": "overflow_kMaxPixels_plus_1",
+      "pixelCount": 536870912,
+      "expectedStatus": -1
+    }
+  ]
+}

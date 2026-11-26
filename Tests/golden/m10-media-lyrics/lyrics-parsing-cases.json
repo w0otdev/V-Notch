@@ -1,0 +1,128 @@
+{
+  "lrcCases": [
+    {
+      "name": "basic_sorted_and_fractional",
+      "lrc": "[00:12.50]Second line\n[00:01.20]First line\n[01:05.000]Third line",
+      "expectedLines": [
+        { "timeMs": 1200, "text": "First line" },
+        { "timeMs": 12500, "text": "Second line" },
+        { "timeMs": 65000, "text": "Third line" }
+      ]
+    },
+    {
+      "name": "enhanced_word_tags",
+      "lrc": "[00:01.00]<00:01.00>Hello <00:01.50>world",
+      "expectedLines": [
+        {
+          "timeMs": 1000,
+          "text": "Hello world",
+          "words": [
+            { "startMs": 1000, "endMs": 1500, "offset": 0, "length": 6 },
+            { "startMs": 1500, "endMs": 1500, "offset": 6, "length": 5 }
+          ]
+        }
+      ]
+    }
+  ],
+  "ttmlCases": [
+    {
+      "name": "amll_ttml_with_suppressed_roles",
+      "xml": "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\"><body><div><p begin=\"00:01.500\" end=\"00:04.000\"><span begin=\"00:01.500\" end=\"00:02.500\">Hello </span><span begin=\"00:02.500\" end=\"00:04.000\">world</span><span ttm:role=\"x-translation\">Ignored</span></p></div></body></tt>",
+      "expectedLines": [
+        {
+          "timeMs": 1500,
+          "text": "Hello world",
+          "words": [
+            { "startMs": 1500, "endMs": 2500, "offset": 0, "length": 6 },
+            { "startMs": 2500, "endMs": 4000, "offset": 6, "length": 5 }
+          ]
+        }
+      ]
+    }
+  ],
+  "timedJsonCases": [
+    {
+      "name": "lrcmux_start_end_kind2",
+      "kind": 2,
+      "json": "{\"meta\":{\"level\":\"word\",\"source\":{\"name\":\"NetEase\"}},\"lines\":[{\"start\":1000,\"text\":\"Say hi\",\"words\":[{\"start\":1000,\"end\":1400,\"text\":\"Say\"},{\"start\":1400,\"end\":1900,\"text\":\"hi\"}]}]}",
+      "expectedProvider": "NetEase via lrc mux",
+      "expectedLines": [
+        {
+          "timeMs": 1000,
+          "text": "Say hi",
+          "words": [
+            { "startMs": 1000, "endMs": 1400, "offset": 0, "length": 3 },
+            { "startMs": 1400, "endMs": 1900, "offset": 4, "length": 2 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "timed_json_duration_kind3",
+      "kind": 3,
+      "json": "{\"meta\":{\"level\":\"word\",\"source\":{\"name\":\"NetEase\"}},\"lines\":[{\"time\":1000,\"text\":\"Say hi\",\"syllabus\":[{\"time\":1000,\"duration\":400,\"text\":\"Say\"},{\"time\":1400,\"duration\":500,\"text\":\"hi\"}]}]}",
+      "expectedLines": [
+        {
+          "timeMs": 1000,
+          "text": "Say hi",
+          "words": [
+            { "startMs": 1000, "endMs": 1400, "offset": 0, "length": 3 },
+            { "startMs": 1400, "endMs": 1900, "offset": 4, "length": 2 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "netease_yrc_priority_kind7",
+      "kind": 7,
+      "json": "{\"yrc\":{\"lyric\":\"[1000,1500](1000,500,0)First (1500,1000,0)word\"},\"lrc\":{\"lyric\":\"[00:01.00]Fallback\"}}",
+      "expectedLines": [
+        {
+          "timeMs": 1000,
+          "text": "First word",
+          "words": [
+            { "startMs": 1000, "endMs": 1500, "offset": 0, "length": 6 },
+            { "startMs": 1500, "endMs": 2500, "offset": 6, "length": 4 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "netease_nolyric_kind7",
+      "kind": 7,
+      "json": "{\"nolyric\":true,\"lrc\":{\"lyric\":\"[00:01.00]Should not appear\"}}",
+      "expectedLines": []
+    }
+  ],
+  "normalizationCases": [
+    {
+      "raw": "Đêm Nay (Official Video) [Remastered]",
+      "expectedMatchNorm": "dem nay",
+      "expectedTitleStripped": "Đêm Nay"
+    },
+    {
+      "raw": "Song Title - Live at Wembley",
+      "expectedMatchNorm": "song title live at wembley",
+      "expectedTitleStripped": "Song Title"
+    },
+    {
+      "raw": "Café del Mar",
+      "expectedMatchNorm": "cafe del mar",
+      "expectedTitleStripped": "Café del Mar"
+    }
+  ],
+  "providerOrderCases": [
+    {
+      "raw": null,
+      "expected": ["AMLL TTML DB", "NetEase", "Kugou", "QQ Music", "LRCLIB", "lrc mux"]
+    },
+    {
+      "raw": "LRCLIB,NetEase,lrc mux",
+      "expected": ["AMLL TTML DB", "NetEase", "Kugou", "QQ Music", "LRCLIB", "lrc mux"]
+    },
+    {
+      "raw": "QQ Music, LRCLIB, unknown, QQ Music",
+      "expected": ["QQ Music", "LRCLIB", "AMLL TTML DB", "NetEase", "Kugou", "lrc mux"]
+    }
+  ]
+}

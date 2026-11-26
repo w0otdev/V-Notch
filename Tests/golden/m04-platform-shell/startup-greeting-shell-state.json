@@ -1,0 +1,56 @@
+{
+  "description": "M04 StartupGreeting language selection, NotchShellState visibility/width, ZOrderManager policies, and FullscreenDetector blocked class rules.",
+  "greetingLanguageCases": [
+    { "language": null, "usesVietnamese": false, "usesEnglishHandwriting": true },
+    { "language": "", "usesVietnamese": false, "usesEnglishHandwriting": true },
+    { "language": "vi", "usesVietnamese": true, "usesEnglishHandwriting": false },
+    { "language": "VI", "usesVietnamese": true, "usesEnglishHandwriting": false },
+    { "language": "  vI\t", "usesVietnamese": true, "usesEnglishHandwriting": false },
+    { "language": "vi-VN", "usesVietnamese": false, "usesEnglishHandwriting": true },
+    { "language": "en", "usesVietnamese": false, "usesEnglishHandwriting": true },
+    { "language": "en-US", "usesVietnamese": false, "usesEnglishHandwriting": true },
+    { "language": "ja", "usesVietnamese": false, "usesEnglishHandwriting": true }
+  ],
+  "notchShellVisibilityCases": [
+    { "isNotchVisible": true, "isHiddenByFullscreen": false, "isHiddenByIdle": false, "expected": true },
+    { "isNotchVisible": true, "isHiddenByFullscreen": true, "isHiddenByIdle": false, "expected": false },
+    { "isNotchVisible": true, "isHiddenByFullscreen": false, "isHiddenByIdle": true, "expected": false },
+    { "isNotchVisible": true, "isHiddenByFullscreen": true, "isHiddenByIdle": true, "expected": false },
+    { "isNotchVisible": false, "isHiddenByFullscreen": false, "isHiddenByIdle": false, "expected": false }
+  ],
+  "notchShellExpandedWidthCases": [
+    { "isNoWidgetMode": true, "isLyricsActive": false, "isMusicExpanded": false, "expectedWidth": 328.0 },
+    { "isNoWidgetMode": true, "isLyricsActive": true, "isMusicExpanded": false, "expectedWidth": 480.0 },
+    { "isNoWidgetMode": true, "isLyricsActive": false, "isMusicExpanded": true, "expectedWidth": 480.0 },
+    { "isNoWidgetMode": false, "isLyricsActive": false, "isMusicExpanded": false, "expectedWidth": 480.0 }
+  ],
+  "zOrderThrottleCases": [
+    { "force": true, "nowTick": 100, "lastTick": 90, "throttleMs": 80, "expectedThrottle": false },
+    { "force": false, "nowTick": 100, "lastTick": -9223372036854775808, "throttleMs": 80, "expectedThrottle": false },
+    { "force": false, "nowTick": 179, "lastTick": 100, "throttleMs": 80, "expectedThrottle": true },
+    { "force": false, "nowTick": 180, "lastTick": 100, "throttleMs": 80, "expectedThrottle": false }
+  ],
+  "zOrderBurstCases": [
+    { "durationMs": 500, "aggressive": true, "expectedFirstMs": 250, "expectedRemainingMs": 250 },
+    { "durationMs": 250, "aggressive": true, "expectedFirstMs": 250, "expectedRemainingMs": 0 },
+    { "durationMs": 500, "aggressive": false, "expectedFirstMs": 500, "expectedRemainingMs": 0 }
+  ],
+  "zOrderForegroundCases": [
+    { "eventType": 3, "hwnd": 1000, "selfHwnd": 2000, "expectedProcess": true },
+    { "eventType": 3, "hwnd": 1000, "selfHwnd": 1000, "expectedProcess": false },
+    { "eventType": 3, "hwnd": 0, "selfHwnd": 1000, "expectedProcess": false },
+    { "eventType": 4, "hwnd": 1000, "selfHwnd": 2000, "expectedProcess": false }
+  ],
+  "fullscreenBlockedClassCases": [
+    { "className": "Progman", "expectedBlocked": true },
+    { "className": "WorkerW", "expectedBlocked": true },
+    { "className": "Shell_TrayWnd", "expectedBlocked": true },
+    { "className": "Windows.UI.Core.CoreWindow", "expectedBlocked": true },
+    { "className": "ImmersiveLauncher.Sub", "expectedBlocked": true },
+    { "className": "TaskListOverlayWnd", "expectedBlocked": true },
+    { "className": "MSCTFIME UI", "expectedBlocked": true },
+    { "className": "progman", "expectedBlocked": false },
+    { "className": "Chrome_WidgetWin_1", "expectedBlocked": false },
+    { "className": "", "expectedBlocked": false }
+  ]
+}

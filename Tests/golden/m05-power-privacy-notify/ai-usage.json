@@ -1,0 +1,252 @@
+{
+  "codexParsingCases": [
+    {
+      "name": "codex-first-and-extra-buckets-ordered",
+      "json": {
+        "rateLimitsByLimitId": {
+          "spark": {
+            "primary": { "usedPercent": 25.5, "windowDurationMins": 60, "resetsAt": 1800003600 }
+          },
+          "codex": {
+            "primary": { "usedPercent": 60, "windowDurationMins": 300, "resetsAt": 1800018000 },
+            "secondary": { "usedPercent": 15, "windowDurationMins": 10080, "resetsAt": null }
+          }
+        }
+      },
+      "expectedState": "Ready",
+      "expectedWindows": [
+        { "labelKey": "aiUsage.primary", "usedPercent": 60.0, "durationMinutes": 300, "hasReset": true, "bucket": "codex" },
+        { "labelKey": "aiUsage.secondary", "usedPercent": 15.0, "durationMinutes": 10080, "hasReset": false, "bucket": "codex" },
+        { "labelKey": "aiUsage.primary", "usedPercent": 25.5, "durationMinutes": 60, "hasReset": true, "bucket": "spark" }
+      ]
+    },
+    {
+      "name": "legacy-rateLimits-fallback-and-sanitization",
+      "json": {
+        "rateLimits": {
+          "primary": { "usedPercent": 100, "windowDurationMins": -5, "resetsAt": 1800003600 },
+          "secondary": { "usedPercent": 101, "windowDurationMins": 10080, "resetsAt": 1800003600 }
+        }
+      },
+      "expectedState": "Ready",
+      "expectedWindows": [
+        { "labelKey": "aiUsage.primary", "usedPercent": 100.0, "durationMinutes": null, "hasReset": true, "bucket": "codex" }
+      ]
+    },
+    {
+      "name": "invalid-bucket-id-and-out-of-range-reset",
+      "json": {
+        "rateLimitsByLimitId": {
+          "bad/bucket!id": {
+            "primary": { "usedPercent": 0, "windowDurationMins": 300, "resetsAt": 1800003600 },
+            "secondary": { "usedPercent": 50, "windowDurationMins": 10080, "resetsAt": 253402300800 }
+          }
+        }
+      },
+      "expectedState": "Ready",
+      "expectedWindows": [
+        { "labelKey": "aiUsage.primary", "usedPercent": 0.0, "durationMinutes": 300, "hasReset": true, "bucket": null }
+      ]
+    },
+    {
+      "name": "empty-object-unavailable",
+      "json": {},
+      "expectedState": "Unavailable",
+      "expectedWindows": []
+    }
+  ],
+  "claudeParsingCases": [
+    {
+      "name": "both-windows-present",
+      "json": {
+        "rate_limits": {
+          "five_hour": { "used_percentage": 42.5, "resets_at": 1800010000 },
+          "seven_day": { "used_percentage": 85.0, "resets_at": 1800500000 }
+        }
+      },
+      "expectedState": "Ready",
+      "expectedWindows": [
+        { "labelKey": "aiUsage.fiveHour", "usedPercent": 42.5, "durationMinutes": 300, "hasReset": true, "bucket": null },
+        { "labelKey": "aiUsage.sevenDay", "usedPercent": 85.0, "durationMinutes": 10080, "hasReset": true, "bucket": null }
+      ]
+    },
+    {
+      "name": "missing-rate-limits-waiting",
+      "json": {},
+      "expectedState": "Waiting",
+      "expectedWindows": []
+    },
+    {
+      "name": "out-of-bounds-percent-ignored",
+      "json": {
+        "rate_limits": {
+          "five_hour": { "used_percentage": -0.1, "resets_at": 1800010000 },
+          "seven_day": { "used_percentage": 100.1, "resets_at": 1800500000 }
+        }
+      },
+      "expectedState": "Waiting",
+      "expectedWindows": []
+    }
+  ],
+  "quotaAlertSequences": [
+    {
+      "name": "startup-baseline-low-does-not-replay-until-next-tier",
+      "steps": [
+        { "state": 3, "usedPercent": 59.0, "hasReset": true, "resetOffsetMinutes": 60, "updatedOffsetMinutes": 0, "nowOffsetMinutes": 0, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 79.9, "hasReset": true, "resetOffsetMinutes": 60, "updatedOffsetMinutes": 1, "nowOffsetMinutes": 1, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 80.1, "hasReset": true, "resetOffsetMinutes": 60, "updatedOffsetMinutes": 2, "nowOffsetMinutes": 2, "expectedThreshold": 20 },
+        { "state": 3, "usedPercent": 95.0, "hasReset": true, "resetOffsetMinutes": 60, "updatedOffsetMinutes": 3, "nowOffsetMinutes": 3, "expectedThreshold": 0 }
+      ]
+    },
+    {
+      "name": "progressive-50-then-20-then-reset-rearm",
+      "steps": [
+        { "state": 3, "usedPercent": 20.0, "hasReset": true, "resetOffsetMinutes": 10, "updatedOffsetMinutes": 0, "nowOffsetMinutes": 0, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 50.0, "hasReset": true, "resetOffsetMinutes": 10, "updatedOffsetMinutes": 1, "nowOffsetMinutes": 1, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 50.1, "hasReset": true, "resetOffsetMinutes": 10, "updatedOffsetMinutes": 2, "nowOffsetMinutes": 2, "expectedThreshold": 50 },
+        { "state": 3, "usedPercent": 80.0, "hasReset": true, "resetOffsetMinutes": 10, "updatedOffsetMinutes": 3, "nowOffsetMinutes": 3, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 80.1, "hasReset": true, "resetOffsetMinutes": 10, "updatedOffsetMinutes": 4, "nowOffsetMinutes": 4, "expectedThreshold": 20 },
+        { "state": 3, "usedPercent": 90.0, "hasReset": true, "resetOffsetMinutes": 10, "updatedOffsetMinutes": 10, "nowOffsetMinutes": 10, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 55.0, "hasReset": true, "resetOffsetMinutes": 70, "updatedOffsetMinutes": 11, "nowOffsetMinutes": 11, "expectedThreshold": 50 }
+      ]
+    },
+    {
+      "name": "jump-past-80-fires-only-20-and-no-reset-rearns-at-50",
+      "steps": [
+        { "state": 3, "usedPercent": 10.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 0, "nowOffsetMinutes": 0, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 85.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 1, "nowOffsetMinutes": 1, "expectedThreshold": 20 },
+        { "state": 3, "usedPercent": 60.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 2, "nowOffsetMinutes": 2, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 50.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 3, "nowOffsetMinutes": 3, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 51.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 4, "nowOffsetMinutes": 4, "expectedThreshold": 50 }
+      ]
+    },
+    {
+      "name": "stale-future-nonready-and-out-of-order-ignored",
+      "steps": [
+        { "state": 3, "usedPercent": 10.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 5, "nowOffsetMinutes": 5, "expectedThreshold": 0 },
+        { "state": 2, "usedPercent": 90.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 6, "nowOffsetMinutes": 6, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 90.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 0, "nowOffsetMinutes": 11, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 90.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 13, "nowOffsetMinutes": 11, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 90.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 4, "nowOffsetMinutes": 6, "expectedThreshold": 0 },
+        { "state": 3, "usedPercent": 90.0, "hasReset": false, "resetOffsetMinutes": 0, "updatedOffsetMinutes": 6, "nowOffsetMinutes": 6, "expectedThreshold": 20 }
+      ]
+    }
+  ],
+  "windowVisualCases": [
+    {
+      "name": "normal-under-60m-reset",
+      "usedPercent": 45.0,
+      "durationMinutes": 300,
+      "hasResetsAt": true,
+      "resetOffsetSeconds": 1805,
+      "hasUpdatedAt": true,
+      "updatedOffsetSeconds": -30,
+      "expectedClampedUsed": 45.0,
+      "expectedClampedRemaining": 55.0,
+      "expectedRowOpacity": 1.0,
+      "expectedIsExpired": 0,
+      "expectedIsStale": 0,
+      "expectedSeverity": 0,
+      "expectedResetMode": 2,
+      "expectedResetHours": 0,
+      "expectedResetMinutes": 31
+    },
+    {
+      "name": "warning-tier1-hours-and-minutes-reset",
+      "usedPercent": 70.0,
+      "durationMinutes": 300,
+      "hasResetsAt": true,
+      "resetOffsetSeconds": 7500,
+      "hasUpdatedAt": true,
+      "updatedOffsetSeconds": 0,
+      "expectedClampedUsed": 70.0,
+      "expectedClampedRemaining": 30.0,
+      "expectedRowOpacity": 1.0,
+      "expectedIsExpired": 0,
+      "expectedIsStale": 0,
+      "expectedSeverity": 1,
+      "expectedResetMode": 3,
+      "expectedResetHours": 2,
+      "expectedResetMinutes": 5
+    },
+    {
+      "name": "critical-tier2-weekly-uses-mode4",
+      "usedPercent": 95.5,
+      "durationMinutes": 10080,
+      "hasResetsAt": true,
+      "resetOffsetSeconds": 3600,
+      "hasUpdatedAt": true,
+      "updatedOffsetSeconds": 0,
+      "expectedClampedUsed": 95.5,
+      "expectedClampedRemaining": 4.5,
+      "expectedRowOpacity": 1.0,
+      "expectedIsExpired": 0,
+      "expectedIsStale": 0,
+      "expectedSeverity": 2,
+      "expectedResetMode": 4,
+      "expectedResetHours": 0,
+      "expectedResetMinutes": 0
+    },
+    {
+      "name": "expired-reset-zeros-used-percent",
+      "usedPercent": 88.0,
+      "durationMinutes": 300,
+      "hasResetsAt": true,
+      "resetOffsetSeconds": 0,
+      "hasUpdatedAt": true,
+      "updatedOffsetSeconds": 0,
+      "expectedClampedUsed": 0.0,
+      "expectedClampedRemaining": 100.0,
+      "expectedRowOpacity": 0.55,
+      "expectedIsExpired": 1,
+      "expectedIsStale": 0,
+      "expectedSeverity": 0,
+      "expectedResetMode": 1,
+      "expectedResetHours": 0,
+      "expectedResetMinutes": 0
+    },
+    {
+      "name": "stale-over-10m-dims-row",
+      "usedPercent": 50.0,
+      "durationMinutes": 300,
+      "hasResetsAt": false,
+      "resetOffsetSeconds": 0,
+      "hasUpdatedAt": true,
+      "updatedOffsetSeconds": -601,
+      "expectedClampedUsed": 50.0,
+      "expectedClampedRemaining": 50.0,
+      "expectedRowOpacity": 0.55,
+      "expectedIsExpired": 0,
+      "expectedIsStale": 1,
+      "expectedSeverity": 0,
+      "expectedResetMode": 0,
+      "expectedResetHours": 0,
+      "expectedResetMinutes": 0
+    }
+  ],
+  "claudeBridgeCommandCases": [
+    {
+      "name": "empty-script",
+      "script": "",
+      "expectedCommand": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand JgAgACcAJwA=",
+      "expectedPayload": "& ''"
+    },
+    {
+      "name": "standard-windows-path",
+      "script": "C:\\Users\\Test\\AppData\\Local\\V-Notch\\ai-usage\\claude-statusline.ps1",
+      "expectedPayload": "& 'C:\\Users\\Test\\AppData\\Local\\V-Notch\\ai-usage\\claude-statusline.ps1'"
+    },
+    {
+      "name": "path-with-spaces-dollar-ampersand-and-single-quotes",
+      "script": "C:\\Users\\O'Brien & Co\\$dir\\claude-statusline.ps1",
+      "expectedPayload": "& 'C:\\Users\\O''Brien & Co\\$dir\\claude-statusline.ps1'"
+    }
+  ],
+  "pollPolicyCases": [
+    { "state": "NotInstalled", "expectedMinutes": [10, 10, 10, 10] },
+    { "state": "SignedOut", "expectedMinutes": [5, 5, 5] },
+    { "state": "Unsupported", "expectedMinutes": [5, 5, 5] },
+    { "state": "Unavailable", "expectedMinutes": [4, 8, 10, 10] },
+    { "state": "Ready", "expectedMinutes": [2, 2] }
+  ]
+}

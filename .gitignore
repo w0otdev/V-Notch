@@ -172,3 +172,7 @@ skills-lock.json
 !/Tools/NativePipelineBench/README.md
 !/docs/native-pipeline-benchmark.md
 !/docs/native-hotpath-optimizations.md
+
+# Rust workspace build artifacts (keep rust/Cargo.lock)
+/rust/target/
+

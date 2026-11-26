@@ -1,0 +1,27 @@
+{
+  "valid": [
+    "settings.bak-20261126-082323-000.json",
+    "settings.bak-20261126-082323-123-0123456789abcdefABCDEF0123456789.json",
+    "settings.bak-20240229-235959-999.json",
+    "settings.bak-20000229-000000-000.json",
+    "C:\\Temp\\VNotch\\settings.bak-20260131-145959-420-abcdef0123456789abcdef0123456789.json"
+  ],
+  "invalid": [
+    "",
+    "settings.json",
+    "settings.bak-legacy.json",
+    "settings.corrupt-20261126-082323-000.json",
+    "settings.bak-20250229-235959-999.json",
+    "settings.bak-19000229-000000-000.json",
+    "settings.bak-20260001-000000-000.json",
+    "settings.bak-20261301-000000-000.json",
+    "settings.bak-20260431-000000-000.json",
+    "settings.bak-20261126-240000-000.json",
+    "settings.bak-20261126-086000-000.json",
+    "settings.bak-20261126-082360-000.json",
+    "settings.bak-20261126-082323-000-0123456789abcdef0123456789abcdefg.json",
+    "settings.bak-20261126-082323-000-0123456789abcdef0123456789abcde.json",
+    "settings.bak-20261126_082323-000.json",
+    "settings.bak-20261126-082323-000.txt"
+  ]
+}

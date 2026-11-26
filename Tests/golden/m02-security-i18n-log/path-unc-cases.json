@@ -1,0 +1,42 @@
+{
+  "description": "M02 LocalPathPolicy UNC detection, SafeFileDeletion path overlap, and reparse-tag policy golden dataset.",
+  "uncCases": [
+    { "input": null, "isUnc": false },
+    { "input": "", "isUnc": false },
+    { "input": "   \t ", "isUnc": false },
+    { "input": "\\\\fileserver\\share\\doc.txt", "isUnc": true },
+    { "input": "//fileserver/share/doc.txt", "isUnc": true },
+    { "input": "\\\\?\\UNC\\fileserver\\share\\doc.txt", "isUnc": true },
+    { "input": "\\\\.\\pipe\\vnotch", "isUnc": true },
+    { "input": "file://fileserver/share/doc.txt", "isUnc": true },
+    { "input": "FILE://FILESERVER/share/doc.txt", "isUnc": true },
+    { "input": "file:////fileserver/share/doc.txt", "isUnc": true },
+    { "input": "  file://fileserver/share/doc.txt  ", "isUnc": true },
+    { "input": "file:///C:/Users/demo/file.txt", "isUnc": false },
+    { "input": "file://C:/Users/demo/file.txt", "isUnc": false },
+    { "input": "file://C|/Users/demo/file.txt", "isUnc": false },
+    { "input": "file://localhost/C$/share/doc.txt", "isUnc": true },
+    { "input": "C:\\Users\\demo\\file.txt", "isUnc": false },
+    { "input": "D:/Media/song.flac", "isUnc": false },
+    { "input": "relative\\folder\\file.txt", "isUnc": false },
+    { "input": "http://[::1", "isUnc": false },
+    { "input": ":::", "isUnc": false }
+  ],
+  "overlapCases": [
+    { "first": "C:\\Temp\\VNotch", "second": "C:\\Temp\\VNotch", "overlaps": true },
+    { "first": "C:\\Temp\\VNotch\\", "second": "c:\\temp\\vnotch", "overlaps": true },
+    { "first": "C:\\Temp\\VNotch", "second": "C:\\Temp\\VNotch\\sub\\file.txt", "overlaps": true },
+    { "first": "C:\\Temp\\VNotch\\sub", "second": "C:\\Temp\\VNotch", "overlaps": true },
+    { "first": "C:\\Temp\\VNotch", "second": "C:\\Temp\\VNotch2", "overlaps": false },
+    { "first": "C:\\Temp\\Alpha", "second": "C:\\Temp\\Beta", "overlaps": false }
+  ],
+  "reparseTagCases": [
+    { "tagHex": "0x00000000", "isBlocked": true },
+    { "tagHex": "0x00000001", "isBlocked": true },
+    { "tagHex": "0xA000000C", "isBlocked": true },
+    { "tagHex": "0xA0000003", "isBlocked": true },
+    { "tagHex": "0x9000001A", "isBlocked": false },
+    { "tagHex": "0x9000F01A", "isBlocked": false },
+    { "tagHex": "0x80000017", "isBlocked": false }
+  ]
+}

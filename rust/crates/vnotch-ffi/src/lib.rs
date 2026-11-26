@@ -1,0 +1,14 @@
+//! FFI boundary, generational handle tables, and OS integration for V-Notch.
+//!
+//! This is the sole workspace crate permitted to contain `unsafe` code and
+//! `extern "system"` C ABI entry points.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod abi;
+pub mod events;
+pub mod handles;
+
+#[cfg(feature = "ffi-exports")]
+pub use abi::{vn_abi_capabilities, vn_abi_query, vn_free_bytes, vn_free_string};

@@ -1,0 +1,236 @@
+{
+  "nativeEntryCases": [
+    {
+      "relPath": "V-Notch.exe",
+      "sha256": "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF",
+      "expected": true,
+      "reason": "root executable with mixed-case 64-hex sha256"
+    },
+    {
+      "relPath": "runtimes/win-x64/native/VNotch.Native.dll",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected": true,
+      "reason": "forward-slash nested path"
+    },
+    {
+      "relPath": "locales\\en.json",
+      "sha256": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+      "expected": true,
+      "reason": "backslash nested path with uppercase hex"
+    },
+    {
+      "relPath": "sub/installed-files.json",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expected": true,
+      "reason": "installed-files.json inside a subfolder is not top-level manifest"
+    },
+    {
+      "relPath": ".hidden",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "expected": true,
+      "reason": "dotfile name is not dot segment"
+    },
+    {
+      "relPath": "a..b/..file.dll",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "expected": true,
+      "reason": "double dots inside segment names are allowed"
+    },
+    {
+      "relPath": "installed-files.json",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "manifest file itself must not be listed"
+    },
+    {
+      "relPath": "INSTALLED-FILES.JSON",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "manifest exclusion is case-insensitive"
+    },
+    {
+      "relPath": "",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "empty path"
+    },
+    {
+      "relPath": "   \t ",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "whitespace-only path"
+    },
+    {
+      "relPath": "a\u0000b.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "embedded NUL"
+    },
+    {
+      "relPath": "/abs/file.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "leading forward slash"
+    },
+    {
+      "relPath": "\\abs\\file.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "leading backslash"
+    },
+    {
+      "relPath": "C:\\file.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "drive-rooted path"
+    },
+    {
+      "relPath": "C:file.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "drive-relative colon"
+    },
+    {
+      "relPath": "sub/file.dll:Zone.Identifier",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "ADS colon inside segment"
+    },
+    {
+      "relPath": "sub/",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "trailing separator produces empty segment"
+    },
+    {
+      "relPath": "sub//file.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "consecutive separators produce empty segment"
+    },
+    {
+      "relPath": "./file.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "dot segment"
+    },
+    {
+      "relPath": "sub/./file.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "nested dot segment"
+    },
+    {
+      "relPath": "../outside.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "parent traversal leading"
+    },
+    {
+      "relPath": "sub\\..\\outside.dll",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected": false,
+      "reason": "parent traversal nested"
+    },
+    {
+      "relPath": "V-Notch.exe",
+      "sha256": "",
+      "expected": false,
+      "reason": "empty sha256"
+    },
+    {
+      "relPath": "V-Notch.exe",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+      "expected": false,
+      "reason": "63-char sha256"
+    },
+    {
+      "relPath": "V-Notch.exe",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+      "expected": false,
+      "reason": "65-char sha256"
+    },
+    {
+      "relPath": "V-Notch.exe",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",
+      "expected": false,
+      "reason": "non-hex character g in sha256"
+    }
+  ],
+  "manifestDocumentCases": [
+    {
+      "name": "valid_v2",
+      "json": "{\"Version\":2,\"Files\":[{\"Path\":\"V-Notch.exe\",\"Sha256\":\"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\"},{\"Path\":\"sub/app.dll\",\"Sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}",
+      "outcome": "valid",
+      "expectedCount": 2
+    },
+    {
+      "name": "valid_v2_empty",
+      "json": "{\"Version\":2,\"Files\":[]}",
+      "outcome": "valid",
+      "expectedCount": 0
+    },
+    {
+      "name": "legacy_array_returns_empty",
+      "json": "[\"V-Notch.exe\",\"VNotch.Native.dll\"]",
+      "outcome": "valid",
+      "expectedCount": 0
+    },
+    {
+      "name": "legacy_empty_array_returns_empty",
+      "json": "[]",
+      "outcome": "valid",
+      "expectedCount": 0
+    },
+    {
+      "name": "corrupt_json",
+      "json": "{not-valid-json",
+      "outcome": "throws"
+    },
+    {
+      "name": "scalar_string",
+      "json": "\"V-Notch.exe\"",
+      "outcome": "throws"
+    },
+    {
+      "name": "wrong_version_1",
+      "json": "{\"Version\":1,\"Files\":[]}",
+      "outcome": "throws"
+    },
+    {
+      "name": "wrong_version_3",
+      "json": "{\"Version\":3,\"Files\":[]}",
+      "outcome": "throws"
+    },
+    {
+      "name": "missing_files",
+      "json": "{\"Version\":2}",
+      "outcome": "throws"
+    },
+    {
+      "name": "files_not_array",
+      "json": "{\"Version\":2,\"Files\":{}}",
+      "outcome": "throws"
+    },
+    {
+      "name": "non_object_entry",
+      "json": "{\"Version\":2,\"Files\":[\"V-Notch.exe\"]}",
+      "outcome": "throws"
+    },
+    {
+      "name": "missing_sha256",
+      "json": "{\"Version\":2,\"Files\":[{\"Path\":\"V-Notch.exe\"}]}",
+      "outcome": "throws"
+    },
+    {
+      "name": "traversal_entry",
+      "json": "{\"Version\":2,\"Files\":[{\"Path\":\"../evil.dll\",\"Sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}]}",
+      "outcome": "throws"
+    },
+    {
+      "name": "bad_sha_entry",
+      "json": "{\"Version\":2,\"Files\":[{\"Path\":\"V-Notch.exe\",\"Sha256\":\"not-a-hash\"}]}",
+      "outcome": "throws"
+    }
+  ]
+}

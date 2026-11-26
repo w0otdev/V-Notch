@@ -1,0 +1,64 @@
+{
+  "wordClock": [
+    { "name": "en_midnight", "lang": "en", "hour24": 0, "minute": 0, "prefix": "It is", "oclock": "O'Clock", "expected": "It is\nTwelve\nO'Clock" },
+    { "name": "en_oh_five", "lang": "en", "hour24": 13, "minute": 5, "prefix": "It is", "oclock": "O'Clock", "expected": "It is\nOne\nOh Five" },
+    { "name": "en_teens", "lang": "en", "hour24": 15, "minute": 14, "prefix": "It is", "oclock": "O'Clock", "expected": "It is\nThree\nFourteen" },
+    { "name": "en_compound", "lang": "en", "hour24": 23, "minute": 49, "prefix": "It is", "oclock": "O'Clock", "expected": "It is\nEleven\nForty Nine" },
+    { "name": "vi_le_nam", "lang": "vi", "hour24": 14, "minute": 5, "prefix": "Bây giờ là", "oclock": "", "expected": "Bây giờ là\nhai giờ\nlẻ năm" },
+    { "name": "vi_muoi_lam", "lang": "vi", "hour24": 9, "minute": 15, "prefix": "Bây giờ là", "oclock": "", "expected": "Bây giờ là\nchín giờ\nmười lăm" },
+    { "name": "vi_hai_muoi_mot", "lang": "vi", "hour24": 12, "minute": 21, "prefix": "Bây giờ là", "oclock": "", "expected": "Bây giờ là\nmười hai giờ\nhai mươi mốt" },
+    { "name": "es_una", "lang": "es", "hour24": 13, "minute": 0, "prefix": "Son las", "oclock": "en punto", "expected": "Es la\nuna\nen punto" },
+    { "name": "es_son_las", "lang": "es", "hour24": 16, "minute": 25, "prefix": "Son las", "oclock": "en punto", "expected": "Son las\ncuatro\ny veinticinco" },
+    { "name": "fr_une_heure", "lang": "fr", "hour24": 1, "minute": 21, "prefix": "Il est", "oclock": "pile", "expected": "Il est\nune heure\nvingt-et-une" },
+    { "name": "de_ein_uhr", "lang": "de", "hour24": 13, "minute": 31, "prefix": "Es ist", "oclock": "", "expected": "Es ist\nein Uhr\neinunddreißig" },
+    { "name": "ja_exact", "lang": "ja", "hour24": 10, "minute": 0, "prefix": "ただいま", "oclock": "ちょうど", "expected": "ただいま\nちょうど十時" },
+    { "name": "ja_with_min", "lang": "ja", "hour24": 22, "minute": 12, "prefix": "ただいま", "oclock": "ちょうど", "expected": "ただいま\n十時\n十二分" },
+    { "name": "hi_exact", "lang": "hi", "hour24": 8, "minute": 0, "prefix": "अभी", "oclock": "बजे", "expected": "अभी\nआठ बजे" },
+    { "name": "unknown_lang_fallback_en", "lang": "xx", "hour24": -1, "minute": 99, "prefix": "Now", "oclock": "O'Clock", "expected": "Now\nEleven\nFifty Nine" }
+  ],
+  "progressInterpolate": [
+    { "name": "zero_duration", "lastPos": 10000000, "duration": 0, "elapsed": 5000000, "rate": 1.0, "playing": 1, "throttled": 0, "web": 0, "expectedTicks": 0, "expectedRatio": 0.0 },
+    { "name": "paused_holds", "lastPos": 20000000, "duration": 100000000, "elapsed": 50000000, "rate": 1.0, "playing": 0, "throttled": 0, "web": 0, "expectedTicks": 20000000, "expectedRatio": 0.2 },
+    { "name": "normal_cap_30s", "lastPos": 0, "duration": 1000000000, "elapsed": 500000000, "rate": 1.0, "playing": 1, "throttled": 0, "web": 0, "expectedTicks": 300000000, "expectedRatio": 0.3 },
+    { "name": "web_cap_600s", "lastPos": 0, "duration": 10000000000, "elapsed": 7000000000, "rate": 1.0, "playing": 1, "throttled": 0, "web": 1, "expectedTicks": 6000000000, "expectedRatio": 0.6 },
+    { "name": "throttled_cap_3600s", "lastPos": 0, "duration": 50000000000, "elapsed": 40000000000, "rate": 1.0, "playing": 1, "throttled": 1, "web": 0, "expectedTicks": 36000000000, "expectedRatio": 0.72 }
+  ],
+  "progressFormatTime": [
+    { "name": "negative_clamped", "ticks": -50000000, "expected": "0:00" },
+    { "name": "under_hour", "ticks": 1250000000, "expected": "2:05" },
+    { "name": "over_hour", "ticks": 36610000000, "expected": "1:01:01" }
+  ],
+  "timerParse": [
+    { "name": "plain_minutes", "input": "5", "expectedValid": true, "expectedTicks": 3000000000 },
+    { "name": "decimal_minutes", "input": " 1.5 ", "expectedValid": true, "expectedTicks": 900000000 },
+    { "name": "mm_ss", "input": "03:45", "expectedValid": true, "expectedTicks": 2250000000 },
+    { "name": "hh_mm_ss", "input": "1:02:03", "expectedValid": true, "expectedTicks": 37230000000 },
+    { "name": "unit_combo", "input": "1h 30m 15s", "expectedValid": true, "expectedTicks": 54150000000 },
+    { "name": "unit_days", "input": "2d", "expectedValid": true, "expectedTicks": 1728000000000 },
+    { "name": "empty", "input": "   ", "expectedValid": false, "expectedTicks": 0 },
+    { "name": "invalid_seconds_60", "input": "1:60", "expectedValid": false, "expectedTicks": 0 },
+    { "name": "too_many_colons", "input": "1:2:3:4", "expectedValid": false, "expectedTicks": 0 },
+    { "name": "trailing_dot_unit", "input": "1.m", "expectedValid": false, "expectedTicks": 0 },
+    { "name": "unknown_unit", "input": "10w", "expectedValid": false, "expectedTicks": 0 },
+    { "name": "negative", "input": "-5", "expectedValid": false, "expectedTicks": 0 }
+  ],
+  "timerFormatRemaining": [
+    { "name": "sub_minute", "ticks": 450000000, "expected": "00:45" },
+    { "name": "minutes_seconds", "ticks": 750000000, "expected": "01:15" },
+    { "name": "hours", "ticks": 73250000000, "expected": "02:02:05" },
+    { "name": "days", "ticks": 936000000000, "expected": "1d 02h" }
+  ],
+  "calendarScroll": [
+    { "name": "below_threshold", "acc": 0.0, "delta": 60, "curIdx": 5, "expectedRemaining": 60.0, "expectedNewIdx": 5, "expectedStepCount": 0 },
+    { "name": "single_detent_positive", "acc": 0.0, "delta": 120, "curIdx": 5, "expectedRemaining": 0.0, "expectedNewIdx": 4, "expectedStepCount": 1 },
+    { "name": "threshold_72", "acc": 0.0, "delta": 72, "curIdx": 5, "expectedRemaining": -48.0, "expectedNewIdx": 4, "expectedStepCount": 1 },
+    { "name": "clamp_at_zero", "acc": 0.0, "delta": 240, "curIdx": 1, "expectedRemaining": 0.0, "expectedNewIdx": 0, "expectedStepCount": 2 },
+    { "name": "clamp_at_ten", "acc": 0.0, "delta": -240, "curIdx": 9, "expectedRemaining": 0.0, "expectedNewIdx": 10, "expectedStepCount": 2 }
+  ],
+  "highlightedText": [
+    { "name": "basic_match", "text": "Hello World", "query": "world", "expectedMatched": true, "expectedMask": [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1] },
+    { "name": "multi_token", "text": "Liquid Glass Notch", "query": "notch liq", "expectedMatched": true, "expectedMask": [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1] },
+    { "name": "empty_query", "text": "ABC", "query": "", "expectedMatched": false, "expectedMask": [0, 0, 0] },
+    { "name": "no_match", "text": "ABC", "query": "xyz", "expectedMatched": false, "expectedMask": [0, 0, 0] }
+  ]
+}

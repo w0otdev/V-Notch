@@ -1,0 +1,34 @@
+{
+  "validCases": [
+    { "name": "simple_addition", "query": "1+2", "expectedValue": 3.0, "expectedDisplay": "3" },
+    { "name": "precedence_mul_before_add", "query": "2 + 3 * 4", "expectedValue": 14.0, "expectedDisplay": "14" },
+    { "name": "parentheses_override", "query": "(2 + 3) * 4", "expectedValue": 20.0, "expectedDisplay": "20" },
+    { "name": "division_decimal", "query": "10 / 4", "expectedValue": 2.5, "expectedDisplay": "2.5" },
+    { "name": "modulo_positive", "query": "10 % 3", "expectedValue": 1.0, "expectedDisplay": "1" },
+    { "name": "modulo_negative_dividend", "query": "-7 % 4", "expectedValue": -3.0, "expectedDisplay": "-3" },
+    { "name": "unary_minus_with_binary_add", "query": " -5 + 12 ", "expectedValue": 7.0, "expectedDisplay": "7" },
+    { "name": "unary_plus_only", "query": "+42", "expectedValue": 42.0, "expectedDisplay": "42" },
+    { "name": "parenthesized_unary_minus", "query": "(-42)", "expectedValue": -42.0, "expectedDisplay": "-42" },
+    { "name": "double_minus_subtraction", "query": "1--2", "expectedValue": 3.0, "expectedDisplay": "3" },
+    { "name": "unary_plus_nested_negative", "query": "+(3 * -2)", "expectedValue": -6.0, "expectedDisplay": "-6" },
+    { "name": "decimal_rounding_display", "query": "0.1 + 0.2", "expectedValue": 0.30000000000000004, "expectedDisplay": "0.3" },
+    { "name": "large_product", "query": "1000000000 * 1000000000", "expectedValue": 1e18, "expectedDisplay": "1000000000000000000" },
+    { "name": "exact_64_char_expression", "query": "1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+12", "expectedValue": 43.0, "expectedDisplay": "43" }
+  ],
+  "invalidCases": [
+    { "name": "empty", "query": "" },
+    { "name": "whitespace", "query": "   \t " },
+    { "name": "plain_number", "query": "42" },
+    { "name": "leading_minus_no_binary_op", "query": "-42" },
+    { "name": "division_by_zero", "query": "1 / 0" },
+    { "name": "modulo_by_zero", "query": "1 % 0" },
+    { "name": "unclosed_paren", "query": "(1 + 2" },
+    { "name": "extra_closing_paren", "query": "1 + 2)" },
+    { "name": "empty_parens", "query": "1 + ()" },
+    { "name": "trailing_operator", "query": "1 +" },
+    { "name": "double_decimal_point", "query": "1..2 + 3" },
+    { "name": "scientific_notation_rejected", "query": "1e308 * 10" },
+    { "name": "alpha_chars_rejected", "query": "1 + abc" },
+    { "name": "length_65_rejected", "query": "1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1" }
+  ]
+}

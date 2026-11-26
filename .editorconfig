@@ -54,3 +54,11 @@ dotnet_diagnostic.S4200.severity = none
 
 [Tests/**/*.cs]
 dotnet_diagnostic.CA1707.severity = none
+
+[*.rs]
+indent_size = 4
+max_line_length = 100
+
+[*.toml]
+indent_size = 2
+

@@ -1,0 +1,70 @@
+{
+  "appIdClassification": [
+    { "appId": "Spotify.exe", "expectedPlatform": "Spotify", "expectedIsBrowser": false },
+    { "appId": "DiscordPTB.exe", "expectedPlatform": "Discord", "expectedIsBrowser": false },
+    { "appId": "Vesktop.exe", "expectedPlatform": "Discord", "expectedIsBrowser": false },
+    { "appId": "msedge.exe", "expectedPlatform": "Unknown", "expectedIsBrowser": true },
+    { "appId": "chrome.exe", "expectedPlatform": "Unknown", "expectedIsBrowser": true },
+    { "appId": "firefox.exe", "expectedPlatform": "Unknown", "expectedIsBrowser": true },
+    { "appId": "", "expectedPlatform": "Unknown", "expectedIsBrowser": false }
+  ],
+  "windowTitleParsing": [
+    {
+      "windowTitle": "Daft Punk - Harder Better Faster Stronger - Google Chrome",
+      "platform": "Spotify",
+      "expectedExtracted": "Daft Punk - Harder Better Faster Stronger",
+      "expectedSpotifyArtist": "Daft Punk",
+      "expectedSpotifyTrack": "Harder Better Faster Stronger"
+    },
+    {
+      "windowTitle": "Stream Midnight City by M83 | Listen online for free on SoundCloud - Google Chrome",
+      "platform": "SoundCloud",
+      "expectedExtracted": "Stream Midnight City by M83",
+      "expectedScArtist": "M83",
+      "expectedScTrack": "Midnight City"
+    },
+    {
+      "windowTitle": "Lofi Hip Hop Radio - YouTube - Brave",
+      "platform": "YouTube",
+      "expectedExtracted": "Lofi Hip Hop Radio"
+    }
+  ],
+  "soundcloudMatching": {
+    "urlExtractions": [
+      { "raw": "Listen on https://soundcloud.com/flume/never-be-like-you?in=test", "expected": "https://soundcloud.com/flume/never-be-like-you" },
+      { "raw": "Profile https://soundcloud.com/search/sounds", "expected": null },
+      { "raw": "No url here", "expected": null }
+    ],
+    "artworkNormalization": [
+      { "raw": "https:\\/\\/i1.sndcdn.com\\/artworks-abc-large.jpg?a=1\\u0026b=2", "expected": "https://i1.sndcdn.com/artworks-abc-large.jpg?a=1&b=2" },
+      { "raw": "https:\\/\\/i1.sndcdn.com\\/artworks-abc-t500x500.jpg", "expected": "https://i1.sndcdn.com/artworks-abc-t500x500.jpg" }
+    ],
+    "searchHtml": "<a href=\"/charts/top\">Charts</a><a href=\"https://soundcloud.com/m83/midnight-city\">Track</a><a href=\"/other-user/random-song\">Other</a>",
+    "searchTitle": "Midnight City (Official Audio)",
+    "searchArtist": "M83",
+    "expectedTopUrl": "https://soundcloud.com/m83/midnight-city"
+  },
+  "youtubeIsoDurations": [
+    { "iso": "PT3M45S", "expectedSeconds": 225 },
+    { "iso": "PT1H2M3S", "expectedSeconds": 3723 },
+    { "iso": "PT42S", "expectedSeconds": 42 },
+    { "iso": "INVALID", "expectedSeconds": 0 },
+    { "iso": "", "expectedSeconds": 0 }
+  ],
+  "youtubeVideoIdExtractions": [
+    { "input": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s", "mode": 2, "expectedFound": true, "expectedId": "dQw4w9WgXcQ" },
+    { "input": "https://youtu.be/dQw4w9WgXcQ", "mode": 0, "expectedFound": true, "expectedId": "dQw4w9WgXcQ" },
+    { "input": "https://www.youtube.com/embed/dQw4w9WgXcQ", "mode": 1, "expectedFound": true, "expectedId": "dQw4w9WgXcQ" },
+    { "input": "https://www.youtube.com/shorts/dQw4w9WgXcQ", "mode": 1, "expectedFound": false, "expectedId": "" },
+    { "input": "not-a-video-id", "mode": 0, "expectedFound": false, "expectedId": "" }
+  ],
+  "spotifyMatching": {
+    "pathfinderJson": "{\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"__typename\":\"Track\",\"uri\":\"spotify:track:4cOdK2wGLETKBW3PvgPWqT\",\"name\":\"Never Gonna Give You Up\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Rick Astley\"}}]},\"albumOfTrack\":{\"name\":\"Whenever You Need Somebody\",\"coverArt\":{\"sources\":[{\"url\":\"https://i.scdn.co/image/small\",\"width\":64},{\"url\":\"https://i.scdn.co/image/large\",\"width\":640}]}}}}}]}}}}",
+    "expectedTrackId": "4cOdK2wGLETKBW3PvgPWqT",
+    "expectedCoverUrl": "https://i.scdn.co/image/large",
+    "expectedArtists": "Rick Astley",
+    "totpTestSecretHex": "3132333435363738393031323334353637383930",
+    "totpTestTimestampMs": 59000,
+    "expectedRfcTotp6": "287082"
+  }
+}

@@ -1,0 +1,85 @@
+{
+  "timelineSolverCases": [
+    {
+      "name": "latency_compensation_native_player",
+      "startSeconds": 0,
+      "endSeconds": 200,
+      "maxSeekSeconds": 200,
+      "positionSeconds": 10,
+      "latencyMs": 500,
+      "isInitialOrBigChange": false,
+      "isNewTrack": false,
+      "isBrowserTimelineTrack": false,
+      "isLiveTimeline": false,
+      "isPlaying": true,
+      "playbackRate": 1.0,
+      "expectedPositionSeconds": 10.5,
+      "expectedDurationSeconds": 200,
+      "expectedIndeterminate": false
+    },
+    {
+      "name": "new_non_browser_track_nearly_end_resets_to_zero",
+      "startSeconds": 0,
+      "endSeconds": 180,
+      "maxSeekSeconds": 180,
+      "positionSeconds": 179.5,
+      "latencyMs": 200,
+      "isInitialOrBigChange": true,
+      "isNewTrack": true,
+      "isBrowserTimelineTrack": false,
+      "isLiveTimeline": false,
+      "isPlaying": true,
+      "playbackRate": 1.0,
+      "expectedPositionSeconds": 0.0,
+      "expectedDurationSeconds": 180,
+      "expectedIndeterminate": false
+    },
+    {
+      "name": "browser_suspicious_carryover_stale_resets_to_zero",
+      "startSeconds": 0,
+      "endSeconds": 240,
+      "maxSeekSeconds": 240,
+      "positionSeconds": 120,
+      "latencyMs": 1500,
+      "isInitialOrBigChange": true,
+      "isNewTrack": true,
+      "isBrowserTimelineTrack": true,
+      "isLiveTimeline": false,
+      "isPlaying": true,
+      "playbackRate": 1.0,
+      "expectedPositionSeconds": 0.0,
+      "expectedDurationSeconds": 240,
+      "expectedIndeterminate": false
+    },
+    {
+      "name": "duration_over_30_days_is_indeterminate",
+      "startSeconds": 0,
+      "endSeconds": 2678400,
+      "maxSeekSeconds": 0,
+      "positionSeconds": 30,
+      "latencyMs": 200,
+      "isInitialOrBigChange": false,
+      "isNewTrack": false,
+      "isBrowserTimelineTrack": false,
+      "isLiveTimeline": false,
+      "isPlaying": true,
+      "playbackRate": 1.0,
+      "expectedPositionSeconds": 30.0,
+      "expectedDurationSeconds": 0,
+      "expectedIndeterminate": true
+    }
+  ],
+  "timelineClassifierSequence": [
+    { "identity": "vid-1", "endSeconds": 100, "seekWindowStartSeconds": 0, "offsetSeconds": 0, "isPlaying": true, "expectedLive": false },
+    { "identity": "vid-1", "endSeconds": 102, "seekWindowStartSeconds": 0, "offsetSeconds": 2, "isPlaying": true, "expectedLive": false },
+    { "identity": "vid-1", "endSeconds": 104, "seekWindowStartSeconds": 0, "offsetSeconds": 4, "isPlaying": true, "expectedLive": true },
+    { "identity": "vid-1", "endSeconds": 104, "seekWindowStartSeconds": 0, "offsetSeconds": 20, "isPlaying": true, "expectedLive": false },
+    { "identity": "vid-2", "endSeconds": 500, "seekWindowStartSeconds": 10, "offsetSeconds": 21, "isPlaying": true, "expectedLive": true }
+  ],
+  "rewindCases": [
+    { "positionSeconds": 4.5, "startSeconds": 0, "endSeconds": 120, "hasTimeline": true, "elapsedSinceRewindSeconds": 10, "sameSession": true, "expectedRewind": true },
+    { "positionSeconds": 2.9, "startSeconds": 0, "endSeconds": 120, "hasTimeline": true, "elapsedSinceRewindSeconds": 10, "sameSession": true, "expectedRewind": false },
+    { "positionSeconds": 15.0, "startSeconds": 0, "endSeconds": 120, "hasTimeline": true, "elapsedSinceRewindSeconds": 1.2, "sameSession": true, "expectedRewind": false },
+    { "positionSeconds": 15.0, "startSeconds": 0, "endSeconds": 120, "hasTimeline": true, "elapsedSinceRewindSeconds": 1.2, "sameSession": false, "expectedRewind": true }
+  ]
+}

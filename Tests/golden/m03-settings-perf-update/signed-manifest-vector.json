@@ -1,0 +1,8 @@
+{
+  "expectedVersion": "99.4.0",
+  "expectedInstaller": "V-Notch-Setup.exe",
+  "currentVersion": "1.0.0",
+  "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEl2o1GeI4bhVDEsNztFcdLYCMKfrn\nQqNH447mGhPJm/iFUDZLMt/sXNsWhb6qVldCzn2X/GakMR5s3E3joUJW8g==\n-----END PUBLIC KEY-----",
+  "manifestJson": "{\"Sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"Version\":\"99.4.0\",\"SchemaVersion\":1,\"Size\":1048576,\"InstallerName\":\"V-Notch-Setup.exe\"}",
+  "signatureBase64": "y2CRRwK3X0/mZxJgQOe+u+fkN3b4aLq2CUfz6Hds67y+esmMO4OZH09iE9tpPEulkUpisZQ7PrPwQNK4t247+g=="
+}

@@ -1,0 +1,226 @@
+{
+  "gaussianBoxRadii": [
+    {
+      "name": "sigma_0",
+      "sigma": 0.0,
+      "passes": 3,
+      "status": 0,
+      "written": 3,
+      "radii": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "sigma_neg",
+      "sigma": -2.5,
+      "passes": 3,
+      "status": 0,
+      "written": 3,
+      "radii": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "sigma_4_p3",
+      "sigma": 4.0,
+      "passes": 3,
+      "status": 0,
+      "written": 3,
+      "radii": [
+        3,
+        3,
+        4
+      ]
+    },
+    {
+      "name": "sigma_12_5_p3",
+      "sigma": 12.5,
+      "passes": 3,
+      "status": 0,
+      "written": 3,
+      "radii": [
+        12,
+        12,
+        12
+      ]
+    },
+    {
+      "name": "sigma_25_p4",
+      "sigma": 25.0,
+      "passes": 4,
+      "status": 0,
+      "written": 4,
+      "radii": [
+        21,
+        21,
+        21,
+        22
+      ]
+    },
+    {
+      "name": "sigma_clamp_20000_p3",
+      "sigma": 20000.0,
+      "passes": 3,
+      "status": 0,
+      "written": 3,
+      "radii": [
+        9999,
+        9999,
+        10000
+      ]
+    }
+  ],
+  "captureIntervals": [
+    {
+      "configuredFps": 120,
+      "displayHz": 60,
+      "ultimateGpu": 0,
+      "status": 0,
+      "intervalMs": 16.666666666666668
+    },
+    {
+      "configuredFps": 120,
+      "displayHz": 60,
+      "ultimateGpu": 1,
+      "status": 0,
+      "intervalMs": 8.333333333333334
+    },
+    {
+      "configuredFps": 240,
+      "displayHz": 0,
+      "ultimateGpu": 0,
+      "status": 0,
+      "intervalMs": 4.166666666666667
+    },
+    {
+      "configuredFps": 0,
+      "displayHz": 60,
+      "ultimateGpu": 0,
+      "status": 0,
+      "intervalMs": 1000.0
+    },
+    {
+      "configuredFps": 5000,
+      "displayHz": 0,
+      "ultimateGpu": 1,
+      "status": 0,
+      "intervalMs": 1.0
+    }
+  ],
+  "shouldSubmitFrame": [
+    {
+      "name": "force_present",
+      "now": 100,
+      "last": 99,
+      "freq": 10000000,
+      "intervalMs": 16.6667,
+      "force": 1,
+      "status": 0,
+      "shouldSubmit": 1
+    },
+    {
+      "name": "first_frame_last0",
+      "now": 100,
+      "last": 0,
+      "freq": 10000000,
+      "intervalMs": 16.6667,
+      "force": 0,
+      "status": 0,
+      "shouldSubmit": 1
+    },
+    {
+      "name": "clock_backwards",
+      "now": 50,
+      "last": 100,
+      "freq": 10000000,
+      "intervalMs": 16.6667,
+      "force": 0,
+      "status": 0,
+      "shouldSubmit": 0
+    },
+    {
+      "name": "too_soon_5ms",
+      "now": 1050000,
+      "last": 1000000,
+      "freq": 10000000,
+      "intervalMs": 16.6667,
+      "force": 0,
+      "status": 0,
+      "shouldSubmit": 0
+    },
+    {
+      "name": "just_below_6pct_tolerance",
+      "now": 1154000,
+      "last": 1000000,
+      "freq": 10000000,
+      "intervalMs": 16.6667,
+      "force": 0,
+      "status": 0,
+      "shouldSubmit": 0
+    },
+    {
+      "name": "within_6pct_tolerance",
+      "now": 1155000,
+      "last": 1000000,
+      "freq": 10000000,
+      "intervalMs": 16.6667,
+      "force": 0,
+      "status": 0,
+      "shouldSubmit": 1
+    }
+  ],
+  "adapterScores": [
+    {
+      "description": "Microsoft Basic Render Driver",
+      "vendorId": 5140,
+      "status": 0,
+      "score": -1000
+    },
+    {
+      "description": "NVIDIA GeForce RTX 4090",
+      "vendorId": 4318,
+      "status": 0,
+      "score": 100100
+    },
+    {
+      "description": "Unknown Vendor GTX 1080",
+      "vendorId": 0,
+      "status": 0,
+      "score": 100100
+    },
+    {
+      "description": "AMD Radeon RX 7900 XTX",
+      "vendorId": 4098,
+      "status": 0,
+      "score": 90100
+    },
+    {
+      "description": "Intel(R) Arc(TM) A770 Graphics",
+      "vendorId": 32902,
+      "status": 0,
+      "score": 90100
+    },
+    {
+      "description": "AMD Radeon(TM) Graphics",
+      "vendorId": 4098,
+      "status": 0,
+      "score": 1100
+    },
+    {
+      "description": "Intel(R) UHD Graphics 770",
+      "vendorId": 32902,
+      "status": 0,
+      "score": 100
+    },
+    {
+      "description": "Custom WARP Adapter",
+      "vendorId": 4318,
+      "status": 0,
+      "score": -1000
+    }
+  ]
+}
