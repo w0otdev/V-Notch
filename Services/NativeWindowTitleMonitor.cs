@@ -8,7 +8,10 @@ internal sealed partial class NativeWindowTitleMonitor : IDisposable
 {
     private readonly object _sync = new();
     private readonly AutoResetEvent _signal = new(false);
+    private readonly Action _changed;
     private readonly RegisteredWaitHandle? _wait;
+    [ThreadStatic]
+    private static NativeWindowTitleMonitor? s_currentCallbackMonitor;
     private WatchHandle? _handle;
     private sealed class WatchHandle() : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid(true)
     {
@@ -17,6 +20,8 @@ internal sealed partial class NativeWindowTitleMonitor : IDisposable
     private string? _lastSourceApp;
     private long _lastResolveTicks;
     private bool _hookActive;
+    private bool _disposed;
+    private int _inFlightCallbacks;
 
     internal bool IsActive => Volatile.Read(ref _hookActive);
 
@@ -35,9 +40,35 @@ internal sealed partial class NativeWindowTitleMonitor : IDisposable
 
     internal NativeWindowTitleMonitor(Action changed)
     {
+        _changed = changed;
         if (vn_media_title_watch_create(_signal.SafeWaitHandle, out _handle) == 0)
-            _wait = ThreadPool.RegisterWaitForSingleObject(_signal, static (state, _) => ((Action)state!).Invoke(),
-                changed, Timeout.Infinite, false);
+            _wait = ThreadPool.RegisterWaitForSingleObject(_signal, static (state, _) => ((NativeWindowTitleMonitor)state!).OnWaitSignaled(),
+                this, Timeout.Infinite, false);
+    }
+
+    private void OnWaitSignaled()
+    {
+        lock (_sync)
+        {
+            if (_disposed) return;
+            _inFlightCallbacks++;
+        }
+
+        var previous = s_currentCallbackMonitor;
+        s_currentCallbackMonitor = this;
+        try
+        {
+            _changed();
+        }
+        finally
+        {
+            s_currentCallbackMonitor = previous;
+            lock (_sync)
+            {
+                if (--_inFlightCallbacks == 0 && _disposed)
+                    Monitor.PulseAll(_sync);
+            }
+        }
     }
 
     internal bool UpdateSource(string? sourceApp, out bool changed)
@@ -45,7 +76,7 @@ internal sealed partial class NativeWindowTitleMonitor : IDisposable
         lock (_sync)
         {
             changed = false;
-            if (_handle == null || _handle.IsInvalid) return false;
+            if (_disposed || _handle == null || _handle.IsInvalid) return false;
 
             string normalized = sourceApp ?? string.Empty;
             long now = Environment.TickCount64;
@@ -69,12 +100,27 @@ internal sealed partial class NativeWindowTitleMonitor : IDisposable
         WatchHandle? handle;
         lock (_sync)
         {
+            if (_disposed) return;
+            _disposed = true;
             handle = _handle;
             _handle = null;
             Volatile.Write(ref _hookActive, false);
         }
         handle?.Dispose();
-        _wait?.Unregister(null);
+        if (_wait != null)
+        {
+            using var unregistered = new ManualResetEvent(false);
+            if (_wait.Unregister(unregistered))
+                unregistered.WaitOne();
+        }
+        if (s_currentCallbackMonitor != this)
+        {
+            lock (_sync)
+            {
+                while (_inFlightCallbacks > 0)
+                    Monitor.Wait(_sync);
+            }
+        }
         _signal.Dispose();
     }
 }

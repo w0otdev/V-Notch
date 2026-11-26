@@ -9,10 +9,14 @@ internal sealed partial class RegistryChangeMonitor : IDisposable
     private readonly RegistryKey _hive;
     private readonly string _path;
     private readonly Func<long>? _tickCount;
+    private readonly Action? _onChanged;
     private readonly AutoResetEvent _changed = new(false);
     private readonly RegisteredWaitHandle? _wait;
     private readonly object _sync = new();
+    [ThreadStatic]
+    private static RegistryChangeMonitor? s_currentCallbackMonitor;
     private bool _disposed;
+    private int _inFlightCallbacks;
     private long _nextRetry;
     private WatchHandle? _handle;
     private sealed class WatchHandle() : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid(true)
@@ -30,10 +34,37 @@ internal sealed partial class RegistryChangeMonitor : IDisposable
 
     internal RegistryChangeMonitor(RegistryKey hive, string path, Func<long>? tickCount = null, Action? onChanged = null)
     {
-        _hive = hive; _path = path; _tickCount = tickCount;
+        _hive = hive; _path = path; _tickCount = tickCount; _onChanged = onChanged;
         if (onChanged != null)
-            _wait = ThreadPool.RegisterWaitForSingleObject(_changed, static (state, _) => ((Action)state!).Invoke(),
-                onChanged, Timeout.Infinite, false);
+            _wait = ThreadPool.RegisterWaitForSingleObject(_changed, static (state, _) => ((RegistryChangeMonitor)state!).OnWaitSignaled(),
+                this, Timeout.Infinite, false);
+    }
+
+    private void OnWaitSignaled()
+    {
+        Action? callback;
+        lock (_sync)
+        {
+            if (_disposed || _onChanged == null) return;
+            callback = _onChanged;
+            _inFlightCallbacks++;
+        }
+
+        var previous = s_currentCallbackMonitor;
+        s_currentCallbackMonitor = this;
+        try
+        {
+            callback();
+        }
+        finally
+        {
+            s_currentCallbackMonitor = previous;
+            lock (_sync)
+            {
+                if (--_inFlightCallbacks == 0 && _disposed)
+                    Monitor.PulseAll(_sync);
+            }
+        }
     }
 
     internal bool ConsumeChange()
@@ -56,14 +87,29 @@ internal sealed partial class RegistryChangeMonitor : IDisposable
 
     public void Dispose()
     {
+        WatchHandle? handle;
         lock (_sync)
         {
             if (_disposed) return;
             _disposed = true;
-            _handle?.Dispose();
+            handle = _handle;
             _handle = null;
         }
-        _wait?.Unregister(null);
+        handle?.Dispose();
+        if (_wait != null)
+        {
+            using var unregistered = new ManualResetEvent(false);
+            if (_wait.Unregister(unregistered))
+                unregistered.WaitOne();
+        }
+        if (s_currentCallbackMonitor != this)
+        {
+            lock (_sync)
+            {
+                while (_inFlightCallbacks > 0)
+                    Monitor.Wait(_sync);
+            }
+        }
         _changed.Dispose();
     }
 }

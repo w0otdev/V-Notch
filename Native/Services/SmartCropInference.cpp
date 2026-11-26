@@ -41,6 +41,7 @@ std::wstring ResolveNativeModuleDirectory() {
 std::mutex runtime_gate;
 HMODULE runtime_module = nullptr;
 size_t runtime_leases = 0;
+bool runtime_dml_used = false;
 
 // One loader reference while native sessions exist. Managed ONNX consumers own
 // their own loader references; releasing ours cannot unload their runtime.
@@ -69,12 +70,18 @@ public:
     ~RuntimeLease() {
         std::lock_guard lock(runtime_gate);
         if (--runtime_leases != 0) return;
+        if (runtime_dml_used) return;
         // Serialize unload with the next acquisition, including failed session
         // construction and sessions still held by an in-flight inference.
         // No Ort objects remain. InitApi(nullptr) is a getter/no-op in ORT;
         // the next lease installs a fresh API before constructing any object.
         FreeLibrary(runtime_module);
         runtime_module = nullptr;
+    }
+
+    void PinForDirectMl() noexcept {
+        std::lock_guard lock(runtime_gate);
+        runtime_dml_used = true;
     }
 
     HMODULE Module() const noexcept {
@@ -123,6 +130,7 @@ struct CropSession {
                     ? reinterpret_cast<AppendDml>(GetProcAddress(module, "OrtSessionOptionsAppendExecutionProvider_DML"))
                     : nullptr;
                 if (!append) throw std::runtime_error("DirectML provider unavailable");
+                runtime.PinForDirectMl();
                 Ort::ThrowOnError(append(options, 0));
             }
             Ort::Session candidate(env, model.c_str(), options);
