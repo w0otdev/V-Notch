@@ -1079,16 +1079,7 @@ const fn is_u16_ascii_ws(c: u16) -> bool {
 const fn is_u16_continuation_before_ws(c: u16) -> bool {
     matches!(
         c,
-        0x41..=0x5A
-            | 0x61..=0x7A
-            | 0x30..=0x39
-            | 0x5F
-            | 0x2D
-            | 0x2E
-            | 0x22
-            | 0x27
-            | 0x3A
-            | 0x3D
+        0x41..=0x5A | 0x61..=0x7A | 0x30..=0x39 | 0x5F | 0x2D | 0x2E | 0x3A | 0x3D
     )
 }
 
@@ -1104,15 +1095,15 @@ fn is_escaped_u16_quote(slice: &[u16], index: usize) -> bool {
 }
 
 #[inline]
-fn update_u16_quote_state(slice: &[u16], idx: usize, active_quote: &mut Option<u16>) {
+fn toggle_u16_quotes(slice: &[u16], idx: usize, in_double: &mut bool, in_single: &mut bool) {
     let c = slice[idx];
     if !matches!(c, 0x22 | 0x27) || is_escaped_u16_quote(slice, idx) {
         return;
     }
-    match *active_quote {
-        Some(q) if q == c => *active_quote = None,
-        None => *active_quote = Some(c),
-        Some(_) => {}
+    if c == 0x22 {
+        *in_double = !*in_double;
+    } else {
+        *in_single = !*in_single;
     }
 }
 
@@ -1141,41 +1132,109 @@ fn is_safe_split_boundary(u16_in: &[u16], pos: usize, split: usize) -> bool {
 
 fn find_safe_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
     let window = &u16_in[pos..win_limit];
-    if !window.iter().any(|&c| matches!(c, 0x22 | 0x27)) {
-        let mut idx = win_limit;
-        while idx > pos + 64 {
-            idx -= 1;
-            if is_u16_ascii_ws(u16_in[idx]) && is_safe_split_boundary(u16_in, pos, idx + 1) {
-                return Some(idx + 1);
-            }
-        }
-        return None;
+    if find_u16_quote(window).is_none() {
+        return find_safe_unquoted_split_backward(u16_in, pos, win_limit);
     }
     find_safe_quoted_window_split(u16_in, pos, win_limit)
 }
 
-fn find_safe_quoted_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
-    let mut active_quote: Option<u16> = None;
-    let mut prev_non_ws: Option<u16> = None;
-    let mut best_split: Option<usize> = None;
-    let window = &u16_in[pos..win_limit];
-    for (rel, &c) in window.iter().enumerate() {
-        update_u16_quote_state(window, rel, &mut active_quote);
-        if is_u16_ascii_ws(c) {
-            let split = pos + rel + 1;
-            if active_quote.is_none()
-                && split > pos + 64
-                && split < u16_in.len()
-                && !prev_non_ws.is_some_and(is_u16_continuation_before_ws)
-                && !matches!(next_non_ws_u16(u16_in, split), Some(0x3D | 0x3A))
-            {
-                best_split = Some(split);
+fn find_safe_unquoted_split_backward(
+    u16_in: &[u16],
+    pos: usize,
+    win_limit: usize,
+) -> Option<usize> {
+    let mut fallback: Option<usize> = None;
+    let mut idx = win_limit;
+    while idx > pos {
+        idx -= 1;
+        if is_u16_ascii_ws(u16_in[idx]) {
+            let split = idx + 1;
+            if is_safe_split_boundary(u16_in, pos, split) {
+                if split > pos + 64 {
+                    return Some(split);
+                }
+                if fallback.is_none() {
+                    fallback = Some(split);
+                }
             }
-        } else {
-            prev_non_ws = Some(c);
+            while idx > pos && is_u16_ascii_ws(u16_in[idx - 1]) {
+                idx -= 1;
+            }
         }
     }
-    best_split
+    fallback
+}
+
+fn find_safe_quoted_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
+    let (mut in_double, mut in_single) = (false, false);
+    let mut prev_non_ws: Option<u16> = None;
+    let (mut best_split, mut fallback_split) = (None, None);
+    let window = &u16_in[pos..win_limit];
+    let mut rel = 0usize;
+    while rel < window.len() {
+        if in_double || in_single {
+            let Some(off) = find_u16_quote(&window[rel..]) else {
+                break;
+            };
+            rel += off;
+            toggle_u16_quotes(window, rel, &mut in_double, &mut in_single);
+            prev_non_ws = Some(window[rel]);
+            rel += 1;
+            continue;
+        }
+        if is_u16_ascii_ws(window[rel]) {
+            rel = advance_ws_run(
+                u16_in,
+                window,
+                pos,
+                rel,
+                prev_non_ws,
+                &mut best_split,
+                &mut fallback_split,
+            );
+            continue;
+        }
+        toggle_u16_quotes(window, rel, &mut in_double, &mut in_single);
+        prev_non_ws = Some(window[rel]);
+        rel += 1;
+    }
+    best_split.or(fallback_split)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal whitespace-run split helper keeping find_safe_quoted_window_split linear and compact"
+)]
+fn advance_ws_run(
+    u16_in: &[u16],
+    window: &[u16],
+    pos: usize,
+    rel: usize,
+    prev_non_ws: Option<u16>,
+    best_split: &mut Option<usize>,
+    fallback_split: &mut Option<usize>,
+) -> usize {
+    let mut ws_end = rel + 1;
+    while ws_end < window.len() && is_u16_ascii_ws(window[ws_end]) {
+        ws_end += 1;
+    }
+    let split = pos + ws_end;
+    let next_c = if ws_end < window.len() {
+        Some(window[ws_end])
+    } else {
+        next_non_ws_u16(u16_in, pos + window.len())
+    };
+    if split < u16_in.len()
+        && !prev_non_ws.is_some_and(is_u16_continuation_before_ws)
+        && !matches!(next_c, Some(0x3D | 0x3A))
+    {
+        if split > pos + 64 {
+            *best_split = Some(split);
+        } else {
+            *fallback_split = Some(split);
+        }
+    }
+    ws_end
 }
 
 fn try_scrub_u16_windowed(sink: &mut U16ScrubSink<'_>) -> bool {
@@ -1222,13 +1281,60 @@ fn try_skip_u16_sparse_gap(sink: &mut U16ScrubSink<'_>, pos: usize) -> Option<us
             .iter()
             .rposition(|&c| c == u16::from(b'\n'))?;
         let candidate = pos + rel_nl + 1;
-        if is_safe_split_boundary(u16_in, pos, candidate) {
+        if candidate < u16_in.len()
+            && !matches!(next_non_ws_u16(u16_in, candidate), Some(0x3D | 0x3A))
+        {
             sink.copy_unmodified_span(pos, candidate);
             return Some(candidate);
         }
         scan = pos + rel_nl;
     }
     None
+}
+
+fn find_u16_quote(slice: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if slice.len() >= 16 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified at runtime.
+        return unsafe { find_u16_quote_avx2(slice) };
+    }
+    slice.iter().position(|&c| matches!(c, 0x22 | 0x27))
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 is an unaligned SIMD load intrinsic"
+)]
+/// # Safety
+/// Caller must ensure AVX2 is available.
+unsafe fn find_u16_quote_avx2(slice: &[u16]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi16, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi16,
+    };
+    let k_quote = _mm256_set1_epi16(i16::from(b'"'));
+    let k_apos = _mm256_set1_epi16(i16::from(b'\''));
+    let mut i = 0usize;
+    while i + 16 <= slice.len() {
+        // SAFETY: `i + 16 <= slice.len()` covers a 32-byte load.
+        let v = unsafe { _mm256_loadu_si256(slice.as_ptr().add(i).cast::<__m256i>()) };
+        let hit = _mm256_or_si256(
+            _mm256_cmpeq_epi16(v, k_quote),
+            _mm256_cmpeq_epi16(v, k_apos),
+        );
+        let mask = _mm256_movemask_epi8(hit);
+        if mask != 0 {
+            let lane = usize::try_from(mask.trailing_zeros() >> 1).unwrap_or(0);
+            return Some(i + lane);
+        }
+        i += 16;
+    }
+    slice[i..]
+        .iter()
+        .position(|&c| matches!(c, 0x22 | 0x27))
+        .map(|off| i + off)
 }
 
 fn copy_u16_raw(src: &[u16], dst: Option<&mut [u16]>, start: usize) {
@@ -1332,13 +1438,7 @@ fn write_utf16_chunk(chunk: &str, dst: Option<&mut [u16]>, start: usize) -> usiz
         if let Some(buf) = dst
             && end <= buf.len()
         {
-            if chunk.len() < 32 {
-                for (slot, &b) in buf[start..end].iter_mut().zip(chunk.as_bytes()) {
-                    *slot = u16::from(b);
-                }
-            } else {
-                copy_ascii_to_utf16(chunk.as_bytes(), &mut buf[start..end]);
-            }
+            copy_ascii_to_utf16(chunk.as_bytes(), &mut buf[start..end]);
         }
         return end;
     }
@@ -1354,22 +1454,54 @@ fn write_utf16_chunk(chunk: &str, dst: Option<&mut [u16]>, start: usize) -> usiz
     end
 }
 
+#[inline]
 fn copy_ascii_to_utf16(src: &[u8], dst: &mut [u16]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if src.len() >= 32 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is verified at runtime and `dst.len() == src.len()`.
-        unsafe { copy_ascii_to_utf16_avx2(src, dst) };
-        return;
-    }
-    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
-    let (s_chunks, s_rem) = src.as_chunks::<8>();
-    for (dc, sc) in d_chunks.iter_mut().zip(s_chunks) {
-        for i in 0..8 {
-            dc[i] = u16::from(sc[i]);
+    {
+        if src.len() >= 16 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is verified at runtime and `dst.len() == src.len()`.
+            unsafe { copy_ascii_to_utf16_avx2(src, dst) };
+            return;
+        }
+        if src.len() >= 8 {
+            // SAFETY: `x86_64` baseline guarantees SSE2 and `src.len() >= 8`.
+            unsafe { copy_ascii_to_utf16_sse2(src, dst) };
+            return;
         }
     }
-    for (slot, &b) in d_rem.iter_mut().zip(s_rem) {
+    for (slot, &b) in dst.iter_mut().zip(src) {
         *slot = u16::from(b);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "sse2")]
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadl_epi64 and _mm_storeu_si128 are unaligned SIMD intrinsics"
+)]
+/// # Safety
+/// Caller must ensure SSE2 is available (guaranteed on `x86_64`) and `dst.len() >= src.len()`.
+unsafe fn copy_ascii_to_utf16_sse2(src: &[u8], dst: &mut [u16]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadl_epi64, _mm_setzero_si128, _mm_storeu_si128, _mm_unpacklo_epi8,
+    };
+
+    let mut i = 0usize;
+    let limit = src.len().min(dst.len());
+    let zero = _mm_setzero_si128();
+    while i + 8 <= limit {
+        // SAFETY: `i + 8 <= limit` guarantees valid 8-byte source read and 8-u16 (16-byte) dest write.
+        unsafe {
+            let v8 = _mm_loadl_epi64(src.as_ptr().add(i).cast::<__m128i>());
+            let v16 = _mm_unpacklo_epi8(v8, zero);
+            _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), v16);
+        }
+        i += 8;
+    }
+    while i < limit {
+        dst[i] = u16::from(src[i]);
+        i += 1;
     }
 }
 
@@ -2432,6 +2564,26 @@ mod tests {
             format!("{proxy_prefix}Basic YWRtaW4=; {large_pad}"),
             quote_sparse,
             quote_dense,
+        ] {
+            assert_utf16_scrub_matches_core(&raw);
+        }
+    }
+
+    #[test]
+    fn ffi_scrub_utf16_mixed_quotes_across_windows() {
+        let span_repeats = if cfg!(miri) { 750 } else { 22_000 };
+        let tail_repeats = if cfg!(miri) { 1_500 } else { 70_000 };
+        for raw in [
+            format!(
+                "It's \"don't {}password\": \"secret\"; {}",
+                "x; ".repeat(span_repeats),
+                "x; ".repeat(tail_repeats),
+            ),
+            format!(
+                "It's \"don't {}password\": \"secret\"; \"tail {}",
+                "x; ".repeat(span_repeats),
+                "x; ".repeat(tail_repeats),
+            ),
         ] {
             assert_utf16_scrub_matches_core(&raw);
         }
