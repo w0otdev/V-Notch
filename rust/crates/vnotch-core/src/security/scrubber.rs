@@ -14,8 +14,8 @@ const AUTH_LOOKBACK_LIMIT: usize = 32;
 const PEM_HEADER_WINDOW: usize = 64;
 
 const AC_PATTERNS: &[&str] = &[
-    "Bearer",
-    "Basic",
+    "Bea", "bea", "BEa", "bEa", "BeA", "beA", "BEA", "bEA",
+    "Bas", "bas", "BAs", "bAs", "BaS", "baS", "BAS", "bAS",
     "-----BEGIN ",
     "sk-",
     "ghp_",
@@ -38,14 +38,62 @@ const AC_PATTERNS: &[&str] = &[
     "rk_test_",
 ];
 
+const ASCII_WS: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b' ' as usize] = true;
+    t[b'\t' as usize] = true;
+    t[b'\n' as usize] = true;
+    t[b'\x0B' as usize] = true;
+    t[b'\x0C' as usize] = true;
+    t[b'\r' as usize] = true;
+    t
+};
+
+const ASCII_HSPACE: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b' ' as usize] = true;
+    t[b'\t' as usize] = true;
+    t[b'\x0B' as usize] = true;
+    t[b'\x0C' as usize] = true;
+    t
+};
+
+const ASCII_FIELD_BYTE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0u8;
+    loop {
+        if i.is_ascii_alphanumeric() || matches!(i, b'_' | b'-' | b'.') {
+            t[i as usize] = true;
+        }
+        if i == 255 {
+            break;
+        }
+        i += 1;
+    }
+    t
+};
+
+const ASCII_TOKEN_BOUNDARY: [bool; 256] = {
+    let mut t = ASCII_WS;
+    t[b'&' as usize] = true;
+    t[b',' as usize] = true;
+    t[b';' as usize] = true;
+    t[b'"' as usize] = true;
+    t[b'\'' as usize] = true;
+    t[b'}' as usize] = true;
+    t[b']' as usize] = true;
+    t[b')' as usize] = true;
+    t[b'>' as usize] = true;
+    t
+};
+
 static PREFILTER: OnceLock<Option<AhoCorasick>> = OnceLock::new();
 
 fn prefilter() -> Option<&'static AhoCorasick> {
     PREFILTER
         .get_or_init(|| {
             AhoCorasick::builder()
-                .ascii_case_insensitive(true)
-                .match_kind(MatchKind::Standard)
+                .match_kind(MatchKind::LeftmostFirst)
                 .build(AC_PATTERNS)
                 .ok()
         })
@@ -156,9 +204,14 @@ const fn earliest_pos(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 }
 
 fn try_match_at(input: &str, trigger: usize, cursor: usize) -> Option<SecretSpan> {
-    try_read_field(input, trigger, cursor)
-        .or_else(|| try_read_authentication(input, trigger))
-        .or_else(|| try_read_standalone_token(input, trigger, cursor))
+    match input.as_bytes()[trigger] {
+        b'=' => try_read_field(input, trigger, cursor),
+        b':' => try_read_field(input, trigger, cursor)
+            .or_else(|| try_read_standalone_token(input, trigger, cursor)),
+        b'.' => try_read_jwt(input.as_bytes(), trigger, cursor),
+        b'B' | b'b' => try_read_authentication(input, trigger),
+        _ => try_read_standalone_token(input, trigger, cursor),
+    }
 }
 
 #[inline]
@@ -231,22 +284,42 @@ fn next_char(s: &str, pos: usize) -> Option<(char, usize)> {
 
 #[inline]
 fn skip_horizontal_space(s: &str, mut pos: usize) -> usize {
-    while let Some((ch, next)) = next_char(s, pos) {
-        if !is_horizontal_space(ch) {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b < 0x80 {
+            if !ASCII_HSPACE[b as usize] {
+                break;
+            }
+            pos += 1;
+        } else if let Some((ch, next)) = next_char(s, pos)
+            && is_horizontal_space(ch)
+        {
+            pos = next;
+        } else {
             break;
         }
-        pos = next;
     }
     pos
 }
 
 #[inline]
 fn skip_unicode_whitespace(s: &str, mut pos: usize) -> usize {
-    while let Some((ch, next)) = next_char(s, pos) {
-        if !is_unicode_whitespace(ch) {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b < 0x80 {
+            if !ASCII_WS[b as usize] {
+                break;
+            }
+            pos += 1;
+        } else if let Some((ch, next)) = next_char(s, pos)
+            && is_unicode_whitespace(ch)
+        {
+            pos = next;
+        } else {
             break;
         }
-        pos = next;
     }
     pos
 }
@@ -342,7 +415,10 @@ fn has_field_name_suffix(key: &[u8], suffix: &[u8], complete_name: bool) -> bool
 
 fn is_password_field(key: &[u8], complete_name: bool) -> bool {
     const SUFFIXES: &[&[u8]] = &[b"password", b"passwd", b"passphrase"];
-    if key.is_empty() {
+    let Some(&last) = key.last() else {
+        return false;
+    };
+    if !matches!(last, b'd' | b'D' | b'e' | b'E') {
         return false;
     }
     for suffix in SUFFIXES {
@@ -423,11 +499,22 @@ fn read_field_key_bounds(
 }
 
 fn trim_back_whitespace(input: &str, mut end: usize, min_pos: usize) -> usize {
-    while let Some((prev_pos, ch)) = prev_char(input, end) {
-        if prev_pos < min_pos || !is_unicode_whitespace(ch) {
+    let bytes = input.as_bytes();
+    while end > min_pos {
+        let prev_b = bytes[end - 1];
+        if prev_b < 0x80 {
+            if !ASCII_WS[prev_b as usize] {
+                break;
+            }
+            end -= 1;
+        } else if let Some((prev_pos, ch)) = prev_char(input, end)
+            && prev_pos >= min_pos
+            && is_unicode_whitespace(ch)
+        {
+            end = prev_pos;
+        } else {
             break;
         }
-        end = prev_pos;
     }
     end
 }
@@ -438,17 +525,26 @@ fn scan_back_field_chars(
     min_pos: usize,
     limit: usize,
 ) -> (usize, bool) {
+    let bytes = input.as_bytes();
     let mut start = end;
     let mut utf16_len = 0usize;
     while start > min_pos && utf16_len < limit {
-        let Some((prev_pos, ch)) = prev_char(input, start) else {
-            break;
-        };
-        if prev_pos < min_pos || !is_field_char(ch) {
+        let prev_b = bytes[start - 1];
+        if prev_b < 0x80 {
+            if !ASCII_FIELD_BYTE[prev_b as usize] {
+                break;
+            }
+            start -= 1;
+            utf16_len += 1;
+        } else if let Some((prev_pos, ch)) = prev_char(input, start)
+            && prev_pos >= min_pos
+            && is_field_char(ch)
+        {
+            utf16_len += ch.len_utf16();
+            start = prev_pos;
+        } else {
             break;
         }
-        utf16_len += ch.len_utf16();
-        start = prev_pos;
     }
     let has_more =
         start > min_pos && prev_char(input, start).is_some_and(|(_, ch)| is_field_char(ch));
@@ -842,11 +938,21 @@ fn has_slack_token(text: &[u8]) -> bool {
 }
 
 fn scan_to_token_boundary(input: &str, mut pos: usize) -> usize {
-    while let Some((ch, next)) = next_char(input, pos) {
-        if is_token_boundary(ch) {
+    let bytes = input.as_bytes();
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b < 0x80 {
+            if ASCII_TOKEN_BOUNDARY[b as usize] {
+                break;
+            }
+            pos += 1;
+        } else if let Some((ch, next)) = next_char(input, pos)
+            && !is_token_boundary(ch)
+        {
+            pos = next;
+        } else {
             break;
         }
-        pos = next;
     }
     pos
 }
@@ -930,16 +1036,13 @@ fn append_unquoted_redacted(
     if input[value..].starts_with(REDACTED) {
         stop += REDACTED.len();
     }
-    while let Some((ch, next)) = next_char(input, stop) {
-        let keep = match kind {
-            SecretKind::Password => ch != '\r' && ch != '\n',
-            SecretKind::Token => !is_token_boundary(ch),
-            SecretKind::JsonValue => false,
-        };
-        if !keep {
-            break;
+    let bytes = input.as_bytes();
+    if kind == SecretKind::Password {
+        while stop < bytes.len() && !matches!(bytes[stop], b'\r' | b'\n') {
+            stop += 1;
         }
-        stop = next;
+    } else {
+        stop = scan_to_token_boundary(input, stop);
     }
     output.push_str(REDACTED);
     stop
