@@ -1140,6 +1140,21 @@ fn is_safe_split_boundary(u16_in: &[u16], pos: usize, split: usize) -> bool {
 }
 
 fn find_safe_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
+    let window = &u16_in[pos..win_limit];
+    if !window.iter().any(|&c| matches!(c, 0x22 | 0x27)) {
+        let mut idx = win_limit;
+        while idx > pos + 64 {
+            idx -= 1;
+            if is_u16_ascii_ws(u16_in[idx]) && is_safe_split_boundary(u16_in, pos, idx + 1) {
+                return Some(idx + 1);
+            }
+        }
+        return None;
+    }
+    find_safe_quoted_window_split(u16_in, pos, win_limit)
+}
+
+fn find_safe_quoted_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
     let mut active_quote: Option<u16> = None;
     let mut prev_non_ws: Option<u16> = None;
     let mut best_split: Option<usize> = None;
@@ -2298,13 +2313,15 @@ mod tests {
 
     #[test]
     fn ffi_diagnostic_log_try_capture_rejects_misaligned_pointer() {
-        let mut buf = [0u8; 16];
+        #[repr(C, align(8))]
+        struct AlignedBuf([u8; 16]);
+        let mut buf = AlignedBuf([0u8; 16]);
         #[allow(
             clippy::cast_ptr_alignment,
             reason = "intentionally creating a misaligned pointer to test alignment guard"
         )]
-        // SAFETY: offset +1 stays within `buf` and is intentionally misaligned for `i64`.
-        let misaligned = unsafe { buf.as_mut_ptr().add(1).cast::<i64>() };
+        // SAFETY: offset +1 from an 8-byte aligned buffer stays within `buf` and is guaranteed misaligned for `i64`.
+        let misaligned = unsafe { buf.0.as_mut_ptr().add(1).cast::<i64>() };
         let mut captured = 0u8;
         assert_eq!(
             vn_diagnostic_log_try_capture(misaligned, 10_000, &raw mut captured),
