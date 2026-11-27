@@ -32,7 +32,7 @@ use vnotch_core::security::paths::{
     SafeDeleteMode, is_directory_attr, is_reparse_point_attr, local_path_is_unc,
     local_path_is_unc_cpp_compat, migrate_legacy_local_data, safe_delete_path,
 };
-use vnotch_core::security::scrubber::scrub_chunks;
+use vnotch_core::security::scrubber::{scrub_chunks, scrub_into};
 use vnotch_core::security::version::{
     AssemblyVersionInput, format_assembly_version, resolve_app_version, strip_informational,
 };
@@ -183,6 +183,11 @@ unsafe fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
     std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
 }
 
+#[inline]
+fn is_valid_out_ptr<T>(ptr: *mut T) -> bool {
+    !ptr.is_null() && ptr.is_aligned()
+}
+
 /// # Safety
 /// Caller must ensure `out_len` is valid and writable, and `out_buf` is writable for `out_cap` bytes.
 unsafe fn write_bytes_out(
@@ -191,11 +196,11 @@ unsafe fn write_bytes_out(
     out_cap: u32,
     out_len: *mut u32,
 ) -> Result<(), VnStatus> {
-    if out_len.is_null() {
+    if !is_valid_out_ptr(out_len) {
         return Err(VnStatus::InvalidArg);
     }
     let req = u32::try_from(src.len()).map_err(|_| VnStatus::LimitExceeded)?;
-    // SAFETY: `out_len` is verified non-null and writable by caller.
+    // SAFETY: `out_len` is verified non-null, aligned, and writable by caller.
     unsafe { *out_len = req };
     if src.is_empty() {
         return Ok(());
@@ -211,28 +216,31 @@ unsafe fn write_bytes_out(
 /// # Safety
 /// Caller must ensure `ptr` (when `len > 0`) points to `len` readable `u16` elements.
 unsafe fn read_u16_strict<'a>(ptr: *const u16, len: i32) -> Result<&'a [u16], VnStatus> {
-    if len < 0 || (len > 0 && ptr.is_null()) {
+    if len < 0 || (!ptr.is_null() && !ptr.is_aligned()) || (len > 0 && ptr.is_null()) {
         return Err(VnStatus::InvalidArg);
     }
     if len == 0 {
         return Ok(&[]);
     }
     let count = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
-    // SAFETY: `ptr` is non-null and `count` > 0 is guaranteed readable by caller.
+    // SAFETY: `ptr` is non-null, aligned, and `count` > 0 is guaranteed readable by caller.
     Ok(unsafe { slice::from_raw_parts(ptr, count) })
 }
 
 /// # Safety
 /// Caller must ensure `ptr` (when non-null and `len > 0`) points to `len` readable `u16` elements.
-unsafe fn read_u16_permissive<'a>(ptr: *const u16, len: i32) -> &'a [u16] {
+unsafe fn read_u16_permissive<'a>(ptr: *const u16, len: i32) -> Result<&'a [u16], VnStatus> {
+    if !ptr.is_null() && !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
     if ptr.is_null() || len <= 0 {
-        return &[];
+        return Ok(&[]);
     }
     let Ok(count) = usize::try_from(len) else {
-        return &[];
+        return Ok(&[]);
     };
-    // SAFETY: `ptr` is non-null and `count` > 0 is guaranteed readable by caller.
-    unsafe { slice::from_raw_parts(ptr, count) }
+    // SAFETY: `ptr` is non-null, aligned, and `count` > 0 is guaranteed readable by caller.
+    Ok(unsafe { slice::from_raw_parts(ptr, count) })
 }
 
 /// # Safety
@@ -243,7 +251,7 @@ unsafe fn write_u16_out(
     out_cap: i32,
     out_len: *mut i32,
 ) -> Result<(), VnStatus> {
-    if out_len.is_null() {
+    if !is_valid_out_ptr(out_len) || (!out_buf.is_null() && !out_buf.is_aligned()) {
         return Err(VnStatus::InvalidArg);
     }
     let required = if src.is_ascii() {
@@ -252,7 +260,7 @@ unsafe fn write_u16_out(
         src.encode_utf16().count()
     };
     let req_i32 = i32::try_from(required).map_err(|_| VnStatus::LimitExceeded)?;
-    // SAFETY: `out_len` is verified non-null.
+    // SAFETY: `out_len` is verified non-null and aligned.
     unsafe { *out_len = req_i32 };
     if required == 0 {
         return Ok(());
@@ -260,7 +268,7 @@ unsafe fn write_u16_out(
     if out_buf.is_null() || out_cap < req_i32 {
         return Err(VnStatus::BufferTooSmall);
     }
-    // SAFETY: `out_buf` is non-null with capacity `out_cap >= req_i32`.
+    // SAFETY: `out_buf` is non-null and aligned with capacity `out_cap >= req_i32`.
     let dst = unsafe { slice::from_raw_parts_mut(out_buf, required) };
     if src.is_ascii() {
         let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
@@ -289,11 +297,11 @@ unsafe fn write_bytes_i32(
     out_cap: i32,
     out_len: *mut i32,
 ) -> Result<(), VnStatus> {
-    if out_len.is_null() {
+    if !is_valid_out_ptr(out_len) {
         return Err(VnStatus::InvalidArg);
     }
     let req_i32 = i32::try_from(src.len()).map_err(|_| VnStatus::LimitExceeded)?;
-    // SAFETY: `out_len` is verified non-null.
+    // SAFETY: `out_len` is verified non-null and aligned.
     unsafe { *out_len = req_i32 };
     if src.is_empty() {
         return Ok(());
@@ -317,11 +325,11 @@ unsafe fn read_req<'a, T>(req: *const T) -> Result<&'a T, VnStatus> {
 }
 
 fn owned_string_into(s: String, out: *mut VnOwnedBytes) -> Result<(), VnStatus> {
-    if out.is_null() {
+    if !is_valid_out_ptr(out) {
         return Err(VnStatus::InvalidArg);
     }
     let owned = VnOwnedBytes::from_string(s).map_err(|e| VnStatus::from(&e))?;
-    // SAFETY: `out` is verified non-null and writable.
+    // SAFETY: `out` is verified non-null, aligned, and writable.
     unsafe { *out = owned };
     Ok(())
 }
@@ -338,16 +346,13 @@ pub extern "system" fn vn_sec_scrub_utf8(
     out_changed: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_len.is_null() {
-            // SAFETY: `out_len` is verified non-null.
-            unsafe { *out_len = 0 };
-        }
-        if !out_changed.is_null() {
-            // SAFETY: `out_changed` is verified non-null.
-            unsafe { *out_changed = 0 };
-        }
-        if out_len.is_null() || out_changed.is_null() {
+        if !is_valid_out_ptr(out_len) || out_changed.is_null() {
             return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_len` and `out_changed` are verified non-null and aligned.
+        unsafe {
+            *out_len = 0;
+            *out_changed = 0;
         }
         // SAFETY: `req` pointer validity is validated inside `read_req`.
         let req = unsafe { read_req(req)? };
@@ -408,10 +413,11 @@ pub extern "system" fn vn_sec_dpapi_protect_utf8(
     out_len: *mut u32,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_len.is_null() {
-            // SAFETY: `out_len` is verified non-null.
-            unsafe { *out_len = 0 };
+        if !is_valid_out_ptr(out_len) {
+            return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_len` is verified non-null and aligned.
+        unsafe { *out_len = 0 };
         // SAFETY: `req` validated inside `read_req`.
         let req = unsafe { read_req(req)? };
         // SAFETY: Input slice validated inside `read_utf8`.
@@ -430,10 +436,11 @@ pub extern "system" fn vn_sec_dpapi_unprotect_utf8(
     out_len: *mut u32,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_len.is_null() {
-            // SAFETY: `out_len` is verified non-null.
-            unsafe { *out_len = 0 };
+        if !is_valid_out_ptr(out_len) {
+            return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_len` is verified non-null and aligned.
+        unsafe { *out_len = 0 };
         // SAFETY: `req` validated inside `read_req`.
         let req = unsafe { read_req(req)? };
         // SAFETY: Input slice validated inside `read_utf8`.
@@ -452,13 +459,11 @@ pub extern "system" fn vn_log_create(
     out_handle: *mut i64,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_handle.is_null() {
-            // SAFETY: `out_handle` is verified non-null.
-            unsafe { *out_handle = 0 };
-        }
-        if out_handle.is_null() {
+        if !is_valid_out_ptr(out_handle) {
             return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_handle` is verified non-null and aligned.
+        unsafe { *out_handle = 0 };
         // SAFETY: `req` validated inside `read_req`.
         let req = unsafe { read_req(req)? };
         // SAFETY: Path slice validated inside `read_utf8`.
@@ -469,7 +474,7 @@ pub extern "system" fn vn_log_create(
         let handle = LOG_REGISTRY
             .insert(engine)
             .map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_handle` is verified non-null.
+        // SAFETY: `out_handle` is verified non-null and aligned.
         unsafe { *out_handle = handle };
         Ok(())
     })
@@ -496,7 +501,10 @@ pub extern "system" fn vn_log_write(
 ) -> i32 {
     ffi_guard(|| {
         if !out_scrubbed_len.is_null() {
-            // SAFETY: `out_scrubbed_len` is verified non-null.
+            if !out_scrubbed_len.is_aligned() {
+                return Err(VnStatus::InvalidArg);
+            }
+            // SAFETY: `out_scrubbed_len` is verified non-null and aligned.
             unsafe { *out_scrubbed_len = 0 };
         }
         let Some(engine) = LOG_REGISTRY.acquire(handle) else {
@@ -606,13 +614,11 @@ pub extern "system" fn vn_crash_reporter_write_utf8(
     out_scrubbed_report: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_scrubbed_report.is_null() {
-            // SAFETY: `out_scrubbed_report` is verified non-null.
-            unsafe { *out_scrubbed_report = VnOwnedBytes::empty() };
-        }
-        if out_scrubbed_report.is_null() {
+        if !is_valid_out_ptr(out_scrubbed_report) {
             return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_scrubbed_report` is verified non-null and aligned.
+        unsafe { *out_scrubbed_report = VnOwnedBytes::empty() };
         // SAFETY: `req` validated inside `read_req`.
         let req = unsafe { read_req(req)? };
         // SAFETY: Path and report slices validated inside `read_utf8`.
@@ -634,16 +640,13 @@ pub extern "system" fn vn_sec_integrity_check_origin_utf8(
     out_untrusted_url: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_is_trusted.is_null() {
-            // SAFETY: `out_is_trusted` is verified non-null.
-            unsafe { *out_is_trusted = 1 };
-        }
-        if !out_untrusted_url.is_null() {
-            // SAFETY: `out_untrusted_url` is verified non-null.
-            unsafe { *out_untrusted_url = VnOwnedBytes::empty() };
-        }
-        if out_is_trusted.is_null() || out_untrusted_url.is_null() {
+        if out_is_trusted.is_null() || !is_valid_out_ptr(out_untrusted_url) {
             return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_is_trusted` and `out_untrusted_url` are verified non-null and aligned.
+        unsafe {
+            *out_is_trusted = 1;
+            *out_untrusted_url = VnOwnedBytes::empty();
         }
         // SAFETY: Path slice validated inside `read_utf8`.
         let path_str = unsafe { read_utf8(file_path_utf8, path_len)? };
@@ -664,10 +667,11 @@ pub extern "system" fn vn_sec_integrity_sha256_file_utf8(
     out_len: *mut u32,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_len.is_null() {
-            // SAFETY: `out_len` is verified non-null.
-            unsafe { *out_len = 0 };
+        if !is_valid_out_ptr(out_len) {
+            return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_len` is verified non-null and aligned.
+        unsafe { *out_len = 0 };
         // SAFETY: `req` validated inside `read_req`.
         let req = unsafe { read_req(req)? };
         // SAFETY: Path slice validated inside `read_utf8`.
@@ -686,20 +690,18 @@ pub extern "system" fn vn_locale_create(
     out_handle: *mut i64,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_handle.is_null() {
-            // SAFETY: `out_handle` is verified non-null.
-            unsafe { *out_handle = 0 };
-        }
-        if out_handle.is_null() {
+        if !is_valid_out_ptr(out_handle) {
             return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_handle` is verified non-null and aligned.
+        unsafe { *out_handle = 0 };
         // SAFETY: Config JSON slice validated inside `read_bytes`.
         let json = unsafe { read_bytes(config_json, json_len)? };
         let service = LocaleService::from_config_json(json).map_err(|e| VnStatus::from(&e))?;
         let handle = LOCALE_REGISTRY
             .insert(service)
             .map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_handle` is verified non-null.
+        // SAFETY: `out_handle` is verified non-null and aligned.
         unsafe { *out_handle = handle };
         Ok(())
     })
@@ -726,13 +728,11 @@ pub extern "system" fn vn_locale_set_language(
     out_culture_utf8: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_culture_utf8.is_null() {
-            // SAFETY: `out_culture_utf8` is verified non-null.
-            unsafe { *out_culture_utf8 = VnOwnedBytes::empty() };
-        }
-        if out_culture_utf8.is_null() {
+        if !is_valid_out_ptr(out_culture_utf8) {
             return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_culture_utf8` is verified non-null and aligned.
+        unsafe { *out_culture_utf8 = VnOwnedBytes::empty() };
         let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
             return Err(VnStatus::InvalidArg);
         };
@@ -751,10 +751,11 @@ pub extern "system" fn vn_locale_get(
     out_len: *mut u32,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_len.is_null() {
-            // SAFETY: `out_len` is verified non-null.
-            unsafe { *out_len = 0 };
+        if !is_valid_out_ptr(out_len) {
+            return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_len` is verified non-null and aligned.
+        unsafe { *out_len = 0 };
         let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
             return Err(VnStatus::InvalidArg);
         };
@@ -776,13 +777,11 @@ pub extern "system" fn vn_locale_available_languages(
     out_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_json.is_null() {
-            // SAFETY: `out_json` is verified non-null.
-            unsafe { *out_json = VnOwnedBytes::empty() };
-        }
-        if out_json.is_null() {
+        if !is_valid_out_ptr(out_json) {
             return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_json` is verified non-null and aligned.
+        unsafe { *out_json = VnOwnedBytes::empty() };
         let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
             return Err(VnStatus::InvalidArg);
         };
@@ -801,13 +800,11 @@ pub extern "system" fn vn_locale_find_translations(
     out_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_json.is_null() {
-            // SAFETY: `out_json` is verified non-null.
-            unsafe { *out_json = VnOwnedBytes::empty() };
-        }
-        if out_json.is_null() {
+        if !is_valid_out_ptr(out_json) {
             return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_json` is verified non-null and aligned.
+        unsafe { *out_json = VnOwnedBytes::empty() };
         let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
             return Err(VnStatus::InvalidArg);
         };
@@ -872,21 +869,18 @@ pub extern "system" fn vn_sec_safe_launcher_validate_url_utf8(
     out_class: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_allowed.is_null() {
-            // SAFETY: `out_allowed` is verified non-null.
-            unsafe { *out_allowed = 0 };
-        }
-        if !out_class.is_null() {
-            // SAFETY: `out_class` is verified non-null.
-            unsafe { *out_class = 0 };
-        }
-        if out_allowed.is_null() || out_class.is_null() {
+        if out_allowed.is_null() || !is_valid_out_ptr(out_class) {
             return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_allowed` and `out_class` are verified non-null and aligned.
+        unsafe {
+            *out_allowed = 0;
+            *out_class = 0;
         }
         // SAFETY: URL slice validated inside `read_utf8`.
         let url = unsafe { read_utf8(url_utf8, url_len)? };
         let (allowed, cls) = validate_url(url);
-        // SAFETY: Output pointers are verified non-null.
+        // SAFETY: Output pointers are verified non-null and aligned.
         unsafe {
             *out_allowed = u8::from(allowed);
             *out_class = cls as i32;
@@ -922,10 +916,11 @@ pub extern "system" fn vn_sec_app_version_resolve_utf8(
     out_len: *mut u32,
 ) -> i32 {
     ffi_guard(|| {
-        if !out_len.is_null() {
-            // SAFETY: `out_len` is verified non-null.
-            unsafe { *out_len = 0 };
+        if !is_valid_out_ptr(out_len) {
+            return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_len` is verified non-null and aligned.
+        unsafe { *out_len = 0 };
         // SAFETY: `req` validated inside `read_req`.
         let req = unsafe { read_req(req)? };
         // SAFETY: Informational version slice validated inside `read_utf8`.
@@ -961,22 +956,25 @@ pub extern "system" fn vn_sensitive_data_scrub(
     out_changed: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() || out_changed.is_null() {
+        if !is_valid_out_ptr(out_len)
+            || out_changed.is_null()
+            || (!out_buf.is_null() && !out_buf.is_aligned())
+        {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `out_len` and `out_changed` are verified non-null.
+        // SAFETY: `out_len` and `out_changed` are verified non-null and aligned.
         unsafe {
             *out_len = 0;
             *out_changed = 0;
         }
-        // SAFETY: Permissive slice match for legacy `make_u16_view`.
-        let u16_in = unsafe { read_u16_permissive(input_ptr, input_len) };
+        // SAFETY: Permissive slice match for legacy `make_u16_view` plus alignment check.
+        let u16_in = unsafe { read_u16_permissive(input_ptr, input_len)? };
         if u16_in.is_empty() {
             return Ok(());
         }
         let cap = usize::try_from(out_cap).unwrap_or(0);
         let dst = (!out_buf.is_null() && cap > 0).then(|| {
-            // SAFETY: Caller provides `out_buf` writable for `cap` `u16` elements.
+            // SAFETY: Caller provides aligned `out_buf` writable for `cap` `u16` elements.
             unsafe { slice::from_raw_parts_mut(out_buf, cap) }
         });
         let (changed, required) = scrub_u16_into_buf(u16_in, dst);
@@ -986,7 +984,7 @@ pub extern "system" fn vn_sensitive_data_scrub(
         // SAFETY: `out_changed` is verified non-null.
         unsafe { *out_changed = 1 };
         let req_i32 = i32::try_from(required).map_err(|_| VnStatus::LimitExceeded)?;
-        // SAFETY: `out_len` is verified non-null.
+        // SAFETY: `out_len` is verified non-null and aligned.
         unsafe { *out_len = req_i32 };
         if out_buf.is_null() || out_cap < req_i32 {
             return Err(VnStatus::BufferTooSmall);
@@ -1001,6 +999,7 @@ struct U16ScrubSink<'a> {
     changed: bool,
     required: usize,
     scratch: Vec<u8>,
+    utf8_scratch: String,
 }
 
 impl U16ScrubSink<'_> {
@@ -1026,25 +1025,32 @@ impl U16ScrubSink<'_> {
         let Ok(win_utf8) = std::str::from_utf8(&self.scratch[..len]) else {
             return (false, false);
         };
-        let mut last_ended_ws = false;
-        let win_changed = scrub_chunks(win_utf8, |chunk| {
-            if !self.changed {
-                self.changed = true;
-                if pos > 0 {
-                    copy_u16_raw(&self.full_in[..pos], self.dst.as_deref_mut(), 0);
-                }
-            }
-            last_ended_ws = chunk
-                .bytes()
-                .last()
-                .is_some_and(|b| b.is_ascii_whitespace());
-            self.required = write_utf16_chunk(chunk, self.dst.as_deref_mut(), self.required);
-        });
-        if !win_changed {
+        self.utf8_scratch.clear();
+        if !scrub_into(win_utf8, &mut self.utf8_scratch) {
             self.copy_unmodified_span(pos, win_end);
             return (true, false);
         }
+        if !self.changed {
+            self.changed = true;
+            if pos > 0 {
+                copy_u16_raw(&self.full_in[..pos], self.dst.as_deref_mut(), 0);
+            }
+        }
+        let out_bytes = self.utf8_scratch.as_bytes();
+        let last_ended_ws = out_bytes.last().is_some_and(u8::is_ascii_whitespace);
+        let end = self.required.saturating_add(out_bytes.len());
+        if let Some(buf) = self.dst.as_deref_mut()
+            && end <= buf.len()
+        {
+            copy_ascii_to_utf16(out_bytes, &mut buf[self.required..end]);
+        }
+        self.required = end;
         (!expect_trailing_ws || last_ended_ws, true)
+    }
+
+    fn reserve_window_scratch(&mut self) {
+        self.scratch = Vec::with_capacity(U16_WINDOW_LEN);
+        self.utf8_scratch = String::with_capacity(U16_WINDOW_LEN + 1024);
     }
 }
 
@@ -1059,14 +1065,17 @@ fn scrub_u16_into_buf(u16_in: &[u16], dst: Option<&mut [u16]>) -> (bool, usize) 
         changed: false,
         required: 0,
         scratch: Vec::new(),
+        utf8_scratch: String::new(),
     };
     if u16_in.len() < U16_WINDOWED_THRESHOLD || !try_scrub_u16_windowed(&mut sink) {
         sink.changed = false;
         sink.required = 0;
         let utf8 = decode_u16_fast(u16_in);
-        sink.changed = scrub_chunks(&utf8, |chunk| {
-            sink.required = write_utf16_chunk(chunk, sink.dst.as_deref_mut(), sink.required);
-        });
+        sink.utf8_scratch.clear();
+        if scrub_into(&utf8, &mut sink.utf8_scratch) {
+            sink.changed = true;
+            sink.required = write_utf16_chunk(&sink.utf8_scratch, sink.dst.as_deref_mut(), 0);
+        }
     }
     (sink.changed, sink.required)
 }
@@ -1245,7 +1254,7 @@ fn should_probe_sparse_gap(u16_in: &[u16], pos: usize, consecutive_dense: u8) ->
 
 fn try_scrub_u16_windowed(sink: &mut U16ScrubSink<'_>) -> bool {
     let u16_in = sink.full_in;
-    sink.scratch = Vec::with_capacity(U16_WINDOW_LEN);
+    sink.reserve_window_scratch();
     let (mut pos, mut consecutive_dense) = (0usize, 0u8);
     while pos < u16_in.len() {
         if should_probe_sparse_gap(u16_in, pos, consecutive_dense)
@@ -1472,19 +1481,29 @@ fn write_utf16_chunk(chunk: &str, dst: Option<&mut [u16]>, start: usize) -> usiz
 
 #[inline]
 fn copy_ascii_to_utf16(src: &[u8], dst: &mut [u16]) {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if src.len() >= 16 && std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 is verified at runtime and `dst.len() == src.len()`.
-            unsafe { copy_ascii_to_utf16_avx2(src, dst) };
-            return;
-        }
+    if src.len() < 16 {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         if src.len() >= 8 {
             // SAFETY: `x86_64` baseline guarantees SSE2 and `src.len() >= 8`.
             unsafe { copy_ascii_to_utf16_sse2(src, dst) };
             return;
         }
+        for (slot, &b) in dst.iter_mut().zip(src) {
+            *slot = u16::from(b);
+        }
+        return;
     }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is verified at runtime and `dst.len() == src.len()`.
+            unsafe { copy_ascii_to_utf16_avx2(src, dst) };
+            return;
+        }
+        // SAFETY: `x86_64` baseline guarantees SSE2 and `src.len() >= 16`.
+        unsafe { copy_ascii_to_utf16_sse2(src, dst) };
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     for (slot, &b) in dst.iter_mut().zip(src) {
         *slot = u16::from(b);
     }
@@ -1534,6 +1553,18 @@ unsafe fn copy_ascii_to_utf16_avx2(src: &[u8], dst: &mut [u16]) {
 
     let mut i = 0usize;
     let limit = src.len().min(dst.len());
+    while i + 32 <= limit {
+        // SAFETY: `i + 32 <= limit` guarantees two valid 16-byte loads and two 32-byte stores.
+        unsafe {
+            let v8_0 = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+            let v8_1 = _mm_loadu_si128(src.as_ptr().add(i + 16).cast::<__m128i>());
+            let v16_0 = _mm256_cvtepu8_epi16(v8_0);
+            let v16_1 = _mm256_cvtepu8_epi16(v8_1);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), v16_0);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i + 16).cast(), v16_1);
+        }
+        i += 32;
+    }
     while i + 16 <= limit {
         // SAFETY: `i + 16 <= limit` guarantees valid 16-byte source read and 16-u16 (32-byte) dest write.
         unsafe {
@@ -1659,10 +1690,10 @@ pub extern "system" fn vn_dpapi_protect_bytes(
     out_len: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
+        if !is_valid_out_ptr(out_len) {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `out_len` is verified non-null.
+        // SAFETY: `out_len` is verified non-null and aligned.
         unsafe { *out_len = 0 };
         if plain_len < 0
             || (plain_len > 0 && plain_ptr.is_null())
@@ -1697,10 +1728,10 @@ pub extern "system" fn vn_dpapi_unprotect_bytes(
     out_len: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
+        if !is_valid_out_ptr(out_len) {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `out_len` is verified non-null.
+        // SAFETY: `out_len` is verified non-null and aligned.
         unsafe { *out_len = 0 };
         if enc_len <= 0 || enc_ptr.is_null() || out_cap < 0 || (out_cap > 0 && out_buf.is_null()) {
             return Err(VnStatus::InvalidArg);
@@ -1746,10 +1777,10 @@ pub extern "system" fn vn_runtime_log_resolve_queue_capacity(
     out_capacity: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_capacity.is_null() {
+        if !is_valid_out_ptr(out_capacity) {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `out_capacity` is verified non-null.
+        // SAFETY: `out_capacity` is verified non-null and aligned.
         unsafe { *out_capacity = resolve_queue_capacity(level, normal_cap, critical_cap) };
         Ok(())
     })
@@ -1793,8 +1824,8 @@ pub extern "system" fn vn_runtime_log_should_forward_crash(
         if out_forward.is_null() || category_len < 0 {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `category` slice checked for permissive null-at-zero legacy semantics.
-        let u16_cat = unsafe { read_u16_permissive(category, category_len) };
+        // SAFETY: `category` slice checked for permissive null-at-zero legacy semantics + alignment.
+        let u16_cat = unsafe { read_u16_permissive(category, category_len)? };
         let cat = String::from_utf16_lossy(u16_cat);
         let forward = should_forward_to_crash_reporter(initialized != 0, &cat);
         // SAFETY: `out_forward` is verified non-null.
@@ -1861,14 +1892,14 @@ pub extern "system" fn vn_app_integrity_parse_zone_identifier(
     out_ref_len: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_host_start.is_null()
-            || out_host_len.is_null()
-            || out_ref_start.is_null()
-            || out_ref_len.is_null()
+        if !is_valid_out_ptr(out_host_start)
+            || !is_valid_out_ptr(out_host_len)
+            || !is_valid_out_ptr(out_ref_start)
+            || !is_valid_out_ptr(out_ref_len)
         {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: All four output pointers verified non-null.
+        // SAFETY: All four output pointers verified non-null and aligned.
         unsafe {
             *out_host_start = -1;
             *out_host_len = 0;
@@ -2103,14 +2134,14 @@ pub extern "system" fn vn_localization_resolve_default_culture(
     out_len: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_buf.is_null() || out_cap < 5 || out_len.is_null() || lang_len < 0 {
+        if !is_valid_out_ptr(out_buf) || out_cap < 5 || !is_valid_out_ptr(out_len) || lang_len < 0 {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
-        let lang_u16 = unsafe { read_u16_permissive(lang, lang_len) };
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim + alignment check.
+        let lang_u16 = unsafe { read_u16_permissive(lang, lang_len)? };
         let lang_str = String::from_utf16_lossy(lang_u16);
         let culture = resolve_default_culture(&lang_str);
-        // SAFETY: Output buffer verified `>= 5` `u16` elements.
+        // SAFETY: Output buffer verified `>= 5` `u16` elements and aligned.
         unsafe { write_u16_out(culture, out_buf, out_cap, out_len) }
     })
 }
@@ -2126,26 +2157,26 @@ pub extern "system" fn vn_localization_extract_resource_code(
     out_matched: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if out_start.is_null()
-            || out_len.is_null()
+        if !is_valid_out_ptr(out_start)
+            || !is_valid_out_ptr(out_len)
             || out_matched.is_null()
             || resource_name_len < 0
         {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
-        let res_u16 = unsafe { read_u16_permissive(resource_name, resource_name_len) };
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim + alignment check.
+        let res_u16 = unsafe { read_u16_permissive(resource_name, resource_name_len)? };
         let res = String::from_utf16_lossy(res_u16);
         if let Some((b_start, b_len)) = extract_embedded_resource_code(&res) {
             let (u16_start, u16_len) = utf16_slice_span(&res, &res[b_start..b_start + b_len])?;
-            // SAFETY: Output pointers verified non-null.
+            // SAFETY: Output pointers verified non-null and aligned.
             unsafe {
                 *out_start = u16_start;
                 *out_len = u16_len;
                 *out_matched = 1;
             }
         } else {
-            // SAFETY: Output pointers verified non-null.
+            // SAFETY: Output pointers verified non-null and aligned.
             unsafe {
                 *out_start = 0;
                 *out_len = 0;
@@ -2163,10 +2194,10 @@ pub extern "system" fn vn_localized_presentation_resolve_flow_direction(
     out_flow_direction: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_flow_direction.is_null() {
+        if !is_valid_out_ptr(out_flow_direction) {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `out_flow_direction` is verified non-null.
+        // SAFETY: `out_flow_direction` is verified non-null and aligned.
         unsafe { *out_flow_direction = resolve_flow_direction(is_right_to_left != 0) };
         Ok(())
     })
@@ -2183,8 +2214,8 @@ pub extern "system" fn vn_local_path_is_unc(
         if out_is_unc.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
-        let path_u16 = unsafe { read_u16_permissive(path_ptr, path_len) };
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim + alignment check.
+        let path_u16 = unsafe { read_u16_permissive(path_ptr, path_len)? };
         let path = String::from_utf16_lossy(path_u16);
         // SAFETY: `out_is_unc` is verified non-null.
         unsafe { *out_is_unc = u8::from(local_path_is_unc_cpp_compat(&path)) };
@@ -2200,12 +2231,12 @@ pub extern "system" fn vn_safe_launcher_classify_url_prefix(
     out_class: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_class.is_null() {
+        if !is_valid_out_ptr(out_class) {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
-        let url = String::from_utf16_lossy(unsafe { read_u16_permissive(url_ptr, url_len) });
-        // SAFETY: `out_class` is verified non-null.
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim + alignment check.
+        let url = String::from_utf16_lossy(unsafe { read_u16_permissive(url_ptr, url_len)? });
+        // SAFETY: `out_class` is verified non-null and aligned.
         unsafe { *out_class = classify_url_prefix(&url) as i32 };
         Ok(())
     })
@@ -2225,11 +2256,11 @@ pub extern "system" fn vn_safe_launcher_is_allowed_scheme(
         if out_allowed.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim + alignment check.
         let scheme =
-            String::from_utf16_lossy(unsafe { read_u16_permissive(scheme_ptr, scheme_len) });
-        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
-        let orig = String::from_utf16_lossy(unsafe { read_u16_permissive(orig_ptr, orig_len) });
+            String::from_utf16_lossy(unsafe { read_u16_permissive(scheme_ptr, scheme_len)? });
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim + alignment check.
+        let orig = String::from_utf16_lossy(unsafe { read_u16_permissive(orig_ptr, orig_len)? });
         // SAFETY: `out_allowed` is verified non-null.
         unsafe { *out_allowed = u8::from(is_allowed_scheme(&scheme, &orig)) };
         Ok(())
@@ -2276,8 +2307,8 @@ pub extern "system" fn vn_app_version_strip_informational(
     out_len: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
-        let info = String::from_utf16_lossy(unsafe { read_u16_permissive(info_ptr, info_len) });
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim + alignment check.
+        let info = String::from_utf16_lossy(unsafe { read_u16_permissive(info_ptr, info_len)? });
         let stripped = strip_informational(&info);
         // SAFETY: Output buffer validated inside `write_u16_out`.
         unsafe { write_u16_out(stripped, out_buf, out_cap, out_len) }
@@ -2494,25 +2525,15 @@ mod tests {
                 changed: false,
                 required: 0,
                 scratch: Vec::new(),
+                utf8_scratch: String::new(),
             };
-            let got = if try_scrub_u16_windowed(&mut sink) {
+            if try_scrub_u16_windowed(&mut sink) {
                 assert!(sink.changed);
                 let req = sink.required;
-                String::from_utf16_lossy(&u16_out[..req])
+                assert_eq!(String::from_utf16_lossy(&u16_out[..req]), expected.as_ref());
             } else {
-                let (mut out_len, mut changed) = (0i32, 0u8);
-                let rc = vn_sensitive_data_scrub(
-                    u16_in.as_ptr(),
-                    i32::try_from(u16_in.len()).unwrap(),
-                    u16_out.as_mut_ptr(),
-                    i32::try_from(u16_out.len()).unwrap(),
-                    &raw mut out_len,
-                    &raw mut changed,
-                );
-                assert_eq!((rc, changed), (VnStatus::Ok as i32, 1));
-                String::from_utf16_lossy(&u16_out[..usize::try_from(out_len).unwrap()])
-            };
-            assert_eq!(got, expected.as_ref());
+                assert_utf16_scrub_matches_core(&raw);
+            }
         }
     }
 
@@ -2623,5 +2644,108 @@ mod tests {
             let misaligned = buf.0.as_mut_ptr().add(1).cast::<VnSafeDeleteRequest>();
             assert_eq!(read_req(misaligned).err(), Some(VnStatus::InvalidArg));
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_ptr_alignment,
+        reason = "intentionally creating misaligned pointers to test alignment guards"
+    )]
+    fn ffi_rejects_misaligned_u16_helpers() {
+        #[repr(C, align(8))]
+        struct Scratch([u8; 32]);
+        let mut scratch = Scratch([0u8; 32]);
+        // SAFETY: Advancing by 1 byte inside `scratch.0` yields valid in-bounds misaligned pointers.
+        let base = unsafe { scratch.0.as_mut_ptr().add(1) };
+        let mut valid_len = 0i32;
+        let mut valid_u16 = [0u16; 4];
+
+        // SAFETY: Helpers reject misaligned pointers before any dereference or slice creation.
+        unsafe {
+            assert_eq!(
+                read_u16_strict(base.cast::<u16>(), 1).err(),
+                Some(VnStatus::InvalidArg)
+            );
+            assert_eq!(
+                read_u16_permissive(base.cast::<u16>(), 1).err(),
+                Some(VnStatus::InvalidArg)
+            );
+            assert_eq!(
+                write_u16_out("ok", valid_u16.as_mut_ptr(), 4, base.cast::<i32>()).err(),
+                Some(VnStatus::InvalidArg)
+            );
+            assert_eq!(
+                write_u16_out("ok", base.cast::<u16>(), 4, &raw mut valid_len).err(),
+                Some(VnStatus::InvalidArg)
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_ptr_alignment,
+        reason = "intentionally creating misaligned pointers to test alignment guards"
+    )]
+    fn ffi_rejects_misaligned_u16_scrub_pointers() {
+        #[repr(C, align(8))]
+        struct Scratch([u8; 32]);
+        let mut scratch = Scratch([0u8; 32]);
+        // SAFETY: Advancing by 1 byte inside `scratch.0` yields valid in-bounds misaligned pointers.
+        let base = unsafe { scratch.0.as_mut_ptr().add(1) };
+        let input_u16: Vec<u16> = "api_key=secret".encode_utf16().collect();
+        let mut out_u16 = [0u16; 32];
+        let (mut len_i32, mut changed) = (0i32, 0u8);
+        let in_len = i32::try_from(input_u16.len()).unwrap();
+        let cases = [
+            (
+                base.cast::<u16>().cast_const(),
+                1,
+                out_u16.as_mut_ptr(),
+                &raw mut len_i32,
+            ),
+            (input_u16.as_ptr(), in_len, base.cast(), &raw mut len_i32),
+            (
+                input_u16.as_ptr(),
+                in_len,
+                out_u16.as_mut_ptr(),
+                base.cast(),
+            ),
+        ];
+        for (in_p, len, out_p, out_l) in cases {
+            let rc = vn_sensitive_data_scrub(in_p, len, out_p, 32, out_l, &raw mut changed);
+            assert_eq!(rc, VnStatus::InvalidArg as i32);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_ptr_alignment,
+        reason = "intentionally creating misaligned pointers to test alignment guards"
+    )]
+    fn ffi_rejects_misaligned_multibyte_out_pointers() {
+        #[repr(C, align(8))]
+        struct Scratch([u8; size_of::<VnOwnedBytes>() + 16]);
+        let mut scratch = Scratch([0u8; size_of::<VnOwnedBytes>() + 16]);
+        // SAFETY: Advancing by 1 byte inside `scratch.0` yields valid in-bounds misaligned pointers.
+        let base = unsafe { scratch.0.as_mut_ptr().add(1) };
+        let (mut out_changed, mut allowed) = (0u8, 0u8);
+        let url = b"https://github.com/test";
+        let bad = VnStatus::InvalidArg as i32;
+
+        assert_eq!(
+            vn_sec_safe_launcher_validate_url_utf8(
+                url.as_ptr(),
+                u32::try_from(url.len()).unwrap(),
+                &raw mut allowed,
+                base.cast()
+            ),
+            bad
+        );
+        assert_eq!(vn_locale_create(ptr::null(), 0, base.cast()), bad);
+        assert_eq!(vn_crash_reporter_write_utf8(ptr::null(), base.cast()), bad);
+        assert_eq!(
+            vn_sec_scrub_utf8(ptr::null(), base.cast(), &raw mut out_changed),
+            bad
+        );
     }
 }
