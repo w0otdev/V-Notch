@@ -116,31 +116,91 @@ struct DelimAcCursors<'a> {
     bytes: &'a [u8],
     next_delim: Option<usize>,
     next_ac: Option<usize>,
+    ac_scanned_to: usize,
+}
+
+const AC_FIRST_BYTE: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b'B' as usize] = true;
+    t[b'b' as usize] = true;
+    t[b'-' as usize] = true;
+    t[b's' as usize] = true;
+    t[b'r' as usize] = true;
+    t[b'g' as usize] = true;
+    t[b'A' as usize] = true;
+    t[b'o' as usize] = true;
+    t
+};
+
+#[inline]
+fn find_delim_near(bytes: &[u8], index: usize) -> Option<usize> {
+    let near_end = (index + 32).min(bytes.len());
+    for (off, &b) in bytes[index..near_end].iter().enumerate() {
+        if matches!(b, b'=' | b':' | b'.') {
+            return Some(index + off);
+        }
+    }
+    memchr3(b'=', b':', b'.', &bytes[near_end..]).map(|o| near_end + o)
+}
+
+#[inline]
+fn has_ac_pair_prefix(slice: &[u8]) -> bool {
+    if slice.len() < 3 {
+        return false;
+    }
+    for i in 0..slice.len() - 2 {
+        let b0 = slice[i];
+        if AC_FIRST_BYTE[b0 as usize]
+            && matches!(
+                (b0, slice[i + 1]),
+                (b'B' | b'b', b'E' | b'e' | b'A' | b'a')
+                    | (b'-', b'-')
+                    | (b's' | b'r', b'k')
+                    | (b'g', b'h' | b'i')
+                    | (b'A', b'K' | b'S' | b'I')
+                    | (b'o', b'x')
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl<'a> DelimAcCursors<'a> {
     fn new(bytes: &'a [u8], from: usize) -> Self {
-        let ac = ac_prefilter();
         Self {
-            ac,
+            ac: ac_prefilter(),
             bytes,
-            next_delim: memchr3(b'=', b':', b'.', &bytes[from..]).map(|o| from + o),
-            next_ac: ac
-                .and_then(|e| e.find(&bytes[from..]))
-                .map(|m| from + m.start()),
+            next_delim: find_delim_near(bytes, from),
+            next_ac: None,
+            ac_scanned_to: from,
         }
     }
 
     #[inline]
     fn next_trigger(&mut self, index: usize) -> Option<usize> {
         if matches!(self.next_delim, Some(pos) if pos < index) {
-            self.next_delim = memchr3(b'=', b':', b'.', &self.bytes[index..]).map(|o| index + o);
+            self.next_delim = find_delim_near(self.bytes, index);
         }
         if matches!(self.next_ac, Some(pos) if pos < index) {
-            self.next_ac = self
-                .ac
-                .and_then(|e| e.find(&self.bytes[index..]))
-                .map(|m| index + m.start());
+            self.next_ac = None;
+        }
+        let search_limit = self.next_delim.unwrap_or(self.bytes.len());
+        if self.next_ac.is_none() && self.ac_scanned_to < search_limit {
+            let start = self.ac_scanned_to.max(index);
+            if start < search_limit {
+                let slice = &self.bytes[start..search_limit];
+                if slice.len() > 64 || has_ac_pair_prefix(slice) {
+                    self.next_ac = self
+                        .ac
+                        .and_then(|e| e.find(slice))
+                        .map(|m| start + m.start());
+                }
+            }
+            if self.next_ac.is_none() {
+                self.ac_scanned_to = search_limit;
+            }
         }
         earliest_pos(self.next_delim, self.next_ac)
     }
@@ -214,6 +274,7 @@ impl<'a> ScanMode<'a> {
 /// Streams redacted segments of `input` to `emit`, returning `true` if any secret was redacted.
 ///
 /// When no secret is present, `emit` is never called and `false` is returned with zero allocation.
+#[inline]
 pub fn scrub_chunks<F: FnMut(&str)>(input: &str, mut emit: F) -> bool {
     if input.is_empty() {
         return false;
@@ -271,6 +332,7 @@ pub fn scrub(input: &str) -> Cow<'_, str> {
     }
 }
 
+#[inline]
 fn try_match_at(
     input: &str,
     trigger: usize,
@@ -545,6 +607,7 @@ fn has_field_name_suffix(key: &[u8], suffix: &[u8], complete_name: bool) -> bool
     key[prefix_len].is_ascii_uppercase()
 }
 
+#[inline]
 fn is_password_field(key: &[u8], complete_name: bool) -> bool {
     const SUFFIXES: &[&[u8]] = &[b"password", b"passwd", b"passphrase"];
     let Some(&last) = key.last() else {
@@ -562,6 +625,7 @@ fn is_password_field(key: &[u8], complete_name: bool) -> bool {
     has_field_name_suffix(key, b"pwd", complete_name)
 }
 
+#[inline]
 fn is_api_key_field(key: &[u8]) -> bool {
     let Some(&last) = key.last() else {
         return false;
@@ -572,8 +636,15 @@ fn is_api_key_field(key: &[u8]) -> bool {
     API_KEY_SUFFIX_TRIE.matches_suffix(key, |_| true)
 }
 
+#[inline]
 fn is_session_field(key: &[u8], complete_name: bool) -> bool {
-    if key.is_empty() {
+    let Some(&last) = key.last() else {
+        return false;
+    };
+    if !matches!(
+        last,
+        b'n' | b'N' | b't' | b'T' | b'd' | b'D' | b'c' | b'C' | b's' | b'S'
+    ) {
         return false;
     }
     if complete_name && SESSION_EXACT_TRIE.contains(key) {
@@ -591,6 +662,7 @@ struct FieldKeyBounds {
     complete_name: bool,
 }
 
+#[inline]
 fn read_field_key_bounds(input: &str, delimiter: usize, cursor: usize) -> Option<FieldKeyBounds> {
     let bytes = input.as_bytes();
     let end = trim_back_whitespace(input, delimiter, cursor);
@@ -625,6 +697,7 @@ fn read_field_key_bounds(input: &str, delimiter: usize, cursor: usize) -> Option
     })
 }
 
+#[inline]
 fn trim_back_whitespace(input: &str, mut end: usize, min_pos: usize) -> usize {
     let bytes = input.as_bytes();
     while end > min_pos {
@@ -646,6 +719,7 @@ fn trim_back_whitespace(input: &str, mut end: usize, min_pos: usize) -> usize {
     end
 }
 
+#[inline]
 fn scan_back_field_chars(input: &str, end: usize, min_pos: usize, limit: usize) -> (usize, bool) {
     let bytes = input.as_bytes();
     let mut start = end;
@@ -673,6 +747,7 @@ fn scan_back_field_chars(input: &str, end: usize, min_pos: usize, limit: usize) 
     (start, has_more)
 }
 
+#[inline]
 fn try_read_field(input: &str, delimiter: usize, cursor: usize) -> Option<SecretSpan> {
     let bytes = input.as_bytes();
     let delim = bytes[delimiter];
@@ -712,6 +787,7 @@ fn try_read_field(input: &str, delimiter: usize, cursor: usize) -> Option<Secret
     })
 }
 
+#[inline]
 fn resolve_key_slice<'a>(
     input: &'a str,
     bounds: &mut FieldKeyBounds,
@@ -1058,6 +1134,7 @@ fn has_slack_token(text: &[u8]) -> bool {
     PREFIXES.iter().any(|p| text.starts_with(p)) && has_token_alphabet(&text[5..], 10, false)
 }
 
+#[inline]
 fn scan_to_token_boundary(input: &str, mut pos: usize) -> usize {
     let bytes = input.as_bytes();
     while pos < bytes.len() {
@@ -1116,6 +1193,7 @@ fn scan_json_value_end(bytes: &[u8], start: usize) -> usize {
     stop
 }
 
+#[inline]
 fn emit_redacted(
     input: &str,
     cursor: usize,
@@ -1155,6 +1233,7 @@ fn emit_redacted(
     emit_unquoted_redacted(input, value, span.kind, emit)
 }
 
+#[inline]
 fn emit_unquoted_redacted(
     input: &str,
     value: usize,
@@ -1162,10 +1241,10 @@ fn emit_unquoted_redacted(
     emit: &mut impl FnMut(&str),
 ) -> usize {
     let mut stop = value;
-    if input[value..].starts_with(REDACTED) {
+    let bytes = input.as_bytes();
+    if bytes.get(value) == Some(&b'[') && input[value..].starts_with(REDACTED) {
         stop += REDACTED.len();
     }
-    let bytes = input.as_bytes();
     if kind == SecretKind::Password {
         while stop < bytes.len() && !matches!(bytes[stop], b'\r' | b'\n') {
             stop += 1;

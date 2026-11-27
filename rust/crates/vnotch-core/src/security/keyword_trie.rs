@@ -21,16 +21,34 @@ pub(crate) struct CompactKeywordTrie<const CAP: usize> {
     reversed: bool,
 }
 
+const SYMBOL_INDEX_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = 0u8;
+    loop {
+        lut[i as usize] = match i {
+            b'A'..=b'Z' => i - b'A',
+            b'a'..=b'z' => i - b'a',
+            b'0'..=b'9' => 26 + (i - b'0'),
+            b'_' => 36,
+            b'-' => 37,
+            b'.' => 38,
+            _ => 0xFF,
+        };
+        if i == 255 {
+            break;
+        }
+        i += 1;
+    }
+    lut
+};
+
 #[inline]
 const fn symbol_index(ch: u8) -> Option<usize> {
-    match ch {
-        b'A'..=b'Z' => Some((ch - b'A') as usize),
-        b'a'..=b'z' => Some((ch - b'a') as usize),
-        b'0'..=b'9' => Some(26 + (ch - b'0') as usize),
-        b'_' => Some(36),
-        b'-' => Some(37),
-        b'.' => Some(38),
-        _ => None,
+    let idx = SYMBOL_INDEX_LUT[ch as usize];
+    if idx == 0xFF {
+        None
+    } else {
+        Some(idx as usize)
     }
 }
 
