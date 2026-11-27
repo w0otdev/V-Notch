@@ -589,4 +589,24 @@ mod tests {
         assert_eq!({ snap.process_cpu }, 0.0);
         assert_eq!({ snap.global_cpu }, 0.0);
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn perf_monitor_host_populates_private_bytes_avail_ram_and_alloc_rate() {
+        let mut perf = 0i64;
+        assert_eq!(vn_perf_monitor_create(0, &raw mut perf), VN_OK);
+        let mut inp = VnPerfSampleInputPod {
+            total_allocated_bytes: 1_000_000,
+            ..VnPerfSampleInputPod::default()
+        };
+        let mut snap = VnPerfSnapshotPod::default();
+        assert_eq!(vn_perf_monitor_sample_snapshot(perf, &raw const inp, &raw mut snap), VN_OK);
+        assert!(snap.process_private_bytes > 0);
+        assert!(snap.global_ram_avail_bytes > 0);
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        inp.total_allocated_bytes = 11_000_000;
+        assert_eq!(vn_perf_monitor_sample_snapshot(perf, &raw const inp, &raw mut snap), VN_OK);
+        assert!(snap.alloc_bytes_per_sec > 0.0);
+        assert_eq!(vn_perf_monitor_destroy(perf), VN_OK);
+    }
 }

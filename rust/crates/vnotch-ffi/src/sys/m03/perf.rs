@@ -9,9 +9,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use vnotch_core::VnCoreError;
 use vnotch_core::perf::{
-    DiagnosticLogEntry, HardwareProfile, PERF_PRESET_ECO, PerfHealthLevel, PerfMonitorCore,
-    PerfSampleInput, PerfSnapshot, PerfTimestamp, RuntimeLogInput, classify_hardware_tier,
-    score_gpu_adapter,
+    AllocRateSample, DiagnosticLogEntry, HardwareProfile, PERF_PRESET_ECO, PerfHealthLevel,
+    PerfMonitorCore, PerfSampleInput, PerfSnapshot, PerfTimestamp, RuntimeLogInput,
+    classify_hardware_tier, compute_smoothed_alloc_rate, score_gpu_adapter,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
@@ -28,7 +28,9 @@ use windows_sys::Win32::System::Performance::{
 };
 const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows_sys::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
@@ -623,6 +625,9 @@ struct SystemSamplerState {
     metrics: VnSystemMetricsState,
     last_thread_ticks: i64,
     cached_thread_count: i32,
+    last_allocated_bytes: i64,
+    last_alloc_sample_ticks: i64,
+    smoothed_alloc_bytes_per_sec: f64,
 }
 
 impl PerfMonitorHost {
@@ -646,6 +651,9 @@ impl PerfMonitorHost {
                 metrics: VnSystemMetricsState::default(),
                 last_thread_ticks: 0,
                 cached_thread_count: 0,
+                last_allocated_bytes: 0,
+                last_alloc_sample_ticks: 0,
+                smoothed_alloc_bytes_per_sec: 0.0,
             }),
             gpu_cached,
             gpu_stop,
@@ -678,7 +686,7 @@ impl PerfMonitorHost {
             net_up_bytes_per_sec: input.net_up_bytes_per_sec,
             ..PerfSnapshot::default()
         };
-        self.populate_os_metrics(&mut snap);
+        self.populate_os_metrics(&mut snap, input.total_allocated_bytes);
         let (proc_gpu, glob_gpu) = *self.gpu_cached.0.lock();
         snap.process_gpu_percent = proc_gpu;
         snap.global_gpu_percent = glob_gpu;
@@ -690,7 +698,7 @@ impl PerfMonitorHost {
         snap
     }
 
-    fn populate_os_metrics(&self, snap: &mut PerfSnapshot) {
+    fn populate_os_metrics(&self, snap: &mut PerfSnapshot, total_allocated_bytes: i64) {
         let (now, freq) = query_qpc();
         let mut st = self.metrics_state.lock();
         let st_ref = &mut *st;
@@ -698,9 +706,13 @@ impl PerfMonitorHost {
         snap.process_cpu_percent = sys.process_cpu;
         snap.global_cpu_percent = sys.global_cpu;
         snap.process_working_set_bytes = sys.working_set;
+        snap.process_private_bytes = sample_process_private_bytes();
         snap.global_ram_used_bytes = sys.ram_used;
         snap.global_ram_total_bytes = sys.ram_total;
+        snap.global_ram_avail_bytes = sys.ram_total.saturating_sub(sys.ram_used);
         snap.global_ram_percent = sys.ram_percent;
+        update_alloc_rate(st_ref, total_allocated_bytes, now, freq);
+        snap.alloc_bytes_per_sec = st_ref.smoothed_alloc_bytes_per_sec;
         if let Ok((threads, handles)) = sample_thread_and_handle_counts(
             now,
             &mut st_ref.last_thread_ticks,
@@ -796,4 +808,49 @@ fn spawn_gpu_sampler_thread(
             }
         })
         .unwrap_or_else(|_| thread::spawn(|| {}))
+}
+
+fn sample_process_private_bytes() -> u64 {
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` is a plain C POD struct of integers (`cb` set below).
+    let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    pmc.cb = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap_or(0);
+    // SAFETY: `pmc` has `cb == size_of::<PROCESS_MEMORY_COUNTERS_EX>()` per Win32 `GetProcessMemoryInfo` contract.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut pmc).cast::<PROCESS_MEMORY_COUNTERS>(),
+            pmc.cb,
+        )
+    };
+    if ok != 0 {
+        u64::try_from(pmc.PrivateUsage).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn update_alloc_rate(
+    state: &mut SystemSamplerState,
+    total_allocated_bytes: i64,
+    now_ticks: i64,
+    freq: i64,
+) {
+    if state.last_alloc_sample_ticks == 0 {
+        state.last_alloc_sample_ticks = now_ticks;
+        state.last_allocated_bytes = total_allocated_bytes;
+        return;
+    }
+    let (next_rate, updated) = compute_smoothed_alloc_rate(&AllocRateSample {
+        current_total_alloc: total_allocated_bytes,
+        last_allocated_bytes: state.last_allocated_bytes,
+        now_ticks,
+        last_alloc_sample_ticks: state.last_alloc_sample_ticks,
+        stopwatch_freq: freq,
+        smoothed_alloc_bytes_per_sec: state.smoothed_alloc_bytes_per_sec,
+    });
+    if updated {
+        state.smoothed_alloc_bytes_per_sec = next_rate;
+        state.last_allocated_bytes = total_allocated_bytes;
+        state.last_alloc_sample_ticks = now_ticks;
+    }
 }
