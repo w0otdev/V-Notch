@@ -12,10 +12,11 @@ use vnotch_core::ai_usage::{
     build_claude_bridge_command_utf8, inspect_codex_rpc_line, parse_codex_usage_bytes,
 };
 use vnotch_core::notify::{
-    BgraImageView, NotificationEvalInput, SeenNotificationRing, compute_icon_crop_bounds,
+    BgraImageView, NotificationEvalInput, NotificationEvalScratch, SeenNotificationRing,
+    compute_icon_crop_bounds,
 };
 use vnotch_core::power::{
-    CountdownEngine, RawBtBatteryCandidate, TICKS_PER_SECOND, clean_city, dedup_merge_bt_devices,
+    CountdownEngine, RawBtBatteryCandidate, TICKS_PER_SECOND, clean_city, dedup_merge_bt_indices,
     detect_bluetooth_device_type, parse_forecast_json,
 };
 use vnotch_core::privacy::{ActiveAppItem, ObsLogTailer, merge_active_apps};
@@ -38,9 +39,9 @@ fn bench_bt_pnp_dedup_merge_256(c: &mut Criterion) {
     group.throughput(Throughput::Elements(256));
     group.bench_function("bt_pnp_dedup_merge_256", |b| {
         b.iter(|| {
-            black_box(dedup_merge_bt_devices(
+            black_box(dedup_merge_bt_indices(
                 black_box(&present_ids),
-                black_box(candidates.clone()),
+                black_box(&candidates),
             ))
         });
     });
@@ -130,21 +131,25 @@ fn bench_appnotify_eval_dedup_1k(c: &mut Criterion) {
     group.bench_function("appnotify_eval_dedup_1k", |b| {
         b.iter(|| {
             let mut ring = SeenNotificationRing::new();
+            let mut scratch = NotificationEvalScratch::default();
             let now = 1_700_000_000_000i64;
             let mut accepted = 0u32;
             for (idx, (title, body)) in titles.iter().zip(bodies.iter()).enumerate() {
                 let id_u32 = u32::try_from(idx + 1).unwrap_or(u32::MAX);
                 let offset_ms = i64::try_from(idx).unwrap_or(0);
-                let res = ring.evaluate_and_format(NotificationEvalInput {
-                    notification_id: id_u32,
-                    creation_unix_ms: now,
-                    now_unix_ms: now + offset_ms,
-                    app_id: "com.squirrel.Discord.Discord",
-                    app_name: "Discord",
-                    title,
-                    body,
-                });
-                accepted += u32::from(res.accepted);
+                let res = ring.evaluate_and_format_into(
+                    NotificationEvalInput {
+                        notification_id: id_u32,
+                        creation_unix_ms: now,
+                        now_unix_ms: now + offset_ms,
+                        app_id: "com.squirrel.Discord.Discord",
+                        app_name: "Discord",
+                        title,
+                        body,
+                    },
+                    &mut scratch,
+                );
+                accepted += u32::from(res.is_some());
             }
             black_box(accepted)
         });
@@ -246,7 +251,7 @@ fn bench_countdown_tick_10k(c: &mut Criterion) {
             engine.start(0);
             let mut last_rem = 0i64;
             for step in 1..=10_000i64 {
-                let snap = engine.advance(step * (TICKS_PER_SECOND / 10));
+                let snap = engine.advance_pod(step * (TICKS_PER_SECOND / 10));
                 last_rem = snap.remaining_ticks;
             }
             black_box(last_rem)
