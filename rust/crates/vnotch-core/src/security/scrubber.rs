@@ -7,7 +7,7 @@ use aho_corasick::packed::{Config as PackedConfig, MatchKind as PackedMatchKind,
 use aho_corasick::{AhoCorasick, MatchKind};
 use memchr::memchr3;
 
-use super::keyword_trie::{API_KEY_SUFFIX_TRIE, SESSION_EXACT_TRIE, SESSION_SUFFIX_TRIE};
+use super::keyword_trie::{SESSION_EXACT_TRIE, SESSION_SUFFIX_TRIE};
 
 const REDACTED: &str = "[REDACTED]";
 const KEY_LOOKBACK_LIMIT: usize = 128;
@@ -97,6 +97,16 @@ const ASCII_TOKEN_BOUNDARY: [bool; 256] = {
     t
 };
 
+const ASCII_TOKEN_FAST_STOP: [bool; 256] = {
+    let mut t = ASCII_TOKEN_BOUNDARY;
+    let mut i = 0x80usize;
+    while i < 256 {
+        t[i] = true;
+        i += 1;
+    }
+    t
+};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SecretKind {
     Token,
@@ -119,28 +129,39 @@ struct DelimAcCursors<'a> {
     ac_scanned_to: usize,
 }
 
-const AC_FIRST_BYTE: [bool; 256] = {
-    let mut t = [false; 256];
-    t[b'B' as usize] = true;
-    t[b'b' as usize] = true;
-    t[b'-' as usize] = true;
-    t[b's' as usize] = true;
-    t[b'r' as usize] = true;
-    t[b'g' as usize] = true;
-    t[b'A' as usize] = true;
-    t[b'o' as usize] = true;
+const DELIM_OR_AC_FIRST: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'=' as usize] = 1;
+    t[b':' as usize] = 1;
+    t[b'.' as usize] = 1;
+    t[b'B' as usize] = 2;
+    t[b'b' as usize] = 2;
+    t[b'-' as usize] = 2;
+    t[b's' as usize] = 2;
+    t[b'r' as usize] = 2;
+    t[b'g' as usize] = 2;
+    t[b'A' as usize] = 2;
+    t[b'o' as usize] = 2;
     t
 };
 
 #[inline]
-fn find_delim_near(bytes: &[u8], index: usize) -> Option<usize> {
+fn find_delim_near(bytes: &[u8], index: usize) -> (Option<usize>, bool) {
     let near_end = (index + 32).min(bytes.len());
+    let mut saw_ac_first = false;
     for (off, &b) in bytes[index..near_end].iter().enumerate() {
-        if matches!(b, b'=' | b':' | b'.') {
-            return Some(index + off);
+        let kind = DELIM_OR_AC_FIRST[b as usize];
+        if kind == 1 {
+            return (Some(index + off), saw_ac_first);
+        }
+        if kind == 2 {
+            saw_ac_first = true;
         }
     }
-    memchr3(b'=', b':', b'.', &bytes[near_end..]).map(|o| near_end + o)
+    (
+        memchr3(b'=', b':', b'.', &bytes[near_end..]).map(|o| near_end + o),
+        true,
+    )
 }
 
 #[inline]
@@ -150,7 +171,7 @@ fn has_ac_pair_prefix(slice: &[u8]) -> bool {
     }
     for i in 0..slice.len() - 2 {
         let b0 = slice[i];
-        if AC_FIRST_BYTE[b0 as usize]
+        if DELIM_OR_AC_FIRST[b0 as usize] == 2
             && matches!(
                 (b0, slice[i + 1]),
                 (b'B' | b'b', b'E' | b'e' | b'A' | b'a')
@@ -169,19 +190,28 @@ fn has_ac_pair_prefix(slice: &[u8]) -> bool {
 
 impl<'a> DelimAcCursors<'a> {
     fn new(bytes: &'a [u8], from: usize) -> Self {
+        let (next_delim, saw_ac) = find_delim_near(bytes, from);
+        let ac_scanned_to = match next_delim {
+            Some(pos) if !saw_ac => pos,
+            _ => from,
+        };
         Self {
             ac: ac_prefilter(),
             bytes,
-            next_delim: find_delim_near(bytes, from),
+            next_delim,
             next_ac: None,
-            ac_scanned_to: from,
+            ac_scanned_to,
         }
     }
 
     #[inline]
     fn next_trigger(&mut self, index: usize) -> Option<usize> {
         if matches!(self.next_delim, Some(pos) if pos < index) {
-            self.next_delim = find_delim_near(self.bytes, index);
+            let (delim, saw_ac) = find_delim_near(self.bytes, index);
+            self.next_delim = delim;
+            if !saw_ac && let Some(pos) = delim {
+                self.ac_scanned_to = self.ac_scanned_to.max(pos);
+            }
         }
         if matches!(self.next_ac, Some(pos) if pos < index) {
             self.next_ac = None;
@@ -627,13 +657,18 @@ fn is_password_field(key: &[u8], complete_name: bool) -> bool {
 
 #[inline]
 fn is_api_key_field(key: &[u8]) -> bool {
-    let Some(&last) = key.last() else {
-        return false;
-    };
-    if !matches!(last, b'y' | b'Y') {
+    let len = key.len();
+    if len < 6 || !key[len - 3..].eq_ignore_ascii_case(b"key") {
         return false;
     }
-    API_KEY_SUFFIX_TRIE.matches_suffix(key, |_| true)
+    let mut prefix = &key[..len - 3];
+    if matches!(prefix.last(), Some(b'_' | b'-')) {
+        prefix = &prefix[..prefix.len() - 1];
+    }
+    (prefix.len() >= 3 && prefix[prefix.len() - 3..].eq_ignore_ascii_case(b"api"))
+        || (prefix.len() >= 6 && prefix[prefix.len() - 6..].eq_ignore_ascii_case(b"secret"))
+        || (prefix.len() >= 6 && prefix[prefix.len() - 6..].eq_ignore_ascii_case(b"access"))
+        || (prefix.len() >= 7 && prefix[prefix.len() - 7..].eq_ignore_ascii_case(b"private"))
 }
 
 #[inline]
@@ -726,13 +761,11 @@ fn scan_back_field_chars(input: &str, end: usize, min_pos: usize, limit: usize) 
     let mut utf16_len = 0usize;
     while start > min_pos && utf16_len < limit {
         let prev_b = bytes[start - 1];
-        if prev_b < 0x80 {
-            if !ASCII_FIELD_BYTE[prev_b as usize] {
-                break;
-            }
+        if ASCII_FIELD_BYTE[prev_b as usize] {
             start -= 1;
             utf16_len += 1;
-        } else if let Some((prev_pos, ch)) = prev_char(input, start)
+        } else if prev_b >= 0x80
+            && let Some((prev_pos, ch)) = prev_char(input, start)
             && prev_pos >= min_pos
             && is_field_char(ch)
         {
@@ -742,9 +775,70 @@ fn scan_back_field_chars(input: &str, end: usize, min_pos: usize, limit: usize) 
             break;
         }
     }
-    let has_more =
-        start > min_pos && prev_char(input, start).is_some_and(|(_, ch)| is_field_char(ch));
+    let has_more = utf16_len >= limit
+        && start > min_pos
+        && prev_char(input, start).is_some_and(|(_, ch)| is_field_char(ch));
     (start, has_more)
+}
+
+#[inline]
+fn classify_sensitive_field(
+    bytes: &[u8],
+    key_bytes: &[u8],
+    bounds: &FieldKeyBounds,
+) -> Option<bool> {
+    let password = is_password_field(key_bytes, bounds.complete_name);
+    let query = bounds.start > 0 && matches!(bytes[bounds.start - 1], b'?' | b'&');
+    if password
+        || is_api_key_field(key_bytes)
+        || is_session_field(key_bytes, bounds.complete_name)
+        || (query && bounds.complete_name && key_bytes.eq_ignore_ascii_case(b"key"))
+    {
+        Some(password)
+    } else {
+        None
+    }
+}
+
+#[cold]
+fn try_read_escaped_json_field(
+    input: &str,
+    delimiter: usize,
+    mut bounds: FieldKeyBounds,
+) -> Option<SecretSpan> {
+    let mut decoded = [0u8; 128];
+    let raw_key = &input[bounds.start..bounds.end];
+    let (dec_len, complete) = try_decode_field_name(raw_key, &mut decoded)?;
+    bounds.complete_name = complete;
+    let password = classify_sensitive_field(input.as_bytes(), &decoded[..dec_len], &bounds)?;
+    Some(build_field_span(input, delimiter, &bounds, password))
+}
+
+#[inline]
+fn build_field_span(
+    input: &str,
+    delimiter: usize,
+    bounds: &FieldKeyBounds,
+    password: bool,
+) -> SecretSpan {
+    let bytes = input.as_bytes();
+    let value_start = skip_horizontal_space(input, delimiter + 1);
+    let is_json = bounds.quote == Some(b'"')
+        && bytes[delimiter] == b':'
+        && bounds.start > 0
+        && bytes[bounds.start - 1] == b'"';
+    let kind = if is_json {
+        SecretKind::JsonValue
+    } else if password {
+        SecretKind::Password
+    } else {
+        SecretKind::Token
+    };
+    SecretSpan {
+        value_start,
+        kind,
+        value_end: None,
+    }
 }
 
 #[inline]
@@ -755,59 +849,22 @@ fn try_read_field(input: &str, delimiter: usize, cursor: usize) -> Option<Secret
         return None;
     }
     let mut bounds = read_field_key_bounds(input, delimiter, cursor)?;
-    let mut decoded = [0u8; 128];
-    let key_bytes = resolve_key_slice(input, &mut bounds, &mut decoded)?;
-
-    let password = is_password_field(key_bytes, bounds.complete_name);
-    let query = bounds.start > 0 && matches!(bytes[bounds.start - 1], b'?' | b'&');
-    if !(password
-        || is_api_key_field(key_bytes)
-        || is_session_field(key_bytes, bounds.complete_name)
-        || (query && bounds.complete_name && key_bytes.eq_ignore_ascii_case(b"key")))
-    {
-        return None;
+    let raw_bytes = &bytes[bounds.start..bounds.end];
+    if bounds.quote == Some(b'"') && raw_bytes.contains(&b'\\') {
+        return try_read_escaped_json_field(input, delimiter, bounds);
     }
-
-    let value_start = skip_horizontal_space(input, delimiter + 1);
-    let is_json = bounds.quote == Some(b'"')
-        && delim == b':'
-        && bounds.start > 0
-        && bytes[bounds.start - 1] == b'"';
-    let kind = if is_json {
-        SecretKind::JsonValue
-    } else if password {
-        SecretKind::Password
+    let key_bytes = if raw_bytes.len() <= KEY_LOOKBACK_LIMIT {
+        raw_bytes
     } else {
-        SecretKind::Token
+        let (clamped_start, has_more) =
+            scan_back_field_chars(input, bounds.end, bounds.start, KEY_LOOKBACK_LIMIT);
+        if has_more {
+            bounds.complete_name = false;
+        }
+        &bytes[clamped_start..bounds.end]
     };
-    Some(SecretSpan {
-        value_start,
-        kind,
-        value_end: None,
-    })
-}
-
-#[inline]
-fn resolve_key_slice<'a>(
-    input: &'a str,
-    bounds: &mut FieldKeyBounds,
-    decoded: &'a mut [u8; 128],
-) -> Option<&'a [u8]> {
-    let raw_key = &input[bounds.start..bounds.end];
-    if bounds.quote == Some(b'"') && raw_key.contains('\\') {
-        let (dec_len, complete) = try_decode_field_name(raw_key, decoded)?;
-        bounds.complete_name = complete;
-        return Some(&decoded[..dec_len]);
-    }
-    if raw_key.len() <= KEY_LOOKBACK_LIMIT {
-        return Some(raw_key.as_bytes());
-    }
-    let (clamped_start, has_more) =
-        scan_back_field_chars(input, bounds.end, bounds.start, KEY_LOOKBACK_LIMIT);
-    if has_more {
-        bounds.complete_name = false;
-    }
-    Some(&input.as_bytes()[clamped_start..bounds.end])
+    let password = classify_sensitive_field(bytes, key_bytes, &bounds)?;
+    Some(build_field_span(input, delimiter, &bounds, password))
 }
 
 fn is_authorization_header(input: &str, index: usize) -> bool {
@@ -1139,12 +1196,14 @@ fn scan_to_token_boundary(input: &str, mut pos: usize) -> usize {
     let bytes = input.as_bytes();
     while pos < bytes.len() {
         let b = bytes[pos];
-        if b < 0x80 {
-            if ASCII_TOKEN_BOUNDARY[b as usize] {
-                break;
-            }
+        if !ASCII_TOKEN_FAST_STOP[b as usize] {
             pos += 1;
-        } else if let Some((ch, next)) = next_char(input, pos)
+            continue;
+        }
+        if b < 0x80 {
+            break;
+        }
+        if let Some((ch, next)) = next_char(input, pos)
             && !is_token_boundary(ch)
         {
             pos = next;

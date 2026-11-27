@@ -197,21 +197,3 @@ pub(crate) static SESSION_SUFFIX_TRIE: CompactKeywordTrie<160> = CompactKeywordT
     ],
     true,
 );
-
-pub(crate) static API_KEY_SUFFIX_TRIE: CompactKeywordTrie<96> = CompactKeywordTrie::build(
-    &[
-        b"apikey",
-        b"api_key",
-        b"api-key",
-        b"privatekey",
-        b"private_key",
-        b"private-key",
-        b"secretkey",
-        b"secret_key",
-        b"secret-key",
-        b"accesskey",
-        b"access_key",
-        b"access-key",
-    ],
-    true,
-);
