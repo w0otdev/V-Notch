@@ -354,32 +354,57 @@ fn compute_synonym_mask(query_word: &str, q_len: usize) -> u16 {
     mask
 }
 
+struct BatchEvalState<'a, 'q> {
+    exact_ctx: QueryContext<'q>,
+    fuzzy_ctx: QueryContext<'q>,
+    scratch: Vec<&'a str>,
+    exact_matches: Vec<SearchMatchResult>,
+    fuzzy_matches: Vec<SearchMatchResult>,
+}
+
 fn run_exact_then_fuzzy(
     arena: &str,
     rows: &[SearchRowSpan],
     norm_query: &str,
     words: &[PreparedQueryWord<'_>],
 ) -> Vec<SearchMatchResult> {
-    let mut scratch = Vec::with_capacity(32);
     let exact_ctx = QueryContext {
         norm_query,
         words,
         allow_fuzzy: false,
     };
-    let mut matches = run_batch_pass(arena, rows, &exact_ctx, &mut scratch);
-    if matches.is_empty() {
-        let fuzzy_ctx = QueryContext {
+    let mut st = BatchEvalState {
+        exact_ctx,
+        fuzzy_ctx: QueryContext {
             allow_fuzzy: true,
             ..exact_ctx
-        };
-        matches = run_batch_pass(arena, rows, &fuzzy_ctx, &mut scratch);
+        },
+        scratch: Vec::with_capacity(64),
+        exact_matches: Vec::with_capacity(rows.len().min(MAX_BATCH_MATCHES)),
+        fuzzy_matches: Vec::with_capacity(32),
+    };
+    for (idx, span) in rows.iter().enumerate() {
+        eval_single_row(idx, span_row(arena, span), &mut st);
     }
+    let mut matches = if st.exact_matches.is_empty() {
+        st.fuzzy_matches
+    } else {
+        st.exact_matches
+    };
     matches.sort_unstable_by(|a, b| {
         b.score
             .cmp(&a.score)
             .then_with(|| a.row_index.cmp(&b.row_index))
     });
     matches
+}
+
+fn span_row<'a>(arena: &'a str, span: &SearchRowSpan) -> NormalizedRow<'a> {
+    NormalizedRow {
+        title: slice_arena(arena, span.title_offset, span.title_len),
+        content: slice_arena(arena, span.content_offset, span.content_len),
+        combined: slice_arena(arena, span.combined_offset, span.combined_len),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -400,28 +425,57 @@ struct QueryContext<'a> {
     allow_fuzzy: bool,
 }
 
-fn run_batch_pass<'a>(
-    arena: &'a str,
-    rows: &[SearchRowSpan],
-    q_ctx: &QueryContext<'_>,
-    scratch: &mut Vec<&'a str>,
-) -> Vec<SearchMatchResult> {
-    let mut matches = Vec::with_capacity(rows.len().min(MAX_BATCH_MATCHES));
-    for (idx, span) in rows.iter().enumerate() {
-        let row = NormalizedRow {
-            title: slice_arena(arena, span.title_offset, span.title_len),
-            content: slice_arena(arena, span.content_offset, span.content_len),
-            combined: slice_arena(arena, span.combined_offset, span.combined_len),
-        };
-        let score = score_row_with_query_words(row, q_ctx, scratch);
-        if score > 0 && matches.len() < MAX_BATCH_MATCHES {
-            matches.push(SearchMatchResult {
-                row_index: idx,
-                score,
-            });
+fn eval_single_row<'a>(idx: usize, row: NormalizedRow<'a>, st: &mut BatchEvalState<'a, '_>) {
+    st.scratch.clear();
+    let t_end = push_split_spaces(row.title, &mut st.scratch);
+    let c_end = push_split_spaces(row.content, &mut st.scratch);
+    let direct_exact = compute_direct_score(
+        (row.title, &st.scratch[..t_end]),
+        (row.content, &st.scratch[t_end..c_end]),
+        &st.exact_ctx,
+    );
+    let m_end = if !row.combined.is_empty() && direct_exact < 9500 {
+        push_split_spaces(row.combined, &mut st.scratch)
+    } else {
+        c_end
+    };
+    let exact_score = combine_with_combined(
+        direct_exact,
+        row.combined,
+        &st.scratch[c_end..m_end],
+        &st.exact_ctx,
+    );
+    if exact_score > 0 {
+        push_match(&mut st.exact_matches, idx, exact_score);
+        return;
+    }
+    if st.exact_matches.is_empty() && st.fuzzy_matches.len() < MAX_BATCH_MATCHES {
+        let fuzzy_score = score_split_row(row, &st.scratch, (t_end, c_end, m_end), &st.fuzzy_ctx);
+        if fuzzy_score > 0 {
+            push_match(&mut st.fuzzy_matches, idx, fuzzy_score);
         }
     }
-    matches
+}
+
+fn score_split_row(
+    row: NormalizedRow<'_>,
+    scratch: &[&str],
+    bounds: (usize, usize, usize),
+    ctx: &QueryContext<'_>,
+) -> i32 {
+    let (t_end, c_end, m_end) = bounds;
+    let direct = compute_direct_score(
+        (row.title, &scratch[..t_end]),
+        (row.content, &scratch[t_end..c_end]),
+        ctx,
+    );
+    combine_with_combined(direct, row.combined, &scratch[c_end..m_end], ctx)
+}
+
+fn push_match(out: &mut Vec<SearchMatchResult>, row_index: usize, score: i32) {
+    if out.len() < MAX_BATCH_MATCHES {
+        out.push(SearchMatchResult { row_index, score });
+    }
 }
 
 fn slice_arena(arena: &str, offset: usize, len: usize) -> &str {
@@ -434,36 +488,63 @@ fn slice_arena(arena: &str, offset: usize, len: usize) -> &str {
     arena.get(offset..end).unwrap_or("")
 }
 
+fn compute_direct_score(
+    title: (&str, &[&str]),
+    content: (&str, &[&str]),
+    q_ctx: &QueryContext<'_>,
+) -> i32 {
+    let title_score = if title.1.is_empty() {
+        0
+    } else {
+        score_word_slice(title.0, title.1, q_ctx)
+    };
+    let content_score = if content.1.is_empty() {
+        0
+    } else {
+        score_word_slice(content.0, content.1, q_ctx)
+    };
+    if title_score > 0 || content_score > 0 {
+        title_score * 16 + content_score * 10 + 1
+    } else {
+        0
+    }
+}
+
+fn combine_with_combined(
+    direct: i32,
+    combined_str: &str,
+    combined_words: &[&str],
+    q_ctx: &QueryContext<'_>,
+) -> i32 {
+    if combined_words.is_empty() || direct >= 9500 {
+        return direct;
+    }
+    let no_fuzzy = QueryContext {
+        allow_fuzzy: false,
+        ..*q_ctx
+    };
+    let combined_score = score_word_slice(combined_str, combined_words, &no_fuzzy);
+    direct.max(combined_score * 10)
+}
+
 fn score_row_with_query_words<'a>(
     row: NormalizedRow<'a>,
     q_ctx: &QueryContext<'_>,
     scratch: &mut Vec<&'a str>,
 ) -> i32 {
-    let title_score = if row.title.is_empty() {
-        0
-    } else {
-        score_with_query_words(row.title, q_ctx, scratch)
-    };
-    let content_score = if row.content.is_empty() {
-        0
-    } else {
-        score_with_query_words(row.content, q_ctx, scratch)
-    };
-    let direct = if title_score > 0 || content_score > 0 {
-        title_score * 16 + content_score * 10 + 1
-    } else {
-        0
-    };
-    let combined_score = if row.combined.is_empty() || direct >= 9500 {
-        0
-    } else {
-        let no_fuzzy = QueryContext {
-            allow_fuzzy: false,
-            ..*q_ctx
-        };
-        score_with_query_words(row.combined, &no_fuzzy, scratch)
-    };
-    direct.max(combined_score * 10)
+    scratch.clear();
+    let t_end = push_split_spaces(row.title, scratch);
+    let c_end = push_split_spaces(row.content, scratch);
+    let direct = compute_direct_score(
+        (row.title, &scratch[..t_end]),
+        (row.content, &scratch[t_end..c_end]),
+        q_ctx,
+    );
+    if row.combined.is_empty() || direct >= 9500 {
+        return direct;
+    }
+    let m_end = push_split_spaces(row.combined, scratch);
+    combine_with_combined(direct, row.combined, &scratch[c_end..m_end], q_ctx)
 }
 
 fn score_with_query_words<'a>(
@@ -471,44 +552,62 @@ fn score_with_query_words<'a>(
     q_ctx: &QueryContext<'_>,
     source_words: &mut Vec<&'a str>,
 ) -> i32 {
-    split_spaces(norm_source, source_words, false);
+    source_words.clear();
+    push_split_spaces(norm_source, source_words);
     if source_words.is_empty() {
         return 0;
     }
     score_word_slice(norm_source, source_words, q_ctx)
 }
 
+fn push_split_spaces<'a>(text: &'a str, out: &mut Vec<&'a str>) -> usize {
+    if text.is_empty() {
+        return out.len();
+    }
+    let base = out.len();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b' ' {
+            if idx > start && (out.len() - base) < MAX_WORDS {
+                out.push(&text[start..idx]);
+            }
+            start = idx + 1;
+        }
+    }
+    if bytes.len() > start && (out.len() - base) < MAX_WORDS {
+        out.push(&text[start..]);
+    }
+    out.len()
+}
+
 fn score_word_slice(norm_source: &str, source_words: &[&str], q_ctx: &QueryContext<'_>) -> i32 {
-    let mut weakest = 1000;
-    let mut total_score = 0;
-    let mut exact_matches = 0;
-    let mut fuzzy_matches = 0;
-    for &qw in q_ctx.words {
-        let (word_score, is_fuzzy) = word_match_score(source_words, qw, q_ctx.allow_fuzzy);
+    if q_ctx.words.len() == 1 {
+        let (word_score, _) = word_match_score(source_words, q_ctx.words[0], q_ctx.allow_fuzzy);
         if word_score == 0 {
             return 0;
         }
-        if is_fuzzy {
-            fuzzy_matches += 1;
-            if fuzzy_matches > 1 {
-                return 0;
-            }
+        let exact_bonus = if word_score >= 450 { 60 } else { 0 };
+        return word_score + (word_score / 2) + exact_bonus;
+    }
+    let (mut weakest, mut total_score, mut exact_matches, mut fuzzy_matches) = (1000, 0, 0, 0);
+    for &qw in q_ctx.words {
+        let (word_score, is_fuzzy) = word_match_score(source_words, qw, q_ctx.allow_fuzzy);
+        if word_score == 0 || (is_fuzzy && fuzzy_matches >= 1) {
+            return 0;
         }
-        if word_score >= 450 {
-            exact_matches += 1;
-        }
+        fuzzy_matches += i32::from(is_fuzzy);
+        exact_matches += i32::from(word_score >= 450);
         weakest = weakest.min(word_score);
         total_score += word_score;
     }
     let q_count = i32::try_from(q_ctx.words.len()).unwrap_or(i32::MAX);
-    let avg_score = total_score / q_count;
-    let phrase_bonus = if q_ctx.words.len() > 1 && norm_source.contains(q_ctx.norm_query) {
+    let phrase_bonus = if norm_source.contains(q_ctx.norm_query) {
         95
     } else {
         0
     };
-    let exact_bonus = (60 * exact_matches) / q_count;
-    weakest + (avg_score / 2) + exact_bonus + phrase_bonus
+    weakest + ((total_score / q_count) / 2) + ((60 * exact_matches) / q_count) + phrase_bonus
 }
 
 fn split_spaces<'a>(text: &'a str, out: &mut Vec<&'a str>, deduplicate: bool) {
@@ -550,10 +649,19 @@ fn word_match_score(
 
 fn word_contains_fast(haystack: &str, needle: &str) -> bool {
     if needle.is_ascii() {
-        haystack
-            .as_bytes()
-            .windows(needle.len())
-            .any(|w| w == needle.as_bytes())
+        let nb = needle.as_bytes();
+        let hb = haystack.as_bytes();
+        if hb.len() < nb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let limit = hb.len() - nb.len() + 1;
+        for (i, &b) in hb[..limit].iter().enumerate() {
+            if b == first && hb[i..i + nb.len()] == *nb {
+                return true;
+            }
+        }
+        false
     } else {
         haystack.contains(needle)
     }
@@ -618,7 +726,110 @@ fn fuzzy_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> (i32, b
 }
 
 fn is_edit_distance_one(a: &str, b: &str) -> bool {
-    levenshtein_distance(a, b) == 1 || is_single_transposition(a, b)
+    let (a_len, b_len) = (char_len(a), char_len(b));
+    if a_len > MAX_LEVENSHTEIN_WORD_LEN
+        || b_len > MAX_LEVENSHTEIN_WORD_LEN
+        || a_len.abs_diff(b_len) > 1
+    {
+        return false;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return is_edit_distance_one_bytes(a.as_bytes(), b.as_bytes());
+    }
+    if a_len == b_len {
+        return is_sub_or_transpose_chars(a, b);
+    }
+    if a_len < b_len {
+        is_single_insert_chars(a, b)
+    } else {
+        is_single_insert_chars(b, a)
+    }
+}
+
+fn is_edit_distance_one_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() == b.len() {
+        let mut diff = 0usize;
+        let (mut i0, mut i1) = (0usize, 0usize);
+        for (idx, (&ba, &bb)) in a.iter().zip(b.iter()).enumerate() {
+            if ba != bb {
+                if diff == 0 {
+                    i0 = idx;
+                } else if diff == 1 {
+                    i1 = idx;
+                } else {
+                    return false;
+                }
+                diff += 1;
+            }
+        }
+        return diff == 1 || (diff == 2 && i1 == i0 + 1 && a[i0] == b[i1] && a[i1] == b[i0]);
+    }
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    let (mut si, mut li, mut skipped) = (0usize, 0usize, false);
+    while si < short.len() {
+        if short[si] == long[li] {
+            si += 1;
+            li += 1;
+        } else if !skipped {
+            skipped = true;
+            li += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_sub_or_transpose_chars(a: &str, b: &str) -> bool {
+    let mut diffs = [0usize; 2];
+    let mut diff_count = 0usize;
+    let mut a_pair = ('\0', '\0');
+    let mut b_pair = ('\0', '\0');
+    for (idx, (ca, cb)) in a.chars().zip(b.chars()).enumerate() {
+        if ca != cb {
+            if diff_count >= 2 {
+                return false;
+            }
+            diffs[diff_count] = idx;
+            if diff_count == 0 {
+                a_pair.0 = ca;
+                b_pair.0 = cb;
+            } else {
+                a_pair.1 = ca;
+                b_pair.1 = cb;
+            }
+            diff_count += 1;
+        }
+    }
+    diff_count == 1
+        || (diff_count == 2
+            && diffs[1] == diffs[0] + 1
+            && a_pair.0 == b_pair.1
+            && a_pair.1 == b_pair.0)
+}
+
+fn is_single_insert_chars(short: &str, long: &str) -> bool {
+    let mut li = long.chars();
+    let mut skipped = false;
+    for cs in short.chars() {
+        let Some(mut cl) = li.next() else {
+            return false;
+        };
+        if cs != cl {
+            if skipped {
+                return false;
+            }
+            skipped = true;
+            let Some(next_cl) = li.next() else {
+                return false;
+            };
+            cl = next_cl;
+            if cs != cl {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn char_len(s: &str) -> usize {
@@ -654,61 +865,6 @@ const fn is_unsegmented_script_char(ch: char) -> bool {
 
 fn all_unsegmented_script(word: &str) -> bool {
     !word.is_empty() && word.chars().all(is_unsegmented_script_char)
-}
-
-fn is_single_transposition(a: &str, b: &str) -> bool {
-    let (a_len, b_len) = (char_len(a), char_len(b));
-    if a_len != b_len || a_len > MAX_LEVENSHTEIN_WORD_LEN {
-        return false;
-    }
-    let mut diffs = [0usize; 2];
-    let mut diff_count = 0usize;
-    let mut a_pair = ('\0', '\0');
-    let mut b_pair = ('\0', '\0');
-    for (idx, (ca, cb)) in a.chars().zip(b.chars()).enumerate() {
-        if ca != cb {
-            if diff_count >= 2 {
-                return false;
-            }
-            diffs[diff_count] = idx;
-            if diff_count == 0 {
-                a_pair.0 = ca;
-                b_pair.0 = cb;
-            } else {
-                a_pair.1 = ca;
-                b_pair.1 = cb;
-            }
-            diff_count += 1;
-        }
-    }
-    diff_count == 2 && diffs[1] == diffs[0] + 1 && a_pair.0 == b_pair.1 && a_pair.1 == b_pair.0
-}
-
-fn levenshtein_distance(source: &str, target: &str) -> usize {
-    let (s_len, t_len) = (char_len(source), char_len(target));
-    if s_len == 0 {
-        return t_len;
-    }
-    if t_len == 0 {
-        return s_len;
-    }
-    if s_len > MAX_LEVENSHTEIN_WORD_LEN || t_len > MAX_LEVENSHTEIN_WORD_LEN {
-        return 99;
-    }
-    let mut prev = [0usize; 64];
-    let mut curr = [0usize; 64];
-    for (col, slot) in prev.iter_mut().enumerate().take(t_len + 1) {
-        *slot = col;
-    }
-    for (row, sc) in source.chars().enumerate() {
-        curr[0] = row + 1;
-        for (col, tc) in target.chars().enumerate() {
-            let cost = usize::from(sc != tc);
-            curr[col + 1] = (curr[col] + 1).min(prev[col + 1] + 1).min(prev[col] + cost);
-        }
-        prev[..=t_len].copy_from_slice(&curr[..=t_len]);
-    }
-    prev[t_len]
 }
 
 fn matches_acronym_initials(source_words: &[&str], qw: PreparedQueryWord<'_>) -> bool {
