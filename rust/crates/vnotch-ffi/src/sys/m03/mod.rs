@@ -1,0 +1,16 @@
+//! M03 OS integration modules (`SettingsStore`, `PerfMonitor`, `Updater`, DPAPI, DXGI, PDH, NLS, Authenticode).
+
+pub mod perf;
+pub mod updater;
+pub mod win32;
+
+pub use perf::{
+    PdhGpuSampler, PerfMonitorHost, VnSystemMetricsSnapshot, VnSystemMetricsState,
+    find_best_gpu_adapter, legacy_pdh_reset, legacy_pdh_sample, recommend_hardware_tier,
+    sample_global_memory, sample_system_metrics, sample_thread_and_handle_counts,
+};
+pub use updater::{DownloadVerifyRequest, UpdateCheckRequest, UpdaterEvent, UpdaterHost};
+pub use win32::{
+    Win32AuthenticodeVerifier, Win32Clock, Win32CrossProcessLock, Win32FileReplacer,
+    Win32SecretProtector, Win32UnicodeNormalizer, to_wide_null, win_verify_trust_file,
+};
