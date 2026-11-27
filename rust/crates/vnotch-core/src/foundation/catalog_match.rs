@@ -305,6 +305,45 @@ fn normalize_loose_ascii_into(value: &str, out: &mut String) {
     }
 }
 
+#[inline]
+pub(crate) fn normalize_loose_ascii_bytes(value: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(value.len());
+    let mut last_was_space = false;
+    for &b in value {
+        if b.is_ascii_alphanumeric() {
+            out.push(b.to_ascii_lowercase());
+            last_was_space = false;
+        } else if !last_was_space {
+            out.push(b' ');
+            last_was_space = true;
+        }
+    }
+    if out.last() == Some(&b' ') {
+        out.pop();
+    }
+}
+
+#[inline]
+pub(crate) fn spotify_match_normalized_bytes(
+    cand: &[u8],
+    exp: &[u8],
+    exact: i32,
+    contains: i32,
+) -> i32 {
+    if cand.is_empty() || exp.is_empty() {
+        return 0;
+    }
+    if cand == exp {
+        return exact;
+    }
+    if cand.len() >= exp.len() && cand.windows(exp.len()).any(|w| w == exp) {
+        contains
+    } else {
+        0
+    }
+}
+
 /// Normalizes track or artist text for NetEase/QQ/Kugou lyrics matching (`vn_lyrics_normalize_for_matching`).
 #[must_use]
 pub fn lyrics_normalize_for_matching(value: &str) -> String {

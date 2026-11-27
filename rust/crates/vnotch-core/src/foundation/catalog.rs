@@ -10,9 +10,9 @@ use serde_json::Value;
 use crate::VnCoreError;
 use crate::foundation::catalog_match::{
     FormatSpotifyArtistsInput, NetEaseScoreInput, media_metadata_format_spotify_artists,
-    normalize_for_loose_match, normalize_for_loose_match_into, score_netease_candidate,
-    spotify_calculate_duration_score_delta, spotify_extract_track_id,
-    spotify_match_normalized_score,
+    normalize_for_loose_match, normalize_for_loose_match_into, normalize_loose_ascii_bytes,
+    score_netease_candidate, spotify_calculate_duration_score_delta, spotify_extract_track_id,
+    spotify_match_normalized_bytes, spotify_match_normalized_score,
 };
 
 /// Maximum JSON/HTML payload accepted by catalog selectors (`2 MiB`).
@@ -279,6 +279,7 @@ fn select_spotify_generic_stream(
         },
         api_code: 0,
         scratch_norm: String::with_capacity(128),
+        scratch_bytes: Vec::with_capacity(128),
     };
     let mut de = serde_json::Deserializer::from_str(text);
     SpotifyGenericSeed {
@@ -302,6 +303,7 @@ struct SpotifyStreamState<'a> {
     acc: RelaxedAccumulator<'a>,
     api_code: i32,
     scratch_norm: String,
+    scratch_bytes: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -376,19 +378,32 @@ impl<'de> TrackFieldAcc<'de> {
     }
 
     #[inline]
-    fn score_into(self, acc: &mut RelaxedAccumulator<'_>, scratch: &mut String) {
+    fn score_into(
+        self,
+        acc: &mut RelaxedAccumulator<'_>,
+        scratch: &mut String,
+        scratch_bytes: &mut Vec<u8>,
+    ) {
         let Some(candidate_src) = self.track_id_src else {
             return;
         };
         let title_str = self.title.as_deref().unwrap_or("");
-        normalize_for_loose_match_into(title_str, scratch);
-        let title_score = spotify_match_normalized_score(scratch, acc.expected_title, 100, 72);
+        let title_score = match_loose_fast(
+            title_str,
+            acc.expected_title,
+            (100, 72),
+            (scratch, scratch_bytes),
+        );
         if title_score < 72 {
             return;
         }
         let art_str = self.artist.as_deref().unwrap_or("");
-        normalize_for_loose_match_into(art_str, scratch);
-        let mut s = spotify_match_normalized_score(scratch, acc.expected_artist, 35, 22);
+        let mut s = match_loose_fast(
+            art_str,
+            acc.expected_artist,
+            (35, 22),
+            (scratch, scratch_bytes),
+        );
         if self.duration_ticks > 0 && acc.target_ms > 0 && acc.target_ms <= i64::MAX / 10_000 {
             s +=
                 spotify_calculate_duration_score_delta(self.duration_ticks, acc.target_ms * 10_000);
@@ -399,6 +414,24 @@ impl<'de> TrackFieldAcc<'de> {
             let (start, end) = self.track_id_span;
             candidate_src[start..end].clone_into(&mut acc.best_text);
         }
+    }
+}
+
+#[inline]
+fn match_loose_fast(
+    cand: &str,
+    expected: &str,
+    scores: (i32, i32),
+    scratch: (&mut String, &mut Vec<u8>),
+) -> i32 {
+    let (exact, contains) = scores;
+    let (scratch_str, scratch_bytes) = scratch;
+    if cand.is_ascii() && expected.is_ascii() {
+        normalize_loose_ascii_bytes(cand.as_bytes(), scratch_bytes);
+        spotify_match_normalized_bytes(scratch_bytes, expected.as_bytes(), exact, contains)
+    } else {
+        normalize_for_loose_match_into(cand, scratch_str);
+        spotify_match_normalized_score(scratch_str, expected, exact, contains)
     }
 }
 
@@ -430,27 +463,26 @@ enum SpotifyKeyMatch {
 
 #[inline]
 fn classify_spotify_key(key: &str, depth: usize) -> SpotifyKeyMatch {
-    match key.len() {
-        2..=8 => classify_spotify_key_short(key, depth),
-        9..=16 => classify_spotify_key_long(key),
-        _ => SpotifyKeyMatch::Other,
-    }
-}
-
-#[inline]
-fn classify_spotify_key_short(key: &str, depth: usize) -> SpotifyKeyMatch {
     match key {
-        "id" => SpotifyKeyMatch::Id(key_rank(10, true)),
         "uri" => SpotifyKeyMatch::Id(key_rank(2, true)),
-        "url" => SpotifyKeyMatch::Id(key_rank(3, true)),
         "name" => SpotifyKeyMatch::Title(key_rank(3, true)),
-        "title" => SpotifyKeyMatch::Title(key_rank(2, true)),
         "artists" => SpotifyKeyMatch::Artists(key_rank(5, true)),
+        "durationMs" => SpotifyKeyMatch::Duration(key_rank(0, true), "durationMs"),
+        "duration_ms" => SpotifyKeyMatch::Duration(key_rank(1, true), "duration_ms"),
+        "id" => SpotifyKeyMatch::Id(key_rank(10, true)),
+        "url" => SpotifyKeyMatch::Id(key_rank(3, true)),
+        "title" => SpotifyKeyMatch::Title(key_rank(2, true)),
         "artist" => SpotifyKeyMatch::ArtistSingle(key_rank(4, true)),
         "trackUri" => SpotifyKeyMatch::Id(key_rank(0, true)),
         "trackId" => SpotifyKeyMatch::Id(key_rank(6, true)),
+        "trackName" => SpotifyKeyMatch::Title(key_rank(0, true)),
+        "artistName" => SpotifyKeyMatch::ArtistDirect(key_rank(0, true)),
         "duration" => SpotifyKeyMatch::Duration(key_rank(4, true), "duration"),
-        _ => classify_spotify_key_short_relaxed(key, depth),
+        _ => match key.len() {
+            2..=8 => classify_spotify_key_short_relaxed(key, depth),
+            9..=16 => classify_spotify_key_long_relaxed(key),
+            _ => SpotifyKeyMatch::Other,
+        },
     }
 }
 
@@ -489,17 +521,6 @@ fn classify_spotify_key_short_relaxed(key: &str, depth: usize) -> SpotifyKeyMatc
             SpotifyKeyMatch::Duration(key_rank(4, key == "duration"), "duration")
         }
         _ => SpotifyKeyMatch::Other,
-    }
-}
-
-#[inline]
-fn classify_spotify_key_long(key: &str) -> SpotifyKeyMatch {
-    match key {
-        "durationMs" => SpotifyKeyMatch::Duration(key_rank(0, true), "durationMs"),
-        "duration_ms" => SpotifyKeyMatch::Duration(key_rank(1, true), "duration_ms"),
-        "trackName" => SpotifyKeyMatch::Title(key_rank(0, true)),
-        "artistName" => SpotifyKeyMatch::ArtistDirect(key_rank(0, true)),
-        _ => classify_spotify_key_long_relaxed(key),
     }
 }
 
@@ -625,7 +646,11 @@ impl<'de> Visitor<'de> for SpotifyGenericSeed<'_, '_> {
             dispatch_spotify_field(&key, self.depth, &mut map, (&mut fields, self.state))?;
         }
         if fields.track_id_src.is_some() {
-            fields.score_into(&mut self.state.acc, &mut self.state.scratch_norm);
+            fields.score_into(
+                &mut self.state.acc,
+                &mut self.state.scratch_norm,
+                &mut self.state.scratch_bytes,
+            );
         }
         Ok(())
     }
@@ -1027,7 +1052,11 @@ impl<'de> Visitor<'de> for SingleArtistOrChildSeed<'_, '_> {
             }
         }
         if fields.track_id_src.is_some() {
-            fields.score_into(&mut self.state.acc, &mut self.state.scratch_norm);
+            fields.score_into(
+                &mut self.state.acc,
+                &mut self.state.scratch_norm,
+                &mut self.state.scratch_bytes,
+            );
         }
         Ok(best.map(|(_, s)| s).filter(|s| !s.is_empty()))
     }
@@ -1180,7 +1209,13 @@ impl<'de> Visitor<'de> for RecursiveNameSeed<'_, '_> {
                 dispatch_spotify_field(&key, self.depth, &mut map, (&mut fields, self.state))?;
             }
         }
-        fields.score_into(&mut self.state.acc, &mut self.state.scratch_norm);
+        if fields.track_id_src.is_some() {
+            fields.score_into(
+                &mut self.state.acc,
+                &mut self.state.scratch_norm,
+                &mut self.state.scratch_bytes,
+            );
+        }
         Ok(direct_name.map(|(_, s)| s).or(child_name))
     }
 }

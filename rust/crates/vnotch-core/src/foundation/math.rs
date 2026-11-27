@@ -522,6 +522,7 @@ fn spring_node_value_slope(
 }
 
 /// Integrates one frame step of the progress-bar spring and returns `true` when settled or timed out.
+#[inline]
 pub fn progress_spring_step(
     state: &mut ProgressSpringState,
     frame_seconds: f64,
@@ -533,16 +534,13 @@ pub fn progress_spring_step(
     } else {
         0.0
     };
-    if !state.display_ratio.is_finite()
-        || !state.spring_target_ratio.is_finite()
-        || !state.velocity.is_finite()
+    if !(state.display_ratio * 0.0 + state.spring_target_ratio * 0.0 + state.velocity * 0.0)
+        .is_finite()
     {
         snap_progress_spring(state);
         return true;
     }
-    if state.settle_frames < 0 {
-        state.settle_frames = 0;
-    }
+    state.settle_frames = state.settle_frames.max(0);
 
     let dt = if frame_seconds.is_finite() {
         frame_seconds
@@ -559,6 +557,8 @@ pub fn progress_spring_step(
     integrate_progress_spring(state, dt * rate, elapsed_ms)
 }
 
+#[cold]
+#[inline(never)]
 fn snap_progress_spring(state: &mut ProgressSpringState) {
     state.display_ratio = state.target_ratio;
     state.spring_target_ratio = state.target_ratio;
@@ -566,11 +566,13 @@ fn snap_progress_spring(state: &mut ProgressSpringState) {
     state.settle_frames = 0;
 }
 
+#[inline]
 fn integrate_progress_spring(
     state: &mut ProgressSpringState,
     scaled_dt: f64,
     elapsed_ms: f64,
 ) -> bool {
+    const INV_REF_FRAME: f64 = 1.0 / REFERENCE_FRAME_SECONDS;
     let target_follow = 1.0 - (-TARGET_FOLLOW_SPEED * scaled_dt).exp();
     state.spring_target_ratio += (state.target_ratio - state.spring_target_ratio) * target_follow;
     let force = SPRING_STIFFNESS * (state.spring_target_ratio - state.display_ratio)
@@ -580,9 +582,9 @@ fn integrate_progress_spring(
     let previous = state.display_ratio;
     state.display_ratio += state.velocity * scaled_dt;
     let step = state.display_ratio - previous;
-    let max_step = MAX_STEP_PER_FRAME * (scaled_dt / REFERENCE_FRAME_SECONDS);
+    let max_step = MAX_STEP_PER_FRAME * (scaled_dt * INV_REF_FRAME);
     if step.abs() > max_step {
-        state.display_ratio = previous + step.signum() * max_step;
+        state.display_ratio = previous + max_step.copysign(step);
     }
     if (previous - state.spring_target_ratio) * (state.display_ratio - state.spring_target_ratio)
         < 0.0
@@ -598,7 +600,11 @@ fn integrate_progress_spring(
     } else {
         state.settle_frames = 0;
     }
+    finalize_progress_spring(state, elapsed_ms)
+}
 
+#[inline]
+fn finalize_progress_spring(state: &mut ProgressSpringState, elapsed_ms: f64) -> bool {
     let finished = state.settle_frames >= SETTLE_FRAMES_REQUIRED
         || !elapsed_ms.is_finite()
         || elapsed_ms > TIMEOUT_MS;

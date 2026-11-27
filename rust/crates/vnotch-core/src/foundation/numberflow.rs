@@ -162,10 +162,13 @@ fn parse_clock_value(text: &str) -> Option<i64> {
     let mut i = 0usize;
     let mut first = 0i64;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
+        if i >= 3 {
+            return None;
+        }
         first = first * 10 + i64::from(bytes[i] - b'0');
         i += 1;
     }
-    if !(1..=3).contains(&i) || i >= bytes.len() || (bytes[i] != b':' && bytes[i] != b'\n') {
+    if i == 0 || i >= bytes.len() || (bytes[i] != b':' && bytes[i] != b'\n') {
         return None;
     }
     i += 1;
@@ -270,10 +273,15 @@ fn cmp_canonical_decimals(a: &(String, String), b: &(String, String)) -> i8 {
     }
 }
 
-fn push_static_run(slice: &str, utf16_start: usize, group: u16, out: &mut Vec<NumberFlowPart>) {
+fn emit_static_run(
+    slice: &str,
+    utf16_start: usize,
+    group: u16,
+    emit: &mut impl FnMut(NumberFlowPart),
+) {
     let mut utf16_off = utf16_start;
     for (slot_idx, ch) in slice.chars().enumerate() {
-        out.push(NumberFlowPart {
+        emit(NumberFlowPart {
             kind: NumberFlowKind::Static,
             radix: 10,
             digit: -1,
@@ -295,7 +303,12 @@ struct SpanEmitCtx {
     decimal_sep: char,
 }
 
-fn push_number_span(text: &str, span: NumberSpan, ctx: SpanEmitCtx, out: &mut Vec<NumberFlowPart>) {
+fn emit_number_span(
+    text: &str,
+    span: NumberSpan,
+    ctx: SpanEmitCtx,
+    emit: &mut impl FnMut(NumberFlowPart),
+) {
     let slice = &text[span.byte_start..span.byte_end];
     let decimal_at = decimal_byte_index(slice, ctx.decimal_sep);
     let integer_prefix = decimal_at.map_or(slice, |pos| &slice[..pos]);
@@ -319,7 +332,7 @@ fn push_number_span(text: &str, span: NumberSpan, ctx: SpanEmitCtx, out: &mut Ve
         } else {
             10
         };
-        out.push(NumberFlowPart {
+        emit(NumberFlowPart {
             kind,
             radix,
             digit,
@@ -363,6 +376,16 @@ pub fn number_flow_split(
     out: &mut Vec<NumberFlowPart>,
 ) {
     out.clear();
+    number_flow_split_into(text, previous, decimal_sep, |part| out.push(part));
+}
+
+/// Tokenizes `text` against `previous` into a caller sink without forcing heap `Vec` output.
+pub fn number_flow_split_into(
+    text: &str,
+    previous: &str,
+    decimal_sep: char,
+    mut emit: impl FnMut(NumberFlowPart),
+) {
     if text.is_empty() {
         return;
     }
@@ -374,28 +397,42 @@ pub fn number_flow_split(
     for (group_idx, &span) in cur_spans.iter().enumerate() {
         let group = u16::try_from(group_idx).unwrap_or(u16::MAX);
         if span.byte_start > byte_end {
-            push_static_run(&text[byte_end..span.byte_start], utf16_end, group, out);
+            emit_static_run(
+                &text[byte_end..span.byte_start],
+                utf16_end,
+                group,
+                &mut emit,
+            );
         }
-        let trend = compute_span_trend(
+        emit_span_with_trend(
             (text, previous),
             (span, old_spans.get(group_idx)),
-            clock_info,
-            decimal_sep,
+            (group, clock_info, decimal_sep),
+            &mut emit,
         );
-        let ctx = SpanEmitCtx {
-            group,
-            trend,
-            clock: clock_info.is_some(),
-            decimal_sep,
-        };
-        push_number_span(text, span, ctx, out);
         byte_end = span.byte_end;
         utf16_end = span.utf16_start + text[span.byte_start..span.byte_end].encode_utf16().count();
     }
     if byte_end < text.len() {
         let tail_group = u16::try_from(cur_spans.len()).unwrap_or(u16::MAX);
-        push_static_run(&text[byte_end..], utf16_end, tail_group, out);
+        emit_static_run(&text[byte_end..], utf16_end, tail_group, &mut emit);
     }
+}
+
+fn emit_span_with_trend(
+    texts: (&str, &str),
+    spans: (NumberSpan, Option<&NumberSpan>),
+    meta: (u16, Option<i8>, char),
+    emit: &mut impl FnMut(NumberFlowPart),
+) {
+    let (group, clock_info, decimal_sep) = meta;
+    let ctx = SpanEmitCtx {
+        group,
+        trend: compute_span_trend(texts, spans, clock_info, decimal_sep),
+        clock: clock_info.is_some(),
+        decimal_sep,
+    };
+    emit_number_span(texts.0, spans.0, ctx, emit);
 }
 
 fn detect_clock_trend(text: &str, previous: &str) -> Option<i8> {

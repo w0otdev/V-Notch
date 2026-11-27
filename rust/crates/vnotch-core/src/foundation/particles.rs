@@ -3,7 +3,8 @@
 use crate::VnCoreError;
 
 const MIN_PARTICLES: usize = 24;
-const MAX_PARTICLES: usize = 180;
+/// Maximum ambient dust particles allocated/initialized in one container (`180`).
+pub const MAX_PARTICLES: usize = 180;
 const TINT_VARIANTS: i32 = 3;
 const R2_ALPHA_X: f64 = 0.754_877_666_246_692_7;
 const R2_ALPHA_Y: f64 = 0.569_840_290_998_053_2;
@@ -81,7 +82,7 @@ fn dust_next_float(rng_state: &mut u32) -> f32 {
 #[inline]
 fn fast_sin_f32(x: f32) -> f32 {
     let scaled = x * std::f32::consts::FRAC_1_PI;
-    let biased = if x >= 0.0 { scaled + 0.5 } else { scaled - 0.5 };
+    let biased = scaled + 0.5f32.copysign(x);
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
@@ -95,20 +96,16 @@ fn fast_sin_f32(x: f32) -> f32 {
             + r2 * (1.0f32 / 120.0f32
                 + r2 * (-1.0f32 / 5040.0f32
                     + r2 * (1.0f32 / 362_880.0f32 - r2 / 39_916_800.0f32))));
-    let val = r * poly;
-    if (k & 1) == 0 { val } else { -val }
+    let sign = if (k & 1) == 0 { 1.0f32 } else { -1.0f32 };
+    (r * poly) * sign
 }
 
 #[inline]
 fn dust_compute_lifecycle_alpha(life: f32, peak_alpha: f32, twinkle_phase: f32) -> f32 {
-    let mut envelope = 1.0f32;
-    if life < 0.22f32 {
-        let t = life * (1.0f32 / 0.22f32);
-        envelope = t * t * (3.0f32 - 2.0f32 * t);
-    } else if life > 0.74f32 {
-        let t = (1.0f32 - life) * (1.0f32 / 0.26f32);
-        envelope = (t * t * (3.0f32 - 2.0f32 * t)).clamp(0.0, 1.0);
-    }
+    let fade_in = (life * (1.0f32 / 0.22f32)).clamp(0.0f32, 1.0f32);
+    let fade_out = ((1.0f32 - life) * (1.0f32 / 0.26f32)).clamp(0.0f32, 1.0f32);
+    let t = fade_in.min(fade_out);
+    let envelope = t * t * (3.0f32 - 2.0f32 * t);
     let twinkle =
         0.82f32 + 0.18f32 * fast_sin_f32(life * std::f32::consts::TAU * 1.5f32 + twinkle_phase);
     peak_alpha * envelope * twinkle
