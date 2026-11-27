@@ -1,24 +1,49 @@
-//! Legacy ABI 2.1 settings, migration, DPAPI, and UTF-16 search compatibility shims.
+//! Legacy ABI 2.1 settings, migration, and UTF-16 search compatibility shims.
 
 use std::ptr;
 
-use vnotch_core::seam::SecretProtector;
 use vnotch_core::settings::{
-    LiquidGlassConfig, NormalizedRow, PRIORITY_HIGH, SearchRowSpan, append_csv_token_if_missing,
+    LiquidGlassConfig, NormalizedRow, SearchRowSpan, append_csv_token_if_missing,
     check_requires_restart, clamp_animation_fps, compute_dynamic_island_width_v3, evaluate_batch,
     get_normalized_score, has_accepted_spotify_canvas_consent, is_generated_backup_name,
     is_language_valid, is_match, normalize as normalize_search, normalize_liquid_glass,
     normalize_row, score_row, should_revoke_canvas_consent,
 };
 
-use super::{decode_utf16_lossy, write_bytes_out, write_utf16_out};
+use super::{decode_utf16_lossy, write_utf16_out};
 use crate::abi::{VnStatus, ffi_guard};
-use crate::exports::m03::pods::{
-    VnSettingsSearchMatchResult, VnSettingsSearchRowSpan, read_utf16_slice,
-};
-use crate::sys::m03::{Win32SecretProtector, Win32UnicodeNormalizer};
+use crate::exports::m03::pods::read_utf16_slice;
+use crate::sys::m03::Win32UnicodeNormalizer;
 
 const EXTENDED_NORMALIZATION_MAGIC: u64 = 0x564E_5F4E_4F52_4D32;
+
+/// Packed ABI 2.1 span struct matching C# `Pack = 1` `VnSettingsSearchRowSpan` (`sizeof == 24`).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSettingsSearchRowSpanLegacy {
+    /// UTF-16 code-unit offset of normalized title.
+    pub title_offset: i32,
+    /// Length of normalized title.
+    pub title_len: i32,
+    /// UTF-16 code-unit offset of normalized content.
+    pub content_offset: i32,
+    /// Length of normalized content.
+    pub content_len: i32,
+    /// UTF-16 code-unit offset of normalized `"section content"`.
+    pub combined_offset: i32,
+    /// Length of normalized `"section content"`.
+    pub combined_len: i32,
+}
+
+/// Packed ABI 2.1 search match struct matching C# `Pack = 1` `VnSettingsSearchMatchResult` (`sizeof == 8`).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSettingsSearchMatchResultLegacy {
+    /// Zero-based row index.
+    pub row_index: i32,
+    /// Computed relevance score (`> 0`).
+    pub score: i32,
+}
 
 /// Legacy packed scalar config matching C# `LiquidGlassConfig.VnLiquidGlassScalars` (`sizeof == 223`).
 #[repr(C, packed)]
@@ -697,96 +722,6 @@ pub extern "system" fn vn_liquid_glass_config_equals(
     })
 }
 
-/// Legacy ABI 2.1 DPAPI byte encryption (`vn_dpapi_protect_bytes`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Frozen C++ ABI 2.1 legacy shim validates pointers inside ffi_guard"
-)]
-pub extern "system" fn vn_dpapi_protect_bytes(
-    plain_ptr: *const u8,
-    plain_len: i32,
-    out_buf: *mut u8,
-    out_cap: i32,
-    out_len: *mut i32,
-) -> i32 {
-    ffi_guard(|| {
-        if plain_len < 0 || (plain_len > 0 && plain_ptr.is_null()) || out_len.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let byte_count = usize::try_from(plain_len).map_err(|_| VnStatus::InvalidArg)?;
-        let input = if byte_count == 0 {
-            &[][..]
-        } else {
-            // SAFETY: `plain_ptr` is non-null and readable for `byte_count` bytes.
-            unsafe { std::slice::from_raw_parts(plain_ptr, byte_count) }
-        };
-        let protected = Win32SecretProtector
-            .protect(input)
-            .map_err(|_| VnStatus::Fail)?;
-        // SAFETY: `write_bytes_out` checks `out_buf`/`out_cap`/`out_len`.
-        unsafe { write_bytes_out(&protected, out_buf, out_cap, out_len) }
-    })
-}
-
-/// Legacy ABI 2.1 DPAPI byte decryption (`vn_dpapi_unprotect_bytes`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Frozen C++ ABI 2.1 legacy shim validates pointers inside ffi_guard"
-)]
-pub extern "system" fn vn_dpapi_unprotect_bytes(
-    enc_ptr: *const u8,
-    enc_len: i32,
-    out_buf: *mut u8,
-    out_cap: i32,
-    out_len: *mut i32,
-) -> i32 {
-    ffi_guard(|| {
-        if enc_len < 0 || (enc_len > 0 && enc_ptr.is_null()) || out_len.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let byte_count = usize::try_from(enc_len).map_err(|_| VnStatus::InvalidArg)?;
-        let input = if byte_count == 0 {
-            &[][..]
-        } else {
-            // SAFETY: `enc_ptr` is non-null and readable for `byte_count` bytes.
-            unsafe { std::slice::from_raw_parts(enc_ptr, byte_count) }
-        };
-        let plain = Win32SecretProtector
-            .unprotect(input)
-            .map_err(|_| VnStatus::Fail)?;
-        // SAFETY: `write_bytes_out` checks `out_buf`/`out_cap`/`out_len`.
-        unsafe { write_bytes_out(&plain, out_buf, out_cap, out_len) }
-    })
-}
-
-/// Legacy ABI 2.1 process priority classifier (`vn_process_priority_is_high`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Frozen C++ ABI 2.1 legacy shim validates pointers inside ffi_guard"
-)]
-pub extern "system" fn vn_process_priority_is_high(
-    priority: *const u16,
-    priority_len: i32,
-    out_is_high: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if out_is_high.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Caller guarantees `(priority, priority_len)` is valid UTF-16.
-        let s = unsafe { decode_utf16_lossy(priority, priority_len)? };
-        let is_high = s.trim().eq_ignore_ascii_case(PRIORITY_HIGH);
-        // SAFETY: `out_is_high` checked non-null.
-        unsafe { ptr::write(out_is_high, u8::from(is_high)) };
-        Ok(())
-    })
-}
-
 /// Legacy ABI 2.1 Spotify Canvas consent version check (`vn_spotify_canvas_consent_has_accepted`).
 #[unsafe(no_mangle)]
 #[allow(
@@ -958,7 +893,7 @@ pub extern "system" fn vn_settings_search_is_normalized_match(
         let cand = unsafe { decode_utf16_lossy(candidate_ptr, candidate_len)? };
         // SAFETY: Caller guarantees readable UTF-16 slices.
         let qry = unsafe { decode_utf16_lossy(query_ptr, query_len)? };
-        let matched = get_normalized_score(&cand, &qry, false) > 0;
+        let matched = get_normalized_score(&cand, &qry, true) > 0;
         // SAFETY: `out_result` verified non-null.
         unsafe { ptr::write(out_result, u8::from(matched)) };
         Ok(())
@@ -981,7 +916,7 @@ pub extern "system" fn vn_settings_search_normalize_row(
     section_len: i32,
     out_arena_buf: *mut u16,
     arena_cap: i32,
-    out_span: *mut VnSettingsSearchRowSpan,
+    out_span: *mut VnSettingsSearchRowSpanLegacy,
     out_arena_len: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
@@ -1036,18 +971,18 @@ unsafe fn copy_normalized_row_u16(
     parts: (&[u16], &[u16], &[u16]),
     lens: (i32, i32, i32, i32),
     dst: (*mut u16, i32),
-    out_ptrs: (*mut VnSettingsSearchRowSpan, *mut i32),
+    out_ptrs: (*mut VnSettingsSearchRowSpanLegacy, *mut i32),
 ) -> Result<(), VnStatus> {
     let (title_u16, content_u16, merged_u16) = parts;
     let (t_len, c_len, m_len, total) = lens;
     let (out_arena_buf, arena_cap) = dst;
     let (out_span, out_arena_len) = out_ptrs;
-    // SAFETY: Caller verified `out_span` and `out_arena_len` non-null.
+    // SAFETY: Caller verified `out_span` and `out_arena_len` non-null; `write_unaligned` supports Pack=1.
     unsafe {
         ptr::write(out_arena_len, total);
-        ptr::write(
+        ptr::write_unaligned(
             out_span,
-            VnSettingsSearchRowSpan {
+            VnSettingsSearchRowSpanLegacy {
                 title_offset: 0,
                 title_len: t_len,
                 content_offset: t_len,
@@ -1083,11 +1018,11 @@ unsafe fn copy_normalized_row_u16(
 pub extern "system" fn vn_settings_search_evaluate_batch(
     arena_ptr: *const u16,
     arena_len: i32,
-    rows_ptr: *const VnSettingsSearchRowSpan,
+    rows_ptr: *const VnSettingsSearchRowSpanLegacy,
     row_count: i32,
     query_ptr: *const u16,
     query_len: i32,
-    out_results: *mut VnSettingsSearchMatchResult,
+    out_results: *mut VnSettingsSearchMatchResultLegacy,
     results_cap: i32,
     out_match_count: *mut i32,
 ) -> i32 {
@@ -1104,13 +1039,8 @@ pub extern "system" fn vn_settings_search_evaluate_batch(
         let arena_u16 = unsafe { read_utf16_slice(arena_ptr, arena_len)? };
         // SAFETY: Validated UTF-16 slice.
         let query = unsafe { decode_utf16_lossy(query_ptr, query_len)? };
-        let rows = if count_rows == 0 {
-            &[][..]
-        } else {
-            // SAFETY: `rows_ptr` is non-null for `count_rows` elements.
-            unsafe { std::slice::from_raw_parts(rows_ptr, count_rows) }
-        };
-        let (utf8_arena, utf8_spans) = build_utf8_arena(arena_u16, rows);
+        // SAFETY: `rows_ptr` is non-null whenever `count_rows > 0` and holds `count_rows` packed elements.
+        let (utf8_arena, utf8_spans) = unsafe { build_utf8_arena(arena_u16, rows_ptr, count_rows) };
         let outcome = evaluate_batch(
             &utf8_arena,
             &utf8_spans,
@@ -1128,7 +1058,7 @@ pub extern "system" fn vn_settings_search_evaluate_batch(
 /// `out_match_count` must be writable; `out_results` must hold `results_cap` elements if non-null.
 unsafe fn write_legacy_search_results(
     matches: &[vnotch_core::settings::SearchMatchResult],
-    out_results: *mut VnSettingsSearchMatchResult,
+    out_results: *mut VnSettingsSearchMatchResultLegacy,
     results_cap: i32,
     out_match_count: *mut i32,
 ) -> Result<(), VnStatus> {
@@ -1139,11 +1069,11 @@ unsafe fn write_legacy_search_results(
         let to_copy = usize::try_from(count.min(results_cap)).unwrap_or(0);
         for (idx, m) in matches.iter().take(to_copy).enumerate() {
             let row_index = i32::try_from(m.row_index).unwrap_or(i32::MAX);
-            // SAFETY: `idx < to_copy <= results_cap`, within caller output buffer.
+            // SAFETY: `idx < to_copy <= results_cap`; `write_unaligned` supports Pack=1.
             unsafe {
-                ptr::write(
+                ptr::write_unaligned(
                     out_results.add(idx),
-                    VnSettingsSearchMatchResult {
+                    VnSettingsSearchMatchResultLegacy {
                         row_index,
                         score: m.score,
                     },
@@ -1157,32 +1087,23 @@ unsafe fn write_legacy_search_results(
     Ok(())
 }
 
-fn build_utf8_arena(
+/// # Safety
+/// When `row_count > 0`, `rows_ptr` must be readable for `row_count` packed `VnSettingsSearchRowSpanLegacy` entries.
+unsafe fn build_utf8_arena(
     arena_u16: &[u16],
-    rows: &[VnSettingsSearchRowSpan],
+    rows_ptr: *const VnSettingsSearchRowSpanLegacy,
+    row_count: usize,
 ) -> (String, Vec<SearchRowSpan>) {
     let mut arena_u8 = String::with_capacity(arena_u16.len());
-    let mut spans = Vec::with_capacity(rows.len());
-    let push_slice = |arena: &mut String, offset: i32, len: i32| -> (usize, usize) {
-        let (Ok(start), Ok(sub_len)) = (usize::try_from(offset), usize::try_from(len)) else {
-            return (0, 0);
-        };
-        let Some(end) = start.checked_add(sub_len) else {
-            return (0, 0);
-        };
-        if sub_len == 0 || end > arena_u16.len() {
-            return (0, 0);
-        }
-        let byte_start = arena.len();
-        arena.push_str(&String::from_utf16_lossy(&arena_u16[start..end]));
-        (byte_start, arena.len() - byte_start)
-    };
-    for r in rows {
-        let (title_offset, title_len) = push_slice(&mut arena_u8, r.title_offset, r.title_len);
+    let mut spans = Vec::with_capacity(row_count);
+    for idx in 0..row_count {
+        // SAFETY: `idx < row_count` and caller guarantees `rows_ptr` holds `row_count` entries.
+        let r = unsafe { ptr::read_unaligned(rows_ptr.add(idx)) };
+        let (title_offset, title_len) = push_u16_subslice(arena_u16, &mut arena_u8, r.title_offset, r.title_len);
         let (content_offset, content_len) =
-            push_slice(&mut arena_u8, r.content_offset, r.content_len);
+            push_u16_subslice(arena_u16, &mut arena_u8, r.content_offset, r.content_len);
         let (combined_offset, combined_len) =
-            push_slice(&mut arena_u8, r.combined_offset, r.combined_len);
+            push_u16_subslice(arena_u16, &mut arena_u8, r.combined_offset, r.combined_len);
         spans.push(SearchRowSpan {
             title_offset,
             title_len,
@@ -1193,4 +1114,19 @@ fn build_utf8_arena(
         });
     }
     (arena_u8, spans)
+}
+
+fn push_u16_subslice(arena_u16: &[u16], arena_u8: &mut String, offset: i32, len: i32) -> (usize, usize) {
+    let (Ok(start), Ok(sub_len)) = (usize::try_from(offset), usize::try_from(len)) else {
+        return (0, 0);
+    };
+    let Some(end) = start.checked_add(sub_len) else {
+        return (0, 0);
+    };
+    if sub_len == 0 || end > arena_u16.len() {
+        return (0, 0);
+    }
+    let byte_start = arena_u8.len();
+    arena_u8.push_str(&String::from_utf16_lossy(&arena_u16[start..end]));
+    (byte_start, arena_u8.len() - byte_start)
 }

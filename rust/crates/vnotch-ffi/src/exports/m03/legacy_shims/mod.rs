@@ -54,34 +54,3 @@ pub(super) unsafe fn write_utf16_out(
     }
     Ok(())
 }
-
-/// Writes `bytes` into caller buffer `out_buf[..out_cap]`, publishing `*out_len`.
-///
-/// # Safety
-/// `out_len` must be writable; `out_buf` must be writable for `out_cap` bytes if `out_cap > 0`.
-pub(super) unsafe fn write_bytes_out(
-    bytes: &[u8],
-    out_buf: *mut u8,
-    out_cap: i32,
-    out_len: *mut i32,
-) -> Result<(), VnStatus> {
-    if out_len.is_null() || out_cap < 0 || (out_cap > 0 && out_buf.is_null()) {
-        return Err(VnStatus::InvalidArg);
-    }
-    let cap = usize::try_from(out_cap).map_err(|_| VnStatus::InvalidArg)?;
-    let needed = i32::try_from(bytes.len()).map_err(|_| VnStatus::LimitExceeded)?;
-    // SAFETY: `out_len` verified non-null and caller guarantees writeability.
-    unsafe {
-        ptr::write(out_len, needed);
-    }
-    if bytes.len() > cap || (!bytes.is_empty() && out_buf.is_null()) {
-        return Err(VnStatus::BufferTooSmall);
-    }
-    if !bytes.is_empty() {
-        // SAFETY: `out_buf` is non-null with capacity `>= bytes.len()`.
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
-        }
-    }
-    Ok(())
-}

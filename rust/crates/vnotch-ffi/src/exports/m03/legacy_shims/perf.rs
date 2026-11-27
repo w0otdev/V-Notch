@@ -440,11 +440,12 @@ pub extern "system" fn vn_gpu_monitor_sample(output: *mut VnSystemMetricsSnapsho
             return Err(VnStatus::InvalidArg);
         }
         let (proc_gpu, global_gpu) = legacy_pdh_sample();
-        // SAFETY: `output` verified non-null packed struct.
-        let mut snap = unsafe { ptr::read_unaligned(output) };
-        snap.process_gpu = proc_gpu;
-        snap.global_gpu = global_gpu;
-        // SAFETY: `output` verified non-null.
+        let snap = VnSystemMetricsSnapshot {
+            process_gpu: proc_gpu,
+            global_gpu,
+            ..VnSystemMetricsSnapshot::default()
+        };
+        // SAFETY: `output` verified non-null; `write_unaligned` handles packed struct alignment.
         unsafe { ptr::write_unaligned(output, snap) };
         Ok(())
     })
@@ -484,40 +485,5 @@ pub extern "system" fn vn_gpu_monitor_find_best_adapter(
         unsafe { ptr::write(out_dedicated_vram, vram) };
         // SAFETY: `write_utf16_out` checks `out_name`/`out_name_cap`/`out_name_len`.
         unsafe { write_utf16_out(&name, out_name, out_name_cap, out_name_len) }
-    })
-}
-
-/// Legacy ABI 2.1 32-per-second log rate limiter (`vn_diagnostic_log_try_capture`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Frozen C++ ABI 2.1 legacy shim validates pointers inside ffi_guard"
-)]
-pub extern "system" fn vn_diagnostic_log_try_capture(
-    state_window_and_count: *mut i64,
-    tick_count_ms: i64,
-    out_captured: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if state_window_and_count.is_null() || out_captured.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let window = (tick_count_ms / 1000) << 32;
-        // SAFETY: `state_window_and_count` verified non-null.
-        let prev = unsafe { ptr::read(state_window_and_count) };
-        let count = if (prev & !0xFFFF_FFFF_i64) == window {
-            u32::try_from(prev & 0xFFFF_FFFF).unwrap_or(0)
-        } else {
-            0
-        };
-        let captured = count < 32;
-        if captured {
-            let next = window | i64::from(count + 1);
-            // SAFETY: `state_window_and_count` verified non-null.
-            unsafe { ptr::write(state_window_and_count, next) };
-        }
-        // SAFETY: `out_captured` verified non-null.
-        unsafe { ptr::write(out_captured, u8::from(captured)) };
-        Ok(())
     })
 }

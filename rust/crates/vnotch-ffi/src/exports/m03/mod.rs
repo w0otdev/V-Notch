@@ -73,6 +73,10 @@ mod tests {
         assert_eq!(size_of::<VnPerformancePresetStateLegacy>(), 25);
         assert_eq!(size_of::<VnLiquidGlassScalars>(), 223);
         assert_eq!(size_of::<VnSettingsNormalizationParams>(), 579);
+        assert_eq!(size_of::<VnSettingsSearchRowSpanLegacy>(), 24);
+        assert_eq!(align_of::<VnSettingsSearchRowSpanLegacy>(), 1);
+        assert_eq!(size_of::<VnSettingsSearchMatchResultLegacy>(), 8);
+        assert_eq!(align_of::<VnSettingsSearchMatchResultLegacy>(), 1);
 
         let info_sz = u32_len(size_of::<VnAbiInfo>());
         let mut info = VnAbiInfo {
@@ -185,29 +189,6 @@ mod tests {
             VN_OK
         );
         assert!((proc_cpu - 12.5).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn diag_log_try_capture_respects_32_per_sec_cap() {
-        let mut state_wc = -1i64;
-        let mut captured = 0u8;
-        for _ in 0..32 {
-            assert_eq!(
-                vn_diagnostic_log_try_capture(&raw mut state_wc, 5_000, &raw mut captured),
-                VN_OK
-            );
-            assert_eq!(captured, 1);
-        }
-        assert_eq!(
-            vn_diagnostic_log_try_capture(&raw mut state_wc, 5_500, &raw mut captured),
-            VN_OK
-        );
-        assert_eq!(captured, 0);
-        assert_eq!(
-            vn_diagnostic_log_try_capture(&raw mut state_wc, 6_000, &raw mut captured),
-            VN_OK
-        );
-        assert_eq!(captured, 1);
     }
 
     #[test]
@@ -431,15 +412,8 @@ mod tests {
         from_owned_json(&mut presp)
     }
 
-    fn normalize_u16_row(arena: &mut [u16]) -> (VnSettingsSearchRowSpan, i32) {
-        let mut span = VnSettingsSearchRowSpan {
-            title_offset: 0,
-            title_len: 0,
-            content_offset: 0,
-            content_len: 0,
-            combined_offset: 0,
-            combined_len: 0,
-        };
+    fn normalize_u16_row(arena: &mut [u16]) -> (VnSettingsSearchRowSpanLegacy, i32) {
+        let mut span = VnSettingsSearchRowSpanLegacy::default();
         let (mut len, t, c, s) = (
             0i32,
             to_u16("Blur Effects"),
@@ -469,7 +443,7 @@ mod tests {
         let (span, arena_len) = normalize_u16_row(&mut arena);
         let (qry, mut res, mut cnt) = (
             to_u16("blur"),
-            [VnSettingsSearchMatchResult::default(); 4],
+            [VnSettingsSearchMatchResultLegacy::default(); 4],
             0i32,
         );
         let rc = vn_settings_search_evaluate_batch(
@@ -484,7 +458,42 @@ mod tests {
             &raw mut cnt,
         );
         assert_eq!((rc, cnt), (VN_OK, 1));
-        assert!(res[0].score > 0);
+        assert!({ res[0].score } > 0);
+    }
+
+    #[test]
+    fn legacy_search_packed_structs_handle_unaligned_pointers() {
+        let arena = to_u16("blur effectsgpu acrylicappearance gpu acrylic");
+        let span = VnSettingsSearchRowSpanLegacy {
+            title_offset: 0,
+            title_len: 12,
+            content_offset: 12,
+            content_len: 11,
+            combined_offset: 23,
+            combined_len: 22,
+        };
+        let mut unaligned_span_buf = [0u8; 32];
+        let unaligned_span_ptr = unaligned_span_buf[1..].as_mut_ptr().cast::<VnSettingsSearchRowSpanLegacy>();
+        // SAFETY: `unaligned_span_buf[1..]` holds >= 24 bytes for packed `VnSettingsSearchRowSpanLegacy`.
+        unsafe { std::ptr::write_unaligned(unaligned_span_ptr, span) };
+        let (qry, mut out_buf, mut cnt) = (to_u16("blur"), [0u8; 16], 0i32);
+        let unaligned_out = out_buf[1..].as_mut_ptr().cast::<VnSettingsSearchMatchResultLegacy>();
+        let rc = vn_settings_search_evaluate_batch(
+            arena.as_ptr(),
+            i32_len(arena.len()),
+            unaligned_span_ptr.cast_const(),
+            1,
+            qry.as_ptr(),
+            i32_len(qry.len()),
+            unaligned_out,
+            1,
+            &raw mut cnt,
+        );
+        assert_eq!((rc, cnt), (VN_OK, 1));
+        // SAFETY: `unaligned_out` was populated by `vn_settings_search_evaluate_batch`.
+        let matched = unsafe { std::ptr::read_unaligned(unaligned_out) };
+        assert_eq!({ matched.row_index }, 0);
+        assert!({ matched.score } > 0);
     }
 
     #[test]
@@ -546,5 +555,38 @@ mod tests {
         assert_eq!(cjson["entries"][0]["isLatest"], true);
         assert_eq!(vn_updater_destroy(upd), VN_OK);
         assert_eq!(vn_updater_destroy(upd), VN_ERR_INVALID_ARG);
+    }
+
+    #[test]
+    fn settings_search_normalized_match_supports_fuzzy_typo() {
+        let cand = to_u16("liquid glass refraction");
+        let qry = to_u16("liqiud");
+        let mut matched = 0u8;
+        assert_eq!(
+            vn_settings_search_is_normalized_match(
+                cand.as_ptr(),
+                i32_len(cand.len()),
+                qry.as_ptr(),
+                i32_len(qry.len()),
+                &raw mut matched,
+            ),
+            VN_OK
+        );
+        assert_eq!(matched, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn legacy_gpu_monitor_sample_zero_initializes_non_gpu_fields() {
+        let mut raw = [0xAAu8; size_of::<crate::sys::m03::VnSystemMetricsSnapshot>()];
+        let ptr = raw.as_mut_ptr().cast::<crate::sys::m03::VnSystemMetricsSnapshot>();
+        assert_eq!(vn_gpu_monitor_sample(ptr), VN_OK);
+        // SAFETY: `ptr` points to initialized `VnSystemMetricsSnapshot` written by `vn_gpu_monitor_sample`.
+        let snap = unsafe { std::ptr::read_unaligned(ptr) };
+        assert_eq!({ snap.working_set }, 0);
+        assert_eq!({ snap.ram_used }, 0);
+        assert_eq!({ snap.ram_total }, 0);
+        assert_eq!({ snap.process_cpu }, 0.0);
+        assert_eq!({ snap.global_cpu }, 0.0);
     }
 }
