@@ -342,8 +342,11 @@ fn write_working_orbit(
     #[allow(clippy::cast_precision_loss, reason = "Orbit index 0..3 fits in f64")]
     let fo = orbit as f64;
     let (h1, h2, h3) = (orb_hash(fo, 1.7), orb_hash(fo, 5.2), orb_hash(fo, 8.9));
-    let r = radius * (0.45 + 0.52 * h1);
-    let (theta, phi) = (h1 * std::f64::consts::TAU, (2.0 * h2 - 1.0).acos());
+    let (r, theta, phi) = (
+        radius * (0.45 + 0.52 * h1),
+        h1 * std::f64::consts::TAU,
+        (2.0 * h2 - 1.0).acos(),
+    );
     let (nx, ny, nz) = (phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
     let len = ny.hypot(nx).max(1e-6);
     let (ux, uy) = (-ny / len, nx / len);
@@ -363,20 +366,25 @@ fn write_working_orbit(
             t * speed + (fi - 10.0) / 3.0 * std::f64::consts::TAU + h2 * 6.0
         };
         let (sin_a, cos_a) = angle.sin_cos();
-        let (px, py, pz) = projection.project(
+        let p = projection.project(
             (ux * sin_a + vx * cos_a) * r,
             (uy * sin_a + vy * cos_a) * r,
             vz * cos_a * r,
         );
-        let depth = f64::midpoint(pz / r, 1.0);
-        *slot = OrbDot {
-            x: px,
-            y: py,
-            z: pz,
-            radius: ((if ghost { 0.9 } else { 1.2 + 1.6 * depth }) * scale).max(0.3),
-            ink: if ghost { 0.72 } else { 0.3 - 0.22 * depth },
-            alpha: if ghost { 0.2 + 0.3 * depth } else { 1.0 },
-        };
+        *slot = working_dot_from_projected(p, r, scale, ghost);
+    }
+}
+
+#[inline]
+fn working_dot_from_projected(p: (f64, f64, f64), r: f64, scale: f64, ghost: bool) -> OrbDot {
+    let depth = f64::midpoint(p.2 / r, 1.0);
+    OrbDot {
+        x: p.0,
+        y: p.1,
+        z: p.2,
+        radius: ((if ghost { 0.9 } else { 1.2 + 1.6 * depth }) * scale).max(0.3),
+        ink: if ghost { 0.72 } else { 0.3 - 0.22 * depth },
+        alpha: if ghost { 0.2 + 0.3 * depth } else { 1.0 },
     }
 }
 
@@ -463,7 +471,6 @@ fn write_composing_lane(
 fn write_thinking_solving(dots: &mut [OrbDot], size: f64, t: f64) -> Result<usize, VnCoreError> {
     let points = &*SOLVE_POINTS;
     ensure_dot_capacity(dots, points.len())?;
-
     let (turn_duration, slot_duration) = (1.65, 2.2);
     let phase = t.rem_euclid(slot_duration);
     #[allow(
@@ -477,33 +484,43 @@ fn write_thinking_solving(dots: &mut [OrbDot], size: f64, t: f64) -> Result<usiz
     let (sin_a, cos_a) = (turn.direction * std::f64::consts::FRAC_PI_2 * eased).sin_cos();
     let projection = Projection::new(0.4 + t * 0.16, size / 2.0, 0.35, size * 0.41);
     let radius_scale = (size / 300.0).powf(0.6);
-
     for (dst, pt) in dots[..points.len()].iter_mut().zip(points.iter()) {
-        let (mut x, mut y, mut z) = (pt.x, pt.y, pt.z);
-        let coord = match turn.axis {
-            0 => x,
-            1 => y,
-            _ => z,
-        };
-        if coord * turn.side > 0.3 {
-            match turn.axis {
-                0 => (y, z) = (y * cos_a - z * sin_a, y * sin_a + z * cos_a),
-                1 => (x, z) = (x * cos_a + z * sin_a, -x * sin_a + z * cos_a),
-                _ => (x, y) = (x * cos_a - y * sin_a, x * sin_a + y * cos_a),
-            }
-        }
-        let (px, py, pz) = projection.project(x, y, z);
-        let depth = f64::midpoint(pz, 1.0);
-        *dst = OrbDot {
-            x: px,
-            y: py,
-            z: pz,
-            radius: ((0.63 + 1.785 * depth) * radius_scale).max(0.3),
-            ink: 0.62 - 0.54 * depth,
-            alpha: 1.0,
-        };
+        *dst = project_solving_point(pt, turn, (sin_a, cos_a), (&projection, radius_scale));
     }
     Ok(points.len())
+}
+
+#[inline]
+fn project_solving_point(
+    pt: &Vec3,
+    turn: SolveTurn,
+    angle: (f64, f64),
+    proj_scale: (&Projection, f64),
+) -> OrbDot {
+    let (mut x, mut y, mut z) = (pt.x, pt.y, pt.z);
+    let (sin_a, cos_a) = angle;
+    let coord = match turn.axis {
+        0 => x,
+        1 => y,
+        _ => z,
+    };
+    if coord * turn.side > 0.3 {
+        match turn.axis {
+            0 => (y, z) = (y * cos_a - z * sin_a, y * sin_a + z * cos_a),
+            1 => (x, z) = (x * cos_a + z * sin_a, -x * sin_a + z * cos_a),
+            _ => (x, y) = (x * cos_a - y * sin_a, x * sin_a + y * cos_a),
+        }
+    }
+    let (px, py, pz) = proj_scale.0.project(x, y, z);
+    let depth = f64::midpoint(pz, 1.0);
+    OrbDot {
+        x: px,
+        y: py,
+        z: pz,
+        radius: ((0.63 + 1.785 * depth) * proj_scale.1).max(0.3),
+        ink: 0.62 - 0.54 * depth,
+        alpha: 1.0,
+    }
 }
 
 fn write_agent_frame(
@@ -543,7 +560,7 @@ fn write_agent_searching(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreErr
     let dot_radius = mix_preset(1.75, 1.15);
     let (rings, longitudes) = lattice_counts(0.105, 0.42, 17.0, 44.0);
     let radius_scale = (REFERENCE_SIZE / 300.0).powf(0.6);
-    let projection = Projection::new(
+    let proj = Projection::new(
         t * 0.5,
         REFERENCE_SIZE / 2.0,
         0.4 + 0.06 * (t * 0.35).sin(),
@@ -564,30 +581,45 @@ fn write_agent_searching(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreErr
             .sin_cos();
         let lon_count = round_half_up(cos_lat.abs() * longs_f).max(1);
         ensure_dot_capacity(dots, count + lon_count)?;
-        #[allow(clippy::cast_precision_loss, reason = "Longitude count fits in f64")]
-        let lon_count_f = lon_count as f64;
-        for j in 0..lon_count {
-            #[allow(clippy::cast_precision_loss, reason = "j fits in f64")]
-            let lon = (j as f64) / lon_count_f * std::f64::consts::TAU;
-            let (px, py, pz) =
-                projection.project(cos_lat * lon.cos(), sin_lat, cos_lat * lon.sin());
-            let depth = f64::midpoint(pz, 1.0);
-            let delta = (lon + t * 0.5 - scan)
-                .sin()
-                .atan2((lon + t * 0.5 - scan).cos());
-            let boost = (-delta * delta / 0.18).exp() * pz.max(0.0);
-            dots[count] = OrbDot {
-                x: px,
-                y: py,
-                z: pz,
-                radius: (((0.6 + 1.7 * depth) * dot_radius + boost) * radius_scale).max(0.3),
-                ink: 0.62 - 0.54 * depth,
-                alpha: 0.45 + 0.55 * boost.min(1.0),
-            };
-            count += 1;
-        }
+        count += fill_searching_ring(
+            &mut dots[count..count + lon_count],
+            (sin_lat, cos_lat),
+            (&proj, dot_radius, radius_scale),
+            (t, scan),
+        );
     }
     Ok(count)
+}
+
+fn fill_searching_ring(
+    dst: &mut [OrbDot],
+    lat: (f64, f64),
+    render: (&Projection, f64, f64),
+    timing: (f64, f64),
+) -> usize {
+    #[allow(clippy::cast_precision_loss, reason = "Longitude count fits in f64")]
+    let lon_count_f = dst.len() as f64;
+    for (j, slot) in dst.iter_mut().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "j fits in f64")]
+        let lon = (j as f64) / lon_count_f * std::f64::consts::TAU;
+        let (px, py, pz) = render
+            .0
+            .project(lat.1 * lon.cos(), lat.0, lat.1 * lon.sin());
+        let depth = f64::midpoint(pz, 1.0);
+        let delta = (lon + timing.0 * 0.5 - timing.1)
+            .sin()
+            .atan2((lon + timing.0 * 0.5 - timing.1).cos());
+        let boost = (-delta * delta / 0.18).exp() * pz.max(0.0);
+        *slot = OrbDot {
+            x: px,
+            y: py,
+            z: pz,
+            radius: (((0.6 + 1.7 * depth) * render.1 + boost) * render.2).max(0.3),
+            ink: 0.62 - 0.54 * depth,
+            alpha: 0.45 + 0.55 * boost.min(1.0),
+        };
+    }
+    dst.len()
 }
 
 fn lattice_counts(lo: f64, hi: f64, base_rings: f64, base_lons: f64) -> (usize, usize) {
@@ -602,7 +634,7 @@ fn write_agent_listening(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreErr
     let dot_radius = mix_preset(1.6, 1.0);
     let (rings, longitudes) = lattice_counts(0.105, 0.341, 15.0, 40.0);
     let (radius, radius_scale) = (REFERENCE_SIZE * 0.437, (REFERENCE_SIZE / 300.0).powf(0.6));
-    let projection = Projection::new(t * 0.18, REFERENCE_SIZE / 2.0, 0.38, 1.0);
+    let proj = Projection::new(t * 0.18, REFERENCE_SIZE / 2.0, 0.38, 1.0);
     let mut count = 0usize;
     #[allow(
         clippy::cast_precision_loss,
@@ -619,30 +651,43 @@ fn write_agent_listening(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreErr
         let (rr, crest) = (radius * (0.88 + 0.105 * wave), wave.max(0.0));
         let lon_count = round_half_up(cos_lat.abs() * longs_f).max(1);
         ensure_dot_capacity(dots, count + lon_count)?;
-        #[allow(clippy::cast_precision_loss, reason = "Longitude count fits in f64")]
-        let lon_count_f = lon_count as f64;
-        for j in 0..lon_count {
-            #[allow(clippy::cast_precision_loss, reason = "j fits in f64")]
-            let lon = (j as f64) / lon_count_f * std::f64::consts::TAU;
-            let (px, py, pz) = projection.project(
-                cos_lat * lon.cos() * rr,
-                sin_lat * rr,
-                cos_lat * lon.sin() * rr,
-            );
-            let depth = f64::midpoint(pz / radius, 1.0);
-            dots[count] = OrbDot {
-                x: px,
-                y: py,
-                z: pz,
-                radius: ((0.6 + 1.7 * depth) * dot_radius * (1.0 + 0.4 * crest) * radius_scale)
-                    .max(0.3),
-                ink: 0.66 - 0.56 * depth - 0.1 * crest,
-                alpha: 1.0,
-            };
-            count += 1;
-        }
+        count += fill_listening_ring(
+            &mut dots[count..count + lon_count],
+            (sin_lat, cos_lat, rr),
+            (&proj, radius, dot_radius, radius_scale),
+            crest,
+        );
     }
     Ok(count)
+}
+
+fn fill_listening_ring(
+    dst: &mut [OrbDot],
+    geom: (f64, f64, f64),
+    render: (&Projection, f64, f64, f64),
+    crest: f64,
+) -> usize {
+    #[allow(clippy::cast_precision_loss, reason = "Longitude count fits in f64")]
+    let lon_count_f = dst.len() as f64;
+    for (j, slot) in dst.iter_mut().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "j fits in f64")]
+        let lon = (j as f64) / lon_count_f * std::f64::consts::TAU;
+        let (px, py, pz) = render.0.project(
+            geom.1 * lon.cos() * geom.2,
+            geom.0 * geom.2,
+            geom.1 * lon.sin() * geom.2,
+        );
+        let depth = f64::midpoint(pz / render.1, 1.0);
+        *slot = OrbDot {
+            x: px,
+            y: py,
+            z: pz,
+            radius: ((0.6 + 1.7 * depth) * render.2 * (1.0 + 0.4 * crest) * render.3).max(0.3),
+            ink: 0.66 - 0.56 * depth - 0.1 * crest,
+            alpha: 1.0,
+        };
+    }
+    dst.len()
 }
 
 fn write_agent_solving(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreError> {
@@ -651,7 +696,7 @@ fn write_agent_solving(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreError
     let dot_radius = mix_preset(1.9, 1.05);
     let (rings, longitudes) = lattice_counts(0.088, 0.35, 15.0, 40.0);
     let radius_scale = (REFERENCE_SIZE / 300.0).powf(0.6);
-    let projection = Projection::new(
+    let proj = Projection::new(
         t * 0.55,
         REFERENCE_SIZE / 2.0,
         0.35 + 0.1 * (t * 0.9).sin(),
@@ -671,33 +716,47 @@ fn write_agent_solving(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreError
             .sin_cos();
         let lon_count = round_half_up(cos_lat.abs() * longs_f).max(1);
         ensure_dot_capacity(dots, count + lon_count)?;
-        #[allow(clippy::cast_precision_loss, reason = "Longitude count fits in f64")]
-        let lon_count_f = lon_count as f64;
-        for j in 0..lon_count {
-            #[allow(clippy::cast_precision_loss, reason = "j fits in f64")]
-            let lon = (j as f64) / lon_count_f * std::f64::consts::TAU;
-            let (sx, sy, sz, in_act) = apply_agent_moves(
-                (cos_lat * lon.cos(), sin_lat, cos_lat * lon.sin()),
-                moves,
-                &amounts,
-                active,
-            );
-            let (px, py, pz) = projection.project(sx, sy, sz);
-            let depth = f64::midpoint(pz, 1.0);
-            dots[count] = OrbDot {
-                x: px,
-                y: py,
-                z: pz,
-                radius: (((0.6 + 1.7 * depth + if in_act { 0.3 } else { 0.0 }) * dot_radius)
-                    * radius_scale)
-                    .max(0.3),
-                ink: 0.62 - 0.54 * depth - if in_act { 0.14 } else { 0.0 },
-                alpha: 1.0,
-            };
-            count += 1;
-        }
+        count += fill_solving_ring(
+            &mut dots[count..count + lon_count],
+            (sin_lat, cos_lat),
+            (&proj, dot_radius, radius_scale),
+            (&amounts, active),
+        );
     }
     Ok(count)
+}
+
+fn fill_solving_ring(
+    dst: &mut [OrbDot],
+    lat: (f64, f64),
+    render: (&Projection, f64, f64),
+    solve: (&[f64; 14], Option<usize>),
+) -> usize {
+    let moves = &*AGENT_MOVES;
+    #[allow(clippy::cast_precision_loss, reason = "Longitude count fits in f64")]
+    let lon_count_f = dst.len() as f64;
+    for (j, slot) in dst.iter_mut().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "j fits in f64")]
+        let lon = (j as f64) / lon_count_f * std::f64::consts::TAU;
+        let (sx, sy, sz, in_act) = apply_agent_moves(
+            (lat.1 * lon.cos(), lat.0, lat.1 * lon.sin()),
+            moves,
+            solve.0,
+            solve.1,
+        );
+        let (px, py, pz) = render.0.project(sx, sy, sz);
+        let depth = f64::midpoint(pz, 1.0);
+        *slot = OrbDot {
+            x: px,
+            y: py,
+            z: pz,
+            radius: (((0.6 + 1.7 * depth + if in_act { 0.3 } else { 0.0 }) * render.1) * render.2)
+                .max(0.3),
+            ink: 0.62 - 0.54 * depth - if in_act { 0.14 } else { 0.0 },
+            alpha: 1.0,
+        };
+    }
+    dst.len()
 }
 
 fn compute_agent_solve_amounts(move_count: usize, t: f64) -> ([f64; 14], Option<usize>) {

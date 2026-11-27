@@ -241,7 +241,7 @@ struct HighlightedTextCase {
 }
 
 #[test]
-fn golden_formatting_word_clock_progress_timer() {
+fn golden_formatting_word_clock_cases() {
     let raw = load_golden("formatting-and-controls-cases.json").unwrap();
     let doc: FormattingAndControlsGolden = serde_json::from_str(&raw).unwrap();
     for item in doc.word_clock {
@@ -254,6 +254,12 @@ fn golden_formatting_word_clock_progress_timer() {
         });
         assert_eq!(actual, item.expected);
     }
+}
+
+#[test]
+fn golden_formatting_progress_and_timer_cases() {
+    let raw = load_golden("formatting-and-controls-cases.json").unwrap();
+    let doc: FormattingAndControlsGolden = serde_json::from_str(&raw).unwrap();
     for item in doc.progress_interpolate {
         let (ticks, ratio) = progress_interpolate_ticks(&ProgressInterpolateInput {
             last_position_ticks: item.last_pos,
@@ -457,7 +463,7 @@ struct YouTubeApiKeyCase {
 }
 
 #[test]
-fn golden_orb_frames_and_sequence_match_100_percent() {
+fn golden_orb_frames_match_100_percent() {
     let raw = load_golden("orb-and-catalog-cases.json").unwrap();
     let doc: OrbAndCatalogGolden = serde_json::from_str(&raw).unwrap();
     let mut dots = [OrbDot::default(); ORB_DOT_CAPACITY];
@@ -485,6 +491,12 @@ fn golden_orb_frames_and_sequence_match_100_percent() {
             assert!(i == 0 || dots[i].z >= dots[i - 1].z);
         }
     }
+}
+
+#[test]
+fn golden_orb_sequence_matches_100_percent() {
+    let raw = load_golden("orb-and-catalog-cases.json").unwrap();
+    let doc: OrbAndCatalogGolden = serde_json::from_str(&raw).unwrap();
     let mut seq = OrbSequence::with_dotnet_seed(420);
     let actual_names: Vec<&str> = (0..doc.agent_orb_sequence_seed_420_first_12.len())
         .map(|_| match seq.next_state() {
@@ -498,7 +510,7 @@ fn golden_orb_frames_and_sequence_match_100_percent() {
 }
 
 #[test]
-fn golden_catalog_and_youtube_cases_match_100_percent() {
+fn golden_catalog_cases_match_100_percent() {
     let raw = load_golden("orb-and-catalog-cases.json").unwrap();
     let doc: OrbAndCatalogGolden = serde_json::from_str(&raw).unwrap();
     for item in doc.catalog_select {
@@ -533,6 +545,12 @@ fn golden_catalog_and_youtube_cases_match_100_percent() {
             assert_eq!(sel.api_code, exp_code, "case {}", item.name);
         }
     }
+}
+
+#[test]
+fn golden_youtube_api_key_matches_100_percent() {
+    let raw = load_golden("orb-and-catalog-cases.json").unwrap();
+    let doc: OrbAndCatalogGolden = serde_json::from_str(&raw).unwrap();
     for item in doc.youtube_api_key {
         assert_eq!(
             youtube_extract_api_key(item.html.as_bytes()).unwrap(),

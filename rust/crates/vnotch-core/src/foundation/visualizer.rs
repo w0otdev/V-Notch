@@ -68,21 +68,7 @@ pub fn visualizer_step_bars(
     input: &VisualizerStepInput<'_>,
     out_bar_rects_xywh: Option<&mut [f64]>,
 ) -> Result<VisualizerStepOutput, VnCoreError> {
-    if input.bar_count == 0 {
-        return Err(VnCoreError::InvalidArg("bar_count must be positive"));
-    }
-    let required = input
-        .bar_count
-        .checked_mul(4)
-        .ok_or(VnCoreError::InvalidArg("bar_count overflow"))?;
-    if let Some(ref rects) = out_bar_rects_xywh
-        && rects.len() < required
-    {
-        return Err(VnCoreError::BufferTooSmall {
-            required: u32::try_from(required).unwrap_or(u32::MAX),
-        });
-    }
-
+    validate_step_bars(input, out_bar_rects_xywh.as_deref())?;
     let safe_dpi_x = if input.dpi_scale_x > 0.0 {
         input.dpi_scale_x
     } else {
@@ -95,13 +81,7 @@ pub fn visualizer_step_bars(
     };
     let bar_width = input.width * 0.10;
     let snapped_w = ((bar_width * safe_dpi_x).round_ties_even() / safe_dpi_x).max(1.0);
-
     if let (Some(rects), Some(draw_h)) = (out_bar_rects_xywh, input.draw_heights) {
-        if draw_h.len() < input.bar_count {
-            return Err(VnCoreError::InvalidArg(
-                "draw_heights shorter than bar_count",
-            ));
-        }
         write_bar_rects(
             input,
             draw_h,
@@ -109,7 +89,6 @@ pub fn visualizer_step_bars(
             rects,
         );
     }
-
     let morph_t = (input.icon_mix / 0.18).clamp(0.0, 1.0);
     let morph_opacity = morph_t * morph_t * (3.0 - 2.0 * morph_t);
     Ok(VisualizerStepOutput {
@@ -123,6 +102,35 @@ pub fn visualizer_step_bars(
             input.bar_count,
         ),
     })
+}
+
+fn validate_step_bars(
+    input: &VisualizerStepInput<'_>,
+    out_rects: Option<&[f64]>,
+) -> Result<(), VnCoreError> {
+    if input.bar_count == 0 {
+        return Err(VnCoreError::InvalidArg("bar_count must be positive"));
+    }
+    let required = input
+        .bar_count
+        .checked_mul(4)
+        .ok_or(VnCoreError::InvalidArg("bar_count overflow"))?;
+    if let Some(rects) = out_rects
+        && rects.len() < required
+    {
+        return Err(VnCoreError::BufferTooSmall {
+            required: u32::try_from(required).unwrap_or(u32::MAX),
+        });
+    }
+    if out_rects.is_some()
+        && let Some(draw_h) = input.draw_heights
+        && draw_h.len() < input.bar_count
+    {
+        return Err(VnCoreError::InvalidArg(
+            "draw_heights shorter than bar_count",
+        ));
+    }
+    Ok(())
 }
 
 fn check_bars_settled(current: Option<&[f64]>, smoothed: Option<&[f64]>, bar_count: usize) -> bool {
@@ -224,44 +232,44 @@ fn compute_bar_edges(
     offset_x: f64,
     scale: f64,
 ) -> [EdgeHoriz; 2] {
+    [
+        compute_single_edge(input, i, 0, (offset_x, scale)),
+        compute_single_edge(input, i, 1, (offset_x, scale)),
+    ]
+}
+
+fn compute_single_edge(
+    input: &VisualizerMorphInput,
+    i: usize,
+    r: usize,
+    transform: (f64, f64),
+) -> EdgeHoriz {
     #[allow(
         clippy::cast_precision_loss,
-        reason = "Bar count fits within f64 53-bit mantissa"
+        reason = "Bar count and indices fit within f64 53-bit mantissa"
     )]
-    let bar_count_d = input.bar_count as f64;
-    let slice = if i < 3 { i } else { i - 3 };
-    let slices_d = if i < 3 { 3.0 } else { 2.0 };
-    let pause_base = if i < 3 { 6.0 } else { 14.0 };
-    let left_arm = i < 2;
-    let check_slice = if left_arm { i } else { i - 2 };
-
-    let mut edges = [EdgeHoriz::default(); 2];
-    for (r, edge) in edges.iter_mut().enumerate() {
-        #[allow(clippy::cast_precision_loss, reason = "Small loop indices fit in f64")]
-        let play_x = 7.0 + 13.0 * ((i + r) as f64) / bar_count_d;
-        let play_half_height = 8.0 * (20.0 - play_x) / 13.0;
-        #[allow(clippy::cast_precision_loss, reason = "Small loop indices fit in f64")]
-        let pause_x = pause_base + 4.0 * ((slice + r) as f64) / slices_d;
-        let mut ix = pause_x + (play_x - pause_x) * input.play_mix;
-        #[allow(clippy::cast_precision_loss, reason = "Small loop indices fit in f64")]
-        let check_x = if left_arm {
-            3.0 + 6.0 * ((check_slice + r) as f64) / 2.0
-        } else {
-            9.0 + 12.0 * ((check_slice + r) as f64) / 3.0
-        };
-        let check_y_base = if left_arm {
-            check_x + 9.0
-        } else {
-            27.0 - check_x
-        };
-        ix += (check_x - ix) * input.check_mix;
-        *edge = EdgeHoriz {
-            icon_x: offset_x + ix * scale,
-            play_half_height,
-            check_y_base,
-        };
+    let (bar_count_d, play_idx, slice_idx, check_idx) = (
+        input.bar_count as f64,
+        (i + r) as f64,
+        ((if i < 3 { i } else { i - 3 }) + r) as f64,
+        ((if i < 2 { i } else { i - 2 }) + r) as f64,
+    );
+    let play_x = 7.0 + 13.0 * play_idx / bar_count_d;
+    let play_half_height = 8.0 * (20.0 - play_x) / 13.0;
+    let pause_x = if i < 3 { 6.0 } else { 14.0 } + 4.0 * slice_idx / if i < 3 { 3.0 } else { 2.0 };
+    let mut ix = pause_x + (play_x - pause_x) * input.play_mix;
+    let check_x = if i < 2 {
+        3.0 + 6.0 * check_idx / 2.0
+    } else {
+        9.0 + 12.0 * check_idx / 3.0
+    };
+    let check_y_base = if i < 2 { check_x + 9.0 } else { 27.0 - check_x };
+    ix += (check_x - ix) * input.check_mix;
+    EdgeHoriz {
+        icon_x: transform.0 + ix * transform.1,
+        play_half_height,
+        check_y_base,
     }
-    edges
 }
 
 fn compute_single_bar_morph(

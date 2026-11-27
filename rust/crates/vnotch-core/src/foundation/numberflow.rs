@@ -298,16 +298,11 @@ struct SpanEmitCtx {
 fn push_number_span(text: &str, span: NumberSpan, ctx: SpanEmitCtx, out: &mut Vec<NumberFlowPart>) {
     let slice = &text[span.byte_start..span.byte_end];
     let decimal_at = decimal_byte_index(slice, ctx.decimal_sep);
-    let integer_digits = match decimal_at {
-        Some(pos) => slice[..pos]
-            .chars()
-            .filter(|&c| decimal_digit_value(c) >= 0)
-            .count(),
-        None => slice
-            .chars()
-            .filter(|&c| decimal_digit_value(c) >= 0)
-            .count(),
-    };
+    let integer_prefix = decimal_at.map_or(slice, |pos| &slice[..pos]);
+    let integer_digits = integer_prefix
+        .chars()
+        .filter(|&c| decimal_digit_value(c) >= 0)
+        .count();
 
     let (mut int_seen, mut frac_idx, mut sep_idx) = (0usize, 0usize, 0usize);
     let mut utf16_off = span.utf16_start;
@@ -371,12 +366,10 @@ pub fn number_flow_split(
     if text.is_empty() {
         return;
     }
-
     let (mut old_spans, mut cur_spans) = (Vec::new(), Vec::new());
     find_number_spans(previous, &mut old_spans);
     find_number_spans(text, &mut cur_spans);
     let clock_info = detect_clock_trend(text, previous);
-
     let (mut byte_end, mut utf16_end) = (0usize, 0usize);
     for (group_idx, &span) in cur_spans.iter().enumerate() {
         let group = u16::try_from(group_idx).unwrap_or(u16::MAX);
@@ -389,21 +382,16 @@ pub fn number_flow_split(
             clock_info,
             decimal_sep,
         );
-        push_number_span(
-            text,
-            span,
-            SpanEmitCtx {
-                group,
-                trend,
-                clock: clock_info.is_some(),
-                decimal_sep,
-            },
-            out,
-        );
+        let ctx = SpanEmitCtx {
+            group,
+            trend,
+            clock: clock_info.is_some(),
+            decimal_sep,
+        };
+        push_number_span(text, span, ctx, out);
         byte_end = span.byte_end;
         utf16_end = span.utf16_start + text[span.byte_start..span.byte_end].encode_utf16().count();
     }
-
     if byte_end < text.len() {
         let tail_group = u16::try_from(cur_spans.len()).unwrap_or(u16::MAX);
         push_static_run(&text[byte_end..], utf16_end, tail_group, out);

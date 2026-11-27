@@ -763,10 +763,12 @@ pub fn calendar_compute_scroll_step(
         clippy::cast_possible_truncation,
         reason = "Clamped to [0.0, 1000.0] before casting to i32"
     )]
-    let mut step_count = (abs_acc / 120.0).clamp(0.0, 1000.0) as i32;
-    if step_count == 0 && abs_acc >= 72.0 {
-        step_count = 1;
-    }
+    let raw_steps = (abs_acc / 120.0).clamp(0.0, 1000.0) as i32;
+    let step_count = if raw_steps == 0 && abs_acc >= 72.0 {
+        1
+    } else {
+        raw_steps
+    };
     if step_count == 0 {
         return CalendarScrollStep {
             remaining: acc,
@@ -776,13 +778,7 @@ pub fn calendar_compute_scroll_step(
         };
     }
     let direction = if acc > 0.0 { -1 } else { 1 };
-    let sign = if acc > 0.0 {
-        1.0
-    } else if acc < 0.0 {
-        -1.0
-    } else {
-        0.0
-    };
+    let sign = if acc > 0.0 { 1.0 } else { -1.0 };
     CalendarScrollStep {
         remaining: acc - sign * f64::from(step_count) * 120.0,
         new_idx: (current_center_idx + direction * step_count).clamp(0, CALENDAR_TOTAL_DAYS - 1),

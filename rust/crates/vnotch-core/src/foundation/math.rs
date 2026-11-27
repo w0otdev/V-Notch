@@ -455,8 +455,12 @@ pub fn damped_spring_build_segments(
             "invalid damping ratio or coefficient buffer length",
         ));
     }
-
     let segments = count / 4;
+    fill_spring_segments(damping_ratio, segments, out_coefficients);
+    Ok(())
+}
+
+fn fill_spring_segments(damping_ratio: f64, segments: usize, out_coefficients: &mut [f64]) {
     #[allow(
         clippy::cast_precision_loss,
         reason = "Segment count fits within f64 53-bit mantissa"
@@ -475,16 +479,15 @@ pub fn damped_spring_build_segments(
         );
         if i > 0 {
             let delta = val - prev_val;
-            let offset = (i - 1) * 4;
-            out_coefficients[offset] = prev_val;
-            out_coefficients[offset + 1] = prev_slope;
-            out_coefficients[offset + 2] = 3.0 * delta - 2.0 * prev_slope - slope;
-            out_coefficients[offset + 3] = -2.0 * delta + prev_slope + slope;
+            out_coefficients[(i - 1) * 4..i * 4].copy_from_slice(&[
+                prev_val,
+                prev_slope,
+                3.0 * delta - 2.0 * prev_slope - slope,
+                -2.0 * delta + prev_slope + slope,
+            ]);
         }
-        prev_val = val;
-        prev_slope = slope;
+        (prev_val, prev_slope) = (val, slope);
     }
-    Ok(())
 }
 
 fn spring_node_value_slope(
@@ -762,38 +765,51 @@ pub fn volume_hud_palette(
             required: u32::try_from(count).unwrap_or(u32::MAX),
         });
     }
-
     let clamped_active = input.active_ticks.clamp(0, input.tick_count);
-    let (start_rgb, end_rgb) = match input.media_rgb {
+    let (start_rgb, end_rgb) = resolve_palette_endpoints(input.media_rgb);
+    let denom = (clamped_active - 1).max(1);
+    for i in 0..count {
+        let idx = i32::try_from(i).unwrap_or(i32::MAX);
+        (out_argb[i], out_scale_y[i]) =
+            compute_palette_tick(idx, clamped_active, denom, (&start_rgb, &end_rgb));
+    }
+    Ok(())
+}
+
+fn resolve_palette_endpoints(media_rgb: Option<[u8; 3]>) -> ([f64; 3], [f64; 3]) {
+    match media_rgb {
         Some([r, g, b]) => {
             let s = [f64::from(r), f64::from(g), f64::from(b)];
             (s, [s[0] * 0.65, s[1] * 0.65, s[2] * 0.65])
         }
         None => ([255.0; 3], [204.0; 3]),
-    };
-    let denom = (clamped_active - 1).max(1);
-    for i in 0..count {
-        let idx = i32::try_from(i).unwrap_or(i32::MAX);
-        (out_argb[i], out_scale_y[i]) = if idx >= clamped_active {
-            (0x38FF_FFFF, 0.86)
-        } else {
-            let t = if clamped_active <= 1 {
-                0.0
-            } else {
-                f64::from(idx) / f64::from(denom)
-            };
-            let c = [0, 1, 2]
-                .map(|k| u32::from(round_to_u8(start_rgb[k] + (end_rgb[k] - start_rgb[k]) * t)));
-            let scale = match (clamped_active - 1) - idx {
-                0 => 1.18,
-                1 => 1.12,
-                2 => 1.06,
-                _ => 1.0,
-            };
-            ((0xFF << 24) | (c[0] << 16) | (c[1] << 8) | c[2], scale)
-        };
     }
-    Ok(())
+}
+
+fn compute_palette_tick(
+    idx: i32,
+    clamped_active: i32,
+    denom: i32,
+    endpoints: (&[f64; 3], &[f64; 3]),
+) -> (u32, f64) {
+    if idx >= clamped_active {
+        return (0x38FF_FFFF, 0.86);
+    }
+    let t = if clamped_active <= 1 {
+        0.0
+    } else {
+        f64::from(idx) / f64::from(denom)
+    };
+    let (start_rgb, end_rgb) = endpoints;
+    let c =
+        [0, 1, 2].map(|k| u32::from(round_to_u8(start_rgb[k] + (end_rgb[k] - start_rgb[k]) * t)));
+    let scale = match (clamped_active - 1) - idx {
+        0 => 1.18,
+        1 => 1.12,
+        2 => 1.06,
+        _ => 1.0,
+    };
+    ((0xFF << 24) | (c[0] << 16) | (c[1] << 8) | c[2], scale)
 }
 
 /// Computes Volume HUD overscroll spring deformation when pushing past `0%` or `100%`.
@@ -846,25 +862,19 @@ pub fn volume_hud_transition(input: &VolumeHudTransitionInput) -> VolumeHudTrans
     } else {
         14.0
     };
-    if !input.entering {
-        return VolumeHudTransitionParams {
-            hud_from_scale_x: 1.0,
-            hud_from_scale_y: 1.0,
-            hud_to_scale_x: 0.88,
-            hud_to_scale_y: 0.76,
-            hud_from_translate_y: 0.0,
-            hud_to_translate_y: -5.5,
-            hud_from_blur: 0.0,
-            hud_to_blur: if input.enable_blur { 9.0 } else { 0.0 },
-            media_to_scale: 1.0,
-            media_to_blur: 0.0,
-            target_width: base_w,
-            target_height: base_h,
-            target_corner_radius: base_r,
-            morph_duration_ms: 340,
-            fade_duration_ms: 220,
-        };
+    if input.entering {
+        build_hud_enter_transition(base_w, base_h, base_r, input)
+    } else {
+        build_hud_exit_transition(base_w, base_h, base_r, input.enable_blur)
     }
+}
+
+fn build_hud_enter_transition(
+    base_w: f64,
+    base_h: f64,
+    base_r: f64,
+    input: &VolumeHudTransitionInput,
+) -> VolumeHudTransitionParams {
     let target_h = base_h + 20.0;
     let target_r = if input.island_mode {
         target_h * 0.5
@@ -887,6 +897,31 @@ pub fn volume_hud_transition(input: &VolumeHudTransitionInput) -> VolumeHudTrans
         target_corner_radius: target_r,
         morph_duration_ms: 350,
         fade_duration_ms: 240,
+    }
+}
+
+fn build_hud_exit_transition(
+    base_w: f64,
+    base_h: f64,
+    base_r: f64,
+    enable_blur: bool,
+) -> VolumeHudTransitionParams {
+    VolumeHudTransitionParams {
+        hud_from_scale_x: 1.0,
+        hud_from_scale_y: 1.0,
+        hud_to_scale_x: 0.88,
+        hud_to_scale_y: 0.76,
+        hud_from_translate_y: 0.0,
+        hud_to_translate_y: -5.5,
+        hud_from_blur: 0.0,
+        hud_to_blur: if enable_blur { 9.0 } else { 0.0 },
+        media_to_scale: 1.0,
+        media_to_blur: 0.0,
+        target_width: base_w,
+        target_height: base_h,
+        target_corner_radius: base_r,
+        morph_duration_ms: 340,
+        fade_duration_ms: 220,
     }
 }
 
@@ -916,6 +951,10 @@ pub fn category_pill_motion(
             duration_ms: 0,
         });
     }
+    Ok(compute_pill_spring_params(input))
+}
+
+fn compute_pill_spring_params(input: &CategoryPillMotionInput) -> CategoryPillMotion {
     let safe_w = if input.current_width.is_finite() && input.current_width > 1.0 {
         input.current_width
     } else {
@@ -933,7 +972,7 @@ pub fn category_pill_motion(
         6.0
     };
     let stretch_delta = (0.065 + travel * 0.042).clamp(0.065, 0.24);
-    Ok(CategoryPillMotion {
+    CategoryPillMotion {
         start_scale_x,
         peak_scale_x: (start_scale_x + (1.0 - start_scale_x) * 0.45 + stretch_delta)
             .clamp(0.40, 4.25),
@@ -945,17 +984,13 @@ pub fn category_pill_motion(
         peak_time_ms: 85,
         settle_overshoot_time_ms: 190,
         duration_ms: 280,
-    })
+    }
 }
 
 /// Computes settings toggle switch motion parameters.
 #[must_use]
 pub fn settings_switch_motion(input: &SettingsSwitchInput) -> SettingsSwitchMotion {
-    let safe_track = if input.track_width.is_finite() && input.track_width > 0.0 {
-        input.track_width.min(1e6)
-    } else {
-        0.0
-    };
+    let safe_track = clamp_positive_or(input.track_width, 0.0);
     let safe_thumb = clamp_positive_or(input.thumb_width, 1.0).max(1.0);
     let safe_margin = if input.margin_x.is_finite() {
         input.margin_x.clamp(-1e6, 1e6)
@@ -979,6 +1014,14 @@ pub fn settings_switch_motion(input: &SettingsSwitchInput) -> SettingsSwitchMoti
             duration_ms: 0,
         };
     }
+    build_switch_spring(target_x, travel, input)
+}
+
+fn build_switch_spring(
+    target_x: f64,
+    travel: f64,
+    input: &SettingsSwitchInput,
+) -> SettingsSwitchMotion {
     let travel_ratio = (travel / 28.0).clamp(0.75, 1.35);
     let press_shift_x = if !input.is_pressed {
         0.0
@@ -1052,6 +1095,10 @@ pub fn spotlight_quick_actions_motion(
         720.0
     };
     let travel = (safe_w * 0.08).clamp(42.0, 64.0);
+    build_quick_actions_slide(entering, travel)
+}
+
+fn build_quick_actions_slide(entering: bool, travel: f64) -> QuickActionsSlideMotion {
     if entering {
         QuickActionsSlideMotion {
             results_from_x: 0.0,
@@ -1262,12 +1309,8 @@ fn emit_resampled_points(
 ) -> SampledContourStats {
     let (total_length, sample_count) = total_and_count;
     let mut edge = 1usize;
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-    );
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut sum_x, mut sum_y) = (0.0f64, 0.0f64);
     #[allow(
         clippy::cast_precision_loss,
@@ -1277,20 +1320,10 @@ fn emit_resampled_points(
     for i in 0..sample_count {
         #[allow(
             clippy::cast_precision_loss,
-            reason = "Sample index fits within f64 53-bit mantissa"
+            reason = "Contour sample index fits within f64 53-bit mantissa"
         )]
         let distance = total_length * (i as f64) / denom;
-        while edge < vertices.len() - 1 && lengths[edge] < distance {
-            edge += 1;
-        }
-        let seg_len = lengths[edge] - lengths[edge - 1];
-        let frac = if seg_len > 0.0 {
-            (distance - lengths[edge - 1]) / seg_len
-        } else {
-            0.0
-        };
-        let sx = vertices[edge - 1].x + (vertices[edge].x - vertices[edge - 1].x) * frac;
-        let sy = vertices[edge - 1].y + (vertices[edge].y - vertices[edge - 1].y) * frac;
+        let (sx, sy) = sample_contour_step(vertices, lengths, &mut edge, distance);
         (out_sampled_xy[i * 2], out_sampled_xy[i * 2 + 1]) = (sx, sy);
         (min_x, max_x, min_y, max_y) = (min_x.min(sx), max_x.max(sx), min_y.min(sy), max_y.max(sy));
         sum_x += sx;
@@ -1302,6 +1335,28 @@ fn emit_resampled_points(
         min_x,
         bbox_area: (max_x - min_x) * (max_y - min_y),
     }
+}
+
+#[inline]
+fn sample_contour_step(
+    vertices: &[Point2d],
+    lengths: &[f64],
+    edge: &mut usize,
+    distance: f64,
+) -> (f64, f64) {
+    while *edge < vertices.len() - 1 && lengths[*edge] < distance {
+        *edge += 1;
+    }
+    let seg_len = lengths[*edge] - lengths[*edge - 1];
+    let frac = if seg_len > 0.0 {
+        (distance - lengths[*edge - 1]) / seg_len
+    } else {
+        0.0
+    };
+    (
+        vertices[*edge - 1].x + (vertices[*edge].x - vertices[*edge - 1].x) * frac,
+        vertices[*edge - 1].y + (vertices[*edge].y - vertices[*edge - 1].y) * frac,
+    )
 }
 
 /// Interpolates between `from_xy` and `to_xy` contours or synthesizes the procedural gear fallback.
@@ -1325,33 +1380,47 @@ pub fn morph_compute_points(
             required: u32::try_from(required).unwrap_or(u32::MAX),
         });
     }
-    let (cx, cy) = input.center;
     if input.from_xy.is_some() || input.to_xy.is_some() {
-        for j in 0..input.sample_count {
-            let (ax, ay) = point_or_center(input.from_xy, j, cx, cy);
-            let (bx, by) = point_or_center(input.to_xy, j, cx, cy);
-            out_xy[j * 2] = ax + (bx - ax) * input.progress;
-            out_xy[j * 2 + 1] = ay + (by - ay) * input.progress;
-        }
-        return Ok(input.sample_count);
+        interpolate_contours(input, out_xy);
+    } else {
+        synthesize_procedural_gear(input.sample_count, input.progress, input.center, out_xy);
     }
-    let t = input.progress.clamp(0.0, 1.0);
+    Ok(input.sample_count)
+}
+
+fn interpolate_contours(input: &MorphComputeInput<'_>, out_xy: &mut [f64]) {
+    let (cx, cy) = input.center;
+    for j in 0..input.sample_count {
+        let (ax, ay) = point_or_center(input.from_xy, j, cx, cy);
+        let (bx, by) = point_or_center(input.to_xy, j, cx, cy);
+        out_xy[j * 2] = ax + (bx - ax) * input.progress;
+        out_xy[j * 2 + 1] = ay + (by - ay) * input.progress;
+    }
+}
+
+fn synthesize_procedural_gear(
+    sample_count: usize,
+    progress: f64,
+    center: (f64, f64),
+    out_xy: &mut [f64],
+) {
+    let t = progress.clamp(0.0, 1.0);
     let (rotation, tooth_amp) = (t * std::f64::consts::FRAC_PI_4, 4.0 * (1.0 - t));
     #[allow(
         clippy::cast_precision_loss,
         reason = "Sample counts fit within f64 53-bit mantissa"
     )]
-    let denom = input.sample_count as f64;
-    for j in 0..input.sample_count {
+    let denom = sample_count as f64;
+    for j in 0..sample_count {
         #[allow(
             clippy::cast_precision_loss,
             reason = "Sample index fits within f64 53-bit mantissa"
         )]
         let angle = rotation + std::f64::consts::TAU * (j as f64) / denom;
         let r = 18.0 + tooth_amp * ((angle * 8.0).cos() * 2.5).clamp(-1.0, 1.0);
-        (out_xy[j * 2], out_xy[j * 2 + 1]) = (cx + angle.cos() * r, cy + angle.sin() * r);
+        (out_xy[j * 2], out_xy[j * 2 + 1]) =
+            (center.0 + angle.cos() * r, center.1 + angle.sin() * r);
     }
-    Ok(input.sample_count)
 }
 
 #[inline]
