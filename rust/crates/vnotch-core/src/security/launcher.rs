@@ -36,8 +36,7 @@ pub fn is_allowed_scheme(scheme: &str, original_string: &str) -> bool {
     {
         return true;
     }
-    !original_string.is_empty()
-        && original_string.eq_ignore_ascii_case("ms-settings:batterysaver")
+    !original_string.is_empty() && original_string.eq_ignore_ascii_case("ms-settings:batterysaver")
 }
 
 /// Validates a raw UTF-8 URL string end-to-end without spawning a browser process.
@@ -90,8 +89,14 @@ mod tests {
         assert!(validate_url("https://github.com/w0otdev/V-Notch").0);
         assert!(validate_url("http://example.com/path?a=1").0);
         assert!(validate_url("mailto:support@example.com").0);
-        assert_eq!(validate_url("ms-settings:batterysaver"), (true, UrlPrefixClass::AllowedMsSettings));
-        assert_eq!(validate_url("MS-SETTINGS:BatterySaver"), (true, UrlPrefixClass::AllowedMsSettings));
+        assert_eq!(
+            validate_url("ms-settings:batterysaver"),
+            (true, UrlPrefixClass::AllowedMsSettings)
+        );
+        assert_eq!(
+            validate_url("MS-SETTINGS:BatterySaver"),
+            (true, UrlPrefixClass::AllowedMsSettings)
+        );
 
         for rejected in [
             "",
@@ -104,7 +109,10 @@ mod tests {
             "/relative/path",
             "https://[::1",
         ] {
-            assert!(!validate_url(rejected).0, "expected reject for {rejected:?}");
+            assert!(
+                !validate_url(rejected).0,
+                "expected reject for {rejected:?}"
+            );
         }
     }
 }

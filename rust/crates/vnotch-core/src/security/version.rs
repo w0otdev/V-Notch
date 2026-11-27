@@ -49,7 +49,10 @@ pub fn format_assembly_version(input: &AssemblyVersionInput) -> String {
     }
     let clamped_build = input.build.max(0);
     if input.revision > 0 {
-        format!("{}.{}.{}.{}", input.major, input.minor, clamped_build, input.revision)
+        format!(
+            "{}.{}.{}.{}",
+            input.major, input.minor, clamped_build, input.revision
+        )
     } else {
         format!("{}.{}.{}", input.major, input.minor, clamped_build)
     }
@@ -57,10 +60,7 @@ pub fn format_assembly_version(input: &AssemblyVersionInput) -> String {
 
 /// Resolves the canonical application version string from assembly metadata and informational version.
 #[must_use]
-pub fn resolve_app_version(
-    assembly: &AssemblyVersionInput,
-    informational: Option<&str>,
-) -> String {
+pub fn resolve_app_version(assembly: &AssemblyVersionInput, informational: Option<&str>) -> String {
     if let Some(info) = informational
         && try_parse_release_version(info).is_some()
     {
@@ -115,8 +115,8 @@ pub fn compare_versions(left: &str, right: &str) -> i32 {
         return 0;
     };
 
-    let num_cmp = (a.major, a.minor, a.build, a.revision)
-        .cmp(&(b.major, b.minor, b.build, b.revision));
+    let num_cmp =
+        (a.major, a.minor, a.build, a.revision).cmp(&(b.major, b.minor, b.build, b.revision));
     if num_cmp != Ordering::Equal {
         return ordering_to_i32(num_cmp);
     }
@@ -174,11 +174,7 @@ fn valid_identifiers(value: &str, allow_numeric_leading_zeros: bool) -> bool {
                 all_digits = false;
             }
         }
-        if !allow_numeric_leading_zeros
-            && part.len() > 1
-            && part.starts_with('0')
-            && all_digits
-        {
+        if !allow_numeric_leading_zeros && part.len() > 1 && part.starts_with('0') && all_digits {
             return false;
         }
     }

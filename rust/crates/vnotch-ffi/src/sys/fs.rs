@@ -33,7 +33,9 @@ impl FileReparseInspector for Win32ReparseInspector {
             if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
                 return Ok(None);
             }
-            return Err(VnCoreError::Failure(format!("FindFirstFileW failed: {err}")));
+            return Err(VnCoreError::Failure(format!(
+                "FindFirstFileW failed: {err}"
+            )));
         }
         // SAFETY: `handle` is a valid find handle returned by `FindFirstFileW`.
         unsafe {

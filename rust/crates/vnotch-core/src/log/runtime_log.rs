@@ -216,7 +216,12 @@ impl RuntimeLogEngine {
     }
 
     /// Enqueues a pre-scrubbed entry when enabled, returning `true` if queued.
-    pub fn enqueue_scrubbed(&self, level: LogLevel, category: &str, scrubbed_message: &str) -> bool {
+    pub fn enqueue_scrubbed(
+        &self,
+        level: LogLevel,
+        category: &str,
+        scrubbed_message: &str,
+    ) -> bool {
         if self.shared.stop_requested.load(Ordering::Acquire) || !self.is_enabled(level) {
             return false;
         }
@@ -294,7 +299,9 @@ impl RuntimeLogEngine {
         self.tx
             .send_timeout(
                 LogCommand::Clear {
-                    crash_path: crash_path.filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf),
+                    crash_path: crash_path
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf),
                     ack: ack_tx,
                 },
                 timeout,
@@ -458,7 +465,12 @@ fn rotate_if_needed(path: &Path, force_session_rotation: bool, incoming_bytes: i
         return true;
     };
     let len = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-    if !should_rotate_log(force_session_rotation, len, incoming_bytes, MAX_LOG_SIZE_BYTES) {
+    if !should_rotate_log(
+        force_session_rotation,
+        len,
+        incoming_bytes,
+        MAX_LOG_SIZE_BYTES,
+    ) {
         return true;
     }
     let backup = backup_path_for(path);
@@ -531,7 +543,12 @@ mod tests {
         assert_eq!(resolve_queue_capacity(3, 4096, 8192), 8192);
         assert!(!should_rotate_log(true, 0, 100, MAX_LOG_SIZE_BYTES));
         assert!(should_rotate_log(true, 1, 0, MAX_LOG_SIZE_BYTES));
-        assert!(should_rotate_log(false, MAX_LOG_SIZE_BYTES, 1, MAX_LOG_SIZE_BYTES));
+        assert!(should_rotate_log(
+            false,
+            MAX_LOG_SIZE_BYTES,
+            1,
+            MAX_LOG_SIZE_BYTES
+        ));
         assert!(should_forward_to_crash_reporter(false, "M02-INIT"));
         assert!(!should_forward_to_crash_reporter(false, "crash:self"));
         assert!(!should_forward_to_crash_reporter(true, "M02-INIT"));

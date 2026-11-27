@@ -203,14 +203,25 @@ fn golden_path_unc_overlap_and_reparse_cases_match_bit_for_bit()
 fn assert_unc_cases(cases: &[UncCase]) {
     for case in cases {
         let input = case.input.as_deref().unwrap_or("");
-        assert_eq!(local_path_is_unc(input), case.is_unc, "coarse UNC {input:?}");
-        let expected_cpp =
-            if input.trim().to_ascii_lowercase().starts_with("file://localhost/") {
-                false
-            } else {
-                case.is_unc
-            };
-        assert_eq!(local_path_is_unc_cpp_compat(input), expected_cpp, "cpp UNC {input:?}");
+        assert_eq!(
+            local_path_is_unc(input),
+            case.is_unc,
+            "coarse UNC {input:?}"
+        );
+        let expected_cpp = if input
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("file://localhost/")
+        {
+            false
+        } else {
+            case.is_unc
+        };
+        assert_eq!(
+            local_path_is_unc_cpp_compat(input),
+            expected_cpp,
+            "cpp UNC {input:?}"
+        );
     }
 }
 
@@ -269,7 +280,10 @@ fn golden_locale_cultures_fallback_and_merge_match_bit_for_bit()
         let culture = service.set_language(&case.language);
         assert_eq!(service.current_language(), case.language);
         assert_eq!(culture, case.expected_culture);
-        assert_eq!(resolve_default_culture(&case.language), case.expected_culture);
+        assert_eq!(
+            resolve_default_culture(&case.language),
+            case.expected_culture
+        );
         assert_eq!(is_rtl_culture(&culture), case.is_rtl);
         assert_eq!(
             resolve_flow_direction(is_rtl_culture(&culture)),

@@ -154,7 +154,10 @@ impl LocaleService {
             let active = if next.eq_ignore_ascii_case(FALLBACK_LANGUAGE) {
                 None
             } else {
-                Some(Arc::new(load_locale_strings(&next.to_ascii_lowercase(), &self.sources)))
+                Some(Arc::new(load_locale_strings(
+                    &next.to_ascii_lowercase(),
+                    &self.sources,
+                )))
             };
             guard.catalog = Arc::new(LocaleCatalog {
                 fallback: Arc::clone(&guard.catalog.fallback),
@@ -339,8 +342,9 @@ pub fn is_valid_external_locale_file(path: &Path) -> bool {
     if path.as_os_str().is_empty() {
         return false;
     }
-    fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_EXTERNAL_LOCALE_FILE_BYTES)
+    fs::metadata(path).is_ok_and(|meta| {
+        meta.is_file() && meta.len() > 0 && meta.len() <= MAX_EXTERNAL_LOCALE_FILE_BYTES
+    })
 }
 
 /// Merges a UTF-8 locale JSON object (with optional BOM) into `target`.
@@ -358,7 +362,9 @@ pub fn merge_locale_json<S: BuildHasher>(
     let parsed: Value = serde_json::from_slice(payload)
         .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))?;
     let Value::Object(map) = parsed else {
-        return Err(VnCoreError::InvalidArg("locale JSON root must be an object"));
+        return Err(VnCoreError::InvalidArg(
+            "locale JSON root must be an object",
+        ));
     };
 
     for (key, value) in map {
@@ -394,7 +400,10 @@ pub fn build_translation_index<S: BuildHasher>(
                 continue;
             }
             let list = by_key.entry(key.clone()).or_default();
-            if !list.iter().any(|existing| eq_icase_unicode(existing, value)) {
+            if !list
+                .iter()
+                .any(|existing| eq_icase_unicode(existing, value))
+            {
                 list.push(value.clone());
             }
         }
@@ -472,7 +481,11 @@ fn register_source(
         .canonical_codes
         .entry(lower.clone())
         .or_insert_with(|| code.to_owned());
-    discovered.sources.entry(lower.clone()).or_default().push(source);
+    discovered
+        .sources
+        .entry(lower.clone())
+        .or_default()
+        .push(source);
     if name.as_deref().is_some_and(|n| !n.trim().is_empty())
         || culture.as_deref().is_some_and(|c| !c.trim().is_empty())
     {
@@ -545,8 +558,14 @@ mod tests {
 
     #[test]
     fn extract_resource_code_matches_embedded_names() {
-        assert_eq!(extract_embedded_resource_code("VNotch.Locales.vi.json"), Some((15, 2)));
-        assert_eq!(extract_embedded_resource_code("vnotch.locales.zh-Hans.json"), Some((15, 7)));
+        assert_eq!(
+            extract_embedded_resource_code("VNotch.Locales.vi.json"),
+            Some((15, 2))
+        );
+        assert_eq!(
+            extract_embedded_resource_code("vnotch.locales.zh-Hans.json"),
+            Some((15, 7))
+        );
         assert_eq!(extract_embedded_resource_code("VNotch.Locales..json"), None);
         assert_eq!(extract_embedded_resource_code("Other.en.json"), None);
     }
@@ -560,8 +579,14 @@ mod tests {
         vi.insert("k.close".to_owned(), "Đóng".to_owned());
 
         let idx = build_translation_index(&[&en, &vi]);
-        assert_eq!(find_translations_in_index(&idx, "close"), vec!["Close", "Đóng"]);
-        assert_eq!(find_translations_in_index(&idx, "unmatched"), vec!["unmatched"]);
+        assert_eq!(
+            find_translations_in_index(&idx, "close"),
+            vec!["Close", "Đóng"]
+        );
+        assert_eq!(
+            find_translations_in_index(&idx, "unmatched"),
+            vec!["unmatched"]
+        );
     }
 
     #[test]

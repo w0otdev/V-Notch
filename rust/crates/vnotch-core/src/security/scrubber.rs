@@ -14,8 +14,22 @@ const AUTH_LOOKBACK_LIMIT: usize = 32;
 const PEM_HEADER_WINDOW: usize = 64;
 
 const AC_PATTERNS: &[&str] = &[
-    "Bea", "bea", "BEa", "bEa", "BeA", "beA", "BEA", "bEA",
-    "Bas", "bas", "BAs", "bAs", "BaS", "baS", "BAS", "bAS",
+    "Bea",
+    "bea",
+    "BEa",
+    "bEa",
+    "BeA",
+    "beA",
+    "BEA",
+    "bEA",
+    "Bas",
+    "bas",
+    "BAs",
+    "bAs",
+    "BaS",
+    "baS",
+    "BAS",
+    "bAS",
     "-----BEGIN ",
     "sk-",
     "ghp_",
@@ -245,11 +259,7 @@ fn is_field_char(ch: char) -> bool {
 
 #[inline]
 const fn is_token_boundary(ch: char) -> bool {
-    is_unicode_whitespace(ch)
-        || matches!(
-            ch,
-            '&' | ',' | ';' | '"' | '\'' | '}' | ']' | ')' | '>'
-        )
+    is_unicode_whitespace(ch) || matches!(ch, '&' | ',' | ';' | '"' | '\'' | '}' | ']' | ')' | '>')
 }
 
 #[inline]
@@ -353,7 +363,10 @@ fn try_decode_field_name(key: &str, tail: &mut [u8; 128]) -> Option<(usize, bool
             ring[out_len & 127] = mapped;
             out_len += 1;
         } else {
-            let mapped = u8::try_from(ch as u32).ok().filter(u8::is_ascii).unwrap_or(0xFF);
+            let mapped = u8::try_from(ch as u32)
+                .ok()
+                .filter(u8::is_ascii)
+                .unwrap_or(0xFF);
             ring[out_len & 127] = mapped;
             out_len += 1;
             if ch.len_utf16() == 2 {
@@ -422,8 +435,7 @@ fn is_password_field(key: &[u8], complete_name: bool) -> bool {
         return false;
     }
     for suffix in SUFFIXES {
-        if key.len() >= suffix.len()
-            && key[key.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        if key.len() >= suffix.len() && key[key.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
         {
             return true;
         }
@@ -460,11 +472,7 @@ struct FieldKeyBounds {
     complete_name: bool,
 }
 
-fn read_field_key_bounds(
-    input: &str,
-    delimiter: usize,
-    cursor: usize,
-) -> Option<FieldKeyBounds> {
+fn read_field_key_bounds(input: &str, delimiter: usize, cursor: usize) -> Option<FieldKeyBounds> {
     let bytes = input.as_bytes();
     let end = trim_back_whitespace(input, delimiter, cursor);
     let quote = (end > cursor
@@ -519,12 +527,7 @@ fn trim_back_whitespace(input: &str, mut end: usize, min_pos: usize) -> usize {
     end
 }
 
-fn scan_back_field_chars(
-    input: &str,
-    end: usize,
-    min_pos: usize,
-    limit: usize,
-) -> (usize, bool) {
+fn scan_back_field_chars(input: &str, end: usize, min_pos: usize, limit: usize) -> (usize, bool) {
     let bytes = input.as_bytes();
     let mut start = end;
     let mut utf16_len = 0usize;
@@ -927,8 +930,7 @@ fn has_stripe_token(text: &[u8]) -> bool {
 
 #[inline]
 fn has_s_prefix_token(text: &[u8]) -> bool {
-    has_stripe_token(text)
-        || (text.starts_with(b"sk-") && has_token_alphabet(&text[3..], 8, false))
+    has_stripe_token(text) || (text.starts_with(b"sk-") && has_token_alphabet(&text[3..], 8, false))
 }
 
 #[inline]

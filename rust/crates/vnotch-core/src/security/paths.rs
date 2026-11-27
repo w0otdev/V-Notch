@@ -193,16 +193,22 @@ pub fn validate_delete_path(
         .to_str()
         .ok_or(VnCoreError::InvalidArg("path must be valid UTF-8"))?;
     if !is_fully_qualified_windows_path(raw) {
-        return Err(VnCoreError::Failure("refusing deletion at non-qualified path".to_owned()));
+        return Err(VnCoreError::Failure(
+            "refusing deletion at non-qualified path".to_owned(),
+        ));
     }
     let trimmed = trim_ending_separators(raw);
     let root = windows_path_root(trimmed)
         .ok_or_else(|| VnCoreError::Failure("refusing deletion without path root".to_owned()))?;
     if trimmed.eq_ignore_ascii_case(trim_ending_separators(root)) {
-        return Err(VnCoreError::Failure("refusing deletion at filesystem root".to_owned()));
+        return Err(VnCoreError::Failure(
+            "refusing deletion at filesystem root".to_owned(),
+        ));
     }
     if trimmed.starts_with(r"\\") && !is_redirected_app_data(trimmed, allowed_unc_roots) {
-        return Err(VnCoreError::Failure("refusing deletion at untrusted UNC path".to_owned()));
+        return Err(VnCoreError::Failure(
+            "refusing deletion at untrusted UNC path".to_owned(),
+        ));
     }
 
     let mut current = Some(Path::new(trimmed));
@@ -252,12 +258,18 @@ fn remove_file_if_present(path: &Path) -> Result<(), VnCoreError> {
     }
 }
 
-fn delete_directory_tree(path: &Path, inspector: &dyn FileReparseInspector) -> Result<(), VnCoreError> {
+fn delete_directory_tree(
+    path: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
     let Some(root_meta) = inspector.inspect_entry(path)? else {
         return Ok(());
     };
-    if is_reparse_point_attr(root_meta.attributes) && is_blocked_reparse_tag(root_meta.reparse_tag) {
-        return Err(VnCoreError::Failure("blocked reparse point at target directory".to_owned()));
+    if is_reparse_point_attr(root_meta.attributes) && is_blocked_reparse_tag(root_meta.reparse_tag)
+    {
+        return Err(VnCoreError::Failure(
+            "blocked reparse point at target directory".to_owned(),
+        ));
     }
     if !is_directory_attr(root_meta.attributes) {
         return remove_file_if_present(path);
@@ -309,7 +321,10 @@ fn collect_validated_subtree(
     Ok((files, dirs))
 }
 
-fn delete_shortcut_dir(path: &Path, inspector: &dyn FileReparseInspector) -> Result<(), VnCoreError> {
+fn delete_shortcut_dir(
+    path: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
     let Some(meta) = inspector.inspect_entry(path)? else {
         return Ok(());
     };
@@ -321,7 +336,9 @@ fn delete_shortcut_dir(path: &Path, inspector: &dyn FileReparseInspector) -> Res
         && is_reparse_point_attr(lnk_meta.attributes)
         && is_blocked_reparse_tag(lnk_meta.reparse_tag)
     {
-        return Err(VnCoreError::Failure("shortcut is a blocked reparse point".to_owned()));
+        return Err(VnCoreError::Failure(
+            "shortcut is a blocked reparse point".to_owned(),
+        ));
     }
     remove_file_if_present(&shortcut)?;
     let mut remaining = fs::read_dir(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
@@ -365,13 +382,18 @@ struct MigrationContext<'a> {
     inspector: &'a dyn FileReparseInspector,
 }
 
-fn ensure_ordinary_ancestors(path: &Path, inspector: &dyn FileReparseInspector) -> Result<(), VnCoreError> {
+fn ensure_ordinary_ancestors(
+    path: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
     let mut current = Some(path);
     while let Some(node) = current {
         if let Some(FileEntryMeta { attributes, .. }) = inspector.inspect_entry(node)?
             && is_reparse_point_attr(attributes)
         {
-            return Err(VnCoreError::Failure("reparse point in migration path".to_owned()));
+            return Err(VnCoreError::Failure(
+                "reparse point in migration path".to_owned(),
+            ));
         }
         current = node.parent();
     }
@@ -476,7 +498,10 @@ mod tests {
         assert!(!is_blocked_reparse_tag(0x8000_0017));
 
         assert!(paths_overlap(r"C:\Temp\VNotch\", r"c:\temp\vnotch"));
-        assert!(paths_overlap(r"C:\Temp\VNotch", r"C:\Temp\VNotch\sub\a.txt"));
+        assert!(paths_overlap(
+            r"C:\Temp\VNotch",
+            r"C:\Temp\VNotch\sub\a.txt"
+        ));
         assert!(!paths_overlap(r"C:\Temp\VNotch", r"C:\Temp\VNotch2"));
     }
 
@@ -491,10 +516,14 @@ mod tests {
             },
         );
         let inspector = FakeInspector(map);
-        assert!(validate_delete_path(Path::new(r"C:\safe\junction\file.txt"), &[], &inspector).is_err());
+        assert!(
+            validate_delete_path(Path::new(r"C:\safe\junction\file.txt"), &[], &inspector).is_err()
+        );
         assert!(validate_delete_path(Path::new(r"relative\file.txt"), &[], &inspector).is_err());
         assert!(validate_delete_path(Path::new(r"C:\"), &[], &inspector).is_err());
-        assert!(validate_delete_path(Path::new(r"\\server\share\file.txt"), &[], &inspector).is_err());
+        assert!(
+            validate_delete_path(Path::new(r"\\server\share\file.txt"), &[], &inspector).is_err()
+        );
     }
 
     struct TestTempDir(PathBuf);
@@ -522,7 +551,11 @@ mod tests {
         fn inspect_entry(&self, path: &Path) -> Result<Option<FileEntryMeta>, VnCoreError> {
             match fs::symlink_metadata(path) {
                 Ok(meta) => Ok(Some(FileEntryMeta {
-                    attributes: if meta.is_dir() { FILE_ATTRIBUTE_DIRECTORY } else { 0 },
+                    attributes: if meta.is_dir() {
+                        FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        0
+                    },
                     reparse_tag: 0,
                 })),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -545,9 +578,17 @@ mod tests {
         let inspector = StdMetaInspector;
         migrate_legacy_local_data(temp.path(), &inspector).unwrap();
         assert!(!legacy.exists());
-        assert_eq!(fs::read_to_string(canonical.join("settings.json")).unwrap(), "canonical-current");
         assert_eq!(
-            fs::read_to_string(canonical.join(MIGRATION_CONFLICTS_DIR).join("settings.json")).unwrap(),
+            fs::read_to_string(canonical.join("settings.json")).unwrap(),
+            "canonical-current"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                canonical
+                    .join(MIGRATION_CONFLICTS_DIR)
+                    .join("settings.json")
+            )
+            .unwrap(),
             "legacy-v1"
         );
         assert_eq!(
@@ -558,6 +599,11 @@ mod tests {
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("settings.json"), "legacy-v2").unwrap();
         migrate_legacy_local_data(temp.path(), &inspector).unwrap();
-        assert_eq!(fs::read_dir(canonical.join(MIGRATION_CONFLICTS_DIR)).unwrap().count(), 2);
+        assert_eq!(
+            fs::read_dir(canonical.join(MIGRATION_CONFLICTS_DIR))
+                .unwrap()
+                .count(),
+            2
+        );
     }
 }

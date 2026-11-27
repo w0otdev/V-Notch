@@ -8,8 +8,7 @@ use crate::seam::SecretProtector;
 /// Prefix marking DPAPI-encrypted UTF-8 strings.
 pub const DPAPI_PREFIX: &str = "enc:";
 
-const B64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Returns `true` when `stored` carries the `"enc:"` DPAPI prefix.
 #[must_use]
@@ -54,8 +53,8 @@ pub fn unprotect_utf8(
     if b64.is_empty() {
         return Err(VnCoreError::Unauthorized("empty DPAPI ciphertext"));
     }
-    let cipher = decode_base64(b64)
-        .ok_or(VnCoreError::Unauthorized("invalid base64 in DPAPI payload"))?;
+    let cipher =
+        decode_base64(b64).ok_or(VnCoreError::Unauthorized("invalid base64 in DPAPI payload"))?;
     let plain_bytes = Zeroizing::new(protector.unprotect(&cipher)?);
     let plain_str = std::str::from_utf8(plain_bytes.as_slice())
         .map_err(|_| VnCoreError::Unauthorized("DPAPI plaintext is not valid UTF-8"))?;
@@ -167,7 +166,10 @@ mod tests {
         assert_eq!(unprotect_utf8(&p, "").unwrap().as_str(), "");
         let enc = protect_utf8(&p, "UTF-8 🔐 日本語").unwrap();
         assert!(is_encrypted(&enc));
-        assert_eq!(unprotect_utf8(&p, &enc).unwrap().as_str(), "UTF-8 🔐 日本語");
+        assert_eq!(
+            unprotect_utf8(&p, &enc).unwrap().as_str(),
+            "UTF-8 🔐 日本語"
+        );
 
         assert!(unprotect_utf8(&p, "plaintext").is_err());
         assert!(unprotect_utf8(&p, "enc:").is_err());

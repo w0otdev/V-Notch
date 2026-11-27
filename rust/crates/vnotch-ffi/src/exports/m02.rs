@@ -377,8 +377,8 @@ pub extern "system" fn vn_sec_dpapi_protect_utf8(
         let req = unsafe { read_req(req)? };
         // SAFETY: Input slice validated inside `read_utf8`.
         let plaintext = unsafe { read_utf8(req.in_ptr, req.in_len)? };
-        let protected = protect_utf8(&Win32DpapiProtector, plaintext)
-            .map_err(|e| VnStatus::from(&e))?;
+        let protected =
+            protect_utf8(&Win32DpapiProtector, plaintext).map_err(|e| VnStatus::from(&e))?;
         // SAFETY: Output buffer validated inside `write_bytes_out`.
         unsafe { write_bytes_out(protected.as_bytes(), req.out_buf, req.out_cap, out_len) }
     })
@@ -399,8 +399,8 @@ pub extern "system" fn vn_sec_dpapi_unprotect_utf8(
         let req = unsafe { read_req(req)? };
         // SAFETY: Input slice validated inside `read_utf8`.
         let stored = unsafe { read_utf8(req.in_ptr, req.in_len)? };
-        let plain: Zeroizing<String> = unprotect_utf8(&Win32DpapiProtector, stored)
-            .map_err(|e| VnStatus::from(&e))?;
+        let plain: Zeroizing<String> =
+            unprotect_utf8(&Win32DpapiProtector, stored).map_err(|e| VnStatus::from(&e))?;
         // SAFETY: Output buffer validated inside `write_bytes_out`.
         unsafe { write_bytes_out(plain.as_bytes(), req.out_buf, req.out_cap, out_len) }
     })
@@ -427,7 +427,9 @@ pub extern "system" fn vn_log_create(
         let level = LogLevel::try_from(req.min_level).map_err(|e| VnStatus::from(&e))?;
         let engine = RuntimeLogEngine::create(Path::new(path), level, (req.flags & 1) != 0)
             .map_err(|e| VnStatus::from(&e))?;
-        let handle = LOG_REGISTRY.insert(engine).map_err(|e| VnStatus::from(&e))?;
+        let handle = LOG_REGISTRY
+            .insert(engine)
+            .map_err(|e| VnStatus::from(&e))?;
         // SAFETY: `out_handle` is verified non-null.
         unsafe { *out_handle = handle };
         Ok(())
@@ -505,11 +507,7 @@ pub extern "system" fn vn_log_flush(handle: i64, timeout_ms: u32) -> i32 {
 
 /// Updates the runtime log minimum level and disk capture flag.
 #[unsafe(no_mangle)]
-pub extern "system" fn vn_log_set_level(
-    handle: i64,
-    min_level: i32,
-    disk_enabled: u8,
-) -> i32 {
+pub extern "system" fn vn_log_set_level(handle: i64, min_level: i32, disk_enabled: u8) -> i32 {
     ffi_guard(|| {
         let Some(engine) = LOG_REGISTRY.acquire(handle) else {
             return Err(VnStatus::InvalidArg);
@@ -656,7 +654,9 @@ pub extern "system" fn vn_locale_create(
         // SAFETY: Config JSON slice validated inside `read_bytes`.
         let json = unsafe { read_bytes(config_json, json_len)? };
         let service = LocaleService::from_config_json(json).map_err(|e| VnStatus::from(&e))?;
-        let handle = LOCALE_REGISTRY.insert(service).map_err(|e| VnStatus::from(&e))?;
+        let handle = LOCALE_REGISTRY
+            .insert(service)
+            .map_err(|e| VnStatus::from(&e))?;
         // SAFETY: `out_handle` is verified non-null.
         unsafe { *out_handle = handle };
         Ok(())
@@ -909,10 +909,7 @@ pub extern "system" fn vn_sec_app_version_resolve_utf8(
 
 /// Frozen ABI 2.1 UTF-16 secret scrubber shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_sensitive_data_scrub(
     input_ptr: *const u16,
     input_len: i32,
@@ -967,10 +964,7 @@ fn decode_u16_fast(u16_in: &[u16]) -> String {
 
 /// Frozen ABI 2.1 DPAPI raw-bytes protect shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_dpapi_protect_bytes(
     plain_ptr: *const u8,
     plain_len: i32,
@@ -984,7 +978,11 @@ pub extern "system" fn vn_dpapi_protect_bytes(
         }
         // SAFETY: `out_len` is verified non-null.
         unsafe { *out_len = 0 };
-        if plain_len < 0 || (plain_len > 0 && plain_ptr.is_null()) || out_cap < 0 || (out_cap > 0 && out_buf.is_null()) {
+        if plain_len < 0
+            || (plain_len > 0 && plain_ptr.is_null())
+            || out_cap < 0
+            || (out_cap > 0 && out_buf.is_null())
+        {
             return Err(VnStatus::InvalidArg);
         }
         let plain = if plain_len == 0 {
@@ -1004,10 +1002,7 @@ pub extern "system" fn vn_dpapi_protect_bytes(
 
 /// Frozen ABI 2.1 DPAPI raw-bytes unprotect shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_dpapi_unprotect_bytes(
     enc_ptr: *const u8,
     enc_len: i32,
@@ -1076,10 +1071,7 @@ pub extern "system" fn vn_runtime_log_resolve_queue_capacity(
 
 /// Frozen ABI 2.1 `RuntimeLog.ShouldRotateLog` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_runtime_log_should_rotate(
     force_session_rotation: u8,
     current_length: i64,
@@ -1143,10 +1135,7 @@ pub extern "system" fn vn_crash_reporter_should_rotate(
 
 /// Frozen ABI 2.1 `CrashReporter.FormatDuration` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_crash_reporter_format_duration(
     total_days: f64,
     total_hours: f64,
@@ -1176,10 +1165,7 @@ pub extern "system" fn vn_crash_reporter_format_duration(
 
 /// Frozen ABI 2.1 `AppIntegrityService.ParseZoneIdentifier` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_app_integrity_parse_zone_identifier(
     content_ptr: *const u16,
     content_len: i32,
@@ -1290,10 +1276,7 @@ where
 
 /// Frozen ABI 2.1 `AppIntegrityService.IsTrustedDownloadUri` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_app_integrity_is_trusted_download_uri(
     is_absolute: u8,
     scheme_ptr: *const u16,
@@ -1330,10 +1313,7 @@ pub extern "system" fn vn_app_integrity_is_trusted_download_uri(
 
 /// Frozen ABI 2.1 `AppIntegrityService.IsOfficialReleaseUrl` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_app_integrity_is_official_release_url(
     is_absolute: u8,
     scheme_ptr: *const u16,
@@ -1391,10 +1371,7 @@ pub extern "system" fn vn_app_integrity_is_release_asset_host(
 
 /// Frozen ABI 2.1 `AppIntegrityService.IsTrustedReleaseRedirect` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_app_integrity_is_trusted_release_redirect(
     is_absolute: u8,
     scheme_ptr: *const u16,
@@ -1431,10 +1408,7 @@ pub extern "system" fn vn_app_integrity_is_trusted_release_redirect(
 
 /// Frozen ABI 2.1 `LocalizationService.ResolveDefaultCultureCode` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_localization_resolve_default_culture(
     lang: *const u16,
     lang_len: i32,
@@ -1457,10 +1431,7 @@ pub extern "system" fn vn_localization_resolve_default_culture(
 
 /// Frozen ABI 2.1 `LocalizationService.TryExtractEmbeddedResourceLocaleCode` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_localization_extract_resource_code(
     resource_name: *const u16,
     resource_name_len: i32,
@@ -1469,7 +1440,11 @@ pub extern "system" fn vn_localization_extract_resource_code(
     out_matched: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if out_start.is_null() || out_len.is_null() || out_matched.is_null() || resource_name_len < 0 {
+        if out_start.is_null()
+            || out_len.is_null()
+            || out_matched.is_null()
+            || resource_name_len < 0
+        {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
@@ -1552,10 +1527,7 @@ pub extern "system" fn vn_safe_launcher_classify_url_prefix(
 
 /// Frozen ABI 2.1 `SafeLauncher.IsAllowedScheme` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_safe_launcher_is_allowed_scheme(
     scheme_ptr: *const u16,
     scheme_len: i32,
@@ -1568,7 +1540,8 @@ pub extern "system" fn vn_safe_launcher_is_allowed_scheme(
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
-        let scheme = String::from_utf16_lossy(unsafe { read_u16_permissive(scheme_ptr, scheme_len) });
+        let scheme =
+            String::from_utf16_lossy(unsafe { read_u16_permissive(scheme_ptr, scheme_len) });
         // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
         let orig = String::from_utf16_lossy(unsafe { read_u16_permissive(orig_ptr, orig_len) });
         // SAFETY: `out_allowed` is verified non-null.
@@ -1608,10 +1581,7 @@ pub extern "system" fn vn_app_paths_is_directory(attributes: i32, out_is_dir: *m
 
 /// Frozen ABI 2.1 `AppVersion.StripInformationalPrefixAndMetadata` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_app_version_strip_informational(
     info_ptr: *const u16,
     info_len: i32,
@@ -1630,10 +1600,7 @@ pub extern "system" fn vn_app_version_strip_informational(
 
 /// Frozen ABI 2.1 `AppVersion.FormatAssemblyVersion` shim.
 #[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Frozen legacy C++ ABI 2.1 shim"
-)]
+#[allow(clippy::too_many_arguments, reason = "Frozen legacy C++ ABI 2.1 shim")]
 pub extern "system" fn vn_app_version_format_assembly(
     has_version: u8,
     major: i32,
@@ -1725,7 +1692,10 @@ mod tests {
     #[test]
     fn ffi_locale_handle_and_owned_bytes_roundtrip() {
         let mut handle = 0i64;
-        assert_eq!(vn_locale_create(ptr::null(), 0, &raw mut handle), VnStatus::Ok as i32);
+        assert_eq!(
+            vn_locale_create(ptr::null(), 0, &raw mut handle),
+            VnStatus::Ok as i32
+        );
         assert!(handle > 0);
 
         let mut culture = VnOwnedBytes::empty();
@@ -1749,8 +1719,14 @@ mod tests {
             in_len: u32::try_from(key.len()).unwrap(),
             out_cap: 32,
         };
-        assert_eq!(vn_locale_get(handle, &raw const req, &raw mut out_len), VnStatus::Ok as i32);
-        assert_eq!(std::str::from_utf8(&out[..out_len as usize]).unwrap(), "Đóng");
+        assert_eq!(
+            vn_locale_get(handle, &raw const req, &raw mut out_len),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(
+            std::str::from_utf8(&out[..out_len as usize]).unwrap(),
+            "Đóng"
+        );
 
         assert_eq!(vn_locale_destroy(handle), VnStatus::Ok as i32);
         assert_eq!(vn_locale_destroy(handle), VnStatus::InvalidArg as i32);
@@ -1761,14 +1737,22 @@ mod tests {
         let mut is_unc = 0u8;
         let localhost: Vec<u16> = "file://localhost/C$/share/doc.txt".encode_utf16().collect();
         assert_eq!(
-            vn_local_path_is_unc(localhost.as_ptr(), i32::try_from(localhost.len()).unwrap(), &raw mut is_unc),
+            vn_local_path_is_unc(
+                localhost.as_ptr(),
+                i32::try_from(localhost.len()).unwrap(),
+                &raw mut is_unc
+            ),
             VnStatus::Ok as i32
         );
         assert_eq!(is_unc, 0);
 
         let utf8_localhost = b"file://localhost/C$/share/doc.txt";
         assert_eq!(
-            vn_sec_local_path_is_unc_utf8(utf8_localhost.as_ptr(), u32::try_from(utf8_localhost.len()).unwrap(), &raw mut is_unc),
+            vn_sec_local_path_is_unc_utf8(
+                utf8_localhost.as_ptr(),
+                u32::try_from(utf8_localhost.len()).unwrap(),
+                &raw mut is_unc
+            ),
             VnStatus::Ok as i32
         );
         assert_eq!(is_unc, 1);
@@ -1776,10 +1760,16 @@ mod tests {
         let mut state = -1i64;
         let mut captured = 0u8;
         for _ in 0..32 {
-            assert_eq!(vn_diagnostic_log_try_capture(&raw mut state, 10_000, &raw mut captured), 0);
+            assert_eq!(
+                vn_diagnostic_log_try_capture(&raw mut state, 10_000, &raw mut captured),
+                0
+            );
             assert_eq!(captured, 1);
         }
-        assert_eq!(vn_diagnostic_log_try_capture(&raw mut state, 10_000, &raw mut captured), 0);
+        assert_eq!(
+            vn_diagnostic_log_try_capture(&raw mut state, 10_000, &raw mut captured),
+            0
+        );
         assert_eq!(captured, 0);
     }
 }

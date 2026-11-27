@@ -95,11 +95,7 @@ pub fn format_duration(parts: &DurationParts) -> String {
 /// Scrubs secrets from `raw_report` and optionally appends UTF-8 (no BOM) to `crash_path`,
 /// rotating to `<crash_path>.old` when exceeding `2 MiB`.
 #[must_use]
-pub fn write_crash_report(
-    crash_path: Option<&Path>,
-    raw_report: &str,
-    write_disk: bool,
-) -> String {
+pub fn write_crash_report(crash_path: Option<&Path>, raw_report: &str, write_disk: bool) -> String {
     let scrubbed = scrubber::scrub(raw_report).into_owned();
     if write_disk && let Some(path) = crash_path.filter(|p| !p.as_os_str().is_empty()) {
         try_append_crash_file(path, &scrubbed);
@@ -151,11 +147,66 @@ mod tests {
         assert!(!should_rotate_log(MAX_CRASH_LOG_SIZE_BYTES));
         assert!(should_rotate_log(MAX_CRASH_LOG_SIZE_BYTES + 1));
 
-        assert_eq!(format_duration(&DurationParts { total_days: 2.5, total_hours: 60.0, total_minutes: 3600.0, total_seconds: 216_000.0, hours: 12, minutes: 3, seconds: 4 }), "2d 12h 3m 4s");
-        assert_eq!(format_duration(&DurationParts { total_days: 0.5, total_hours: 12.2, total_minutes: 732.0, total_seconds: 43920.0, hours: 12, minutes: 12, seconds: 0 }), "12h 12m 0s");
-        assert_eq!(format_duration(&DurationParts { total_days: 0.0, total_hours: 0.5, total_minutes: 30.0, total_seconds: 1800.0, hours: 0, minutes: 30, seconds: 5 }), "30m 5s");
-        assert_eq!(format_duration(&DurationParts { total_days: 0.0, total_hours: 0.0, total_minutes: 0.5, total_seconds: 12.34, hours: 0, minutes: 0, seconds: 12 }), "12.3s");
-        assert_eq!(format_duration(&DurationParts { total_days: f64::NAN, total_hours: f64::NAN, total_minutes: f64::NAN, total_seconds: f64::NAN, hours: 0, minutes: 0, seconds: 0 }), "0.0s");
+        assert_eq!(
+            format_duration(&DurationParts {
+                total_days: 2.5,
+                total_hours: 60.0,
+                total_minutes: 3600.0,
+                total_seconds: 216_000.0,
+                hours: 12,
+                minutes: 3,
+                seconds: 4
+            }),
+            "2d 12h 3m 4s"
+        );
+        assert_eq!(
+            format_duration(&DurationParts {
+                total_days: 0.5,
+                total_hours: 12.2,
+                total_minutes: 732.0,
+                total_seconds: 43920.0,
+                hours: 12,
+                minutes: 12,
+                seconds: 0
+            }),
+            "12h 12m 0s"
+        );
+        assert_eq!(
+            format_duration(&DurationParts {
+                total_days: 0.0,
+                total_hours: 0.5,
+                total_minutes: 30.0,
+                total_seconds: 1800.0,
+                hours: 0,
+                minutes: 30,
+                seconds: 5
+            }),
+            "30m 5s"
+        );
+        assert_eq!(
+            format_duration(&DurationParts {
+                total_days: 0.0,
+                total_hours: 0.0,
+                total_minutes: 0.5,
+                total_seconds: 12.34,
+                hours: 0,
+                minutes: 0,
+                seconds: 12
+            }),
+            "12.3s"
+        );
+        assert_eq!(
+            format_duration(&DurationParts {
+                total_days: f64::NAN,
+                total_hours: f64::NAN,
+                total_minutes: f64::NAN,
+                total_seconds: f64::NAN,
+                hours: 0,
+                minutes: 0,
+                seconds: 0
+            }),
+            "0.0s"
+        );
     }
 
     #[test]

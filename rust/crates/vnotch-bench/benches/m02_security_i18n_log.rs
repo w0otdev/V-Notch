@@ -74,7 +74,11 @@ fn bench_i18n_and_log(c: &mut Criterion) {
     sha.sample_size(10);
     sha.throughput(Throughput::Bytes(payload_64mib.len() as u64));
     sha.bench_function("sha256_64mib_stream", |b| {
-        b.iter(|| black_box(compute_reader_sha256_hex(Cursor::new(black_box(&payload_64mib)))));
+        b.iter(|| {
+            black_box(compute_reader_sha256_hex(Cursor::new(black_box(
+                &payload_64mib,
+            ))))
+        });
     });
     sha.finish();
 }

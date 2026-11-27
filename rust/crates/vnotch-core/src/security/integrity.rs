@@ -94,7 +94,9 @@ pub fn is_trusted_download_uri(parts: &UriParts<'_>) -> bool {
     let trusted_host = parts.host.eq_ignore_ascii_case("github.com")
         || parts.host.eq_ignore_ascii_case("www.github.com")
         || parts.host.eq_ignore_ascii_case("raw.githubusercontent.com")
-        || parts.host.eq_ignore_ascii_case("media.githubusercontent.com");
+        || parts
+            .host
+            .eq_ignore_ascii_case("media.githubusercontent.com");
     trusted_host && is_official_repository_path(parts.abs_path)
 }
 
@@ -133,7 +135,8 @@ pub fn is_trusted_download_domain(url: &str) -> bool {
 pub fn evaluate_zone_origin(zone_content: &str) -> (bool, Option<String>) {
     let (host_url, referrer_url) = parse_zone_identifier(zone_content);
     let repo_referrer = referrer_url.is_some_and(is_trusted_download_domain);
-    let known_host = host_url.is_some_and(|h| !h.trim().is_empty() && is_trusted_download_domain(h));
+    let known_host =
+        host_url.is_some_and(|h| !h.trim().is_empty() && is_trusted_download_domain(h));
 
     if let Some(host) = host_url
         && !host.trim().is_empty()
@@ -286,10 +289,18 @@ mod tests {
 
         assert!(is_trusted_download_domain(""));
         assert!(is_trusted_download_domain("about:internet"));
-        assert!(is_trusted_download_domain("https://github.com/w0otdev/V-Notch/releases"));
-        assert!(!is_trusted_download_domain("http://github.com/w0otdev/V-Notch/releases"));
-        assert!(!is_trusted_download_domain("https://github.com:8443/w0otdev/V-Notch/releases"));
-        assert!(!is_trusted_download_domain("https://user@github.com/w0otdev/V-Notch/releases"));
+        assert!(is_trusted_download_domain(
+            "https://github.com/w0otdev/V-Notch/releases"
+        ));
+        assert!(!is_trusted_download_domain(
+            "http://github.com/w0otdev/V-Notch/releases"
+        ));
+        assert!(!is_trusted_download_domain(
+            "https://github.com:8443/w0otdev/V-Notch/releases"
+        ));
+        assert!(!is_trusted_download_domain(
+            "https://user@github.com/w0otdev/V-Notch/releases"
+        ));
 
         let cdn = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://objects.githubusercontent.com/asset/1\r\nReferrerUrl=https://github.com/w0otdev/V-Notch/releases\r\n";
         assert_eq!(evaluate_zone_origin(cdn), (true, None));

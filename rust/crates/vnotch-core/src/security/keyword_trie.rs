@@ -57,11 +57,18 @@ impl<const CAP: usize> CompactKeywordTrie<CAP> {
         let mut node = 0usize;
         let mut i = 0;
         while i < word.len() {
-            let byte = if reversed { word[word.len() - 1 - i] } else { word[i] };
+            let byte = if reversed {
+                word[word.len() - 1 - i]
+            } else {
+                word[i]
+            };
             let sym = if let Some(idx) = symbol_index(byte) {
                 idx
             } else {
-                assert!(byte == b'a', "unsupported keyword character in CompactKeywordTrie");
+                assert!(
+                    byte == b'a',
+                    "unsupported keyword character in CompactKeywordTrie"
+                );
                 0
             };
             let next = nodes[node].next[sym];
