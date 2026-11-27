@@ -49,17 +49,19 @@ struct Base64Utf16Encoder {
 }
 
 impl Base64Utf16Encoder {
+    #[inline]
     fn push_u16_le<F>(&mut self, unit: u16, emit: &mut F)
     where
-        F: FnMut(u8),
+        F: FnMut(&[u8]),
     {
         self.push_byte((unit & 0xFF) as u8, emit);
         self.push_byte((unit >> 8) as u8, emit);
     }
 
+    #[inline]
     fn push_byte<F>(&mut self, b: u8, emit: &mut F)
     where
-        F: FnMut(u8),
+        F: FnMut(&[u8]),
     {
         self.triad[self.triad_len] = b;
         self.triad_len += 1;
@@ -67,34 +69,67 @@ impl Base64Utf16Encoder {
             let v = (u32::from(self.triad[0]) << 16)
                 | (u32::from(self.triad[1]) << 8)
                 | u32::from(self.triad[2]);
-            emit(B64_ALPHABET[((v >> 18) & 0x3F) as usize]);
-            emit(B64_ALPHABET[((v >> 12) & 0x3F) as usize]);
-            emit(B64_ALPHABET[((v >> 6) & 0x3F) as usize]);
-            emit(B64_ALPHABET[(v & 0x3F) as usize]);
+            let block = [
+                B64_ALPHABET[((v >> 18) & 0x3F) as usize],
+                B64_ALPHABET[((v >> 12) & 0x3F) as usize],
+                B64_ALPHABET[((v >> 6) & 0x3F) as usize],
+                B64_ALPHABET[(v & 0x3F) as usize],
+            ];
+            emit(&block);
             self.triad_len = 0;
         }
     }
 
     fn finish<F>(self, emit: &mut F)
     where
-        F: FnMut(u8),
+        F: FnMut(&[u8]),
     {
         match self.triad_len {
             1 => {
                 let v = u32::from(self.triad[0]) << 16;
-                emit(B64_ALPHABET[((v >> 18) & 0x3F) as usize]);
-                emit(B64_ALPHABET[((v >> 12) & 0x3F) as usize]);
-                emit(b'=');
-                emit(b'=');
+                emit(&[
+                    B64_ALPHABET[((v >> 18) & 0x3F) as usize],
+                    B64_ALPHABET[((v >> 12) & 0x3F) as usize],
+                    b'=',
+                    b'=',
+                ]);
             }
             2 => {
                 let v = (u32::from(self.triad[0]) << 16) | (u32::from(self.triad[1]) << 8);
-                emit(B64_ALPHABET[((v >> 18) & 0x3F) as usize]);
-                emit(B64_ALPHABET[((v >> 12) & 0x3F) as usize]);
-                emit(B64_ALPHABET[((v >> 6) & 0x3F) as usize]);
-                emit(b'=');
+                emit(&[
+                    B64_ALPHABET[((v >> 18) & 0x3F) as usize],
+                    B64_ALPHABET[((v >> 12) & 0x3F) as usize],
+                    B64_ALPHABET[((v >> 6) & 0x3F) as usize],
+                    b'=',
+                ]);
             }
             _ => {}
+        }
+    }
+}
+
+fn encode_script_u16_le<F>(enc: &mut Base64Utf16Encoder, script: &str, emit: &mut F)
+where
+    F: FnMut(&[u8]),
+{
+    if script.is_ascii() {
+        for &b in script.as_bytes() {
+            enc.push_u16_le(u16::from(b), emit);
+            if b == b'\'' {
+                enc.push_u16_le(u16::from(b'\''), emit);
+            }
+        }
+        return;
+    }
+    let mut buf = [0u16; 2];
+    for ch in script.chars() {
+        if ch == '\'' {
+            enc.push_u16_le(u16::from(b'\''), emit);
+            enc.push_u16_le(u16::from(b'\''), emit);
+        } else {
+            for unit in ch.encode_utf16(&mut buf).iter().copied() {
+                enc.push_u16_le(unit, emit);
+            }
         }
     }
 }
@@ -103,32 +138,26 @@ impl Base64Utf16Encoder {
 #[must_use]
 pub fn build_claude_bridge_command_utf8(script: &str) -> String {
     let mut invoke_u16_len = 4usize;
-    for ch in script.chars() {
-        invoke_u16_len += if ch == '\'' { 2 } else { ch.len_utf16() };
+    if script.is_ascii() {
+        invoke_u16_len += script.len() + memchr::memchr_iter(b'\'', script.as_bytes()).count();
+    } else {
+        for ch in script.chars() {
+            invoke_u16_len += if ch == '\'' { 2 } else { ch.len_utf16() };
+        }
     }
     let b64_len = (invoke_u16_len * 2).div_ceil(3) * 4;
-    let mut out = String::with_capacity(CMD_PREFIX.len() + b64_len);
-    out.push_str(CMD_PREFIX);
+    let mut out = Vec::with_capacity(CMD_PREFIX.len() + b64_len);
+    out.extend_from_slice(CMD_PREFIX.as_bytes());
 
     let mut enc = Base64Utf16Encoder::default();
-    let mut emit = |b: u8| out.push(char::from(b));
+    let mut emit = |chunk: &[u8]| out.extend_from_slice(chunk);
     for unit in [u16::from(b'&'), u16::from(b' '), u16::from(b'\'')] {
         enc.push_u16_le(unit, &mut emit);
     }
-    let mut buf = [0u16; 2];
-    for ch in script.chars() {
-        if ch == '\'' {
-            enc.push_u16_le(u16::from(b'\''), &mut emit);
-            enc.push_u16_le(u16::from(b'\''), &mut emit);
-        } else {
-            for unit in ch.encode_utf16(&mut buf).iter().copied() {
-                enc.push_u16_le(unit, &mut emit);
-            }
-        }
-    }
+    encode_script_u16_le(&mut enc, script, &mut emit);
     enc.push_u16_le(u16::from(b'\''), &mut emit);
     enc.finish(&mut emit);
-    out
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Writes the UTF-16 PowerShell `-EncodedCommand` invocation into `out_buf` (legacy ABI 2.1).
@@ -154,9 +183,11 @@ pub fn build_claude_bridge_command_utf16_into(
     }
     let mut write_idx = CMD_PREFIX.len();
     let mut enc = Base64Utf16Encoder::default();
-    let mut emit = |b: u8| {
-        out_buf[write_idx] = u16::from(b);
-        write_idx += 1;
+    let mut emit = |chunk: &[u8]| {
+        for &b in chunk {
+            out_buf[write_idx] = u16::from(b);
+            write_idx += 1;
+        }
     };
     for unit in [u16::from(b'&'), u16::from(b' '), u16::from(b'\'')] {
         enc.push_u16_le(unit, &mut emit);
