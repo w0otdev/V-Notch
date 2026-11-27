@@ -147,66 +147,25 @@ mod tests {
         assert!(!should_rotate_log(MAX_CRASH_LOG_SIZE_BYTES));
         assert!(should_rotate_log(MAX_CRASH_LOG_SIZE_BYTES + 1));
 
-        assert_eq!(
-            format_duration(&DurationParts {
-                total_days: 2.5,
-                total_hours: 60.0,
-                total_minutes: 3600.0,
-                total_seconds: 216_000.0,
-                hours: 12,
-                minutes: 3,
-                seconds: 4
-            }),
-            "2d 12h 3m 4s"
-        );
-        assert_eq!(
-            format_duration(&DurationParts {
-                total_days: 0.5,
-                total_hours: 12.2,
-                total_minutes: 732.0,
-                total_seconds: 43920.0,
-                hours: 12,
-                minutes: 12,
-                seconds: 0
-            }),
-            "12h 12m 0s"
-        );
-        assert_eq!(
-            format_duration(&DurationParts {
-                total_days: 0.0,
-                total_hours: 0.5,
-                total_minutes: 30.0,
-                total_seconds: 1800.0,
-                hours: 0,
-                minutes: 30,
-                seconds: 5
-            }),
-            "30m 5s"
-        );
-        assert_eq!(
-            format_duration(&DurationParts {
-                total_days: 0.0,
-                total_hours: 0.0,
-                total_minutes: 0.5,
-                total_seconds: 12.34,
-                hours: 0,
-                minutes: 0,
-                seconds: 12
-            }),
-            "12.3s"
-        );
-        assert_eq!(
-            format_duration(&DurationParts {
-                total_days: f64::NAN,
-                total_hours: f64::NAN,
-                total_minutes: f64::NAN,
-                total_seconds: f64::NAN,
-                hours: 0,
-                minutes: 0,
-                seconds: 0
-            }),
-            "0.0s"
-        );
+        let cases = [
+            ((2.5, 60.0, 3600.0, 216_000.0, 12, 3, 4), "2d 12h 3m 4s"),
+            ((0.5, 12.2, 732.0, 43920.0, 12, 12, 0), "12h 12m 0s"),
+            ((0.0, 0.5, 30.0, 1800.0, 0, 30, 5), "30m 5s"),
+            ((0.0, 0.0, 0.5, 12.34, 0, 0, 12), "12.3s"),
+            ((f64::NAN, f64::NAN, f64::NAN, f64::NAN, 0, 0, 0), "0.0s"),
+        ];
+        for ((d, h, m, s, hours, minutes, seconds), expected) in cases {
+            let actual = format_duration(&DurationParts {
+                total_days: d,
+                total_hours: h,
+                total_minutes: m,
+                total_seconds: s,
+                hours,
+                minutes,
+                seconds,
+            });
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

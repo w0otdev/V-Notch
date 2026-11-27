@@ -210,13 +210,20 @@ pub fn validate_delete_path(
             "refusing deletion at untrusted UNC path".to_owned(),
         ));
     }
+    validate_ancestors(trimmed, trim_ending_separators(root), inspector)
+}
 
+fn validate_ancestors(
+    trimmed: &str,
+    trimmed_root: &str,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
     let mut current = Some(Path::new(trimmed));
     while let Some(ancestor) = current {
         let Some(anc_str) = ancestor.to_str() else {
             break;
         };
-        if anc_str.eq_ignore_ascii_case(trim_ending_separators(root)) {
+        if anc_str.eq_ignore_ascii_case(trimmed_root) {
             break;
         }
         if let Some(meta) = inspector.inspect_entry(ancestor)?
@@ -572,38 +579,28 @@ mod tests {
         fs::create_dir_all(legacy.join("nested")).unwrap();
         fs::create_dir_all(&canonical).unwrap();
         fs::write(legacy.join("settings.json"), "legacy-v1").unwrap();
-        fs::write(legacy.join("nested").join("weights.bin"), "weights-data").unwrap();
+        fs::write(legacy.join("nested").join("weights.bin"), "weights").unwrap();
         fs::write(canonical.join("settings.json"), "canonical-current").unwrap();
 
-        let inspector = StdMetaInspector;
-        migrate_legacy_local_data(temp.path(), &inspector).unwrap();
+        migrate_legacy_local_data(temp.path(), &StdMetaInspector).unwrap();
         assert!(!legacy.exists());
+        let conflicts = canonical.join(MIGRATION_CONFLICTS_DIR);
         assert_eq!(
             fs::read_to_string(canonical.join("settings.json")).unwrap(),
             "canonical-current"
         );
         assert_eq!(
-            fs::read_to_string(
-                canonical
-                    .join(MIGRATION_CONFLICTS_DIR)
-                    .join("settings.json")
-            )
-            .unwrap(),
+            fs::read_to_string(conflicts.join("settings.json")).unwrap(),
             "legacy-v1"
         );
         assert_eq!(
-            fs::read_to_string(canonical.join("nested").join("weights.bin")).unwrap(),
-            "weights-data"
+            fs::read_to_string(canonical.join("nested/weights.bin")).unwrap(),
+            "weights"
         );
 
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("settings.json"), "legacy-v2").unwrap();
-        migrate_legacy_local_data(temp.path(), &inspector).unwrap();
-        assert_eq!(
-            fs::read_dir(canonical.join(MIGRATION_CONFLICTS_DIR))
-                .unwrap()
-                .count(),
-            2
-        );
+        migrate_legacy_local_data(temp.path(), &StdMetaInspector).unwrap();
+        assert_eq!(fs::read_dir(conflicts).unwrap().count(), 2);
     }
 }
