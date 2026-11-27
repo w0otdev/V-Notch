@@ -23,6 +23,10 @@ name = "m01_foundation"
 harness = false
 
 [[bench]]
+name = "m02_security_i18n_log"
+harness = false
+
+[[bench]]
 name = "m03_settings_perf_update"
 harness = false
 

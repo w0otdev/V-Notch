@@ -1,6 +1,26 @@
 //! Narrow boundary seam traits connecting `vnotch-core` to OS I/O, external ML DLLs, and test fakes.
 
+use std::path::Path;
+
 use crate::error::VnCoreError;
+
+/// File attribute and reparse-point metadata returned by [`FileReparseInspector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileEntryMeta {
+    /// Win32 `dwFileAttributes` bitmask (`FILE_ATTRIBUTE_DIRECTORY = 0x10`, `REPARSE_POINT = 0x400`).
+    pub attributes: u32,
+    /// Win32 `WIN32_FIND_DATAW::dwReserved0` reparse tag when `REPARSE_POINT` is set.
+    pub reparse_tag: u32,
+}
+
+/// Narrow OS seam for inspecting Windows file attributes and reparse tags (`FindFirstFileW` in `vnotch-ffi`).
+pub trait FileReparseInspector: Send + Sync {
+    /// Inspects `path`, returning `Ok(None)` if not found or `Ok(Some(meta))` if present.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Failure` on OS inspection failure other than not-found.
+    fn inspect_entry(&self, path: &Path) -> Result<Option<FileEntryMeta>, VnCoreError>;
+}
 
 /// Time source seam for deterministic scheduling, timers, and timeline tests.
 pub trait Clock: Send + Sync {

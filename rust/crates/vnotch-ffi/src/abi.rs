@@ -301,11 +301,11 @@ pub extern "system" fn vn_abi_query(capacity: u32, info: *mut VnAbiInfo) -> i32 
 #[unsafe(no_mangle)]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
-    reason = "FFI entry point validates pointer nullness before write inside ffi_guard"
+    reason = "FFI entry point validates pointer nullness and alignment before write inside ffi_guard"
 )]
 pub extern "system" fn vn_abi_capabilities(out_caps: *mut VnAbiCapabilities) -> i32 {
     ffi_guard(|| {
-        if out_caps.is_null() {
+        if out_caps.is_null() || !out_caps.is_aligned() {
             return Err(VnStatus::InvalidArg);
         }
         let avx2 = u8::from(std::arch::is_x86_feature_detected!("avx2"));
@@ -317,7 +317,7 @@ pub extern "system" fn vn_abi_capabilities(out_caps: *mut VnAbiCapabilities) -> 
             _pad0: [0; 3],
             git_sha_u64: 0,
         };
-        // SAFETY: `out_caps` was verified non-null and points to caller-allocated `VnAbiCapabilities`.
+        // SAFETY: `out_caps` was verified non-null and aligned, pointing to caller-allocated `VnAbiCapabilities`.
         unsafe {
             ptr::write(out_caps, caps);
         }
@@ -473,5 +473,20 @@ mod tests {
 
         let buf = VnOwnedBytes::from_string("hello".to_owned()).unwrap();
         assert_eq!(vn_free_string(buf.ptr, buf.len), VnStatus::Ok as i32);
+    }
+
+    #[cfg(feature = "ffi-exports")]
+    #[test]
+    #[allow(
+        clippy::cast_ptr_alignment,
+        reason = "intentionally creating a misaligned pointer to test alignment guard"
+    )]
+    fn abi_capabilities_rejects_misaligned_pointer() {
+        #[repr(C, align(8))]
+        struct Scratch([u8; size_of::<VnAbiCapabilities>() + 8]);
+        let mut scratch = Scratch([0u8; size_of::<VnAbiCapabilities>() + 8]);
+        // SAFETY: Advancing by 1 byte inside `scratch.0` yields an in-bounds misaligned pointer.
+        let bad_ptr = unsafe { scratch.0.as_mut_ptr().add(1).cast::<VnAbiCapabilities>() };
+        assert_eq!(vn_abi_capabilities(bad_ptr), VnStatus::InvalidArg as i32);
     }
 }

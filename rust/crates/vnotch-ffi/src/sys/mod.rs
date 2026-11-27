@@ -1,3 +1,6 @@
 //! Windows OS integration seams for `vnotch-ffi`.
 
+pub mod dpapi;
+pub mod fs;
+#[cfg(feature = "ffi-exports")]
 pub mod m03;

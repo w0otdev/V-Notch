@@ -1,4 +1,5 @@
 //! C ABI 2.2 exports and frozen ABI 2.1 compatibility shims organized by migration wave.
 
 pub mod m01;
+pub mod m02;
 pub mod m03;
