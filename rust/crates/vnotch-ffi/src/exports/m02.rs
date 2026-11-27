@@ -309,10 +309,10 @@ unsafe fn write_bytes_i32(
 /// # Safety
 /// `req` must be a valid aligned pointer to `T` when non-null.
 unsafe fn read_req<'a, T>(req: *const T) -> Result<&'a T, VnStatus> {
-    if req.is_null() {
+    if req.is_null() || !req.is_aligned() {
         return Err(VnStatus::InvalidArg);
     }
-    // SAFETY: Non-null, aligned `req` verified by caller.
+    // SAFETY: Non-null, aligned `req` verified above; caller guarantees valid initialized `T`.
     Ok(unsafe { &*req })
 }
 
@@ -1015,15 +1015,16 @@ impl U16ScrubSink<'_> {
         self.required += end - start;
     }
 
-    fn scrub_ascii_window(&mut self, pos: usize, win_end: usize, expect_trailing_ws: bool) -> bool {
-        let win_u16 = &self.full_in[pos..win_end];
-        self.scratch.resize(win_u16.len(), 0);
-        if !pack_u16_ascii_slice(win_u16, &mut self.scratch) {
-            return false;
-        }
-        // `pack_u16_ascii_slice` verified every byte is `< 0x80` (valid UTF-8).
-        let Ok(win_utf8) = std::str::from_utf8(&self.scratch) else {
-            return false;
+    fn scrub_packed_window(
+        &mut self,
+        pos: usize,
+        win_end: usize,
+        expect_trailing_ws: bool,
+    ) -> (bool, bool) {
+        let len = win_end - pos;
+        // `pack_u16_ascii_slice` verified every byte in `scratch[..len]` is `< 0x80` (valid UTF-8).
+        let Ok(win_utf8) = std::str::from_utf8(&self.scratch[..len]) else {
+            return (false, false);
         };
         let mut last_ended_ws = false;
         let win_changed = scrub_chunks(win_utf8, |chunk| {
@@ -1041,9 +1042,9 @@ impl U16ScrubSink<'_> {
         });
         if !win_changed {
             self.copy_unmodified_span(pos, win_end);
-            return true;
+            return (true, false);
         }
-        !expect_trailing_ws || last_ended_ws
+        (!expect_trailing_ws || last_ended_ws, true)
     }
 }
 
@@ -1115,56 +1116,6 @@ fn next_non_ws_u16(u16_in: &[u16], split: usize) -> Option<u16> {
         .find(|&c| !is_u16_ascii_ws(c))
 }
 
-fn is_safe_split_boundary(u16_in: &[u16], pos: usize, split: usize) -> bool {
-    if split <= pos || split >= u16_in.len() {
-        return false;
-    }
-    if matches!(next_non_ws_u16(u16_in, split), Some(0x3D | 0x3A)) {
-        return false;
-    }
-    let prev_non_ws = u16_in[pos..split]
-        .iter()
-        .rev()
-        .copied()
-        .find(|&c| !is_u16_ascii_ws(c));
-    !prev_non_ws.is_some_and(is_u16_continuation_before_ws)
-}
-
-fn find_safe_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
-    let window = &u16_in[pos..win_limit];
-    if find_u16_quote(window).is_none() {
-        return find_safe_unquoted_split_backward(u16_in, pos, win_limit);
-    }
-    find_safe_quoted_window_split(u16_in, pos, win_limit)
-}
-
-fn find_safe_unquoted_split_backward(
-    u16_in: &[u16],
-    pos: usize,
-    win_limit: usize,
-) -> Option<usize> {
-    let mut fallback: Option<usize> = None;
-    let mut idx = win_limit;
-    while idx > pos {
-        idx -= 1;
-        if is_u16_ascii_ws(u16_in[idx]) {
-            let split = idx + 1;
-            if is_safe_split_boundary(u16_in, pos, split) {
-                if split > pos + 64 {
-                    return Some(split);
-                }
-                if fallback.is_none() {
-                    fallback = Some(split);
-                }
-            }
-            while idx > pos && is_u16_ascii_ws(u16_in[idx - 1]) {
-                idx -= 1;
-            }
-        }
-    }
-    fallback
-}
-
 struct QuoteSplitState {
     rel: usize,
     prev_non_ws: Option<u16>,
@@ -1227,29 +1178,104 @@ fn advance_ws_run(u16_in: &[u16], window: &[u16], pos: usize, state: &mut QuoteS
     state.rel = ws_end;
 }
 
+fn find_safe_packed_u8_split(ascii: &[u8], full_in: &[u16], pos: usize) -> Option<usize> {
+    let mut fallback: Option<usize> = None;
+    let mut idx = ascii.len();
+    while idx > 0 {
+        idx -= 1;
+        if ascii[idx].is_ascii_whitespace() {
+            let split_rel = idx + 1;
+            let split = pos + split_rel;
+            if split < full_in.len() && is_safe_u8_split(ascii, full_in, pos, split_rel) {
+                if split_rel > 64 {
+                    return Some(split);
+                }
+                if fallback.is_none() {
+                    fallback = Some(split);
+                }
+            }
+            while idx > 0 && ascii[idx - 1].is_ascii_whitespace() {
+                idx -= 1;
+            }
+        }
+    }
+    fallback
+}
+
+fn is_safe_u8_split(ascii: &[u8], full_in: &[u16], pos: usize, split_rel: usize) -> bool {
+    let next_c = ascii[split_rel..]
+        .iter()
+        .copied()
+        .find(|&b| !b.is_ascii_whitespace())
+        .map_or_else(
+            || next_non_ws_u16(full_in, pos + ascii.len()),
+            |b| Some(u16::from(b)),
+        );
+    if matches!(next_c, Some(0x3D | 0x3A)) {
+        return false;
+    }
+    let prev_c = ascii[..split_rel]
+        .iter()
+        .rev()
+        .copied()
+        .find(|&b| !b.is_ascii_whitespace());
+    !prev_c.is_some_and(|b| is_u16_continuation_before_ws(u16::from(b)))
+}
+
+#[inline]
+fn select_window_split(
+    scratch: &[u8],
+    u16_in: &[u16],
+    pos: usize,
+    win_limit: usize,
+) -> Option<usize> {
+    if scratch.iter().any(|&b| matches!(b, b'"' | b'\'')) {
+        find_safe_quoted_window_split(u16_in, pos, win_limit)
+    } else {
+        find_safe_packed_u8_split(scratch, u16_in, pos)
+    }
+}
+
+#[inline]
+fn should_probe_sparse_gap(u16_in: &[u16], pos: usize, consecutive_dense: u8) -> bool {
+    consecutive_dense < 2
+        && u16_in.len() - pos >= U16_SPARSE_PROBE
+        && find_u16_trigger_or_nonascii(&u16_in[pos..pos + U16_SPARSE_PROBE]).is_none()
+}
+
 fn try_scrub_u16_windowed(sink: &mut U16ScrubSink<'_>) -> bool {
     let u16_in = sink.full_in;
     sink.scratch = Vec::with_capacity(U16_WINDOW_LEN);
-    let mut pos = 0usize;
+    let (mut pos, mut consecutive_dense) = (0usize, 0u8);
     while pos < u16_in.len() {
-        let probe_end = (pos + U16_SPARSE_PROBE).min(u16_in.len());
-        if u16_in.len() - pos >= U16_SPARSE_PROBE
-            && find_u16_trigger_or_nonascii(&u16_in[pos..probe_end]).is_none()
+        if should_probe_sparse_gap(u16_in, pos, consecutive_dense)
             && let Some(next_pos) = try_skip_u16_sparse_gap(sink, pos)
         {
             pos = next_pos;
+            consecutive_dense = 0;
             continue;
         }
         let win_limit = (pos + U16_WINDOW_LEN).min(u16_in.len());
-        if win_limit == u16_in.len() {
-            return sink.scrub_ascii_window(pos, win_limit, false);
+        let win_u16 = &u16_in[pos..win_limit];
+        sink.scratch.resize(win_u16.len(), 0);
+        if !pack_u16_ascii_slice(win_u16, &mut sink.scratch) {
+            return false;
         }
-        let Some(split) = find_safe_window_split(u16_in, pos, win_limit) else {
+        if win_limit == u16_in.len() {
+            return sink.scrub_packed_window(pos, win_limit, false).0;
+        }
+        let Some(split) = select_window_split(&sink.scratch, u16_in, pos, win_limit) else {
             return false;
         };
-        if !sink.scrub_ascii_window(pos, split, true) {
+        let (ok, win_changed) = sink.scrub_packed_window(pos, split, true);
+        if !ok {
             return false;
         }
+        consecutive_dense = if win_changed {
+            consecutive_dense.saturating_add(1)
+        } else {
+            0
+        };
         pos = split;
     }
     true
@@ -2576,6 +2602,26 @@ mod tests {
             ),
         ] {
             assert_utf16_scrub_matches_core(&raw);
+        }
+    }
+
+    #[test]
+    fn ffi_read_req_rejects_misaligned_and_null_pointers() {
+        #[repr(C, align(8))]
+        struct AlignedReqBuf([u8; size_of::<VnSafeDeleteRequest>() + 8]);
+        let mut buf = AlignedReqBuf([0u8; size_of::<VnSafeDeleteRequest>() + 8]);
+        // SAFETY: `read_req` inspects pointer nullness and alignment before dereferencing.
+        unsafe {
+            assert_eq!(
+                read_req::<VnSafeDeleteRequest>(ptr::null()).err(),
+                Some(VnStatus::InvalidArg)
+            );
+            #[allow(
+                clippy::cast_ptr_alignment,
+                reason = "intentionally creating a misaligned pointer to test read_req alignment guard"
+            )]
+            let misaligned = buf.0.as_mut_ptr().add(1).cast::<VnSafeDeleteRequest>();
+            assert_eq!(read_req(misaligned).err(), Some(VnStatus::InvalidArg));
         }
     }
 }

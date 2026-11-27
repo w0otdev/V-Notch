@@ -190,13 +190,25 @@ fn has_ac_pair_prefix(slice: &[u8]) -> bool {
 
 impl<'a> DelimAcCursors<'a> {
     fn new(bytes: &'a [u8], from: usize) -> Self {
+        let ac = ac_prefilter();
+        if bytes.len() < SPARSE_FAST_THRESHOLD {
+            return Self {
+                ac,
+                bytes,
+                next_delim: memchr3(b'=', b':', b'.', &bytes[from..]).map(|o| from + o),
+                next_ac: ac
+                    .and_then(|e| e.find(&bytes[from..]))
+                    .map(|m| from + m.start()),
+                ac_scanned_to: bytes.len(),
+            };
+        }
         let (next_delim, saw_ac) = find_delim_near(bytes, from);
         let ac_scanned_to = match next_delim {
             Some(pos) if !saw_ac => pos,
             _ => from,
         };
         Self {
-            ac: ac_prefilter(),
+            ac,
             bytes,
             next_delim,
             next_ac: None,
@@ -205,7 +217,24 @@ impl<'a> DelimAcCursors<'a> {
     }
 
     #[inline]
+    fn next_trigger_small(&mut self, index: usize) -> Option<usize> {
+        if matches!(self.next_delim, Some(pos) if pos < index) {
+            self.next_delim = memchr3(b'=', b':', b'.', &self.bytes[index..]).map(|o| index + o);
+        }
+        if matches!(self.next_ac, Some(pos) if pos < index) {
+            self.next_ac = self
+                .ac
+                .and_then(|e| e.find(&self.bytes[index..]))
+                .map(|m| index + m.start());
+        }
+        earliest_pos(self.next_delim, self.next_ac)
+    }
+
+    #[inline]
     fn next_trigger(&mut self, index: usize) -> Option<usize> {
+        if self.bytes.len() < SPARSE_FAST_THRESHOLD {
+            return self.next_trigger_small(index);
+        }
         if matches!(self.next_delim, Some(pos) if pos < index) {
             let (delim, saw_ac) = find_delim_near(self.bytes, index);
             self.next_delim = delim;
@@ -841,6 +870,31 @@ fn build_field_span(
     }
 }
 
+#[cold]
+fn clamp_utf16_tail(input: &str, bounds: &mut FieldKeyBounds) -> usize {
+    let bytes = input.as_bytes();
+    let mut pos = bounds.end;
+    let mut units = 0usize;
+    while pos > bounds.start && units < KEY_LOOKBACK_LIMIT {
+        if bytes[pos - 1] < 0x80 {
+            pos -= 1;
+            units += 1;
+        } else if let Some((prev_pos, ch)) = prev_char(input, pos)
+            && prev_pos >= bounds.start
+            && units + ch.len_utf16() <= KEY_LOOKBACK_LIMIT
+        {
+            units += ch.len_utf16();
+            pos = prev_pos;
+        } else {
+            break;
+        }
+    }
+    if pos > bounds.start {
+        bounds.complete_name = false;
+    }
+    pos
+}
+
 #[inline]
 fn try_read_field(input: &str, delimiter: usize, cursor: usize) -> Option<SecretSpan> {
     let bytes = input.as_bytes();
@@ -856,11 +910,7 @@ fn try_read_field(input: &str, delimiter: usize, cursor: usize) -> Option<Secret
     let key_bytes = if raw_bytes.len() <= KEY_LOOKBACK_LIMIT {
         raw_bytes
     } else {
-        let (clamped_start, has_more) =
-            scan_back_field_chars(input, bounds.end, bounds.start, KEY_LOOKBACK_LIMIT);
-        if has_more {
-            bounds.complete_name = false;
-        }
+        let clamped_start = clamp_utf16_tail(input, &mut bounds);
         &bytes[clamped_start..bounds.end]
     };
     let password = classify_sensitive_field(bytes, key_bytes, &bounds)?;
@@ -1355,6 +1405,17 @@ mod tests {
         assert_eq!(
             scrub(r#"{"\u0070ass\u0077ord":"secret","x":1}"#),
             r#"{"\u0070ass\u0077ord":"[REDACTED]","x":1}"#
+        );
+    }
+
+    #[test]
+    fn long_quoted_key_with_space_sets_complete_name_false() {
+        let long_unmatched = format!(r#""{} token": "secret""#, "x".repeat(130));
+        assert!(matches!(scrub(&long_unmatched), Cow::Borrowed(_)));
+        let long_matched = format!(r#""{}_access_token": "secret""#, "x".repeat(130));
+        assert_eq!(
+            scrub(&long_matched),
+            format!(r#""{}_access_token": "[REDACTED]""#, "x".repeat(130))
         );
     }
 
