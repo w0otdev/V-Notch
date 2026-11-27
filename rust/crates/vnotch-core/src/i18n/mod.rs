@@ -2,12 +2,14 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -347,6 +349,102 @@ pub fn is_valid_external_locale_file(path: &Path) -> bool {
     })
 }
 
+struct MaybeString(Option<String>);
+
+struct MaybeStringVisitor;
+
+impl<'de> Visitor<'de> for MaybeStringVisitor {
+    type Value = MaybeString;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(MaybeString(Some(v.to_owned())))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(MaybeString(Some(v)))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(MaybeString(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(MaybeString(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(MaybeString(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(MaybeString(None))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(MaybeString(None))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(MaybeString(None))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(MaybeString(None))
+    }
+}
+
+impl<'de> Deserialize<'de> for MaybeString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(MaybeStringVisitor)
+    }
+}
+
+struct LocaleMergeVisitor<'a, S>(&'a mut HashMap<String, String, S>);
+
+impl<'de, S: BuildHasher> Visitor<'de> for LocaleMergeVisitor<'_, S> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object mapping translation keys to strings")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while let Some((key, MaybeString(maybe_text))) = map.next_entry::<String, MaybeString>()? {
+            let Some(text) = maybe_text else {
+                continue;
+            };
+            if key.is_empty() || key.starts_with('_') || key == text {
+                continue;
+            }
+            insert_merged_entry(self.0, key, text);
+        }
+        Ok(())
+    }
+}
+
+fn insert_merged_entry<S: BuildHasher>(
+    target: &mut HashMap<String, String, S>,
+    key: String,
+    text: String,
+) {
+    match target.entry(key) {
+        Entry::Occupied(mut occupied) => {
+            if !text.trim().is_empty() {
+                occupied.insert(text);
+            }
+        }
+        Entry::Vacant(vacant) => {
+            vacant.insert(text);
+        }
+    }
+}
+
 /// Merges a UTF-8 locale JSON object (with optional BOM) into `target`.
 ///
 /// # Errors
@@ -359,33 +457,12 @@ pub fn merge_locale_json<S: BuildHasher>(
         return Err(VnCoreError::InvalidArg("locale JSON cannot be empty"));
     }
     let payload = strip_utf8_bom(utf8_json);
-    let parsed: Value = serde_json::from_slice(payload)
+    // Stream directly into `target` without building an intermediate `Value` DOM tree.
+    let mut de = serde_json::Deserializer::from_slice(payload);
+    de.deserialize_map(LocaleMergeVisitor(target))
         .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))?;
-    let Value::Object(map) = parsed else {
-        return Err(VnCoreError::InvalidArg(
-            "locale JSON root must be an object",
-        ));
-    };
-
-    for (key, value) in map {
-        let Value::String(text) = value else {
-            continue;
-        };
-        if key.is_empty() || key.starts_with('_') || key == text {
-            continue;
-        }
-        match target.entry(key) {
-            Entry::Occupied(mut occupied) => {
-                if !text.trim().is_empty() {
-                    occupied.insert(text);
-                }
-            }
-            Entry::Vacant(vacant) => {
-                vacant.insert(text);
-            }
-        }
-    }
-    Ok(())
+    de.end()
+        .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))
 }
 
 /// Builds a case-insensitive reverse translation index across multiple locale tables.
@@ -451,12 +528,16 @@ fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
+#[derive(Deserialize)]
+struct LocaleMetadataEnvelope {
+    #[serde(default, rename = "_metadata")]
+    metadata: Option<Value>,
+}
+
 fn parse_locale_metadata(utf8_json: &[u8]) -> Option<(Option<String>, Option<String>)> {
     let payload = strip_utf8_bom(utf8_json);
-    let Value::Object(root) = serde_json::from_slice(payload).ok()? else {
-        return None;
-    };
-    let Some(Value::Object(meta)) = root.get("_metadata") else {
+    let envelope: LocaleMetadataEnvelope = serde_json::from_slice(payload).ok()?;
+    let Some(Value::Object(meta)) = envelope.metadata else {
         return Some((None, None));
     };
     let name = meta.get("name").and_then(Value::as_str).map(str::to_owned);
