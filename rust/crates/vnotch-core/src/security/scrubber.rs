@@ -121,150 +121,6 @@ struct SecretSpan {
     value_end: Option<usize>,
 }
 
-struct DelimAcCursors<'a> {
-    ac: Option<&'static AhoCorasick>,
-    bytes: &'a [u8],
-    next_delim: Option<usize>,
-    next_ac: Option<usize>,
-    ac_scanned_to: usize,
-}
-
-const DELIM_OR_AC_FIRST: [u8; 256] = {
-    let mut t = [0u8; 256];
-    t[b'=' as usize] = 1;
-    t[b':' as usize] = 1;
-    t[b'.' as usize] = 1;
-    t[b'B' as usize] = 2;
-    t[b'b' as usize] = 2;
-    t[b'-' as usize] = 2;
-    t[b's' as usize] = 2;
-    t[b'r' as usize] = 2;
-    t[b'g' as usize] = 2;
-    t[b'A' as usize] = 2;
-    t[b'o' as usize] = 2;
-    t
-};
-
-#[inline]
-fn find_delim_near(bytes: &[u8], index: usize) -> (Option<usize>, bool) {
-    let near_end = (index + 32).min(bytes.len());
-    let mut saw_ac_first = false;
-    for (off, &b) in bytes[index..near_end].iter().enumerate() {
-        let kind = DELIM_OR_AC_FIRST[b as usize];
-        if kind == 1 {
-            return (Some(index + off), saw_ac_first);
-        }
-        if kind == 2 {
-            saw_ac_first = true;
-        }
-    }
-    (
-        memchr3(b'=', b':', b'.', &bytes[near_end..]).map(|o| near_end + o),
-        true,
-    )
-}
-
-#[inline]
-fn has_ac_pair_prefix(slice: &[u8]) -> bool {
-    if slice.len() < 3 {
-        return false;
-    }
-    for i in 0..slice.len() - 2 {
-        let b0 = slice[i];
-        if DELIM_OR_AC_FIRST[b0 as usize] == 2
-            && matches!(
-                (b0, slice[i + 1]),
-                (b'B' | b'b', b'E' | b'e' | b'A' | b'a')
-                    | (b'-', b'-')
-                    | (b's' | b'r', b'k')
-                    | (b'g', b'h' | b'i')
-                    | (b'A', b'K' | b'S' | b'I')
-                    | (b'o', b'x')
-            )
-        {
-            return true;
-        }
-    }
-    false
-}
-
-impl<'a> DelimAcCursors<'a> {
-    fn new(bytes: &'a [u8], from: usize) -> Self {
-        let ac = ac_prefilter();
-        if bytes.len() < SPARSE_FAST_THRESHOLD {
-            return Self {
-                ac,
-                bytes,
-                next_delim: memchr3(b'=', b':', b'.', &bytes[from..]).map(|o| from + o),
-                next_ac: ac
-                    .and_then(|e| e.find(&bytes[from..]))
-                    .map(|m| from + m.start()),
-                ac_scanned_to: bytes.len(),
-            };
-        }
-        let (next_delim, saw_ac) = find_delim_near(bytes, from);
-        let ac_scanned_to = match next_delim {
-            Some(pos) if !saw_ac => pos,
-            _ => from,
-        };
-        Self {
-            ac,
-            bytes,
-            next_delim,
-            next_ac: None,
-            ac_scanned_to,
-        }
-    }
-
-    #[inline]
-    fn next_trigger_small(&mut self, index: usize) -> Option<usize> {
-        if matches!(self.next_delim, Some(pos) if pos < index) {
-            self.next_delim = memchr3(b'=', b':', b'.', &self.bytes[index..]).map(|o| index + o);
-        }
-        if matches!(self.next_ac, Some(pos) if pos < index) {
-            self.next_ac = self
-                .ac
-                .and_then(|e| e.find(&self.bytes[index..]))
-                .map(|m| index + m.start());
-        }
-        earliest_pos(self.next_delim, self.next_ac)
-    }
-
-    #[inline]
-    fn next_trigger(&mut self, index: usize) -> Option<usize> {
-        if self.bytes.len() < SPARSE_FAST_THRESHOLD {
-            return self.next_trigger_small(index);
-        }
-        if matches!(self.next_delim, Some(pos) if pos < index) {
-            let (delim, saw_ac) = find_delim_near(self.bytes, index);
-            self.next_delim = delim;
-            if !saw_ac && let Some(pos) = delim {
-                self.ac_scanned_to = self.ac_scanned_to.max(pos);
-            }
-        }
-        if matches!(self.next_ac, Some(pos) if pos < index) {
-            self.next_ac = None;
-        }
-        let search_limit = self.next_delim.unwrap_or(self.bytes.len());
-        if self.next_ac.is_none() && self.ac_scanned_to < search_limit {
-            let start = self.ac_scanned_to.max(index);
-            if start < search_limit {
-                let slice = &self.bytes[start..search_limit];
-                if slice.len() > 64 || has_ac_pair_prefix(slice) {
-                    self.next_ac = self
-                        .ac
-                        .and_then(|e| e.find(slice))
-                        .map(|m| start + m.start());
-                }
-            }
-            if self.next_ac.is_none() {
-                self.ac_scanned_to = search_limit;
-            }
-        }
-        earliest_pos(self.next_delim, self.next_ac)
-    }
-}
-
 #[inline]
 const fn earliest_pos(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     match (a, b) {
@@ -274,60 +130,10 @@ const fn earliest_pos(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     }
 }
 
-#[inline]
-const fn is_trigger_byte(b: u8) -> bool {
-    matches!(b, b'=' | b':' | b'.' | b'-' | b'_' | b'I' | b'B' | b'b')
-}
-
-#[inline]
-fn find_packed_trigger(searcher: Option<&Searcher>, bytes: &[u8], from: usize) -> Option<usize> {
-    if let Some(engine) = searcher {
-        return engine.find(&bytes[from..]).map(|m| from + m.start());
-    }
-    bytes[from..]
-        .iter()
-        .position(|&b| is_trigger_byte(b))
-        .map(|pos| from + pos)
-}
-
-enum ScanMode<'a> {
-    Packed {
-        searcher: Option<&'static Searcher>,
-        false_anchors: u8,
-    },
-    DelimAc(DelimAcCursors<'a>),
-}
-
-impl<'a> ScanMode<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        if bytes.len() >= SPARSE_FAST_THRESHOLD && packed_prefilter().is_some() {
-            Self::Packed {
-                searcher: packed_prefilter(),
-                false_anchors: 0,
-            }
-        } else {
-            Self::DelimAc(DelimAcCursors::new(bytes, 0))
-        }
-    }
-
-    #[inline]
-    fn next_trigger(&mut self, bytes: &'a [u8], index: usize) -> Option<usize> {
-        match self {
-            Self::Packed { searcher, .. } => find_packed_trigger(*searcher, bytes, index),
-            Self::DelimAc(cursors) => cursors.next_trigger(index),
-        }
-    }
-
-    fn note_miss(&mut self, bytes: &'a [u8], trigger: usize) {
-        if let Self::Packed { false_anchors, .. } = self
-            && matches!(bytes[trigger], b'-' | b'_' | b'I' | b'B' | b'b')
-        {
-            *false_anchors += 1;
-            if *false_anchors >= MAX_PACKED_FALSE_ANCHORS {
-                *self = Self::DelimAc(DelimAcCursors::new(bytes, trigger + 1));
-            }
-        }
-    }
+struct ScrubCursor {
+    cursor: usize,
+    index: usize,
+    changed: bool,
 }
 
 /// Streams redacted segments of `input` to `emit`, returning `true` if any secret was redacted.
@@ -338,30 +144,156 @@ pub fn scrub_chunks<F: FnMut(&str)>(input: &str, mut emit: F) -> bool {
     if input.is_empty() {
         return false;
     }
+    let mut state = ScrubCursor {
+        cursor: 0,
+        index: 0,
+        changed: false,
+    };
+    if input.len() >= SPARSE_FAST_THRESHOLD
+        && let Some(searcher) = packed_prefilter()
+    {
+        if let Some(resume_at) = run_packed_phase(input, searcher, &mut state, &mut emit) {
+            state.index = resume_at;
+            return finish_delim_ac(input, state, &mut emit);
+        }
+    } else {
+        return finish_delim_ac(input, state, &mut emit);
+    }
 
+    if state.changed && state.cursor < input.len() {
+        emit(&input[state.cursor..]);
+    }
+    state.changed
+}
+
+#[inline]
+fn run_packed_phase(
+    input: &str,
+    searcher: &Searcher,
+    state: &mut ScrubCursor,
+    emit: &mut impl FnMut(&str),
+) -> Option<usize> {
     let bytes = input.as_bytes();
-    let mut mode = ScanMode::new(bytes);
-    let mut changed = false;
-    let mut cursor = 0usize;
-    let mut index = 0usize;
+    let mut false_anchors = 0u8;
+    while state.index < bytes.len() {
+        let m = searcher.find(&bytes[state.index..])?;
+        let trigger = state.index + m.start();
+        if let Some(next_cursor) = try_match_and_emit_packed(input, trigger, state.cursor, emit) {
+            state.changed = true;
+            state.cursor = next_cursor;
+            state.index = next_cursor;
+            continue;
+        }
+        if matches!(bytes[trigger], b'-' | b'_' | b'I' | b'B' | b'b') {
+            false_anchors += 1;
+            if false_anchors >= MAX_PACKED_FALSE_ANCHORS {
+                return Some(trigger + 1);
+            }
+        }
+        state.index = trigger + 1;
+    }
+    None
+}
 
-    while index < bytes.len() {
-        let Some(trigger) = mode.next_trigger(bytes, index) else {
-            break;
-        };
-        if let Some(span) = try_match_at(input, trigger, cursor, &mode) {
-            changed = true;
-            cursor = emit_redacted(input, cursor, span, &mut emit);
-            index = cursor;
+#[inline]
+fn finish_delim_ac(input: &str, mut state: ScrubCursor, emit: &mut impl FnMut(&str)) -> bool {
+    let bytes = input.as_bytes();
+    let ac = ac_prefilter();
+    let next_delim = if state.index < bytes.len() {
+        memchr3(b'=', b':', b'.', &bytes[state.index..]).map(|o| state.index + o)
+    } else {
+        None
+    };
+    let next_ac = if state.index < bytes.len() {
+        ac.and_then(|e| e.find(&bytes[state.index..]))
+            .map(|m| state.index + m.start())
+    } else {
+        None
+    };
+    if let Some(first_ac) = next_ac {
+        finish_delim_with_ac(input, &mut state, (next_delim, first_ac, ac), emit);
+    } else {
+        finish_delim_only(input, &mut state, next_delim, emit);
+    }
+    if state.changed && state.cursor < input.len() {
+        emit(&input[state.cursor..]);
+    }
+    state.changed
+}
+
+#[inline]
+fn finish_delim_only(
+    input: &str,
+    state: &mut ScrubCursor,
+    mut next_delim: Option<usize>,
+    emit: &mut impl FnMut(&str),
+) {
+    let bytes = input.as_bytes();
+    while let Some(trigger) = next_delim {
+        if let Some(next_cursor) = try_match_and_emit_delim_only(input, trigger, state.cursor, emit)
+        {
+            state.changed = true;
+            state.cursor = next_cursor;
+            state.index = next_cursor;
         } else {
-            mode.note_miss(bytes, trigger);
-            index = trigger + 1;
+            state.index = trigger + 1;
+        }
+        if state.index >= bytes.len() {
+            break;
+        }
+        next_delim = memchr3(b'=', b':', b'.', &bytes[state.index..]).map(|o| state.index + o);
+    }
+}
+
+#[inline]
+fn finish_delim_with_ac(
+    input: &str,
+    state: &mut ScrubCursor,
+    ac_state: (Option<usize>, usize, Option<&AhoCorasick>),
+    emit: &mut impl FnMut(&str),
+) {
+    let bytes = input.as_bytes();
+    let (mut next_delim, first_ac, ac) = ac_state;
+    let mut next_ac = Some(first_ac);
+    while let Some(trigger) = earliest_pos(next_delim, next_ac) {
+        if let Some(next_cursor) = try_match_and_emit_delim_ac(input, trigger, state.cursor, emit) {
+            state.changed = true;
+            state.cursor = next_cursor;
+            state.index = next_cursor;
+        } else {
+            state.index = trigger + 1;
+        }
+        if state.index >= bytes.len() {
+            break;
+        }
+        if matches!(next_delim, Some(pos) if pos < state.index) {
+            next_delim = memchr3(b'=', b':', b'.', &bytes[state.index..]).map(|o| state.index + o);
+        }
+        if matches!(next_ac, Some(pos) if pos < state.index) {
+            next_ac = ac
+                .and_then(|e| e.find(&bytes[state.index..]))
+                .map(|m| state.index + m.start());
         }
     }
-    if changed && cursor < input.len() {
-        emit(&input[cursor..]);
+}
+
+#[inline]
+fn try_match_and_emit_delim_only(
+    input: &str,
+    trigger: usize,
+    cursor: usize,
+    emit: &mut impl FnMut(&str),
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    match bytes[trigger] {
+        b'=' => try_scrub_eq_field(input, trigger, cursor, emit),
+        b':' => try_read_field(input, trigger, cursor)
+            .or_else(|| try_read_standalone_token(input, trigger, cursor))
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        b'.' => try_read_jwt(bytes, trigger, cursor)
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        _ => None,
     }
-    changed
 }
 
 /// Appends the scrubbed version of `input` into `out` when secrets are found, returning `true` if modified.
@@ -392,34 +324,56 @@ pub fn scrub(input: &str) -> Cow<'_, str> {
 }
 
 #[inline]
-fn try_match_at(
+fn try_match_and_emit_packed(
     input: &str,
     trigger: usize,
     cursor: usize,
-    mode: &ScanMode<'_>,
-) -> Option<SecretSpan> {
+    emit: &mut impl FnMut(&str),
+) -> Option<usize> {
     let bytes = input.as_bytes();
     match bytes[trigger] {
-        b'=' => try_read_field(input, trigger, cursor),
+        b'=' => try_scrub_eq_field(input, trigger, cursor, emit),
         b':' => try_read_field(input, trigger, cursor)
-            .or_else(|| try_read_standalone_token(input, trigger, cursor)),
-        b'.' => try_read_jwt(bytes, trigger, cursor),
-        b'B' | b'b' => try_read_authentication(input, trigger),
-        b'o' if matches!(mode, ScanMode::DelimAc(_))
-            && trigger > cursor
-            && bytes[trigger - 1] == b'x' =>
-        {
+            .or_else(|| try_read_standalone_token(input, trigger, cursor))
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        b'.' => try_read_jwt(bytes, trigger, cursor)
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        b'B' | b'b' => try_read_authentication(input, trigger)
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        b'-' => try_read_pem_private_key(input, trigger)
+            .or_else(|| try_read_dash_token(input, trigger, cursor))
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        b'_' => try_read_underscore_token(input, trigger, cursor)
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        b'I' => try_read_a_prefix_at_i(input, trigger, cursor)
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn try_match_and_emit_delim_ac(
+    input: &str,
+    trigger: usize,
+    cursor: usize,
+    emit: &mut impl FnMut(&str),
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    match bytes[trigger] {
+        b'=' => try_scrub_eq_field(input, trigger, cursor, emit),
+        b':' => try_read_field(input, trigger, cursor)
+            .or_else(|| try_read_standalone_token(input, trigger, cursor))
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        b'.' => try_read_jwt(bytes, trigger, cursor)
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        b'B' | b'b' => try_read_authentication(input, trigger)
+            .map(|span| emit_redacted(input, cursor, span, emit)),
+        b'o' if trigger > cursor && bytes[trigger - 1] == b'x' => {
             try_read_standalone_token(input, trigger - 1, cursor)
+                .map(|span| emit_redacted(input, cursor, span, emit))
         }
-        b'-' if matches!(mode, ScanMode::Packed { .. }) => try_read_pem_private_key(input, trigger)
-            .or_else(|| try_read_dash_token(input, trigger, cursor)),
-        b'_' if matches!(mode, ScanMode::Packed { .. }) => {
-            try_read_underscore_token(input, trigger, cursor)
-        }
-        b'I' if matches!(mode, ScanMode::Packed { .. }) => {
-            try_read_a_prefix_at_i(input, trigger, cursor)
-        }
-        _ => try_read_standalone_token(input, trigger, cursor),
+        _ => try_read_standalone_token(input, trigger, cursor)
+            .map(|span| emit_redacted(input, cursor, span, emit)),
     }
 }
 
@@ -651,6 +605,12 @@ fn parse_hex4(chars: &mut std::str::Chars<'_>) -> Option<u16> {
 }
 
 #[inline]
+fn eq_ascii_word4(slice: &[u8], lower: [u8; 4]) -> bool {
+    (u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) | 0x2020_2020)
+        == u32::from_le_bytes(lower)
+}
+
+#[inline]
 fn has_field_name_suffix(key: &[u8], suffix: &[u8], complete_name: bool) -> bool {
     if key.len() < suffix.len() || !key[key.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
         return false;
@@ -667,50 +627,51 @@ fn has_field_name_suffix(key: &[u8], suffix: &[u8], complete_name: bool) -> bool
 }
 
 #[inline]
-fn is_password_field(key: &[u8], complete_name: bool) -> bool {
-    const SUFFIXES: &[&[u8]] = &[b"password", b"passwd", b"passphrase"];
-    let Some(&last) = key.last() else {
-        return false;
-    };
-    if !matches!(last, b'd' | b'D' | b'e' | b'E') {
-        return false;
+fn is_api_key_prefix(prefix: &[u8]) -> bool {
+    let plen = prefix.len();
+    if plen >= 3
+        && (prefix[plen - 3] | 0x20) == b'a'
+        && (prefix[plen - 2] | 0x20) == b'p'
+        && (prefix[plen - 1] | 0x20) == b'i'
+    {
+        return true;
     }
-    for suffix in SUFFIXES {
-        if key.len() >= suffix.len() && key[key.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    if plen >= 6 {
+        let t = &prefix[plen - 6..];
+        if (eq_ascii_word4(t, *b"secr") && (t[4] | 0x20) == b'e' && (t[5] | 0x20) == b't')
+            || (eq_ascii_word4(t, *b"acce") && (t[4] | 0x20) == b's' && (t[5] | 0x20) == b's')
         {
             return true;
         }
     }
-    has_field_name_suffix(key, b"pwd", complete_name)
+    plen >= 7 && {
+        let t = &prefix[plen - 7..];
+        eq_ascii_word4(t, *b"priv")
+            && (t[4] | 0x20) == b'a'
+            && (t[5] | 0x20) == b't'
+            && (t[6] | 0x20) == b'e'
+    }
 }
 
 #[inline]
 fn is_api_key_field(key: &[u8]) -> bool {
     let len = key.len();
-    if len < 6 || !key[len - 3..].eq_ignore_ascii_case(b"key") {
+    if len < 6
+        || (key[len - 3] | 0x20) != b'k'
+        || (key[len - 2] | 0x20) != b'e'
+        || (key[len - 1] | 0x20) != b'y'
+    {
         return false;
     }
-    let mut prefix = &key[..len - 3];
-    if matches!(prefix.last(), Some(b'_' | b'-')) {
-        prefix = &prefix[..prefix.len() - 1];
+    let mut prefix_len = len - 3;
+    if matches!(key[prefix_len - 1], b'_' | b'-') {
+        prefix_len -= 1;
     }
-    (prefix.len() >= 3 && prefix[prefix.len() - 3..].eq_ignore_ascii_case(b"api"))
-        || (prefix.len() >= 6 && prefix[prefix.len() - 6..].eq_ignore_ascii_case(b"secret"))
-        || (prefix.len() >= 6 && prefix[prefix.len() - 6..].eq_ignore_ascii_case(b"access"))
-        || (prefix.len() >= 7 && prefix[prefix.len() - 7..].eq_ignore_ascii_case(b"private"))
+    is_api_key_prefix(&key[..prefix_len])
 }
 
 #[inline]
 fn is_session_field(key: &[u8], complete_name: bool) -> bool {
-    let Some(&last) = key.last() else {
-        return false;
-    };
-    if !matches!(
-        last,
-        b'n' | b'N' | b't' | b'T' | b'd' | b'D' | b'c' | b'C' | b's' | b'S'
-    ) {
-        return false;
-    }
     if complete_name && SESSION_EXACT_TRIE.contains(key) {
         return true;
     }
@@ -764,6 +725,18 @@ fn read_field_key_bounds(input: &str, delimiter: usize, cursor: usize) -> Option
 #[inline]
 fn trim_back_whitespace(input: &str, mut end: usize, min_pos: usize) -> usize {
     let bytes = input.as_bytes();
+    while end > min_pos && ASCII_WS[bytes[end - 1] as usize] {
+        end -= 1;
+    }
+    if end > min_pos && bytes[end - 1] >= 0x80 {
+        return trim_back_whitespace_unicode(input, end, min_pos);
+    }
+    end
+}
+
+#[cold]
+fn trim_back_whitespace_unicode(input: &str, mut end: usize, min_pos: usize) -> usize {
+    let bytes = input.as_bytes();
     while end > min_pos {
         let prev_b = bytes[end - 1];
         if prev_b < 0x80 {
@@ -786,8 +759,48 @@ fn trim_back_whitespace(input: &str, mut end: usize, min_pos: usize) -> usize {
 #[inline]
 fn scan_back_field_chars(input: &str, end: usize, min_pos: usize, limit: usize) -> (usize, bool) {
     let bytes = input.as_bytes();
+    let ascii_min = min_pos.max(end.saturating_sub(limit));
     let mut start = end;
-    let mut utf16_len = 0usize;
+    while start >= ascii_min + 4 {
+        if !ASCII_FIELD_BYTE[bytes[start - 1] as usize] {
+            break;
+        }
+        if !ASCII_FIELD_BYTE[bytes[start - 2] as usize] {
+            start -= 1;
+            break;
+        }
+        if !ASCII_FIELD_BYTE[bytes[start - 3] as usize] {
+            start -= 2;
+            break;
+        }
+        if !ASCII_FIELD_BYTE[bytes[start - 4] as usize] {
+            start -= 3;
+            break;
+        }
+        start -= 4;
+    }
+    while start > ascii_min && ASCII_FIELD_BYTE[bytes[start - 1] as usize] {
+        start -= 1;
+    }
+    if start > min_pos && bytes[start - 1] >= 0x80 {
+        return scan_back_field_chars_unicode(input, start, end, (min_pos, limit));
+    }
+    let has_more = start == ascii_min
+        && ascii_min > min_pos
+        && prev_char(input, start).is_some_and(|(_, ch)| is_field_char(ch));
+    (start, has_more)
+}
+
+#[cold]
+fn scan_back_field_chars_unicode(
+    input: &str,
+    mut start: usize,
+    end: usize,
+    bounds: (usize, usize),
+) -> (usize, bool) {
+    let (min_pos, limit) = bounds;
+    let bytes = input.as_bytes();
+    let mut utf16_len = end - start;
     while start > min_pos && utf16_len < limit {
         let prev_b = bytes[start - 1];
         if ASCII_FIELD_BYTE[prev_b as usize] {
@@ -811,21 +824,63 @@ fn scan_back_field_chars(input: &str, end: usize, min_pos: usize, limit: usize) 
 }
 
 #[inline]
-fn classify_sensitive_field(
+fn classify_d_suffix(key_bytes: &[u8], complete_name: bool) -> Option<bool> {
+    let len = key_bytes.len();
+    match key_bytes[len - 2] | 0x20 {
+        b'r' => (len >= 8
+            && eq_ascii_word4(&key_bytes[len - 8..], *b"pass")
+            && eq_ascii_word4(&key_bytes[len - 4..], *b"word"))
+        .then_some(true),
+        b'w' => ((len >= 6
+            && eq_ascii_word4(&key_bytes[len - 6..], *b"pass")
+            && (key_bytes[len - 2] | 0x20) == b'w')
+            || has_field_name_suffix(key_bytes, b"pwd", complete_name))
+        .then_some(true),
+        b'i' => is_session_field(key_bytes, complete_name).then_some(false),
+        _ => None,
+    }
+}
+
+#[inline]
+fn classify_sensitive_bytes(
     bytes: &[u8],
     key_bytes: &[u8],
-    bounds: &FieldKeyBounds,
+    key_start: usize,
+    complete_name: bool,
 ) -> Option<bool> {
-    let password = is_password_field(key_bytes, bounds.complete_name);
-    let query = bounds.start > 0 && matches!(bytes[bounds.start - 1], b'?' | b'&');
-    if password
-        || is_api_key_field(key_bytes)
-        || is_session_field(key_bytes, bounds.complete_name)
-        || (query && bounds.complete_name && key_bytes.eq_ignore_ascii_case(b"key"))
-    {
-        Some(password)
-    } else {
-        None
+    let len = key_bytes.len();
+    if len < 3 {
+        return None;
+    }
+    match key_bytes[len - 1] | 0x20 {
+        b'y' => (is_api_key_field(key_bytes)
+            || (complete_name
+                && len == 3
+                && key_start > 0
+                && matches!(bytes[key_start - 1], b'?' | b'&')
+                && (key_bytes[0] | 0x20) == b'k'
+                && (key_bytes[1] | 0x20) == b'e'))
+            .then_some(false),
+        b'd' => classify_d_suffix(key_bytes, complete_name),
+        b'e' => {
+            (len >= 10 && key_bytes[len - 10..].eq_ignore_ascii_case(b"passphrase")).then_some(true)
+        }
+        b'n' => (len >= 5
+            && matches!(key_bytes[len - 2] | 0x20, b'e' | b'o')
+            && is_session_field(key_bytes, complete_name))
+        .then_some(false),
+        b't' => (len >= 6
+            && (key_bytes[len - 2] | 0x20) == b'e'
+            && is_session_field(key_bytes, complete_name))
+        .then_some(false),
+        b'c' => {
+            (complete_name && len == 5 && key_bytes.eq_ignore_ascii_case(b"sp_dc")).then_some(false)
+        }
+        b's' => {
+            (complete_name && len == 19 && key_bytes.eq_ignore_ascii_case(b".AspNetCore.Cookies"))
+                .then_some(false)
+        }
+        _ => None,
     }
 }
 
@@ -839,7 +894,12 @@ fn try_read_escaped_json_field(
     let raw_key = &input[bounds.start..bounds.end];
     let (dec_len, complete) = try_decode_field_name(raw_key, &mut decoded)?;
     bounds.complete_name = complete;
-    let password = classify_sensitive_field(input.as_bytes(), &decoded[..dec_len], &bounds)?;
+    let password = classify_sensitive_bytes(
+        input.as_bytes(),
+        &decoded[..dec_len],
+        bounds.start,
+        bounds.complete_name,
+    )?;
     Some(build_field_span(input, delimiter, &bounds, password))
 }
 
@@ -913,8 +973,48 @@ fn try_read_field(input: &str, delimiter: usize, cursor: usize) -> Option<Secret
         let clamped_start = clamp_utf16_tail(input, &mut bounds);
         &bytes[clamped_start..bounds.end]
     };
-    let password = classify_sensitive_field(bytes, key_bytes, &bounds)?;
+    let password = classify_sensitive_bytes(bytes, key_bytes, bounds.start, bounds.complete_name)?;
     Some(build_field_span(input, delimiter, &bounds, password))
+}
+
+#[inline]
+fn try_scrub_eq_field(
+    input: &str,
+    delimiter: usize,
+    cursor: usize,
+    emit: &mut impl FnMut(&str),
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if delimiter > cursor && ASCII_FIELD_BYTE[bytes[delimiter - 1] as usize] {
+        let (key_start, has_more) =
+            scan_back_field_chars(input, delimiter, cursor, KEY_LOOKBACK_LIMIT);
+        let password =
+            classify_sensitive_bytes(bytes, &bytes[key_start..delimiter], key_start, !has_more)?;
+        let mut value = delimiter + 1;
+        if value < bytes.len() && (ASCII_HSPACE[bytes[value] as usize] || bytes[value] >= 0x80) {
+            value = skip_horizontal_space(input, value);
+        }
+        let value = value.max(cursor);
+        if value > cursor {
+            emit(&input[cursor..value]);
+        }
+        if value < bytes.len() && matches!(bytes[value], b'"' | b'\'') {
+            let quote = bytes[value];
+            let quote_slice = &input[value..=value];
+            let end = scan_quoted_end(bytes, value, quote);
+            emit(quote_slice);
+            emit(REDACTED);
+            emit(quote_slice);
+            return Some(end);
+        }
+        let kind = if password {
+            SecretKind::Password
+        } else {
+            SecretKind::Token
+        };
+        return Some(emit_unquoted_redacted(input, value, kind, emit));
+    }
+    try_read_field(input, delimiter, cursor).map(|span| emit_redacted(input, cursor, span, emit))
 }
 
 fn is_authorization_header(input: &str, index: usize) -> bool {
@@ -1243,6 +1343,36 @@ fn has_slack_token(text: &[u8]) -> bool {
 
 #[inline]
 fn scan_to_token_boundary(input: &str, mut pos: usize) -> usize {
+    let bytes = input.as_bytes();
+    while pos + 4 <= bytes.len() {
+        if ASCII_TOKEN_FAST_STOP[bytes[pos] as usize] {
+            break;
+        }
+        if ASCII_TOKEN_FAST_STOP[bytes[pos + 1] as usize] {
+            pos += 1;
+            break;
+        }
+        if ASCII_TOKEN_FAST_STOP[bytes[pos + 2] as usize] {
+            pos += 2;
+            break;
+        }
+        if ASCII_TOKEN_FAST_STOP[bytes[pos + 3] as usize] {
+            pos += 3;
+            break;
+        }
+        pos += 4;
+    }
+    while pos < bytes.len() && !ASCII_TOKEN_FAST_STOP[bytes[pos] as usize] {
+        pos += 1;
+    }
+    if pos < bytes.len() && bytes[pos] >= 0x80 {
+        return scan_to_token_boundary_unicode(input, pos);
+    }
+    pos
+}
+
+#[cold]
+fn scan_to_token_boundary_unicode(input: &str, mut pos: usize) -> usize {
     let bytes = input.as_bytes();
     while pos < bytes.len() {
         let b = bytes[pos];
