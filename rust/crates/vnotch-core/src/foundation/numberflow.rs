@@ -474,6 +474,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
+
         #[test]
         fn number_flow_destination_lands_on_congruent_digit(
             current in -100.0f64..100.0,

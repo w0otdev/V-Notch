@@ -1171,6 +1171,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
+
         #[test]
         fn orb_sequence_never_repeats_consecutive_states(seed in any::<i32>()) {
             let mut seq = OrbSequence::with_dotnet_seed(seed);

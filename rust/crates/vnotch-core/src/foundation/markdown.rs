@@ -1603,8 +1603,10 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
+
         #[test]
-        fn markdown_parsers_never_panic_on_arbitrary_utf8(md in "\\PC{0,256}") {
+        fn markdown_parsers_never_panic_on_arbitrary_utf8(md in any::<String>()) {
             let _ = markdown_close_stream_spans_utf8(&md);
             let _ = markdown_plain_preview(&md);
             let ir = markdown_build_ir(&md, MarkdownOptions {

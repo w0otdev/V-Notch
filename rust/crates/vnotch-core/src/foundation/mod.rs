@@ -12,3 +12,19 @@ pub mod orb;
 pub mod particles;
 pub mod trie;
 pub mod visualizer;
+
+#[cfg(test)]
+pub(super) fn miri_safe_proptest_config() -> proptest::test_runner::Config {
+    #[cfg(miri)]
+    {
+        proptest::test_runner::Config {
+            cases: 8,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        }
+    }
+    #[cfg(not(miri))]
+    {
+        proptest::test_runner::Config::default()
+    }
+}

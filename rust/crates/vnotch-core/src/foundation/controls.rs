@@ -1202,6 +1202,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
+
         #[test]
         fn calendar_strip_roundtrips_indices(idx in 0i32..11) {
             let x = calendar_strip_x_for_index(idx);

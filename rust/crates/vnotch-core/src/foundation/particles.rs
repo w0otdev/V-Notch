@@ -372,7 +372,18 @@ mod tests {
         let act_a = dust_particles_init(&mut buf_a, 120.0, 32.0, &mut state_a).unwrap();
         let act_b = dust_particles_init(&mut buf_b, 120.0, 32.0, &mut state_b).unwrap();
         assert_eq!(act_a, act_b);
+        #[cfg(not(miri))]
         assert_eq!(buf_a[0], buf_b[0]);
+        #[cfg(miri)]
+        {
+            // Miri deliberately adds <= few-ULP nondeterminism to libm `sin`/`cos`.
+            let (a, b) = (buf_a[0], buf_b[0]);
+            assert_eq!(a.x, b.x);
+            assert_eq!(a.y, b.y);
+            assert!((a.vx - b.vx).abs() < 1e-4);
+            assert!((a.vy - b.vy).abs() < 1e-4);
+            assert_eq!(a.tint_index, b.tint_index);
+        }
     }
 
     #[test]
@@ -414,6 +425,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
+
         #[test]
         fn dust_init_produces_valid_particles(
             width in 10.0f64..600.0,

@@ -1437,21 +1437,6 @@ mod tests {
 
     use super::*;
 
-    fn prop_config() -> ProptestConfig {
-        #[cfg(miri)]
-        {
-            ProptestConfig {
-                cases: 16,
-                failure_persistence: None,
-                ..ProptestConfig::default()
-            }
-        }
-        #[cfg(not(miri))]
-        {
-            ProptestConfig::default()
-        }
-    }
-
     #[test]
     fn bezier_and_karaoke_match_exact_boundaries() {
         let mut out = [0.0; 5];
@@ -1532,7 +1517,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(prop_config())]
+        #![proptest_config(super::super::miri_safe_proptest_config())]
 
         #[test]
         fn bezier_endpoints_and_finiteness_hold(

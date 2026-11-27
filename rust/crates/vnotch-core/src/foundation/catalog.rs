@@ -1950,6 +1950,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
+
         #[test]
         fn catalog_select_never_panics_on_arbitrary_bytes(
             data in proptest::collection::vec(any::<u8>(), 1..256),
