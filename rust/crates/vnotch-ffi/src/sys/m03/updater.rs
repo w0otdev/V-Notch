@@ -1087,6 +1087,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn iso_utc_roundtrip_is_exact() {
+        let ts = 1_795_748_160_i64;
+        assert_eq!(parse_iso_utc(&format_iso_utc(ts)), Some(ts));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn updater_host_drop_cancels_active_watches() {
         let Ok(host) = UpdaterHost::new(0) else {
             return;
@@ -1098,9 +1105,8 @@ mod tests {
     }
 
     #[test]
-    fn iso_utc_roundtrip_and_cancelled_check_emit_structured_fields() {
-        let ts = 1_795_748_160_i64;
-        assert_eq!(parse_iso_utc(&format_iso_utc(ts)), Some(ts));
+    #[cfg_attr(miri, ignore)]
+    fn cancelled_check_emits_structured_fields() {
         let Ok(host) = UpdaterHost::new(0) else {
             return;
         };
@@ -1156,6 +1162,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn feed_cache_hits_ttl_and_tags_current_version() {
         let dir = std::env::temp_dir().join(format!("vn-upd-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
