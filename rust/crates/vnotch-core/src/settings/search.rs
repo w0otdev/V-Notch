@@ -217,39 +217,119 @@ pub fn evaluate_batch(
             matches: Vec::new(),
         };
     }
+    if is_already_normalized_ascii(raw_query) {
+        return evaluate_with_normalized_query(arena, rows, raw_query);
+    }
     let norm_query = normalize(raw_query, normalizer);
     if norm_query.is_empty() {
         return SearchBatchOutcome {
             matches: Vec::new(),
         };
     }
-    let query_words = prepare_query_words(&norm_query);
-    if query_words.is_empty() {
+    evaluate_with_normalized_query(arena, rows, &norm_query)
+}
+
+fn is_already_normalized_ascii(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] == b' ' || bytes[bytes.len() - 1] == b' ' {
+        return false;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if b == b' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_space = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn evaluate_with_normalized_query(
+    arena: &str,
+    rows: &[SearchRowSpan],
+    norm_query: &str,
+) -> SearchBatchOutcome {
+    let mut stack_words = [EMPTY_QUERY_WORD; 8];
+    let mut heap_words = Vec::new();
+    let words = prepare_query_words_into(norm_query, &mut stack_words, &mut heap_words);
+    if words.is_empty() {
         return SearchBatchOutcome {
             matches: Vec::new(),
         };
     }
     SearchBatchOutcome {
-        matches: run_exact_then_fuzzy(arena, rows, &norm_query, &query_words),
+        matches: run_exact_then_fuzzy(arena, rows, norm_query, words),
+    }
+}
+
+const EMPTY_QUERY_WORD: PreparedQueryWord<'static> = PreparedQueryWord {
+    word: "",
+    char_len: 0,
+    unsegmented: false,
+    first_char: None,
+    synonym_mask: 0,
+};
+
+fn prepare_query_words_into<'a, 's>(
+    norm_query: &'a str,
+    stack: &'s mut [PreparedQueryWord<'a>; 8],
+    heap: &'s mut Vec<PreparedQueryWord<'a>>,
+) -> &'s [PreparedQueryWord<'a>] {
+    let mut count = 0usize;
+    for word in norm_query.split(' ') {
+        if word.is_empty() {
+            continue;
+        }
+        let duplicate = if heap.is_empty() {
+            stack[..count].iter().any(|w| w.word == word)
+        } else {
+            heap.iter().any(|w| w.word == word)
+        };
+        if duplicate {
+            continue;
+        }
+        let prepared = build_prepared_word(word);
+        if heap.is_empty() && count < stack.len() {
+            stack[count] = prepared;
+            count += 1;
+        } else {
+            if heap.is_empty() {
+                heap.extend_from_slice(&stack[..count]);
+            }
+            if heap.len() >= MAX_WORDS {
+                break;
+            }
+            heap.push(prepared);
+        }
+    }
+    if heap.is_empty() {
+        &stack[..count]
+    } else {
+        heap.as_slice()
+    }
+}
+
+fn build_prepared_word(word: &str) -> PreparedQueryWord<'_> {
+    let q_len = char_len(word);
+    PreparedQueryWord {
+        word,
+        char_len: q_len,
+        unsegmented: all_unsegmented_script(word),
+        first_char: word.chars().next(),
+        synonym_mask: compute_synonym_mask(word, q_len),
     }
 }
 
 fn prepare_query_words(norm_query: &str) -> Vec<PreparedQueryWord<'_>> {
-    let mut raw_words = Vec::with_capacity(16);
+    let mut raw_words = Vec::with_capacity(8);
     split_spaces(norm_query, &mut raw_words, true);
-    raw_words
-        .into_iter()
-        .map(|word| {
-            let q_len = char_len(word);
-            PreparedQueryWord {
-                word,
-                char_len: q_len,
-                unsegmented: all_unsegmented_script(word),
-                first_char: word.chars().next(),
-                synonym_mask: compute_synonym_mask(word, q_len),
-            }
-        })
-        .collect()
+    raw_words.into_iter().map(build_prepared_word).collect()
 }
 
 fn compute_synonym_mask(query_word: &str, q_len: usize) -> u16 {
@@ -387,6 +467,10 @@ fn score_with_query_words<'a>(
     if source_words.is_empty() {
         return 0;
     }
+    score_word_slice(norm_source, source_words, q_ctx)
+}
+
+fn score_word_slice(norm_source: &str, source_words: &[&str], q_ctx: &QueryContext<'_>) -> i32 {
     let mut weakest = 1000;
     let mut total_score = 0;
     let mut exact_matches = 0;
@@ -456,6 +540,17 @@ fn word_match_score(
     (0, false)
 }
 
+fn word_contains_fast(haystack: &str, needle: &str) -> bool {
+    if needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    } else {
+        haystack.contains(needle)
+    }
+}
+
 fn best_direct_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> i32 {
     let query_word = qw.word;
     let qw_bytes = query_word.len();
@@ -479,7 +574,7 @@ fn best_direct_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> i
             let sw_len = char_len(sw).max(1);
             let cov = i32::try_from((qw_len * 70) / sw_len).unwrap_or(70);
             best = best.max(320 + cov + pos_bonus);
-        } else if qw_len >= 3 && sw.contains(query_word) {
+        } else if qw_len >= 3 && word_contains_fast(sw, query_word) {
             let sw_len = char_len(sw).max(1);
             let cov = i32::try_from((qw_len * 45) / sw_len).unwrap_or(45);
             best = best.max(230 + cov + (pos_bonus / 2));
@@ -725,16 +820,95 @@ const SYNONYM_GROUPS: [&[&str]; 12] = [
     ],
 ];
 
+const SYNONYM_FIRST_BYTE_MASKS: [u32; 12] = [
+    group_first_byte_mask(SYNONYM_GROUPS[0]),
+    group_first_byte_mask(SYNONYM_GROUPS[1]),
+    group_first_byte_mask(SYNONYM_GROUPS[2]),
+    group_first_byte_mask(SYNONYM_GROUPS[3]),
+    group_first_byte_mask(SYNONYM_GROUPS[4]),
+    group_first_byte_mask(SYNONYM_GROUPS[5]),
+    group_first_byte_mask(SYNONYM_GROUPS[6]),
+    group_first_byte_mask(SYNONYM_GROUPS[7]),
+    group_first_byte_mask(SYNONYM_GROUPS[8]),
+    group_first_byte_mask(SYNONYM_GROUPS[9]),
+    group_first_byte_mask(SYNONYM_GROUPS[10]),
+    group_first_byte_mask(SYNONYM_GROUPS[11]),
+];
+
+const fn group_first_byte_mask(group: &[&str]) -> u32 {
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < group.len() {
+        let bytes = group[i].as_bytes();
+        if !bytes.is_empty() && bytes[0] >= b'a' && bytes[0] <= b'z' {
+            mask |= 1u32 << (bytes[0] - b'a');
+        }
+        i += 1;
+    }
+    mask
+}
+
+const SYNONYM_LEN_MASKS: [u32; 12] = [
+    group_len_mask(SYNONYM_GROUPS[0]),
+    group_len_mask(SYNONYM_GROUPS[1]),
+    group_len_mask(SYNONYM_GROUPS[2]),
+    group_len_mask(SYNONYM_GROUPS[3]),
+    group_len_mask(SYNONYM_GROUPS[4]),
+    group_len_mask(SYNONYM_GROUPS[5]),
+    group_len_mask(SYNONYM_GROUPS[6]),
+    group_len_mask(SYNONYM_GROUPS[7]),
+    group_len_mask(SYNONYM_GROUPS[8]),
+    group_len_mask(SYNONYM_GROUPS[9]),
+    group_len_mask(SYNONYM_GROUPS[10]),
+    group_len_mask(SYNONYM_GROUPS[11]),
+];
+
+const fn group_len_mask(group: &[&str]) -> u32 {
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < group.len() {
+        let len = group[i].len();
+        if len < 32 {
+            mask |= 1u32 << len;
+        }
+        i += 1;
+    }
+    mask
+}
+
 fn matches_semantic_synonym(source_words: &[&str], synonym_mask: u16) -> bool {
     if synonym_mask == 0 {
         return false;
     }
-    let mut rem = synonym_mask;
+    let (mut first_bytes, mut len_mask, mut rem) = (0u32, 0u32, synonym_mask);
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        if let (Some(&fm), Some(&lm)) = (
+            SYNONYM_FIRST_BYTE_MASKS.get(idx),
+            SYNONYM_LEN_MASKS.get(idx),
+        ) {
+            first_bytes |= fm;
+            len_mask |= lm;
+        }
+    }
+    source_words.iter().any(|&sw| {
+        sw.len() < 32
+            && (len_mask & (1u32 << sw.len())) != 0
+            && sw
+                .as_bytes()
+                .first()
+                .is_some_and(|&b| b.is_ascii_lowercase() && (first_bytes & (1u32 << (b - b'a'))) != 0)
+            && synonym_group_contains(sw, synonym_mask)
+    })
+}
+
+fn synonym_group_contains(sw: &str, mut rem: u16) -> bool {
     while rem != 0 {
         let idx = rem.trailing_zeros() as usize;
         rem &= rem - 1;
         if let Some(group) = SYNONYM_GROUPS.get(idx)
-            && source_words.iter().any(|sw| group.contains(sw))
+            && group.contains(&sw)
         {
             return true;
         }
