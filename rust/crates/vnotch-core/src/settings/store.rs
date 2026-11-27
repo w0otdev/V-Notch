@@ -1,0 +1,1481 @@
+//! `SettingsStore`, `SettingsEditSession`, `PerformancePresetSession`, `.vns` export/import, and backup rotation.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use super::base64::{is_encrypted, unprotect_string};
+use super::migrator::migrate_json_str;
+use super::model::{CURRENT_SETTINGS_VERSION, LiquidGlassConfig, NotchSettings, SECRET_FIELD_KEYS};
+use super::normalize::{
+    PRIORITY_HIGH, PRIORITY_NORMAL, RestartCheckEndpoint, check_requires_restart,
+    has_accepted_spotify_canvas_consent, is_generated_backup_name, normalize_process_priority,
+    normalize_settings, trim_unicode_whitespace,
+};
+use crate::error::VnCoreError;
+use crate::perf::presets::{
+    PERF_SELECTION_BACKUP, PERF_SELECTION_CUSTOM, PerfPresetState, SelectionMatchFlags,
+    apply_preset, decide_selection, is_valid_preset_id,
+};
+use crate::seam::{Clock, CrossProcessLock, FileReplacer, SecretProtector};
+
+/// Maximum number of rolling `settings.bak-*.json` files kept on disk.
+pub const MAX_SETTINGS_BACKUPS: usize = 10;
+/// Maximum `.vns` import payload size (2 MiB).
+pub const MAX_IMPORT_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+/// Standard `.vns` backup file name used by `PerformancePresetSession`.
+pub const PRESET_BACKUP_FILE_NAME: &str = "performance-user-backup.vns";
+const SAVE_MUTEX_TIMEOUT_MS: u32 = 5000;
+const PROTECTED_KEY_PLUS_PAX: [&str; 7] = [
+    "YouTubeApiKey",
+    "SpotlightOpenAIApiKey",
+    "SpotlightGeminiApiKey",
+    "SpotlightClaudeApiKey",
+    "SpotlightDeepSeekApiKey",
+    "SpotifySpDc",
+    "PaxSenixApiKey",
+];
+
+static MONOTONIC_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_hex_id32(seed_ns: u64) -> String {
+    let seq = MONOTONIC_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(seed_ns.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        out.push(hex_nibble(b >> 4));
+        out.push(hex_nibble(b & 0x0F));
+    }
+    out
+}
+
+const fn hex_nibble(n: u8) -> char {
+    match n {
+        0..=9 => (b'0' + n) as char,
+        10..=15 => (b'a' + (n - 10)) as char,
+        _ => '0',
+    }
+}
+
+/// Computes the Windows named-mutex name `Local\VNotch_Settings_<SHA256>` for `settings_path`.
+#[must_use]
+pub fn create_mutex_name(settings_path: &str) -> String {
+    let canonical =
+        fs::canonicalize(settings_path).unwrap_or_else(|_| PathBuf::from(settings_path));
+    let upper = canonical.to_string_lossy().to_uppercase();
+    let digest = Sha256::digest(upper.as_bytes());
+    let mut out = String::with_capacity("Local\\VNotch_Settings_".len() + 64);
+    out.push_str("Local\\VNotch_Settings_");
+    for b in digest {
+        out.push(upper_hex_nibble(b >> 4));
+        out.push(upper_hex_nibble(b & 0x0F));
+    }
+    out
+}
+
+const fn upper_hex_nibble(n: u8) -> char {
+    match n {
+        0..=9 => (b'0' + n) as char,
+        10..=15 => (b'A' + (n - 10)) as char,
+        _ => '0',
+    }
+}
+
+/// Validates a file path for safe settings persistence (rejects null bytes and `..` traversal).
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` if `path` is empty, contains `\0`, or contains `..`.
+pub fn validate_settings_path(path: &str) -> Result<(), VnCoreError> {
+    if trim_unicode_whitespace(path).is_empty() || path.contains('\0') {
+        return Err(VnCoreError::InvalidArg("invalid settings file path"));
+    }
+    for comp in Path::new(path).components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(VnCoreError::InvalidArg(
+                "settings path must not contain parent traversal",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Converts a `NotchSettings` snapshot into the compact [`PerfPresetState`] projection.
+#[must_use]
+pub fn to_perf_preset_state(settings: &NotchSettings) -> PerfPresetState {
+    let is_liquid_glass = settings.notch_style.eq_ignore_ascii_case("liquid-glass");
+    let is_high = normalize_process_priority(&settings.process_priority) == PRIORITY_HIGH;
+    PerfPresetState {
+        auto_animation_fps: settings.auto_animation_fps,
+        animation_fps: settings.animation_fps,
+        enable_blur_effects: settings.enable_blur_effects,
+        enable_subject_blur: settings.enable_subject_blur,
+        enable_smart_crop: settings.enable_smart_crop,
+        show_media_art_background: settings.show_media_art_background,
+        enable_shadow: settings.enable_shadow,
+        is_liquid_glass,
+        use_gpu_refraction: settings.liquid_glass.use_gpu_refraction,
+        use_ultimate_gpu: settings.liquid_glass.use_ultimate_gpu,
+        glass_target_fps: settings.liquid_glass.target_fps,
+        gpu_preference: settings.gpu_preference.clamp(0, 2),
+        process_priority: i32::from(is_high),
+    }
+}
+
+/// Applies a [`PerfPresetState`] back onto `target`.
+pub fn apply_perf_preset_state(state: PerfPresetState, target: &mut NotchSettings) {
+    target.auto_animation_fps = state.auto_animation_fps;
+    target.animation_fps = state.animation_fps;
+    target.enable_blur_effects = state.enable_blur_effects;
+    target.enable_subject_blur = state.enable_subject_blur;
+    target.enable_smart_crop = state.enable_smart_crop;
+    target.show_media_art_background = state.show_media_art_background;
+    target.enable_shadow = state.enable_shadow;
+    if !state.is_liquid_glass {
+        "default".clone_into(&mut target.notch_style);
+    }
+    target.liquid_glass.use_gpu_refraction = state.use_gpu_refraction;
+    target.liquid_glass.use_ultimate_gpu = state.use_ultimate_gpu;
+    target.liquid_glass.target_fps = state.glass_target_fps;
+    target.gpu_preference = state.gpu_preference;
+    target.process_priority = if state.process_priority == 1 {
+        PRIORITY_HIGH.to_owned()
+    } else {
+        PRIORITY_NORMAL.to_owned()
+    };
+}
+
+/// Exports `settings` to a credential-free `.vns` JSON envelope string.
+///
+/// # Errors
+/// Returns `VnCoreError::Failure` if JSON serialization fails.
+pub fn export_settings_to_string(
+    settings: &NotchSettings,
+    app_version: &str,
+    exported_at_iso: &str,
+) -> Result<String, VnCoreError> {
+    let mut clone = settings.clone_clean();
+    clone.settings_version = CURRENT_SETTINGS_VERSION;
+    clone.enable_ai_usage_monitoring = false;
+    clone.spotify_canvas_consent_version = 0;
+    clone.enable_spotify_canvas = false;
+    clone.allow_online_canvas = false;
+
+    let mut settings_val = serde_json::to_value(&clone)
+        .map_err(|e| VnCoreError::Failure(format!("export serialize failed: {e}")))?;
+    if let Some(obj) = settings_val.as_object_mut() {
+        for key in [
+            "SpotlightOpenAIApiKey",
+            "CodexUsageExecutable",
+            "SpotlightGeminiApiKey",
+            "SpotlightClaudeApiKey",
+            "SpotlightDeepSeekApiKey",
+            "YouTubeApiKey",
+            "SpotifySpDc",
+        ] {
+            obj.remove(key);
+        }
+    }
+    let root = json!({
+        "format": "vns",
+        "fileVersion": 1,
+        "appVersion": app_version,
+        "exportedAt": exported_at_iso,
+        "settings": settings_val,
+    });
+    serde_json::to_string_pretty(&root)
+        .map_err(|e| VnCoreError::Failure(format!("export stringify failed: {e}")))
+}
+
+/// Imports a `.vns` envelope or raw settings JSON, stripping untrusted secrets/exec/consent.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on invalid JSON, `VnCoreError::LimitExceeded` over 2 MiB,
+/// or `VnCoreError::Unauthorized` on secret protector failures.
+pub fn import_settings_from_string(
+    raw_json: &str,
+    current: Option<&NotchSettings>,
+    protector: &dyn SecretProtector,
+) -> Result<(NotchSettings, bool), VnCoreError> {
+    let cleaned = extract_import_payload_json(raw_json)?;
+    let mut settings = migrate_json_str(&cleaned, protector)?.settings;
+    restore_local_secrets(&mut settings, current);
+    settings.spotify_canvas_consent_version = 0;
+    settings.enable_spotify_canvas = false;
+    settings.allow_online_canvas = false;
+    normalize_settings(&mut settings);
+
+    let requires_restart = current.is_some_and(|c| {
+        check_requires_restart(
+            RestartCheckEndpoint {
+                gpu_preference: settings.gpu_preference,
+                process_priority: &settings.process_priority,
+            },
+            RestartCheckEndpoint {
+                gpu_preference: c.gpu_preference,
+                process_priority: &c.process_priority,
+            },
+        )
+    });
+    Ok((settings, requires_restart))
+}
+
+fn extract_import_payload_json(raw_json: &str) -> Result<String, VnCoreError> {
+    if trim_unicode_whitespace(raw_json).is_empty() {
+        return Err(VnCoreError::InvalidArg("settings file content is empty"));
+    }
+    if raw_json.len() > MAX_IMPORT_PAYLOAD_BYTES {
+        return Err(VnCoreError::LimitExceeded(
+            "settings payload exceeds 2 MB limit",
+        ));
+    }
+    let mut parsed: Value = serde_json::from_str(raw_json)
+        .map_err(|_| VnCoreError::InvalidArg("failed to parse settings JSON"))?;
+    if let Some(inner) = parsed.as_object_mut().and_then(|o| o.remove("settings")) {
+        parsed = inner;
+    }
+    let Value::Object(mut obj) = parsed else {
+        return Err(VnCoreError::InvalidArg("settings must be an object"));
+    };
+    for key in SECRET_FIELD_KEYS {
+        obj.remove(key);
+    }
+    serde_json::to_string(&Value::Object(obj))
+        .map_err(|e| VnCoreError::Failure(format!("import serialize failed: {e}")))
+}
+
+fn restore_local_secrets(target: &mut NotchSettings, current: Option<&NotchSettings>) {
+    let Some(c) = current else {
+        target.enable_ai_usage_monitoring = false;
+        target.codex_usage_executable = String::new();
+        target.spotlight_open_ai_api_key = Some(String::new());
+        target.spotlight_gemini_api_key = Some(String::new());
+        target.spotlight_claude_api_key = Some(String::new());
+        target.spotlight_deep_seek_api_key = Some(String::new());
+        target.you_tube_api_key = Some(String::new());
+        target.spotify_sp_dc = Some(String::new());
+        return;
+    };
+    target.enable_ai_usage_monitoring = c.enable_ai_usage_monitoring;
+    target
+        .codex_usage_executable
+        .clone_from(&c.codex_usage_executable);
+    target
+        .spotlight_open_ai_api_key
+        .clone_from(&c.spotlight_open_ai_api_key);
+    target
+        .spotlight_gemini_api_key
+        .clone_from(&c.spotlight_gemini_api_key);
+    target
+        .spotlight_claude_api_key
+        .clone_from(&c.spotlight_claude_api_key);
+    target
+        .spotlight_deep_seek_api_key
+        .clone_from(&c.spotlight_deep_seek_api_key);
+    target.you_tube_api_key.clone_from(&c.you_tube_api_key);
+    target.spotify_sp_dc.clone_from(&c.spotify_sp_dc);
+}
+
+/// Merges live credentials and accepted consent into a backup snapshot during preset rollback.
+#[must_use]
+pub fn merge_live_secrets_into_backup(
+    backup: &NotchSettings,
+    current: &NotchSettings,
+    loaded_from_disk_envelope: bool,
+) -> NotchSettings {
+    let mut target = backup.clone_clean();
+    target
+        .spotlight_open_ai_api_key
+        .clone_from(&current.spotlight_open_ai_api_key);
+    target
+        .spotlight_gemini_api_key
+        .clone_from(&current.spotlight_gemini_api_key);
+    target
+        .spotlight_claude_api_key
+        .clone_from(&current.spotlight_claude_api_key);
+    target
+        .spotlight_deep_seek_api_key
+        .clone_from(&current.spotlight_deep_seek_api_key);
+    target
+        .you_tube_api_key
+        .clone_from(&current.you_tube_api_key);
+    target.spotify_sp_dc.clone_from(&current.spotify_sp_dc);
+    target
+        .codex_usage_executable
+        .clone_from(&current.codex_usage_executable);
+    if !loaded_from_disk_envelope {
+        return target;
+    }
+    target.enable_ai_usage_monitoring = current.enable_ai_usage_monitoring;
+    if has_accepted_spotify_canvas_consent(current.spotify_canvas_consent_version) {
+        target.spotify_canvas_consent_version = current.spotify_canvas_consent_version;
+        target.enable_spotify_canvas = current.enable_spotify_canvas;
+    }
+    target
+}
+
+/// Owns committed and preview snapshots for one settings editing session.
+#[derive(Debug, Clone)]
+pub struct SettingsEditSession {
+    baseline: NotchSettings,
+    applied: NotchSettings,
+}
+
+impl SettingsEditSession {
+    /// Creates a new editing session initialized with `settings`.
+    #[must_use]
+    pub fn new(settings: &NotchSettings) -> Self {
+        Self {
+            baseline: settings.clone_clean(),
+            applied: settings.clone_clean(),
+        }
+    }
+
+    /// Returns a clean clone of the baseline snapshot.
+    #[must_use]
+    pub fn baseline(&self) -> NotchSettings {
+        self.baseline.clone_clean()
+    }
+
+    /// Returns a clean clone of the currently previewed snapshot.
+    #[must_use]
+    pub fn applied(&self) -> NotchSettings {
+        self.applied.clone_clean()
+    }
+
+    /// Updates `applied` if `settings` differs from `applied`, returning `true` when changed.
+    pub fn preview(&mut self, settings: &NotchSettings) -> bool {
+        if self.applied.value_equals(settings) {
+            return false;
+        }
+        self.applied = settings.clone_clean();
+        true
+    }
+
+    /// Updates `baseline` to `settings`.
+    pub fn commit(&mut self, settings: &NotchSettings) {
+        self.baseline = settings.clone_clean();
+    }
+
+    /// Resets both `baseline` and `applied` to `settings`.
+    pub fn reset(&mut self, settings: &NotchSettings) {
+        self.baseline = settings.clone_clean();
+        self.applied = settings.clone_clean();
+    }
+
+    /// Reverts `applied` back to `baseline` and returns the baseline snapshot.
+    pub fn revert(&mut self) -> NotchSettings {
+        self.applied = self.baseline.clone_clean();
+        self.baseline.clone_clean()
+    }
+
+    /// Updates `baseline.invisible_mode` and returns the baseline snapshot.
+    pub fn commit_invisible_mode(&mut self, enabled: bool) -> NotchSettings {
+        self.baseline.invisible_mode = enabled;
+        self.baseline.clone_clean()
+    }
+
+    /// Marks `has_seen_cpp26_notice = true` on both `baseline` and `applied`.
+    pub fn commit_cpp26_notice_seen(&mut self) -> NotchSettings {
+        self.baseline.has_seen_cpp26_notice = true;
+        self.applied.has_seen_cpp26_notice = true;
+        self.baseline.clone_clean()
+    }
+
+    /// Initializes `applied.liquid_glass_custom` if absent.
+    pub fn ensure_custom_glass(&mut self, config: &LiquidGlassConfig) {
+        if self.applied.liquid_glass_custom.is_none() {
+            self.applied.liquid_glass_custom = Some(config.clone());
+        }
+    }
+}
+
+/// Serializable state summary returned by [`PerformancePresetSession`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetSessionState {
+    /// Active selection ID (`-2` = Backup, `-1` = Custom, `0..=3` = Preset).
+    pub active_selection: i32,
+    /// Whether a user backup snapshot is available for rollback.
+    pub has_user_backup: bool,
+    /// UTC timestamp in milliseconds when the backup was saved (`0` if none).
+    pub backup_saved_at_unix_ms: i64,
+    /// Whether a preset selection or rollback produced a candidate snapshot.
+    pub prepared: bool,
+    /// Whether a user backup was captured during `PrepareSelect`.
+    pub captured_backup: bool,
+    /// Resulting candidate settings snapshot (if applicable).
+    pub snapshot: Option<NotchSettings>,
+}
+
+/// Owns preset selection state, `.vns` user backup persistence, and secret-preserving rollback.
+#[derive(Debug)]
+pub struct PerformancePresetSession {
+    backup_snapshot: Option<NotchSettings>,
+    last_applied_preset_snapshot: Option<NotchSettings>,
+    backup_loaded_from_disk_envelope: bool,
+    disk_backup_checked: bool,
+    preferred_selection: i32,
+    backup_saved_at_unix_ms: i64,
+    backup_path_override: Option<String>,
+    default_backup_dir: Option<String>,
+}
+
+impl PerformancePresetSession {
+    /// Creates an empty preset session storing `.vns` backups in `default_backup_dir`.
+    #[must_use]
+    pub fn new(default_backup_dir: Option<String>) -> Self {
+        Self {
+            backup_snapshot: None,
+            last_applied_preset_snapshot: None,
+            backup_loaded_from_disk_envelope: false,
+            disk_backup_checked: false,
+            preferred_selection: PERF_SELECTION_CUSTOM,
+            backup_saved_at_unix_ms: 0,
+            backup_path_override: None,
+            default_backup_dir,
+        }
+    }
+
+    /// Overrides the `.vns` backup path (used by tests and custom stores).
+    pub fn set_backup_path_override(&mut self, path: Option<String>) {
+        self.backup_path_override = path.filter(|s| !trim_unicode_whitespace(s).is_empty());
+        self.disk_backup_checked = false;
+    }
+
+    /// Returns `true` if an in-memory or disk-loaded user backup exists.
+    #[must_use]
+    pub const fn has_user_backup(&self) -> bool {
+        self.backup_snapshot.is_some()
+    }
+
+    /// Ensures any existing `.vns` backup file is loaded from disk once.
+    pub fn ensure_disk_backup_loaded(
+        &mut self,
+        current_settings: &NotchSettings,
+        protector: &dyn SecretProtector,
+    ) {
+        if self.disk_backup_checked || self.backup_snapshot.is_some() {
+            return;
+        }
+        self.disk_backup_checked = true;
+        let Some(path) = self.resolve_backup_path() else {
+            return;
+        };
+        let Ok(raw_json) = fs::read_to_string(&path) else {
+            return;
+        };
+        if let Ok((restored, _)) =
+            import_settings_from_string(&raw_json, Some(current_settings), protector)
+        {
+            self.backup_snapshot = Some(restored);
+            self.backup_loaded_from_disk_envelope = true;
+            self.backup_saved_at_unix_ms = file_mtime_unix_ms(&path).unwrap_or(0);
+        }
+    }
+
+    /// Resets preferred selection to Custom when external edits diverge from the last snapshot.
+    pub fn notify_external_changed(&mut self, snapshot: &NotchSettings) {
+        if let Some(last) = &self.last_applied_preset_snapshot
+            && !snapshot.value_equals(last)
+        {
+            self.preferred_selection = PERF_SELECTION_CUSTOM;
+            return;
+        }
+        if self.preferred_selection == PERF_SELECTION_BACKUP
+            && self
+                .backup_snapshot
+                .as_ref()
+                .is_none_or(|b| !snapshot.value_equals(b))
+        {
+            self.preferred_selection = PERF_SELECTION_CUSTOM;
+        }
+    }
+}
+
+/// Parameters for [`PerformancePresetSession::prepare_select`].
+pub struct PresetSelectParams<'a> {
+    /// Target preset ID (`0..=3`).
+    pub preset_id: i32,
+    /// Current settings snapshot prior to applying the preset.
+    pub current_snapshot: &'a NotchSettings,
+    /// Running application version recorded inside `.vns` backup metadata.
+    pub app_version: &'a str,
+}
+
+impl PerformancePresetSession {
+    /// Resolves the active preset selection ID (`-2`, `-1`, or `0..=3`).
+    #[must_use]
+    pub fn resolve_active_selection(&self, snapshot: &NotchSettings) -> i32 {
+        let perf_state = to_perf_preset_state(snapshot);
+        let flags = self.selection_flags(snapshot);
+        decide_selection(perf_state, flags, self.preferred_selection).active_item
+    }
+
+    fn selection_flags(&self, snapshot: &NotchSettings) -> SelectionMatchFlags {
+        SelectionMatchFlags {
+            has_backup: self.backup_snapshot.is_some(),
+            matches_backup_full: self
+                .backup_snapshot
+                .as_ref()
+                .is_some_and(|b| snapshot.value_equals(b)),
+            matches_last_preset_full: self
+                .last_applied_preset_snapshot
+                .as_ref()
+                .is_some_and(|p| snapshot.value_equals(p)),
+        }
+    }
+
+    /// Prepares applying a preset to `params.current_snapshot`, capturing a `.vns` user backup if needed.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::InvalidArg` if `params.preset_id` is invalid.
+    pub fn prepare_select(
+        &mut self,
+        params: &PresetSelectParams<'_>,
+        protector: &dyn SecretProtector,
+        clock: &dyn Clock,
+    ) -> Result<PresetSessionState, VnCoreError> {
+        if !is_valid_preset_id(params.preset_id) {
+            return Err(VnCoreError::InvalidArg("invalid preset_id"));
+        }
+        self.ensure_disk_backup_loaded(params.current_snapshot, protector);
+        let perf_state = to_perf_preset_state(params.current_snapshot);
+        let decision = decide_selection(
+            perf_state,
+            self.selection_flags(params.current_snapshot),
+            self.preferred_selection,
+        );
+        let next_native = apply_preset(params.preset_id, perf_state)?;
+        let captured = decision.should_backup_on_preset_select;
+        if captured {
+            self.capture_user_backup(params.current_snapshot, params.app_version, clock);
+        }
+        let mut candidate = params.current_snapshot.clone_clean();
+        apply_perf_preset_state(next_native, &mut candidate);
+        self.preferred_selection = params.preset_id;
+        self.last_applied_preset_snapshot = None;
+        Ok(PresetSessionState {
+            active_selection: params.preset_id,
+            has_user_backup: self.has_user_backup(),
+            backup_saved_at_unix_ms: self.backup_saved_at_unix_ms,
+            prepared: true,
+            captured_backup: captured,
+            snapshot: Some(candidate),
+        })
+    }
+
+    /// Records that a prepared preset snapshot was committed to settings.
+    pub fn commit_preset_applied(&mut self, applied: &NotchSettings) {
+        self.last_applied_preset_snapshot = Some(applied.clone_clean());
+    }
+
+    /// Prepares rolling back to the saved user backup while preserving live credentials and consent.
+    pub fn prepare_rollback(
+        &mut self,
+        current_snapshot: &NotchSettings,
+        protector: &dyn SecretProtector,
+    ) -> PresetSessionState {
+        self.ensure_disk_backup_loaded(current_snapshot, protector);
+        let Some(backup) = &self.backup_snapshot else {
+            return PresetSessionState {
+                active_selection: self.resolve_active_selection(current_snapshot),
+                has_user_backup: false,
+                backup_saved_at_unix_ms: self.backup_saved_at_unix_ms,
+                prepared: false,
+                captured_backup: false,
+                snapshot: None,
+            };
+        };
+        let restored = merge_live_secrets_into_backup(
+            backup,
+            current_snapshot,
+            self.backup_loaded_from_disk_envelope,
+        );
+        self.preferred_selection = PERF_SELECTION_BACKUP;
+        self.last_applied_preset_snapshot = None;
+        PresetSessionState {
+            active_selection: PERF_SELECTION_BACKUP,
+            has_user_backup: true,
+            backup_saved_at_unix_ms: self.backup_saved_at_unix_ms,
+            prepared: true,
+            captured_backup: false,
+            snapshot: Some(restored),
+        }
+    }
+
+    /// Records that a prepared rollback snapshot was committed.
+    pub fn commit_rollback_applied(&mut self, restored: &NotchSettings) {
+        self.backup_snapshot = Some(restored.clone_clean());
+        self.backup_loaded_from_disk_envelope = false;
+    }
+
+    /// Returns current session status without mutating snapshots.
+    #[must_use]
+    pub fn status(&self, current_snapshot: &NotchSettings) -> PresetSessionState {
+        PresetSessionState {
+            active_selection: self.resolve_active_selection(current_snapshot),
+            has_user_backup: self.has_user_backup(),
+            backup_saved_at_unix_ms: self.backup_saved_at_unix_ms,
+            prepared: false,
+            captured_backup: false,
+            snapshot: None,
+        }
+    }
+
+    fn resolve_backup_path(&self) -> Option<PathBuf> {
+        if let Some(over) = &self.backup_path_override {
+            return Some(PathBuf::from(over));
+        }
+        self.default_backup_dir
+            .as_ref()
+            .map(|dir| Path::new(dir).join(PRESET_BACKUP_FILE_NAME))
+    }
+
+    fn capture_user_backup(
+        &mut self,
+        snapshot: &NotchSettings,
+        app_version: &str,
+        clock: &dyn Clock,
+    ) {
+        self.backup_snapshot = Some(snapshot.clone_clean());
+        let unix_ms = ticks_to_unix_ms(clock.utc_ticks());
+        self.backup_saved_at_unix_ms = unix_ms;
+        self.backup_loaded_from_disk_envelope = false;
+        let Some(path) = self.resolve_backup_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let iso = format_iso_utc_from_ticks(clock.utc_ticks());
+        if let Ok(json) = export_settings_to_string(snapshot, app_version, &iso) {
+            let _ = fs::write(&path, json);
+        }
+    }
+}
+
+/// File metadata cache key `(byte_length, modified_unix_ns)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    /// File length in bytes.
+    pub len: u64,
+    /// Modification timestamp in nanoseconds since Unix epoch.
+    pub modified_unix_ns: u128,
+}
+
+/// Host dependencies injected into [`SettingsStoreCore`].
+pub struct StoreContext<'a> {
+    /// DPAPI / secret encryption provider.
+    pub protector: &'a dyn SecretProtector,
+    /// Cross-process named mutex provider.
+    pub lock: &'a dyn CrossProcessLock,
+    /// Atomic file replacement provider.
+    pub replacer: &'a dyn FileReplacer,
+    /// Monotonic and UTC clock provider.
+    pub clock: &'a dyn Clock,
+}
+
+/// Result of loading settings from disk via [`SettingsStoreCore`].
+#[derive(Debug, Clone)]
+pub struct StoreLoadResult {
+    /// Loaded (or recovered default) settings snapshot.
+    pub settings: NotchSettings,
+    /// Warning messages emitted during quarantine or DPAPI recovery.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct PersistMigration<'a> {
+    settings: &'a NotchSettings,
+    should_save: bool,
+    migrated: bool,
+    stamp: Option<FileStamp>,
+}
+
+#[derive(Clone, Copy)]
+struct WriteSettingsTarget<'a> {
+    path_str: &'a str,
+    json: &'a str,
+    keep_existing_backup: bool,
+}
+
+/// Pure-safe core implementation of `SettingsService` cache, backup, quarantine, and atomic save.
+pub struct SettingsStoreCore {
+    settings_path: PathBuf,
+    app_folder: PathBuf,
+    mutex_name: String,
+    cached_stamp: Option<FileStamp>,
+    cached_settings: Option<NotchSettings>,
+    load_failed: bool,
+    edit_session: Option<SettingsEditSession>,
+    preset_session: PerformancePresetSession,
+}
+
+impl SettingsStoreCore {
+    /// Creates a store rooted at `settings_path` (creating its parent directory if missing).
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::InvalidArg` if `settings_path` is invalid or lacks a parent directory.
+    pub fn new(settings_path: &str) -> Result<Self, VnCoreError> {
+        validate_settings_path(settings_path)?;
+        let path = PathBuf::from(settings_path);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or(VnCoreError::InvalidArg(
+                "settings path must include a directory",
+            ))?
+            .to_path_buf();
+        fs::create_dir_all(&parent)
+            .map_err(|e| VnCoreError::Failure(format!("create settings dir failed: {e}")))?;
+        let mutex_name = create_mutex_name(settings_path);
+        let dir_str = parent.to_string_lossy().into_owned();
+        Ok(Self {
+            settings_path: path,
+            app_folder: parent,
+            mutex_name,
+            cached_stamp: None,
+            cached_settings: None,
+            load_failed: false,
+            edit_session: None,
+            preset_session: PerformancePresetSession::new(Some(dir_str)),
+        })
+    }
+
+    /// Returns the Windows named-mutex name (`Local\VNotch_Settings_<SHA256>`).
+    #[must_use]
+    pub fn mutex_name(&self) -> &str {
+        &self.mutex_name
+    }
+
+    /// Mutable access to the embedded [`PerformancePresetSession`].
+    pub fn preset_session_mut(&mut self) -> &mut PerformancePresetSession {
+        &mut self.preset_session
+    }
+
+    /// Mutable access to the embedded [`SettingsEditSession`].
+    pub fn edit_session_mut(&mut self) -> &mut Option<SettingsEditSession> {
+        &mut self.edit_session
+    }
+
+    /// Loads settings using stamp cache when valid, else migrates, normalizes, or recovers corrupt files.
+    pub fn load(&mut self, ctx: &StoreContext<'_>) -> StoreLoadResult {
+        let stamp = read_file_stamp(&self.settings_path);
+        if let (Some(cur_stamp), Some(cached_s), Some(cached)) =
+            (stamp, self.cached_stamp, &self.cached_settings)
+            && cur_stamp == cached_s
+        {
+            return StoreLoadResult {
+                settings: cached.clone_clean(),
+                warnings: Vec::new(),
+            };
+        }
+        if !self.settings_path.exists() {
+            self.load_failed = false;
+            let defaults = NotchSettings {
+                settings_version: CURRENT_SETTINGS_VERSION,
+                ..NotchSettings::default()
+            };
+            let _ = self.save_internal(&defaults, true, ctx);
+            return StoreLoadResult {
+                settings: defaults,
+                warnings: Vec::new(),
+            };
+        }
+        let Ok(raw) = fs::read_to_string(&self.settings_path) else {
+            self.load_failed = true;
+            return StoreLoadResult {
+                settings: fallback_corrupt_defaults(),
+                warnings: Vec::new(),
+            };
+        };
+        self.load_from_raw(&raw, stamp, ctx)
+    }
+
+    fn load_from_raw(
+        &mut self,
+        raw: &str,
+        stamp: Option<FileStamp>,
+        ctx: &StoreContext<'_>,
+    ) -> StoreLoadResult {
+        match migrate_json_str(raw, ctx.protector) {
+            Ok(mut outcome) => {
+                self.load_failed = false;
+                let normalized = normalize_settings(&mut outcome.settings);
+                let req = PersistMigration {
+                    settings: &outcome.settings,
+                    should_save: !outcome.is_forward_version && (outcome.migrated || normalized),
+                    migrated: outcome.migrated,
+                    stamp,
+                };
+                self.persist_migration_if_needed(req, ctx);
+                StoreLoadResult {
+                    settings: outcome.settings,
+                    warnings: Vec::new(),
+                }
+            }
+            Err(VnCoreError::Unauthorized(_)) => self.recover_bad_dpapi(raw, ctx),
+            Err(_) => self.recover_corrupt_json(raw, ctx),
+        }
+    }
+
+    fn persist_migration_if_needed(&mut self, req: PersistMigration<'_>, ctx: &StoreContext<'_>) {
+        let mut saved = true;
+        if req.should_save {
+            if self.save_internal(req.settings, true, ctx).is_ok() {
+                if req.migrated {
+                    self.protect_legacy_backup_files(ctx);
+                }
+            } else {
+                saved = false;
+            }
+        }
+        if saved {
+            self.prune_backups();
+            if let Some(s) = req.stamp
+                && Some(s) == read_file_stamp(&self.settings_path)
+            {
+                self.cached_settings = Some(req.settings.clone_clean());
+                self.cached_stamp = Some(s);
+            }
+        }
+    }
+
+    fn recover_corrupt_json(&mut self, raw: &str, ctx: &StoreContext<'_>) -> StoreLoadResult {
+        let quarantined = self.quarantine_corrupt_file(raw, false, ctx.clock);
+        let defaults = fallback_corrupt_defaults();
+        if quarantined.is_none() {
+            self.load_failed = true;
+        } else {
+            self.load_failed = false;
+            let _ = self.save_internal(&defaults, true, ctx);
+        }
+        StoreLoadResult {
+            settings: defaults,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn recover_bad_dpapi(&mut self, raw: &str, ctx: &StoreContext<'_>) -> StoreLoadResult {
+        let warnings = vec!["Failed to decrypt one or more saved API keys.".to_owned()];
+        let Ok(Value::Object(mut doc)) = serde_json::from_str::<Value>(raw) else {
+            self.load_failed = true;
+            return StoreLoadResult {
+                settings: fallback_local_only_defaults(),
+                warnings,
+            };
+        };
+        if !strip_unreadable_dpapi_fields(&mut doc, ctx.protector) {
+            self.load_failed = true;
+            let imported = import_settings_from_string(raw, None, ctx.protector)
+                .map_or_else(|_| fallback_local_only_defaults(), |(s, _)| s);
+            return StoreLoadResult {
+                settings: imported,
+                warnings,
+            };
+        }
+        self.finish_dpapi_recovery(raw, &doc, ctx)
+    }
+
+    fn finish_dpapi_recovery(
+        &mut self,
+        raw: &str,
+        doc: &Map<String, Value>,
+        ctx: &StoreContext<'_>,
+    ) -> StoreLoadResult {
+        let warnings = vec!["Failed to decrypt one or more saved API keys.".to_owned()];
+        let cleaned = serde_json::to_string(doc).unwrap_or_default();
+        let Ok(mut recovered) = migrate_json_str(&cleaned, ctx.protector).map(|o| o.settings)
+        else {
+            self.load_failed = true;
+            return StoreLoadResult {
+                settings: fallback_local_only_defaults(),
+                warnings,
+            };
+        };
+        normalize_settings(&mut recovered);
+        let q_ok = self.quarantine_corrupt_file(raw, true, ctx.clock).is_some();
+        self.load_failed = !q_ok;
+        if q_ok {
+            let _ = self.save_internal(&recovered, false, ctx);
+        }
+        StoreLoadResult {
+            settings: recovered,
+            warnings,
+        }
+    }
+
+    /// Atomically persists `settings` under cross-process lock, creating deduplicated backups.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Unauthorized` if initial load failed or DPAPI fails, or `VnCoreError::Failure` on I/O error.
+    pub fn save(
+        &mut self,
+        settings: &NotchSettings,
+        keep_existing_backup: bool,
+        ctx: &StoreContext<'_>,
+    ) -> Result<(), VnCoreError> {
+        self.save_internal(settings, keep_existing_backup, ctx)
+    }
+
+    fn save_internal(
+        &mut self,
+        settings: &NotchSettings,
+        keep_existing_backup: bool,
+        ctx: &StoreContext<'_>,
+    ) -> Result<(), VnCoreError> {
+        if self.load_failed {
+            return Err(VnCoreError::Unauthorized(
+                "reload settings before overwriting unreadable data",
+            ));
+        }
+        let path_str = self.settings_path.to_string_lossy().into_owned();
+        validate_settings_path(&path_str)?;
+        let _guard = ctx.lock.acquire(&self.mutex_name, SAVE_MUTEX_TIMEOUT_MS)?;
+
+        let mut to_save = settings.clone_clean();
+        to_save.settings_version = to_save.settings_version.max(CURRENT_SETTINGS_VERSION);
+        let json = to_save.to_protected_json_string(ctx.protector, true)?;
+        let target = WriteSettingsTarget {
+            path_str: &path_str,
+            json: &json,
+            keep_existing_backup,
+        };
+        self.write_and_replace_settings(target, ctx)?;
+        self.cached_stamp = read_file_stamp(&self.settings_path);
+        self.cached_settings = Some(to_save);
+        Ok(())
+    }
+
+    fn write_and_replace_settings(
+        &self,
+        target: WriteSettingsTarget<'_>,
+        ctx: &StoreContext<'_>,
+    ) -> Result<(), VnCoreError> {
+        let tmp_name = format!(
+            "{}.{}.tmp",
+            target.path_str,
+            next_hex_id32(ctx.clock.monotonic_ms())
+        );
+        let tmp_path = PathBuf::from(&tmp_name);
+        write_and_sync(&tmp_path, target.json.as_bytes())?;
+        if self.settings_path.exists() {
+            if target.keep_existing_backup
+                && let Err(err) = self.backup_existing_settings(ctx.clock)
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            if let Err(err) = ctx.replacer.replace_file(&tmp_name, target.path_str) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        } else if let Err(err) = fs::rename(&tmp_path, &self.settings_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(VnCoreError::Failure(format!(
+                "move temp settings failed: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn backup_existing_settings(&self, clock: &dyn Clock) -> Result<(), VnCoreError> {
+        let current = fs::read_to_string(&self.settings_path)
+            .map_err(|e| VnCoreError::Failure(format!("read current settings for backup: {e}")))?;
+        if trim_unicode_whitespace(&current).is_empty() {
+            return Ok(());
+        }
+        let existing = self.sorted_backups();
+        if let Some(latest) = existing.last()
+            && let Ok(prev) = fs::read_to_string(latest)
+            && prev == current
+        {
+            return Ok(());
+        }
+        let stamp = format_backup_timestamp_from_ticks(clock.utc_ticks());
+        let nonce = next_hex_id32(clock.monotonic_ms());
+        let backup_path = self
+            .app_folder
+            .join(format!("settings.bak-{stamp}-{nonce}.json"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup_path)
+            .map_err(|e| VnCoreError::Failure(format!("create backup failed: {e}")))?;
+        file.write_all(current.as_bytes())
+            .and_then(|()| file.sync_data())
+            .map_err(|e| VnCoreError::Failure(format!("write backup failed: {e}")))?;
+        self.prune_backups();
+        Ok(())
+    }
+
+    fn sorted_backups(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.app_folder) else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_generated_backup_name)
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let sa = a.to_string_lossy().to_ascii_lowercase();
+            let sb = b.to_string_lossy().to_ascii_lowercase();
+            sa.cmp(&sb)
+        });
+        out
+    }
+
+    fn prune_backups(&self) {
+        let existing = self.sorted_backups();
+        let excess = existing.len().saturating_sub(MAX_SETTINGS_BACKUPS);
+        for old in existing.into_iter().take(excess) {
+            let _ = fs::remove_file(old);
+        }
+    }
+
+    fn protect_legacy_backup_files(&self, ctx: &StoreContext<'_>) {
+        let Ok(entries) = fs::read_dir(&self.app_folder) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            self.protect_single_legacy_backup(&entry.path(), ctx);
+        }
+    }
+
+    fn protect_single_legacy_backup(&self, path: &Path, ctx: &StoreContext<'_>) {
+        if path == self.settings_path {
+            return;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        if !is_generated_backup_name(name) && name != "settings.bak-legacy.json" {
+            return;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        if !seal_plain_keys_in_map(&mut obj, ctx.protector) {
+            return;
+        }
+        if let Ok(updated) = serde_json::to_string(&Value::Object(obj)) {
+            let tmp_str = format!(
+                "{}.{}.tmp",
+                path.to_string_lossy(),
+                next_hex_id32(ctx.clock.monotonic_ms())
+            );
+            let tmp_path = PathBuf::from(&tmp_str);
+            if write_and_sync(&tmp_path, updated.as_bytes()).is_ok() {
+                let _ = ctx.replacer.replace_file(&tmp_str, &path.to_string_lossy());
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+
+    fn quarantine_corrupt_file(
+        &self,
+        raw: &str,
+        preserve_cipher: bool,
+        clock: &dyn Clock,
+    ) -> Option<PathBuf> {
+        let stamp = format_corrupt_timestamp_from_ticks(clock.utc_ticks());
+        let nonce = next_hex_id32(clock.monotonic_ms());
+        let path = self
+            .app_folder
+            .join(format!("settings.corrupt-{stamp}-{nonce}.json"));
+        let body = if preserve_cipher {
+            preserve_encrypted_and_redact_plain(raw)
+        } else {
+            scrub_settings_secrets(raw)
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        file.write_all(body.as_bytes()).ok()?;
+        Some(path)
+    }
+}
+
+fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), VnCoreError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| VnCoreError::Failure(format!("open temp file failed: {e}")))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_data())
+        .map_err(|e| VnCoreError::Failure(format!("write temp file failed: {e}")))
+}
+
+fn strip_unreadable_dpapi_fields(
+    doc: &mut Map<String, Value>,
+    protector: &dyn SecretProtector,
+) -> bool {
+    let mut removed = false;
+    for key in PROTECTED_KEY_PLUS_PAX {
+        let should_remove = match doc.get(key) {
+            Some(Value::String(s)) if is_encrypted(s) => unprotect_string(s, protector).is_err(),
+            _ => false,
+        };
+        if should_remove {
+            doc.remove(key);
+            removed = true;
+        }
+    }
+    removed
+}
+
+fn seal_plain_keys_in_map(doc: &mut Map<String, Value>, protector: &dyn SecretProtector) -> bool {
+    let mut changed = false;
+    for key in PROTECTED_KEY_PLUS_PAX {
+        let Some(Value::String(val)) = doc.get(key) else {
+            continue;
+        };
+        if !val.is_empty()
+            && !is_encrypted(val)
+            && let Ok(sealed) = super::base64::protect_string(val, protector)
+        {
+            doc.insert(key.to_owned(), json!(sealed));
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn preserve_encrypted_and_redact_plain(raw: &str) -> String {
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw) else {
+        return scrub_settings_secrets(raw);
+    };
+    for key in PROTECTED_KEY_PLUS_PAX {
+        if let Some(Value::String(v)) = obj.get(key)
+            && !is_encrypted(v)
+            && !v.is_empty()
+        {
+            obj.insert(key.to_owned(), json!("[REDACTED]"));
+        }
+    }
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| scrub_settings_secrets(raw))
+}
+
+fn scrub_settings_secrets(raw: &str) -> String {
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    for key in PROTECTED_KEY_PLUS_PAX {
+        if obj.contains_key(key) {
+            obj.insert(key.to_owned(), json!("[REDACTED]"));
+        }
+    }
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn fallback_corrupt_defaults() -> NotchSettings {
+    NotchSettings {
+        settings_version: CURRENT_SETTINGS_VERSION,
+        enable_browser_url_inspection: false,
+        ..NotchSettings::default()
+    }
+}
+
+fn fallback_local_only_defaults() -> NotchSettings {
+    NotchSettings {
+        settings_version: CURRENT_SETTINGS_VERSION,
+        enable_local_only_mode: true,
+        enable_browser_url_inspection: false,
+        ..NotchSettings::default()
+    }
+}
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified_unix_ns: modified.as_nanos(),
+    })
+}
+
+const TICKS_AT_UNIX_EPOCH: i64 = 621_355_968_000_000_000;
+
+fn ticks_to_unix_ms(utc_ticks: i64) -> i64 {
+    utc_ticks.saturating_sub(TICKS_AT_UNIX_EPOCH) / 10_000
+}
+
+fn utc_components_from_ticks(utc_ticks: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let unix_ms = u64::try_from(ticks_to_unix_ms(utc_ticks).max(0)).unwrap_or(0);
+    let total_secs = unix_ms / 1000;
+    let ms = u32::try_from(unix_ms % 1000).unwrap_or(0);
+    let days = i64::try_from(total_secs / 86_400).unwrap_or(0);
+    let rem_secs = u32::try_from(total_secs % 86_400).unwrap_or(0);
+    let hour = rem_secs / 3600;
+    let minute = (rem_secs % 3600) / 60;
+    let second = rem_secs % 60;
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, hour, minute, second, ms)
+}
+
+fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_unix_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    (
+        year,
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
+}
+
+fn format_backup_timestamp_from_ticks(utc_ticks: i64) -> String {
+    let (y, m, d, hh, mm, ss, ms) = utc_components_from_ticks(utc_ticks);
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}-{ms:03}")
+}
+
+fn format_corrupt_timestamp_from_ticks(utc_ticks: i64) -> String {
+    let (y, m, d, hh, mm, ss, _) = utc_components_from_ticks(utc_ticks);
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
+fn format_iso_utc_from_ticks(utc_ticks: i64) -> String {
+    let (y, m, d, hh, mm, ss, ms) = utc_components_from_ticks(utc_ticks);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{ms:03}0000Z")
+}
+
+fn file_mtime_unix_ms(path: &Path) -> Option<i64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let dur = modified.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(dur.as_millis()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+    use crate::perf::presets::PERF_PRESET_ECO;
+
+    struct TestProtector;
+    impl SecretProtector for TestProtector {
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+            Ok(plaintext.iter().map(|b| b ^ 0x5A).collect())
+        }
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+            Ok(ciphertext.iter().map(|b| b ^ 0x5A).collect())
+        }
+    }
+
+    struct NoopLock;
+    impl CrossProcessLock for NoopLock {
+        fn acquire(
+            &self,
+            _name: &str,
+            _timeout_ms: u32,
+        ) -> Result<Box<dyn Send + Sync>, VnCoreError> {
+            Ok(Box::new(()))
+        }
+    }
+
+    struct StdReplacer;
+    impl FileReplacer for StdReplacer {
+        fn replace_file(&self, temp_source: &str, destination: &str) -> Result<(), VnCoreError> {
+            fs::rename(temp_source, destination).map_err(|e| VnCoreError::Failure(e.to_string()))
+        }
+    }
+
+    struct FakeClock(AtomicU64);
+    impl Clock for FakeClock {
+        fn monotonic_ms(&self) -> u64 {
+            self.0.fetch_add(10, Ordering::Relaxed)
+        }
+        fn utc_ticks(&self) -> i64 {
+            TICKS_AT_UNIX_EPOCH
+                + 1_700_000_000_000 * 10_000
+                + i64::try_from(self.0.load(Ordering::Relaxed)).unwrap_or(0) * 10_000
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let id = next_hex_id32(99);
+        let dir = std::env::temp_dir().join(format!("vnotch-core-{name}-{id}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn edit_session_preview_commit_revert_reset() {
+        let initial = NotchSettings {
+            width: 230,
+            opacity: 0.9,
+            ..NotchSettings::default()
+        };
+        let mut session = SettingsEditSession::new(&initial);
+        for i in 0..5 {
+            let mut preview = session.applied();
+            assert!(!session.preview(&preview));
+            preview.width = 250 + i;
+            assert!(session.preview(&preview));
+            let reverted = session.revert();
+            assert_eq!(reverted.width, session.baseline().width);
+            preview.width = 230 + i;
+            session.commit(&preview);
+            session.reset(&preview);
+            assert_eq!(session.baseline().width, 230 + i);
+        }
+        assert!(session.commit_invisible_mode(true).invisible_mode);
+        assert!(session.commit_cpp26_notice_seen().has_seen_cpp26_notice);
+    }
+
+    #[test]
+    fn export_import_strips_secrets_and_checks_restart() {
+        let current = NotchSettings {
+            width: 300,
+            process_priority: "Normal".to_owned(),
+            enable_ai_usage_monitoring: true,
+            codex_usage_executable: r"C:\tools\codex.exe".to_owned(),
+            you_tube_api_key: Some("local-yt-secret".to_owned()),
+            enable_spotify_canvas: true,
+            allow_online_canvas: true,
+            spotify_canvas_consent_version: 1,
+            ..NotchSettings::default()
+        };
+        let exported =
+            export_settings_to_string(&current, "2.4.2", "2026-11-26T00:00:00Z").unwrap();
+        assert!(!exported.contains("YouTubeApiKey"));
+        assert!(!exported.contains("CodexUsageExecutable"));
+
+        let tampered = r#"{"format":"vns","settings":{"SettingsVersion":14,"Width":420,"GpuPreference":2,"ProcessPriority":"High","YouTubeApiKey":"attacker","CodexUsageExecutable":"evil.exe","EnableAiUsageMonitoring":false,"EnableSpotifyCanvas":true,"AllowOnlineCanvas":true,"SpotifyCanvasConsentVersion":1,"NavTabOrder":"Media,Timer"}}"#;
+        let (imported, restart) =
+            import_settings_from_string(tampered, Some(&current), &TestProtector).unwrap();
+        assert!(restart);
+        assert_eq!(imported.width, 420);
+        assert_eq!(
+            imported.you_tube_api_key.as_deref(),
+            Some("local-yt-secret")
+        );
+        assert_eq!(imported.codex_usage_executable, r"C:\tools\codex.exe");
+        assert!(imported.enable_ai_usage_monitoring);
+        assert!(!imported.enable_spotify_canvas);
+        assert_eq!(imported.nav_tab_order, "Media,Timer,AiUsage");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Requires Windows `CreateDirectoryW` filesystem FFI not supported by Miri
+    fn store_dedups_backups_prunes_beyond_ten_and_recovers_corrupt() {
+        let dir = temp_dir("store");
+        let path = dir.join("settings.json");
+        let path_str = path.to_string_lossy().into_owned();
+        let clock = FakeClock(AtomicU64::new(100));
+        let ctx = StoreContext {
+            protector: &TestProtector,
+            lock: &NoopLock,
+            replacer: &StdReplacer,
+            clock: &clock,
+        };
+        let mut store = SettingsStoreCore::new(&path_str).unwrap();
+        let mut s = store.load(&ctx).settings;
+        assert!(path.exists());
+        store.save(&s, true, &ctx).unwrap();
+        let count1 = store.sorted_backups().len();
+        store.save(&s, true, &ctx).unwrap();
+        assert_eq!(store.sorted_backups().len(), count1);
+        for i in 0..14 {
+            s.width = 200 + i;
+            store.save(&s, true, &ctx).unwrap();
+        }
+        assert_eq!(store.sorted_backups().len(), 10);
+        fs::write(&path, "{corrupt json").unwrap();
+        let mut store2 = SettingsStoreCore::new(&path_str).unwrap();
+        assert!(!store2.load(&ctx).settings.enable_browser_url_inspection);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn preset_session_initial() -> NotchSettings {
+        NotchSettings {
+            width: 265,
+            animation_fps: 165,
+            notch_style: "liquid-glass".to_owned(),
+            you_tube_api_key: Some("secret-during-session".to_owned()),
+            enable_spotify_canvas: true,
+            allow_online_canvas: true,
+            spotify_canvas_consent_version: 1,
+            ..NotchSettings::default()
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Requires Windows `CreateDirectoryW` filesystem FFI not supported by Miri
+    fn preset_session_backup_and_rollback_preserve_live_secrets() {
+        let dir = temp_dir("preset-sess");
+        let backup_file = dir.join(PRESET_BACKUP_FILE_NAME);
+        let clock = FakeClock(AtomicU64::new(100));
+        let initial = preset_session_initial();
+        let mut session = PerformancePresetSession::new(None);
+        session.set_backup_path_override(Some(backup_file.to_string_lossy().into_owned()));
+        let params = PresetSelectParams {
+            preset_id: PERF_PRESET_ECO,
+            current_snapshot: &initial,
+            app_version: "2.4.2",
+        };
+        let prep = session
+            .prepare_select(&params, &TestProtector, &clock)
+            .unwrap();
+        assert!(prep.captured_backup && backup_file.exists());
+        let eco = prep.snapshot.unwrap();
+        assert_eq!(
+            (eco.notch_style.as_str(), eco.animation_fps),
+            ("default", 60)
+        );
+        session.commit_preset_applied(&eco);
+        assert_eq!(session.resolve_active_selection(&eco), PERF_PRESET_ECO);
+        let restored = session
+            .prepare_rollback(&eco, &TestProtector)
+            .snapshot
+            .unwrap();
+        assert_eq!(restored.width, 265);
+        assert_eq!(
+            restored.you_tube_api_key.as_deref(),
+            Some("secret-during-session")
+        );
+        verify_reloaded_disk_backup(&backup_file, &initial);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn verify_reloaded_disk_backup(backup_file: &Path, initial: &NotchSettings) {
+        let mut reloaded = PerformancePresetSession::new(None);
+        reloaded.set_backup_path_override(Some(backup_file.to_string_lossy().into_owned()));
+        let disk_rb = reloaded.prepare_rollback(initial, &TestProtector);
+        assert!(disk_rb.prepared);
+        let disk_restored = disk_rb.snapshot.unwrap();
+        assert_eq!(
+            disk_restored.you_tube_api_key.as_deref(),
+            Some("secret-during-session")
+        );
+        assert!(disk_restored.enable_spotify_canvas);
+    }
+}

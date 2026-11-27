@@ -7,6 +7,9 @@
 
 pub mod error;
 pub mod foundation;
+pub mod perf;
 pub mod seam;
+pub mod settings;
+pub mod updater;
 
 pub use error::{TranslationError, VnCoreError};

@@ -34,7 +34,24 @@ print_stderr = "deny"
 allow_attributes_without_reason = "deny"
 
 [workspace.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
+tokio = { version = "1.50", features = ["rt-multi-thread", "sync", "time", "macros"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "http2", "charset", "system-proxy"] }
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -43,6 +60,10 @@ pulldown-cmark = { version = "0.13", default-features = false }
 unicode-normalization = "0.1"
 crossbeam-channel = "0.5"
 parking_lot = "0.13"
+quick-xml = "0.41"
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+sha2 = "0.11"
+zeroize = { version = "1.9", features = ["derive"] }
 criterion = "0.7"
 proptest = "1.12"
 

@@ -22,5 +22,9 @@ harness = false
 name = "m01_foundation"
 harness = false
 
+[[bench]]
+name = "m03_settings_perf_update"
+harness = false
+
 [lints]
 workspace = true

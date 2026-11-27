@@ -11,8 +11,12 @@ pub mod events;
 #[cfg(feature = "ffi-exports")]
 pub mod exports;
 pub mod handles;
+#[cfg(feature = "ffi-exports")]
+pub mod sys;
 
 #[cfg(feature = "ffi-exports")]
 pub use abi::{vn_abi_capabilities, vn_abi_query, vn_free_bytes, vn_free_string};
 #[cfg(feature = "ffi-exports")]
 pub use exports::m01::*;
+#[cfg(feature = "ffi-exports")]
+pub use exports::m03::*;
