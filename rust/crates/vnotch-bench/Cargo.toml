@@ -30,5 +30,9 @@ harness = false
 name = "m03_settings_perf_update"
 harness = false
 
+[[bench]]
+name = "m05_power_privacy_notify"
+harness = false
+
 [lints]
 workspace = true
