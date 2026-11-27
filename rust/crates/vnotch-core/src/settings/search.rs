@@ -466,10 +466,11 @@ fn word_match_score(
 
 fn best_direct_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> i32 {
     let query_word = qw.word;
+    let qw_bytes = query_word.len();
     let qw_len = qw.char_len;
     let mut best = 0;
     for (idx, &sw) in source_words.iter().enumerate() {
-        if sw.is_empty() {
+        if sw.len() < qw_bytes {
             continue;
         }
         let pos_bonus = match idx {
@@ -479,14 +480,14 @@ fn best_direct_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> i
             _ => 0,
         };
         if sw == query_word {
-            best = best.max(460 + pos_bonus);
-        } else if qw.unsegmented && sw.len() >= query_word.len() && sw.contains(query_word) {
+            return 460 + pos_bonus;
+        } else if qw.unsegmented && sw.contains(query_word) {
             best = best.max(300 + pos_bonus);
         } else if sw.starts_with(query_word) {
             let sw_len = char_len(sw).max(1);
             let cov = i32::try_from((qw_len * 70) / sw_len).unwrap_or(70);
             best = best.max(320 + cov + pos_bonus);
-        } else if qw_len >= 3 && sw.len() >= query_word.len() && sw.contains(query_word) {
+        } else if qw_len >= 3 && sw.contains(query_word) {
             let sw_len = char_len(sw).max(1);
             let cov = i32::try_from((qw_len * 45) / sw_len).unwrap_or(45);
             best = best.max(230 + cov + (pos_bonus / 2));
@@ -620,16 +621,21 @@ fn matches_acronym_initials(source_words: &[&str], qw: PreparedQueryWord<'_>) ->
     if !(2..=5).contains(&q_len) || source_words.len() < q_len {
         return false;
     }
-    for window in source_words.windows(q_len) {
-        let all_match = window
+    if qw.word.is_ascii() {
+        let qb = qw.word.as_bytes();
+        return source_words.windows(q_len).any(|window| {
+            window
+                .iter()
+                .zip(qb)
+                .all(|(sw, &b)| sw.as_bytes().first() == Some(&b))
+        });
+    }
+    source_words.windows(q_len).any(|window| {
+        window
             .iter()
             .zip(qw.word.chars())
-            .all(|(sw, qc)| sw.starts_with(qc));
-        if all_match {
-            return true;
-        }
-    }
-    false
+            .all(|(sw, qc)| sw.starts_with(qc))
+    })
 }
 
 const SYNONYM_GROUPS: [&[&str]; 12] = [
