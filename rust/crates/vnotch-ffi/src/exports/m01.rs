@@ -1,0 +1,1376 @@
+//! M01 Foundation C ABI 2.2 exports and Phase 4–5 ABI 2.1 compatibility shims.
+
+#[path = "m01_shims_controls.rs"]
+mod shims_controls;
+#[path = "m01_shims_math.rs"]
+mod shims_math;
+#[path = "m01_v2_motion.rs"]
+mod v2_motion;
+
+pub use shims_controls::*;
+pub use shims_math::*;
+pub use v2_motion::*;
+
+use std::ptr::{self, NonNull};
+use std::slice;
+
+use parking_lot::Mutex;
+use vnotch_core::foundation::catalog::catalog_select_json_bytes;
+use vnotch_core::foundation::markdown::{
+    MarkdownOptions, markdown_build_ir, markdown_plain_preview, markdown_stream_step_utf8,
+};
+use vnotch_core::foundation::math::{bezier_samples, karaoke_progress};
+use vnotch_core::foundation::numberflow::{number_flow_destination, number_flow_split};
+use vnotch_core::foundation::orb::{
+    OrbDot, OrbFrameKind, OrbSequence, orb_agent_transition_ease, orb_write_frame,
+};
+use vnotch_core::foundation::visualizer::{
+    VisualizerMorphInput, VisualizerStepInput, visualizer_compute_morph_quads, visualizer_step_bars,
+};
+
+use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::handles::HandleRegistry;
+
+static ORB_SEQUENCES: HandleRegistry<Mutex<OrbSequence>> = HandleRegistry::new();
+
+// ---------------------------------------------------------------------------
+// ABI 2.2 Naturally Aligned #[repr(C)] PODs & Request Structs
+// ---------------------------------------------------------------------------
+
+/// Request POD for `vn_foundation_bezier_samples` (`size_of == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnBezierSamplesRequest {
+    /// First cubic-bezier control point X.
+    pub p1: f64,
+    /// Second cubic-bezier control point X.
+    pub p2: f64,
+    /// Number of equal intervals (`intervals + 1` output samples).
+    pub intervals: i32,
+    /// Capacity of `out_values` in `f64` elements.
+    pub cap: i32,
+}
+
+/// Request POD for `vn_foundation_karaoke_progress` (`size_of == 32`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnKaraokeProgressRequest {
+    /// Current playback position.
+    pub pos: f64,
+    /// Pointer to `count` word start positions.
+    pub starts: *const f64,
+    /// Pointer to `count` word end positions.
+    pub ends: *const f64,
+    /// Number of word intervals.
+    pub count: i32,
+    /// Explicit alignment padding (`0`).
+    pub pad0: i32,
+}
+
+/// Projected 2D orb dot POD (`size_of == 48`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnOrbDotPod {
+    /// X coordinate in DIPs.
+    pub x: f64,
+    /// Y coordinate in DIPs.
+    pub y: f64,
+    /// Z depth coordinate.
+    pub z: f64,
+    /// Dot radius in DIPs.
+    pub radius: f64,
+    /// Ink darkness `[0.0, 1.0]`.
+    pub ink: f64,
+    /// Dot opacity `[0.0, 1.0]`.
+    pub alpha: f64,
+}
+
+/// Request POD for `vn_orb_write_frame` (`size_of == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnOrbFrameRequest {
+    /// Orb state (`0=Working..6=AgentSolving`).
+    pub state: u32,
+    /// Explicit alignment padding (`0`).
+    pub pad0: u32,
+    /// Canvas size in DIPs.
+    pub size: f64,
+    /// Elapsed animation time in seconds.
+    pub seconds: f64,
+}
+
+/// `NumberFlow` part token POD (`size_of == 16`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnNumberFlowPartPod {
+    /// Token kind (`0=Static, 1=Integer, 2=Fraction, 3=Separator`).
+    pub kind: u8,
+    /// Digit wheel radix (`6` or `10`).
+    pub radix: u8,
+    /// Digit value `0..=9` or `-1` if non-digit.
+    pub digit: i8,
+    /// Directional trend `-1`, `0`, or `+1`.
+    pub trend: i8,
+    /// Number group index.
+    pub group: u16,
+    /// Place-value or sub-index slot.
+    pub slot: u16,
+    /// UTF-16 code unit offset in input text.
+    pub char_index: i32,
+    /// Unicode scalar value.
+    pub codepoint: u32,
+}
+
+/// Request POD for `vn_number_flow_split_utf8` (`size_of == 32`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnNumberFlowSplitRequest {
+    /// UTF-8 current text pointer.
+    pub text: *const u8,
+    /// UTF-8 previous text pointer.
+    pub prev: *const u8,
+    /// Byte length of `text`.
+    pub text_len: u32,
+    /// Byte length of `prev`.
+    pub prev_len: u32,
+    /// Decimal separator Unicode scalar codepoint (e.g., `'.' as u32`).
+    pub decimal_sep_codepoint: u32,
+    /// Explicit alignment padding (`0`).
+    pub pad0: u32,
+}
+
+/// Request POD for `vn_number_flow_destination` (`size_of == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnNumberFlowDestRequest {
+    /// Current wheel value.
+    pub current: f64,
+    /// Target digit.
+    pub digit: i32,
+    /// Trend (`-1`, `0`, `+1`).
+    pub trend: i32,
+    /// Radix (`6` or `10`).
+    pub radix: i32,
+    /// Explicit alignment padding (`0`).
+    pub pad0: i32,
+}
+
+/// Request POD for `vn_markdown_stream_step_utf8` (`size_of == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnMarkdownStreamStepRequest {
+    /// UTF-8 tail Markdown pointer.
+    pub tail_md: *const u8,
+    /// Byte length of `tail_md`.
+    pub tail_len: u32,
+    /// Number of words to reveal per step.
+    pub reveal_words: u32,
+    /// Option flags (`bit0=https_only, bit1=soft_break_as_space, bit2=stream_close_spans`).
+    pub flags: u32,
+    /// Explicit alignment padding (`0`).
+    pub pad0: u32,
+}
+
+/// Output POD for `vn_markdown_stream_step_utf8` (`size_of == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnMarkdownStreamStepOut {
+    /// Bytes revealed inside `tail_md`.
+    pub revealed_bytes: u32,
+    /// Prefix bytes safe to commit permanently.
+    pub commit_bytes: u32,
+    /// `postcard`-encoded IR bytes (freed via `vn_free_bytes`).
+    pub postcard_ir: VnOwnedBytes,
+}
+
+/// Request POD for `vn_visualizer_step_v2` (`size_of == 80`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnVisualizerStepRequest {
+    /// Pointer to `bar_count` current heights (`nullable`).
+    pub current_heights: *const f64,
+    /// Pointer to `bar_count` smoothed heights (`nullable`).
+    pub smoothed_heights: *const f64,
+    /// Pointer to `bar_count` draw heights (`nullable`).
+    pub draw_heights: *const f64,
+    /// Canvas width in DIPs.
+    pub width: f64,
+    /// Canvas height in DIPs.
+    pub height: f64,
+    /// Horizontal DPI scale factor.
+    pub dpi_scale_x: f64,
+    /// Vertical DPI scale factor.
+    pub dpi_scale_y: f64,
+    /// Current opacity `[0.0, 1.0]`.
+    pub current_opacity: f64,
+    /// Icon morph blend `[0.0, 1.0]`.
+    pub icon_mix: f64,
+    /// Number of visualizer bars.
+    pub bar_count: i32,
+    /// Explicit alignment padding (`0`).
+    pub pad0: i32,
+}
+
+/// Output POD for `vn_visualizer_step_v2` (`size_of == 40`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnVisualizerStepOut {
+    /// Bar corner radius in DIPs.
+    pub corner_radius: f64,
+    /// Interpolated frame opacity.
+    pub frame_opacity: f64,
+    /// Icon morph layer opacity.
+    pub morph_opacity: f64,
+    /// Bars layer opacity.
+    pub bars_opacity: f64,
+    /// Non-zero if smoothed heights settled.
+    pub draw_settled: u8,
+    /// Explicit tail padding.
+    pub reserved: [u8; 7],
+}
+
+/// Request POD for `vn_visualizer_morph_quads_v2` (`size_of == 48`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnVisualizerMorphRequest {
+    /// Canvas width in DIPs.
+    pub width: f64,
+    /// Canvas height in DIPs.
+    pub height: f64,
+    /// Play triangle morph mix `[0.0, 1.0]`.
+    pub play_mix: f64,
+    /// Checkmark morph mix `[0.0, 1.0]`.
+    pub check_mix: f64,
+    /// Overall icon morph mix `[0.0, 1.0]`.
+    pub icon_mix: f64,
+    /// Number of visualizer bars.
+    pub bar_count: i32,
+    /// Output capacity in `f64` elements (`>= bar_count * 8`).
+    pub out_cap_doubles: i32,
+}
+
+const _: () = assert!(size_of::<VnBezierSamplesRequest>() == 24);
+const _: () = assert!(size_of::<VnKaraokeProgressRequest>() == 32);
+const _: () = assert!(size_of::<VnOrbDotPod>() == 48);
+const _: () = assert!(size_of::<VnOrbFrameRequest>() == 24);
+const _: () = assert!(size_of::<VnNumberFlowPartPod>() == 16);
+const _: () = assert!(size_of::<VnNumberFlowSplitRequest>() == 32);
+const _: () = assert!(size_of::<VnNumberFlowDestRequest>() == 24);
+const _: () = assert!(size_of::<VnMarkdownStreamStepRequest>() == 24);
+const _: () = assert!(size_of::<VnMarkdownStreamStepOut>() == 24);
+const _: () = assert!(size_of::<VnVisualizerStepRequest>() == 80);
+const _: () = assert!(size_of::<VnVisualizerStepOut>() == 40);
+const _: () = assert!(size_of::<VnVisualizerMorphRequest>() == 48);
+
+// ---------------------------------------------------------------------------
+// Internal Pointer / Slice Validation Helpers
+// ---------------------------------------------------------------------------
+
+pub(super) unsafe fn read_pod<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
+    if ptr.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Caller guarantees `ptr` points to a readable, initialized `T` for the FFI call.
+    Ok(unsafe { ptr.read_unaligned() })
+}
+
+pub(super) unsafe fn write_pod<T: Copy>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
+    if ptr.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Caller guarantees `ptr` points to writable memory of size `size_of::<T>()`.
+    unsafe { ptr.write_unaligned(value) };
+    Ok(())
+}
+
+pub(super) unsafe fn read_slice<'a, T>(ptr: *const T, len: i32) -> Result<&'a [T], VnStatus> {
+    let count = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Caller guarantees `[ptr, ptr + count)` is valid and properly aligned for reads.
+    Ok(unsafe { slice::from_raw_parts(ptr, count) })
+}
+
+pub(super) unsafe fn read_slice_u32<'a, T>(ptr: *const T, len: u32) -> Result<&'a [T], VnStatus> {
+    let count = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Caller guarantees `[ptr, ptr + count)` is valid for reads.
+    Ok(unsafe { slice::from_raw_parts(ptr, count) })
+}
+
+pub(super) unsafe fn write_slice_mut<'a, T>(
+    ptr: *mut T,
+    len: i32,
+) -> Result<&'a mut [T], VnStatus> {
+    let count = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
+    if count == 0 {
+        return Ok(&mut []);
+    }
+    if ptr.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Caller guarantees `[ptr, ptr + count)` is exclusively writable and properly aligned.
+    Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
+}
+
+pub(super) unsafe fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
+    // SAFETY: `read_slice_u32` enforces non-null when `len > 0`.
+    let bytes = unsafe { read_slice_u32(ptr, len) }?;
+    std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
+}
+
+pub(super) unsafe fn read_utf16_string(ptr: *const u16, len: i32) -> Result<String, VnStatus> {
+    // SAFETY: Caller guarantees `ptr` has `len` UTF-16 code units when `len > 0`.
+    let units = unsafe { read_slice(ptr, len) }?;
+    Ok(String::from_utf16_lossy(units))
+}
+
+pub(super) fn write_utf16_truncating(
+    text: &str,
+    out_buf: *mut u16,
+    cap: i32,
+    out_len: *mut i32,
+) -> Result<(), VnStatus> {
+    if out_buf.is_null() || out_len.is_null() || cap <= 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    let cap_u = usize::try_from(cap).map_err(|_| VnStatus::InvalidArg)?;
+    // SAFETY: `out_buf` is non-null with `cap_u > 0` writable UTF-16 units.
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, cap_u) };
+    let utf16_len = text.encode_utf16().count();
+    if utf16_len >= cap_u {
+        dst[0] = 0;
+        // SAFETY: `out_len` checked non-null above.
+        unsafe { ptr::write(out_len, 0) };
+        return Ok(());
+    }
+    for (idx, unit) in text.encode_utf16().enumerate() {
+        dst[idx] = unit;
+    }
+    dst[utf16_len] = 0;
+    let written = i32::try_from(utf16_len).map_err(|_| VnStatus::LimitExceeded)?;
+    // SAFETY: `out_len` checked non-null above.
+    unsafe { ptr::write(out_len, written) };
+    Ok(())
+}
+
+pub(super) fn write_utf16_exact(
+    text: &str,
+    out_buf: *mut u16,
+    cap: i32,
+    out_len: *mut i32,
+) -> Result<(), VnStatus> {
+    if out_buf.is_null() || out_len.is_null() || cap <= 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    let cap_u = usize::try_from(cap).map_err(|_| VnStatus::InvalidArg)?;
+    let utf16_len = text.encode_utf16().count();
+    let written = i32::try_from(utf16_len).map_err(|_| VnStatus::LimitExceeded)?;
+    if utf16_len >= cap_u {
+        // SAFETY: `out_len` checked non-null above.
+        unsafe { ptr::write(out_len, 0) };
+        return Err(VnStatus::BufferTooSmall);
+    }
+    // SAFETY: `out_buf` is non-null with `cap_u > utf16_len` writable UTF-16 units.
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, cap_u) };
+    for (idx, unit) in text.encode_utf16().enumerate() {
+        dst[idx] = unit;
+    }
+    dst[utf16_len] = 0;
+    // SAFETY: `out_len` checked non-null above.
+    unsafe { ptr::write(out_len, written) };
+    Ok(())
+}
+
+pub(super) fn write_utf8_exact(
+    text: &str,
+    out_buf: *mut u8,
+    cap: u32,
+    out_len: *mut u32,
+) -> Result<(), VnStatus> {
+    if out_len.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    let needed = u32::try_from(text.len()).map_err(|_| VnStatus::LimitExceeded)?;
+    // SAFETY: `out_len` checked non-null above.
+    unsafe { ptr::write(out_len, needed) };
+    if cap < needed {
+        return Err(VnStatus::BufferTooSmall);
+    }
+    if text.is_empty() {
+        return Ok(());
+    }
+    if out_buf.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: `out_buf` is non-null and `cap >= needed`, so `[out_buf, out_buf + needed)` is writable.
+    unsafe { ptr::copy_nonoverlapping(text.as_ptr(), out_buf, text.len()) };
+    Ok(())
+}
+
+fn os_random_seed() -> Result<i32, VnStatus> {
+    #[cfg(miri)]
+    {
+        Ok(0x564E_0420)
+    }
+    #[cfg(not(miri))]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+        let mut buf = [0u8; 4];
+        // SAFETY: Passing `NULL` algorithm handle with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` and a 4-byte stack buffer.
+        let status = unsafe {
+            BCryptGenRandom(
+                ptr::null_mut(),
+                buf.as_mut_ptr(),
+                4,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(VnStatus::Fail);
+        }
+        Ok(i32::from_le_bytes(buf))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI 2.2 Foundation Math, Orb, NumberFlow, Markdown, Catalog & Visualizer
+// ---------------------------------------------------------------------------
+
+/// Computes cubic-bezier easing LUT (`vn_foundation_bezier_samples`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_foundation_bezier_samples(
+    req: *const VnBezierSamplesRequest,
+    out_values: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_pod` checks `req` non-null and reads initialized struct.
+        let r = unsafe { read_pod(req) }?;
+        if r.intervals <= 0 || out_values.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let intervals = usize::try_from(r.intervals).map_err(|_| VnStatus::InvalidArg)?;
+        let cap = usize::try_from(r.cap).map_err(|_| VnStatus::InvalidArg)?;
+        if cap <= intervals {
+            return Err(VnStatus::BufferTooSmall);
+        }
+        // SAFETY: `out_values` checked non-null and has at least `cap` f64 elements.
+        let dst = unsafe { slice::from_raw_parts_mut(out_values, cap) };
+        bezier_samples(r.p1, r.p2, intervals, dst).map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Computes per-word karaoke progress (`vn_foundation_karaoke_progress`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_foundation_karaoke_progress(
+    req: *const VnKaraokeProgressRequest,
+    out_progress: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_pod` checks `req` non-null.
+        let r = unsafe { read_pod(req) }?;
+        if r.count <= 0 || r.starts.is_null() || r.ends.is_null() || out_progress.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Pointers checked non-null above for `r.count > 0`.
+        let starts = unsafe { read_slice(r.starts, r.count) }?;
+        // SAFETY: Pointers checked non-null above for `r.count > 0`.
+        let ends = unsafe { read_slice(r.ends, r.count) }?;
+        // SAFETY: Pointer checked non-null above for `r.count > 0`.
+        let dst = unsafe { write_slice_mut(out_progress, r.count) }?;
+        karaoke_progress(r.pos, starts, ends, dst).map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Writes one Thinking/Agent orb dot frame (`vn_orb_write_frame`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_orb_write_frame(
+    req: *const VnOrbFrameRequest,
+    out_dots: *mut VnOrbDotPod,
+    dot_cap: i32,
+    out_count: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_count.is_null() || dot_cap < 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_pod` checks `req` non-null.
+        let r = unsafe { read_pod(req) }?;
+        let kind = OrbFrameKind::try_from(r.state).map_err(|e| VnStatus::from(&e))?;
+        let cap = usize::try_from(dot_cap).map_err(|_| VnStatus::InvalidArg)?;
+        if cap == 0 || out_dots.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let mut scratch = vec![OrbDot::default(); cap];
+        let count = orb_write_frame(kind, r.size, r.seconds, &mut scratch)
+            .map_err(|e| VnStatus::from(&e))?;
+        let count_i32 = i32::try_from(count).map_err(|_| VnStatus::LimitExceeded)?;
+        // SAFETY: `out_dots` is non-null and has at least `cap >= count` writable `VnOrbDotPod` entries.
+        let dst = unsafe { slice::from_raw_parts_mut(out_dots, count) };
+        for (slot, dot) in dst.iter_mut().zip(&scratch[..count]) {
+            *slot = VnOrbDotPod {
+                x: dot.x,
+                y: dot.y,
+                z: dot.z,
+                radius: dot.radius,
+                ink: dot.ink,
+                alpha: dot.alpha,
+            };
+        }
+        // SAFETY: `out_count` checked non-null above.
+        unsafe { ptr::write(out_count, count_i32) };
+        Ok(())
+    })
+}
+
+/// Evaluates Agent orb morph transition easing (`vn_orb_agent_transition_ease`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_orb_agent_transition_ease(
+    progress: f64,
+    out_eased: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        if out_eased.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_eased` checked non-null above.
+        unsafe { ptr::write(out_eased, orb_agent_transition_ease(progress)) };
+        Ok(())
+    })
+}
+
+/// Creates a stateful shuffled-bag orb sequence handle (`vn_orb_sequence_create`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_orb_sequence_create(
+    has_seed: u8,
+    seed: i32,
+    out_handle: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        if out_handle.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let seq = if has_seed != 0 {
+            OrbSequence::with_dotnet_seed(seed)
+        } else {
+            OrbSequence::with_dotnet_seed(os_random_seed()?)
+        };
+        let handle = ORB_SEQUENCES
+            .insert(Mutex::new(seq))
+            .map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_handle` checked non-null above.
+        unsafe { ptr::write(out_handle, handle) };
+        Ok(())
+    })
+}
+
+/// Clones an existing orb sequence handle (`vn_orb_sequence_clone`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_orb_sequence_clone(handle: i64, out_handle: *mut i64) -> i32 {
+    ffi_guard(|| {
+        if out_handle.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let Some(seq) = ORB_SEQUENCES.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        let cloned = seq.lock().clone();
+        let new_handle = ORB_SEQUENCES
+            .insert(Mutex::new(cloned))
+            .map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_handle` checked non-null above.
+        unsafe { ptr::write(out_handle, new_handle) };
+        Ok(())
+    })
+}
+
+/// Advances the orb sequence and returns the next state code (`vn_orb_sequence_next`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_orb_sequence_next(handle: i64, out_state: *mut u32) -> i32 {
+    ffi_guard(|| {
+        if out_state.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let Some(seq) = ORB_SEQUENCES.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        let state = seq.lock().next_state() as u32;
+        // SAFETY: `out_state` checked non-null above.
+        unsafe { ptr::write(out_state, state) };
+        Ok(())
+    })
+}
+
+/// Destroys an orb sequence handle (`vn_orb_sequence_destroy`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_orb_sequence_destroy(handle: i64) -> i32 {
+    ffi_guard(|| {
+        if ORB_SEQUENCES.remove(handle) {
+            Ok(())
+        } else {
+            Err(VnStatus::InvalidArg)
+        }
+    })
+}
+
+/// Tokenizes `NumberFlow` UTF-8 text against `prev` (`vn_number_flow_split_utf8`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_number_flow_split_utf8(
+    req: *const VnNumberFlowSplitRequest,
+    out_parts: *mut VnNumberFlowPartPod,
+    cap: u32,
+    out_count: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_count.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_pod` checks `req` non-null.
+        let r = unsafe { read_pod(req) }?;
+        let sep = char::from_u32(r.decimal_sep_codepoint).ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: Validated inside `read_utf8`.
+        let text = unsafe { read_utf8(r.text, r.text_len) }?;
+        // SAFETY: Validated inside `read_utf8`.
+        let prev = unsafe { read_utf8(r.prev, r.prev_len) }?;
+        let mut parts = Vec::new();
+        number_flow_split(text, prev, sep, &mut parts);
+        let needed = u32::try_from(parts.len()).map_err(|_| VnStatus::LimitExceeded)?;
+        // SAFETY: `out_count` checked non-null above.
+        unsafe { ptr::write(out_count, needed) };
+        if cap < needed {
+            return Err(VnStatus::BufferTooSmall);
+        }
+        if !parts.is_empty() {
+            let Some(ptr) = NonNull::new(out_parts) else {
+                return Err(VnStatus::InvalidArg);
+            };
+            // SAFETY: `ptr` is non-null and caller provided `cap >= parts.len()` writable POD slots.
+            let dst = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), parts.len()) };
+            for (slot, part) in dst.iter_mut().zip(&parts) {
+                *slot = VnNumberFlowPartPod {
+                    kind: part.kind as u8,
+                    radix: part.radix,
+                    digit: part.digit,
+                    trend: part.trend,
+                    group: part.group,
+                    slot: part.slot,
+                    char_index: part.char_index,
+                    codepoint: u32::from(part.codepoint),
+                };
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Computes `NumberFlow` digit wheel destination (`vn_number_flow_destination`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_number_flow_destination(
+    req: *const VnNumberFlowDestRequest,
+    out_target: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        if out_target.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_pod` checks `req` non-null.
+        let r = unsafe { read_pod(req) }?;
+        let dest = number_flow_destination(r.current, r.digit, r.trend, r.radix);
+        // SAFETY: `out_target` checked non-null above.
+        unsafe { ptr::write(out_target, dest) };
+        Ok(())
+    })
+}
+
+/// Parses UTF-8 Markdown into `postcard`-encoded flat IR (`vn_markdown_parse_ir_utf8`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_markdown_parse_ir_utf8(
+    md: *const u8,
+    md_len: u32,
+    flags: u32,
+    out_postcard_ir: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_postcard_ir.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Validated inside `read_utf8`.
+        let text = unsafe { read_utf8(md, md_len) }?;
+        let opts = MarkdownOptions::from_flags(flags);
+        let ir = markdown_build_ir(text, opts).map_err(|e| VnStatus::from(&e))?;
+        let owned = VnOwnedBytes::from_vec(ir).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_postcard_ir` checked non-null above.
+        unsafe { ptr::write(out_postcard_ir, owned) };
+        Ok(())
+    })
+}
+
+/// Advances streaming Markdown reveal and builds tail `postcard` IR (`vn_markdown_stream_step_utf8`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_markdown_stream_step_utf8(
+    req: *const VnMarkdownStreamStepRequest,
+    out_step: *mut VnMarkdownStreamStepOut,
+) -> i32 {
+    ffi_guard(|| {
+        if out_step.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_pod` checks `req` non-null.
+        let r = unsafe { read_pod(req) }?;
+        // SAFETY: Validated inside `read_utf8`.
+        let tail = unsafe { read_utf8(r.tail_md, r.tail_len) }?;
+        let opts = MarkdownOptions::from_flags(r.flags);
+        let step = markdown_stream_step_utf8(tail, r.reveal_words as usize, opts)
+            .map_err(|e| VnStatus::from(&e))?;
+        let ir = VnOwnedBytes::from_vec(step.postcard_ir).map_err(|e| VnStatus::from(&e))?;
+        let out = VnMarkdownStreamStepOut {
+            revealed_bytes: step.revealed_bytes,
+            commit_bytes: step.commit_bytes,
+            postcard_ir: ir,
+        };
+        // SAFETY: `out_step` checked non-null above.
+        unsafe { ptr::write(out_step, out) };
+        Ok(())
+    })
+}
+
+/// Strips Markdown formatting to plain UTF-8 preview (`vn_markdown_plain_preview_utf8`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_markdown_plain_preview_utf8(
+    md: *const u8,
+    md_len: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_utf8.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Validated inside `read_utf8`.
+        let text = unsafe { read_utf8(md, md_len) }?;
+        let preview = markdown_plain_preview(text);
+        let owned = VnOwnedBytes::from_string(preview).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_utf8` checked non-null above.
+        unsafe { ptr::write(out_utf8, owned) };
+        Ok(())
+    })
+}
+
+/// Selects best catalog match from coarse UTF-8 JSON DTO (`vn_foundation_catalog_select_utf8`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_foundation_catalog_select_utf8(
+    req_json: *const u8,
+    req_len: u32,
+    out_result_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_result_json.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Validated inside `read_slice_u32`.
+        let bytes = unsafe { read_slice_u32(req_json, req_len) }?;
+        let result_json = catalog_select_json_bytes(bytes).map_err(|e| VnStatus::from(&e))?;
+        let owned = VnOwnedBytes::from_vec(result_json).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_result_json` checked non-null above.
+        unsafe { ptr::write(out_result_json, owned) };
+        Ok(())
+    })
+}
+
+/// Reads an optional `f64` input slice when `ptr` is non-null.
+///
+/// # Safety
+/// Caller must ensure `ptr` is valid for `len` `f64` elements when non-null.
+pub(super) unsafe fn read_opt_f64_slice<'a>(
+    ptr: *const f64,
+    len: i32,
+) -> Result<Option<&'a [f64]>, VnStatus> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: Caller guarantees `ptr` points to `len` readable `f64` elements.
+    Ok(Some(unsafe { read_slice(ptr, len) }?))
+}
+
+/// Writes an optional `f64` output slice when `ptr` is non-null.
+///
+/// # Safety
+/// Caller must ensure `ptr` is valid for `cap` writable `f64` elements when non-null.
+pub(super) unsafe fn write_opt_f64_slice<'a>(
+    ptr: *mut f64,
+    cap: i32,
+) -> Result<Option<&'a mut [f64]>, VnStatus> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: Caller guarantees `ptr` points to `cap` writable `f64` elements.
+    Ok(Some(unsafe { write_slice_mut(ptr, cap) }?))
+}
+
+/// Reads an optional 6-element affine matrix, defaulting to identity when null.
+///
+/// # Safety
+/// Caller must ensure `matrix6` is valid for 6 `f64` reads when non-null.
+pub(super) unsafe fn read_opt_matrix6(matrix6: *const f64) -> [f64; 6] {
+    if matrix6.is_null() {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    // SAFETY: Caller guarantees non-null `matrix6` points to 6 readable `f64` elements.
+    let m = unsafe { std::slice::from_raw_parts(matrix6, 6) };
+    [m[0], m[1], m[2], m[3], m[4], m[5]]
+}
+
+/// Reads an optional `(x, y)` point array when pointer is non-null and `point_count > 0`.
+///
+/// # Safety
+/// Caller must ensure `ptr` is valid for `2 * point_count` `f64` elements when non-null.
+pub(super) unsafe fn read_opt_xy_points<'a>(
+    ptr: *const f64,
+    point_count: i32,
+) -> Result<Option<&'a [f64]>, VnStatus> {
+    if ptr.is_null() || point_count <= 0 {
+        return Ok(None);
+    }
+    let len = point_count.checked_mul(2).ok_or(VnStatus::InvalidArg)?;
+    // SAFETY: Caller guarantees `ptr` points to `2 * point_count` readable `f64` elements.
+    Ok(Some(unsafe { read_slice(ptr, len) }?))
+}
+
+/// # Safety
+/// Input/output array pointers inside `req` and `out_bar_rects_xywh` must be valid when non-null.
+unsafe fn run_visualizer_step_v2(
+    r: &VnVisualizerStepRequest,
+    out_bar_rects_xywh: *mut f64,
+    cap_doubles: i32,
+) -> Result<VnVisualizerStepOut, VnStatus> {
+    let bar_count = usize::try_from(r.bar_count).map_err(|_| VnStatus::InvalidArg)?;
+    if bar_count == 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Optional input/output slices validated against `r.bar_count` / `cap_doubles`.
+    let (cur, smo, draw, out_rects) = unsafe {
+        (
+            read_opt_f64_slice(r.current_heights, r.bar_count)?,
+            read_opt_f64_slice(r.smoothed_heights, r.bar_count)?,
+            read_opt_f64_slice(r.draw_heights, r.bar_count)?,
+            write_opt_f64_slice(out_bar_rects_xywh, cap_doubles)?,
+        )
+    };
+    let in_req = VisualizerStepInput {
+        current_heights: cur,
+        smoothed_heights: smo,
+        draw_heights: draw,
+        bar_count,
+        width: r.width,
+        height: r.height,
+        dpi_scale_x: r.dpi_scale_x,
+        dpi_scale_y: r.dpi_scale_y,
+        current_opacity: r.current_opacity,
+        icon_mix: r.icon_mix,
+    };
+    let state = visualizer_step_bars(&in_req, out_rects).map_err(|e| VnStatus::from(&e))?;
+    Ok(VnVisualizerStepOut {
+        corner_radius: state.corner_radius,
+        frame_opacity: state.frame_opacity,
+        morph_opacity: state.morph_opacity,
+        bars_opacity: state.bars_opacity,
+        draw_settled: u8::from(state.draw_settled),
+        reserved: [0; 7],
+    })
+}
+
+/// Steps visualizer bars using coarse ABI 2.2 PODs (`vn_visualizer_step_v2`).
+///
+/// # Safety
+/// `req`, `out_state`, and any non-null buffer pointers must be valid for the specified counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_visualizer_step_v2(
+    req: *const VnVisualizerStepRequest,
+    out_bar_rects_xywh: *mut f64,
+    cap_doubles: i32,
+    out_state: *mut VnVisualizerStepOut,
+) -> i32 {
+    ffi_guard(|| {
+        if out_state.is_null() || cap_doubles < 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_pod` checks `req` non-null.
+        let r = unsafe { read_pod(req) }?;
+        // SAFETY: Caller guarantees buffer pointers inside `r` and `out_bar_rects_xywh` are valid.
+        let out = unsafe { run_visualizer_step_v2(&r, out_bar_rects_xywh, cap_doubles) }?;
+        // SAFETY: `out_state` checked non-null above.
+        unsafe { ptr::write(out_state, out) };
+        Ok(())
+    })
+}
+
+/// Computes morphed 4-corner quad coordinates using ABI 2.2 POD (`vn_visualizer_morph_quads_v2`).
+///
+/// # Safety
+/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_visualizer_morph_quads_v2(
+    req: *const VnVisualizerMorphRequest,
+    bar_rects_xywh: *const f64,
+    out_quad_points_xy: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_pod` checks `req` non-null.
+        let r = unsafe { read_pod(req) }?;
+        let bar_count = usize::try_from(r.bar_count).map_err(|_| VnStatus::InvalidArg)?;
+        if bar_count == 0 || bar_rects_xywh.is_null() || out_quad_points_xy.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let rect_len = r.bar_count.checked_mul(4).ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: `bar_rects_xywh` checked non-null for `rect_len` elements.
+        let rects = unsafe { read_slice(bar_rects_xywh, rect_len) }?;
+        // SAFETY: `out_quad_points_xy` checked non-null for `r.out_cap_doubles` elements.
+        let dst = unsafe { write_slice_mut(out_quad_points_xy, r.out_cap_doubles) }?;
+        visualizer_compute_morph_quads(
+            &VisualizerMorphInput {
+                bar_count,
+                width: r.width,
+                height: r.height,
+                play_mix: r.play_mix,
+                check_mix: r.check_mix,
+                icon_mix: r.icon_mix,
+            },
+            rects,
+            dst,
+        )
+        .map_err(|e| VnStatus::from(&e))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use vnotch_core::foundation::orb::ORB_DOT_CAPACITY;
+
+    use super::*;
+    use crate::abi::vn_free_bytes;
+
+    #[test]
+    fn ffi_rejects_null_and_buffer_too_small() {
+        let bad_req = VnBezierSamplesRequest {
+            p1: 0.4,
+            p2: 0.6,
+            intervals: 8,
+            cap: 4,
+        };
+        let mut buf = [0.0f64; 4];
+        // SAFETY: Null pointers and short buffers are rejected without dereferencing past `cap`.
+        unsafe {
+            assert_eq!(
+                vn_foundation_bezier_samples(ptr::null(), ptr::null_mut()),
+                VnStatus::InvalidArg as i32
+            );
+            assert_eq!(
+                vn_foundation_bezier_samples(&raw const bad_req, buf.as_mut_ptr()),
+                VnStatus::BufferTooSmall as i32
+            );
+        }
+    }
+
+    #[test]
+    fn ffi_rejects_invalid_utf8_and_negative_lengths() {
+        let invalid_utf8 = [0xFFu8, 0xFEu8];
+        let mut owned = VnOwnedBytes::empty();
+        let mut len = -1i32;
+        // SAFETY: Output pointers are valid; invalid UTF-8 and negative lengths are rejected.
+        unsafe {
+            assert_eq!(
+                vn_markdown_parse_ir_utf8(invalid_utf8.as_ptr(), 2, 0, &raw mut owned),
+                VnStatus::InvalidArg as i32
+            );
+            assert_eq!(
+                vn_foundation_catalog_select_utf8(ptr::null(), 0, &raw mut owned),
+                VnStatus::InvalidArg as i32
+            );
+            assert_eq!(
+                vn_word_clock_format_time(
+                    ptr::null(),
+                    -1,
+                    12,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    &raw mut len,
+                ),
+                VnStatus::InvalidArg as i32
+            );
+        }
+    }
+
+    #[test]
+    fn owned_bytes_markdown_ir_and_preview_roundtrip() {
+        let md = b"Hello **world**";
+        let mut ir = VnOwnedBytes::empty();
+        // SAFETY: Valid input slice and initialized output struct.
+        let rc = unsafe { vn_markdown_parse_ir_utf8(md.as_ptr(), 15, 0, &raw mut ir) };
+        assert_eq!(rc, VnStatus::Ok as i32);
+        // SAFETY: `ir` holds valid Rust-allocated bytes returned above.
+        let ir_bytes = unsafe { slice::from_raw_parts(ir.ptr, ir.len as usize) };
+        assert_eq!(
+            ir_bytes,
+            &markdown_build_ir("Hello **world**", MarkdownOptions::default()).unwrap()[..]
+        );
+        assert_eq!(vn_free_bytes(ir.ptr, ir.len), VnStatus::Ok as i32);
+
+        let mut preview = VnOwnedBytes::empty();
+        // SAFETY: Valid UTF-8 input slice and output `VnOwnedBytes`.
+        let rc_p = unsafe { vn_markdown_plain_preview_utf8(md.as_ptr(), 15, &raw mut preview) };
+        assert_eq!(rc_p, VnStatus::Ok as i32);
+        // SAFETY: `preview` points to `preview.len` valid UTF-8 bytes.
+        let preview_slice = unsafe { slice::from_raw_parts(preview.ptr, preview.len as usize) };
+        assert_eq!(std::str::from_utf8(preview_slice).unwrap(), "Hello world");
+        assert_eq!(vn_free_bytes(preview.ptr, preview.len), VnStatus::Ok as i32);
+    }
+
+    #[test]
+    fn owned_bytes_stream_step_and_catalog_select_roundtrip() {
+        let step_md = b"First.\n\nSecond **open";
+        let req = VnMarkdownStreamStepRequest {
+            tail_md: step_md.as_ptr(),
+            tail_len: 21,
+            reveal_words: 3,
+            flags: 4,
+            pad0: 0,
+        };
+        let mut step_out = VnMarkdownStreamStepOut {
+            revealed_bytes: 0,
+            commit_bytes: 0,
+            postcard_ir: VnOwnedBytes::empty(),
+        };
+        // SAFETY: Valid `req` and `step_out`.
+        let step_rc = unsafe { vn_markdown_stream_step_utf8(&raw const req, &raw mut step_out) };
+        assert_eq!(step_rc, VnStatus::Ok as i32);
+        assert!(step_out.revealed_bytes > 0);
+        let ir = step_out.postcard_ir;
+        assert_eq!(vn_free_bytes(ir.ptr, ir.len), VnStatus::Ok as i32);
+
+        let cat_req = br#"{"kind":0,"json":"{\"uri\":\"spotify:track:4cOdK2wGLETKBW3PvgPWqT\",\"name\":\"Never Gonna Give You Up\",\"artists\":[{\"name\":\"Rick Astley\"}],\"durationMs\":213000}","title":"Never Gonna Give You Up","artist":"Rick Astley","target_ms":213000}"#;
+        let mut cat_out = VnOwnedBytes::empty();
+        let cat_len = u32::try_from(cat_req.len()).unwrap();
+        // SAFETY: Valid UTF-8 catalog request JSON and `cat_out`.
+        let cat_rc = unsafe {
+            vn_foundation_catalog_select_utf8(cat_req.as_ptr(), cat_len, &raw mut cat_out)
+        };
+        assert_eq!(cat_rc, VnStatus::Ok as i32);
+        // SAFETY: `cat_out` holds valid UTF-8 JSON bytes.
+        let cat_slice = unsafe { slice::from_raw_parts(cat_out.ptr, cat_out.len as usize) };
+        assert!(
+            std::str::from_utf8(cat_slice)
+                .unwrap()
+                .contains("4cOdK2wGLETKBW3PvgPWqT")
+        );
+        assert_eq!(vn_free_bytes(cat_out.ptr, cat_out.len), VnStatus::Ok as i32);
+    }
+
+    #[test]
+    fn orb_sequence_handle_lifecycle_and_golden_seed_420_match() {
+        let (mut h, mut clone_h) = (0i64, 0i64);
+        // SAFETY: Valid output handle pointers.
+        let create_rc = unsafe { vn_orb_sequence_create(1, 420, &raw mut h) };
+        assert_eq!(create_rc, VnStatus::Ok as i32);
+        // SAFETY: Valid live handle and output pointer.
+        let clone_rc = unsafe { vn_orb_sequence_clone(h, &raw mut clone_h) };
+        assert_eq!(clone_rc, VnStatus::Ok as i32);
+
+        let (mut actual, mut cloned_seq) = ([0u32; 12], [0u32; 12]);
+        for i in 0..12 {
+            // SAFETY: Valid output pointers.
+            let rc1 = unsafe { vn_orb_sequence_next(h, &raw mut actual[i]) };
+            // SAFETY: Valid output pointers.
+            let rc2 = unsafe { vn_orb_sequence_next(clone_h, &raw mut cloned_seq[i]) };
+            assert_eq!((rc1, rc2), (0, 0));
+        }
+        assert_eq!(actual, [3, 4, 5, 6, 3, 6, 4, 5, 3, 6, 5, 4]);
+        assert_eq!(actual, cloned_seq);
+        assert_eq!(vn_orb_sequence_destroy(h), 0);
+        assert_eq!(vn_orb_sequence_destroy(clone_h), 0);
+        let mut stale_state = 0u32;
+        // SAFETY: Valid output pointer; stale handle must return InvalidArg.
+        let stale_rc = unsafe { vn_orb_sequence_next(h, &raw mut stale_state) };
+        assert_eq!(stale_rc, VnStatus::InvalidArg as i32);
+    }
+
+    #[test]
+    fn abi_math_and_orb_and_numberflow_roundtrips() {
+        let bez_req = VnBezierSamplesRequest {
+            p1: 0.42,
+            p2: 0.58,
+            intervals: 8,
+            cap: 9,
+        };
+        let (mut bez_v2, mut bez_v1) = ([0.0f64; 9], [0.0f64; 9]);
+        // SAFETY: Valid aligned PODs and 9-element buffers.
+        unsafe {
+            assert_eq!(
+                vn_foundation_bezier_samples(&raw const bez_req, bez_v2.as_mut_ptr()),
+                0
+            );
+            vn_bezier_samples(0.42, 0.58, bez_v1.as_mut_ptr(), 8, 9);
+        }
+        assert_eq!(bez_v2, bez_v1);
+
+        let (starts, ends) = ([0.0f64, 1.0, 2.0], [0.8f64, 1.8, 2.8]);
+        let (mut kp_v2, mut kp_v1) = ([0.0f64; 3], [0.0f64; 3]);
+        let kp_req = VnKaraokeProgressRequest {
+            pos: 1.4,
+            starts: starts.as_ptr(),
+            ends: ends.as_ptr(),
+            count: 3,
+            pad0: 0,
+        };
+        // SAFETY: Valid slices of length 3.
+        unsafe {
+            assert_eq!(
+                vn_foundation_karaoke_progress(&raw const kp_req, kp_v2.as_mut_ptr()),
+                0
+            );
+            vn_karaoke_progress(1.4, starts.as_ptr(), ends.as_ptr(), kp_v1.as_mut_ptr(), 3);
+        }
+        assert_eq!(kp_v2, kp_v1);
+    }
+
+    #[test]
+    fn abi_orb_frame_roundtrip() {
+        let orb_req = VnOrbFrameRequest {
+            state: 6,
+            pad0: 0,
+            size: 120.0,
+            seconds: 1.25,
+        };
+        let mut dots = [VnOrbDotPod::default(); ORB_DOT_CAPACITY];
+        let mut dot_count = 0i32;
+        // SAFETY: Valid POD request and `ORB_DOT_CAPACITY`-element dot buffer.
+        let orb_rc = unsafe {
+            vn_orb_write_frame(
+                &raw const orb_req,
+                dots.as_mut_ptr(),
+                i32::try_from(ORB_DOT_CAPACITY).unwrap(),
+                &raw mut dot_count,
+            )
+        };
+        assert_eq!(orb_rc, 0);
+        assert!(dot_count > 0 && dot_count <= i32::try_from(ORB_DOT_CAPACITY).unwrap());
+    }
+
+    #[test]
+    fn abi_numberflow_roundtrip() {
+        let (text, prev_txt) = (b"1,234", b"1,233");
+        let nf_req = VnNumberFlowSplitRequest {
+            text: text.as_ptr(),
+            prev: prev_txt.as_ptr(),
+            text_len: 5,
+            prev_len: 5,
+            decimal_sep_codepoint: u32::from(b'.'),
+            pad0: 0,
+        };
+        let mut nf_parts = [VnNumberFlowPartPod::default(); 8];
+        let mut nf_count = 0u32;
+        // SAFETY: Valid UTF-8 slices and output buffer.
+        let nf_rc = unsafe {
+            vn_number_flow_split_utf8(
+                &raw const nf_req,
+                nf_parts.as_mut_ptr(),
+                8,
+                &raw mut nf_count,
+            )
+        };
+        assert_eq!((nf_rc, nf_count), (0, 5));
+    }
+
+    #[test]
+    fn abi_dust_particles_shim_roundtrip() {
+        let mut dust_v1 = [VnDustParticle::default(); 16];
+        let (mut rng, mut r2, mut active) = (42u32, 0i32, 0i32);
+        // SAFETY: Valid packed buffer and scalar state pointers.
+        let init_rc = unsafe {
+            vn_dust_particles_init(
+                dust_v1.as_mut_ptr(),
+                16,
+                240.0,
+                40.0,
+                &raw mut rng,
+                &raw mut r2,
+                &raw mut active,
+            )
+        };
+        // SAFETY: `dust_v1` initialized for `active == 16` elements above.
+        let step_rc = unsafe {
+            vn_dust_particles_step(
+                dust_v1.as_mut_ptr(),
+                active,
+                240.0,
+                40.0,
+                1.0 / 60.0,
+                0,
+                0.0,
+                1.0,
+                &raw mut rng,
+                &raw mut r2,
+            )
+        };
+        assert_eq!((init_rc, step_rc, active), (0, 0, 16));
+    }
+
+    fn run_vis_v1(cur: &[f64; 4], rects: &mut [f64; 16], cr: &mut f64) -> i32 {
+        let (mut smo, mut draw) = (*cur, *cur);
+        let (mut fo, mut mo, mut bo, mut ds) = (0.0, 0.0, 0.0, 0u8);
+        // SAFETY: Valid arrays and output pointers.
+        unsafe {
+            vn_visualizer_step_bars(
+                cur.as_ptr(),
+                smo.as_mut_ptr(),
+                draw.as_mut_ptr(),
+                4,
+                100.0,
+                30.0,
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                rects.as_mut_ptr(),
+                16,
+                cr,
+                &raw mut fo,
+                &raw mut mo,
+                &raw mut bo,
+                &raw mut ds,
+            )
+        }
+    }
+
+    #[test]
+    fn abi_visualizer_v1_and_v2_match() {
+        let cur = [0.2f64, 0.5, 0.8, 0.4];
+        let (mut rects_v1, mut rects_v2, mut cr) = ([0.0f64; 16], [0.0f64; 16], 0.0);
+        let v1_rc = run_vis_v1(&cur, &mut rects_v1, &mut cr);
+        let vis_req = VnVisualizerStepRequest {
+            current_heights: cur.as_ptr(),
+            smoothed_heights: cur.as_ptr(),
+            draw_heights: cur.as_ptr(),
+            width: 100.0,
+            height: 30.0,
+            dpi_scale_x: 1.0,
+            dpi_scale_y: 1.0,
+            current_opacity: 1.0,
+            icon_mix: 0.0,
+            bar_count: 4,
+            pad0: 0,
+        };
+        let mut vis_out = VnVisualizerStepOut::default();
+        // SAFETY: Valid POD request and output buffers.
+        let v2_rc = unsafe {
+            vn_visualizer_step_v2(
+                &raw const vis_req,
+                rects_v2.as_mut_ptr(),
+                16,
+                &raw mut vis_out,
+            )
+        };
+        assert_eq!((v1_rc, v2_rc), (0, 0));
+        assert_eq!(rects_v1, rects_v2);
+        assert_eq!(cr, vis_out.corner_radius);
+    }
+
+    #[test]
+    fn abi_word_clock_shim_formats_expected_phrase() {
+        let lang: Vec<u16> = "en".encode_utf16().collect();
+        let wc_prefix: Vec<u16> = "It is ".encode_utf16().collect();
+        let ocl: Vec<u16> = "o'clock".encode_utf16().collect();
+        let mut wc_out = [0u16; 64];
+        let mut wc_len = 0i32;
+        // SAFETY: Valid UTF-16 input and output slices.
+        let wc_rc = unsafe {
+            vn_word_clock_format_time(
+                lang.as_ptr(),
+                i32::try_from(lang.len()).unwrap(),
+                15,
+                0,
+                wc_prefix.as_ptr(),
+                i32::try_from(wc_prefix.len()).unwrap(),
+                ocl.as_ptr(),
+                i32::try_from(ocl.len()).unwrap(),
+                wc_out.as_mut_ptr(),
+                64,
+                &raw mut wc_len,
+            )
+        };
+        assert_eq!(wc_rc, 0);
+        let len_u = usize::try_from(wc_len).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&wc_out[..len_u]),
+            "It is \nThree\no'clock"
+        );
+    }
+
+    #[test]
+    fn abi_calendar_shims_clamp_and_roundtrip_strip_x() {
+        let (mut clamped, mut strip_x, mut center) = (0i32, 0.0f64, 0i32);
+        // SAFETY: Valid output scalars.
+        unsafe {
+            assert_eq!(vn_calendar_clamp_index(99, &raw mut clamped), 0);
+            assert_eq!(vn_calendar_strip_x_for_index(2, &raw mut strip_x), 0);
+            assert_eq!(
+                vn_calendar_center_index_from_strip_x(strip_x, &raw mut center),
+                0
+            );
+        }
+        assert_eq!((clamped, center), (10, 2));
+    }
+}

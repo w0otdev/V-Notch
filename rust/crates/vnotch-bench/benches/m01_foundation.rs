@@ -239,6 +239,41 @@ fn bench_catalog_group(
     });
 }
 
+fn bench_ffi_roundtrip(c: &mut Criterion) {
+    let mut group = configured_group(c, "m01_ffi_roundtrip");
+    group.bench_function("ffi_guard_destroy_noop", |b| {
+        b.iter(|| {
+            let rc = vnotch_rust::exports::m01::vn_orb_sequence_destroy(black_box(0));
+            black_box(rc);
+        });
+    });
+    group.bench_function("ffi_pod_orb_dots_alloc", |b| {
+        b.iter(|| {
+            let mut local_dots =
+                [vnotch_rust::exports::m01::VnOrbDotPod::default(); ORB_DOT_CAPACITY];
+            let mut core_dots = [OrbDot::default(); ORB_DOT_CAPACITY];
+            let count = orb_write_frame(
+                OrbFrameKind::AgentSolving,
+                black_box(120.0),
+                black_box(1.25),
+                &mut core_dots,
+            );
+            if let Ok(n) = count {
+                for (dst, src) in local_dots[..n].iter_mut().zip(&core_dots[..n]) {
+                    dst.x = src.x;
+                    dst.y = src.y;
+                    dst.z = src.z;
+                    dst.radius = src.radius;
+                    dst.ink = src.ink;
+                    dst.alpha = src.alpha;
+                }
+            }
+            let _ = black_box((count, local_dots[0].x));
+        });
+    });
+    group.finish();
+}
+
 fn configured_group<'a>(
     c: &'a mut Criterion,
     name: &str,
@@ -254,6 +289,7 @@ criterion_group!(
     benches,
     bench_math_and_particles,
     bench_orb_and_numberflow,
-    bench_markdown_and_catalog
+    bench_markdown_and_catalog,
+    bench_ffi_roundtrip
 );
 criterion_main!(benches);
