@@ -92,8 +92,11 @@ pub fn compare_versions(left: &str, right: &str) -> i32 {
     ) else {
         return 0;
     };
-    let av = &a.version;
-    let bv = &b.version;
+    compare_parsed_versions(&a.version, &b.version)
+}
+
+/// Compares two already-parsed [`ReleaseVersion`] structs (`-1`, `0`, or `1`).
+pub(crate) fn compare_parsed_versions(av: &ReleaseVersion, bv: &ReleaseVersion) -> i32 {
     for (x, y) in [
         (av.major, bv.major),
         (av.minor, bv.minor),

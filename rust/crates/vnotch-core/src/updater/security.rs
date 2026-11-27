@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::feed::{ReleaseInfo, SELF_CONTAINED_SETUP_NAME, SETUP_NAME};
-use super::version::{compare_versions, try_parse_release_version};
+use super::version::{compare_parsed_versions, try_parse_release_version};
 use crate::error::VnCoreError;
 use crate::seam::AuthenticodeVerifier;
+use crate::settings::base64::decode_base64;
 
 /// Maximum manifest JSON payload size (`16 KiB`).
 pub const MAXIMUM_MANIFEST_BYTES: usize = 16 * 1024;
@@ -99,8 +100,7 @@ pub fn verify_signed_manifest(
         ));
     }
 
-    let verifying_key = VerifyingKey::from_public_key_pem(input.public_key_pem)
-        .map_err(|_| VnCoreError::Unauthorized("invalid update public key PEM"))?;
+    let verifying_key = parse_p256_spki_pem(input.public_key_pem)?;
     let sig = Signature::from_slice(input.signature)
         .map_err(|_| VnCoreError::Unauthorized("invalid ECDSA signature format"))?;
     verifying_key
@@ -123,6 +123,40 @@ pub fn verify_signed_manifest(
     Ok(manifest)
 }
 
+fn parse_p256_spki_pem(pem: &str) -> Result<VerifyingKey, VnCoreError> {
+    const P256_SPKI_PREFIX: [u8; 26] = [
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08,
+        0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    if let Some(body) = pem
+        .trim()
+        .strip_prefix("-----BEGIN PUBLIC KEY-----")
+        .and_then(|s| s.strip_suffix("-----END PUBLIC KEY-----"))
+    {
+        let mut b64 = [0u8; 160];
+        let mut len = 0usize;
+        for &b in body.as_bytes().iter().filter(|b| !b.is_ascii_whitespace()) {
+            let Some(slot) = b64.get_mut(len) else {
+                len = usize::MAX;
+                break;
+            };
+            *slot = b;
+            len += 1;
+        }
+        if let Some(slice) = b64.get(..len)
+            && let Ok(b64_str) = std::str::from_utf8(slice)
+            && let Ok(der) = decode_base64(b64_str)
+            && der.len() == 91
+            && der[..26] == P256_SPKI_PREFIX
+            && let Ok(vk) = VerifyingKey::from_sec1_bytes(&der[26..91])
+        {
+            return Ok(vk);
+        }
+    }
+    VerifyingKey::from_public_key_pem(pem)
+        .map_err(|_| VnCoreError::Unauthorized("invalid update public key PEM"))
+}
+
 fn is_manifest_matching_context(
     manifest: &SignedUpdateManifest,
     ctx: ManifestVerifyContext<'_>,
@@ -134,11 +168,15 @@ fn is_manifest_matching_context(
     {
         return false;
     }
-    try_parse_release_version(&manifest.version).is_some()
-        && try_parse_release_version(ctx.expected_version).is_some()
-        && compare_versions(&manifest.version, ctx.expected_version) == 0
-        && try_parse_release_version(ctx.current_version).is_some()
-        && compare_versions(&manifest.version, ctx.current_version) > 0
+    let (Some(m_ver), Some(e_ver), Some(c_ver)) = (
+        try_parse_release_version(&manifest.version),
+        try_parse_release_version(ctx.expected_version),
+        try_parse_release_version(ctx.current_version),
+    ) else {
+        return false;
+    };
+    compare_parsed_versions(&m_ver.version, &e_ver.version) == 0
+        && compare_parsed_versions(&m_ver.version, &c_ver.version) > 0
 }
 
 /// Allowlist evaluation state (`0` = none, `1` = incomplete, `2` = requires verification).
