@@ -5,7 +5,6 @@
     reason = "Every extern \"system\" FFI export validates pointer nullness, lengths, and alignment inside ffi_guard"
 )]
 
-use std::borrow::Cow;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -33,7 +32,7 @@ use vnotch_core::security::paths::{
     SafeDeleteMode, is_directory_attr, is_reparse_point_attr, local_path_is_unc,
     local_path_is_unc_cpp_compat, migrate_legacy_local_data, safe_delete_path,
 };
-use vnotch_core::security::scrubber::scrub;
+use vnotch_core::security::scrubber::scrub_chunks;
 use vnotch_core::security::version::{
     AssemblyVersionInput, format_assembly_version, resolve_app_version, strip_informational,
 };
@@ -264,7 +263,14 @@ unsafe fn write_u16_out(
     // SAFETY: `out_buf` is non-null with capacity `out_cap >= req_i32`.
     let dst = unsafe { slice::from_raw_parts_mut(out_buf, required) };
     if src.is_ascii() {
-        for (slot, &b) in dst.iter_mut().zip(src.as_bytes()) {
+        let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+        let (s_chunks, s_rem) = src.as_bytes().as_chunks::<8>();
+        for (dc, sc) in d_chunks.iter_mut().zip(s_chunks) {
+            for i in 0..8 {
+                dc[i] = u16::from(sc[i]);
+            }
+        }
+        for (slot, &b) in d_rem.iter_mut().zip(s_rem) {
             *slot = u16::from(b);
         }
     } else {
@@ -350,16 +356,49 @@ pub extern "system" fn vn_sec_scrub_utf8(
         if input.is_empty() {
             return Ok(());
         }
-        match scrub(input) {
-            Cow::Borrowed(_) => Ok(()),
-            Cow::Owned(redacted) => {
-                // SAFETY: `out_changed` is verified non-null.
-                unsafe { *out_changed = 1 };
-                // SAFETY: `req.out_buf`, `req.out_cap`, and `out_len` validated inside `write_bytes_out`.
-                unsafe { write_bytes_out(redacted.as_bytes(), req.out_buf, req.out_cap, out_len) }
-            }
-        }
+        // SAFETY: `req.out_buf`, `out_len`, and `out_changed` validated inside `scrub_utf8_into_buf`.
+        unsafe { scrub_utf8_into_buf(input, req, out_len, out_changed) }
     })
+}
+
+/// # Safety
+/// `out_len` and `out_changed` must be non-null; `req.out_buf` must be writable for `req.out_cap` bytes if non-null.
+unsafe fn scrub_utf8_into_buf(
+    input: &str,
+    req: &VnBufferTransformRequest,
+    out_len: *mut u32,
+    out_changed: *mut u8,
+) -> Result<(), VnStatus> {
+    let cap = usize::try_from(req.out_cap).unwrap_or(0);
+    let mut required = 0usize;
+    let mut cursor = 0usize;
+    let mut out_opt = (!req.out_buf.is_null() && cap > 0).then(|| {
+        // SAFETY: Caller provides `req.out_buf` writable for `cap` bytes.
+        unsafe { slice::from_raw_parts_mut(req.out_buf, cap) }
+    });
+    let changed = scrub_chunks(input, |chunk| {
+        let src = chunk.as_bytes();
+        let end = required.saturating_add(src.len());
+        if let Some(dst) = out_opt.as_deref_mut()
+            && end <= dst.len()
+        {
+            dst[cursor..end].copy_from_slice(src);
+            cursor = end;
+        }
+        required = end;
+    });
+    if !changed {
+        return Ok(());
+    }
+    // SAFETY: `out_changed` is verified non-null.
+    unsafe { *out_changed = 1 };
+    let req_u32 = u32::try_from(required).map_err(|_| VnStatus::LimitExceeded)?;
+    // SAFETY: `out_len` is verified non-null.
+    unsafe { *out_len = req_u32 };
+    if req.out_buf.is_null() || req.out_cap < req_u32 {
+        return Err(VnStatus::BufferTooSmall);
+    }
+    Ok(())
 }
 
 /// Protects a UTF-8 secret via Win32 DPAPI into `"enc:<base64>"` UTF-8 bytes.
@@ -544,7 +583,10 @@ pub extern "system" fn vn_diagnostic_log_try_capture(
     out_captured: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if state_window_and_count.is_null() || out_captured.is_null() {
+        if state_window_and_count.is_null()
+            || !state_window_and_count.is_aligned()
+            || out_captured.is_null()
+        {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `state_window_and_count` is verified non-null and aligned; `AtomicI64` has
@@ -932,34 +974,381 @@ pub extern "system" fn vn_sensitive_data_scrub(
         if u16_in.is_empty() {
             return Ok(());
         }
-        let utf8 = decode_u16_fast(u16_in);
-        match scrub(&utf8) {
-            Cow::Borrowed(_) => Ok(()),
-            Cow::Owned(redacted) => {
-                // SAFETY: `out_changed` is verified non-null.
-                unsafe { *out_changed = 1 };
-                // SAFETY: Output buffer validated inside `write_u16_out`.
-                unsafe { write_u16_out(&redacted, out_buf, out_cap, out_len) }
-            }
+        let cap = usize::try_from(out_cap).unwrap_or(0);
+        let dst = (!out_buf.is_null() && cap > 0).then(|| {
+            // SAFETY: Caller provides `out_buf` writable for `cap` `u16` elements.
+            unsafe { slice::from_raw_parts_mut(out_buf, cap) }
+        });
+        let (changed, required) = scrub_u16_into_buf(u16_in, dst);
+        if !changed {
+            return Ok(());
         }
+        // SAFETY: `out_changed` is verified non-null.
+        unsafe { *out_changed = 1 };
+        let req_i32 = i32::try_from(required).map_err(|_| VnStatus::LimitExceeded)?;
+        // SAFETY: `out_len` is verified non-null.
+        unsafe { *out_len = req_i32 };
+        if out_buf.is_null() || out_cap < req_i32 {
+            return Err(VnStatus::BufferTooSmall);
+        }
+        Ok(())
     })
 }
 
+fn scrub_u16_into_buf(u16_in: &[u16], dst: Option<&mut [u16]>) -> (bool, usize) {
+    let mut sink = U16ScrubSink {
+        full_in: u16_in,
+        dst,
+        changed: false,
+        required: 0,
+    };
+    if u16_in.len() < 262_144 || !try_scrub_u16_sparse(&mut sink) {
+        sink.changed = false;
+        sink.required = 0;
+        let utf8 = decode_u16_fast(u16_in);
+        sink.changed = scrub_chunks(&utf8, |chunk| {
+            sink.required = write_utf16_chunk(chunk, sink.dst.as_deref_mut(), sink.required);
+        });
+    }
+    (sink.changed, sink.required)
+}
+
+struct U16ScrubSink<'a> {
+    full_in: &'a [u16],
+    dst: Option<&'a mut [u16]>,
+    changed: bool,
+    required: usize,
+}
+
+impl U16ScrubSink<'_> {
+    fn copy_unmodified_span(&mut self, start: usize, end: usize) {
+        if self.changed {
+            copy_u16_raw(
+                &self.full_in[start..end],
+                self.dst.as_deref_mut(),
+                self.required,
+            );
+        }
+        self.required += end - start;
+    }
+
+    fn scrub_line(&mut self, pos: usize, line_end: usize) -> bool {
+        let line_u16 = &self.full_in[pos..line_end];
+        let line_utf8 = decode_u16_fast(line_u16);
+        let mut ended_clean_nl = false;
+        let line_changed = scrub_chunks(&line_utf8, |chunk| {
+            if !self.changed {
+                self.changed = true;
+                if pos > 0 {
+                    copy_u16_raw(&self.full_in[..pos], self.dst.as_deref_mut(), 0);
+                }
+            }
+            ended_clean_nl = chunk.ends_with('\n');
+            self.required = write_utf16_chunk(chunk, self.dst.as_deref_mut(), self.required);
+        });
+        if !line_changed {
+            self.copy_unmodified_span(pos, line_end);
+            return true;
+        }
+        ended_clean_nl
+    }
+}
+
+fn try_scrub_u16_sparse(sink: &mut U16ScrubSink<'_>) -> bool {
+    let u16_in = sink.full_in;
+    let mut pos = 0usize;
+    while pos < u16_in.len() {
+        if let Some(rel_nl) = u16_in[pos..]
+            .iter()
+            .take(4096)
+            .position(|&c| c == u16::from(b'\n'))
+        {
+            let line_end = pos + rel_nl + 1;
+            if !sink.scrub_line(pos, line_end) {
+                return false;
+            }
+            pos = line_end;
+            continue;
+        }
+        let Some(rel_trig) = find_u16_trigger_or_nonascii(&u16_in[pos..]) else {
+            sink.copy_unmodified_span(pos, u16_in.len());
+            return true;
+        };
+        if rel_trig < 4096 {
+            return false;
+        }
+        let Some(rel_nl) = u16_in[pos..pos + rel_trig]
+            .iter()
+            .rposition(|&c| c == u16::from(b'\n'))
+        else {
+            return false;
+        };
+        let safe_end = pos + rel_nl + 1;
+        sink.copy_unmodified_span(pos, safe_end);
+        pos = safe_end;
+    }
+    true
+}
+
+fn copy_u16_raw(src: &[u16], dst: Option<&mut [u16]>, start: usize) {
+    let end = start.saturating_add(src.len());
+    if let Some(buf) = dst
+        && end <= buf.len()
+    {
+        buf[start..end].copy_from_slice(src);
+    }
+}
+
+#[inline]
+const fn is_u16_trigger_or_nonascii(c: u16) -> bool {
+    c >= 0x80 || matches!(c, 0x3D | 0x3A | 0x2E | 0x2D | 0x5F | 0x49 | 0x42 | 0x62)
+}
+
+fn find_u16_trigger_or_nonascii(slice: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if slice.len() >= 16 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified at runtime.
+        return unsafe { find_u16_trigger_avx2(slice) };
+    }
+    slice.iter().copied().position(is_u16_trigger_or_nonascii)
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 is an unaligned SIMD load intrinsic"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Unrolled 16-lane AVX2 u16 trigger and non-ASCII scanner"
+)]
+/// # Safety
+/// Caller must ensure AVX2 is available.
+unsafe fn find_u16_trigger_avx2(slice: &[u16]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi16, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi16, _mm256_testz_si256,
+    };
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "Bitmask `0xFF80` checks high 9 bits of unsigned u16 lanes for non-ASCII"
+    )]
+    let non_ascii = _mm256_set1_epi16(0xFF80u16 as i16);
+    let k_eq = _mm256_set1_epi16(i16::from(b'='));
+    let k_col = _mm256_set1_epi16(i16::from(b':'));
+    let k_dot = _mm256_set1_epi16(i16::from(b'.'));
+    let k_dash = _mm256_set1_epi16(i16::from(b'-'));
+    let k_under = _mm256_set1_epi16(i16::from(b'_'));
+    let k_i = _mm256_set1_epi16(i16::from(b'I'));
+    let k_b_lower = _mm256_set1_epi16(i16::from(b'b'));
+    let k_case_bit = _mm256_set1_epi16(0x20);
+    let mut i = 0usize;
+    while i + 16 <= slice.len() {
+        // SAFETY: `i + 16 <= slice.len()` covers a 32-byte load.
+        let v = unsafe { _mm256_loadu_si256(slice.as_ptr().add(i).cast::<__m256i>()) };
+        let non = _mm256_testz_si256(v, non_ascii) == 0;
+        let hit = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi16(v, k_eq), _mm256_cmpeq_epi16(v, k_col)),
+            _mm256_or_si256(_mm256_cmpeq_epi16(v, k_dot), _mm256_cmpeq_epi16(v, k_dash)),
+        );
+        let hit2 = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi16(v, k_under), _mm256_cmpeq_epi16(v, k_i)),
+            _mm256_cmpeq_epi16(_mm256_or_si256(v, k_case_bit), k_b_lower),
+        );
+        let any = _mm256_or_si256(hit, hit2);
+        let mask = _mm256_movemask_epi8(any);
+        if non || mask != 0 {
+            return slice[i..]
+                .iter()
+                .take(16)
+                .copied()
+                .position(is_u16_trigger_or_nonascii)
+                .map(|off| i + off);
+        }
+        i += 16;
+    }
+    slice[i..]
+        .iter()
+        .copied()
+        .position(is_u16_trigger_or_nonascii)
+        .map(|off| i + off)
+}
+
+fn write_utf16_chunk(chunk: &str, dst: Option<&mut [u16]>, start: usize) -> usize {
+    if chunk.is_ascii() {
+        let end = start.saturating_add(chunk.len());
+        if let Some(buf) = dst
+            && end <= buf.len()
+        {
+            if chunk.len() < 32 {
+                for (slot, &b) in buf[start..end].iter_mut().zip(chunk.as_bytes()) {
+                    *slot = u16::from(b);
+                }
+            } else {
+                copy_ascii_to_utf16(chunk.as_bytes(), &mut buf[start..end]);
+            }
+        }
+        return end;
+    }
+    let utf16_len: usize = chunk.chars().map(char::len_utf16).sum();
+    let end = start.saturating_add(utf16_len);
+    if let Some(buf) = dst
+        && end <= buf.len()
+    {
+        for (slot, unit) in buf[start..end].iter_mut().zip(chunk.encode_utf16()) {
+            *slot = unit;
+        }
+    }
+    end
+}
+
+fn copy_ascii_to_utf16(src: &[u8], dst: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if src.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is verified at runtime and `dst.len() == src.len()`.
+        unsafe { copy_ascii_to_utf16_avx2(src, dst) };
+        return;
+    }
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+    let (s_chunks, s_rem) = src.as_chunks::<8>();
+    for (dc, sc) in d_chunks.iter_mut().zip(s_chunks) {
+        for i in 0..8 {
+            dc[i] = u16::from(sc[i]);
+        }
+    }
+    for (slot, &b) in d_rem.iter_mut().zip(s_rem) {
+        *slot = u16::from(b);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128 and _mm256_storeu_si256 are unaligned SIMD intrinsics"
+)]
+/// # Safety
+/// Caller must ensure AVX2 is available and `dst.len() >= src.len()`.
+unsafe fn copy_ascii_to_utf16_avx2(src: &[u8], dst: &mut [u16]) {
+    use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm256_cvtepu8_epi16, _mm256_storeu_si256};
+
+    let mut i = 0usize;
+    let limit = src.len().min(dst.len());
+    while i + 16 <= limit {
+        // SAFETY: `i + 16 <= limit` guarantees valid 16-byte source read and 16-u16 (32-byte) dest write.
+        unsafe {
+            let v8 = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+            let v16 = _mm256_cvtepu8_epi16(v8);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), v16);
+        }
+        i += 16;
+    }
+    while i < limit {
+        dst[i] = u16::from(src[i]);
+        i += 1;
+    }
+}
+
 fn decode_u16_fast(u16_in: &[u16]) -> String {
-    if u16_in.iter().all(|&c| c < 0x80) {
-        let mut ascii = Vec::with_capacity(u16_in.len());
-        for &c in u16_in {
+    let mut ascii = vec![0u8; u16_in.len()];
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if u16_in.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is verified at runtime and `ascii.len() == u16_in.len()`.
+        let all_ascii = unsafe { pack_u16_ascii_avx2(u16_in, &mut ascii) };
+        if all_ascii {
+            // SAFETY: `pack_u16_ascii_avx2` verified all elements are `< 0x80`.
+            return String::from_utf8(ascii).unwrap_or_default();
+        }
+        drop(ascii);
+        return String::from_utf16_lossy(u16_in);
+    }
+    decode_u16_scalar(u16_in, ascii)
+}
+
+fn decode_u16_scalar(u16_in: &[u16], mut ascii: Vec<u8>) -> String {
+    let mut non_ascii = 0u16;
+    let (d_chunks, d_rem) = ascii.as_chunks_mut::<8>();
+    let (s_chunks, s_rem) = u16_in.as_chunks::<8>();
+    for (dc, sc) in d_chunks.iter_mut().zip(s_chunks) {
+        let mut check = 0u16;
+        for i in 0..8 {
+            check |= sc[i];
             #[allow(
                 clippy::cast_possible_truncation,
-                reason = "Guard `c < 0x80` guarantees ASCII fits in u8"
+                reason = "When `non_ascii == 0`, every `sc[i]` is `< 0x80` and fits losslessly in `u8`"
             )]
-            ascii.push(c as u8);
+            {
+                dc[i] = sc[i] as u8;
+            }
         }
-        // SAFETY: Every byte pushed is `< 0x80`, so `ascii` is valid UTF-8.
+        non_ascii |= check >> 7;
+    }
+    for (dst, &src) in d_rem.iter_mut().zip(s_rem) {
+        non_ascii |= src >> 7;
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "When `non_ascii == 0`, every `src` is `< 0x80` and fits losslessly in `u8`"
+        )]
+        {
+            *dst = src as u8;
+        }
+    }
+    if non_ascii == 0 {
+        // SAFETY: `non_ascii == 0` guarantees every byte in `ascii` is `< 0x80`, so it is valid ASCII/UTF-8.
         String::from_utf8(ascii).unwrap_or_default()
     } else {
+        drop(ascii);
         String::from_utf16_lossy(u16_in)
     }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 and _mm256_storeu_si256 are unaligned SIMD intrinsics"
+)]
+/// # Safety
+/// Caller must ensure AVX2 is available and `dst.len() == src.len()`.
+unsafe fn pack_u16_ascii_avx2(src: &[u16], dst: &mut [u8]) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_packus_epi16,
+        _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_storeu_si256, _mm256_testz_si256,
+    };
+
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "Bitmask `0xFF80` checks high 9 bits of unsigned u16 lanes for non-ASCII"
+    )]
+    let non_ascii_mask = _mm256_set1_epi16(0xFF80u16 as i16);
+    let mut i = 0usize;
+    let limit = src.len().min(dst.len());
+    while i + 32 <= limit {
+        // SAFETY: `i + 32 <= limit` covers two 16-u16 loads and one 32-byte store.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.as_ptr().add(i).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.as_ptr().add(i + 16).cast::<__m256i>());
+            if _mm256_testz_si256(_mm256_or_si256(v0, v1), non_ascii_mask) == 0 {
+                return false;
+            }
+            let packed = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(v0, v1));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast::<__m256i>(), packed);
+        }
+        i += 32;
+    }
+    while i < limit {
+        let u = src[i];
+        if u >= 0x80 {
+            return false;
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "Guarded by `u < 0x80`")]
+        {
+            dst[i] = u as u8;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Frozen ABI 2.1 DPAPI raw-bytes protect shim.
@@ -1771,5 +2160,59 @@ mod tests {
             0
         );
         assert_eq!(captured, 0);
+    }
+
+    #[test]
+    fn ffi_diagnostic_log_try_capture_rejects_misaligned_pointer() {
+        let mut buf = [0u8; 16];
+        #[allow(
+            clippy::cast_ptr_alignment,
+            reason = "intentionally creating a misaligned pointer to test alignment guard"
+        )]
+        // SAFETY: offset +1 stays within `buf` and is intentionally misaligned for `i64`.
+        let misaligned = unsafe { buf.as_mut_ptr().add(1).cast::<i64>() };
+        let mut captured = 0u8;
+        assert_eq!(
+            vn_diagnostic_log_try_capture(misaligned, 10_000, &raw mut captured),
+            VnStatus::InvalidArg as i32
+        );
+    }
+
+    #[test]
+    fn ffi_scrub_utf16_sparse_gap_matches_core_scrub() {
+        let gap = "x".repeat(16_384);
+        for raw in [
+            format!("INFO ok\n{gap}\nAuthorization: Bearer tok_123\n"),
+            format!("password='line1\n{gap}\nline2'\n"),
+            format!("password='secret with spaces'\n{gap}\nAuthorization: Basic YWRtaW46MTIz\n"),
+        ] {
+            let expected = vnotch_core::security::scrubber::scrub(&raw);
+            let u16_in: Vec<u16> = raw.encode_utf16().collect();
+            let mut u16_out = vec![0u16; u16_in.len() + 64];
+            let mut sink = U16ScrubSink {
+                full_in: &u16_in,
+                dst: Some(&mut u16_out),
+                changed: false,
+                required: 0,
+            };
+            let got = if try_scrub_u16_sparse(&mut sink) {
+                assert!(sink.changed);
+                let req = sink.required;
+                String::from_utf16_lossy(&u16_out[..req])
+            } else {
+                let (mut out_len, mut changed) = (0i32, 0u8);
+                let rc = vn_sensitive_data_scrub(
+                    u16_in.as_ptr(),
+                    i32::try_from(u16_in.len()).unwrap(),
+                    u16_out.as_mut_ptr(),
+                    i32::try_from(u16_out.len()).unwrap(),
+                    &raw mut out_len,
+                    &raw mut changed,
+                );
+                assert_eq!((rc, changed), (VnStatus::Ok as i32, 1));
+                String::from_utf16_lossy(&u16_out[..usize::try_from(out_len).unwrap()])
+            };
+            assert_eq!(got, expected.as_ref());
+        }
     }
 }

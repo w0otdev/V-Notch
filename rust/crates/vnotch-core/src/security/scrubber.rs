@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+use aho_corasick::packed::{Config as PackedConfig, MatchKind as PackedMatchKind, Searcher};
 use aho_corasick::{AhoCorasick, MatchKind};
 use memchr::memchr3;
 
@@ -12,45 +13,40 @@ const REDACTED: &str = "[REDACTED]";
 const KEY_LOOKBACK_LIMIT: usize = 128;
 const AUTH_LOOKBACK_LIMIT: usize = 32;
 const PEM_HEADER_WINDOW: usize = 64;
-
+const SPARSE_FAST_THRESHOLD: usize = 4096;
+const MAX_PACKED_FALSE_ANCHORS: u8 = 4;
+const TRIGGER_ANCHORS: &[&str] = &["=", ":", ".", "-", "_", "I", "B", "b"];
 const AC_PATTERNS: &[&str] = &[
-    "Bea",
-    "bea",
-    "BEa",
-    "bEa",
-    "BeA",
-    "beA",
-    "BEA",
-    "bEA",
-    "Bas",
-    "bas",
-    "BAs",
-    "bAs",
-    "BaS",
-    "baS",
-    "BAS",
-    "bAS",
-    "-----BEGIN ",
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "AKIA",
-    "ASIA",
-    "AIza",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "xoxr-",
-    "xoxs-",
-    "sk_live_",
-    "rk_live_",
-    "sk_test_",
-    "rk_test_",
+    "Bea", "bea", "BEa", "bEa", "BeA", "beA", "BEA", "bEA", "Bas", "bas", "BAs", "bAs", "BaS",
+    "baS", "BAS", "bAS", "---", "sk-", "sk_", "rk_", "ghp", "gho", "ghu", "ghs", "ghr", "git",
+    "AKI", "ASI", "AIz", "oxb", "oxp", "oxa", "oxr", "oxs",
 ];
+
+static PACKED_PREFILTER: OnceLock<Option<Searcher>> = OnceLock::new();
+static AC_PREFILTER: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+
+fn packed_prefilter() -> Option<&'static Searcher> {
+    PACKED_PREFILTER
+        .get_or_init(|| {
+            PackedConfig::new()
+                .match_kind(PackedMatchKind::LeftmostFirst)
+                .builder()
+                .extend(TRIGGER_ANCHORS)
+                .build()
+        })
+        .as_ref()
+}
+
+fn ac_prefilter() -> Option<&'static AhoCorasick> {
+    AC_PREFILTER
+        .get_or_init(|| {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostFirst)
+                .build(AC_PATTERNS)
+                .ok()
+        })
+        .as_ref()
+}
 
 const ASCII_WS: [bool; 256] = {
     let mut t = [false; 256];
@@ -101,19 +97,6 @@ const ASCII_TOKEN_BOUNDARY: [bool; 256] = {
     t
 };
 
-static PREFILTER: OnceLock<Option<AhoCorasick>> = OnceLock::new();
-
-fn prefilter() -> Option<&'static AhoCorasick> {
-    PREFILTER
-        .get_or_init(|| {
-            AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostFirst)
-                .build(AC_PATTERNS)
-                .ok()
-        })
-        .as_ref()
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SecretKind {
     Token,
@@ -128,84 +111,39 @@ struct SecretSpan {
     value_end: Option<usize>,
 }
 
-struct ScanCursors<'a> {
+struct DelimAcCursors<'a> {
     ac: Option<&'static AhoCorasick>,
     bytes: &'a [u8],
     next_delim: Option<usize>,
     next_ac: Option<usize>,
 }
 
-impl<'a> ScanCursors<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        let ac = prefilter();
+impl<'a> DelimAcCursors<'a> {
+    fn new(bytes: &'a [u8], from: usize) -> Self {
+        let ac = ac_prefilter();
         Self {
             ac,
             bytes,
-            next_delim: find_next_delim(bytes, 0),
-            next_ac: find_next_ac(ac, bytes, 0),
+            next_delim: memchr3(b'=', b':', b'.', &bytes[from..]).map(|o| from + o),
+            next_ac: ac
+                .and_then(|e| e.find(&bytes[from..]))
+                .map(|m| from + m.start()),
         }
     }
 
     #[inline]
     fn next_trigger(&mut self, index: usize) -> Option<usize> {
         if matches!(self.next_delim, Some(pos) if pos < index) {
-            self.next_delim = find_next_delim(self.bytes, index);
+            self.next_delim = memchr3(b'=', b':', b'.', &self.bytes[index..]).map(|o| index + o);
         }
         if matches!(self.next_ac, Some(pos) if pos < index) {
-            self.next_ac = find_next_ac(self.ac, self.bytes, index);
+            self.next_ac = self
+                .ac
+                .and_then(|e| e.find(&self.bytes[index..]))
+                .map(|m| index + m.start());
         }
         earliest_pos(self.next_delim, self.next_ac)
     }
-}
-
-/// Redacts sensitive credentials, tokens, keys, and PEM private keys from `input`.
-///
-/// Returns `Cow::Borrowed(input)` with zero allocation when no secret is present.
-#[must_use]
-pub fn scrub(input: &str) -> Cow<'_, str> {
-    if input.is_empty() {
-        return Cow::Borrowed(input);
-    }
-
-    let bytes = input.as_bytes();
-    let mut cursors = ScanCursors::new(bytes);
-    let mut output = String::new();
-    let mut changed = false;
-    let mut cursor = 0usize;
-    let mut index = 0usize;
-
-    while index < bytes.len() {
-        let Some(trigger) = cursors.next_trigger(index) else {
-            break;
-        };
-        if let Some(span) = try_match_at(input, trigger, cursor) {
-            if !changed {
-                changed = true;
-                output.reserve(input.len());
-            }
-            cursor = append_redacted(input, &mut output, cursor, span);
-            index = cursor;
-        } else {
-            index = trigger + 1;
-        }
-    }
-    if changed {
-        output.push_str(&input[cursor..]);
-        Cow::Owned(output)
-    } else {
-        Cow::Borrowed(input)
-    }
-}
-
-#[inline]
-fn find_next_delim(bytes: &[u8], from: usize) -> Option<usize> {
-    memchr3(b':', b'=', b'.', &bytes[from..]).map(|off| from + off)
-}
-
-#[inline]
-fn find_next_ac(ac: Option<&AhoCorasick>, bytes: &[u8], from: usize) -> Option<usize> {
-    ac.and_then(|engine| engine.find(&bytes[from..]))
-        .map(|m| from + m.start())
 }
 
 #[inline]
@@ -217,15 +155,196 @@ const fn earliest_pos(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     }
 }
 
-fn try_match_at(input: &str, trigger: usize, cursor: usize) -> Option<SecretSpan> {
-    match input.as_bytes()[trigger] {
+#[inline]
+const fn is_trigger_byte(b: u8) -> bool {
+    matches!(b, b'=' | b':' | b'.' | b'-' | b'_' | b'I' | b'B' | b'b')
+}
+
+#[inline]
+fn find_packed_trigger(searcher: Option<&Searcher>, bytes: &[u8], from: usize) -> Option<usize> {
+    if let Some(engine) = searcher {
+        return engine.find(&bytes[from..]).map(|m| from + m.start());
+    }
+    bytes[from..]
+        .iter()
+        .position(|&b| is_trigger_byte(b))
+        .map(|pos| from + pos)
+}
+
+enum ScanMode<'a> {
+    Packed {
+        searcher: Option<&'static Searcher>,
+        false_anchors: u8,
+    },
+    DelimAc(DelimAcCursors<'a>),
+}
+
+impl<'a> ScanMode<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        if bytes.len() >= SPARSE_FAST_THRESHOLD && packed_prefilter().is_some() {
+            Self::Packed {
+                searcher: packed_prefilter(),
+                false_anchors: 0,
+            }
+        } else {
+            Self::DelimAc(DelimAcCursors::new(bytes, 0))
+        }
+    }
+
+    #[inline]
+    fn next_trigger(&mut self, bytes: &'a [u8], index: usize) -> Option<usize> {
+        match self {
+            Self::Packed { searcher, .. } => find_packed_trigger(*searcher, bytes, index),
+            Self::DelimAc(cursors) => cursors.next_trigger(index),
+        }
+    }
+
+    fn note_miss(&mut self, bytes: &'a [u8], trigger: usize) {
+        if let Self::Packed { false_anchors, .. } = self
+            && matches!(bytes[trigger], b'-' | b'_' | b'I' | b'B' | b'b')
+        {
+            *false_anchors += 1;
+            if *false_anchors >= MAX_PACKED_FALSE_ANCHORS {
+                *self = Self::DelimAc(DelimAcCursors::new(bytes, trigger + 1));
+            }
+        }
+    }
+}
+
+/// Streams redacted segments of `input` to `emit`, returning `true` if any secret was redacted.
+///
+/// When no secret is present, `emit` is never called and `false` is returned with zero allocation.
+pub fn scrub_chunks<F: FnMut(&str)>(input: &str, mut emit: F) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+
+    let bytes = input.as_bytes();
+    let mut mode = ScanMode::new(bytes);
+    let mut changed = false;
+    let mut cursor = 0usize;
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        let Some(trigger) = mode.next_trigger(bytes, index) else {
+            break;
+        };
+        if let Some(span) = try_match_at(input, trigger, cursor, &mode) {
+            changed = true;
+            cursor = emit_redacted(input, cursor, span, &mut emit);
+            index = cursor;
+        } else {
+            mode.note_miss(bytes, trigger);
+            index = trigger + 1;
+        }
+    }
+    if changed && cursor < input.len() {
+        emit(&input[cursor..]);
+    }
+    changed
+}
+
+/// Appends the scrubbed version of `input` into `out` when secrets are found, returning `true` if modified.
+///
+/// When `false` is returned, `out` is untouched.
+pub fn scrub_into(input: &str, out: &mut String) -> bool {
+    let mut reserved = false;
+    scrub_chunks(input, |chunk| {
+        if !reserved {
+            reserved = true;
+            out.reserve(input.len());
+        }
+        out.push_str(chunk);
+    })
+}
+
+/// Redacts sensitive credentials, tokens, keys, and PEM private keys from `input`.
+///
+/// Returns `Cow::Borrowed(input)` with zero allocation when no secret is present.
+#[must_use]
+pub fn scrub(input: &str) -> Cow<'_, str> {
+    let mut output = String::new();
+    if scrub_into(input, &mut output) {
+        Cow::Owned(output)
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+fn try_match_at(
+    input: &str,
+    trigger: usize,
+    cursor: usize,
+    mode: &ScanMode<'_>,
+) -> Option<SecretSpan> {
+    let bytes = input.as_bytes();
+    match bytes[trigger] {
         b'=' => try_read_field(input, trigger, cursor),
         b':' => try_read_field(input, trigger, cursor)
             .or_else(|| try_read_standalone_token(input, trigger, cursor)),
-        b'.' => try_read_jwt(input.as_bytes(), trigger, cursor),
+        b'.' => try_read_jwt(bytes, trigger, cursor),
         b'B' | b'b' => try_read_authentication(input, trigger),
+        b'o' if matches!(mode, ScanMode::DelimAc(_))
+            && trigger > cursor
+            && bytes[trigger - 1] == b'x' =>
+        {
+            try_read_standalone_token(input, trigger - 1, cursor)
+        }
+        b'-' if matches!(mode, ScanMode::Packed { .. }) => try_read_pem_private_key(input, trigger)
+            .or_else(|| try_read_dash_token(input, trigger, cursor)),
+        b'_' if matches!(mode, ScanMode::Packed { .. }) => {
+            try_read_underscore_token(input, trigger, cursor)
+        }
+        b'I' if matches!(mode, ScanMode::Packed { .. }) => {
+            try_read_a_prefix_at_i(input, trigger, cursor)
+        }
         _ => try_read_standalone_token(input, trigger, cursor),
     }
+}
+
+fn try_read_dash_token(input: &str, trigger: usize, cursor: usize) -> Option<SecretSpan> {
+    let bytes = input.as_bytes();
+    if trigger >= cursor + 2 && &bytes[trigger - 2..trigger] == b"sk" {
+        return try_read_standalone_token(input, trigger - 2, cursor);
+    }
+    if trigger >= cursor + 4 && &bytes[trigger - 4..trigger - 1] == b"xox" {
+        return try_read_standalone_token(input, trigger - 4, cursor);
+    }
+    None
+}
+
+fn try_read_underscore_token(input: &str, trigger: usize, cursor: usize) -> Option<SecretSpan> {
+    let bytes = input.as_bytes();
+    if trigger >= cursor + 6
+        && &bytes[trigger - 6..=trigger] == b"github_"
+        && let Some(span) = try_read_standalone_token(input, trigger - 6, cursor)
+    {
+        return Some(span);
+    }
+    if trigger >= cursor + 3
+        && bytes[trigger - 3] == b'g'
+        && let Some(span) = try_read_standalone_token(input, trigger - 3, cursor)
+    {
+        return Some(span);
+    }
+    if trigger >= cursor + 2 && matches!(bytes[trigger - 2], b's' | b'r') {
+        return try_read_standalone_token(input, trigger - 2, cursor);
+    }
+    None
+}
+
+fn try_read_a_prefix_at_i(input: &str, trigger: usize, cursor: usize) -> Option<SecretSpan> {
+    let bytes = input.as_bytes();
+    if trigger >= cursor + 2
+        && bytes[trigger - 2] == b'A'
+        && let Some(span) = match_a_prefix(input, bytes, trigger - 2)
+    {
+        return Some(span);
+    }
+    if trigger > cursor && bytes[trigger - 1] == b'A' {
+        return match_a_prefix(input, bytes, trigger - 1);
+    }
+    None
 }
 
 #[inline]
@@ -997,7 +1116,12 @@ fn scan_json_value_end(bytes: &[u8], start: usize) -> usize {
     stop
 }
 
-fn append_redacted(input: &str, output: &mut String, cursor: usize, span: SecretSpan) -> usize {
+fn emit_redacted(
+    input: &str,
+    cursor: usize,
+    span: SecretSpan,
+    emit: &mut impl FnMut(&str),
+) -> usize {
     let bytes = input.as_bytes();
     let value = if span.kind == SecretKind::JsonValue {
         skip_unicode_whitespace(input, span.value_start)
@@ -1005,34 +1129,37 @@ fn append_redacted(input: &str, output: &mut String, cursor: usize, span: Secret
         span.value_start
     }
     .max(cursor);
-    output.push_str(&input[cursor..value]);
+    if value > cursor {
+        emit(&input[cursor..value]);
+    }
     if let Some(end) = span.value_end.filter(|&end| end >= value) {
-        output.push_str(REDACTED);
+        emit(REDACTED);
         return end;
     }
     if value < bytes.len() && matches!(bytes[value], b'"' | b'\'') {
         let quote = bytes[value];
+        let quote_slice = &input[value..=value];
         let end = scan_quoted_end(bytes, value, quote);
-        output.push(quote as char);
-        output.push_str(REDACTED);
-        output.push(quote as char);
+        emit(quote_slice);
+        emit(REDACTED);
+        emit(quote_slice);
         return end;
     }
     if span.kind == SecretKind::JsonValue {
         let stop = scan_json_value_end(bytes, value);
-        output.push('"');
-        output.push_str(REDACTED);
-        output.push('"');
+        emit("\"");
+        emit(REDACTED);
+        emit("\"");
         return stop;
     }
-    append_unquoted_redacted(input, output, value, span.kind)
+    emit_unquoted_redacted(input, value, span.kind, emit)
 }
 
-fn append_unquoted_redacted(
+fn emit_unquoted_redacted(
     input: &str,
-    output: &mut String,
     value: usize,
     kind: SecretKind,
+    emit: &mut impl FnMut(&str),
 ) -> usize {
     let mut stop = value;
     if input[value..].starts_with(REDACTED) {
@@ -1046,7 +1173,7 @@ fn append_unquoted_redacted(
     } else {
         stop = scan_to_token_boundary(input, stop);
     }
-    output.push_str(REDACTED);
+    emit(REDACTED);
     stop
 }
 
