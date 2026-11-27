@@ -6,6 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod perf;
 pub mod seam;
+pub mod settings;
+pub mod updater;
 
 pub use error::{TranslationError, VnCoreError};

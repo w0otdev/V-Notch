@@ -98,6 +98,55 @@ pub trait MlInferenceEngine: Send + Sync {
     fn infer(&self, input: &[u8]) -> Result<Vec<u8>, VnCoreError>;
 }
 
+/// OS-backed Unicode NFKD decomposition + invariant lowercasing seam (`NormalizeString` + `LCMapStringEx`).
+pub trait UnicodeNormalizer: Send + Sync {
+    /// Applies NFKD decomposition and invariant lowercasing to `input`.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Failure` if OS normalization fails.
+    fn nfkd_lowercase(&self, input: &str) -> Result<String, VnCoreError>;
+}
+
+/// Cross-process named mutex seam (`CreateMutexW` on Windows, in-process fallback in tests).
+pub trait CrossProcessLock: Send + Sync {
+    /// Acquires an exclusive lock identified by `name` within `timeout_ms`.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Failure` on timeout or OS lock error.
+    fn acquire(&self, name: &str, timeout_ms: u32) -> Result<Box<dyn Send + Sync>, VnCoreError>;
+}
+
+/// Atomic file replacement seam (`ReplaceFileW`/`MoveFileExW` on Windows, `std::fs::rename` fallback).
+pub trait FileReplacer: Send + Sync {
+    /// Atomically replaces `destination` with `temp_source`.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Failure` if replacement fails.
+    fn replace_file(&self, temp_source: &str, destination: &str) -> Result<(), VnCoreError>;
+}
+
+/// Extracted Windows Authenticode signature and certificate details for policy evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticodeDetails {
+    /// Whether `WinVerifyTrust` succeeded with whole-chain revocation checks.
+    pub is_valid_signature: bool,
+    /// Signer certificate SHA-1 thumbprint (uppercase hex without spaces).
+    pub thumbprint: String,
+    /// Signer certificate simple subject name.
+    pub publisher: String,
+    /// Whether X.509 certificate chain building succeeded.
+    pub is_chain_valid: bool,
+}
+
+/// Windows Authenticode verification seam (`WinVerifyTrust` + `CryptQueryObject` in `vnotch-ffi`).
+pub trait AuthenticodeVerifier: Send + Sync {
+    /// Verifies the Authenticode signature of `file_path` and extracts signer details.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Failure` if the file cannot be inspected.
+    fn inspect_signature(&self, file_path: &str) -> Result<AuthenticodeDetails, VnCoreError>;
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};

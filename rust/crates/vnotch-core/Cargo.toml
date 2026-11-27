@@ -9,6 +9,14 @@ authors.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+quick-xml.workspace = true
+p256.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

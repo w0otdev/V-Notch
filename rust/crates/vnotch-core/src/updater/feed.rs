@@ -1,0 +1,722 @@
+//! Streaming Atom XML feed parser, GitHub Releases JSON parser, and HTML-to-Markdown converter.
+
+use std::collections::HashSet;
+use std::fmt::Write;
+
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::version::try_parse_release_version;
+use crate::error::VnCoreError;
+
+/// Maximum feed response bytes accepted (`2 MiB`).
+pub const MAX_RELEASE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Standard installer asset filename.
+pub const SETUP_NAME: &str = "V-Notch-Setup.exe";
+/// Self-contained installer asset filename (preferred).
+pub const SELF_CONTAINED_SETUP_NAME: &str = "V-Notch-Setup-SelfContained.exe";
+
+/// Parsed Atom feed entry matching the legacy JSON shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtomFeedEntry {
+    /// Release tag extracted from `<id>`.
+    pub tag_name: String,
+    /// ISO-8601 timestamp from `<updated>`.
+    pub published_at: String,
+    /// Raw release notes text or HTML.
+    pub body: String,
+    /// `"html"` when `<content type="html">`, otherwise omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_format: Option<String>,
+    /// Empty asset array for Atom compatibility.
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// GitHub release asset metadata (`name` and `browser_download_url`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAsset {
+    /// Asset filename.
+    pub name: String,
+    /// Direct download URL.
+    #[serde(rename = "browser_download_url")]
+    pub url: String,
+}
+
+/// Normalized release record returned by both Atom and GitHub Releases API feeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ReleaseInfo {
+    /// Normalized version string (leading `v`/`V` stripped when followed by a digit).
+    pub version: String,
+    /// Original tag string (`v99.4.0`).
+    pub release_tag: String,
+    /// Direct installer download URL (populated during update probing).
+    pub download_url: String,
+    /// Signed manifest JSON URL.
+    pub manifest_url: String,
+    /// Signed manifest ECDSA signature URL.
+    pub manifest_signature_url: String,
+    /// Selected installer filename.
+    pub installer_name: String,
+    /// Release notes rendered as Markdown.
+    pub release_notes: String,
+    /// ISO-8601 UTC publication timestamp.
+    pub published_at: String,
+    /// `true` when manifest-verified and newer than `CurrentVersion`.
+    pub is_newer_version: bool,
+    /// `true` when marked prerelease or has a `SemVer` prerelease suffix.
+    pub is_prerelease: bool,
+}
+
+#[derive(Default)]
+struct AtomEntryBuilder {
+    in_entry: bool,
+    depth: usize,
+    field: String,
+    id: String,
+    updated: String,
+    content: String,
+    content_is_html: bool,
+}
+
+impl AtomEntryBuilder {
+    fn reset(&mut self) {
+        self.in_entry = true;
+        self.depth = 0;
+        self.field.clear();
+        self.id.clear();
+        self.updated.clear();
+        self.content.clear();
+        self.content_is_html = false;
+    }
+
+    fn finish(&mut self) -> Option<AtomFeedEntry> {
+        self.in_entry = false;
+        let tag = self.id.rsplit('/').next().unwrap_or(&self.id).to_owned();
+        if tag.is_empty() || self.updated.is_empty() {
+            return None;
+        }
+        Some(AtomFeedEntry {
+            tag_name: tag,
+            published_at: self.updated.clone(),
+            body: self.content.clone(),
+            body_format: self.content_is_html.then(|| "html".to_owned()),
+            assets: Vec::new(),
+        })
+    }
+}
+
+/// Parses GitHub Atom XML bytes into [`AtomFeedEntry`] items, prohibiting DTDs and >2 MiB payloads.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on empty/oversized/non-UTF-8 input or `VnCoreError::Failure` on XML/DTD error.
+pub fn parse_atom_feed(xml_bytes: &[u8]) -> Result<Vec<AtomFeedEntry>, VnCoreError> {
+    if xml_bytes.is_empty() || xml_bytes.len() > MAX_RELEASE_RESPONSE_BYTES {
+        return Err(VnCoreError::InvalidArg("atom feed empty or exceeds 2 MiB"));
+    }
+    let raw = std::str::from_utf8(xml_bytes)
+        .map_err(|_| VnCoreError::Failure("atom feed is not valid UTF-8".to_owned()))?;
+    let xml = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut entries = Vec::new();
+    let mut builder = AtomEntryBuilder::default();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(ev) => process_atom_event(ev, &mut builder, &mut entries)?,
+            Err(e) => return Err(VnCoreError::Failure(format!("Atom XML parse error: {e}"))),
+        }
+    }
+    Ok(entries)
+}
+
+fn process_atom_event(
+    ev: Event<'_>,
+    builder: &mut AtomEntryBuilder,
+    entries: &mut Vec<AtomFeedEntry>,
+) -> Result<(), VnCoreError> {
+    match ev {
+        Event::DocType(_) => Err(VnCoreError::Failure(
+            "DTD processing is prohibited in Atom feed".to_owned(),
+        )),
+        Event::Start(e) => handle_atom_start(&e, builder),
+        Event::Empty(_) => {
+            if builder.in_entry {
+                builder.field.clear();
+            }
+            Ok(())
+        }
+        Event::End(e) => {
+            handle_atom_end(&e, builder, entries);
+            Ok(())
+        }
+        Event::Text(e) => {
+            append_atom_text(&e.decode(), builder);
+            Ok(())
+        }
+        Event::CData(e) => {
+            append_atom_text(&e.decode(), builder);
+            Ok(())
+        }
+        Event::GeneralRef(e) => {
+            let entity = e
+                .decode()
+                .map_err(|err| VnCoreError::Failure(format!("invalid entity ref: {err}")))?;
+            let decoded = decode_xml_entity(&entity)?;
+            push_atom_field(&decoded, builder);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn handle_atom_start(e: &BytesStart<'_>, b: &mut AtomEntryBuilder) -> Result<(), VnCoreError> {
+    let local = e.local_name();
+    let name = std::str::from_utf8(local.as_ref())
+        .map_err(|err| VnCoreError::Failure(format!("invalid XML tag UTF-8: {err}")))?;
+    if !b.in_entry {
+        if name == "entry" {
+            b.reset();
+        }
+        return Ok(());
+    }
+    b.depth += 1;
+    if b.depth == 1 {
+        b.field.clear();
+        b.field.push_str(name);
+        if name == "content" {
+            b.content_is_html = has_attr_value(e, b"type", b"html");
+        }
+    } else {
+        b.field.clear();
+    }
+    Ok(())
+}
+
+fn handle_atom_end(
+    e: &quick_xml::events::BytesEnd<'_>,
+    b: &mut AtomEntryBuilder,
+    entries: &mut Vec<AtomFeedEntry>,
+) {
+    if !b.in_entry {
+        return;
+    }
+    let local = e.local_name();
+    if b.depth == 0 && local.as_ref() == b"entry" {
+        if let Some(entry) = b.finish() {
+            entries.push(entry);
+        }
+    } else if b.depth > 0 {
+        b.depth -= 1;
+    }
+    b.field.clear();
+}
+
+fn append_atom_text<E: std::fmt::Display>(
+    res: &Result<std::borrow::Cow<'_, str>, E>,
+    b: &mut AtomEntryBuilder,
+) {
+    if let Ok(txt) = res {
+        push_atom_field(txt, b);
+    }
+}
+
+fn push_atom_field(txt: &str, b: &mut AtomEntryBuilder) {
+    if !b.in_entry || b.depth != 1 {
+        return;
+    }
+    match b.field.as_str() {
+        "id" => b.id.push_str(txt),
+        "updated" => b.updated.push_str(txt),
+        "content" => b.content.push_str(txt),
+        _ => {}
+    }
+}
+
+/// Parses Atom XML bytes and serializes the entries as JSON for ABI 2.1 compatibility.
+///
+/// # Errors
+/// Returns `VnCoreError` on invalid input, DTD, or XML parse error.
+pub fn parse_atom_feed_to_json(xml_bytes: &[u8]) -> Result<String, VnCoreError> {
+    let entries = parse_atom_feed(xml_bytes)?;
+    serde_json::to_string(&entries)
+        .map_err(|e| VnCoreError::Failure(format!("atom json serialize failed: {e}")))
+}
+
+/// Parses Atom XML bytes into [`ReleaseInfo`] list (converting HTML bodies to Markdown).
+///
+/// # Errors
+/// Returns `VnCoreError::Failure` if feed is invalid or contains zero valid entries.
+pub fn parse_atom_releases(xml_bytes: &[u8]) -> Result<Vec<ReleaseInfo>, VnCoreError> {
+    let entries = parse_atom_feed(xml_bytes)?;
+    if entries.is_empty() {
+        return Err(VnCoreError::Failure("Empty release feed.".to_owned()));
+    }
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            let notes = if entry.body_format.as_deref() == Some("html") {
+                html_to_markdown(&entry.body)
+            } else {
+                entry.body
+            };
+            build_release_info(entry.tag_name, notes, entry.published_at, false)
+        })
+        .collect())
+}
+
+/// Parses GitHub Releases REST API JSON bytes, filtering drafts and deduplicating by `tag_name`.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` / `VnCoreError::Failure` on oversized or malformed JSON.
+pub fn parse_github_releases_json(json_bytes: &[u8]) -> Result<Vec<ReleaseInfo>, VnCoreError> {
+    if json_bytes.is_empty() || json_bytes.len() > MAX_RELEASE_RESPONSE_BYTES {
+        return Err(VnCoreError::InvalidArg(
+            "release JSON empty or exceeds 2 MiB",
+        ));
+    }
+    let val: Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| VnCoreError::Failure(format!("release JSON parse error: {e}")))?;
+    let Some(arr) = val.as_array() else {
+        return Err(VnCoreError::Failure(
+            "release JSON root must be an array".to_owned(),
+        ));
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen_tags = HashSet::with_capacity(arr.len());
+    for item in arr {
+        if let Some(info) = release_info_from_json_item(item, &mut seen_tags) {
+            out.push(info);
+        }
+    }
+    Ok(out)
+}
+
+fn release_info_from_json_item(
+    item: &Value,
+    seen_tags: &mut HashSet<String>,
+) -> Option<ReleaseInfo> {
+    if item.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let tag = item.get("tag_name").and_then(Value::as_str)?;
+    if !seen_tags.insert(tag.to_owned()) {
+        return None;
+    }
+    let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
+    let is_html = item
+        .get("body_format")
+        .and_then(Value::as_str)
+        .is_some_and(|f| f == "html");
+    let notes = if is_html {
+        html_to_markdown(body)
+    } else {
+        body.to_owned()
+    };
+    let published_at = item
+        .get("published_at")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let api_pre = item
+        .get("prerelease")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(build_release_info(
+        tag.to_owned(),
+        notes,
+        published_at,
+        api_pre,
+    ))
+}
+
+fn build_release_info(
+    tag: String,
+    release_notes: String,
+    published_at: String,
+    api_prerelease: bool,
+) -> ReleaseInfo {
+    let version = normalize_tag_to_version(&tag);
+    let parsed_pre =
+        try_parse_release_version(&tag).is_some_and(|p| !p.version.prerelease.is_empty());
+    ReleaseInfo {
+        version,
+        release_tag: tag,
+        download_url: String::new(),
+        manifest_url: String::new(),
+        manifest_signature_url: String::new(),
+        installer_name: String::new(),
+        release_notes,
+        published_at,
+        is_newer_version: false,
+        is_prerelease: api_prerelease || parsed_pre,
+    }
+}
+
+/// Strips leading `'v'` / `'V'` when followed by an ASCII digit (`v99.4.0` -> `99.4.0`).
+#[must_use]
+pub fn normalize_tag_to_version(tag: &str) -> String {
+    let b = tag.as_bytes();
+    if b.len() > 1 && (b[0] == b'v' || b[0] == b'V') && b[1].is_ascii_digit() {
+        tag[1..].to_owned()
+    } else {
+        tag.to_owned()
+    }
+}
+
+/// Selects the preferred installer asset (`SelfContained` > `Setup`) and matching `.sha256` asset.
+#[must_use]
+pub fn select_release_assets(
+    assets: &[ReleaseAsset],
+) -> (Option<ReleaseAsset>, Option<ReleaseAsset>) {
+    let installer = assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(SELF_CONTAINED_SETUP_NAME))
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(SETUP_NAME))
+        })
+        .cloned();
+    let checksum = installer.as_ref().and_then(|inst| {
+        let target = format!("{}.sha256", inst.name);
+        assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(&target))
+            .cloned()
+    });
+    (installer, checksum)
+}
+
+/// Converts GitHub release HTML fragments to clean Markdown using streaming `quick-xml`.
+#[must_use]
+pub fn html_to_markdown(html: &str) -> String {
+    let mut reader = Reader::from_str(html);
+    reader.config_mut().check_end_names = false;
+    reader.config_mut().trim_text(false);
+
+    let mut md = HtmlMdState::new(html.len());
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(e)) => md.on_start(&e, false),
+            Ok(Event::Empty(e)) => md.on_start(&e, true),
+            Ok(Event::End(e)) => md.on_end(&e),
+            Ok(Event::Text(e)) => {
+                if let Ok(t) = e.decode() {
+                    md.push_text(&t);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if let Ok(t) = e.decode() {
+                    md.push_text(&t);
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if let Ok(name) = e.decode()
+                    && let Ok(ch) = decode_xml_entity(&name)
+                {
+                    md.push_text(&ch);
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    md.finish()
+}
+
+struct HtmlMdState {
+    out: String,
+    skip_depth: usize,
+    in_pre: bool,
+    in_code: bool,
+    list_stack: Vec<Option<usize>>,
+    link_href: Option<String>,
+    link_text_start: Option<usize>,
+}
+
+impl HtmlMdState {
+    fn new(cap: usize) -> Self {
+        Self {
+            out: String::with_capacity(cap),
+            skip_depth: 0,
+            in_pre: false,
+            in_code: false,
+            list_stack: Vec::new(),
+            link_href: None,
+            link_text_start: None,
+        }
+    }
+
+    fn on_start(&mut self, e: &BytesStart<'_>, is_empty: bool) {
+        let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+        if self.skip_depth > 0 {
+            if !is_empty && !is_html_void_tag(&name) {
+                self.skip_depth += 1;
+            }
+            return;
+        }
+        if name == "script" || name == "style" || (name == "a" && has_class_token(e, "anchor")) {
+            if !is_empty {
+                self.skip_depth = 1;
+            }
+            return;
+        }
+        self.handle_open_tag(&name, e);
+    }
+
+    fn handle_open_tag(&mut self, name: &str, e: &BytesStart<'_>) {
+        match name {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.ensure_blank_line();
+                let level = usize::from(name.as_bytes()[1] - b'0');
+                for _ in 0..level {
+                    self.out.push('#');
+                }
+                self.out.push(' ');
+            }
+            "p" => self.ensure_blank_line(),
+            "br" => self.out.push('\n'),
+            "hr" => {
+                self.ensure_blank_line();
+                self.out.push_str("---\n\n");
+            }
+            "strong" | "b" => self.out.push_str("**"),
+            "em" | "i" => self.out.push('*'),
+            "pre" => {
+                self.ensure_blank_line();
+                self.in_pre = true;
+                self.out.push_str("```\n");
+            }
+            "code" if !self.in_pre => {
+                self.in_code = true;
+                self.out.push('`');
+            }
+            _ => self.handle_block_or_link_tag(name, e),
+        }
+    }
+
+    fn handle_block_or_link_tag(&mut self, name: &str, e: &BytesStart<'_>) {
+        match name {
+            "ul" => {
+                self.ensure_newline();
+                self.list_stack.push(None);
+            }
+            "ol" => {
+                self.ensure_newline();
+                self.list_stack.push(Some(1));
+            }
+            "li" => self.push_list_item_prefix(),
+            "blockquote" => {
+                self.ensure_newline();
+                self.out.push_str("> ");
+            }
+            "input" => self.handle_input_tag(e),
+            "a" => {
+                self.link_href = attr_value(e, b"href");
+                self.link_text_start = Some(self.out.len());
+                self.out.push('[');
+            }
+            _ => {}
+        }
+    }
+
+    fn push_list_item_prefix(&mut self) {
+        self.ensure_newline();
+        match self.list_stack.last_mut() {
+            Some(Some(idx)) => {
+                let _ = write!(self.out, "{idx}. ");
+                *idx += 1;
+            }
+            _ => self.out.push_str("- "),
+        }
+    }
+
+    fn handle_input_tag(&mut self, e: &BytesStart<'_>) {
+        if has_attr_value(e, b"type", b"checkbox") {
+            if has_attr(e, b"checked") {
+                self.out.push_str("[x] ");
+            } else {
+                self.out.push_str("[ ] ");
+            }
+        }
+    }
+
+    fn on_end(&mut self, e: &quick_xml::events::BytesEnd<'_>) {
+        if self.skip_depth > 0 {
+            self.skip_depth -= 1;
+            return;
+        }
+        let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+        match name.as_str() {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "blockquote" => {
+                self.ensure_blank_line();
+            }
+            "strong" | "b" => self.out.push_str("**"),
+            "em" | "i" => self.out.push('*'),
+            "pre" => {
+                self.in_pre = false;
+                self.ensure_newline();
+                self.out.push_str("```\n\n");
+            }
+            "code" if self.in_code => {
+                self.in_code = false;
+                self.out.push('`');
+            }
+            "ul" | "ol" => {
+                self.list_stack.pop();
+                self.ensure_blank_line();
+            }
+            "li" => self.ensure_newline(),
+            "a" if self.link_text_start.take().is_some() => {
+                let href = self.link_href.take().unwrap_or_default();
+                self.out.push_str("](");
+                self.out.push_str(&href);
+                self.out.push(')');
+            }
+            _ => {}
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if self.skip_depth > 0 {
+            return;
+        }
+        self.out.push_str(text);
+    }
+
+    fn ensure_newline(&mut self) {
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+    }
+
+    fn ensure_blank_line(&mut self) {
+        if self.out.is_empty() {
+            return;
+        }
+        if !self.out.ends_with('\n') {
+            self.out.push_str("\n\n");
+        } else if !self.out.ends_with("\n\n") {
+            self.out.push('\n');
+        }
+    }
+
+    fn finish(self) -> String {
+        self.out.trim().to_owned()
+    }
+}
+
+fn is_html_void_tag(name: &str) -> bool {
+    matches!(name, "br" | "hr" | "img" | "input" | "meta" | "link")
+}
+
+fn has_attr(e: &BytesStart<'_>, key: &[u8]) -> bool {
+    e.attributes()
+        .flatten()
+        .any(|a| a.key.as_ref().eq_ignore_ascii_case(key))
+}
+
+fn has_attr_value(e: &BytesStart<'_>, key: &[u8], val: &[u8]) -> bool {
+    e.attributes().flatten().any(|a| {
+        a.key.as_ref().eq_ignore_ascii_case(key) && a.value.as_ref().eq_ignore_ascii_case(val)
+    })
+}
+
+fn has_class_token(e: &BytesStart<'_>, token: &str) -> bool {
+    attr_value(e, b"class").is_some_and(|v| v.split_whitespace().any(|c| c == token))
+}
+
+fn attr_value(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref().eq_ignore_ascii_case(key))
+        .and_then(|a| {
+            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .ok()
+                .map(std::borrow::Cow::into_owned)
+        })
+}
+
+fn decode_xml_entity(name: &str) -> Result<String, VnCoreError> {
+    match name {
+        "amp" => Ok("&".to_owned()),
+        "lt" => Ok("<".to_owned()),
+        "gt" => Ok(">".to_owned()),
+        "quot" => Ok("\"".to_owned()),
+        "apos" => Ok("'".to_owned()),
+        "nbsp" => Ok(" ".to_owned()),
+        _ if name.starts_with("#x") || name.starts_with("#X") => {
+            u32::from_str_radix(&name[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .ok_or_else(|| VnCoreError::Failure(format!("invalid hex entity &{name};")))
+        }
+        _ if name.starts_with('#') => name[1..]
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string())
+            .ok_or_else(|| VnCoreError::Failure(format!("invalid decimal entity &{name};"))),
+        _ => Err(VnCoreError::Failure(format!(
+            "prohibited or unknown XML entity &{name};"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn atom_parser_rejects_dtd_and_invalid_sizes() {
+        let dtd = br#"<!DOCTYPE feed [<!ENTITY x "y">]><feed></feed>"#;
+        assert!(parse_atom_feed(dtd).is_err());
+        assert!(parse_atom_feed(b"").is_err());
+    }
+
+    #[test]
+    fn html_to_markdown_strips_scripts_styles_anchors_and_maps_checkboxes() {
+        let html = r##"<h3><a class="anchor" href="#whats-new">#</a>What's New</h3><script>alert(1)</script><style>body{color:red}</style><ul><li><input type="checkbox" checked="checked" />Signed manifest check</li><li><input type="checkbox" />Pending item</li></ul><p>Line 1&amp;Line 2 "quoted" \ slash</p>"##;
+        let md = html_to_markdown(html);
+        assert!(md.contains("[x] Signed manifest check"));
+        assert!(md.contains("[ ] Pending item"));
+        assert!(!md.contains("alert(1)"));
+        assert!(!md.contains("color:red"));
+        assert!(md.contains("Line 1&Line 2 \"quoted\" \\ slash"));
+    }
+
+    fn miri_config() -> ProptestConfig {
+        #[cfg(miri)]
+        {
+            ProptestConfig {
+                cases: 8,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+        #[cfg(not(miri))]
+        {
+            ProptestConfig::default()
+        }
+    }
+
+    proptest! {
+        #![proptest_config(miri_config())]
+
+        #[test]
+        fn parse_atom_and_html_never_panic_on_arbitrary_utf8(s in "\\PC{0,128}") {
+            let _ = parse_atom_feed(s.as_bytes());
+            let _ = html_to_markdown(&s);
+        }
+    }
+}
