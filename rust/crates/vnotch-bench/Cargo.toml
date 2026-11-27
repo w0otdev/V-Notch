@@ -9,7 +9,7 @@ authors.workspace = true
 
 [dev-dependencies]
 vnotch-core = { path = "../vnotch-core" }
-vnotch-ffi = { path = "../vnotch-ffi", default-features = false }
+vnotch-ffi = { path = "../vnotch-ffi" }
 criterion.workspace = true
 
 [[bench]]

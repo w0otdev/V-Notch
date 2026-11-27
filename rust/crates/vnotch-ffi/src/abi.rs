@@ -244,14 +244,21 @@ where
     }
 }
 
+#[cfg(feature = "ffi-exports")]
 const ABI_INFO_SIZE: u32 = 24;
+#[cfg(feature = "ffi-exports")]
 const ABI_CAPABILITIES_SIZE: u32 = 24;
+#[cfg(feature = "ffi-exports")]
 const ABI_MAJOR: u32 = 2;
+#[cfg(feature = "ffi-exports")]
 const ABI_MINOR: u32 = 2;
 const ABI_POINTER_SIZE: u32 = 8;
 const _: () = assert!(size_of::<usize>() == ABI_POINTER_SIZE as usize);
+#[cfg(feature = "ffi-exports")]
 const REGISTRY_HANDLE_VERSION: u32 = 1;
+#[cfg(feature = "ffi-exports")]
 const STATUS_VERSION: u32 = 1;
+#[cfg(feature = "ffi-exports")]
 const BACKEND_ID_RUST: u32 = 2;
 
 /// Queries the ABI version descriptor (`vn_abi_query`).

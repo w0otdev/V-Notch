@@ -1076,22 +1076,59 @@ const fn is_u16_ascii_ws(c: u16) -> bool {
 }
 
 #[inline]
-const fn is_u16_key_or_quote(c: u16) -> bool {
+const fn is_u16_continuation_before_ws(c: u16) -> bool {
     matches!(
         c,
-        0x41..=0x5A | 0x61..=0x7A | 0x30..=0x39 | 0x5F | 0x2D | 0x2E | 0x22 | 0x27
+        0x41..=0x5A
+            | 0x61..=0x7A
+            | 0x30..=0x39
+            | 0x5F
+            | 0x2D
+            | 0x2E
+            | 0x22
+            | 0x27
+            | 0x3A
+            | 0x3D
     )
+}
+
+#[inline]
+fn is_escaped_u16_quote(slice: &[u16], index: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut pos = index;
+    while pos > 0 && slice[pos - 1] == 0x5C {
+        pos -= 1;
+        backslashes += 1;
+    }
+    (backslashes & 1) != 0
+}
+
+#[inline]
+fn update_u16_quote_state(slice: &[u16], idx: usize, active_quote: &mut Option<u16>) {
+    let c = slice[idx];
+    if !matches!(c, 0x22 | 0x27) || is_escaped_u16_quote(slice, idx) {
+        return;
+    }
+    match *active_quote {
+        Some(q) if q == c => *active_quote = None,
+        None => *active_quote = Some(c),
+        Some(_) => {}
+    }
+}
+
+#[inline]
+fn next_non_ws_u16(u16_in: &[u16], split: usize) -> Option<u16> {
+    u16_in[split..]
+        .iter()
+        .copied()
+        .find(|&c| !is_u16_ascii_ws(c))
 }
 
 fn is_safe_split_boundary(u16_in: &[u16], pos: usize, split: usize) -> bool {
     if split <= pos || split >= u16_in.len() {
         return false;
     }
-    let next_non_ws = u16_in[split..]
-        .iter()
-        .copied()
-        .find(|&c| !is_u16_ascii_ws(c));
-    if matches!(next_non_ws, Some(0x3D | 0x3A)) {
+    if matches!(next_non_ws_u16(u16_in, split), Some(0x3D | 0x3A)) {
         return false;
     }
     let prev_non_ws = u16_in[pos..split]
@@ -1099,18 +1136,31 @@ fn is_safe_split_boundary(u16_in: &[u16], pos: usize, split: usize) -> bool {
         .rev()
         .copied()
         .find(|&c| !is_u16_ascii_ws(c));
-    !prev_non_ws.is_some_and(is_u16_key_or_quote)
+    !prev_non_ws.is_some_and(is_u16_continuation_before_ws)
 }
 
 fn find_safe_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
-    let mut idx = win_limit;
-    while idx > pos + 64 {
-        idx -= 1;
-        if is_u16_ascii_ws(u16_in[idx]) && is_safe_split_boundary(u16_in, pos, idx + 1) {
-            return Some(idx + 1);
+    let mut active_quote: Option<u16> = None;
+    let mut prev_non_ws: Option<u16> = None;
+    let mut best_split: Option<usize> = None;
+    let window = &u16_in[pos..win_limit];
+    for (rel, &c) in window.iter().enumerate() {
+        update_u16_quote_state(window, rel, &mut active_quote);
+        if is_u16_ascii_ws(c) {
+            let split = pos + rel + 1;
+            if active_quote.is_none()
+                && split > pos + 64
+                && split < u16_in.len()
+                && !prev_non_ws.is_some_and(is_u16_continuation_before_ws)
+                && !matches!(next_non_ws_u16(u16_in, split), Some(0x3D | 0x3A))
+            {
+                best_split = Some(split);
+            }
+        } else {
+            prev_non_ws = Some(c);
         }
     }
-    None
+    best_split
 }
 
 fn try_scrub_u16_windowed(sink: &mut U16ScrubSink<'_>) -> bool {
@@ -1177,7 +1227,11 @@ fn copy_u16_raw(src: &[u16], dst: Option<&mut [u16]>, start: usize) {
 
 #[inline]
 const fn is_u16_trigger_or_nonascii(c: u16) -> bool {
-    c >= 0x80 || matches!(c, 0x3D | 0x3A | 0x2E | 0x2D | 0x5F | 0x49 | 0x42 | 0x62)
+    c >= 0x80
+        || matches!(
+            c,
+            0x3D | 0x3A | 0x2E | 0x2D | 0x5F | 0x49 | 0x42 | 0x62 | 0x22 | 0x27
+        )
 }
 
 fn find_u16_trigger_or_nonascii(slice: &[u16]) -> Option<usize> {
@@ -1218,6 +1272,8 @@ unsafe fn find_u16_trigger_avx2(slice: &[u16]) -> Option<usize> {
     let k_under = _mm256_set1_epi16(i16::from(b'_'));
     let k_i = _mm256_set1_epi16(i16::from(b'I'));
     let k_b_lower = _mm256_set1_epi16(i16::from(b'b'));
+    let k_quote = _mm256_set1_epi16(i16::from(b'"'));
+    let k_apos = _mm256_set1_epi16(i16::from(b'\''));
     let k_case_bit = _mm256_set1_epi16(0x20);
     let mut i = 0usize;
     while i + 16 <= slice.len() {
@@ -1232,7 +1288,11 @@ unsafe fn find_u16_trigger_avx2(slice: &[u16]) -> Option<usize> {
             _mm256_or_si256(_mm256_cmpeq_epi16(v, k_under), _mm256_cmpeq_epi16(v, k_i)),
             _mm256_cmpeq_epi16(_mm256_or_si256(v, k_case_bit), k_b_lower),
         );
-        let any = _mm256_or_si256(hit, hit2);
+        let hit3 = _mm256_or_si256(
+            _mm256_cmpeq_epi16(v, k_quote),
+            _mm256_cmpeq_epi16(v, k_apos),
+        );
+        let any = _mm256_or_si256(_mm256_or_si256(hit, hit2), hit3);
         let mask = _mm256_movemask_epi8(any);
         if non || mask != 0 {
             return slice[i..]
@@ -2291,6 +2351,28 @@ mod tests {
         }
     }
 
+    fn assert_utf16_scrub_matches_core(raw: &str) {
+        let expected = vnotch_core::security::scrubber::scrub(raw);
+        let u16_in: Vec<u16> = raw.encode_utf16().collect();
+        let mut u16_out = vec![0u16; u16_in.len() + 64];
+        let (mut out_len, mut changed) = (0i32, 0u8);
+        let rc = vn_sensitive_data_scrub(
+            u16_in.as_ptr(),
+            i32::try_from(u16_in.len()).unwrap(),
+            u16_out.as_mut_ptr(),
+            i32::try_from(u16_out.len()).unwrap(),
+            &raw mut out_len,
+            &raw mut changed,
+        );
+        assert_eq!(
+            (rc, changed),
+            (VnStatus::Ok as i32, 1),
+            "failed for {raw:.32}"
+        );
+        let got = String::from_utf16_lossy(&u16_out[..usize::try_from(out_len).unwrap()]);
+        assert_eq!(got, expected.as_ref());
+    }
+
     #[test]
     fn ffi_scrub_utf16_multiline_key_delimiter_at_large_input() {
         let pad = "x".repeat(if cfg!(miri) { 4_096 } else { 262_144 });
@@ -2302,25 +2384,39 @@ mod tests {
             format!("{boundary_pad} password\n=secret\n{pad}"),
             format!("{boundary_pad} \"password\"\n: \"secret\"\n{pad}"),
         ] {
-            let expected = vnotch_core::security::scrubber::scrub(&raw);
-            let u16_in: Vec<u16> = raw.encode_utf16().collect();
-            let mut u16_out = vec![0u16; u16_in.len() + 64];
-            let (mut out_len, mut changed) = (0i32, 0u8);
-            let rc = vn_sensitive_data_scrub(
-                u16_in.as_ptr(),
-                i32::try_from(u16_in.len()).unwrap(),
-                u16_out.as_mut_ptr(),
-                i32::try_from(u16_out.len()).unwrap(),
-                &raw mut out_len,
-                &raw mut changed,
-            );
-            assert_eq!(
-                (rc, changed),
-                (VnStatus::Ok as i32, 1),
-                "failed for {raw:.32}"
-            );
-            let got = String::from_utf16_lossy(&u16_out[..usize::try_from(out_len).unwrap()]);
-            assert_eq!(got, expected.as_ref());
+            assert_utf16_scrub_matches_core(&raw);
+        }
+    }
+
+    #[test]
+    fn ffi_scrub_utf16_auth_after_delim_and_quoted_punct_across_windows() {
+        let large_pad = "x; ".repeat(U16_WINDOWED_THRESHOLD / 3 + 32);
+        let auth_prefix_target = U16_WINDOW_LEN - 15;
+        let auth_prefix = format!(
+            "{}; Authorization: ",
+            "x; ".repeat((auth_prefix_target - 18) / 3)
+        );
+        let proxy_prefix_target = U16_WINDOW_LEN - 21;
+        let proxy_prefix = format!(
+            "{}; Proxy-Authorization= ",
+            "x; ".repeat((proxy_prefix_target - 24) / 3)
+        );
+        let quote_sparse = format!(
+            "\"my! \n{}password\": \"secret\"\n{large_pad}",
+            "x".repeat(U16_SPARSE_PROBE + 512)
+        );
+        let quote_window_pad = "x; ".repeat((U16_WINDOW_LEN - 48) / 3);
+        let quote_dense = format!(
+            "{quote_window_pad}; \"my! \n! \n{}password\": \"secret\"; {large_pad}",
+            "x! ".repeat(24)
+        );
+        for raw in [
+            format!("{auth_prefix}Basic YWRtaW4=; {large_pad}"),
+            format!("{proxy_prefix}Basic YWRtaW4=; {large_pad}"),
+            quote_sparse,
+            quote_dense,
+        ] {
+            assert_utf16_scrub_matches_core(&raw);
         }
     }
 }
