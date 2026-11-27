@@ -247,8 +247,22 @@ pub fn normalize_for_loose_match(value: &str) -> String {
         return String::new();
     }
     let mut out = String::with_capacity(value.len());
-    let mut last_was_space = false;
+    normalize_for_loose_match_into(value, &mut out);
+    out
+}
 
+pub(crate) fn normalize_for_loose_match_into(value: &str, out: &mut String) {
+    out.clear();
+    if value.is_ascii() {
+        out.reserve(value.len());
+        normalize_loose_ascii_into(value, out);
+        return;
+    }
+    if value.trim().is_empty() {
+        return;
+    }
+    out.reserve(value.len());
+    let mut last_was_space = false;
     for ch in value.nfd() {
         if is_non_spacing_mark(ch) {
             continue;
@@ -272,7 +286,23 @@ pub fn normalize_for_loose_match(value: &str) -> String {
     if out.ends_with(' ') {
         out.pop();
     }
-    out
+}
+
+#[inline]
+fn normalize_loose_ascii_into(value: &str, out: &mut String) {
+    let mut last_was_space = false;
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(char::from(b.to_ascii_lowercase()));
+            last_was_space = false;
+        } else if !last_was_space {
+            out.push(' ');
+            last_was_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
 }
 
 /// Normalizes track or artist text for NetEase/QQ/Kugou lyrics matching (`vn_lyrics_normalize_for_matching`).
@@ -349,8 +379,19 @@ fn is_spotify_id(s: &str) -> bool {
 }
 
 /// Extracts a 22-character Spotify track ID from a URI, URL, or bare ID (`vn_spotify_extract_track_id`).
+#[inline]
 #[must_use]
 pub fn spotify_extract_track_id(val: &str) -> Option<&str> {
+    if val.len() == 22 && is_spotify_id(val) {
+        return Some(val);
+    }
+    if let Some(rem) = val.strip_prefix("spotify:track:") {
+        let end = rem.find(['?', '/', '&']).unwrap_or(rem.len());
+        let cand = &rem[..end];
+        if is_spotify_id(cand) {
+            return Some(cand);
+        }
+    }
     if val.trim().is_empty() {
         return None;
     }
@@ -411,6 +452,7 @@ pub fn contains_whole_phrase(text: &str, phrase: &str) -> bool {
 }
 
 /// Computes normalized candidate score (`exact` / `contains` / `0`) (`vn_spotify_match_normalized_score`).
+#[inline]
 #[must_use]
 pub fn spotify_match_normalized_score(cand: &str, exp: &str, exact: i32, contains: i32) -> i32 {
     if cand.is_empty() || exp.is_empty() {
