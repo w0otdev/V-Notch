@@ -187,17 +187,22 @@ impl LocaleService {
     /// Looks up `key` in the active language, falling back to `"en"`, then `key` itself.
     #[must_use]
     pub fn get(&self, key: &str) -> String {
-        let catalog = Arc::clone(&self.state.read().catalog);
+        self.get_with(key, str::to_owned)
+    }
+
+    /// Borrows the resolved localization string under a brief shared read lock without cloning.
+    pub fn get_with<R>(&self, key: &str, f: impl FnOnce(&str) -> R) -> R {
+        let guard = self.state.read();
+        let catalog = &guard.catalog;
         if let Some(active) = &catalog.active
             && let Some(val) = active.get(key)
         {
-            return val.clone();
+            return f(val);
         }
-        catalog
-            .fallback
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_owned())
+        if let Some(val) = catalog.fallback.get(key) {
+            return f(val);
+        }
+        f(key)
     }
 
     /// Returns available languages in preferred display order followed by community locales.

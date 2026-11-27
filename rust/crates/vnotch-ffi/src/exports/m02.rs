@@ -720,9 +720,10 @@ pub extern "system" fn vn_locale_get(
         let req = unsafe { read_req(req)? };
         // SAFETY: Key slice validated inside `read_utf8`.
         let key = unsafe { read_utf8(req.in_ptr, req.in_len)? };
-        let value = service.get(key);
-        // SAFETY: Output buffer validated inside `write_bytes_out`.
-        unsafe { write_bytes_out(value.as_bytes(), req.out_buf, req.out_cap, out_len) }
+        service.get_with(key, |value| {
+            // SAFETY: Output buffer validated inside `write_bytes_out`.
+            unsafe { write_bytes_out(value.as_bytes(), req.out_buf, req.out_cap, out_len) }
+        })
     })
 }
 

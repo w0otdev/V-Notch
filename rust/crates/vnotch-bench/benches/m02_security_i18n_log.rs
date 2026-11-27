@@ -66,7 +66,7 @@ fn bench_i18n_and_log(c: &mut Criterion) {
     let locales = LocaleService::new(&[]);
     let _ = locales.set_language("vi");
     c.bench_function("m02_locale_lookup_get", |b| {
-        b.iter(|| black_box(locales.get(black_box("common.close"))));
+        b.iter(|| locales.get_with(black_box("common.close"), |s| black_box(s.len())));
     });
 
     let payload_64mib = vec![0x5Au8; 64 * 1024 * 1024];
