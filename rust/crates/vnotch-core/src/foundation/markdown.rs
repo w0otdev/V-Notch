@@ -1127,6 +1127,131 @@ fn utf16_offset_to_utf8_byte(s: &str, target_u16: usize) -> usize {
     s.len()
 }
 
+struct IrStreamEncoder<'a> {
+    out: Vec<u8>,
+    op_count: usize,
+    pending_slice: Option<&'a str>,
+    pending_owned: String,
+    has_owned_text: bool,
+}
+
+impl<'a> IrStreamEncoder<'a> {
+    fn with_capacity(bytes_cap: usize) -> Self {
+        let mut out = Vec::with_capacity(bytes_cap + 64);
+        out.resize(5, 0);
+        Self {
+            out,
+            op_count: 0,
+            pending_slice: None,
+            pending_owned: String::new(),
+            has_owned_text: false,
+        }
+    }
+
+    #[inline]
+    fn push_text(&mut self, text: &str) {
+        if self.has_owned_text {
+            self.pending_owned.push_str(text);
+            return;
+        }
+        self.pending_owned.clear();
+        if let Some(prev) = self.pending_slice.take() {
+            self.pending_owned.reserve(prev.len() + text.len());
+            self.pending_owned.push_str(prev);
+        }
+        self.pending_owned.push_str(text);
+        self.has_owned_text = true;
+    }
+
+    #[inline]
+    fn push_borrowed_text(&mut self, text: &'a str) {
+        if self.has_owned_text {
+            self.pending_owned.push_str(text);
+        } else if let Some(prev) = self.pending_slice.take() {
+            self.pending_owned.clear();
+            self.pending_owned.reserve(prev.len() + text.len());
+            self.pending_owned.push_str(prev);
+            self.pending_owned.push_str(text);
+            self.has_owned_text = true;
+        } else {
+            self.pending_slice = Some(text);
+        }
+    }
+
+    #[inline]
+    fn flush_text(&mut self) {
+        if self.has_owned_text {
+            self.has_owned_text = false;
+            self.out.push(28);
+            push_postcard_str(&mut self.out, &self.pending_owned);
+            self.op_count += 1;
+        } else if let Some(s) = self.pending_slice.take() {
+            self.out.push(28);
+            push_postcard_str(&mut self.out, s);
+            self.op_count += 1;
+        }
+    }
+
+    #[inline]
+    fn emit_unit(&mut self, tag: u8) {
+        self.flush_text();
+        self.out.push(tag);
+        self.op_count += 1;
+    }
+
+    #[inline]
+    fn emit_str_op(&mut self, tag: u8, s: &str) {
+        self.flush_text();
+        self.out.push(tag);
+        push_postcard_str(&mut self.out, s);
+        self.op_count += 1;
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.flush_text();
+        let mut hdr = [0u8; 10];
+        let hlen = encode_varint_u64(u64::try_from(self.op_count).unwrap_or(u64::MAX), &mut hdr);
+        if hlen <= 5 {
+            self.out[..hlen].copy_from_slice(&hdr[..hlen]);
+            let tail_len = self.out.len() - 5;
+            self.out.copy_within(5.., hlen);
+            self.out.truncate(hlen + tail_len);
+            self.out
+        } else {
+            let mut full = Vec::with_capacity(hlen + self.out.len() - 5);
+            full.extend_from_slice(&hdr[..hlen]);
+            full.extend_from_slice(&self.out[5..]);
+            full
+        }
+    }
+}
+
+#[inline]
+fn push_varint_u64(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push(u8::try_from((n & 0x7F) | 0x80).unwrap_or(0));
+        n >>= 7;
+    }
+    out.push(u8::try_from(n).unwrap_or(0));
+}
+
+#[inline]
+fn push_postcard_str(out: &mut Vec<u8>, s: &str) {
+    push_varint_u64(out, u64::try_from(s.len()).unwrap_or(u64::MAX));
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn encode_varint_u64(mut n: u64, dst: &mut [u8; 10]) -> usize {
+    let mut len = 0usize;
+    while n >= 0x80 {
+        dst[len] = u8::try_from((n & 0x7F) | 0x80).unwrap_or(0);
+        n >>= 7;
+        len += 1;
+    }
+    dst[len] = u8::try_from(n).unwrap_or(0);
+    len + 1
+}
+
 /// Parses `markdown` with `pulldown-cmark` and serializes flat IR opcodes via `postcard`.
 ///
 /// # Errors
@@ -1141,105 +1266,133 @@ pub fn markdown_build_ir(markdown: &str, opts: MarkdownOptions) -> Result<Vec<u8
         &balanced,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
     );
-    let mut ir_ops = Vec::with_capacity(32);
+    let mut enc = IrStreamEncoder::with_capacity(balanced.len());
     for event in parser {
-        push_event_op(event, opts, &mut ir_ops);
+        emit_event_op(event, opts, &mut enc);
     }
-    postcard::to_allocvec(&ir_ops).map_err(|e| VnCoreError::Failure(e.to_string()))
-}
-
-fn push_event_op(event: Event<'_>, opts: MarkdownOptions, ir_ops: &mut Vec<MarkdownIrOp>) {
-    match event {
-        Event::Start(tag) => ir_ops.push(map_start_tag(tag, opts)),
-        Event::End(tag) => ir_ops.push(map_end_tag(tag)),
-        Event::Text(text) => push_coalesced_text(ir_ops, &text),
-        Event::Code(code) => ir_ops.push(MarkdownIrOp::CodeInline(code.into_string())),
-        Event::SoftBreak => {
-            if opts.soft_break_as_space {
-                push_coalesced_text(ir_ops, " ");
-            } else {
-                ir_ops.push(MarkdownIrOp::SoftBreak);
-            }
-        }
-        Event::HardBreak => ir_ops.push(MarkdownIrOp::HardBreak),
-        Event::Rule => ir_ops.push(MarkdownIrOp::Rule),
-        Event::TaskListMarker(checked) => ir_ops.push(MarkdownIrOp::TaskCheck(checked)),
-        Event::Html(html) | Event::InlineHtml(html) => push_coalesced_text(ir_ops, &html),
-        Event::InlineMath(m) | Event::DisplayMath(m) => {
-            ir_ops.push(MarkdownIrOp::CodeInline(m.into_string()));
-        }
-        Event::FootnoteReference(label) => push_coalesced_text(ir_ops, &label),
-    }
+    Ok(enc.finish())
 }
 
 #[inline]
-fn push_coalesced_text(ir_ops: &mut Vec<MarkdownIrOp>, text: &str) {
-    if let Some(MarkdownIrOp::Text(prev)) = ir_ops.last_mut() {
-        prev.push_str(text);
-    } else {
-        ir_ops.push(MarkdownIrOp::Text(text.to_owned()));
+fn emit_event_op<'a>(event: Event<'a>, opts: MarkdownOptions, enc: &mut IrStreamEncoder<'a>) {
+    match event {
+        Event::Start(tag) => emit_start_tag(tag, opts, enc),
+        Event::End(tag) => enc.emit_unit(end_tag_code(tag)),
+        Event::Text(pulldown_cmark::CowStr::Borrowed(s))
+        | Event::Html(pulldown_cmark::CowStr::Borrowed(s))
+        | Event::InlineHtml(pulldown_cmark::CowStr::Borrowed(s))
+        | Event::FootnoteReference(pulldown_cmark::CowStr::Borrowed(s)) => {
+            enc.push_borrowed_text(s);
+        }
+        Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) | Event::FootnoteReference(s) => {
+            enc.push_text(&s);
+        }
+        Event::Code(code) | Event::InlineMath(code) | Event::DisplayMath(code) => {
+            enc.emit_str_op(29, &code);
+        }
+        Event::SoftBreak => {
+            if opts.soft_break_as_space {
+                enc.push_borrowed_text(" ");
+            } else {
+                enc.emit_unit(30);
+            }
+        }
+        Event::HardBreak => enc.emit_unit(31),
+        Event::Rule => enc.emit_unit(32),
+        Event::TaskListMarker(checked) => {
+            enc.flush_text();
+            enc.out.push(33);
+            enc.out.push(u8::from(checked));
+            enc.op_count += 1;
+        }
     }
 }
 
-fn map_start_tag(tag: Tag<'_>, opts: MarkdownOptions) -> MarkdownIrOp {
+fn emit_start_tag(tag: Tag<'_>, opts: MarkdownOptions, enc: &mut IrStreamEncoder<'_>) {
     match tag {
-        Tag::Heading { level, .. } => MarkdownIrOp::StartHeading {
-            level: heading_level_num(level),
-        },
-        Tag::BlockQuote(_) => MarkdownIrOp::StartBlockQuote,
-        Tag::CodeBlock(kind) => map_code_block_start(kind),
-        Tag::List(start) => MarkdownIrOp::StartList {
-            ordered: start.is_some(),
-            start: start.unwrap_or(0),
-        },
-        Tag::Item => MarkdownIrOp::StartItem,
-        Tag::Table(aligns) => MarkdownIrOp::StartTable {
-            alignments: aligns.into_iter().map(alignment_code).collect(),
-        },
-        Tag::TableHead => MarkdownIrOp::StartTableHead,
-        Tag::TableRow => MarkdownIrOp::StartTableRow,
-        Tag::TableCell => MarkdownIrOp::StartTableCell,
-        Tag::Emphasis => MarkdownIrOp::StartEmphasis,
-        Tag::Strong => MarkdownIrOp::StartStrong,
-        Tag::Strikethrough => MarkdownIrOp::StartStrikethrough,
+        Tag::Heading { level, .. } => {
+            enc.flush_text();
+            enc.out.push(2);
+            enc.out.push(heading_level_num(level));
+            enc.op_count += 1;
+        }
+        Tag::BlockQuote(_) => enc.emit_unit(4),
+        Tag::CodeBlock(kind) => {
+            let info = match &kind {
+                CodeBlockKind::Indented => "",
+                CodeBlockKind::Fenced(s) => s,
+            };
+            enc.emit_str_op(6, info);
+        }
+        Tag::List(start) => {
+            enc.flush_text();
+            enc.out.push(8);
+            enc.out.push(u8::from(start.is_some()));
+            push_varint_u64(&mut enc.out, start.unwrap_or(0));
+            enc.op_count += 1;
+        }
+        Tag::Item => enc.emit_unit(10),
+        Tag::Table(aligns) => emit_table_tag(&aligns, enc),
+        Tag::TableHead => enc.emit_unit(14),
+        Tag::TableRow => enc.emit_unit(16),
+        Tag::TableCell => enc.emit_unit(18),
+        Tag::Emphasis => enc.emit_unit(20),
+        Tag::Strong => enc.emit_unit(22),
+        Tag::Strikethrough => enc.emit_unit(24),
         Tag::Link {
             dest_url, title, ..
-        } => MarkdownIrOp::StartLink {
-            url: if opts.https_only_links && !is_https_url(&dest_url) {
-                String::new()
-            } else {
-                dest_url.into_string()
-            },
-            title: title.into_string(),
-        },
-        _ => MarkdownIrOp::StartParagraph,
+        } => emit_link_tag(&dest_url, &title, opts, enc),
+        _ => enc.emit_unit(0),
     }
 }
 
-fn map_code_block_start(kind: CodeBlockKind<'_>) -> MarkdownIrOp {
-    let info = match kind {
-        CodeBlockKind::Indented => String::new(),
-        CodeBlockKind::Fenced(s) => s.into_string(),
-    };
-    MarkdownIrOp::StartCodeBlock { info }
+fn emit_table_tag(aligns: &[Alignment], enc: &mut IrStreamEncoder<'_>) {
+    enc.flush_text();
+    enc.out.push(12);
+    push_varint_u64(
+        &mut enc.out,
+        u64::try_from(aligns.len()).unwrap_or(u64::MAX),
+    );
+    for &a in aligns {
+        enc.out.push(alignment_code(a));
+    }
+    enc.op_count += 1;
 }
 
-const fn map_end_tag(tag: TagEnd) -> MarkdownIrOp {
+fn emit_link_tag(
+    dest_url: &str,
+    title: &str,
+    opts: MarkdownOptions,
+    enc: &mut IrStreamEncoder<'_>,
+) {
+    let url = if opts.https_only_links && !is_https_url(dest_url) {
+        ""
+    } else {
+        dest_url
+    };
+    enc.flush_text();
+    enc.out.push(26);
+    push_postcard_str(&mut enc.out, url);
+    push_postcard_str(&mut enc.out, title);
+    enc.op_count += 1;
+}
+
+const fn end_tag_code(tag: TagEnd) -> u8 {
     match tag {
-        TagEnd::Heading(_) => MarkdownIrOp::EndHeading,
-        TagEnd::BlockQuote(_) => MarkdownIrOp::EndBlockQuote,
-        TagEnd::CodeBlock => MarkdownIrOp::EndCodeBlock,
-        TagEnd::List(_) => MarkdownIrOp::EndList,
-        TagEnd::Item => MarkdownIrOp::EndItem,
-        TagEnd::Table => MarkdownIrOp::EndTable,
-        TagEnd::TableHead => MarkdownIrOp::EndTableHead,
-        TagEnd::TableRow => MarkdownIrOp::EndTableRow,
-        TagEnd::TableCell => MarkdownIrOp::EndTableCell,
-        TagEnd::Emphasis => MarkdownIrOp::EndEmphasis,
-        TagEnd::Strong => MarkdownIrOp::EndStrong,
-        TagEnd::Strikethrough => MarkdownIrOp::EndStrikethrough,
-        TagEnd::Link => MarkdownIrOp::EndLink,
-        _ => MarkdownIrOp::EndParagraph,
+        TagEnd::Heading(_) => 3,
+        TagEnd::BlockQuote(_) => 5,
+        TagEnd::CodeBlock => 7,
+        TagEnd::List(_) => 9,
+        TagEnd::Item => 11,
+        TagEnd::Table => 13,
+        TagEnd::TableHead => 15,
+        TagEnd::TableRow => 17,
+        TagEnd::TableCell => 19,
+        TagEnd::Emphasis => 21,
+        TagEnd::Strong => 23,
+        TagEnd::Strikethrough => 25,
+        TagEnd::Link => 27,
+        _ => 1,
     }
 }
 
@@ -1421,6 +1574,32 @@ mod tests {
         assert!(step.revealed_bytes > 0);
         assert!(step.commit_bytes > 0);
         assert_ne!(step.postcard_ir, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn direct_wire_encoder_matches_postcard_roundtrip_across_all_constructs() {
+        let md = concat!(
+            "# Heading\n\n",
+            "> Quote *em* ~~strike~~ `code`\n\n",
+            "1. [x] First [ok](https://example.com \"t\")\n",
+            "2. [ ] Second [bad](http://insecure.example)\n\n",
+            "- bullet  \nhard\nsoft\n\n",
+            "| A | B | C | D |\n| --- | :--- | :---: | ---: |\n| 1 | 2 | 3 | 4 |\n\n",
+            "```rust\nlet x = 1;\n```\n\n---\n",
+        );
+        for opts in [
+            MarkdownOptions::default(),
+            MarkdownOptions {
+                https_only_links: true,
+                soft_break_as_space: true,
+                stream_close_spans: true,
+            },
+        ] {
+            let bytes = markdown_build_ir(md, opts).unwrap();
+            let decoded: Vec<MarkdownIrOp> = postcard::from_bytes(&bytes).unwrap();
+            let reencoded = postcard::to_allocvec(&decoded).unwrap();
+            assert_eq!(bytes, reencoded);
+        }
     }
 
     proptest! {
