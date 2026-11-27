@@ -850,6 +850,8 @@ fn advance_plain_inline<T: MdUnit>(
         return skip_link_destination(line, i + 2);
     }
     if (ch == u16::from(b'h') || ch == u16::from(b'H'))
+        && i + 7 <= line.len()
+        && (line[i + 1].to_u16() | 0x20) == u16::from(b't')
         && (i == scan_start || !line[i - 1].is_word_char())
         && let Some(scheme_len) = starts_with_http_scheme(line, i)
     {
@@ -1127,69 +1129,59 @@ fn utf16_offset_to_utf8_byte(s: &str, target_u16: usize) -> usize {
     s.len()
 }
 
-struct IrStreamEncoder<'a> {
+struct IrStreamEncoder {
     out: Vec<u8>,
     op_count: usize,
-    pending_slice: Option<&'a str>,
-    pending_owned: String,
-    has_owned_text: bool,
+    text_hdr_pos: Option<usize>,
 }
 
-impl<'a> IrStreamEncoder<'a> {
+impl IrStreamEncoder {
     fn with_capacity(bytes_cap: usize) -> Self {
         let mut out = Vec::with_capacity(bytes_cap + 64);
         out.resize(5, 0);
         Self {
             out,
             op_count: 0,
-            pending_slice: None,
-            pending_owned: String::new(),
-            has_owned_text: false,
+            text_hdr_pos: None,
         }
     }
 
     #[inline]
     fn push_text(&mut self, text: &str) {
-        if self.has_owned_text {
-            self.pending_owned.push_str(text);
+        if text.is_empty() {
             return;
         }
-        self.pending_owned.clear();
-        if let Some(prev) = self.pending_slice.take() {
-            self.pending_owned.reserve(prev.len() + text.len());
-            self.pending_owned.push_str(prev);
+        if self.text_hdr_pos.is_none() {
+            self.out.push(28);
+            self.text_hdr_pos = Some(self.out.len());
+            self.out.push(0);
         }
-        self.pending_owned.push_str(text);
-        self.has_owned_text = true;
+        self.out.extend_from_slice(text.as_bytes());
     }
 
     #[inline]
-    fn push_borrowed_text(&mut self, text: &'a str) {
-        if self.has_owned_text {
-            self.pending_owned.push_str(text);
-        } else if let Some(prev) = self.pending_slice.take() {
-            self.pending_owned.clear();
-            self.pending_owned.reserve(prev.len() + text.len());
-            self.pending_owned.push_str(prev);
-            self.pending_owned.push_str(text);
-            self.has_owned_text = true;
-        } else {
-            self.pending_slice = Some(text);
-        }
+    fn push_borrowed_text(&mut self, text: &str) {
+        self.push_text(text);
     }
 
     #[inline]
     fn flush_text(&mut self) {
-        if self.has_owned_text {
-            self.has_owned_text = false;
-            self.out.push(28);
-            push_postcard_str(&mut self.out, &self.pending_owned);
-            self.op_count += 1;
-        } else if let Some(s) = self.pending_slice.take() {
-            self.out.push(28);
-            push_postcard_str(&mut self.out, s);
-            self.op_count += 1;
+        let Some(len_pos) = self.text_hdr_pos.take() else {
+            return;
+        };
+        let text_len = self.out.len() - (len_pos + 1);
+        if text_len < 0x80 {
+            self.out[len_pos] = u8::try_from(text_len).unwrap_or(0);
+        } else {
+            let mut hdr = [0u8; 10];
+            let hlen = encode_varint_u64(u64::try_from(text_len).unwrap_or(u64::MAX), &mut hdr);
+            let extra = hlen - 1;
+            let old_len = self.out.len();
+            self.out.resize(old_len + extra, 0);
+            self.out.copy_within(len_pos + 1..old_len, len_pos + hlen);
+            self.out[len_pos..len_pos + hlen].copy_from_slice(&hdr[..hlen]);
         }
+        self.op_count += 1;
     }
 
     #[inline]
@@ -1212,10 +1204,10 @@ impl<'a> IrStreamEncoder<'a> {
         let mut hdr = [0u8; 10];
         let hlen = encode_varint_u64(u64::try_from(self.op_count).unwrap_or(u64::MAX), &mut hdr);
         if hlen <= 5 {
-            self.out[..hlen].copy_from_slice(&hdr[..hlen]);
-            let tail_len = self.out.len() - 5;
+            let shift = 5 - hlen;
             self.out.copy_within(5.., hlen);
-            self.out.truncate(hlen + tail_len);
+            self.out[..hlen].copy_from_slice(&hdr[..hlen]);
+            self.out.truncate(self.out.len() - shift);
             self.out
         } else {
             let mut full = Vec::with_capacity(hlen + self.out.len() - 5);
@@ -1252,6 +1244,27 @@ fn encode_varint_u64(mut n: u64, dst: &mut [u8; 10]) -> usize {
     len + 1
 }
 
+fn scan_pulldown_options(bytes: &[u8]) -> Options {
+    let mut mask = 0u8;
+    for &b in bytes {
+        mask |= u8::from(b == b'|') | (u8::from(b == b'~') << 1) | (u8::from(b == b'[') << 2);
+        if mask == 0b111 {
+            break;
+        }
+    }
+    let mut opts = Options::empty();
+    if (mask & 1) != 0 {
+        opts |= Options::ENABLE_TABLES;
+    }
+    if (mask & 2) != 0 {
+        opts |= Options::ENABLE_STRIKETHROUGH;
+    }
+    if (mask & 4) != 0 {
+        opts |= Options::ENABLE_TASKLISTS;
+    }
+    opts
+}
+
 /// Parses `markdown` with `pulldown-cmark` and serializes flat IR opcodes via `postcard`.
 ///
 /// # Errors
@@ -1262,10 +1275,7 @@ pub fn markdown_build_ir(markdown: &str, opts: MarkdownOptions) -> Result<Vec<u8
     } else {
         Cow::Borrowed(markdown)
     };
-    let parser = Parser::new_ext(
-        &balanced,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
-    );
+    let parser = Parser::new_ext(&balanced, scan_pulldown_options(balanced.as_bytes()));
     let mut enc = IrStreamEncoder::with_capacity(balanced.len());
     for event in parser {
         emit_event_op(event, opts, &mut enc);
@@ -1274,10 +1284,14 @@ pub fn markdown_build_ir(markdown: &str, opts: MarkdownOptions) -> Result<Vec<u8
 }
 
 #[inline]
-fn emit_event_op<'a>(event: Event<'a>, opts: MarkdownOptions, enc: &mut IrStreamEncoder<'a>) {
+fn emit_event_op(event: Event<'_>, opts: MarkdownOptions, enc: &mut IrStreamEncoder) {
     match event {
         Event::Start(tag) => emit_start_tag(tag, opts, enc),
-        Event::End(tag) => enc.emit_unit(end_tag_code(tag)),
+        Event::End(tag) => {
+            if let Some(code) = end_tag_code(tag) {
+                enc.emit_unit(code);
+            }
+        }
         Event::Text(pulldown_cmark::CowStr::Borrowed(s))
         | Event::Html(pulldown_cmark::CowStr::Borrowed(s))
         | Event::InlineHtml(pulldown_cmark::CowStr::Borrowed(s))
@@ -1308,7 +1322,11 @@ fn emit_event_op<'a>(event: Event<'a>, opts: MarkdownOptions, enc: &mut IrStream
     }
 }
 
-fn emit_start_tag(tag: Tag<'_>, opts: MarkdownOptions, enc: &mut IrStreamEncoder<'_>) {
+fn emit_start_tag(tag: Tag<'_>, opts: MarkdownOptions, enc: &mut IrStreamEncoder) {
+    if let Some(code) = start_tag_unit_code(&tag) {
+        enc.emit_unit(code);
+        return;
+    }
     match tag {
         Tag::Heading { level, .. } => {
             enc.flush_text();
@@ -1316,7 +1334,6 @@ fn emit_start_tag(tag: Tag<'_>, opts: MarkdownOptions, enc: &mut IrStreamEncoder
             enc.out.push(heading_level_num(level));
             enc.op_count += 1;
         }
-        Tag::BlockQuote(_) => enc.emit_unit(4),
         Tag::CodeBlock(kind) => {
             let info = match &kind {
                 CodeBlockKind::Indented => "",
@@ -1331,22 +1348,32 @@ fn emit_start_tag(tag: Tag<'_>, opts: MarkdownOptions, enc: &mut IrStreamEncoder
             push_varint_u64(&mut enc.out, start.unwrap_or(0));
             enc.op_count += 1;
         }
-        Tag::Item => enc.emit_unit(10),
         Tag::Table(aligns) => emit_table_tag(&aligns, enc),
-        Tag::TableHead => enc.emit_unit(14),
-        Tag::TableRow => enc.emit_unit(16),
-        Tag::TableCell => enc.emit_unit(18),
-        Tag::Emphasis => enc.emit_unit(20),
-        Tag::Strong => enc.emit_unit(22),
-        Tag::Strikethrough => enc.emit_unit(24),
         Tag::Link {
             dest_url, title, ..
         } => emit_link_tag(&dest_url, &title, opts, enc),
-        _ => enc.emit_unit(0),
+        // Non-unit/non-emitted tags (Paragraph/Image/Html/Footnote/Metadata/DefinitionList/Super/Sub)
+        // are already handled by `start_tag_unit_code` or intentionally skipped.
+        _ => {}
     }
 }
 
-fn emit_table_tag(aligns: &[Alignment], enc: &mut IrStreamEncoder<'_>) {
+const fn start_tag_unit_code(tag: &Tag<'_>) -> Option<u8> {
+    match tag {
+        Tag::Paragraph => Some(0),
+        Tag::BlockQuote(_) => Some(4),
+        Tag::Item => Some(10),
+        Tag::TableHead => Some(14),
+        Tag::TableRow => Some(16),
+        Tag::TableCell => Some(18),
+        Tag::Emphasis => Some(20),
+        Tag::Strong => Some(22),
+        Tag::Strikethrough => Some(24),
+        _ => None,
+    }
+}
+
+fn emit_table_tag(aligns: &[Alignment], enc: &mut IrStreamEncoder) {
     enc.flush_text();
     enc.out.push(12);
     push_varint_u64(
@@ -1359,12 +1386,7 @@ fn emit_table_tag(aligns: &[Alignment], enc: &mut IrStreamEncoder<'_>) {
     enc.op_count += 1;
 }
 
-fn emit_link_tag(
-    dest_url: &str,
-    title: &str,
-    opts: MarkdownOptions,
-    enc: &mut IrStreamEncoder<'_>,
-) {
+fn emit_link_tag(dest_url: &str, title: &str, opts: MarkdownOptions, enc: &mut IrStreamEncoder) {
     let url = if opts.https_only_links && !is_https_url(dest_url) {
         ""
     } else {
@@ -1377,22 +1399,31 @@ fn emit_link_tag(
     enc.op_count += 1;
 }
 
-const fn end_tag_code(tag: TagEnd) -> u8 {
+const fn end_tag_code(tag: TagEnd) -> Option<u8> {
     match tag {
-        TagEnd::Heading(_) => 3,
-        TagEnd::BlockQuote(_) => 5,
-        TagEnd::CodeBlock => 7,
-        TagEnd::List(_) => 9,
-        TagEnd::Item => 11,
-        TagEnd::Table => 13,
-        TagEnd::TableHead => 15,
-        TagEnd::TableRow => 17,
-        TagEnd::TableCell => 19,
-        TagEnd::Emphasis => 21,
-        TagEnd::Strong => 23,
-        TagEnd::Strikethrough => 25,
-        TagEnd::Link => 27,
-        _ => 1,
+        TagEnd::Paragraph => Some(1),
+        TagEnd::Heading(_) => Some(3),
+        TagEnd::BlockQuote(_) => Some(5),
+        TagEnd::CodeBlock => Some(7),
+        TagEnd::List(_) => Some(9),
+        TagEnd::Item => Some(11),
+        TagEnd::Table => Some(13),
+        TagEnd::TableHead => Some(15),
+        TagEnd::TableRow => Some(17),
+        TagEnd::TableCell => Some(19),
+        TagEnd::Emphasis => Some(21),
+        TagEnd::Strong => Some(23),
+        TagEnd::Strikethrough => Some(25),
+        TagEnd::Link => Some(27),
+        TagEnd::Image
+        | TagEnd::HtmlBlock
+        | TagEnd::FootnoteDefinition
+        | TagEnd::MetadataBlock(_)
+        | TagEnd::DefinitionList
+        | TagEnd::DefinitionListTitle
+        | TagEnd::DefinitionListDefinition
+        | TagEnd::Superscript
+        | TagEnd::Subscript => None,
     }
 }
 
@@ -1433,53 +1464,47 @@ pub fn markdown_stream_step_utf8(
     let revealed = markdown_reveal_prefix_utf8(tail_md, reveal_words)?;
     let revealed_slice = &tail_md[..revealed];
     let balanced = if opts.stream_close_spans {
-        Cow::Owned(markdown_close_stream_spans_utf8(revealed_slice))
+        markdown_close_stream_spans_cow(revealed_slice)
     } else {
         Cow::Borrowed(revealed_slice)
     };
 
-    let commit_bytes = compute_stable_commit_bytes(&balanced).min(revealed);
-    let ir_opts = MarkdownOptions {
-        stream_close_spans: false,
-        ..opts
-    };
-    let postcard_ir = markdown_build_ir(&balanced, ir_opts)?;
+    let parser =
+        Parser::new_ext(&balanced, scan_pulldown_options(balanced.as_bytes())).into_offset_iter();
+    let mut enc = IrStreamEncoder::with_capacity(balanced.len());
+    let mut boundary = (0usize, 0usize, 0usize, 0usize);
+    for (event, range) in parser {
+        track_block_boundary(&event, range.end, &mut boundary);
+        emit_event_op(event, opts, &mut enc);
+    }
 
+    let commit_bytes = if boundary.3 > 1 { boundary.1 } else { 0 }.min(revealed);
     Ok(MarkdownStreamStep {
         revealed_bytes: u32::try_from(revealed).unwrap_or(u32::MAX),
         commit_bytes: u32::try_from(commit_bytes).unwrap_or(u32::MAX),
-        postcard_ir,
+        postcard_ir: enc.finish(),
     })
 }
 
-fn compute_stable_commit_bytes(markdown: &str) -> usize {
-    let parser = Parser::new_ext(
-        markdown,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
-    )
-    .into_offset_iter();
-
-    let (mut depth, mut prev_end, mut last_end, mut top_blocks) = (0usize, 0usize, 0usize, 0usize);
-    for (event, range) in parser {
-        match event {
-            Event::Start(_) => depth += 1,
-            Event::End(_) => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    prev_end = last_end;
-                    last_end = range.end;
-                    top_blocks += 1;
-                }
+fn track_block_boundary(event: &Event<'_>, end: usize, state: &mut (usize, usize, usize, usize)) {
+    let (depth, prev_end, last_end, top_blocks) = state;
+    match event {
+        Event::Start(_) => *depth += 1,
+        Event::End(_) => {
+            *depth = depth.saturating_sub(1);
+            if *depth == 0 {
+                *prev_end = *last_end;
+                *last_end = end;
+                *top_blocks += 1;
             }
-            Event::Rule if depth == 0 => {
-                prev_end = last_end;
-                last_end = range.end;
-                top_blocks += 1;
-            }
-            _ => {}
         }
+        Event::Rule if *depth == 0 => {
+            *prev_end = *last_end;
+            *last_end = end;
+            *top_blocks += 1;
+        }
+        _ => {}
     }
-    if top_blocks > 1 { prev_end } else { 0 }
 }
 
 /// Converts Markdown into a collapsed single-line plain-text preview matching `AiMarkdown.ToPlainTextPreview`.
@@ -1488,11 +1513,8 @@ pub fn markdown_plain_preview(markdown: &str) -> String {
     if markdown.trim().is_empty() {
         return String::new();
     }
-    let balanced = markdown_close_stream_spans_utf8(markdown);
-    let parser = Parser::new_ext(
-        &balanced,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
-    );
+    let balanced = markdown_close_stream_spans_cow(markdown);
+    let parser = Parser::new_ext(&balanced, scan_pulldown_options(balanced.as_bytes()));
     let mut raw = String::with_capacity(balanced.len());
     for event in parser {
         match event {
@@ -1600,6 +1622,39 @@ mod tests {
             let reencoded = postcard::to_allocvec(&decoded).unwrap();
             assert_eq!(bytes, reencoded);
         }
+    }
+
+    #[test]
+    fn markdown_build_ir_does_not_turn_image_or_html_into_paragraph() {
+        let ir_img = markdown_build_ir(
+            "Before ![alt](https://example.com/a.png) after",
+            MarkdownOptions::default(),
+        )
+        .unwrap();
+        let ops_img: Vec<MarkdownIrOp> = postcard::from_bytes(&ir_img).unwrap();
+        let para_starts = ops_img
+            .iter()
+            .filter(|op| matches!(op, MarkdownIrOp::StartParagraph))
+            .count();
+        assert_eq!(
+            para_starts, 1,
+            "image must not emit StartParagraph: {ops_img:?}"
+        );
+        assert!(
+            ops_img
+                .iter()
+                .any(|op| matches!(op, MarkdownIrOp::Text(t) if t.contains("alt")))
+        );
+
+        let ir_html = markdown_build_ir("<div>hi</div>", MarkdownOptions::default()).unwrap();
+        let ops_html: Vec<MarkdownIrOp> = postcard::from_bytes(&ir_html).unwrap();
+        assert!(
+            !ops_html.iter().any(|op| matches!(
+                op,
+                MarkdownIrOp::StartParagraph | MarkdownIrOp::EndParagraph
+            )),
+            "html block must not emit StartParagraph/EndParagraph: {ops_html:?}"
+        );
     }
 
     proptest! {
