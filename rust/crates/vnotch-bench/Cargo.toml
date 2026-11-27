@@ -30,5 +30,9 @@ harness = false
 name = "m03_settings_perf_update"
 harness = false
 
+[[bench]]
+name = "m04_platform_shell"
+harness = false
+
 [lints]
 workspace = true
