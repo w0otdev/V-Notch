@@ -82,12 +82,15 @@ fn strip_prefix_icase<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// Computes the 64-bit FNV-1a UTF-16LE invariant-lowercase content hash over `(app, title, body)`.
 #[must_use]
-pub fn compute_notification_content_hash(app: &str, title: &str, body: &str) -> u64 {
-    const OFFSET_BASIS: u64 = 14_695_981_039_346_656_037;
+fn mix_hash_text(mut hash: u64, text: &str) -> u64 {
     const PRIME: u64 = 1_099_511_628_211;
-    let mut hash = OFFSET_BASIS;
-
-    let mut mix = |text: &str| {
+    const PRIME_SQ: u64 = PRIME.wrapping_mul(PRIME);
+    if text.is_ascii() {
+        for &b in text.as_bytes() {
+            hash ^= u64::from(b.to_ascii_lowercase());
+            hash = hash.wrapping_mul(PRIME_SQ);
+        }
+    } else {
         for ch in text.chars() {
             for lower in ch.to_lowercase() {
                 let mut buf = [0u16; 2];
@@ -99,23 +102,88 @@ pub fn compute_notification_content_hash(app: &str, title: &str, body: &str) -> 
                 }
             }
         }
-        hash ^= 0xFF;
-        hash = hash.wrapping_mul(PRIME);
-    };
-
-    mix(app);
-    mix(title);
-    mix(body);
-    hash
+    }
+    (hash ^ 0xFF).wrapping_mul(PRIME)
 }
 
-/// Collapses runs of whitespace/newlines into single ASCII spaces bounded to `max_u16_units`.
+/// Computes the 64-bit FNV-1a case-folded UTF-16LE content hash over `(app, title, body)`.
 #[must_use]
-pub fn collapse_single_line(input: &str, max_u16_units: usize) -> String {
-    let mut out = String::with_capacity(input.len().min(max_u16_units));
+pub fn compute_notification_content_hash(app: &str, title: &str, body: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 14_695_981_039_346_656_037;
+    let h = mix_hash_text(OFFSET_BASIS, app);
+    let h = mix_hash_text(h, title);
+    mix_hash_text(h, body)
+}
+
+fn is_clean_single_line_ascii(bytes: &[u8]) -> bool {
+    if bytes.is_empty()
+        || bytes[0].is_ascii_whitespace()
+        || bytes[bytes.len() - 1].is_ascii_whitespace()
+    {
+        return false;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if b > b' ' {
+            prev_space = false;
+        } else if b == b' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else if b.is_ascii_whitespace() {
+            return false;
+        } else {
+            prev_space = false;
+        }
+    }
+    true
+}
+
+fn collapse_ascii_single_line_into(input: &str, cap: usize, out: &mut String) {
+    let bytes = input.as_bytes();
+    if bytes.len() <= cap && is_clean_single_line_ascii(bytes) {
+        out.push_str(input);
+        return;
+    }
+    let mut buf = [0u8; MAX_BODY_CHARS_U16];
+    let mut len = 0usize;
+    let mut pending_space = false;
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            if len > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if len + 1 >= cap {
+                break;
+            }
+            buf[len] = b' ';
+            len += 1;
+            pending_space = false;
+        }
+        if len >= cap {
+            break;
+        }
+        buf[len] = b;
+        len += 1;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+        out.push_str(s);
+    }
+}
+
+/// Collapses runs of whitespace/newlines into single ASCII spaces, writing into `out`.
+pub fn collapse_single_line_into(input: &str, max_u16_units: usize, out: &mut String) {
+    out.clear();
+    if input.is_ascii() && max_u16_units <= MAX_BODY_CHARS_U16 {
+        collapse_ascii_single_line_into(input, max_u16_units, out);
+        return;
+    }
     let mut u16_len = 0usize;
     let mut pending_space = false;
-
     for ch in input.chars() {
         if is_unicode_ws(ch) {
             if u16_len > 0 {
@@ -138,6 +206,13 @@ pub fn collapse_single_line(input: &str, max_u16_units: usize) -> String {
         out.push(ch);
         u16_len += clen;
     }
+}
+
+/// Collapses runs of whitespace/newlines into single ASCII spaces bounded to `max_u16_units`.
+#[must_use]
+pub fn collapse_single_line(input: &str, max_u16_units: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_u16_units));
+    collapse_single_line_into(input, max_u16_units, &mut out);
     out
 }
 
@@ -176,13 +251,88 @@ impl BodyNormState {
     }
 }
 
-/// Normalizes notification body text, keeping at most one `'\n'` and collapsing extra runs to spaces.
-#[must_use]
-pub fn normalize_body_text(input: &str, max_u16_units: usize) -> String {
-    let mut out = String::with_capacity(input.len().min(max_u16_units));
+struct AsciiBodyBuf {
+    buf: [u8; MAX_BODY_CHARS_U16],
+    len: usize,
+    pending_space: bool,
+    pending_nl: bool,
+    has_nl: bool,
+}
+
+impl AsciiBodyBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; MAX_BODY_CHARS_U16],
+            len: 0,
+            pending_space: false,
+            pending_nl: false,
+            has_nl: false,
+        }
+    }
+    #[inline]
+    fn push_byte(&mut self, b: u8, cap: usize) -> bool {
+        if self.pending_nl || self.pending_space {
+            if self.len + 1 >= cap {
+                return false;
+            }
+            self.buf[self.len] = if self.pending_nl && !self.has_nl {
+                self.has_nl = true;
+                b'\n'
+            } else {
+                b' '
+            };
+            self.len += 1;
+            self.pending_nl = false;
+            self.pending_space = false;
+        }
+        if self.len >= cap {
+            return false;
+        }
+        self.buf[self.len] = b;
+        self.len += 1;
+        true
+    }
+}
+
+fn normalize_ascii_body_into(bytes: &[u8], cap: usize, out: &mut String) {
+    let mut st = AsciiBodyBuf::new();
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b > b' ' {
+            if !st.push_byte(b, cap) {
+                break;
+            }
+        } else if matches!(b, b'\r' | b'\n') {
+            if st.len > 0 {
+                st.pending_nl = true;
+                st.pending_space = false;
+            }
+            if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 1;
+            }
+        } else if b.is_ascii_whitespace() {
+            if st.len > 0 && !st.pending_nl {
+                st.pending_space = true;
+            }
+        } else if !st.push_byte(b, cap) {
+            break;
+        }
+        i += 1;
+    }
+    if let Ok(s) = std::str::from_utf8(&st.buf[..st.len]) {
+        out.push_str(s);
+    }
+}
+
+/// Normalizes notification body text into `out`, keeping at most one `'\n'`.
+pub fn normalize_body_text_into(input: &str, max_u16_units: usize, out: &mut String) {
+    out.clear();
+    if input.is_ascii() && max_u16_units <= MAX_BODY_CHARS_U16 {
+        normalize_ascii_body_into(input.as_bytes(), max_u16_units, out);
+        return;
+    }
     let mut st = BodyNormState::default();
     let mut chars = input.chars().peekable();
-
     while let Some(ch) = chars.next() {
         if ch == '\r' || ch == '\n' {
             if ch == '\r' && chars.peek() == Some(&'\n') {
@@ -200,7 +350,7 @@ pub fn normalize_body_text(input: &str, max_u16_units: usize) -> String {
             }
             continue;
         }
-        if !st.flush_sep(&mut out, max_u16_units) {
+        if !st.flush_sep(out, max_u16_units) {
             break;
         }
         let clen = ch.len_utf16();
@@ -210,6 +360,13 @@ pub fn normalize_body_text(input: &str, max_u16_units: usize) -> String {
         out.push(ch);
         st.u16_len += clen;
     }
+}
+
+/// Normalizes notification body text, keeping at most one `'\n'` and collapsing extra runs to spaces.
+#[must_use]
+pub fn normalize_body_text(input: &str, max_u16_units: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_u16_units));
+    normalize_body_text_into(input, max_u16_units, &mut out);
     out
 }
 
@@ -252,18 +409,9 @@ pub fn extract_friendly_app_name_from_aumid(app_id: &str) -> String {
 /// Returns `true` for V-Notch's own notifications so they never trigger recursive banners.
 #[must_use]
 pub fn is_self_notification(app_id: &str, app_name: &str) -> bool {
-    contains_ascii_icase(app_id, "v-notch")
-        || contains_ascii_icase(app_id, "vnotch")
-        || eq_icase(app_name, "v-notch")
-        || eq_icase(app_name, "vnotch")
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct SeenEntry {
-    notification_id: u32,
-    content_hash: u64,
-    timestamp_ms: i64,
-    occupied: bool,
+    let may_match_id = memchr::memchr2(b'v', b'V', app_id.as_bytes()).is_some()
+        && (contains_ascii_icase(app_id, "v-notch") || contains_ascii_icase(app_id, "vnotch"));
+    may_match_id || eq_icase(app_name, "v-notch") || eq_icase(app_name, "vnotch")
 }
 
 /// Input payload for [`SeenNotificationRing::evaluate_and_format`].
@@ -301,10 +449,13 @@ pub struct NotificationEvalResult {
     pub normalized_body: String,
 }
 
-/// Inline 64-slot ring buffer deduplicating toast notifications by ID and 8-second content hash.
+/// Inline 64-slot `SoA` ring buffer deduplicating toast notifications by ID and 8-second content hash.
 #[derive(Debug, Clone)]
 pub struct SeenNotificationRing {
-    ring: [SeenEntry; SEEN_RING_CAPACITY],
+    ids: [u32; SEEN_RING_CAPACITY],
+    hashes: [u64; SEEN_RING_CAPACITY],
+    timestamps_ms: [i64; SEEN_RING_CAPACITY],
+    count: usize,
     write_index: usize,
     seeded_watermark_ms: i64,
 }
@@ -315,17 +466,26 @@ impl Default for SeenNotificationRing {
     }
 }
 
+/// Reusable scratch buffers for zero-allocation [`SeenNotificationRing::evaluate_and_format_into`].
+#[derive(Debug, Clone, Default)]
+pub struct NotificationEvalScratch {
+    /// Normalized display app name.
+    pub app: String,
+    /// Normalized notification title.
+    pub title: String,
+    /// Normalized notification body.
+    pub body: String,
+}
+
 impl SeenNotificationRing {
     /// Creates an empty 64-slot deduplication ring.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            ring: [SeenEntry {
-                notification_id: 0,
-                content_hash: 0,
-                timestamp_ms: 0,
-                occupied: false,
-            }; SEEN_RING_CAPACITY],
+            ids: [0; SEEN_RING_CAPACITY],
+            hashes: [0; SEEN_RING_CAPACITY],
+            timestamps_ms: [0; SEEN_RING_CAPACITY],
+            count: 0,
             write_index: 0,
             seeded_watermark_ms: 0,
         }
@@ -333,7 +493,10 @@ impl SeenNotificationRing {
 
     /// Clears all ring entries and seeded timestamps.
     pub fn reset(&mut self) {
-        self.ring = [SeenEntry::default(); SEEN_RING_CAPACITY];
+        self.ids = [0; SEEN_RING_CAPACITY];
+        self.hashes = [0; SEEN_RING_CAPACITY];
+        self.timestamps_ms = [0; SEEN_RING_CAPACITY];
+        self.count = 0;
         self.write_index = 0;
         self.seeded_watermark_ms = 0;
     }
@@ -343,23 +506,41 @@ impl SeenNotificationRing {
         if creation_unix_ms > self.seeded_watermark_ms {
             self.seeded_watermark_ms = creation_unix_ms;
         }
-        if notification_id == 0 {
+        if notification_id == 0 || self.ids[..self.count].contains(&notification_id) {
             return;
         }
-        if self
-            .ring
-            .iter()
-            .any(|e| e.occupied && e.notification_id == notification_id)
-        {
-            return;
+        self.record(notification_id, 0, creation_unix_ms);
+    }
+
+    /// Evaluates, normalizes into reusable `out`, and deduplicates `input`.
+    ///
+    /// Returns `Some(content_hash)` when accepted, or `None` when filtered/deduplicated.
+    pub fn evaluate_and_format_into(
+        &mut self,
+        input: NotificationEvalInput<'_>,
+        out: &mut NotificationEvalScratch,
+    ) -> Option<u64> {
+        if is_self_notification(input.app_id, input.app_name) || is_stale_notification(&input) {
+            out.app.clear();
+            out.title.clear();
+            out.body.clear();
+            return None;
         }
-        self.ring[self.write_index] = SeenEntry {
-            notification_id,
-            content_hash: 0,
-            timestamp_ms: creation_unix_ms,
-            occupied: true,
+        normalize_fields_into(input, out);
+        if out.title.is_empty() && out.body.is_empty() {
+            return None;
+        }
+        let content_hash = compute_notification_content_hash(&out.app, &out.title, &out.body);
+        let effective_time = if input.now_unix_ms > 0 {
+            input.now_unix_ms
+        } else {
+            input.creation_unix_ms
         };
-        self.write_index = (self.write_index + 1) % SEEN_RING_CAPACITY;
+        if self.is_duplicate(input.notification_id, content_hash, effective_time) {
+            return None;
+        }
+        self.record(input.notification_id, content_hash, effective_time);
+        Some(content_hash)
     }
 
     /// Evaluates, normalizes, and deduplicates `input`, recording accepted items in the ring.
@@ -367,54 +548,46 @@ impl SeenNotificationRing {
         &mut self,
         input: NotificationEvalInput<'_>,
     ) -> NotificationEvalResult {
-        if is_self_notification(input.app_id, input.app_name) || is_stale_notification(&input) {
+        let mut scratch = NotificationEvalScratch::default();
+        let Some(content_hash) = self.evaluate_and_format_into(input, &mut scratch) else {
             return NotificationEvalResult::default();
-        }
-        let (norm_app, norm_title, norm_body) = normalize_fields(input);
-        if norm_title.is_empty() && norm_body.is_empty() {
-            return NotificationEvalResult::default();
-        }
-        let content_hash = compute_notification_content_hash(&norm_app, &norm_title, &norm_body);
-        let effective_time = if input.now_unix_ms > 0 {
-            input.now_unix_ms
-        } else {
-            input.creation_unix_ms
         };
-        if self.is_duplicate(input.notification_id, content_hash, effective_time) {
-            return NotificationEvalResult::default();
-        }
-        self.record(input.notification_id, content_hash, effective_time);
         NotificationEvalResult {
             accepted: true,
             content_hash,
-            normalized_app: norm_app,
-            normalized_title: norm_title,
-            normalized_body: norm_body,
+            normalized_app: scratch.app,
+            normalized_title: scratch.title,
+            normalized_body: scratch.body,
         }
     }
 
     fn record(&mut self, notification_id: u32, content_hash: u64, effective_time: i64) {
-        self.ring[self.write_index] = SeenEntry {
-            notification_id,
-            content_hash,
-            timestamp_ms: effective_time,
-            occupied: true,
-        };
+        self.ids[self.write_index] = notification_id;
+        self.hashes[self.write_index] = content_hash;
+        self.timestamps_ms[self.write_index] = effective_time;
         self.write_index = (self.write_index + 1) % SEEN_RING_CAPACITY;
+        if self.count < SEEN_RING_CAPACITY {
+            self.count += 1;
+        }
     }
 
     fn is_duplicate(&self, notification_id: u32, content_hash: u64, effective_time: i64) -> bool {
-        self.ring.iter().any(|entry| {
-            if !entry.occupied {
-                return false;
-            }
-            if notification_id != 0 && entry.notification_id == notification_id {
+        let len = self.count;
+        if notification_id != 0 && self.ids[..len].contains(&notification_id) {
+            return true;
+        }
+        if !self.hashes[..len].contains(&content_hash) {
+            return false;
+        }
+        for (idx, &h) in self.hashes[..len].iter().enumerate() {
+            if h == content_hash
+                && effective_time >= self.timestamps_ms[idx]
+                && (effective_time - self.timestamps_ms[idx]) <= DUPLICATE_CONTENT_WINDOW_MS
+            {
                 return true;
             }
-            entry.content_hash == content_hash
-                && effective_time >= entry.timestamp_ms
-                && (effective_time - entry.timestamp_ms) <= DUPLICATE_CONTENT_WINDOW_MS
-        })
+        }
+        false
     }
 }
 
@@ -439,38 +612,38 @@ fn strip_app_title_prefix(norm_app: &str, norm_title: &mut String, norm_body: &s
         {
             let after = trim_unicode_ws(&rem[first.len_utf8()..]);
             if !after.is_empty() {
-                let updated = after.to_owned();
-                *norm_title = updated;
+                let start = norm_title.len() - after.len();
+                let keep_len = after.len();
+                norm_title.drain(..start);
+                norm_title.truncate(keep_len);
             }
         }
     }
 }
 
-fn normalize_fields(input: NotificationEvalInput<'_>) -> (String, String, String) {
-    let mut norm_app = collapse_single_line(input.app_name, MAX_APP_CHARS_U16);
-    if norm_app.is_empty() {
-        norm_app = extract_friendly_app_name_from_aumid(input.app_id);
+fn normalize_fields_into(input: NotificationEvalInput<'_>, out: &mut NotificationEvalScratch) {
+    collapse_single_line_into(input.app_name, MAX_APP_CHARS_U16, &mut out.app);
+    if out.app.is_empty() {
+        out.app = extract_friendly_app_name_from_aumid(input.app_id);
     }
-    let mut norm_title = collapse_single_line(input.title, MAX_TITLE_CHARS_U16);
-    let mut norm_body = normalize_body_text(input.body, MAX_BODY_CHARS_U16);
+    collapse_single_line_into(input.title, MAX_TITLE_CHARS_U16, &mut out.title);
+    normalize_body_text_into(input.body, MAX_BODY_CHARS_U16, &mut out.body);
 
-    strip_app_title_prefix(&norm_app, &mut norm_title, &norm_body);
+    strip_app_title_prefix(&out.app, &mut out.title, &out.body);
 
-    if norm_title.is_empty() && !norm_body.is_empty() {
-        if let Some(nl) = norm_body.find('\n') {
-            norm_body[..nl].clone_into(&mut norm_title);
-            norm_body = norm_body[nl + 1..].to_owned();
+    if out.title.is_empty() && !out.body.is_empty() {
+        if let Some(nl) = out.body.find('\n') {
+            out.title.push_str(&out.body[..nl]);
+            out.body.drain(..=nl);
         } else {
-            norm_title = std::mem::take(&mut norm_body);
+            std::mem::swap(&mut out.title, &mut out.body);
+            out.body.clear();
         }
     }
 
-    if !norm_body.is_empty()
-        && (eq_icase(&norm_body, &norm_title) || eq_icase(&norm_body, &norm_app))
-    {
-        norm_body.clear();
+    if !out.body.is_empty() && (eq_icase(&out.body, &out.title) || eq_icase(&out.body, &out.app)) {
+        out.body.clear();
     }
-    (norm_app, norm_title, norm_body)
 }
 
 #[cfg(test)]
