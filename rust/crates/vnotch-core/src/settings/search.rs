@@ -274,6 +274,8 @@ const EMPTY_QUERY_WORD: PreparedQueryWord<'static> = PreparedQueryWord {
     unsegmented: false,
     first_char: None,
     synonym_mask: 0,
+    synonym_first_bytes: 0,
+    synonym_len_mask: 0,
 };
 
 fn prepare_query_words_into<'a, 's>(
@@ -317,12 +319,16 @@ fn prepare_query_words_into<'a, 's>(
 
 fn build_prepared_word(word: &str) -> PreparedQueryWord<'_> {
     let q_len = char_len(word);
+    let synonym_mask = compute_synonym_mask(word, q_len);
+    let (synonym_first_bytes, synonym_len_mask) = combined_synonym_filters(synonym_mask);
     PreparedQueryWord {
         word,
         char_len: q_len,
         unsegmented: all_unsegmented_script(word),
         first_char: word.chars().next(),
-        synonym_mask: compute_synonym_mask(word, q_len),
+        synonym_mask,
+        synonym_first_bytes,
+        synonym_len_mask,
     }
 }
 
@@ -383,6 +389,8 @@ struct PreparedQueryWord<'a> {
     unsegmented: bool,
     first_char: Option<char>,
     synonym_mask: u16,
+    synonym_first_bytes: u32,
+    synonym_len_mask: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -531,7 +539,7 @@ fn word_match_score(
     if matches_acronym_initials(source_words, qw) {
         return (210, false);
     }
-    if matches_semantic_synonym(source_words, qw.synonym_mask) {
+    if matches_semantic_synonym(source_words, qw) {
         return (185, false);
     }
     if allow_fuzzy {
@@ -876,30 +884,30 @@ const fn group_len_mask(group: &[&str]) -> u32 {
     mask
 }
 
-fn matches_semantic_synonym(source_words: &[&str], synonym_mask: u16) -> bool {
-    if synonym_mask == 0 {
-        return false;
-    }
-    let (mut first_bytes, mut len_mask, mut rem) = (0u32, 0u32, synonym_mask);
+const fn combined_synonym_filters(mut rem: u16) -> (u32, u32) {
+    let (mut first_bytes, mut len_mask) = (0u32, 0u32);
     while rem != 0 {
         let idx = rem.trailing_zeros() as usize;
         rem &= rem - 1;
-        if let (Some(&fm), Some(&lm)) = (
-            SYNONYM_FIRST_BYTE_MASKS.get(idx),
-            SYNONYM_LEN_MASKS.get(idx),
-        ) {
-            first_bytes |= fm;
-            len_mask |= lm;
+        if idx < SYNONYM_GROUPS.len() {
+            first_bytes |= SYNONYM_FIRST_BYTE_MASKS[idx];
+            len_mask |= SYNONYM_LEN_MASKS[idx];
         }
+    }
+    (first_bytes, len_mask)
+}
+
+fn matches_semantic_synonym(source_words: &[&str], qw: PreparedQueryWord<'_>) -> bool {
+    if qw.synonym_mask == 0 {
+        return false;
     }
     source_words.iter().any(|&sw| {
         sw.len() < 32
-            && (len_mask & (1u32 << sw.len())) != 0
-            && sw
-                .as_bytes()
-                .first()
-                .is_some_and(|&b| b.is_ascii_lowercase() && (first_bytes & (1u32 << (b - b'a'))) != 0)
-            && synonym_group_contains(sw, synonym_mask)
+            && (qw.synonym_len_mask & (1u32 << sw.len())) != 0
+            && sw.as_bytes().first().is_some_and(|&b| {
+                b.is_ascii_lowercase() && (qw.synonym_first_bytes & (1u32 << (b - b'a'))) != 0
+            })
+            && synonym_group_contains(sw, qw.synonym_mask)
     })
 }
 
