@@ -170,14 +170,18 @@ fn windows_path_root(path: &str) -> Option<&str> {
 }
 
 fn is_redirected_app_data(path: &str, allowed_unc_roots: &[String]) -> bool {
+    let normalized_path = normalize_win_path_key(path);
     allowed_unc_roots.iter().any(|root| {
-        let r = trim_ending_separators(root);
-        let p = trim_ending_separators(path);
+        let r = normalize_win_path_key(root);
         r.starts_with(r"\\")
             && !r.starts_with(r"\\?\")
             && !r.starts_with(r"\\.\")
-            && (p.eq_ignore_ascii_case(r) || is_ancestor_of(r, p))
+            && (normalized_path.eq_ignore_ascii_case(&r) || is_ancestor_of(&r, &normalized_path))
     })
+}
+
+fn has_relative_traversal(raw: &str) -> bool {
+    raw.split(['\\', '/']).any(|seg| seg == "." || seg == "..")
 }
 
 /// Validates that `path` is a qualified, non-root, non-disallowed-UNC path with no blocked ancestor reparse points.
@@ -197,7 +201,13 @@ pub fn validate_delete_path(
             "refusing deletion at non-qualified path".to_owned(),
         ));
     }
-    let trimmed = trim_ending_separators(raw);
+    if has_relative_traversal(raw) {
+        return Err(VnCoreError::Failure(
+            "refusing deletion with relative traversal component".to_owned(),
+        ));
+    }
+    let normalized = normalize_win_path_key(raw);
+    let trimmed = normalized.as_str();
     let root = windows_path_root(trimmed)
         .ok_or_else(|| VnCoreError::Failure("refusing deletion without path root".to_owned()))?;
     if trimmed.eq_ignore_ascii_case(trim_ending_separators(root)) {
@@ -205,7 +215,9 @@ pub fn validate_delete_path(
             "refusing deletion at filesystem root".to_owned(),
         ));
     }
-    if trimmed.starts_with(r"\\") && !is_redirected_app_data(trimmed, allowed_unc_roots) {
+    if (raw.starts_with(r"\\") || raw.starts_with("//") || trimmed.starts_with(r"\\"))
+        && !is_redirected_app_data(trimmed, allowed_unc_roots)
+    {
         return Err(VnCoreError::Failure(
             "refusing deletion at untrusted UNC path".to_owned(),
         ));
@@ -531,6 +543,36 @@ mod tests {
         assert!(
             validate_delete_path(Path::new(r"\\server\share\file.txt"), &[], &inspector).is_err()
         );
+    }
+
+    #[test]
+    fn validate_delete_path_rejects_slash_unc_and_dot_traversal() {
+        let inspector = FakeInspector(HashMap::new());
+        assert!(
+            validate_delete_path(Path::new("//server/share/file.txt"), &[], &inspector).is_err()
+        );
+        let allowed = vec![r"\\server\share\V-Notch".to_owned()];
+        assert!(
+            validate_delete_path(
+                Path::new("//server/share/V-Notch/cache.bin"),
+                &allowed,
+                &inspector
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_delete_path(
+                Path::new("//server/share/other/file.txt"),
+                &allowed,
+                &inspector
+            )
+            .is_err()
+        );
+        assert!(
+            validate_delete_path(Path::new(r"C:\safe\junction\..\file.txt"), &[], &inspector)
+                .is_err()
+        );
+        assert!(validate_delete_path(Path::new(r"C:\safe\.\file.txt"), &[], &inspector).is_err());
     }
 
     // Windows Miri rejects `CreateFileW` access mode `0x1` inside `std::fs::remove_dir_all`.

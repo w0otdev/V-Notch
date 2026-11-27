@@ -1,5 +1,7 @@
 //! Outbound URL scheme allowlist validation for `SafeLauncher`.
 
+use std::net::Ipv6Addr;
+
 /// Classification of a candidate launch URL prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -74,10 +76,32 @@ fn is_valid_standard_url(url: &str) -> bool {
         return false;
     }
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    is_valid_host_port(host_port)
+}
+
+fn is_valid_host_port(host_port: &str) -> bool {
     if host_port.starts_with('[') {
-        return host_port.contains(']');
+        let Some(close) = host_port.find(']') else {
+            return false;
+        };
+        if host_port[1..close].parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        let after_bracket = &host_port[close + 1..];
+        return after_bracket.is_empty()
+            || after_bracket.strip_prefix(':').is_some_and(is_valid_port);
     }
-    !host_port.is_empty() && !host_port.contains('[') && !host_port.contains(']')
+    if host_port.contains(['[', ']']) {
+        return false;
+    }
+    if let Some((host, port)) = host_port.rsplit_once(':') {
+        return !host.is_empty() && !host.contains(':') && is_valid_port(port);
+    }
+    !host_port.is_empty()
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
 #[cfg(test)]
@@ -108,6 +132,27 @@ mod tests {
             "data:text/html,<script>alert(1)</script>",
             "/relative/path",
             "https://[::1",
+        ] {
+            assert!(
+                !validate_url(rejected).0,
+                "expected reject for {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_validates_ports_and_ipv6_hosts() {
+        assert!(validate_url("https://example.com:443/ok").0);
+        assert!(validate_url("https://[::1]/ok").0);
+        assert!(validate_url("https://[::1]:8443/ok").0);
+
+        for rejected in [
+            "https://example.com:abc",
+            "https://example.com:99999",
+            "https://example.com:",
+            "https://[not-ipv6]",
+            "https://[::1]:bad",
+            "https://[::1]trailing",
         ] {
             assert!(
                 !validate_url(rejected).0,

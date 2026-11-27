@@ -130,13 +130,26 @@ pub fn is_trusted_download_domain(url: &str) -> bool {
     parse_https_url_parts(url).is_some_and(|parts| is_trusted_download_uri(&parts))
 }
 
+fn is_trusted_https_repo_url(url: &str) -> bool {
+    parse_https_url_parts(url).is_some_and(|p| is_trusted_download_uri(&p))
+}
+
+fn is_root_github_url(url: &str) -> bool {
+    !url.contains(['?', '#'])
+        && parse_https_url_parts(url).is_some_and(|p| {
+            p.port == 443
+                && p.user_info.is_empty()
+                && p.host.eq_ignore_ascii_case("github.com")
+                && p.abs_path == "/"
+        })
+}
+
 /// Evaluates `Zone.Identifier` content and returns `(is_trusted, untrusted_url)`.
 #[must_use]
 pub fn evaluate_zone_origin(zone_content: &str) -> (bool, Option<String>) {
     let (host_url, referrer_url) = parse_zone_identifier(zone_content);
-    let repo_referrer = referrer_url.is_some_and(is_trusted_download_domain);
-    let known_host =
-        host_url.is_some_and(|h| !h.trim().is_empty() && is_trusted_download_domain(h));
+    let repo_referrer = referrer_url.is_some_and(is_trusted_https_repo_url);
+    let known_host = host_url.is_some_and(is_trusted_https_repo_url);
 
     if let Some(host) = host_url
         && !host.trim().is_empty()
@@ -152,11 +165,9 @@ pub fn evaluate_zone_origin(zone_content: &str) -> (bool, Option<String>) {
     if let Some(referrer) = referrer_url
         && !referrer.trim().is_empty()
         && !is_trusted_download_domain(referrer)
+        && !(known_host && is_root_github_url(referrer))
     {
-        let root_github = referrer.eq_ignore_ascii_case("https://github.com/");
-        if !(known_host && root_github) {
-            return (false, Some(referrer.to_owned()));
-        }
+        return (false, Some(referrer.to_owned()));
     }
 
     (true, None)
@@ -304,6 +315,34 @@ mod tests {
 
         let cdn = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://objects.githubusercontent.com/asset/1\r\nReferrerUrl=https://github.com/w0otdev/V-Notch/releases\r\n";
         assert_eq!(evaluate_zone_origin(cdn), (true, None));
+    }
+
+    #[test]
+    fn evaluate_zone_origin_requires_https_repo_referrer_and_root_github() {
+        let cdn_about = "[ZoneTransfer]\r\nHostUrl=https://objects.githubusercontent.com/asset/1\r\nReferrerUrl=about:internet\r\n";
+        assert_eq!(
+            evaluate_zone_origin(cdn_about),
+            (
+                false,
+                Some("https://objects.githubusercontent.com/asset/1".to_owned())
+            )
+        );
+        let cdn_empty_ref = "[ZoneTransfer]\r\nHostUrl=https://objects.githubusercontent.com/asset/1\r\nReferrerUrl=\r\n";
+        assert_eq!(
+            evaluate_zone_origin(cdn_empty_ref),
+            (
+                false,
+                Some("https://objects.githubusercontent.com/asset/1".to_owned())
+            )
+        );
+        let gh_root_no_slash = "[ZoneTransfer]\r\nHostUrl=https://github.com/w0otdev/V-Notch/releases/download/v1/app.zip\r\nReferrerUrl=https://github.com\r\n";
+        assert_eq!(evaluate_zone_origin(gh_root_no_slash), (true, None));
+        let about_host =
+            "[ZoneTransfer]\r\nHostUrl=about:internet\r\nReferrerUrl=https://github.com\r\n";
+        assert_eq!(
+            evaluate_zone_origin(about_host),
+            (false, Some("https://github.com".to_owned()))
+        );
     }
 
     #[test]
