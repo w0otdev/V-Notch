@@ -609,4 +609,24 @@ mod tests {
         assert!(snap.alloc_bytes_per_sec > 0.0);
         assert_eq!(vn_perf_monitor_destroy(perf), VN_OK);
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn updater_verify_authenticode_export_and_changelog_page_size() {
+        assert!(build_changelog_page_url(2).contains("per_page=12&page=2"));
+        let fake_path = b"C:\\nonexistent\\V-Notch-Setup.exe";
+        let req = VnAuthenticodeVerifyRequest {
+            path_utf8: fake_path.as_ptr(),
+            policy_json: null(),
+            path_len: u32_len(fake_path.len()),
+            policy_len: 0,
+        };
+        let (mut trusted, mut reason) = (1u8, VnOwnedBytes::empty());
+        assert_eq!(
+            vn_updater_verify_authenticode(&raw const req, &raw mut trusted, &raw mut reason),
+            VN_OK
+        );
+        assert_eq!(trusted, 1);
+        assert_eq!(vn_free_bytes(reason.ptr, reason.len), VN_OK);
+    }
 }

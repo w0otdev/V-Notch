@@ -15,7 +15,8 @@ use super::pods::{
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
 use crate::sys::m03::{
-    DownloadVerifyRequest, UpdateCheckRequest, UpdaterHost, Win32AuthenticodeVerifier,
+    DownloadVerifyRequest, UpdateCheckRequest, UpdaterHost, UpdaterHostConfig,
+    Win32AuthenticodeVerifier,
 };
 
 static UPDATERS: HandleRegistry<UpdaterHost> = HandleRegistry::new();
@@ -26,6 +27,7 @@ struct UpdaterConfig {
     target_hwnd: isize,
     current_version: String,
     feed_url: Option<String>,
+    cache_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -59,7 +61,13 @@ pub extern "system" fn vn_updater_create(
         } else {
             serde_json::from_str(cfg_str).map_err(|_| VnStatus::InvalidArg)?
         };
-        let host = UpdaterHost::new(cfg.target_hwnd).map_err(|e| VnStatus::from(&e))?;
+        let host = UpdaterHost::with_config(UpdaterHostConfig {
+            target_hwnd: cfg.target_hwnd,
+            current_version: cfg.current_version,
+            feed_url: cfg.feed_url,
+            cache_path: cfg.cache_path,
+        })
+        .map_err(|e| VnStatus::from(&e))?;
         let handle = UPDATERS.insert(host).map_err(|e| VnStatus::from(&e))?;
         // SAFETY: `out_updater` verified non-null.
         unsafe {
@@ -98,10 +106,12 @@ pub extern "system" fn vn_updater_check_async(
         }
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         let job_id = host.start_check_async(UpdateCheckRequest {
-            current_version: String::new(),
+            current_version: host.current_version().to_owned(),
             include_prereleases: (flags & 1) != 0,
             cached_etag: None,
             feed_url: None,
+            force_refresh: (flags & 2) != 0,
+            use_feed_cache: true,
         });
         // SAFETY: `out_job_id` verified non-null.
         unsafe {
@@ -127,14 +137,14 @@ pub extern "system" fn vn_updater_get_changelog_page_async(
             return Err(VnStatus::InvalidArg);
         }
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
-        let url = format!(
-            "https://api.github.com/repos/w0otdev/V-Notch/releases?per_page=15&page={page}"
-        );
+        let url = build_changelog_page_url(page);
         let job_id = host.start_check_async(UpdateCheckRequest {
-            current_version: String::new(),
+            current_version: host.current_version().to_owned(),
             include_prereleases: true,
             cached_etag: None,
             feed_url: Some(url),
+            force_refresh: true,
+            use_feed_cache: false,
         });
         // SAFETY: `out_job_id` verified non-null.
         unsafe {
@@ -293,13 +303,13 @@ pub extern "system" fn vn_updater_verify_manifest(
     })
 }
 
-/// Verifies Authenticode signature + allowlist policy (`vn_updater_verify_authenticode_v2`).
+/// Verifies Authenticode signature + allowlist policy (`vn_updater_verify_authenticode`).
 #[unsafe(no_mangle)]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req`, `out_trusted`, and `out_reason_utf8` inside ffi_guard"
 )]
-pub extern "system" fn vn_updater_verify_authenticode_v2(
+pub extern "system" fn vn_updater_verify_authenticode(
     req: *const VnAuthenticodeVerifyRequest,
     out_trusted: *mut u8,
     out_reason_utf8: *mut VnOwnedBytes,
@@ -331,4 +341,8 @@ pub extern "system" fn vn_updater_verify_authenticode_v2(
         }
         Ok(())
     })
+}
+
+pub(crate) fn build_changelog_page_url(page: u32) -> String {
+    format!("https://api.github.com/repos/w0otdev/V-Notch/releases?per_page=12&page={page}")
 }
