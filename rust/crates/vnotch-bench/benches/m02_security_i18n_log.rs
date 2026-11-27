@@ -9,7 +9,8 @@
 use std::fs;
 use std::hint::black_box;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Barrier;
+use std::time::{Duration, Instant};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use vnotch_core::i18n::LocaleService;
@@ -149,26 +150,39 @@ fn bench_runtime_log_enqueue_10k(c: &mut Criterion) {
 }
 
 fn bench_log_cas_8_threads(c: &mut Criterion, policy: &DiagnosticLogCapturePolicy) {
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        for tid in 0..7i64 {
-            let stop_ref = &stop;
-            scope.spawn(move || {
-                let mut t = 10_000 + tid;
-                while !stop_ref.load(Ordering::Relaxed) {
-                    t = t.wrapping_add(1_000);
-                    black_box(policy.try_capture(t));
+    c.bench_function("m02_log_try_capture_cas_8_threads", |b| {
+        b.iter_custom(|iters| {
+            let per_thread = iters.div_ceil(8).max(1);
+            let total_ops = per_thread * 8;
+            let start = Barrier::new(8);
+            let done = Barrier::new(8);
+            std::thread::scope(|scope| {
+                for tid in 1..8i64 {
+                    let start_ref = &start;
+                    let done_ref = &done;
+                    scope.spawn(move || {
+                        let mut t = 10_000 + tid;
+                        start_ref.wait();
+                        for _ in 0..per_thread {
+                            t = t.wrapping_add(1_000);
+                            black_box(policy.try_capture(black_box(t)));
+                        }
+                        done_ref.wait();
+                    });
                 }
-            });
-        }
-        let mut tick = 10_000i64;
-        c.bench_function("m02_log_try_capture_cas_8_threads", |b| {
-            b.iter(|| {
-                tick = tick.wrapping_add(1_000);
-                black_box(policy.try_capture(black_box(tick)));
-            });
+                let mut t = 10_000i64;
+                start.wait();
+                let t0 = Instant::now();
+                for _ in 0..per_thread {
+                    t = t.wrapping_add(1_000);
+                    black_box(policy.try_capture(black_box(t)));
+                }
+                done.wait();
+                let elapsed = t0.elapsed();
+                let scaled_nanos = (elapsed.as_nanos() * u128::from(iters)) / u128::from(total_ops);
+                Duration::from_nanos(u64::try_from(scaled_nanos).unwrap_or(u64::MAX))
+            })
         });
-        stop.store(true, Ordering::Release);
     });
 }
 

@@ -35,10 +35,11 @@ impl Default for DiagnosticLogCapturePolicy {
 }
 
 /// Executes the packed 4-attempt CAS rate-limiter update on `state_window_and_count`.
+#[inline]
 pub fn try_capture_packed(state_window_and_count: &AtomicI64, tick_count_ms: i64) -> bool {
     let window = (tick_count_ms / 1000).wrapping_shl(32);
+    let mut previous = state_window_and_count.load(Ordering::Acquire);
     for _ in 0..MAX_CAS_ATTEMPTS {
-        let previous = state_window_and_count.load(Ordering::Acquire);
         let count = if (previous & !0xFFFF_FFFF_i64) == window {
             u32::try_from(previous.cast_unsigned() & 0xFFFF_FFFF).unwrap_or(0)
         } else {
@@ -48,11 +49,14 @@ pub fn try_capture_packed(state_window_and_count: &AtomicI64, tick_count_ms: i64
             return false;
         }
         let next = window | i64::from(count + 1);
-        if state_window_and_count
-            .compare_exchange(previous, next, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return true;
+        match state_window_and_count.compare_exchange_weak(
+            previous,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => previous = actual,
         }
     }
     false

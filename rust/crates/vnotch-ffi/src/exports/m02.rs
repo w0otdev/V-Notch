@@ -1047,6 +1047,10 @@ impl U16ScrubSink<'_> {
     }
 }
 
+const U16_WINDOWED_THRESHOLD: usize = if cfg!(miri) { 4_096 } else { 262_144 };
+const U16_WINDOW_LEN: usize = if cfg!(miri) { 2_048 } else { 65_536 };
+const U16_SPARSE_PROBE: usize = if cfg!(miri) { 512 } else { 4_096 };
+
 fn scrub_u16_into_buf(u16_in: &[u16], dst: Option<&mut [u16]>) -> (bool, usize) {
     let mut sink = U16ScrubSink {
         full_in: u16_in,
@@ -1055,7 +1059,7 @@ fn scrub_u16_into_buf(u16_in: &[u16], dst: Option<&mut [u16]>) -> (bool, usize) 
         required: 0,
         scratch: Vec::new(),
     };
-    if u16_in.len() < 262_144 || !try_scrub_u16_windowed(&mut sink) {
+    if u16_in.len() < U16_WINDOWED_THRESHOLD || !try_scrub_u16_windowed(&mut sink) {
         sink.changed = false;
         sink.required = 0;
         let utf8 = decode_u16_fast(u16_in);
@@ -1110,21 +1114,19 @@ fn find_safe_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Optio
 }
 
 fn try_scrub_u16_windowed(sink: &mut U16ScrubSink<'_>) -> bool {
-    const WINDOW: usize = 65_536;
-    const SPARSE_PROBE: usize = 4096;
     let u16_in = sink.full_in;
-    sink.scratch = Vec::with_capacity(WINDOW);
+    sink.scratch = Vec::with_capacity(U16_WINDOW_LEN);
     let mut pos = 0usize;
     while pos < u16_in.len() {
-        let probe_end = (pos + SPARSE_PROBE).min(u16_in.len());
-        if u16_in.len() - pos >= SPARSE_PROBE
+        let probe_end = (pos + U16_SPARSE_PROBE).min(u16_in.len());
+        if u16_in.len() - pos >= U16_SPARSE_PROBE
             && find_u16_trigger_or_nonascii(&u16_in[pos..probe_end]).is_none()
             && let Some(next_pos) = try_skip_u16_sparse_gap(sink, pos)
         {
             pos = next_pos;
             continue;
         }
-        let win_limit = (pos + WINDOW).min(u16_in.len());
+        let win_limit = (pos + U16_WINDOW_LEN).min(u16_in.len());
         if win_limit == u16_in.len() {
             return sink.scrub_ascii_window(pos, win_limit, false);
         }
@@ -1145,7 +1147,7 @@ fn try_skip_u16_sparse_gap(sink: &mut U16ScrubSink<'_>, pos: usize) -> Option<us
         sink.copy_unmodified_span(pos, u16_in.len());
         return Some(u16_in.len());
     };
-    if rel_trig < 4096 {
+    if rel_trig < U16_SPARSE_PROBE {
         return None;
     }
     let trig_pos = pos + rel_trig;
@@ -2291,11 +2293,14 @@ mod tests {
 
     #[test]
     fn ffi_scrub_utf16_multiline_key_delimiter_at_large_input() {
-        let pad = "x".repeat(262_144);
+        let pad = "x".repeat(if cfg!(miri) { 4_096 } else { 262_144 });
+        let boundary_pad = "x".repeat(if cfg!(miri) { 2_040 } else { 65_528 });
         for raw in [
             format!("password\n=secret\n{pad}"),
             format!("\"password\"\n: \"secret\"\n{pad}"),
             format!("INFO ok\n{pad}\npassword\n=secret\n"),
+            format!("{boundary_pad} password\n=secret\n{pad}"),
+            format!("{boundary_pad} \"password\"\n: \"secret\"\n{pad}"),
         ] {
             let expected = vnotch_core::security::scrubber::scrub(&raw);
             let u16_in: Vec<u16> = raw.encode_utf16().collect();
