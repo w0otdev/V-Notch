@@ -168,6 +168,8 @@ mod tests {
         }
     }
 
+    // Windows Miri rejects `CreateFileW` access mode `0x1` inside `std::fs::remove_dir_all`.
+    #[cfg(not(miri))]
     #[test]
     fn write_crash_report_scrubs_and_rotates_over_two_mib() {
         let dir = std::env::temp_dir().join("vnotch-core-crash-rotate-test");

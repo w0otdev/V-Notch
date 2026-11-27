@@ -554,6 +554,8 @@ mod tests {
         assert!(!should_forward_to_crash_reporter(true, "M02-INIT"));
     }
 
+    // Windows Miri rejects `CreateFileW` access mode `0x1` inside `std::fs::remove_dir_all`.
+    #[cfg(not(miri))]
     #[test]
     fn lifecycle_scrubbing_truncation_and_rotation() {
         let dir = std::env::temp_dir().join("vnotch-core-runtime-log-test");

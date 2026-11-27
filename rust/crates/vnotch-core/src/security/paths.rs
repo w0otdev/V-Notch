@@ -533,7 +533,10 @@ mod tests {
         );
     }
 
+    // Windows Miri rejects `CreateFileW` access mode `0x1` inside `std::fs::remove_dir_all`.
+    #[cfg(not(miri))]
     struct TestTempDir(PathBuf);
+    #[cfg(not(miri))]
     impl TestTempDir {
         fn new(name: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -547,13 +550,16 @@ mod tests {
             &self.0
         }
     }
+    #[cfg(not(miri))]
     impl Drop for TestTempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(not(miri))]
     struct StdMetaInspector;
+    #[cfg(not(miri))]
     impl FileReparseInspector for StdMetaInspector {
         fn inspect_entry(&self, path: &Path) -> Result<Option<FileEntryMeta>, VnCoreError> {
             match fs::symlink_metadata(path) {
@@ -571,6 +577,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn migrate_legacy_local_data_preserves_repeated_conflicts() {
         let temp = TestTempDir::new("migrate");
