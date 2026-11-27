@@ -12,14 +12,24 @@ name = "vnotch_rust"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["ffi-exports"]
-ffi-exports = []
+default = ["ffi-exports", "legacy-shims"]
+ffi-exports = ["dep:reqwest", "dep:tokio", "dep:windows"]
+legacy-shims = ["ffi-exports"]
 
 [dependencies]
 vnotch-core = { path = "../vnotch-core" }
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, optional = true }
+windows = { workspace = true, optional = true }
 windows-sys.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
 
 [lints]
 workspace = true
