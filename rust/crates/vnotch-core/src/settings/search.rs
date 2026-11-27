@@ -1,9 +1,7 @@
 //! Settings search normalization, synonym/acronym/fuzzy scoring, and batch ranking.
 
-use unicode_normalization::UnicodeNormalization;
-
 use super::normalize::trim_unicode_whitespace;
-use super::unicode_tables::{is_combining_mark, is_letter_or_digit};
+use super::unicode_tables::{is_combining_mark, is_letter_or_digit, push_compat_folded};
 use crate::error::VnCoreError;
 use crate::seam::UnicodeNormalizer;
 
@@ -12,21 +10,15 @@ pub const MAX_BATCH_MATCHES: usize = 512;
 const MAX_WORDS: usize = 512;
 const MAX_LEVENSHTEIN_WORD_LEN: usize = 62;
 
-/// Pure-Rust Unicode NFKD + lowercase normalizer fallback used when no OS seam is supplied.
+/// Pure-Rust compatibility + lowercase normalizer fallback used when no OS seam is supplied.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultUnicodeNormalizer;
 
 impl UnicodeNormalizer for DefaultUnicodeNormalizer {
     fn nfkd_lowercase(&self, input: &str) -> Result<String, VnCoreError> {
         let mut out = String::with_capacity(input.len());
-        for ch in input.nfkd() {
-            if ch == 'đ' || ch == 'Đ' {
-                out.push('d');
-            } else {
-                for lc in ch.to_lowercase() {
-                    out.push(lc);
-                }
-            }
+        for ch in input.chars() {
+            push_compat_folded(ch, &mut out);
         }
         Ok(out)
     }

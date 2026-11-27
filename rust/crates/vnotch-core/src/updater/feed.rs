@@ -419,10 +419,9 @@ pub fn html_to_markdown(html: &str) -> String {
                 }
             }
             Ok(Event::GeneralRef(e)) => {
-                if let Ok(name) = e.decode()
-                    && let Ok(ch) = decode_xml_entity(&name)
-                {
-                    md.push_text(&ch);
+                if let Ok(name) = e.decode() {
+                    let decoded = decode_html_entity(&name);
+                    md.push_text(&decoded);
                 }
             }
             Ok(_) => {}
@@ -644,6 +643,28 @@ fn attr_value(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
         })
 }
 
+const HTML_ENTITIES: &[(&str, &str)] = &[
+    ("mdash", "—"), ("ndash", "–"), ("rsquo", "’"), ("lsquo", "‘"),
+    ("rdquo", "”"), ("ldquo", "“"), ("hellip", "…"), ("copy", "©"),
+    ("reg", "®"), ("trade", "™"), ("bull", "•"), ("middot", "·"),
+    ("rarr", "→"), ("larr", "←"), ("uarr", "↑"), ("darr", "↓"),
+    ("harr", "↔"), ("times", "×"), ("divide", "÷"), ("minus", "−"),
+    ("plusmn", "±"), ("le", "≤"), ("ge", "≥"), ("ne", "≠"),
+    ("deg", "°"), ("euro", "€"), ("pound", "£"), ("yen", "¥"),
+    ("sect", "§"), ("laquo", "«"), ("raquo", "»"),
+    ("ensp", " "), ("emsp", " "), ("thinsp", " "), ("shy", ""),
+];
+
+fn decode_html_entity(name: &str) -> String {
+    if let Ok(xml) = decode_xml_entity(name) {
+        return xml;
+    }
+    if let Some((_, val)) = HTML_ENTITIES.iter().find(|&&(k, _)| k == name) {
+        return (*val).to_owned();
+    }
+    format!("&{name};")
+}
+
 fn decode_xml_entity(name: &str) -> Result<String, VnCoreError> {
     match name {
         "amp" => Ok("&".to_owned()),
@@ -693,6 +714,13 @@ mod tests {
         assert!(!md.contains("alert(1)"));
         assert!(!md.contains("color:red"));
         assert!(md.contains("Line 1&Line 2 \"quoted\" \\ slash"));
+    }
+
+    #[test]
+    fn html_to_markdown_decodes_common_html_entities_and_preserves_unknown() {
+        let html = "<p>V&#8209;Notch &mdash; fast &ndash; clean &lsquo;a&rsquo; &ldquo;b&rdquo;&hellip; &copy; 2026 &rarr; &bull; &unknownent;</p>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("V\u{2011}Notch — fast – clean ‘a’ “b”… © 2026 → • &unknownent;"), "got: {md}");
     }
 
     fn miri_config() -> ProptestConfig {

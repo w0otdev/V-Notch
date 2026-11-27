@@ -32,6 +32,59 @@ pub fn is_letter_or_digit(ch: char) -> bool {
     in_ranges(ch, &LOD_RANGES)
 }
 
+/// Pure-Rust NFKD-style Latin/Vietnamese/compatibility folding fallback for `DefaultUnicodeNormalizer`.
+pub(super) fn push_compat_folded(ch: char, out: &mut String) {
+    if let Some(base) = fold_latin_base(ch) {
+        out.push(base);
+        return;
+    }
+    match ch {
+        '\u{FB00}' => out.push_str("ff"),
+        '\u{FB01}' => out.push_str("fi"),
+        '\u{FB02}' => out.push_str("fl"),
+        '\u{FB03}' => out.push_str("ffi"),
+        '\u{FB04}' => out.push_str("ffl"),
+        '\u{FF01}'..='\u{FF5E}' => {
+            if let Some(ascii) = char::from_u32((ch as u32) - 0xFEE0) {
+                for lc in ascii.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+        _ => {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+}
+
+const fn fold_latin_base(ch: char) -> Option<char> {
+    match ch {
+        '\u{00C0}'..='\u{00C5}' | '\u{00E0}'..='\u{00E5}' | '\u{0102}' | '\u{0103}'
+        | '\u{1EA0}'..='\u{1EB7}' => Some('a'),
+        '\u{00C7}' | '\u{00E7}' | '\u{0106}'..='\u{010D}' => Some('c'),
+        '\u{00D0}' | '\u{00F0}' | '\u{010E}'..='\u{0111}' => Some('d'),
+        '\u{00C8}'..='\u{00CB}' | '\u{00E8}'..='\u{00EB}' | '\u{0112}'..='\u{011B}'
+        | '\u{1EB8}'..='\u{1EC7}' => Some('e'),
+        '\u{00CC}'..='\u{00CF}' | '\u{00EC}'..='\u{00EF}' | '\u{0128}'..='\u{0130}'
+        | '\u{1EC8}'..='\u{1ECB}' => Some('i'),
+        '\u{00D1}' | '\u{00F1}' | '\u{0143}'..='\u{0148}' => Some('n'),
+        '\u{00D2}'..='\u{00D6}' | '\u{00D8}' | '\u{00F2}'..='\u{00F6}' | '\u{00F8}'
+        | '\u{014C}'..='\u{0151}' | '\u{01A0}' | '\u{01A1}' | '\u{1ECC}'..='\u{1EE3}' => {
+            Some('o')
+        }
+        '\u{015A}'..='\u{0161}' => Some('s'),
+        '\u{00D9}'..='\u{00DC}' | '\u{00F9}'..='\u{00FC}' | '\u{0168}'..='\u{0173}'
+        | '\u{01AF}' | '\u{01B0}' | '\u{1EE4}'..='\u{1EF1}' => Some('u'),
+        '\u{00DD}' | '\u{00FD}' | '\u{00FF}' | '\u{0176}'..='\u{0178}' | '\u{1EF2}'..='\u{1EF9}' => {
+            Some('y')
+        }
+        '\u{0179}'..='\u{017E}' => Some('z'),
+        _ => None,
+    }
+}
+
 const MN_RANGES: [(u16, u16); 213] = [
     (0x300, 0x36F),
     (0x483, 0x487),

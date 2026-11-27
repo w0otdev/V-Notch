@@ -16,7 +16,6 @@ quick-xml.workspace = true
 p256.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
-unicode-normalization.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
