@@ -1,6 +1,7 @@
 //! Embedded baseline locale JSON payloads and built-in fallback key defaults.
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 /// Preferred display order of built-in V-Notch languages.
 pub const DEFAULT_LANGUAGE_ORDER: &[&str] = &[
@@ -356,7 +357,10 @@ pub const fn resolve_flow_direction(is_rtl: bool) -> i32 {
 }
 
 /// Seeds the 11 critical UI fallback keys matching `LocalizationService.ApplyBuiltInDefaults`.
-pub(crate) fn apply_built_in_defaults(code: &str, dict: &mut HashMap<String, String>) {
+pub(crate) fn apply_built_in_defaults<S: BuildHasher>(
+    code: &str,
+    dict: &mut HashMap<String, String, S>,
+) {
     let values = BUILT_IN_DEFAULTS
         .iter()
         .find(|(lang, _)| lang.eq_ignore_ascii_case(code))

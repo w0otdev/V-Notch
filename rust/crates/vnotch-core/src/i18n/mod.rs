@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -56,11 +56,59 @@ struct LocaleMetadata {
     culture: String,
 }
 
-/// Immutable active locale snapshot keeping only `"en"` and the active language in memory.
+const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Clone, Default)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(FX_HASH_K)
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let h = self.0 ^ (self.0 >> 32);
+        h.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        let mut h = self.0;
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(FX_HASH_K);
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            h = (h.rotate_left(5) ^ u64::from(u32::from_le_bytes(*chunk))).wrapping_mul(FX_HASH_K);
+            bytes = rest;
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_HASH_K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX_HASH_K);
+    }
+}
+
+type FastLocaleMap = HashMap<String, String, FastBuildHasher>;
+
+/// Immutable active locale snapshot keeping `"en"` and the pre-merged active catalog in memory.
 struct LocaleCatalog {
-    fallback: Arc<HashMap<String, String>>,
+    fallback: Arc<FastLocaleMap>,
     active_code: String,
-    active: Option<Arc<HashMap<String, String>>>,
+    active_merged: Arc<FastLocaleMap>,
 }
 
 struct LocaleState {
@@ -103,9 +151,9 @@ impl LocaleService {
 
         let en_table = Arc::new(load_locale_strings(FALLBACK_LANGUAGE, &discovered.sources));
         let catalog = Arc::new(LocaleCatalog {
+            active_merged: Arc::clone(&en_table),
             fallback: en_table,
             active_code: FALLBACK_LANGUAGE.to_owned(),
-            active: None,
         });
 
         Self {
@@ -153,18 +201,20 @@ impl LocaleService {
 
         let mut guard = self.state.write();
         if !guard.catalog.active_code.eq_ignore_ascii_case(&next) {
-            let active = if next.eq_ignore_ascii_case(FALLBACK_LANGUAGE) {
-                None
+            let active_merged = if next.eq_ignore_ascii_case(FALLBACK_LANGUAGE) {
+                Arc::clone(&guard.catalog.fallback)
             } else {
-                Some(Arc::new(load_locale_strings(
+                let mut merged = (*guard.catalog.fallback).clone();
+                merged.extend(load_locale_strings(
                     &next.to_ascii_lowercase(),
                     &self.sources,
-                )))
+                ));
+                Arc::new(merged)
             };
             guard.catalog = Arc::new(LocaleCatalog {
                 fallback: Arc::clone(&guard.catalog.fallback),
                 active_code: next.clone(),
-                active,
+                active_merged,
             });
             // Eviction invalidates cached reverse-index generation.
             guard.generation = guard.generation.wrapping_add(1);
@@ -198,16 +248,12 @@ impl LocaleService {
     /// Borrows the resolved localization string under a brief shared read lock without cloning.
     pub fn get_with<R>(&self, key: &str, f: impl FnOnce(&str) -> R) -> R {
         let guard = self.state.read();
-        let catalog = &guard.catalog;
-        if let Some(active) = &catalog.active
-            && let Some(val) = active.get(key)
-        {
-            return f(val);
-        }
-        if let Some(val) = catalog.fallback.get(key) {
-            return f(val);
-        }
-        f(key)
+        let val = guard
+            .catalog
+            .active_merged
+            .get(key)
+            .map_or(key, String::as_str);
+        f(val)
     }
 
     /// Returns available languages in preferred display order followed by community locales.
@@ -311,11 +357,11 @@ impl LocaleService {
         rest.sort();
         ordered_codes.extend(rest);
 
-        let tables: Vec<HashMap<String, String>> = ordered_codes
+        let tables: Vec<FastLocaleMap> = ordered_codes
             .iter()
             .map(|c| load_locale_strings(c, &self.sources))
             .collect();
-        let refs: Vec<&HashMap<String, String>> = tables.iter().collect();
+        let refs: Vec<&FastLocaleMap> = tables.iter().collect();
         build_translation_index(&refs)
     }
 }
@@ -650,8 +696,8 @@ fn discover_external_dir(dir: &Path, discovered: &mut DiscoveredLocales) {
 fn load_locale_strings(
     lower_code: &str,
     sources: &HashMap<String, Vec<LocaleSource>>,
-) -> HashMap<String, String> {
-    let mut dict = HashMap::new();
+) -> FastLocaleMap {
+    let mut dict = FastLocaleMap::default();
     defaults::apply_built_in_defaults(lower_code, &mut dict);
     let Some(list) = sources.get(lower_code) else {
         return dict;
