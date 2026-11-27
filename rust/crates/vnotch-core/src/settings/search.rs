@@ -450,26 +450,15 @@ fn eval_single_row<'a>(idx: usize, row: NormalizedRow<'a>, st: &mut BatchEvalSta
         return;
     }
     if st.exact_matches.is_empty() && st.fuzzy_matches.len() < MAX_BATCH_MATCHES {
-        let fuzzy_score = score_split_row(row, &st.scratch, (t_end, c_end, m_end), &st.fuzzy_ctx);
+        let fuzzy_score = compute_direct_score(
+            (row.title, &st.scratch[..t_end]),
+            (row.content, &st.scratch[t_end..c_end]),
+            &st.fuzzy_ctx,
+        );
         if fuzzy_score > 0 {
             push_match(&mut st.fuzzy_matches, idx, fuzzy_score);
         }
     }
-}
-
-fn score_split_row(
-    row: NormalizedRow<'_>,
-    scratch: &[&str],
-    bounds: (usize, usize, usize),
-    ctx: &QueryContext<'_>,
-) -> i32 {
-    let (t_end, c_end, m_end) = bounds;
-    let direct = compute_direct_score(
-        (row.title, &scratch[..t_end]),
-        (row.content, &scratch[t_end..c_end]),
-        ctx,
-    );
-    combine_with_combined(direct, row.combined, &scratch[c_end..m_end], ctx)
 }
 
 fn push_match(out: &mut Vec<SearchMatchResult>, row_index: usize, score: i32) {
@@ -708,8 +697,11 @@ fn fuzzy_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> (i32, b
         return (0, false);
     };
     for &sw in source_words {
+        if sw.len() < 4 || !sw.starts_with(q_first) {
+            continue;
+        }
         let sw_len = char_len(sw);
-        if sw_len < 4 || !sw.starts_with(q_first) {
+        if sw_len < 4 {
             continue;
         }
         if qw_len.abs_diff(sw_len) <= 1 && is_edit_distance_one(qw.word, sw) {
