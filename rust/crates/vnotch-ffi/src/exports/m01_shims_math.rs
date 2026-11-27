@@ -14,7 +14,7 @@ use vnotch_core::foundation::math::{
     volume_hud_state, volume_hud_transition, volume_overscroll_spring,
 };
 use vnotch_core::foundation::particles::{
-    DustParticle, DustRngState, DustStepInput, dust_particles_dissolve_impulse,
+    DustParticle, DustRngState, DustStepInput, MAX_PARTICLES, dust_particles_dissolve_impulse,
     dust_particles_init, dust_particles_step,
 };
 use vnotch_core::foundation::visualizer::{VisualizerMorphInput, visualizer_compute_morph_quads};
@@ -771,7 +771,8 @@ pub unsafe extern "system" fn vn_dust_particles_init(
             return Err(VnStatus::InvalidArg);
         }
         let cap = usize::try_from(capacity).map_err(|_| VnStatus::InvalidArg)?;
-        let mut buf = vec![DustParticle::default(); cap];
+        let mut buf = [DustParticle::default(); MAX_PARTICLES];
+        let init_len = cap.min(MAX_PARTICLES);
         // SAFETY: `io_rng_state` and `io_r2_sequence` validated non-null.
         let mut state = unsafe {
             DustRngState {
@@ -779,7 +780,7 @@ pub unsafe extern "system" fn vn_dust_particles_init(
                 r2_sequence: ptr::read(io_r2_sequence),
             }
         };
-        let active = dust_particles_init(&mut buf, width, height, &mut state)
+        let active = dust_particles_init(&mut buf[..init_len], width, height, &mut state)
             .map_err(|e| VnStatus::from(&e))?;
         for (idx, p) in buf[..active].iter().enumerate() {
             // SAFETY: `particles` has `cap >= active` elements; `write_unaligned` handles `Pack = 1`.
@@ -840,6 +841,36 @@ pub unsafe extern "system" fn vn_dust_particles_step(
 }
 
 /// # Safety
+/// Caller guarantees `particles` has at least `offset + dst.len()` valid packed items.
+unsafe fn load_packed_particles(
+    particles: *const VnDustParticle,
+    offset: usize,
+    dst: &mut [DustParticle],
+) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        // SAFETY: `particles` valid for `offset + i` packed elements.
+        *slot = packed_to_particle(unsafe { particles.add(offset + i).read_unaligned() });
+    }
+}
+
+/// # Safety
+/// Caller guarantees `particles` has at least `offset + src.len()` writable packed items.
+unsafe fn store_packed_particles(
+    particles: *mut VnDustParticle,
+    offset: usize,
+    src: &[DustParticle],
+) {
+    for (i, p) in src.iter().enumerate() {
+        // SAFETY: `particles` valid for `offset + i` packed elements.
+        unsafe {
+            particles
+                .add(offset + i)
+                .write_unaligned(particle_to_packed(*p));
+        }
+    }
+}
+
+/// # Safety
 /// Caller must ensure `particles` holds `count` elements and `rng_ptrs` are valid non-null pointers.
 unsafe fn step_dust_packed_slice(
     particles: *mut VnDustParticle,
@@ -848,10 +879,7 @@ unsafe fn step_dust_packed_slice(
     rng_ptrs: (*mut u32, *mut i32),
 ) {
     let (io_rng_state, io_r2_sequence) = rng_ptrs;
-    let mut buf: Vec<DustParticle> = (0..count)
-        // SAFETY: `particles` valid for `count` packed elements.
-        .map(|i| packed_to_particle(unsafe { particles.add(i).read_unaligned() }))
-        .collect();
+    let mut buf = [DustParticle::default(); MAX_PARTICLES];
     // SAFETY: Caller guarantees RNG pointers are non-null and aligned.
     let mut state = unsafe {
         DustRngState {
@@ -859,10 +887,15 @@ unsafe fn step_dust_packed_slice(
             r2_sequence: ptr::read(io_r2_sequence),
         }
     };
-    dust_particles_step(&mut buf, input, &mut state);
-    for (idx, p) in buf.into_iter().enumerate() {
-        // SAFETY: `particles` valid for `count` packed elements.
-        unsafe { particles.add(idx).write_unaligned(particle_to_packed(p)) };
+    let mut offset = 0usize;
+    while offset < count {
+        let chunk = (count - offset).min(MAX_PARTICLES);
+        // SAFETY: `particles` valid for `offset + chunk <= count`.
+        unsafe { load_packed_particles(particles, offset, &mut buf[..chunk]) };
+        dust_particles_step(&mut buf[..chunk], input, &mut state);
+        // SAFETY: `particles` valid for `offset + chunk <= count`.
+        unsafe { store_packed_particles(particles, offset, &buf[..chunk]) };
+        offset += chunk;
     }
     // SAFETY: Caller guarantees RNG pointers are non-null and aligned.
     unsafe {
@@ -893,25 +926,47 @@ pub unsafe extern "system" fn vn_dust_particles_dissolve_impulse(
         if active_count == 0 {
             return Ok(());
         }
+        let count = usize::try_from(active_count).map_err(|_| VnStatus::InvalidArg)?;
         if particles.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        let count = usize::try_from(active_count).map_err(|_| VnStatus::InvalidArg)?;
-        let mut buf: Vec<DustParticle> = (0..count)
-            // SAFETY: `particles` non-null for `count` packed elements.
-            .map(|i| packed_to_particle(unsafe { particles.add(i).read_unaligned() }))
-            .collect();
-        // SAFETY: `io_rng_state` checked non-null.
-        let mut rng = unsafe { ptr::read(io_rng_state) };
-        dust_particles_dissolve_impulse(&mut buf, (width, height), (origin_x, origin_y), &mut rng);
-        for (idx, p) in buf.into_iter().enumerate() {
-            // SAFETY: `particles` non-null for `count` packed elements.
-            unsafe { particles.add(idx).write_unaligned(particle_to_packed(p)) };
+        // SAFETY: `particles` valid for `count` packed items; `io_rng_state` checked non-null.
+        unsafe {
+            dissolve_impulse_packed_chunks(
+                (particles, count),
+                (width, height),
+                (origin_x, origin_y),
+                io_rng_state,
+            );
         }
-        // SAFETY: `io_rng_state` checked non-null.
-        unsafe { ptr::write(io_rng_state, rng) };
         Ok(())
     })
+}
+
+/// # Safety
+/// Caller ensures `particles` holds `count` elements and `io_rng_state` is valid non-null.
+unsafe fn dissolve_impulse_packed_chunks(
+    target: (*mut VnDustParticle, usize),
+    bounds: (f64, f64),
+    origin: (f32, f32),
+    io_rng_state: *mut u32,
+) {
+    let (particles, count) = target;
+    let mut buf = [DustParticle::default(); MAX_PARTICLES];
+    // SAFETY: `io_rng_state` checked non-null by caller.
+    let mut rng = unsafe { ptr::read(io_rng_state) };
+    let mut offset = 0usize;
+    while offset < count {
+        let chunk = (count - offset).min(MAX_PARTICLES);
+        // SAFETY: `particles` valid for `offset + chunk <= count`.
+        unsafe { load_packed_particles(particles, offset, &mut buf[..chunk]) };
+        dust_particles_dissolve_impulse(&mut buf[..chunk], bounds, origin, &mut rng);
+        // SAFETY: `particles` valid for `offset + chunk <= count`.
+        unsafe { store_packed_particles(particles, offset, &buf[..chunk]) };
+        offset += chunk;
+    }
+    // SAFETY: `io_rng_state` checked non-null by caller.
+    unsafe { ptr::write(io_rng_state, rng) };
 }
 
 // ---------------------------------------------------------------------------

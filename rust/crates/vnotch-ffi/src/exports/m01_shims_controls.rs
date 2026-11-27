@@ -877,13 +877,13 @@ unsafe fn run_catalog_select(
     out_text: (*mut u16, i32, *mut i32, *mut u16, i32, *mut i32),
     out_meta: (*mut i64, *mut i32, *mut i32),
 ) -> Result<(), VnStatus> {
+    validate_and_reset_catalog_meta_ptrs(out_text.2, out_text.5, out_meta)?;
     let (bytes, length, kind, context_bytes, context_length, target_ms, context_id) = in_bytes;
     let (title, title_length, artist_ptr, artist_length, album, album_length) = queries;
     let len_usize = usize::try_from(length).map_err(|_| VnStatus::InvalidArg)?;
     if bytes.is_null() || len_usize == 0 || len_usize > MAX_CATALOG_JSON_BYTES {
         return Err(VnStatus::InvalidArg);
     }
-    validate_catalog_meta_ptrs(out_text.2, out_text.5, out_meta)?;
     let cat_kind = CatalogKind::try_from(kind).map_err(|e| VnStatus::from(&e))?;
     // SAFETY: Caller guarantees input buffers and query strings match their declared lengths.
     let sel = unsafe {
@@ -900,12 +900,12 @@ unsafe fn run_catalog_select(
             },
         )
     }
-    .unwrap_or_default();
+    .unwrap_or_else(|_| catalog_malformed_fallback(cat_kind));
     // SAFETY: Caller guarantees non-null output pointers when valid.
     unsafe { write_catalog_shim_outputs(&sel, out_text, out_meta) }
 }
 
-fn validate_catalog_meta_ptrs(
+fn validate_and_reset_catalog_meta_ptrs(
     written: *mut i32,
     key_written: *mut i32,
     out_meta: (*mut i64, *mut i32, *mut i32),
@@ -918,7 +918,31 @@ fn validate_catalog_meta_ptrs(
     {
         return Err(VnStatus::InvalidArg);
     }
+    // SAFETY: Output metadata pointers validated non-null above; match `CatalogParser.cpp:133`.
+    unsafe {
+        ptr::write(written, 0);
+        ptr::write(key_written, 0);
+        ptr::write(numeric_id, 0);
+        ptr::write(api_code, 0);
+        ptr::write(best_score, i32::MIN);
+    }
     Ok(())
+}
+
+fn catalog_malformed_fallback(
+    kind: CatalogKind,
+) -> vnotch_core::foundation::catalog::CatalogSelection {
+    vnotch_core::foundation::catalog::CatalogSelection {
+        score: if matches!(
+            kind,
+            CatalogKind::ItunesArtists | CatalogKind::DeezerArtists
+        ) {
+            0
+        } else {
+            i32::MIN
+        },
+        ..Default::default()
+    }
 }
 
 unsafe fn write_catalog_shim_outputs(
@@ -928,8 +952,7 @@ unsafe fn write_catalog_shim_outputs(
 ) -> Result<(), VnStatus> {
     let (output, capacity, written, key, key_capacity, key_written) = out_text;
     let (numeric_id, api_code, best_score) = out_meta;
-    validate_catalog_meta_ptrs(written, key_written, out_meta)?;
-    // SAFETY: Output metadata pointers checked non-null above.
+    // SAFETY: Output metadata pointers validated non-null by `validate_and_reset_catalog_meta_ptrs`.
     unsafe {
         ptr::write(numeric_id, sel.id);
         ptr::write(api_code, sel.api_code);

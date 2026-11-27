@@ -20,9 +20,11 @@ use vnotch_core::foundation::markdown::{
     MarkdownOptions, markdown_build_ir, markdown_plain_preview, markdown_stream_step_utf8,
 };
 use vnotch_core::foundation::math::{bezier_samples, karaoke_progress};
-use vnotch_core::foundation::numberflow::{number_flow_destination, number_flow_split};
+use vnotch_core::foundation::numberflow::{
+    NumberFlowKind, NumberFlowPart, number_flow_destination, number_flow_split_into,
+};
 use vnotch_core::foundation::orb::{
-    OrbDot, OrbFrameKind, OrbSequence, orb_agent_transition_ease, orb_write_frame,
+    ORB_DOT_CAPACITY, OrbDot, OrbFrameKind, OrbSequence, orb_agent_transition_ease, orb_write_frame,
 };
 use vnotch_core::foundation::visualizer::{
     VisualizerMorphInput, VisualizerStepInput, visualizer_compute_morph_quads, visualizer_step_bars,
@@ -511,36 +513,51 @@ pub unsafe extern "system" fn vn_orb_write_frame(
     out_count: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_count.is_null() || dot_cap < 0 {
+        if out_count.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_count` checked non-null above; zero stale output on error.
+        unsafe { ptr::write(out_count, 0) };
+        if dot_cap < 0 {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `read_pod` checks `req` non-null.
         let r = unsafe { read_pod(req) }?;
         let kind = OrbFrameKind::try_from(r.state).map_err(|e| VnStatus::from(&e))?;
-        let cap = usize::try_from(dot_cap).map_err(|_| VnStatus::InvalidArg)?;
-        if cap == 0 || out_dots.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let mut scratch = vec![OrbDot::default(); cap];
+        let mut scratch = [OrbDot::default(); ORB_DOT_CAPACITY];
         let count = orb_write_frame(kind, r.size, r.seconds, &mut scratch)
             .map_err(|e| VnStatus::from(&e))?;
-        let count_i32 = i32::try_from(count).map_err(|_| VnStatus::LimitExceeded)?;
-        // SAFETY: `out_dots` is non-null and has at least `cap >= count` writable `VnOrbDotPod` entries.
-        let dst = unsafe { slice::from_raw_parts_mut(out_dots, count) };
-        for (slot, dot) in dst.iter_mut().zip(&scratch[..count]) {
-            *slot = VnOrbDotPod {
-                x: dot.x,
-                y: dot.y,
-                z: dot.z,
-                radius: dot.radius,
-                ink: dot.ink,
-                alpha: dot.alpha,
-            };
-        }
+        let needed = i32::try_from(count).map_err(|_| VnStatus::LimitExceeded)?;
         // SAFETY: `out_count` checked non-null above.
-        unsafe { ptr::write(out_count, count_i32) };
-        Ok(())
+        unsafe { ptr::write(out_count, needed) };
+        if dot_cap < needed {
+            return Err(VnStatus::BufferTooSmall);
+        }
+        // SAFETY: `dot_cap >= needed == count`; helper checks `out_dots` when non-empty.
+        unsafe { write_orb_dots_out(&scratch[..count], out_dots) }
     })
+}
+
+unsafe fn write_orb_dots_out(src: &[OrbDot], out_dots: *mut VnOrbDotPod) -> Result<(), VnStatus> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    if out_dots.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: `out_dots` is non-null and caller provided `dot_cap >= src.len()` writable entries.
+    let dst = unsafe { slice::from_raw_parts_mut(out_dots, src.len()) };
+    for (slot, dot) in dst.iter_mut().zip(src) {
+        *slot = VnOrbDotPod {
+            x: dot.x,
+            y: dot.y,
+            z: dot.z,
+            radius: dot.radius,
+            ink: dot.ink,
+            alpha: dot.alpha,
+        };
+    }
+    Ok(())
 }
 
 /// Evaluates Agent orb morph transition easing (`vn_orb_agent_transition_ease`).
@@ -645,6 +662,19 @@ pub extern "system" fn vn_orb_sequence_destroy(handle: i64) -> i32 {
     })
 }
 
+const NUMBER_FLOW_STACK_CAP: usize = 64;
+
+const EMPTY_NF_PART: NumberFlowPart = NumberFlowPart {
+    kind: NumberFlowKind::Static,
+    radix: 10,
+    digit: -1,
+    trend: 0,
+    group: 0,
+    slot: 0,
+    char_index: 0,
+    codepoint: '\0',
+};
+
 /// Tokenizes `NumberFlow` UTF-8 text against `prev` (`vn_number_flow_split_utf8`).
 ///
 /// # Safety
@@ -667,35 +697,61 @@ pub unsafe extern "system" fn vn_number_flow_split_utf8(
         let text = unsafe { read_utf8(r.text, r.text_len) }?;
         // SAFETY: Validated inside `read_utf8`.
         let prev = unsafe { read_utf8(r.prev, r.prev_len) }?;
-        let mut parts = Vec::new();
-        number_flow_split(text, prev, sep, &mut parts);
+
+        let mut stack = [EMPTY_NF_PART; NUMBER_FLOW_STACK_CAP];
+        let mut overflow: Option<Vec<NumberFlowPart>> = None;
+        let mut total = 0usize;
+        number_flow_split_into(text, prev, sep, |part| {
+            if let Some(vec) = overflow.as_mut() {
+                vec.push(part);
+            } else if total < NUMBER_FLOW_STACK_CAP {
+                stack[total] = part;
+            } else {
+                let mut vec = Vec::with_capacity(NUMBER_FLOW_STACK_CAP * 2);
+                vec.extend_from_slice(&stack);
+                vec.push(part);
+                overflow = Some(vec);
+            }
+            total += 1;
+        });
+
+        let parts = overflow.as_deref().unwrap_or_else(|| &stack[..total]);
         let needed = u32::try_from(parts.len()).map_err(|_| VnStatus::LimitExceeded)?;
         // SAFETY: `out_count` checked non-null above.
         unsafe { ptr::write(out_count, needed) };
         if cap < needed {
             return Err(VnStatus::BufferTooSmall);
         }
-        if !parts.is_empty() {
-            let Some(ptr) = NonNull::new(out_parts) else {
-                return Err(VnStatus::InvalidArg);
-            };
-            // SAFETY: `ptr` is non-null and caller provided `cap >= parts.len()` writable POD slots.
-            let dst = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), parts.len()) };
-            for (slot, part) in dst.iter_mut().zip(&parts) {
-                *slot = VnNumberFlowPartPod {
-                    kind: part.kind as u8,
-                    radix: part.radix,
-                    digit: part.digit,
-                    trend: part.trend,
-                    group: part.group,
-                    slot: part.slot,
-                    char_index: part.char_index,
-                    codepoint: u32::from(part.codepoint),
-                };
-            }
-        }
-        Ok(())
+        // SAFETY: `cap >= needed == parts.len()`; helper checks non-null when non-empty.
+        unsafe { write_number_flow_parts(parts, out_parts) }
     })
+}
+
+unsafe fn write_number_flow_parts(
+    parts: &[NumberFlowPart],
+    out_parts: *mut VnNumberFlowPartPod,
+) -> Result<(), VnStatus> {
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let Some(ptr) = NonNull::new(out_parts) else {
+        return Err(VnStatus::InvalidArg);
+    };
+    // SAFETY: `ptr` is non-null and caller provided `cap >= parts.len()` writable POD slots.
+    let dst = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), parts.len()) };
+    for (slot, part) in dst.iter_mut().zip(parts) {
+        *slot = VnNumberFlowPartPod {
+            kind: part.kind as u8,
+            radix: part.radix,
+            digit: part.digit,
+            trend: part.trend,
+            group: part.group,
+            slot: part.slot,
+            char_index: part.char_index,
+            codepoint: u32::from(part.codepoint),
+        };
+    }
+    Ok(())
 }
 
 /// Computes `NumberFlow` digit wheel destination (`vn_number_flow_destination`).
@@ -1372,5 +1428,255 @@ mod tests {
             );
         }
         assert_eq!((clamped, center), (10, 2));
+    }
+
+    #[test]
+    fn orb_write_frame_reports_needed_count_on_small_cap() {
+        let req = VnOrbFrameRequest {
+            state: 0,
+            pad0: 0,
+            size: 120.0,
+            seconds: 1.0,
+        };
+        let mut one_dot = [VnOrbDotPod::default(); 1];
+        let mut out_count = 999i32;
+        // SAFETY: Valid request pointer, 1-element output slice, and out_count pointer.
+        let rc = unsafe {
+            vn_orb_write_frame(&raw const req, one_dot.as_mut_ptr(), 1, &raw mut out_count)
+        };
+        assert_eq!((rc, out_count), (-2, 39));
+    }
+
+    #[test]
+    fn orb_write_frame_handles_huge_cap_without_oom() {
+        let req = VnOrbFrameRequest {
+            state: 1,
+            pad0: 0,
+            size: 120.0,
+            seconds: 1.0,
+        };
+        let mut full = [VnOrbDotPod::default(); ORB_DOT_CAPACITY];
+        let mut out_count = 0i32;
+        // SAFETY: Valid composing request (208 dots), bounded buffer, huge caller cap (never OOMs).
+        let rc = unsafe {
+            vn_orb_write_frame(
+                &raw const req,
+                full.as_mut_ptr(),
+                i32::MAX,
+                &raw mut out_count,
+            )
+        };
+        assert_eq!((rc, out_count), (0, 208));
+    }
+
+    fn call_catalog_shim(
+        bytes: Option<&[u8]>,
+        out: &mut [u16; 16],
+        key: &mut [u16; 16],
+    ) -> (i32, i32, i32, i64, i32, i32) {
+        let (mut written, mut key_written, mut numeric_id, mut api_code, mut best_score) =
+            (77i32, 88i32, 999i64, 55i32, 42i32);
+        let (ptr, len) = bytes.map_or((ptr::null(), 0), |b| {
+            (b.as_ptr(), i32::try_from(b.len()).unwrap())
+        });
+        // SAFETY: Output buffers and scalar pointers are valid.
+        let rc = unsafe {
+            vn_catalog_select_utf8(
+                ptr,
+                len,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                0,
+                ptr::null(),
+                0,
+                0,
+                out.as_mut_ptr(),
+                16,
+                &raw mut written,
+                key.as_mut_ptr(),
+                16,
+                &raw mut key_written,
+                &raw mut numeric_id,
+                &raw mut api_code,
+                &raw mut best_score,
+            )
+        };
+        (rc, written, key_written, numeric_id, api_code, best_score)
+    }
+
+    #[test]
+    fn catalog_select_utf8_resets_outputs_and_uses_i32_min_on_malformed_json() {
+        let (mut out, mut key) = ([0u16; 16], [0u16; 16]);
+        assert_eq!(
+            call_catalog_shim(None, &mut out, &mut key),
+            (-1, 0, 0, 0, 0, i32::MIN)
+        );
+        assert_eq!(
+            call_catalog_shim(Some(b"{malformed"), &mut out, &mut key),
+            (0, 0, 0, 0, 0, i32::MIN)
+        );
+    }
+
+    #[test]
+    fn dust_v2_init_persists_rng_and_active_count() {
+        let mut init_req = VnDustInitRequest {
+            width: 240.0,
+            height: 40.0,
+            rng_state: 42,
+            r2_sequence: 0,
+        };
+        let mut particles = [VnDustParticleV2::default(); 200];
+        let mut active = 0i32;
+        // SAFETY: Valid mutable request, 200-particle buffer, and active scalar pointer.
+        let rc = unsafe {
+            vn_dust_init_v2(
+                &raw mut init_req,
+                particles.as_mut_ptr(),
+                200,
+                &raw mut active,
+            )
+        };
+        assert_eq!((rc, active, init_req.r2_sequence), (0, 180, 180));
+        assert_ne!(init_req.rng_state, 42);
+    }
+
+    #[test]
+    fn dust_v2_step_applies_burst_and_chunks_over_180() {
+        let mut init_req = VnDustInitRequest {
+            width: 240.0,
+            height: 40.0,
+            rng_state: 42,
+            r2_sequence: 0,
+        };
+        let (mut p1, mut active) = ([VnDustParticleV2::default(); 200], 0i32);
+        // SAFETY: Valid init buffers.
+        let rc_init =
+            unsafe { vn_dust_init_v2(&raw mut init_req, p1.as_mut_ptr(), 200, &raw mut active) };
+        assert_eq!(rc_init, 0);
+        let mut p2 = p1;
+        let mut s1 = VnDustStepRequest {
+            width: 240.0,
+            height: 40.0,
+            dt: 1.0 / 60.0,
+            speed: 1.0,
+            opacity: 1.0,
+            burst_x: 120.0,
+            burst_y: 20.0,
+            burst_strength: 1.0,
+            flags: 1,
+            rng_state: init_req.rng_state,
+            r2_sequence: init_req.r2_sequence,
+        };
+        let mut s2 = VnDustStepRequest {
+            burst_strength: 2.0,
+            ..s1
+        };
+        // SAFETY: Valid mutable request and 200-particle slices (> 180 tests stack chunking).
+        let rc1 =
+            unsafe { vn_dust_step_frame_v2(&raw mut s1, p1.as_mut_ptr(), 200, &raw mut active) };
+        // SAFETY: Valid mutable request and 200-particle slices.
+        let rc2 =
+            unsafe { vn_dust_step_frame_v2(&raw mut s2, p2.as_mut_ptr(), 200, &raw mut active) };
+        assert_eq!((rc1, rc2, active), (0, 0, 200));
+        assert_ne!(s1.rng_state, init_req.rng_state);
+        assert!(p2[0].vx.hypot(p2[0].vy) > p1[0].vx.hypot(p1[0].vy) * 1.4);
+    }
+
+    fn test_spring_state(playback_rate: f64, elapsed_ms: f64) -> VnProgressSpringStateV2 {
+        VnProgressSpringStateV2 {
+            display_ratio: 0.0,
+            target_ratio: 1.0,
+            spring_target_ratio: 1.0,
+            velocity: 0.0,
+            playback_rate,
+            elapsed_ms,
+            settle_frames: 0,
+            pad0: 0,
+        }
+    }
+
+    #[test]
+    fn progress_spring_v2_threads_playback_rate_and_elapsed_timeout() {
+        let (mut s_slow, mut s_fast, mut s_to) = (
+            test_spring_state(1.0, 16.0),
+            test_spring_state(2.0, 16.0),
+            test_spring_state(1.0, 2500.0),
+        );
+        let mut active = 0u8;
+        // SAFETY: Valid mutable spring states and active pointer.
+        unsafe {
+            assert_eq!(
+                vn_progress_spring_step_v2(&raw mut s_slow, 1.0, 0.016, &raw mut active),
+                0
+            );
+            assert_eq!(
+                vn_progress_spring_step_v2(&raw mut s_fast, 1.0, 0.016, &raw mut active),
+                0
+            );
+            assert_eq!(
+                vn_progress_spring_step_v2(&raw mut s_to, 1.0, 0.016, &raw mut active),
+                0
+            );
+        }
+        assert!(s_fast.display_ratio > s_slow.display_ratio);
+        assert_eq!(active, 0);
+        assert!((s_to.display_ratio - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn morph_compute_points_v2_reads_sample_count_and_checks_cap() {
+        let (mut out_xy, mut out_pts) = ([0.0f64; 20], 99i32);
+        let base = VnMorphComputePointsRequest {
+            from_xy: ptr::null(),
+            to_xy: ptr::null(),
+            center_x: 20.0,
+            center_y: 20.0,
+            progress: 0.5,
+            from_point_count: 0,
+            to_point_count: 0,
+            sample_count: 0,
+            pad0: 0,
+        };
+        let ok_req = VnMorphComputePointsRequest {
+            sample_count: 8,
+            ..base
+        };
+        // SAFETY: Valid request pointers, output buffer, and count pointer.
+        let rcs = unsafe {
+            let p = out_xy.as_mut_ptr();
+            let c = &raw mut out_pts;
+            (
+                vn_morph_settings_icon_compute_points_v2(&raw const base, p, 20, c),
+                vn_morph_settings_icon_compute_points_v2(&raw const ok_req, p, 14, c),
+                vn_morph_settings_icon_compute_points_v2(&raw const ok_req, p, 20, c),
+            )
+        };
+        assert_eq!((rcs, out_pts), ((-1, -2, 0), 8));
+    }
+
+    #[test]
+    fn number_flow_split_utf8_overflow_over_64_parts_succeeds() {
+        let long_text = "1".repeat(80);
+        let req = VnNumberFlowSplitRequest {
+            text: long_text.as_ptr(),
+            prev: ptr::null(),
+            text_len: u32::try_from(long_text.len()).unwrap(),
+            prev_len: 0,
+            decimal_sep_codepoint: u32::from('.'),
+            pad0: 0,
+        };
+        let mut out_parts = [VnNumberFlowPartPod::default(); 96];
+        let mut count = 0u32;
+        // SAFETY: Valid UTF-8 request and 96-element output slice.
+        let rc = unsafe {
+            vn_number_flow_split_utf8(&raw const req, out_parts.as_mut_ptr(), 96, &raw mut count)
+        };
+        assert_eq!((rc, count), (0, 80));
+        assert_eq!((out_parts[0].slot, out_parts[79].slot), (79, 0));
     }
 }

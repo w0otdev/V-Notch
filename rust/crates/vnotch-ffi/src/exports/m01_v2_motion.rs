@@ -17,7 +17,7 @@ use vnotch_core::foundation::math::{
     spotlight_quick_actions_motion, volume_hud_palette, volume_hud_state, volume_hud_transition,
 };
 use vnotch_core::foundation::particles::{
-    DustParticle, DustRngState, DustStepInput, dust_particles_dissolve_impulse,
+    DustParticle, DustRngState, DustStepInput, MAX_PARTICLES, dust_particles_dissolve_impulse,
     dust_particles_init, dust_particles_step,
 };
 
@@ -60,7 +60,21 @@ pub struct VnDustParticleV2 {
     pub reserved: [u8; 3],
 }
 
-/// Request POD for `vn_dust_step_frame_v2` (`size_of == 64`).
+/// Request POD for `vn_dust_init_v2` (`size_of == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnDustInitRequest {
+    /// Container width in DIPs.
+    pub width: f64,
+    /// Container height in DIPs.
+    pub height: f64,
+    /// Persistent xorshift32 RNG state (`0` falls back to `1`).
+    pub rng_state: u32,
+    /// Persistent Halton/R2 sequence cursor.
+    pub r2_sequence: i32,
+}
+
+/// Request POD for `vn_dust_step_frame_v2` (`size_of == 72`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct VnDustStepRequest {
@@ -82,9 +96,13 @@ pub struct VnDustStepRequest {
     pub burst_strength: f32,
     /// Bitflags (`bit0=apply_burst, bit1=reduced_motion`).
     pub flags: u32,
+    /// Persistent xorshift32 RNG state.
+    pub rng_state: u32,
+    /// Persistent Halton/R2 sequence cursor.
+    pub r2_sequence: i32,
 }
 
-/// Naturally aligned progress-bar spring state for ABI 2.2 (`size_of == 40`).
+/// Naturally aligned progress-bar spring state for ABI 2.2 (`size_of == 56`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VnProgressSpringStateV2 {
@@ -96,6 +114,10 @@ pub struct VnProgressSpringStateV2 {
     pub spring_target_ratio: f64,
     /// Current spring velocity.
     pub velocity: f64,
+    /// Playback speed multiplier (`<= 0` falls back to `1.0`).
+    pub playback_rate: f64,
+    /// Elapsed animation time in milliseconds (`> 2000` snaps to target).
+    pub elapsed_ms: f64,
     /// Consecutive settled frames count.
     pub settle_frames: i32,
     /// Explicit tail alignment padding.
@@ -420,7 +442,7 @@ pub struct VnSampledContourStatsOut {
     pub bbox_area: f64,
 }
 
-/// Request POD for `vn_morph_settings_icon_compute_points_v2` (`size_of == 48`).
+/// Request POD for `vn_morph_settings_icon_compute_points_v2` (`size_of == 56`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct VnMorphComputePointsRequest {
@@ -438,6 +460,10 @@ pub struct VnMorphComputePointsRequest {
     pub from_point_count: i32,
     /// Point count in `to_xy`.
     pub to_point_count: i32,
+    /// Target resampled point count (`> 0`).
+    pub sample_count: i32,
+    /// Explicit tail alignment padding (`0`).
+    pub pad0: i32,
 }
 
 /// Request POD for `vn_clipboard_motion_stagger_v2` (`size_of == 16`).
@@ -567,8 +593,9 @@ pub struct VnHighlightMaskRequest {
 }
 
 const _: () = assert!(size_of::<VnDustParticleV2>() == 48);
-const _: () = assert!(size_of::<VnDustStepRequest>() == 64);
-const _: () = assert!(size_of::<VnProgressSpringStateV2>() == 40);
+const _: () = assert!(size_of::<VnDustInitRequest>() == 24);
+const _: () = assert!(size_of::<VnDustStepRequest>() == 72);
+const _: () = assert!(size_of::<VnProgressSpringStateV2>() == 56);
 const _: () = assert!(size_of::<VnCategoryPillMotionRequest>() == 40);
 const _: () = assert!(size_of::<VnCategoryPillMotionOutV2>() == 72);
 const _: () = assert!(size_of::<VnWordClockFormatRequest>() == 48);
@@ -584,7 +611,7 @@ const _: () = assert!(size_of::<VnSpotlightQuickActionsRequest>() == 16);
 const _: () = assert!(size_of::<VnQuickActionsSlideMotionOutV2>() == 56);
 const _: () = assert!(size_of::<VnMorphSampleContourRequest>() == 32);
 const _: () = assert!(size_of::<VnSampledContourStatsOut>() == 32);
-const _: () = assert!(size_of::<VnMorphComputePointsRequest>() == 48);
+const _: () = assert!(size_of::<VnMorphComputePointsRequest>() == 56);
 const _: () = assert!(size_of::<VnClipboardStaggerRequest>() == 16);
 const _: () = assert!(size_of::<VnClipboardReflowRequest>() == 48);
 const _: () = assert!(size_of::<VnClipboardReflowOut>() == 24);
@@ -639,27 +666,42 @@ fn from_core_particle(p: DustParticle) -> VnDustParticleV2 {
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vn_dust_init_v2(
-    width: f64,
-    height: f64,
+    io_req: *mut VnDustInitRequest,
     particles: *mut VnDustParticleV2,
     count: i32,
+    out_active: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
+        if out_active.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_active` checked non-null above.
+        unsafe { ptr::write(out_active, 0) };
         if count <= 0 || particles.is_null() {
             return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `read_pod` checks `io_req` non-null.
+        let mut req = unsafe { read_pod(io_req) }?;
         // SAFETY: `particles` validated non-null for `count` writable elements.
         let dst = unsafe { write_slice_mut(particles, count) }?;
-        let mut buf = vec![DustParticle::default(); dst.len()];
+        let mut buf = [DustParticle::default(); MAX_PARTICLES];
+        let init_cap = dst.len().min(MAX_PARTICLES);
         let mut rng = DustRngState {
-            rng_state: 0,
-            r2_sequence: 0,
+            rng_state: req.rng_state,
+            r2_sequence: req.r2_sequence,
         };
-        let active = dust_particles_init(&mut buf, width, height, &mut rng)
+        let active = dust_particles_init(&mut buf[..init_cap], req.width, req.height, &mut rng)
             .map_err(|e| VnStatus::from(&e))?;
         for (slot, p) in dst[..active].iter_mut().zip(&buf[..active]) {
             *slot = from_core_particle(*p);
         }
+        req.rng_state = rng.rng_state;
+        req.r2_sequence = rng.r2_sequence;
+        // SAFETY: `write_pod` checks `io_req` non-null.
+        unsafe { write_pod(io_req, req) }?;
+        let active_i32 = i32::try_from(active).map_err(|_| VnStatus::LimitExceeded)?;
+        // SAFETY: `out_active` checked non-null above.
+        unsafe { ptr::write(out_active, active_i32) };
         Ok(())
     })
 }
@@ -673,38 +715,57 @@ const fn to_f32_scalar(v: f64) -> f32 {
     v as f32
 }
 
-fn step_dust_v2_slice(r: &VnDustStepRequest, dst: &mut [VnDustParticleV2], count: i32) {
-    let mut buf: Vec<DustParticle> = dst.iter().copied().map(to_core_particle).collect();
-    let mut rng = DustRngState {
-        rng_state: 1,
-        r2_sequence: count,
-    };
-    if (r.flags & 1) != 0 && r.burst_strength != 0.0 {
-        dust_particles_dissolve_impulse(
-            &mut buf,
-            (r.width, r.height),
-            (to_f32_scalar(r.burst_x), to_f32_scalar(r.burst_y)),
-            &mut rng.rng_state,
-        );
+fn apply_burst_if_enabled(req: &VnDustStepRequest, chunk: &mut [DustParticle], rng: &mut u32) {
+    if (req.flags & 1) == 0 || !req.burst_strength.is_finite() || req.burst_strength <= 0.0 {
+        return;
     }
-    let step_dt = if (r.flags & 2) != 0 {
+    dust_particles_dissolve_impulse(
+        chunk,
+        (req.width, req.height),
+        (to_f32_scalar(req.burst_x), to_f32_scalar(req.burst_y)),
+        rng,
+    );
+    if (req.burst_strength - 1.0).abs() > f32::EPSILON {
+        for p in chunk {
+            p.vx *= req.burst_strength;
+            p.vy *= req.burst_strength;
+        }
+    }
+}
+
+fn step_dust_v2_slice(req: &mut VnDustStepRequest, dst: &mut [VnDustParticleV2]) {
+    let mut buf = [DustParticle::default(); MAX_PARTICLES];
+    let mut rng = DustRngState {
+        rng_state: req.rng_state,
+        r2_sequence: req.r2_sequence,
+    };
+    let step_dt = if (req.flags & 2) != 0 {
         0.0f32
     } else {
-        to_f32_scalar(r.dt * r.speed)
+        to_f32_scalar(req.dt * req.speed)
     };
-    let clamped_opacity = r.opacity.clamp(0.0, 1.0);
+    let clamped_opacity = req.opacity.clamp(0.0, 1.0);
     let step_in = DustStepInput {
-        width: r.width,
-        height: r.height,
+        width: req.width,
+        height: req.height,
         dt: step_dt,
-        is_dissolving: r.opacity <= 0.05,
+        is_dissolving: req.opacity <= 0.05,
         dissolve_progress: 1.0 - clamped_opacity,
         reform_progress: clamped_opacity,
     };
-    dust_particles_step(&mut buf, &step_in, &mut rng);
-    for (slot, p) in dst.iter_mut().zip(buf) {
-        *slot = from_core_particle(p);
+    for chunk_dst in dst.chunks_mut(MAX_PARTICLES) {
+        let len = chunk_dst.len();
+        for (slot, src) in buf[..len].iter_mut().zip(chunk_dst.iter().copied()) {
+            *slot = to_core_particle(src);
+        }
+        apply_burst_if_enabled(req, &mut buf[..len], &mut rng.rng_state);
+        dust_particles_step(&mut buf[..len], &step_in, &mut rng);
+        for (slot, p) in chunk_dst.iter_mut().zip(&buf[..len]) {
+            *slot = from_core_particle(*p);
+        }
     }
+    req.rng_state = rng.rng_state;
+    req.r2_sequence = rng.r2_sequence;
 }
 
 /// Advances dust particles one frame using `VnDustStepRequest` (`vn_dust_step_frame_v2`).
@@ -713,25 +774,30 @@ fn step_dust_v2_slice(r: &VnDustStepRequest, dst: &mut [VnDustParticleV2], count
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vn_dust_step_frame_v2(
-    req: *const VnDustStepRequest,
+    io_req: *mut VnDustStepRequest,
     particles: *mut VnDustParticleV2,
     count: i32,
     out_active: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_active.is_null() || count < 0 || (count > 0 && particles.is_null()) {
+        if out_active.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `read_pod` checks `req` non-null.
-        let r = unsafe { read_pod(req) }?;
+        // SAFETY: `out_active` checked non-null above.
+        unsafe { ptr::write(out_active, 0) };
+        if count < 0 || (count > 0 && particles.is_null()) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_pod` checks `io_req` non-null.
+        let mut req = unsafe { read_pod(io_req) }?;
         if count == 0 {
-            // SAFETY: `out_active` checked non-null above.
-            unsafe { ptr::write(out_active, 0) };
             return Ok(());
         }
         // SAFETY: `particles` validated non-null for `count` elements.
         let dst = unsafe { write_slice_mut(particles, count) }?;
-        step_dust_v2_slice(&r, dst, count);
+        step_dust_v2_slice(&mut req, dst);
+        // SAFETY: `write_pod` checks `io_req` non-null.
+        unsafe { write_pod(io_req, req) }?;
         // SAFETY: `out_active` checked non-null above.
         unsafe { ptr::write(out_active, count) };
         Ok(())
@@ -766,7 +832,7 @@ pub unsafe extern "system" fn vn_progress_spring_step_v2(
             velocity: s.velocity,
             settle_frames: s.settle_frames,
         };
-        let finished = progress_spring_step(&mut core, dt, 1.0, dt * 1000.0);
+        let finished = progress_spring_step(&mut core, dt, s.playback_rate, s.elapsed_ms);
         s.display_ratio = core.display_ratio;
         s.target_ratio = core.target_ratio;
         s.spring_target_ratio = core.spring_target_ratio;
@@ -1105,12 +1171,14 @@ pub unsafe extern "system" fn vn_morph_settings_icon_compute_points_v2(
     out_point_count: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_xy.is_null() || out_point_count.is_null() || cap_doubles < 0 {
+        if out_point_count.is_null() || cap_doubles < 0 {
             return Err(VnStatus::InvalidArg);
         }
+        // SAFETY: `out_point_count` checked non-null.
+        unsafe { ptr::write(out_point_count, 0) };
         // SAFETY: `read_pod` checks `req`.
         let r = unsafe { read_pod(req) }?;
-        let sample_count = usize::try_from(cap_doubles / 2).map_err(|_| VnStatus::InvalidArg)?;
+        let sample_count = validate_morph_compute_request(&r, cap_doubles, out_xy)?;
         // SAFETY: Optional point buffers and output buffer validated by length.
         let (from_xy, to_xy, dst) = unsafe {
             (
@@ -1135,6 +1203,25 @@ pub unsafe extern "system" fn vn_morph_settings_icon_compute_points_v2(
         unsafe { ptr::write(out_point_count, written_i32) };
         Ok(())
     })
+}
+
+fn validate_morph_compute_request(
+    r: &VnMorphComputePointsRequest,
+    cap_doubles: i32,
+    out_xy: *mut f64,
+) -> Result<usize, VnStatus> {
+    if r.sample_count <= 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    let sample_count = usize::try_from(r.sample_count).map_err(|_| VnStatus::InvalidArg)?;
+    let req_doubles = r.sample_count.checked_mul(2).ok_or(VnStatus::InvalidArg)?;
+    if cap_doubles < req_doubles {
+        return Err(VnStatus::BufferTooSmall);
+    }
+    if out_xy.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    Ok(sample_count)
 }
 
 /// Computes clipboard card stagger order and delays (`vn_clipboard_motion_stagger_v2`).
