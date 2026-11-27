@@ -34,8 +34,13 @@ print_stderr = "deny"
 allow_attributes_without_reason = "deny"
 
 [workspace.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging"] }
 thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+postcard = { version = "1.2", features = ["alloc"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-normalization = "0.1"
 crossbeam-channel = "0.5"
 parking_lot = "0.13"
 criterion = "0.7"

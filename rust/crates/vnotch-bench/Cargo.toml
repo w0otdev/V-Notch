@@ -9,11 +9,17 @@ authors.workspace = true
 
 [dev-dependencies]
 vnotch-core = { path = "../vnotch-core" }
-vnotch-ffi = { path = "../vnotch-ffi", default-features = false }
+vnotch-ffi = { path = "../vnotch-ffi" }
 criterion.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [[bench]]
 name = "abi_smoke"
+harness = false
+
+[[bench]]
+name = "m01_foundation"
 harness = false
 
 [lints]
