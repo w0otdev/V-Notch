@@ -1021,7 +1021,7 @@ impl U16ScrubSink<'_> {
         if !pack_u16_ascii_slice(win_u16, &mut self.scratch) {
             return false;
         }
-        // SAFETY: `pack_u16_ascii_slice` verified every byte is `< 0x80` (valid UTF-8).
+        // `pack_u16_ascii_slice` verified every byte is `< 0x80` (valid UTF-8).
         let Ok(win_utf8) = std::str::from_utf8(&self.scratch) else {
             return false;
         };
@@ -1165,56 +1165,46 @@ fn find_safe_unquoted_split_backward(
     fallback
 }
 
-fn find_safe_quoted_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
-    let (mut in_double, mut in_single) = (false, false);
-    let mut prev_non_ws: Option<u16> = None;
-    let (mut best_split, mut fallback_split) = (None, None);
-    let window = &u16_in[pos..win_limit];
-    let mut rel = 0usize;
-    while rel < window.len() {
-        if in_double || in_single {
-            let Some(off) = find_u16_quote(&window[rel..]) else {
-                break;
-            };
-            rel += off;
-            toggle_u16_quotes(window, rel, &mut in_double, &mut in_single);
-            prev_non_ws = Some(window[rel]);
-            rel += 1;
-            continue;
-        }
-        if is_u16_ascii_ws(window[rel]) {
-            rel = advance_ws_run(
-                u16_in,
-                window,
-                pos,
-                rel,
-                prev_non_ws,
-                &mut best_split,
-                &mut fallback_split,
-            );
-            continue;
-        }
-        toggle_u16_quotes(window, rel, &mut in_double, &mut in_single);
-        prev_non_ws = Some(window[rel]);
-        rel += 1;
-    }
-    best_split.or(fallback_split)
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal whitespace-run split helper keeping find_safe_quoted_window_split linear and compact"
-)]
-fn advance_ws_run(
-    u16_in: &[u16],
-    window: &[u16],
-    pos: usize,
+struct QuoteSplitState {
     rel: usize,
     prev_non_ws: Option<u16>,
-    best_split: &mut Option<usize>,
-    fallback_split: &mut Option<usize>,
-) -> usize {
-    let mut ws_end = rel + 1;
+    best_split: Option<usize>,
+    fallback_split: Option<usize>,
+}
+
+fn find_safe_quoted_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
+    let (mut in_double, mut in_single) = (false, false);
+    let mut state = QuoteSplitState {
+        rel: 0,
+        prev_non_ws: None,
+        best_split: None,
+        fallback_split: None,
+    };
+    let window = &u16_in[pos..win_limit];
+    while state.rel < window.len() {
+        if in_double || in_single {
+            let Some(off) = find_u16_quote(&window[state.rel..]) else {
+                break;
+            };
+            state.rel += off;
+            toggle_u16_quotes(window, state.rel, &mut in_double, &mut in_single);
+            state.prev_non_ws = Some(window[state.rel]);
+            state.rel += 1;
+            continue;
+        }
+        if is_u16_ascii_ws(window[state.rel]) {
+            advance_ws_run(u16_in, window, pos, &mut state);
+            continue;
+        }
+        toggle_u16_quotes(window, state.rel, &mut in_double, &mut in_single);
+        state.prev_non_ws = Some(window[state.rel]);
+        state.rel += 1;
+    }
+    state.best_split.or(state.fallback_split)
+}
+
+fn advance_ws_run(u16_in: &[u16], window: &[u16], pos: usize, state: &mut QuoteSplitState) {
+    let mut ws_end = state.rel + 1;
     while ws_end < window.len() && is_u16_ascii_ws(window[ws_end]) {
         ws_end += 1;
     }
@@ -1225,16 +1215,16 @@ fn advance_ws_run(
         next_non_ws_u16(u16_in, pos + window.len())
     };
     if split < u16_in.len()
-        && !prev_non_ws.is_some_and(is_u16_continuation_before_ws)
+        && !state.prev_non_ws.is_some_and(is_u16_continuation_before_ws)
         && !matches!(next_c, Some(0x3D | 0x3A))
     {
         if split > pos + 64 {
-            *best_split = Some(split);
+            state.best_split = Some(split);
         } else {
-            *fallback_split = Some(split);
+            state.fallback_split = Some(split);
         }
     }
-    ws_end
+    state.rel = ws_end;
 }
 
 fn try_scrub_u16_windowed(sink: &mut U16ScrubSink<'_>) -> bool {
@@ -1576,7 +1566,7 @@ fn pack_u16_ascii_scalar(u16_in: &[u16], out: &mut [u8]) -> bool {
 fn decode_u16_fast(u16_in: &[u16]) -> String {
     let mut ascii = vec![0u8; u16_in.len()];
     if pack_u16_ascii_slice(u16_in, &mut ascii) {
-        // SAFETY: `pack_u16_ascii_slice` verified every byte is `< 0x80`, so it is valid ASCII/UTF-8.
+        // `pack_u16_ascii_slice` verified every byte is `< 0x80` (valid ASCII/UTF-8).
         String::from_utf8(ascii).unwrap_or_default()
     } else {
         drop(ascii);
