@@ -177,11 +177,12 @@ impl Default for LiquidGlassConfig {
 
 impl LiquidGlassConfig {
     /// Compares two `LiquidGlassConfig` values using native `allow_nan_equal = true` semantics.
+    #[inline]
     #[must_use]
     pub fn value_equals(&self, other: &Self) -> bool {
-        self.scalars_optical_eq(other)
+        self.flags_and_ints_eq(other)
+            && self.scalars_optical_eq(other)
             && self.scalars_refraction_eq(other)
-            && self.flags_and_ints_eq(other)
             && extension_data_equals(&self.extension_data, &other.extension_data)
     }
 
@@ -833,82 +834,52 @@ impl NotchSettings {
     /// Compares two `NotchSettings` snapshots using C# `ValueEquals` semantics (`NaN != NaN` on top-level).
     #[must_use]
     pub fn value_equals(&self, other: &Self) -> bool {
-        self.core_and_geometry_eq(other)
-            && self.clipboard_and_translation_eq(other)
-            && self.behavior_and_notifications_eq(other)
-            && self.spotlight_and_media_eq(other)
-            && self.privacy_and_ai_usage_eq(other)
+        self.scalars_eq(other)
+            && self.floats_and_positions_eq(other)
             && self.liquid_glass_eq(other)
+            && self.strings_eq(other)
             && extension_data_equals(&self.extension_data, &other.extension_data)
     }
 
-    fn core_and_geometry_eq(&self, o: &Self) -> bool {
-        self.core_eq(o) && self.geometry_eq(o)
+    fn scalars_eq(&self, o: &Self) -> bool {
+        self.core_geom_scalars_eq(o)
+            && self.clip_trans_scalars_eq(o)
+            && self.behavior_notif_scalars_eq(o)
+            && self.media_privacy_scalars_eq(o)
+            && self.ai_usage_flags_eq(o)
     }
 
-    fn core_eq(&self, o: &Self) -> bool {
+    fn core_geom_scalars_eq(&self, o: &Self) -> bool {
         self.settings_version == o.settings_version
             && self.invisible_mode == o.invisible_mode
             && self.enable_interaction_sounds == o.enable_interaction_sounds
-            && approx_eq_f64(
-                self.interaction_sound_volume,
-                o.interaction_sound_volume,
-                false,
-            )
-            && self.last_run_version == o.last_run_version
-            && self.accent_color == o.accent_color
-    }
-
-    fn geometry_eq(&self, o: &Self) -> bool {
-        self.width == o.width
+            && self.width == o.width
             && self.dynamic_island_width == o.dynamic_island_width
             && self.dynamic_island_height == o.dynamic_island_height
             && self.height == o.height
             && self.corner_radius == o.corner_radius
-            && approx_eq_f64(self.opacity, o.opacity, false)
-            && approx_eq_f64(
-                self.media_blur_brightness_boost,
-                o.media_blur_brightness_boost,
-                false,
-            )
-            && approx_eq_f64(
-                self.media_blur_dark_overlay,
-                o.media_blur_dark_overlay,
-                false,
-            )
             && self.brighten_dark_lyrics_background == o.brighten_dark_lyrics_background
             && self.enable_blur_effects == o.enable_blur_effects
             && self.show_media_art_background == o.show_media_art_background
             && self.animation_fps == o.animation_fps
             && self.auto_animation_fps == o.auto_animation_fps
             && self.allow_notch_dragging == o.allow_notch_dragging
-            && option_position_eq(
-                self.custom_notch_position.as_ref(),
-                o.custom_notch_position.as_ref(),
-            )
             && self.monitor_index == o.monitor_index
-            && self.monitor_device_id == o.monitor_device_id
             && self.hide_camera == o.hide_camera
     }
 
-    fn clipboard_and_translation_eq(&self, o: &Self) -> bool {
+    fn clip_trans_scalars_eq(&self, o: &Self) -> bool {
         self.clipboard_auto_delete_sensitive == o.clipboard_auto_delete_sensitive
             && self.clipboard_capture_text == o.clipboard_capture_text
             && self.clipboard_capture_images == o.clipboard_capture_images
             && self.clipboard_capture_files == o.clipboard_capture_files
             && self.clipboard_capture_delay == o.clipboard_capture_delay
-            && self.clipboard_hotkey == o.clipboard_hotkey
-            && self.translation_model_id == o.translation_model_id
             && self.enable_live_translation == o.enable_live_translation
             && self.translation_ignore_fullscreen == o.translation_ignore_fullscreen
-            && self.translation_excluded_apps == o.translation_excluded_apps
             && self.auto_live_translation == o.auto_live_translation
             && self.format_translation_text == o.format_translation_text
             && self.enable_translation_humanizer == o.enable_translation_humanizer
-            && self.translation_source_language == o.translation_source_language
-            && self.translation_target_language == o.translation_target_language
             && self.enable_currency_conversion == o.enable_currency_conversion
-            && self.translation_target_currency == o.translation_target_currency
             && self.translation_model_idle_minutes == o.translation_model_idle_minutes
             && self.translation_cache_minutes == o.translation_cache_minutes
             && self.translation_cache_entries == o.translation_cache_entries
@@ -924,51 +895,21 @@ impl NotchSettings {
             && self.translation_timeout_seconds == o.translation_timeout_seconds
     }
 
-    fn behavior_and_notifications_eq(&self, o: &Self) -> bool {
-        self.behavior_eq(o) && self.notifications_eq(o)
-    }
-
-    fn behavior_eq(&self, o: &Self) -> bool {
-        self.camera_device_id == o.camera_device_id
-            && self.visualizer_audio_device_id == o.visualizer_audio_device_id
-            && self.battery_device_id == o.battery_device_id
-            && self.auto_start == o.auto_start
+    fn behavior_notif_scalars_eq(&self, o: &Self) -> bool {
+        self.auto_start == o.auto_start
             && self.stay_behind_windows == o.stay_behind_windows
             && self.enable_hover_expand == o.enable_hover_expand
             && self.disable_mouse_leave_auto_close == o.disable_mouse_leave_auto_close
             && self.keep_media_pinned_on_track_change == o.keep_media_pinned_on_track_change
             && self.reopen_last_view_on_expand == o.reopen_last_view_on_expand
-            && approx_eq_f64(self.animation_speed, o.animation_speed, false)
             && self.hover_expand_delay == o.hover_expand_delay
             && self.hover_collapse_delay == o.hover_collapse_delay
             && self.hover_zone_margin == o.hover_zone_margin
-            && approx_eq_f64(
-                self.compact_expand_multiplier,
-                o.compact_expand_multiplier,
-                false,
-            )
-            && approx_eq_f64(
-                self.medium_expand_multiplier,
-                o.medium_expand_multiplier,
-                false,
-            )
-            && approx_eq_f64(
-                self.large_expand_multiplier,
-                o.large_expand_multiplier,
-                false,
-            )
             && self.enable_shadow == o.enable_shadow
-            && self.notch_style == o.notch_style
-            && self.liquid_glass_preset == o.liquid_glass_preset
             && self.enable_dynamic_island_mode == o.enable_dynamic_island_mode
-    }
-
-    fn notifications_eq(&self, o: &Self) -> bool {
-        self.hide_on_exclusive_fullscreen == o.hide_on_exclusive_fullscreen
+            && self.hide_on_exclusive_fullscreen == o.hide_on_exclusive_fullscreen
             && self.hide_on_windowed_fullscreen == o.hide_on_windowed_fullscreen
             && self.enable_debug_mode == o.enable_debug_mode
-            && option_f64_eq(self.debug_window_x, o.debug_window_x)
-            && option_f64_eq(self.debug_window_y, o.debug_window_y)
             && self.enable_idle_auto_hide == o.enable_idle_auto_hide
             && self.idle_auto_hide_delay == o.idle_auto_hide_delay
             && self.show_music_notifications == o.show_music_notifications
@@ -978,7 +919,7 @@ impl NotchSettings {
             && self.notification_duration == o.notification_duration
     }
 
-    fn spotlight_and_media_eq(&self, o: &Self) -> bool {
+    fn media_privacy_scalars_eq(&self, o: &Self) -> bool {
         self.enable_smart_crop == o.enable_smart_crop
             && self.enable_subject_blur == o.enable_subject_blur
             && self.enable_gesture_controls == o.enable_gesture_controls
@@ -986,46 +927,20 @@ impl NotchSettings {
             && self.enable_spotlight == o.enable_spotlight
             && self.spotlight_default_ai == o.spotlight_default_ai
             && self.spotlight_ai_words_per_second == o.spotlight_ai_words_per_second
-            && self.spotlight_ai_provider == o.spotlight_ai_provider
-            && self.spotlight_open_ai_api_key == o.spotlight_open_ai_api_key
-            && self.spotlight_open_ai_model == o.spotlight_open_ai_model
-            && self.spotlight_gemini_api_key == o.spotlight_gemini_api_key
-            && self.spotlight_gemini_model == o.spotlight_gemini_model
-            && self.spotlight_claude_api_key == o.spotlight_claude_api_key
-            && self.spotlight_claude_model == o.spotlight_claude_model
-            && self.spotlight_deep_seek_api_key == o.spotlight_deep_seek_api_key
-            && self.spotlight_deep_seek_model == o.spotlight_deep_seek_model
             && self.enable_spotify_lyrics == o.enable_spotify_lyrics
-            && self.lyrics_provider_priority == o.lyrics_provider_priority
             && self.enable_spotify_canvas == o.enable_spotify_canvas
             && self.spotify_canvas_consent_version == o.spotify_canvas_consent_version
-            && approx_eq_f64(
-                self.spotify_canvas_brightness,
-                o.spotify_canvas_brightness,
-                false,
-            )
-            && self.spotify_sp_dc == o.spotify_sp_dc
             && self.enable_you_tube_subtitles == o.enable_you_tube_subtitles
             && self.ignore_you_tube_auto_subtitles == o.ignore_you_tube_auto_subtitles
             && self.enable_weather == o.enable_weather
-            && self.manual_city == o.manual_city
             && self.enable_you_tube_api == o.enable_you_tube_api
-            && self.you_tube_api_key == o.you_tube_api_key
-            && self.subtitle_priority == o.subtitle_priority
-            && self.language == o.language
-            && self.expanded_widget == o.expanded_widget
+            && self.privacy_scalars_eq(o)
     }
 
-    fn privacy_and_ai_usage_eq(&self, o: &Self) -> bool {
+    fn privacy_scalars_eq(&self, o: &Self) -> bool {
         self.enable_ai_usage_monitoring == o.enable_ai_usage_monitoring
             && self.track_codex_usage == o.track_codex_usage
             && self.track_claude_usage == o.track_claude_usage
-            && self.codex_usage_executable == o.codex_usage_executable
-            && self.nav_tab_order == o.nav_tab_order
-            && self.visible_nav_tabs == o.visible_nav_tabs
-            && self.clock_page_style == o.clock_page_style
-            && self.process_priority == o.process_priority
-            && self.gpu_preference == o.gpu_preference
             && self.has_seen_cpp26_notice == o.has_seen_cpp26_notice
             && self.enable_local_only_mode == o.enable_local_only_mode
             && self.allow_online_ai == o.allow_online_ai
@@ -1041,7 +956,7 @@ impl NotchSettings {
             && self.enable_privacy_indicators == o.enable_privacy_indicators
             && self.enable_diagnostic_logging == o.enable_diagnostic_logging
             && self.enable_spotlight_history == o.enable_spotlight_history
-            && self.ai_usage_flags_eq(o)
+            && self.gpu_preference == o.gpu_preference
     }
 
     fn ai_usage_flags_eq(&self, o: &Self) -> bool {
@@ -1058,8 +973,107 @@ impl NotchSettings {
             && self.ai_usage_status_colors == o.ai_usage_status_colors
             && self.ai_usage_bar_height == o.ai_usage_bar_height
             && self.ai_usage_motion_intensity == o.ai_usage_motion_intensity
-            && self.ai_usage_codex_color == o.ai_usage_codex_color
-            && self.ai_usage_claude_color == o.ai_usage_claude_color
+    }
+
+    fn floats_and_positions_eq(&self, o: &Self) -> bool {
+        top_f64_eq(self.interaction_sound_volume, o.interaction_sound_volume)
+            && top_f64_eq(self.opacity, o.opacity)
+            && top_f64_eq(
+                self.media_blur_brightness_boost,
+                o.media_blur_brightness_boost,
+            )
+            && top_f64_eq(self.media_blur_dark_overlay, o.media_blur_dark_overlay)
+            && top_f64_eq(self.animation_speed, o.animation_speed)
+            && top_f64_eq(self.compact_expand_multiplier, o.compact_expand_multiplier)
+            && top_f64_eq(self.medium_expand_multiplier, o.medium_expand_multiplier)
+            && top_f64_eq(self.large_expand_multiplier, o.large_expand_multiplier)
+            && top_f64_eq(self.spotify_canvas_brightness, o.spotify_canvas_brightness)
+            && option_f64_eq(self.debug_window_x, o.debug_window_x)
+            && option_f64_eq(self.debug_window_y, o.debug_window_y)
+            && option_position_eq(
+                self.custom_notch_position.as_ref(),
+                o.custom_notch_position.as_ref(),
+            )
+    }
+
+    fn strings_eq(&self, o: &Self) -> bool {
+        self.core_trans_strings_eq(o) && self.nav_ai_strings_eq(o) && self.ai_media_strings_eq(o)
+    }
+
+    fn core_trans_strings_eq(&self, o: &Self) -> bool {
+        str_bytes_eq(&self.last_run_version, &o.last_run_version)
+            && str_bytes_eq(&self.accent_color, &o.accent_color)
+            && str_bytes_eq(&self.monitor_device_id, &o.monitor_device_id)
+            && str_bytes_eq(&self.clipboard_hotkey, &o.clipboard_hotkey)
+            && str_bytes_eq(&self.translation_model_id, &o.translation_model_id)
+            && str_bytes_eq(
+                &self.translation_excluded_apps,
+                &o.translation_excluded_apps,
+            )
+            && str_bytes_eq(
+                &self.translation_source_language,
+                &o.translation_source_language,
+            )
+            && str_bytes_eq(
+                &self.translation_target_language,
+                &o.translation_target_language,
+            )
+            && str_bytes_eq(
+                &self.translation_target_currency,
+                &o.translation_target_currency,
+            )
+            && str_bytes_eq(&self.camera_device_id, &o.camera_device_id)
+            && str_bytes_eq(
+                &self.visualizer_audio_device_id,
+                &o.visualizer_audio_device_id,
+            )
+            && str_bytes_eq(&self.battery_device_id, &o.battery_device_id)
+            && str_bytes_eq(&self.notch_style, &o.notch_style)
+            && str_bytes_eq(&self.liquid_glass_preset, &o.liquid_glass_preset)
+    }
+
+    fn nav_ai_strings_eq(&self, o: &Self) -> bool {
+        str_bytes_eq(&self.codex_usage_executable, &o.codex_usage_executable)
+            && str_bytes_eq(&self.nav_tab_order, &o.nav_tab_order)
+            && str_bytes_eq(&self.visible_nav_tabs, &o.visible_nav_tabs)
+            && str_bytes_eq(&self.clock_page_style, &o.clock_page_style)
+            && str_bytes_eq(&self.process_priority, &o.process_priority)
+            && str_bytes_eq(&self.ai_usage_codex_color, &o.ai_usage_codex_color)
+            && str_bytes_eq(&self.ai_usage_claude_color, &o.ai_usage_claude_color)
+    }
+
+    fn ai_media_strings_eq(&self, o: &Self) -> bool {
+        str_bytes_eq(&self.spotlight_ai_provider, &o.spotlight_ai_provider)
+            && opt_str_bytes_eq(
+                self.spotlight_open_ai_api_key.as_ref(),
+                o.spotlight_open_ai_api_key.as_ref(),
+            )
+            && str_bytes_eq(&self.spotlight_open_ai_model, &o.spotlight_open_ai_model)
+            && opt_str_bytes_eq(
+                self.spotlight_gemini_api_key.as_ref(),
+                o.spotlight_gemini_api_key.as_ref(),
+            )
+            && str_bytes_eq(&self.spotlight_gemini_model, &o.spotlight_gemini_model)
+            && opt_str_bytes_eq(
+                self.spotlight_claude_api_key.as_ref(),
+                o.spotlight_claude_api_key.as_ref(),
+            )
+            && str_bytes_eq(&self.spotlight_claude_model, &o.spotlight_claude_model)
+            && opt_str_bytes_eq(
+                self.spotlight_deep_seek_api_key.as_ref(),
+                o.spotlight_deep_seek_api_key.as_ref(),
+            )
+            && str_bytes_eq(
+                &self.spotlight_deep_seek_model,
+                &o.spotlight_deep_seek_model,
+            )
+            && str_bytes_eq(&self.lyrics_provider_priority, &o.lyrics_provider_priority)
+            && opt_str_bytes_eq(self.spotify_sp_dc.as_ref(), o.spotify_sp_dc.as_ref())
+            && str_bytes_eq(&self.manual_city, &o.manual_city)
+            && opt_str_bytes_eq(self.you_tube_api_key.as_ref(), o.you_tube_api_key.as_ref())
+            && str_bytes_eq(&self.subtitle_priority, &o.subtitle_priority)
+            && str_bytes_eq(&self.language, &o.language)
+            && str_bytes_eq(&self.expanded_widget, &o.expanded_widget)
     }
 
     fn liquid_glass_eq(&self, o: &Self) -> bool {
@@ -1074,9 +1088,32 @@ impl NotchSettings {
     }
 }
 
+#[inline]
+fn top_f64_eq(a: f64, b: f64) -> bool {
+    approx_eq_f64(a, b, false)
+}
+
+#[inline]
+fn str_bytes_eq(a: &str, b: &str) -> bool {
+    a.as_bytes() == b.as_bytes()
+}
+
+#[inline]
+fn opt_str_bytes_eq(a: Option<&String>, b: Option<&String>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.as_bytes() == y.as_bytes(),
+        _ => false,
+    }
+}
+
 /// Compares two `f64` values within `0.0001` tolerance, respecting `allow_nan_equal`.
+#[inline]
 #[must_use]
 pub fn approx_eq_f64(a: f64, b: f64, allow_nan_equal: bool) -> bool {
+    if a.to_bits() == b.to_bits() {
+        return allow_nan_equal || !a.is_nan();
+    }
     if a.is_finite() && b.is_finite() {
         return (a - b).abs() <= DOUBLE_EQ_TOLERANCE;
     }
@@ -1089,6 +1126,7 @@ pub fn approx_eq_f64(a: f64, b: f64, allow_nan_equal: bool) -> bool {
     false
 }
 
+#[inline]
 fn option_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1097,6 +1135,7 @@ fn option_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
     }
 }
 
+#[inline]
 fn option_position_eq(a: Option<&NotchPosition>, b: Option<&NotchPosition>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1105,7 +1144,11 @@ fn option_position_eq(a: Option<&NotchPosition>, b: Option<&NotchPosition>) -> b
     }
 }
 
+#[inline]
 fn extension_data_equals(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>) -> bool {
+    if a.is_empty() && b.is_empty() {
+        return true;
+    }
     if a.len() != b.len() {
         return false;
     }
