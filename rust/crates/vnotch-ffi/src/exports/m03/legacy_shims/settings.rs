@@ -1099,7 +1099,8 @@ unsafe fn build_utf8_arena(
     for idx in 0..row_count {
         // SAFETY: `idx < row_count` and caller guarantees `rows_ptr` holds `row_count` entries.
         let r = unsafe { ptr::read_unaligned(rows_ptr.add(idx)) };
-        let (title_offset, title_len) = push_u16_subslice(arena_u16, &mut arena_u8, r.title_offset, r.title_len);
+        let (title_offset, title_len) =
+            push_u16_subslice(arena_u16, &mut arena_u8, r.title_offset, r.title_len);
         let (content_offset, content_len) =
             push_u16_subslice(arena_u16, &mut arena_u8, r.content_offset, r.content_len);
         let (combined_offset, combined_len) =
@@ -1116,7 +1117,12 @@ unsafe fn build_utf8_arena(
     (arena_u8, spans)
 }
 
-fn push_u16_subslice(arena_u16: &[u16], arena_u8: &mut String, offset: i32, len: i32) -> (usize, usize) {
+fn push_u16_subslice(
+    arena_u16: &[u16],
+    arena_u8: &mut String,
+    offset: i32,
+    len: i32,
+) -> (usize, usize) {
     let (Ok(start), Ok(sub_len)) = (usize::try_from(offset), usize::try_from(len)) else {
         return (0, 0);
     };

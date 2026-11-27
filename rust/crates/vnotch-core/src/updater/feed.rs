@@ -644,15 +644,41 @@ fn attr_value(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
 }
 
 const HTML_ENTITIES: &[(&str, &str)] = &[
-    ("mdash", "—"), ("ndash", "–"), ("rsquo", "’"), ("lsquo", "‘"),
-    ("rdquo", "”"), ("ldquo", "“"), ("hellip", "…"), ("copy", "©"),
-    ("reg", "®"), ("trade", "™"), ("bull", "•"), ("middot", "·"),
-    ("rarr", "→"), ("larr", "←"), ("uarr", "↑"), ("darr", "↓"),
-    ("harr", "↔"), ("times", "×"), ("divide", "÷"), ("minus", "−"),
-    ("plusmn", "±"), ("le", "≤"), ("ge", "≥"), ("ne", "≠"),
-    ("deg", "°"), ("euro", "€"), ("pound", "£"), ("yen", "¥"),
-    ("sect", "§"), ("laquo", "«"), ("raquo", "»"),
-    ("ensp", " "), ("emsp", " "), ("thinsp", " "), ("shy", ""),
+    ("mdash", "—"),
+    ("ndash", "–"),
+    ("rsquo", "’"),
+    ("lsquo", "‘"),
+    ("rdquo", "”"),
+    ("ldquo", "“"),
+    ("hellip", "…"),
+    ("copy", "©"),
+    ("reg", "®"),
+    ("trade", "™"),
+    ("bull", "•"),
+    ("middot", "·"),
+    ("rarr", "→"),
+    ("larr", "←"),
+    ("uarr", "↑"),
+    ("darr", "↓"),
+    ("harr", "↔"),
+    ("times", "×"),
+    ("divide", "÷"),
+    ("minus", "−"),
+    ("plusmn", "±"),
+    ("le", "≤"),
+    ("ge", "≥"),
+    ("ne", "≠"),
+    ("deg", "°"),
+    ("euro", "€"),
+    ("pound", "£"),
+    ("yen", "¥"),
+    ("sect", "§"),
+    ("laquo", "«"),
+    ("raquo", "»"),
+    ("ensp", " "),
+    ("emsp", " "),
+    ("thinsp", " "),
+    ("shy", ""),
 ];
 
 fn decode_html_entity(name: &str) -> String {
@@ -720,7 +746,10 @@ mod tests {
     fn html_to_markdown_decodes_common_html_entities_and_preserves_unknown() {
         let html = "<p>V&#8209;Notch &mdash; fast &ndash; clean &lsquo;a&rsquo; &ldquo;b&rdquo;&hellip; &copy; 2026 &rarr; &bull; &unknownent;</p>";
         let md = html_to_markdown(html);
-        assert!(md.contains("V\u{2011}Notch — fast – clean ‘a’ “b”… © 2026 → • &unknownent;"), "got: {md}");
+        assert!(
+            md.contains("V\u{2011}Notch — fast – clean ‘a’ “b”… © 2026 → • &unknownent;"),
+            "got: {md}"
+        );
     }
 
     fn miri_config() -> ProptestConfig {

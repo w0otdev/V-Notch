@@ -279,8 +279,7 @@ impl UpdaterHost {
             req.feed_url.clone_from(&self.default_feed_url);
         }
         if req.use_feed_cache
-            && let Some(cached_ev) =
-                try_satisfy_from_feed_cache(&self.feed_cache, job_id, &mut req)
+            && let Some(cached_ev) = try_satisfy_from_feed_cache(&self.feed_cache, job_id, &mut req)
         {
             let _ = self.events.push(cached_ev);
             return job_id;
@@ -618,8 +617,7 @@ async fn fetch_and_verify_manifest(
         expected_installer: &req.expected_installer,
         current_version: &req.current_version,
     };
-    verify_signed_manifest(input, verify_ctx)
-        .map_err(|e| SmallFetchError::Message(e.to_string()))
+    verify_signed_manifest(input, verify_ctx).map_err(|e| SmallFetchError::Message(e.to_string()))
 }
 
 async fn stream_and_verify_installer(
@@ -978,7 +976,16 @@ fn record_feed_cache_outcome(
     }
     let (snapshot, path) = {
         let mut st = feed_cache.lock();
-        apply_cache_update(&mut st, req, (*not_modified, *retry_after_seconds, etag.as_deref(), releases));
+        apply_cache_update(
+            &mut st,
+            req,
+            (
+                *not_modified,
+                *retry_after_seconds,
+                etag.as_deref(),
+                releases,
+            ),
+        );
         (st.cache.clone(), st.cache_path.clone())
     };
     if let Some(dst) = path {
