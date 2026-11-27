@@ -8,7 +8,10 @@
 
 pub mod abi;
 pub mod events;
+#[cfg(feature = "ffi-exports")]
+pub mod exports;
 pub mod handles;
+pub mod sys;
 
 #[cfg(feature = "ffi-exports")]
 pub use abi::{vn_abi_capabilities, vn_abi_query, vn_free_bytes, vn_free_string};

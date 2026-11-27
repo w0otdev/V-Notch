@@ -1,0 +1,597 @@
+//! Localization catalog, fallback chain, JSON merging, and cross-language search index.
+
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::hash::BuildHasher;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::VnCoreError;
+
+pub mod defaults;
+
+pub use defaults::{
+    DEFAULT_LANGUAGE_ORDER, is_rtl_culture, resolve_default_culture, resolve_flow_direction,
+};
+
+/// Maximum external locale JSON file size accepted (`2 MiB`).
+pub const MAX_EXTERNAL_LOCALE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const FALLBACK_LANGUAGE: &str = "en";
+const EMBEDDED_PREFIX: &str = "VNotch.Locales.";
+const EMBEDDED_SUFFIX: &str = ".json";
+
+/// Available language entry returned by [`LocaleService::available_languages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageEntry {
+    /// Short language code (e.g. `"en"`, `"vi"`).
+    pub code: String,
+    /// Display name from `_metadata.name` or fallback code.
+    pub name: String,
+}
+
+/// Optional configuration JSON accepted by [`LocaleService::from_config_json`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LocaleConfig {
+    /// Additional external directories containing `<code>.json` locale overrides.
+    pub external_dirs: Vec<PathBuf>,
+}
+
+#[derive(Clone)]
+enum LocaleSource {
+    Embedded(&'static [u8]),
+    ExternalFile(PathBuf),
+}
+
+#[derive(Clone)]
+struct LocaleMetadata {
+    name: String,
+    culture: String,
+}
+
+/// Immutable active locale snapshot keeping only `"en"` and the active language in memory.
+struct LocaleCatalog {
+    fallback: Arc<HashMap<String, String>>,
+    active_code: String,
+    active: Option<Arc<HashMap<String, String>>>,
+}
+
+struct LocaleState {
+    catalog: Arc<LocaleCatalog>,
+    reverse_index: Option<Arc<HashMap<String, Vec<String>>>>,
+    generation: u64,
+}
+
+struct DiscoveredLocales {
+    sources: HashMap<String, Vec<LocaleSource>>,
+    canonical_codes: HashMap<String, String>,
+    metadata: HashMap<String, LocaleMetadata>,
+}
+
+/// Thread-safe localization engine with immutable `Arc` snapshots and inactive-locale eviction.
+pub struct LocaleService {
+    sources: HashMap<String, Vec<LocaleSource>>,
+    canonical_codes: HashMap<String, String>,
+    metadata: HashMap<String, LocaleMetadata>,
+    state: RwLock<LocaleState>,
+}
+
+impl LocaleService {
+    /// Creates a localization service with built-in embedded locales and optional external directories.
+    #[must_use]
+    pub fn new(external_dirs: &[PathBuf]) -> Self {
+        let mut discovered = DiscoveredLocales {
+            sources: HashMap::new(),
+            canonical_codes: HashMap::new(),
+            metadata: HashMap::new(),
+        };
+
+        for &(code, bytes) in defaults::EMBEDDED_LOCALES {
+            register_source(code, LocaleSource::Embedded(bytes), bytes, &mut discovered);
+        }
+
+        for dir in external_dirs {
+            discover_external_dir(dir, &mut discovered);
+        }
+
+        let en_table = Arc::new(load_locale_strings(FALLBACK_LANGUAGE, &discovered.sources));
+        let catalog = Arc::new(LocaleCatalog {
+            fallback: en_table,
+            active_code: FALLBACK_LANGUAGE.to_owned(),
+            active: None,
+        });
+
+        Self {
+            sources: discovered.sources,
+            canonical_codes: discovered.canonical_codes,
+            metadata: discovered.metadata,
+            state: RwLock::new(LocaleState {
+                catalog,
+                reverse_index: None,
+                generation: 0,
+            }),
+        }
+    }
+
+    /// Parses optional UTF-8 `LocaleConfig` JSON (empty bytes selects built-in locales only).
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::InvalidArg` if `config_json` is non-empty and malformed.
+    pub fn from_config_json(config_json: &[u8]) -> Result<Self, VnCoreError> {
+        let trimmed = strip_utf8_bom(config_json);
+        let config = if trimmed.iter().all(u8::is_ascii_whitespace) {
+            LocaleConfig::default()
+        } else {
+            serde_json::from_slice::<LocaleConfig>(trimmed)
+                .map_err(|_| VnCoreError::InvalidArg("invalid locale config JSON"))?
+        };
+        Ok(Self::new(&config.external_dirs))
+    }
+
+    /// Returns the currently active language code.
+    #[must_use]
+    pub fn current_language(&self) -> String {
+        self.state.read().catalog.active_code.clone()
+    }
+
+    /// Switches active language (falling back to `"en"` if unknown), evicting inactive locales,
+    /// and returns the resolved culture string (e.g. `"vi-VN"`).
+    pub fn set_language(&self, language: &str) -> String {
+        let lookup_key = language.to_ascii_lowercase();
+        let next = self
+            .canonical_codes
+            .get(&lookup_key)
+            .cloned()
+            .unwrap_or_else(|| FALLBACK_LANGUAGE.to_owned());
+
+        let mut guard = self.state.write();
+        if !guard.catalog.active_code.eq_ignore_ascii_case(&next) {
+            let active = if next.eq_ignore_ascii_case(FALLBACK_LANGUAGE) {
+                None
+            } else {
+                Some(Arc::new(load_locale_strings(&next.to_ascii_lowercase(), &self.sources)))
+            };
+            guard.catalog = Arc::new(LocaleCatalog {
+                fallback: Arc::clone(&guard.catalog.fallback),
+                active_code: next.clone(),
+                active,
+            });
+            // Eviction invalidates cached reverse-index generation.
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.reverse_index = None;
+        }
+        self.resolve_culture_for(&next)
+    }
+
+    /// Resolves the active culture string from `_metadata.culture` or default table.
+    #[must_use]
+    pub fn current_culture(&self) -> String {
+        let active = self.current_language();
+        self.resolve_culture_for(&active)
+    }
+
+    fn resolve_culture_for(&self, code: &str) -> String {
+        if let Some(meta) = self.metadata.get(&code.to_ascii_lowercase())
+            && !meta.culture.trim().is_empty()
+        {
+            return meta.culture.clone();
+        }
+        resolve_default_culture(code).to_owned()
+    }
+
+    /// Looks up `key` in the active language, falling back to `"en"`, then `key` itself.
+    #[must_use]
+    pub fn get(&self, key: &str) -> String {
+        let catalog = Arc::clone(&self.state.read().catalog);
+        if let Some(active) = &catalog.active
+            && let Some(val) = active.get(key)
+        {
+            return val.clone();
+        }
+        catalog
+            .fallback
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_owned())
+    }
+
+    /// Returns available languages in preferred display order followed by community locales.
+    #[must_use]
+    pub fn available_languages(&self) -> Vec<LanguageEntry> {
+        let mut out = Vec::with_capacity(self.sources.len());
+        let mut seen = HashSet::new();
+
+        for &code in DEFAULT_LANGUAGE_ORDER {
+            let key = code.to_ascii_lowercase();
+            if self.sources.contains_key(&key) && seen.insert(key.clone()) {
+                out.push(self.make_language_entry(&key));
+            }
+        }
+
+        let mut extras: Vec<String> = self
+            .canonical_codes
+            .values()
+            .filter(|c| !seen.contains(&c.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        extras.sort_by_key(|a| a.to_ascii_lowercase());
+        for code in extras {
+            let key = code.to_ascii_lowercase();
+            if seen.insert(key.clone()) {
+                out.push(self.make_language_entry(&key));
+            }
+        }
+        out
+    }
+
+    fn make_language_entry(&self, lower_key: &str) -> LanguageEntry {
+        let code = self
+            .canonical_codes
+            .get(lower_key)
+            .cloned()
+            .unwrap_or_else(|| lower_key.to_owned());
+        let name = self
+            .metadata
+            .get(lower_key)
+            .map(|m| m.name.trim())
+            .filter(|n| !n.is_empty())
+            .map_or_else(|| code.clone(), str::to_owned);
+        LanguageEntry { code, name }
+    }
+
+    /// Returns all known translations matching `text` across all discovered locales.
+    #[must_use]
+    pub fn find_translations(&self, text: &str) -> Vec<String> {
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        let index = self.get_or_build_reverse_index();
+        find_translations_in_index(&index, text)
+    }
+
+    /// Prewarms the cross-language reverse index if `generation` has not changed.
+    pub fn prewarm_translation_index(&self) {
+        let gen_before = self.state.read().generation;
+        if self.state.read().reverse_index.is_some() {
+            return;
+        }
+        let built = Arc::new(self.build_full_translation_index());
+        let mut guard = self.state.write();
+        if guard.generation == gen_before && guard.reverse_index.is_none() {
+            guard.reverse_index = Some(built);
+        }
+    }
+
+    /// Releases the cross-language reverse index to reclaim memory.
+    pub fn release_translation_index(&self) {
+        let mut guard = self.state.write();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.reverse_index = None;
+    }
+
+    fn get_or_build_reverse_index(&self) -> Arc<HashMap<String, Vec<String>>> {
+        if let Some(existing) = self.state.read().reverse_index.as_ref() {
+            return Arc::clone(existing);
+        }
+        let built = Arc::new(self.build_full_translation_index());
+        let mut guard = self.state.write();
+        Arc::clone(guard.reverse_index.get_or_insert(built))
+    }
+
+    fn build_full_translation_index(&self) -> HashMap<String, Vec<String>> {
+        let mut ordered_codes = Vec::with_capacity(self.sources.len());
+        let mut seen = HashSet::new();
+        for &code in DEFAULT_LANGUAGE_ORDER {
+            let key = code.to_ascii_lowercase();
+            if self.sources.contains_key(&key) && seen.insert(key.clone()) {
+                ordered_codes.push(key);
+            }
+        }
+        let mut rest: Vec<String> = self
+            .sources
+            .keys()
+            .filter(|k| !seen.contains(*k))
+            .cloned()
+            .collect();
+        rest.sort();
+        ordered_codes.extend(rest);
+
+        let tables: Vec<HashMap<String, String>> = ordered_codes
+            .iter()
+            .map(|c| load_locale_strings(c, &self.sources))
+            .collect();
+        let refs: Vec<&HashMap<String, String>> = tables.iter().collect();
+        build_translation_index(&refs)
+    }
+}
+
+/// Extracts `(start, len)` of the locale code from `"VNotch.Locales.<code>.json"`.
+#[must_use]
+pub fn extract_embedded_resource_code(resource_name: &str) -> Option<(usize, usize)> {
+    if resource_name.len() <= EMBEDDED_PREFIX.len() + EMBEDDED_SUFFIX.len() {
+        return None;
+    }
+    let bytes = resource_name.as_bytes();
+    if !bytes[..EMBEDDED_PREFIX.len()].eq_ignore_ascii_case(EMBEDDED_PREFIX.as_bytes())
+        || !bytes[bytes.len() - EMBEDDED_SUFFIX.len()..]
+            .eq_ignore_ascii_case(EMBEDDED_SUFFIX.as_bytes())
+    {
+        return None;
+    }
+    let start = EMBEDDED_PREFIX.len();
+    let len = resource_name.len() - EMBEDDED_PREFIX.len() - EMBEDDED_SUFFIX.len();
+    (len > 0).then_some((start, len))
+}
+
+/// Validates that an external locale file exists, is non-empty, and is `<= 2 MiB`.
+#[must_use]
+pub fn is_valid_external_locale_file(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_EXTERNAL_LOCALE_FILE_BYTES)
+}
+
+/// Merges a UTF-8 locale JSON object (with optional BOM) into `target`.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on empty, non-object, or malformed JSON.
+pub fn merge_locale_json<S: BuildHasher>(
+    target: &mut HashMap<String, String, S>,
+    utf8_json: &[u8],
+) -> Result<(), VnCoreError> {
+    if utf8_json.is_empty() {
+        return Err(VnCoreError::InvalidArg("locale JSON cannot be empty"));
+    }
+    let payload = strip_utf8_bom(utf8_json);
+    let parsed: Value = serde_json::from_slice(payload)
+        .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))?;
+    let Value::Object(map) = parsed else {
+        return Err(VnCoreError::InvalidArg("locale JSON root must be an object"));
+    };
+
+    for (key, value) in map {
+        let Value::String(text) = value else {
+            continue;
+        };
+        if key.is_empty() || key.starts_with('_') || key == text {
+            continue;
+        }
+        match target.entry(key) {
+            Entry::Occupied(mut occupied) => {
+                if !text.trim().is_empty() {
+                    occupied.insert(text);
+                }
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(text);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds a case-insensitive reverse translation index across multiple locale tables.
+#[must_use]
+pub fn build_translation_index<S: BuildHasher>(
+    tables: &[&HashMap<String, String, S>],
+) -> HashMap<String, Vec<String>> {
+    let mut by_key: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for table in tables {
+        for (key, value) in *table {
+            if value.trim().is_empty() {
+                continue;
+            }
+            let list = by_key.entry(key.clone()).or_default();
+            if !list.iter().any(|existing| eq_icase_unicode(existing, value)) {
+                list.push(value.clone());
+            }
+        }
+    }
+
+    let mut index: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, group) in by_key {
+        for text in &group {
+            let norm = text.to_lowercase();
+            match index.get_mut(&norm) {
+                Some(existing) => {
+                    for candidate in &group {
+                        if !existing.iter().any(|e| eq_icase_unicode(e, candidate)) {
+                            existing.push(candidate.clone());
+                        }
+                    }
+                }
+                None => {
+                    index.insert(norm, group.clone());
+                }
+            }
+        }
+    }
+    index
+}
+
+/// Queries a reverse index built by [`build_translation_index`].
+#[must_use]
+pub fn find_translations_in_index<S: BuildHasher>(
+    index: &HashMap<String, Vec<String>, S>,
+    text: &str,
+) -> Vec<String> {
+    let norm = text.to_lowercase();
+    match index.get(&norm) {
+        Some(matches) if !matches.is_empty() => matches.clone(),
+        _ => vec![text.to_owned()],
+    }
+}
+
+fn eq_icase_unicode(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+fn parse_locale_metadata(utf8_json: &[u8]) -> Option<(Option<String>, Option<String>)> {
+    let payload = strip_utf8_bom(utf8_json);
+    let Value::Object(root) = serde_json::from_slice(payload).ok()? else {
+        return None;
+    };
+    let Some(Value::Object(meta)) = root.get("_metadata") else {
+        return Some((None, None));
+    };
+    let name = meta.get("name").and_then(Value::as_str).map(str::to_owned);
+    let culture = meta
+        .get("culture")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((name, culture))
+}
+
+fn register_source(
+    code: &str,
+    source: LocaleSource,
+    bytes: &[u8],
+    discovered: &mut DiscoveredLocales,
+) {
+    let Some((name, culture)) = parse_locale_metadata(bytes) else {
+        return;
+    };
+    let lower = code.to_ascii_lowercase();
+    discovered
+        .canonical_codes
+        .entry(lower.clone())
+        .or_insert_with(|| code.to_owned());
+    discovered.sources.entry(lower.clone()).or_default().push(source);
+    if name.as_deref().is_some_and(|n| !n.trim().is_empty())
+        || culture.as_deref().is_some_and(|c| !c.trim().is_empty())
+    {
+        discovered.metadata.insert(
+            lower,
+            LocaleMetadata {
+                name: name.unwrap_or_else(|| code.to_owned()),
+                culture: culture.unwrap_or_else(|| "en-US".to_owned()),
+            },
+        );
+    }
+}
+
+fn discover_external_dir(dir: &Path, discovered: &mut DiscoveredLocales) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        if !is_json || !is_valid_external_locale_file(&path) {
+            continue;
+        }
+        let Some(code) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if code.trim().is_empty() {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path) {
+            register_source(&code, LocaleSource::ExternalFile(path), &bytes, discovered);
+        }
+    }
+}
+
+fn load_locale_strings(
+    lower_code: &str,
+    sources: &HashMap<String, Vec<LocaleSource>>,
+) -> HashMap<String, String> {
+    let mut dict = HashMap::new();
+    defaults::apply_built_in_defaults(lower_code, &mut dict);
+    let Some(list) = sources.get(lower_code) else {
+        return dict;
+    };
+    for source in list {
+        match source {
+            LocaleSource::Embedded(bytes) => {
+                let _ = merge_locale_json(&mut dict, bytes);
+            }
+            LocaleSource::ExternalFile(path) => {
+                if is_valid_external_locale_file(path)
+                    && let Ok(bytes) = fs::read(path)
+                {
+                    let _ = merge_locale_json(&mut dict, &bytes);
+                }
+            }
+        }
+    }
+    dict
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn extract_resource_code_matches_embedded_names() {
+        assert_eq!(extract_embedded_resource_code("VNotch.Locales.vi.json"), Some((15, 2)));
+        assert_eq!(extract_embedded_resource_code("vnotch.locales.zh-Hans.json"), Some((15, 7)));
+        assert_eq!(extract_embedded_resource_code("VNotch.Locales..json"), None);
+        assert_eq!(extract_embedded_resource_code("Other.en.json"), None);
+    }
+
+    #[test]
+    fn reverse_index_deduplicates_case_insensitively() {
+        let mut en = HashMap::new();
+        en.insert("k.close".to_owned(), "Close".to_owned());
+        en.insert("k.dup".to_owned(), "Close".to_owned());
+        let mut vi = HashMap::new();
+        vi.insert("k.close".to_owned(), "Đóng".to_owned());
+
+        let idx = build_translation_index(&[&en, &vi]);
+        assert_eq!(find_translations_in_index(&idx, "close"), vec!["Close", "Đóng"]);
+        assert_eq!(find_translations_in_index(&idx, "unmatched"), vec!["unmatched"]);
+    }
+
+    #[test]
+    fn invalid_merge_inputs_return_invalid_arg() {
+        let mut map = HashMap::new();
+        assert!(merge_locale_json(&mut map, b"").is_err());
+        assert!(merge_locale_json(&mut map, b"[]").is_err());
+        assert!(merge_locale_json(&mut map, b"{invalid").is_err());
+    }
+
+    fn miri_safe_proptest_config() -> ProptestConfig {
+        #[cfg(miri)]
+        {
+            ProptestConfig {
+                cases: 4,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+        #[cfg(not(miri))]
+        {
+            ProptestConfig {
+                cases: 64,
+                ..ProptestConfig::default()
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(miri_safe_proptest_config())]
+
+        #[test]
+        fn merge_locale_json_never_panics_on_arbitrary_bytes(raw in prop::collection::vec(any::<u8>(), 0..256)) {
+            let mut target = HashMap::new();
+            let _ = merge_locale_json(&mut target, &raw);
+        }
+    }
+}

@@ -9,6 +9,14 @@ authors.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+aho-corasick.workspace = true
+memchr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -1,0 +1,1784 @@
+//! M02 Security, I18n & Log FFI exports (ABI 2.2 coarse UTF-8 API + Phase 4-5 ABI 2.1 compat shims).
+
+#![allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Every extern \"system\" FFI export validates pointer nullness, lengths, and alignment inside ffi_guard"
+)]
+
+use std::borrow::Cow;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::slice;
+use std::sync::atomic::AtomicI64;
+
+use vnotch_core::i18n::{
+    LocaleService, extract_embedded_resource_code, resolve_default_culture, resolve_flow_direction,
+};
+use vnotch_core::log::capture_policy::try_capture_packed;
+use vnotch_core::log::crash_reporter::{DurationParts, should_rotate_log, write_crash_report};
+use vnotch_core::log::runtime_log::{
+    LogLevel, RuntimeLogEngine, is_level_enabled, resolve_queue_capacity,
+    should_forward_to_crash_reporter, should_rotate_log as runtime_should_rotate,
+};
+use vnotch_core::seam::SecretProtector;
+use vnotch_core::security::dpapi::{protect_utf8, unprotect_utf8};
+use vnotch_core::security::integrity::{
+    UriParts, check_download_origin, compute_file_sha256_hex, is_official_release_url,
+    is_release_asset_host, is_trusted_download_uri, is_trusted_release_redirect,
+    parse_zone_identifier,
+};
+use vnotch_core::security::launcher::{classify_url_prefix, is_allowed_scheme, validate_url};
+use vnotch_core::security::paths::{
+    SafeDeleteMode, is_directory_attr, is_reparse_point_attr, local_path_is_unc,
+    local_path_is_unc_cpp_compat, migrate_legacy_local_data, safe_delete_path,
+};
+use vnotch_core::security::scrubber::scrub;
+use vnotch_core::security::version::{
+    AssemblyVersionInput, format_assembly_version, resolve_app_version, strip_informational,
+};
+use zeroize::Zeroizing;
+
+use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::handles::{HandleRegistry, ImmortalRegistry};
+use crate::sys::dpapi::Win32DpapiProtector;
+use crate::sys::fs::Win32ReparseInspector;
+
+static LOG_REGISTRY: ImmortalRegistry<RuntimeLogEngine> = ImmortalRegistry::new();
+static LOCALE_REGISTRY: HandleRegistry<LocaleService> = HandleRegistry::new();
+
+/// Shared naturally aligned caller-allocates buffer transform request (24 bytes).
+#[repr(C)]
+pub struct VnBufferTransformRequest {
+    /// Input UTF-8 or binary pointer.
+    pub in_ptr: *const u8,
+    /// Caller-allocated output buffer pointer (nullable when querying required length).
+    pub out_buf: *mut u8,
+    /// Input byte length.
+    pub in_len: u32,
+    /// Output buffer capacity in bytes.
+    pub out_cap: u32,
+}
+const _: () = assert!(size_of::<VnBufferTransformRequest>() == 24);
+
+/// Request struct for `vn_log_create` (24 bytes).
+#[repr(C)]
+pub struct VnRuntimeLogCreateRequest {
+    /// UTF-8 log file path pointer.
+    pub log_path_utf8: *const u8,
+    /// Path byte length.
+    pub path_len: u32,
+    /// Minimum [`LogLevel`] integer (`0..=5`).
+    pub min_level: i32,
+    /// Bit 0 = force initial session rotation.
+    pub flags: u32,
+    /// Explicit alignment padding (`0`).
+    pub pad0: u32,
+}
+const _: () = assert!(size_of::<VnRuntimeLogCreateRequest>() == 24);
+
+/// Request struct for `vn_log_write` (40 bytes).
+#[repr(C)]
+pub struct VnRuntimeLogWriteRequest {
+    /// Category UTF-8 pointer.
+    pub cat_utf8: *const u8,
+    /// Raw message UTF-8 pointer.
+    pub msg_utf8: *const u8,
+    /// Optional caller buffer receiving scrubbed UTF-8 message.
+    pub out_scrubbed_buf: *mut u8,
+    /// Entry [`LogLevel`] integer (`0..=5`).
+    pub level: i32,
+    /// Category byte length.
+    pub cat_len: u32,
+    /// Message byte length.
+    pub msg_len: u32,
+    /// Capacity of `out_scrubbed_buf` in bytes.
+    pub scrubbed_cap: u32,
+}
+const _: () = assert!(size_of::<VnRuntimeLogWriteRequest>() == 40);
+
+/// Request struct for `vn_crash_reporter_write_utf8` (32 bytes).
+#[repr(C)]
+pub struct VnCrashReportWriteRequest {
+    /// Optional UTF-8 crash log destination path.
+    pub crash_path_utf8: *const u8,
+    /// Raw crash report UTF-8 pointer.
+    pub raw_report_utf8: *const u8,
+    /// Crash path byte length.
+    pub path_len: u32,
+    /// Report byte length.
+    pub report_len: u32,
+    /// Bit 0 = write scrubbed report to disk.
+    pub flags: u32,
+    /// Explicit alignment padding (`0`).
+    pub pad0: u32,
+}
+const _: () = assert!(size_of::<VnCrashReportWriteRequest>() == 32);
+
+/// Request struct for `vn_sec_safe_delete_path_utf8` (32 bytes).
+#[repr(C)]
+pub struct VnSafeDeleteRequest {
+    /// Target path UTF-8 pointer.
+    pub path_utf8: *const u8,
+    /// Optional JSON array of allowed UNC `AppData` roots.
+    pub allowed_roots_json: *const u8,
+    /// Target path byte length.
+    pub path_len: u32,
+    /// JSON byte length.
+    pub roots_len: u32,
+    /// Deletion mode (`0 = File`, `1 = Directory`, `2 = ShortcutDirectory`).
+    pub mode: u32,
+    /// Explicit alignment padding (`0`).
+    pub pad0: u32,
+}
+const _: () = assert!(size_of::<VnSafeDeleteRequest>() == 32);
+
+/// Request struct for `vn_sec_app_version_resolve_utf8` (48 bytes).
+#[repr(C)]
+pub struct VnAppVersionResolveRequest {
+    /// Optional informational version UTF-8 pointer.
+    pub info_utf8: *const u8,
+    /// Output UTF-8 buffer.
+    pub out_buf: *mut u8,
+    /// Informational version byte length.
+    pub info_len: u32,
+    /// Output buffer capacity in bytes.
+    pub out_cap: u32,
+    /// Assembly major version.
+    pub major: i32,
+    /// Assembly minor version.
+    pub minor: i32,
+    /// Assembly build number.
+    pub build: i32,
+    /// Assembly revision number.
+    pub rev: i32,
+    /// Non-zero when numeric assembly version is present.
+    pub has_ver: u8,
+    /// Explicit alignment padding (`[0; 7]`).
+    pub reserved: [u8; 7],
+}
+const _: () = assert!(size_of::<VnAppVersionResolveRequest>() == 48);
+
+// ============================================================================
+// Pointer & Buffer Marshaling Helpers
+// ============================================================================
+
+/// # Safety
+/// Caller must ensure `ptr` (when `len > 0`) points to `len` readable initialized bytes.
+unsafe fn read_bytes<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], VnStatus> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Non-null `ptr` verified and caller guarantees `len` readable bytes.
+    Ok(unsafe { slice::from_raw_parts(ptr, len as usize) })
+}
+
+/// # Safety
+/// Caller must ensure `ptr` (when `len > 0`) points to `len` readable bytes.
+unsafe fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
+    // SAFETY: Forwarded to `read_bytes` under the same validity preconditions.
+    let bytes = unsafe { read_bytes(ptr, len)? };
+    std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
+}
+
+/// # Safety
+/// Caller must ensure `out_len` is valid and writable, and `out_buf` is writable for `out_cap` bytes.
+unsafe fn write_bytes_out(
+    src: &[u8],
+    out_buf: *mut u8,
+    out_cap: u32,
+    out_len: *mut u32,
+) -> Result<(), VnStatus> {
+    if out_len.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    let req = u32::try_from(src.len()).map_err(|_| VnStatus::LimitExceeded)?;
+    // SAFETY: `out_len` is verified non-null and writable by caller.
+    unsafe { *out_len = req };
+    if src.is_empty() {
+        return Ok(());
+    }
+    if out_buf.is_null() || out_cap < req {
+        return Err(VnStatus::BufferTooSmall);
+    }
+    // SAFETY: `src` and `out_buf` are non-overlapping and `out_buf` has `out_cap >= req` bytes.
+    unsafe { ptr::copy_nonoverlapping(src.as_ptr(), out_buf, src.len()) };
+    Ok(())
+}
+
+/// # Safety
+/// Caller must ensure `ptr` (when `len > 0`) points to `len` readable `u16` elements.
+unsafe fn read_u16_strict<'a>(ptr: *const u16, len: i32) -> Result<&'a [u16], VnStatus> {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return Err(VnStatus::InvalidArg);
+    }
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let count = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
+    // SAFETY: `ptr` is non-null and `count` > 0 is guaranteed readable by caller.
+    Ok(unsafe { slice::from_raw_parts(ptr, count) })
+}
+
+/// # Safety
+/// Caller must ensure `ptr` (when non-null and `len > 0`) points to `len` readable `u16` elements.
+unsafe fn read_u16_permissive<'a>(ptr: *const u16, len: i32) -> &'a [u16] {
+    if ptr.is_null() || len <= 0 {
+        return &[];
+    }
+    let Ok(count) = usize::try_from(len) else {
+        return &[];
+    };
+    // SAFETY: `ptr` is non-null and `count` > 0 is guaranteed readable by caller.
+    unsafe { slice::from_raw_parts(ptr, count) }
+}
+
+/// # Safety
+/// Caller must ensure `out_len` is valid and `out_buf` is writable for `out_cap` `u16` units.
+unsafe fn write_u16_out(
+    src: &str,
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> Result<(), VnStatus> {
+    if out_len.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    let required = if src.is_ascii() {
+        src.len()
+    } else {
+        src.encode_utf16().count()
+    };
+    let req_i32 = i32::try_from(required).map_err(|_| VnStatus::LimitExceeded)?;
+    // SAFETY: `out_len` is verified non-null.
+    unsafe { *out_len = req_i32 };
+    if required == 0 {
+        return Ok(());
+    }
+    if out_buf.is_null() || out_cap < req_i32 {
+        return Err(VnStatus::BufferTooSmall);
+    }
+    // SAFETY: `out_buf` is non-null with capacity `out_cap >= req_i32`.
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, required) };
+    if src.is_ascii() {
+        for (slot, &b) in dst.iter_mut().zip(src.as_bytes()) {
+            *slot = u16::from(b);
+        }
+    } else {
+        for (slot, unit) in dst.iter_mut().zip(src.encode_utf16()) {
+            *slot = unit;
+        }
+    }
+    Ok(())
+}
+
+/// # Safety
+/// Caller must ensure `out_len` is valid and `out_buf` is writable for `out_cap` bytes.
+unsafe fn write_bytes_i32(
+    src: &[u8],
+    out_buf: *mut u8,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> Result<(), VnStatus> {
+    if out_len.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    let req_i32 = i32::try_from(src.len()).map_err(|_| VnStatus::LimitExceeded)?;
+    // SAFETY: `out_len` is verified non-null.
+    unsafe { *out_len = req_i32 };
+    if src.is_empty() {
+        return Ok(());
+    }
+    if out_buf.is_null() || out_cap < req_i32 {
+        return Err(VnStatus::BufferTooSmall);
+    }
+    // SAFETY: `out_buf` has `out_cap >= req_i32` writable bytes.
+    unsafe { ptr::copy_nonoverlapping(src.as_ptr(), out_buf, src.len()) };
+    Ok(())
+}
+
+/// # Safety
+/// `req` must be a valid aligned pointer to `T` when non-null.
+unsafe fn read_req<'a, T>(req: *const T) -> Result<&'a T, VnStatus> {
+    if req.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Non-null, aligned `req` verified by caller.
+    Ok(unsafe { &*req })
+}
+
+fn owned_string_into(s: String, out: *mut VnOwnedBytes) -> Result<(), VnStatus> {
+    if out.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    let owned = VnOwnedBytes::from_string(s).map_err(|e| VnStatus::from(&e))?;
+    // SAFETY: `out` is verified non-null and writable.
+    unsafe { *out = owned };
+    Ok(())
+}
+
+// ============================================================================
+// ABI 2.2 Coarse UTF-8 Public Exports (<= 4 params)
+// ============================================================================
+
+/// Scrubs UTF-8 input in caller-allocated output buffer (`out_changed = 0` when unchanged).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_scrub_utf8(
+    req: *const VnBufferTransformRequest,
+    out_len: *mut u32,
+    out_changed: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_len.is_null() {
+            // SAFETY: `out_len` is verified non-null.
+            unsafe { *out_len = 0 };
+        }
+        if !out_changed.is_null() {
+            // SAFETY: `out_changed` is verified non-null.
+            unsafe { *out_changed = 0 };
+        }
+        if out_len.is_null() || out_changed.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `req` pointer validity is validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: `req.in_ptr` and `req.in_len` are validated inside `read_utf8`.
+        let input = unsafe { read_utf8(req.in_ptr, req.in_len)? };
+        if input.is_empty() {
+            return Ok(());
+        }
+        match scrub(input) {
+            Cow::Borrowed(_) => Ok(()),
+            Cow::Owned(redacted) => {
+                // SAFETY: `out_changed` is verified non-null.
+                unsafe { *out_changed = 1 };
+                // SAFETY: `req.out_buf`, `req.out_cap`, and `out_len` validated inside `write_bytes_out`.
+                unsafe { write_bytes_out(redacted.as_bytes(), req.out_buf, req.out_cap, out_len) }
+            }
+        }
+    })
+}
+
+/// Protects a UTF-8 secret via Win32 DPAPI into `"enc:<base64>"` UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_dpapi_protect_utf8(
+    req: *const VnBufferTransformRequest,
+    out_len: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_len.is_null() {
+            // SAFETY: `out_len` is verified non-null.
+            unsafe { *out_len = 0 };
+        }
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Input slice validated inside `read_utf8`.
+        let plaintext = unsafe { read_utf8(req.in_ptr, req.in_len)? };
+        let protected = protect_utf8(&Win32DpapiProtector, plaintext)
+            .map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: Output buffer validated inside `write_bytes_out`.
+        unsafe { write_bytes_out(protected.as_bytes(), req.out_buf, req.out_cap, out_len) }
+    })
+}
+
+/// Unprotects UTF-8 `"enc:<base64>"` via Win32 DPAPI into zeroized plaintext buffer.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_dpapi_unprotect_utf8(
+    req: *const VnBufferTransformRequest,
+    out_len: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_len.is_null() {
+            // SAFETY: `out_len` is verified non-null.
+            unsafe { *out_len = 0 };
+        }
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Input slice validated inside `read_utf8`.
+        let stored = unsafe { read_utf8(req.in_ptr, req.in_len)? };
+        let plain: Zeroizing<String> = unprotect_utf8(&Win32DpapiProtector, stored)
+            .map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: Output buffer validated inside `write_bytes_out`.
+        unsafe { write_bytes_out(plain.as_bytes(), req.out_buf, req.out_cap, out_len) }
+    })
+}
+
+/// Creates a [`RuntimeLogEngine`] session handle in the loader-lock-safe [`ImmortalRegistry`].
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_log_create(
+    req: *const VnRuntimeLogCreateRequest,
+    out_handle: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_handle.is_null() {
+            // SAFETY: `out_handle` is verified non-null.
+            unsafe { *out_handle = 0 };
+        }
+        if out_handle.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Path slice validated inside `read_utf8`.
+        let path = unsafe { read_utf8(req.log_path_utf8, req.path_len)? };
+        let level = LogLevel::try_from(req.min_level).map_err(|e| VnStatus::from(&e))?;
+        let engine = RuntimeLogEngine::create(Path::new(path), level, (req.flags & 1) != 0)
+            .map_err(|e| VnStatus::from(&e))?;
+        let handle = LOG_REGISTRY.insert(engine).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_handle` is verified non-null.
+        unsafe { *out_handle = handle };
+        Ok(())
+    })
+}
+
+/// Flushes and shuts down a [`RuntimeLogEngine`] handle up to `timeout_ms`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_log_destroy(handle: i64, timeout_ms: u32) -> i32 {
+    ffi_guard(|| {
+        let Some(engine) = LOG_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        let _ = LOG_REGISTRY.remove(handle);
+        engine.shutdown(timeout_ms).map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Scrubs and enqueues a runtime log entry, optionally returning the scrubbed UTF-8 message.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_log_write(
+    handle: i64,
+    req: *const VnRuntimeLogWriteRequest,
+    out_scrubbed_len: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_scrubbed_len.is_null() {
+            // SAFETY: `out_scrubbed_len` is verified non-null.
+            unsafe { *out_scrubbed_len = 0 };
+        }
+        let Some(engine) = LOG_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Category and message slices validated inside `read_utf8`.
+        let category = unsafe { read_utf8(req.cat_utf8, req.cat_len)? };
+        // SAFETY: Message slice validated inside `read_utf8`.
+        let message = unsafe { read_utf8(req.msg_utf8, req.msg_len)? };
+        let level = LogLevel::try_from(req.level).map_err(|e| VnStatus::from(&e))?;
+        let scrubbed = RuntimeLogEngine::scrub_only(message);
+        if !out_scrubbed_len.is_null() {
+            let req_len = u32::try_from(scrubbed.len()).map_err(|_| VnStatus::LimitExceeded)?;
+            // SAFETY: `out_scrubbed_len` is verified non-null.
+            unsafe { *out_scrubbed_len = req_len };
+            if !req.out_scrubbed_buf.is_null() {
+                if req.scrubbed_cap < req_len {
+                    return Err(VnStatus::BufferTooSmall);
+                }
+                // SAFETY: `out_scrubbed_buf` has `scrubbed_cap >= req_len` writable bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        scrubbed.as_ptr(),
+                        req.out_scrubbed_buf,
+                        scrubbed.len(),
+                    );
+                };
+            }
+        }
+        let _ = engine.enqueue_scrubbed(level, category, &scrubbed);
+        Ok(())
+    })
+}
+
+/// Flushes pending runtime log entries up to `timeout_ms`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_log_flush(handle: i64, timeout_ms: u32) -> i32 {
+    ffi_guard(|| {
+        let Some(engine) = LOG_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        engine.flush(timeout_ms).map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Updates the runtime log minimum level and disk capture flag.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_log_set_level(
+    handle: i64,
+    min_level: i32,
+    disk_enabled: u8,
+) -> i32 {
+    ffi_guard(|| {
+        let Some(engine) = LOG_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        let level = LogLevel::try_from(min_level).map_err(|e| VnStatus::from(&e))?;
+        engine.set_level(level, disk_enabled != 0);
+        Ok(())
+    })
+}
+
+/// Clears runtime log files and optional crash log files safely on the writer thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_log_clear(
+    handle: i64,
+    crash_path_utf8: *const u8,
+    crash_len: u32,
+) -> i32 {
+    ffi_guard(|| {
+        let Some(engine) = LOG_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        // SAFETY: Path slice validated inside `read_utf8`.
+        let crash_str = unsafe { read_utf8(crash_path_utf8, crash_len)? };
+        let crash = (!crash_str.is_empty()).then(|| Path::new(crash_str));
+        engine.clear(crash).map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Lock-free diagnostic capture rate limiter (`<= 32` entries/sec).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_diagnostic_log_try_capture(
+    state_window_and_count: *mut i64,
+    tick_count_ms: i64,
+    out_captured: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if state_window_and_count.is_null() || out_captured.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `state_window_and_count` is verified non-null and aligned; `AtomicI64` has
+        // identical size and alignment as `i64`.
+        let atomic = unsafe { AtomicI64::from_ptr(state_window_and_count) };
+        let captured = try_capture_packed(atomic, tick_count_ms);
+        // SAFETY: `out_captured` is verified non-null.
+        unsafe { *out_captured = u8::from(captured) };
+        Ok(())
+    })
+}
+
+/// Redacts a crash report, optionally writes it to disk (rotating over `2 MiB`), and returns owned UTF-8.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_crash_reporter_write_utf8(
+    req: *const VnCrashReportWriteRequest,
+    out_scrubbed_report: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_scrubbed_report.is_null() {
+            // SAFETY: `out_scrubbed_report` is verified non-null.
+            unsafe { *out_scrubbed_report = VnOwnedBytes::empty() };
+        }
+        if out_scrubbed_report.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Path and report slices validated inside `read_utf8`.
+        let path_str = unsafe { read_utf8(req.crash_path_utf8, req.path_len)? };
+        // SAFETY: Report slice validated inside `read_utf8`.
+        let raw_report = unsafe { read_utf8(req.raw_report_utf8, req.report_len)? };
+        let path = (!path_str.is_empty()).then(|| Path::new(path_str));
+        let scrubbed = write_crash_report(path, raw_report, (req.flags & 1) != 0);
+        owned_string_into(scrubbed, out_scrubbed_report)
+    })
+}
+
+/// Checks `<file_path>:Zone.Identifier` ADS for untrusted origin URLs.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_integrity_check_origin_utf8(
+    file_path_utf8: *const u8,
+    path_len: u32,
+    out_is_trusted: *mut u8,
+    out_untrusted_url: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_is_trusted.is_null() {
+            // SAFETY: `out_is_trusted` is verified non-null.
+            unsafe { *out_is_trusted = 1 };
+        }
+        if !out_untrusted_url.is_null() {
+            // SAFETY: `out_untrusted_url` is verified non-null.
+            unsafe { *out_untrusted_url = VnOwnedBytes::empty() };
+        }
+        if out_is_trusted.is_null() || out_untrusted_url.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Path slice validated inside `read_utf8`.
+        let path_str = unsafe { read_utf8(file_path_utf8, path_len)? };
+        let (trusted, untrusted_url) = check_download_origin(Path::new(path_str));
+        // SAFETY: `out_is_trusted` is verified non-null.
+        unsafe { *out_is_trusted = u8::from(trusted) };
+        if let Some(url) = untrusted_url {
+            owned_string_into(url, out_untrusted_url)?;
+        }
+        Ok(())
+    })
+}
+
+/// Streams a file and writes its 64-char lowercase hex SHA-256 into `req.out_buf`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_integrity_sha256_file_utf8(
+    req: *const VnBufferTransformRequest,
+    out_len: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_len.is_null() {
+            // SAFETY: `out_len` is verified non-null.
+            unsafe { *out_len = 0 };
+        }
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Path slice validated inside `read_utf8`.
+        let path_str = unsafe { read_utf8(req.in_ptr, req.in_len)? };
+        let hex = compute_file_sha256_hex(Path::new(path_str)).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: Output buffer validated inside `write_bytes_out`.
+        unsafe { write_bytes_out(hex.as_bytes(), req.out_buf, req.out_cap, out_len) }
+    })
+}
+
+/// Creates a [`LocaleService`] handle from optional JSON config (`{"externalDirs":[...]}`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_create(
+    config_json: *const u8,
+    json_len: u32,
+    out_handle: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_handle.is_null() {
+            // SAFETY: `out_handle` is verified non-null.
+            unsafe { *out_handle = 0 };
+        }
+        if out_handle.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Config JSON slice validated inside `read_bytes`.
+        let json = unsafe { read_bytes(config_json, json_len)? };
+        let service = LocaleService::from_config_json(json).map_err(|e| VnStatus::from(&e))?;
+        let handle = LOCALE_REGISTRY.insert(service).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_handle` is verified non-null.
+        unsafe { *out_handle = handle };
+        Ok(())
+    })
+}
+
+/// Destroys a [`LocaleService`] handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_destroy(handle: i64) -> i32 {
+    ffi_guard(|| {
+        if LOCALE_REGISTRY.remove(handle) {
+            Ok(())
+        } else {
+            Err(VnStatus::InvalidArg)
+        }
+    })
+}
+
+/// Switches the active language (evicting inactive locales) and returns the resolved culture tag.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_set_language(
+    handle: i64,
+    lang_utf8: *const u8,
+    lang_len: u32,
+    out_culture_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_culture_utf8.is_null() {
+            // SAFETY: `out_culture_utf8` is verified non-null.
+            unsafe { *out_culture_utf8 = VnOwnedBytes::empty() };
+        }
+        if out_culture_utf8.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        // SAFETY: Language slice validated inside `read_utf8`.
+        let lang = unsafe { read_utf8(lang_utf8, lang_len)? };
+        let culture = service.set_language(lang);
+        owned_string_into(culture, out_culture_utf8)
+    })
+}
+
+/// Looks up a localized string by UTF-8 key (`in_ptr`/`in_len`) into caller buffer (`out_buf`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_get(
+    handle: i64,
+    req: *const VnBufferTransformRequest,
+    out_len: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_len.is_null() {
+            // SAFETY: `out_len` is verified non-null.
+            unsafe { *out_len = 0 };
+        }
+        let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Key slice validated inside `read_utf8`.
+        let key = unsafe { read_utf8(req.in_ptr, req.in_len)? };
+        let value = service.get(key);
+        // SAFETY: Output buffer validated inside `write_bytes_out`.
+        unsafe { write_bytes_out(value.as_bytes(), req.out_buf, req.out_cap, out_len) }
+    })
+}
+
+/// Returns available languages as a JSON array (`[{"code":"en","name":"English"},...]`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_available_languages(
+    handle: i64,
+    out_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_json.is_null() {
+            // SAFETY: `out_json` is verified non-null.
+            unsafe { *out_json = VnOwnedBytes::empty() };
+        }
+        if out_json.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        let langs = service.available_languages();
+        let json = serde_json::to_string(&langs).map_err(|_| VnStatus::Fail)?;
+        owned_string_into(json, out_json)
+    })
+}
+
+/// Finds all cross-language translations matching `text_utf8` as a JSON string array.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_find_translations(
+    handle: i64,
+    text_utf8: *const u8,
+    text_len: u32,
+    out_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_json.is_null() {
+            // SAFETY: `out_json` is verified non-null.
+            unsafe { *out_json = VnOwnedBytes::empty() };
+        }
+        if out_json.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        // SAFETY: Text slice validated inside `read_utf8`.
+        let text = unsafe { read_utf8(text_utf8, text_len)? };
+        let matches = service.find_translations(text);
+        let json = serde_json::to_string(&matches).map_err(|_| VnStatus::Fail)?;
+        owned_string_into(json, out_json)
+    })
+}
+
+/// Coarse UNC detection (`file://localhost/...` returns `1` matching `path-unc-cases.json`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_local_path_is_unc_utf8(
+    path_utf8: *const u8,
+    path_len: u32,
+    out_is_unc: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_is_unc.is_null() {
+            // SAFETY: `out_is_unc` is verified non-null.
+            unsafe { *out_is_unc = 0 };
+        }
+        if out_is_unc.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Path slice validated inside `read_utf8`.
+        let path = unsafe { read_utf8(path_utf8, path_len)? };
+        // SAFETY: `out_is_unc` is verified non-null.
+        unsafe { *out_is_unc = u8::from(local_path_is_unc(path)) };
+        Ok(())
+    })
+}
+
+/// Safely deletes a file, directory tree, or shortcut directory with Win32 reparse-point checks.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_safe_delete_path_utf8(req: *const VnSafeDeleteRequest) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Target path validated inside `read_utf8`.
+        let path = unsafe { read_utf8(req.path_utf8, req.path_len)? };
+        // SAFETY: Allowed roots JSON validated inside `read_bytes`.
+        let roots_bytes = unsafe { read_bytes(req.allowed_roots_json, req.roots_len)? };
+        let roots: Vec<String> = if roots_bytes.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_slice(roots_bytes).map_err(|_| VnStatus::InvalidArg)?
+        };
+        let mode = SafeDeleteMode::try_from(req.mode).map_err(|e| VnStatus::from(&e))?;
+        safe_delete_path(Path::new(path), mode, &roots, &Win32ReparseInspector)
+            .map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Validates an outbound URL against `SafeLauncher`'s allowlist.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_safe_launcher_validate_url_utf8(
+    url_utf8: *const u8,
+    url_len: u32,
+    out_allowed: *mut u8,
+    out_class: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_allowed.is_null() {
+            // SAFETY: `out_allowed` is verified non-null.
+            unsafe { *out_allowed = 0 };
+        }
+        if !out_class.is_null() {
+            // SAFETY: `out_class` is verified non-null.
+            unsafe { *out_class = 0 };
+        }
+        if out_allowed.is_null() || out_class.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: URL slice validated inside `read_utf8`.
+        let url = unsafe { read_utf8(url_utf8, url_len)? };
+        let (allowed, cls) = validate_url(url);
+        // SAFETY: Output pointers are verified non-null.
+        unsafe {
+            *out_allowed = u8::from(allowed);
+            *out_class = cls as i32;
+        }
+        Ok(())
+    })
+}
+
+/// Migrates legacy `VNotch` local data into `V-Notch` under `local_app_data_utf8` (or `%LOCALAPPDATA%` when empty).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_app_paths_migrate_legacy_utf8(
+    local_app_data_utf8: *const u8,
+    len: u32,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: Path slice validated inside `read_utf8`.
+        let raw = unsafe { read_utf8(local_app_data_utf8, len)? };
+        let base = if raw.is_empty() {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .ok_or(VnStatus::Fail)?
+        } else {
+            PathBuf::from(raw)
+        };
+        migrate_legacy_local_data(&base, &Win32ReparseInspector).map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Resolves the canonical application version string into `req.out_buf`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_app_version_resolve_utf8(
+    req: *const VnAppVersionResolveRequest,
+    out_len: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        if !out_len.is_null() {
+            // SAFETY: `out_len` is verified non-null.
+            unsafe { *out_len = 0 };
+        }
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Informational version slice validated inside `read_utf8`.
+        let info = unsafe { read_utf8(req.info_utf8, req.info_len)? };
+        let resolved = resolve_app_version(
+            &AssemblyVersionInput {
+                has_version: req.has_ver != 0,
+                major: req.major,
+                minor: req.minor,
+                build: req.build,
+                revision: req.rev,
+            },
+            (!info.is_empty()).then_some(info),
+        );
+        // SAFETY: Output buffer validated inside `write_bytes_out`.
+        unsafe { write_bytes_out(resolved.as_bytes(), req.out_buf, req.out_cap, out_len) }
+    })
+}
+
+// ============================================================================
+// Phase 4-5 ABI 2.1 Compatibility Shims (UTF-16, Deleted at Gate C)
+// ============================================================================
+
+/// Frozen ABI 2.1 UTF-16 secret scrubber shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_sensitive_data_scrub(
+    input_ptr: *const u16,
+    input_len: i32,
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+    out_changed: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_len.is_null() || out_changed.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_len` and `out_changed` are verified non-null.
+        unsafe {
+            *out_len = 0;
+            *out_changed = 0;
+        }
+        // SAFETY: Permissive slice match for legacy `make_u16_view`.
+        let u16_in = unsafe { read_u16_permissive(input_ptr, input_len) };
+        if u16_in.is_empty() {
+            return Ok(());
+        }
+        let utf8 = decode_u16_fast(u16_in);
+        match scrub(&utf8) {
+            Cow::Borrowed(_) => Ok(()),
+            Cow::Owned(redacted) => {
+                // SAFETY: `out_changed` is verified non-null.
+                unsafe { *out_changed = 1 };
+                // SAFETY: Output buffer validated inside `write_u16_out`.
+                unsafe { write_u16_out(&redacted, out_buf, out_cap, out_len) }
+            }
+        }
+    })
+}
+
+fn decode_u16_fast(u16_in: &[u16]) -> String {
+    if u16_in.iter().all(|&c| c < 0x80) {
+        let mut ascii = Vec::with_capacity(u16_in.len());
+        for &c in u16_in {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "Guard `c < 0x80` guarantees ASCII fits in u8"
+            )]
+            ascii.push(c as u8);
+        }
+        // SAFETY: Every byte pushed is `< 0x80`, so `ascii` is valid UTF-8.
+        String::from_utf8(ascii).unwrap_or_default()
+    } else {
+        String::from_utf16_lossy(u16_in)
+    }
+}
+
+/// Frozen ABI 2.1 DPAPI raw-bytes protect shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_dpapi_protect_bytes(
+    plain_ptr: *const u8,
+    plain_len: i32,
+    out_buf: *mut u8,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_len.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_len` is verified non-null.
+        unsafe { *out_len = 0 };
+        if plain_len < 0 || (plain_len > 0 && plain_ptr.is_null()) || out_cap < 0 || (out_cap > 0 && out_buf.is_null()) {
+            return Err(VnStatus::InvalidArg);
+        }
+        let plain = if plain_len == 0 {
+            &[]
+        } else {
+            let len = usize::try_from(plain_len).map_err(|_| VnStatus::InvalidArg)?;
+            // SAFETY: `plain_ptr` is non-null with `len > 0` readable bytes.
+            unsafe { slice::from_raw_parts(plain_ptr, len) }
+        };
+        let sealed = Win32DpapiProtector
+            .protect(plain)
+            .map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: Output buffer validated inside `write_bytes_i32`.
+        unsafe { write_bytes_i32(&sealed, out_buf, out_cap, out_len) }
+    })
+}
+
+/// Frozen ABI 2.1 DPAPI raw-bytes unprotect shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_dpapi_unprotect_bytes(
+    enc_ptr: *const u8,
+    enc_len: i32,
+    out_buf: *mut u8,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_len.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_len` is verified non-null.
+        unsafe { *out_len = 0 };
+        if enc_len <= 0 || enc_ptr.is_null() || out_cap < 0 || (out_cap > 0 && out_buf.is_null()) {
+            return Err(VnStatus::InvalidArg);
+        }
+        let len = usize::try_from(enc_len).map_err(|_| VnStatus::InvalidArg)?;
+        // SAFETY: `enc_ptr` is non-null with `len > 0` readable bytes.
+        let enc = unsafe { slice::from_raw_parts(enc_ptr, len) };
+        let plain = Zeroizing::new(
+            Win32DpapiProtector
+                .unprotect(enc)
+                .map_err(|_| VnStatus::Fail)?,
+        );
+        // SAFETY: Output buffer validated inside `write_bytes_i32`.
+        unsafe { write_bytes_i32(plain.as_slice(), out_buf, out_cap, out_len) }
+    })
+}
+
+/// Frozen ABI 2.1 `RuntimeLog.IsLevelEnabled` shim.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_runtime_log_is_level_enabled(
+    initialized: u8,
+    level: i32,
+    minimum_level: i32,
+    out_enabled: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_enabled.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let enabled = is_level_enabled(initialized != 0, level, minimum_level);
+        // SAFETY: `out_enabled` is verified non-null.
+        unsafe { *out_enabled = u8::from(enabled) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `RuntimeLog.ResolveQueueCapacity` shim.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_runtime_log_resolve_queue_capacity(
+    level: i32,
+    normal_cap: i32,
+    critical_cap: i32,
+    out_capacity: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_capacity.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_capacity` is verified non-null.
+        unsafe { *out_capacity = resolve_queue_capacity(level, normal_cap, critical_cap) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `RuntimeLog.ShouldRotateLog` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_runtime_log_should_rotate(
+    force_session_rotation: u8,
+    current_length: i64,
+    incoming_bytes: i32,
+    max_log_size_bytes: i64,
+    out_rotate: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_rotate.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let rotate = runtime_should_rotate(
+            force_session_rotation != 0,
+            current_length,
+            incoming_bytes,
+            max_log_size_bytes,
+        );
+        // SAFETY: `out_rotate` is verified non-null.
+        unsafe { *out_rotate = u8::from(rotate) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `RuntimeLog.ShouldForwardToCrashReporter` shim.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_runtime_log_should_forward_crash(
+    initialized: u8,
+    category: *const u16,
+    category_len: i32,
+    out_forward: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_forward.is_null() || category_len < 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `category` slice checked for permissive null-at-zero legacy semantics.
+        let u16_cat = unsafe { read_u16_permissive(category, category_len) };
+        let cat = String::from_utf16_lossy(u16_cat);
+        let forward = should_forward_to_crash_reporter(initialized != 0, &cat);
+        // SAFETY: `out_forward` is verified non-null.
+        unsafe { *out_forward = u8::from(forward) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `CrashReporter.ShouldRotateLog` shim.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_crash_reporter_should_rotate(
+    current_size_bytes: i64,
+    out_rotate: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_rotate.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_rotate` is verified non-null.
+        unsafe { *out_rotate = u8::from(should_rotate_log(current_size_bytes)) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `CrashReporter.FormatDuration` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_crash_reporter_format_duration(
+    total_days: f64,
+    total_hours: f64,
+    total_minutes: f64,
+    total_seconds: f64,
+    hours: i32,
+    minutes: i32,
+    seconds: i32,
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let formatted = vnotch_core::log::crash_reporter::format_duration(&DurationParts {
+            total_days,
+            total_hours,
+            total_minutes,
+            total_seconds,
+            hours,
+            minutes,
+            seconds,
+        });
+        // SAFETY: Output buffer validated inside `write_u16_out`.
+        unsafe { write_u16_out(&formatted, out_buf, out_cap, out_len) }
+    })
+}
+
+/// Frozen ABI 2.1 `AppIntegrityService.ParseZoneIdentifier` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_app_integrity_parse_zone_identifier(
+    content_ptr: *const u16,
+    content_len: i32,
+    out_host_start: *mut i32,
+    out_host_len: *mut i32,
+    out_ref_start: *mut i32,
+    out_ref_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_host_start.is_null()
+            || out_host_len.is_null()
+            || out_ref_start.is_null()
+            || out_ref_len.is_null()
+        {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: All four output pointers verified non-null.
+        unsafe {
+            *out_host_start = -1;
+            *out_host_len = 0;
+            *out_ref_start = -1;
+            *out_ref_len = 0;
+        }
+        // SAFETY: Strict UTF-16 slice validation matching `try_make_u16_view`.
+        let u16_content = unsafe { read_u16_strict(content_ptr, content_len)? };
+        let utf8 = String::from_utf16_lossy(u16_content);
+        let (host, referrer) = parse_zone_identifier(&utf8);
+        if let Some(h) = host {
+            let (s, l) = utf16_slice_span(&utf8, h)?;
+            // SAFETY: Output pointers verified non-null.
+            unsafe {
+                *out_host_start = s;
+                *out_host_len = l;
+            }
+        }
+        if let Some(r) = referrer {
+            let (s, l) = utf16_slice_span(&utf8, r)?;
+            // SAFETY: Output pointers verified non-null.
+            unsafe {
+                *out_ref_start = s;
+                *out_ref_len = l;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn utf16_slice_span(haystack: &str, sub: &str) -> Result<(i32, i32), VnStatus> {
+    let base = haystack.as_ptr() as usize;
+    let ptr = sub.as_ptr() as usize;
+    let byte_start = ptr.saturating_sub(base);
+    let u16_start = haystack[..byte_start].encode_utf16().count();
+    let u16_len = sub.encode_utf16().count();
+    Ok((
+        i32::try_from(u16_start).map_err(|_| VnStatus::LimitExceeded)?,
+        i32::try_from(u16_len).map_err(|_| VnStatus::LimitExceeded)?,
+    ))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Shared helper for frozen legacy C++ ABI 2.1 URI shims"
+)]
+unsafe fn eval_uri_shim<F>(
+    is_absolute: u8,
+    scheme_ptr: *const u16,
+    scheme_len: i32,
+    port: i32,
+    user_info_ptr: *const u16,
+    user_info_len: i32,
+    host_ptr: *const u16,
+    host_len: i32,
+    abs_path_ptr: *const u16,
+    abs_path_len: i32,
+    out_flag: *mut u8,
+    pred: F,
+) -> Result<(), VnStatus>
+where
+    F: FnOnce(&UriParts<'_>) -> bool,
+{
+    if out_flag.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: `out_flag` is verified non-null.
+    unsafe { *out_flag = 0 };
+    // SAFETY: Strict UTF-16 validation on all 4 URI components.
+    let scheme = String::from_utf16_lossy(unsafe { read_u16_strict(scheme_ptr, scheme_len)? });
+    // SAFETY: Strict UTF-16 validation on user_info.
+    let user_info =
+        String::from_utf16_lossy(unsafe { read_u16_strict(user_info_ptr, user_info_len)? });
+    // SAFETY: Strict UTF-16 validation on host.
+    let host = String::from_utf16_lossy(unsafe { read_u16_strict(host_ptr, host_len)? });
+    // SAFETY: Strict UTF-16 validation on abs_path.
+    let abs_path =
+        String::from_utf16_lossy(unsafe { read_u16_strict(abs_path_ptr, abs_path_len)? });
+    let matched = pred(&UriParts {
+        is_absolute: is_absolute != 0,
+        scheme: &scheme,
+        port,
+        user_info: &user_info,
+        host: &host,
+        abs_path: &abs_path,
+    });
+    // SAFETY: `out_flag` is verified non-null.
+    unsafe { *out_flag = u8::from(matched) };
+    Ok(())
+}
+
+/// Frozen ABI 2.1 `AppIntegrityService.IsTrustedDownloadUri` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_app_integrity_is_trusted_download_uri(
+    is_absolute: u8,
+    scheme_ptr: *const u16,
+    scheme_len: i32,
+    port: i32,
+    user_info_ptr: *const u16,
+    user_info_len: i32,
+    host_ptr: *const u16,
+    host_len: i32,
+    abs_path_ptr: *const u16,
+    abs_path_len: i32,
+    out_trusted: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: All URI UTF-16 slice pointers/lengths and `out_trusted` are validated in `eval_uri_shim`.
+        unsafe {
+            eval_uri_shim(
+                is_absolute,
+                scheme_ptr,
+                scheme_len,
+                port,
+                user_info_ptr,
+                user_info_len,
+                host_ptr,
+                host_len,
+                abs_path_ptr,
+                abs_path_len,
+                out_trusted,
+                is_trusted_download_uri,
+            )
+        }
+    })
+}
+
+/// Frozen ABI 2.1 `AppIntegrityService.IsOfficialReleaseUrl` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_app_integrity_is_official_release_url(
+    is_absolute: u8,
+    scheme_ptr: *const u16,
+    scheme_len: i32,
+    port: i32,
+    user_info_ptr: *const u16,
+    user_info_len: i32,
+    host_ptr: *const u16,
+    host_len: i32,
+    abs_path_ptr: *const u16,
+    abs_path_len: i32,
+    out_official: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: All URI UTF-16 slice pointers/lengths and `out_official` are validated in `eval_uri_shim`.
+        unsafe {
+            eval_uri_shim(
+                is_absolute,
+                scheme_ptr,
+                scheme_len,
+                port,
+                user_info_ptr,
+                user_info_len,
+                host_ptr,
+                host_len,
+                abs_path_ptr,
+                abs_path_len,
+                out_official,
+                is_official_release_url,
+            )
+        }
+    })
+}
+
+/// Frozen ABI 2.1 `AppIntegrityService.IsReleaseAssetHost` shim.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_integrity_is_release_asset_host(
+    host_ptr: *const u16,
+    host_len: i32,
+    out_asset_host: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_asset_host.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_asset_host` is verified non-null.
+        unsafe { *out_asset_host = 0 };
+        // SAFETY: Strict UTF-16 slice validation.
+        let host = String::from_utf16_lossy(unsafe { read_u16_strict(host_ptr, host_len)? });
+        // SAFETY: `out_asset_host` is verified non-null.
+        unsafe { *out_asset_host = u8::from(is_release_asset_host(&host)) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `AppIntegrityService.IsTrustedReleaseRedirect` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_app_integrity_is_trusted_release_redirect(
+    is_absolute: u8,
+    scheme_ptr: *const u16,
+    scheme_len: i32,
+    port: i32,
+    user_info_ptr: *const u16,
+    user_info_len: i32,
+    host_ptr: *const u16,
+    host_len: i32,
+    abs_path_ptr: *const u16,
+    abs_path_len: i32,
+    out_trusted: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: All URI UTF-16 slice pointers/lengths and `out_trusted` are validated in `eval_uri_shim`.
+        unsafe {
+            eval_uri_shim(
+                is_absolute,
+                scheme_ptr,
+                scheme_len,
+                port,
+                user_info_ptr,
+                user_info_len,
+                host_ptr,
+                host_len,
+                abs_path_ptr,
+                abs_path_len,
+                out_trusted,
+                is_trusted_release_redirect,
+            )
+        }
+    })
+}
+
+/// Frozen ABI 2.1 `LocalizationService.ResolveDefaultCultureCode` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_localization_resolve_default_culture(
+    lang: *const u16,
+    lang_len: i32,
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_buf.is_null() || out_cap < 5 || out_len.is_null() || lang_len < 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
+        let lang_u16 = unsafe { read_u16_permissive(lang, lang_len) };
+        let lang_str = String::from_utf16_lossy(lang_u16);
+        let culture = resolve_default_culture(&lang_str);
+        // SAFETY: Output buffer verified `>= 5` `u16` elements.
+        unsafe { write_u16_out(culture, out_buf, out_cap, out_len) }
+    })
+}
+
+/// Frozen ABI 2.1 `LocalizationService.TryExtractEmbeddedResourceLocaleCode` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_localization_extract_resource_code(
+    resource_name: *const u16,
+    resource_name_len: i32,
+    out_start: *mut i32,
+    out_len: *mut i32,
+    out_matched: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_start.is_null() || out_len.is_null() || out_matched.is_null() || resource_name_len < 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
+        let res_u16 = unsafe { read_u16_permissive(resource_name, resource_name_len) };
+        let res = String::from_utf16_lossy(res_u16);
+        if let Some((b_start, b_len)) = extract_embedded_resource_code(&res) {
+            let (u16_start, u16_len) = utf16_slice_span(&res, &res[b_start..b_start + b_len])?;
+            // SAFETY: Output pointers verified non-null.
+            unsafe {
+                *out_start = u16_start;
+                *out_len = u16_len;
+                *out_matched = 1;
+            }
+        } else {
+            // SAFETY: Output pointers verified non-null.
+            unsafe {
+                *out_start = 0;
+                *out_len = 0;
+                *out_matched = 0;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `LocalizedPresentation.ResolveFlowDirectionValue` shim.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_localized_presentation_resolve_flow_direction(
+    is_right_to_left: u8,
+    out_flow_direction: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_flow_direction.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_flow_direction` is verified non-null.
+        unsafe { *out_flow_direction = resolve_flow_direction(is_right_to_left != 0) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `LocalPathPolicy` shim (`file://localhost/...` returns `0` for `dual` parity).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_local_path_is_unc(
+    path_ptr: *const u16,
+    path_len: i32,
+    out_is_unc: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_is_unc.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
+        let path_u16 = unsafe { read_u16_permissive(path_ptr, path_len) };
+        let path = String::from_utf16_lossy(path_u16);
+        // SAFETY: `out_is_unc` is verified non-null.
+        unsafe { *out_is_unc = u8::from(local_path_is_unc_cpp_compat(&path)) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `SafeLauncher.ClassifyUrlPrefix` shim.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_safe_launcher_classify_url_prefix(
+    url_ptr: *const u16,
+    url_len: i32,
+    out_class: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_class.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
+        let url = String::from_utf16_lossy(unsafe { read_u16_permissive(url_ptr, url_len) });
+        // SAFETY: `out_class` is verified non-null.
+        unsafe { *out_class = classify_url_prefix(&url) as i32 };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `SafeLauncher.IsAllowedScheme` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_safe_launcher_is_allowed_scheme(
+    scheme_ptr: *const u16,
+    scheme_len: i32,
+    orig_ptr: *const u16,
+    orig_len: i32,
+    out_allowed: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_allowed.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
+        let scheme = String::from_utf16_lossy(unsafe { read_u16_permissive(scheme_ptr, scheme_len) });
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
+        let orig = String::from_utf16_lossy(unsafe { read_u16_permissive(orig_ptr, orig_len) });
+        // SAFETY: `out_allowed` is verified non-null.
+        unsafe { *out_allowed = u8::from(is_allowed_scheme(&scheme, &orig)) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `AppPaths.IsReparsePointAttribute` shim.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_paths_is_reparse_point(
+    attributes: i32,
+    out_is_reparse: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_is_reparse.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_is_reparse` is verified non-null.
+        unsafe { *out_is_reparse = u8::from(is_reparse_point_attr(attributes.cast_unsigned())) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `AppPaths.IsDirectoryAttribute` shim.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_paths_is_directory(attributes: i32, out_is_dir: *mut u8) -> i32 {
+    ffi_guard(|| {
+        if out_is_dir.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_is_dir` is verified non-null.
+        unsafe { *out_is_dir = u8::from(is_directory_attr(attributes.cast_unsigned())) };
+        Ok(())
+    })
+}
+
+/// Frozen ABI 2.1 `AppVersion.StripInformationalPrefixAndMetadata` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_app_version_strip_informational(
+    info_ptr: *const u16,
+    info_len: i32,
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: Permissive UTF-16 read matching legacy C++ shim.
+        let info = String::from_utf16_lossy(unsafe { read_u16_permissive(info_ptr, info_len) });
+        let stripped = strip_informational(&info);
+        // SAFETY: Output buffer validated inside `write_u16_out`.
+        unsafe { write_u16_out(stripped, out_buf, out_cap, out_len) }
+    })
+}
+
+/// Frozen ABI 2.1 `AppVersion.FormatAssemblyVersion` shim.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Frozen legacy C++ ABI 2.1 shim"
+)]
+pub extern "system" fn vn_app_version_format_assembly(
+    has_version: u8,
+    major: i32,
+    minor: i32,
+    build: i32,
+    revision: i32,
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let formatted = format_assembly_version(&AssemblyVersionInput {
+            has_version: has_version != 0,
+            major,
+            minor,
+            build,
+            revision,
+        });
+        // SAFETY: Output buffer validated inside `write_u16_out`.
+        unsafe { write_u16_out(&formatted, out_buf, out_cap, out_len) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::vn_free_bytes;
+
+    #[test]
+    fn ffi_scrub_utf8_handles_null_capacity_and_secrets() {
+        let mut out_len = 99u32;
+        let mut changed = 99u8;
+        assert_eq!(
+            vn_sec_scrub_utf8(ptr::null(), &raw mut out_len, &raw mut changed),
+            VnStatus::InvalidArg as i32
+        );
+
+        let input = b"api_key=sk-proj-TestSecret123456";
+        let mut buf = [0u8; 4];
+        let req_small = VnBufferTransformRequest {
+            in_ptr: input.as_ptr(),
+            out_buf: buf.as_mut_ptr(),
+            in_len: u32::try_from(input.len()).unwrap(),
+            out_cap: 4,
+        };
+        assert_eq!(
+            vn_sec_scrub_utf8(&raw const req_small, &raw mut out_len, &raw mut changed),
+            VnStatus::BufferTooSmall as i32
+        );
+        assert_eq!(changed, 1);
+        assert_eq!(out_len as usize, "api_key=[REDACTED]".len());
+
+        let mut full = [0u8; 64];
+        let req_ok = VnBufferTransformRequest {
+            in_ptr: input.as_ptr(),
+            out_buf: full.as_mut_ptr(),
+            in_len: u32::try_from(input.len()).unwrap(),
+            out_cap: 64,
+        };
+        assert_eq!(
+            vn_sec_scrub_utf8(&raw const req_ok, &raw mut out_len, &raw mut changed),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(&full[..out_len as usize], b"api_key=[REDACTED]");
+    }
+
+    #[test]
+    fn ffi_scrub_utf16_shim_redacts_bearer_token() {
+        let u16_in: Vec<u16> = "Authorization: Bearer tok_12345".encode_utf16().collect();
+        let mut u16_out = [0u16; 64];
+        let mut u16_len = 0i32;
+        let mut changed = 0u8;
+        assert_eq!(
+            vn_sensitive_data_scrub(
+                u16_in.as_ptr(),
+                i32::try_from(u16_in.len()).unwrap(),
+                u16_out.as_mut_ptr(),
+                64,
+                &raw mut u16_len,
+                &raw mut changed
+            ),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(changed, 1);
+        let decoded = String::from_utf16_lossy(&u16_out[..usize::try_from(u16_len).unwrap()]);
+        assert_eq!(decoded, "Authorization: Bearer [REDACTED]");
+    }
+
+    #[test]
+    fn ffi_locale_handle_and_owned_bytes_roundtrip() {
+        let mut handle = 0i64;
+        assert_eq!(vn_locale_create(ptr::null(), 0, &raw mut handle), VnStatus::Ok as i32);
+        assert!(handle > 0);
+
+        let mut culture = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_locale_set_language(handle, b"vi".as_ptr(), 2, &raw mut culture),
+            VnStatus::Ok as i32
+        );
+        // SAFETY: `culture` was allocated by `vn_locale_set_language`.
+        let culture_str = unsafe {
+            std::str::from_utf8(slice::from_raw_parts(culture.ptr, culture.len as usize)).unwrap()
+        };
+        assert_eq!(culture_str, "vi-VN");
+        assert_eq!(vn_free_bytes(culture.ptr, culture.len), VnStatus::Ok as i32);
+
+        let key = b"common.close";
+        let mut out = [0u8; 32];
+        let mut out_len = 0u32;
+        let req = VnBufferTransformRequest {
+            in_ptr: key.as_ptr(),
+            out_buf: out.as_mut_ptr(),
+            in_len: u32::try_from(key.len()).unwrap(),
+            out_cap: 32,
+        };
+        assert_eq!(vn_locale_get(handle, &raw const req, &raw mut out_len), VnStatus::Ok as i32);
+        assert_eq!(std::str::from_utf8(&out[..out_len as usize]).unwrap(), "Đóng");
+
+        assert_eq!(vn_locale_destroy(handle), VnStatus::Ok as i32);
+        assert_eq!(vn_locale_destroy(handle), VnStatus::InvalidArg as i32);
+    }
+
+    #[test]
+    fn ffi_version_path_and_rate_limiter_shims_work_under_miri() {
+        let mut is_unc = 0u8;
+        let localhost: Vec<u16> = "file://localhost/C$/share/doc.txt".encode_utf16().collect();
+        assert_eq!(
+            vn_local_path_is_unc(localhost.as_ptr(), i32::try_from(localhost.len()).unwrap(), &raw mut is_unc),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(is_unc, 0);
+
+        let utf8_localhost = b"file://localhost/C$/share/doc.txt";
+        assert_eq!(
+            vn_sec_local_path_is_unc_utf8(utf8_localhost.as_ptr(), u32::try_from(utf8_localhost.len()).unwrap(), &raw mut is_unc),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(is_unc, 1);
+
+        let mut state = -1i64;
+        let mut captured = 0u8;
+        for _ in 0..32 {
+            assert_eq!(vn_diagnostic_log_try_capture(&raw mut state, 10_000, &raw mut captured), 0);
+            assert_eq!(captured, 1);
+        }
+        assert_eq!(vn_diagnostic_log_try_capture(&raw mut state, 10_000, &raw mut captured), 0);
+        assert_eq!(captured, 0);
+    }
+}

@@ -16,5 +16,9 @@ criterion.workspace = true
 name = "abi_smoke"
 harness = false
 
+[[bench]]
+name = "m02_security_i18n_log"
+harness = false
+
 [lints]
 workspace = true
