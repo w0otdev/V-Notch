@@ -49,7 +49,7 @@ pub fn try_capture_packed(state_window_and_count: &AtomicI64, tick_count_ms: i64
             return false;
         }
         let next = window | i64::from(count + 1);
-        match state_window_and_count.compare_exchange_weak(
+        match state_window_and_count.compare_exchange(
             previous,
             next,
             Ordering::AcqRel,
