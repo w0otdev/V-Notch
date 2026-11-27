@@ -54,6 +54,23 @@ pub fn compute_progress(duration_ticks: i64, remaining_ticks: i64) -> f64 {
     timer_compute_progress(duration_ticks, remaining_ticks)
 }
 
+/// Allocation-free copyable snapshot emitted on each countdown tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CountdownTickPod {
+    /// Configured duration in 100ns ticks.
+    pub duration_ticks: i64,
+    /// Remaining time in 100ns ticks.
+    pub remaining_ticks: i64,
+    /// Completion progress in `[0.0, 1.0]`.
+    pub progress: f64,
+    /// Whether the countdown is actively running.
+    pub is_running: bool,
+    /// `true` on the transition that completes the active run.
+    pub completed_edge: bool,
+    /// Monotonic run identifier (`1`-based once started).
+    pub active_run_id: i64,
+}
+
 /// Immutable snapshot emitted by [`CountdownEngine`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CountdownSnapshot {
@@ -78,6 +95,7 @@ pub struct CountdownSnapshot {
 #[derive(Debug, Clone)]
 pub struct CountdownEngine {
     duration_ticks: i64,
+    inv_duration: f64,
     remaining_ticks: i64,
     is_running: bool,
     active_run_id: i64,
@@ -91,12 +109,25 @@ impl Default for CountdownEngine {
     }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Matches timer_compute_progress f64 division precision"
+)]
+const fn inv_ticks(duration_ticks: i64) -> f64 {
+    if duration_ticks > 0 {
+        1.0 / (duration_ticks as f64)
+    } else {
+        0.0
+    }
+}
+
 impl CountdownEngine {
     /// Creates a new countdown engine initialized to `25:00` paused.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             duration_ticks: DEFAULT_DURATION_TICKS,
+            inv_duration: inv_ticks(DEFAULT_DURATION_TICKS),
             remaining_ticks: DEFAULT_DURATION_TICKS,
             is_running: false,
             active_run_id: 0,
@@ -105,17 +136,42 @@ impl CountdownEngine {
         }
     }
 
-    /// Returns a snapshot of the current timer state.
+    /// Returns an allocation-free [`CountdownTickPod`] of the current timer state.
+    #[inline]
     #[must_use]
-    pub fn snapshot(&self, completed_edge: bool) -> CountdownSnapshot {
-        CountdownSnapshot {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Matches timer_compute_progress f64 ratio computation"
+    )]
+    pub fn tick_pod(&self, completed_edge: bool) -> CountdownTickPod {
+        let progress = if self.duration_ticks <= 0 {
+            0.0
+        } else {
+            let ratio = (self.remaining_ticks as f64) * self.inv_duration;
+            1.0 - ratio.clamp(0.0, 1.0)
+        };
+        CountdownTickPod {
             duration_ticks: self.duration_ticks,
             remaining_ticks: self.remaining_ticks,
-            progress: compute_progress(self.duration_ticks, self.remaining_ticks),
+            progress,
             is_running: self.is_running,
             completed_edge,
             active_run_id: self.active_run_id,
-            display_text: format_remaining_ticks(self.remaining_ticks),
+        }
+    }
+
+    /// Returns a snapshot of the current timer state.
+    #[must_use]
+    pub fn snapshot(&self, completed_edge: bool) -> CountdownSnapshot {
+        let pod = self.tick_pod(completed_edge);
+        CountdownSnapshot {
+            duration_ticks: pod.duration_ticks,
+            remaining_ticks: pod.remaining_ticks,
+            progress: pod.progress,
+            is_running: pod.is_running,
+            completed_edge: pod.completed_edge,
+            active_run_id: pod.active_run_id,
+            display_text: format_remaining_ticks(pod.remaining_ticks),
         }
     }
 
@@ -131,19 +187,20 @@ impl CountdownEngine {
         self.snapshot(false)
     }
 
-    /// Advances the running timer to `now_ticks`, firing `completed_edge` at most once per run.
-    pub fn advance(&mut self, now_ticks: i64) -> CountdownSnapshot {
+    /// Advances the running timer to `now_ticks`, returning an allocation-free [`CountdownTickPod`].
+    #[inline]
+    pub fn advance_pod(&mut self, now_ticks: i64) -> CountdownTickPod {
         if !self.is_running {
-            return self.snapshot(false);
+            return self.tick_pod(false);
         }
         let Some(prev) = self.last_timestamp_ticks else {
             self.last_timestamp_ticks = Some(now_ticks);
-            return self.snapshot(false);
+            return self.tick_pod(false);
         };
         self.last_timestamp_ticks = Some(now_ticks);
         let elapsed = now_ticks.saturating_sub(prev);
         if elapsed <= 0 {
-            return self.snapshot(false);
+            return self.tick_pod(false);
         }
         self.remaining_ticks -= elapsed;
         let completed_now = if self.remaining_ticks <= 0 {
@@ -156,7 +213,21 @@ impl CountdownEngine {
         if completed_now {
             self.has_fired_completed_for_run = true;
         }
-        self.snapshot(completed_now)
+        self.tick_pod(completed_now)
+    }
+
+    /// Advances the running timer to `now_ticks`, firing `completed_edge` at most once per run.
+    pub fn advance(&mut self, now_ticks: i64) -> CountdownSnapshot {
+        let pod = self.advance_pod(now_ticks);
+        CountdownSnapshot {
+            duration_ticks: pod.duration_ticks,
+            remaining_ticks: pod.remaining_ticks,
+            progress: pod.progress,
+            is_running: pod.is_running,
+            completed_edge: pod.completed_edge,
+            active_run_id: pod.active_run_id,
+            display_text: format_remaining_ticks(pod.remaining_ticks),
+        }
     }
 
     /// Pauses the running timer at `now_ticks`, advancing elapsed time first.
@@ -197,6 +268,7 @@ impl CountdownEngine {
         let (next, changed) = compute_adjust_ticks(self.duration_ticks, direction);
         if changed {
             self.duration_ticks = next;
+            self.inv_duration = inv_ticks(next);
             self.remaining_ticks = next;
             self.last_timestamp_ticks = Some(now_ticks);
         }
@@ -208,6 +280,7 @@ impl CountdownEngine {
         let clamped = ticks.clamp(MIN_CUSTOM_DURATION_TICKS, MAX_DURATION_TICKS);
         self.is_running = false;
         self.duration_ticks = clamped;
+        self.inv_duration = inv_ticks(clamped);
         self.remaining_ticks = clamped;
         self.last_timestamp_ticks = Some(now_ticks);
         self.snapshot(false)
