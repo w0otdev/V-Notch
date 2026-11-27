@@ -172,8 +172,7 @@ pub fn get_normalized_score(norm_source: &str, norm_query: &str, allow_fuzzy: bo
     if norm_source.is_empty() || norm_query.is_empty() {
         return 0;
     }
-    let mut query_words = Vec::with_capacity(16);
-    split_spaces(norm_query, &mut query_words, true);
+    let query_words = prepare_query_words(norm_query);
     if query_words.is_empty() {
         return 0;
     }
@@ -192,8 +191,7 @@ pub fn score_row(row: NormalizedRow<'_>, norm_query: &str, allow_fuzzy: bool) ->
     if norm_query.is_empty() {
         return 0;
     }
-    let mut query_words = Vec::with_capacity(16);
-    split_spaces(norm_query, &mut query_words, true);
+    let query_words = prepare_query_words(norm_query);
     if query_words.is_empty() {
         return 0;
     }
@@ -233,8 +231,7 @@ pub fn evaluate_batch(
             matches: Vec::new(),
         };
     }
-    let mut query_words = Vec::with_capacity(16);
-    split_spaces(&norm_query, &mut query_words, true);
+    let query_words = prepare_query_words(&norm_query);
     if query_words.is_empty() {
         return SearchBatchOutcome {
             matches: Vec::new(),
@@ -245,11 +242,45 @@ pub fn evaluate_batch(
     }
 }
 
+fn prepare_query_words(norm_query: &str) -> Vec<PreparedQueryWord<'_>> {
+    let mut raw_words = Vec::with_capacity(16);
+    split_spaces(norm_query, &mut raw_words, true);
+    raw_words
+        .into_iter()
+        .map(|word| {
+            let q_len = char_len(word);
+            PreparedQueryWord {
+                word,
+                char_len: q_len,
+                unsegmented: all_unsegmented_script(word),
+                first_char: word.chars().next(),
+                synonym_mask: compute_synonym_mask(word, q_len),
+            }
+        })
+        .collect()
+}
+
+fn compute_synonym_mask(query_word: &str, q_len: usize) -> u16 {
+    if q_len < 3 {
+        return 0;
+    }
+    let mut mask = 0u16;
+    for (idx, group) in SYNONYM_GROUPS.iter().enumerate() {
+        if group
+            .iter()
+            .any(|&term| term == query_word || (q_len >= 4 && term.starts_with(query_word)))
+        {
+            mask |= 1u16 << idx;
+        }
+    }
+    mask
+}
+
 fn run_exact_then_fuzzy(
     arena: &str,
     rows: &[SearchRowSpan],
     norm_query: &str,
-    words: &[&str],
+    words: &[PreparedQueryWord<'_>],
 ) -> Vec<SearchMatchResult> {
     let mut scratch = Vec::with_capacity(32);
     let exact_ctx = QueryContext {
@@ -274,9 +305,18 @@ fn run_exact_then_fuzzy(
 }
 
 #[derive(Clone, Copy)]
+struct PreparedQueryWord<'a> {
+    word: &'a str,
+    char_len: usize,
+    unsegmented: bool,
+    first_char: Option<char>,
+    synonym_mask: u16,
+}
+
+#[derive(Clone, Copy)]
 struct QueryContext<'a> {
     norm_query: &'a str,
-    words: &'a [&'a str],
+    words: &'a [PreparedQueryWord<'a>],
     allow_fuzzy: bool,
 }
 
@@ -403,26 +443,30 @@ fn split_spaces<'a>(text: &'a str, out: &mut Vec<&'a str>, deduplicate: bool) {
     }
 }
 
-fn word_match_score(source_words: &[&str], query_word: &str, allow_fuzzy: bool) -> (i32, bool) {
-    let best = best_direct_word_score(source_words, query_word);
+fn word_match_score(
+    source_words: &[&str],
+    qw: PreparedQueryWord<'_>,
+    allow_fuzzy: bool,
+) -> (i32, bool) {
+    let best = best_direct_word_score(source_words, qw);
     if best > 0 {
         return (best, false);
     }
-    if matches_acronym_initials(source_words, query_word) {
+    if matches_acronym_initials(source_words, qw) {
         return (210, false);
     }
-    if matches_semantic_synonym(source_words, query_word) {
+    if matches_semantic_synonym(source_words, qw.synonym_mask) {
         return (185, false);
     }
     if allow_fuzzy {
-        return fuzzy_word_score(source_words, query_word);
+        return fuzzy_word_score(source_words, qw);
     }
     (0, false)
 }
 
-fn best_direct_word_score(source_words: &[&str], query_word: &str) -> i32 {
-    let qw_len = char_len(query_word);
-    let unseg = all_unsegmented_script(query_word);
+fn best_direct_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> i32 {
+    let query_word = qw.word;
+    let qw_len = qw.char_len;
     let mut best = 0;
     for (idx, &sw) in source_words.iter().enumerate() {
         if sw.is_empty() {
@@ -436,13 +480,13 @@ fn best_direct_word_score(source_words: &[&str], query_word: &str) -> i32 {
         };
         if sw == query_word {
             best = best.max(460 + pos_bonus);
-        } else if unseg && sw.contains(query_word) {
+        } else if qw.unsegmented && sw.len() >= query_word.len() && sw.contains(query_word) {
             best = best.max(300 + pos_bonus);
         } else if sw.starts_with(query_word) {
             let sw_len = char_len(sw).max(1);
             let cov = i32::try_from((qw_len * 70) / sw_len).unwrap_or(70);
             best = best.max(320 + cov + pos_bonus);
-        } else if qw_len >= 3 && sw.contains(query_word) {
+        } else if qw_len >= 3 && sw.len() >= query_word.len() && sw.contains(query_word) {
             let sw_len = char_len(sw).max(1);
             let cov = i32::try_from((qw_len * 45) / sw_len).unwrap_or(45);
             best = best.max(230 + cov + (pos_bonus / 2));
@@ -451,12 +495,12 @@ fn best_direct_word_score(source_words: &[&str], query_word: &str) -> i32 {
     best
 }
 
-fn fuzzy_word_score(source_words: &[&str], query_word: &str) -> (i32, bool) {
-    let qw_len = char_len(query_word);
+fn fuzzy_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> (i32, bool) {
+    let qw_len = qw.char_len;
     if qw_len < 4 {
         return (0, false);
     }
-    let Some(q_first) = query_word.chars().next() else {
+    let Some(q_first) = qw.first_char else {
         return (0, false);
     };
     for &sw in source_words {
@@ -464,12 +508,12 @@ fn fuzzy_word_score(source_words: &[&str], query_word: &str) -> (i32, bool) {
         if sw_len < 4 || !sw.starts_with(q_first) {
             continue;
         }
-        if qw_len.abs_diff(sw_len) <= 1 && is_edit_distance_one(query_word, sw) {
+        if qw_len.abs_diff(sw_len) <= 1 && is_edit_distance_one(qw.word, sw) {
             return (120, true);
         }
         if qw_len >= 5 && sw_len > qw_len {
             let prefix = slice_prefix_chars(sw, qw_len);
-            if is_edit_distance_one(query_word, prefix) {
+            if is_edit_distance_one(qw.word, prefix) {
                 return (110, true);
             }
         }
@@ -571,15 +615,15 @@ fn levenshtein_distance(source: &str, target: &str) -> usize {
     prev[t_len]
 }
 
-fn matches_acronym_initials(source_words: &[&str], query_word: &str) -> bool {
-    let q_len = char_len(query_word);
+fn matches_acronym_initials(source_words: &[&str], qw: PreparedQueryWord<'_>) -> bool {
+    let q_len = qw.char_len;
     if !(2..=5).contains(&q_len) || source_words.len() < q_len {
         return false;
     }
     for window in source_words.windows(q_len) {
         let all_match = window
             .iter()
-            .zip(query_word.chars())
+            .zip(qw.word.chars())
             .all(|(sw, qc)| sw.starts_with(qc));
         if all_match {
             return true;
@@ -683,19 +727,17 @@ const SYNONYM_GROUPS: [&[&str]; 12] = [
     ],
 ];
 
-fn matches_semantic_synonym(source_words: &[&str], query_word: &str) -> bool {
-    let q_len = char_len(query_word);
-    if q_len < 3 {
+fn matches_semantic_synonym(source_words: &[&str], synonym_mask: u16) -> bool {
+    if synonym_mask == 0 {
         return false;
     }
-    for group in SYNONYM_GROUPS {
-        let query_in_group = group
-            .iter()
-            .any(|&term| term == query_word || (q_len >= 4 && term.starts_with(query_word)));
-        if !query_in_group {
-            continue;
-        }
-        if source_words.iter().any(|sw| group.contains(sw)) {
+    let mut rem = synonym_mask;
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        if let Some(group) = SYNONYM_GROUPS.get(idx)
+            && source_words.iter().any(|sw| group.contains(sw))
+        {
             return true;
         }
     }
