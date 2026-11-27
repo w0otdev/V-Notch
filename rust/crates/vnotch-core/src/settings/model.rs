@@ -2,8 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 use super::base64::{protect_string, unprotect_string};
 use crate::error::VnCoreError;
@@ -246,8 +254,10 @@ pub struct NotchSettings {
     /// Interaction sound volume `[0.0, 1.0]`.
     pub interaction_sound_volume: f64,
     /// Last executed application version string.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub last_run_version: String,
     /// Accent color name or hex code.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub accent_color: String,
     /// Notch base width `[1, 8192]` (normalized to `[100, 4000]`).
     pub width: i32,
@@ -282,6 +292,7 @@ pub struct NotchSettings {
     /// Selected monitor index.
     pub monitor_index: i32,
     /// Selected monitor device ID.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub monitor_device_id: String,
     /// Hide webcam widget toggle.
     pub hide_camera: bool,
@@ -296,14 +307,17 @@ pub struct NotchSettings {
     /// Clipboard capture debounce delay in ms `[100, 2000]`.
     pub clipboard_capture_delay: i32,
     /// Global clipboard drawer hotkey.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub clipboard_hotkey: String,
     /// Active live translation model ID.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub translation_model_id: String,
     /// Live translation enabled flag.
     pub enable_live_translation: bool,
     /// Suppress live translation in fullscreen apps.
     pub translation_ignore_fullscreen: bool,
     /// Semicolon-separated process names excluded from translation.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub translation_excluded_apps: String,
     /// Auto-translate detected subtitles.
     pub auto_live_translation: bool,
@@ -312,12 +326,15 @@ pub struct NotchSettings {
     /// Post-process translations with humanizer.
     pub enable_translation_humanizer: bool,
     /// Translation source language code.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub translation_source_language: String,
     /// Translation target language code.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub translation_target_language: String,
     /// Inline currency conversion toggle.
     pub enable_currency_conversion: bool,
     /// Target currency code or `"auto"`.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub translation_target_currency: String,
     /// Idle minutes before unloading translation model `[0, 60]`.
     pub translation_model_idle_minutes: i32,
@@ -346,10 +363,13 @@ pub struct NotchSettings {
     /// Translation timeout in seconds `[15, 600]`.
     pub translation_timeout_seconds: i32,
     /// Selected webcam device ID.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub camera_device_id: String,
     /// Selected audio visualizer device ID.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub visualizer_audio_device_id: String,
     /// Selected battery monitoring device ID.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub battery_device_id: String,
     /// Launch at Windows logon toggle.
     pub auto_start: bool,
@@ -380,12 +400,15 @@ pub struct NotchSettings {
     /// Drop shadow toggle.
     pub enable_shadow: bool,
     /// Notch visual style (`"default"` or `"liquid-glass"`).
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub notch_style: String,
     /// Active Liquid Glass configuration.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub liquid_glass: LiquidGlassConfig,
     /// Saved custom Liquid Glass snapshot.
     pub liquid_glass_custom: Option<LiquidGlassConfig>,
     /// Selected Liquid Glass preset (`"custom"`, `"frosted"`, `"dark"`).
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub liquid_glass_preset: String,
     /// Floating Dynamic Island mode toggle.
     pub enable_dynamic_island_mode: bool,
@@ -428,28 +451,36 @@ pub struct NotchSettings {
     /// Spotlight AI streaming cadence `[2, 30]` words/sec.
     pub spotlight_ai_words_per_second: i32,
     /// Selected Spotlight AI provider name.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub spotlight_ai_provider: String,
     /// `OpenAI` API key (DPAPI-encrypted on disk).
     #[serde(rename = "SpotlightOpenAIApiKey")]
     pub spotlight_open_ai_api_key: Option<String>,
     /// `OpenAI` model override.
-    #[serde(rename = "SpotlightOpenAIModel")]
+    #[serde(
+        rename = "SpotlightOpenAIModel",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub spotlight_open_ai_model: String,
     /// Gemini API key (DPAPI-encrypted on disk).
     pub spotlight_gemini_api_key: Option<String>,
     /// Gemini model override.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub spotlight_gemini_model: String,
     /// Claude API key (DPAPI-encrypted on disk).
     pub spotlight_claude_api_key: Option<String>,
     /// Claude model override.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub spotlight_claude_model: String,
     /// `DeepSeek` API key (DPAPI-encrypted on disk).
     pub spotlight_deep_seek_api_key: Option<String>,
     /// `DeepSeek` model override.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub spotlight_deep_seek_model: String,
     /// Spotify lyrics overlay toggle.
     pub enable_spotify_lyrics: bool,
     /// Comma-separated lyrics provider priority order.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub lyrics_provider_priority: String,
     /// Spotify Canvas video background toggle.
     pub enable_spotify_canvas: bool,
@@ -466,16 +497,20 @@ pub struct NotchSettings {
     /// Weather widget enabled flag.
     pub enable_weather: bool,
     /// Manual city override for weather lookup.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub manual_city: String,
     /// `YouTube` Data API lookup toggle.
     pub enable_you_tube_api: bool,
     /// `YouTube` Data API key (DPAPI-encrypted on disk).
     pub you_tube_api_key: Option<String>,
     /// Subtitle language priority list.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub subtitle_priority: String,
     /// Active UI locale code.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub language: String,
     /// Default expanded widget tab.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub expanded_widget: String,
     /// AI subscription usage monitoring toggle.
     pub enable_ai_usage_monitoring: bool,
@@ -484,14 +519,19 @@ pub struct NotchSettings {
     /// Track Claude usage quota.
     pub track_claude_usage: bool,
     /// Custom Codex CLI executable path.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub codex_usage_executable: String,
     /// Ordered comma-separated navigation tabs.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub nav_tab_order: String,
     /// Visible comma-separated navigation tabs.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub visible_nav_tabs: String,
     /// Clock widget face style.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub clock_page_style: String,
     /// Windows process priority class (`"Normal"` or `"High"`).
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub process_priority: String,
     /// GPU preference (`0` = `Auto`, `1` = `PowerSaving`, `2` = `HighPerformance`).
     pub gpu_preference: i32,
@@ -552,8 +592,10 @@ pub struct NotchSettings {
     /// AI usage motion intensity percent `[0, 100]`.
     pub ai_usage_motion_intensity: i32,
     /// Codex quota bar hex color.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub ai_usage_codex_color: String,
     /// Claude quota bar hex color.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub ai_usage_claude_color: String,
     /// Forward-compatible unknown JSON fields (preserved when `settings_version > 15`).
     #[serde(flatten)]
@@ -823,12 +865,13 @@ impl NotchSettings {
         if let Some(obj) = val.as_object_mut() {
             encrypt_secret_fields(obj, protector)?;
         }
-        if pretty {
+        let raw = if pretty {
             serde_json::to_string_pretty(&val)
         } else {
             serde_json::to_string(&val)
         }
-        .map_err(|e| VnCoreError::Failure(format!("settings stringify failed: {e}")))
+        .map_err(|e| VnCoreError::Failure(format!("settings stringify failed: {e}")))?;
+        Ok(escape_plus_in_json_strings(raw))
     }
 
     /// Compares two `NotchSettings` snapshots using C# `ValueEquals` semantics (`NaN != NaN` on top-level).
@@ -1204,6 +1247,39 @@ fn encrypt_secret_fields(
     Ok(())
 }
 
+fn escape_plus_in_json_strings(json: String) -> String {
+    if !json.contains('+') {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in json.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                out.push(ch);
+            } else if ch == '\\' {
+                escaped = true;
+                out.push(ch);
+            } else if ch == '"' {
+                in_string = false;
+                out.push(ch);
+            } else if ch == '+' {
+                out.push_str("\\u002B");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1370,5 +1446,52 @@ mod tests {
         .unwrap();
         assert_eq!(empty.you_tube_api_key, None);
         assert_eq!(empty.spotify_sp_dc.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn explicit_null_liquid_glass_and_strings_deserialize_to_defaults() {
+        let json = r#"{
+            "SettingsVersion": 14,
+            "AnimationSpeed": -3.0,
+            "HoverExpandDelay": 9999,
+            "LiquidGlass": null,
+            "ManualCity": null,
+            "Language": null
+        }"#;
+        let parsed = NotchSettings::from_plain_json_str(json).unwrap();
+        assert!((parsed.liquid_glass.blur_amount - 0.3).abs() < f64::EPSILON);
+        assert_eq!(parsed.manual_city, "");
+        assert!(NotchSettings::from_plain_json_str(r#"{"Width":null}"#).is_err());
+    }
+
+    #[test]
+    fn protected_json_escapes_plus_in_base64_as_u002b_and_roundtrips() {
+        struct FixedPlusProtector;
+        impl SecretProtector for FixedPlusProtector {
+            fn protect(&self, _plaintext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+                // Bytes 0xFB, 0xEF, 0xBE encode to "++++" in standard Base64.
+                Ok(vec![0xFB, 0xEF, 0xBE])
+            }
+
+            fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+                assert_eq!(ciphertext, &[0xFB, 0xEF, 0xBE]);
+                Ok(b"decoded-secret".to_vec())
+            }
+        }
+
+        let s = NotchSettings {
+            settings_version: CURRENT_SETTINGS_VERSION,
+            you_tube_api_key: Some("ignored".to_owned()),
+            ..NotchSettings::default()
+        };
+        let raw = s
+            .to_protected_json_string(&FixedPlusProtector, true)
+            .unwrap();
+        assert!(
+            raw.contains(r#""enc:\u002B\u002B\u002B\u002B""#),
+            "raw={raw}"
+        );
+        let round = NotchSettings::from_protected_json_str(&raw, &FixedPlusProtector).unwrap();
+        assert_eq!(round.you_tube_api_key.as_deref(), Some("decoded-secret"));
     }
 }

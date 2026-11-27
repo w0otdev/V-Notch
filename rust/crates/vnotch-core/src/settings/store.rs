@@ -69,9 +69,9 @@ const fn hex_nibble(n: u8) -> char {
 /// Computes the Windows named-mutex name `Local\VNotch_Settings_<SHA256>` for `settings_path`.
 #[must_use]
 pub fn create_mutex_name(settings_path: &str) -> String {
-    let canonical =
-        fs::canonicalize(settings_path).unwrap_or_else(|_| PathBuf::from(settings_path));
-    let upper = canonical.to_string_lossy().to_uppercase();
+    let resolved = resolve_full_path_for_mutex(settings_path);
+    let normalized = strip_windows_verbatim_prefix(&resolved);
+    let upper = normalized.to_uppercase();
     let digest = Sha256::digest(upper.as_bytes());
     let mut out = String::with_capacity("Local\\VNotch_Settings_".len() + 64);
     out.push_str("Local\\VNotch_Settings_");
@@ -80,6 +80,34 @@ pub fn create_mutex_name(settings_path: &str) -> String {
         out.push(upper_hex_nibble(b & 0x0F));
     }
     out
+}
+
+fn resolve_full_path_for_mutex(settings_path: &str) -> String {
+    let raw = Path::new(settings_path);
+    if let Ok(canon) = fs::canonicalize(raw) {
+        return canon.to_string_lossy().into_owned();
+    }
+    if let Some(parent) = raw.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && let Some(file_name) = raw.file_name()
+    {
+        return canon_parent.join(file_name).to_string_lossy().into_owned();
+    }
+    std::path::absolute(raw)
+        .unwrap_or_else(|_| PathBuf::from(settings_path))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 const fn upper_hex_nibble(n: u8) -> char {
@@ -1179,14 +1207,141 @@ fn preserve_encrypted_and_redact_plain(raw: &str) -> String {
 
 fn scrub_settings_secrets(raw: &str) -> String {
     let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw) else {
-        return raw.to_owned();
+        return scrub_malformed_json_secrets(raw);
     };
-    for key in PROTECTED_KEY_PLUS_PAX {
-        if obj.contains_key(key) {
-            obj.insert(key.to_owned(), json!("[REDACTED]"));
+    let keys_to_redact: Vec<String> = obj
+        .iter()
+        .filter(|(k, v)| {
+            is_sensitive_settings_key(k)
+                || matches!(v, Value::String(s) if looks_like_secret_token(s))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in keys_to_redact {
+        obj.insert(key, json!("[REDACTED]"));
+    }
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| scrub_malformed_json_secrets(raw))
+}
+
+fn is_sensitive_settings_key(key: &str) -> bool {
+    if PROTECTED_KEY_PLUS_PAX
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(key))
+    {
+        return true;
+    }
+    let lower = key.to_ascii_lowercase();
+    lower.ends_with("apikey")
+        || lower.ends_with("api_key")
+        || lower.ends_with("spdc")
+        || lower.ends_with("sp_dc")
+}
+
+fn looks_like_secret_token(val: &str) -> bool {
+    let trimmed = val.trim();
+    (trimmed.starts_with("sk-") && trimmed.len() >= 10)
+        || (trimmed.starts_with("AIza") && trimmed.len() >= 16)
+        || is_encrypted(trimmed)
+}
+
+fn scrub_malformed_json_secrets(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = process_quoted_segment(raw, i, &mut out);
+        } else if starts_bare_secret_token(bytes, i) {
+            out.push_str("[REDACTED]");
+            i = skip_bare_token(bytes, i);
+        } else {
+            let ch = raw[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
-    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| raw.to_owned())
+    out
+}
+
+fn process_quoted_segment(raw: &str, start: usize, out: &mut String) -> usize {
+    let (end, inner) = scan_json_string(raw, start);
+    if is_sensitive_settings_key(inner)
+        && let Some(val_start) = find_colon_value_start(raw.as_bytes(), end)
+    {
+        out.push_str(&raw[start..val_start]);
+        out.push_str("\"[REDACTED]\"");
+        return skip_malformed_value(raw, val_start);
+    }
+    if looks_like_secret_token(inner) {
+        out.push_str("\"[REDACTED]\"");
+    } else {
+        out.push_str(&raw[start..end]);
+    }
+    end
+}
+
+fn scan_json_string(raw: &str, quote_pos: usize) -> (usize, &str) {
+    let bytes = raw.as_bytes();
+    let mut i = quote_pos + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return (i + 1, &raw[quote_pos + 1..i]);
+        }
+        i += 1;
+    }
+    (bytes.len(), &raw[quote_pos + 1..])
+}
+
+fn find_colon_value_start(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    (i < bytes.len()).then_some(i)
+}
+
+fn skip_malformed_value(raw: &str, val_start: usize) -> usize {
+    let bytes = raw.as_bytes();
+    if bytes.get(val_start) == Some(&b'"') {
+        return scan_json_string(raw, val_start).0;
+    }
+    let mut i = val_start;
+    while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn starts_bare_secret_token(bytes: &[u8], pos: usize) -> bool {
+    if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+        return false;
+    }
+    bytes.get(pos..pos + 3) == Some(b"sk-")
+        && bytes.get(pos + 3..pos + 10).is_some_and(|s| {
+            s.iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+fn skip_bare_token(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len()
+        && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'-' | b'_'))
+    {
+        pos += 1;
+    }
+    pos
 }
 
 fn fallback_corrupt_defaults() -> NotchSettings {
@@ -1477,5 +1632,37 @@ mod tests {
             Some("secret-during-session")
         );
         assert!(disk_restored.enable_spotify_canvas);
+    }
+
+    #[test]
+    fn scrub_settings_secrets_redacts_corrupt_and_truncated_json() {
+        let corrupt = r#"{ "DeepSeekApiKey": "sk-1234567890abcdef1234567890", "SpotlightDeepSeekApiKey": "sk-1234567890abcdef1234567890", "Width": 250, corrupt_tail"#;
+        let scrubbed = scrub_settings_secrets(corrupt);
+        assert!(scrubbed.contains("[REDACTED]"));
+        assert!(!scrubbed.contains("sk-1234567890abcdef1234567890"));
+        assert!(scrubbed.contains("\"Width\": 250"));
+
+        let truncated_val = r#"{"YouTubeApiKey":"AIzaSySecretValueWith\"Quote\"Unclosed"#;
+        let scrubbed_trunc = scrub_settings_secrets(truncated_val);
+        assert_eq!(scrubbed_trunc, r#"{"YouTubeApiKey":"[REDACTED]""#);
+
+        let bare = "broken sk-abcdef1234567890 tail";
+        let scrubbed_bare = scrub_settings_secrets(bare);
+        assert_eq!(scrubbed_bare, "broken [REDACTED] tail");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn create_mutex_name_matches_existing_and_non_existent_paths() {
+        let dir = temp_dir("mutex-name");
+        let existing = dir.join("settings.json");
+        fs::write(&existing, "{}").unwrap();
+        let m_existing = create_mutex_name(&existing.to_string_lossy());
+        fs::remove_file(&existing).unwrap();
+        let m_missing = create_mutex_name(&existing.to_string_lossy());
+        assert_eq!(m_existing, m_missing);
+        assert!(m_existing.starts_with(r"Local\VNotch_Settings_"));
+        assert_eq!(m_existing.len(), r"Local\VNotch_Settings_".len() + 64);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,9 +1,10 @@
 //! Naturally aligned `#[repr(C)]` ABI 2.2 POD structs and pointer/buffer validation helpers.
 
+use std::ffi::c_void;
 use std::ptr;
 
 use serde::Serialize;
-use vnotch_core::perf::{PerfPresetState, PerfSampleInput, PerfSnapshot};
+use vnotch_core::perf::{PerfPresetState, PerfSampleInput, PerfSnapshot, PerfTimestamp};
 use vnotch_core::settings::SearchRowSpan;
 
 use crate::abi::{VnOwnedBytes, VnStatus};
@@ -124,7 +125,61 @@ pub struct VnPerfSampleInputPod {
     pub gc_gen2: i32,
 }
 
-/// Full telemetry snapshot written by `vn_perf_monitor_sample_snapshot` (`sizeof == 176`).
+/// Deterministic sample input pod for `vn_perf_monitor_sample_snapshot_with_inputs` (`sizeof == 168`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnPerfSampleInputsPod {
+    /// Current WPF render FPS (`0..8`).
+    pub fps: f64,
+    /// Frame render duration in ms (`8..16`).
+    pub frame_time_ms: f64,
+    /// Dispatcher ping latency in ms (`16..24`).
+    pub dispatcher_latency_ms: f64,
+    /// Process CPU utilization percent `[0.0, 100.0]` (`24..32`).
+    pub process_cpu_percent: f64,
+    /// Global CPU utilization percent `[0.0, 100.0]` (`32..40`).
+    pub global_cpu_percent: f64,
+    /// Global physical RAM utilization percent `[0.0, 100.0]` (`40..48`).
+    pub global_ram_percent: f64,
+    /// Smoothed managed allocation rate in bytes/sec (`48..56`).
+    pub alloc_bytes_per_sec: f64,
+    /// Network download rate in bytes/sec (`56..64`).
+    pub net_down_bytes_per_sec: f64,
+    /// Network upload rate in bytes/sec (`64..72`).
+    pub net_up_bytes_per_sec: f64,
+    /// Process working set bytes (`72..80`).
+    pub process_working_set_bytes: u64,
+    /// Process private commit bytes (`80..88`).
+    pub process_private_bytes: u64,
+    /// Managed CLR heap bytes (`88..96`).
+    pub managed_heap_bytes: i64,
+    /// Monotonic total CLR allocated bytes (`96..104`).
+    pub total_allocated_bytes: i64,
+    /// Global physical RAM used bytes (`104..112`).
+    pub global_ram_used_bytes: u64,
+    /// Global physical RAM total bytes (`112..120`).
+    pub global_ram_total_bytes: u64,
+    /// Global physical RAM available bytes (`120..128`).
+    pub global_ram_avail_bytes: u64,
+    /// Deterministic monotonic elapsed milliseconds (`128..136`).
+    pub mono_ms: u64,
+    /// Deterministic UTC timestamp in 100-ns .NET ticks (`0` = current UTC clock) (`136..144`).
+    pub utc_ticks: i64,
+    /// Display refresh rate in Hz (`144..148`).
+    pub hz: i32,
+    /// Process OS thread count (`148..152`).
+    pub process_thread_count: i32,
+    /// Process OS handle count (`152..156`).
+    pub process_handle_count: i32,
+    /// GC Gen0 collection count (`156..160`).
+    pub gc_gen0: i32,
+    /// GC Gen1 collection count (`160..164`).
+    pub gc_gen1: i32,
+    /// GC Gen2 collection count (`164..168`).
+    pub gc_gen2: i32,
+}
+
+/// Full telemetry snapshot written by `vn_perf_monitor_sample_snapshot` (`sizeof == 184`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VnPerfSnapshotPod {
@@ -150,6 +205,8 @@ pub struct VnPerfSnapshotPod {
     pub net_down_bytes_per_sec: f64,
     /// Network upload bytes/sec.
     pub net_up_bytes_per_sec: f64,
+    /// Private commit memory surge rate in MiB/sec (`BOTTLENECK-RAM`).
+    pub memory_surge_mb_per_sec: f64,
     /// Dedicated GPU VRAM in bytes.
     pub dedicated_vram_bytes: u64,
     /// Process working set bytes.
@@ -294,20 +351,160 @@ pub struct VnAuthenticodeVerifyRequest {
     pub policy_len: u32,
 }
 
+/// Request struct for `vn_settings_search_match_utf8` (`sizeof == 56`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnSettingsSearchMatchRequest {
+    /// Pre-normalized title (mode 0) or raw source text (mode 1).
+    pub title_or_source_utf8: *const u8,
+    /// Pre-normalized content (mode 0, optional for mode 1).
+    pub content_utf8: *const u8,
+    /// Pre-normalized combined `"section content"` (mode 0, optional for mode 1).
+    pub combined_utf8: *const u8,
+    /// Pre-normalized query (mode 0) or raw query (mode 1).
+    pub query_utf8: *const u8,
+    /// Byte length of `title_or_source_utf8`.
+    pub title_or_source_len: u32,
+    /// Byte length of `content_utf8`.
+    pub content_len: u32,
+    /// Byte length of `combined_utf8`.
+    pub combined_len: u32,
+    /// Byte length of `query_utf8`.
+    pub query_len: u32,
+    /// `0` = `score_row` (pre-normalized inputs), `1` = `is_match` (raw inputs).
+    pub mode: u32,
+    /// Bitflags (`bit0 = allow_fuzzy` for `mode == 0`).
+    pub flags: u32,
+}
+
+/// Request struct for `vn_updater_compare_versions_utf8` (`sizeof == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnVersionCompareRequest {
+    /// Left UTF-8 version string pointer.
+    pub left_utf8: *const u8,
+    /// Right UTF-8 version string pointer.
+    pub right_utf8: *const u8,
+    /// Byte length of `left_utf8`.
+    pub left_len: u32,
+    /// Byte length of `right_utf8`.
+    pub right_len: u32,
+}
+
+/// Callback type invoked by `UpdaterHost` when a test HTTP transport hook is active.
+///
+/// # Safety
+/// - `req_json` points to `req_len` valid UTF-8 JSON bytes for the duration of the call.
+/// - Callback writes a response buffer owned by the caller into `out_resp_json`.
+/// - `free_fn` will be invoked once by Rust to release `out_resp_json.ptr`.
+pub type VnUpdaterHttpFetchFn = unsafe extern "system" fn(
+    ctx: *mut c_void,
+    req_json: *const u8,
+    req_len: u32,
+    out_resp_json: *mut VnOwnedBytes,
+) -> i32;
+
+/// Callback type releasing the buffer returned by [`VnUpdaterHttpFetchFn`].
+pub type VnUpdaterHttpFreeFn =
+    unsafe extern "system" fn(ctx: *mut c_void, ptr: *mut u8, len: u32) -> i32;
+
+/// FFI HTTP transport hook struct for `vn_updater_set_http_hook` (`sizeof == 24`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VnUpdaterHttpHook {
+    /// HTTP fetch callback (`None` clears any registered hook).
+    pub fetch_fn: Option<VnUpdaterHttpFetchFn>,
+    /// Buffer free callback matching `fetch_fn`.
+    pub free_fn: Option<VnUpdaterHttpFreeFn>,
+    /// Opaque caller context pointer forwarded to `fetch_fn` and `free_fn`.
+    pub ctx: *mut c_void,
+}
+
+/// Request struct for `vn_settings_migrator_append_csv_token_utf8` (`sizeof == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnCsvAppendRequest {
+    /// Existing comma-separated list UTF-8 bytes.
+    pub csv_utf8: *const u8,
+    /// Token UTF-8 bytes to append if missing.
+    pub token_utf8: *const u8,
+    /// Byte length of `csv_utf8`.
+    pub csv_len: u32,
+    /// Byte length of `token_utf8`.
+    pub token_len: u32,
+}
+
+/// Request struct for `vn_settings_service_check_requires_restart_utf8` (`sizeof == 32`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnRestartCheckRequest {
+    /// Imported process priority UTF-8 string (`"Normal"` / `"High"`).
+    pub imported_priority_utf8: *const u8,
+    /// Current process priority UTF-8 string (`"Normal"` / `"High"`).
+    pub current_priority_utf8: *const u8,
+    /// Imported GPU preference (`0..=2`).
+    pub imported_gpu_preference: i32,
+    /// Current GPU preference (`0..=2`).
+    pub current_gpu_preference: i32,
+    /// Byte length of `imported_priority_utf8`.
+    pub imported_priority_len: u32,
+    /// Byte length of `current_priority_utf8`.
+    pub current_priority_len: u32,
+}
+
+/// Request struct for `vn_updater_hashes_match_utf8` (`sizeof == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnHashCompareRequest {
+    /// Expected SHA-256 hex UTF-8 pointer.
+    pub left_utf8: *const u8,
+    /// Actual SHA-256 hex UTF-8 pointer.
+    pub right_utf8: *const u8,
+    /// Byte length of `left_utf8`.
+    pub left_len: u32,
+    /// Byte length of `right_utf8`.
+    pub right_len: u32,
+}
+
+/// Callback validating an installer file on disk while its `FILE_SHARE_READ` lock is held (`!= 0` = trusted).
+///
+/// # Safety
+/// `path_utf8` points to `path_len` valid UTF-8 bytes for the duration of the synchronous callback.
+pub type VnUpdaterSignatureVerifyFn =
+    unsafe extern "system" fn(ctx: *mut c_void, path_utf8: *const u8, path_len: u32) -> i32;
+
+/// FFI test signature validator hook for `vn_updater_set_signature_hook` (`sizeof == 16`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VnUpdaterSignatureHook {
+    /// Signature validator callback (`None` reverts to Win32 Authenticode verification).
+    pub verify_fn: Option<VnUpdaterSignatureVerifyFn>,
+    /// Opaque caller context pointer forwarded to `verify_fn`.
+    pub ctx: *mut c_void,
+}
+
 const _: () = assert!(size_of::<VnSettingsCommandRequest>() == 16);
 const _: () = assert!(size_of::<VnPresetSessionRequest>() == 24);
 const _: () = assert!(size_of::<VnSettingsSearchRowSpan>() == 24);
 const _: () = assert!(size_of::<VnSettingsSearchMatchResult>() == 8);
 const _: () = assert!(size_of::<VnSettingsSearchRequest>() == 40);
 const _: () = assert!(size_of::<VnSettingsSearchOutput>() == 16);
+const _: () = assert!(size_of::<VnSettingsSearchMatchRequest>() == 56);
 const _: () = assert!(size_of::<VnPerfSampleInputPod>() == 72);
-const _: () = assert!(size_of::<VnPerfSnapshotPod>() == 176);
+const _: () = assert!(size_of::<VnPerfSampleInputsPod>() == 168);
+const _: () = assert!(size_of::<VnPerfSnapshotPod>() == 184);
 const _: () = assert!(size_of::<VnPerfLogPushRequest>() == 32);
 const _: () = assert!(size_of::<VnPerformancePresetState>() == 28);
 const _: () = assert!(size_of::<VnPresetSelectionRequest>() == 16);
 const _: () = assert!(size_of::<VnPresetSelectionOut>() == 8);
 const _: () = assert!(size_of::<VnManifestVerifyRequest>() == 48);
 const _: () = assert!(size_of::<VnAuthenticodeVerifyRequest>() == 24);
+const _: () = assert!(size_of::<VnVersionCompareRequest>() == 24);
+const _: () = assert!(size_of::<VnUpdaterHttpHook>() == 24);
+const _: () = assert!(size_of::<VnUpdaterSignatureHook>() == 16);
+const _: () = assert!(size_of::<VnHashCompareRequest>() == 24);
+const _: () = assert!(size_of::<VnCsvAppendRequest>() == 24);
+const _: () = assert!(size_of::<VnRestartCheckRequest>() == 32);
 
 /// Converts a raw `(ptr, len)` pair into a validated byte slice (`len == 0` -> `&[]`).
 ///
@@ -483,6 +680,7 @@ pub const fn from_core_snapshot(s: &PerfSnapshot) -> VnPerfSnapshotPod {
         alloc_bytes_per_sec: s.alloc_bytes_per_sec,
         net_down_bytes_per_sec: s.net_down_bytes_per_sec,
         net_up_bytes_per_sec: s.net_up_bytes_per_sec,
+        memory_surge_mb_per_sec: s.memory_surge_mb_per_sec,
         dedicated_vram_bytes: s.dedicated_vram_bytes,
         process_working_set_bytes: s.process_working_set_bytes,
         process_private_bytes: s.process_private_bytes,
@@ -499,4 +697,60 @@ pub const fn from_core_snapshot(s: &PerfSnapshot) -> VnPerfSnapshotPod {
         health_level: s.health_level as i32,
         pad0: 0,
     }
+}
+
+const fn to_core_deterministic_snap_base(p: &VnPerfSampleInputsPod) -> PerfSnapshot {
+    PerfSnapshot {
+        fps: p.fps,
+        refresh_rate_hz: p.hz,
+        frame_time_ms: p.frame_time_ms,
+        dispatcher_latency_ms: p.dispatcher_latency_ms,
+        dedicated_vram_bytes: 0,
+        process_cpu_percent: p.process_cpu_percent,
+        process_thread_count: p.process_thread_count,
+        process_handle_count: p.process_handle_count,
+        process_working_set_bytes: p.process_working_set_bytes,
+        process_private_bytes: p.process_private_bytes,
+        managed_heap_bytes: p.managed_heap_bytes,
+        alloc_bytes_per_sec: p.alloc_bytes_per_sec,
+        gc_gen0_count: p.gc_gen0,
+        gc_gen1_count: p.gc_gen1,
+        gc_gen2_count: p.gc_gen2,
+        process_gpu_percent: 0.0,
+        global_cpu_percent: p.global_cpu_percent,
+        global_ram_used_bytes: p.global_ram_used_bytes,
+        global_ram_total_bytes: p.global_ram_total_bytes,
+        global_ram_avail_bytes: p.global_ram_avail_bytes,
+        global_ram_percent: p.global_ram_percent,
+        global_gpu_percent: 0.0,
+        net_down_bytes_per_sec: p.net_down_bytes_per_sec,
+        net_up_bytes_per_sec: p.net_up_bytes_per_sec,
+        memory_surge_mb_per_sec: 0.0,
+        health_level: vnotch_core::perf::PerfHealthLevel::Nominal,
+    }
+}
+
+/// Converts [`VnPerfSampleInputsPod`] into `(PerfSampleInput, PerfSnapshot, PerfTimestamp)`.
+#[must_use]
+pub const fn to_core_deterministic_sample(
+    p: &VnPerfSampleInputsPod,
+) -> (PerfSampleInput, PerfSnapshot, PerfTimestamp) {
+    let input = PerfSampleInput {
+        fps: p.fps,
+        frame_time_ms: p.frame_time_ms,
+        dispatcher_latency_ms: p.dispatcher_latency_ms,
+        net_down_bytes_per_sec: p.net_down_bytes_per_sec,
+        net_up_bytes_per_sec: p.net_up_bytes_per_sec,
+        managed_heap_bytes: p.managed_heap_bytes,
+        total_allocated_bytes: p.total_allocated_bytes,
+        hz: p.hz,
+        gc_gen0: p.gc_gen0,
+        gc_gen1: p.gc_gen1,
+        gc_gen2: p.gc_gen2,
+    };
+    let ts = PerfTimestamp {
+        mono_ms: p.mono_ms,
+        utc_ticks: p.utc_ticks,
+    };
+    (input, to_core_deterministic_snap_base(p), ts)
 }

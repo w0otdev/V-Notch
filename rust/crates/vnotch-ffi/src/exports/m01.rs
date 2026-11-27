@@ -1136,6 +1136,27 @@ mod tests {
     }
 
     #[test]
+    fn owned_bytes_markdown_link_images_flag_roundtrip() {
+        let img_md = "![Shot](https://example.com/shot.png)";
+        let mut img_ir = VnOwnedBytes::empty();
+        // SAFETY: Valid input slice and output `VnOwnedBytes`.
+        let img_rc = unsafe {
+            vn_markdown_parse_ir_utf8(
+                img_md.as_ptr(),
+                u32::try_from(img_md.len()).unwrap(),
+                8,
+                &raw mut img_ir,
+            )
+        };
+        assert_eq!(img_rc, VnStatus::Ok as i32);
+        // SAFETY: `img_ir` holds valid postcard bytes returned above.
+        let got = unsafe { slice::from_raw_parts(img_ir.ptr, img_ir.len as usize) };
+        let expected = markdown_build_ir(img_md, MarkdownOptions::from_flags(8)).unwrap();
+        assert_eq!(got, &expected[..]);
+        assert_eq!(vn_free_bytes(img_ir.ptr, img_ir.len), VnStatus::Ok as i32);
+    }
+
+    #[test]
     fn owned_bytes_stream_step_and_catalog_select_roundtrip() {
         let step_md = b"First.\n\nSecond **open";
         let req = VnMarkdownStreamStepRequest {

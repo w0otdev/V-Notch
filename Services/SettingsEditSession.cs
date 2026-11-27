@@ -1,51 +1,99 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services;
 
-/// <summary>Owns committed and preview snapshots for one settings editing session.</summary>
-internal sealed class SettingsEditSession
+/// <summary>Owns committed and preview snapshots for one settings editing session via Rust <c>SettingsStoreSafeHandle</c>.</summary>
+internal sealed class SettingsEditSession : IDisposable
 {
-    private NotchSettings _baseline;
-    private NotchSettings _applied;
+    private sealed record CommitInvisiblePayload([property: JsonPropertyName("enabled")] bool Enabled);
+    private sealed record EditPreviewResponse(bool Changed, NotchSettings Applied);
+
+    private readonly SettingsEditSessionSafeHandle _session;
+    private string _baselineJson;
+    private string _appliedJson;
+
     internal SettingsEditSession(NotchSettings settings)
     {
-        _baseline = settings.Clone();
-        _applied = settings.Clone();
+        ArgumentNullException.ThrowIfNull(settings);
+        string json = SerializeFfi(settings);
+        _session = SettingsEditSessionSafeHandle.Create(json);
+        _baselineJson = json;
+        _appliedJson = json;
     }
-    internal NotchSettings Baseline => _baseline.Clone();
-    internal NotchSettings Applied => _applied.Clone();
+
+    internal NotchSettings Baseline => DeserializeFfi(_baselineJson);
+
+    internal NotchSettings Applied => DeserializeFfi(_appliedJson);
 
     internal bool Preview(NotchSettings settings)
     {
-        if (_applied.ValueEquals(settings)) return false;
-        _applied = settings.Clone();
+        ArgumentNullException.ThrowIfNull(settings);
+        string respJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpPreview, SerializeFfi(settings));
+        EditPreviewResponse? resp = JsonSerializer.Deserialize<EditPreviewResponse>(
+            respJson,
+            SettingsStoreSafeHandle.FfiJsonOptions);
+        if (resp is null || !resp.Changed)
+        {
+            return false;
+        }
+
+        _appliedJson = SerializeFfi(resp.Applied);
         return true;
     }
 
-    internal void Commit(NotchSettings settings) => _baseline = settings.Clone();
+    internal void Commit(NotchSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        _baselineJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpCommit, SerializeFfi(settings));
+    }
+
     internal void Reset(NotchSettings settings)
     {
-        Commit(settings);
-        _applied = settings.Clone();
+        ArgumentNullException.ThrowIfNull(settings);
+        _baselineJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpReset, SerializeFfi(settings));
+        _appliedJson = _baselineJson;
     }
+
     internal NotchSettings Revert()
     {
-        _applied = _baseline.Clone();
-        return _baseline.Clone();
+        _appliedJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpRevert);
+        return DeserializeFfi(_appliedJson);
     }
+
     internal NotchSettings CommitInvisibleMode(bool enabled)
     {
-        _baseline.InvisibleMode = enabled;
-        return Baseline;
+        string payload = JsonSerializer.Serialize(new CommitInvisiblePayload(enabled), SettingsStoreSafeHandle.FfiJsonOptions);
+        _baselineJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpCommitInvisibleMode, payload);
+        return DeserializeFfi(_baselineJson);
     }
+
     internal NotchSettings CommitCpp26NoticeSeen()
     {
-        _baseline.HasSeenCpp26Notice = true;
-        _applied.HasSeenCpp26Notice = true;
-        return Baseline;
+        _baselineJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpCommitCpp26NoticeSeen);
+        _appliedJson = _baselineJson;
+        return DeserializeFfi(_baselineJson);
     }
+
     internal void EnsureCustomGlass(LiquidGlassConfig config)
     {
-        _applied.LiquidGlassCustom ??= config.Clone();
+        ArgumentNullException.ThrowIfNull(config);
+        string payload = JsonSerializer.Serialize(config, SettingsStoreSafeHandle.FfiJsonOptions);
+        _appliedJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpEnsureCustomGlass, payload);
     }
+
+    public void Dispose() => _session.Dispose();
+
+    private static string SerializeFfi(NotchSettings settings)
+    {
+        SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(settings);
+        return JsonSerializer.Serialize(settings, SettingsStoreSafeHandle.FfiJsonOptions);
+    }
+
+    private static NotchSettings DeserializeFfi(string json) =>
+        JsonSerializer.Deserialize<NotchSettings>(json, SettingsStoreSafeHandle.FfiJsonOptions)
+        ?? new NotchSettings();
 }

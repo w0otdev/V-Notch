@@ -27,6 +27,8 @@ pub enum VnStatus {
     Cancelled = -6,
     /// Authentication, DPAPI, passcode, or signature verification failed.
     Unauthorized = -7,
+    /// Operation timed out waiting on a synchronization primitive or I/O.
+    TimedOut = -8,
     /// Translation request was cancelled.
     TranslationCancelled = -20,
     /// Translation language pair is unsupported.
@@ -47,6 +49,7 @@ impl From<&VnCoreError> for VnStatus {
             VnCoreError::Failure(_) => Self::Fail,
             VnCoreError::LimitExceeded(_) => Self::LimitExceeded,
             VnCoreError::Cancelled => Self::Cancelled,
+            VnCoreError::TimedOut(_) => Self::TimedOut,
             VnCoreError::Unauthorized(_) => Self::Unauthorized,
             VnCoreError::Translation(t_err) => match t_err {
                 TranslationError::Cancelled => Self::TranslationCancelled,

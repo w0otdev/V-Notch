@@ -15,11 +15,11 @@ pub use feed::{
     select_release_assets,
 };
 pub use security::{
-    MANIFEST_SIGNATURE_BYTES, MAXIMUM_INSTALLER_BYTES, MAXIMUM_MANIFEST_BYTES,
-    ManifestVerifyContext, ManifestVerifyInput, SignedUpdateManifest, UPDATE_CACHE_SCHEMA_VERSION,
-    UpdateCheckCache, UpdateSecurityPolicy, clamp_retry_after_seconds, compute_sha256_hex,
-    encode_upper_hex, evaluate_allowlist, hashes_match_constant_time, is_approved_update,
-    is_official_release_url, is_trusted_release_redirect, is_valid_sha256_hex,
+    MANIFEST_SIGNATURE_BYTES, MANIFEST_SUFFIX, MAXIMUM_INSTALLER_BYTES, MAXIMUM_MANIFEST_BYTES,
+    ManifestVerifyContext, ManifestVerifyInput, SIGNATURE_SUFFIX, SignedUpdateManifest,
+    UPDATE_CACHE_SCHEMA_VERSION, UpdateCheckCache, UpdateSecurityPolicy, clamp_retry_after_seconds,
+    compute_sha256_hex, encode_upper_hex, evaluate_allowlist, hashes_match_constant_time,
+    is_approved_update, is_official_release_url, is_trusted_release_redirect, is_valid_sha256_hex,
     normalize_thumbprint, validate_manifest_metadata, validate_manifest_sizes,
     verify_signed_manifest,
 };

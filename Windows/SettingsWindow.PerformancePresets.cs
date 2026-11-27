@@ -73,6 +73,9 @@ public partial class SettingsWindow
     {
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
+            if (_isClosing || _perfPresetSession.IsDisposed)
+                return;
+
             SyncPerformancePresetSelectionIndicator(_perfPresetSession.ResolveActiveSelection(_settings), animate: false);
         });
     }
@@ -83,6 +86,9 @@ public partial class SettingsWindow
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
+                if (_isClosing || _perfPresetSession.IsDisposed)
+                    return;
+
                 SyncPerformancePresetSelectionIndicator(_perfPresetSession.ResolveActiveSelection(_settings), animate: false);
             });
         }
@@ -109,7 +115,7 @@ public partial class SettingsWindow
             return;
         }
 
-        if (_isClosing || Dispatcher.HasShutdownStarted || !PerformancePresetCatalog.IsValidPresetId(recommended))
+        if (_isClosing || _perfPresetSession.IsDisposed || Dispatcher.HasShutdownStarted || !PerformancePresetCatalog.IsValidPresetId(recommended))
             return;
 
         if (_perfPresetSession.RecommendedPresetId == recommended)
@@ -121,7 +127,7 @@ public partial class SettingsWindow
 
     internal void RefreshPerformancePresetSelectionUi(NotchSettings snapshot)
     {
-        if (_isLoadingSettings || _isApplyingPerformancePreset || PerformancePresetListPanel == null)
+        if (_isClosing || _perfPresetSession.IsDisposed || _isLoadingSettings || _isApplyingPerformancePreset || PerformancePresetListPanel == null)
             return;
 
         _perfPresetSession.NotifyExternalSettingsChanged(snapshot);
@@ -133,7 +139,7 @@ public partial class SettingsWindow
         bool animateSelection = false,
         bool forceRebuild = false)
     {
-        if (PerformancePresetListPanel == null)
+        if (_isClosing || _perfPresetSession.IsDisposed || PerformancePresetListPanel == null)
             return;
 
         if (!IsDeferringBackgroundInitialization)
@@ -177,6 +183,9 @@ public partial class SettingsWindow
             UpdateAllPerformancePresetRowsInPlace(activeSelection, shouldAnimate);
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
+                if (_isClosing || _perfPresetSession.IsDisposed)
+                    return;
+
                 SyncPerformancePresetSelectionIndicator(activeSelection, shouldAnimate);
             });
             return;
@@ -208,6 +217,9 @@ public partial class SettingsWindow
 
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
+            if (_isClosing || _perfPresetSession.IsDisposed)
+                return;
+
             SyncPerformancePresetSelectionIndicator(activeSelection, animate: false);
         });
     }

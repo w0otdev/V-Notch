@@ -1,17 +1,19 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
 
 public partial class ChangelogView : UserControl
 {
-    private readonly Dictionary<string, ChangelogEntry> _releases = new(StringComparer.Ordinal);
-    private ChangelogEntry? _installedOnly;
+    private readonly Dictionary<(bool InstalledOnly, string Label), ListBoxItem> _rows = new();
+    private UpdaterSafeHandle? _updater;
     private IUpdateService? _service;
     private CancellationToken _lifetime;
     private int _nextPage;
@@ -35,6 +37,11 @@ public partial class ChangelogView : UserControl
                 AnimationConfig.ReduceMotionChanged -= OnReduceMotionChanged;
                 _selectionMotion.Settle();
             }
+        };
+        Unloaded += (_, _) =>
+        {
+            _updater?.Dispose();
+            _updater = null;
         };
     }
 
@@ -63,8 +70,9 @@ public partial class ChangelogView : UserControl
             OlderVersionsButton.IsEnabled = true;
             OlderVersionsButton.Content = Loc.Get("changelog.olderVersions");
             OlderVersionsButton.ToolTip = null;
-            _releases.Clear();
-            _installedOnly = null;
+            _rows.Clear();
+            _updater?.Dispose();
+            _updater = UpdaterSafeHandle.Create(updateService.CurrentVersion);
             _selectedIndex = -1;
             _animateWhenRowIsReady = false;
             SelectionMark.Visibility = Visibility.Collapsed;
@@ -149,78 +157,108 @@ public partial class ChangelogView : UserControl
 
     private void MergePage(ReleaseHistoryPage page, int pageNumber, string currentVersion)
     {
-        foreach (var release in page.Releases)
+        _updater ??= UpdaterSafeHandle.Create(currentVersion);
+        UpdaterSafeHandle.ChangelogSnapshotDto snapshot = _updater.MergeChangelogSnapshot(
+            page.Releases,
+            page.HasMore,
+            pageNumber,
+            currentVersion,
+            Loc.Get("changelog.currentInstalled"));
+
+        if (snapshot.SelectPublishedCurrent)
         {
-            var tag = release.ReleaseTag ?? release.Version;
-            if (_releases.ContainsKey(tag)) continue;
-            bool numbered = UpdateService.TryParseReleaseVersion(release.Version, out _, out var prerelease);
-            _releases.Add(tag, new ChangelogEntry
-            {
-                Version = release.Version,
-                Label = tag,
-                Content = release.ReleaseNotes,
-                Date = release.PublishedAt == default ? null : release.PublishedAt.ToLocalTime(),
-                Numbered = numbered,
-                Prerelease = release.IsPrerelease || (numbered && prerelease.Length != 0)
-            });
+            RemoveInstalledOnlyPlaceholder();
         }
 
-        var entries = _releases.Values.ToList();
-        bool numberedCurrent = UpdateService.TryParseReleaseVersion(currentVersion, out _, out var currentPrerelease);
-        var current = entries.Find(e => e.Version == currentVersion) ?? (numberedCurrent
-            ? entries.Find(e => e.Numbered && UpdateService.CompareVersions(e.Version, currentVersion) == 0) : null);
-        bool selectPublished = false;
-        if (current == null)
+        ListBoxItem? currentRow = null;
+        for (int i = 0; i < snapshot.Entries.Count; i++)
         {
-            current = _installedOnly ??= new ChangelogEntry
+            ListBoxItem row = UpsertChangelogRow(snapshot.Entries[i], i);
+            if (snapshot.Entries[i].IsCurrent)
             {
-                Version = currentVersion,
-                Label = currentVersion,
-                Numbered = numberedCurrent,
-                Prerelease = numberedCurrent && currentPrerelease.Length != 0,
-                Content = Loc.Get("changelog.currentInstalled")
-            };
-            entries.Add(current);
-        }
-        else if (_installedOnly?.Row is { } placeholder)
-        {
-            selectPublished = placeholder.IsSelected;
-            VersionList.Items.Remove(placeholder);
-            _installedOnly = null;
-        }
-        entries.Sort((a, b) =>
-        {
-            if (a.Numbered != b.Numbered) return a.Numbered ? -1 : 1;
-            int order = a.Numbered ? UpdateService.CompareVersions(b.Version, a.Version) : 0;
-            if (order == 0) order = Nullable.Compare(b.Date, a.Date);
-            return order != 0 ? order : string.CompareOrdinal(a.Label, b.Label);
-        });
-        var latest = entries.Find(e => e != _installedOnly && e.Numbered && !e.Prerelease);
-        for (int i = 0; i < entries.Count; i++)
-        {
-            var entry = entries[i];
-            bool isCurrent = entry == current, isLatest = entry == latest;
-            if (entry.Row != null && entry.IsCurrent == isCurrent && entry.IsLatest == isLatest) continue;
-            entry.IsCurrent = isCurrent;
-            entry.IsLatest = isLatest;
-            if (entry.Row == null)
-            {
-                entry.Row = new ListBoxItem { Tag = entry.Version, DataContext = entry };
-                entry.Row.Loaded += VersionRow_Loaded;
-                UpdateRow(entry.Row, entry);
-                VersionList.Items.Insert(i, entry.Row);
-            }
-            else
-            {
-                UpdateRow(entry.Row, entry);
-                if (entry.Row.IsSelected) UpdateReleaseHeader(entry);
+                currentRow = row;
             }
         }
-        if (selectPublished) VersionList.SelectedItem = current.Row;
+
+        if (snapshot.SelectPublishedCurrent && currentRow != null)
+        {
+            VersionList.SelectedItem = currentRow;
+        }
+
         _selectedIndex = VersionList.SelectedIndex;
-        _nextPage = page.HasMore ? pageNumber + 1 : 0;
-        OlderVersionsButton.Visibility = page.HasMore ? Visibility.Visible : Visibility.Collapsed;
+        _nextPage = (int)snapshot.NextPage;
+        OlderVersionsButton.Visibility = snapshot.NextPage != 0 ? Visibility.Visible : Visibility.Collapsed;
     }
+
+    private void RemoveInstalledOnlyPlaceholder()
+    {
+        foreach (KeyValuePair<(bool InstalledOnly, string Label), ListBoxItem> kvp in _rows)
+        {
+            if (!kvp.Key.InstalledOnly)
+            {
+                continue;
+            }
+
+            VersionList.Items.Remove(kvp.Value);
+            _rows.Remove(kvp.Key);
+            return;
+        }
+    }
+
+    private ListBoxItem UpsertChangelogRow(UpdaterSafeHandle.ChangelogEntryDto dto, int targetIndex)
+    {
+        var key = (dto.IsInstalledOnly, dto.Label);
+        if (_rows.TryGetValue(key, out ListBoxItem? existing))
+        {
+            var entry = (ChangelogEntry)existing.DataContext;
+            if (entry.IsCurrent != dto.IsCurrent || entry.IsLatest != dto.IsLatest)
+            {
+                entry.IsCurrent = dto.IsCurrent;
+                entry.IsLatest = dto.IsLatest;
+                UpdateRow(existing, entry);
+                if (existing.IsSelected)
+                {
+                    UpdateReleaseHeader(entry);
+                }
+            }
+
+            int currentIndex = VersionList.Items.IndexOf(existing);
+            if (currentIndex != targetIndex)
+            {
+                if (currentIndex >= 0)
+                {
+                    VersionList.Items.RemoveAt(currentIndex);
+                }
+                VersionList.Items.Insert(targetIndex, existing);
+            }
+
+            return existing;
+        }
+
+        var created = new ChangelogEntry
+        {
+            Version = dto.Version,
+            Label = dto.Label,
+            Content = dto.Content,
+            Date = ParseReleaseDate(dto.Date),
+            Numbered = dto.Numbered,
+            Prerelease = dto.Prerelease,
+            IsCurrent = dto.IsCurrent,
+            IsLatest = dto.IsLatest
+        };
+        var row = new ListBoxItem { Tag = created.Version, DataContext = created };
+        row.Loaded += VersionRow_Loaded;
+        UpdateRow(row, created);
+        _rows[key] = row;
+        VersionList.Items.Insert(targetIndex, row);
+        return row;
+    }
+
+    private static DateTime? ParseReleaseDate(string? isoDate) =>
+        !string.IsNullOrEmpty(isoDate) &&
+        DateTime.TryParse(isoDate, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime parsed)
+            ? parsed.ToLocalTime()
+            : null;
 
     private static void UpdateRow(ListBoxItem row, ChangelogEntry entry)
     {
@@ -407,7 +445,6 @@ public partial class ChangelogView : UserControl
                 level switch { 1 => 20, 2 => 18, 3 => 16, _ => 14.5 }, FontWeights.Bold, new Thickness(0, 12, 0, 8)),
             ParagraphMargin = new Thickness(0, 4, 0, 4),
             SoftBreakAsSpace = true,
-            LinkImages = true,
             BoldForeground = UiPalette.PrimaryBrush,
             BodyForeground = Frozen(Color.FromRgb(204, 204, 204)),
             HeadingForeground = UiPalette.PrimaryBrush,
@@ -429,7 +466,8 @@ public partial class ChangelogView : UserControl
             TableCellForeground = Frozen(Color.FromRgb(214, 214, 214)),
             LinkForeground = Frozen(Color.FromRgb(0, 102, 255)),
             UnderlineLinks = false,
-            HttpsOnlyLinks = false
+            HttpsOnlyLinks = false,
+            LinkImages = true
         };
     }
 
@@ -463,7 +501,6 @@ public partial class ChangelogView : UserControl
 
     private sealed class ChangelogEntry
     {
-        public ListBoxItem? Row { get; set; }
         public string Version { get; set; } = string.Empty;
         public string Label { get; set; } = string.Empty;
         public DateTime? Date { get; set; }

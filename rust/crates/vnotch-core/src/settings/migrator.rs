@@ -1,5 +1,6 @@
 //! Schema V0..V14 -> V15 JSON migration, CSV tab appending, and plaintext credential sealing.
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::base64::{is_encrypted, protect_string};
@@ -20,6 +21,63 @@ pub struct MigrationOutcome {
     pub migrated: bool,
     /// `true` when `SettingsVersion > CURRENT_SETTINGS_VERSION` (preserved unmodified).
     pub is_forward_version: bool,
+}
+
+/// Structured failure diagnostic emitted when settings JSON migration fails validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationDiagnostic {
+    /// Machine-readable category (`UNSUPPORTED_VERSION`, `MALFORMED_JSON`, `INVALID_SETTINGS`).
+    pub error_code: &'static str,
+    /// Parsed negative `SettingsVersion` when rejected for unsupported negative schema version.
+    pub unsupported_version: Option<i32>,
+    /// Human-readable error message matching baseline `JsonException` messages.
+    pub message: String,
+}
+
+/// Builds a [`MigrationDiagnostic`] describing why `migrate_json_str` rejected `raw_json`.
+#[must_use]
+pub fn diagnose_migration_invalid_arg(raw_json: &str) -> MigrationDiagnostic {
+    if trim_unicode_whitespace(raw_json).is_empty() {
+        return MigrationDiagnostic {
+            error_code: "INVALID_SETTINGS",
+            unsupported_version: None,
+            message: "Settings JSON is null or empty".to_owned(),
+        };
+    }
+    match serde_json::from_str::<Value>(raw_json) {
+        Err(err) => MigrationDiagnostic {
+            error_code: "MALFORMED_JSON",
+            unsupported_version: None,
+            message: format!("Settings JSON is malformed: {err}"),
+        },
+        Ok(Value::Object(root)) => diagnose_object_invalid_arg(&root),
+        Ok(_) => MigrationDiagnostic {
+            error_code: "INVALID_SETTINGS",
+            unsupported_version: None,
+            message: "Settings JSON is malformed or has an unsupported version.".to_owned(),
+        },
+    }
+}
+
+fn diagnose_object_invalid_arg(root: &Map<String, Value>) -> MigrationDiagnostic {
+    if let Some(version) = root
+        .get("SettingsVersion")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        && version < 0
+    {
+        return MigrationDiagnostic {
+            error_code: "UNSUPPORTED_VERSION",
+            unsupported_version: Some(version),
+            message: format!("Unsupported settings version: {version}"),
+        };
+    }
+    MigrationDiagnostic {
+        error_code: "INVALID_SETTINGS",
+        unsupported_version: None,
+        message: "Settings JSON is malformed or has an unsupported version.".to_owned(),
+    }
 }
 
 /// Clamps `parsed_fps` to `[min_fps, max_fps]`, returning `InvalidArg` if `min_fps > max_fps`.
@@ -366,6 +424,14 @@ mod tests {
         ] {
             assert!(migrate_json_str(bad, &p).is_err(), "expected err for {bad}");
         }
+        let neg_diag = diagnose_migration_invalid_arg(r#"{"SettingsVersion":-5}"#);
+        assert_eq!(neg_diag.error_code, "UNSUPPORTED_VERSION");
+        assert_eq!(neg_diag.unsupported_version, Some(-5));
+        assert_eq!(neg_diag.message, "Unsupported settings version: -5");
+        assert_eq!(
+            diagnose_migration_invalid_arg("{bad").error_code,
+            "MALFORMED_JSON"
+        );
 
         let json = r#"{
             "SettingsVersion": 15,

@@ -20,6 +20,10 @@ pub const MAXIMUM_MANIFEST_BYTES: usize = 16 * 1024;
 pub const MANIFEST_SIGNATURE_BYTES: usize = 64;
 /// Maximum allowed installer binary size (`500 MiB`).
 pub const MAXIMUM_INSTALLER_BYTES: i64 = 500 * 1024 * 1024;
+/// Signed update manifest filename suffix (`V-Notch-Setup.exe.manifest.json`).
+pub const MANIFEST_SUFFIX: &str = ".manifest.json";
+/// Signed update manifest ECDSA signature suffix (`V-Notch-Setup.exe.manifest.sig`).
+pub const SIGNATURE_SUFFIX: &str = ".manifest.sig";
 /// Updater disk cache schema version (`UpdateService.CacheSchemaVersion`).
 pub const UPDATE_CACHE_SCHEMA_VERSION: i32 = 3;
 

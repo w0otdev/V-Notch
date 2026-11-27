@@ -156,6 +156,7 @@ pub struct AnomalyDetector {
     last_global_cpu_ms: Option<u64>,
     last_low_ram_ms: Option<u64>,
     last_health_alert_ms: Option<u64>,
+    last_memory_surge_mb_per_sec: f64,
     current_health_level: PerfHealthLevel,
     current_summary_key: &'static str,
 }
@@ -177,6 +178,7 @@ impl AnomalyDetector {
             last_global_cpu_ms: None,
             last_low_ram_ms: None,
             last_health_alert_ms: None,
+            last_memory_surge_mb_per_sec: 0.0,
             current_health_level: PerfHealthLevel::Nominal,
             current_summary_key: "debug.performanceNominal",
         }
@@ -192,6 +194,12 @@ impl AnomalyDetector {
     #[must_use]
     pub const fn summary_key(&self) -> &'static str {
         self.current_summary_key
+    }
+
+    /// Last detected memory surge rate in MiB/sec (`0.0` when nominal).
+    #[must_use]
+    pub const fn memory_surge_mb_per_sec(&self) -> f64 {
+        self.last_memory_surge_mb_per_sec
     }
 
     /// Evaluates all 6 anomaly checks at `now_ms`, returning triggered alerts.
@@ -211,6 +219,7 @@ impl AnomalyDetector {
             {
                 self.current_health_level = PerfHealthLevel::Nominal;
                 self.current_summary_key = "debug.performanceNominal";
+                self.last_memory_surge_mb_per_sec = 0.0;
             }
         } else {
             self.last_health_alert_ms = Some(now_ms);
@@ -328,6 +337,7 @@ impl AnomalyDetector {
             && Self::cooldown_elapsed(self.last_mem_surge_ms, now_ms, 4000)
         {
             self.last_mem_surge_ms = Some(now_ms);
+            self.last_memory_surge_mb_per_sec = mb_per_sec;
             self.current_health_level = PerfHealthLevel::Warning;
             self.current_summary_key = "debug.health.memory";
             return Some(AnomalyAlert {
@@ -586,6 +596,36 @@ impl PerfMonitorCore {
         true
     }
 
+    /// Unconditionally appends a log entry to diagnostic (`false`) or service (`true`) ring buffer.
+    pub fn push_direct_log(
+        &mut self,
+        is_service: bool,
+        entry: RuntimeLogInput<'_>,
+        utc_ticks: i64,
+    ) {
+        let item = DiagnosticLogEntry {
+            timestamp_utc_ticks: utc_ticks,
+            severity: entry.severity,
+            category: entry.category.to_owned(),
+            message: entry.message.to_owned(),
+        };
+        if is_service {
+            self.service_logs.push(item);
+        } else {
+            self.diagnostic_logs.push(item);
+        }
+    }
+
+    /// Evaluates anomalies over `snapshot` and `input`, updating health level and diagnostic logs.
+    pub fn sample_snapshot_with_inputs(
+        &mut self,
+        input: &PerfSampleInput,
+        snapshot: &mut PerfSnapshot,
+        ts: PerfTimestamp,
+    ) {
+        self.record_sample(input, snapshot, ts);
+    }
+
     /// Evaluates anomalies over `snapshot` and `input`, updating health level and diagnostic logs.
     pub fn record_sample(
         &mut self,
@@ -616,6 +656,7 @@ impl PerfMonitorCore {
                 message: alert.message,
             });
         }
+        snapshot.memory_surge_mb_per_sec = self.detector.memory_surge_mb_per_sec();
         snapshot.health_level = self.detector.health_level();
     }
 
@@ -723,5 +764,66 @@ mod tests {
         }
         assert!(!policy.try_capture(1000));
         assert!(policy.try_capture(2000));
+    }
+
+    #[test]
+    fn direct_log_push_bypasses_verbose_gating() {
+        let mut core = PerfMonitorCore::new(0, 100, 0);
+        core.push_direct_log(
+            false,
+            RuntimeLogInput {
+                severity: PerfHealthLevel::Nominal,
+                category: "DIAG",
+                message: "direct-diag",
+            },
+            200,
+        );
+        core.push_direct_log(
+            true,
+            RuntimeLogInput {
+                severity: PerfHealthLevel::Nominal,
+                category: "SVC",
+                message: "direct-svc",
+            },
+            201,
+        );
+        assert!(
+            core.get_logs(false)
+                .iter()
+                .any(|e| e.message == "direct-diag")
+        );
+        assert!(
+            core.get_logs(true)
+                .iter()
+                .any(|e| e.message == "direct-svc")
+        );
+    }
+
+    #[test]
+    fn memory_surge_updates_snapshot_rate() {
+        let mut core = PerfMonitorCore::new(0, 100, 0);
+        let input = PerfSampleInput::default();
+        let mut s1 = PerfSnapshot {
+            process_private_bytes: 150 * 1024 * 1024,
+            ..PerfSnapshot::default()
+        };
+        let t1 = PerfTimestamp {
+            mono_ms: 10_000,
+            utc_ticks: 300,
+        };
+        core.record_sample(&input, &mut s1, t1);
+        assert!((s1.memory_surge_mb_per_sec - 0.0).abs() < f64::EPSILON);
+
+        let mut s2 = PerfSnapshot {
+            process_private_bytes: 230 * 1024 * 1024,
+            ..PerfSnapshot::default()
+        };
+        let t2 = PerfTimestamp {
+            mono_ms: 12_000,
+            utc_ticks: 400,
+        };
+        core.record_sample(&input, &mut s2, t2);
+        assert!(s2.memory_surge_mb_per_sec > 25.0);
+        assert_eq!(s2.health_level, PerfHealthLevel::Warning);
     }
 }

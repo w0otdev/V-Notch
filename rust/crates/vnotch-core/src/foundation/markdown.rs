@@ -58,6 +58,10 @@ pub struct MarkdownBoundarySummary {
 
 /// Options controlling Markdown IR emission and streaming span balancing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "4 independent option bitflags matching ABI MarkdownOptions bitmask"
+)]
 pub struct MarkdownOptions {
     /// Rejects non-`https://` link targets when `true`.
     pub https_only_links: bool,
@@ -65,16 +69,19 @@ pub struct MarkdownOptions {
     pub soft_break_as_space: bool,
     /// Automatically balances unclosed streaming spans before parsing.
     pub stream_close_spans: bool,
+    /// Wraps standalone image nodes in `StartLink`/`EndLink` pointing to the image URL.
+    pub link_images: bool,
 }
 
 impl MarkdownOptions {
-    /// Decodes ABI bitflags (`bit0 = https_only_links, bit1 = soft_break_as_space, bit2 = stream_close_spans`).
+    /// Decodes ABI bitflags (`bit0 = https_only_links, bit1 = soft_break_as_space, bit2 = stream_close_spans, bit3 = link_images`).
     #[must_use]
     pub const fn from_flags(flags: u32) -> Self {
         Self {
             https_only_links: (flags & 1) != 0,
             soft_break_as_space: (flags & 2) != 0,
             stream_close_spans: (flags & 4) != 0,
+            link_images: (flags & 8) != 0,
         }
     }
 }
@@ -1133,6 +1140,8 @@ struct IrStreamEncoder {
     out: Vec<u8>,
     op_count: usize,
     text_hdr_pos: Option<usize>,
+    link_depth: u32,
+    image_link_stack: Vec<bool>,
 }
 
 impl IrStreamEncoder {
@@ -1143,6 +1152,8 @@ impl IrStreamEncoder {
             out,
             op_count: 0,
             text_hdr_pos: None,
+            link_depth: 0,
+            image_link_stack: Vec::new(),
         }
     }
 
@@ -1287,11 +1298,7 @@ pub fn markdown_build_ir(markdown: &str, opts: MarkdownOptions) -> Result<Vec<u8
 fn emit_event_op(event: Event<'_>, opts: MarkdownOptions, enc: &mut IrStreamEncoder) {
     match event {
         Event::Start(tag) => emit_start_tag(tag, opts, enc),
-        Event::End(tag) => {
-            if let Some(code) = end_tag_code(tag) {
-                enc.emit_unit(code);
-            }
-        }
+        Event::End(tag) => emit_end_tag(tag, enc),
         Event::Text(pulldown_cmark::CowStr::Borrowed(s))
         | Event::Html(pulldown_cmark::CowStr::Borrowed(s))
         | Event::InlineHtml(pulldown_cmark::CowStr::Borrowed(s))
@@ -1334,27 +1341,64 @@ fn emit_start_tag(tag: Tag<'_>, opts: MarkdownOptions, enc: &mut IrStreamEncoder
             enc.out.push(heading_level_num(level));
             enc.op_count += 1;
         }
-        Tag::CodeBlock(kind) => {
-            let info = match &kind {
-                CodeBlockKind::Indented => "",
-                CodeBlockKind::Fenced(s) => s,
-            };
-            enc.emit_str_op(6, info);
-        }
-        Tag::List(start) => {
-            enc.flush_text();
-            enc.out.push(8);
-            enc.out.push(u8::from(start.is_some()));
-            push_varint_u64(&mut enc.out, start.unwrap_or(0));
-            enc.op_count += 1;
-        }
+        Tag::CodeBlock(kind) => emit_code_block_tag(&kind, enc),
+        Tag::List(start) => emit_list_tag(start, enc),
         Tag::Table(aligns) => emit_table_tag(&aligns, enc),
         Tag::Link {
             dest_url, title, ..
-        } => emit_link_tag(&dest_url, &title, opts, enc),
-        // Non-unit/non-emitted tags (Paragraph/Image/Html/Footnote/Metadata/DefinitionList/Super/Sub)
+        } => {
+            enc.link_depth = enc.link_depth.saturating_add(1);
+            emit_link_tag(&dest_url, &title, opts, enc);
+        }
+        Tag::Image {
+            dest_url, title, ..
+        } => emit_image_tag(&dest_url, &title, opts, enc),
+        // Non-unit/non-emitted tags (Paragraph/Html/Footnote/Metadata/DefinitionList/Super/Sub)
         // are already handled by `start_tag_unit_code` or intentionally skipped.
         _ => {}
+    }
+}
+
+fn emit_code_block_tag(kind: &CodeBlockKind<'_>, enc: &mut IrStreamEncoder) {
+    let info = match kind {
+        CodeBlockKind::Indented => "",
+        CodeBlockKind::Fenced(s) => s,
+    };
+    enc.emit_str_op(6, info);
+}
+
+fn emit_list_tag(start: Option<u64>, enc: &mut IrStreamEncoder) {
+    enc.flush_text();
+    enc.out.push(8);
+    enc.out.push(u8::from(start.is_some()));
+    push_varint_u64(&mut enc.out, start.unwrap_or(0));
+    enc.op_count += 1;
+}
+
+fn emit_image_tag(dest_url: &str, title: &str, opts: MarkdownOptions, enc: &mut IrStreamEncoder) {
+    let wrap = opts.link_images && enc.link_depth == 0;
+    enc.image_link_stack.push(wrap);
+    if wrap {
+        emit_link_tag(dest_url, title, opts, enc);
+    }
+}
+
+fn emit_end_tag(tag: TagEnd, enc: &mut IrStreamEncoder) {
+    match tag {
+        TagEnd::Link => {
+            enc.link_depth = enc.link_depth.saturating_sub(1);
+            enc.emit_unit(27);
+        }
+        TagEnd::Image => {
+            if enc.image_link_stack.pop() == Some(true) {
+                enc.emit_unit(27);
+            }
+        }
+        _ => {
+            if let Some(code) = end_tag_code(tag) {
+                enc.emit_unit(code);
+            }
+        }
     }
 }
 
@@ -1577,6 +1621,7 @@ mod tests {
                 https_only_links: true,
                 soft_break_as_space: true,
                 stream_close_spans: true,
+                link_images: false,
             },
         )
         .unwrap();
@@ -1615,6 +1660,7 @@ mod tests {
                 https_only_links: true,
                 soft_break_as_space: true,
                 stream_close_spans: true,
+                link_images: true,
             },
         ] {
             let bytes = markdown_build_ir(md, opts).unwrap();
@@ -1622,6 +1668,45 @@ mod tests {
             let reencoded = postcard::to_allocvec(&decoded).unwrap();
             assert_eq!(bytes, reencoded);
         }
+    }
+
+    fn collect_link_urls(md: &str, flags: u32) -> (Vec<String>, usize, usize) {
+        let ir = markdown_build_ir(md, MarkdownOptions::from_flags(flags)).unwrap();
+        let ops: Vec<MarkdownIrOp> = postcard::from_bytes(&ir).unwrap();
+        let urls = ops
+            .iter()
+            .filter_map(|op| match op {
+                MarkdownIrOp::StartLink { url, .. } => Some(url.clone()),
+                _ => None,
+            })
+            .collect();
+        let starts = ops
+            .iter()
+            .filter(|op| matches!(op, MarkdownIrOp::StartLink { .. }))
+            .count();
+        let ends = ops
+            .iter()
+            .filter(|op| matches!(op, MarkdownIrOp::EndLink))
+            .count();
+        (urls, starts, ends)
+    }
+
+    #[test]
+    fn link_images_wraps_standalone_images_and_respects_outer_links() {
+        let md = "![Screenshot](https://example.com/shot.png) [![Preview](https://example.com/thumb.png)](https://example.com/gallery) ![Insecure](http://example.com/x.png)";
+        let (default_links, _, _) = collect_link_urls(md, 0);
+        assert_eq!(default_links, vec!["https://example.com/gallery"]);
+
+        let (linked_urls, start_count, end_count) = collect_link_urls(md, 8 | 1);
+        assert_eq!(
+            linked_urls,
+            vec![
+                "https://example.com/shot.png",
+                "https://example.com/gallery",
+                "",
+            ]
+        );
+        assert_eq!(start_count, end_count);
     }
 
     #[test]
@@ -1668,6 +1753,7 @@ mod tests {
                 https_only_links: true,
                 soft_break_as_space: true,
                 stream_close_spans: true,
+                link_images: true,
             }).unwrap();
             let decoded: Vec<MarkdownIrOp> = postcard::from_bytes(&ir).unwrap();
             prop_assert!(decoded.len() <= md.len() * 4 + 16);

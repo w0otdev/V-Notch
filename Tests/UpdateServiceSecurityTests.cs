@@ -196,6 +196,49 @@ public sealed class UpdateServiceSecurityTests
         Assert.Null(result);
     }
 
+    [Fact]
+    public async Task OverlappingConcurrentChecksAndChangelogPages_RouteEventsWithoutDroppingSiblingJobs()
+    {
+        var checkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changelogEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseChangelogFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCheckSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        const string atomXml = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>tag:github.com,2008:Repository/123/v1.0.0</id><updated>2026-10-04T00:00:00Z</updated><content>atom-notes</content></entry></feed>";
+        const string apiJson = "[{\"tag_name\":\"v2.0.0\",\"body\":\"api-notes\",\"draft\":false,\"published_at\":\"2026-11-01T00:00:00Z\"}]";
+
+        using var service = new UpdateService(
+            new HttpClient(new AsyncStubHandler(async (request, ct) =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("/releases.atom", StringComparison.Ordinal))
+                {
+                    checkEntered.TrySetResult();
+                    await releaseCheckSecond.Task.WaitAsync(ct);
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(atomXml) };
+                }
+
+                changelogEntered.TrySetResult();
+                await releaseChangelogFirst.Task.WaitAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(apiJson) };
+            })),
+            new UpdateSecurityPolicy(),
+            _ => (true, string.Empty));
+
+        Task<UpdateInfo?> checkTask = service.CheckForUpdatesAsync(forceRefresh: true);
+        Task<ReleaseHistoryPage> pageTask = service.GetChangelogPageAsync(1, CancellationToken.None);
+
+        await Task.WhenAll(checkEntered.Task, changelogEntered.Task).WaitAsync(TimeSpan.FromSeconds(5));
+        releaseChangelogFirst.TrySetResult();
+        ReleaseHistoryPage page = await pageTask.WaitAsync(TimeSpan.FromSeconds(5));
+        releaseCheckSecond.TrySetResult();
+        UpdateInfo? check = await checkTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Single(page.Releases);
+        Assert.Equal("2.0.0", page.Releases[0].Version);
+        Assert.NotNull(check);
+        Assert.Equal("1.0.0", check!.Version);
+    }
+
     private static UpdateService CreateService(Func<HttpRequestMessage, HttpResponseMessage> reply) =>
         new(new HttpClient(new StubHandler(reply)), new UpdateSecurityPolicy(), _ => (true, string.Empty));
 

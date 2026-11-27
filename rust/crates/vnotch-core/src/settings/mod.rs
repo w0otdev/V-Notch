@@ -10,8 +10,9 @@ pub mod unicode_tables;
 
 pub use base64::{decode_base64, encode_base64, is_encrypted, protect_string, unprotect_string};
 pub use migrator::{
-    CanvasConsentState, MigrationOutcome, append_csv_token_if_missing, clamp_animation_fps,
-    migrate_json_str, should_revoke_canvas_consent,
+    CanvasConsentState, MigrationDiagnostic, MigrationOutcome, append_csv_token_if_missing,
+    clamp_animation_fps, diagnose_migration_invalid_arg, migrate_json_str,
+    should_revoke_canvas_consent,
 };
 pub use model::{
     AUTO_BLUETOOTH_BATTERY_DEVICE_ID, CURRENT_SETTINGS_VERSION, DEFAULT_CLAUDE_COLOR,

@@ -1,7 +1,7 @@
 //! Win32 DXGI adapter probe, PDH GPU utilization sampler, OS process/memory telemetry, and `PerfMonitorHost`.
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -613,12 +613,38 @@ pub fn legacy_pdh_reset() {
 /// Stateful host for an ABI 2.2 `PerfMonitorHandle` owning [`PerfMonitorCore`] + exclusive PDH worker thread.
 pub struct PerfMonitorHost {
     core: Mutex<PerfMonitorCore>,
+    start_mono_ms: u64,
     metrics_state: Mutex<SystemSamplerState>,
-    gpu_cached: Arc<(Mutex<(f64, f64)>, Condvar)>,
+    gpu_packed: Arc<AtomicU64>,
+    gpu_wake: Arc<(StdMutex<()>, Condvar)>,
     gpu_stop: Arc<AtomicBool>,
     gpu_paused: Arc<AtomicBool>,
     gpu_thread: Option<JoinHandle<()>>,
     best_gpu: (String, u64),
+}
+
+fn pack_gpu_usage(proc_gpu: f64, global_gpu: f64) -> u64 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "GPU utilization [0..=100] packs as f32 lo/hi inside AtomicU64"
+    )]
+    let lo = u64::from((proc_gpu as f32).to_bits());
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "GPU utilization [0..=100] packs as f32 lo/hi inside AtomicU64"
+    )]
+    let hi = u64::from((global_gpu as f32).to_bits());
+    lo | (hi << 32)
+}
+
+fn unpack_gpu_usage(bits: u64) -> (f64, f64) {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Lower 32 bits store f32 bit-pattern"
+    )]
+    let lo = f32::from_bits((bits & 0xFFFF_FFFF) as u32);
+    let hi = f32::from_bits((bits >> 32) as u32);
+    (f64::from(lo), f64::from(hi))
 }
 
 struct SystemSamplerState {
@@ -637,16 +663,19 @@ impl PerfMonitorHost {
         let mono_ms = Win32Clock.monotonic_ms();
         let utc_ticks = Win32Clock.utc_ticks();
         let best_gpu = find_best_gpu_adapter().unwrap_or_default();
-        let gpu_cached = Arc::new((Mutex::new((0.0f64, 0.0f64)), Condvar::new()));
+        let gpu_packed = Arc::new(AtomicU64::new(0));
+        let gpu_wake = Arc::new((StdMutex::new(()), Condvar::new()));
         let gpu_stop = Arc::new(AtomicBool::new(false));
         let gpu_paused = Arc::new(AtomicBool::new(start_paused));
         let handle = spawn_gpu_sampler_thread(
-            Arc::clone(&gpu_cached),
+            Arc::clone(&gpu_packed),
+            Arc::clone(&gpu_wake),
             Arc::clone(&gpu_stop),
             Arc::clone(&gpu_paused),
         );
         Self {
             core: Mutex::new(PerfMonitorCore::new(mono_ms, utc_ticks, 0)),
+            start_mono_ms: mono_ms,
             metrics_state: Mutex::new(SystemSamplerState {
                 metrics: VnSystemMetricsState::default(),
                 last_thread_ticks: 0,
@@ -655,7 +684,8 @@ impl PerfMonitorHost {
                 last_alloc_sample_ticks: 0,
                 smoothed_alloc_bytes_per_sec: 0.0,
             }),
-            gpu_cached,
+            gpu_packed,
+            gpu_wake,
             gpu_stop,
             gpu_paused,
             gpu_thread: Some(handle),
@@ -666,7 +696,16 @@ impl PerfMonitorHost {
     /// Enables or pauses the background PDH GPU sampling thread.
     pub fn set_gpu_sampling(&self, enable: bool) {
         self.gpu_paused.store(!enable, Ordering::Release);
-        self.gpu_cached.1.notify_all();
+        self.gpu_wake.1.notify_all();
+    }
+
+    /// Lock-free O(1) read of the latest `(process_gpu_percent, global_gpu_percent)` pair.
+    #[must_use]
+    pub fn gpu_usage(&self) -> (f64, f64) {
+        if self.gpu_paused.load(Ordering::Acquire) {
+            return (0.0, 0.0);
+        }
+        unpack_gpu_usage(self.gpu_packed.load(Ordering::Acquire))
     }
 
     /// Executes one full diagnostics sampling + anomaly evaluation tick.
@@ -687,7 +726,7 @@ impl PerfMonitorHost {
             ..PerfSnapshot::default()
         };
         self.populate_os_metrics(&mut snap, input.total_allocated_bytes);
-        let (proc_gpu, glob_gpu) = *self.gpu_cached.0.lock();
+        let (proc_gpu, glob_gpu) = self.gpu_usage();
         snap.process_gpu_percent = proc_gpu;
         snap.global_gpu_percent = glob_gpu;
         let ts = PerfTimestamp {
@@ -695,6 +734,29 @@ impl PerfMonitorHost {
             utc_ticks: Win32Clock.utc_ticks(),
         };
         self.core.lock().record_sample(input, &mut snap, ts);
+        snap
+    }
+
+    /// Evaluates anomalies over caller-supplied deterministic OS/render inputs without reading OS counters.
+    #[must_use]
+    pub fn sample_snapshot_with_inputs(
+        &self,
+        input: &PerfSampleInput,
+        mut snap: PerfSnapshot,
+        ts: PerfTimestamp,
+    ) -> PerfSnapshot {
+        snap.dedicated_vram_bytes = self.best_gpu.1;
+        let effective_ts = PerfTimestamp {
+            mono_ms: self.start_mono_ms.saturating_add(ts.mono_ms),
+            utc_ticks: if ts.utc_ticks != 0 {
+                ts.utc_ticks
+            } else {
+                Win32Clock.utc_ticks()
+            },
+        };
+        self.core
+            .lock()
+            .sample_snapshot_with_inputs(input, &mut snap, effective_ts);
         snap
     }
 
@@ -741,6 +803,13 @@ impl PerfMonitorHost {
         )
     }
 
+    /// Unconditionally appends a log entry to diagnostic (`false`) or service (`true`) ring buffer.
+    pub fn push_direct_log(&self, is_service: bool, entry: RuntimeLogInput<'_>) {
+        self.core
+            .lock()
+            .push_direct_log(is_service, entry, Win32Clock.utc_ticks());
+    }
+
     /// Serializes diagnostic or service logs to Tier 2 `postcard` bytes.
     ///
     /// # Errors
@@ -772,7 +841,7 @@ impl PerfMonitorHost {
 impl Drop for PerfMonitorHost {
     fn drop(&mut self) {
         self.gpu_stop.store(true, Ordering::Release);
-        self.gpu_cached.1.notify_all();
+        self.gpu_wake.1.notify_all();
         if let Some(handle) = self.gpu_thread.take() {
             let _ = handle.join();
         }
@@ -780,7 +849,8 @@ impl Drop for PerfMonitorHost {
 }
 
 fn spawn_gpu_sampler_thread(
-    cached: Arc<(Mutex<(f64, f64)>, Condvar)>,
+    packed: Arc<AtomicU64>,
+    wake: Arc<(StdMutex<()>, Condvar)>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -788,23 +858,22 @@ fn spawn_gpu_sampler_thread(
         .name("vnotch-pdh-gpu".to_owned())
         .spawn(move || {
             let mut sampler = PdhGpuSampler::new();
-            let dummy = StdMutex::new(());
             while !stop.load(Ordering::Acquire) {
                 if paused.load(Ordering::Acquire) {
                     sampler.reset();
-                    *cached.0.lock() = (0.0, 0.0);
-                    let Ok(guard) = dummy.lock() else {
+                    packed.store(0, Ordering::Release);
+                    let Ok(guard) = wake.0.lock() else {
                         break;
                     };
-                    let _ = cached.1.wait_timeout(guard, Duration::from_millis(500));
+                    let _ = wake.1.wait_timeout(guard, Duration::from_millis(500));
                     continue;
                 }
                 let sample = sampler.sample();
-                *cached.0.lock() = sample;
-                let Ok(guard) = dummy.lock() else {
+                packed.store(pack_gpu_usage(sample.0, sample.1), Ordering::Release);
+                let Ok(guard) = wake.0.lock() else {
                     break;
                 };
-                let _ = cached.1.wait_timeout(guard, Duration::from_millis(1000));
+                let _ = wake.1.wait_timeout(guard, Duration::from_millis(1000));
             }
         })
         .unwrap_or_else(|_| thread::spawn(|| {}))

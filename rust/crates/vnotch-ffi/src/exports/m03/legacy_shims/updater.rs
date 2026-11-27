@@ -26,16 +26,14 @@ pub extern "system" fn vn_update_parse_atom(
     written: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if written.is_null() || size < 0 || (size > 0 && data.is_null()) || capacity < 0 {
+        const MAX_ATOM_BYTES: i32 = 2 * 1024 * 1024;
+        if written.is_null() || size <= 0 || size > MAX_ATOM_BYTES || data.is_null() || capacity < 0
+        {
             return Err(VnStatus::InvalidArg);
         }
         let count = usize::try_from(size).map_err(|_| VnStatus::InvalidArg)?;
-        let xml_bytes = if count == 0 {
-            &[][..]
-        } else {
-            // SAFETY: `data` checked non-null for `count` bytes.
-            unsafe { std::slice::from_raw_parts(data, count) }
-        };
+        // SAFETY: `data` checked non-null for `count` bytes (`1..=2 MiB`).
+        let xml_bytes = unsafe { std::slice::from_raw_parts(data, count) };
         let json = parse_atom_feed_to_json(xml_bytes).map_err(|_| VnStatus::Fail)?;
         // SAFETY: `write_utf16_out` validates `output`/`capacity`/`written`.
         unsafe { write_utf16_out(&json, output, capacity, written) }

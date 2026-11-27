@@ -3,17 +3,19 @@
 use std::ptr;
 
 use vnotch_core::perf::{
-    PerfHealthLevel, SelectionMatchFlags, apply_preset, decide_selection, match_preset,
+    PerfHealthLevel, RuntimeLogInput, SelectionMatchFlags, apply_preset, decide_selection,
+    match_preset,
 };
 
 use super::pods::{
-    VnPerfLogPushRequest, VnPerfSampleInputPod, VnPerfSnapshotPod, VnPerformancePresetState,
-    VnPresetSelectionOut, VnPresetSelectionRequest, from_core_preset_state, from_core_snapshot,
-    read_utf8_slice, to_core_preset_state, to_core_sample_input, write_owned_bytes,
+    VnPerfLogPushRequest, VnPerfSampleInputPod, VnPerfSampleInputsPod, VnPerfSnapshotPod,
+    VnPerformancePresetState, VnPresetSelectionOut, VnPresetSelectionRequest,
+    from_core_preset_state, from_core_snapshot, read_utf8_slice, to_core_deterministic_sample,
+    to_core_preset_state, to_core_sample_input, write_owned_bytes,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
-use crate::sys::m03::{PerfMonitorHost, recommend_hardware_tier};
+use crate::sys::m03::{PerfMonitorHost, find_best_gpu_adapter, recommend_hardware_tier};
 
 static PERF_MONITORS: HandleRegistry<PerfMonitorHost> = HandleRegistry::new();
 
@@ -84,6 +86,35 @@ pub extern "system" fn vn_perf_monitor_sample_snapshot(
         // SAFETY: `out_snapshot` is verified non-null writable `VnPerfSnapshotPod`.
         unsafe {
             ptr::write(out_snapshot, pod_out);
+        }
+        Ok(())
+    })
+}
+
+/// Evaluates anomalies over caller-supplied deterministic OS/render inputs (`vn_perf_monitor_sample_snapshot_with_inputs`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `req` and `out_snap` pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_perf_monitor_sample_snapshot_with_inputs(
+    perf: i64,
+    req: *const VnPerfSampleInputsPod,
+    out_snap: *mut VnPerfSnapshotPod,
+) -> i32 {
+    ffi_guard(|| {
+        if req.is_null() || out_snap.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: `req` is verified non-null `VnPerfSampleInputsPod`.
+        let pod_in = unsafe { ptr::read(req) };
+        let (core_in, base_snap, ts) = to_core_deterministic_sample(&pod_in);
+        let snap = host.sample_snapshot_with_inputs(&core_in, base_snap, ts);
+        let pod_out = from_core_snapshot(&snap);
+        // SAFETY: `out_snap` is verified non-null writable `VnPerfSnapshotPod`.
+        unsafe {
+            ptr::write(out_snap, pod_out);
         }
         Ok(())
     })
@@ -164,6 +195,96 @@ pub extern "system" fn vn_perf_monitor_push_runtime_log(
         // SAFETY: Caller guarantees `(r.msg_utf8, r.msg_len)` is valid UTF-8.
         let msg = unsafe { read_utf8_slice(r.msg_utf8, r.msg_len)? };
         let _ = host.push_log(severity, cat, msg);
+        Ok(())
+    })
+}
+
+/// Unconditionally appends a log entry to diagnostic (`0`) or service (`1`) logs (`vn_perf_monitor_push_direct_log`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `req` and embedded UTF-8 slice pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_perf_monitor_push_direct_log(
+    perf: i64,
+    log_kind: u32,
+    req: *const VnPerfLogPushRequest,
+) -> i32 {
+    ffi_guard(|| {
+        if log_kind > 1 || req.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: `req` is non-null caller pointer.
+        let r = unsafe { ptr::read(req) };
+        let severity = match r.severity {
+            0 => PerfHealthLevel::Nominal,
+            1 => PerfHealthLevel::Warning,
+            2 => PerfHealthLevel::Critical,
+            _ => return Err(VnStatus::InvalidArg),
+        };
+        // SAFETY: Caller guarantees `(r.cat_utf8, r.cat_len)` is valid UTF-8.
+        let cat = unsafe { read_utf8_slice(r.cat_utf8, r.cat_len)? };
+        // SAFETY: Caller guarantees `(r.msg_utf8, r.msg_len)` is valid UTF-8.
+        let msg = unsafe { read_utf8_slice(r.msg_utf8, r.msg_len)? };
+        host.push_direct_log(
+            log_kind == 1,
+            RuntimeLogInput {
+                severity,
+                category: cat,
+                message: msg,
+            },
+        );
+        Ok(())
+    })
+}
+
+/// Reads cached `(process_gpu, global_gpu)` percentages lock-free without running `SampleSnapshot` (`vn_perf_monitor_get_gpu_usage`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `out_process_percent` and `out_global_percent` inside ffi_guard"
+)]
+pub extern "system" fn vn_perf_monitor_get_gpu_usage(
+    perf: i64,
+    out_process_percent: *mut f64,
+    out_global_percent: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        if out_process_percent.is_null() || out_global_percent.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
+        let (proc_gpu, global_gpu) = host.gpu_usage();
+        // SAFETY: Output pointers verified non-null.
+        unsafe {
+            ptr::write(out_process_percent, proc_gpu);
+            ptr::write(out_global_percent, global_gpu);
+        }
+        Ok(())
+    })
+}
+
+/// Queries the highest-scoring DXGI hardware GPU adapter as UTF-8 `VnOwnedBytes` (`vn_gpu_monitor_find_best_adapter_utf8`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `out_name_utf8` and `out_dedicated_vram` inside ffi_guard"
+)]
+pub extern "system" fn vn_gpu_monitor_find_best_adapter_utf8(
+    out_name_utf8: *mut VnOwnedBytes,
+    out_dedicated_vram: *mut u64,
+) -> i32 {
+    ffi_guard(|| {
+        if out_name_utf8.is_null() || out_dedicated_vram.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let (name, vram) = find_best_gpu_adapter().map_err(|_| VnStatus::Fail)?;
+        // SAFETY: Output pointers verified non-null.
+        unsafe {
+            ptr::write(out_dedicated_vram, vram);
+            write_owned_bytes(out_name_utf8, name.into_bytes())?;
+        }
         Ok(())
     })
 }

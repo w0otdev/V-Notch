@@ -8,16 +8,20 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use vnotch_core::VnCoreError;
 use vnotch_core::settings::{
-    LiquidGlassConfig, NotchSettings, PresetSelectParams, SettingsEditSession, SettingsStoreCore,
-    StoreContext, evaluate_batch, export_settings_to_string, import_settings_from_string,
-    normalize_settings,
+    LiquidGlassConfig, NormalizedRow, NotchSettings, PresetSelectParams, RestartCheckEndpoint,
+    SettingsEditSession, SettingsStoreCore, StoreContext, append_csv_token_if_missing,
+    check_requires_restart, create_mutex_name, diagnose_migration_invalid_arg, evaluate_batch,
+    export_settings_to_string, import_settings_from_string, is_generated_backup_name, is_match,
+    migrate_json_str, normalize, normalize_settings, score_row,
 };
 
 use super::pods::{
-    VnPresetSessionRequest, VnSettingsCommandRequest, VnSettingsSearchMatchResult,
-    VnSettingsSearchOutput, VnSettingsSearchRequest, VnSettingsSearchRowSpan, read_utf8_slice,
-    to_core_row_span, write_owned_json,
+    VnCsvAppendRequest, VnPresetSessionRequest, VnRestartCheckRequest, VnSettingsCommandRequest,
+    VnSettingsSearchMatchRequest, VnSettingsSearchMatchResult, VnSettingsSearchOutput,
+    VnSettingsSearchRequest, VnSettingsSearchRowSpan, read_utf8_slice, to_core_row_span,
+    write_owned_bytes, write_owned_json,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -84,6 +88,7 @@ fn spawn_save_worker(
 }
 
 static SETTINGS_STORES: HandleRegistry<SettingsStoreHost> = HandleRegistry::new();
+static EDIT_SESSIONS: HandleRegistry<Mutex<SettingsEditSession>> = HandleRegistry::new();
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +151,14 @@ struct EditPreviewResponse {
 struct LoadResponse {
     settings: NotchSettings,
     warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrateResponse {
+    settings: NotchSettings,
+    migrated: bool,
+    is_forward_version: bool,
 }
 
 #[derive(Deserialize)]
@@ -472,7 +485,7 @@ fn dispatch_preset_session_op(
 ) -> Result<(), VnStatus> {
     match req.op {
         0..=2 => dispatch_preset_apply_ops(host, req, payload, out),
-        3..=6 => dispatch_preset_rollback_ops(host, req, payload, out),
+        3..=7 => dispatch_preset_rollback_ops(host, req, payload, out),
         _ => Err(VnStatus::InvalidArg),
     }
 }
@@ -557,8 +570,409 @@ fn dispatch_preset_rollback_ops(
             // SAFETY: `out` checked non-null.
             unsafe { write_owned_json(out, &serde_json::json!({ "ok": true })) }
         }
+        7 => handle_preset_ensure_disk_backup(sess, payload, out),
         _ => Err(VnStatus::InvalidArg),
     }
+}
+
+fn handle_preset_ensure_disk_backup(
+    sess: &mut vnotch_core::settings::PerformancePresetSession,
+    payload: &str,
+    out: *mut VnOwnedBytes,
+) -> Result<(), VnStatus> {
+    let snap: NotchSettings = if payload.trim().is_empty() {
+        NotchSettings::default()
+    } else {
+        serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?
+    };
+    sess.ensure_disk_backup_loaded(&snap, &Win32SecretProtector);
+    let status = sess.status(&snap);
+    // SAFETY: `out` checked non-null.
+    unsafe { write_owned_json(out, &status) }
+}
+
+/// Migrates raw `settings.json` in-memory without spawning threads or touching disk (`vn_settings_migrate_json`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `raw_json_utf8` and `out_resp_json` inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_migrate_json(
+    raw_json_utf8: *const u8,
+    json_len: u32,
+    out_resp_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_resp_json.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Caller passes UTF-8 buffer `(raw_json_utf8, json_len)`.
+        let raw = unsafe { read_utf8_slice(raw_json_utf8, json_len)? };
+        run_stateless_migrate(raw, out_resp_json)
+    })
+}
+
+fn run_stateless_migrate(raw: &str, out: *mut VnOwnedBytes) -> Result<(), VnStatus> {
+    let mut outcome = match migrate_json_str(raw, &Win32SecretProtector) {
+        Ok(o) => o,
+        Err(VnCoreError::InvalidArg(_)) => {
+            let diag = diagnose_migration_invalid_arg(raw);
+            // SAFETY: Caller verified `out` non-null; diagnostic payload freed by caller on non-Ok status.
+            let _ = unsafe { write_owned_json(out, &diag) };
+            return Err(VnStatus::InvalidArg);
+        }
+        Err(other) => return Err(VnStatus::from(&other)),
+    };
+    let normalized = normalize_settings(&mut outcome.settings);
+    let resp = MigrateResponse {
+        settings: outcome.settings,
+        migrated: !outcome.is_forward_version && (outcome.migrated || normalized),
+        is_forward_version: outcome.is_forward_version,
+    };
+    // SAFETY: Caller verified `out` non-null.
+    unsafe { write_owned_json(out, &resp) }
+}
+
+/// Executes stateless settings ops (`3=Export, 4=Import, 5=Normalize, 13=Migrate`) without a store handle.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `req` and `out_resp_json` inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_stateless_command(
+    req: *const VnSettingsCommandRequest,
+    out_resp_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if req.is_null() || out_resp_json.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `req` verified non-null.
+        let r = unsafe { ptr::read(req) };
+        // SAFETY: Caller passes UTF-8 slice `(r.req_json, r.req_len)`.
+        let payload = unsafe { read_utf8_slice(r.req_json, r.req_len)? };
+        match r.op {
+            3 => handle_export_op(payload, out_resp_json),
+            4 => handle_import_op(payload, out_resp_json),
+            5 => handle_normalize_op(payload, out_resp_json),
+            13 => run_stateless_migrate(payload, out_resp_json),
+            _ => Err(VnStatus::InvalidArg),
+        }
+    })
+}
+
+fn handle_export_op(payload: &str, out: *mut VnOwnedBytes) -> Result<(), VnStatus> {
+    let req: ExportCommandPayload =
+        serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
+    let vns_json = export_settings_to_string(&req.settings, &req.app_version, &req.exported_at_iso)
+        .map_err(|e| VnStatus::from(&e))?;
+    // SAFETY: Caller verified `out` non-null.
+    unsafe { write_owned_json(out, &ExportResponse { vns_json }) }
+}
+
+fn handle_normalize_op(payload: &str, out: *mut VnOwnedBytes) -> Result<(), VnStatus> {
+    let mut settings: NotchSettings =
+        serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
+    let changed = normalize_settings(&mut settings);
+    // SAFETY: Caller verified `out` non-null.
+    unsafe { write_owned_json(out, &NormalizeResponse { settings, changed }) }
+}
+
+/// Creates a pure in-memory `SettingsEditSession` handle (`vn_settings_edit_session_create`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `initial_json_utf8` and `out_handle` inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_edit_session_create(
+    initial_json_utf8: *const u8,
+    json_len: u32,
+    out_handle: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        if out_handle.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Caller passes UTF-8 JSON `(initial_json_utf8, json_len)`.
+        let json = unsafe { read_utf8_slice(initial_json_utf8, json_len)? };
+        let initial: NotchSettings = if json.trim().is_empty() {
+            NotchSettings::default()
+        } else {
+            serde_json::from_str(json).map_err(|_| VnStatus::InvalidArg)?
+        };
+        let handle = EDIT_SESSIONS
+            .insert(Mutex::new(SettingsEditSession::new(&initial)))
+            .map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_handle` verified non-null.
+        unsafe { ptr::write(out_handle, handle) };
+        Ok(())
+    })
+}
+
+/// Destroys a pure in-memory `SettingsEditSession` handle (`vn_settings_edit_session_destroy`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_settings_edit_session_destroy(handle: i64) -> i32 {
+    ffi_guard(|| {
+        if EDIT_SESSIONS.remove(handle) {
+            Ok(())
+        } else {
+            Err(VnStatus::InvalidArg)
+        }
+    })
+}
+
+/// Executes an edit session op (`6..=12, 14=Baseline, 15=Applied`) without threads or disk I/O.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `req` and `out_resp_json` inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_edit_session_command(
+    handle: i64,
+    req: *const VnSettingsCommandRequest,
+    out_resp_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if req.is_null() || out_resp_json.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let session_arc = EDIT_SESSIONS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: `req` verified non-null.
+        let r = unsafe { ptr::read(req) };
+        // SAFETY: Caller passes UTF-8 slice `(r.req_json, r.req_len)`.
+        let payload = unsafe { read_utf8_slice(r.req_json, r.req_len)? };
+        let mut guard = session_arc.lock();
+        match r.op {
+            6..=8 => dispatch_edit_basic(&mut guard, r.op, payload, out_resp_json),
+            9..=12 => dispatch_edit_extended(&mut guard, r.op, payload, out_resp_json),
+            // SAFETY: `out_resp_json` verified non-null.
+            14 => unsafe { write_owned_json(out_resp_json, &guard.baseline()) },
+            // SAFETY: `out_resp_json` verified non-null.
+            15 => unsafe { write_owned_json(out_resp_json, &guard.applied()) },
+            _ => Err(VnStatus::InvalidArg),
+        }
+    })
+}
+
+/// Stateless UTF-8 batch search over a caller-owned arena (`vn_settings_search_eval`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `req`, `io_out`, and embedded slices inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_search_eval(
+    req: *const VnSettingsSearchRequest,
+    io_out: *mut VnSettingsSearchOutput,
+) -> i32 {
+    ffi_guard(|| run_search_eval(req, io_out))
+}
+
+/// Stateless UTF-8 settings search normalizer (`vn_settings_search_normalize_utf8`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `input_utf8` and `out_utf8` inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_search_normalize_utf8(
+    input_utf8: *const u8,
+    input_len: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_utf8.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Caller passes UTF-8 slice `(input_utf8, input_len)`.
+        let input = unsafe { read_utf8_slice(input_utf8, input_len)? };
+        let normalized = normalize(input, Some(&Win32UnicodeNormalizer));
+        // SAFETY: `out_utf8` verified non-null.
+        unsafe { write_owned_bytes(out_utf8, normalized.into_bytes()) }
+    })
+}
+
+/// Stateless UTF-8 single-row scorer / matcher (`vn_settings_search_match_utf8`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `req`, `out_score`, and embedded slices inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_search_match_utf8(
+    req: *const VnSettingsSearchMatchRequest,
+    out_score: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if req.is_null() || out_score.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `req` verified non-null.
+        let r = unsafe { ptr::read(req) };
+        let score = eval_single_search_match(&r)?;
+        // SAFETY: `out_score` verified non-null.
+        unsafe { ptr::write(out_score, score) };
+        Ok(())
+    })
+}
+
+/// Computes the Windows named-mutex key for `settings_path_utf8` (`vn_settings_create_mutex_name_utf8`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `path_utf8` and `out_utf8` inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_create_mutex_name_utf8(
+    path_utf8: *const u8,
+    path_len: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_utf8.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Caller passes UTF-8 path bytes `(path_utf8, path_len)`.
+        let path = unsafe { read_utf8_slice(path_utf8, path_len)? };
+        let name = create_mutex_name(path);
+        // SAFETY: `out_utf8` verified non-null.
+        unsafe { write_owned_bytes(out_utf8, name.into_bytes()) }
+    })
+}
+
+/// Appends a CSV token case-insensitively if absent (`vn_settings_migrator_append_csv_token_utf8`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `req`, embedded slices, and `out_utf8` inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_migrator_append_csv_token_utf8(
+    req: *const VnCsvAppendRequest,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if req.is_null() || out_utf8.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `req` verified non-null.
+        let r = unsafe { ptr::read(req) };
+        // SAFETY: Caller passes UTF-8 slices for CSV and token.
+        let csv = unsafe { read_utf8_slice(r.csv_utf8, r.csv_len)? };
+        // SAFETY: Same validity guarantee for token bytes.
+        let token = unsafe { read_utf8_slice(r.token_utf8, r.token_len)? };
+        let updated = append_csv_token_if_missing(csv, token);
+        // SAFETY: `out_utf8` verified non-null.
+        unsafe { write_owned_bytes(out_utf8, updated.into_bytes()) }
+    })
+}
+
+/// Evaluates whether GPU preference or process priority change requires restart (`vn_settings_service_check_requires_restart_utf8`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `req`, embedded priority strings, and `out_required` inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_service_check_requires_restart_utf8(
+    req: *const VnRestartCheckRequest,
+    out_required: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if req.is_null() || out_required.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `req` verified non-null.
+        let r = unsafe { ptr::read(req) };
+        // SAFETY: Caller passes UTF-8 slices for imported/current priorities.
+        let imported_prio =
+            unsafe { read_utf8_slice(r.imported_priority_utf8, r.imported_priority_len)? };
+        // SAFETY: Same validity guarantee for current priority string.
+        let current_prio =
+            unsafe { read_utf8_slice(r.current_priority_utf8, r.current_priority_len)? };
+        let required = check_requires_restart(
+            RestartCheckEndpoint {
+                gpu_preference: r.imported_gpu_preference,
+                process_priority: imported_prio,
+            },
+            RestartCheckEndpoint {
+                gpu_preference: r.current_gpu_preference,
+                process_priority: current_prio,
+            },
+        );
+        // SAFETY: `out_required` verified non-null.
+        unsafe { ptr::write(out_required, u8::from(required)) };
+        Ok(())
+    })
+}
+
+/// Checks whether a path or filename matches V-Notch's generated backup naming scheme (`vn_settings_is_generated_backup_name_utf8`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `path_utf8` and `out_is_backup` inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_is_generated_backup_name_utf8(
+    path_utf8: *const u8,
+    path_len: u32,
+    out_is_backup: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_is_backup.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Caller passes UTF-8 slice `(path_utf8, path_len)`.
+        let path = unsafe { read_utf8_slice(path_utf8, path_len)? };
+        let matched = u8::from(is_generated_backup_name(path));
+        // SAFETY: `out_is_backup` verified non-null.
+        unsafe { ptr::write(out_is_backup, matched) };
+        Ok(())
+    })
+}
+
+fn eval_single_search_match(r: &VnSettingsSearchMatchRequest) -> Result<i32, VnStatus> {
+    // SAFETY: Caller guarantees valid UTF-8 slices for each non-zero length in `r`.
+    let (title_or_src, query) = unsafe {
+        (
+            read_utf8_slice(r.title_or_source_utf8, r.title_or_source_len)?,
+            read_utf8_slice(r.query_utf8, r.query_len)?,
+        )
+    };
+    match r.mode {
+        0 => {
+            // SAFETY: Caller guarantees valid UTF-8 slices for `content` and `combined`.
+            let (content, combined) = unsafe {
+                (
+                    read_utf8_slice(r.content_utf8, r.content_len)?,
+                    read_utf8_slice(r.combined_utf8, r.combined_len)?,
+                )
+            };
+            let row = NormalizedRow {
+                title: title_or_src,
+                content,
+                combined,
+            };
+            Ok(score_row(row, query, (r.flags & 1) != 0))
+        }
+        1 => Ok(i32::from(is_match(
+            title_or_src,
+            query,
+            Some(&Win32UnicodeNormalizer),
+        ))),
+        _ => Err(VnStatus::InvalidArg),
+    }
+}
+
+fn run_search_eval(
+    req: *const VnSettingsSearchRequest,
+    io_out: *mut VnSettingsSearchOutput,
+) -> Result<(), VnStatus> {
+    if req.is_null() || io_out.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: `req` and `io_out` were verified non-null.
+    let (r, mut out_hdr) = unsafe { (ptr::read(req), ptr::read(io_out)) };
+    // SAFETY: Caller guarantees `(r.arena_utf8, r.arena_len)` and `(r.query_utf8, r.query_len)` are valid.
+    let arena = unsafe { read_utf8_slice(r.arena_utf8, r.arena_len)? };
+    // SAFETY: Same lifetime/readability guarantee for query bytes.
+    let query = unsafe { read_utf8_slice(r.query_utf8, r.query_len)? };
+    let core_spans = read_search_spans(r.rows, r.row_count)?;
+    let result = evaluate_batch(arena, &core_spans, query, Some(&Win32UnicodeNormalizer));
+    write_search_matches(&result.matches, &mut out_hdr, io_out)
 }
 
 /// Performs coarse batch search over a UTF-8 arena (`vn_settings_store_search`).
@@ -573,18 +987,10 @@ pub extern "system" fn vn_settings_store_search(
     io_out: *mut VnSettingsSearchOutput,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || io_out.is_null() || SETTINGS_STORES.acquire(store).is_none() {
+        if SETTINGS_STORES.acquire(store).is_none() {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `req` and `io_out` were verified non-null.
-        let (r, mut out_hdr) = unsafe { (ptr::read(req), ptr::read(io_out)) };
-        // SAFETY: Caller guarantees `(r.arena_utf8, r.arena_len)` and `(r.query_utf8, r.query_len)` are valid.
-        let arena = unsafe { read_utf8_slice(r.arena_utf8, r.arena_len)? };
-        // SAFETY: Same lifetime/readability guarantee for query bytes.
-        let query = unsafe { read_utf8_slice(r.query_utf8, r.query_len)? };
-        let core_spans = read_search_spans(r.rows, r.row_count)?;
-        let result = evaluate_batch(arena, &core_spans, query, Some(&Win32UnicodeNormalizer));
-        write_search_matches(&result.matches, &mut out_hdr, io_out)
+        run_search_eval(req, io_out)
     })
 }
 

@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -89,27 +88,19 @@ public sealed class CoreSafeConversionsTests
     public void PerformanceDiagnosticService_NativeProcessAndMemorySampling_ReturnsValidMetrics()
     {
         var service = new PerformanceDiagnosticService(subscribeToRuntimeLog: false);
-        long t0 = Stopwatch.GetTimestamp();
+        var snap1 = service.SampleSnapshot(60.0, 60, 16.6, 0, 0);
+        Assert.True(snap1.ProcessThreadCount >= 1);
+        Assert.True(snap1.ProcessHandleCount > 0);
 
-        service.SampleThreadAndHandleCounts(t0, out int threads, out int handles);
-        Assert.True(threads >= 1);
-        Assert.True(handles > 0);
+        // Second immediate sample within 2s thread-count cache window still reports valid counts
+        var snap2 = service.SampleSnapshot(60.0, 60, 16.6, 0, 0);
+        Assert.Equal(snap1.ProcessThreadCount, snap2.ProcessThreadCount);
+        Assert.True(snap2.ProcessHandleCount > 0);
 
-        // Within 2s window, cached thread count path still reports valid counts
-        service.SampleThreadAndHandleCounts(t0 + Stopwatch.Frequency / 2, out int cachedThreads, out int handles2);
-        Assert.Equal(threads, cachedThreads);
-        Assert.True(handles2 > 0);
-
-        PerformanceDiagnosticService.SampleGlobalMemory(
-            out ulong ramUsed,
-            out ulong ramTotal,
-            out ulong ramAvail,
-            out double ramPercent);
-
-        Assert.True(ramTotal > 0);
-        Assert.True(ramTotal >= ramAvail);
-        Assert.Equal(ramTotal - ramAvail, ramUsed);
-        Assert.InRange(ramPercent, 0.0, 100.0);
+        Assert.True(snap2.GlobalRamTotalBytes > 0);
+        Assert.True(snap2.GlobalRamTotalBytes >= snap2.GlobalRamAvailBytes);
+        Assert.Equal(snap2.GlobalRamTotalBytes - snap2.GlobalRamAvailBytes, snap2.GlobalRamUsedBytes);
+        Assert.InRange(snap2.GlobalRamPercent, 0.0, 100.0);
     }
 
     [Fact]

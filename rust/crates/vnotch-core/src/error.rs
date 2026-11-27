@@ -48,6 +48,9 @@ pub enum VnCoreError {
     /// Operation was cancelled via cooperative cancellation.
     #[error("operation cancelled")]
     Cancelled,
+    /// Operation timed out waiting on an OS synchronization primitive or I/O.
+    #[error("operation timed out: {0}")]
+    TimedOut(&'static str),
     /// Authentication, passcode, DPAPI, or signature verification failed.
     #[error("unauthorized: {0}")]
     Unauthorized(&'static str),

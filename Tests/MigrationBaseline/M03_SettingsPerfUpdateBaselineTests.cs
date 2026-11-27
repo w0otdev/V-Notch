@@ -16,6 +16,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using VNotch.Controls;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using Xunit;
@@ -1740,4 +1741,267 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         ChangelogView.RenderMarkdownContent(panel, "# Heading\n\n- Item");
         Assert.True(panel.Children.Count >= 2);
     });
+
+    [Fact]
+    public unsafe void DualBackendRouter_M03RepresentativeExports_MatchCppAndRust()
+    {
+        using var router = new NativeBackendRouter();
+
+        // 1. settings
+        var cppIsBackup = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)router.GetExportPointer(router.CppModule, "vn_settings_is_generated_backup_name");
+        var rustIsBackup = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)router.GetExportPointer(router.RustModule, "vn_settings_is_generated_backup_name");
+        string backupName = "settings.bak-20260228-235959-999.json";
+        byte bC = 0, bR = 0;
+        fixed (char* pName = backupName)
+        {
+            NativeBackendRouter.CompareStatus("m03", "vn_settings_is_generated_backup_name",
+                cppIsBackup(pName, backupName.Length, &bC),
+                rustIsBackup(pName, backupName.Length, &bR));
+        }
+        Assert.Equal(bC, bR);
+        Assert.Equal(1, bR);
+
+        var cppCleanCity = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)router.GetExportPointer(router.CppModule, "vn_settings_service_clean_manual_city");
+        var rustCleanCity = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)router.GetExportPointer(router.RustModule, "vn_settings_service_clean_manual_city");
+        string rawCity = "  Tokyo , Japan  ";
+        Span<char> cityBufC = stackalloc char[64], cityBufR = stackalloc char[64];
+        int cityLenC = 0, cityLenR = 0;
+        fixed (char* pCity = rawCity, pOutC = cityBufC, pOutR = cityBufR)
+        {
+            NativeBackendRouter.CompareStatus("m03", "vn_settings_service_clean_manual_city",
+                cppCleanCity(pCity, rawCity.Length, pOutC, 64, &cityLenC),
+                rustCleanCity(pCity, rawCity.Length, pOutR, 64, &cityLenR));
+        }
+        Assert.Equal(cityBufC[..cityLenC].ToString(), cityBufR[..cityLenR].ToString());
+
+        var cppRestart = (delegate* unmanaged[Stdcall]<int, int, char*, int, char*, int, byte*, int>)router.GetExportPointer(router.CppModule, "vn_settings_service_check_requires_restart");
+        var rustRestart = (delegate* unmanaged[Stdcall]<int, int, char*, int, char*, int, byte*, int>)router.GetExportPointer(router.RustModule, "vn_settings_service_check_requires_restart");
+        byte rstC = 0, rstR = 0;
+        fixed (char* pImp = "High", pCur = "Normal")
+        {
+            NativeBackendRouter.CompareStatus("m03", "vn_settings_service_check_requires_restart",
+                cppRestart(0, 1, pImp, 4, pCur, 6, &rstC),
+                rustRestart(0, 1, pImp, 4, pCur, 6, &rstR));
+        }
+        Assert.Equal(rstC, rstR);
+        Assert.Equal(1, rstR);
+
+        // 2. migrator
+        var cppWidth = (delegate* unmanaged[Stdcall]<int, int*, int>)router.GetExportPointer(router.CppModule, "vn_settings_migrator_compute_dynamic_island_width_v3");
+        var rustWidth = (delegate* unmanaged[Stdcall]<int, int*, int>)router.GetExportPointer(router.RustModule, "vn_settings_migrator_compute_dynamic_island_width_v3");
+        int wC = 0, wR = 0;
+        NativeBackendRouter.CompareStatus("m03", "vn_settings_migrator_compute_dynamic_island_width_v3",
+            cppWidth(320, &wC),
+            rustWidth(320, &wR));
+        Assert.Equal(wC, wR);
+
+        var cppClamp = (delegate* unmanaged[Stdcall]<int, int, int, int*, int>)router.GetExportPointer(router.CppModule, "vn_settings_migrator_clamp_animation_fps");
+        var rustClamp = (delegate* unmanaged[Stdcall]<int, int, int, int*, int>)router.GetExportPointer(router.RustModule, "vn_settings_migrator_clamp_animation_fps");
+        int fpsC = 0, fpsR = 0;
+        NativeBackendRouter.CompareStatus("m03", "vn_settings_migrator_clamp_animation_fps",
+            cppClamp(240, 15, 144, &fpsC),
+            rustClamp(240, 15, 144, &fpsR));
+        Assert.Equal(fpsC, fpsR);
+        Assert.Equal(144, fpsR);
+
+        var cppRevoke = (delegate* unmanaged[Stdcall]<byte, byte, byte, int, byte*, int>)router.GetExportPointer(router.CppModule, "vn_settings_migrator_should_revoke_canvas_consent");
+        var rustRevoke = (delegate* unmanaged[Stdcall]<byte, byte, byte, int, byte*, int>)router.GetExportPointer(router.RustModule, "vn_settings_migrator_should_revoke_canvas_consent");
+        byte rvC = 0, rvR = 0;
+        NativeBackendRouter.CompareStatus("m03", "vn_settings_migrator_should_revoke_canvas_consent",
+            cppRevoke(0, 1, 0, 0, &rvC),
+            rustRevoke(0, 1, 0, 0, &rvR));
+        Assert.Equal(rvC, rvR);
+        Assert.Equal(1, rvR);
+
+        // 3. search
+        var cppNormRow = (delegate* unmanaged[Stdcall]<char*, int, char*, int, char*, int, char*, int, VnSettingsSearchRowSpan*, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_settings_search_normalize_row");
+        var rustNormRow = (delegate* unmanaged[Stdcall]<char*, int, char*, int, char*, int, char*, int, VnSettingsSearchRowSpan*, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_settings_search_normalize_row");
+        var cppEvalBatch = (delegate* unmanaged[Stdcall]<char*, int, VnSettingsSearchRowSpan*, int, char*, int, VnSettingsSearchMatchResult*, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_settings_search_evaluate_batch");
+        var rustEvalBatch = (delegate* unmanaged[Stdcall]<char*, int, VnSettingsSearchRowSpan*, int, char*, int, VnSettingsSearchMatchResult*, int, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_settings_search_evaluate_batch");
+        Span<char> arenaC = stackalloc char[256], arenaR = stackalloc char[256];
+        VnSettingsSearchRowSpan spanC = default, spanR = default;
+        int aLenC = 0, aLenR = 0;
+        fixed (char* pTitle = "Animation FPS", pContent = "Frame rate cap", pSec = "Performance", pQuery = "fps", pAC = arenaC, pAR = arenaR)
+        {
+            NativeBackendRouter.CompareStatus("m03", "vn_settings_search_normalize_row",
+                cppNormRow(pTitle, 13, pContent, 14, pSec, 11, pAC, 256, &spanC, &aLenC),
+                rustNormRow(pTitle, 13, pContent, 14, pSec, 11, pAR, 256, &spanR, &aLenR));
+            NativeBackendRouter.CompareStruct("m03", "vn_settings_search_normalize_row", in spanC, in spanR);
+            Assert.Equal(arenaC[..aLenC].ToString(), arenaR[..aLenR].ToString());
+
+            VnSettingsSearchMatchResult resC = default, resR = default;
+            int mcC = 0, mcR = 0;
+            NativeBackendRouter.CompareStatus("m03", "vn_settings_search_evaluate_batch",
+                cppEvalBatch(pAC, aLenC, &spanC, 1, pQuery, 3, &resC, 1, &mcC),
+                rustEvalBatch(pAR, aLenR, &spanR, 1, pQuery, 3, &resR, 1, &mcR));
+            Assert.Equal(mcC, mcR);
+            NativeBackendRouter.CompareStruct("m03", "vn_settings_search_evaluate_batch", in resC, in resR);
+        }
+
+        // 4. perf_preset
+        var cppPresetApply = (delegate* unmanaged[Stdcall]<int, VnPerformancePresetState*, VnPerformancePresetState*, int>)
+            router.GetExportPointer(router.CppModule, "vn_perf_preset_apply");
+        var rustPresetApply = (delegate* unmanaged[Stdcall]<int, VnPerformancePresetState*, VnPerformancePresetState*, int>)
+            router.GetExportPointer(router.RustModule, "vn_perf_preset_apply");
+        var cppPresetMatch = (delegate* unmanaged[Stdcall]<VnPerformancePresetState*, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_perf_preset_match");
+        var rustPresetMatch = (delegate* unmanaged[Stdcall]<VnPerformancePresetState*, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_perf_preset_match");
+        var curPreset = new VnPerformancePresetState { AutoAnimationFps = 1, AnimationFps = 60 };
+        VnPerformancePresetState nextC = default, nextR = default;
+        int matchC = 0, matchR = 0;
+        NativeBackendRouter.CompareStatus("m03", "vn_perf_preset_apply",
+            cppPresetApply(VNotchNative.VN_PERF_PRESET_BALANCED, &curPreset, &nextC),
+            rustPresetApply(VNotchNative.VN_PERF_PRESET_BALANCED, &curPreset, &nextR));
+        NativeBackendRouter.CompareStruct("m03", "vn_perf_preset_apply", in nextC, in nextR);
+        NativeBackendRouter.CompareStatus("m03", "vn_perf_preset_match",
+            cppPresetMatch(&nextC, &matchC),
+            rustPresetMatch(&nextR, &matchR));
+        Assert.Equal(matchC, matchR);
+
+        // 5. metrics
+        var cppProcCpu = (delegate* unmanaged[Stdcall]<ulong, ulong, long, long, long, int, double, double*, int>)
+            router.GetExportPointer(router.CppModule, "vn_perf_diag_compute_process_cpu");
+        var rustProcCpu = (delegate* unmanaged[Stdcall]<ulong, ulong, long, long, long, int, double, double*, int>)
+            router.GetExportPointer(router.RustModule, "vn_perf_diag_compute_process_cpu");
+        double cpuC = 0, cpuR = 0;
+        NativeBackendRouter.CompareStatus("m03", "vn_perf_diag_compute_process_cpu",
+            cppProcCpu(2_000_000, 1_000_000, 20_000_000, 10_000_000, 10_000_000, 8, 5.0, &cpuC),
+            rustProcCpu(2_000_000, 1_000_000, 20_000_000, 10_000_000, 10_000_000, 8, 5.0, &cpuR));
+        Assert.Equal(cpuC, cpuR, 9);
+
+        var cppGlobCpu = (delegate* unmanaged[Stdcall]<ulong, ulong, ulong, ulong, ulong, ulong, byte, double, double*, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_perf_diag_compute_global_cpu");
+        var rustGlobCpu = (delegate* unmanaged[Stdcall]<ulong, ulong, ulong, ulong, ulong, ulong, byte, double, double*, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_perf_diag_compute_global_cpu");
+        double gCpuC = 0, gCpuR = 0;
+        byte gHasC = 0, gHasR = 0;
+        NativeBackendRouter.CompareStatus("m03", "vn_perf_diag_compute_global_cpu",
+            cppGlobCpu(200, 100, 400, 200, 400, 200, 1, 10.0, &gCpuC, &gHasC),
+            rustGlobCpu(200, 100, 400, 200, 400, 200, 1, 10.0, &gCpuR, &gHasR));
+        Assert.Equal(gHasC, gHasR);
+        Assert.Equal(gCpuC, gCpuR, 9);
+
+        // 6. atom
+        var cppAtom = (delegate* unmanaged[Stdcall]<byte*, int, char*, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_update_parse_atom");
+        var rustAtom = (delegate* unmanaged[Stdcall]<byte*, int, char*, int, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_update_parse_atom");
+        byte[] atomBytes = File.ReadAllBytes(ResolveGoldenPath("release-feed-atom.xml"));
+        char[] atomOutC = new char[16384], atomOutR = new char[16384];
+        int atomLenC = 0, atomLenR = 0;
+        fixed (byte* pAtom = atomBytes)
+        fixed (char* pOutC = atomOutC, pOutR = atomOutR)
+        {
+            NativeBackendRouter.CompareStatus("m03", "vn_update_parse_atom",
+                cppAtom(pAtom, atomBytes.Length, pOutC, atomOutC.Length, &atomLenC),
+                rustAtom(pAtom, atomBytes.Length, pOutR, atomOutR.Length, &atomLenR));
+        }
+        using var atomDocC = JsonDocument.Parse(new string(atomOutC, 0, atomLenC));
+        using var atomDocR = JsonDocument.Parse(new string(atomOutR, 0, atomLenR));
+        Assert.Equal(atomDocC.RootElement.GetArrayLength(), atomDocR.RootElement.GetArrayLength());
+        for (int i = 0; i < atomDocC.RootElement.GetArrayLength(); i++)
+        {
+            Assert.Equal(
+                atomDocC.RootElement[i].GetProperty("tag_name").GetString(),
+                atomDocR.RootElement[i].GetProperty("tag_name").GetString());
+        }
+
+        // 7. manifest_verify (ABI 2.2 Rust verify + C++/Rust thumbprint normalization parity)
+        var cppThumb = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_update_security_policy_normalize_thumbprint");
+        var rustThumb = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_update_security_policy_normalize_thumbprint");
+        string rawThumb = "ab:cd:ef-01 23";
+        Span<char> tOutC = stackalloc char[32], tOutR = stackalloc char[32];
+        int tLenC = 0, tLenR = 0;
+        fixed (char* pThumb = rawThumb, pTC = tOutC, pTR = tOutR)
+        {
+            NativeBackendRouter.CompareStatus("m03", "vn_update_security_policy_normalize_thumbprint",
+                cppThumb(pThumb, rawThumb.Length, pTC, 32, &tLenC),
+                rustThumb(pThumb, rawThumb.Length, pTR, 32, &tLenR));
+        }
+        Assert.Equal(tOutC[..tLenC].ToString(), tOutR[..tLenR].ToString());
+
+        using var vectorDoc = JsonDocument.Parse(File.ReadAllText(ResolveGoldenPath("signed-manifest-vector.json")));
+        string publicKeyPem = vectorDoc.RootElement.GetProperty("publicKeyPem").GetString()!;
+        byte[] manifestBytes = Encoding.UTF8.GetBytes(vectorDoc.RootElement.GetProperty("manifestJson").GetString()!);
+        byte[] sigBytes = Convert.FromBase64String(vectorDoc.RootElement.GetProperty("signatureBase64").GetString()!);
+        SignedUpdateManifest verified = UpdaterSafeHandle.VerifyManifest(
+            manifestBytes,
+            sigBytes,
+            publicKeyPem,
+            "99.4.0",
+            UpdateService.SetupName,
+            "1.0.0");
+        Assert.Equal("99.4.0", verified.Version);
+        Assert.Equal(UpdateService.SetupName, verified.InstallerName);
+        byte[] tampered = (byte[])manifestBytes.Clone();
+        tampered[0] ^= 0x20;
+        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.VerifyManifest(
+            tampered,
+            sigBytes,
+            publicKeyPem,
+            "99.4.0",
+            UpdateService.SetupName,
+            "1.0.0"));
+    }
+
+    [Fact]
+    public void M03SafeHandles_RepeatedCreateDestroy1000CyclesAndErrorPaths_DoNotLeak()
+    {
+        using var ws = new TempWorkspace("safehandle-leaks");
+        string settingsPath = ws.FilePath("settings.json");
+
+        for (int i = 0; i < 1000; i++)
+        {
+            using var store = SettingsStoreSafeHandle.Create(settingsPath);
+            Assert.False(store.IsInvalid);
+
+            using var perf = PerfMonitorSafeHandle.Create();
+            perf.SetGpuSampling(false);
+            Assert.False(perf.IsInvalid);
+
+            using var updater = UpdaterSafeHandle.Create("1.0.0");
+            Assert.False(updater.IsInvalid);
+        }
+
+        Assert.True(SettingsStoreSafeHandle.DestroyRaw(0) < 0);
+        Assert.True(SettingsStoreSafeHandle.DestroyRaw(-1) < 0);
+        Assert.True(PerfMonitorSafeHandle.DestroyRaw(0) < 0);
+        Assert.True(PerfMonitorSafeHandle.DestroyRaw(-1) < 0);
+        Assert.True(UpdaterSafeHandle.DestroyRaw(0) < 0);
+        Assert.True(UpdaterSafeHandle.DestroyRaw(-1) < 0);
+
+        using (var store = SettingsStoreSafeHandle.Create(settingsPath))
+        {
+            Assert.NotEqual(0, store.TryExecuteCommand(0xFFFF, ReadOnlySpan<byte>.Empty, out _));
+            store.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => store.ExecuteCommand(SettingsStoreSafeHandle.OpLoad));
+        }
+
+        using (var perf = PerfMonitorSafeHandle.Create())
+        {
+            perf.SetGpuSampling(false);
+            perf.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => perf.ClearLogs(PerfMonitorSafeHandle.LogKindDiagnostic));
+        }
+
+        using (UpdaterSafeHandle updater = UpdaterSafeHandle.Create("1.0.0"))
+        {
+            var strictPolicy = new UpdateSecurityPolicy
+            {
+                AllowedPublisherNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Trusted Publisher" },
+                AllowedCertificateThumbprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "0123456789ABCDEF" }
+            };
+            Assert.False(strictPolicy.IsTrustedSignature(ws.FilePath("missing.exe"), out string reason));
+            Assert.False(string.IsNullOrWhiteSpace(reason));
+            updater.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => updater.CancelJob(1));
+        }
+    }
 }

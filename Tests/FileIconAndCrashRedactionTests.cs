@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Text.Json;
 using VNotch.Services;
 using Xunit;
 
@@ -79,11 +78,17 @@ public sealed class FileIconAndCrashRedactionTests
                 Assert.DoesNotContain("sk-1234567890abcdef1234567890", content, StringComparison.Ordinal);
             }
 
-            string directPath = service.QuarantineCorruptFile(corruptJson, new JsonException("Simulated parse failure"));
-            Assert.True(File.Exists(directPath));
-            string directContent = File.ReadAllText(directPath);
-            Assert.Contains("[REDACTED]", directContent, StringComparison.Ordinal);
-            Assert.DoesNotContain("sk-1234567890abcdef1234567890", directContent, StringComparison.Ordinal);
+            File.WriteAllText(settingsPath, "{ \"YouTubeApiKey\": \"AIzaSyDummyKeyValue1234567890\", truncated_tail");
+            _ = service.Load();
+
+            string[] updatedQuarantine = Directory.GetFiles(tempDir, "settings.corrupt-*.json");
+            Assert.True(updatedQuarantine.Length >= 2);
+            foreach (string quarantinedFile in updatedQuarantine)
+            {
+                string content = File.ReadAllText(quarantinedFile);
+                Assert.Contains("[REDACTED]", content, StringComparison.Ordinal);
+                Assert.DoesNotContain("AIzaSyDummyKeyValue1234567890", content, StringComparison.Ordinal);
+            }
         }
         finally
         {

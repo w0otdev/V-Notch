@@ -55,21 +55,29 @@ mod tests {
     }
 
     #[test]
-    fn abi_pod_sizes_and_abi_query_are_stable() {
+    fn abi_pod_sizes_are_stable() {
         assert_eq!(size_of::<VnSettingsCommandRequest>(), 16);
         assert_eq!(size_of::<VnPresetSessionRequest>(), 24);
         assert_eq!(size_of::<VnSettingsSearchRowSpan>(), 24);
         assert_eq!(size_of::<VnSettingsSearchMatchResult>(), 8);
         assert_eq!(size_of::<VnSettingsSearchRequest>(), 40);
         assert_eq!(size_of::<VnSettingsSearchOutput>(), 16);
+        assert_eq!(size_of::<VnSettingsSearchMatchRequest>(), 56);
         assert_eq!(size_of::<VnPerfSampleInputPod>(), 72);
-        assert_eq!(size_of::<VnPerfSnapshotPod>(), 176);
+        assert_eq!(size_of::<VnPerfSampleInputsPod>(), 168);
+        assert_eq!(size_of::<VnPerfSnapshotPod>(), 184);
         assert_eq!(size_of::<VnPerfLogPushRequest>(), 32);
         assert_eq!(size_of::<VnPerformancePresetState>(), 28);
         assert_eq!(size_of::<VnPresetSelectionRequest>(), 16);
         assert_eq!(size_of::<VnPresetSelectionOut>(), 8);
         assert_eq!(size_of::<VnManifestVerifyRequest>(), 48);
         assert_eq!(size_of::<VnAuthenticodeVerifyRequest>(), 24);
+        assert_eq!(size_of::<VnVersionCompareRequest>(), 24);
+        assert_eq!(size_of::<VnUpdaterHttpHook>(), 24);
+        assert_eq!(size_of::<VnCsvAppendRequest>(), 24);
+        assert_eq!(size_of::<VnRestartCheckRequest>(), 32);
+        assert_eq!(size_of::<VnHashCompareRequest>(), 24);
+        assert_eq!(size_of::<VnUpdaterSignatureHook>(), 16);
         assert_eq!(size_of::<VnPerformancePresetStateLegacy>(), 25);
         assert_eq!(size_of::<VnLiquidGlassScalars>(), 223);
         assert_eq!(size_of::<VnSettingsNormalizationParams>(), 579);
@@ -77,7 +85,10 @@ mod tests {
         assert_eq!(align_of::<VnSettingsSearchRowSpanLegacy>(), 1);
         assert_eq!(size_of::<VnSettingsSearchMatchResultLegacy>(), 8);
         assert_eq!(align_of::<VnSettingsSearchMatchResultLegacy>(), 1);
+    }
 
+    #[test]
+    fn abi_query_handshake_is_stable() {
         let info_sz = u32_len(size_of::<VnAbiInfo>());
         let mut info = VnAbiInfo {
             size: info_sz,
@@ -639,6 +650,13 @@ mod tests {
             VN_OK
         );
         assert_eq!(trusted, 1);
+        assert!(reason.len > 0);
+        // SAFETY: `reason` was returned by `vn_updater_verify_authenticode` and is freed right below.
+        let reason_str = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(reason.ptr, reason.len as usize))
+                .unwrap_or("")
+        };
+        assert!(reason_str.contains("No additional Authenticode policy configured"));
         assert_eq!(vn_free_bytes(reason.ptr, reason.len), VN_OK);
     }
 
@@ -711,5 +729,683 @@ mod tests {
         assert_eq!(run_store_cmd(store, 12, &glass).0, VN_OK);
         assert_eq!(vn_settings_store_destroy(store), VN_OK);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atom_parse_legacy_rejects_zero_and_oversize_with_invalid_arg() {
+        let mut out = [0u16; 64];
+        let mut written = 0i32;
+        let sample = b"<feed></feed>";
+        assert_eq!(
+            vn_update_parse_atom(sample.as_ptr(), 0, out.as_mut_ptr(), 64, &raw mut written),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_update_parse_atom(
+                sample.as_ptr(),
+                (2 * 1024 * 1024) + 1,
+                out.as_mut_ptr(),
+                64,
+                &raw mut written
+            ),
+            VN_ERR_INVALID_ARG
+        );
+    }
+
+    #[test]
+    fn stateless_migrate_and_edit_session_and_search_work_without_threads() {
+        let raw = br#"{"SettingsVersion":14,"AnimationSpeed":-3.0,"LiquidGlass":null}"#;
+        let mut mig_out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_settings_migrate_json(raw.as_ptr(), u32_len(raw.len()), &raw mut mig_out),
+            VN_OK
+        );
+        let mig_json = from_owned_json(&mut mig_out);
+        assert_eq!(mig_json["migrated"], true);
+        assert_eq!(mig_json["settings"]["AnimationSpeed"], 0.5);
+
+        let mut sess = 0i64;
+        assert_eq!(
+            vn_settings_edit_session_create(null(), 0, &raw mut sess),
+            VN_OK
+        );
+        let inv_req = VnSettingsCommandRequest {
+            req_json: br#"{"enabled":true}"#.as_ptr(),
+            op: 10,
+            req_len: 16,
+        };
+        let mut inv_out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_settings_edit_session_command(sess, &raw const inv_req, &raw mut inv_out),
+            VN_OK
+        );
+        assert_eq!(from_owned_json(&mut inv_out)["InvisibleMode"], true);
+        assert_eq!(vn_settings_edit_session_destroy(sess), VN_OK);
+
+        let mut norm_out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_settings_search_normalize_utf8(b"Blur Effects".as_ptr(), 12, &raw mut norm_out),
+            VN_OK
+        );
+        assert!(!norm_out.ptr.is_null());
+        assert_eq!(vn_free_bytes(norm_out.ptr, norm_out.len), VN_OK);
+    }
+
+    #[test]
+    fn stateless_search_match_utf8_works() {
+        let m_req = VnSettingsSearchMatchRequest {
+            title_or_source_utf8: b"Liquid Glass".as_ptr(),
+            content_utf8: null(),
+            combined_utf8: null(),
+            query_utf8: b"liqiud".as_ptr(),
+            title_or_source_len: 12,
+            content_len: 0,
+            combined_len: 0,
+            query_len: 6,
+            mode: 1,
+            flags: 1,
+        };
+        let mut matched = 0i32;
+        assert_eq!(
+            vn_settings_search_match_utf8(&raw const m_req, &raw mut matched),
+            VN_OK
+        );
+        assert_eq!(matched, 1);
+    }
+
+    #[test]
+    fn updater_utf8_exports_work() {
+        let mut thumb_out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_updater_normalize_thumbprint_utf8(b"ab cd 12".as_ptr(), 8, &raw mut thumb_out),
+            VN_OK
+        );
+        // SAFETY: `thumb_out` was returned by `vn_updater_normalize_thumbprint_utf8`.
+        let thumb_s = unsafe { std::slice::from_raw_parts(thumb_out.ptr, thumb_out.len as usize) };
+        assert_eq!(thumb_s, b"ABCD12");
+        assert_eq!(vn_free_bytes(thumb_out.ptr, thumb_out.len), VN_OK);
+
+        let cmp_req = VnVersionCompareRequest {
+            left_utf8: b"2.5.0".as_ptr(),
+            right_utf8: b"2.4.9".as_ptr(),
+            left_len: 5,
+            right_len: 5,
+        };
+        let mut cmp = 0i32;
+        assert_eq!(
+            vn_updater_compare_versions_utf8(&raw const cmp_req, &raw mut cmp),
+            VN_OK
+        );
+        assert!(cmp > 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn perf_monitor_direct_log_and_lightweight_gpu_usage_work() {
+        let mut perf = 0i64;
+        assert_eq!(vn_perf_monitor_create(0, &raw mut perf), VN_OK);
+        assert_eq!(vn_perf_monitor_set_gpu_sampling(perf, 0), VN_OK);
+        let (mut proc_gpu, mut glob_gpu) = (-1.0f64, -1.0f64);
+        assert_eq!(
+            vn_perf_monitor_get_gpu_usage(perf, &raw mut proc_gpu, &raw mut glob_gpu),
+            VN_OK
+        );
+        assert!((proc_gpu - 0.0).abs() < f64::EPSILON);
+        assert!((glob_gpu - 0.0).abs() < f64::EPSILON);
+
+        let log_req = VnPerfLogPushRequest {
+            cat_utf8: b"DIRECT".as_ptr(),
+            msg_utf8: b"direct-nominal-entry".as_ptr(),
+            severity: 0,
+            cat_len: 6,
+            msg_len: 20,
+            pad0: 0,
+        };
+        assert_eq!(
+            vn_perf_monitor_push_direct_log(perf, 0, &raw const log_req),
+            VN_OK
+        );
+        let mut logs = VnOwnedBytes::empty();
+        assert_eq!(vn_perf_monitor_get_logs(perf, 0, &raw mut logs), VN_OK);
+        assert!(logs.len > 0);
+        assert_eq!(vn_free_bytes(logs.ptr, logs.len), VN_OK);
+        assert_eq!(vn_perf_monitor_destroy(perf), VN_OK);
+    }
+
+    fn run_preset_cmd(store: i64, op: u32, payload: &str) -> serde_json::Value {
+        let req = VnPresetSessionRequest {
+            payload_utf8: payload.as_ptr(),
+            op,
+            preset_id: 0,
+            payload_len: u32_len(payload.len()),
+            pad0: 0,
+        };
+        let mut out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_settings_preset_session_command(store, &raw const req, &raw mut out),
+            VN_OK
+        );
+        from_owned_json(&mut out)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn preset_session_op7_loads_disk_backup_without_mutating_selection() {
+        let dir = std::env::temp_dir().join(format!("vn-m03-op7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json").to_string_lossy().into_owned();
+        let mut store = 0i64;
+        assert_eq!(
+            vn_settings_store_create(0, path.as_ptr(), u32_len(path.len()), &raw mut store),
+            VN_OK
+        );
+        let loaded = run_store_load(store)["settings"].clone();
+        let sel_payload = json!({ "currentSnapshot": loaded, "appVersion": "2.4.2" }).to_string();
+        let eco_snap = run_preset_cmd(store, 1, &sel_payload)["snapshot"].to_string();
+        let _ = run_preset_cmd(store, 2, &eco_snap);
+        let status = run_preset_cmd(store, 7, &eco_snap);
+        assert_eq!(status["activeSelection"], 0);
+        assert_eq!(status["hasUserBackup"], true);
+        assert_eq!(vn_settings_store_destroy(store), VN_OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_diagnostic_and_csv_append_utf8_exports_work() {
+        let bad_ver = r#"{"SettingsVersion":-5}"#;
+        let mut diag_out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_settings_migrate_json(bad_ver.as_ptr(), u32_len(bad_ver.len()), &raw mut diag_out),
+            VN_ERR_INVALID_ARG
+        );
+        let diag = from_owned_json(&mut diag_out);
+        assert_eq!(diag["errorCode"], "UNSUPPORTED_VERSION");
+        assert_eq!(diag["unsupportedVersion"], -5);
+
+        let csv_req = VnCsvAppendRequest {
+            csv_utf8: b"Media,Timer".as_ptr(),
+            token_utf8: b"AiUsage".as_ptr(),
+            csv_len: 11,
+            token_len: 7,
+        };
+        let mut csv_out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_settings_migrator_append_csv_token_utf8(&raw const csv_req, &raw mut csv_out),
+            VN_OK
+        );
+        // SAFETY: `csv_out` returned by `vn_settings_migrator_append_csv_token_utf8`.
+        let csv_s = unsafe { std::slice::from_raw_parts(csv_out.ptr, csv_out.len as usize) };
+        assert_eq!(csv_s, b"Media,Timer,AiUsage");
+        assert_eq!(vn_free_bytes(csv_out.ptr, csv_out.len), VN_OK);
+    }
+
+    #[test]
+    fn restart_check_utf8_export_works() {
+        let rst_req = VnRestartCheckRequest {
+            imported_priority_utf8: b"High".as_ptr(),
+            current_priority_utf8: b"Normal".as_ptr(),
+            imported_gpu_preference: 0,
+            current_gpu_preference: 0,
+            imported_priority_len: 4,
+            current_priority_len: 6,
+        };
+        let mut req_flag = 0u8;
+        assert_eq!(
+            vn_settings_service_check_requires_restart_utf8(&raw const rst_req, &raw mut req_flag),
+            VN_OK
+        );
+        assert_eq!(req_flag, 1);
+    }
+
+    #[test]
+    fn backup_name_and_approved_update_utf8_exports_work() {
+        let bak = b"C:\\temp\\settings.bak-20261127-120000-001.json";
+        let mut is_bak = 0u8;
+        assert_eq!(
+            vn_settings_is_generated_backup_name_utf8(
+                bak.as_ptr(),
+                u32_len(bak.len()),
+                &raw mut is_bak
+            ),
+            VN_OK
+        );
+        assert_eq!(is_bak, 1);
+
+        let approved_json = json!({
+            "InstallerName": "V-Notch-Setup.exe",
+            "DownloadUrl": "https://github.com/w0otdev/V-Notch/releases/download/v99.4.0/V-Notch-Setup.exe",
+            "ManifestUrl": "https://github.com/w0otdev/V-Notch/releases/download/v99.4.0/V-Notch-Setup.exe.manifest.json",
+            "ManifestSignatureUrl": "https://github.com/w0otdev/V-Notch/releases/download/v99.4.0/V-Notch-Setup.exe.manifest.sig"
+        })
+        .to_string();
+        let mut approved = 0u8;
+        assert_eq!(
+            vn_updater_is_approved_update_utf8(
+                approved_json.as_ptr(),
+                u32_len(approved_json.len()),
+                &raw mut approved
+            ),
+            VN_OK
+        );
+        assert_eq!(approved, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn create_mutex_name_utf8_export_matches_core() {
+        let path = r"C:\Users\demo\AppData\Roaming\V-Notch\settings.json";
+        let mut out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_settings_create_mutex_name_utf8(path.as_ptr(), u32_len(path.len()), &raw mut out),
+            VN_OK
+        );
+        // SAFETY: `out` returned by `vn_settings_create_mutex_name_utf8`.
+        let name = unsafe { std::slice::from_raw_parts(out.ptr, out.len as usize) };
+        let s = std::str::from_utf8(name).unwrap_or("");
+        assert!(s.starts_with("Local\\VNotch_Settings_"));
+        assert_eq!(vn_free_bytes(out.ptr, out.len), VN_OK);
+    }
+
+    struct HookCtxData {
+        pem: String,
+        manifest: Vec<u8>,
+        sig: Vec<u8>,
+        installer: Vec<u8>,
+    }
+
+    fn make_signed_hook_ctx() -> HookCtxData {
+        use sha2::{Digest, Sha256};
+
+        let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let pem = key
+            .verifying_key()
+            .to_public_key_pem(p256::pkcs8::LineEnding::default())
+            .unwrap();
+        let installer = b"MOCK-INSTALLER-PAYLOAD".to_vec();
+        let sha_hex = vnotch_core::updater::encode_upper_hex(&Sha256::digest(&installer));
+        let manifest = serde_json::to_vec(&json!({
+            "SchemaVersion": 1,
+            "Version": "99.1.0",
+            "InstallerName": "V-Notch-Setup.exe",
+            "Size": installer.len(),
+            "Sha256": sha_hex
+        }))
+        .unwrap();
+        let sig: p256::ecdsa::Signature = key.sign(&manifest);
+        HookCtxData {
+            pem,
+            manifest,
+            sig: sig.to_bytes().to_vec(),
+            installer,
+        }
+    }
+
+    fn wait_and_poll_updater(updater: i64) -> serde_json::Value {
+        let mut ready = 0u8;
+        assert_eq!(
+            vn_updater_wait_events(updater, 5_000, &raw mut ready),
+            VN_OK
+        );
+        assert_eq!(ready, 1);
+        let mut ev_bytes = VnOwnedBytes::empty();
+        assert_eq!(vn_updater_poll_events(updater, 8, &raw mut ev_bytes), VN_OK);
+        from_owned_json(&mut ev_bytes)
+    }
+
+    fn setup_updater_with_hook(hook_ctx: &mut HookCtxData) -> i64 {
+        let cfg = json!({ "currentVersion": "2.4.0", "publicKeyPem": hook_ctx.pem }).to_string();
+        let mut updater = 0i64;
+        assert_eq!(
+            vn_updater_create(0, cfg.as_ptr(), u32_len(cfg.len()), &raw mut updater),
+            VN_OK
+        );
+        let hook = VnUpdaterHttpHook {
+            fetch_fn: Some(mock_e2e_hook_fetch),
+            free_fn: Some(mock_e2e_hook_free),
+            ctx: (&raw mut *hook_ctx).cast::<std::ffi::c_void>(),
+        };
+        assert_eq!(vn_updater_set_http_hook(updater, &raw const hook), VN_OK);
+        updater
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn updater_http_hook_check_and_download_and_wake_work() {
+        let mut hook_ctx = make_signed_hook_ctx();
+        let updater = setup_updater_with_hook(&mut hook_ctx);
+        let mut wake_handle = 0isize;
+        assert_eq!(
+            vn_updater_get_wake_handle(updater, &raw mut wake_handle),
+            VN_OK
+        );
+        assert_ne!(wake_handle, 0);
+
+        let mut job = 0u64;
+        assert_eq!(vn_updater_check_async(updater, 0, &raw mut job), VN_OK);
+        let evs = wait_and_poll_updater(updater);
+        assert_eq!(evs[0]["releases"][0]["Version"], "99.1.0");
+        assert_eq!(evs[0]["releases"][0]["IsNewerVersion"], true);
+        assert_eq!(vn_updater_set_http_hook(updater, null()), VN_OK);
+        assert_eq!(vn_updater_destroy(updater), VN_OK);
+    }
+
+    fn hook_download_req_json(pem: &str, dst: &str) -> String {
+        let root = "https://github.com/w0otdev/V-Notch/releases/download/v99.1.0/V-Notch-Setup.exe";
+        json!({
+            "downloadUrl": root,
+            "manifestUrl": format!("{root}.manifest.json"),
+            "manifestSignatureUrl": format!("{root}.manifest.sig"),
+            "publicKeyPem": pem,
+            "expectedVersion": "99.1.0",
+            "expectedInstaller": "V-Notch-Setup.exe",
+            "currentVersion": "2.4.0",
+            "destinationPath": dst
+        })
+        .to_string()
+    }
+
+    fn wait_for_download_finished(updater: i64) -> serde_json::Value {
+        for _ in 0..16 {
+            let evs = wait_and_poll_updater(updater);
+            if let Some(fin) = evs
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["kind"] == "downloadFinished"))
+            {
+                return fin.clone();
+            }
+        }
+        serde_json::Value::Null
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn updater_http_hook_download_and_verify_works() {
+        let dir = std::env::temp_dir().join(format!("vn-dl-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join("V-Notch-Setup.exe").to_string_lossy().into_owned();
+        let mut hook_ctx = make_signed_hook_ctx();
+        let req = hook_download_req_json(&hook_ctx.pem, &dst);
+        let updater = setup_updater_with_hook(&mut hook_ctx);
+        let mut job = 0u64;
+        assert_eq!(
+            vn_updater_download_and_verify_async(
+                updater,
+                req.as_ptr(),
+                u32_len(req.len()),
+                &raw mut job
+            ),
+            VN_OK
+        );
+        let fin = wait_for_download_finished(updater);
+        assert_eq!(fin["verified"], true);
+        assert_eq!(vn_updater_release_installer(updater, job), VN_OK);
+        assert_eq!(vn_updater_destroy(updater), VN_OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    unsafe extern "system" fn mock_e2e_hook_fetch(
+        ctx: *mut std::ffi::c_void,
+        req_json: *const u8,
+        req_len: u32,
+        out_resp: *mut VnOwnedBytes,
+    ) -> i32 {
+        // SAFETY: Caller passes valid `HookCtxData` pointer and UTF-8 `req_json` slice.
+        let state = unsafe { &*ctx.cast::<HookCtxData>() };
+        // SAFETY: `req_json` has `req_len` readable bytes.
+        let req_s = unsafe { std::slice::from_raw_parts(req_json, req_len as usize) };
+        let req_v: serde_json::Value = serde_json::from_slice(req_s).unwrap_or_default();
+        let url = req_v["url"].as_str().unwrap_or("");
+        let resp = build_mock_hook_response(url, state);
+        let boxed = resp.into_bytes().into_boxed_slice();
+        let len = u32_len(boxed.len());
+        let raw = Box::into_raw(boxed).cast::<u8>();
+        // SAFETY: `out_resp` is non-null output slot.
+        unsafe {
+            std::ptr::write(
+                out_resp,
+                VnOwnedBytes {
+                    ptr: raw,
+                    len,
+                    _reserved: 0,
+                },
+            );
+        }
+        VN_OK
+    }
+
+    fn build_mock_hook_response(url: &str, state: &HookCtxData) -> String {
+        if url.ends_with("/releases.atom") {
+            let atom = br#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>tag:github.com,2008:Repository/1/v99.1.0</id><updated>2026-10-31T00:00:00Z</updated><content>Notes</content></entry></feed>"#;
+            return json!({
+                "statusCode": 200,
+                "etag": "\"e99\"",
+                "bodyBase64": vnotch_core::settings::encode_base64(atom)
+            })
+            .to_string();
+        }
+        if url.ends_with("/V-Notch-Setup.exe.manifest.json") {
+            return json!({ "statusCode": 200, "bodyBase64": vnotch_core::settings::encode_base64(&state.manifest) }).to_string();
+        }
+        if url.ends_with("/V-Notch-Setup.exe.manifest.sig") {
+            return json!({ "statusCode": 200, "bodyBase64": vnotch_core::settings::encode_base64(&state.sig) }).to_string();
+        }
+        if url.ends_with("/V-Notch-Setup.exe") {
+            return json!({ "statusCode": 200, "bodyBase64": vnotch_core::settings::encode_base64(&state.installer) }).to_string();
+        }
+        json!({ "statusCode": 404 }).to_string()
+    }
+
+    unsafe extern "system" fn mock_e2e_hook_free(
+        _ctx: *mut std::ffi::c_void,
+        ptr: *mut u8,
+        len: u32,
+    ) -> i32 {
+        if !ptr.is_null() {
+            // SAFETY: Matches `Box<[u8]>` returned by `mock_e2e_hook_fetch`.
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    ptr,
+                    len as usize,
+                )));
+            }
+        }
+        VN_OK
+    }
+
+    #[test]
+    fn select_release_assets_and_hashes_match_abi_roundtrip() {
+        let payload = br#"{"assets":[{"name":"malware.exe","browser_download_url":"https://example.test/m.exe"},{"name":"V-Notch-Setup.exe","browser_download_url":"https://example.test/s"},{"name":"V-Notch-Setup-SelfContained.exe","browser_download_url":"https://example.test/sc"},{"name":"V-Notch-Setup-SelfContained.exe.sha256","browser_download_url":"https://example.test/sc.sha"}]}"#;
+        let mut out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_updater_select_release_assets_utf8(
+                payload.as_ptr(),
+                u32_len(payload.len()),
+                &raw mut out
+            ),
+            VN_OK
+        );
+        let parsed = from_owned_json(&mut out);
+        assert_eq!(
+            parsed["installer"]["name"],
+            "V-Notch-Setup-SelfContained.exe"
+        );
+        assert_eq!(
+            parsed["checksum"]["name"],
+            "V-Notch-Setup-SelfContained.exe.sha256"
+        );
+
+        let upper = "A".repeat(64);
+        let lower = "a".repeat(64);
+        let req = VnHashCompareRequest {
+            left_utf8: upper.as_ptr(),
+            right_utf8: lower.as_ptr(),
+            left_len: 64,
+            right_len: 64,
+        };
+        let mut matched = 0u8;
+        assert_eq!(
+            vn_updater_hashes_match_utf8(&raw const req, &raw mut matched),
+            VN_OK
+        );
+        assert_eq!(matched, 1);
+    }
+
+    fn create_hooked_test_updater(state: &mut HookCtxData) -> i64 {
+        let cfg = json!({ "currentVersion": "1.0.0" }).to_string();
+        let mut updater = 0i64;
+        assert_eq!(
+            vn_updater_create(0, cfg.as_ptr(), u32_len(cfg.len()), &raw mut updater),
+            VN_OK
+        );
+        let hook = VnUpdaterHttpHook {
+            fetch_fn: Some(mock_e2e_hook_fetch),
+            free_fn: Some(mock_e2e_hook_free),
+            ctx: std::ptr::from_mut(state).cast::<std::ffi::c_void>(),
+        };
+        assert_eq!(vn_updater_set_http_hook(updater, &raw const hook), VN_OK);
+        updater
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn updater_abi_https_probe_roundtrip() {
+        let mut state = HookCtxData {
+            manifest: Vec::new(),
+            sig: Vec::new(),
+            installer: b"MZ".to_vec(),
+            pem: String::new(),
+        };
+        let updater = create_hooked_test_updater(&mut state);
+        let probe_req = json!({
+            "url": "https://github.com/w0otdev/V-Notch/releases/download/v2.0.0/V-Notch-Setup.exe",
+            "requireReleaseOrigin": true,
+            "headers": [["Accept", "application/octet-stream"]]
+        })
+        .to_string();
+        let mut out_probe = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_updater_send_https_probe_utf8(
+                updater,
+                probe_req.as_ptr(),
+                u32_len(probe_req.len()),
+                &raw mut out_probe
+            ),
+            VN_OK
+        );
+        assert_eq!(from_owned_json(&mut out_probe)["statusCode"], 200);
+        assert_eq!(vn_updater_destroy(updater), VN_OK);
+    }
+
+    fn empty_hook_ctx(installer: &[u8]) -> HookCtxData {
+        HookCtxData {
+            manifest: Vec::new(),
+            sig: Vec::new(),
+            installer: installer.to_vec(),
+            pem: String::new(),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn updater_abi_raw_download_and_signature_hook() {
+        let dir = std::env::temp_dir().join(format!("vnotch-abi22-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join("raw.exe");
+        let mut state = empty_hook_ctx(b"MZ");
+        let updater = create_hooked_test_updater(&mut state);
+        let sig_hook = VnUpdaterSignatureHook {
+            verify_fn: Some(mock_sig_accept),
+            ctx: null_mut(),
+        };
+        assert_eq!(
+            vn_updater_set_signature_hook(updater, &raw const sig_hook),
+            VN_OK
+        );
+        let dl_req = json!({
+            "downloadUrl": "https://github.com/w0otdev/V-Notch/releases/download/v2.0.0/V-Notch-Setup.exe",
+            "destinationPath": dst.display().to_string()
+        })
+        .to_string();
+        let mut job = 0u64;
+        assert_eq!(
+            vn_updater_download_raw_async(
+                updater,
+                dl_req.as_ptr(),
+                u32_len(dl_req.len()),
+                &raw mut job
+            ),
+            VN_OK
+        );
+        assert_eq!(wait_for_download_finished(updater)["verified"], true);
+        assert_eq!(vn_updater_destroy(updater), VN_OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_releases_abi_rejects_null_out_job_id() {
+        assert_eq!(
+            vn_updater_get_all_releases_async(0, 1, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn updater_abi_get_all_releases_async_roundtrip() {
+        let mut state = empty_hook_ctx(b"");
+        let updater = create_hooked_test_updater(&mut state);
+        let mut job = 0u64;
+        assert_eq!(
+            vn_updater_get_all_releases_async(updater, 1, &raw mut job),
+            VN_OK
+        );
+        let evs = wait_and_poll_updater(updater);
+        assert_eq!(evs[0]["kind"], "checkCompleted");
+        assert_eq!(evs[0]["releases"][0]["Version"], "99.1.0");
+        assert_eq!(vn_updater_destroy(updater), VN_OK);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn perf_sample_snapshot_with_inputs_drives_real_ram_surge_alert() {
+        let mut perf = 0i64;
+        assert_eq!(vn_perf_monitor_create(0, &raw mut perf), VN_OK);
+        let mut inp = VnPerfSampleInputsPod {
+            fps: 60.0,
+            frame_time_ms: 16.6,
+            hz: 60,
+            process_private_bytes: 140_000_000,
+            process_working_set_bytes: 180_000_000,
+            mono_ms: 10_000,
+            ..VnPerfSampleInputsPod::default()
+        };
+        let mut snap = VnPerfSnapshotPod::default();
+        assert_eq!(
+            vn_perf_monitor_sample_snapshot_with_inputs(perf, &raw const inp, &raw mut snap),
+            VN_OK
+        );
+        inp.mono_ms = 12_000;
+        inp.process_private_bytes = 250_000_000;
+        inp.process_working_set_bytes = 300_000_000;
+        assert_eq!(
+            vn_perf_monitor_sample_snapshot_with_inputs(perf, &raw const inp, &raw mut snap),
+            VN_OK
+        );
+        assert!(snap.memory_surge_mb_per_sec > 50.0);
+        assert_eq!(snap.health_level, 1);
+        let mut logs_out = VnOwnedBytes::empty();
+        assert_eq!(vn_perf_monitor_get_logs(perf, 0, &raw mut logs_out), VN_OK);
+        assert!(logs_out.len > 0);
+        assert_eq!(vn_free_bytes(logs_out.ptr, logs_out.len), VN_OK);
+        assert_eq!(vn_perf_monitor_destroy(perf), VN_OK);
+    }
+
+    unsafe extern "system" fn mock_sig_accept(
+        _ctx: *mut std::ffi::c_void,
+        _path: *const u8,
+        _len: u32,
+    ) -> i32 {
+        1
     }
 }

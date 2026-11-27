@@ -80,6 +80,8 @@ pub struct PerfSnapshot {
     pub net_down_bytes_per_sec: f64,
     /// Network upload rate in bytes/sec.
     pub net_up_bytes_per_sec: f64,
+    /// Private commit memory surge rate in MiB/sec (`BOTTLENECK-RAM`).
+    pub memory_surge_mb_per_sec: f64,
     /// Overall health classification.
     pub health_level: PerfHealthLevel,
 }

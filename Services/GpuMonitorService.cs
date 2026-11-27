@@ -1,67 +1,29 @@
-using System;
-using System.Runtime.InteropServices;
-using System.Threading;
-using System.Threading.Tasks;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services;
 
-public sealed partial class GpuMonitorService : IDisposable, IAsyncDisposable
+public sealed class GpuMonitorService : IDisposable, IAsyncDisposable
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_gpu_monitor_find_best_adapter(
-        Span<char> outName,
-        int outNameCap,
-        out int outNameLen,
-        out ulong outDedicatedVram);
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSystemMetricsState
-    {
-        public ulong ProcessTime, IdleTime, KernelTime, UserTime;
-        public long Timestamp;
-        public double ProcessCpu, GlobalCpu;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSystemMetricsSnapshot
-    {
-        public double ProcessCpu, GlobalCpu;
-        public ulong WorkingSet, RamUsed, RamTotal;
-        public double RamPercent, ProcessGpu, GlobalGpu;
-    }
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_system_metrics_sample(ref VnSystemMetricsState state, out VnSystemMetricsSnapshot snapshot);
-    [LibraryImport(NativeDll)]
-    private static partial int vn_gpu_monitor_sample(out VnSystemMetricsSnapshot snapshot);
-    [LibraryImport(NativeDll)]
-    private static partial int vn_gpu_monitor_reset();
-
     private static readonly Lazy<GpuMonitorService> SharedInstance = new(() => new GpuMonitorService());
-    public static GpuMonitorService Instance => SharedInstance.Value;
-    internal static ValueTask DisposeSharedAsync() => SharedInstance.IsValueCreated ? SharedInstance.Value.DisposeAsync() : ValueTask.CompletedTask;
-    private volatile bool _disposed;
 
+    private readonly PerfMonitorSafeHandle _perfMonitor;
+    private readonly object _gpuInfoLock = new();
+    private readonly object _samplerLock = new();
     private string? _gpuName;
     private ulong _dedicatedVramBytes;
-    private bool _gpuInfoInitialized = false;
-    private readonly object _gpuInfoLock = new();
-    private readonly object _fastMetricsLock = new();
+    private bool _gpuInfoInitialized;
+    private int _consumerCount;
+    private volatile bool _isRunning;
+    private volatile bool _disposed;
 
-    private VnSystemMetricsState _metricsState;
+    public GpuMonitorService()
+    {
+        _perfMonitor = PerfMonitorSafeHandle.Create();
+        _perfMonitor.SetGpuSampling(false);
+    }
 
-    // Cached GPU Usage (Updated asynchronously by background worker)
-    private volatile float _cachedProcessGpu = 0;
-    private volatile float _cachedGlobalGpu = 0;
-
-    private Thread? _gpuSamplerThread;
-    private volatile bool _isRunning = false;
-    private int _consumerCount = 0;
-    private readonly AutoResetEvent _wakeSamplerEvent = new(false);
-    private readonly object _samplerLock = new();
+    public static GpuMonitorService Instance => SharedInstance.Value;
 
     public bool IsRunning => _isRunning;
 
@@ -76,9 +38,8 @@ public sealed partial class GpuMonitorService : IDisposable, IAsyncDisposable
         }
     }
 
-    public GpuMonitorService()
-    {
-    }
+    internal static ValueTask DisposeSharedAsync() =>
+        SharedInstance.IsValueCreated ? SharedInstance.Value.DisposeAsync() : ValueTask.CompletedTask;
 
     public void Start()
     {
@@ -89,17 +50,7 @@ public sealed partial class GpuMonitorService : IDisposable, IAsyncDisposable
             if (_consumerCount == 1 && !_isRunning)
             {
                 _isRunning = true;
-                if (_gpuSamplerThread == null)
-                {
-                    _gpuSamplerThread = new Thread(GpuSamplingWorker)
-                    {
-                        IsBackground = true,
-                        Name = "VNotch-GpuPerformanceWorker",
-                        Priority = ThreadPriority.Lowest
-                    };
-                    _gpuSamplerThread.Start();
-                }
-                _wakeSamplerEvent.Set();
+                _perfMonitor.SetGpuSampling(true);
             }
         }
     }
@@ -108,14 +59,20 @@ public sealed partial class GpuMonitorService : IDisposable, IAsyncDisposable
     {
         lock (_samplerLock)
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                return;
+            }
+
             if (_consumerCount > 0)
+            {
                 _consumerCount--;
+            }
 
             if (_consumerCount == 0 && _isRunning)
             {
                 _isRunning = false;
-                _wakeSamplerEvent.Set();
+                _perfMonitor.SetGpuSampling(false);
             }
         }
     }
@@ -126,29 +83,27 @@ public sealed partial class GpuMonitorService : IDisposable, IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_consumerCount == 0)
+            {
                 _consumerCount = 1;
+            }
 
             if (!_isRunning)
             {
                 _isRunning = true;
-                if (_gpuSamplerThread == null)
-                {
-                    _gpuSamplerThread = new Thread(GpuSamplingWorker)
-                    {
-                        IsBackground = true,
-                        Name = "VNotch-GpuPerformanceWorker",
-                        Priority = ThreadPriority.Lowest
-                    };
-                    _gpuSamplerThread.Start();
-                }
-                _wakeSamplerEvent.Set();
+                _perfMonitor.SetGpuSampling(true);
             }
         }
     }
 
     public (float ProcessGpuPercent, float GlobalGpuPercent) GetGpuUsage()
     {
-        return (_cachedProcessGpu, _cachedGlobalGpu);
+        if (!_isRunning || _disposed)
+        {
+            return (0f, 0f);
+        }
+
+        (double proc, double glob) = _perfMonitor.GetGpuUsage();
+        return ((float)proc, (float)glob);
     }
 
     public (string GpuName, ulong DedicatedVramBytes) GetGpuInfo()
@@ -165,19 +120,14 @@ public sealed partial class GpuMonitorService : IDisposable, IAsyncDisposable
                 return (_gpuName, _dedicatedVramBytes);
             }
 
-            Span<char> nameBuf = stackalloc char[128];
-            int rc = vn_gpu_monitor_find_best_adapter(nameBuf, nameBuf.Length, out int nameLen, out ulong vram);
-            if (rc == 0)
+            (string name, ulong vram) = PerfMonitorSafeHandle.FindBestGpuAdapter();
+            if (!string.IsNullOrEmpty(name))
             {
-                if (nameLen > 0)
-                {
-                    _gpuName = new string(nameBuf[..nameLen]);
-                    _dedicatedVramBytes = vram;
-                }
+                _gpuName = name;
+                _dedicatedVramBytes = vram;
             }
             else
             {
-                RuntimeLog.Log("GPU-MONITOR", $"Failed to query DXGI adapter: status {rc}");
                 _gpuName = "DirectX Display Adapter";
             }
 
@@ -186,83 +136,67 @@ public sealed partial class GpuMonitorService : IDisposable, IAsyncDisposable
         }
     }
 
-    public Task<PerformanceDebugSnapshot> GetMetricsAsync(double fps = 0, int hz = 0, double netDown = 0, double netUp = 0)
-    {
-        return Task.FromResult(SampleFastMetrics(fps, hz, netDown, netUp));
-    }
+    public Task<PerformanceDebugSnapshot> GetMetricsAsync(
+        double fps = 0,
+        int hz = 0,
+        double netDown = 0,
+        double netUp = 0) =>
+        Task.FromResult(SampleFastMetrics(fps, hz, netDown, netUp));
 
-    public PerformanceDebugSnapshot SampleFastMetrics(double fps = 0, int hz = 0, double netDown = 0, double netUp = 0)
+    public PerformanceDebugSnapshot SampleFastMetrics(
+        double fps = 0,
+        int hz = 0,
+        double netDown = 0,
+        double netUp = 0)
     {
-        VnSystemMetricsSnapshot metrics;
-        lock (_fastMetricsLock)
-            vn_system_metrics_sample(ref _metricsState, out metrics);
-
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var input = new PerfMonitorSafeHandle.VnPerfSampleInputPod
+        {
+            Fps = fps,
+            Hz = hz,
+            NetDownBytesPerSec = netDown,
+            NetUpBytesPerSec = netUp
+        };
+        PerfMonitorSafeHandle.VnPerfSnapshotPod metrics = _perfMonitor.SampleSnapshot(input);
         var (gpuName, vram) = GetGpuInfo();
-
         return new PerformanceDebugSnapshot
         {
             Fps = fps,
             RefreshRateHz = hz,
             GpuName = gpuName,
             DedicatedVramBytes = vram,
-            ProcessCpuPercent = metrics.ProcessCpu,
-            GlobalCpuPercent = metrics.GlobalCpu,
-            ProcessWorkingSetBytes = metrics.WorkingSet,
-            GlobalRamUsedBytes = metrics.RamUsed,
-            GlobalRamTotalBytes = metrics.RamTotal,
-            GlobalRamPercent = metrics.RamPercent,
-            ProcessGpuPercent = _cachedProcessGpu,
-            GlobalGpuPercent = _cachedGlobalGpu,
+            ProcessCpuPercent = metrics.ProcessCpuPercent,
+            GlobalCpuPercent = metrics.GlobalCpuPercent,
+            ProcessWorkingSetBytes = metrics.ProcessWorkingSetBytes,
+            GlobalRamUsedBytes = metrics.GlobalRamUsedBytes,
+            GlobalRamTotalBytes = metrics.GlobalRamTotalBytes,
+            GlobalRamPercent = metrics.GlobalRamPercent,
+            ProcessGpuPercent = _isRunning ? metrics.ProcessGpuPercent : 0.0,
+            GlobalGpuPercent = _isRunning ? metrics.GlobalGpuPercent : 0.0,
             NetDownBytesPerSec = netDown,
             NetUpBytesPerSec = netUp
         };
-    }
-
-    private void GpuSamplingWorker()
-    {
-        try
-        {
-            while (!_disposed)
-            {
-                if (!_isRunning)
-                {
-                    vn_gpu_monitor_reset();
-                    _cachedProcessGpu = _cachedGlobalGpu = 0;
-                    _wakeSamplerEvent.WaitOne();
-                    continue;
-                }
-                vn_gpu_monitor_sample(out var metrics);
-                _cachedProcessGpu = (float)metrics.ProcessGpu;
-                _cachedGlobalGpu = (float)metrics.GlobalGpu;
-                _wakeSamplerEvent.WaitOne(1000);
-            }
-        }
-        finally
-        {
-            vn_gpu_monitor_reset();
-            lock (_samplerLock) _wakeSamplerEvent.Dispose();
-        }
     }
 
     public void Dispose()
     {
         lock (_samplerLock)
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                return;
+            }
+
             _disposed = true;
             _isRunning = false;
             _consumerCount = 0;
-            _wakeSamplerEvent.Set();
-            // The worker owns the handle until its final WaitOne has returned.
-            if (_gpuSamplerThread == null) _wakeSamplerEvent.Dispose();
+            _perfMonitor.Dispose();
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         Dispose();
-        Thread? worker;
-        lock (_samplerLock) worker = _gpuSamplerThread;
-        if (worker != null) await Task.Run(() => worker.Join()).ConfigureAwait(false);
+        return ValueTask.CompletedTask;
     }
 }

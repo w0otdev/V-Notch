@@ -12,6 +12,7 @@ use vnotch_core::settings::DefaultUnicodeNormalizer;
 use vnotch_core::updater::encode_upper_hex;
 use windows_sys::Win32::Foundation::{
     CloseHandle, FILETIME, GetLastError, HANDLE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{
     LCMAP_LINGUISTIC_CASING, LCMAP_LOWERCASE, LCMapStringEx, LOCALE_NAME_INVARIANT,
@@ -298,9 +299,15 @@ impl CrossProcessLock for Win32CrossProcessLock {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            Err(VnCoreError::Failure(format!(
-                "WaitForSingleObject timed out or failed ({wait_rc})"
-            )))
+            if wait_rc == WAIT_TIMEOUT {
+                Err(VnCoreError::TimedOut(
+                    "timed out waiting for cross-process settings mutex",
+                ))
+            } else {
+                Err(VnCoreError::Failure(format!(
+                    "WaitForSingleObject failed ({wait_rc})"
+                )))
+            }
         }
     }
 }

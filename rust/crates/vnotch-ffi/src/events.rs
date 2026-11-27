@@ -3,10 +3,13 @@
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering, fence};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use vnotch_core::VnCoreError;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 /// Default custom Win32 wakeup message posted to the WPF message window.
@@ -22,8 +25,25 @@ pub struct EventQueue<E> {
     wake_pending: AtomicBool,
     target_hwnd: AtomicIsize,
     wake_msg: u32,
+    wake_event: AtomicIsize,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
     #[cfg(test)]
     wake_hook: Option<WakeHook>,
+}
+
+impl<E> Drop for EventQueue<E> {
+    fn drop(&mut self) {
+        let handle = self.wake_event.swap(0, Ordering::AcqRel);
+        if handle != 0 {
+            // SAFETY: `wake_event` was created via `CreateEventW` and is owned exclusively by this `EventQueue`.
+            // Signal before closing so any waiter wakes cleanly during teardown.
+            unsafe {
+                let _ = SetEvent(handle as HANDLE);
+                CloseHandle(handle as HANDLE);
+            }
+        }
+    }
 }
 
 impl<E> EventQueue<E> {
@@ -37,6 +57,9 @@ impl<E> EventQueue<E> {
             wake_pending: AtomicBool::new(false),
             target_hwnd: AtomicIsize::new(target_hwnd),
             wake_msg,
+            wake_event: AtomicIsize::new(0),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
             #[cfg(test)]
             wake_hook: None,
         }
@@ -52,6 +75,9 @@ impl<E> EventQueue<E> {
             wake_pending: AtomicBool::new(false),
             target_hwnd: AtomicIsize::new(target_hwnd),
             wake_msg,
+            wake_event: AtomicIsize::new(0),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
             wake_hook: Some(hook),
         }
     }
@@ -111,7 +137,89 @@ impl<E> EventQueue<E> {
         self.wake_pending.load(Ordering::Acquire)
     }
 
+    /// Blocks up to `timeout` until at least one event is queued (`true`) or timed out (`false`).
+    #[must_use]
+    pub fn wait_non_empty(&self, timeout: Duration) -> bool {
+        if !self.receiver.is_empty() {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .wake_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while self.receiver.is_empty() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return !self.receiver.is_empty();
+            };
+            let (next, res) = self
+                .wake_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+            if res.timed_out() {
+                return !self.receiver.is_empty();
+            }
+        }
+        true
+    }
+
+    /// Lazily creates and returns an auto-reset Win32 `HANDLE` signalled on event pushes.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Failure` if `CreateEventW` fails.
+    pub fn ensure_wake_handle(&self) -> Result<isize, VnCoreError> {
+        let existing = self.wake_event.load(Ordering::Acquire);
+        if existing != 0 {
+            return Ok(existing);
+        }
+        // SAFETY: Anonymous auto-reset non-signalled Win32 event; owned and closed on `Drop`.
+        let created = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as isize;
+        if created == 0 {
+            return Err(VnCoreError::Failure("CreateEventW failed".to_owned()));
+        }
+        let handle =
+            match self
+                .wake_event
+                .compare_exchange(0, created, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => created,
+                Err(winner) => {
+                    // SAFETY: Lost CAS race; close our redundant event handle immediately.
+                    unsafe {
+                        CloseHandle(created as HANDLE);
+                    }
+                    winner
+                }
+            };
+        if !self.receiver.is_empty() {
+            // SAFETY: `handle` is an active Win32 event owned by this `EventQueue`.
+            unsafe {
+                SetEvent(handle as HANDLE);
+            }
+        }
+        Ok(handle)
+    }
+
     fn notify_wake(&self) {
+        let guard = self
+            .wake_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.wake_cv.notify_all();
+        drop(guard);
+
+        let event_handle = self.wake_event.load(Ordering::Acquire);
+        if event_handle != 0 {
+            // SAFETY: `event_handle` is a valid Win32 event owned by this queue.
+            unsafe {
+                SetEvent(event_handle as HANDLE);
+            }
+        }
+
         let hwnd = self.target_hwnd.load(Ordering::Acquire);
         if hwnd == 0 {
             return;
@@ -265,5 +373,35 @@ mod tests {
         assert_eq!(drained, (0..total_items).collect::<Vec<_>>());
         assert!(!queue.is_wake_pending());
         assert!(wake_count.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn wait_non_empty_wakes_on_push() {
+        let queue = Arc::new(EventQueue::new(4, 0, WM_VNOTCH_WAKE));
+        assert!(!queue.wait_non_empty(Duration::ZERO));
+
+        let sender_q = Arc::clone(&queue);
+        let thread = std::thread::spawn(move || {
+            let _ = sender_q.push(42_u32);
+        });
+        assert!(queue.wait_non_empty(Duration::from_secs(2)));
+        assert!(thread.join().is_ok());
+        let mut out = Vec::new();
+        assert_eq!(queue.drain_into(&mut out, 4), 1);
+        assert_eq!(out, vec![42]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn wake_handle_signals_on_push() {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let queue = EventQueue::new(4, 0, WM_VNOTCH_WAKE);
+        let handle = queue.ensure_wake_handle().unwrap();
+        assert_ne!(handle, 0);
+        assert!(queue.push(7_u32).is_ok());
+        // SAFETY: `handle` is an active Win32 auto-reset event owned by `queue`.
+        let wait_rc = unsafe { WaitForSingleObject(handle as HANDLE, 1000) };
+        assert_eq!(wait_rc, 0);
     }
 }

@@ -162,7 +162,7 @@ public partial class SettingsWindow
         }
     }
 
-    private void ApplySearchResultDiff(ReadOnlySpan<VnSettingsSearchMatchResult> matches)
+    private void ApplySearchResultDiff(ReadOnlySpan<VNotch.Interop.SettingsStoreSafeHandle.VnSettingsSearchMatchResult> matches)
     {
         var desired = new HashSet<Border>();
         foreach (var match in matches)

@@ -96,7 +96,6 @@ internal sealed class MarkdownPanelOptions
     public FontWeight BodyFontWeight { get; init; } = FontWeights.Normal;
     public Thickness ParagraphMargin { get; init; } = new(0, 4, 0, 4);
     public bool SoftBreakAsSpace { get; init; }
-    public bool LinkImages { get; init; }
 
     public Brush BodyForeground { get; init; } = DefaultBodyBrush;
     public Brush HeadingForeground { get; init; } = DefaultHeadingBrush;
@@ -135,6 +134,7 @@ internal sealed class MarkdownPanelOptions
     public Brush LinkForeground { get; init; } = DefaultBulletBrush;
     public bool UnderlineLinks { get; init; }
     public bool HttpsOnlyLinks { get; init; }
+    public bool LinkImages { get; init; }
 
     private static SolidColorBrush Freeze(Color color)
     {
@@ -225,13 +225,7 @@ internal static partial class MarkdownWpfRenderer
         var opt = options ?? MarkdownPanelOptions.Default;
         try
         {
-            if (opt.LinkImages)
-            {
-                AppendMarkdigPanel(targetPanel, markdown, opt);
-                return;
-            }
-
-            List<MarkdownIrOp> ops = AiMarkdown.ParseIr(markdown, opt.HttpsOnlyLinks, opt.SoftBreakAsSpace);
+            List<MarkdownIrOp> ops = AiMarkdown.ParseIr(markdown, opt.HttpsOnlyLinks, opt.SoftBreakAsSpace, linkImages: opt.LinkImages);
             AppendIrBlocksToPanel(targetPanel, ops, opt);
         }
         catch (Exception ex) when (ex is not InvalidDataException)
@@ -275,15 +269,8 @@ internal static partial class MarkdownWpfRenderer
         int initialCount = target.Count;
         try
         {
-            if (opt.LinkImages)
-            {
-                PopulateMarkdigInlines(target, text, opt);
-            }
-            else
-            {
-                List<MarkdownIrOp> ops = AiMarkdown.ParseIr(text, opt.HttpsOnlyLinks, opt.SoftBreakAsSpace);
-                AppendIrDocumentInlines(target, ops, opt);
-            }
+            List<MarkdownIrOp> ops = AiMarkdown.ParseIr(text, opt.HttpsOnlyLinks, opt.SoftBreakAsSpace, linkImages: opt.LinkImages);
+            AppendIrDocumentInlines(target, ops, opt);
 
             if (target.Count == initialCount)
             {

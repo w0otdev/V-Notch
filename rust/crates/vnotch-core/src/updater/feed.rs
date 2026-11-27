@@ -430,14 +430,26 @@ pub fn html_to_markdown(html: &str) -> String {
     md.finish()
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum TablePhase {
+    Outside,
+    InTable,
+    InCell,
+}
+
 struct HtmlMdState {
     out: String,
     skip_depth: usize,
     in_pre: bool,
     in_code: bool,
+    blockquote_depth: usize,
     list_stack: Vec<Option<usize>>,
     link_href: Option<String>,
     link_text_start: Option<usize>,
+    table_phase: TablePhase,
+    cell_buf: String,
+    current_row: Vec<String>,
+    table_rows: Vec<Vec<String>>,
 }
 
 impl HtmlMdState {
@@ -447,9 +459,22 @@ impl HtmlMdState {
             skip_depth: 0,
             in_pre: false,
             in_code: false,
+            blockquote_depth: 0,
             list_stack: Vec::new(),
             link_href: None,
             link_text_start: None,
+            table_phase: TablePhase::Outside,
+            cell_buf: String::new(),
+            current_row: Vec::new(),
+            table_rows: Vec::new(),
+        }
+    }
+
+    fn target(&mut self) -> &mut String {
+        if self.table_phase == TablePhase::InCell {
+            &mut self.cell_buf
+        } else {
+            &mut self.out
         }
     }
 
@@ -480,14 +505,14 @@ impl HtmlMdState {
                 }
                 self.out.push(' ');
             }
-            "p" => self.ensure_blank_line(),
-            "br" => self.out.push('\n'),
+            "p" => self.handle_open_paragraph(),
+            "br" => self.target().push('\n'),
             "hr" => {
                 self.ensure_blank_line();
                 self.out.push_str("---\n\n");
             }
-            "strong" | "b" => self.out.push_str("**"),
-            "em" | "i" => self.out.push('*'),
+            "strong" | "b" => self.target().push_str("**"),
+            "em" | "i" => self.target().push('*'),
             "pre" => {
                 self.ensure_blank_line();
                 self.in_pre = true;
@@ -495,10 +520,24 @@ impl HtmlMdState {
             }
             "code" if !self.in_pre => {
                 self.in_code = true;
-                self.out.push('`');
+                self.target().push('`');
             }
             _ => self.handle_block_or_link_tag(name, e),
         }
+    }
+
+    fn handle_open_paragraph(&mut self) {
+        if self.table_phase != TablePhase::Outside {
+            return;
+        }
+        if self.blockquote_depth > 0 {
+            if !self.out.ends_with("> ") {
+                self.ensure_newline();
+                self.out.push_str("> ");
+            }
+            return;
+        }
+        self.ensure_blank_line();
     }
 
     fn handle_block_or_link_tag(&mut self, name: &str, e: &BytesStart<'_>) {
@@ -513,14 +552,34 @@ impl HtmlMdState {
             }
             "li" => self.push_list_item_prefix(),
             "blockquote" => {
-                self.ensure_newline();
+                self.ensure_blank_line();
+                self.blockquote_depth += 1;
                 self.out.push_str("> ");
             }
             "input" => self.handle_input_tag(e),
             "a" => {
                 self.link_href = attr_value(e, b"href");
-                self.link_text_start = Some(self.out.len());
-                self.out.push('[');
+                self.link_text_start = Some(self.target().len());
+                self.target().push('[');
+            }
+            "table" | "tr" | "th" | "td" => self.handle_open_table_tag(name),
+            _ => {}
+        }
+    }
+
+    fn handle_open_table_tag(&mut self, name: &str) {
+        match name {
+            "table" => {
+                self.ensure_blank_line();
+                self.table_phase = TablePhase::InTable;
+                self.table_rows.clear();
+            }
+            "tr" if self.table_phase != TablePhase::Outside => {
+                self.current_row.clear();
+            }
+            "th" | "td" if self.table_phase != TablePhase::Outside => {
+                self.table_phase = TablePhase::InCell;
+                self.cell_buf.clear();
             }
             _ => {}
         }
@@ -554,11 +613,14 @@ impl HtmlMdState {
         }
         let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
         match name.as_str() {
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "blockquote" => {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.ensure_blank_line(),
+            "p" => self.handle_close_paragraph(),
+            "blockquote" => {
+                self.blockquote_depth = self.blockquote_depth.saturating_sub(1);
                 self.ensure_blank_line();
             }
-            "strong" | "b" => self.out.push_str("**"),
-            "em" | "i" => self.out.push('*'),
+            "strong" | "b" => self.target().push_str("**"),
+            "em" | "i" => self.target().push('*'),
             "pre" => {
                 self.in_pre = false;
                 self.ensure_newline();
@@ -566,28 +628,105 @@ impl HtmlMdState {
             }
             "code" if self.in_code => {
                 self.in_code = false;
-                self.out.push('`');
+                self.target().push('`');
             }
             "ul" | "ol" => {
                 self.list_stack.pop();
                 self.ensure_blank_line();
             }
             "li" => self.ensure_newline(),
-            "a" if self.link_text_start.take().is_some() => {
-                let href = self.link_href.take().unwrap_or_default();
-                self.out.push_str("](");
-                self.out.push_str(&href);
-                self.out.push(')');
+            "a" => self.handle_close_link(),
+            "th" | "td" | "tr" | "table" => self.handle_close_table_tag(&name),
+            _ => {}
+        }
+    }
+
+    fn handle_close_link(&mut self) {
+        if self.link_text_start.take().is_some() {
+            let href = self.link_href.take().unwrap_or_default();
+            let target = self.target();
+            target.push_str("](");
+            target.push_str(&href);
+            target.push(')');
+        }
+    }
+
+    fn handle_close_paragraph(&mut self) {
+        if self.table_phase != TablePhase::Outside {
+            return;
+        }
+        if self.blockquote_depth > 0 {
+            self.ensure_newline();
+        } else {
+            self.ensure_blank_line();
+        }
+    }
+
+    fn handle_close_table_tag(&mut self, name: &str) {
+        if self.table_phase == TablePhase::Outside {
+            return;
+        }
+        match name {
+            "th" | "td" if self.table_phase == TablePhase::InCell => {
+                self.table_phase = TablePhase::InTable;
+                let cleaned = self.cell_buf.trim().replace('|', "\\|").replace('\n', " ");
+                self.current_row.push(cleaned);
+                self.cell_buf.clear();
+            }
+            "tr" if !self.current_row.is_empty() => {
+                let row = std::mem::take(&mut self.current_row);
+                self.table_rows.push(row);
+            }
+            "table" => {
+                self.flush_table();
+                self.table_phase = TablePhase::Outside;
             }
             _ => {}
         }
     }
 
-    fn push_text(&mut self, text: &str) {
-        if self.skip_depth > 0 {
+    fn flush_table(&mut self) {
+        let rows = std::mem::take(&mut self.table_rows);
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if cols == 0 {
             return;
         }
-        self.out.push_str(text);
+        self.ensure_blank_line();
+        let mut iter = rows.into_iter();
+        if let Some(header) = iter.next() {
+            write_table_row(&mut self.out, &header, cols);
+            write_table_separator(&mut self.out, cols);
+        }
+        for row in iter {
+            write_table_row(&mut self.out, &row, cols);
+        }
+        self.ensure_blank_line();
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if self.skip_depth > 0 || self.table_phase == TablePhase::InTable {
+            return;
+        }
+        if self.in_pre {
+            self.target().push_str(text);
+            return;
+        }
+        let target = self.target();
+        let mut prev_ws = target.is_empty()
+            || target.ends_with('\n')
+            || target.ends_with(' ')
+            || target.ends_with('[');
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    target.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                target.push(ch);
+                prev_ws = false;
+            }
+        }
     }
 
     fn ensure_newline(&mut self) {
@@ -612,20 +751,44 @@ impl HtmlMdState {
     }
 }
 
+fn write_table_row(out: &mut String, cells: &[String], cols: usize) {
+    out.push('|');
+    for idx in 0..cols {
+        out.push(' ');
+        if let Some(cell) = cells.get(idx) {
+            out.push_str(cell);
+        }
+        out.push_str(" |");
+    }
+    out.push('\n');
+}
+
+fn write_table_separator(out: &mut String, cols: usize) {
+    out.push('|');
+    for _ in 0..cols {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+}
+
 fn is_html_void_tag(name: &str) -> bool {
     matches!(name, "br" | "hr" | "img" | "input" | "meta" | "link")
 }
 
+enum HtmlAttrValue<'a> {
+    Valueless,
+    Value(&'a [u8]),
+}
+
 fn has_attr(e: &BytesStart<'_>, key: &[u8]) -> bool {
-    e.attributes()
-        .flatten()
-        .any(|a| a.key.as_ref().eq_ignore_ascii_case(key))
+    find_html_attr(e.attributes_raw(), key).is_some()
 }
 
 fn has_attr_value(e: &BytesStart<'_>, key: &[u8], val: &[u8]) -> bool {
-    e.attributes().flatten().any(|a| {
-        a.key.as_ref().eq_ignore_ascii_case(key) && a.value.as_ref().eq_ignore_ascii_case(val)
-    })
+    matches!(
+        find_html_attr(e.attributes_raw(), key),
+        Some(HtmlAttrValue::Value(v)) if v.eq_ignore_ascii_case(val)
+    )
 }
 
 fn has_class_token(e: &BytesStart<'_>, token: &str) -> bool {
@@ -641,6 +804,72 @@ fn attr_value(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
                 .ok()
                 .map(std::borrow::Cow::into_owned)
         })
+        .or_else(|| match find_html_attr(e.attributes_raw(), key) {
+            Some(HtmlAttrValue::Value(v)) => Some(String::from_utf8_lossy(v).into_owned()),
+            _ => None,
+        })
+}
+
+fn find_html_attr<'a>(mut raw: &'a [u8], key: &[u8]) -> Option<HtmlAttrValue<'a>> {
+    while let Some((name, val)) = next_html_attr(&mut raw) {
+        if name.eq_ignore_ascii_case(key) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn next_html_attr<'a>(bytes: &mut &'a [u8]) -> Option<(&'a [u8], HtmlAttrValue<'a>)> {
+    trim_attr_separators(bytes);
+    if bytes.is_empty() || bytes[0] == b'>' {
+        return None;
+    }
+    let name_end = bytes
+        .iter()
+        .position(|b| b.is_ascii_whitespace() || matches!(b, b'=' | b'/' | b'>'))
+        .unwrap_or(bytes.len());
+    let (name, rest) = bytes.split_at(name_end);
+    *bytes = trim_ascii_ws(rest);
+    if !bytes.starts_with(b"=") {
+        return Some((name, HtmlAttrValue::Valueless));
+    }
+    *bytes = trim_ascii_ws(&bytes[1..]);
+    Some((name, HtmlAttrValue::Value(take_html_attr_value(bytes))))
+}
+
+fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if !b.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
+fn trim_attr_separators(bytes: &mut &[u8]) {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if !(b.is_ascii_whitespace() || b == b'/') {
+            break;
+        }
+        *bytes = rest;
+    }
+}
+
+fn take_html_attr_value<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
+    if let Some((&q @ (b'"' | b'\''), rest)) = bytes.split_first() {
+        let end = rest.iter().position(|&b| b == q).unwrap_or(rest.len());
+        let val = &rest[..end];
+        *bytes = rest.get(end + 1..).unwrap_or(&[]);
+        return val;
+    }
+    let end = bytes
+        .iter()
+        .position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+        .unwrap_or(bytes.len());
+    let (val, rest) = bytes.split_at(end);
+    *bytes = rest;
+    val
 }
 
 const HTML_ENTITIES: &[(&str, &str)] = &[
@@ -750,6 +979,26 @@ mod tests {
             md.contains("V\u{2011}Notch — fast – clean ‘a’ “b”… © 2026 → • &unknownent;"),
             "got: {md}"
         );
+    }
+
+    #[test]
+    fn html_to_markdown_parses_valueless_html5_checkbox_attributes() {
+        let html = r#"
+          <h2>Stable Release</h2>
+          <p>Open <strong>Settings</strong> &amp; choose <code>Translate</code>.</p>
+          <ol><li>Read <a href="https://example.com/notes">release notes</a></li></ol>
+          <ul><li><input type="checkbox" disabled checked>Ready</li><li><input type="checkbox" disabled>Pending</li><li><input checked type="checkbox">Done</li></ul>
+          <blockquote><p>Keep this setting.</p></blockquote>
+          <pre><code>example()</code></pre>
+          <table><thead><tr><th>Version</th></tr></thead><tbody><tr><td>2.4</td></tr></tbody></table>
+        "#;
+        let md = html_to_markdown(html);
+        assert!(md.contains("[x] Ready"), "got: {md}");
+        assert!(md.contains("[ ] Pending"), "got: {md}");
+        assert!(md.contains("[x] Done"), "got: {md}");
+        assert!(md.contains("\n\n> Keep this setting.\n\n"), "got: {md}");
+        assert!(md.contains("```\nexample()\n```"), "got: {md}");
+        assert!(md.contains("| Version |\n| --- |\n| 2.4 |"), "got: {md}");
     }
 
     fn miri_config() -> ProptestConfig {

@@ -1,83 +1,27 @@
-using System;
 using System.Buffers;
-using System.Collections.Generic;
-using System.IO;
-using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 using System.Windows.Input;
-using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
-using System.Windows.Media.Effects;
 using System.Windows.Threading;
-using VNotch.Controllers;
 using VNotch.Controls;
 using VNotch.Interop;
-using VNotch.Models;
-using VNotch.Modules;
-using VNotch.Presenters;
 using VNotch.Services;
-using static VNotch.Services.VNotchNative;
 
 namespace VNotch;
 
 public partial class SettingsWindow
 {
-    #region Search
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSettingsSearchRowSpan
-    {
-        public int TitleOffset;
-        public int TitleLen;
-        public int ContentOffset;
-        public int ContentLen;
-        public int CombinedOffset;
-        public int CombinedLen;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSettingsSearchMatchResult
-    {
-        public int RowIndex;
-        public int Score;
-    }
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_settings_search_normalize_row(
-        ReadOnlySpan<char> titlePtr,
-        int titleLen,
-        ReadOnlySpan<char> contentPtr,
-        int contentLen,
-        ReadOnlySpan<char> sectionPtr,
-        int sectionLen,
-        Span<char> outArenaBuf,
-        int arenaCap,
-        out VnSettingsSearchRowSpan outSpan,
-        out int outArenaLen);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_settings_search_evaluate_batch(
-        ReadOnlySpan<char> arenaPtr,
-        int arenaLen,
-        ReadOnlySpan<VnSettingsSearchRowSpan> rowsPtr,
-        int rowCount,
-        ReadOnlySpan<char> queryPtr,
-        int queryLen,
-        Span<VnSettingsSearchMatchResult> outResults,
-        int resultsCap,
-        out int outMatchCount);
-
     private UiScheduledTimer? _searchDebounce;
     internal bool IsSearchMode => _isSearchMode;
     private bool _isSearchMode;
     private readonly List<SearchRowEntry> _searchRows = new();
     private SearchRowEntry[][] _rowsByParent = [];
-    private char[] _searchArena = new char[16384];
+    private byte[] _searchArenaUtf8 = new byte[32768];
     private int _searchArenaLen;
-    private VnSettingsSearchRowSpan[] _searchRowSpans = new VnSettingsSearchRowSpan[128];
+    private SettingsStoreSafeHandle.VnSettingsSearchRowSpan[] _searchRowSpans =
+        new SettingsStoreSafeHandle.VnSettingsSearchRowSpan[128];
 
 
     private void SettingsSearchSurface_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -159,24 +103,34 @@ public partial class SettingsWindow
         bool enteredSearchMode = EnterSearchMode();
 
         int rowCount = _searchRows.Count;
-        Span<VnSettingsSearchMatchResult> matchResults = rowCount <= 128
-            ? stackalloc VnSettingsSearchMatchResult[128]
-            : new VnSettingsSearchMatchResult[rowCount];
+        Span<SettingsStoreSafeHandle.VnSettingsSearchMatchResult> matchResults = rowCount <= 128
+            ? stackalloc SettingsStoreSafeHandle.VnSettingsSearchMatchResult[128]
+            : new SettingsStoreSafeHandle.VnSettingsSearchMatchResult[rowCount];
 
         int matchCount = 0;
         if (rowCount > 0)
         {
-            ReadOnlySpan<char> querySpan = query.AsSpan();
-            vn_settings_search_evaluate_batch(
-                _searchArena.AsSpan(0, _searchArenaLen),
-                _searchArenaLen,
-                _searchRowSpans.AsSpan(0, rowCount),
-                rowCount,
-                querySpan,
-                querySpan.Length,
-                matchResults,
-                matchResults.Length,
-                out matchCount);
+            int maxQueryBytes = Encoding.UTF8.GetMaxByteCount(query.Length);
+            byte[]? rentedQuery = maxQueryBytes > 512 ? ArrayPool<byte>.Shared.Rent(maxQueryBytes) : null;
+            Span<byte> queryUtf8 = rentedQuery is null ? stackalloc byte[512] : rentedQuery;
+            try
+            {
+                int queryLen = Encoding.UTF8.GetBytes(query, queryUtf8);
+                SettingsSearchNative.EvalBatch(
+                    _searchArenaUtf8.AsSpan(0, _searchArenaLen),
+                    _searchRowSpans.AsSpan(0, rowCount),
+                    queryUtf8[..queryLen],
+                    matchResults,
+                    out matchCount);
+                matchCount = Math.Min(matchCount, matchResults.Length);
+            }
+            finally
+            {
+                if (rentedQuery != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedQuery);
+                }
+            }
         }
 
         ApplySearchResultDiff(matchResults[..matchCount]);
@@ -413,43 +367,40 @@ public partial class SettingsWindow
         int rowCount = _searchRows.Count;
         if (_searchRowSpans.Length < rowCount)
         {
-            _searchRowSpans = new VnSettingsSearchRowSpan[rowCount];
+            _searchRowSpans = new SettingsStoreSafeHandle.VnSettingsSearchRowSpan[rowCount];
         }
 
-        int totalChars = 0;
+        int maxBytes = 0;
         for (int i = 0; i < rowCount; i++)
         {
             var r = _searchRows[i];
-            totalChars += r.NormalizedTitleText.Length + r.NormalizedSearchText.Length + r.NormalizedCombinedText.Length;
+            maxBytes += Encoding.UTF8.GetMaxByteCount(
+                r.NormalizedTitleText.Length + r.NormalizedSearchText.Length + r.NormalizedCombinedText.Length);
         }
 
-        if (_searchArena.Length < totalChars)
+        if (_searchArenaUtf8.Length < maxBytes)
         {
-            _searchArena = new char[Math.Max(totalChars, _searchArena.Length * 2)];
+            _searchArenaUtf8 = new byte[Math.Max(maxBytes, _searchArenaUtf8.Length * 2)];
         }
 
         int cursor = 0;
-        Span<char> arenaSpan = _searchArena.AsSpan();
+        Span<byte> arenaSpan = _searchArenaUtf8.AsSpan();
         for (int i = 0; i < rowCount; i++)
         {
             var r = _searchRows[i];
-            int tLen = r.NormalizedTitleText.Length;
-            int cLen = r.NormalizedSearchText.Length;
-            int combLen = r.NormalizedCombinedText.Length;
-
-            r.NormalizedTitleText.AsSpan().CopyTo(arenaSpan.Slice(cursor, tLen));
             int tOff = cursor;
+            int tLen = Encoding.UTF8.GetBytes(r.NormalizedTitleText, arenaSpan[cursor..]);
             cursor += tLen;
 
-            r.NormalizedSearchText.AsSpan().CopyTo(arenaSpan.Slice(cursor, cLen));
             int cOff = cursor;
+            int cLen = Encoding.UTF8.GetBytes(r.NormalizedSearchText, arenaSpan[cursor..]);
             cursor += cLen;
 
-            r.NormalizedCombinedText.AsSpan().CopyTo(arenaSpan.Slice(cursor, combLen));
             int combOff = cursor;
+            int combLen = Encoding.UTF8.GetBytes(r.NormalizedCombinedText, arenaSpan[cursor..]);
             cursor += combLen;
 
-            _searchRowSpans[i] = new VnSettingsSearchRowSpan
+            _searchRowSpans[i] = new SettingsStoreSafeHandle.VnSettingsSearchRowSpan
             {
                 TitleOffset = tOff,
                 TitleLen = tLen,
@@ -459,6 +410,7 @@ public partial class SettingsWindow
                 CombinedLen = combLen
             };
         }
+
         _searchArenaLen = cursor;
     }
 
@@ -618,62 +570,24 @@ public partial class SettingsWindow
 
         public void UpdateSearchText(string titleText, string searchText, string sectionText)
         {
-            ReadOnlySpan<char> tSpan = (titleText ?? string.Empty).AsSpan();
-            ReadOnlySpan<char> cSpan = (searchText ?? string.Empty).AsSpan();
-            ReadOnlySpan<char> sSpan = (sectionText ?? string.Empty).AsSpan();
+            string normTitle = SettingsSearchMatcher.Normalize(titleText);
+            string normContent = SettingsSearchMatcher.Normalize(searchText);
+            string normSection = SettingsSearchMatcher.Normalize(sectionText);
+            string normCombined = string.IsNullOrEmpty(normSection)
+                ? normContent
+                : string.IsNullOrEmpty(normContent)
+                    ? normSection
+                    : $"{normSection} {normContent}";
 
-            Span<char> stackBuf = stackalloc char[2048];
-            char[]? rented = null;
-            Span<char> arenaBuf = stackBuf;
-
-            int rc = vn_settings_search_normalize_row(
-                tSpan, tSpan.Length,
-                cSpan, cSpan.Length,
-                sSpan, sSpan.Length,
-                arenaBuf, arenaBuf.Length,
-                out var span,
-                out int arenaLen);
-
-            if (rc == -2 && arenaLen > arenaBuf.Length)
-            {
-                rented = ArrayPool<char>.Shared.Rent(arenaLen);
-                arenaBuf = rented.AsSpan(0, arenaLen);
-                rc = vn_settings_search_normalize_row(
-                    tSpan, tSpan.Length,
-                    cSpan, cSpan.Length,
-                    sSpan, sSpan.Length,
-                    arenaBuf, arenaBuf.Length,
-                    out span,
-                    out arenaLen);
-            }
-
-            try
-            {
-                if (rc == 0)
-                {
-                    NormalizedTitleText = ReuseOrAllocate(NormalizedTitleText, arenaBuf, span.TitleOffset, span.TitleLen);
-                    NormalizedSearchText = ReuseOrAllocate(NormalizedSearchText, arenaBuf, span.ContentOffset, span.ContentLen);
-                    NormalizedCombinedText = ReuseOrAllocate(NormalizedCombinedText, arenaBuf, span.CombinedOffset, span.CombinedLen);
-                    int sectionLen = Math.Max(0, span.CombinedLen - span.ContentLen - 1);
-                    NormalizedSectionText = ReuseOrAllocate(NormalizedSectionText, arenaBuf, span.CombinedOffset, sectionLen);
-                }
-            }
-            finally
-            {
-                if (rented != null)
-                {
-                    ArrayPool<char>.Shared.Return(rented);
-                }
-            }
+            NormalizedTitleText = ReuseIfEqual(NormalizedTitleText, normTitle);
+            NormalizedSearchText = ReuseIfEqual(NormalizedSearchText, normContent);
+            NormalizedSectionText = ReuseIfEqual(NormalizedSectionText, normSection);
+            NormalizedCombinedText = ReuseIfEqual(NormalizedCombinedText, normCombined);
         }
 
         // Repeated queries keep the same strings so unchanged rows stay stable.
-        private static string ReuseOrAllocate(string? existing, ReadOnlySpan<char> arena, int offset, int length)
-        {
-            if (length <= 0) return string.Empty;
-            var text = arena.Slice(offset, length);
-            return existing != null && text.SequenceEqual(existing.AsSpan()) ? existing : new string(text);
-        }
+        private static string ReuseIfEqual(string? existing, string next) =>
+            string.Equals(existing, next, StringComparison.Ordinal) ? existing! : next;
     }
 
     private static readonly SolidColorBrush _whiteBrush = VNotch.Services.UiPalette.PrimaryBrush;
@@ -698,6 +612,4 @@ public partial class SettingsWindow
         }
         SyncNavIndicators(animate: true);
     }
-
-    #endregion
 }

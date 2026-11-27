@@ -11,6 +11,7 @@ namespace VNotch.Controls;
 internal static partial class AiMarkdown
 {
     private const uint StreamCloseSpansFlag = 4;
+    private const uint LinkImagesFlag = 8;
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     internal struct VnMarkdownWordSlice
@@ -82,7 +83,8 @@ internal static partial class AiMarkdown
         string markdown,
         bool httpsOnlyLinks = false,
         bool softBreakAsSpace = false,
-        bool streamCloseSpans = false)
+        bool streamCloseSpans = false,
+        bool linkImages = false)
     {
         if (string.IsNullOrEmpty(markdown))
         {
@@ -91,7 +93,8 @@ internal static partial class AiMarkdown
 
         uint flags = (httpsOnlyLinks ? 1u : 0u) |
                      (softBreakAsSpace ? 2u : 0u) |
-                     (streamCloseSpans ? StreamCloseSpansFlag : 0u);
+                     (streamCloseSpans ? StreamCloseSpansFlag : 0u) |
+                     (linkImages ? LinkImagesFlag : 0u);
         int maxBytes = Encoding.UTF8.GetMaxByteCount(markdown.Length);
         byte[]? rented = maxBytes > 2048 ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
         Span<byte> utf8 = rented is null ? stackalloc byte[2048] : rented;

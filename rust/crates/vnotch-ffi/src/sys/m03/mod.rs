@@ -10,7 +10,9 @@ pub use perf::{
     sample_global_memory, sample_system_metrics, sample_thread_and_handle_counts,
 };
 pub use updater::{
-    DownloadVerifyRequest, UpdateCheckRequest, UpdaterEvent, UpdaterHost, UpdaterHostConfig,
+    CachedCheckSnapshot, DownloadRawRequest, DownloadVerifyRequest, HttpTestHook,
+    HttpsProbeRequest, HttpsProbeResponse, SignatureTestHook, UpdateCheckRequest, UpdaterEvent,
+    UpdaterHost, UpdaterHostConfig, build_changelog_page_url,
 };
 pub use win32::{
     Win32AuthenticodeVerifier, Win32Clock, Win32CrossProcessLock, Win32FileReplacer,
