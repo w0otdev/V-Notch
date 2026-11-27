@@ -9,12 +9,13 @@
 use std::fs;
 use std::hint::black_box;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use vnotch_core::i18n::LocaleService;
 use vnotch_core::log::capture_policy::DiagnosticLogCapturePolicy;
 use vnotch_core::log::runtime_log::{LogLevel, RuntimeLogEngine};
-use vnotch_core::security::integrity::compute_reader_sha256_hex;
+use vnotch_core::security::integrity::compute_bufread_sha256_hex;
 use vnotch_core::security::scrubber::{scrub, scrub_into};
 use vnotch_rust::exports::m02::vn_sensitive_data_scrub;
 
@@ -147,6 +148,30 @@ fn bench_runtime_log_enqueue_10k(c: &mut Criterion) {
     let _ = fs::remove_dir_all(&bench_dir);
 }
 
+fn bench_log_cas_8_threads(c: &mut Criterion, policy: &DiagnosticLogCapturePolicy) {
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for tid in 0..7i64 {
+            let stop_ref = &stop;
+            scope.spawn(move || {
+                let mut t = 10_000 + tid;
+                while !stop_ref.load(Ordering::Relaxed) {
+                    t = t.wrapping_add(1_000);
+                    black_box(policy.try_capture(t));
+                }
+            });
+        }
+        let mut tick = 10_000i64;
+        c.bench_function("m02_log_try_capture_cas_8_threads", |b| {
+            b.iter(|| {
+                tick = tick.wrapping_add(1_000);
+                black_box(policy.try_capture(black_box(tick)));
+            });
+        });
+        stop.store(true, Ordering::Release);
+    });
+}
+
 fn bench_i18n_and_log(c: &mut Criterion) {
     let policy = DiagnosticLogCapturePolicy::new();
     let mut tick = 10_000i64;
@@ -156,6 +181,7 @@ fn bench_i18n_and_log(c: &mut Criterion) {
             black_box(policy.try_capture(black_box(tick)));
         });
     });
+    bench_log_cas_8_threads(c, &policy);
 
     let locales = LocaleService::new(&[]);
     let _ = locales.set_language("vi");
@@ -171,7 +197,7 @@ fn bench_i18n_and_log(c: &mut Criterion) {
     sha.throughput(Throughput::Bytes(payload_64mib.len() as u64));
     sha.bench_function("sha256_64mib_stream", |b| {
         b.iter(|| {
-            black_box(compute_reader_sha256_hex(Cursor::new(black_box(
+            black_box(compute_bufread_sha256_hex(Cursor::new(black_box(
                 &payload_64mib,
             ))))
         });

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, BufReader, ErrorKind, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::error::VnCoreError;
 
 const SHA256_BUFFER_LEN: usize = 64 * 1024;
+const FILE_READER_CAP: usize = 256 * 1024;
 
 /// Parsed URI components matching the ABI 2.1 `AppIntegrityService` validation contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +191,7 @@ pub fn check_download_origin(file_path: &Path) -> (bool, Option<String>) {
     }
 }
 
-/// Computes the lowercase hex SHA-256 digest of a file using a 64 KiB streaming buffer.
+/// Computes the lowercase hex SHA-256 digest of a file using a 256 KiB streaming buffer.
 ///
 /// # Errors
 /// Returns `VnCoreError::InvalidArg` if `path` is empty, or `VnCoreError::Failure` on I/O failure.
@@ -199,30 +200,43 @@ pub fn compute_file_sha256_hex(path: &Path) -> Result<String, VnCoreError> {
         return Err(VnCoreError::InvalidArg("file path cannot be empty"));
     }
     let file = File::open(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-    compute_reader_sha256_hex(BufReader::with_capacity(SHA256_BUFFER_LEN, file))
+    compute_bufread_sha256_hex(BufReader::with_capacity(FILE_READER_CAP, file))
         .map_err(|e| VnCoreError::Failure(e.to_string()))
+}
+
+/// Computes the lowercase hex SHA-256 digest from any `BufRead` source without extra copies.
+///
+/// # Errors
+/// Propagates underlying `std::io::Error` from `reader`.
+pub fn compute_bufread_sha256_hex<R: BufRead>(mut reader: R) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let len = chunk.len();
+        hasher.update(chunk);
+        reader.consume(len);
+    }
+    Ok(finalize_sha256_hex(hasher))
 }
 
 /// Computes the lowercase hex SHA-256 digest from any `Read` source.
 ///
 /// # Errors
 /// Propagates underlying `std::io::Error` from `reader`.
-pub fn compute_reader_sha256_hex<R: Read>(mut reader: R) -> io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; SHA256_BUFFER_LEN];
-    loop {
-        let read = reader.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
+pub fn compute_reader_sha256_hex<R: Read>(reader: R) -> io::Result<String> {
+    compute_bufread_sha256_hex(BufReader::with_capacity(SHA256_BUFFER_LEN, reader))
+}
+
+fn finalize_sha256_hex(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for byte in digest {
         let _ = write!(hex, "{byte:02x}");
     }
-    Ok(hex)
+    hex
 }
 
 #[inline]

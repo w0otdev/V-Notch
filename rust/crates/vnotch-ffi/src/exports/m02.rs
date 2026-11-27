@@ -995,29 +995,12 @@ pub extern "system" fn vn_sensitive_data_scrub(
     })
 }
 
-fn scrub_u16_into_buf(u16_in: &[u16], dst: Option<&mut [u16]>) -> (bool, usize) {
-    let mut sink = U16ScrubSink {
-        full_in: u16_in,
-        dst,
-        changed: false,
-        required: 0,
-    };
-    if u16_in.len() < 262_144 || !try_scrub_u16_sparse(&mut sink) {
-        sink.changed = false;
-        sink.required = 0;
-        let utf8 = decode_u16_fast(u16_in);
-        sink.changed = scrub_chunks(&utf8, |chunk| {
-            sink.required = write_utf16_chunk(chunk, sink.dst.as_deref_mut(), sink.required);
-        });
-    }
-    (sink.changed, sink.required)
-}
-
 struct U16ScrubSink<'a> {
     full_in: &'a [u16],
     dst: Option<&'a mut [u16]>,
     changed: bool,
     required: usize,
+    scratch: Vec<u8>,
 }
 
 impl U16ScrubSink<'_> {
@@ -1032,62 +1015,153 @@ impl U16ScrubSink<'_> {
         self.required += end - start;
     }
 
-    fn scrub_line(&mut self, pos: usize, line_end: usize) -> bool {
-        let line_u16 = &self.full_in[pos..line_end];
-        let line_utf8 = decode_u16_fast(line_u16);
-        let mut ended_clean_nl = false;
-        let line_changed = scrub_chunks(&line_utf8, |chunk| {
+    fn scrub_ascii_window(&mut self, pos: usize, win_end: usize, expect_trailing_ws: bool) -> bool {
+        let win_u16 = &self.full_in[pos..win_end];
+        self.scratch.resize(win_u16.len(), 0);
+        if !pack_u16_ascii_slice(win_u16, &mut self.scratch) {
+            return false;
+        }
+        // SAFETY: `pack_u16_ascii_slice` verified every byte is `< 0x80` (valid UTF-8).
+        let Ok(win_utf8) = std::str::from_utf8(&self.scratch) else {
+            return false;
+        };
+        let mut last_ended_ws = false;
+        let win_changed = scrub_chunks(win_utf8, |chunk| {
             if !self.changed {
                 self.changed = true;
                 if pos > 0 {
                     copy_u16_raw(&self.full_in[..pos], self.dst.as_deref_mut(), 0);
                 }
             }
-            ended_clean_nl = chunk.ends_with('\n');
+            last_ended_ws = chunk
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_whitespace());
             self.required = write_utf16_chunk(chunk, self.dst.as_deref_mut(), self.required);
         });
-        if !line_changed {
-            self.copy_unmodified_span(pos, line_end);
+        if !win_changed {
+            self.copy_unmodified_span(pos, win_end);
             return true;
         }
-        ended_clean_nl
+        !expect_trailing_ws || last_ended_ws
     }
 }
 
-fn try_scrub_u16_sparse(sink: &mut U16ScrubSink<'_>) -> bool {
+fn scrub_u16_into_buf(u16_in: &[u16], dst: Option<&mut [u16]>) -> (bool, usize) {
+    let mut sink = U16ScrubSink {
+        full_in: u16_in,
+        dst,
+        changed: false,
+        required: 0,
+        scratch: Vec::new(),
+    };
+    if u16_in.len() < 262_144 || !try_scrub_u16_windowed(&mut sink) {
+        sink.changed = false;
+        sink.required = 0;
+        let utf8 = decode_u16_fast(u16_in);
+        sink.changed = scrub_chunks(&utf8, |chunk| {
+            sink.required = write_utf16_chunk(chunk, sink.dst.as_deref_mut(), sink.required);
+        });
+    }
+    (sink.changed, sink.required)
+}
+
+#[inline]
+const fn is_u16_ascii_ws(c: u16) -> bool {
+    matches!(c, 0x20 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D)
+}
+
+#[inline]
+const fn is_u16_key_or_quote(c: u16) -> bool {
+    matches!(
+        c,
+        0x41..=0x5A | 0x61..=0x7A | 0x30..=0x39 | 0x5F | 0x2D | 0x2E | 0x22 | 0x27
+    )
+}
+
+fn is_safe_split_boundary(u16_in: &[u16], pos: usize, split: usize) -> bool {
+    if split <= pos || split >= u16_in.len() {
+        return false;
+    }
+    let next_non_ws = u16_in[split..]
+        .iter()
+        .copied()
+        .find(|&c| !is_u16_ascii_ws(c));
+    if matches!(next_non_ws, Some(0x3D | 0x3A)) {
+        return false;
+    }
+    let prev_non_ws = u16_in[pos..split]
+        .iter()
+        .rev()
+        .copied()
+        .find(|&c| !is_u16_ascii_ws(c));
+    !prev_non_ws.is_some_and(is_u16_key_or_quote)
+}
+
+fn find_safe_window_split(u16_in: &[u16], pos: usize, win_limit: usize) -> Option<usize> {
+    let mut idx = win_limit;
+    while idx > pos + 64 {
+        idx -= 1;
+        if is_u16_ascii_ws(u16_in[idx]) && is_safe_split_boundary(u16_in, pos, idx + 1) {
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
+fn try_scrub_u16_windowed(sink: &mut U16ScrubSink<'_>) -> bool {
+    const WINDOW: usize = 65_536;
+    const SPARSE_PROBE: usize = 4096;
     let u16_in = sink.full_in;
+    sink.scratch = Vec::with_capacity(WINDOW);
     let mut pos = 0usize;
     while pos < u16_in.len() {
-        if let Some(rel_nl) = u16_in[pos..]
-            .iter()
-            .take(4096)
-            .position(|&c| c == u16::from(b'\n'))
+        let probe_end = (pos + SPARSE_PROBE).min(u16_in.len());
+        if u16_in.len() - pos >= SPARSE_PROBE
+            && find_u16_trigger_or_nonascii(&u16_in[pos..probe_end]).is_none()
+            && let Some(next_pos) = try_skip_u16_sparse_gap(sink, pos)
         {
-            let line_end = pos + rel_nl + 1;
-            if !sink.scrub_line(pos, line_end) {
-                return false;
-            }
-            pos = line_end;
+            pos = next_pos;
             continue;
         }
-        let Some(rel_trig) = find_u16_trigger_or_nonascii(&u16_in[pos..]) else {
-            sink.copy_unmodified_span(pos, u16_in.len());
-            return true;
+        let win_limit = (pos + WINDOW).min(u16_in.len());
+        if win_limit == u16_in.len() {
+            return sink.scrub_ascii_window(pos, win_limit, false);
+        }
+        let Some(split) = find_safe_window_split(u16_in, pos, win_limit) else {
+            return false;
         };
-        if rel_trig < 4096 {
+        if !sink.scrub_ascii_window(pos, split, true) {
             return false;
         }
-        let Some(rel_nl) = u16_in[pos..pos + rel_trig]
-            .iter()
-            .rposition(|&c| c == u16::from(b'\n'))
-        else {
-            return false;
-        };
-        let safe_end = pos + rel_nl + 1;
-        sink.copy_unmodified_span(pos, safe_end);
-        pos = safe_end;
+        pos = split;
     }
     true
+}
+
+fn try_skip_u16_sparse_gap(sink: &mut U16ScrubSink<'_>, pos: usize) -> Option<usize> {
+    let u16_in = sink.full_in;
+    let Some(rel_trig) = find_u16_trigger_or_nonascii(&u16_in[pos..]) else {
+        sink.copy_unmodified_span(pos, u16_in.len());
+        return Some(u16_in.len());
+    };
+    if rel_trig < 4096 {
+        return None;
+    }
+    let trig_pos = pos + rel_trig;
+    let mut scan = trig_pos;
+    while scan > pos {
+        let rel_nl = u16_in[pos..scan]
+            .iter()
+            .rposition(|&c| c == u16::from(b'\n'))?;
+        let candidate = pos + rel_nl + 1;
+        if is_safe_split_boundary(u16_in, pos, candidate) {
+            sink.copy_unmodified_span(pos, candidate);
+            return Some(candidate);
+        }
+        scan = pos + rel_nl;
+    }
+    None
 }
 
 fn copy_u16_raw(src: &[u16], dst: Option<&mut [u16]>, start: usize) {
@@ -1250,25 +1324,18 @@ unsafe fn copy_ascii_to_utf16_avx2(src: &[u8], dst: &mut [u16]) {
     }
 }
 
-fn decode_u16_fast(u16_in: &[u16]) -> String {
-    let mut ascii = vec![0u8; u16_in.len()];
+fn pack_u16_ascii_slice(u16_in: &[u16], out: &mut [u8]) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if u16_in.len() >= 32 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is verified at runtime and `ascii.len() == u16_in.len()`.
-        let all_ascii = unsafe { pack_u16_ascii_avx2(u16_in, &mut ascii) };
-        if all_ascii {
-            // SAFETY: `pack_u16_ascii_avx2` verified all elements are `< 0x80`.
-            return String::from_utf8(ascii).unwrap_or_default();
-        }
-        drop(ascii);
-        return String::from_utf16_lossy(u16_in);
+        // SAFETY: AVX2 is verified at runtime and `out.len() == u16_in.len()`.
+        return unsafe { pack_u16_ascii_avx2(u16_in, out) };
     }
-    decode_u16_scalar(u16_in, ascii)
+    pack_u16_ascii_scalar(u16_in, out)
 }
 
-fn decode_u16_scalar(u16_in: &[u16], mut ascii: Vec<u8>) -> String {
+fn pack_u16_ascii_scalar(u16_in: &[u16], out: &mut [u8]) -> bool {
     let mut non_ascii = 0u16;
-    let (d_chunks, d_rem) = ascii.as_chunks_mut::<8>();
+    let (d_chunks, d_rem) = out.as_chunks_mut::<8>();
     let (s_chunks, s_rem) = u16_in.as_chunks::<8>();
     for (dc, sc) in d_chunks.iter_mut().zip(s_chunks) {
         let mut check = 0u16;
@@ -1294,8 +1361,13 @@ fn decode_u16_scalar(u16_in: &[u16], mut ascii: Vec<u8>) -> String {
             *dst = src as u8;
         }
     }
-    if non_ascii == 0 {
-        // SAFETY: `non_ascii == 0` guarantees every byte in `ascii` is `< 0x80`, so it is valid ASCII/UTF-8.
+    non_ascii == 0
+}
+
+fn decode_u16_fast(u16_in: &[u16]) -> String {
+    let mut ascii = vec![0u8; u16_in.len()];
+    if pack_u16_ascii_slice(u16_in, &mut ascii) {
+        // SAFETY: `pack_u16_ascii_slice` verified every byte is `< 0x80`, so it is valid ASCII/UTF-8.
         String::from_utf8(ascii).unwrap_or_default()
     } else {
         drop(ascii);
@@ -2194,8 +2266,9 @@ mod tests {
                 dst: Some(&mut u16_out),
                 changed: false,
                 required: 0,
+                scratch: Vec::new(),
             };
-            let got = if try_scrub_u16_sparse(&mut sink) {
+            let got = if try_scrub_u16_windowed(&mut sink) {
                 assert!(sink.changed);
                 let req = sink.required;
                 String::from_utf16_lossy(&u16_out[..req])
@@ -2212,6 +2285,36 @@ mod tests {
                 assert_eq!((rc, changed), (VnStatus::Ok as i32, 1));
                 String::from_utf16_lossy(&u16_out[..usize::try_from(out_len).unwrap()])
             };
+            assert_eq!(got, expected.as_ref());
+        }
+    }
+
+    #[test]
+    fn ffi_scrub_utf16_multiline_key_delimiter_at_large_input() {
+        let pad = "x".repeat(262_144);
+        for raw in [
+            format!("password\n=secret\n{pad}"),
+            format!("\"password\"\n: \"secret\"\n{pad}"),
+            format!("INFO ok\n{pad}\npassword\n=secret\n"),
+        ] {
+            let expected = vnotch_core::security::scrubber::scrub(&raw);
+            let u16_in: Vec<u16> = raw.encode_utf16().collect();
+            let mut u16_out = vec![0u16; u16_in.len() + 64];
+            let (mut out_len, mut changed) = (0i32, 0u8);
+            let rc = vn_sensitive_data_scrub(
+                u16_in.as_ptr(),
+                i32::try_from(u16_in.len()).unwrap(),
+                u16_out.as_mut_ptr(),
+                i32::try_from(u16_out.len()).unwrap(),
+                &raw mut out_len,
+                &raw mut changed,
+            );
+            assert_eq!(
+                (rc, changed),
+                (VnStatus::Ok as i32, 1),
+                "failed for {raw:.32}"
+            );
+            let got = String::from_utf16_lossy(&u16_out[..usize::try_from(out_len).unwrap()]);
             assert_eq!(got, expected.as_ref());
         }
     }
