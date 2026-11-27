@@ -60,6 +60,13 @@ pub(super) fn push_compat_folded(ch: char, out: &mut String) {
 }
 
 const fn fold_latin_base(ch: char) -> Option<char> {
+    if let Some(mapped) = fold_latin_a_to_i(ch) {
+        return Some(mapped);
+    }
+    fold_latin_n_to_z(ch)
+}
+
+const fn fold_latin_a_to_i(ch: char) -> Option<char> {
     match ch {
         '\u{00C0}'..='\u{00C5}'
         | '\u{00E0}'..='\u{00E5}'
@@ -76,6 +83,12 @@ const fn fold_latin_base(ch: char) -> Option<char> {
         | '\u{00EC}'..='\u{00EF}'
         | '\u{0128}'..='\u{0130}'
         | '\u{1EC8}'..='\u{1ECB}' => Some('i'),
+        _ => None,
+    }
+}
+
+const fn fold_latin_n_to_z(ch: char) -> Option<char> {
+    match ch {
         '\u{00D1}' | '\u{00F1}' | '\u{0143}'..='\u{0148}' => Some('n'),
         '\u{00D2}'..='\u{00D6}'
         | '\u{00D8}'
