@@ -1,6 +1,32 @@
 //! Privacy capability aggregation, active app merging, microphone gate, and capture overlay rules.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+struct PrivacyFnvHasher(u64);
+
+impl Default for PrivacyFnvHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for PrivacyFnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+type PrivacyFnvBuildHasher = BuildHasherDefault<PrivacyFnvHasher>;
 
 use serde::{Deserialize, Serialize};
 
@@ -245,11 +271,37 @@ pub struct ActiveAppItem<'a> {
     pub last_start_file_time: i64,
 }
 
-fn uppercase_ascii_key(s: &str) -> String {
-    if s.is_ascii() {
-        s.to_ascii_uppercase()
-    } else {
-        s.to_uppercase()
+struct IcaseKey<'a>(&'a str);
+
+impl PartialEq for IcaseKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0.is_ascii() && other.0.is_ascii() {
+            self.0.eq_ignore_ascii_case(other.0)
+        } else {
+            cmp_ordinal_icase(self.0, other.0).is_eq()
+        }
+    }
+}
+
+impl Eq for IcaseKey<'_> {}
+
+impl std::hash::Hash for IcaseKey<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if self.0.is_ascii() {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in self.0.as_bytes() {
+                h ^= u64::from(b.to_ascii_uppercase());
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            state.write_u64(h);
+            return;
+        }
+        for ch in self.0.chars().flat_map(char::to_uppercase) {
+            let mut utf8 = [0u8; 4];
+            state.write(ch.encode_utf8(&mut utf8).as_bytes());
+        }
+        state.write_u8(0xFF);
     }
 }
 
@@ -278,11 +330,12 @@ pub fn merge_active_apps(items: &[ActiveAppItem<'_>], sort_by_name: bool) -> Vec
     if items.is_empty() {
         return Vec::new();
     }
-    let mut seen: HashMap<String, usize> = HashMap::with_capacity(items.len());
+    let mut seen: HashMap<IcaseKey<'_>, usize, PrivacyFnvBuildHasher> =
+        HashMap::with_capacity_and_hasher(items.len(), PrivacyFnvBuildHasher::default());
     let mut out: Vec<usize> = Vec::with_capacity(items.len());
 
     for (idx, item) in items.iter().enumerate() {
-        let key = uppercase_ascii_key(item.name);
+        let key = IcaseKey(item.name);
         if let Some(&slot) = seen.get(&key) {
             if !sort_by_name && item.last_start_file_time > items[out[slot]].last_start_file_time {
                 out[slot] = idx;
