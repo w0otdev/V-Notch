@@ -187,7 +187,11 @@ fn run_packed_phase(
         if matches!(bytes[trigger], b'-' | b'_' | b'I' | b'B' | b'b') {
             false_anchors += 1;
             if false_anchors >= MAX_PACKED_FALSE_ANCHORS {
-                return Some(trigger + 1);
+                let mut resume = trigger.saturating_sub(6).max(state.cursor);
+                while !input.is_char_boundary(resume) {
+                    resume -= 1;
+                }
+                return Some(resume);
             }
         }
         state.index = trigger + 1;
@@ -1547,6 +1551,24 @@ mod tests {
             scrub(&long_matched),
             format!(r#""{}_access_token": "[REDACTED]""#, "x".repeat(130))
         );
+    }
+
+    #[test]
+    fn packed_handoff_rewinds_for_ac_prefixes_across_threshold() {
+        let pad = " ".repeat(SPARSE_FAST_THRESHOLD);
+        for prefix in [
+            "--- xoxb-1234567890",
+            "-- xoxb-1234567890",
+            "--- github_pat_1234567890123456",
+            "-- github_pat_1234567890123456",
+            "--\u{2603} xoxb-1234567890",
+        ] {
+            let small = format!("{prefix} ok");
+            let large = format!("{prefix} ok{pad}");
+            let expected_small = scrub(&small);
+            assert!(expected_small.contains(REDACTED), "missed token in {small}");
+            assert_eq!(scrub(&large), format!("{expected_small}{pad}"));
+        }
     }
 
     proptest! {
