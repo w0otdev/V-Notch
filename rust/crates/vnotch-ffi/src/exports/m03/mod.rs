@@ -473,11 +473,15 @@ mod tests {
             combined_len: 22,
         };
         let mut unaligned_span_buf = [0u8; 32];
-        let unaligned_span_ptr = unaligned_span_buf[1..].as_mut_ptr().cast::<VnSettingsSearchRowSpanLegacy>();
+        let unaligned_span_ptr = unaligned_span_buf[1..]
+            .as_mut_ptr()
+            .cast::<VnSettingsSearchRowSpanLegacy>();
         // SAFETY: `unaligned_span_buf[1..]` holds >= 24 bytes for packed `VnSettingsSearchRowSpanLegacy`.
         unsafe { std::ptr::write_unaligned(unaligned_span_ptr, span) };
         let (qry, mut out_buf, mut cnt) = (to_u16("blur"), [0u8; 16], 0i32);
-        let unaligned_out = out_buf[1..].as_mut_ptr().cast::<VnSettingsSearchMatchResultLegacy>();
+        let unaligned_out = out_buf[1..]
+            .as_mut_ptr()
+            .cast::<VnSettingsSearchMatchResultLegacy>();
         let rc = vn_settings_search_evaluate_batch(
             arena.as_ptr(),
             i32_len(arena.len()),
@@ -579,7 +583,9 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn legacy_gpu_monitor_sample_zero_initializes_non_gpu_fields() {
         let mut raw = [0xAAu8; size_of::<crate::sys::m03::VnSystemMetricsSnapshot>()];
-        let ptr = raw.as_mut_ptr().cast::<crate::sys::m03::VnSystemMetricsSnapshot>();
+        let ptr = raw
+            .as_mut_ptr()
+            .cast::<crate::sys::m03::VnSystemMetricsSnapshot>();
         assert_eq!(vn_gpu_monitor_sample(ptr), VN_OK);
         // SAFETY: `ptr` points to initialized `VnSystemMetricsSnapshot` written by `vn_gpu_monitor_sample`.
         let snap = unsafe { std::ptr::read_unaligned(ptr) };
@@ -600,12 +606,18 @@ mod tests {
             ..VnPerfSampleInputPod::default()
         };
         let mut snap = VnPerfSnapshotPod::default();
-        assert_eq!(vn_perf_monitor_sample_snapshot(perf, &raw const inp, &raw mut snap), VN_OK);
+        assert_eq!(
+            vn_perf_monitor_sample_snapshot(perf, &raw const inp, &raw mut snap),
+            VN_OK
+        );
         assert!(snap.process_private_bytes > 0);
         assert!(snap.global_ram_avail_bytes > 0);
         std::thread::sleep(std::time::Duration::from_millis(220));
         inp.total_allocated_bytes = 11_000_000;
-        assert_eq!(vn_perf_monitor_sample_snapshot(perf, &raw const inp, &raw mut snap), VN_OK);
+        assert_eq!(
+            vn_perf_monitor_sample_snapshot(perf, &raw const inp, &raw mut snap),
+            VN_OK
+        );
         assert!(snap.alloc_bytes_per_sec > 0.0);
         assert_eq!(vn_perf_monitor_destroy(perf), VN_OK);
     }
@@ -628,5 +640,76 @@ mod tests {
         );
         assert_eq!(trusted, 1);
         assert_eq!(vn_free_bytes(reason.ptr, reason.len), VN_OK);
+    }
+
+    fn run_store_cmd(store: i64, op: u32, payload: &str) -> (i32, serde_json::Value) {
+        let req = VnSettingsCommandRequest {
+            req_json: if payload.is_empty() {
+                null()
+            } else {
+                payload.as_ptr()
+            },
+            op,
+            req_len: u32_len(payload.len()),
+        };
+        let mut resp = VnOwnedBytes::empty();
+        let rc = vn_settings_store_command(store, &raw const req, &raw mut resp);
+        if rc == VN_OK {
+            (rc, from_owned_json(&mut resp))
+        } else {
+            (rc, serde_json::Value::Null)
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn settings_store_async_save_drains_on_destroy() {
+        let dir = std::env::temp_dir().join(format!("vn-m03-saveq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json").to_string_lossy().into_owned();
+        let mut store = 0i64;
+        assert_eq!(
+            vn_settings_store_create(0, path.as_ptr(), u32_len(path.len()), &raw mut store),
+            VN_OK
+        );
+        let mut settings = run_store_load(store)["settings"].clone();
+        settings["Width"] = json!(444);
+        let save_req = json!({ "settings": settings, "keepExistingBackup": false }).to_string();
+        assert_eq!(run_store_cmd(store, 1, &save_req).0, VN_OK);
+        assert_eq!(vn_settings_store_destroy(store), VN_OK);
+        assert_eq!(
+            vn_settings_store_create(0, path.as_ptr(), u32_len(path.len()), &raw mut store),
+            VN_OK
+        );
+        assert_eq!(run_store_load(store)["settings"]["Width"], 444);
+        assert_eq!(vn_settings_store_destroy(store), VN_OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn settings_edit_session_exposes_reset_invisible_cpp26_and_glass_ops() {
+        let dir = std::env::temp_dir().join(format!("vn-m03-sess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json").to_string_lossy().into_owned();
+        let mut store = 0i64;
+        assert_eq!(
+            vn_settings_store_create(0, path.as_ptr(), u32_len(path.len()), &raw mut store),
+            VN_OK
+        );
+        let loaded = run_store_load(store)["settings"].to_string();
+        assert_eq!(run_store_cmd(store, 9, &loaded).0, VN_OK);
+        let (rc10, v10) = run_store_cmd(store, 10, r#"{"enabled":true}"#);
+        assert_eq!((rc10, v10["InvisibleMode"].clone()), (VN_OK, json!(true)));
+        let (rc11, v11) = run_store_cmd(store, 11, "");
+        assert_eq!(
+            (rc11, v11["HasSeenCpp26Notice"].clone()),
+            (VN_OK, json!(true))
+        );
+        let glass = serde_json::to_string(&vnotch_core::settings::LiquidGlassConfig::default())
+            .unwrap_or_default();
+        assert_eq!(run_store_cmd(store, 12, &glass).0, VN_OK);
+        assert_eq!(vn_settings_store_destroy(store), VN_OK);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

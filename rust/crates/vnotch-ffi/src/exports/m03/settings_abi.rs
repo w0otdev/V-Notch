@@ -1,12 +1,17 @@
 //! ABI 2.2 coarse-grained `SettingsStoreHandle` and search C exports.
 
 use std::ptr;
+use std::sync::{Arc, Condvar, Mutex as StdMutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
+use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use vnotch_core::settings::{
-    NotchSettings, PresetSelectParams, SettingsStoreCore, StoreContext, evaluate_batch,
-    export_settings_to_string, import_settings_from_string, normalize_settings,
+    LiquidGlassConfig, NotchSettings, PresetSelectParams, SettingsEditSession, SettingsStoreCore,
+    StoreContext, evaluate_batch, export_settings_to_string, import_settings_from_string,
+    normalize_settings,
 };
 
 use super::pods::{
@@ -21,10 +26,61 @@ use crate::sys::m03::{
     Win32UnicodeNormalizer,
 };
 
+struct SaveJob {
+    settings: NotchSettings,
+    keep_existing_backup: bool,
+    ack: Option<mpsc::SyncSender<Result<(), VnStatus>>>,
+}
+
 /// Opaque host behind `SettingsStoreHandle`.
 pub struct SettingsStoreHost {
-    core: Mutex<SettingsStoreCore>,
+    core: Arc<Mutex<SettingsStoreCore>>,
     last_snapshot: Mutex<Option<NotchSettings>>,
+    save_tx: Mutex<Option<Sender<SaveJob>>>,
+    worker_done: Arc<(StdMutex<bool>, Condvar)>,
+    save_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for SettingsStoreHost {
+    fn drop(&mut self) {
+        drop(self.save_tx.lock().take());
+        let (lock, cv) = &*self.worker_done;
+        if let Ok(guard) = lock.lock() {
+            let _ = cv.wait_timeout_while(guard, Duration::from_secs(3), |done| !*done);
+        }
+        let finished = *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if finished && let Some(handle) = self.save_thread.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_save_worker(
+    core: Arc<Mutex<SettingsStoreCore>>,
+    rx: Receiver<SaveJob>,
+    worker_done: Arc<(StdMutex<bool>, Condvar)>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("vnotch-settings-save".to_owned())
+        .spawn(move || {
+            let ctx = store_ctx();
+            while let Ok(job) = rx.recv() {
+                let res = core
+                    .lock()
+                    .save(&job.settings, job.keep_existing_backup, &ctx)
+                    .map_err(|e| VnStatus::from(&e));
+                if let Some(tx) = job.ack {
+                    let _ = tx.send(res);
+                }
+            }
+            if let Ok(mut done) = worker_done.0.lock() {
+                *done = true;
+                worker_done.1.notify_all();
+            }
+        })
+        .unwrap_or_else(|_| thread::spawn(|| {}))
 }
 
 static SETTINGS_STORES: HandleRegistry<SettingsStoreHost> = HandleRegistry::new();
@@ -94,6 +150,12 @@ struct LoadResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CommitInvisibleModePayload {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PresetSelectPayload {
     current_snapshot: NotchSettings,
     #[serde(default)]
@@ -118,10 +180,18 @@ pub extern "system" fn vn_settings_store_create(
         }
         // SAFETY: Caller passes UTF-8 buffer `(settings_path_utf8, path_len)`.
         let path = unsafe { read_utf8_slice(settings_path_utf8, path_len)? };
-        let core = SettingsStoreCore::new(path).map_err(|e| VnStatus::from(&e))?;
+        let core = Arc::new(Mutex::new(
+            SettingsStoreCore::new(path).map_err(|e| VnStatus::from(&e))?,
+        ));
+        let (tx, rx) = bounded(32);
+        let worker_done = Arc::new((StdMutex::new(false), Condvar::new()));
+        let handle_thread = spawn_save_worker(Arc::clone(&core), rx, Arc::clone(&worker_done));
         let host = SettingsStoreHost {
-            core: Mutex::new(core),
+            core,
             last_snapshot: Mutex::new(None),
+            save_tx: Mutex::new(Some(tx)),
+            worker_done,
+            save_thread: Mutex::new(Some(handle_thread)),
         };
         let handle = SETTINGS_STORES
             .insert(host)
@@ -146,7 +216,7 @@ pub extern "system" fn vn_settings_store_destroy(store: i64) -> i32 {
     })
 }
 
-/// Executes a settings command (`op: 0..=8`) on `store` (`vn_settings_store_command`).
+/// Executes a settings command (`op: 0..=12`) on `store` (`vn_settings_store_command`).
 #[unsafe(no_mangle)]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
@@ -188,19 +258,49 @@ fn dispatch_store_command(
             // SAFETY: `out` checked non-null in `vn_settings_store_command`.
             unsafe { write_owned_json(out, &resp) }
         }
-        1 | 2 => {
-            let save_req: SaveCommandPayload =
-                serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
-            host.core
-                .lock()
-                .save(&save_req.settings, save_req.keep_existing_backup, &ctx)
-                .map_err(|e| VnStatus::from(&e))?;
-            *host.last_snapshot.lock() = Some(save_req.settings);
-            // SAFETY: `out` checked non-null.
-            unsafe { write_owned_json(out, &serde_json::json!({ "ok": true })) }
-        }
-        3..=8 => dispatch_pure_store_op(host, op, payload, out),
+        1 => enqueue_save_op(host, payload, false, out),
+        2 => enqueue_save_op(host, payload, true, out),
+        3..=12 => dispatch_pure_store_op(host, op, payload, out),
         _ => Err(VnStatus::InvalidArg),
+    }
+}
+
+fn enqueue_save_op(
+    host: &SettingsStoreHost,
+    payload: &str,
+    synchronous: bool,
+    out: *mut VnOwnedBytes,
+) -> Result<(), VnStatus> {
+    let save_req: SaveCommandPayload =
+        serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
+    *host.last_snapshot.lock() = Some(save_req.settings.clone_clean());
+    let tx = host
+        .save_tx
+        .lock()
+        .as_ref()
+        .cloned()
+        .ok_or(VnStatus::InvalidArg)?;
+    let (ack_tx, ack_rx) = if synchronous {
+        let (s, r) = mpsc::sync_channel(1);
+        (Some(s), Some(r))
+    } else {
+        (None, None)
+    };
+    tx.send(SaveJob {
+        settings: save_req.settings,
+        keep_existing_backup: save_req.keep_existing_backup,
+        ack: ack_tx,
+    })
+    .map_err(|_| VnStatus::Fail)?;
+    if let Some(rx) = ack_rx {
+        rx.recv().map_err(|_| VnStatus::Fail)??;
+    }
+    // SAFETY: `out` checked non-null in `vn_settings_store_command`.
+    unsafe {
+        write_owned_json(
+            out,
+            &serde_json::json!({ "ok": true, "queued": !synchronous }),
+        )
     }
 }
 
@@ -228,7 +328,7 @@ fn dispatch_pure_store_op(
             // SAFETY: `out` checked non-null.
             unsafe { write_owned_json(out, &NormalizeResponse { settings, changed }) }
         }
-        6..=8 => dispatch_edit_session_op(host, op, payload, out),
+        6..=12 => dispatch_edit_session_op(host, op, payload, out),
         _ => Err(VnStatus::InvalidArg),
     }
 }
@@ -261,7 +361,20 @@ fn dispatch_edit_session_op(
     let baseline = host.last_snapshot.lock().clone().unwrap_or_default();
     let session = core
         .edit_session_mut()
-        .get_or_insert_with(|| vnotch_core::settings::SettingsEditSession::new(&baseline));
+        .get_or_insert_with(|| SettingsEditSession::new(&baseline));
+    match op {
+        6..=8 => dispatch_edit_basic(session, op, payload, out),
+        9..=12 => dispatch_edit_extended(session, op, payload, out),
+        _ => Err(VnStatus::InvalidArg),
+    }
+}
+
+fn dispatch_edit_basic(
+    session: &mut SettingsEditSession,
+    op: u32,
+    payload: &str,
+    out: *mut VnOwnedBytes,
+) -> Result<(), VnStatus> {
     match op {
         6 => {
             let candidate: NotchSettings =
@@ -285,6 +398,43 @@ fn dispatch_edit_session_op(
             let reverted = session.revert();
             // SAFETY: `out` checked non-null.
             unsafe { write_owned_json(out, &reverted) }
+        }
+        _ => Err(VnStatus::InvalidArg),
+    }
+}
+
+fn dispatch_edit_extended(
+    session: &mut SettingsEditSession,
+    op: u32,
+    payload: &str,
+    out: *mut VnOwnedBytes,
+) -> Result<(), VnStatus> {
+    match op {
+        9 => {
+            let settings: NotchSettings =
+                serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
+            session.reset(&settings);
+            // SAFETY: `out` checked non-null.
+            unsafe { write_owned_json(out, &session.applied()) }
+        }
+        10 => {
+            let req: CommitInvisibleModePayload =
+                serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
+            let updated = session.commit_invisible_mode(req.enabled);
+            // SAFETY: `out` checked non-null.
+            unsafe { write_owned_json(out, &updated) }
+        }
+        11 => {
+            session.commit_cpp26_notice_seen();
+            // SAFETY: `out` checked non-null.
+            unsafe { write_owned_json(out, &session.applied()) }
+        }
+        12 => {
+            let cfg: LiquidGlassConfig =
+                serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
+            session.ensure_custom_glass(&cfg);
+            // SAFETY: `out` checked non-null.
+            unsafe { write_owned_json(out, &session.applied()) }
         }
         _ => Err(VnStatus::InvalidArg),
     }
