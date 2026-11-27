@@ -1545,6 +1545,29 @@ mod tests {
         assert_ne!(init_req.rng_state, 42);
     }
 
+    fn test_dust_step_req(
+        opacity: f64,
+        is_dissolving: u8,
+        rng_state: u32,
+        r2_sequence: i32,
+    ) -> VnDustStepRequest {
+        VnDustStepRequest {
+            width: 240.0,
+            height: 40.0,
+            dt: 1.0 / 60.0,
+            speed: 1.0,
+            opacity,
+            burst_x: 120.0,
+            burst_y: 20.0,
+            burst_strength: 1.0,
+            rng_state,
+            r2_sequence,
+            flags: 1,
+            is_dissolving,
+            reserved: 0,
+        }
+    }
+
     #[test]
     fn dust_v2_step_applies_burst_and_chunks_over_180() {
         let mut init_req = VnDustInitRequest {
@@ -1559,19 +1582,7 @@ mod tests {
             unsafe { vn_dust_init_v2(&raw mut init_req, p1.as_mut_ptr(), 200, &raw mut active) };
         assert_eq!(rc_init, 0);
         let mut p2 = p1;
-        let mut s1 = VnDustStepRequest {
-            width: 240.0,
-            height: 40.0,
-            dt: 1.0 / 60.0,
-            speed: 1.0,
-            opacity: 1.0,
-            burst_x: 120.0,
-            burst_y: 20.0,
-            burst_strength: 1.0,
-            flags: 1,
-            rng_state: init_req.rng_state,
-            r2_sequence: init_req.r2_sequence,
-        };
+        let mut s1 = test_dust_step_req(1.0, 0, init_req.rng_state, init_req.r2_sequence);
         let mut s2 = VnDustStepRequest {
             burst_strength: 2.0,
             ..s1
@@ -1585,6 +1596,45 @@ mod tests {
         assert_eq!((rc1, rc2, active), (0, 0, 200));
         assert_ne!(s1.rng_state, init_req.rng_state);
         assert!(p2[0].vx.hypot(p2[0].vy) > p1[0].vx.hypot(p1[0].vy) * 1.4);
+    }
+
+    #[test]
+    fn dust_v2_step_respects_explicit_is_dissolving_zero_at_zero_opacity() {
+        let mut base_p = VnDustParticleV2 {
+            x: 50.0,
+            y: 20.0,
+            vx: 10.0,
+            base_radius: 1.0,
+            radius: 1.0,
+            life: 0.2,
+            life_speed: 1.0,
+            ..VnDustParticleV2::default()
+        };
+        base_p.peak_alpha = 0.8;
+        let (mut p_reform, mut p_dissolve, mut active) = ([base_p], [base_p], 0i32);
+        let mut r_reform = VnDustStepRequest {
+            flags: 0,
+            ..test_dust_step_req(0.0, 0, 42, 0)
+        };
+        let mut r_dissolve = VnDustStepRequest {
+            is_dissolving: 1,
+            ..r_reform
+        };
+        // SAFETY: Valid single-element particle arrays and mutable requests.
+        let (rc_r, rc_d) = unsafe {
+            (
+                vn_dust_step_frame_v2(&raw mut r_reform, p_reform.as_mut_ptr(), 1, &raw mut active),
+                vn_dust_step_frame_v2(
+                    &raw mut r_dissolve,
+                    p_dissolve.as_mut_ptr(),
+                    1,
+                    &raw mut active,
+                ),
+            )
+        };
+        assert_eq!((rc_r, rc_d), (0, 0));
+        assert!(p_reform[0].life > base_p.life && (p_reform[0].vx - base_p.vx).abs() < 1e-6);
+        assert!((p_dissolve[0].life - base_p.life).abs() < 1e-6 && p_dissolve[0].vx < base_p.vx);
     }
 
     fn test_spring_state(playback_rate: f64, elapsed_ms: f64) -> VnProgressSpringStateV2 {

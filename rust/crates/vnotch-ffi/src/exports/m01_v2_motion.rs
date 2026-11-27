@@ -94,12 +94,16 @@ pub struct VnDustStepRequest {
     pub burst_y: f64,
     /// Dissolve burst impulse strength.
     pub burst_strength: f32,
-    /// Bitflags (`bit0=apply_burst, bit1=reduced_motion`).
-    pub flags: u32,
     /// Persistent xorshift32 RNG state.
     pub rng_state: u32,
     /// Persistent Halton/R2 sequence cursor.
     pub r2_sequence: i32,
+    /// Bitflags (`bit0=apply_burst, bit1=reduced_motion`).
+    pub flags: u16,
+    /// Non-zero when particles are dissolving outward (`0` during normal/reform ticks even if `opacity == 0`).
+    pub is_dissolving: u8,
+    /// Explicit tail alignment padding (`0`).
+    pub reserved: u8,
 }
 
 /// Naturally aligned progress-bar spring state for ABI 2.2 (`size_of == 56`).
@@ -753,7 +757,7 @@ fn step_dust_v2_slice(req: &mut VnDustStepRequest, dst: &mut [VnDustParticleV2])
         width: req.width,
         height: req.height,
         dt: step_dt,
-        is_dissolving: req.opacity <= 0.05,
+        is_dissolving: req.is_dissolving != 0,
         dissolve_progress: 1.0 - clamped_opacity,
         reform_progress: clamped_opacity,
     };
