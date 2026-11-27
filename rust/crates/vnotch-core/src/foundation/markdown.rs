@@ -234,24 +234,119 @@ const fn is_url_terminator_u16(ch: u16) -> bool {
         || ch == U16_RBRACK
 }
 
-fn starts_with_http_scheme_u16(text: &[u16], pos: usize) -> Option<usize> {
+trait MdUnit: Copy + PartialEq {
+    fn from_ascii(b: u8) -> Self;
+    fn to_u16(self) -> u16;
+    fn is_nl(self) -> bool;
+    fn is_ws(self) -> bool;
+    fn is_inline_trigger(self) -> bool;
+    fn is_block_lead(self) -> bool;
+    fn is_word_char(self) -> bool;
+    fn is_url_terminator(self) -> bool;
+}
+
+impl MdUnit for u8 {
+    #[inline]
+    fn from_ascii(b: u8) -> Self {
+        b
+    }
+
+    #[inline]
+    fn to_u16(self) -> u16 {
+        u16::from(self)
+    }
+
+    #[inline]
+    fn is_nl(self) -> bool {
+        self == b'\n'
+    }
+
+    #[inline]
+    fn is_ws(self) -> bool {
+        (ASCII_FLAGS[self as usize] & FLAG_WS) != 0
+    }
+
+    #[inline]
+    fn is_inline_trigger(self) -> bool {
+        (ASCII_FLAGS[self as usize] & FLAG_TRIGGER) != 0
+    }
+
+    #[inline]
+    fn is_block_lead(self) -> bool {
+        (ASCII_FLAGS[self as usize] & FLAG_BLOCK_LEAD) != 0
+    }
+
+    #[inline]
+    fn is_word_char(self) -> bool {
+        (ASCII_FLAGS[self as usize] & FLAG_WORD) != 0
+    }
+
+    #[inline]
+    fn is_url_terminator(self) -> bool {
+        (ASCII_FLAGS[self as usize] & FLAG_URL_TERM) != 0
+    }
+}
+
+impl MdUnit for u16 {
+    #[inline]
+    fn from_ascii(b: u8) -> Self {
+        Self::from(b)
+    }
+
+    #[inline]
+    fn to_u16(self) -> u16 {
+        self
+    }
+
+    #[inline]
+    fn is_nl(self) -> bool {
+        self == U16_NL
+    }
+
+    #[inline]
+    fn is_ws(self) -> bool {
+        is_utf16_whitespace(self)
+    }
+
+    #[inline]
+    fn is_inline_trigger(self) -> bool {
+        self < 128 && (ASCII_FLAGS[self as usize] & FLAG_TRIGGER) != 0
+    }
+
+    #[inline]
+    fn is_block_lead(self) -> bool {
+        self < 128 && (ASCII_FLAGS[self as usize] & FLAG_BLOCK_LEAD) != 0
+    }
+
+    #[inline]
+    fn is_word_char(self) -> bool {
+        is_word_char_u16(self)
+    }
+
+    #[inline]
+    fn is_url_terminator(self) -> bool {
+        is_url_terminator_u16(self)
+    }
+}
+
+fn starts_with_http_scheme<T: MdUnit>(text: &[T], pos: usize) -> Option<usize> {
     if pos + 7 <= text.len()
-        && to_lower_ascii_u16(text[pos]) == u16::from(b'h')
-        && to_lower_ascii_u16(text[pos + 1]) == u16::from(b't')
-        && to_lower_ascii_u16(text[pos + 2]) == u16::from(b't')
-        && to_lower_ascii_u16(text[pos + 3]) == u16::from(b'p')
+        && to_lower_ascii_u16(text[pos].to_u16()) == u16::from(b'h')
+        && to_lower_ascii_u16(text[pos + 1].to_u16()) == u16::from(b't')
+        && to_lower_ascii_u16(text[pos + 2].to_u16()) == u16::from(b't')
+        && to_lower_ascii_u16(text[pos + 3].to_u16()) == u16::from(b'p')
     {
         if pos + 8 <= text.len()
-            && to_lower_ascii_u16(text[pos + 4]) == u16::from(b's')
-            && text[pos + 5] == u16::from(b':')
-            && text[pos + 6] == u16::from(b'/')
-            && text[pos + 7] == u16::from(b'/')
+            && to_lower_ascii_u16(text[pos + 4].to_u16()) == u16::from(b's')
+            && text[pos + 5].to_u16() == u16::from(b':')
+            && text[pos + 6].to_u16() == u16::from(b'/')
+            && text[pos + 7].to_u16() == u16::from(b'/')
         {
             return Some(8);
         }
-        if text[pos + 4] == u16::from(b':')
-            && text[pos + 5] == u16::from(b'/')
-            && text[pos + 6] == u16::from(b'/')
+        if text[pos + 4].to_u16() == u16::from(b':')
+            && text[pos + 5].to_u16() == u16::from(b'/')
+            && text[pos + 6].to_u16() == u16::from(b'/')
         {
             return Some(7);
         }
@@ -259,11 +354,15 @@ fn starts_with_http_scheme_u16(text: &[u16], pos: usize) -> Option<usize> {
     None
 }
 
-fn skip_ws_u16(text: &[u16], mut offset: usize) -> usize {
-    while offset < text.len() && is_utf16_whitespace(text[offset]) {
+fn skip_ws_slice<T: MdUnit>(text: &[T], mut offset: usize) -> usize {
+    while offset < text.len() && text[offset].is_ws() {
         offset += 1;
     }
     offset
+}
+
+fn skip_ws_u16(text: &[u16], offset: usize) -> usize {
+    skip_ws_slice(text, offset)
 }
 
 fn word_end_u16(text: &[u16], mut start: usize) -> usize {
@@ -388,21 +487,24 @@ impl BoundaryTracker {
                 ..MarkdownBoundarySummary::default()
             };
         }
+        self.into_emphasis_summary()
+    }
+
+    fn into_emphasis_summary(self) -> MarkdownBoundarySummary {
         let has_bold = u8::from(self.open_bold_char != 0);
         let has_italic = u8::from(self.open_italic_char != 0);
+        let opt_ch = |has: u8, ch: u16| {
+            if has != 0 {
+                u8::try_from(ch).unwrap_or(b'*')
+            } else {
+                0
+            }
+        };
         MarkdownBoundarySummary {
             has_unclosed_bold: has_bold,
-            bold_char: if has_bold != 0 {
-                u8::try_from(self.open_bold_char).unwrap_or(b'*')
-            } else {
-                0
-            },
+            bold_char: opt_ch(has_bold, self.open_bold_char),
             has_unclosed_italic: has_italic,
-            italic_char: if has_italic != 0 {
-                u8::try_from(self.open_italic_char).unwrap_or(b'*')
-            } else {
-                0
-            },
+            italic_char: opt_ch(has_italic, self.open_italic_char),
             bold_outer: if has_bold != 0 && has_italic != 0 {
                 self.bold_outer
             } else {
@@ -416,62 +518,107 @@ impl BoundaryTracker {
 /// Scans UTF-16 Markdown lines for unclosed fences, inline code, and bold/italic emphasis spans.
 #[must_use]
 pub fn markdown_scan_span_boundaries_utf16(text: &[u16]) -> MarkdownBoundarySummary {
+    scan_span_boundaries_slice(text)
+}
+
+fn scan_span_boundaries_slice<T: MdUnit>(text: &[T]) -> MarkdownBoundarySummary {
     let mut tracker = BoundaryTracker::default();
     let mut pos = 0usize;
 
     while pos < text.len() {
-        let line_start = pos;
-        while pos < text.len() && text[pos] != U16_NL {
-            pos += 1;
-        }
-        let mut content_end = pos;
-        if content_end > line_start && text[content_end - 1] == U16_CR {
-            content_end -= 1;
-        }
-        if pos < text.len() && text[pos] == U16_NL {
-            pos += 1;
-        }
-        scan_line_u16(&text[line_start..content_end], &mut tracker);
+        pos = scan_line_at(text, pos, &mut tracker);
     }
 
     tracker.into_summary()
 }
 
-fn scan_line_u16(line: &[u16], tracker: &mut BoundaryTracker) {
-    let mut p = 0usize;
-    while p < line.len() && line[p] == U16_SPACE {
-        p += 1;
+#[inline]
+fn find_line_bounds<T: MdUnit>(text: &[T], start: usize) -> (usize, usize) {
+    let mut end = start;
+    while end < text.len() && !text[end].is_nl() {
+        end += 1;
     }
-    let indent_spaces = p;
-    let ws_end = skip_ws_u16(line, p);
-
-    if tracker.in_fence {
-        try_close_fence(line, indent_spaces, p, tracker);
-        return;
-    }
-    if ws_end == line.len() {
-        tracker.open_code_ticks = 0;
-        tracker.reset_inline();
-        return;
-    }
-    if tracker.open_code_ticks == 0 && try_open_fence(line, indent_spaces, p, tracker) {
-        return;
-    }
-
-    let scan_start = if tracker.open_code_ticks == 0 {
-        skip_block_prefix(line, ws_end, tracker)
+    let next_pos = if end < text.len() { end + 1 } else { end };
+    let content_end = if end > start && text[end - 1].to_u16() == U16_CR {
+        end - 1
     } else {
-        0
+        end
     };
-    if scan_start != usize::MAX {
-        scan_inlines_u16(line, scan_start, tracker);
-    }
+    (content_end, next_pos)
 }
 
-fn try_close_fence(line: &[u16], indent: usize, p: usize, tracker: &mut BoundaryTracker) {
-    if indent <= 3 && p < line.len() && line[p] == tracker.fence_char {
+#[inline]
+fn scan_line_at<T: MdUnit>(text: &[T], line_start: usize, tracker: &mut BoundaryTracker) -> usize {
+    let mut p = line_start;
+    while p < text.len() && text[p].to_u16() == U16_SPACE {
+        p += 1;
+    }
+    let indent_spaces = p - line_start;
+    if tracker.in_fence {
+        let (content_end, next_pos) = find_line_bounds(text, p);
+        try_close_fence(
+            &text[line_start..content_end],
+            indent_spaces,
+            indent_spaces,
+            tracker,
+        );
+        return next_pos;
+    }
+    let mut ws_end = p;
+    while ws_end < text.len() && !text[ws_end].is_nl() && text[ws_end].is_ws() {
+        ws_end += 1;
+    }
+    if ws_end == text.len() || text[ws_end].is_nl() {
+        tracker.open_code_ticks = 0;
+        tracker.reset_inline();
+        return if ws_end < text.len() {
+            ws_end + 1
+        } else {
+            ws_end
+        };
+    }
+    if tracker.open_code_ticks == 0 {
+        return scan_open_line_at(text, line_start, (indent_spaces, p, ws_end), tracker);
+    }
+    scan_inlines_until_nl(text, line_start, tracker)
+}
+
+#[inline]
+fn scan_open_line_at<T: MdUnit>(
+    text: &[T],
+    line_start: usize,
+    offsets: (usize, usize, usize),
+    tracker: &mut BoundaryTracker,
+) -> usize {
+    let (indent_spaces, p, ws_end) = offsets;
+    let lead = text[ws_end].to_u16();
+    if p == ws_end && indent_spaces <= 3 && (lead == U16_TICK || lead == U16_TILDE) {
+        let (content_end, next_pos) = find_line_bounds(text, ws_end);
+        if try_open_fence(
+            &text[line_start..content_end],
+            indent_spaces,
+            indent_spaces,
+            tracker,
+        ) {
+            return next_pos;
+        }
+    }
+    if lead == U16_GT || text[ws_end].is_block_lead() {
+        let (content_end, next_pos) = find_line_bounds(text, ws_end);
+        let scan_start =
+            skip_block_prefix(&text[line_start..content_end], ws_end - line_start, tracker);
+        if scan_start != usize::MAX {
+            scan_inlines_slice(&text[line_start..content_end], scan_start, tracker);
+        }
+        return next_pos;
+    }
+    scan_inlines_until_nl(text, ws_end, tracker)
+}
+
+fn try_close_fence<T: MdUnit>(line: &[T], indent: usize, p: usize, tracker: &mut BoundaryTracker) {
+    if indent <= 3 && p < line.len() && line[p].to_u16() == tracker.fence_char {
         let mut close_len = 0usize;
-        while p + close_len < line.len() && line[p + close_len] == tracker.fence_char {
+        while p + close_len < line.len() && line[p + close_len].to_u16() == tracker.fence_char {
             close_len += 1;
         }
         let tail = skip_spaces_tabs(line, p + close_len);
@@ -483,19 +630,24 @@ fn try_close_fence(line: &[u16], indent: usize, p: usize, tracker: &mut Boundary
     }
 }
 
-fn try_open_fence(line: &[u16], indent: usize, p: usize, tracker: &mut BoundaryTracker) -> bool {
+fn try_open_fence<T: MdUnit>(
+    line: &[T],
+    indent: usize,
+    p: usize,
+    tracker: &mut BoundaryTracker,
+) -> bool {
     if indent > 3 || p + 3 > line.len() {
         return false;
     }
-    let f_ch = line[p];
+    let f_ch = line[p].to_u16();
     if f_ch != U16_TICK && f_ch != U16_TILDE {
         return false;
     }
     let mut f_len = 0usize;
-    while p + f_len < line.len() && line[p + f_len] == f_ch {
+    while p + f_len < line.len() && line[p + f_len].to_u16() == f_ch {
         f_len += 1;
     }
-    if f_len < 3 || (f_ch == U16_TICK && line[p + f_len..].contains(&U16_TICK)) {
+    if f_len < 3 || (f_ch == U16_TICK && line[p + f_len..].iter().any(|c| c.to_u16() == U16_TICK)) {
         return false;
     }
     tracker.in_fence = true;
@@ -505,15 +657,15 @@ fn try_open_fence(line: &[u16], indent: usize, p: usize, tracker: &mut BoundaryT
     true
 }
 
-fn skip_block_prefix(line: &[u16], ws_end: usize, tracker: &mut BoundaryTracker) -> usize {
+fn skip_block_prefix<T: MdUnit>(line: &[T], ws_end: usize, tracker: &mut BoundaryTracker) -> usize {
     let mut cur = ws_end;
-    while cur < line.len() && line[cur] == U16_GT {
+    while cur < line.len() && line[cur].to_u16() == U16_GT {
         cur = skip_spaces_tabs(line, cur + 1);
     }
-    if cur >= line.len() {
+    if cur >= line.len() || !line[cur].is_block_lead() {
         return cur;
     }
-    let lead = line[cur];
+    let lead = line[cur].to_u16();
     if is_thematic_rule(&line[cur..], lead) {
         tracker.reset_inline();
         return usize::MAX;
@@ -523,7 +675,7 @@ fn skip_block_prefix(line: &[u16], ws_end: usize, tracker: &mut BoundaryTracker)
     }
     if (lead == U16_STAR || lead == u16::from(b'-') || lead == u16::from(b'+'))
         && cur + 1 < line.len()
-        && (line[cur + 1] == U16_SPACE || line[cur + 1] == U16_TAB)
+        && (line[cur + 1].to_u16() == U16_SPACE || line[cur + 1].to_u16() == U16_TAB)
     {
         tracker.reset_inline();
         return skip_spaces_tabs(line, cur + 2);
@@ -535,17 +687,21 @@ fn skip_block_prefix(line: &[u16], ws_end: usize, tracker: &mut BoundaryTracker)
     cur
 }
 
-fn try_skip_ordered_list_prefix(line: &[u16], cur: usize) -> Option<usize> {
-    if line[cur] < u16::from(b'0') || line[cur] > u16::from(b'9') {
+fn try_skip_ordered_list_prefix<T: MdUnit>(line: &[T], cur: usize) -> Option<usize> {
+    let lead = line[cur].to_u16();
+    if lead < u16::from(b'0') || lead > u16::from(b'9') {
         return None;
     }
     let mut d = cur;
-    while d < line.len() && line[d] >= u16::from(b'0') && line[d] <= u16::from(b'9') {
+    while d < line.len()
+        && line[d].to_u16() >= u16::from(b'0')
+        && line[d].to_u16() <= u16::from(b'9')
+    {
         d += 1;
     }
     if d + 1 < line.len()
-        && (line[d] == u16::from(b'.') || line[d] == U16_RPAREN)
-        && (line[d + 1] == U16_SPACE || line[d + 1] == U16_TAB)
+        && (line[d].to_u16() == u16::from(b'.') || line[d].to_u16() == U16_RPAREN)
+        && (line[d + 1].to_u16() == U16_SPACE || line[d + 1].to_u16() == U16_TAB)
     {
         Some(skip_spaces_tabs(line, d + 2))
     } else {
@@ -553,12 +709,13 @@ fn try_skip_ordered_list_prefix(line: &[u16], cur: usize) -> Option<usize> {
     }
 }
 
-fn is_thematic_rule(rest: &[u16], lead: u16) -> bool {
+fn is_thematic_rule<T: MdUnit>(rest: &[T], lead: u16) -> bool {
     if (lead != u16::from(b'-') && lead != U16_STAR && lead != U16_UNDER) || rest.len() < 3 {
         return false;
     }
     let mut count = 0usize;
-    for &ch in rest {
+    for &raw in rest {
+        let ch = raw.to_u16();
         if ch == lead {
             count += 1;
         } else if ch != U16_SPACE && ch != U16_TAB {
@@ -568,14 +725,18 @@ fn is_thematic_rule(rest: &[u16], lead: u16) -> bool {
     count >= 3
 }
 
-fn skip_heading_prefix(line: &[u16], mut cur: usize, tracker: &mut BoundaryTracker) -> usize {
+fn skip_heading_prefix<T: MdUnit>(
+    line: &[T],
+    mut cur: usize,
+    tracker: &mut BoundaryTracker,
+) -> usize {
     let mut hashes = 0usize;
-    while cur + hashes < line.len() && hashes < 6 && line[cur + hashes] == U16_HASH {
+    while cur + hashes < line.len() && hashes < 6 && line[cur + hashes].to_u16() == U16_HASH {
         hashes += 1;
     }
     if cur + hashes == line.len()
-        || line[cur + hashes] == U16_SPACE
-        || line[cur + hashes] == U16_TAB
+        || line[cur + hashes].to_u16() == U16_SPACE
+        || line[cur + hashes].to_u16() == U16_TAB
     {
         tracker.reset_inline();
         cur = skip_spaces_tabs(line, cur + hashes);
@@ -583,54 +744,114 @@ fn skip_heading_prefix(line: &[u16], mut cur: usize, tracker: &mut BoundaryTrack
     cur
 }
 
-fn skip_spaces_tabs(line: &[u16], mut cur: usize) -> usize {
-    while cur < line.len() && (line[cur] == U16_SPACE || line[cur] == U16_TAB) {
+fn skip_spaces_tabs<T: MdUnit>(line: &[T], mut cur: usize) -> usize {
+    while cur < line.len() && (line[cur].to_u16() == U16_SPACE || line[cur].to_u16() == U16_TAB) {
         cur += 1;
     }
     cur
 }
 
-fn scan_inlines_u16(line: &[u16], scan_start: usize, tracker: &mut BoundaryTracker) {
+const FLAG_TRIGGER: u8 = 1;
+const FLAG_BLOCK_LEAD: u8 = 2;
+const FLAG_WS: u8 = 4;
+const FLAG_URL_TERM: u8 = 8;
+const FLAG_WORD: u8 = 16;
+
+const ASCII_FLAGS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut b = 0u8;
+    while b < 128 {
+        let mut f = 0u8;
+        if matches!(b, b'\n' | b'\\' | b'`' | b']' | b'h' | b'H' | b'*' | b'_') {
+            f |= FLAG_TRIGGER;
+        }
+        if matches!(b, b'-' | b'*' | b'_' | b'#' | b'+' | b'0'..=b'9') {
+            f |= FLAG_BLOCK_LEAD;
+        }
+        if b == b' ' || (b >= b'\t' && b <= b'\r') {
+            f |= FLAG_WS | FLAG_URL_TERM;
+        }
+        if matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`' | b')' | b']') {
+            f |= FLAG_URL_TERM;
+        }
+        if matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9') {
+            f |= FLAG_WORD;
+        }
+        t[b as usize] = f;
+        b += 1;
+    }
+    t
+};
+
+fn scan_inlines_until_nl<T: MdUnit>(
+    text: &[T],
+    scan_start: usize,
+    tracker: &mut BoundaryTracker,
+) -> usize {
     let mut i = scan_start;
-    while i < line.len() {
-        let ch = line[i];
+    while i < text.len() {
         if tracker.open_code_ticks > 0 {
-            if ch == U16_TICK {
-                let run = count_run(line, i, ch);
-                if run == tracker.open_code_ticks {
-                    tracker.open_code_ticks = 0;
-                }
-                i += run;
-            } else {
+            while i < text.len() && text[i].to_u16() != U16_TICK && !text[i].is_nl() {
                 i += 1;
             }
+            if i >= text.len() {
+                return i;
+            }
+            if text[i].is_nl() {
+                return i + 1;
+            }
+            let run = count_run(text, i, U16_TICK);
+            if run == tracker.open_code_ticks {
+                tracker.open_code_ticks = 0;
+            }
+            i += run;
             continue;
         }
-        i = advance_plain_inline(line, scan_start, i, tracker);
+        while i < text.len() && !text[i].is_inline_trigger() {
+            i += 1;
+        }
+        if i >= text.len() {
+            return i;
+        }
+        if text[i].is_nl() {
+            return i + 1;
+        }
+        i = advance_plain_inline(text, scan_start, i, tracker);
     }
+    i
 }
 
-fn advance_plain_inline(
-    line: &[u16],
+#[inline]
+fn scan_inlines_slice<T: MdUnit>(line: &[T], scan_start: usize, tracker: &mut BoundaryTracker) {
+    let _ = scan_inlines_until_nl(line, scan_start, tracker);
+}
+
+#[inline]
+fn advance_plain_inline<T: MdUnit>(
+    line: &[T],
     scan_start: usize,
     i: usize,
     tracker: &mut BoundaryTracker,
 ) -> usize {
-    let ch = line[i];
+    let ch = line[i].to_u16();
     if ch == U16_BSLASH {
-        return i + if i + 1 < line.len() { 2 } else { 1 };
+        return if i + 1 < line.len() && !line[i + 1].is_nl() {
+            i + 2
+        } else {
+            i + 1
+        };
     }
     if ch == U16_TICK {
         let run = count_run(line, i, ch);
         tracker.open_code_ticks = run.min(255);
         return i + run;
     }
-    if ch == U16_RBRACK && i + 1 < line.len() && line[i + 1] == U16_LPAREN {
+    if ch == U16_RBRACK && i + 1 < line.len() && line[i + 1].to_u16() == U16_LPAREN {
         return skip_link_destination(line, i + 2);
     }
     if (ch == u16::from(b'h') || ch == u16::from(b'H'))
-        && (i == scan_start || !is_word_char_u16(line[i - 1]))
-        && let Some(scheme_len) = starts_with_http_scheme_u16(line, i)
+        && (i == scan_start || !line[i - 1].is_word_char())
+        && let Some(scheme_len) = starts_with_http_scheme(line, i)
     {
         return skip_http_url(line, i + scheme_len);
     }
@@ -643,33 +864,33 @@ fn advance_plain_inline(
 }
 
 #[inline]
-fn count_run(line: &[u16], start: usize, ch: u16) -> usize {
+fn count_run<T: MdUnit>(line: &[T], start: usize, ch: u16) -> usize {
     let mut run = 1usize;
-    while start + run < line.len() && line[start + run] == ch {
+    while start + run < line.len() && line[start + run].to_u16() == ch {
         run += 1;
     }
     run
 }
 
-fn skip_link_destination(line: &[u16], mut dest: usize) -> usize {
-    while dest < line.len() && !is_utf16_whitespace(line[dest]) && line[dest] != U16_RPAREN {
+fn skip_link_destination<T: MdUnit>(line: &[T], mut dest: usize) -> usize {
+    while dest < line.len() && !line[dest].is_ws() && line[dest].to_u16() != U16_RPAREN {
         dest += 1;
     }
-    if dest < line.len() && line[dest] == U16_RPAREN {
+    if dest < line.len() && line[dest].to_u16() == U16_RPAREN {
         dest += 1;
     }
     dest
 }
 
-fn skip_http_url(line: &[u16], mut end: usize) -> usize {
-    while end < line.len() && !is_url_terminator_u16(line[end]) {
+fn skip_http_url<T: MdUnit>(line: &[T], mut end: usize) -> usize {
+    while end < line.len() && !line[end].is_url_terminator() {
         end += 1;
     }
     end
 }
 
-fn apply_emphasis_run(
-    line: &[u16],
+fn apply_emphasis_run<T: MdUnit>(
+    line: &[T],
     scan_start: usize,
     run_info: (usize, usize, u16),
     tracker: &mut BoundaryTracker,
@@ -678,15 +899,15 @@ fn apply_emphasis_run(
     let prev_ch = if pos > scan_start {
         line[pos - 1]
     } else {
-        U16_SPACE
+        T::from_ascii(b' ')
     };
     let next_ch = if pos + run < line.len() {
         line[pos + run]
     } else {
-        U16_SPACE
+        T::from_ascii(b' ')
     };
-    let can_open = !is_utf16_whitespace(next_ch) && (ch == U16_STAR || !is_word_char_u16(prev_ch));
-    let can_close = !is_utf16_whitespace(prev_ch) && (ch == U16_STAR || !is_word_char_u16(next_ch));
+    let can_open = !next_ch.is_ws() && (ch == U16_STAR || !prev_ch.is_word_char());
+    let can_close = !prev_ch.is_ws() && (ch == U16_STAR || !next_ch.is_word_char());
 
     let mut rem = if can_close {
         close_emphasis_run(run, ch, tracker)
@@ -734,80 +955,86 @@ pub fn markdown_close_stream_spans_utf16(
     summary: &MarkdownBoundarySummary,
     out_closer: &mut [u16],
 ) -> Result<(usize, usize), VnCoreError> {
+    close_stream_spans_slice(md, summary, out_closer)
+}
+
+fn close_stream_spans_slice<T: MdUnit>(
+    md: &[T],
+    summary: &MarkdownBoundarySummary,
+    out_closer: &mut [T],
+) -> Result<(usize, usize), VnCoreError> {
     if md.is_empty() {
         return Ok((0, 0));
     }
-
-    let mut tmp = [0u16; 264];
+    let mut tmp = [0u8; 264];
     if summary.has_unclosed_fence != 0 {
         let len = write_fence_closer(summary, &mut tmp);
-        return copy_closer_u16(&tmp[..len], md.len(), out_closer);
+        return copy_closer(&tmp[..len], md.len(), out_closer);
     }
     if summary.has_unclosed_inline_code != 0 {
         let len = write_inline_code_closer(md, summary, &mut tmp);
-        return copy_closer_u16(&tmp[..len], md.len(), out_closer);
+        return copy_closer(&tmp[..len], md.len(), out_closer);
     }
     if summary.has_unclosed_bold == 0 && summary.has_unclosed_italic == 0 {
         return Ok((md.len(), 0));
     }
-
     let mut trim_end = md.len();
-    while trim_end > 0 && is_utf16_whitespace(md[trim_end - 1]) {
+    while trim_end > 0 && md[trim_end - 1].is_ws() {
         trim_end -= 1;
     }
     if trim_end == 0 {
         return Ok((md.len(), 0));
     }
     let len = write_emphasis_closer(summary, &mut tmp);
-    copy_closer_u16(&tmp[..len], trim_end, out_closer)
+    copy_closer(&tmp[..len], trim_end, out_closer)
 }
 
-fn write_fence_closer(summary: &MarkdownBoundarySummary, tmp: &mut [u16; 264]) -> usize {
+fn write_fence_closer(summary: &MarkdownBoundarySummary, tmp: &mut [u8; 264]) -> usize {
     let fence_ch = if summary.fence_char != 0 {
-        u16::from(summary.fence_char)
+        summary.fence_char
     } else {
-        U16_TICK
+        b'`'
     };
     let count = usize::from(summary.fence_count).max(3);
-    tmp[0] = U16_NL;
+    tmp[0] = b'\n';
     tmp[1..=count].fill(fence_ch);
     1 + count
 }
 
-fn write_inline_code_closer(
-    md: &[u16],
+fn write_inline_code_closer<T: MdUnit>(
+    md: &[T],
     summary: &MarkdownBoundarySummary,
-    tmp: &mut [u16; 264],
+    tmp: &mut [u8; 264],
 ) -> usize {
     let ticks = usize::from(summary.inline_code_ticks).max(1);
     let mut len = 0usize;
-    if md[md.len() - 1] == U16_TICK {
-        tmp[len] = U16_SPACE;
+    if md[md.len() - 1].to_u16() == U16_TICK {
+        tmp[len] = b' ';
         len += 1;
     }
-    tmp[len..len + ticks].fill(U16_TICK);
+    tmp[len..len + ticks].fill(b'`');
     len + ticks
 }
 
-fn write_emphasis_closer(summary: &MarkdownBoundarySummary, tmp: &mut [u16; 264]) -> usize {
+fn write_emphasis_closer(summary: &MarkdownBoundarySummary, tmp: &mut [u8; 264]) -> usize {
     let bold_ch = if summary.bold_char != 0 {
-        u16::from(summary.bold_char)
+        summary.bold_char
     } else {
-        U16_STAR
+        b'*'
     };
     let italic_ch = if summary.italic_char != 0 {
-        u16::from(summary.italic_char)
+        summary.italic_char
     } else {
-        U16_STAR
+        b'*'
     };
     let mut len = 0usize;
-    let push_italic = |buf: &mut [u16; 264], l: &mut usize| {
+    let push_italic = |buf: &mut [u8; 264], l: &mut usize| {
         if summary.has_unclosed_italic != 0 {
             buf[*l] = italic_ch;
             *l += 1;
         }
     };
-    let push_bold = |buf: &mut [u16; 264], l: &mut usize| {
+    let push_bold = |buf: &mut [u8; 264], l: &mut usize| {
         if summary.has_unclosed_bold != 0 {
             buf[*l] = bold_ch;
             buf[*l + 1] = bold_ch;
@@ -824,47 +1051,69 @@ fn write_emphasis_closer(summary: &MarkdownBoundarySummary, tmp: &mut [u16; 264]
     len
 }
 
-fn copy_closer_u16(
-    src: &[u16],
+fn copy_closer<T: MdUnit>(
+    src: &[u8],
     insert_pos: usize,
-    out_closer: &mut [u16],
+    out_closer: &mut [T],
 ) -> Result<(usize, usize), VnCoreError> {
     if out_closer.len() < src.len() {
         return Err(VnCoreError::BufferTooSmall {
             required: u32::try_from(src.len()).unwrap_or(u32::MAX),
         });
     }
-    out_closer[..src.len()].copy_from_slice(src);
+    for (dst, &b) in out_closer[..src.len()].iter_mut().zip(src) {
+        *dst = T::from_ascii(b);
+    }
     Ok((insert_pos, src.len()))
 }
 
 /// Balances unclosed fences, inline code, and emphasis delimiters in a streaming UTF-8 Markdown prefix.
 #[must_use]
 pub fn markdown_close_stream_spans_utf8(markdown: &str) -> String {
+    markdown_close_stream_spans_cow(markdown).into_owned()
+}
+
+fn markdown_close_stream_spans_cow(markdown: &str) -> Cow<'_, str> {
     if markdown.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
+    }
+    if markdown.is_ascii() {
+        let bytes = markdown.as_bytes();
+        let summary = scan_span_boundaries_slice(bytes);
+        let mut closer = [0u8; 264];
+        let Ok((insert_pos, len)) = close_stream_spans_slice(bytes, &summary, &mut closer) else {
+            return Cow::Borrowed(markdown);
+        };
+        return if len == 0 {
+            Cow::Borrowed(markdown)
+        } else {
+            let closer_str = std::str::from_utf8(&closer[..len]).unwrap_or("");
+            insert_closer_str(markdown, insert_pos, closer_str)
+        };
     }
     let utf16: Vec<u16> = markdown.encode_utf16().collect();
-    let summary = markdown_scan_span_boundaries_utf16(&utf16);
+    let summary = scan_span_boundaries_slice(&utf16);
     let mut closer = [0u16; 264];
-    let Ok((insert_pos_u16, closer_len)) =
-        markdown_close_stream_spans_utf16(&utf16, &summary, &mut closer)
-    else {
-        return markdown.to_owned();
+    let Ok((insert_pos_u16, len)) = close_stream_spans_slice(&utf16, &summary, &mut closer) else {
+        return Cow::Borrowed(markdown);
     };
-    if closer_len == 0 {
-        return markdown.to_owned();
+    if len == 0 {
+        return Cow::Borrowed(markdown);
     }
-    let closer_str = String::from_utf16_lossy(&closer[..closer_len]);
-    if insert_pos_u16 == utf16.len() {
-        return format!("{markdown}{closer_str}");
-    }
-    let byte_pos = utf16_offset_to_utf8_byte(markdown, insert_pos_u16);
-    let mut out = String::with_capacity(markdown.len() + closer_str.len());
+    let closer_str = String::from_utf16_lossy(&closer[..len]);
+    insert_closer_str(
+        markdown,
+        utf16_offset_to_utf8_byte(markdown, insert_pos_u16),
+        &closer_str,
+    )
+}
+
+fn insert_closer_str<'a>(markdown: &'a str, byte_pos: usize, closer: &str) -> Cow<'a, str> {
+    let mut out = String::with_capacity(markdown.len() + closer.len());
     out.push_str(&markdown[..byte_pos]);
-    out.push_str(&closer_str);
+    out.push_str(closer);
     out.push_str(&markdown[byte_pos..]);
-    out
+    Cow::Owned(out)
 }
 
 fn utf16_offset_to_utf8_byte(s: &str, target_u16: usize) -> usize {
@@ -884,7 +1133,7 @@ fn utf16_offset_to_utf8_byte(s: &str, target_u16: usize) -> usize {
 /// Returns `VnCoreError::Failure` if `postcard` serialization fails.
 pub fn markdown_build_ir(markdown: &str, opts: MarkdownOptions) -> Result<Vec<u8>, VnCoreError> {
     let balanced = if opts.stream_close_spans {
-        Cow::Owned(markdown_close_stream_spans_utf8(markdown))
+        markdown_close_stream_spans_cow(markdown)
     } else {
         Cow::Borrowed(markdown)
     };
