@@ -11,9 +11,14 @@ authors.workspace = true
 vnotch-core = { path = "../vnotch-core" }
 vnotch-ffi = { path = "../vnotch-ffi", default-features = false }
 criterion.workspace = true
+serde_json.workspace = true
 
 [[bench]]
 name = "abi_smoke"
+harness = false
+
+[[bench]]
+name = "m03_settings_perf_update"
 harness = false
 
 [lints]
