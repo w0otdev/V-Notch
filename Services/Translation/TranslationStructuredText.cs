@@ -72,6 +72,19 @@ internal static partial class TranslationStructuredText
         return text;
     }
 
+    internal static bool IsSocialIcon(string? url, string label)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+            !(uri.Host.Equals("fbcdn.net", StringComparison.OrdinalIgnoreCase) ||
+              uri.Host.EndsWith(".fbcdn.net", StringComparison.OrdinalIgnoreCase)) ||
+            !uri.AbsolutePath.StartsWith("/images/emoji.php/", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return ContainsOnlyIcons(label, allowWhitespace: false);
+    }
+
     internal static bool IsSocialIcon(LinkInline link)
     {
         if (!Uri.TryCreate(link.Url, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||

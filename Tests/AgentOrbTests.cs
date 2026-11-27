@@ -38,7 +38,7 @@ public sealed class AgentOrbTests
     [Fact]
     public void RandomCycleIncludesAllFourStatesAndNeverRepeatsAcrossBags()
     {
-        var sequence = new AgentOrbSequence(new Random(420));
+        using var sequence = new AgentOrbSequence(420);
         ThinkingOrbState? previous = null;
         var orders = new HashSet<string>();
         for (int cycle = 0; cycle < 100; cycle++)

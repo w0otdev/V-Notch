@@ -1,12 +1,17 @@
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
 
 public sealed partial class ThinkingOrb
 {
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_orb_agent_transition_ease(double progress, out double outEased);
+
     public static readonly DependencyProperty RandomizeStatesProperty = DependencyProperty.Register(
         nameof(RandomizeStates), typeof(bool), typeof(ThinkingOrb),
         new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender, OnRandomizeStatesChanged));
@@ -20,7 +25,7 @@ public sealed partial class ThinkingOrb
     private readonly DrawingVisual _outgoingAgent = new(), _incomingAgent = new();
     private readonly BlurEffect _outgoingBlur = new() { Radius = 0 }, _incomingBlur = new() { Radius = 0 };
     private readonly TranslateTransform _outgoingSlide = new(), _incomingSlide = new();
-    private AgentOrbSequence _agentSequence = new();
+    private AgentOrbSequence? _agentSequence;
     private ThinkingOrbState? _previousAgentState;
     private double _agentChangedAt, _agentTimeOffset;
     private bool _continueAgent;
@@ -31,7 +36,9 @@ public sealed partial class ThinkingOrb
     protected override int VisualChildrenCount => 2;
     protected override Visual GetVisualChild(int index) => index switch
     {
-        0 => _outgoingAgent, 1 => _incomingAgent, _ => throw new ArgumentOutOfRangeException(nameof(index))
+        0 => _outgoingAgent,
+        1 => _incomingAgent,
+        _ => throw new ArgumentOutOfRangeException(nameof(index))
     };
 
     private void InitializeAgentLayers()
@@ -55,11 +62,20 @@ public sealed partial class ThinkingOrb
         orb.PublishAgentTransition();
     }
 
+    private AgentOrbSequence EnsureAgentSequence() => _agentSequence ??= new AgentOrbSequence();
+
+    private void DisposeAgentSequence()
+    {
+        _agentSequence?.Dispose();
+        _agentSequence = null;
+    }
+
     // Keep the same shuffled cycle and phase when the waiting row hands off
     // to the streaming footer. Both still use the control's visibility clock.
     internal void ContinueAgentFrom(ThinkingOrb source)
     {
-        _agentSequence = source._agentSequence;
+        DisposeAgentSequence();
+        _agentSequence = source.EnsureAgentSequence().Clone();
         _agentTimeOffset = source._agentTimeOffset + source._clock.Elapsed.TotalSeconds;
         _agentChangedAt = source._agentChangedAt;
         _previousAgentState = source._previousAgentState;
@@ -79,7 +95,7 @@ public sealed partial class ThinkingOrb
         }
         if (!_continueAgent)
         {
-            SetCurrentValue(StateProperty, _agentSequence.Next());
+            SetCurrentValue(StateProperty, EnsureAgentSequence().Next());
             _agentTimeOffset = _agentChangedAt = 0;
             _previousAgentState = null;
         }
@@ -91,7 +107,7 @@ public sealed partial class ThinkingOrb
         if (!RandomizeStates || now - _agentChangedAt < AgentOrbSequence.HoldSeconds) return;
         _previousAgentState = State;
         _agentChangedAt = now;
-        SetCurrentValue(StateProperty, _agentSequence.Next());
+        SetCurrentValue(StateProperty, EnsureAgentSequence().Next());
     }
 
     private void RenderAgent(double size)
@@ -143,16 +159,11 @@ public sealed partial class ThinkingOrb
         }
     }
 
-    // The demo's cubic-bezier(.16, 1, .3, 1), including its x-to-time mapping.
     private static double AgentTransitionEase(double progress)
     {
-        double low = 0, high = 1;
-        for (int i = 0; i < 16; i++)
-        {
-            double t = (low + high) / 2, inverse = 1 - t;
-            double x = 3 * inverse * inverse * t * .16 + 3 * inverse * t * t * .3 + t * t * t;
-            if (x < progress) low = t; else high = t;
-        }
-        return 1 - Math.Pow(1 - (low + high) / 2, 3);
+        NativeResult.RequireSuccess(
+            vn_orb_agent_transition_ease(progress, out double eased),
+            nameof(vn_orb_agent_transition_ease));
+        return eased;
     }
 }

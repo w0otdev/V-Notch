@@ -1,13 +1,17 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Documents;
 using System.Windows.Media;
-using Markdig.Syntax;
+using VNotch.Interop;
 
 namespace VNotch.Controls;
 
 internal static partial class AiMarkdown
 {
+    private const uint StreamCloseSpansFlag = 4;
+
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     internal struct VnMarkdownWordSlice
     {
@@ -30,7 +34,7 @@ internal static partial class AiMarkdown
         public byte BoldOuter;
     }
 
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_markdown_scan_word_spans(
         ReadOnlySpan<char> textPtr,
         int textLen,
@@ -38,11 +42,24 @@ internal static partial class AiMarkdown
         int spanCap,
         out int outWritten);
 
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_markdown_scan_span_boundaries(
         ReadOnlySpan<char> textPtr,
         int textLen,
         out VnMarkdownBoundarySummary outSummary);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_markdown_plain_preview_utf8(
+        ReadOnlySpan<byte> md,
+        uint mdLen,
+        out VnOwnedBytes outUtf8);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_markdown_parse_ir_utf8(
+        ReadOnlySpan<byte> md,
+        uint mdLen,
+        uint flags,
+        out VnOwnedBytes outPostcardIr);
 
     private static readonly FontFamily FallbackBodyFont = VNotch.Services.AppFonts.Get();
     private static readonly MarkdownFlowOptions CachedMediumOptions = CreateAiFlowOptions(FallbackBodyFont, normalBody: false);
@@ -59,6 +76,50 @@ internal static partial class AiMarkdown
     {
         vn_markdown_scan_span_boundaries(markdown, markdown.Length, out var summary);
         return summary;
+    }
+
+    internal static List<MarkdownIrOp> ParseIr(
+        string markdown,
+        bool httpsOnlyLinks = false,
+        bool softBreakAsSpace = false,
+        bool streamCloseSpans = false)
+    {
+        if (string.IsNullOrEmpty(markdown))
+        {
+            return [];
+        }
+
+        uint flags = (httpsOnlyLinks ? 1u : 0u) |
+                     (softBreakAsSpace ? 2u : 0u) |
+                     (streamCloseSpans ? StreamCloseSpansFlag : 0u);
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(markdown.Length);
+        byte[]? rented = maxBytes > 2048 ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
+        Span<byte> utf8 = rented is null ? stackalloc byte[2048] : rented;
+        VnOwnedBytes owned = default;
+        try
+        {
+            int len = Encoding.UTF8.GetBytes(markdown, utf8);
+            NativeResult.RequireSuccess(
+                vn_markdown_parse_ir_utf8(utf8[..len], (uint)len, flags, out owned),
+                nameof(vn_markdown_parse_ir_utf8));
+            return MarkdownIrReader.Decode(owned.AsSpan());
+        }
+        finally
+        {
+            owned.Free();
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static MarkdownFlowOptions ResolveFlowOptions(FontFamily? fontFamily, bool normalBody, bool uniformBold)
+    {
+        var font = fontFamily
+            ?? (FontFamily?)Application.Current?.TryFindResource("SFProDisplay")
+            ?? FallbackBodyFont;
+
+        return ReferenceEquals(font, FallbackBodyFont)
+            ? (uniformBold ? CachedBoldOptions : normalBody ? CachedNormalOptions : CachedMediumOptions)
+            : CreateAiFlowOptions(font, normalBody, uniformBold);
     }
 
     private static MarkdownFlowOptions CreateAiFlowOptions(FontFamily font, bool normalBody, bool uniformBold = false)
@@ -85,24 +146,26 @@ internal static partial class AiMarkdown
     {
         if (string.IsNullOrWhiteSpace(markdown)) return string.Empty;
 
-        // Saved previews may end inside emphasis or inline code after truncation.
-        string text = Markdig.Markdown.ToPlainText(CloseSpans(markdown), MarkdownWpfRenderer.Pipeline);
-        return string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(markdown.Length);
+        byte[]? rented = maxBytes > 2048 ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
+        Span<byte> utf8 = rented is null ? stackalloc byte[2048] : rented;
+        VnOwnedBytes owned = default;
+        try
+        {
+            int len = Encoding.UTF8.GetBytes(markdown, utf8);
+            NativeResult.RequireSuccess(
+                vn_markdown_plain_preview_utf8(utf8[..len], (uint)len, out owned),
+                nameof(vn_markdown_plain_preview_utf8));
+            return Encoding.UTF8.GetString(owned.AsSpan());
+        }
+        finally
+        {
+            owned.Free();
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     internal static FlowDocument Render(string markdown, FontFamily? fontFamily = null, bool normalBody = false,
-        bool uniformBold = false) => RenderParsed(MarkdownWpfRenderer.Parse(markdown), fontFamily, normalBody, uniformBold);
-
-    private static FlowDocument RenderParsed(MarkdownDocument document, FontFamily? fontFamily, bool normalBody, bool uniformBold)
-    {
-        var font = fontFamily
-            ?? (FontFamily?)Application.Current?.TryFindResource("SFProDisplay")
-            ?? FallbackBodyFont;
-
-        MarkdownFlowOptions options = ReferenceEquals(font, FallbackBodyFont)
-            ? (uniformBold ? CachedBoldOptions : normalBody ? CachedNormalOptions : CachedMediumOptions)
-            : CreateAiFlowOptions(font, normalBody, uniformBold);
-
-        return MarkdownWpfRenderer.RenderFlowDocument(document, options);
-    }
+        bool uniformBold = false) =>
+        MarkdownWpfRenderer.RenderFlowDocument(markdown, ResolveFlowOptions(fontFamily, normalBody, uniformBold));
 }

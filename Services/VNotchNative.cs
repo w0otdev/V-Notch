@@ -3,13 +3,6 @@ using System.Runtime.InteropServices;
 
 namespace VNotch.Services;
 
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
-public struct VnMarkdownSlice
-{
-    public int Start;
-    public int Len;
-}
-
 public static partial class VNotchNative
 {
     private const string DllName = Interop.NativeAbi.LibraryName;

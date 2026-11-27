@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
@@ -48,8 +49,8 @@ public sealed partial class DustParticleOverlay : FrameworkElement
     private const double ReformDurationMs = 240.0;
     private const int IdleTargetFps = 45;
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct DustParticle
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnDustParticleV2
     {
         public float X;
         public float Y;
@@ -63,40 +64,51 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         public float LifeSpeed; // 1 / lifetimeSeconds
         public float TwinklePhase;
         public byte TintIndex;
+        private byte _pad0;
+        private byte _pad1;
+        private byte _pad2;
     }
 
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_dust_particles_init(
-        Span<DustParticle> particles,
-        int capacity,
-        double width,
-        double height,
-        ref uint ioRngState,
-        ref int ioR2Sequence,
-        out int outActiveCount);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnDustInitRequest
+    {
+        public double Width;
+        public double Height;
+        public uint RngState;
+        public int R2Sequence;
+    }
 
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_dust_particles_step(
-        Span<DustParticle> particles,
-        int activeCount,
-        double width,
-        double height,
-        float dt,
-        byte isDissolving,
-        double dissolveProgress,
-        double reformProgress,
-        ref uint ioRngState,
-        ref int ioR2Sequence);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnDustStepRequest
+    {
+        public double Width;
+        public double Height;
+        public double Dt;
+        public double Speed;
+        public double Opacity;
+        public double BurstX;
+        public double BurstY;
+        public float BurstStrength;
+        public uint RngState;
+        public int R2Sequence;
+        public ushort Flags;
+        public byte IsDissolving;
+        private byte _reserved;
+    }
 
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_dust_particles_dissolve_impulse(
-        Span<DustParticle> particles,
-        int activeCount,
-        double width,
-        double height,
-        float originX,
-        float originY,
-        ref uint ioRngState);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_dust_init_v2(
+        ref VnDustInitRequest ioReq,
+        Span<VnDustParticleV2> particles,
+        int count,
+        out int outActive);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_dust_step_frame_v2(
+        ref VnDustStepRequest ioReq,
+        Span<VnDustParticleV2> particles,
+        int count,
+        out int outActive);
 
     // Pre-frozen 2D LUT [tintIndex * AlphaLevels + alphaBucket] to eliminate dc.PushOpacity/Pop per particle.
     private static readonly Brush[] BrushLut = CreateBrushLut();
@@ -127,7 +139,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         return lut;
     }
 
-    private DustParticle[] _particles = [];
+    private VnDustParticleV2[] _particles = [];
     private int _activeCount;
     private uint _rngState;
     private int _r2SequenceIndex;
@@ -273,18 +285,55 @@ public sealed partial class DustParticleOverlay : FrameworkElement
     private void InitParticles(double width, double height)
     {
         if (_particles.Length == 0)
-            _particles = new DustParticle[MaxParticles];
+            _particles = new VnDustParticleV2[MaxParticles];
 
-        vn_dust_particles_init(
-            _particles,
-            _particles.Length,
-            width,
-            height,
-            ref _rngState,
-            ref _r2SequenceIndex,
-            out _activeCount);
+        var req = new VnDustInitRequest
+        {
+            Width = width,
+            Height = height,
+            RngState = _rngState,
+            R2Sequence = _r2SequenceIndex
+        };
+        if (vn_dust_init_v2(ref req, _particles, _particles.Length, out _activeCount) == (int)NativeStatus.Ok)
+        {
+            _rngState = req.RngState;
+            _r2SequenceIndex = req.R2Sequence;
+            _particlesInitialized = true;
+        }
+    }
 
-        _particlesInitialized = true;
+    private void StepParticles(
+        double width,
+        double height,
+        double dt,
+        double opacity,
+        bool isDissolving,
+        bool applyBurst = false,
+        double burstX = 0.0,
+        double burstY = 0.0)
+    {
+        if (_activeCount <= 0) return;
+
+        var req = new VnDustStepRequest
+        {
+            Width = width,
+            Height = height,
+            Dt = dt,
+            Speed = 1.0,
+            Opacity = opacity,
+            BurstX = burstX,
+            BurstY = burstY,
+            BurstStrength = applyBurst ? 1.0f : 0.0f,
+            RngState = _rngState,
+            R2Sequence = _r2SequenceIndex,
+            Flags = applyBurst ? (ushort)1 : (ushort)0,
+            IsDissolving = isDissolving ? (byte)1 : (byte)0
+        };
+        if (vn_dust_step_frame_v2(ref req, _particles.AsSpan(0, _activeCount), _activeCount, out _) == (int)NativeStatus.Ok)
+        {
+            _rngState = req.RngState;
+            _r2SequenceIndex = req.R2Sequence;
+        }
     }
 
     private void UpdateRenderingState()
@@ -351,22 +400,10 @@ public sealed partial class DustParticleOverlay : FrameworkElement
             InitParticles(w, h);
         }
 
-        Span<DustParticle> span = _particles.AsSpan(0, _activeCount);
-
         if (_isDissolving)
         {
             double progress = Math.Clamp((nowMs - _transitionStartMs) / DissolveDurationMs, 0.0, 1.0);
-            vn_dust_particles_step(
-                span,
-                span.Length,
-                w,
-                h,
-                dt,
-                isDissolving: 1,
-                dissolveProgress: progress,
-                reformProgress: _reformProgress,
-                ref _rngState,
-                ref _r2SequenceIndex);
+            StepParticles(w, h, dt, opacity: 1.0 - progress, isDissolving: true);
 
             InvalidateVisual();
 
@@ -398,17 +435,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
 
         if (!IsDissolved)
         {
-            vn_dust_particles_step(
-                span,
-                span.Length,
-                w,
-                h,
-                dt,
-                isDissolving: 0,
-                dissolveProgress: 0.0,
-                reformProgress: _reformProgress,
-                ref _rngState,
-                ref _r2SequenceIndex);
+            StepParticles(w, h, dt, opacity: _reformProgress, isDissolving: false);
 
             InvalidateVisual();
         }
@@ -442,10 +469,9 @@ public sealed partial class DustParticleOverlay : FrameworkElement
             InitParticles(w, h);
         }
 
-        float originX = (float)(clickPoint?.X ?? (w * 0.5));
-        float originY = (float)(clickPoint?.Y ?? (h * 0.5));
-        Span<DustParticle> span = _particles.AsSpan(0, _activeCount);
-        vn_dust_particles_dissolve_impulse(span, span.Length, w, h, originX, originY, ref _rngState);
+        double originX = clickPoint?.X ?? (w * 0.5);
+        double originY = clickPoint?.Y ?? (h * 0.5);
+        StepParticles(w, h, dt: 0.0, opacity: 1.0, isDissolving: true, applyBurst: true, burstX: originX, burstY: originY);
 
         AnimateBlur(fromRadius: MaskedBlurRadius, toRadius: 0.0);
         StartRendering();
@@ -585,7 +611,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         }
 
         // Render particles using pre-frozen Alpha/Tint LUT brushes (zero PushOpacity/Pop calls, zero heap allocations).
-        ReadOnlySpan<DustParticle> span = _particles.AsSpan(0, _activeCount);
+        ReadOnlySpan<VnDustParticleV2> span = _particles.AsSpan(0, _activeCount);
         for (int i = 0; i < span.Length; i++)
         {
             ref readonly var p = ref span[i];

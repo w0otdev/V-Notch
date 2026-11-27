@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -8,11 +9,16 @@ using VNotch.Controls;
 using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace VNotch.Tests.MigrationBaseline;
 
 public sealed partial class M01_FoundationBaselineTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public M01_FoundationBaselineTests(ITestOutputHelper output) => _output = output;
+
     private const int VnOk = 0;
     private const int VnErrInvalidArg = -1;
     private const int VnErrBufferTooSmall = -2;
@@ -1229,7 +1235,7 @@ public sealed partial class M01_FoundationBaselineTests
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             ThinkingOrbGeometry.WriteFrame(dots, (ThinkingOrbState)999, 20.0, 0.0));
 
-        var sequence = new AgentOrbSequence(new Random(420));
+        using var sequence = new AgentOrbSequence(420);
         var expectedSeq = doc.RootElement.GetProperty("agentOrbSequenceSeed420First12")
             .EnumerateArray().Select(e => Enum.Parse<ThinkingOrbState>(e.GetString()!)).ToArray();
         var actualSeq = Enumerable.Range(0, expectedSeq.Length).Select(_ => sequence.Next()).ToArray();
@@ -1362,6 +1368,307 @@ public sealed partial class M01_FoundationBaselineTests
         finally
         {
             CultureInfo.CurrentCulture = previousCulture;
+        }
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_orb_sequence_create(byte hasSeed, int seed, out long outHandle);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_orb_sequence_clone(long handle, out long outHandle);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_orb_sequence_next(long handle, out uint outState);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_orb_sequence_destroy(long handle);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_markdown_parse_ir_utf8(
+        byte* md, uint mdLen, uint flags, VnOwnedBytes* outPostcardIr);
+
+    [Fact]
+    public unsafe void RustAbi22M01_SafeHandleLeakAndErrorPaths_AreClean()
+    {
+        const int leakIterations = 1000;
+        for (int i = 0; i < leakIterations; i++)
+        {
+            using var handle = VnOrbSequenceSafeHandle.Create(420 + i);
+            Assert.False(handle.IsInvalid);
+            uint first = handle.Next();
+            Assert.InRange(first, 3u, 6u);
+
+            using var cloned = handle.Clone();
+            Assert.False(cloned.IsInvalid);
+            Assert.Equal(handle.Next(), cloned.Next());
+        }
+
+        Assert.Equal(VnErrInvalidArg, vn_orb_sequence_clone(0, out _));
+        Assert.Equal(VnErrInvalidArg, vn_orb_sequence_next(0, out _));
+        Assert.Equal(VnErrInvalidArg, vn_orb_sequence_destroy(0));
+        Assert.Equal(VnErrInvalidArg, vn_orb_sequence_destroy(-1));
+
+        // UTF-16 surrogate pair indexing parity in HighlightedText
+        string surrogateText = "🪷 target";
+        bool[] mask = HighlightedText.BuildMatchMask(surrogateText, "target");
+        Assert.Equal(surrogateText.Length, mask.Length);
+        Assert.False(mask[0]);
+        Assert.False(mask[1]);
+        Assert.False(mask[2]);
+        for (int i = 3; i < surrogateText.Length; i++)
+        {
+            Assert.True(mask[i]);
+        }
+
+        Assert.Equal("hello world", AiMarkdown.ToPlainTextPreview("hello **world"));
+        Assert.Equal("It's \nEleven\nForty Five", WordClock.FormatTime("en", "It's ", string.Empty, 11, 45));
+
+        string longLang = new string('e', 40);
+        string longPrefix = new string('đ', 80) + " ";
+        string longOclock = " " + new string('ộ', 80);
+        string formattedLong = WordClock.FormatTime(longLang, longPrefix, longOclock, 12, 0);
+        Assert.StartsWith(longPrefix, formattedLong, StringComparison.Ordinal);
+        Assert.EndsWith(longOclock, formattedLong, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public unsafe void DualBackendRouter_M01RepresentativeExports_MatchCppAndRust()
+    {
+        using var router = new NativeBackendRouter();
+
+        // 1. Bezier
+        var cppBezier = (delegate* unmanaged[Stdcall]<double, double, double*, int, int, void>)router.GetExportPointer(router.CppModule, "vn_bezier_samples");
+        var rustBezier = (delegate* unmanaged[Stdcall]<double, double, double*, int, int, void>)router.GetExportPointer(router.RustModule, "vn_bezier_samples");
+        double[] bCpp = new double[33], bRust = new double[33];
+        fixed (double* pc = bCpp, pr = bRust)
+        {
+            cppBezier(0.42, 0.58, pc, 32, 33);
+            rustBezier(0.42, 0.58, pr, 32, 33);
+        }
+        AssertDoubleClose("bezier", bCpp, bRust, 1e-12);
+
+        // 2. Karaoke
+        var cppKaraoke = (delegate* unmanaged[Stdcall]<double, double*, double*, double*, int, void>)router.GetExportPointer(router.CppModule, "vn_karaoke_progress");
+        var rustKaraoke = (delegate* unmanaged[Stdcall]<double, double*, double*, double*, int, void>)router.GetExportPointer(router.RustModule, "vn_karaoke_progress");
+        double[] starts = [0, 100, 200, 350], ends = [90, 200, 300, 500], kCpp = new double[4], kRust = new double[4];
+        fixed (double* ps = starts, pe = ends, pkc = kCpp, pkr = kRust)
+        {
+            cppKaraoke(250.0, ps, pe, pkc, 4);
+            rustKaraoke(250.0, ps, pe, pkr, 4);
+        }
+        AssertDoubleClose("karaoke", kCpp, kRust, 1e-12);
+
+        // 3. Dust init + step
+        var cppDustInit = (delegate* unmanaged[Stdcall]<VnDustParticle*, int, double, double, uint*, int*, int*, int>)router.GetExportPointer(router.CppModule, "vn_dust_particles_init");
+        var rustDustInit = (delegate* unmanaged[Stdcall]<VnDustParticle*, int, double, double, uint*, int*, int*, int>)router.GetExportPointer(router.RustModule, "vn_dust_particles_init");
+        var cppDustStep = (delegate* unmanaged[Stdcall]<VnDustParticle*, int, double, double, float, byte, double, double, uint*, int*, int>)router.GetExportPointer(router.CppModule, "vn_dust_particles_step");
+        var rustDustStep = (delegate* unmanaged[Stdcall]<VnDustParticle*, int, double, double, float, byte, double, double, uint*, int*, int>)router.GetExportPointer(router.RustModule, "vn_dust_particles_step");
+        VnDustParticle[] dCpp = new VnDustParticle[180], dRust = new VnDustParticle[180];
+        uint rngC = 12345u, rngR = 12345u;
+        int r2C = 0, r2R = 0, actC = 0, actR = 0;
+        fixed (VnDustParticle* pdc = dCpp, pdr = dRust)
+        {
+            NativeBackendRouter.CompareStatus("m01", "vn_dust_particles_init",
+                cppDustInit(pdc, 180, 240.0, 40.0, &rngC, &r2C, &actC),
+                rustDustInit(pdr, 180, 240.0, 40.0, &rngR, &r2R, &actR));
+            Assert.Equal(actC, actR);
+            NativeBackendRouter.CompareStatus("m01", "vn_dust_particles_step",
+                cppDustStep(pdc, actC, 240.0, 40.0, 1f / 60f, 0, 0.0, 1.0, &rngC, &r2C),
+                rustDustStep(pdr, actR, 240.0, 40.0, 1f / 60f, 0, 0.0, 1.0, &rngR, &r2R));
+            for (int i = 0; i < actC; i++)
+            {
+                Assert.Equal(dCpp[i].X, dRust[i].X, 4);
+                Assert.Equal(dCpp[i].Y, dRust[i].Y, 4);
+                Assert.Equal(dCpp[i].Alpha, dRust[i].Alpha, 4);
+                Assert.Equal(dCpp[i].TintIndex, dRust[i].TintIndex);
+            }
+        }
+
+        // 4. Markdown close spans
+        var cppScan = (delegate* unmanaged[Stdcall]<char*, int, AiMarkdown.VnMarkdownBoundarySummary*, int>)router.GetExportPointer(router.CppModule, "vn_markdown_scan_span_boundaries");
+        var rustScan = (delegate* unmanaged[Stdcall]<char*, int, AiMarkdown.VnMarkdownBoundarySummary*, int>)router.GetExportPointer(router.RustModule, "vn_markdown_scan_span_boundaries");
+        var cppClose = (delegate* unmanaged[Stdcall]<char*, int, AiMarkdown.VnMarkdownBoundarySummary*, int*, char*, int, int*, int>)router.GetExportPointer(router.CppModule, "vn_ai_markdown_close_stream_spans");
+        var rustClose = (delegate* unmanaged[Stdcall]<char*, int, AiMarkdown.VnMarkdownBoundarySummary*, int*, char*, int, int*, int>)router.GetExportPointer(router.RustModule, "vn_ai_markdown_close_stream_spans");
+        string mdInput = "```rust\nlet x = **bold";
+        AiMarkdown.VnMarkdownBoundarySummary sumC = default, sumR = default;
+        Span<char> closerC = stackalloc char[64], closerR = stackalloc char[64];
+        int insC = 0, insR = 0, lenC = 0, lenR = 0;
+        fixed (char* pMd = mdInput, pCc = closerC, pCr = closerR)
+        {
+            NativeBackendRouter.CompareStatus("m01", "vn_markdown_scan_span_boundaries",
+                cppScan(pMd, mdInput.Length, &sumC),
+                rustScan(pMd, mdInput.Length, &sumR));
+            NativeBackendRouter.CompareStruct("m01", "vn_markdown_scan_span_boundaries", in sumC, in sumR);
+            NativeBackendRouter.CompareStatus("m01", "vn_ai_markdown_close_stream_spans",
+                cppClose(pMd, mdInput.Length, &sumC, &insC, pCc, 64, &lenC),
+                rustClose(pMd, mdInput.Length, &sumR, &insR, pCr, 64, &lenR));
+            Assert.Equal(insC, insR);
+            Assert.Equal(closerC[..lenC].ToString(), closerR[..lenR].ToString());
+        }
+
+        // 5. Catalog select
+        var cppCat = (delegate* unmanaged[Stdcall]<byte*, int, int, char*, int, char*, int, char*, int, long, byte*, int, long, char*, int, int*, char*, int, int*, long*, int*, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_catalog_select_utf8");
+        var rustCat = (delegate* unmanaged[Stdcall]<byte*, int, int, char*, int, char*, int, char*, int, long, byte*, int, long, char*, int, int*, char*, int, int*, long*, int*, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_catalog_select_utf8");
+        byte[] catJson = "{\"candidates\":[{\"id\":\"998877\",\"accesskey\":\"KEY\",\"song\":\"Yellow\",\"singer\":\"Coldplay\",\"duration\":266773}]}"u8.ToArray();
+        Span<char> outC = stackalloc char[64], outR = stackalloc char[64], keyC = stackalloc char[64], keyR = stackalloc char[64];
+        int wC = 0, wR = 0, kwC = 0, kwR = 0, acC = 0, acR = 0, scC = 0, scR = 0;
+        long idC = 0, idR = 0;
+        fixed (byte* pJson = catJson)
+        fixed (char* pTitle = "Yellow", pArtist = "Coldplay", pOutC = outC, pOutR = outR, pKeyC = keyC, pKeyR = keyR)
+        {
+            NativeBackendRouter.CompareStatus("m01", "vn_catalog_select_utf8",
+                cppCat(pJson, catJson.Length, 4, pTitle, 6, pArtist, 8, null, 0, 266773, null, 0, 0, pOutC, 64, &wC, pKeyC, 64, &kwC, &idC, &acC, &scC),
+                rustCat(pJson, catJson.Length, 4, pTitle, 6, pArtist, 8, null, 0, 266773, null, 0, 0, pOutR, 64, &wR, pKeyR, 64, &kwR, &idR, &acR, &scR));
+            Assert.Equal(outC[..wC].ToString(), outR[..wR].ToString());
+            Assert.Equal(keyC[..kwC].ToString(), keyR[..kwR].ToString());
+            Assert.Equal(scC, scR);
+        }
+
+        // 6. WordClock
+        var cppWord = (delegate* unmanaged[Stdcall]<char*, int, int, int, char*, int, char*, int, char*, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_word_clock_format_time");
+        var rustWord = (delegate* unmanaged[Stdcall]<char*, int, int, int, char*, int, char*, int, char*, int, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_word_clock_format_time");
+        Span<char> wcC = stackalloc char[64], wcR = stackalloc char[64];
+        int wcLenC = 0, wcLenR = 0;
+        fixed (char* pLang = "en", pPref = "It's ", pOc = "o'clock", pWcC = wcC, pWcR = wcR)
+        {
+            NativeBackendRouter.CompareStatus("m01", "vn_word_clock_format_time",
+                cppWord(pLang, 2, 11, 45, pPref, 5, pOc, 7, pWcC, 64, &wcLenC),
+                rustWord(pLang, 2, 11, 45, pPref, 5, pOc, 7, pWcR, 64, &wcLenR));
+            Assert.Equal(wcC[..wcLenC].ToString(), wcR[..wcLenR].ToString());
+        }
+
+        // 7. Visualizer step_bars & compute_morph_quads
+        var cppVisStep = (delegate* unmanaged[Stdcall]<double*, double*, double*, int, double, double, double, double, double, double, double*, int, double*, double*, double*, double*, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_visualizer_step_bars");
+        var rustVisStep = (delegate* unmanaged[Stdcall]<double*, double*, double*, int, double, double, double, double, double, double, double*, int, double*, double*, double*, double*, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_visualizer_step_bars");
+        var cppVisMorph = (delegate* unmanaged[Stdcall]<double*, int, double, double, double, double, double, double*, int, int>)
+            router.GetExportPointer(router.CppModule, "vn_visualizer_compute_morph_quads");
+        var rustVisMorph = (delegate* unmanaged[Stdcall]<double*, int, double, double, double, double, double, double*, int, int>)
+            router.GetExportPointer(router.RustModule, "vn_visualizer_compute_morph_quads");
+        double[] vh = [0.2, 0.5, 0.8, 0.4, 0.1], vsm = [0.2, 0.5, 0.8, 0.4, 0.1], vdr = [0.2, 0.5, 0.8, 0.4, 0.1];
+        double[] rC = new double[20], rR = new double[20], qC = new double[40], qR = new double[40];
+        double crC = 0, crR = 0, foC = 0, foR = 0, moC = 0, moR = 0, boC = 0, boR = 0;
+        byte dsC = 0, dsR = 0;
+        fixed (double* pvh = vh, pvsm = vsm, pvdr = vdr, prC = rC, prR = rR, pqC = qC, pqR = qR)
+        {
+            NativeBackendRouter.CompareStatus("m01", "vn_visualizer_step_bars",
+                cppVisStep(pvh, pvsm, pvdr, 5, 24.0, 24.0, 1.25, 1.25, 0.85, 0.10, prC, 20, &crC, &foC, &moC, &boC, &dsC),
+                rustVisStep(pvh, pvsm, pvdr, 5, 24.0, 24.0, 1.25, 1.25, 0.85, 0.10, prR, 20, &crR, &foR, &moR, &boR, &dsR));
+            Assert.Equal(crC, crR, 12);
+            Assert.Equal(foC, foR, 12);
+            Assert.Equal(moC, moR, 12);
+            Assert.Equal(boC, boR, 12);
+            Assert.Equal(dsC, dsR);
+            AssertDoubleClose("visualizer_rects", rC, rR, 1e-12);
+
+            NativeBackendRouter.CompareStatus("m01", "vn_visualizer_compute_morph_quads",
+                cppVisMorph(prC, 5, 24.0, 24.0, 0.5, 0.25, 0.5, pqC, 40),
+                rustVisMorph(prR, 5, 24.0, 24.0, 0.5, 0.25, 0.5, pqR, 40));
+            AssertDoubleClose("visualizer_quads", qC, qR, 1e-12);
+        }
+
+        // 8. Rust-native ABI 2.2 checks (orb_sequence, orb_frames, number_flow) via router.RustModule
+        Assert.NotEqual(0, router.GetExportPointer(router.RustModule, "vn_orb_sequence_create"));
+        Assert.NotEqual(0, router.GetExportPointer(router.RustModule, "vn_orb_write_frame"));
+        Assert.NotEqual(0, router.GetExportPointer(router.RustModule, "vn_number_flow_split_utf8"));
+    }
+
+    [Fact]
+    public unsafe void MarkdigBaseline_MixedGfm4KiBAnd64KiB_ReportsLatencyAndGcVsRust()
+    {
+        const string chunk =
+            "## Stream Section\n\n" +
+            "Paragraph with **bold**, *italic*, ~~strike~~, `inline_code()`, and " +
+            "[link](https://example.com/path).\n\n" +
+            "- [x] Completed task item\n" +
+            "- [ ] Pending item with `tag`\n\n" +
+            "> Quote line with **emphasis**\n\n" +
+            "| ColA | ColB |\n| :--- | ---: |\n| 123 | 456 |\n\n" +
+            "```rust\nlet x = 42;\n```\n\n";
+
+        string BuildMixedMarkdown(int targetBytes)
+        {
+            var sb = new StringBuilder(targetBytes + chunk.Length);
+            while (sb.Length < targetBytes) sb.Append(chunk);
+            return sb.ToString(0, targetBytes);
+        }
+
+        string md4k = BuildMixedMarkdown(4096);
+        string md64k = BuildMixedMarkdown(64 * 1024);
+        byte[] utf8_4k = Encoding.UTF8.GetBytes(md4k);
+        byte[] utf8_64k = Encoding.UTF8.GetBytes(md64k);
+
+        (double MedianUs, double P95Us, long BytesPerOp) MeasureMarkdig(string md)
+        {
+            for (int i = 0; i < 10; i++) _ = MarkdownWpfRenderer.Parse(md);
+            double[] samplesUs = new double[100];
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 100; i++)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                var doc = MarkdownWpfRenderer.Parse(md);
+                long t1 = Stopwatch.GetTimestamp();
+                Assert.NotEmpty(doc);
+                samplesUs[i] = (t1 - t0) * 1_000_000.0 / Stopwatch.Frequency;
+            }
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Array.Sort(samplesUs);
+            return (samplesUs[50], samplesUs[95], (gcAfter - gcBefore) / 100);
+        }
+
+        (double MedianUs, double P95Us, long BytesPerOp) MeasureRustIr(byte[] utf8)
+        {
+            fixed (byte* p = utf8)
+            {
+                for (int i = 0; i < 10; i++)
+                {
+                    VnOwnedBytes warm = default;
+                    Assert.Equal(VnOk, vn_markdown_parse_ir_utf8(p, (uint)utf8.Length, 0, &warm));
+                    warm.Free();
+                }
+                double[] samplesUs = new double[100];
+                long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 100; i++)
+                {
+                    VnOwnedBytes owned = default;
+                    long t0 = Stopwatch.GetTimestamp();
+                    int rc = vn_markdown_parse_ir_utf8(p, (uint)utf8.Length, 0, &owned);
+                    int irLen = (int)owned.Len;
+                    owned.Free();
+                    long t1 = Stopwatch.GetTimestamp();
+                    Assert.Equal(VnOk, rc);
+                    Assert.True(irLen > 0);
+                    samplesUs[i] = (t1 - t0) * 1_000_000.0 / Stopwatch.Frequency;
+                }
+                long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+                Array.Sort(samplesUs);
+                return (samplesUs[50], samplesUs[95], (gcAfter - gcBefore) / 100);
+            }
+        }
+
+        var c4 = MeasureMarkdig(md4k);
+        var r4 = MeasureRustIr(utf8_4k);
+        var c64 = MeasureMarkdig(md64k);
+        var r64 = MeasureRustIr(utf8_64k);
+
+        _output.WriteLine($"Markdig 4 KiB  : median={c4.MedianUs:F2} us, p95={c4.P95Us:F2} us, managed_gc={c4.BytesPerOp} B/op");
+        _output.WriteLine($"Rust IR 4 KiB  : median={r4.MedianUs:F2} us, p95={r4.P95Us:F2} us, managed_gc={r4.BytesPerOp} B/op");
+        _output.WriteLine($"Markdig 64 KiB : median={c64.MedianUs:F2} us, p95={c64.P95Us:F2} us, managed_gc={c64.BytesPerOp} B/op");
+        _output.WriteLine($"Rust IR 64 KiB : median={r64.MedianUs:F2} us, p95={r64.P95Us:F2} us, managed_gc={r64.BytesPerOp} B/op");
+    }
+
+    private static void AssertDoubleClose(string label, ReadOnlySpan<double> cpp, ReadOnlySpan<double> rust, double tol)
+    {
+        Assert.Equal(cpp.Length, rust.Length);
+        for (int i = 0; i < cpp.Length; i++)
+        {
+            Assert.True(Math.Abs(cpp[i] - rust[i]) <= tol,
+                $"{label}[{i}] mismatch: cpp={cpp[i]}, rust={rust[i]}");
         }
     }
 }

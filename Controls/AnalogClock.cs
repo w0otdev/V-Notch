@@ -4,35 +4,45 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
 
 public partial class AnalogClock : FrameworkElement
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnClockTickSegment
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnAnalogClockTicksRequest
+    {
+        public double CenterX;
+        public double CenterY;
+        public double Radius;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnClockTickSegmentV2
     {
         public double X1;
         public double Y1;
         public double X2;
         public double Y2;
         public byte IsMajor;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
     }
 
-    [LibraryImport("VNotch.Native")]
+    [LibraryImport(NativeAbi.LibraryName)]
     private static partial int vn_analog_clock_calculate_face_radius(
         double width, double height, double facePadding, out double outRadius);
 
-    [LibraryImport("VNotch.Native")]
+    [LibraryImport(NativeAbi.LibraryName)]
     private static partial int vn_analog_clock_compute_hand_angles(
         int hour, int minute, int second, int millisecond,
         out double outHourAngle, out double outMinuteAngle, out double outSecondAngle);
 
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_analog_clock_compute_ticks(
-        double centerX, double centerY, double radius,
-        Span<VnClockTickSegment> outSegments, int segmentCap, out int outWritten);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_analog_clock_compute_ticks_v2(
+        in VnAnalogClockTicksRequest req,
+        Span<VnClockTickSegmentV2> outSegments, int segmentCap, out int outWritten);
 
     private static readonly Brush HandBrush = VNotch.Services.UiPalette.PrimaryBrush;
     private static readonly Brush MajorTickBrush = VNotch.Services.UiPalette.PrimaryBrush;
@@ -218,8 +228,9 @@ public partial class AnalogClock : FrameworkElement
 
     private static void DrawTicks(DrawingContext dc, Point center, double r)
     {
-        Span<VnClockTickSegment> segments = stackalloc VnClockTickSegment[60];
-        if (vn_analog_clock_compute_ticks(center.X, center.Y, r, segments, segments.Length, out int written) != 0)
+        Span<VnClockTickSegmentV2> segments = stackalloc VnClockTickSegmentV2[60];
+        var req = new VnAnalogClockTicksRequest { CenterX = center.X, CenterY = center.Y, Radius = r };
+        if (vn_analog_clock_compute_ticks_v2(in req, segments, segments.Length, out int written) != 0)
             return;
 
         for (int i = 0; i < written; i++)

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Windows;
@@ -320,5 +321,52 @@ public class MarkdownNativeParserTests
         var escapedAndBlankReset = AiMarkdown.ScanSpanBoundaries("Paragraph *unclosed\n\nEscaped \\*not italic");
         Assert.Equal(0, escapedAndBlankReset.HasUnclosedItalic);
         Assert.Equal(0, escapedAndBlankReset.HasUnclosedBold);
+    }
+
+    [Fact]
+    public void MarkdownIrReader_AndRenderer_RejectCorruptLengthsOpcodesAndExcessiveDepth()
+    {
+        // 1. Unbounded op count / wraparound lengths / 10th-byte varint overflow / invalid opcode & bool / trailing byte
+        byte[][] malformedPayloads =
+        [
+            [0xFF, 0xFF, 0xFF, 0xFF, 0x07], // op count = 0x7FFF_FFFF
+            [0x01, 0x1C, 0xFF, 0xFF, 0xFF, 0xFF, 0x07], // Text string len = 0x7FFF_FFFF
+            [0x01, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0x07], // StartTable alignments len = 0x7FFF_FFFF
+            [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02], // 10th-byte varint overflow
+            [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], // 11-byte varint
+            [0x01, 0x80, 0x02], // opcode 256 (must not truncate to 0 / StartParagraph)
+            [0x01, 0x22], // opcode 34 (out of range)
+            [0x01, 0x08, 0x02, 0x00], // StartList with invalid ordered bool = 2
+            [0x01, 0x21, 0x02], // TaskCheck with invalid bool = 2
+            [0x01, 0x1E, 0x00] // 1 SoftBreak op followed by trailing garbage byte
+        ];
+
+        foreach (byte[] payload in malformedPayloads)
+        {
+            Assert.Throws<InvalidDataException>(() => MarkdownIrReader.Decode(payload));
+        }
+
+        // 2. Excessive nesting depth (> MaxIrNestingDepth = 128) on block and inline recursion
+        int excessive = MarkdownWpfRenderer.MaxIrNestingDepth + 2;
+        var deepBlockOps = new List<MarkdownIrOp>(excessive * 2);
+        for (int i = 0; i < excessive; i++) deepBlockOps.Add(new(MarkdownIrOpKind.StartBlockQuote));
+        for (int i = 0; i < excessive; i++) deepBlockOps.Add(new(MarkdownIrOpKind.EndBlockQuote));
+
+        var deepInlineOps = new List<MarkdownIrOp>(excessive * 2 + 2) { new(MarkdownIrOpKind.StartParagraph) };
+        for (int i = 0; i < excessive; i++) deepInlineOps.Add(new(MarkdownIrOpKind.StartEmphasis));
+        for (int i = 0; i < excessive; i++) deepInlineOps.Add(new(MarkdownIrOpKind.EndEmphasis));
+        deepInlineOps.Add(new(MarkdownIrOpKind.EndParagraph));
+
+        RunOnSta(() =>
+        {
+            Assert.Throws<InvalidDataException>(() =>
+                MarkdownWpfRenderer.RenderFlowBlocksFromIr(deepBlockOps, MarkdownFlowOptions.Default));
+            Assert.Throws<InvalidDataException>(() =>
+                MarkdownWpfRenderer.RenderFlowBlocksFromIr(deepInlineOps, MarkdownFlowOptions.Default));
+            Assert.Throws<InvalidDataException>(() =>
+                MarkdownWpfRenderer.AppendIrBlocksToPanel(new StackPanel(), deepBlockOps, MarkdownPanelOptions.Default));
+            Assert.Throws<InvalidDataException>(() =>
+                MarkdownWpfRenderer.AppendIrBlocksToPanel(new StackPanel(), deepInlineOps, MarkdownPanelOptions.Default));
+        });
     }
 }

@@ -12,7 +12,7 @@ internal partial struct VnOwnedBytes
     internal uint Len;
     internal uint Reserved;
 
-    [LibraryImport(NativeAbi.LibraryName, EntryPoint = "vn_free_bytes")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_free_bytes")]
     private static partial int FreeBytesNative(nint ptr, uint len);
 
     internal static int FreeRaw(nint ptr, uint len) => FreeBytesNative(ptr, len);

@@ -13,6 +13,7 @@ internal static class NativeAbi
     internal const string LibraryName = "VNotch.Native.dll";
     internal const string RustLibraryName = "vnotch_rust.dll";
     private const string ShortLibraryName = "VNotch.Native";
+    private const string ShortRustLibraryName = "vnotch_rust";
     private const string BackendEnvVar = "VNOTCH_BACKEND";
     private const uint AbiMajorVersion = 2;
     private const uint AbiMinMinorVersion = 1;
@@ -21,6 +22,9 @@ internal static class NativeAbi
     private const uint RustBackendId = 2;
 
     private static readonly ConcurrentDictionary<Assembly, byte> _registeredAssemblies = new();
+    private static readonly Lazy<nint> _rustModule = new(
+        () => LoadCheckedModule(Path.Combine(AppContext.BaseDirectory, RustLibraryName)),
+        LazyThreadSafetyMode.ExecutionAndPublication);
     private static readonly Lazy<nint> _module = new(LoadCompatibleModule,
         LazyThreadSafetyMode.ExecutionAndPublication);
 
@@ -65,14 +69,27 @@ internal static class NativeAbi
             : LibraryName;
     }
 
-    private static nint Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath) =>
-        string.Equals(name, LibraryName, StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(name, ShortLibraryName, StringComparison.OrdinalIgnoreCase)
+    private static nint Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath)
+    {
+        if (string.Equals(name, RustLibraryName, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, ShortRustLibraryName, StringComparison.OrdinalIgnoreCase))
+        {
+            return _rustModule.Value;
+        }
+
+        return string.Equals(name, LibraryName, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, ShortLibraryName, StringComparison.OrdinalIgnoreCase)
             ? _module.Value
             : 0;
+    }
 
-    private static nint LoadCompatibleModule() =>
-        LoadCheckedModule(Path.Combine(AppContext.BaseDirectory, ResolveLibraryFileName()));
+    private static nint LoadCompatibleModule()
+    {
+        string fileName = ResolveLibraryFileName();
+        return string.Equals(fileName, RustLibraryName, StringComparison.OrdinalIgnoreCase)
+            ? _rustModule.Value
+            : LoadCheckedModule(Path.Combine(AppContext.BaseDirectory, fileName));
+    }
 
     internal static unsafe nint LoadCheckedModule(string path)
     {
