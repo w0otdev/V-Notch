@@ -1,0 +1,1191 @@
+//! Streaming Markdown boundary scanner, span closer, plain-text preview, and `postcard` IR builder.
+
+use std::borrow::Cow;
+
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use serde::{Deserialize, Serialize};
+
+use crate::VnCoreError;
+
+const U16_SPACE: u16 = b' ' as u16;
+const U16_TAB: u16 = b'\t' as u16;
+const U16_NL: u16 = b'\n' as u16;
+const U16_CR: u16 = b'\r' as u16;
+const U16_TICK: u16 = b'`' as u16;
+const U16_TILDE: u16 = b'~' as u16;
+const U16_STAR: u16 = b'*' as u16;
+const U16_UNDER: u16 = b'_' as u16;
+const U16_HASH: u16 = b'#' as u16;
+const U16_GT: u16 = b'>' as u16;
+const U16_BSLASH: u16 = b'\\' as u16;
+const U16_RBRACK: u16 = b']' as u16;
+const U16_LPAREN: u16 = b'(' as u16;
+const U16_RPAREN: u16 = b')' as u16;
+
+/// Byte or UTF-16 word slice emitted by word-span scanning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarkdownWordSlice {
+    /// Start offset in code units (UTF-16) or bytes (UTF-8).
+    pub start: i32,
+    /// Length in code units (UTF-16) or bytes (UTF-8).
+    pub len: i32,
+}
+
+/// Summary of unclosed Markdown spans at the end of a streaming prefix.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarkdownBoundarySummary {
+    /// Non-zero when a fenced code block is currently open.
+    pub has_unclosed_fence: u8,
+    /// Fence delimiter byte (backtick or tilde).
+    pub fence_char: u8,
+    /// Number of fence delimiter characters (`>= 3`).
+    pub fence_count: u8,
+    /// Non-zero when inline code backticks are currently open.
+    pub has_unclosed_inline_code: u8,
+    /// Number of opening inline-code backticks.
+    pub inline_code_ticks: u8,
+    /// Non-zero when bold (`**` or `__`) is open.
+    pub has_unclosed_bold: u8,
+    /// Bold delimiter byte (`*` or `_`).
+    pub bold_char: u8,
+    /// Non-zero when italic (`*` or `_`) is open.
+    pub has_unclosed_italic: u8,
+    /// Italic delimiter byte (`*` or `_`).
+    pub italic_char: u8,
+    /// Non-zero when bold was opened before italic.
+    pub bold_outer: u8,
+}
+
+/// Options controlling Markdown IR emission and streaming span balancing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarkdownOptions {
+    /// Rejects non-`https://` link targets when `true`.
+    pub https_only_links: bool,
+    /// Emits `SoftBreak` as `" "` text instead of a `SoftBreak` opcode.
+    pub soft_break_as_space: bool,
+    /// Automatically balances unclosed streaming spans before parsing.
+    pub stream_close_spans: bool,
+}
+
+impl MarkdownOptions {
+    /// Decodes ABI bitflags (`bit0 = https_only_links, bit1 = soft_break_as_space, bit2 = stream_close_spans`).
+    #[must_use]
+    pub const fn from_flags(flags: u32) -> Self {
+        Self {
+            https_only_links: (flags & 1) != 0,
+            soft_break_as_space: (flags & 2) != 0,
+            stream_close_spans: (flags & 4) != 0,
+        }
+    }
+}
+
+/// Flat streaming-friendly Markdown IR opcode serialized via `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarkdownIrOp {
+    /// Begin paragraph block.
+    StartParagraph,
+    /// End paragraph block.
+    EndParagraph,
+    /// Begin heading block (`1..=6`).
+    StartHeading {
+        /// Heading level `1..=6`.
+        level: u8,
+    },
+    /// End heading block.
+    EndHeading,
+    /// Begin blockquote container.
+    StartBlockQuote,
+    /// End blockquote container.
+    EndBlockQuote,
+    /// Begin fenced/indented code block.
+    StartCodeBlock {
+        /// Optional language info string.
+        info: String,
+    },
+    /// End code block.
+    EndCodeBlock,
+    /// Begin ordered or unordered list.
+    StartList {
+        /// True when list is numbered.
+        ordered: bool,
+        /// Starting item number for ordered lists.
+        start: u64,
+    },
+    /// End list container.
+    EndList,
+    /// Begin list item.
+    StartItem,
+    /// End list item.
+    EndItem,
+    /// Begin table (`0=None, 1=Left, 2=Center, 3=Right`).
+    StartTable {
+        /// Per-column alignments.
+        alignments: Vec<u8>,
+    },
+    /// End table.
+    EndTable,
+    /// Begin table header row.
+    StartTableHead,
+    /// End table header row.
+    EndTableHead,
+    /// Begin table body row.
+    StartTableRow,
+    /// End table body row.
+    EndTableRow,
+    /// Begin table cell.
+    StartTableCell,
+    /// End table cell.
+    EndTableCell,
+    /// Begin italic emphasis.
+    StartEmphasis,
+    /// End italic emphasis.
+    EndEmphasis,
+    /// Begin bold/strong emphasis.
+    StartStrong,
+    /// End bold/strong emphasis.
+    EndStrong,
+    /// Begin strikethrough span.
+    StartStrikethrough,
+    /// End strikethrough span.
+    EndStrikethrough,
+    /// Begin hyperlink span.
+    StartLink {
+        /// Link destination URL (empty if stripped by `https_only_links`).
+        url: String,
+        /// Optional link title.
+        title: String,
+    },
+    /// End hyperlink span.
+    EndLink,
+    /// Coalesced UTF-8 literal text run.
+    Text(String),
+    /// Inline code span text.
+    CodeInline(String),
+    /// Soft line break.
+    SoftBreak,
+    /// Hard line break.
+    HardBreak,
+    /// Horizontal thematic rule.
+    Rule,
+    /// GFM task list checkbox state.
+    TaskCheck(bool),
+}
+
+/// Output of one incremental Markdown streaming reveal step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownStreamStep {
+    /// Number of bytes revealed from `tail_md`.
+    pub revealed_bytes: u32,
+    /// Number of bytes belonging to completed top-level blocks that can be committed.
+    pub commit_bytes: u32,
+    /// `postcard`-encoded `Vec<MarkdownIrOp>` for the revealed tail.
+    pub postcard_ir: Vec<u8>,
+}
+
+#[inline]
+pub(crate) const fn is_utf16_whitespace(ch: u16) -> bool {
+    if ch <= 0x0020 {
+        return ch == 0x0020 || (ch >= 0x0009 && ch <= 0x000D);
+    }
+    ch == 0x0085
+        || ch == 0x00A0
+        || ch == 0x1680
+        || (ch >= 0x2000 && ch <= 0x200A)
+        || ch == 0x2028
+        || ch == 0x2029
+        || ch == 0x202F
+        || ch == 0x205F
+        || ch == 0x3000
+}
+
+#[inline]
+const fn is_word_char_u16(ch: u16) -> bool {
+    if ch <= 0x007F {
+        return (ch >= b'a' as u16 && ch <= b'z' as u16)
+            || (ch >= b'A' as u16 && ch <= b'Z' as u16)
+            || (ch >= b'0' as u16 && ch <= b'9' as u16);
+    }
+    if is_utf16_whitespace(ch) {
+        return false;
+    }
+    !((ch >= 0x2000 && ch <= 0x206F)
+        || (ch >= 0x3000 && ch <= 0x303F)
+        || (ch >= 0xFF00 && ch <= 0xFF0F))
+}
+
+#[inline]
+const fn to_lower_ascii_u16(ch: u16) -> u16 {
+    if ch >= b'A' as u16 && ch <= b'Z' as u16 {
+        ch + 32
+    } else {
+        ch
+    }
+}
+
+#[inline]
+const fn is_url_terminator_u16(ch: u16) -> bool {
+    is_utf16_whitespace(ch)
+        || ch == b'<' as u16
+        || ch == b'>' as u16
+        || ch == b'"' as u16
+        || ch == b'\'' as u16
+        || ch == U16_TICK
+        || ch == U16_RPAREN
+        || ch == U16_RBRACK
+}
+
+fn starts_with_http_scheme_u16(text: &[u16], pos: usize) -> Option<usize> {
+    if pos + 7 <= text.len()
+        && to_lower_ascii_u16(text[pos]) == u16::from(b'h')
+        && to_lower_ascii_u16(text[pos + 1]) == u16::from(b't')
+        && to_lower_ascii_u16(text[pos + 2]) == u16::from(b't')
+        && to_lower_ascii_u16(text[pos + 3]) == u16::from(b'p')
+    {
+        if pos + 8 <= text.len()
+            && to_lower_ascii_u16(text[pos + 4]) == u16::from(b's')
+            && text[pos + 5] == u16::from(b':')
+            && text[pos + 6] == u16::from(b'/')
+            && text[pos + 7] == u16::from(b'/')
+        {
+            return Some(8);
+        }
+        if text[pos + 4] == u16::from(b':')
+            && text[pos + 5] == u16::from(b'/')
+            && text[pos + 6] == u16::from(b'/')
+        {
+            return Some(7);
+        }
+    }
+    None
+}
+
+fn skip_ws_u16(text: &[u16], mut offset: usize) -> usize {
+    while offset < text.len() && is_utf16_whitespace(text[offset]) {
+        offset += 1;
+    }
+    offset
+}
+
+fn word_end_u16(text: &[u16], mut start: usize) -> usize {
+    while start < text.len() && !is_utf16_whitespace(text[start]) {
+        start += 1;
+    }
+    skip_ws_u16(text, start)
+}
+
+/// Scans UTF-16 word spans (`start`, `len` including trailing whitespace) matching `vn_markdown_scan_word_spans`.
+#[must_use]
+pub fn markdown_scan_word_spans_utf16(
+    text: &[u16],
+    mut out_spans: Option<&mut [MarkdownWordSlice]>,
+) -> usize {
+    let mut count = 0usize;
+    let mut i = skip_ws_u16(text, 0);
+
+    while i < text.len() {
+        let start = i;
+        i = word_end_u16(text, start);
+        if let Some(ref mut slice) = out_spans
+            && count < slice.len()
+        {
+            slice[count] = MarkdownWordSlice {
+                start: i32::try_from(start).unwrap_or(i32::MAX),
+                len: i32::try_from(i - start).unwrap_or(i32::MAX),
+            };
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Advances `words` words in UTF-16 `text` and returns the revealed code-unit length.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` if `words == 0`.
+pub fn markdown_reveal_prefix_utf16(text: &[u16], words: usize) -> Result<usize, VnCoreError> {
+    if words == 0 {
+        return Err(VnCoreError::InvalidArg("words must be positive"));
+    }
+    let mut remaining = words;
+    let mut offset = skip_ws_u16(text, 0);
+    while offset < text.len() && remaining > 0 {
+        offset = word_end_u16(text, offset);
+        remaining -= 1;
+    }
+    Ok(offset)
+}
+
+/// Advances `words` whitespace-delimited words in UTF-8 `text` and returns the byte prefix length.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` if `words == 0`.
+pub fn markdown_reveal_prefix_utf8(text: &str, words: usize) -> Result<usize, VnCoreError> {
+    if words == 0 {
+        return Err(VnCoreError::InvalidArg("words must be positive"));
+    }
+    let mut remaining = words;
+    let mut offset = skip_ws_utf8(text, 0);
+    while offset < text.len() && remaining > 0 {
+        while offset < text.len() {
+            let Some(ch) = text[offset..].chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() {
+                break;
+            }
+            offset += ch.len_utf8();
+        }
+        offset = skip_ws_utf8(text, offset);
+        remaining -= 1;
+    }
+    Ok(offset)
+}
+
+fn skip_ws_utf8(text: &str, mut offset: usize) -> usize {
+    while offset < text.len() {
+        let Some(ch) = text[offset..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        offset += ch.len_utf8();
+    }
+    offset
+}
+
+#[derive(Default)]
+struct BoundaryTracker {
+    in_fence: bool,
+    fence_char: u16,
+    fence_len: usize,
+    open_code_ticks: usize,
+    open_bold_char: u16,
+    open_italic_char: u16,
+    bold_outer: u8,
+}
+
+impl BoundaryTracker {
+    fn reset_inline(&mut self) {
+        self.open_bold_char = 0;
+        self.open_italic_char = 0;
+        self.bold_outer = 0;
+    }
+
+    fn into_summary(self) -> MarkdownBoundarySummary {
+        if self.in_fence {
+            return MarkdownBoundarySummary {
+                has_unclosed_fence: 1,
+                fence_char: u8::try_from(self.fence_char).unwrap_or(b'`'),
+                fence_count: u8::try_from(self.fence_len.min(255)).unwrap_or(255),
+                ..MarkdownBoundarySummary::default()
+            };
+        }
+        if self.open_code_ticks > 0 {
+            return MarkdownBoundarySummary {
+                has_unclosed_inline_code: 1,
+                inline_code_ticks: u8::try_from(self.open_code_ticks.min(255)).unwrap_or(255),
+                ..MarkdownBoundarySummary::default()
+            };
+        }
+        let has_bold = u8::from(self.open_bold_char != 0);
+        let has_italic = u8::from(self.open_italic_char != 0);
+        MarkdownBoundarySummary {
+            has_unclosed_bold: has_bold,
+            bold_char: if has_bold != 0 {
+                u8::try_from(self.open_bold_char).unwrap_or(b'*')
+            } else {
+                0
+            },
+            has_unclosed_italic: has_italic,
+            italic_char: if has_italic != 0 {
+                u8::try_from(self.open_italic_char).unwrap_or(b'*')
+            } else {
+                0
+            },
+            bold_outer: if has_bold != 0 && has_italic != 0 {
+                self.bold_outer
+            } else {
+                0
+            },
+            ..MarkdownBoundarySummary::default()
+        }
+    }
+}
+
+/// Scans UTF-16 Markdown lines for unclosed fences, inline code, and bold/italic emphasis spans.
+#[must_use]
+pub fn markdown_scan_span_boundaries_utf16(text: &[u16]) -> MarkdownBoundarySummary {
+    let mut tracker = BoundaryTracker::default();
+    let mut pos = 0usize;
+
+    while pos < text.len() {
+        let line_start = pos;
+        while pos < text.len() && text[pos] != U16_NL {
+            pos += 1;
+        }
+        let mut content_end = pos;
+        if content_end > line_start && text[content_end - 1] == U16_CR {
+            content_end -= 1;
+        }
+        if pos < text.len() && text[pos] == U16_NL {
+            pos += 1;
+        }
+        scan_line_u16(&text[line_start..content_end], &mut tracker);
+    }
+
+    tracker.into_summary()
+}
+
+fn scan_line_u16(line: &[u16], tracker: &mut BoundaryTracker) {
+    let mut p = 0usize;
+    while p < line.len() && line[p] == U16_SPACE {
+        p += 1;
+    }
+    let indent_spaces = p;
+    let ws_end = skip_ws_u16(line, p);
+
+    if tracker.in_fence {
+        try_close_fence(line, indent_spaces, p, tracker);
+        return;
+    }
+    if ws_end == line.len() {
+        tracker.open_code_ticks = 0;
+        tracker.reset_inline();
+        return;
+    }
+    if tracker.open_code_ticks == 0 && try_open_fence(line, indent_spaces, p, tracker) {
+        return;
+    }
+
+    let scan_start = if tracker.open_code_ticks == 0 {
+        skip_block_prefix(line, ws_end, tracker)
+    } else {
+        0
+    };
+    if scan_start != usize::MAX {
+        scan_inlines_u16(line, scan_start, tracker);
+    }
+}
+
+fn try_close_fence(line: &[u16], indent: usize, p: usize, tracker: &mut BoundaryTracker) {
+    if indent <= 3 && p < line.len() && line[p] == tracker.fence_char {
+        let mut close_len = 0usize;
+        while p + close_len < line.len() && line[p + close_len] == tracker.fence_char {
+            close_len += 1;
+        }
+        let tail = skip_spaces_tabs(line, p + close_len);
+        if close_len >= tracker.fence_len && tail == line.len() {
+            tracker.in_fence = false;
+            tracker.fence_char = 0;
+            tracker.fence_len = 0;
+        }
+    }
+}
+
+fn try_open_fence(line: &[u16], indent: usize, p: usize, tracker: &mut BoundaryTracker) -> bool {
+    if indent > 3 || p + 3 > line.len() {
+        return false;
+    }
+    let f_ch = line[p];
+    if f_ch != U16_TICK && f_ch != U16_TILDE {
+        return false;
+    }
+    let mut f_len = 0usize;
+    while p + f_len < line.len() && line[p + f_len] == f_ch {
+        f_len += 1;
+    }
+    if f_len < 3 || (f_ch == U16_TICK && line[p + f_len..].contains(&U16_TICK)) {
+        return false;
+    }
+    tracker.in_fence = true;
+    tracker.fence_char = f_ch;
+    tracker.fence_len = f_len.min(255);
+    tracker.reset_inline();
+    true
+}
+
+fn skip_block_prefix(line: &[u16], ws_end: usize, tracker: &mut BoundaryTracker) -> usize {
+    let mut cur = ws_end;
+    while cur < line.len() && line[cur] == U16_GT {
+        cur = skip_spaces_tabs(line, cur + 1);
+    }
+    if cur >= line.len() {
+        return cur;
+    }
+    let lead = line[cur];
+    if is_thematic_rule(&line[cur..], lead) {
+        tracker.reset_inline();
+        return usize::MAX;
+    }
+    if lead == U16_HASH {
+        return skip_heading_prefix(line, cur, tracker);
+    }
+    if (lead == U16_STAR || lead == u16::from(b'-') || lead == u16::from(b'+'))
+        && cur + 1 < line.len()
+        && (line[cur + 1] == U16_SPACE || line[cur + 1] == U16_TAB)
+    {
+        tracker.reset_inline();
+        return skip_spaces_tabs(line, cur + 2);
+    }
+    if let Some(next_cur) = try_skip_ordered_list_prefix(line, cur) {
+        tracker.reset_inline();
+        return next_cur;
+    }
+    cur
+}
+
+fn try_skip_ordered_list_prefix(line: &[u16], cur: usize) -> Option<usize> {
+    if line[cur] < u16::from(b'0') || line[cur] > u16::from(b'9') {
+        return None;
+    }
+    let mut d = cur;
+    while d < line.len() && line[d] >= u16::from(b'0') && line[d] <= u16::from(b'9') {
+        d += 1;
+    }
+    if d + 1 < line.len()
+        && (line[d] == u16::from(b'.') || line[d] == U16_RPAREN)
+        && (line[d + 1] == U16_SPACE || line[d + 1] == U16_TAB)
+    {
+        Some(skip_spaces_tabs(line, d + 2))
+    } else {
+        None
+    }
+}
+
+fn is_thematic_rule(rest: &[u16], lead: u16) -> bool {
+    if (lead != u16::from(b'-') && lead != U16_STAR && lead != U16_UNDER) || rest.len() < 3 {
+        return false;
+    }
+    let mut count = 0usize;
+    for &ch in rest {
+        if ch == lead {
+            count += 1;
+        } else if ch != U16_SPACE && ch != U16_TAB {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn skip_heading_prefix(line: &[u16], mut cur: usize, tracker: &mut BoundaryTracker) -> usize {
+    let mut hashes = 0usize;
+    while cur + hashes < line.len() && hashes < 6 && line[cur + hashes] == U16_HASH {
+        hashes += 1;
+    }
+    if cur + hashes == line.len()
+        || line[cur + hashes] == U16_SPACE
+        || line[cur + hashes] == U16_TAB
+    {
+        tracker.reset_inline();
+        cur = skip_spaces_tabs(line, cur + hashes);
+    }
+    cur
+}
+
+fn skip_spaces_tabs(line: &[u16], mut cur: usize) -> usize {
+    while cur < line.len() && (line[cur] == U16_SPACE || line[cur] == U16_TAB) {
+        cur += 1;
+    }
+    cur
+}
+
+fn scan_inlines_u16(line: &[u16], scan_start: usize, tracker: &mut BoundaryTracker) {
+    let mut i = scan_start;
+    while i < line.len() {
+        let ch = line[i];
+        if tracker.open_code_ticks > 0 {
+            if ch == U16_TICK {
+                let run = count_run(line, i, ch);
+                if run == tracker.open_code_ticks {
+                    tracker.open_code_ticks = 0;
+                }
+                i += run;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i = advance_plain_inline(line, scan_start, i, tracker);
+    }
+}
+
+fn advance_plain_inline(
+    line: &[u16],
+    scan_start: usize,
+    i: usize,
+    tracker: &mut BoundaryTracker,
+) -> usize {
+    let ch = line[i];
+    if ch == U16_BSLASH {
+        return i + if i + 1 < line.len() { 2 } else { 1 };
+    }
+    if ch == U16_TICK {
+        let run = count_run(line, i, ch);
+        tracker.open_code_ticks = run.min(255);
+        return i + run;
+    }
+    if ch == U16_RBRACK && i + 1 < line.len() && line[i + 1] == U16_LPAREN {
+        return skip_link_destination(line, i + 2);
+    }
+    if (ch == u16::from(b'h') || ch == u16::from(b'H'))
+        && (i == scan_start || !is_word_char_u16(line[i - 1]))
+        && let Some(scheme_len) = starts_with_http_scheme_u16(line, i)
+    {
+        return skip_http_url(line, i + scheme_len);
+    }
+    if ch == U16_STAR || ch == U16_UNDER {
+        let run = count_run(line, i, ch);
+        apply_emphasis_run(line, scan_start, (i, run, ch), tracker);
+        return i + run;
+    }
+    i + 1
+}
+
+#[inline]
+fn count_run(line: &[u16], start: usize, ch: u16) -> usize {
+    let mut run = 1usize;
+    while start + run < line.len() && line[start + run] == ch {
+        run += 1;
+    }
+    run
+}
+
+fn skip_link_destination(line: &[u16], mut dest: usize) -> usize {
+    while dest < line.len() && !is_utf16_whitespace(line[dest]) && line[dest] != U16_RPAREN {
+        dest += 1;
+    }
+    if dest < line.len() && line[dest] == U16_RPAREN {
+        dest += 1;
+    }
+    dest
+}
+
+fn skip_http_url(line: &[u16], mut end: usize) -> usize {
+    while end < line.len() && !is_url_terminator_u16(line[end]) {
+        end += 1;
+    }
+    end
+}
+
+fn apply_emphasis_run(
+    line: &[u16],
+    scan_start: usize,
+    run_info: (usize, usize, u16),
+    tracker: &mut BoundaryTracker,
+) {
+    let (pos, run, ch) = run_info;
+    let prev_ch = if pos > scan_start {
+        line[pos - 1]
+    } else {
+        U16_SPACE
+    };
+    let next_ch = if pos + run < line.len() {
+        line[pos + run]
+    } else {
+        U16_SPACE
+    };
+    let can_open = !is_utf16_whitespace(next_ch) && (ch == U16_STAR || !is_word_char_u16(prev_ch));
+    let can_close = !is_utf16_whitespace(prev_ch) && (ch == U16_STAR || !is_word_char_u16(next_ch));
+
+    let mut rem = if can_close {
+        close_emphasis_run(run, ch, tracker)
+    } else {
+        run
+    };
+    if can_open && rem > 0 && rem <= 3 {
+        if rem >= 2 && tracker.open_bold_char == 0 {
+            tracker.open_bold_char = ch;
+            if tracker.open_italic_char == 0 {
+                tracker.bold_outer = 1;
+            }
+            rem -= 2;
+        }
+        if rem >= 1 && tracker.open_italic_char == 0 {
+            tracker.open_italic_char = ch;
+            if tracker.open_bold_char == 0 {
+                tracker.bold_outer = 0;
+            }
+        }
+    }
+}
+
+fn close_emphasis_run(mut rem: usize, ch: u16, tracker: &mut BoundaryTracker) -> usize {
+    if rem >= 2 && tracker.open_bold_char == ch {
+        tracker.open_bold_char = 0;
+        rem -= 2;
+        if tracker.open_italic_char != 0 {
+            tracker.bold_outer = 0;
+        }
+    }
+    if rem >= 1 && tracker.open_italic_char == ch {
+        tracker.open_italic_char = 0;
+        rem -= 1;
+    }
+    rem
+}
+
+/// Computes the closer insert offset and closer UTF-16 sequence matching `vn_ai_markdown_close_stream_spans`.
+///
+/// # Errors
+/// Returns `VnCoreError::BufferTooSmall` if `out_closer.len() < required`.
+pub fn markdown_close_stream_spans_utf16(
+    md: &[u16],
+    summary: &MarkdownBoundarySummary,
+    out_closer: &mut [u16],
+) -> Result<(usize, usize), VnCoreError> {
+    if md.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let mut tmp = [0u16; 264];
+    if summary.has_unclosed_fence != 0 {
+        let len = write_fence_closer(summary, &mut tmp);
+        return copy_closer_u16(&tmp[..len], md.len(), out_closer);
+    }
+    if summary.has_unclosed_inline_code != 0 {
+        let len = write_inline_code_closer(md, summary, &mut tmp);
+        return copy_closer_u16(&tmp[..len], md.len(), out_closer);
+    }
+    if summary.has_unclosed_bold == 0 && summary.has_unclosed_italic == 0 {
+        return Ok((md.len(), 0));
+    }
+
+    let mut trim_end = md.len();
+    while trim_end > 0 && is_utf16_whitespace(md[trim_end - 1]) {
+        trim_end -= 1;
+    }
+    if trim_end == 0 {
+        return Ok((md.len(), 0));
+    }
+    let len = write_emphasis_closer(summary, &mut tmp);
+    copy_closer_u16(&tmp[..len], trim_end, out_closer)
+}
+
+fn write_fence_closer(summary: &MarkdownBoundarySummary, tmp: &mut [u16; 264]) -> usize {
+    let fence_ch = if summary.fence_char != 0 {
+        u16::from(summary.fence_char)
+    } else {
+        U16_TICK
+    };
+    let count = usize::from(summary.fence_count).max(3);
+    tmp[0] = U16_NL;
+    tmp[1..=count].fill(fence_ch);
+    1 + count
+}
+
+fn write_inline_code_closer(
+    md: &[u16],
+    summary: &MarkdownBoundarySummary,
+    tmp: &mut [u16; 264],
+) -> usize {
+    let ticks = usize::from(summary.inline_code_ticks).max(1);
+    let mut len = 0usize;
+    if md[md.len() - 1] == U16_TICK {
+        tmp[len] = U16_SPACE;
+        len += 1;
+    }
+    tmp[len..len + ticks].fill(U16_TICK);
+    len + ticks
+}
+
+fn write_emphasis_closer(summary: &MarkdownBoundarySummary, tmp: &mut [u16; 264]) -> usize {
+    let bold_ch = if summary.bold_char != 0 {
+        u16::from(summary.bold_char)
+    } else {
+        U16_STAR
+    };
+    let italic_ch = if summary.italic_char != 0 {
+        u16::from(summary.italic_char)
+    } else {
+        U16_STAR
+    };
+    let mut len = 0usize;
+    let push_italic = |buf: &mut [u16; 264], l: &mut usize| {
+        if summary.has_unclosed_italic != 0 {
+            buf[*l] = italic_ch;
+            *l += 1;
+        }
+    };
+    let push_bold = |buf: &mut [u16; 264], l: &mut usize| {
+        if summary.has_unclosed_bold != 0 {
+            buf[*l] = bold_ch;
+            buf[*l + 1] = bold_ch;
+            *l += 2;
+        }
+    };
+    if summary.bold_outer != 0 {
+        push_italic(tmp, &mut len);
+        push_bold(tmp, &mut len);
+    } else {
+        push_bold(tmp, &mut len);
+        push_italic(tmp, &mut len);
+    }
+    len
+}
+
+fn copy_closer_u16(
+    src: &[u16],
+    insert_pos: usize,
+    out_closer: &mut [u16],
+) -> Result<(usize, usize), VnCoreError> {
+    if out_closer.len() < src.len() {
+        return Err(VnCoreError::BufferTooSmall {
+            required: u32::try_from(src.len()).unwrap_or(u32::MAX),
+        });
+    }
+    out_closer[..src.len()].copy_from_slice(src);
+    Ok((insert_pos, src.len()))
+}
+
+/// Balances unclosed fences, inline code, and emphasis delimiters in a streaming UTF-8 Markdown prefix.
+#[must_use]
+pub fn markdown_close_stream_spans_utf8(markdown: &str) -> String {
+    if markdown.is_empty() {
+        return String::new();
+    }
+    let utf16: Vec<u16> = markdown.encode_utf16().collect();
+    let summary = markdown_scan_span_boundaries_utf16(&utf16);
+    let mut closer = [0u16; 264];
+    let Ok((insert_pos_u16, closer_len)) =
+        markdown_close_stream_spans_utf16(&utf16, &summary, &mut closer)
+    else {
+        return markdown.to_owned();
+    };
+    if closer_len == 0 {
+        return markdown.to_owned();
+    }
+    let closer_str = String::from_utf16_lossy(&closer[..closer_len]);
+    if insert_pos_u16 == utf16.len() {
+        return format!("{markdown}{closer_str}");
+    }
+    let byte_pos = utf16_offset_to_utf8_byte(markdown, insert_pos_u16);
+    let mut out = String::with_capacity(markdown.len() + closer_str.len());
+    out.push_str(&markdown[..byte_pos]);
+    out.push_str(&closer_str);
+    out.push_str(&markdown[byte_pos..]);
+    out
+}
+
+fn utf16_offset_to_utf8_byte(s: &str, target_u16: usize) -> usize {
+    let mut u16_count = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_count >= target_u16 {
+            return byte_idx;
+        }
+        u16_count += ch.len_utf16();
+    }
+    s.len()
+}
+
+/// Parses `markdown` with `pulldown-cmark` and serializes flat IR opcodes via `postcard`.
+///
+/// # Errors
+/// Returns `VnCoreError::Failure` if `postcard` serialization fails.
+pub fn markdown_build_ir(markdown: &str, opts: MarkdownOptions) -> Result<Vec<u8>, VnCoreError> {
+    let balanced = if opts.stream_close_spans {
+        Cow::Owned(markdown_close_stream_spans_utf8(markdown))
+    } else {
+        Cow::Borrowed(markdown)
+    };
+    let parser = Parser::new_ext(
+        &balanced,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    );
+    let mut ir_ops = Vec::with_capacity(32);
+    for event in parser {
+        push_event_op(event, opts, &mut ir_ops);
+    }
+    postcard::to_allocvec(&ir_ops).map_err(|e| VnCoreError::Failure(e.to_string()))
+}
+
+fn push_event_op(event: Event<'_>, opts: MarkdownOptions, ir_ops: &mut Vec<MarkdownIrOp>) {
+    match event {
+        Event::Start(tag) => ir_ops.push(map_start_tag(tag, opts)),
+        Event::End(tag) => ir_ops.push(map_end_tag(tag)),
+        Event::Text(text) => push_coalesced_text(ir_ops, &text),
+        Event::Code(code) => ir_ops.push(MarkdownIrOp::CodeInline(code.into_string())),
+        Event::SoftBreak => {
+            if opts.soft_break_as_space {
+                push_coalesced_text(ir_ops, " ");
+            } else {
+                ir_ops.push(MarkdownIrOp::SoftBreak);
+            }
+        }
+        Event::HardBreak => ir_ops.push(MarkdownIrOp::HardBreak),
+        Event::Rule => ir_ops.push(MarkdownIrOp::Rule),
+        Event::TaskListMarker(checked) => ir_ops.push(MarkdownIrOp::TaskCheck(checked)),
+        Event::Html(html) | Event::InlineHtml(html) => push_coalesced_text(ir_ops, &html),
+        Event::InlineMath(m) | Event::DisplayMath(m) => {
+            ir_ops.push(MarkdownIrOp::CodeInline(m.into_string()));
+        }
+        Event::FootnoteReference(label) => push_coalesced_text(ir_ops, &label),
+    }
+}
+
+#[inline]
+fn push_coalesced_text(ir_ops: &mut Vec<MarkdownIrOp>, text: &str) {
+    if let Some(MarkdownIrOp::Text(prev)) = ir_ops.last_mut() {
+        prev.push_str(text);
+    } else {
+        ir_ops.push(MarkdownIrOp::Text(text.to_owned()));
+    }
+}
+
+fn map_start_tag(tag: Tag<'_>, opts: MarkdownOptions) -> MarkdownIrOp {
+    match tag {
+        Tag::Heading { level, .. } => MarkdownIrOp::StartHeading {
+            level: heading_level_num(level),
+        },
+        Tag::BlockQuote(_) => MarkdownIrOp::StartBlockQuote,
+        Tag::CodeBlock(kind) => map_code_block_start(kind),
+        Tag::List(start) => MarkdownIrOp::StartList {
+            ordered: start.is_some(),
+            start: start.unwrap_or(0),
+        },
+        Tag::Item => MarkdownIrOp::StartItem,
+        Tag::Table(aligns) => MarkdownIrOp::StartTable {
+            alignments: aligns.into_iter().map(alignment_code).collect(),
+        },
+        Tag::TableHead => MarkdownIrOp::StartTableHead,
+        Tag::TableRow => MarkdownIrOp::StartTableRow,
+        Tag::TableCell => MarkdownIrOp::StartTableCell,
+        Tag::Emphasis => MarkdownIrOp::StartEmphasis,
+        Tag::Strong => MarkdownIrOp::StartStrong,
+        Tag::Strikethrough => MarkdownIrOp::StartStrikethrough,
+        Tag::Link {
+            dest_url, title, ..
+        } => MarkdownIrOp::StartLink {
+            url: if opts.https_only_links && !is_https_url(&dest_url) {
+                String::new()
+            } else {
+                dest_url.into_string()
+            },
+            title: title.into_string(),
+        },
+        _ => MarkdownIrOp::StartParagraph,
+    }
+}
+
+fn map_code_block_start(kind: CodeBlockKind<'_>) -> MarkdownIrOp {
+    let info = match kind {
+        CodeBlockKind::Indented => String::new(),
+        CodeBlockKind::Fenced(s) => s.into_string(),
+    };
+    MarkdownIrOp::StartCodeBlock { info }
+}
+
+const fn map_end_tag(tag: TagEnd) -> MarkdownIrOp {
+    match tag {
+        TagEnd::Heading(_) => MarkdownIrOp::EndHeading,
+        TagEnd::BlockQuote(_) => MarkdownIrOp::EndBlockQuote,
+        TagEnd::CodeBlock => MarkdownIrOp::EndCodeBlock,
+        TagEnd::List(_) => MarkdownIrOp::EndList,
+        TagEnd::Item => MarkdownIrOp::EndItem,
+        TagEnd::Table => MarkdownIrOp::EndTable,
+        TagEnd::TableHead => MarkdownIrOp::EndTableHead,
+        TagEnd::TableRow => MarkdownIrOp::EndTableRow,
+        TagEnd::TableCell => MarkdownIrOp::EndTableCell,
+        TagEnd::Emphasis => MarkdownIrOp::EndEmphasis,
+        TagEnd::Strong => MarkdownIrOp::EndStrong,
+        TagEnd::Strikethrough => MarkdownIrOp::EndStrikethrough,
+        TagEnd::Link => MarkdownIrOp::EndLink,
+        _ => MarkdownIrOp::EndParagraph,
+    }
+}
+
+const fn heading_level_num(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+const fn alignment_code(align: Alignment) -> u8 {
+    match align {
+        Alignment::None => 0,
+        Alignment::Left => 1,
+        Alignment::Center => 2,
+        Alignment::Right => 3,
+    }
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+/// Performs one streaming Markdown reveal step: word reveal + span close + stable block boundary + `postcard` IR.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` if `reveal_words == 0`, or `VnCoreError::Failure` if IR serialization fails.
+pub fn markdown_stream_step_utf8(
+    tail_md: &str,
+    reveal_words: usize,
+    opts: MarkdownOptions,
+) -> Result<MarkdownStreamStep, VnCoreError> {
+    let revealed = markdown_reveal_prefix_utf8(tail_md, reveal_words)?;
+    let revealed_slice = &tail_md[..revealed];
+    let balanced = if opts.stream_close_spans {
+        Cow::Owned(markdown_close_stream_spans_utf8(revealed_slice))
+    } else {
+        Cow::Borrowed(revealed_slice)
+    };
+
+    let commit_bytes = compute_stable_commit_bytes(&balanced).min(revealed);
+    let ir_opts = MarkdownOptions {
+        stream_close_spans: false,
+        ..opts
+    };
+    let postcard_ir = markdown_build_ir(&balanced, ir_opts)?;
+
+    Ok(MarkdownStreamStep {
+        revealed_bytes: u32::try_from(revealed).unwrap_or(u32::MAX),
+        commit_bytes: u32::try_from(commit_bytes).unwrap_or(u32::MAX),
+        postcard_ir,
+    })
+}
+
+fn compute_stable_commit_bytes(markdown: &str) -> usize {
+    let parser = Parser::new_ext(
+        markdown,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    )
+    .into_offset_iter();
+
+    let (mut depth, mut prev_end, mut last_end, mut top_blocks) = (0usize, 0usize, 0usize, 0usize);
+    for (event, range) in parser {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    prev_end = last_end;
+                    last_end = range.end;
+                    top_blocks += 1;
+                }
+            }
+            Event::Rule if depth == 0 => {
+                prev_end = last_end;
+                last_end = range.end;
+                top_blocks += 1;
+            }
+            _ => {}
+        }
+    }
+    if top_blocks > 1 { prev_end } else { 0 }
+}
+
+/// Converts Markdown into a collapsed single-line plain-text preview matching `AiMarkdown.ToPlainTextPreview`.
+#[must_use]
+pub fn markdown_plain_preview(markdown: &str) -> String {
+    if markdown.trim().is_empty() {
+        return String::new();
+    }
+    let balanced = markdown_close_stream_spans_utf8(markdown);
+    let parser = Parser::new_ext(
+        &balanced,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    );
+    let mut raw = String::with_capacity(balanced.len());
+    for event in parser {
+        match event {
+            Event::Text(t) | Event::Code(t) => raw.push_str(&t),
+            Event::SoftBreak | Event::HardBreak | Event::End(_) => raw.push(' '),
+            _ => {}
+        }
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn word_spans_and_close_spans_match_edge_cases() {
+        let u16_text: Vec<u16> = "  hello   world\t! ".encode_utf16().collect();
+        let mut spans = [MarkdownWordSlice::default(); 4];
+        let count = markdown_scan_word_spans_utf16(&u16_text, Some(&mut spans));
+        assert_eq!(count, 3);
+        assert_eq!(
+            spans[..3],
+            [
+                MarkdownWordSlice { start: 2, len: 8 },
+                MarkdownWordSlice { start: 10, len: 6 },
+                MarkdownWordSlice { start: 16, len: 2 },
+            ]
+        );
+
+        assert_eq!(
+            markdown_close_stream_spans_utf8("Use ``foo`"),
+            "Use ``foo` ``"
+        );
+        assert_eq!(
+            markdown_close_stream_spans_utf8("**bold text "),
+            "**bold text** "
+        );
+        assert_eq!(
+            markdown_close_stream_spans_utf8("**open\n\nnext"),
+            "**open\n\nnext"
+        );
+    }
+
+    #[test]
+    fn build_ir_coalesces_text_and_stream_step_advances() {
+        let ir = markdown_build_ir(
+            "Hello **world**",
+            MarkdownOptions {
+                https_only_links: true,
+                soft_break_as_space: true,
+                stream_close_spans: true,
+            },
+        )
+        .unwrap();
+        let ops: Vec<MarkdownIrOp> = postcard::from_bytes(&ir).unwrap();
+        assert!(ops.contains(&MarkdownIrOp::StartStrong));
+        assert!(ops.contains(&MarkdownIrOp::Text("world".to_owned())));
+
+        let step = markdown_stream_step_utf8(
+            "First para.\n\nSecond **word",
+            3,
+            MarkdownOptions {
+                stream_close_spans: true,
+                ..MarkdownOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(step.revealed_bytes > 0);
+        assert!(step.commit_bytes > 0);
+        assert_ne!(step.postcard_ir, Vec::<u8>::new());
+    }
+
+    proptest! {
+        #[test]
+        fn markdown_parsers_never_panic_on_arbitrary_utf8(md in "\\PC{0,256}") {
+            let _ = markdown_close_stream_spans_utf8(&md);
+            let _ = markdown_plain_preview(&md);
+            let ir = markdown_build_ir(&md, MarkdownOptions {
+                https_only_links: true,
+                soft_break_as_space: true,
+                stream_close_spans: true,
+            }).unwrap();
+            let decoded: Vec<MarkdownIrOp> = postcard::from_bytes(&ir).unwrap();
+            prop_assert!(decoded.len() <= md.len() * 4 + 16);
+        }
+    }
+}

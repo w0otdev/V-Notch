@@ -1,0 +1,399 @@
+//! Ambient dust particle physics and deterministic R2/xorshift32 spawning.
+
+use crate::VnCoreError;
+
+const MIN_PARTICLES: usize = 24;
+const MAX_PARTICLES: usize = 180;
+const TINT_VARIANTS: i32 = 3;
+const R2_ALPHA_X: f64 = 0.754_877_666_246_692_7;
+const R2_ALPHA_Y: f64 = 0.569_840_290_998_053_2;
+
+/// Mutable RNG and Halton/R2 sequence cursor for dust particle spawning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DustRngState {
+    /// Non-zero xorshift32 PRNG state (`0` falls back to `1`).
+    pub rng_state: u32,
+    /// Monotonic R2 sequence counter.
+    pub r2_sequence: i32,
+}
+
+/// Naturally aligned dust particle state.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DustParticle {
+    /// Horizontal position in DIPs.
+    pub x: f32,
+    /// Vertical position in DIPs.
+    pub y: f32,
+    /// Horizontal velocity in DIPs/sec.
+    pub vx: f32,
+    /// Vertical velocity in DIPs/sec.
+    pub vy: f32,
+    /// Base particle radius in DIPs.
+    pub base_radius: f32,
+    /// Current rendered radius in DIPs.
+    pub radius: f32,
+    /// Peak lifecycle alpha.
+    pub peak_alpha: f32,
+    /// Current rendered alpha.
+    pub alpha: f32,
+    /// Normalized lifetime progress `[0.0, 1.0)`.
+    pub life: f32,
+    /// Lifetime advance rate (`1.0 / lifetime_seconds`).
+    pub life_speed: f32,
+    /// Phase offset for sinusoidal twinkle.
+    pub twinkle_phase: f32,
+    /// Palette tint variant index (`0..3`).
+    pub tint_index: u8,
+}
+
+/// Parameters for advancing dust particles by one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DustStepInput {
+    /// Container width in DIPs.
+    pub width: f64,
+    /// Container height in DIPs.
+    pub height: f64,
+    /// Frame delta time in seconds.
+    pub dt: f32,
+    /// Whether particles are currently dissolving outward.
+    pub is_dissolving: bool,
+    /// Dissolve progress in `[0.0, 1.0]`.
+    pub dissolve_progress: f64,
+    /// Reform alpha multiplier in `[0.0, 1.0]`.
+    pub reform_progress: f64,
+}
+
+#[inline]
+fn dust_next_float(rng_state: &mut u32) -> f32 {
+    let mut x = *rng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *rng_state = x;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Lower 24 bits fit exactly in f32 mantissa"
+    )]
+    let mantissa = (x & 0x00FF_FFFF) as f32;
+    mantissa * (1.0f32 / 16_777_216.0f32)
+}
+
+#[inline]
+fn dust_compute_lifecycle_alpha(life: f32, peak_alpha: f32, twinkle_phase: f32) -> f32 {
+    let mut envelope = 1.0f32;
+    if life < 0.22f32 {
+        let t = life * (1.0f32 / 0.22f32);
+        envelope = t * t * (3.0f32 - 2.0f32 * t);
+    } else if life > 0.74f32 {
+        let t = (1.0f32 - life) * (1.0f32 / 0.26f32);
+        envelope = (t * t * (3.0f32 - 2.0f32 * t)).clamp(0.0, 1.0);
+    }
+    let twinkle = 0.82f32 + 0.18f32 * (life * std::f32::consts::TAU * 1.5f32 + twinkle_phase).sin();
+    peak_alpha * envelope * twinkle
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Coordinates and velocities are small UI DIPs bounded within f32 range"
+)]
+fn dust_spawn_particle(
+    particle: &mut DustParticle,
+    bounds: (f64, f64),
+    random_life_phase: bool,
+    state: &mut DustRngState,
+) {
+    let (width, height) = bounds;
+    state.r2_sequence = state.r2_sequence.wrapping_add(1);
+    let seq = state.r2_sequence;
+    let r2_u = ((0.5 + f64::from(seq) * R2_ALPHA_X) % 1.0).rem_euclid(1.0);
+    let r2_v = ((0.5 + f64::from(seq) * R2_ALPHA_Y) % 1.0).rem_euclid(1.0);
+
+    let jitter_x = (f64::from(dust_next_float(&mut state.rng_state)) - 0.5) * 4.5;
+    let jitter_y = (f64::from(dust_next_float(&mut state.rng_state)) - 0.5) * 3.0;
+    let pad_x = (width * 0.04).min(3.0);
+    let pad_y = (height * 0.08).min(2.0);
+    let pos_x = (pad_x + r2_u * (width - pad_x * 2.0).max(4.0) + jitter_x)
+        .clamp(pad_x, width - pad_x) as f32;
+    let pos_y = (pad_y + r2_v * (height - pad_y * 2.0).max(4.0) + jitter_y)
+        .clamp(pad_y, height - pad_y) as f32;
+
+    assign_particle_kinematics(
+        particle,
+        (pos_x, pos_y),
+        (seq, random_life_phase),
+        &mut state.rng_state,
+    );
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Particle velocities and radii are small scalars fitting in f32"
+)]
+fn assign_particle_kinematics(
+    particle: &mut DustParticle,
+    pos: (f32, f32),
+    seq_phase: (i32, bool),
+    rng: &mut u32,
+) {
+    let (seq, random_life_phase) = seq_phase;
+    let size_roll = dust_next_float(rng);
+    let radius = if size_roll < 0.62f32 {
+        0.62f32 + dust_next_float(rng) * 0.24f32
+    } else if size_roll < 0.90f32 {
+        0.88f32 + dust_next_float(rng) * 0.24f32
+    } else {
+        1.14f32 + dust_next_float(rng) * 0.22f32
+    };
+    let angle = dust_next_float(rng) * std::f32::consts::TAU;
+    let speed = 7.5f32 + dust_next_float(rng) * 14.5f32;
+    let lifetime = 0.60f32 + dust_next_float(rng) * 0.85f32;
+    let life = if random_life_phase {
+        dust_next_float(rng)
+    } else {
+        0.0f32
+    };
+    let peak_alpha = if size_roll < 0.62f32 {
+        0.42f32 + dust_next_float(rng) * 0.46f32
+    } else {
+        0.55f32 + dust_next_float(rng) * 0.40f32
+    };
+
+    particle.x = pos.0;
+    particle.y = pos.1;
+    particle.vx = angle.cos() * speed;
+    particle.vy = angle.sin() * speed * 0.78f32;
+    particle.base_radius = radius;
+    particle.radius = radius;
+    particle.peak_alpha = peak_alpha;
+    particle.life = life;
+    particle.life_speed = 1.0f32 / lifetime;
+    particle.twinkle_phase = dust_next_float(rng) * std::f32::consts::TAU;
+    particle.tint_index = u8::try_from(seq.rem_euclid(TINT_VARIANTS)).unwrap_or(0);
+    particle.alpha = dust_compute_lifecycle_alpha(life, peak_alpha, particle.twinkle_phase);
+}
+
+/// Initializes an active slice of dust particles inside `particles` and returns the active count.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` if `particles` is empty.
+pub fn dust_particles_init(
+    particles: &mut [DustParticle],
+    width: f64,
+    height: f64,
+    state: &mut DustRngState,
+) -> Result<usize, VnCoreError> {
+    if particles.is_empty() {
+        return Err(VnCoreError::InvalidArg("particle buffer cannot be empty"));
+    }
+
+    let w = width.max(12.0);
+    let h = height.max(14.0);
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Area-derived particle count is clamped to [24, 180]"
+    )]
+    let target_count = ((w * h) / 22.0).round_ties_even().clamp(0.0, 180.0) as usize;
+    let max_allowed = MAX_PARTICLES.min(particles.len());
+    let min_allowed = MIN_PARTICLES.min(max_allowed);
+    let active_count = target_count.clamp(min_allowed, max_allowed);
+
+    if state.rng_state == 0 {
+        state.rng_state = 1;
+    }
+    for particle in &mut particles[..active_count] {
+        dust_spawn_particle(particle, (w, h), true, state);
+    }
+    Ok(active_count)
+}
+
+/// Advances `particles` by `input.dt` seconds, respawning expired or out-of-bounds particles.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Dissolve/reform factors are normalized [0, 1] scalars cast to f32"
+)]
+pub fn dust_particles_step(
+    particles: &mut [DustParticle],
+    input: &DustStepInput,
+    state: &mut DustRngState,
+) {
+    if particles.is_empty() {
+        return;
+    }
+    if input.is_dissolving {
+        step_dissolving(particles, input);
+        return;
+    }
+
+    let w = input.width.max(12.0);
+    let h = input.height.max(14.0);
+    let max_w = (w as f32) - 1.5f32;
+    let max_h = (h as f32) - 1.5f32;
+    let reform_factor = input.reform_progress as f32;
+    if state.rng_state == 0 {
+        state.rng_state = 1;
+    }
+
+    for particle in particles {
+        particle.life += particle.life_speed * input.dt;
+        let curl = (particle.twinkle_phase + particle.life * 4.2f32).sin() * 6.0f32;
+        particle.x += (particle.vx + curl * 0.25f32) * input.dt;
+        particle.y += (particle.vy - curl * 0.18f32) * input.dt;
+
+        if particle.life >= 1.0f32
+            || particle.x < 1.5f32
+            || particle.x > max_w
+            || particle.y < 1.5f32
+            || particle.y > max_h
+        {
+            dust_spawn_particle(particle, (w, h), false, state);
+        }
+        particle.alpha = dust_compute_lifecycle_alpha(
+            particle.life,
+            particle.peak_alpha,
+            particle.twinkle_phase,
+        ) * reform_factor;
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Dissolve factors are normalized [0, 1] scalars cast to f32"
+)]
+fn step_dissolving(particles: &mut [DustParticle], input: &DustStepInput) {
+    let drag = (-4.8f32 * input.dt).exp();
+    let remain = (1.0 - input.dissolve_progress) as f32;
+    let alpha_fade = remain * remain;
+    let radius_scale = 1.0f32 - (input.dissolve_progress as f32) * 0.35f32;
+    for particle in particles {
+        particle.x += particle.vx * input.dt;
+        particle.y += particle.vy * input.dt;
+        particle.vx *= drag;
+        particle.vy *= drag;
+        particle.radius = (particle.base_radius * radius_scale).max(0.35f32);
+        particle.alpha = particle.peak_alpha * alpha_fade;
+    }
+}
+
+/// Applies a radial outward scatter impulse from `origin` to all active dust particles.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Container dimensions are small UI DIPs fitting in f32"
+)]
+pub fn dust_particles_dissolve_impulse(
+    particles: &mut [DustParticle],
+    bounds: (f64, f64),
+    origin: (f32, f32),
+    rng_state: &mut u32,
+) {
+    let w = bounds.0.max(12.0);
+    let h = bounds.1.max(14.0);
+    let max_dist = ((w * w + h * h) as f32).sqrt().max(24.0f32);
+    let (origin_x, origin_y) = origin;
+
+    let mut rng = if *rng_state == 0 { 1 } else { *rng_state };
+    for particle in particles {
+        let dx = particle.x - origin_x;
+        let dy = particle.y - origin_y;
+        let dist = dx.hypot(dy);
+
+        let base_angle = if dist > 0.5f32 {
+            dy.atan2(dx)
+        } else {
+            dust_next_float(&mut rng) * std::f32::consts::TAU
+        };
+        let scatter_angle = base_angle + (dust_next_float(&mut rng) - 0.5f32) * 0.65f32;
+        let proximity = 1.0f32 - (dist / max_dist).clamp(0.0f32, 0.75f32);
+        let speed =
+            (85.0f32 + dust_next_float(&mut rng) * 165.0f32) * (0.75f32 + 0.55f32 * proximity);
+
+        particle.vx = scatter_angle.cos() * speed;
+        particle.vy = scatter_angle.sin() * speed;
+        particle.peak_alpha = particle
+            .alpha
+            .max(0.45f32 + dust_next_float(&mut rng) * 0.45f32);
+    }
+    *rng_state = rng;
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn dust_init_step_impulse_is_deterministic_and_finite() {
+        let mut buf_a = [DustParticle::default(); 64];
+        let mut buf_b = [DustParticle::default(); 64];
+        let (mut state_a, mut state_b) = (
+            DustRngState {
+                rng_state: 42,
+                r2_sequence: 0,
+            },
+            DustRngState {
+                rng_state: 42,
+                r2_sequence: 0,
+            },
+        );
+        let act_a = dust_particles_init(&mut buf_a, 120.0, 32.0, &mut state_a).unwrap();
+        let act_b = dust_particles_init(&mut buf_b, 120.0, 32.0, &mut state_b).unwrap();
+        assert_eq!(act_a, act_b);
+        assert_eq!(buf_a[0], buf_b[0]);
+
+        let mut state_zero = DustRngState {
+            rng_state: 0,
+            r2_sequence: 0,
+        };
+        let mut full = [DustParticle::default(); 180];
+        let active = dust_particles_init(&mut full, 200.0, 36.0, &mut state_zero).unwrap();
+        assert!((24..=180).contains(&active));
+
+        let step_in = DustStepInput {
+            width: 200.0,
+            height: 36.0,
+            dt: 0.016,
+            is_dissolving: false,
+            dissolve_progress: 0.0,
+            reform_progress: 1.0,
+        };
+        for _ in 0..5 {
+            dust_particles_step(&mut full[..active], &step_in, &mut state_zero);
+        }
+        dust_particles_dissolve_impulse(
+            &mut full[..active],
+            (200.0, 36.0),
+            (100.0, 18.0),
+            &mut state_zero.rng_state,
+        );
+        let dissolve_in = DustStepInput {
+            is_dissolving: true,
+            dissolve_progress: 0.5,
+            ..step_in
+        };
+        dust_particles_step(&mut full[..active], &dissolve_in, &mut state_zero);
+        assert!(full[..active].iter().all(|p| p.x.is_finite()
+            && p.y.is_finite()
+            && p.alpha.is_finite()
+            && p.tint_index < 3));
+    }
+
+    proptest! {
+        #[test]
+        fn dust_init_produces_valid_particles(
+            width in 10.0f64..600.0,
+            height in 10.0f64..200.0,
+            seed in any::<u32>(),
+        ) {
+            let mut buf = [DustParticle::default(); 180];
+            let mut state = DustRngState { rng_state: seed, r2_sequence: 0 };
+            let count = dust_particles_init(&mut buf, width, height, &mut state).unwrap();
+            prop_assert!((24..=180).contains(&count));
+            for p in &buf[..count] {
+                prop_assert!(p.x.is_finite() && p.y.is_finite() && p.radius > 0.0);
+                prop_assert!(p.tint_index < 3);
+            }
+        }
+    }
+}
