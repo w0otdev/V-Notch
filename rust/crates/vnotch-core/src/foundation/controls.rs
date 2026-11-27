@@ -1120,12 +1120,13 @@ fn mark_token_matches_u16(text: &[u16], tok: &[u16], out_mask: &mut [u8]) -> boo
     matched
 }
 
-/// Fills a per-character highlight mask for UTF-8 `text` and `query`.
+/// Fills a per-UTF-16-code-unit highlight mask for UTF-8 `text` and `query`
+/// (matching WPF `string` UTF-16 indexing).
 ///
-/// Returns `(matched, char_count)`.
+/// Returns `(matched, utf16_unit_count)`.
 ///
 /// # Errors
-/// Returns `VnCoreError::BufferTooSmall` if `out_mask.len() < text.chars().count()`.
+/// Returns `VnCoreError::BufferTooSmall` if `out_mask.len() < text.encode_utf16().count()`.
 pub fn highlighted_text_fill_mask_utf8(
     text: &str,
     query: &str,

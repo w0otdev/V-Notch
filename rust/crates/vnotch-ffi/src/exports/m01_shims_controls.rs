@@ -107,10 +107,10 @@ fn write_utf16_with_required(
     if units.len() > cap_u {
         return Err(VnStatus::BufferTooSmall);
     }
+    if cap_u > 0 && out_buf.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
     if !units.is_empty() {
-        if out_buf.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
         // SAFETY: `out_buf` validated non-null and `cap_u >= units.len()`.
         let dst = unsafe { slice::from_raw_parts_mut(out_buf, cap_u) };
         dst[..units.len()].copy_from_slice(&units);
@@ -880,13 +880,12 @@ unsafe fn run_catalog_select(
     validate_and_reset_catalog_meta_ptrs(out_text.2, out_text.5, out_meta)?;
     let (bytes, length, kind, context_bytes, context_length, target_ms, context_id) = in_bytes;
     let (title, title_length, artist_ptr, artist_length, album, album_length) = queries;
-    let len_usize = usize::try_from(length).map_err(|_| VnStatus::InvalidArg)?;
-    if bytes.is_null() || len_usize == 0 || len_usize > MAX_CATALOG_JSON_BYTES {
-        return Err(VnStatus::InvalidArg);
-    }
-    let cat_kind = CatalogKind::try_from(kind).map_err(|e| VnStatus::from(&e))?;
-    // SAFETY: Caller guarantees input buffers and query strings match their declared lengths.
-    let sel = unsafe {
+    let cat_kind = validate_catalog_select_args(
+        (bytes, length, kind, context_bytes, context_length),
+        out_text,
+    )?;
+    // SAFETY: Input buffer lengths validated up front; query strings checked by `read_utf16_string`.
+    let sel = match unsafe {
         catalog_select(
             read_slice(bytes, length)?,
             cat_kind,
@@ -899,10 +898,36 @@ unsafe fn run_catalog_select(
                 context_id,
             },
         )
-    }
-    .unwrap_or_else(|_| catalog_malformed_fallback(cat_kind));
+    } {
+        Ok(sel) => sel,
+        Err(vnotch_core::VnCoreError::Failure(_)) => catalog_malformed_fallback(cat_kind),
+        Err(err) => return Err(VnStatus::from(&err)),
+    };
     // SAFETY: Caller guarantees non-null output pointers when valid.
     unsafe { write_catalog_shim_outputs(&sel, out_text, out_meta) }
+}
+
+fn validate_catalog_select_args(
+    in_bufs: (*const u8, i32, i32, *const u8, i32),
+    out_text: (*mut u16, i32, *mut i32, *mut u16, i32, *mut i32),
+) -> Result<CatalogKind, VnStatus> {
+    let (bytes, length, kind, context_bytes, context_length) = in_bufs;
+    let (output, capacity, _, key, key_capacity, _) = out_text;
+    let len_usize = usize::try_from(length).map_err(|_| VnStatus::InvalidArg)?;
+    let ctx_usize = usize::try_from(context_length).map_err(|_| VnStatus::InvalidArg)?;
+    if bytes.is_null()
+        || len_usize == 0
+        || len_usize > MAX_CATALOG_JSON_BYTES
+        || ctx_usize > MAX_CATALOG_JSON_BYTES
+        || (ctx_usize > 0 && context_bytes.is_null())
+        || capacity < 0
+        || key_capacity < 0
+        || (capacity > 0 && output.is_null())
+        || (key_capacity > 0 && key.is_null())
+    {
+        return Err(VnStatus::InvalidArg);
+    }
+    CatalogKind::try_from(kind).map_err(|e| VnStatus::from(&e))
 }
 
 fn validate_and_reset_catalog_meta_ptrs(
@@ -1035,7 +1060,7 @@ pub unsafe extern "system" fn vn_youtube_extract_api_key_utf8(
     written: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if written.is_null() || length < 0 {
+        if written.is_null() || length < 0 || capacity < 0 || (capacity > 0 && output.is_null()) {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: Validated against `length`.

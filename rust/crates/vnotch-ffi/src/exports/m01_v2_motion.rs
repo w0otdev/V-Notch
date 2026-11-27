@@ -1,7 +1,7 @@
 //! ABI 2.2 naturally-aligned `_v2` and `_utf8` FFI exports for `UiMotionAndParticles`,
 //! `AnimationMath`, `WordClock`, and control math kernels.
 
-use std::ptr;
+use std::{ptr, slice};
 
 use vnotch_core::foundation::controls::{
     ClockTickSegment, ElasticSliderMouseInput, WordClockInput, analog_clock_compute_ticks,
@@ -578,7 +578,7 @@ pub struct VnElasticSliderEvalOut {
     pub pad0: i32,
 }
 
-/// Request POD for `vn_highlighted_text_fill_mask_utf8` (`size_of == 24`).
+/// Request POD for `vn_highlighted_text_fill_mask_utf8` (`size_of == 32`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct VnHighlightMaskRequest {
@@ -590,6 +590,10 @@ pub struct VnHighlightMaskRequest {
     pub text_len: u32,
     /// Byte length of `query`.
     pub query_len: u32,
+    /// Capacity of `out_mask` in bytes (`>= text.encode_utf16().count()`).
+    pub mask_cap: u32,
+    /// Explicit tail alignment padding (`0`).
+    pub pad0: u32,
 }
 
 const _: () = assert!(size_of::<VnDustParticleV2>() == 48);
@@ -619,7 +623,7 @@ const _: () = assert!(size_of::<VnAnalogClockTicksRequest>() == 24);
 const _: () = assert!(size_of::<VnClockTickSegmentV2>() == 40);
 const _: () = assert!(size_of::<VnElasticSliderEvalRequest>() == 48);
 const _: () = assert!(size_of::<VnElasticSliderEvalOut>() == 32);
-const _: () = assert!(size_of::<VnHighlightMaskRequest>() == 24);
+const _: () = assert!(size_of::<VnHighlightMaskRequest>() == 32);
 
 // ---------------------------------------------------------------------------
 // Dust Particles V2
@@ -820,11 +824,11 @@ pub unsafe extern "system" fn vn_progress_spring_step_v2(
     out_active: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if io_state.is_null() || out_active.is_null() {
+        if out_active.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `io_state` checked non-null.
-        let s = unsafe { &mut *io_state };
+        // SAFETY: `read_pod` checks `io_state` non-null and supports unaligned caller buffers.
+        let mut s = unsafe { read_pod(io_state) }?;
         let mut core = ProgressSpringState {
             display_ratio: s.display_ratio,
             target_ratio,
@@ -838,6 +842,8 @@ pub unsafe extern "system" fn vn_progress_spring_step_v2(
         s.spring_target_ratio = core.spring_target_ratio;
         s.velocity = core.velocity;
         s.settle_frames = core.settle_frames;
+        // SAFETY: `write_pod` checks `io_state` non-null and supports unaligned caller buffers.
+        unsafe { write_pod(io_state, s) }?;
         // SAFETY: `out_active` checked non-null above.
         unsafe { ptr::write(out_active, u8::from(!finished)) };
         Ok(())
@@ -1471,7 +1477,8 @@ pub unsafe extern "system" fn vn_elastic_slider_eval_mouse_v2(
     })
 }
 
-/// Computes per-byte UTF-8 highlight mask (`vn_highlighted_text_fill_mask_utf8`).
+/// Fills a per-UTF-16-code-unit highlight mask for UTF-8 inputs (`vn_highlighted_text_fill_mask_utf8`),
+/// matching WPF `string` UTF-16 indexing and writing the UTF-16 unit count into `*out_written`.
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
@@ -1479,32 +1486,45 @@ pub unsafe extern "system" fn vn_elastic_slider_eval_mouse_v2(
 pub unsafe extern "system" fn vn_highlighted_text_fill_mask_utf8(
     req: *const VnHighlightMaskRequest,
     out_mask: *mut u8,
-    mask_cap: u32,
     out_matched: *mut u8,
+    out_written: *mut u32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_matched.is_null() {
+        if out_matched.is_null() || out_written.is_null() {
             return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Output scalar pointers validated non-null above.
+        unsafe {
+            ptr::write(out_matched, 0);
+            ptr::write(out_written, 0);
         }
         // SAFETY: `read_pod` checks `req`.
         let r = unsafe { read_pod(req) }?;
         // SAFETY: UTF-8 inputs validated by `read_utf8`.
-        let text = unsafe { read_utf8(r.text, r.text_len) }?;
-        // SAFETY: UTF-8 inputs validated by `read_utf8`.
-        let query = unsafe { read_utf8(r.query, r.query_len) }?;
-        if mask_cap < r.text_len {
+        let (text, query) = unsafe {
+            (
+                read_utf8(r.text, r.text_len)?,
+                read_utf8(r.query, r.query_len)?,
+            )
+        };
+        let needed_u16 = text.encode_utf16().count();
+        let needed_u32 = u32::try_from(needed_u16).map_err(|_| VnStatus::LimitExceeded)?;
+        // SAFETY: `out_written` validated non-null above.
+        unsafe { ptr::write(out_written, needed_u32) };
+        if r.mask_cap < needed_u32 {
             return Err(VnStatus::BufferTooSmall);
         }
-        let mask_slice = if r.text_len == 0 {
+        let mask_slice = if needed_u16 == 0 {
             &mut []
+        } else if out_mask.is_null() {
+            return Err(VnStatus::InvalidArg);
         } else {
-            let cap_i32 = i32::try_from(mask_cap).map_err(|_| VnStatus::InvalidArg)?;
-            // SAFETY: `out_mask` validated for `cap_i32 >= text_len`.
-            unsafe { write_slice_mut(out_mask, cap_i32) }?
+            // SAFETY: `out_mask` validated non-null and `r.mask_cap >= needed_u32 == needed_u16`.
+            unsafe { slice::from_raw_parts_mut(out_mask, needed_u16) }
         };
         let (matched, _) = highlighted_text_fill_mask_utf8(text, query, mask_slice)
             .map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_matched` checked non-null.
+        // SAFETY: `out_matched` checked non-null above.
         unsafe { ptr::write(out_matched, u8::from(matched)) };
         Ok(())
     })

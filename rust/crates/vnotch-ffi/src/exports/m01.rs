@@ -1629,6 +1629,133 @@ mod tests {
     }
 
     #[test]
+    fn progress_spring_v2_handles_unaligned_caller_buffer() {
+        #[repr(C, packed)]
+        struct PackedSpringBuf {
+            _pad: u8,
+            state: VnProgressSpringStateV2,
+        }
+        let mut buf = PackedSpringBuf {
+            _pad: 0,
+            state: test_spring_state(1.0, 16.0),
+        };
+        let unaligned: *mut VnProgressSpringStateV2 = &raw mut buf.state;
+        let mut active = 0u8;
+        // SAFETY: `unaligned` and `active` are valid; FFI handles unaligned POD read/write safely.
+        let rc = unsafe { vn_progress_spring_step_v2(unaligned, 1.0, 0.016, &raw mut active) };
+        let out = buf.state;
+        assert_eq!((rc, active), (0, 1));
+        assert!(out.display_ratio > 0.0);
+    }
+
+    fn call_catalog_shim_with_bufs(
+        ctx_len: i32,
+        out_pair: (*mut u16, i32),
+        key_pair: (*mut u16, i32),
+        scalars: &mut (i32, i32, i64, i32, i32),
+    ) -> i32 {
+        let payload = b"{}";
+        // SAFETY: Valid input JSON and scalar out pointers; output buffer nullness/cap under test.
+        unsafe {
+            vn_catalog_select_utf8(
+                payload.as_ptr(),
+                2,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                0,
+                ptr::null(),
+                ctx_len,
+                0,
+                out_pair.0,
+                out_pair.1,
+                &raw mut scalars.0,
+                key_pair.0,
+                key_pair.1,
+                &raw mut scalars.1,
+                &raw mut scalars.2,
+                &raw mut scalars.3,
+                &raw mut scalars.4,
+            )
+        }
+    }
+
+    #[test]
+    fn catalog_shim_validates_buffers_up_front() {
+        let mut scalars = (5i32, 6i32, 7i64, 8i32, 9i32);
+        let (mut out, mut key) = ([0u16; 8], [0u16; 8]);
+        let (op, kp) = (out.as_mut_ptr(), key.as_mut_ptr());
+        assert_eq!(
+            call_catalog_shim_with_bufs(2 * 1024 * 1024 + 1, (op, 8), (kp, 8), &mut scalars),
+            -1
+        );
+        assert_eq!(
+            call_catalog_shim_with_bufs(0, (op, -1), (kp, 8), &mut scalars),
+            -1
+        );
+        assert_eq!(
+            call_catalog_shim_with_bufs(0, (ptr::null_mut(), 8), (kp, 8), &mut scalars),
+            -1
+        );
+        assert_eq!(
+            call_catalog_shim_with_bufs(0, (op, 8), (ptr::null_mut(), 8), &mut scalars),
+            -1
+        );
+        assert_eq!(scalars, (0, 0, 0, 0, i32::MIN));
+    }
+
+    #[test]
+    fn youtube_shim_rejects_null_output_with_positive_cap() {
+        let html = b"<html>no key</html>";
+        let mut written = 99i32;
+        // SAFETY: Valid HTML bytes and `written`; null `output` with positive `capacity` must return -1.
+        let rc = unsafe {
+            vn_youtube_extract_api_key_utf8(html.as_ptr(), 19, ptr::null_mut(), 8, &raw mut written)
+        };
+        assert_eq!(rc, -1);
+    }
+
+    fn run_highlight_mask(text: &str, query: &str, cap: u32, buf: &mut [u8]) -> (i32, u8, u32) {
+        let (mut matched, mut written) = (0u8, 0u32);
+        let req = VnHighlightMaskRequest {
+            text: text.as_ptr(),
+            query: query.as_ptr(),
+            text_len: u32::try_from(text.len()).unwrap(),
+            query_len: u32::try_from(query.len()).unwrap(),
+            mask_cap: cap,
+            pad0: 0,
+        };
+        // SAFETY: Valid UTF-8 request and mask/scalar out buffers (`buf` sized >= output written).
+        let rc = unsafe {
+            vn_highlighted_text_fill_mask_utf8(
+                &raw const req,
+                buf.as_mut_ptr(),
+                &raw mut matched,
+                &raw mut written,
+            )
+        };
+        (rc, matched, written)
+    }
+
+    #[test]
+    fn highlight_mask_utf8_uses_utf16_units_for_non_ascii_and_large_cap() {
+        let mut mask = [0u8; 4];
+        assert_eq!(run_highlight_mask("Đen", "Đen", 2, &mut mask), (-2, 0, 3));
+        assert_eq!(run_highlight_mask("Đen", "Đen", 3, &mut mask), (0, 1, 3));
+        assert_eq!(&mask[..3], &[1u8, 1, 1]);
+        mask.fill(0);
+        assert_eq!(
+            run_highlight_mask("🎵a", "a", u32::MAX, &mut mask),
+            (0, 1, 3)
+        );
+        assert_eq!(&mask[..3], &[0u8, 0, 1]);
+    }
+
+    #[test]
     fn morph_compute_points_v2_reads_sample_count_and_checks_cap() {
         let (mut out_xy, mut out_pts) = ([0.0f64; 20], 99i32);
         let base = VnMorphComputePointsRequest {
