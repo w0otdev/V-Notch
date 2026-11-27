@@ -151,6 +151,47 @@ fn eq_ignore_case_u16(a: &[u16], b: &[u16]) -> bool {
     }
 }
 
+const fn is_ascii_ws_byte(b: u8) -> bool {
+    b == b' ' || (b >= 0x09 && b <= 0x0D)
+}
+
+fn trim_ws_span_utf8(raw: &str, mut start: usize, mut end: usize) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    while start < end && bytes[start] < 0x80 && is_ascii_ws_byte(bytes[start]) {
+        start += 1;
+    }
+    if start < end && bytes[start] >= 0x80 {
+        let trimmed = raw[start..end].trim_start_matches(is_unicode_whitespace_char);
+        start = end - trimmed.len();
+    }
+    while end > start && bytes[end - 1] < 0x80 && is_ascii_ws_byte(bytes[end - 1]) {
+        end -= 1;
+    }
+    if end > start && bytes[end - 1] >= 0x80 {
+        let trimmed = raw[start..end].trim_end_matches(is_unicode_whitespace_char);
+        end = start + trimmed.len();
+    }
+    (start < end).then_some((start, end - start))
+}
+
+fn is_dup_token_utf8(
+    raw: &str,
+    all_ascii: bool,
+    seen: &[NavTabTokenSlice],
+    tok: NavTabTokenSlice,
+) -> bool {
+    let bytes = raw.as_bytes();
+    if all_ascii {
+        let tok_b = &bytes[tok.offset..tok.offset + tok.length];
+        seen.iter()
+            .any(|s| bytes[s.offset..s.offset + s.length].eq_ignore_ascii_case(tok_b))
+    } else {
+        let tok_s = &raw[tok.offset..tok.offset + tok.length];
+        seen.iter()
+            .any(|s| eq_ignore_case_str(&raw[s.offset..s.offset + s.length], tok_s))
+    }
+}
+
 /// Parses trimmed, case-insensitively deduplicated CSV token spans from UTF-8 text into `out_slices`.
 ///
 /// # Errors
@@ -162,31 +203,24 @@ pub fn parse_unique_tokens_utf8_into(
     if raw.is_empty() {
         return Ok(0);
     }
+    let bytes = raw.as_bytes();
+    let all_ascii = raw.is_ascii();
     let mut written = 0usize;
-    let mut offset = 0usize;
-    for part in raw.split(',') {
-        let part_len = part.len();
-        let trimmed = part.trim_matches(is_unicode_whitespace_char);
-        if !trimmed.is_empty() {
-            let lead_ws = part.len() - part.trim_start_matches(is_unicode_whitespace_char).len();
-            let tok_offset = offset + lead_ws;
-            let tok_len = trimmed.len();
-            let dup = out_slices[..written]
-                .iter()
-                .any(|s| eq_ignore_case_str(&raw[s.offset..s.offset + s.length], trimmed));
-            if !dup {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let comma = memchr::memchr(b',', &bytes[pos..]).map_or(bytes.len(), |rel| pos + rel);
+        if let Some((offset, length)) = trim_ws_span_utf8(raw, pos, comma) {
+            let tok = NavTabTokenSlice { offset, length };
+            if !is_dup_token_utf8(raw, all_ascii, &out_slices[..written], tok) {
                 if written >= out_slices.len() {
                     let req = u32::try_from(written + 1).unwrap_or(u32::MAX);
                     return Err(VnCoreError::BufferTooSmall { required: req });
                 }
-                out_slices[written] = NavTabTokenSlice {
-                    offset: tok_offset,
-                    length: tok_len,
-                };
+                out_slices[written] = tok;
                 written += 1;
             }
         }
-        offset += part_len + 1;
+        pos = comma + 1;
     }
     Ok(written)
 }
