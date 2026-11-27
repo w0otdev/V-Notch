@@ -367,9 +367,9 @@ fn write_working_orbit(
         };
         let (sin_a, cos_a) = angle.sin_cos();
         let p = projection.project(
-            (ux * sin_a + vx * cos_a) * r,
-            (uy * sin_a + vy * cos_a) * r,
-            vz * cos_a * r,
+            (ux * cos_a + vx * sin_a) * r,
+            (uy * cos_a + vy * sin_a) * r,
+            vz * sin_a * r,
         );
         *slot = working_dot_from_projected(p, r, scale, ghost);
     }
@@ -1168,6 +1168,42 @@ mod tests {
         assert!((orb_agent_transition_ease(1.0) - 1.0).abs() < 1e-4);
         let mid = orb_agent_transition_ease(0.5);
         assert!(mid > 0.5 && mid < 1.0);
+    }
+
+    #[test]
+    fn orb_working_matches_upstream_golden_vectors() {
+        let mut dots = [OrbDot::default(); ORB_DOT_CAPACITY];
+        let c1 = orb_write_frame(OrbFrameKind::Working, 20.0, 0.6 / 3.9, &mut dots).unwrap();
+        assert_eq!(c1, 39);
+        let first_a = [
+            dots[0].x,
+            dots[0].y,
+            dots[0].z,
+            dots[0].radius,
+            dots[0].ink,
+            dots[0].alpha,
+        ];
+        let exp_a = [
+            11.235_898, 9.940_794, -7.451_958, 0.425_401, 0.72, 0.202_026,
+        ];
+        for (a, e) in first_a.iter().zip(exp_a) {
+            assert!((a - e).abs() < 1e-5, "got {first_a:?}, expected {exp_a:?}");
+        }
+
+        let c2 = orb_write_frame(OrbFrameKind::Working, 20.0, 3.3 / 3.9, &mut dots).unwrap();
+        assert_eq!(c2, 39);
+        let first_b = [
+            dots[0].x,
+            dots[0].y,
+            dots[0].z,
+            dots[0].radius,
+            dots[0].ink,
+            dots[0].alpha,
+        ];
+        let exp_b = [9.799_297, 10.124_795, -7.550_283, 0.567_387, 0.299_946, 1.0];
+        for (a, e) in first_b.iter().zip(exp_b) {
+            assert!((a - e).abs() < 1e-5, "got {first_b:?}, expected {exp_b:?}");
+        }
     }
 
     proptest! {
