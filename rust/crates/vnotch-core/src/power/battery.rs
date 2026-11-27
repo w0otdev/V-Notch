@@ -1,7 +1,10 @@
 //! Battery state normalization, source selection, and Bluetooth device heuristics.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::OnceLock;
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use serde::{Deserialize, Serialize};
 
 /// Device ID constant for the local system battery.
@@ -347,8 +350,39 @@ const CONTROLLER_KEYWORDS: &[&str] = &[
 
 const PHONE_KEYWORDS: &[&str] = &["iphone", "galaxy", "pixel", "phone", "oneplus", "xiaomi"];
 
-fn contains_ascii_icase_any(lower_haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| lower_haystack.contains(n))
+struct BtMatcher {
+    ac: AhoCorasick,
+    categories: Vec<BluetoothDeviceType>,
+}
+
+fn bt_matcher() -> &'static BtMatcher {
+    static MATCHER: OnceLock<BtMatcher> = OnceLock::new();
+    MATCHER.get_or_init(|| {
+        let groups: &[(&[&str], BluetoothDeviceType)] = &[
+            (HEADPHONE_KEYWORDS, BluetoothDeviceType::Headphones),
+            (SPEAKER_KEYWORDS, BluetoothDeviceType::Speaker),
+            (KEYBOARD_KEYWORDS, BluetoothDeviceType::Keyboard),
+            (MOUSE_KEYWORDS, BluetoothDeviceType::Mouse),
+            (CONTROLLER_KEYWORDS, BluetoothDeviceType::GameController),
+            (PHONE_KEYWORDS, BluetoothDeviceType::Phone),
+        ];
+        let mut patterns = Vec::with_capacity(48);
+        let mut categories = Vec::with_capacity(48);
+        for &(keywords, kind) in groups {
+            for &kw in keywords {
+                patterns.push(kw);
+                categories.push(kind);
+            }
+        }
+        let ac = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .build(&patterns);
+        match ac {
+            Ok(ac) => BtMatcher { ac, categories },
+            Err(_) => unreachable!("static ASCII BT keywords build cleanly"),
+        }
+    })
 }
 
 /// Classifies a Bluetooth device name into a [`BluetoothDeviceType`] via case-insensitive keywords.
@@ -357,26 +391,21 @@ pub fn detect_bluetooth_device_type(name: &str) -> BluetoothDeviceType {
     if name.is_empty() {
         return BluetoothDeviceType::Unknown;
     }
-    let lower = name.to_ascii_lowercase();
-    let lower = if lower.is_ascii() {
-        lower
-    } else {
-        name.to_lowercase()
-    };
-    let categories: &[(&[&str], BluetoothDeviceType)] = &[
-        (HEADPHONE_KEYWORDS, BluetoothDeviceType::Headphones),
-        (SPEAKER_KEYWORDS, BluetoothDeviceType::Speaker),
-        (KEYBOARD_KEYWORDS, BluetoothDeviceType::Keyboard),
-        (MOUSE_KEYWORDS, BluetoothDeviceType::Mouse),
-        (CONTROLLER_KEYWORDS, BluetoothDeviceType::GameController),
-        (PHONE_KEYWORDS, BluetoothDeviceType::Phone),
-    ];
-    for &(keywords, kind) in categories {
-        if contains_ascii_icase_any(&lower, keywords) {
-            return kind;
+    let matcher = bt_matcher();
+    let mut best_rank = usize::MAX;
+    let mut best_kind = BluetoothDeviceType::Unknown;
+    for mat in matcher.ac.find_overlapping_iter(name.as_bytes()) {
+        let kind = matcher.categories[mat.pattern().as_usize()];
+        let rank = kind as usize;
+        if rank < best_rank {
+            best_rank = rank;
+            best_kind = kind;
+            if best_rank == 1 {
+                break;
+            }
         }
     }
-    BluetoothDeviceType::Unknown
+    best_kind
 }
 
 /// Returns the byte index immediately following the last `'#'` or `'\\'` in a `PnP` device ID.
@@ -415,48 +444,254 @@ pub struct RawBtBatteryCandidate {
     pub devnode_healthy: bool,
 }
 
+#[derive(Default)]
+struct FxFoldHasher(u64);
+
+impl Hasher for FxFoldHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+}
+
+type FxFoldBuildHasher = BuildHasherDefault<FxFoldHasher>;
+
+#[derive(Clone, Copy)]
+struct AsciiIcase<'a>(&'a str);
+
+impl PartialEq for AsciiIcase<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiIcase<'_> {}
+
+impl Hash for AsciiIcase<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Setting bit 0x20 preserves equality for every byte pair satisfying `eq_ignore_ascii_case`.
+        const CASE_FOLD_MASK: u64 = 0x2020_2020_2020_2020;
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let bytes = self.0.as_bytes();
+        let mut h = bytes.len() as u64;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_ne_bytes(chunk) | CASE_FOLD_MASK;
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b | 0x20)).wrapping_mul(K);
+        }
+        state.write_u64(h);
+    }
+}
+
+#[inline]
+fn fold_hash64(s: &str) -> u64 {
+    const CASE_FOLD_MASK: u64 = 0x2020_2020_2020_2020;
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let bytes = s.as_bytes();
+    let mut h = bytes.len() as u64;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk) | CASE_FOLD_MASK;
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    for &b in rem {
+        h = (h.rotate_left(5) ^ u64::from(b | 0x20)).wrapping_mul(K);
+    }
+    h ^ (h >> 33)
+}
+
+#[inline]
+fn pack_lower_prefix8(s: &str) -> u64 {
+    let mut buf = [0u8; 8];
+    for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    u64::from_be_bytes(buf)
+}
+
+#[inline]
+fn cmp_ascii_icase(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    for (&ba, &bb) in a.iter().zip(b) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if !ord.is_eq() {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn build_flat_present_tbl(present_ids: &[String]) -> [u16; 512] {
+    const MASK: usize = 511;
+    let mut present_tbl = [0u16; 512];
+    for (i, id) in present_ids.iter().enumerate() {
+        let mut slot = usize::try_from(fold_hash64(id) & (MASK as u64)).unwrap_or(0);
+        while present_tbl[slot] != 0 {
+            let prev = usize::from(present_tbl[slot] - 1);
+            if present_ids[prev].eq_ignore_ascii_case(id) {
+                break;
+            }
+            slot = (slot + 1) & MASK;
+        }
+        present_tbl[slot] = u16::try_from(i + 1).unwrap_or(u16::MAX);
+    }
+    present_tbl
+}
+
+fn dedup_merge_bt_small(
+    present_ids: &[String],
+    candidates: &[RawBtBatteryCandidate],
+) -> Vec<(usize, bool)> {
+    const MASK: usize = 511;
+    let present_tbl = build_flat_present_tbl(present_ids);
+    let mut id_tbl = [0u16; 512];
+    let mut winners: Vec<(u64, usize, bool)> = Vec::with_capacity(candidates.len());
+    for (cand_idx, item) in candidates.iter().enumerate() {
+        if !(0..=100).contains(&item.percentage) {
+            continue;
+        }
+        let is_connected =
+            item.devnode_healthy && flat_set_contains(&present_tbl, present_ids, &item.instance_id);
+        let mut slot = usize::try_from(fold_hash64(&item.resolved_id) & (MASK as u64)).unwrap_or(0);
+        loop {
+            let entry = id_tbl[slot];
+            if entry == 0 {
+                id_tbl[slot] = u16::try_from(winners.len() + 1).unwrap_or(u16::MAX);
+                winners.push((pack_lower_prefix8(&item.name), cand_idx, is_connected));
+                break;
+            }
+            let w_idx = usize::from(entry - 1);
+            if candidates[winners[w_idx].1]
+                .resolved_id
+                .eq_ignore_ascii_case(&item.resolved_id)
+            {
+                if !winners[w_idx].2 && is_connected {
+                    winners[w_idx] = (pack_lower_prefix8(&item.name), cand_idx, true);
+                }
+                break;
+            }
+            slot = (slot + 1) & MASK;
+        }
+    }
+    sort_bt_winners(winners, candidates)
+}
+
+fn flat_set_contains(tbl: &[u16; 512], items: &[String], needle: &str) -> bool {
+    const MASK: usize = 511;
+    let mut slot = usize::try_from(fold_hash64(needle) & (MASK as u64)).unwrap_or(0);
+    while tbl[slot] != 0 {
+        let idx = usize::from(tbl[slot] - 1);
+        if items[idx].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        slot = (slot + 1) & MASK;
+    }
+    false
+}
+
+fn sort_bt_winners(
+    mut winners: Vec<(u64, usize, bool)>,
+    candidates: &[RawBtBatteryCandidate],
+) -> Vec<(usize, bool)> {
+    winners.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| {
+                let na = candidates[a.1].name.as_bytes();
+                let nb = candidates[b.1].name.as_bytes();
+                cmp_ascii_icase(&na[na.len().min(8)..], &nb[nb.len().min(8)..])
+            })
+            .then_with(|| {
+                candidates[a.1]
+                    .resolved_id
+                    .cmp(&candidates[b.1].resolved_id)
+            })
+    });
+    winners.into_iter().map(|(_, i, c)| (i, c)).collect()
+}
+
+fn build_present_set(present_ids: &[String]) -> HashSet<AsciiIcase<'_>, FxFoldBuildHasher> {
+    let mut set =
+        HashSet::with_capacity_and_hasher(present_ids.len(), FxFoldBuildHasher::default());
+    for id in present_ids {
+        set.insert(AsciiIcase(id));
+    }
+    set
+}
+
+/// Deduplicates and sorts Bluetooth candidate indices against `present_ids` without cloning strings.
+///
+/// Returns sorted `(candidate_index, is_connected)` pairs.
+#[must_use]
+pub fn dedup_merge_bt_indices(
+    present_ids: &[String],
+    candidates: &[RawBtBatteryCandidate],
+) -> Vec<(usize, bool)> {
+    if present_ids.len() <= 256 && candidates.len() <= 256 {
+        return dedup_merge_bt_small(present_ids, candidates);
+    }
+    let present_set = build_present_set(present_ids);
+    let mut winners: Vec<(u64, usize, bool)> = Vec::with_capacity(candidates.len());
+    let mut index_by_id: HashMap<AsciiIcase<'_>, usize, FxFoldBuildHasher> =
+        HashMap::with_capacity_and_hasher(candidates.len(), FxFoldBuildHasher::default());
+
+    for (cand_idx, item) in candidates.iter().enumerate() {
+        if !(0..=100).contains(&item.percentage) {
+            continue;
+        }
+        let is_connected =
+            item.devnode_healthy && present_set.contains(&AsciiIcase(&item.instance_id));
+        if let Some(&slot) = index_by_id.get(&AsciiIcase(&item.resolved_id)) {
+            if !winners[slot].2 && is_connected {
+                winners[slot] = (pack_lower_prefix8(&item.name), cand_idx, true);
+            }
+        } else {
+            index_by_id.insert(AsciiIcase(&item.resolved_id), winners.len());
+            winners.push((pack_lower_prefix8(&item.name), cand_idx, is_connected));
+        }
+    }
+    sort_bt_winners(winners, candidates)
+}
+
 /// Deduplicates and merges Bluetooth battery candidates against `present_ids` in $O(P + N \log N)$ time.
 #[must_use]
 pub fn dedup_merge_bt_devices(
     present_ids: &[String],
-    candidates: Vec<RawBtBatteryCandidate>,
+    candidates: &[RawBtBatteryCandidate],
 ) -> Vec<BluetoothBatteryDevice> {
-    let present_set: HashSet<String> = present_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let mut merged: Vec<BluetoothBatteryDevice> = Vec::with_capacity(candidates.len());
-    let mut index_by_id: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::with_capacity(candidates.len());
-
-    for item in candidates {
-        if item.percentage < 0 || item.percentage > 100 {
-            continue;
-        }
-        let is_present = present_set.contains(&item.instance_id.to_ascii_lowercase());
-        let is_connected = is_present && item.devnode_healthy;
-        let key = item.resolved_id.to_ascii_lowercase();
-        let entry = BluetoothBatteryDevice {
-            id: item.resolved_id,
-            name: item.name,
-            percentage: item.percentage,
-            is_connected,
-        };
-        if let Some(&existing_idx) = index_by_id.get(&key) {
-            if !merged[existing_idx].is_connected && is_connected {
-                merged[existing_idx] = entry;
+    dedup_merge_bt_indices(present_ids, candidates)
+        .into_iter()
+        .map(|(cand_idx, is_connected)| {
+            let item = &candidates[cand_idx];
+            BluetoothBatteryDevice {
+                id: item.resolved_id.clone(),
+                name: item.name.clone(),
+                percentage: item.percentage,
+                is_connected,
             }
-        } else {
-            let idx = merged.len();
-            index_by_id.insert(key, idx);
-            merged.push(entry);
-        }
-    }
-
-    merged.sort_unstable_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    merged
+        })
+        .collect()
 }
 
 /// Pure state machine replacing C# `BluetoothNotificationController` locking and timers.
@@ -662,7 +897,7 @@ mod tests {
                 devnode_healthy: true,
             },
         ];
-        let out = dedup_merge_bt_devices(&present, candidates);
+        let out = dedup_merge_bt_devices(&present, &candidates);
         assert_eq!(out.len(), 1);
         assert!(out[0].is_connected);
         assert_eq!(out[0].percentage, 75);
