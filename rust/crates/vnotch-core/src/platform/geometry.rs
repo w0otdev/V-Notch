@@ -284,13 +284,16 @@ fn math_f64_max(a: f64, b: f64) -> f64 {
     }
 }
 
+/// IEEE-754 binary64 `1.5 * 2^52`, shifting `[-(2^50), +(2^50)]` into `[2^52, 2^53)` (ULP = 1.0) with even parity.
+const ROUND_TIES_EVEN_MAGIC: f64 = 6_755_399_441_055_744.0;
+
 /// Rounds `value` to `i32` using round-half-to-even (`std::rint` / `Math.Round`), returning `i32::MIN` on non-finite or overflow.
 #[must_use]
 pub fn round_to_i32_ties_even(value: f64) -> i32 {
-    if !value.is_finite() {
+    if !(-2_147_483_649.0..=2_147_483_648.0).contains(&value) {
         return i32::MIN;
     }
-    let rounded = value.round_ties_even();
+    let rounded = (value + ROUND_TIES_EVEN_MAGIC) - ROUND_TIES_EVEN_MAGIC;
     if !(-2_147_483_648.0..=2_147_483_647.0).contains(&rounded) {
         return i32::MIN;
     }
@@ -517,8 +520,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn round_to_i32_ties_even_matches_libm_edge_cases() {
+        let cases = [
+            (0.0, 0),
+            (-0.0, 0),
+            (0.5, 0),
+            (-0.5, 0),
+            (1.5, 2),
+            (-1.5, -2),
+            (2.5, 2),
+            (-2.5, -2),
+            (0.499_999_999_999_999_94, 0),
+            (-0.499_999_999_999_999_94, 0),
+            (f64::from(i32::MAX) - 0.5, i32::MAX - 1),
+            (f64::from(i32::MAX) + 0.4, i32::MAX),
+            (f64::from(i32::MAX) + 0.5, i32::MIN),
+            (f64::from(i32::MIN) - 0.5, i32::MIN),
+            (f64::from(i32::MIN) - 1.0, i32::MIN),
+            (f64::NAN, i32::MIN),
+            (f64::INFINITY, i32::MIN),
+            (f64::NEG_INFINITY, i32::MIN),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(round_to_i32_ties_even(input), expected, "input={input}");
+        }
+    }
+
     proptest! {
         #![proptest_config(super::super::miri_safe_proptest_config())]
+
+        #[test]
+        fn round_to_i32_ties_even_matches_std_ties_even(x in prop::num::f64::ANY) {
+            let expected = if x.is_finite() {
+                let r = x.round_ties_even();
+                if (-2_147_483_648.0..=2_147_483_647.0).contains(&r) {
+                    #[allow(clippy::cast_possible_truncation, reason = "verified range")]
+                    { r as i32 }
+                } else {
+                    i32::MIN
+                }
+            } else {
+                i32::MIN
+            };
+            prop_assert_eq!(round_to_i32_ties_even(x), expected);
+        }
 
         #[test]
         fn rounded_region_always_has_positive_area_for_valid_inputs(
