@@ -225,8 +225,13 @@ impl RuntimeLogEngine {
         if self.shared.stop_requested.load(Ordering::Acquire) || !self.is_enabled(level) {
             return false;
         }
+        let cap = queue_capacity_for(level);
+        if self.shared.approx_queued.load(Ordering::Acquire) >= cap {
+            self.shared.dropped_count.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let line = format_log_line(level, category, scrubbed_message);
-        self.try_enqueue_line(line, level)
+        self.try_enqueue_line(line, cap)
     }
 
     /// Scrubs `message` and enqueues the formatted entry if enabled, returning `(enqueued, scrubbed)`.
@@ -236,14 +241,7 @@ impl RuntimeLogEngine {
         (enqueued, scrubbed)
     }
 
-    fn try_enqueue_line(&self, mut line: String, level: LogLevel) -> bool {
-        let cap = usize::try_from(resolve_queue_capacity(
-            level as i32,
-            i32::try_from(NORMAL_QUEUE_CAPACITY).unwrap_or(4096),
-            i32::try_from(CRITICAL_QUEUE_CAPACITY).unwrap_or(8192),
-        ))
-        .unwrap_or(NORMAL_QUEUE_CAPACITY);
-
+    fn try_enqueue_line(&self, mut line: String, cap: usize) -> bool {
         if self.shared.approx_queued.load(Ordering::Acquire) >= cap {
             self.shared.dropped_count.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -323,9 +321,18 @@ impl RuntimeLogEngine {
         }
         let (ack_tx, ack_rx) = bounded(1);
         let timeout = Duration::from_millis(u64::from(timeout_ms));
-        let _ = self.tx.try_send(LogCommand::Shutdown(ack_tx));
-        if ack_rx.recv_timeout(timeout).is_err() {
-            return Err(VnCoreError::Failure("log shutdown timed out".to_owned()));
+        let deadline = Instant::now() + timeout;
+        match self.tx.send_timeout(LogCommand::Shutdown(ack_tx), timeout) {
+            Ok(()) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if ack_rx.recv_timeout(remaining).is_err() {
+                    return Err(VnCoreError::Failure("log shutdown timed out".to_owned()));
+                }
+            }
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {}
+            Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+                return Err(VnCoreError::Failure("log shutdown timed out".to_owned()));
+            }
         }
         if let Some(handle) = self.worker.lock().take() {
             let _ = handle.join();
@@ -387,7 +394,9 @@ fn writer_loop(path: &Path, rx: &Receiver<LogCommand>, shared: &SharedState) {
         let Ok(first) = rx.recv() else { break };
         batch.push(first, shared);
         collect_batch_window(&mut batch, rx, shared);
-        if batch.shutdown_ack.is_some() {
+        let stopping =
+            batch.shutdown_ack.is_some() || shared.stop_requested.load(Ordering::Acquire);
+        if stopping {
             while let Ok(cmd) = rx.try_recv() {
                 batch.push(cmd, shared);
             }
@@ -402,6 +411,8 @@ fn writer_loop(path: &Path, rx: &Receiver<LogCommand>, shared: &SharedState) {
         }
         if let Some(ack) = batch.shutdown_ack.take() {
             let _ = ack.send(());
+        }
+        if stopping {
             break;
         }
         batch.entries = 0;
@@ -409,11 +420,14 @@ fn writer_loop(path: &Path, rx: &Receiver<LogCommand>, shared: &SharedState) {
 }
 
 fn collect_batch_window(batch: &mut WriterBatch, rx: &Receiver<LogCommand>, shared: &SharedState) {
-    if batch.has_sync_barrier() {
+    if batch.has_sync_barrier() || shared.stop_requested.load(Ordering::Acquire) {
         return;
     }
     let deadline = Instant::now() + BATCH_WINDOW;
     while batch.entries < MAX_BATCH_ENTRIES && batch.text.len() < MAX_BATCH_BYTES {
+        if shared.stop_requested.load(Ordering::Acquire) {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -480,14 +494,32 @@ fn rotate_if_needed(path: &Path, force_session_rotation: bool, incoming_bytes: i
     fs::rename(path, backup).is_ok()
 }
 
+fn queue_capacity_for(level: LogLevel) -> usize {
+    usize::try_from(resolve_queue_capacity(
+        level as i32,
+        i32::try_from(NORMAL_QUEUE_CAPACITY).unwrap_or(4096),
+        i32::try_from(CRITICAL_QUEUE_CAPACITY).unwrap_or(8192),
+    ))
+    .unwrap_or(NORMAL_QUEUE_CAPACITY)
+}
+
 fn format_log_line(level: LogLevel, category: &str, scrubbed_message: &str) -> String {
-    format!(
-        "[{}] [{}] [{}] {}\r\n",
-        format_utc_now(),
-        level.label(),
-        category,
-        scrubbed_message
-    )
+    let label = level.label();
+    let ts = format_utc_now_buf();
+    let mut line =
+        String::with_capacity(32 + label.len() + category.len() + scrubbed_message.len());
+    line.push('[');
+    if let Ok(ts_str) = std::str::from_utf8(&ts) {
+        line.push_str(ts_str);
+    }
+    line.push_str("] [");
+    line.push_str(label);
+    line.push_str("] [");
+    line.push_str(category);
+    line.push_str("] ");
+    line.push_str(scrubbed_message);
+    line.push_str("\r\n");
+    line
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
@@ -501,7 +533,14 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
-fn format_utc_now() -> String {
+#[inline]
+fn write_2digits(dst: &mut [u8], offset: usize, val: u64) {
+    let v = u8::try_from(val % 100).unwrap_or(0);
+    dst[offset] = b'0' + (v / 10);
+    dst[offset + 1] = b'0' + (v % 10);
+}
+
+fn format_utc_now_buf() -> [u8; 23] {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -509,11 +548,25 @@ fn format_utc_now() -> String {
     let millis = dur.subsec_millis();
     let days = (total_secs / 86_400).cast_signed();
     let sod = total_secs % 86_400;
-    let hour = sod / 3600;
-    let min = (sod % 3600) / 60;
-    let sec = sod % 60;
     let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}.{millis:03}")
+    let y = year.clamp(0, 9999).cast_unsigned();
+    let mut buf = *b"0000-00-00 00:00:00.000";
+    write_2digits(&mut buf, 0, y / 100);
+    write_2digits(&mut buf, 2, y % 100);
+    write_2digits(&mut buf, 5, month.clamp(0, 99).cast_unsigned());
+    write_2digits(&mut buf, 8, day.clamp(0, 99).cast_unsigned());
+    write_2digits(&mut buf, 11, sod / 3600);
+    write_2digits(&mut buf, 14, (sod % 3600) / 60);
+    write_2digits(&mut buf, 17, sod % 60);
+    buf[20] = b'0' + u8::try_from((millis / 100) % 10).unwrap_or(0);
+    buf[21] = b'0' + u8::try_from((millis / 10) % 10).unwrap_or(0);
+    buf[22] = b'0' + u8::try_from(millis % 10).unwrap_or(0);
+    buf
+}
+
+fn format_utc_now() -> String {
+    let buf = format_utc_now_buf();
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 // Howard Hinnant's civil-from-days conversion (days since 1970-01-01).
@@ -588,6 +641,27 @@ mod tests {
         let engine2 = RuntimeLogEngine::create(&log_path, LogLevel::Info, true).unwrap();
         engine2.shutdown(5_000).unwrap();
         assert!(backup_path_for(&log_path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Windows Miri rejects `CreateFileW` access mode `0x1` inside `std::fs::remove_dir_all`.
+    #[cfg(not(miri))]
+    #[test]
+    fn shutdown_completes_when_channel_is_full() {
+        let dir = std::env::temp_dir().join("vnotch-core-runtime-log-full-shutdown-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("runtime.log");
+
+        let engine = RuntimeLogEngine::create(&log_path, LogLevel::Info, true).unwrap();
+        while engine
+            .tx
+            .try_send(LogCommand::Line("saturated line\n".to_owned()))
+            .is_ok()
+        {}
+        engine.shutdown(5_000).unwrap();
+        assert!(engine.worker.lock().is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

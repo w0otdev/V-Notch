@@ -428,6 +428,29 @@ impl<'de, S: BuildHasher> Visitor<'de> for LocaleMergeVisitor<'_, S> {
     }
 }
 
+struct LocaleStagingVisitor<'a>(&'a mut Vec<(String, String)>);
+
+impl<'de> Visitor<'de> for LocaleStagingVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object mapping translation keys to strings")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while let Some((key, MaybeString(maybe_text))) = map.next_entry::<String, MaybeString>()? {
+            let Some(text) = maybe_text else {
+                continue;
+            };
+            if key.is_empty() || key.starts_with('_') || key == text {
+                continue;
+            }
+            self.0.push((key, text));
+        }
+        Ok(())
+    }
+}
+
 fn insert_merged_entry<S: BuildHasher>(
     target: &mut HashMap<String, String, S>,
     key: String,
@@ -445,10 +468,10 @@ fn insert_merged_entry<S: BuildHasher>(
     }
 }
 
-/// Merges a UTF-8 locale JSON object (with optional BOM) into `target`.
+/// Atomically merges a UTF-8 locale JSON object (with optional BOM) into `target`.
 ///
 /// # Errors
-/// Returns `VnCoreError::InvalidArg` on empty, non-object, or malformed JSON.
+/// Returns `VnCoreError::InvalidArg` on empty, non-object, or malformed JSON without mutating `target`.
 pub fn merge_locale_json<S: BuildHasher>(
     target: &mut HashMap<String, String, S>,
     utf8_json: &[u8],
@@ -457,7 +480,26 @@ pub fn merge_locale_json<S: BuildHasher>(
         return Err(VnCoreError::InvalidArg("locale JSON cannot be empty"));
     }
     let payload = strip_utf8_bom(utf8_json);
-    // Stream directly into `target` without building an intermediate `Value` DOM tree.
+    let mut staged = Vec::new();
+    let mut de = serde_json::Deserializer::from_slice(payload);
+    de.deserialize_map(LocaleStagingVisitor(&mut staged))
+        .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))?;
+    de.end()
+        .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))?;
+    for (key, text) in staged {
+        insert_merged_entry(target, key, text);
+    }
+    Ok(())
+}
+
+fn merge_locale_json_streaming<S: BuildHasher>(
+    target: &mut HashMap<String, String, S>,
+    utf8_json: &[u8],
+) -> Result<(), VnCoreError> {
+    if utf8_json.is_empty() {
+        return Err(VnCoreError::InvalidArg("locale JSON cannot be empty"));
+    }
+    let payload = strip_utf8_bom(utf8_json);
     let mut de = serde_json::Deserializer::from_slice(payload);
     de.deserialize_map(LocaleMergeVisitor(target))
         .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))?;
@@ -617,7 +659,7 @@ fn load_locale_strings(
     for source in list {
         match source {
             LocaleSource::Embedded(bytes) => {
-                let _ = merge_locale_json(&mut dict, bytes);
+                let _ = merge_locale_json_streaming(&mut dict, bytes);
             }
             LocaleSource::ExternalFile(path) => {
                 if is_valid_external_locale_file(path)
@@ -676,6 +718,17 @@ mod tests {
         assert!(merge_locale_json(&mut map, b"").is_err());
         assert!(merge_locale_json(&mut map, b"[]").is_err());
         assert!(merge_locale_json(&mut map, b"{invalid").is_err());
+    }
+
+    #[test]
+    fn merge_locale_json_is_atomic_on_midstream_malformed_json() {
+        let mut map = HashMap::new();
+        map.insert("existing".to_owned(), "Keep".to_owned());
+        let malformed = br#"{"added.key":"Partial","existing":"Changed", bad_syntax"#;
+        assert!(merge_locale_json(&mut map, malformed).is_err());
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get("existing").map(String::as_str), Some("Keep"));
+        assert!(!map.contains_key("added.key"));
     }
 
     fn miri_safe_proptest_config() -> ProptestConfig {
