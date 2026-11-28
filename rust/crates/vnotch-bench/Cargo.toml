@@ -13,6 +13,8 @@ vnotch-ffi = { path = "../vnotch-ffi" }
 criterion.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
 
 [[bench]]
 name = "abi_smoke"
@@ -32,6 +34,10 @@ harness = false
 
 [[bench]]
 name = "m04_platform_shell"
+harness = false
+
+[[bench]]
+name = "m11_translation"
 harness = false
 
 [lints]
