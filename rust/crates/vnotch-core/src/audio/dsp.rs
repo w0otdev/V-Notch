@@ -269,17 +269,15 @@ const fn twiddle_sqrt(value: f32) -> f32 {
     clippy::large_stack_arrays,
     reason = "Compile-time const initializer stored in static FFT_TWIDDLES"
 )]
-const fn build_fft_twiddles() -> [f32; 2 * MAX_FFT_LENGTH] {
-    let mut values = [0.0_f32; 2 * MAX_FFT_LENGTH];
+const fn build_fft_twiddles() -> [ComplexF32; MAX_FFT_LENGTH] {
+    let mut values = [ComplexF32 { x: 0.0, y: 0.0 }; MAX_FFT_LENGTH];
     let (mut c1, mut c2) = (-1.0_f32, 0.0_f32);
     let mut l1 = 1usize;
     while l1 < MAX_FFT_LENGTH {
         let (mut u1, mut u2) = (1.0_f32, 0.0_f32);
         let mut j = 0usize;
         while j < l1 {
-            let index = 2 * (l1 - 1 + j);
-            values[index] = u1;
-            values[index + 1] = u2;
+            values[l1 - 1 + j] = ComplexF32 { x: u1, y: u2 };
             let z = u1 * c1 - u2 * c2;
             u2 = u1 * c2 + u2 * c1;
             u1 = z;
@@ -292,13 +290,19 @@ const fn build_fft_twiddles() -> [f32; 2 * MAX_FFT_LENGTH] {
     values
 }
 
-static FFT_TWIDDLES: [f32; 2 * MAX_FFT_LENGTH] = build_fft_twiddles();
+static FFT_TWIDDLES: [ComplexF32; MAX_FFT_LENGTH] = build_fft_twiddles();
+
+/// Returns the static FFT twiddle table (`[ComplexF32; MAX_FFT_LENGTH]`) matching C++ `BuildFftTwiddles`.
+#[must_use]
+pub fn fft_twiddles() -> &'static [ComplexF32; MAX_FFT_LENGTH] {
+    &FFT_TWIDDLES
+}
 
 #[inline]
-const fn complex_mul(v: ComplexF32, wr: f32, wi: f32) -> ComplexF32 {
+const fn complex_mul(v: ComplexF32, w: ComplexF32) -> ComplexF32 {
     ComplexF32 {
-        x: wr * v.x - wi * v.y,
-        y: wr * v.y + wi * v.x,
+        x: w.x * v.x - w.y * v.y,
+        y: w.x * v.y + w.y * v.x,
     }
 }
 
@@ -336,45 +340,32 @@ const fn complex_sub(a: ComplexF32, b: ComplexF32) -> ComplexF32 {
 }
 
 fn fft_radix4_stage(data: &mut [ComplexF32], l1: usize) {
-    let len = data.len();
-    let stage = &FFT_TWIDDLES[2 * (l1 - 1)..];
-    let next = &FFT_TWIDDLES[2 * ((l1 << 1) - 1)..];
-    for block in (0..len).step_by(4 * l1) {
+    let stage = &FFT_TWIDDLES[l1 - 1..2 * l1 - 1];
+    let next_lo = &FFT_TWIDDLES[2 * l1 - 1..3 * l1 - 1];
+    let next_hi = &FFT_TWIDDLES[3 * l1 - 1..4 * l1 - 1];
+    for blk in data.chunks_exact_mut(4 * l1) {
+        let (q0, rest) = blk.split_at_mut(l1);
+        let (q1, rest) = rest.split_at_mut(l1);
+        let (q2, q3) = rest.split_at_mut(l1);
         for k in 0..l1 {
-            let (x0, x2) = (data[block + k], data[block + k + 2 * l1]);
-            let x1 = complex_mul(data[block + k + l1], stage[2 * k], stage[2 * k + 1]);
-            let x3 = complex_mul(data[block + k + 3 * l1], stage[2 * k], stage[2 * k + 1]);
+            let (x0, x2) = (q0[k], q2[k]);
+            let (x1, x3) = (complex_mul(q1[k], stage[k]), complex_mul(q3[k], stage[k]));
             let (ab, amb) = (complex_add(x0, x1), complex_sub(x0, x1));
-            let cd = complex_mul(complex_add(x2, x3), next[2 * k], next[2 * k + 1]);
-            let ni = 2 * (k + l1);
-            let cmd = complex_mul(complex_sub(x2, x3), next[ni], next[ni + 1]);
-            data[block + k] = complex_add(ab, cd);
-            data[block + k + 2 * l1] = complex_sub(ab, cd);
-            data[block + k + l1] = complex_add(amb, cmd);
-            data[block + k + 3 * l1] = complex_sub(amb, cmd);
+            let cd = complex_mul(complex_add(x2, x3), next_lo[k]);
+            let cmd = complex_mul(complex_sub(x2, x3), next_hi[k]);
+            (q0[k], q2[k]) = (complex_add(ab, cd), complex_sub(ab, cd));
+            (q1[k], q3[k]) = (complex_add(amb, cmd), complex_sub(amb, cmd));
         }
     }
 }
 
 fn fft_radix2_stage(data: &mut [ComplexF32], l1: usize) {
-    let n = data.len();
-    let stage = &FFT_TWIDDLES[2 * (l1 - 1)..];
-    let l2 = l1 << 1;
-    for block in (0..n).step_by(l2) {
-        for k in 0..l1 {
-            let (wr, wi) = (stage[2 * k], stage[2 * k + 1]);
-            let hi = data[block + k + l1];
-            let lo = data[block + k];
-            let t1 = wr * hi.x - wi * hi.y;
-            let t2 = wr * hi.y + wi * hi.x;
-            data[block + k + l1] = ComplexF32 {
-                x: lo.x - t1,
-                y: lo.y - t2,
-            };
-            data[block + k] = ComplexF32 {
-                x: lo.x + t1,
-                y: lo.y + t2,
-            };
+    let stage = &FFT_TWIDDLES[l1 - 1..2 * l1 - 1];
+    for blk in data.chunks_exact_mut(2 * l1) {
+        let (lo, hi) = blk.split_at_mut(l1);
+        for ((a, b), &w) in lo.iter_mut().zip(hi.iter_mut()).zip(stage) {
+            let prod = complex_mul(*b, w);
+            (*a, *b) = (complex_add(*a, prod), complex_sub(*a, prod));
         }
     }
 }

@@ -143,6 +143,27 @@ impl VisualizerStream {
         {
             return None;
         }
+        if format.is_float
+            && format.bits_per_sample == 32
+            && channels == 2
+            && block_align == 8
+            && let Some(buf) = packet.data
+        {
+            self.push_stereo_f32_packed(buf, packet.frames);
+        } else {
+            self.push_generic_packet(packet, format, block_align);
+        }
+        self.maybe_publish(now_ms)
+    }
+
+    fn push_generic_packet(
+        &mut self,
+        packet: PacketSlice<'_>,
+        format: &LoopbackFormat,
+        block_align: usize,
+    ) {
+        let sample_bytes = usize::try_from(format.bits_per_sample / 8).unwrap_or(0);
+        let channels = usize::try_from(format.channels).unwrap_or(1);
         #[allow(clippy::cast_precision_loss, reason = "channels <= 64 is exact in f64")]
         let ch_f64 = channels as f64;
         for frame in 0..packet.frames {
@@ -162,7 +183,23 @@ impl VisualizerStream {
             let mono = (sum / ch_f64) as f32;
             self.push_mono_sample(mono);
         }
-        self.maybe_publish(now_ms)
+    }
+
+    fn push_stereo_f32_packed(&mut self, buf: &[u8], frames: usize) {
+        let needed = frames.saturating_mul(8).min(buf.len());
+        for &frame in buf[..needed].as_chunks::<8>().0 {
+            let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "Parity with C++ `static_cast<float>((l + r) / 2.0)`"
+            )]
+            let mono = f64::midpoint(f64::from(l), f64::from(r)) as f32;
+            self.push_mono_sample(mono);
+        }
+        for _ in (needed / 8)..frames {
+            self.push_mono_sample(0.0);
+        }
     }
 
     fn push_mono_sample(&mut self, mono: f32) {
