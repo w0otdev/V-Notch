@@ -52,20 +52,35 @@ pub struct Oklab {
 #[inline]
 #[must_use]
 pub fn from_bgra(pixel: [u8; 4]) -> Oklab {
-    let linear = &*LINEAR_SRGB;
+    from_bgra_with_lut(pixel, &LINEAR_SRGB)
+}
+
+#[inline]
+pub(crate) fn from_bgra_with_lut(pixel: [u8; 4], linear: &[f32; 256]) -> Oklab {
     let r = linear[usize::from(pixel[2])];
     let g = linear[usize::from(pixel[1])];
     let b = linear[usize::from(pixel[0])];
     from_linear_rgb(r, g, b)
 }
 
+#[inline]
+fn fast_cbrt(x: f32) -> f32 {
+    // Bit-hack exponent seed + 3 Newton-Raphson iterations matching `Oklab.avx2.cpp`.
+    let pos = x.max(1e-20);
+    let mut r = f32::from_bits(pos.to_bits() / 3 + 0x2a51_37a0);
+    for _ in 0..3 {
+        r = (r + r + pos / (r * r)) * (1.0 / 3.0);
+    }
+    if x > 0.0 { r } else { 0.0 }
+}
+
 /// Converts linear sRGB `[red, green, blue]` in `[0.0, 1.0]` to Oklab.
 #[inline]
 #[must_use]
 pub fn from_linear_rgb(red: f32, green: f32, blue: f32) -> Oklab {
-    let l_lms = (0.412_221_47 * red + 0.536_332_55 * green + 0.051_445_99 * blue).cbrt();
-    let m_lms = (0.211_903_5 * red + 0.680_699_5 * green + 0.107_396_96 * blue).cbrt();
-    let s_lms = (0.088_302_46 * red + 0.281_718_84 * green + 0.629_978_7 * blue).cbrt();
+    let l_lms = fast_cbrt(0.412_221_47 * red + 0.536_332_55 * green + 0.051_445_99 * blue);
+    let m_lms = fast_cbrt(0.211_903_5 * red + 0.680_699_5 * green + 0.107_396_96 * blue);
+    let s_lms = fast_cbrt(0.088_302_46 * red + 0.281_718_84 * green + 0.629_978_7 * blue);
     Oklab {
         l: 0.210_454_26 * l_lms + 0.793_617_8 * m_lms - 0.004_072_05 * s_lms,
         a: 1.977_998_5 * l_lms - 2.428_592_2 * m_lms + 0.450_593_7 * s_lms,

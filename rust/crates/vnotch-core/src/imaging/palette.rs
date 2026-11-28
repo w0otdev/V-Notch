@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use super::oklab::{NUM_HUE_BUCKETS, from_bgra, hue_bucket_36};
+use super::oklab::{NUM_HUE_BUCKETS, hue_bucket_36};
 use super::{CoreRect, PaletteResult};
 
 const MAX_IMAGE_DIM: i32 = 16_384;
@@ -243,33 +243,93 @@ fn accumulate_oklab_buckets(
 ) -> (i32, i32) {
     let [width, height, stride] = dims;
     let (w, h, row_stride) = (width as usize, height as usize, stride as usize);
-    let center_x = width as f32 / 2.0;
-    let center_y = height as f32 / 2.0;
-    let mut total_pixels = 0i32;
-    let mut total_color_pixels = 0i32;
+    let (center_x, center_y) = (width as f32 * 0.5, height as f32 * 0.5);
+    let linear = &*crate::imaging::oklab::LINEAR_SRGB;
+    let (mut total_pixels, mut total_color_pixels) = (0i32, 0i32);
 
     for y in 0..h {
         let dy = (y as f32 - center_y) / center_y;
-        let dy_squared = dy * dy;
-        let (chunks, _) = pixels[y * row_stride..y * row_stride + w * 4].as_chunks::<4>();
-        for (x, &bgra) in chunks.iter().enumerate() {
-            if bgra[3] < 80 {
-                continue;
-            }
-            let lab = from_bgra(bgra);
-            let chroma = (lab.a * lab.a + lab.b * lab.b).sqrt();
-            total_pixels += 1;
-            if lab.l < 0.10 || chroma < 0.025 {
-                continue;
-            }
-            total_color_pixels += 1;
-            let bucket = hue_bucket_36(lab.a, lab.b);
-            let dx = (x as f32 - center_x) / center_x;
-            let zone_weight = 1.0 + (1.0 - (dx * dx + dy_squared).sqrt()).max(0.0) * 0.5;
-            record_bucket_sample(acc, bucket, [chroma, lab.l, zone_weight], bgra);
+        let row = &pixels[y * row_stride..y * row_stride + w * 4];
+        let (chunks, _) = row.as_chunks::<4>();
+        let (octets, tail) = chunks.as_chunks::<8>();
+        for (idx, oct) in octets.iter().enumerate() {
+            let (tp, tcp) =
+                accumulate_oklab_oct(oct, [center_x, dy * dy, (idx * 8) as f32], linear, acc);
+            total_pixels += tp;
+            total_color_pixels += tcp;
+        }
+        let tail_base = octets.len() * 8;
+        for (i, &bgra) in tail.iter().enumerate() {
+            let (tp, tcp) = accumulate_oklab_scalar(
+                bgra,
+                [center_x, dy * dy, (tail_base + i) as f32],
+                linear,
+                acc,
+            );
+            total_pixels += tp;
+            total_color_pixels += tcp;
         }
     }
     (total_pixels, total_color_pixels)
+}
+
+#[inline]
+#[allow(clippy::cast_precision_loss, reason = "i in 0..8")]
+fn accumulate_oklab_oct(
+    oct: &[[u8; 4]; 8],
+    geom: [f32; 3],
+    linear: &[f32; 256],
+    acc: &mut BucketAccumulators,
+) -> (i32, i32) {
+    let [center_x, dy_sq, base_x] = geom;
+    let mut labs = [crate::imaging::oklab::Oklab::default(); 8];
+    let mut chromas = [0.0f32; 8];
+    let mut buckets = [0usize; 8];
+    let mut weights = [0.0f32; 8];
+    for i in 0..8 {
+        let lab = crate::imaging::oklab::from_bgra_with_lut(oct[i], linear);
+        labs[i] = lab;
+        chromas[i] = (lab.a * lab.a + lab.b * lab.b).sqrt();
+        buckets[i] = hue_bucket_36(lab.a, lab.b);
+        let dx = (base_x + i as f32 - center_x) / center_x;
+        weights[i] = 1.0 + (1.0 - (dx * dx + dy_sq).sqrt()).max(0.0) * 0.5;
+    }
+    let (mut tp, mut tcp) = (0i32, 0i32);
+    for i in 0..8 {
+        if oct[i][3] < 80 {
+            continue;
+        }
+        tp += 1;
+        if labs[i].l < 0.10 || chromas[i] < 0.025 {
+            continue;
+        }
+        tcp += 1;
+        record_bucket_sample(acc, buckets[i], [chromas[i], labs[i].l, weights[i]], oct[i]);
+    }
+    (tp, tcp)
+}
+
+#[inline]
+fn accumulate_oklab_scalar(
+    bgra: [u8; 4],
+    geom: [f32; 3],
+    linear: &[f32; 256],
+    acc: &mut BucketAccumulators,
+) -> (i32, i32) {
+    if bgra[3] < 80 {
+        return (0, 0);
+    }
+    let [center_x, dy_sq, x_f] = geom;
+    let lab = crate::imaging::oklab::from_bgra_with_lut(bgra, linear);
+    let chroma = (lab.a * lab.a + lab.b * lab.b).sqrt();
+    if lab.l < 0.10 || chroma < 0.025 {
+        return (1, 0);
+    }
+    let bucket = hue_bucket_36(lab.a, lab.b);
+    let dx = (x_f - center_x) / center_x;
+    let zone_weight = 1.0 + (1.0 - (dx * dx + dy_sq).sqrt()).max(0.0) * 0.5;
+    record_bucket_sample(acc, bucket, [chroma, lab.l, zone_weight], bgra);
+    (1, 1)
 }
 
 #[inline]
