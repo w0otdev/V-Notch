@@ -1,5 +1,6 @@
 //! ABI 2.2 coarse-grained `SettingsStoreHandle` and search C exports.
 
+use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex as StdMutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -9,6 +10,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use vnotch_core::VnCoreError;
+use vnotch_core::seam::SecretProtector;
 use vnotch_core::settings::{
     LiquidGlassConfig, NormalizedRow, NotchSettings, PresetSelectParams, RestartCheckEndpoint,
     SettingsEditSession, SettingsStoreCore, StoreContext, append_csv_token_if_missing,
@@ -19,16 +21,115 @@ use vnotch_core::settings::{
 
 use super::pods::{
     VnCsvAppendRequest, VnPresetSessionRequest, VnRestartCheckRequest, VnSettingsCommandRequest,
-    VnSettingsSearchMatchRequest, VnSettingsSearchMatchResult, VnSettingsSearchOutput,
-    VnSettingsSearchRequest, VnSettingsSearchRowSpan, read_utf8_slice, to_core_row_span,
-    write_owned_bytes, write_owned_json,
+    VnSettingsFreeFn, VnSettingsProtectFn, VnSettingsProtectHook, VnSettingsSearchMatchRequest,
+    VnSettingsSearchMatchResult, VnSettingsSearchOutput, VnSettingsSearchRequest,
+    VnSettingsSearchRowSpan, read_utf8_slice, to_core_row_span, write_owned_bytes,
+    write_owned_json,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
+use crate::sys::fs::Win32ReparseInspector;
+use crate::sys::m03::hook_slot::HookSlot;
 use crate::sys::m03::{
     Win32Clock, Win32CrossProcessLock, Win32FileReplacer, Win32SecretProtector,
     Win32UnicodeNormalizer,
 };
+
+#[derive(Clone, Copy)]
+struct SettingsProtectHook {
+    transform_fn: VnSettingsProtectFn,
+    free_fn: Option<VnSettingsFreeFn>,
+    ctx: *mut c_void,
+}
+
+// SAFETY: Caller guarantees the `ctx` + callback pointers remain thread-safe across
+// background save worker invocations until `vn_settings_store_set_protect_hook(..., None)` or destroy drains.
+unsafe impl Send for SettingsProtectHook {}
+// SAFETY: Shared across `HookSlot::acquire` readers under `Mutex` + `HookGuard` refcount.
+unsafe impl Sync for SettingsProtectHook {}
+
+struct HookedSecretProtector<'a> {
+    slot: &'a HookSlot<SettingsProtectHook>,
+}
+
+impl HookedSecretProtector<'_> {
+    fn invoke(&self, op: u32, input: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+        let Some(guard) = self.slot.acquire() else {
+            return if op == 0 {
+                Win32SecretProtector.protect(input)
+            } else {
+                Win32SecretProtector.unprotect(input)
+            };
+        };
+        run_protect_hook(guard.hook(), op, input)
+    }
+}
+
+fn run_protect_hook(
+    hook: SettingsProtectHook,
+    op: u32,
+    input: &[u8],
+) -> Result<Vec<u8>, VnCoreError> {
+    let in_len = u32::try_from(input.len())
+        .map_err(|_| VnCoreError::LimitExceeded("DPAPI input exceeds u32::MAX"))?;
+    let mut out_ptr: *mut u8 = ptr::null_mut();
+    let mut out_len: u32 = 0;
+    let in_ptr = if input.is_empty() {
+        ptr::null()
+    } else {
+        input.as_ptr()
+    };
+    // SAFETY: `HookGuard` in caller keeps callbacks/ctx alive; `(in_ptr, in_len)` is valid and `out_*` are stack pointers.
+    let status = unsafe {
+        (hook.transform_fn)(
+            hook.ctx,
+            op,
+            in_ptr,
+            in_len,
+            &raw mut out_ptr,
+            &raw mut out_len,
+        )
+    };
+    let copied = copy_hook_output(out_ptr, out_len);
+    if !out_ptr.is_null()
+        && let Some(free) = hook.free_fn
+    {
+        // SAFETY: `(out_ptr, out_len)` was returned by `hook.transform_fn` with `hook.ctx`.
+        unsafe { free(hook.ctx, out_ptr, out_len) };
+    }
+    if status != 0 {
+        return Err(VnCoreError::Unauthorized(
+            "DPAPI transform hook rejected secret",
+        ));
+    }
+    copied
+}
+
+fn copy_hook_output(out_ptr: *mut u8, out_len: u32) -> Result<Vec<u8>, VnCoreError> {
+    if out_len == 0 {
+        return Ok(Vec::new());
+    }
+    if out_ptr.is_null() {
+        return Err(VnCoreError::Failure(
+            "protect hook returned null non-empty buffer".to_owned(),
+        ));
+    }
+    // SAFETY: Caller's hook produced `out_ptr` valid for `out_len` bytes before `free_fn` runs.
+    Ok(unsafe { std::slice::from_raw_parts(out_ptr, out_len as usize) }.to_vec())
+}
+
+impl SecretProtector for HookedSecretProtector<'_> {
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+        self.invoke(0, plaintext)
+    }
+
+    fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+        if ciphertext.is_empty() && self.slot.acquire().is_none() {
+            return Win32SecretProtector.unprotect(ciphertext);
+        }
+        self.invoke(1, ciphertext)
+    }
+}
 
 struct SaveJob {
     settings: NotchSettings,
@@ -40,6 +141,7 @@ struct SaveJob {
 pub struct SettingsStoreHost {
     core: Arc<Mutex<SettingsStoreCore>>,
     last_snapshot: Mutex<Option<NotchSettings>>,
+    protect_hook: Arc<HookSlot<SettingsProtectHook>>,
     save_tx: Mutex<Option<Sender<SaveJob>>>,
     worker_done: Arc<(StdMutex<bool>, Condvar)>,
     save_thread: Mutex<Option<JoinHandle<()>>>,
@@ -58,6 +160,7 @@ impl Drop for SettingsStoreHost {
         if finished && let Some(handle) = self.save_thread.lock().take() {
             let _ = handle.join();
         }
+        self.protect_hook.swap_and_drain(None);
     }
 }
 
@@ -65,11 +168,15 @@ fn spawn_save_worker(
     core: Arc<Mutex<SettingsStoreCore>>,
     rx: Receiver<SaveJob>,
     worker_done: Arc<(StdMutex<bool>, Condvar)>,
+    protect_hook: Arc<HookSlot<SettingsProtectHook>>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("vnotch-settings-save".to_owned())
         .spawn(move || {
-            let ctx = store_ctx();
+            let protector = HookedSecretProtector {
+                slot: &protect_hook,
+            };
+            let ctx = store_ctx(&protector);
             while let Ok(job) = rx.recv() {
                 let res = core
                     .lock()
@@ -198,10 +305,17 @@ pub extern "system" fn vn_settings_store_create(
         ));
         let (tx, rx) = bounded(32);
         let worker_done = Arc::new((StdMutex::new(false), Condvar::new()));
-        let handle_thread = spawn_save_worker(Arc::clone(&core), rx, Arc::clone(&worker_done));
+        let protect_hook = Arc::new(HookSlot::empty());
+        let handle_thread = spawn_save_worker(
+            Arc::clone(&core),
+            rx,
+            Arc::clone(&worker_done),
+            Arc::clone(&protect_hook),
+        );
         let host = SettingsStoreHost {
             core,
             last_snapshot: Mutex::new(None),
+            protect_hook,
             save_tx: Mutex::new(Some(tx)),
             worker_done,
             save_thread: Mutex::new(Some(handle_thread)),
@@ -226,6 +340,37 @@ pub extern "system" fn vn_settings_store_destroy(store: i64) -> i32 {
         } else {
             Err(VnStatus::InvalidArg)
         }
+    })
+}
+
+/// Installs or clears a test secret-protector hook on `store` (`vn_settings_store_set_protect_hook`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates `hook` alignment/nullness inside ffi_guard"
+)]
+pub extern "system" fn vn_settings_store_set_protect_hook(
+    store: i64,
+    hook: *const VnSettingsProtectHook,
+) -> i32 {
+    ffi_guard(|| {
+        let host = SETTINGS_STORES.acquire(store).ok_or(VnStatus::InvalidArg)?;
+        if hook.is_null() {
+            host.protect_hook.swap_and_drain(None);
+            return Ok(());
+        }
+        if !hook.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `hook` verified non-null and aligned above.
+        let h = unsafe { ptr::read(hook) };
+        let next = h.transform_fn.map(|transform_fn| SettingsProtectHook {
+            transform_fn,
+            free_fn: h.free_fn,
+            ctx: h.ctx,
+        });
+        host.protect_hook.swap_and_drain(next);
+        Ok(())
     })
 }
 
@@ -259,7 +404,10 @@ fn dispatch_store_command(
     payload: &str,
     out: *mut VnOwnedBytes,
 ) -> Result<(), VnStatus> {
-    let ctx = store_ctx();
+    let protector = HookedSecretProtector {
+        slot: &host.protect_hook,
+    };
+    let ctx = store_ctx(&protector);
     match op {
         0 => {
             let res = host.core.lock().load(&ctx);
@@ -333,7 +481,12 @@ fn dispatch_pure_store_op(
             // SAFETY: `out` checked non-null.
             unsafe { write_owned_json(out, &ExportResponse { vns_json }) }
         }
-        4 => handle_import_op(payload, out),
+        4 => {
+            let protector = HookedSecretProtector {
+                slot: &host.protect_hook,
+            };
+            handle_import_op(&protector, payload, out)
+        }
         5 => {
             let mut settings: NotchSettings =
                 serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
@@ -346,11 +499,15 @@ fn dispatch_pure_store_op(
     }
 }
 
-fn handle_import_op(payload: &str, out: *mut VnOwnedBytes) -> Result<(), VnStatus> {
+fn handle_import_op(
+    protector: &dyn SecretProtector,
+    payload: &str,
+    out: *mut VnOwnedBytes,
+) -> Result<(), VnStatus> {
     let req: ImportCommandPayload =
         serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
     let (settings, requires_restart) =
-        import_settings_from_string(&req.raw_json, req.current.as_ref(), &Win32SecretProtector)
+        import_settings_from_string(&req.raw_json, req.current.as_ref(), protector)
             .map_err(|e| VnStatus::from(&e))?;
     // SAFETY: `out` checked non-null.
     unsafe {
@@ -653,7 +810,7 @@ pub extern "system" fn vn_settings_stateless_command(
         let payload = unsafe { read_utf8_slice(r.req_json, r.req_len)? };
         match r.op {
             3 => handle_export_op(payload, out_resp_json),
-            4 => handle_import_op(payload, out_resp_json),
+            4 => handle_import_op(&Win32SecretProtector, payload, out_resp_json),
             5 => handle_normalize_op(payload, out_resp_json),
             13 => run_stateless_migrate(payload, out_resp_json),
             _ => Err(VnStatus::InvalidArg),
@@ -1040,15 +1197,16 @@ fn write_search_matches(
     Ok(())
 }
 
-fn store_ctx<'a>() -> StoreContext<'a> {
-    static PROTECTOR: Win32SecretProtector = Win32SecretProtector;
+fn store_ctx(protector: &dyn SecretProtector) -> StoreContext<'_> {
     static LOCK: Win32CrossProcessLock = Win32CrossProcessLock;
     static REPLACER: Win32FileReplacer = Win32FileReplacer;
     static CLOCK: Win32Clock = Win32Clock;
+    static INSPECTOR: Win32ReparseInspector = Win32ReparseInspector;
     StoreContext {
-        protector: &PROTECTOR,
+        protector,
         lock: &LOCK,
         replacer: &REPLACER,
         clock: &CLOCK,
+        inspector: &INSPECTOR,
     }
 }

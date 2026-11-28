@@ -483,6 +483,38 @@ pub struct VnUpdaterSignatureHook {
     pub ctx: *mut c_void,
 }
 
+/// Callback protecting or unprotecting settings secret bytes (`op: 0 = protect, 1 = unprotect`).
+///
+/// # Safety
+/// `in_ptr` points to `in_len` valid readable bytes for the duration of the synchronous call;
+/// `out_ptr` and `out_len` are valid writable pointers.
+pub type VnSettingsProtectFn = unsafe extern "system" fn(
+    ctx: *mut c_void,
+    op: u32,
+    in_ptr: *const u8,
+    in_len: u32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut u32,
+) -> i32;
+
+/// Callback releasing an output buffer returned by [`VnSettingsProtectFn`].
+///
+/// # Safety
+/// `(ptr, len)` must correspond to the buffer returned by `VnSettingsProtectFn` for `ctx`.
+pub type VnSettingsFreeFn = unsafe extern "system" fn(ctx: *mut c_void, ptr: *mut u8, len: u32);
+
+/// FFI test secret-protector hook for `vn_settings_store_set_protect_hook` (`sizeof == 24`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VnSettingsProtectHook {
+    /// Secret transform callback (`None` reverts to Win32 DPAPI).
+    pub transform_fn: Option<VnSettingsProtectFn>,
+    /// Optional buffer release callback invoked after copying `(out_ptr, out_len)`.
+    pub free_fn: Option<VnSettingsFreeFn>,
+    /// Opaque caller context pointer forwarded to callbacks.
+    pub ctx: *mut c_void,
+}
+
 const _: () = assert!(size_of::<VnSettingsCommandRequest>() == 16);
 const _: () = assert!(size_of::<VnPresetSessionRequest>() == 24);
 const _: () = assert!(size_of::<VnSettingsSearchRowSpan>() == 24);
@@ -502,6 +534,7 @@ const _: () = assert!(size_of::<VnAuthenticodeVerifyRequest>() == 24);
 const _: () = assert!(size_of::<VnVersionCompareRequest>() == 24);
 const _: () = assert!(size_of::<VnUpdaterHttpHook>() == 24);
 const _: () = assert!(size_of::<VnUpdaterSignatureHook>() == 16);
+const _: () = assert!(size_of::<VnSettingsProtectHook>() == 24);
 const _: () = assert!(size_of::<VnHashCompareRequest>() == 24);
 const _: () = assert!(size_of::<VnCsvAppendRequest>() == 24);
 const _: () = assert!(size_of::<VnRestartCheckRequest>() == 32);

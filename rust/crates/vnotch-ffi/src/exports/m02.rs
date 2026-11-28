@@ -15,22 +15,25 @@ use vnotch_core::i18n::{
     LocaleService, extract_embedded_resource_code, resolve_default_culture, resolve_flow_direction,
 };
 use vnotch_core::log::capture_policy::try_capture_packed;
-use vnotch_core::log::crash_reporter::{DurationParts, should_rotate_log, write_crash_report};
+use vnotch_core::log::crash_reporter::{
+    DurationParts, format_duration_seconds, should_rotate_log, write_crash_report,
+};
 use vnotch_core::log::runtime_log::{
-    LogLevel, RuntimeLogEngine, is_level_enabled, resolve_queue_capacity,
+    LogLevel, RuntimeLogEngine, is_level_enabled, resolve_queue_capacity, should_forward_level,
     should_forward_to_crash_reporter, should_rotate_log as runtime_should_rotate,
 };
 use vnotch_core::seam::SecretProtector;
 use vnotch_core::security::dpapi::{protect_utf8, unprotect_utf8};
 use vnotch_core::security::integrity::{
-    UriParts, check_download_origin, compute_file_sha256_hex, is_official_release_url,
-    is_release_asset_host, is_trusted_download_uri, is_trusted_release_redirect,
-    parse_zone_identifier,
+    StreamingSha256, UriParts, check_download_origin, compute_file_sha256_hex, eval_url_policy,
+    is_official_release_url, is_release_asset_host, is_trusted_download_uri,
+    is_trusted_release_redirect, parse_zone_identifier, parse_zone_identifier_details,
 };
 use vnotch_core::security::launcher::{classify_url_prefix, is_allowed_scheme, validate_url};
 use vnotch_core::security::paths::{
-    SafeDeleteMode, is_directory_attr, is_reparse_point_attr, local_path_is_unc,
-    local_path_is_unc_cpp_compat, migrate_legacy_local_data, safe_delete_path,
+    SafeDeleteMode, inspect_delete_path_safety, is_blocked_reparse_tag, is_directory_attr,
+    is_drive_root, is_reparse_point_attr, local_path_is_unc, local_path_is_unc_cpp_compat,
+    migrate_legacy_local_data, paths_overlap, safe_delete_path,
 };
 use vnotch_core::security::scrubber::{scrub_chunks, scrub_into};
 use vnotch_core::security::version::{
@@ -45,6 +48,7 @@ use crate::sys::fs::Win32ReparseInspector;
 
 static LOG_REGISTRY: ImmortalRegistry<RuntimeLogEngine> = ImmortalRegistry::new();
 static LOCALE_REGISTRY: HandleRegistry<LocaleService> = HandleRegistry::new();
+static SHA256_REGISTRY: HandleRegistry<StreamingSha256> = HandleRegistry::new();
 
 /// Shared naturally aligned caller-allocates buffer transform request (24 bytes).
 #[repr(C)]
@@ -157,6 +161,46 @@ pub struct VnAppVersionResolveRequest {
     pub reserved: [u8; 7],
 }
 const _: () = assert!(size_of::<VnAppVersionResolveRequest>() == 48);
+
+/// Request struct for `vn_sec_integrity_eval_url_utf8` (16 bytes).
+#[repr(C)]
+pub struct VnUrlEvalRequest {
+    /// Target URL or host UTF-8 pointer.
+    pub url_utf8: *const u8,
+    /// Byte length of `url_utf8`.
+    pub url_len: u32,
+    /// Evaluation mode (`0 = TrustedDownloadUri`, `1 = OfficialReleaseUrl`, `2 = ReleaseAssetHost`, `3 = TrustedRedirect`).
+    pub mode: u32,
+}
+const _: () = assert!(size_of::<VnUrlEvalRequest>() == 16);
+
+/// Request struct for `vn_sec_safe_delete_validate_utf8` (24 bytes).
+#[repr(C)]
+pub struct VnSafeDeleteValidateRequest {
+    /// Target path UTF-8 pointer.
+    pub path_utf8: *const u8,
+    /// Optional JSON array of allowed UNC `AppData` roots.
+    pub allowed_roots_json: *const u8,
+    /// Target path byte length.
+    pub path_len: u32,
+    /// JSON byte length.
+    pub roots_len: u32,
+}
+const _: () = assert!(size_of::<VnSafeDeleteValidateRequest>() == 24);
+
+/// Request struct for `vn_sec_safe_delete_paths_overlap_utf8` (24 bytes).
+#[repr(C)]
+pub struct VnPathsOverlapRequest {
+    /// First Windows path UTF-8 pointer.
+    pub left_utf8: *const u8,
+    /// Second Windows path UTF-8 pointer.
+    pub right_utf8: *const u8,
+    /// Byte length of `left_utf8`.
+    pub left_len: u32,
+    /// Byte length of `right_utf8`.
+    pub right_len: u32,
+}
+const _: () = assert!(size_of::<VnPathsOverlapRequest>() == 24);
 
 // ============================================================================
 // Pointer & Buffer Marshaling Helpers
@@ -937,6 +981,358 @@ pub extern "system" fn vn_sec_app_version_resolve_utf8(
         );
         // SAFETY: Output buffer validated inside `write_bytes_out`.
         unsafe { write_bytes_out(resolved.as_bytes(), req.out_buf, req.out_cap, out_len) }
+    })
+}
+
+/// Protects arbitrary binary bytes via Win32 DPAPI into [`VnOwnedBytes`].
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_dpapi_protect_bytes(
+    req: *const VnBufferTransformRequest,
+    out_bytes: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !is_valid_out_ptr(out_bytes) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_bytes` verified non-null and aligned.
+        unsafe { *out_bytes = VnOwnedBytes::empty() };
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Input bytes validated inside `read_bytes`.
+        let plain = unsafe { read_bytes(req.in_ptr, req.in_len)? };
+        let enc = Win32DpapiProtector
+            .protect(plain)
+            .map_err(|e| VnStatus::from(&e))?;
+        let owned = VnOwnedBytes::from_vec(enc).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_bytes` verified non-null and aligned.
+        unsafe { *out_bytes = owned };
+        Ok(())
+    })
+}
+
+/// Unprotects arbitrary DPAPI ciphertext bytes into [`VnOwnedBytes`].
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_dpapi_unprotect_bytes(
+    req: *const VnBufferTransformRequest,
+    out_bytes: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !is_valid_out_ptr(out_bytes) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_bytes` verified non-null and aligned.
+        unsafe { *out_bytes = VnOwnedBytes::empty() };
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Input bytes validated inside `read_bytes`.
+        let enc = unsafe { read_bytes(req.in_ptr, req.in_len)? };
+        let plain = Win32DpapiProtector
+            .unprotect(enc)
+            .map_err(|e| VnStatus::from(&e))?;
+        let owned = VnOwnedBytes::from_vec(plain).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_bytes` verified non-null and aligned.
+        unsafe { *out_bytes = owned };
+        Ok(())
+    })
+}
+
+/// Parses `Zone.Identifier` content into UTF-8 JSON (`{"zoneId": i32, "hostUrl": Option<String>, "referrerUrl": Option<String>}`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_integrity_parse_zone_utf8(
+    content_utf8: *const u8,
+    content_len: u32,
+    out_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !is_valid_out_ptr(out_json) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_json` verified non-null and aligned.
+        unsafe { *out_json = VnOwnedBytes::empty() };
+        // SAFETY: Content slice validated inside `read_utf8`.
+        let content = unsafe { read_utf8(content_utf8, content_len)? };
+        let details = parse_zone_identifier_details(content);
+        let json = serde_json::to_string(&details).map_err(|_| VnStatus::Fail)?;
+        owned_string_into(json, out_json)
+    })
+}
+
+/// Evaluates an integrity URL/host policy (`mode: 0..=3`) for UTF-8 input.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_integrity_eval_url_utf8(
+    req: *const VnUrlEvalRequest,
+    out_allowed: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_allowed.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_allowed` verified non-null.
+        unsafe { *out_allowed = 0 };
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: URL slice validated inside `read_utf8`.
+        let url = unsafe { read_utf8(req.url_utf8, req.url_len)? };
+        let allowed = eval_url_policy(url, req.mode).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_allowed` verified non-null.
+        unsafe { *out_allowed = u8::from(allowed) };
+        Ok(())
+    })
+}
+
+/// Discovers and merges external locale JSON files from `dir_utf8` into an existing [`LocaleService`].
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_discover_dir_utf8(
+    handle: i64,
+    dir_utf8: *const u8,
+    dir_len: u32,
+) -> i32 {
+    ffi_guard(|| {
+        let service = LOCALE_REGISTRY
+            .acquire(handle)
+            .ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: Directory slice validated inside `read_utf8`.
+        let dir = unsafe { read_utf8(dir_utf8, dir_len)? };
+        service
+            .discover_dir(Path::new(dir))
+            .map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Returns a JSON array of all registered localization keys for `lang_utf8`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_keys_utf8(
+    handle: i64,
+    lang_utf8: *const u8,
+    lang_len: u32,
+    out_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !is_valid_out_ptr(out_json) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_json` verified non-null and aligned.
+        unsafe { *out_json = VnOwnedBytes::empty() };
+        let service = LOCALE_REGISTRY
+            .acquire(handle)
+            .ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: Language slice validated inside `read_utf8`.
+        let lang = unsafe { read_utf8(lang_utf8, lang_len)? };
+        let keys = service.keys_for_language(lang);
+        let json = serde_json::to_string(&keys).map_err(|_| VnStatus::Fail)?;
+        owned_string_into(json, out_json)
+    })
+}
+
+/// Resolves a language tag case-insensitively to its canonical registered code (`"en"` fallback).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_canonical_language_utf8(
+    handle: i64,
+    lang_utf8: *const u8,
+    lang_len: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !is_valid_out_ptr(out_utf8) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_utf8` verified non-null and aligned.
+        unsafe { *out_utf8 = VnOwnedBytes::empty() };
+        let service = LOCALE_REGISTRY
+            .acquire(handle)
+            .ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: Language slice validated inside `read_utf8`.
+        let lang = unsafe { read_utf8(lang_utf8, lang_len)? };
+        owned_string_into(service.canonical_language(lang), out_utf8)
+    })
+}
+
+/// Validates safe-deletion eligibility and target metadata (`1=valid, 2=blocked_reparse, 4=exists, 8=is_dir`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_safe_delete_validate_utf8(
+    req: *const VnSafeDeleteValidateRequest,
+    out_flags: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        if !is_valid_out_ptr(out_flags) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_flags` verified non-null and aligned.
+        unsafe { *out_flags = 0 };
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Path and roots JSON validated inside `read_utf8` / `read_bytes`.
+        let path = unsafe { read_utf8(req.path_utf8, req.path_len)? };
+        // SAFETY: Optional roots JSON validated inside `read_bytes`.
+        let roots_bytes = unsafe { read_bytes(req.allowed_roots_json, req.roots_len)? };
+        let roots: Vec<String> = if roots_bytes.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_slice(roots_bytes).map_err(|_| VnStatus::InvalidArg)?
+        };
+        let flags = inspect_delete_path_safety(Path::new(path), &roots, &Win32ReparseInspector)
+            .map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_flags` verified non-null and aligned.
+        unsafe { *out_flags = flags };
+        Ok(())
+    })
+}
+
+/// Checks whether two Windows paths overlap (case-insensitive normalized comparison).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_safe_delete_paths_overlap_utf8(
+    req: *const VnPathsOverlapRequest,
+    out_overlaps: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_overlaps.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_overlaps` verified non-null.
+        unsafe { *out_overlaps = 0 };
+        // SAFETY: `req` validated inside `read_req`.
+        let req = unsafe { read_req(req)? };
+        // SAFETY: Left and right path slices validated inside `read_utf8`.
+        let left = unsafe { read_utf8(req.left_utf8, req.left_len)? };
+        // SAFETY: Right path slice validated inside `read_utf8`.
+        let right = unsafe { read_utf8(req.right_utf8, req.right_len)? };
+        // SAFETY: `out_overlaps` verified non-null.
+        unsafe { *out_overlaps = u8::from(paths_overlap(left, right)) };
+        Ok(())
+    })
+}
+
+/// Checks whether a Windows `dwReserved0` reparse tag is blocked for deletion (`!= OneDrive/cloud placeholder`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_safe_delete_is_blocked_reparse_tag(
+    tag: u32,
+    out_blocked: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_blocked.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_blocked` verified non-null.
+        unsafe { *out_blocked = u8::from(is_blocked_reparse_tag(tag)) };
+        Ok(())
+    })
+}
+
+/// Checks whether `path_utf8` denotes a Windows drive root or UNC share root.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_safe_delete_is_drive_root_utf8(
+    path_utf8: *const u8,
+    path_len: u32,
+    out_is_root: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_is_root.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_is_root` verified non-null.
+        unsafe { *out_is_root = 0 };
+        // SAFETY: Path slice validated inside `read_utf8`.
+        let path = unsafe { read_utf8(path_utf8, path_len)? };
+        // SAFETY: `out_is_root` verified non-null.
+        unsafe { *out_is_root = u8::from(is_drive_root(path)) };
+        Ok(())
+    })
+}
+
+/// Formats elapsed seconds into a canonical owned UTF-8 uptime string (`ABI 2.2` counterpart of `vn_crash_reporter_format_duration`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_crash_reporter_format_duration_utf8(
+    seconds: f64,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if !is_valid_out_ptr(out_utf8) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_utf8` verified non-null and aligned.
+        unsafe { *out_utf8 = VnOwnedBytes::empty() };
+        owned_string_into(format_duration_seconds(seconds), out_utf8)
+    })
+}
+
+/// Returns non-zero in `out_forward` when `level` (`Warn`/`Error`) should be forwarded to crash logs.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_runtime_log_should_forward(level: u32, out_forward: *mut u8) -> i32 {
+    ffi_guard(|| {
+        if out_forward.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_forward` verified non-null.
+        unsafe { *out_forward = 0 };
+        let lvl_i32 = i32::try_from(level).map_err(|_| VnStatus::InvalidArg)?;
+        let parsed = LogLevel::try_from(lvl_i32).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_forward` verified non-null.
+        unsafe { *out_forward = u8::from(should_forward_level(parsed)) };
+        Ok(())
+    })
+}
+
+/// Creates a streaming [`StreamingSha256`] handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_sha256_create(out_handle: *mut i64) -> i32 {
+    ffi_guard(|| {
+        if !is_valid_out_ptr(out_handle) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_handle` verified non-null and aligned.
+        unsafe { *out_handle = 0 };
+        let handle = SHA256_REGISTRY
+            .insert(StreamingSha256::new())
+            .map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_handle` verified non-null and aligned.
+        unsafe { *out_handle = handle };
+        Ok(())
+    })
+}
+
+/// Feeds `data_len` bytes into an open [`StreamingSha256`] handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_sha256_update(
+    handle: i64,
+    data_ptr: *const u8,
+    data_len: u32,
+) -> i32 {
+    ffi_guard(|| {
+        let hasher = SHA256_REGISTRY
+            .acquire(handle)
+            .ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: Chunk slice validated inside `read_bytes`.
+        let bytes = unsafe { read_bytes(data_ptr, data_len)? };
+        hasher.update(bytes).map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Finalizes an open [`StreamingSha256`] handle into a 64-char lowercase hex [`VnOwnedBytes`].
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_sha256_finish_hex(handle: i64, out_utf8: *mut VnOwnedBytes) -> i32 {
+    ffi_guard(|| {
+        if !is_valid_out_ptr(out_utf8) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_utf8` verified non-null and aligned.
+        unsafe { *out_utf8 = VnOwnedBytes::empty() };
+        let hasher = SHA256_REGISTRY
+            .acquire(handle)
+            .ok_or(VnStatus::InvalidArg)?;
+        let hex = hasher.finish_hex().map_err(|e| VnStatus::from(&e))?;
+        owned_string_into(hex, out_utf8)
+    })
+}
+
+/// Destroys a [`StreamingSha256`] handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_sec_sha256_destroy(handle: i64) -> i32 {
+    ffi_guard(|| {
+        if SHA256_REGISTRY.remove(handle) {
+            Ok(())
+        } else {
+            Err(VnStatus::InvalidArg)
+        }
     })
 }
 
@@ -2747,5 +3143,215 @@ mod tests {
             vn_sec_scrub_utf8(ptr::null(), base.cast(), &raw mut out_changed),
             bad
         );
+        assert_eq!(
+            vn_sec_integrity_parse_zone_utf8(ptr::null(), 0, base.cast()),
+            bad
+        );
+        assert_eq!(vn_sec_sha256_create(base.cast()), bad);
+        assert_eq!(
+            vn_crash_reporter_format_duration_utf8(1.0, base.cast()),
+            bad
+        );
+    }
+
+    fn take_owned_string(bytes: VnOwnedBytes) -> String {
+        let len = bytes.len as usize;
+        let out = if len == 0 {
+            String::new()
+        } else {
+            // SAFETY: `bytes` originated from `owned_string_into` / `VnOwnedBytes::from_string`.
+            let slice = unsafe { slice::from_raw_parts(bytes.ptr, len) };
+            String::from_utf8(slice.to_vec()).unwrap()
+        };
+        assert_eq!(vn_free_bytes(bytes.ptr, bytes.len), VnStatus::Ok as i32);
+        out
+    }
+
+    #[test]
+    fn ffi_m02_abi22_sha256_and_log_helpers_work_under_miri() {
+        let mut h = 0i64;
+        assert_eq!(vn_sec_sha256_create(&raw mut h), 0);
+        assert_eq!(vn_sec_sha256_update(h, b"abc".as_ptr(), 3), 0);
+        let mut hex = VnOwnedBytes::empty();
+        assert_eq!(vn_sec_sha256_finish_hex(h, &raw mut hex), 0);
+        assert_eq!(
+            take_owned_string(hex),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(vn_sec_sha256_destroy(h), 0);
+
+        let mut fwd = 0u8;
+        assert_eq!(vn_runtime_log_should_forward(3, &raw mut fwd), 0);
+        assert_eq!(fwd, 1);
+        assert_eq!(vn_runtime_log_should_forward(2, &raw mut fwd), 0);
+        assert_eq!(fwd, 0);
+        assert_eq!(
+            vn_runtime_log_should_forward(99, &raw mut fwd),
+            VnStatus::InvalidArg as i32
+        );
+
+        let mut dur = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_crash_reporter_format_duration_utf8(125.0, &raw mut dur),
+            0
+        );
+        assert_eq!(take_owned_string(dur), "2m 5s");
+    }
+
+    #[test]
+    fn ffi_m02_abi22_integrity_parse_zone_and_eval_url_work_under_miri() {
+        let zone = b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://github.com/w0otdev/V-Notch\r\n";
+        let mut zone_json = VnOwnedBytes::empty();
+        let zone_len = u32::try_from(zone.len()).unwrap();
+        assert_eq!(
+            vn_sec_integrity_parse_zone_utf8(zone.as_ptr(), zone_len, &raw mut zone_json),
+            0
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&take_owned_string(zone_json)).unwrap();
+        assert_eq!(parsed["zoneId"], 3);
+        assert_eq!(parsed["hostUrl"], "https://github.com/w0otdev/V-Notch");
+
+        let url = b"https://objects.githubusercontent.com/a/b";
+        let url_req = VnUrlEvalRequest {
+            url_utf8: url.as_ptr(),
+            url_len: u32::try_from(url.len()).unwrap(),
+            mode: 3,
+        };
+        let mut allowed = 0u8;
+        assert_eq!(
+            vn_sec_integrity_eval_url_utf8(&raw const url_req, &raw mut allowed),
+            0
+        );
+        assert_eq!(allowed, 1);
+    }
+
+    #[test]
+    fn ffi_m02_safe_delete_pure_helpers_work_under_miri() {
+        let mut blocked = 0u8;
+        assert_eq!(
+            vn_sec_safe_delete_is_blocked_reparse_tag(0xA000_0003, &raw mut blocked),
+            0
+        );
+        assert_eq!(blocked, 1);
+        assert_eq!(
+            vn_sec_safe_delete_is_blocked_reparse_tag(0x9000_001A, &raw mut blocked),
+            0
+        );
+        assert_eq!(blocked, 0);
+
+        let root = br"C:\";
+        let mut is_root = 0u8;
+        assert_eq!(
+            vn_sec_safe_delete_is_drive_root_utf8(
+                root.as_ptr(),
+                u32::try_from(root.len()).unwrap(),
+                &raw mut is_root
+            ),
+            0
+        );
+        assert_eq!(is_root, 1);
+
+        let (left, right) = (br"C:\Temp\App\", br"c:\temp\app\file.txt");
+        let ov_req = VnPathsOverlapRequest {
+            left_utf8: left.as_ptr(),
+            right_utf8: right.as_ptr(),
+            left_len: u32::try_from(left.len()).unwrap(),
+            right_len: u32::try_from(right.len()).unwrap(),
+        };
+        let mut overlaps = 0u8;
+        assert_eq!(
+            vn_sec_safe_delete_paths_overlap_utf8(&raw const ov_req, &raw mut overlaps),
+            0
+        );
+        assert_eq!(overlaps, 1);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn ffi_m02_dpapi_bytes_and_locale_and_safe_delete_validate_roundtrip() {
+        let raw = [0x00u8, 0xFF, 0xFE, 0x80, 0x13, 0x37];
+        let enc_req = VnBufferTransformRequest {
+            in_ptr: raw.as_ptr(),
+            out_buf: ptr::null_mut(),
+            in_len: u32::try_from(raw.len()).unwrap(),
+            out_cap: 0,
+        };
+        let mut enc_out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_sec_dpapi_protect_bytes(&raw const enc_req, &raw mut enc_out),
+            0
+        );
+        assert!(enc_out.len > 0);
+        let dec_req = VnBufferTransformRequest {
+            in_ptr: enc_out.ptr,
+            out_buf: ptr::null_mut(),
+            in_len: enc_out.len,
+            out_cap: 0,
+        };
+        let mut dec_out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_sec_dpapi_unprotect_bytes(&raw const dec_req, &raw mut dec_out),
+            0
+        );
+        // SAFETY: `dec_out` returned by `vn_sec_dpapi_unprotect_bytes` is valid until `vn_free_bytes`.
+        let plain = unsafe { slice::from_raw_parts(dec_out.ptr, dec_out.len as usize) };
+        assert_eq!(plain, &raw);
+        assert_eq!(vn_free_bytes(enc_out.ptr, enc_out.len), 0);
+        assert_eq!(vn_free_bytes(dec_out.ptr, dec_out.len), 0);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn ffi_locale_discover_keys_work() {
+        let dir = std::env::temp_dir().join("vnotch-ffi-m02-locale-ext-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("es-ES.json"), r#"{"Extra.Key":"Hola"}"#).unwrap();
+
+        let mut loc = 0i64;
+        assert_eq!(vn_locale_create(ptr::null(), 0, &raw mut loc), 0);
+        let dir_str = dir.to_string_lossy().into_owned();
+        let dir_len = u32::try_from(dir_str.len()).unwrap();
+        assert_eq!(
+            vn_locale_discover_dir_utf8(loc, dir_str.as_ptr(), dir_len),
+            0
+        );
+        let mut canon = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_locale_canonical_language_utf8(loc, b"ES-es".as_ptr(), 5, &raw mut canon),
+            0
+        );
+        assert_eq!(take_owned_string(canon), "es-ES");
+        let mut keys_json = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_locale_keys_utf8(loc, b"es-es".as_ptr(), 5, &raw mut keys_json),
+            0
+        );
+        assert!(take_owned_string(keys_json).contains("Extra.Key"));
+        assert_eq!(vn_locale_destroy(loc), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn ffi_safe_delete_validate_works() {
+        let dir = std::env::temp_dir().join("vnotch-ffi-m02-safedel-ext-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mut flags = 0u32;
+        let val_req = VnSafeDeleteValidateRequest {
+            path_utf8: dir_str.as_ptr(),
+            allowed_roots_json: ptr::null(),
+            path_len: u32::try_from(dir_str.len()).unwrap(),
+            roots_len: 0,
+        };
+        assert_eq!(
+            vn_sec_safe_delete_validate_utf8(&raw const val_req, &raw mut flags),
+            0
+        );
+        assert_eq!(flags, 1 | 4 | 8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

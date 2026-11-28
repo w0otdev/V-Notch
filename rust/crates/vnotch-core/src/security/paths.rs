@@ -184,6 +184,83 @@ fn has_relative_traversal(raw: &str) -> bool {
     raw.split(['\\', '/']).any(|seg| seg == "." || seg == "..")
 }
 
+/// Returns `true` when `path` denotes a Windows filesystem drive root (`C:\`) or UNC share root (`\\server\share`).
+#[must_use]
+pub fn is_drive_root(path: &str) -> bool {
+    if path.contains('\0') {
+        return false;
+    }
+    let trimmed_raw = path.trim();
+    if trimmed_raw.is_empty() {
+        return false;
+    }
+    let normalized = normalize_win_path_key(trimmed_raw);
+    let trimmed = normalized.as_str();
+    let Some(root) = windows_path_root(trimmed) else {
+        return false;
+    };
+    trimmed.eq_ignore_ascii_case(trim_ending_separators(root))
+}
+
+/// Returns `true` if `path` or any non-root ancestor has a blocked reparse point (junction/symlink).
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` / `VnCoreError::Failure` on OS inspection failure.
+pub fn has_blocked_reparse_point(
+    path: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<bool, VnCoreError> {
+    let raw = path
+        .to_str()
+        .ok_or(VnCoreError::InvalidArg("path must be valid UTF-8"))?;
+    let normalized = normalize_win_path_key(raw);
+    let trimmed = normalized.as_str();
+    let trimmed_root = windows_path_root(trimmed).map_or("", trim_ending_separators);
+    let mut current = Some(Path::new(trimmed));
+    while let Some(node) = current {
+        let Some(node_str) = node.to_str() else {
+            break;
+        };
+        if !trimmed_root.is_empty() && node_str.eq_ignore_ascii_case(trimmed_root) {
+            break;
+        }
+        if let Some(meta) = inspector.inspect_entry(node)?
+            && is_reparse_point_attr(meta.attributes)
+            && is_blocked_reparse_tag(meta.reparse_tag)
+        {
+            return Ok(true);
+        }
+        current = node.parent();
+    }
+    Ok(false)
+}
+
+/// Evaluates delete-path safety and target attributes into bitflags without probing the filesystem by writing.
+/// Bits: `1` = valid path, `2` = blocked reparse point present, `4` = entry exists, `8` = is directory.
+///
+/// # Errors
+/// Returns `VnCoreError` on non-UTF-8 paths or OS inspection failures.
+pub fn inspect_delete_path_safety(
+    path: &Path,
+    allowed_unc_roots: &[String],
+    inspector: &dyn FileReparseInspector,
+) -> Result<u32, VnCoreError> {
+    let mut flags = 0u32;
+    if validate_delete_path(path, allowed_unc_roots, inspector).is_ok() {
+        flags |= 1;
+    }
+    if has_blocked_reparse_point(path, inspector)? {
+        flags |= 2;
+    }
+    if let Some(meta) = inspector.inspect_entry(path)? {
+        flags |= 4;
+        if is_directory_attr(meta.attributes) {
+            flags |= 8;
+        }
+    }
+    Ok(flags)
+}
+
 /// Validates that `path` is a qualified, non-root, non-disallowed-UNC path with no blocked ancestor reparse points.
 ///
 /// # Errors
@@ -651,5 +728,40 @@ mod tests {
         fs::write(legacy.join("settings.json"), "legacy-v2").unwrap();
         migrate_legacy_local_data(temp.path(), &StdMetaInspector).unwrap();
         assert_eq!(fs::read_dir(conflicts).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn drive_root_and_delete_safety_flags_match_policy() {
+        assert!(is_drive_root(r"C:\"));
+        assert!(is_drive_root(r"\\server\share\"));
+        assert!(!is_drive_root(r"C:\VNotch"));
+        assert!(!is_drive_root(""));
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            r"c:\safe\dir".to_owned(),
+            FileEntryMeta {
+                attributes: FILE_ATTRIBUTE_DIRECTORY,
+                reparse_tag: 0,
+            },
+        );
+        entries.insert(
+            r"c:\bad\link".to_owned(),
+            FileEntryMeta {
+                attributes: FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY,
+                reparse_tag: 0xA000_0003,
+            },
+        );
+        let inspector = FakeInspector(entries);
+        assert_eq!(
+            inspect_delete_path_safety(Path::new(r"C:\safe\dir"), &[], &inspector).unwrap(),
+            1 | 4 | 8
+        );
+        assert_eq!(
+            inspect_delete_path_safety(Path::new(r"C:\bad\link"), &[], &inspector).unwrap(),
+            2 | 4 | 8
+        );
+        assert!(!has_blocked_reparse_point(Path::new(r"C:\safe\dir"), &inspector).unwrap());
+        assert!(has_blocked_reparse_point(Path::new(r"C:\bad\link"), &inspector).unwrap());
     }
 }

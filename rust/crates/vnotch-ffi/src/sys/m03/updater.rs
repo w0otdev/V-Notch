@@ -7,8 +7,8 @@ use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -35,6 +35,7 @@ use vnotch_core::updater::{
     try_parse_release_version, verify_signed_manifest,
 };
 
+use super::hook_slot::{HookGuard, HookSlot};
 use super::win32::{Win32AuthenticodeVerifier, Win32FileReplacer};
 use crate::abi::VnOwnedBytes;
 use crate::events::{EventQueue, WM_VNOTCH_WAKE};
@@ -297,87 +298,6 @@ struct CachedChangelogPage {
     releases: Vec<ReleaseInfo>,
     has_more: bool,
     cached_at_unix_s: i64,
-}
-
-struct HookBinding<H: Copy> {
-    hook: H,
-    in_flight: StdMutex<usize>,
-    done: Condvar,
-}
-
-struct HookGuard<H: Copy> {
-    binding: Arc<HookBinding<H>>,
-}
-
-impl<H: Copy> HookGuard<H> {
-    fn hook(&self) -> H {
-        self.binding.hook
-    }
-}
-
-impl<H: Copy> Drop for HookGuard<H> {
-    fn drop(&mut self) {
-        let Ok(mut count) = self.binding.in_flight.lock() else {
-            return;
-        };
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            self.binding.done.notify_all();
-        }
-    }
-}
-
-struct HookSlot<H: Copy> {
-    active: Mutex<Option<Arc<HookBinding<H>>>>,
-}
-
-impl<H: Copy> HookSlot<H> {
-    fn new(initial: Option<H>) -> Self {
-        Self {
-            active: Mutex::new(initial.map(Self::make_binding)),
-        }
-    }
-
-    fn empty() -> Self {
-        Self::new(None)
-    }
-
-    fn make_binding(hook: H) -> Arc<HookBinding<H>> {
-        Arc::new(HookBinding {
-            hook,
-            in_flight: StdMutex::new(0),
-            done: Condvar::new(),
-        })
-    }
-
-    fn acquire(&self) -> Option<HookGuard<H>> {
-        let guard = self.active.lock();
-        let binding = guard.as_ref()?;
-        if let Ok(mut count) = binding.in_flight.lock() {
-            *count = count.saturating_add(1);
-            return Some(HookGuard {
-                binding: Arc::clone(binding),
-            });
-        }
-        None
-    }
-
-    fn swap_and_drain(&self, next: Option<H>) {
-        let prev = {
-            let mut guard = self.active.lock();
-            std::mem::replace(&mut *guard, next.map(Self::make_binding))
-        };
-        if let Some(old) = prev
-            && let Ok(mut count) = old.in_flight.lock()
-        {
-            while *count > 0 {
-                count = match old.done.wait(count) {
-                    Ok(g) => g,
-                    Err(poison) => poison.into_inner(),
-                };
-            }
-        }
-    }
 }
 
 #[derive(Clone)]

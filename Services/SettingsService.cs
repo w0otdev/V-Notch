@@ -70,6 +70,7 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
     public NotchSettings Load()
     {
         ThrowIfDisposed();
+        SyncProtectHook();
         string responseJson = _store.ExecuteCommand(SettingsStoreSafeHandle.OpLoad);
         LoadResponseDto resp = JsonSerializer.Deserialize<LoadResponseDto>(
             responseJson,
@@ -135,6 +136,7 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             ThrowIfDisposed();
         }
         SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(settings);
+        SyncProtectHook();
         byte[] payloadUtf8 = JsonSerializer.SerializeToUtf8Bytes(
             new SavePayloadDto(settings, keepExistingBackup),
             SettingsStoreSafeHandle.FfiJsonOptions);
@@ -390,6 +392,9 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
 
     private void ThrowIfDisposed() =>
         ObjectDisposedException.ThrowIf(_disposed, this);
+
+    private void SyncProtectHook() =>
+        _store.SetProtectHook(DataProtection.HasCustomProtectHook ? DataProtection.ProtectBytes : null);
 
     private void DispatchSaveWarning(string message)
     {

@@ -92,6 +92,42 @@ pub fn format_duration(parts: &DurationParts) -> String {
     }
 }
 
+/// Formats total elapsed seconds into the canonical crash-report uptime string.
+#[must_use]
+pub fn format_duration_seconds(total_seconds: f64) -> String {
+    if !total_seconds.is_finite() {
+        return "0.0s".to_owned();
+    }
+    let whole_secs = if total_seconds >= 0.0 {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "Clamped within [0.0, 9.0e15] which fits losslessly in i64"
+        )]
+        let s = total_seconds.clamp(0.0, 9_000_000_000_000_000.0) as i64;
+        s
+    } else {
+        0
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Remainder values are strictly in [0, 59] or [0, 23]"
+    )]
+    let (hours, minutes, seconds) = (
+        ((whole_secs / 3_600) % 24) as i32,
+        ((whole_secs / 60) % 60) as i32,
+        (whole_secs % 60) as i32,
+    );
+    format_duration(&DurationParts {
+        total_days: total_seconds / 86_400.0,
+        total_hours: total_seconds / 3_600.0,
+        total_minutes: total_seconds / 60.0,
+        total_seconds,
+        hours,
+        minutes,
+        seconds,
+    })
+}
+
 /// Scrubs secrets from `raw_report` and optionally appends UTF-8 (no BOM) to `crash_path`,
 /// rotating to `<crash_path>.old` when exceeding `2 MiB`.
 #[must_use]
@@ -184,5 +220,14 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), out);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_duration_seconds_matches_parts_helper() {
+        assert_eq!(format_duration_seconds(216_000.0), "2d 12h 0m 0s");
+        assert_eq!(format_duration_seconds(43_920.0), "12h 12m 0s");
+        assert_eq!(format_duration_seconds(1_805.0), "30m 5s");
+        assert_eq!(format_duration_seconds(12.34), "12.3s");
+        assert_eq!(format_duration_seconds(f64::NAN), "0.0s");
     }
 }

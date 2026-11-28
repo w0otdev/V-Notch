@@ -1,4 +1,6 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
@@ -114,6 +116,16 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
         internal uint CurrentPriorityLen;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnSettingsProtectHook
+    {
+        internal nint TransformFn;
+        internal nint FreeFn;
+        internal nint Ctx;
+    }
+
+    private GCHandle _protectHookHandle;
+
     private SettingsStoreSafeHandle()
     {
     }
@@ -138,6 +150,11 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
         long store,
         VnSettingsCommandRequest* req,
         out VnOwnedBytes outRespJson);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_settings_store_set_protect_hook(
+        long store,
+        VnSettingsProtectHook* hook);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_settings_preset_session_command(
@@ -496,8 +513,142 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
         }
     }
 
-    protected override bool ReleaseHandle() =>
-        vn_settings_store_destroy((long)handle) == (int)NativeStatus.Ok;
+    protected override bool ReleaseHandle()
+    {
+        bool ok = vn_settings_store_destroy((long)handle) == (int)NativeStatus.Ok;
+        FreeProtectHookHandle();
+        return ok;
+    }
+
+    internal unsafe void SetProtectHook(Func<byte[], byte[]>? protectBytes)
+    {
+        ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
+        bool addedRef = false;
+        try
+        {
+            DangerousAddRef(ref addedRef);
+            long rawStore = (long)DangerousGetHandle();
+            if (protectBytes is null)
+            {
+                if (_protectHookHandle.IsAllocated)
+                {
+                    NativeResult.RequireSuccess(
+                        vn_settings_store_set_protect_hook(rawStore, null),
+                        nameof(vn_settings_store_set_protect_hook));
+                    FreeProtectHookHandle();
+                }
+
+                return;
+            }
+
+            if (_protectHookHandle.IsAllocated && ReferenceEquals(_protectHookHandle.Target, protectBytes))
+            {
+                return;
+            }
+
+            GCHandle nextHandle = GCHandle.Alloc(protectBytes);
+            bool committed = false;
+            try
+            {
+                var hook = new VnSettingsProtectHook
+                {
+                    TransformFn = (nint)(delegate* unmanaged[Stdcall]<nint, uint, byte*, uint, byte**, uint*, int>)&OnProtectHookTransform,
+                    FreeFn = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, uint, void>)&OnProtectHookFree,
+                    Ctx = GCHandle.ToIntPtr(nextHandle)
+                };
+                NativeResult.RequireSuccess(
+                    vn_settings_store_set_protect_hook(rawStore, &hook),
+                    nameof(vn_settings_store_set_protect_hook));
+                FreeProtectHookHandle();
+                _protectHookHandle = nextHandle;
+                committed = true;
+            }
+            finally
+            {
+                if (!committed && nextHandle.IsAllocated)
+                {
+                    nextHandle.Free();
+                }
+            }
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                DangerousRelease();
+            }
+        }
+    }
+
+    private void FreeProtectHookHandle()
+    {
+        if (_protectHookHandle.IsAllocated)
+        {
+            _protectHookHandle.Free();
+            _protectHookHandle = default;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static unsafe int OnProtectHookTransform(
+        nint ctx,
+        uint op,
+        byte* inPtr,
+        uint inLen,
+        byte** outPtr,
+        uint* outLen)
+    {
+        if (outPtr is null || outLen is null || ctx == 0)
+        {
+            return (int)NativeStatus.InvalidArgument;
+        }
+
+        *outPtr = null;
+        *outLen = 0;
+
+        try
+        {
+            var protectFn = (Func<byte[], byte[]>?)GCHandle.FromIntPtr(ctx).Target;
+            if (protectFn is null)
+            {
+                return (int)NativeStatus.InvalidArgument;
+            }
+
+            byte[] input = inLen > 0 && inPtr is not null
+                ? new ReadOnlySpan<byte>(inPtr, checked((int)inLen)).ToArray()
+                : [];
+            byte[] output = op == 0
+                ? protectFn(input)
+                : DataProtection.UnprotectBytesNative(input);
+
+            if (output.Length > 0)
+            {
+                nint mem = Marshal.AllocHGlobal(output.Length);
+                Marshal.Copy(output, 0, mem, output.Length);
+                *outPtr = (byte*)mem;
+                *outLen = checked((uint)output.Length);
+            }
+
+            return (int)NativeStatus.Ok;
+        }
+        catch (CryptographicException)
+        {
+            return (int)NativeStatus.Unauthorized;
+        }
+        catch
+        {
+            return (int)NativeStatus.Failure;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static unsafe void OnProtectHookFree(nint ctx, byte* ptr, uint len)
+    {
+        if (ptr is not null)
+        {
+            Marshal.FreeHGlobal((nint)ptr);
+        }
+    }
 
     private static JsonSerializerOptions CreateFfiJsonOptions()
     {

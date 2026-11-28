@@ -23,7 +23,8 @@ use crate::perf::presets::{
     PERF_SELECTION_BACKUP, PERF_SELECTION_CUSTOM, PerfPresetState, SelectionMatchFlags,
     apply_preset, decide_selection, is_valid_preset_id,
 };
-use crate::seam::{Clock, CrossProcessLock, FileReplacer, SecretProtector};
+use crate::seam::{Clock, CrossProcessLock, FileReparseInspector, FileReplacer, SecretProtector};
+use crate::security::paths::{SafeDeleteMode, safe_delete_path, validate_delete_path};
 
 /// Maximum number of rolling `settings.bak-*.json` files kept on disk.
 pub const MAX_SETTINGS_BACKUPS: usize = 10;
@@ -710,6 +711,8 @@ pub struct StoreContext<'a> {
     pub replacer: &'a dyn FileReplacer,
     /// Monotonic and UTC clock provider.
     pub clock: &'a dyn Clock,
+    /// Windows file attribute & reparse-point safety inspector.
+    pub inspector: &'a dyn FileReparseInspector,
 }
 
 /// Result of loading settings from disk via [`SettingsStoreCore`].
@@ -797,6 +800,13 @@ impl SettingsStoreCore {
 
     /// Loads settings using stamp cache when valid, else migrates, normalizes, or recovers corrupt files.
     pub fn load(&mut self, ctx: &StoreContext<'_>) -> StoreLoadResult {
+        if validate_delete_path(&self.settings_path, &[], ctx.inspector).is_err() {
+            self.load_failed = true;
+            return StoreLoadResult {
+                settings: fallback_corrupt_defaults(),
+                warnings: Vec::new(),
+            };
+        }
         let stamp = read_file_stamp(&self.settings_path);
         if let (Some(cur_stamp), Some(cached_s), Some(cached)) =
             (stamp, self.cached_stamp, &self.cached_settings)
@@ -808,16 +818,7 @@ impl SettingsStoreCore {
             };
         }
         if !self.settings_path.exists() {
-            self.load_failed = false;
-            let defaults = NotchSettings {
-                settings_version: CURRENT_SETTINGS_VERSION,
-                ..NotchSettings::default()
-            };
-            let _ = self.save_internal(&defaults, true, ctx);
-            return StoreLoadResult {
-                settings: defaults,
-                warnings: Vec::new(),
-            };
+            return self.init_missing_settings(ctx);
         }
         let Ok(raw) = fs::read_to_string(&self.settings_path) else {
             self.load_failed = true;
@@ -827,6 +828,19 @@ impl SettingsStoreCore {
             };
         };
         self.load_from_raw(&raw, stamp, ctx)
+    }
+
+    fn init_missing_settings(&mut self, ctx: &StoreContext<'_>) -> StoreLoadResult {
+        self.load_failed = false;
+        let defaults = NotchSettings {
+            settings_version: CURRENT_SETTINGS_VERSION,
+            ..NotchSettings::default()
+        };
+        let _ = self.save_internal(&defaults, true, ctx);
+        StoreLoadResult {
+            settings: defaults,
+            warnings: Vec::new(),
+        }
     }
 
     fn load_from_raw(
@@ -868,7 +882,7 @@ impl SettingsStoreCore {
             }
         }
         if saved {
-            self.prune_backups();
+            self.prune_backups(ctx.inspector);
             if let Some(s) = req.stamp
                 && Some(s) == read_file_stamp(&self.settings_path)
             {
@@ -879,7 +893,7 @@ impl SettingsStoreCore {
     }
 
     fn recover_corrupt_json(&mut self, raw: &str, ctx: &StoreContext<'_>) -> StoreLoadResult {
-        let quarantined = self.quarantine_corrupt_file(raw, false, ctx.clock);
+        let quarantined = self.quarantine_corrupt_file(raw, false, ctx);
         let defaults = fallback_corrupt_defaults();
         if quarantined.is_none() {
             self.load_failed = true;
@@ -931,7 +945,7 @@ impl SettingsStoreCore {
             };
         };
         normalize_settings(&mut recovered);
-        let q_ok = self.quarantine_corrupt_file(raw, true, ctx.clock).is_some();
+        let q_ok = self.quarantine_corrupt_file(raw, true, ctx).is_some();
         self.load_failed = !q_ok;
         if q_ok {
             let _ = self.save_internal(&recovered, false, ctx);
@@ -968,6 +982,9 @@ impl SettingsStoreCore {
         }
         let path_str = self.settings_path.to_string_lossy().into_owned();
         validate_settings_path(&path_str)?;
+        validate_delete_path(&self.settings_path, &[], ctx.inspector).map_err(|_| {
+            VnCoreError::Unauthorized("settings path blocked by unsafe path or reparse point")
+        })?;
         let _guard = ctx.lock.acquire(&self.mutex_name, SAVE_MUTEX_TIMEOUT_MS)?;
 
         let mut to_save = settings.clone_clean();
@@ -995,10 +1012,13 @@ impl SettingsStoreCore {
             next_hex_id32(ctx.clock.monotonic_ms())
         );
         let tmp_path = PathBuf::from(&tmp_name);
+        validate_delete_path(&tmp_path, &[], ctx.inspector).map_err(|_| {
+            VnCoreError::Unauthorized("temp settings path blocked by reparse point")
+        })?;
         write_and_sync(&tmp_path, target.json.as_bytes())?;
         if self.settings_path.exists() {
             if target.keep_existing_backup
-                && let Err(err) = self.backup_existing_settings(ctx.clock)
+                && let Err(err) = self.backup_existing_settings(ctx)
             {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(err);
@@ -1016,7 +1036,7 @@ impl SettingsStoreCore {
         Ok(())
     }
 
-    fn backup_existing_settings(&self, clock: &dyn Clock) -> Result<(), VnCoreError> {
+    fn backup_existing_settings(&self, ctx: &StoreContext<'_>) -> Result<(), VnCoreError> {
         let current = fs::read_to_string(&self.settings_path)
             .map_err(|e| VnCoreError::Failure(format!("read current settings for backup: {e}")))?;
         if trim_unicode_whitespace(&current).is_empty() {
@@ -1029,11 +1049,14 @@ impl SettingsStoreCore {
         {
             return Ok(());
         }
-        let stamp = format_backup_timestamp_from_ticks(clock.utc_ticks());
-        let nonce = next_hex_id32(clock.monotonic_ms());
+        let stamp = format_backup_timestamp_from_ticks(ctx.clock.utc_ticks());
+        let nonce = next_hex_id32(ctx.clock.monotonic_ms());
         let backup_path = self
             .app_folder
             .join(format!("settings.bak-{stamp}-{nonce}.json"));
+        validate_delete_path(&backup_path, &[], ctx.inspector).map_err(|_| {
+            VnCoreError::Unauthorized("backup settings path blocked by reparse point")
+        })?;
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1042,7 +1065,7 @@ impl SettingsStoreCore {
         file.write_all(current.as_bytes())
             .and_then(|()| file.sync_data())
             .map_err(|e| VnCoreError::Failure(format!("write backup failed: {e}")))?;
-        self.prune_backups();
+        self.prune_backups(ctx.inspector);
         Ok(())
     }
 
@@ -1067,11 +1090,11 @@ impl SettingsStoreCore {
         out
     }
 
-    fn prune_backups(&self) {
+    fn prune_backups(&self, inspector: &dyn FileReparseInspector) {
         let existing = self.sorted_backups();
         let excess = existing.len().saturating_sub(MAX_SETTINGS_BACKUPS);
         for old in existing.into_iter().take(excess) {
-            let _ = fs::remove_file(old);
+            let _ = safe_delete_path(&old, SafeDeleteMode::File, &[], inspector);
         }
     }
 
@@ -1085,7 +1108,7 @@ impl SettingsStoreCore {
     }
 
     fn protect_single_legacy_backup(&self, path: &Path, ctx: &StoreContext<'_>) {
-        if path == self.settings_path {
+        if path == self.settings_path || validate_delete_path(path, &[], ctx.inspector).is_err() {
             return;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1110,7 +1133,9 @@ impl SettingsStoreCore {
                 next_hex_id32(ctx.clock.monotonic_ms())
             );
             let tmp_path = PathBuf::from(&tmp_str);
-            if write_and_sync(&tmp_path, updated.as_bytes()).is_ok() {
+            if validate_delete_path(&tmp_path, &[], ctx.inspector).is_ok()
+                && write_and_sync(&tmp_path, updated.as_bytes()).is_ok()
+            {
                 let _ = ctx.replacer.replace_file(&tmp_str, &path.to_string_lossy());
             }
             let _ = fs::remove_file(&tmp_path);
@@ -1121,13 +1146,15 @@ impl SettingsStoreCore {
         &self,
         raw: &str,
         preserve_cipher: bool,
-        clock: &dyn Clock,
+        ctx: &StoreContext<'_>,
     ) -> Option<PathBuf> {
-        let stamp = format_corrupt_timestamp_from_ticks(clock.utc_ticks());
-        let nonce = next_hex_id32(clock.monotonic_ms());
+        validate_delete_path(&self.settings_path, &[], ctx.inspector).ok()?;
+        let stamp = format_corrupt_timestamp_from_ticks(ctx.clock.utc_ticks());
+        let nonce = next_hex_id32(ctx.clock.monotonic_ms());
         let path = self
             .app_folder
             .join(format!("settings.corrupt-{stamp}-{nonce}.json"));
+        validate_delete_path(&path, &[], ctx.inspector).ok()?;
         let body = if preserve_cipher {
             preserve_encrypted_and_redact_plain(raw)
         } else {
@@ -1539,6 +1566,87 @@ mod tests {
         assert_eq!(imported.nav_tab_order, "Media,Timer,AiUsage");
     }
 
+    struct NoopInspector;
+    impl FileReparseInspector for NoopInspector {
+        fn inspect_entry(
+            &self,
+            _path: &Path,
+        ) -> Result<Option<crate::seam::FileEntryMeta>, VnCoreError> {
+            Ok(None)
+        }
+    }
+
+    struct BlockedJunctionInspector(PathBuf);
+    impl FileReparseInspector for BlockedJunctionInspector {
+        fn inspect_entry(
+            &self,
+            path: &Path,
+        ) -> Result<Option<crate::seam::FileEntryMeta>, VnCoreError> {
+            if path == self.0 {
+                return Ok(Some(crate::seam::FileEntryMeta {
+                    attributes: 0x0410,
+                    reparse_tag: 0xA000_0003,
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn quarantine_blocked_by_junction_sets_load_failed_and_rejects_save() {
+        let clock = FakeClock(AtomicU64::new(100));
+        let folder = PathBuf::from(r"C:\vnotch_miri\app");
+        let inspector = BlockedJunctionInspector(folder.clone());
+        let ctx = StoreContext {
+            protector: &TestProtector,
+            lock: &NoopLock,
+            replacer: &StdReplacer,
+            clock: &clock,
+            inspector: &inspector,
+        };
+        let mut store = SettingsStoreCore {
+            settings_path: folder.join("settings.json"),
+            app_folder: folder,
+            mutex_name: "Local\\Test".to_owned(),
+            cached_stamp: None,
+            cached_settings: None,
+            load_failed: false,
+            edit_session: None,
+            preset_session: PerformancePresetSession::new(None),
+        };
+        let res = store.load_from_raw("{broken original", None, &ctx);
+        assert!(!res.settings.enable_browser_url_inspection);
+        assert!(store.load_failed);
+        let save_res = store.save(&NotchSettings::default(), true, &ctx);
+        assert!(matches!(save_res, Err(VnCoreError::Unauthorized(_))));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Requires Windows `CreateDirectoryW` filesystem FFI not supported by Miri
+    fn junction_load_leaves_corrupt_file_untouched_and_blocks_save() {
+        let dir = temp_dir("junction-quarantine");
+        let path = dir.join("settings.json");
+        fs::write(&path, "{broken original").unwrap();
+        let clock = FakeClock(AtomicU64::new(100));
+        let inspector = BlockedJunctionInspector(dir.clone());
+        let ctx = StoreContext {
+            protector: &TestProtector,
+            lock: &NoopLock,
+            replacer: &StdReplacer,
+            clock: &clock,
+            inspector: &inspector,
+        };
+        let mut store = SettingsStoreCore::new(&path.to_string_lossy()).unwrap();
+        let loaded = store.load(&ctx).settings;
+        assert!(!loaded.enable_browser_url_inspection);
+        assert!(matches!(
+            store.save(&NotchSettings::default(), true, &ctx),
+            Err(VnCoreError::Unauthorized(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{broken original");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[cfg_attr(miri, ignore)] // Requires Windows `CreateDirectoryW` filesystem FFI not supported by Miri
     fn store_dedups_backups_prunes_beyond_ten_and_recovers_corrupt() {
@@ -1551,6 +1659,7 @@ mod tests {
             lock: &NoopLock,
             replacer: &StdReplacer,
             clock: &clock,
+            inspector: &NoopInspector,
         };
         let mut store = SettingsStoreCore::new(&path_str).unwrap();
         let mut s = store.load(&ctx).settings;

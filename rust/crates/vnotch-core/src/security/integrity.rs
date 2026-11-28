@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
 
+use parking_lot::Mutex;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::VnCoreError;
@@ -99,6 +101,117 @@ pub fn is_trusted_download_uri(parts: &UriParts<'_>) -> bool {
             .host
             .eq_ignore_ascii_case("media.githubusercontent.com");
     trusted_host && is_official_repository_path(parts.abs_path)
+}
+
+/// Parsed `Zone.Identifier` ADS metadata (`zoneId`, `hostUrl`, `referrerUrl`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoneIdentifierDetails {
+    /// Parsed `ZoneId` value (`-1` when absent or invalid).
+    pub zone_id: i32,
+    /// Optional `HostUrl` entry.
+    pub host_url: Option<String>,
+    /// Optional `ReferrerUrl` entry.
+    pub referrer_url: Option<String>,
+}
+
+/// Parses `Zone.Identifier` stream content into `ZoneId`, `HostUrl`, and `ReferrerUrl`.
+#[must_use]
+pub fn parse_zone_identifier_details(content: &str) -> ZoneIdentifierDetails {
+    let mut zone_id = -1;
+    let mut host_url = None;
+    let mut referrer_url = None;
+    for raw_line in content.split(['\r', '\n']) {
+        let trimmed = raw_line.trim();
+        if starts_with_icase(trimmed, "ZoneId=") {
+            if let Ok(parsed) = trimmed[7..].trim().parse::<i32>() {
+                zone_id = parsed;
+            }
+        } else if starts_with_icase(trimmed, "HostUrl=") {
+            let val = trimmed[8..].trim();
+            host_url = (!val.contains('\0')).then(|| val.to_owned());
+        } else if starts_with_icase(trimmed, "ReferrerUrl=") {
+            let val = trimmed[12..].trim();
+            referrer_url = (!val.contains('\0')).then(|| val.to_owned());
+        }
+    }
+    ZoneIdentifierDetails {
+        zone_id,
+        host_url,
+        referrer_url,
+    }
+}
+
+/// Evaluates an integrity URL or host policy (`0=TrustedDownloadUri`, `1=OfficialRelease`, `2=AssetHost`, `3=TrustedRedirect`).
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` if `mode > 3`.
+pub fn eval_url_policy(url: &str, mode: u32) -> Result<bool, VnCoreError> {
+    match mode {
+        0 => Ok(is_trusted_download_domain(url)),
+        1 => Ok(parse_https_url_parts(url).is_some_and(|p| is_official_release_url(&p))),
+        2 => {
+            let trimmed = url.trim();
+            if trimmed.contains("://") {
+                Ok(parse_https_url_parts(trimmed).is_some_and(|p| {
+                    p.port == 443 && p.user_info.is_empty() && is_release_asset_host(p.host)
+                }))
+            } else {
+                Ok(is_release_asset_host(trimmed))
+            }
+        }
+        3 => Ok(parse_https_url_parts(url).is_some_and(|p| is_trusted_release_redirect(&p))),
+        _ => Err(VnCoreError::InvalidArg(
+            "unknown integrity URL evaluation mode",
+        )),
+    }
+}
+
+/// Thread-safe incremental SHA-256 stream hasher backed by `HandleRegistry`.
+pub struct StreamingSha256 {
+    hasher: Mutex<Option<Sha256>>,
+}
+
+impl Default for StreamingSha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingSha256 {
+    /// Creates an initialized incremental SHA-256 hasher.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hasher: Mutex::new(Some(Sha256::new())),
+        }
+    }
+
+    /// Feeds arbitrary bytes into the incremental SHA-256 digest.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::InvalidArg` if the hasher was already finalized.
+    pub fn update(&self, data: &[u8]) -> Result<(), VnCoreError> {
+        let mut guard = self.hasher.lock();
+        let hasher = guard
+            .as_mut()
+            .ok_or(VnCoreError::InvalidArg("sha256 hasher already finalized"))?;
+        hasher.update(data);
+        Ok(())
+    }
+
+    /// Finalizes the digest and returns the 64-character lowercase hex string.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::InvalidArg` if already finalized.
+    pub fn finish_hex(&self) -> Result<String, VnCoreError> {
+        let hasher = self
+            .hasher
+            .lock()
+            .take()
+            .ok_or(VnCoreError::InvalidArg("sha256 hasher already finalized"))?;
+        Ok(finalize_sha256_hex(hasher))
+    }
 }
 
 /// Parses `Zone.Identifier` stream content, returning `(HostUrl, ReferrerUrl)` slices.
@@ -369,5 +482,41 @@ mod tests {
         let msg = compute_reader_sha256_hex(Cursor::new(b"vnotch-sha256-determinism")).unwrap();
         assert_eq!(msg.len(), 64);
         assert!(msg.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    }
+
+    #[test]
+    fn zone_details_url_policy_and_streaming_sha256_match_contract() {
+        let details = parse_zone_identifier_details(
+            "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://github.com/w0otdev/V-Notch\r\n",
+        );
+        assert_eq!(details.zone_id, 3);
+        assert_eq!(
+            details.host_url.as_deref(),
+            Some("https://github.com/w0otdev/V-Notch")
+        );
+        assert_eq!(details.referrer_url, None);
+
+        assert!(eval_url_policy("https://github.com/w0otdev/V-Notch/releases", 0).unwrap());
+        assert!(
+            eval_url_policy(
+                "https://github.com/w0otdev/V-Notch/releases/download/v1/V-Notch.exe",
+                1
+            )
+            .unwrap()
+        );
+        assert!(eval_url_policy("objects.githubusercontent.com", 2).unwrap());
+        assert!(eval_url_policy("https://release-assets.githubusercontent.com/a/b", 3).unwrap());
+        assert!(eval_url_policy("https://example.com", 4).is_err());
+
+        let hasher = StreamingSha256::new();
+        hasher.update(b"vnotch-").unwrap();
+        hasher.update(b"stream").unwrap();
+        let hex = hasher.finish_hex().unwrap();
+        assert_eq!(
+            hex,
+            compute_reader_sha256_hex(Cursor::new(b"vnotch-stream")).unwrap()
+        );
+        assert!(hasher.update(b"late").is_err());
+        assert!(hasher.finish_hex().is_err());
     }
 }

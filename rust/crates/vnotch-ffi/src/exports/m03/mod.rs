@@ -78,6 +78,7 @@ mod tests {
         assert_eq!(size_of::<VnRestartCheckRequest>(), 32);
         assert_eq!(size_of::<VnHashCompareRequest>(), 24);
         assert_eq!(size_of::<VnUpdaterSignatureHook>(), 16);
+        assert_eq!(size_of::<VnSettingsProtectHook>(), 24);
         assert_eq!(size_of::<VnPerformancePresetStateLegacy>(), 25);
         assert_eq!(size_of::<VnLiquidGlassScalars>(), 223);
         assert_eq!(size_of::<VnSettingsNormalizationParams>(), 579);
@@ -1407,5 +1408,76 @@ mod tests {
         _len: u32,
     ) -> i32 {
         1
+    }
+
+    unsafe extern "system" fn mock_protect_fail(
+        _ctx: *mut std::ffi::c_void,
+        _op: u32,
+        _in_ptr: *const u8,
+        _in_len: u32,
+        _out_ptr: *mut *mut u8,
+        _out_len: *mut u32,
+    ) -> i32 {
+        -7
+    }
+
+    #[test]
+    fn settings_store_set_protect_hook_rejects_invalid_handle() {
+        assert_eq!(
+            vn_settings_store_set_protect_hook(0, null()),
+            VN_ERR_INVALID_ARG
+        );
+    }
+
+    fn send_settings_save_sync(store: i64, secret: &str) -> (i32, VnOwnedBytes) {
+        let body = json!({ "settings": { "YouTubeApiKey": secret } }).to_string();
+        let mut out = VnOwnedBytes::empty();
+        let req = VnSettingsCommandRequest {
+            op: 2,
+            req_len: u32_len(body.len()),
+            req_json: body.as_ptr(),
+        };
+        (
+            vn_settings_store_command(store, &raw const req, &raw mut out),
+            out,
+        )
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn settings_store_protect_hook_failure_preserves_existing_file() {
+        let dir = std::env::temp_dir().join("vnotch-ffi-protect-hook-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_bytes = dir.join("settings.json").to_string_lossy().into_owned();
+        let mut store = 0i64;
+        let len = u32_len(path_bytes.len());
+        assert_eq!(
+            vn_settings_store_create(0, path_bytes.as_ptr(), len, &raw mut store),
+            VN_OK
+        );
+        let (rc1, mut out1) = send_settings_save_sync(store, "first-secret");
+        assert_eq!(rc1, VN_OK);
+        let _ = from_owned_json(&mut out1);
+        let before = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+
+        let hook = VnSettingsProtectHook {
+            transform_fn: Some(mock_protect_fail),
+            free_fn: None,
+            ctx: null_mut(),
+        };
+        assert_eq!(
+            vn_settings_store_set_protect_hook(store, &raw const hook),
+            VN_OK
+        );
+        let (rc2, _out2) = send_settings_save_sync(store, "second-secret");
+        assert_eq!(rc2, VnStatus::Unauthorized as i32);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json")).unwrap(),
+            before
+        );
+        assert_eq!(vn_settings_store_set_protect_hook(store, null()), VN_OK);
+        assert_eq!(vn_settings_store_destroy(store), VN_OK);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

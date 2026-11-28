@@ -109,6 +109,12 @@ pub fn should_forward_to_crash_reporter(initialized: bool, category: &str) -> bo
     !(initialized || category.len() >= 5 && category.as_bytes()[..5].eq_ignore_ascii_case(b"CRASH"))
 }
 
+/// Returns `true` when log severity (`Warn` or `Error`) should be forwarded to crash logs.
+#[must_use]
+pub const fn should_forward_level(level: LogLevel) -> bool {
+    matches!(level, LogLevel::Warn | LogLevel::Error)
+}
+
 enum LogCommand {
     Line(String),
     Flush(Sender<()>),
@@ -664,5 +670,13 @@ mod tests {
         assert!(engine.worker.lock().is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_forward_level_matches_warn_and_error_only() {
+        assert!(!should_forward_level(LogLevel::Debug));
+        assert!(!should_forward_level(LogLevel::Info));
+        assert!(should_forward_level(LogLevel::Warn));
+        assert!(should_forward_level(LogLevel::Error));
     }
 }
