@@ -266,6 +266,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(crate::setup::miri_safe_proptest_config())]
+
         #[test]
         fn proptest_cli_never_panics_and_silent_matches_exact_set(
             args in proptest::collection::vec("\\PC{0,48}", 0..8),

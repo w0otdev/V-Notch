@@ -64,3 +64,19 @@ pub const CLEANUP_WORKER_WAIT_PARENT_MS: u32 = 120_000;
 pub const CLEANUP_RETRY_ATTEMPTS: usize = 10;
 /// Delay (ms) between cleanup retry attempts.
 pub const CLEANUP_RETRY_DELAY_MS: u64 = 500;
+
+#[cfg(test)]
+pub(super) fn miri_safe_proptest_config() -> proptest::test_runner::Config {
+    #[cfg(miri)]
+    {
+        proptest::test_runner::Config {
+            cases: 8,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        }
+    }
+    #[cfg(not(miri))]
+    {
+        proptest::test_runner::Config::default()
+    }
+}

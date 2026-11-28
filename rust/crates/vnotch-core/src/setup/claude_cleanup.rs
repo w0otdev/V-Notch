@@ -152,6 +152,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn removes_matching_status_line_and_preserves_custom_command() {
         let root = std::env::temp_dir().join(format!("vnotch-claude-{}", std::process::id()));
         let (data_dir, claude_dir) = (root.join("ai-usage"), root.join(".claude"));

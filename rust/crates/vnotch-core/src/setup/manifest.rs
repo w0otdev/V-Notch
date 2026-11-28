@@ -422,6 +422,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn enforces_manifest_100k_entry_and_16mib_caps() {
         let mut s = String::from("{\"Version\":2,\"Files\":[");
         for i in 0..=MAX_MANIFEST_ENTRIES {
@@ -441,6 +442,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(crate::setup::miri_safe_proptest_config())]
+
         #[test]
         fn proptest_utf8_and_utf16_validation_agree_and_never_panic(
             rel in "\\PC{0,96}",

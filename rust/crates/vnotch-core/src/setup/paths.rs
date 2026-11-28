@@ -317,6 +317,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn select_install_directory_picks_first_valid_existing_install() {
         let dir = std::env::temp_dir().join(format!("vnotch-sel-{}", std::process::id()));
         let valid = dir.join("valid");
@@ -346,6 +347,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(crate::setup::miri_safe_proptest_config())]
+
         #[test]
         fn proptest_utf8_and_utf16_path_checks_agree(
             input in "\\PC{0,64}",

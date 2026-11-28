@@ -323,6 +323,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn remove_installed_app_files_deletes_verified_clean_dir() {
         let base = std::env::temp_dir().join(format!("vnotch-clean1-{}", std::process::id()));
         let clean = base.join("clean");
@@ -363,6 +364,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn remove_installed_app_files_preserves_tampered_file() {
         let base = std::env::temp_dir().join(format!("vnotch-clean2-{}", std::process::id()));
         let partial = base.join("partial");

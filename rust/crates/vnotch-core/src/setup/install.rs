@@ -738,6 +738,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn pre_commit_stop_failure_rolls_back_and_removes_recovery() {
         let base = std::env::temp_dir().join(format!("vnotch-inst-fail-{}", std::process::id()));
         let (src, dest, rec) = (
@@ -807,6 +808,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn install_preserves_unowned_backup_and_upgrade_prunes_stale() {
         let base = std::env::temp_dir().join(format!("vnotch-inst-ok-{}", std::process::id()));
         let (src1, src2, dest) = (base.join("src1"), base.join("src2"), base.join("dest"));
