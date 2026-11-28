@@ -20,6 +20,7 @@ legacy-shims = ["ffi-exports"]
 vnotch-core = { path = "../vnotch-core" }
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+postcard.workspace = true
 reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

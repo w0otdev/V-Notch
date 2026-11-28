@@ -40,82 +40,106 @@ pub struct Win32DpapiProtector;
 
 impl SecretProtector for Win32DpapiProtector {
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
-        let len = u32::try_from(plaintext.len())
-            .map_err(|_| VnCoreError::LimitExceeded("DPAPI plaintext exceeds u32::MAX"))?;
-        let mut dummy = 0u8;
-        let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: len,
-            pbData: if plaintext.is_empty() {
-                ptr::from_mut(&mut dummy)
-            } else {
-                plaintext.as_ptr().cast_mut()
-            },
-        };
-        let mut out_blob = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: ptr::null_mut(),
-        };
-        // SAFETY: `in_blob` points to valid memory of length `len` (`dummy` when empty), and
-        // `out_blob` is a stack-allocated output struct populated by `CryptProtectData`.
-        let ok = unsafe {
-            CryptProtectData(
-                &raw const in_blob,
-                ptr::null(),
-                ptr::null(),
-                ptr::null_mut(),
-                ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &raw mut out_blob,
-            )
-        };
-        if ok == 0 {
-            return Err(VnCoreError::Failure("CryptProtectData failed".to_owned()));
-        }
-        let guard = LocalBlobGuard(out_blob);
-        if guard.0.cbData == 0 || guard.0.pbData.is_null() {
-            return Ok(Vec::new());
-        }
-        // SAFETY: `guard.0.pbData` is non-null with `guard.0.cbData` initialized bytes from DPAPI.
-        let slice = unsafe { slice::from_raw_parts(guard.0.pbData, guard.0.cbData as usize) };
-        Ok(slice.to_vec())
+        dpapi_run(plaintext, None, true)
     }
 
     fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
         if ciphertext.is_empty() {
             return Err(VnCoreError::InvalidArg("DPAPI ciphertext cannot be empty"));
         }
-        let len = u32::try_from(ciphertext.len())
-            .map_err(|_| VnCoreError::LimitExceeded("DPAPI ciphertext exceeds u32::MAX"))?;
-        let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: len,
-            pbData: ciphertext.as_ptr().cast_mut(),
-        };
-        let mut out_blob = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: ptr::null_mut(),
-        };
-        // SAFETY: `in_blob` references `ciphertext` for `len` bytes and `out_blob` receives the
-        // decrypted `LocalAlloc` buffer.
-        let ok = unsafe {
-            CryptUnprotectData(
+        dpapi_run(ciphertext, None, false)
+    }
+
+    fn protect_with_entropy(
+        &self,
+        plaintext: &[u8],
+        entropy: Option<&[u8]>,
+    ) -> Result<Vec<u8>, VnCoreError> {
+        dpapi_run(plaintext, entropy, true)
+    }
+
+    fn unprotect_with_entropy(
+        &self,
+        ciphertext: &[u8],
+        entropy: Option<&[u8]>,
+    ) -> Result<Vec<u8>, VnCoreError> {
+        if ciphertext.is_empty() {
+            return Err(VnCoreError::InvalidArg("DPAPI ciphertext cannot be empty"));
+        }
+        dpapi_run(ciphertext, entropy, false)
+    }
+}
+
+fn to_blob(bytes: &[u8], dummy: &mut u8) -> Result<CRYPT_INTEGER_BLOB, VnCoreError> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| VnCoreError::LimitExceeded("DPAPI buffer exceeds u32::MAX"))?;
+    Ok(CRYPT_INTEGER_BLOB {
+        cbData: len,
+        pbData: if bytes.is_empty() {
+            ptr::from_mut(dummy)
+        } else {
+            bytes.as_ptr().cast_mut()
+        },
+    })
+}
+
+fn dpapi_run(input: &[u8], entropy: Option<&[u8]>, encrypt: bool) -> Result<Vec<u8>, VnCoreError> {
+    let mut dummy_in = 0u8;
+    let in_blob = to_blob(input, &mut dummy_in)?;
+    let ent_blob = match entropy {
+        Some(bytes) if !bytes.is_empty() => Some(to_blob(bytes, &mut dummy_in)?),
+        _ => None,
+    };
+    let ent_ptr = ent_blob.as_ref().map_or(ptr::null(), ptr::from_ref);
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    // SAFETY: `in_blob` and optional `ent_blob` reference valid slices for this call, and `out_blob`
+    // is a stack struct populated by DPAPI (`LocalAlloc`), wrapped immediately in `LocalBlobGuard`.
+    let ok = unsafe {
+        if encrypt {
+            CryptProtectData(
                 &raw const in_blob,
-                ptr::null_mut(),
                 ptr::null(),
+                ent_ptr,
                 ptr::null_mut(),
                 ptr::null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &raw mut out_blob,
             )
-        };
-        if ok == 0 {
-            return Err(VnCoreError::Unauthorized("CryptUnprotectData failed"));
+        } else {
+            CryptUnprotectData(
+                &raw const in_blob,
+                ptr::null_mut(),
+                ent_ptr,
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &raw mut out_blob,
+            )
         }
-        let guard = LocalBlobGuard(out_blob);
-        if guard.0.cbData == 0 || guard.0.pbData.is_null() {
-            return Ok(Vec::new());
-        }
-        // SAFETY: `guard.0.pbData` is valid for `guard.0.cbData` bytes and zeroized on `guard` drop.
-        let slice = unsafe { slice::from_raw_parts(guard.0.pbData, guard.0.cbData as usize) };
-        Ok(slice.to_vec())
+    };
+    copy_dpapi_output(ok, out_blob, encrypt)
+}
+
+fn copy_dpapi_output(
+    ok: i32,
+    out_blob: CRYPT_INTEGER_BLOB,
+    encrypt: bool,
+) -> Result<Vec<u8>, VnCoreError> {
+    if ok == 0 {
+        return Err(if encrypt {
+            VnCoreError::Failure("CryptProtectData failed".to_owned())
+        } else {
+            VnCoreError::Unauthorized("CryptUnprotectData failed")
+        });
     }
+    let guard = LocalBlobGuard(out_blob);
+    if guard.0.cbData == 0 || guard.0.pbData.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `guard.0.pbData` is valid for `guard.0.cbData` bytes and zeroized on `guard` drop.
+    let slice = unsafe { slice::from_raw_parts(guard.0.pbData, guard.0.cbData as usize) };
+    Ok(slice.to_vec())
 }
