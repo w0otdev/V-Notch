@@ -60,6 +60,29 @@ impl GlassInteractionState {
     /// Returns `true` when all axes have settled at their targets.
     pub fn advance(&mut self, delta_time: f64) -> bool {
         let dt = delta_time.clamp(0.0, 1.0 / 20.0);
+        self.step_primary_springs(dt);
+        let light_target_x = REST_LIGHT_X + (self.x - REST_LIGHT_X) * self.press;
+        let light_target_y = REST_LIGHT_Y + (self.y - REST_LIGHT_Y) * self.press;
+        step_spring(
+            &mut self.light_x,
+            &mut self.light_velocity_x,
+            light_target_x,
+            (75.0, 14.0, dt),
+        );
+        step_spring(
+            &mut self.light_y,
+            &mut self.light_velocity_y,
+            light_target_y,
+            (75.0, 14.0, dt),
+        );
+        let settled = self.all_axes_settled(light_target_x, light_target_y);
+        if settled {
+            self.snap_to_targets();
+        }
+        settled
+    }
+
+    fn step_primary_springs(&mut self, dt: f64) {
         step_spring(
             &mut self.x,
             &mut self.velocity_x,
@@ -84,33 +107,15 @@ impl GlassInteractionState {
             self.press_target,
             (210.0, 18.0, dt),
         );
+    }
 
-        let light_target_x = REST_LIGHT_X + (self.x - REST_LIGHT_X) * self.press;
-        let light_target_y = REST_LIGHT_Y + (self.y - REST_LIGHT_Y) * self.press;
-        step_spring(
-            &mut self.light_x,
-            &mut self.light_velocity_x,
-            light_target_x,
-            (75.0, 14.0, dt),
-        );
-        step_spring(
-            &mut self.light_y,
-            &mut self.light_velocity_y,
-            light_target_y,
-            (75.0, 14.0, dt),
-        );
-
-        let settled = is_axis_settled(self.x, self.velocity_x, self.target_x)
+    fn all_axes_settled(&self, light_target_x: f64, light_target_y: f64) -> bool {
+        is_axis_settled(self.x, self.velocity_x, self.target_x)
             && is_axis_settled(self.y, self.velocity_y, self.target_y)
             && is_axis_settled(self.active, self.active_velocity, self.active_target)
             && is_axis_settled(self.press, self.press_velocity, self.press_target)
             && is_axis_settled(self.light_x, self.light_velocity_x, light_target_x)
-            && is_axis_settled(self.light_y, self.light_velocity_y, light_target_y);
-
-        if settled {
-            self.snap_to_targets();
-        }
-        settled
+            && is_axis_settled(self.light_y, self.light_velocity_y, light_target_y)
     }
 
     /// Snaps all 6 axes immediately to their targets and zeros all velocities.

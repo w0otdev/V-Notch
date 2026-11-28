@@ -398,11 +398,7 @@ struct RowBuildCtx {
 }
 
 impl RowBuildCtx {
-    fn from_params(p: &GlassMapParams, lut_len: usize) -> Self {
-        let half_x = f64::from(p.notch_w) * 0.5;
-        let half_y = f64::from(p.notch_h) * 0.5;
-        let min_half = half_x.min(half_y).max(0.0);
-        let top_r = (p.top_corner_radius * p.out_scale).clamp(0.0, min_half);
+    fn rim_and_bend(p: &GlassMapParams, min_half: f64) -> (f64, f64, f64) {
         let refract_strength = p.refraction.clamp(0.0, 3.0);
         let rim = min_half.min((p.z_radius.clamp(0.02, 0.95) * 100.0 * p.out_scale).max(3.0));
         let bevel_shelf = if p.bevel_mode >= 1 { 0.22 } else { 0.0 };
@@ -411,6 +407,16 @@ impl RowBuildCtx {
         } else {
             0.0
         };
+        let dome_pull = (0.18 + bevel_shelf) * refract_strength.min(1.8);
+        let lever = rim * 1.5 * p.edge_bend.max(0.0) * bend_gain;
+        (rim, dome_pull, lever)
+    }
+
+    fn from_params(p: &GlassMapParams, lut_len: usize) -> Self {
+        let (half_x, half_y) = (f64::from(p.notch_w) * 0.5, f64::from(p.notch_h) * 0.5);
+        let min_half = half_x.min(half_y).max(0.0);
+        let top_r = (p.top_corner_radius * p.out_scale).clamp(0.0, min_half);
+        let (rim, dome_pull, lever) = Self::rim_and_bend(p, min_half);
         #[allow(clippy::cast_precision_loss, reason = "lut_len fits in f64")]
         let lut_scale = (lut_len - 1) as f64;
         Self {
@@ -432,8 +438,8 @@ impl RowBuildCtx {
             rim,
             inv_rim: 1.0 / rim.max(1.0),
             lift: if top_r < 0.5 { rim * 2.0 + 1.0 } else { 0.0 },
-            dome_pull: (0.18 + bevel_shelf) * refract_strength.min(1.8),
-            lever: rim * 1.5 * p.edge_bend.max(0.0) * bend_gain,
+            dome_pull,
+            lever,
             inv_half_x: 1.0 / half_x.max(0.5),
             inv_half_y: 1.0 / half_y.max(0.5),
             lut_scale,
@@ -683,23 +689,11 @@ fn gather_range(
     cfg: &RefractGatherConfig,
 ) -> Result<(), VnCoreError> {
     let stride = usize::try_from(cfg.src_stride).unwrap_or(0);
-    let map_cells = map_slice.as_chunks::<6>().0;
-    let dst_pixels = dst_slice.as_chunks_mut::<4>().0;
+    let cells = map_slice.as_chunks::<6>().0;
+    let pixels = dst_slice.as_chunks_mut::<4>().0;
     if !cfg.adjust_color {
-        for (cell, out_px) in map_cells.iter().zip(dst_pixels.iter_mut()) {
-            let [b, g, r] = sample_pixel_bgr(src, cell, stride)?;
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "bilerp output is in 0..=255"
-            )]
-            {
-                *out_px = [b as u8, g as u8, r as u8, 255];
-            }
-        }
-        return Ok(());
+        return gather_raw(src, cells, pixels, stride);
     }
-
     let safe_sat = if cfg.sat_factor.is_finite() {
         cfg.sat_factor
     } else {
@@ -711,7 +705,7 @@ fn gather_range(
         0.0
     };
     let one_minus_sat = 1.0f32 - safe_sat;
-    for (cell, out_px) in map_cells.iter().zip(dst_pixels.iter_mut()) {
+    for (cell, out_px) in cells.iter().zip(pixels.iter_mut()) {
         let bgr = sample_pixel_bgr(src, cell, stride)?;
         #[allow(
             clippy::cast_precision_loss,
@@ -721,6 +715,24 @@ fn gather_range(
             * one_minus_sat
             + safe_bright;
         *out_px = pack_adjusted_bgra(bgr, safe_sat, lum);
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "bilerp output is in 0..=255"
+)]
+fn gather_raw(
+    src: &[u8],
+    cells: &[[i32; 6]],
+    pixels: &mut [[u8; 4]],
+    stride: usize,
+) -> Result<(), VnCoreError> {
+    for (cell, out_px) in cells.iter().zip(pixels.iter_mut()) {
+        let [b, g, r] = sample_pixel_bgr(src, cell, stride)?;
+        *out_px = [b as u8, g as u8, r as u8, 255];
     }
     Ok(())
 }

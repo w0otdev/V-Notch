@@ -360,40 +360,20 @@ fn verify_rim_and_fresnel_case(doc: &Value) -> TestResult {
             jf64(rim, "fresnel")?,
             jf64(rim, "chroma")?,
         );
-        assert_near(
-            actual.active_fresnel,
-            jf64(rim, "activeFresnel")?,
-            1e-12,
-            "activeFresnel",
-        );
-        assert_near(actual.rim, jf64(rim, "rim")?, 1e-12, "rim");
-        assert_near(actual.depth_rim, jf64(rim, "depthRim")?, 1e-12, "depthRim");
-        assert_near(
-            actual.fresnel_bloom,
-            jf64(rim, "fresnelBloom")?,
-            1e-12,
-            "fresnelBloom",
-        );
-        assert_near(
-            actual.fresnel,
-            jf64(rim, "fresnelOut")?,
-            1e-12,
-            "fresnelOut",
-        );
-        assert_near(
-            actual.inner_fresnel,
-            jf64(rim, "innerFresnel")?,
-            1e-12,
-            "innerFresnel",
-        );
-        assert_near(
-            actual.specular,
-            jf64(rim, "specularOut")?,
-            1e-12,
-            "specularOut",
-        );
-        assert_near(actual.cool_rim, jf64(rim, "coolRim")?, 1e-12, "coolRim");
-        assert_near(actual.warm_rim, jf64(rim, "warmRim")?, 1e-12, "warmRim");
+        let pairs = [
+            (actual.active_fresnel, "activeFresnel"),
+            (actual.rim, "rim"),
+            (actual.depth_rim, "depthRim"),
+            (actual.fresnel_bloom, "fresnelBloom"),
+            (actual.fresnel, "fresnelOut"),
+            (actual.inner_fresnel, "innerFresnel"),
+            (actual.specular, "specularOut"),
+            (actual.cool_rim, "coolRim"),
+            (actual.warm_rim, "warmRim"),
+        ];
+        for (val, key) in pairs {
+            assert_near(val, jf64(rim, key)?, 1e-12, key);
+        }
     }
     for fres in jarr(doc, "dynamicFresnel")? {
         verify_dynamic_fresnel_case(fres)?;
@@ -416,14 +396,35 @@ fn verify_dynamic_fresnel_case(fres: &Value) -> TestResult {
         cur_contrast: jf64(inp, "ccon")?,
         cur_tint_rgb: [ju8(inp, "ctr")?, ju8(inp, "ctg")?, ju8(inp, "ctb")?],
     });
-    assert_near(step.fresnel_x, jf64(fres, "fresnelX")?, 1e-12, "fresnelX");
-    assert_near(step.fresnel_y, jf64(fres, "fresnelY")?, 1e-12, "fresnelY");
-    assert_near(
-        step.fresnel_contrast,
-        jf64(fres, "fresnelContrast")?,
-        1e-12,
-        "fresnelContrast",
-    );
+    assert_fresnel_scalars(&step, fres)?;
+    assert_fresnel_colors(&step, fres)
+}
+
+fn assert_fresnel_scalars(
+    step: &vnotch_core::glass::DynamicFresnelStep,
+    fres: &Value,
+) -> TestResult {
+    for (val, key) in [
+        (step.fresnel_x, "fresnelX"),
+        (step.fresnel_y, "fresnelY"),
+        (step.fresnel_contrast, "fresnelContrast"),
+        (step.origin_x, "originX"),
+        (step.origin_y, "originY"),
+        (step.radius_x, "radiusX"),
+        (step.radius_y, "radiusY"),
+        (step.bloom_opacity, "bloomOpacity"),
+        (step.fresnel_opacity, "fresnelOpacity"),
+        (step.inner_fresnel_opacity, "innerFresnelOpacity"),
+    ] {
+        assert_near(val, jf64(fres, key)?, 1e-12, key);
+    }
+    Ok(())
+}
+
+fn assert_fresnel_colors(
+    step: &vnotch_core::glass::DynamicFresnelStep,
+    fres: &Value,
+) -> TestResult {
     assert_eq!(
         step.tint_rgb,
         [
@@ -445,28 +446,6 @@ fn verify_dynamic_fresnel_case(fres: &Value) -> TestResult {
         [ju8(fres, "midR")?, ju8(fres, "midG")?, ju8(fres, "midB")?]
     );
     assert_eq!(step.inner_shadow_a, ju8(fres, "innerShadowA")?);
-    assert_near(step.origin_x, jf64(fres, "originX")?, 1e-12, "originX");
-    assert_near(step.origin_y, jf64(fres, "originY")?, 1e-12, "originY");
-    assert_near(step.radius_x, jf64(fres, "radiusX")?, 1e-12, "radiusX");
-    assert_near(step.radius_y, jf64(fres, "radiusY")?, 1e-12, "radiusY");
-    assert_near(
-        step.bloom_opacity,
-        jf64(fres, "bloomOpacity")?,
-        1e-12,
-        "bloomOpacity",
-    );
-    assert_near(
-        step.fresnel_opacity,
-        jf64(fres, "fresnelOpacity")?,
-        1e-12,
-        "fresnelOpacity",
-    );
-    assert_near(
-        step.inner_fresnel_opacity,
-        jf64(fres, "innerFresnelOpacity")?,
-        1e-12,
-        "innerFresnelOpacity",
-    );
     Ok(())
 }
 
@@ -601,6 +580,24 @@ fn seed_interaction_state(target_x: f64, target_y: f64) -> GlassInteractionState
     }
 }
 
+fn verify_interaction_dt_clamping(clamp: &Value) -> TestResult {
+    let mut dt_state = seed_interaction_state(0.8, 0.3);
+    let neg_ok = dt_state.advance(-0.5);
+    assert_eq!(u8::from(neg_ok), ju8(&clamp["afterNegativeDt"], "settled")?);
+    assert_near(
+        dt_state.x,
+        jf64(&clamp["afterNegativeDt"], "x")?,
+        1e-12,
+        "neg x",
+    );
+    let _ = dt_state.advance(5.0);
+    let huge = &clamp["afterHugeDt"];
+    assert_near(dt_state.x, jf64(huge, "x")?, 1e-12, "huge x");
+    assert_near(dt_state.y, jf64(huge, "y")?, 1e-12, "huge y");
+    assert_near(dt_state.active, jf64(huge, "active")?, 1e-12, "huge active");
+    Ok(())
+}
+
 #[test]
 fn golden_interaction_state_cases() -> TestResult {
     let raw = include_str!("../../../../Tests/golden/m12-glass-gpu/interaction-state-cases.json");
@@ -616,36 +613,5 @@ fn golden_interaction_state_cases() -> TestResult {
         let _ = state.advance(1.0 / 144.0);
         assert_interaction_step(&state, ps)?;
     }
-    let mut dt_state = seed_interaction_state(0.8, 0.3);
-    let clamp = &doc["dtClamping"];
-    assert_eq!(
-        u8::from(dt_state.advance(-0.5)),
-        ju8(&clamp["afterNegativeDt"], "settled")?
-    );
-    assert_near(
-        dt_state.x,
-        jf64(&clamp["afterNegativeDt"], "x")?,
-        1e-12,
-        "neg x",
-    );
-    let _ = dt_state.advance(5.0);
-    assert_near(
-        dt_state.x,
-        jf64(&clamp["afterHugeDt"], "x")?,
-        1e-12,
-        "huge x",
-    );
-    assert_near(
-        dt_state.y,
-        jf64(&clamp["afterHugeDt"], "y")?,
-        1e-12,
-        "huge y",
-    );
-    assert_near(
-        dt_state.active,
-        jf64(&clamp["afterHugeDt"], "active")?,
-        1e-12,
-        "huge active",
-    );
-    Ok(())
+    verify_interaction_dt_clamping(&doc["dtClamping"])
 }

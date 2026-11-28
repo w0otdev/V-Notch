@@ -67,13 +67,8 @@ pub fn gaussian_box_radii(
     let safe_sigma = sigma.min(10_000.0);
     let count_f = f64::from(count_i32);
     let ideal_width = ((12.0 * safe_sigma * safe_sigma / count_f) + 1.0).sqrt();
-    let mut lower_width = ideal_width.floor() as i32;
-    if (lower_width & 1) == 0 {
-        lower_width -= 1;
-    }
-    lower_width = lower_width.max(1);
-    let upper_width = lower_width + 2;
-
+    let lower_width =
+        ((ideal_width.floor() as i32) - (((ideal_width.floor() as i32) & 1) ^ 1)).max(1);
     let lw_f = f64::from(lower_width);
     let numerator = 12.0 * safe_sigma * safe_sigma
         - count_f * lw_f * lw_f
@@ -81,15 +76,9 @@ pub fn gaussian_box_radii(
         - 3.0 * count_f;
     let lower_count_raw = (numerator / (-4.0 * lw_f - 4.0)).round_ties_even() as i32;
     let lower_count = usize::try_from(lower_count_raw.clamp(0, count_i32)).unwrap_or(0);
-
-    for (i, slot) in out_radii[..count].iter_mut().enumerate() {
-        let width = if i < lower_count {
-            lower_width
-        } else {
-            upper_width
-        };
-        *slot = (width - 1) / 2;
-    }
+    let (r_low, r_high) = ((lower_width - 1) / 2, (lower_width + 1) / 2);
+    out_radii[..lower_count].fill(r_low);
+    out_radii[lower_count..count].fill(r_high);
     Ok(count)
 }
 

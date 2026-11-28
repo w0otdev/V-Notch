@@ -280,6 +280,54 @@ fn copy_crop_row(src_row: &[u8], dst_row: &mut [u8], offset_x: i64, bounds: (i32
     }
 }
 
+fn push_non_empty_rect(
+    next: &mut Vec<CaptureRect>,
+    overflow: &mut bool,
+    r: CaptureRect,
+    max_rects: usize,
+) {
+    if !r.is_non_empty() || *overflow {
+        return;
+    }
+    if next.len() >= max_rects {
+        *overflow = true;
+        return;
+    }
+    next.push(r);
+}
+
+fn split_rect_around_hit(
+    next: &mut Vec<CaptureRect>,
+    overflow: &mut bool,
+    rects: (CaptureRect, CaptureRect),
+    max_rects: usize,
+) {
+    let (r, hit) = rects;
+    let top = CaptureRect {
+        bottom: hit.top,
+        ..r
+    };
+    let bot = CaptureRect {
+        top: hit.bottom,
+        ..r
+    };
+    let left = CaptureRect {
+        top: hit.top,
+        right: hit.left,
+        bottom: hit.bottom,
+        ..r
+    };
+    let right = CaptureRect {
+        left: hit.right,
+        top: hit.top,
+        bottom: hit.bottom,
+        ..r
+    };
+    for piece in [top, bot, left, right] {
+        push_non_empty_rect(next, overflow, piece, max_rects);
+    }
+}
+
 /// Subtracts an opaque `frame` rectangle from an uncovered rectangle list (`BackdropLayers::CoverOpaqueLayer`).
 pub fn cover_opaque_layer(
     uncovered: &mut Vec<CaptureRect>,
@@ -291,45 +339,12 @@ pub fn cover_opaque_layer(
         return;
     }
     let mut next = Vec::with_capacity(uncovered.len().min(max_rects));
-    let mut push_non_empty = |r: CaptureRect| {
-        if !r.is_non_empty() {
-            return;
+    for &r in uncovered.iter() {
+        if let Some(hit) = r.intersect(frame) {
+            split_rect_around_hit(&mut next, overflow, (r, hit), max_rects);
+        } else {
+            push_non_empty_rect(&mut next, overflow, r, max_rects);
         }
-        if next.len() >= max_rects {
-            *overflow = true;
-            return;
-        }
-        next.push(r);
-    };
-    for &rect in uncovered.iter() {
-        let Some(hit) = rect.intersect(frame) else {
-            push_non_empty(rect);
-            continue;
-        };
-        push_non_empty(CaptureRect {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: hit.top,
-        });
-        push_non_empty(CaptureRect {
-            left: rect.left,
-            top: hit.bottom,
-            right: rect.right,
-            bottom: rect.bottom,
-        });
-        push_non_empty(CaptureRect {
-            left: rect.left,
-            top: hit.top,
-            right: hit.left,
-            bottom: hit.bottom,
-        });
-        push_non_empty(CaptureRect {
-            left: hit.right,
-            top: hit.top,
-            right: rect.right,
-            bottom: hit.bottom,
-        });
     }
     if !*overflow {
         *uncovered = next;
@@ -350,35 +365,22 @@ pub struct HitPixelSummary {
 /// Inspects `hw x hh` BGRA8 pixels in `wpx` (`stride_px` pixels per row) for alpha coverage.
 #[must_use]
 pub fn inspect_layer_hit(wpx: &[u32], stride_px: usize, hw: usize, hh: usize) -> HitPixelSummary {
-    let mut any_pixel = false;
-    let mut all_opaque = true;
-    let mut saw_alpha = false;
-    let mut saw_zero_alpha = false;
-
+    let (mut any_pixel, mut all_opaque, mut saw_alpha, mut saw_zero_alpha) =
+        (false, true, false, false);
     for row in 0..hh {
         for &px in &wpx[row * stride_px..row * stride_px + hw] {
             let alpha = px >> 24;
-            if px == 0 || alpha == 0 {
-                saw_zero_alpha = true;
-                all_opaque &= px != 0;
-                any_pixel |= px != 0;
-                if saw_alpha {
-                    return HitPixelSummary {
-                        any_pixel,
-                        needs_blend: true,
-                        all_opaque: false,
-                    };
-                }
-            } else {
-                any_pixel = true;
-                saw_alpha = true;
-                if alpha < 255 || saw_zero_alpha {
-                    return HitPixelSummary {
-                        any_pixel,
-                        needs_blend: true,
-                        all_opaque: false,
-                    };
-                }
+            let zero_alpha = px == 0 || alpha == 0;
+            saw_zero_alpha |= zero_alpha;
+            saw_alpha |= !zero_alpha;
+            any_pixel |= px != 0;
+            all_opaque &= px != 0 && alpha == 255;
+            if (zero_alpha && saw_alpha) || (!zero_alpha && (alpha < 255 || saw_zero_alpha)) {
+                return HitPixelSummary {
+                    any_pixel,
+                    needs_blend: true,
+                    all_opaque: false,
+                };
             }
         }
     }

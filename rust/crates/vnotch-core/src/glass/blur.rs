@@ -353,75 +353,39 @@ mod tests {
     fn blur_validates_bounds_and_empty_stripes() {
         let px = [10u8; 16];
         let mut out = [0u8; 16];
-        assert!(
-            box_blur_horizontal(
-                &px,
-                &mut out,
-                HorizontalBlurRegion {
-                    w: 2,
-                    radius: 1,
-                    y0: 1,
-                    y1: 1
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            box_blur_vertical(
-                &px,
-                &mut out,
-                VerticalBlurRegion {
-                    w: 2,
-                    h: 2,
-                    radius: 1,
-                    x0: 1,
-                    x1: 1
-                }
-            )
-            .is_ok()
-        );
-        for region in [
-            HorizontalBlurRegion {
-                w: 0,
-                radius: 1,
-                y0: 0,
-                y1: 2,
-            },
-            HorizontalBlurRegion {
-                w: 2,
-                radius: -1,
-                y0: 0,
-                y1: 2,
-            },
-            HorizontalBlurRegion {
-                w: 2,
-                radius: MAX_RADIUS + 1,
-                y0: 0,
-                y1: 2,
-            },
-            HorizontalBlurRegion {
-                w: 2,
-                radius: 1,
-                y0: 2,
-                y1: 1,
-            },
-        ] {
+        let h_empty = HorizontalBlurRegion {
+            w: 2,
+            radius: 1,
+            y0: 1,
+            y1: 1,
+        };
+        let v_empty = VerticalBlurRegion {
+            w: 2,
+            h: 2,
+            radius: 1,
+            x0: 1,
+            x1: 1,
+        };
+        assert!(box_blur_horizontal(&px, &mut out, h_empty).is_ok());
+        assert!(box_blur_vertical(&px, &mut out, v_empty).is_ok());
+        let bad_h = [
+            (0, 1, 0, 2),
+            (2, -1, 0, 2),
+            (2, MAX_RADIUS + 1, 0, 2),
+            (2, 1, 2, 1),
+        ];
+        for (w, radius, y0, y1) in bad_h {
+            let region = HorizontalBlurRegion { w, radius, y0, y1 };
             assert!(box_blur_horizontal(&px, &mut out, region).is_err());
         }
-        assert!(
-            box_blur_vertical(
-                &px,
-                &mut out,
-                VerticalBlurRegion {
-                    w: 2,
-                    h: 2,
-                    radius: 1,
-                    x0: 0,
-                    x1: 3
-                }
-            )
-            .is_err()
-        );
+        let bad_v = VerticalBlurRegion {
+            w: 2,
+            h: 2,
+            radius: 1,
+            x0: 0,
+            x1: 3,
+        };
+        assert!(box_blur_vertical(&px, &mut out, bad_v).is_err());
     }
 
     proptest! {
