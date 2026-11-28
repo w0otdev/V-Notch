@@ -34,5 +34,9 @@ harness = false
 name = "m04_platform_shell"
 harness = false
 
+[[bench]]
+name = "m09_spotlight"
+harness = false
+
 [lints]
 workspace = true

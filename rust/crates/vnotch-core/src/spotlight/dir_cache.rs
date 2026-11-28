@@ -305,15 +305,13 @@ fn scan_single_cached_entry(
     };
     if final_match {
         let kind = classify_local_entry_kind(is_folder, &entry.name);
-        push_ranked_local_match(
-            accum.matches,
-            LocalMatchInfo {
-                full_path: &full_path,
-                name: &entry.name,
-                query: ctx.query,
-                kind,
-            },
-        );
+        let info = LocalMatchInfo {
+            full_path: &full_path,
+            name: &entry.name,
+            query: ctx.query,
+            kind,
+        };
+        push_ranked_local_match(accum.matches, info);
     }
 }
 

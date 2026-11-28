@@ -538,24 +538,25 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         self.save_core(chat)
     }
 
-    fn save_core(&mut self, chat: &SpotlightSavedChat) -> Result<(), VnCoreError> {
+    fn validate_save_preconditions(&self, chat: &SpotlightSavedChat) -> Result<(), VnCoreError> {
         validate_guid_n(&chat.id)?;
-        if self
+        let unrecovered = self
             .recovery_issues
             .get(&chat.id)
-            .is_some_and(|issue| !issue.recovered_from_backup)
-        {
-            return Err(VnCoreError::Failure(
-                "Cannot overwrite a damaged conversation.".to_owned(),
-            ));
+            .is_some_and(|issue| !issue.recovered_from_backup);
+        if unrecovered {
+            return Err(VnCoreError::Failure("Cannot overwrite a damaged conversation.".to_owned()));
         }
-        let previous = self.chats.get(&chat.id).cloned();
-        let prev_count = previous.as_ref().map_or(0, |m| m.summary.message_count);
+        let prev_count = self.chats.get(&chat.id).map_or(0, |m| m.summary.message_count);
         if chat.message_offset > prev_count {
-            return Err(VnCoreError::InvalidArg(
-                "chat tail does not follow stored conversation",
-            ));
+            return Err(VnCoreError::InvalidArg("chat tail does not follow stored conversation"));
         }
+        Ok(())
+    }
+
+    fn save_core(&mut self, chat: &SpotlightSavedChat) -> Result<(), VnCoreError> {
+        self.validate_save_preconditions(chat)?;
+        let previous = self.chats.get(&chat.id).cloned();
         self.invalidate_catalog()?;
         let dir = self.root.join(&chat.id);
         fs::create_dir_all(&dir)
@@ -564,8 +565,8 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         let (mut chunks, tail) = self.build_tail_messages(chat, previous.as_ref())?;
         let prev_chunks = previous.as_ref().map(|p| p.chunks.as_slice());
         for slice in tail.chunks(CHAT_CHUNK_SIZE) {
-            let chunk = self.persist_tail_chunk(&dir, prev_chunks, chunks.len(), slice)?;
-            chunks.push(chunk);
+            let old = prev_chunks.and_then(|c| c.get(chunks.len()));
+            chunks.push(self.persist_tail_chunk(&dir, old, slice)?);
         }
         let manifest = build_saved_manifest(chat, previous.as_ref(), chunks.clone());
         let manifest_json = Zeroizing::new(
@@ -603,8 +604,7 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
     fn persist_tail_chunk(
         &mut self,
         dir: &Path,
-        prev_chunks: Option<&[ChunkMeta]>,
-        chunk_idx: usize,
+        prev_chunk: Option<&ChunkMeta>,
         slice: &[SpotlightAiMessage],
     ) -> Result<ChunkMeta, VnCoreError> {
         let json_bytes = Zeroizing::new(
@@ -612,7 +612,7 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
                 .map_err(|e| VnCoreError::Failure(format!("chunk serialize failed: {e}")))?,
         );
         let hash = sha256_upper_hex(&json_bytes);
-        if let Some(old) = prev_chunks.and_then(|c| c.get(chunk_idx))
+        if let Some(old) = prev_chunk
             && old.hash == hash
         {
             return Ok(old.clone());
