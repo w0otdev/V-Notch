@@ -10,6 +10,10 @@ authors.workspace = true
 [dependencies]
 vnotch-core = { path = "../vnotch-core" }
 vnotch-ffi = { path = "../vnotch-ffi", default-features = false }
+serde_json.workspace = true
+
+[build-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true
