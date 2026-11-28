@@ -22,6 +22,9 @@ sha2.workspace = true
 zeroize.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+whatlang.workspace = true
+zip.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

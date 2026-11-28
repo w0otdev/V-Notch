@@ -23,6 +23,12 @@ pub fn is_combining_mark(ch: char) -> bool {
     in_ranges(ch, &MN_RANGES) || in_ranges(ch, &MCME_RANGES)
 }
 
+/// Returns `true` if `ch` is a Unicode non-spacing mark (`Mn`) in the BMP table.
+#[must_use]
+pub(crate) fn is_non_spacing_mark(ch: char) -> bool {
+    in_ranges(ch, &MN_RANGES)
+}
+
 /// Returns `true` if `ch` is a letter or digit in the BMP table (or non-BMP alphanumeric).
 #[must_use]
 pub fn is_letter_or_digit(ch: char) -> bool {

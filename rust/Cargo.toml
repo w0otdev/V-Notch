@@ -91,6 +91,9 @@ sha2 = "0.11"
 zeroize = { version = "1.9", features = ["derive"] }
 criterion = "0.7"
 proptest = "1.12"
+whatlang = "0.18"
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 opt-level = 3
