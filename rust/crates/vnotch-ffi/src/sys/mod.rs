@@ -6,3 +6,5 @@ pub mod fs;
 pub mod m03;
 #[cfg(feature = "ffi-exports")]
 pub mod m04;
+#[cfg(feature = "ffi-exports")]
+pub mod m11;
