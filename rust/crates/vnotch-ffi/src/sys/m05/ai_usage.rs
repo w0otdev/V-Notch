@@ -1,5 +1,6 @@
-//! Tokio `codex app-server` + Win32 Job Object host, Claude bridge JSONC/files, and quota alert/preview IPC.
+//! Tokio `codex app-server --listen stdio://` + Win32 Job Object host, Claude bridge JSONC/files, and quota preview IPC.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
@@ -8,16 +9,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::task::AbortHandle;
 use vnotch_core::VnCoreError;
 use vnotch_core::ai_usage::{
     AiAccountUsage, AiQuotaAlert, AiQuotaNotificationsTracker, AiUsagePollPolicy, AiUsageState,
     CLAUDE_STATUSLINE_PS1, ClaudeBridgeSetup, ClaudeBridgeSetupStatus, CodexRpcLineAction,
     build_claude_bridge_command_utf8, inspect_claude_settings_json, inspect_codex_rpc_line,
-    parse_codex_account_identity, parse_codex_usage, patch_claude_settings_install,
-    patch_claude_settings_remove, strip_jsonc_comments_and_trailing_commas,
+    parse_claude_sample_json, parse_codex_account_identity, parse_codex_usage,
+    patch_claude_settings_install, patch_claude_settings_remove,
+    strip_jsonc_comments_and_trailing_commas,
 };
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows_sys::Win32::System::JobObjects::{
@@ -26,17 +28,24 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, IsWindow, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    HWND_BROADCAST, IsWindow, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SendMessageTimeoutW,
 };
 
 use super::{
-    ActorCancel, OwnedWinHandle, atomic_write_checked, has_reparse_point, shared_runtime,
-    to_wide_null,
+    ActorCancel, M05Event, OwnedWinHandle, acquire_m05_session_queue, atomic_write_checked,
+    has_reparse_point, shared_runtime, to_wide_null,
 };
+use crate::events::EventQueue;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CODEX_OVERALL_TIMEOUT: Duration = Duration::from_secs(10);
-const CODEX_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+const CODEX_OVERALL_TIMEOUT: Duration = Duration::from_secs(25);
+const CODEX_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+const CODEX_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const AI_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_CLAUDE_SAMPLE_BYTES: usize = 8 * 1024;
+const MAX_CODEX_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_CODEX_LINE_BYTES: usize = 256 * 1024;
 const PREVIEW_WINDOW_MSG: &str = "VNotch.AiQuotaPreview";
 
 static REGISTERED_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -145,27 +154,108 @@ pub fn send_ai_quota_preview(provider: i32, threshold_percent: i32) -> bool {
     let mut result = 0usize;
     let wparam: WPARAM = usize::try_from(provider.max(0)).unwrap_or(0);
     let lparam: LPARAM = isize::try_from(threshold_percent).unwrap_or(0);
-    // SAFETY: `SendMessageTimeoutW` uses `SMTO_ABORTIFHUNG` with `250 ms` timeout so hung windows cannot deadlock callers.
+    // SAFETY: `SendMessageTimeoutW` uses `SMTO_ABORTIFHUNG | SMTO_BLOCK` with `1000 ms` timeout.
     unsafe {
         SendMessageTimeoutW(
             target,
             msg_id,
             wparam,
             lparam,
-            SMTO_ABORTIFHUNG,
-            250,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            1_000,
             &raw mut result,
         ) != 0
     }
 }
 
-/// Host behind `AiUsageMonitorHandle`.
-pub struct AiUsageMonitorHost {
+#[derive(Default)]
+struct CodexCadenceState {
+    policy: AiUsagePollPolicy,
+    next_poll_sec: i64,
+    cached: Option<AiAccountUsage>,
+}
+
+struct CodexPollCtx<'a> {
+    exe_override: Option<&'a str>,
+    force_codex: bool,
+    now_sec: i64,
+}
+
+struct AiUsageInner {
     settings: Mutex<AiUsageMonitorSettings>,
-    codex_policy: Mutex<AiUsagePollPolicy>,
+    codex_state: Mutex<CodexCadenceState>,
     claude_policy: Mutex<AiUsagePollPolicy>,
     tracker: Mutex<AiQuotaNotificationsTracker>,
     snapshot: Mutex<AiUsageCombinedSnapshot>,
+    events: Arc<EventQueue<M05Event>>,
+}
+
+impl AiUsageInner {
+    fn refresh(&self, force_codex: bool, cancel: &Arc<ActorCancel>) -> AiUsageCombinedSnapshot {
+        let cfg = self.settings.lock().clone();
+        let now_sec = unix_now_sec();
+        let codex = cfg.enable_codex.then(|| {
+            let ctx = CodexPollCtx {
+                exe_override: cfg.codex_exe_override.as_deref(),
+                force_codex,
+                now_sec,
+            };
+            self.poll_codex(&ctx, cancel)
+        });
+        let claude = cfg.enable_claude.then(|| {
+            let usage = read_claude_bridge_sample(now_sec);
+            let _ = self.claude_policy.lock().after_minutes(usage.state);
+            usage
+        });
+        let alerts = self.collect_alerts(codex.as_ref(), claude.as_ref(), now_sec);
+        let combined = AiUsageCombinedSnapshot {
+            codex,
+            claude,
+            alerts,
+        };
+        *self.snapshot.lock() = combined.clone();
+        let _ = self.events.push(M05Event::AiUsageUpdated(combined.clone()));
+        combined
+    }
+
+    fn collect_alerts(
+        &self,
+        codex: Option<&AiAccountUsage>,
+        claude: Option<&AiAccountUsage>,
+        now_sec: i64,
+    ) -> Vec<vnotch_core::ai_usage::AiQuotaAlert> {
+        let mut alerts = Vec::new();
+        let mut tracker = self.tracker.lock();
+        if let Some(c) = codex {
+            tracker.evaluate_usage(c, now_sec, &mut alerts);
+        }
+        if let Some(cl) = claude {
+            tracker.evaluate_usage(cl, now_sec, &mut alerts);
+        }
+        alerts
+    }
+
+    fn poll_codex(&self, ctx: &CodexPollCtx<'_>, cancel: &Arc<ActorCancel>) -> AiAccountUsage {
+        if !ctx.force_codex {
+            let guard = self.codex_state.lock();
+            if let Some(ref cached) = guard.cached
+                && ctx.now_sec < guard.next_poll_sec
+            {
+                return cached.clone();
+            }
+        }
+        let usage = fetch_codex_usage(ctx.exe_override, ctx.now_sec, cancel);
+        let mut guard = self.codex_state.lock();
+        let mins = i64::from(guard.policy.after_minutes(usage.state));
+        guard.next_poll_sec = ctx.now_sec.saturating_add(mins.saturating_mul(60));
+        guard.cached = Some(usage.clone());
+        usage
+    }
+}
+
+/// Host behind `AiUsageMonitorHandle`.
+pub struct AiUsageMonitorHost {
+    inner: Arc<AiUsageInner>,
     cancel: Arc<ActorCancel>,
     worker_abort: Mutex<Option<AbortHandle>>,
 }
@@ -186,28 +276,45 @@ impl Drop for AiUsageMonitorHost {
 }
 
 impl AiUsageMonitorHost {
-    /// Creates an idle AI usage monitor host.
+    /// Creates an idle AI usage monitor host without a shared session.
     #[must_use]
     pub fn new() -> Self {
+        Self::for_session(0)
+    }
+
+    /// Creates an idle AI usage monitor host bound to `session`'s event queue.
+    #[must_use]
+    pub fn for_session(session: i64) -> Self {
         Self {
-            settings: Mutex::new(AiUsageMonitorSettings::default()),
-            codex_policy: Mutex::new(AiUsagePollPolicy::default()),
-            claude_policy: Mutex::new(AiUsagePollPolicy::default()),
-            tracker: Mutex::new(AiQuotaNotificationsTracker::default()),
-            snapshot: Mutex::new(AiUsageCombinedSnapshot::default()),
+            inner: Arc::new(AiUsageInner {
+                settings: Mutex::new(AiUsageMonitorSettings::default()),
+                codex_state: Mutex::new(CodexCadenceState::default()),
+                claude_policy: Mutex::new(AiUsagePollPolicy::default()),
+                tracker: Mutex::new(AiQuotaNotificationsTracker::default()),
+                snapshot: Mutex::new(AiUsageCombinedSnapshot::default()),
+                events: acquire_m05_session_queue(session),
+            }),
             cancel: Arc::new(ActorCancel::new()),
             worker_abort: Mutex::new(None),
         }
     }
 
-    /// Updates monitor settings and resets failure backoff counters.
-    pub fn apply_settings(&self, next: AiUsageMonitorSettings) {
-        *self.settings.lock() = next;
-        self.codex_policy.lock().reset();
-        self.claude_policy.lock().reset();
+    /// Returns the shared session event queue.
+    #[must_use]
+    pub fn events(&self) -> &Arc<EventQueue<M05Event>> {
+        &self.inner.events
     }
 
-    /// Schedules a cancel-safe background poll timer loop.
+    /// Updates monitor settings and resets failure backoff/cadence counters.
+    pub fn apply_settings(&self, next: AiUsageMonitorSettings) {
+        *self.inner.settings.lock() = next;
+        let mut codex = self.inner.codex_state.lock();
+        codex.policy.reset();
+        codex.next_poll_sec = 0;
+        self.inner.claude_policy.lock().reset();
+    }
+
+    /// Schedules a cancel-safe `30 s` background poll loop emitting [`M05Event::AiUsageUpdated`].
     pub fn try_schedule_restart(&self) {
         let mut guard = self.worker_abort.lock();
         if guard.is_some() || self.cancel.is_cancelled() {
@@ -217,11 +324,23 @@ impl AiUsageMonitorHost {
             return;
         };
         let cancel = Arc::clone(&self.cancel);
+        let inner = Arc::clone(&self.inner);
         let handle = rt.spawn(async move {
             let notifier = cancel.notifier();
-            tokio::select! {
-                () = notifier.notified() => {}
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            let mut interval = tokio::time::interval(AI_POLL_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = notifier.notified() => break,
+                    _ = interval.tick() => {
+                        let inner_c = Arc::clone(&inner);
+                        let cancel_c = Arc::clone(&cancel);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = inner_c.refresh(false, &cancel_c);
+                        })
+                        .await;
+                    }
+                }
             }
         });
         *guard = Some(handle.abort_handle());
@@ -230,48 +349,16 @@ impl AiUsageMonitorHost {
     /// Returns the latest combined AI usage snapshot.
     #[must_use]
     pub fn snapshot(&self) -> AiUsageCombinedSnapshot {
-        self.snapshot.lock().clone()
+        self.inner.snapshot.lock().clone()
     }
 
-    /// Refreshes enabled AI usage providers (`Codex` and/or `Claude`).
+    /// Refreshes enabled AI usage providers (`Codex` and/or `Claude`), honoring `force_codex`.
     ///
     /// # Errors
     /// Returns [`VnCoreError::Failure`] if runtime initialization fails.
-    pub fn refresh(&self) -> Result<AiUsageCombinedSnapshot, VnCoreError> {
-        let cfg = self.settings.lock().clone();
-        let now_sec = unix_now_sec();
-        let codex = if cfg.enable_codex {
-            let usage = fetch_codex_usage(cfg.codex_exe_override.as_deref(), now_sec, &self.cancel);
-            let _ = self.codex_policy.lock().after_minutes(usage.state);
-            Some(usage)
-        } else {
-            None
-        };
-        let claude = if cfg.enable_claude {
-            let usage = read_claude_bridge_sample(now_sec);
-            let _ = self.claude_policy.lock().after_minutes(usage.state);
-            Some(usage)
-        } else {
-            None
-        };
-
-        let mut alerts = Vec::new();
-        {
-            let mut tracker = self.tracker.lock();
-            if let Some(ref c) = codex {
-                tracker.evaluate_usage(c, now_sec, &mut alerts);
-            }
-            if let Some(ref cl) = claude {
-                tracker.evaluate_usage(cl, now_sec, &mut alerts);
-            }
-        }
-        let combined = AiUsageCombinedSnapshot {
-            codex,
-            claude,
-            alerts,
-        };
-        *self.snapshot.lock() = combined.clone();
-        Ok(combined)
+    pub fn refresh(&self, force_codex: bool) -> Result<AiUsageCombinedSnapshot, VnCoreError> {
+        let _ = shared_runtime()?;
+        Ok(self.inner.refresh(force_codex, &self.cancel))
     }
 
     /// Performs a Claude bridge operation (`0 = inspect`, `1 = install`, `2 = uninstall`, `3 = read_sample`).
@@ -387,7 +474,7 @@ pub fn uninstall_claude_bridge() -> Result<(), VnCoreError> {
     Ok(())
 }
 
-/// Reads and parses `%LOCALAPPDATA%\V-Notch\ai-usage\claude.json`.
+/// Reads and parses `%LOCALAPPDATA%\V-Notch\ai-usage\claude.json` with a strict `8 KiB` cap and `observed_at` freshness check.
 #[must_use]
 pub fn read_claude_bridge_sample(now_unix_sec: i64) -> AiAccountUsage {
     let Some(path) = claude_bridge_sample_path() else {
@@ -396,13 +483,20 @@ pub fn read_claude_bridge_sample(now_unix_sec: i64) -> AiAccountUsage {
     if !path.is_file() || has_reparse_point(&path) {
         return unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec);
     }
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec);
     };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let mut bytes = Vec::with_capacity(MAX_CLAUDE_SAMPLE_BYTES);
+    if file
+        .take(u64::try_from(MAX_CLAUDE_SAMPLE_BYTES + 1).unwrap_or(8193))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_CLAUDE_SAMPLE_BYTES
+    {
         return unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec);
-    };
-    vnotch_core::ai_usage::parse_claude_usage(&val, now_unix_sec)
+    }
+    parse_claude_sample_json(&bytes, now_unix_sec)
+        .unwrap_or_else(|_| unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec))
 }
 
 fn unavailable_usage(provider: &str, state: AiUsageState, now_sec: i64) -> AiAccountUsage {
@@ -440,14 +534,20 @@ fn fetch_codex_usage(
     })
 }
 
-fn spawn_codex_child(
-    exe: &str,
-) -> Option<(Child, Option<KillOnCloseJob>, ChildStdin, ChildStdout)> {
+struct CodexPipes {
+    child: Child,
+    job: Option<KillOnCloseJob>,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+}
+
+fn spawn_codex_child(exe: &str) -> Option<CodexPipes> {
     let mut cmd = Command::new(exe);
-    cmd.arg("app-server")
+    cmd.args(["app-server", "--listen", "stdio://"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd.spawn().ok()?;
@@ -457,12 +557,20 @@ fn spawn_codex_child(
     }
     let stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
-    Some((child, job, stdin, stdout))
+    let stderr = child.stderr.take()?;
+    Some(CodexPipes {
+        child,
+        job,
+        stdin,
+        stdout,
+        stderr,
+    })
 }
 
-async fn exchange_codex_rpc(
+async fn exchange_codex_rpc<R: AsyncBufRead + Unpin>(
     stdin: &mut ChildStdin,
-    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    reader: &mut R,
+    total_read: &mut usize,
     now_unix_sec: i64,
 ) -> Option<AiAccountUsage> {
     const INIT: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"V-Notch\",\"version\":\"2.4.2\"}}}\n";
@@ -473,16 +581,16 @@ async fn exchange_codex_rpc(
         b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/rateLimits/read\",\"params\":{}}\n";
 
     stdin.write_all(INIT).await.ok()?;
-    let _ = wait_rpc_id(stdin, lines, 1).await?;
+    let _ = wait_rpc_id(stdin, reader, 1, total_read).await?;
     stdin.write_all(INITED).await.ok()?;
     stdin.write_all(ACCT).await.ok()?;
-    let acct_val = wait_rpc_id(stdin, lines, 2).await?;
+    let acct_val = wait_rpc_id(stdin, reader, 2, total_read).await?;
     let (acct_state, plan, label) = parse_codex_account_identity(&acct_val);
     if acct_state != AiUsageState::Ready {
         return Some(unavailable_usage("Codex", acct_state, now_unix_sec));
     }
     stdin.write_all(LIMITS).await.ok()?;
-    let limits_val = wait_rpc_id(stdin, lines, 3).await?;
+    let limits_val = wait_rpc_id(stdin, reader, 3, total_read).await?;
     Some(parse_codex_usage(
         &limits_val,
         now_unix_sec,
@@ -492,27 +600,78 @@ async fn exchange_codex_rpc(
 }
 
 async fn query_codex_rpc(exe: &str, now_unix_sec: i64) -> AiAccountUsage {
-    let Some((mut child, job, mut stdin, stdout)) = spawn_codex_child(exe) else {
+    let Some(mut pipes) = spawn_codex_child(exe) else {
         return unavailable_usage("Codex", AiUsageState::NotInstalled, now_unix_sec);
     };
-    let mut lines = BufReader::new(stdout).lines();
-    let res = exchange_codex_rpc(&mut stdin, &mut lines, now_unix_sec).await;
-    let _ = child.kill().await;
-    drop(job);
+    let stderr_task = tokio::spawn(drain_bounded_stderr(pipes.stderr));
+    let mut reader = BufReader::new(pipes.stdout);
+    let mut total_read = 0usize;
+    let res =
+        exchange_codex_rpc(&mut pipes.stdin, &mut reader, &mut total_read, now_unix_sec).await;
+    let _ = pipes.child.kill().await;
+    let _ = tokio::time::timeout(CODEX_STDERR_DRAIN_TIMEOUT, stderr_task).await;
+    drop(pipes.job);
     res.unwrap_or_else(|| unavailable_usage("Codex", AiUsageState::Unavailable, now_unix_sec))
 }
 
-async fn wait_rpc_id(
+async fn drain_bounded_stderr(mut stderr: ChildStderr) {
+    let mut buf = [0u8; 2048];
+    let mut drained = 0usize;
+    while drained < MAX_CODEX_LINE_BYTES {
+        match stderr.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+        }
+    }
+}
+
+async fn read_bounded_rpc_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    total_read: &mut usize,
+) -> Option<String> {
+    let mut line_buf = Vec::with_capacity(4096);
+    loop {
+        let chunk = reader.fill_buf().await.ok()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let newline_pos = chunk.iter().position(|&b| b == b'\n');
+        let take_len = newline_pos.map_or(chunk.len(), |p| p + 1);
+        let next_total = total_read.saturating_add(take_len);
+        if next_total > MAX_CODEX_TOTAL_BYTES
+            || line_buf.len().saturating_add(take_len) > MAX_CODEX_LINE_BYTES
+        {
+            return None;
+        }
+        line_buf.extend_from_slice(&chunk[..take_len]);
+        *total_read = next_total;
+        reader.consume(take_len);
+        if newline_pos.is_some() {
+            break;
+        }
+    }
+    if line_buf.is_empty() {
+        return None;
+    }
+    String::from_utf8(line_buf).ok()
+}
+
+async fn wait_rpc_id<R: AsyncBufRead + Unpin>(
     stdin: &mut ChildStdin,
-    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    reader: &mut R,
     expected_id: i32,
+    total_read: &mut usize,
 ) -> Option<serde_json::Value> {
-    for _ in 0..64 {
-        let Ok(Ok(Some(line))) = tokio::time::timeout(CODEX_STEP_TIMEOUT, lines.next_line()).await
+    for _ in 0..128 {
+        let Ok(Some(line)) = tokio::time::timeout(
+            CODEX_STEP_TIMEOUT,
+            read_bounded_rpc_line(reader, total_read),
+        )
+        .await
         else {
             return None;
         };
-        match inspect_codex_rpc_line(&line, expected_id).ok()? {
+        match inspect_codex_rpc_line(line.trim_end(), expected_id).ok()? {
             CodexRpcLineAction::Ignore => {}
             CodexRpcLineAction::ReplyMethodNotFound(id_json) => {
                 let reply = format!(

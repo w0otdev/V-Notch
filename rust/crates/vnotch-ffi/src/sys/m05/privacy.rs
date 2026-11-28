@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use vnotch_core::privacy::{
     ActiveAppItem, CapabilityUsage, CapabilityUsageCache, MICROPHONE_HOLD_TICKS,
@@ -20,6 +21,10 @@ use vnotch_core::privacy::{
 const MAX_PACKAGE_CACHE_ENTRIES: usize = 512;
 const PACKAGE_HIT_TTL_SEC: i64 = 600;
 const PACKAGE_MISS_TTL_SEC: i64 = 60;
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_RAMDISK: u32 = 6;
+const OBS_READ_CHUNK_BYTES: usize = 32 * 1024;
 
 /// Registry capability category for Windows `ConsentStore`.
 #[repr(i32)]
@@ -122,16 +127,24 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_SUCCESS, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
+    ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GetLastError, HWND, INVALID_HANDLE_VALUE,
+    LPARAM, RECT, RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandle, GetFileSizeEx, GetFullPathNameW,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadFile, SetFilePointerEx,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, REG_BINARY, REG_EXPAND_SZ,
-    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_THREAD_AGNOSTIC, REG_QWORD, REG_SZ, RegEnumKeyExW,
-    RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
+    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, REG_NOTIFY_THREAD_AGNOSTIC, REG_QWORD,
+    REG_SZ, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
@@ -141,7 +154,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
 };
 
-use super::{ActorCancel, OwnedRegKey, OwnedWinHandle, from_wide_z, shared_runtime, to_wide_null};
+use super::{
+    ActorCancel, M05Event, OwnedRegKey, OwnedWinHandle, acquire_m05_session_queue, from_wide_z,
+    shared_runtime, to_wide_null,
+};
+use crate::events::EventQueue;
 
 const CONSENT_ROOT: &str =
     r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
@@ -399,28 +416,33 @@ pub fn cached_service_image_paths() -> &'static [String] {
     })
 }
 
-/// Scans Windows `ConsentStore\<capability>` for currently active consumers.
+/// Scans Windows `ConsentStore\<capability>` across both HKCU and HKLM for active consumers.
 #[must_use]
 pub fn scan_consent_store(capability: &str) -> Vec<ConsentEntry> {
     let subkey = format!(r"{CONSENT_ROOT}\{capability}");
-    let Some(root) = open_reg_key(HKEY_CURRENT_USER, &subkey, KEY_READ) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for entry_name in reg_enum_subkeys(root.0) {
+    scan_consent_store_hive(HKEY_CURRENT_USER, &subkey, &mut out);
+    scan_consent_store_hive(HKEY_LOCAL_MACHINE, &subkey, &mut out);
+    out
+}
+
+fn scan_consent_store_hive(root: HKEY, subkey: &str, out: &mut Vec<ConsentEntry>) {
+    let Some(hive) = open_reg_key(root, subkey, KEY_READ) else {
+        return;
+    };
+    for entry_name in reg_enum_subkeys(hive.0) {
         if entry_name.eq_ignore_ascii_case("NonPackaged") {
-            if let Some(np) = open_reg_key(root.0, &entry_name, KEY_READ) {
+            if let Some(np) = open_reg_key(hive.0, &entry_name, KEY_READ) {
                 for np_name in reg_enum_subkeys(np.0) {
                     if let Some(item_key) = open_reg_key(np.0, &np_name, KEY_READ) {
-                        collect_consent_item(&np_name, item_key.0, &mut out);
+                        collect_consent_item(&np_name, item_key.0, out);
                     }
                 }
             }
-        } else if let Some(item_key) = open_reg_key(root.0, &entry_name, KEY_READ) {
-            collect_consent_item(&entry_name, item_key.0, &mut out);
+        } else if let Some(item_key) = open_reg_key(hive.0, &entry_name, KEY_READ) {
+            collect_consent_item(&entry_name, item_key.0, out);
         }
     }
-    out
 }
 
 fn collect_consent_item(raw_name: &str, key: HKEY, out: &mut Vec<ConsentEntry>) {
@@ -434,7 +456,7 @@ fn collect_consent_item(raw_name: &str, key: HKEY, out: &mut Vec<ConsentEntry>) 
     }
 }
 
-/// Event-driven registry change watcher for Windows Privacy `ConsentStore`.
+/// Event-driven registry change watcher for Windows Privacy `ConsentStore` (HKCU + HKLM).
 pub struct PrivacyConsentCacheHost {
     keys: Vec<OwnedRegKey>,
     events: Vec<OwnedWinHandle>,
@@ -448,20 +470,23 @@ impl Default for PrivacyConsentCacheHost {
 }
 
 impl PrivacyConsentCacheHost {
-    /// Opens the 5 capability `ConsentStore` keys and arms async registry notifications.
+    /// Opens the 5 capability `ConsentStore` keys in HKCU + HKLM and arms async notifications.
     #[must_use]
     pub fn new() -> Self {
         let mut keys = Vec::new();
         let mut events = Vec::new();
-        for &(_, sub) in &CAP_SUBKEYS {
-            let path = format!(r"{CONSENT_ROOT}\{sub}");
-            if let Some(key) = open_reg_key(HKEY_CURRENT_USER, &path, KEY_READ | KEY_NOTIFY) {
-                // SAFETY: Manual-reset=false, initial-state=true so initial refresh runs once.
-                let ev = OwnedWinHandle(unsafe { CreateEventW(ptr::null(), 0, 1, ptr::null()) });
-                if !ev.0.is_null() {
-                    arm_reg_notify(key.0, ev.0);
-                    keys.push(key);
-                    events.push(ev);
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            for &(_, sub) in &CAP_SUBKEYS {
+                let path = format!(r"{CONSENT_ROOT}\{sub}");
+                if let Some(key) = open_reg_key(root, &path, KEY_READ | KEY_NOTIFY) {
+                    // SAFETY: Manual-reset=false, initial-state=true so initial refresh runs once.
+                    let ev =
+                        OwnedWinHandle(unsafe { CreateEventW(ptr::null(), 0, 1, ptr::null()) });
+                    if !ev.0.is_null() {
+                        arm_reg_notify(key.0, ev.0);
+                        keys.push(key);
+                        events.push(ev);
+                    }
                 }
             }
         }
@@ -497,7 +522,7 @@ fn arm_reg_notify(key: HKEY, event: windows_sys::Win32::Foundation::HANDLE) {
         let _ = RegNotifyChangeKeyValue(
             key,
             1,
-            REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
+            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
             event,
             1,
         );
@@ -826,18 +851,43 @@ impl RecorderPollResult {
     }
 }
 
-/// Polls OBS log tail, Bandicam output, `FFmpeg` process command lines, and overlay windows.
+/// Stateful incremental OBS Studio log reader preserving file identity and byte offset.
+#[derive(Debug, Default)]
+pub struct ObsIncrementalLog {
+    path: PathBuf,
+    file_id: u64,
+    position: u64,
+    tailer: ObsLogTailer,
+}
+
+impl ObsIncrementalLog {
+    /// Resets file cursor and underlying parser flags.
+    pub fn reset(&mut self) {
+        self.path.clear();
+        self.file_id = 0;
+        self.position = 0;
+        self.tailer.reset();
+    }
+
+    /// Returns `true` if OBS recording, streaming, or replay buffer is active.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.tailer.is_active()
+    }
+}
+
+/// Polls OBS log tail, Bandicam output lock, `FFmpeg` process command lines, and overlay windows.
 #[must_use]
-pub fn poll_screen_recorders(obs_tailer: &mut ObsLogTailer) -> RecorderPollResult {
+pub fn poll_screen_recorders(obs_log: &mut ObsIncrementalLog) -> RecorderPollResult {
     let procs = take_process_snapshot();
     let (has_obs, has_bandicam, ffmpeg_recording) = scan_recorder_processes(&procs);
     let obs_recording = if has_obs {
-        poll_obs_latest_log(obs_tailer)
+        poll_obs_latest_log(obs_log)
     } else {
-        obs_tailer.reset();
+        obs_log.reset();
         false
     };
-    let bandicam_recording = has_bandicam && has_recent_bandicam_file();
+    let bandicam_recording = has_bandicam && is_bandicam_recording_locked();
     let capture_overlay_visible = detect_capture_overlay_window(&procs);
 
     let mut mask = 0u8;
@@ -878,64 +928,205 @@ fn scan_recorder_processes(procs: &[ProcessSnapshotItem]) -> (bool, bool, bool) 
     (has_obs, has_bandicam, ffmpeg_recording)
 }
 
-fn poll_obs_latest_log(tailer: &mut ObsLogTailer) -> bool {
-    let Ok(appdata) = std::env::var("APPDATA") else {
-        return tailer.is_active();
-    };
+fn find_latest_obs_log_path() -> Option<PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
     let logs_dir = PathBuf::from(appdata).join("obs-studio").join("logs");
-    let Ok(entries) = std::fs::read_dir(logs_dir) else {
-        return tailer.is_active();
-    };
-    let latest = entries
+    let entries = std::fs::read_dir(logs_dir).ok()?;
+    entries
         .filter_map(Result::ok)
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        })
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             let mtime = meta.modified().ok()?;
             Some((mtime, e.path()))
         })
-        .max_by_key(|(mtime, _)| *mtime);
-    let Some((_, path)) = latest else {
-        return false;
-    };
-    if let Ok(bytes) = std::fs::read(path)
-        && !bytes.is_empty()
-    {
-        let start = bytes.len().saturating_sub(65_536);
-        tailer.reset();
-        let _ = tailer.feed(&bytes[start..]);
-    }
-    tailer.is_active()
+        .max_by_key(|(mtime, _)| *mtime)
+        .map(|(_, path)| path)
 }
 
-fn has_recent_bandicam_file() -> bool {
-    let mut dirs = Vec::new();
-    if let Some(key) = open_reg_key(HKEY_CURRENT_USER, BANDICAM_OPTION_KEY, KEY_READ)
-        && let Some(folder) = reg_query_string(key.0, "sOutputFolder")
-    {
-        dirs.push(PathBuf::from(folder));
+fn poll_obs_latest_log(obs_log: &mut ObsIncrementalLog) -> bool {
+    let Some(path) = find_latest_obs_log_path() else {
+        obs_log.reset();
+        return false;
+    };
+    let wide = to_wide_null(&path.to_string_lossy());
+    // SAFETY: `wide` is NUL-terminated UTF-16; sharing allows OBS to write/rotate concurrently.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return obs_log.is_active();
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        dirs.push(PathBuf::from(profile).join("Videos").join("Bandicam"));
+    let file = OwnedWinHandle(raw);
+    let Some((file_id, length)) = query_open_file_identity(file.0) else {
+        return obs_log.is_active();
+    };
+    if obs_log.path != path || obs_log.file_id != file_id || length < obs_log.position {
+        obs_log.tailer.reset();
+        obs_log.position = 0;
+        obs_log.file_id = file_id;
+        obs_log.path = path;
     }
-    let now = SystemTime::now();
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !bandicam_is_supported_output_path(&path.to_string_lossy()) {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata()
-                && let Ok(mtime) = meta.modified()
-                && now.duration_since(mtime).unwrap_or(Duration::MAX) <= Duration::from_secs(10)
-            {
-                return true;
-            }
+    if obs_log.position < length {
+        read_obs_log_chunks(file.0, obs_log, length);
+    }
+    obs_log.is_active()
+}
+
+fn query_open_file_identity(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<(u64, u64)> {
+    // SAFETY: Plain zeroed POD struct filled by `GetFileInformationByHandle`.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut size: i64 = 0;
+    // SAFETY: `handle` is a valid open file handle and output structs live on the stack.
+    let ok = unsafe {
+        GetFileInformationByHandle(handle, &raw mut info) != 0
+            && GetFileSizeEx(handle, &raw mut size) != 0
+    };
+    if !ok || size < 0 {
+        return None;
+    }
+    let file_id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let length = u64::try_from(size).ok()?;
+    Some((file_id, length))
+}
+
+fn read_obs_log_chunks(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    obs_log: &mut ObsIncrementalLog,
+    length: u64,
+) {
+    let Ok(seek_pos) = i64::try_from(obs_log.position) else {
+        return;
+    };
+    // SAFETY: `handle` is open and `seek_pos` was validated non-negative and <= `length`.
+    if unsafe { SetFilePointerEx(handle, seek_pos, ptr::null_mut(), FILE_BEGIN) } == 0 {
+        return;
+    }
+    let mut buf = vec![0u8; OBS_READ_CHUNK_BYTES].into_boxed_slice();
+    while obs_log.position < length {
+        let remaining = usize::try_from(length - obs_log.position).unwrap_or(buf.len());
+        let to_read = u32::try_from(remaining.min(buf.len())).unwrap_or(u32::MAX);
+        let mut read_bytes = 0u32;
+        // SAFETY: `buf` provides `to_read` writable bytes and `read_bytes` receives count.
+        if unsafe {
+            ReadFile(
+                handle,
+                buf.as_mut_ptr(),
+                to_read,
+                &raw mut read_bytes,
+                ptr::null_mut(),
+            )
+        } == 0
+            || read_bytes == 0
+        {
+            break;
         }
+        let n = usize::try_from(read_bytes).unwrap_or(0);
+        obs_log.position = obs_log.position.saturating_add(u64::from(read_bytes));
+        let _ = obs_log.tailer.feed(&buf[..n]);
     }
+}
+
+fn is_bandicam_recording_locked() -> bool {
+    let Some(key) = open_reg_key(HKEY_CURRENT_USER, BANDICAM_OPTION_KEY, KEY_READ) else {
+        return false;
+    };
+    let Some(raw_path) = reg_query_string(key.0, "sLatestRecordingFile") else {
+        return false;
+    };
+    let Some(canonical_wide) = resolve_bandicam_recording_path(&raw_path) else {
+        return false;
+    };
+    // SAFETY: `canonical_wide` is a validated NUL-terminated non-reparse regular file path.
+    let handle = unsafe {
+        CreateFileW(
+            canonical_wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        // SAFETY: Immediate `GetLastError` after failed `CreateFileW`.
+        return unsafe { GetLastError() } == ERROR_SHARING_VIOLATION;
+    }
+    drop(OwnedWinHandle(handle));
     false
+}
+
+fn resolve_bandicam_recording_path(raw: &str) -> Option<Vec<u16>> {
+    if raw.is_empty() || !bandicam_is_supported_output_path(raw) {
+        return None;
+    }
+    let raw_wide = to_wide_null(raw);
+    if raw_wide.len() < 4 || raw_wide.len() >= 32_768 {
+        return None;
+    }
+    let drive_root = [raw_wide[0], u16::from(b':'), u16::from(b'\\'), 0u16];
+    // SAFETY: `drive_root` is a 4-wchar NUL-terminated drive root path.
+    let drive_type = unsafe { GetDriveTypeW(drive_root.as_ptr()) };
+    if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE && drive_type != DRIVE_RAMDISK {
+        return None;
+    }
+    let canonical = query_full_path_with_file_part(&raw_wide)?;
+    if canonical.to_lowercase() != raw.to_lowercase() {
+        return None;
+    }
+    let canonical_wide = to_wide_null(&canonical);
+    // SAFETY: `canonical_wide` is NUL-terminated.
+    let attrs = unsafe { GetFileAttributesW(canonical_wide.as_ptr()) };
+    let forbidden = FILE_ATTRIBUTE_DIRECTORY
+        | FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_DEVICE
+        | FILE_ATTRIBUTE_OFFLINE;
+    (attrs != INVALID_FILE_ATTRIBUTES && (attrs & forbidden) == 0).then_some(canonical_wide)
+}
+
+fn query_full_path_with_file_part(raw_wide: &[u16]) -> Option<String> {
+    let mut buf = vec![0u16; 512];
+    let mut file_part: *mut u16 = ptr::null_mut();
+    // SAFETY: `raw_wide` is NUL-terminated and `buf` receives canonical path + `file_part`.
+    let mut written = unsafe {
+        GetFullPathNameW(
+            raw_wide.as_ptr(),
+            u32::try_from(buf.len()).unwrap_or(512),
+            buf.as_mut_ptr(),
+            &raw mut file_part,
+        )
+    };
+    if written as usize >= buf.len() && written < 32_768 {
+        buf.resize(written as usize + 1, 0);
+        // SAFETY: Resized `buf` fits kernel-reported length.
+        written = unsafe {
+            GetFullPathNameW(
+                raw_wide.as_ptr(),
+                u32::try_from(buf.len()).unwrap_or(0),
+                buf.as_mut_ptr(),
+                &raw mut file_part,
+            )
+        };
+    }
+    let n = usize::try_from(written).ok()?;
+    // SAFETY: On success `GetFullPathNameW` sets `file_part` within `buf[..n]`.
+    if n == 0 || n >= buf.len() || file_part.is_null() || unsafe { *file_part } == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..n]))
 }
 
 struct OverlayEnumCtx<'a> {
@@ -1031,85 +1222,21 @@ fn is_borderless_fullscreen(hwnd: HWND, ctx: &OverlayEnumCtx<'_>) -> bool {
         && (rc.bottom - rc.top) >= ctx.screen_h - 4
 }
 
-/// High-level Win32 actor host behind `PrivacyMonitorHandle`.
-pub struct PrivacyMonitorHost {
+struct PrivacyInner {
     enabled: AtomicBool,
+    active_poll_ms: u32,
     consent_cache: PrivacyConsentCacheHost,
     consumers: PrivacyConsumersHost,
     usage_cache: Mutex<CapabilityUsageCache>,
     mic_probe: MicProbeHost,
-    obs_tailer: Mutex<ObsLogTailer>,
+    obs_log: Mutex<ObsIncrementalLog>,
     last_snapshot: Mutex<PrivacyStateSnapshot>,
-    cancel: Arc<ActorCancel>,
-    worker_abort: Mutex<Option<AbortHandle>>,
+    events: Arc<EventQueue<M05Event>>,
+    wake: Arc<Notify>,
 }
 
-impl Default for PrivacyMonitorHost {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for PrivacyMonitorHost {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        if let Some(abort) = self.worker_abort.lock().take() {
-            abort.abort();
-        }
-    }
-}
-
-impl PrivacyMonitorHost {
-    /// Creates an inactive privacy monitor host.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            enabled: AtomicBool::new(false),
-            consent_cache: PrivacyConsentCacheHost::new(),
-            consumers: PrivacyConsumersHost::new(),
-            usage_cache: Mutex::new(CapabilityUsageCache::default()),
-            mic_probe: MicProbeHost::new(),
-            obs_tailer: Mutex::new(ObsLogTailer::default()),
-            last_snapshot: Mutex::new(PrivacyStateSnapshot::default()),
-            cancel: Arc::new(ActorCancel::new()),
-            worker_abort: Mutex::new(None),
-        }
-    }
-
-    /// Enables or pauses the background privacy monitor loop.
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
-        if enabled {
-            self.consent_cache.mark_dirty();
-        } else {
-            self.mic_probe.clear();
-            *self.last_snapshot.lock() = PrivacyStateSnapshot::default();
-        }
-    }
-
-    /// Schedules a cancel-safe background refresh cycle.
-    pub fn try_schedule_restart(&self) {
-        let mut guard = self.worker_abort.lock();
-        if guard.is_some() || self.cancel.is_cancelled() {
-            return;
-        }
-        let Ok(rt) = shared_runtime() else {
-            return;
-        };
-        let cancel = Arc::clone(&self.cancel);
-        let handle = rt.spawn(async move {
-            let notifier = cancel.notifier();
-            tokio::select! {
-                () = notifier.notified() => {}
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
-            }
-        });
-        *guard = Some(handle.abort_handle());
-    }
-
-    /// Refreshes and returns the latest [`PrivacyStateSnapshot`] if enabled.
-    #[must_use]
-    pub fn snapshot_state(&self) -> PrivacyStateSnapshot {
+impl PrivacyInner {
+    fn snapshot_and_emit(&self) -> PrivacyStateSnapshot {
         if !self.enabled.load(Ordering::Acquire) {
             return PrivacyStateSnapshot::default();
         }
@@ -1120,7 +1247,7 @@ impl PrivacyMonitorHost {
 
         let (mic_apps, camera_apps, mut screen_apps) =
             self.collect_capability_apps(reg_changed, now_ms, now_file_time);
-        let rec = poll_screen_recorders(&mut self.obs_tailer.lock());
+        let rec = poll_screen_recorders(&mut self.obs_log.lock());
         append_recorder_names(&mut screen_apps, rec);
         let (mic_signal_active, _) = self.mic_probe.sample(now_ticks, !mic_apps.is_empty());
         let screen_recording_active = !screen_apps.is_empty() || rec.any_active();
@@ -1133,7 +1260,11 @@ impl PrivacyMonitorHost {
             mic_signal_active,
             screen_recording_active,
         };
-        *self.last_snapshot.lock() = snap.clone();
+        let mut last = self.last_snapshot.lock();
+        if *last != snap {
+            *last = snap.clone();
+            let _ = self.events.push(M05Event::PrivacyChanged(snap.clone()));
+        }
         snap
     }
 
@@ -1162,6 +1293,144 @@ impl PrivacyMonitorHost {
         screen_combined.extend_from_slice(&slots[3]);
         let screen_apps = merge_capability_names(&screen_combined);
         (mic_apps, cam_apps, screen_apps)
+    }
+}
+
+/// High-level Win32 actor host behind `PrivacyMonitorHandle`.
+pub struct PrivacyMonitorHost {
+    inner: Arc<PrivacyInner>,
+    cancel: Arc<ActorCancel>,
+    worker_abort: Mutex<Option<AbortHandle>>,
+}
+
+impl Default for PrivacyMonitorHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PrivacyMonitorHost {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(abort) = self.worker_abort.lock().take() {
+            abort.abort();
+        }
+    }
+}
+
+impl PrivacyMonitorHost {
+    /// Creates an inactive privacy monitor host with default `1000 ms` active polling.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::for_session(0, 1_000)
+    }
+
+    /// Creates an inactive privacy monitor host wired to `session`'s event queue.
+    #[must_use]
+    pub fn for_session(session: i64, active_poll_ms: u32) -> Self {
+        let poll_ms = if active_poll_ms == 0 {
+            1_000
+        } else {
+            active_poll_ms.clamp(250, 10_000)
+        };
+        Self {
+            inner: Arc::new(PrivacyInner {
+                enabled: AtomicBool::new(false),
+                active_poll_ms: poll_ms,
+                consent_cache: PrivacyConsentCacheHost::new(),
+                consumers: PrivacyConsumersHost::new(),
+                usage_cache: Mutex::new(CapabilityUsageCache::default()),
+                mic_probe: MicProbeHost::new(),
+                obs_log: Mutex::new(ObsIncrementalLog::default()),
+                last_snapshot: Mutex::new(PrivacyStateSnapshot::default()),
+                events: acquire_m05_session_queue(session),
+                wake: Arc::new(Notify::new()),
+            }),
+            cancel: Arc::new(ActorCancel::new()),
+            worker_abort: Mutex::new(None),
+        }
+    }
+
+    /// Returns the session [`EventQueue<M05Event>`] associated with this host.
+    #[must_use]
+    pub fn events(&self) -> &Arc<EventQueue<M05Event>> {
+        &self.inner.events
+    }
+
+    /// Enables or pauses the background privacy monitor loop.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.inner.enabled.store(enabled, Ordering::Release);
+        if enabled {
+            self.inner.consent_cache.mark_dirty();
+            self.try_schedule_restart();
+            self.inner.wake.notify_one();
+        } else {
+            self.inner.mic_probe.clear();
+            let mut last = self.inner.last_snapshot.lock();
+            if *last != PrivacyStateSnapshot::default() {
+                *last = PrivacyStateSnapshot::default();
+                let _ = self
+                    .inner
+                    .events
+                    .push(M05Event::PrivacyChanged(PrivacyStateSnapshot::default()));
+            }
+        }
+    }
+
+    /// Schedules the cancel-safe privacy background actor loop.
+    pub fn try_schedule_restart(&self) {
+        let mut guard = self.worker_abort.lock();
+        if guard.is_some() || self.cancel.is_cancelled() {
+            return;
+        }
+        let Ok(rt) = shared_runtime() else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        let cancel = Arc::clone(&self.cancel);
+        let handle = rt.spawn(run_privacy_actor(inner, cancel));
+        *guard = Some(handle.abort_handle());
+    }
+
+    /// Refreshes and returns the latest [`PrivacyStateSnapshot`] if enabled.
+    #[must_use]
+    pub fn snapshot_state(&self) -> PrivacyStateSnapshot {
+        self.inner.snapshot_and_emit()
+    }
+}
+
+async fn run_privacy_actor(inner: Arc<PrivacyInner>, cancel: Arc<ActorCancel>) {
+    let cancel_notify = cancel.notifier();
+    let wake_notify = Arc::clone(&inner.wake);
+    while !cancel.is_cancelled() {
+        let delay_ms = if inner.enabled.load(Ordering::Acquire) {
+            let inner_bg = Arc::clone(&inner);
+            let active = tokio::task::spawn_blocking(move || {
+                let s = inner_bg.snapshot_and_emit();
+                !s.camera_apps.is_empty()
+                    || !s.mic_apps.is_empty()
+                    || !s.screen_apps.is_empty()
+                    || s.mic_signal_active
+                    || s.screen_recording_active
+            })
+            .await
+            .unwrap_or(false);
+            if active {
+                u64::from(inner.active_poll_ms)
+            } else {
+                2_000
+            }
+        } else {
+            2_000
+        };
+        if cancel.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            () = cancel_notify.notified() => break,
+            () = wake_notify.notified() => {}
+            () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+        }
     }
 }
 

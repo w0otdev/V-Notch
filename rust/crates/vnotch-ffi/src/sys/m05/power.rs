@@ -1,7 +1,8 @@
 //! Win32 battery, `CfgMgr32` `PnP` Bluetooth battery, and WinRT `DeviceWatcher` OS host.
 
 use std::ptr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -13,8 +14,9 @@ use vnotch_core::power::{
     SystemPowerStatusInput, apply_nt_battery_state, apply_system_power_status,
     compute_bt_restart_delay_ms, dedup_merge_bt_devices, select_battery_source,
 };
-use windows::Devices::Enumeration::{DeviceInformation, DeviceWatcher};
-use windows::core::HSTRING;
+use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationUpdate, DeviceWatcher};
+use windows::Foundation::TypedEventHandler;
+use windows::core::{HSTRING, IInspectable, Ref};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW,
     CM_Get_DevNode_Status, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW,
@@ -32,7 +34,10 @@ use windows_sys::Win32::System::Power::{
 };
 use windows_sys::core::GUID;
 
-use super::{ActorCancel, from_wide_z, shared_runtime, to_wide_null};
+use super::{
+    ActorCancel, M05Event, acquire_m05_session_queue, from_wide_z, shared_runtime, to_wide_null,
+};
+use crate::events::EventQueue;
 
 const PNP_ENUMERATORS: [&str; 3] = ["BTHENUM", "BTHLE", "BTHLEDEVICE"];
 const PNP_READ_TIMEOUT: Duration = Duration::from_secs(3);
@@ -326,14 +331,75 @@ struct BtNotifyTracker {
     last_generation: u64,
 }
 
-/// Thread-safe host behind `PowerBtMonitorHandle`.
-pub struct PowerBtMonitorHost {
+#[derive(Default)]
+struct SingleFlightPnP {
+    in_flight: AtomicBool,
+    lock: StdMutex<()>,
+    cv: Condvar,
+}
+
+impl SingleFlightPnP {
+    fn try_begin(&self) -> bool {
+        self.in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn finish(&self) {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.in_flight.store(false, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = Instant::now() + timeout;
+        while self.in_flight.load(Ordering::Acquire) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self
+                .cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+            if res.timed_out() {
+                return !self.in_flight.load(Ordering::Acquire);
+            }
+        }
+        true
+    }
+}
+
+struct SingleFlightGuard(Arc<SingleFlightPnP>);
+
+impl Drop for SingleFlightGuard {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+struct PowerBtInner {
     provider: Arc<dyn BluetoothPnPProvider>,
     cache: Mutex<CachedBtDevices>,
     notify_state: Mutex<BtNotifyTracker>,
     restart_attempts: Mutex<u32>,
+    single_flight: Arc<SingleFlightPnP>,
+    events: Arc<EventQueue<M05Event>>,
+}
+
+/// Thread-safe host behind `PowerBtMonitorHandle`.
+pub struct PowerBtMonitorHost {
+    inner: Arc<PowerBtInner>,
     cancel: Arc<ActorCancel>,
     watcher_abort: Mutex<Option<AbortHandle>>,
+    dismiss_abort: Mutex<Option<AbortHandle>>,
 }
 
 impl Default for PowerBtMonitorHost {
@@ -348,30 +414,63 @@ impl Drop for PowerBtMonitorHost {
         if let Some(abort) = self.watcher_abort.lock().take() {
             abort.abort();
         }
+        if let Some(abort) = self.dismiss_abort.lock().take() {
+            abort.abort();
+        }
     }
 }
 
 impl PowerBtMonitorHost {
+    /// Creates a host backed by [`Win32BluetoothPnPProvider`] bound to `session`'s event queue.
+    #[must_use]
+    pub fn for_session(session: i64) -> Self {
+        Self::with_session_and_provider(session, Arc::new(Win32BluetoothPnPProvider))
+    }
+
     /// Creates a host backed by a custom [`BluetoothPnPProvider`] (used by tests & FFI).
     #[must_use]
     pub fn with_provider(provider: Arc<dyn BluetoothPnPProvider>) -> Self {
+        Self::with_session_and_provider(0, provider)
+    }
+
+    /// Creates a host with explicit `session` and [`BluetoothPnPProvider`].
+    #[must_use]
+    pub fn with_session_and_provider(
+        session: i64,
+        provider: Arc<dyn BluetoothPnPProvider>,
+    ) -> Self {
         Self {
-            provider,
-            cache: Mutex::new(CachedBtDevices {
-                devices: Vec::new(),
-                fetched_at: None,
+            inner: Arc::new(PowerBtInner {
+                provider,
+                cache: Mutex::new(CachedBtDevices {
+                    devices: Vec::new(),
+                    fetched_at: None,
+                }),
+                notify_state: Mutex::new(BtNotifyTracker::default()),
+                restart_attempts: Mutex::new(0),
+                single_flight: Arc::new(SingleFlightPnP::default()),
+                events: acquire_m05_session_queue(session),
             }),
-            notify_state: Mutex::new(BtNotifyTracker::default()),
-            restart_attempts: Mutex::new(0),
             cancel: Arc::new(ActorCancel::new()),
             watcher_abort: Mutex::new(None),
+            dismiss_abort: Mutex::new(None),
         }
+    }
+
+    /// Returns the shared session event queue.
+    #[must_use]
+    pub fn events(&self) -> &Arc<EventQueue<M05Event>> {
+        &self.inner.events
     }
 
     /// Queries the system battery or a specific/auto Bluetooth device using the 10s BT cache.
     #[must_use]
     pub fn query_battery(&self, device_id: &str) -> BatterySnapshot {
         let sys = sample_system_battery();
+        let _ = self
+            .inner
+            .events
+            .push(M05Event::BatteryChanged(sys.clone()));
         if device_id.is_empty() {
             return sys;
         }
@@ -386,18 +485,18 @@ impl PowerBtMonitorHost {
             return cached;
         }
         let _ = self.refresh_devices_blocking(false);
-        self.cache.lock().devices.clone()
+        self.inner.cache.lock().devices.clone()
     }
 
     fn fresh_cached_devices(&self) -> Option<Vec<BluetoothBatteryDevice>> {
-        let guard = self.cache.lock();
+        let guard = self.inner.cache.lock();
         guard
             .fetched_at
             .filter(|ts| ts.elapsed() < BT_CACHE_TTL)
             .map(|_| guard.devices.clone())
     }
 
-    /// Refreshes Bluetooth devices with a hard `3s` `PnP` timeout so stalling drivers never block callers.
+    /// Refreshes Bluetooth devices with single-flight coalescing and hard `3s` `PnP` timeout.
     ///
     /// # Errors
     /// Returns [`VnCoreError::TimedOut`] or [`VnCoreError::Failure`] on timeout/runtime failure.
@@ -408,16 +507,33 @@ impl PowerBtMonitorHost {
         if !force && let Some(cached) = self.fresh_cached_devices() {
             return Ok(cached);
         }
+        if !self.inner.single_flight.try_begin() {
+            return self.wait_coalesced_pnp();
+        }
         let rt = shared_runtime()?;
-        let res = run_pnp_with_timeout(rt, &self.provider, &self.cancel)?;
-        let merged = dedup_merge_bt_devices(&res.0, &res.1);
-        let mut guard = self.cache.lock();
+        let merged = run_pnp_with_timeout(rt, &self.inner, &self.cancel)?;
+        let mut guard = self.inner.cache.lock();
         guard.devices.clone_from(&merged);
         guard.fetched_at = Some(Instant::now());
+        drop(guard);
+        let _ = self.inner.events.push(M05Event::BtDevicesUpdated {
+            devices: merged.clone(),
+        });
         Ok(merged)
     }
 
-    /// Schedules a cancel-safe exponential-backoff WinRT `DeviceWatcher` restart loop.
+    fn wait_coalesced_pnp(&self) -> Result<Vec<BluetoothBatteryDevice>, VnCoreError> {
+        if self.inner.single_flight.wait_until_idle(PNP_READ_TIMEOUT)
+            && let Some(cached) = self.fresh_cached_devices()
+        {
+            return Ok(cached);
+        }
+        Err(VnCoreError::TimedOut(
+            "bluetooth PnP enumeration timed out after 3s",
+        ))
+    }
+
+    /// Schedules a cancel-safe exponential-backoff WinRT `DeviceWatcher` restart + watcher loop.
     pub fn try_schedule_restart(&self) {
         let mut guard = self.watcher_abort.lock();
         if guard.is_some() || self.cancel.is_cancelled() {
@@ -431,21 +547,15 @@ impl PowerBtMonitorHost {
         };
         let delay = Duration::from_millis(compute_bt_restart_delay_ms(attempt));
         let cancel = Arc::clone(&self.cancel);
+        let inner = Arc::clone(&self.inner);
         let handle = rt.spawn(async move {
-            let notifier = cancel.notifier();
-            tokio::select! {
-                () = notifier.notified() => return,
-                () = tokio::time::sleep(delay) => {}
-            }
-            if !cancel.is_cancelled() {
-                let _ = try_create_bluetooth_device_watcher();
-            }
+            run_bt_watcher_actor(inner, cancel, delay).await;
         });
         *guard = Some(handle.abort_handle());
     }
 
     fn next_restart_attempt(&self) -> Option<i32> {
-        let mut attempts = self.restart_attempts.lock();
+        let mut attempts = self.inner.restart_attempts.lock();
         if *attempts >= MAX_BT_CONSECUTIVE_RESTARTS {
             return None;
         }
@@ -454,46 +564,108 @@ impl PowerBtMonitorHost {
         Some(cur)
     }
 
-    /// Applies one notification state machine command (`0 = try_show`, `1 = expire`, `2 = dismiss`).
-    pub fn notification_command(&self, op: u32, flags: u32, auto_dismiss_ms: u32) -> (bool, u64) {
-        let mut tracker = self.notify_state.lock();
-        match op {
-            0 => {
-                if auto_dismiss_ms > 0 {
-                    tracker.state.set_auto_dismiss_ms(auto_dismiss_ms);
-                }
-                if let Some(gen_id) = tracker.state.try_show(BtNotifyShowContext { flags }) {
-                    tracker.last_generation = gen_id;
-                    (true, gen_id)
-                } else {
-                    (false, tracker.last_generation)
-                }
-            }
-            1 => {
-                let expired = tracker
-                    .state
-                    .expire_if_generation(u64::from(auto_dismiss_ms));
-                (expired, tracker.last_generation)
-            }
+    /// Applies one notification state machine command (`0 = TryShow`, `1 = MarkDismissed`, `2 = SetAutoDismissMs`).
+    pub fn notification_command(&self, cmd: &BtNotifyCommandInput<'_>) -> (bool, u64) {
+        match cmd.op {
+            0 => self.try_show_notification(cmd.flags, cmd.device_json),
+            1 => self.mark_notification_dismissed(),
             2 => {
-                tracker.state.mark_dismissed();
-                (true, tracker.last_generation)
+                let mut tracker = self.inner.notify_state.lock();
+                tracker.state.set_auto_dismiss_ms(cmd.auto_dismiss_ms);
+                (tracker.state.is_visible(), tracker.last_generation)
             }
-            _ => (tracker.state.is_visible(), tracker.last_generation),
+            _ => {
+                let tracker = self.inner.notify_state.lock();
+                (tracker.state.is_visible(), tracker.last_generation)
+            }
         }
+    }
+
+    fn try_show_notification(&self, flags: u32, device_json: &str) -> (bool, u64) {
+        let mut tracker = self.inner.notify_state.lock();
+        let Some(gen_id) = tracker.state.try_show(BtNotifyShowContext { flags }) else {
+            return (false, tracker.last_generation);
+        };
+        tracker.last_generation = gen_id;
+        let delay_ms = tracker.state.auto_dismiss_ms();
+        drop(tracker);
+        let _ = self.inner.events.push(M05Event::BtNotificationShow {
+            generation: gen_id,
+            device_json: device_json.to_owned(),
+        });
+        self.schedule_auto_dismiss(gen_id, delay_ms);
+        (true, gen_id)
+    }
+
+    fn mark_notification_dismissed(&self) -> (bool, u64) {
+        let (was_visible, gen_id) = {
+            let mut tracker = self.inner.notify_state.lock();
+            let vis = tracker.state.is_visible();
+            tracker.state.mark_dismissed();
+            (vis, tracker.last_generation)
+        };
+        if let Some(abort) = self.dismiss_abort.lock().take() {
+            abort.abort();
+        }
+        if was_visible {
+            let _ = self
+                .inner
+                .events
+                .push(M05Event::BtNotificationDismiss { generation: gen_id });
+        }
+        (false, gen_id)
+    }
+
+    fn schedule_auto_dismiss(&self, generation: u64, delay_ms: u32) {
+        let mut guard = self.dismiss_abort.lock();
+        if let Some(prev) = guard.take() {
+            prev.abort();
+        }
+        let Ok(rt) = shared_runtime() else {
+            return;
+        };
+        let cancel = Arc::clone(&self.cancel);
+        let inner = Arc::clone(&self.inner);
+        let handle = rt.spawn(async move {
+            let notifier = cancel.notifier();
+            tokio::select! {
+                () = notifier.notified() => return,
+                () = tokio::time::sleep(Duration::from_millis(u64::from(delay_ms))) => {}
+            }
+            let expired = {
+                let mut tracker = inner.notify_state.lock();
+                tracker.state.expire_if_generation(generation)
+            };
+            if expired {
+                let _ = inner
+                    .events
+                    .push(M05Event::BtNotificationDismiss { generation });
+            }
+        });
+        *guard = Some(handle.abort_handle());
     }
 }
 
 fn run_pnp_with_timeout(
     rt: &tokio::runtime::Runtime,
-    provider: &Arc<dyn BluetoothPnPProvider>,
+    inner: &Arc<PowerBtInner>,
     cancel: &Arc<ActorCancel>,
-) -> Result<(Vec<String>, Vec<RawBtBatteryCandidate>), VnCoreError> {
-    let provider = Arc::clone(provider);
-    let cancel = Arc::clone(cancel);
+) -> Result<Vec<BluetoothBatteryDevice>, VnCoreError> {
+    let provider = Arc::clone(&inner.provider);
+    let sf = Arc::clone(&inner.single_flight);
+    let inner_clone = Arc::clone(inner);
+    let cancel_clone = Arc::clone(cancel);
     rt.block_on(async move {
-        let mut join = tokio::task::spawn_blocking(move || provider.collect_candidates());
-        let notifier = cancel.notifier();
+        let mut join = tokio::task::spawn_blocking(move || {
+            let _guard = SingleFlightGuard(sf);
+            let res = provider.collect_candidates()?;
+            let merged = dedup_merge_bt_devices(&res.0, &res.1);
+            let mut cache = inner_clone.cache.lock();
+            cache.devices.clone_from(&merged);
+            cache.fetched_at = Some(Instant::now());
+            Ok::<Vec<BluetoothBatteryDevice>, VnCoreError>(merged)
+        });
+        let notifier = cancel_clone.notifier();
         tokio::select! {
             () = notifier.notified() => Err(VnCoreError::Cancelled),
             () = tokio::time::sleep(PNP_READ_TIMEOUT) => {
@@ -507,8 +679,150 @@ fn run_pnp_with_timeout(
     })
 }
 
-fn try_create_bluetooth_device_watcher() -> Option<DeviceWatcher> {
+async fn run_bt_watcher_actor(
+    inner: Arc<PowerBtInner>,
+    cancel: Arc<ActorCancel>,
+    initial_delay: Duration,
+) {
+    let notifier = cancel.notifier();
+    tokio::select! {
+        () = notifier.notified() => return,
+        () = tokio::time::sleep(initial_delay) => {}
+    }
+    if cancel.is_cancelled() {
+        return;
+    }
+    let stopped_notify = Arc::new(tokio::sync::Notify::new());
+    let Some(watcher_guard) = start_bt_device_watcher(&inner.events, &stopped_notify) else {
+        return;
+    };
+    tokio::select! {
+        () = notifier.notified() => {}
+        () = stopped_notify.notified() => {}
+    }
+    drop(watcher_guard);
+}
+
+struct WatcherGuard {
+    watcher: DeviceWatcher,
+    added_tok: i64,
+    removed_tok: i64,
+    stopped_tok: i64,
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        let _ = self.watcher.RemoveAdded(self.added_tok);
+        let _ = self.watcher.RemoveRemoved(self.removed_tok);
+        let _ = self.watcher.RemoveStopped(self.stopped_tok);
+        let _ = self.watcher.Stop();
+    }
+}
+
+/// Command input for `PowerBtMonitorHost::notification_command`.
+#[derive(Debug, Clone, Copy)]
+pub struct BtNotifyCommandInput<'a> {
+    /// Operation code (`0 = TryShow`, `1 = MarkDismissed`, `2 = SetAutoDismissMs`).
+    pub op: u32,
+    /// State bitflags (`bit0..bit4`).
+    pub flags: u32,
+    /// Auto-dismiss duration in ms (`op == 2`).
+    pub auto_dismiss_ms: u32,
+    /// Optional UTF-8 JSON descriptor (`op == 0`).
+    pub device_json: &'a str,
+}
+
+fn start_bt_device_watcher(
+    events: &Arc<EventQueue<M05Event>>,
+    stopped_notify: &Arc<tokio::sync::Notify>,
+) -> Option<WatcherGuard> {
     let aqs =
         HSTRING::from("System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\"");
-    DeviceInformation::CreateWatcherAqsFilter(&aqs).ok()
+    let watcher = DeviceInformation::CreateWatcherAqsFilter(&aqs).ok()?;
+    let added_tok = attach_watcher_added(&watcher, events)?;
+    let Some(removed_tok) = attach_watcher_removed(&watcher, events) else {
+        let _ = watcher.RemoveAdded(added_tok);
+        return None;
+    };
+    let Some(stopped_tok) = attach_watcher_stopped(&watcher, events, stopped_notify) else {
+        let _ = watcher.RemoveAdded(added_tok);
+        let _ = watcher.RemoveRemoved(removed_tok);
+        return None;
+    };
+    if watcher.Start().is_err() {
+        let _ = watcher.RemoveAdded(added_tok);
+        let _ = watcher.RemoveRemoved(removed_tok);
+        let _ = watcher.RemoveStopped(stopped_tok);
+        return None;
+    }
+    Some(WatcherGuard {
+        watcher,
+        added_tok,
+        removed_tok,
+        stopped_tok,
+    })
+}
+
+fn attach_watcher_added(
+    watcher: &DeviceWatcher,
+    events: &Arc<EventQueue<M05Event>>,
+) -> Option<i64> {
+    let ev = Arc::clone(events);
+    watcher
+        .Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
+            move |_, info: Ref<'_, DeviceInformation>| {
+                let id = info
+                    .as_ref()
+                    .and_then(|d| d.Id().ok())
+                    .map_or_else(String::new, |s| s.to_string_lossy());
+                let _ = ev.push(M05Event::BtWatcherEvent { event: "added", id });
+                Ok(())
+            },
+        ))
+        .ok()
+}
+
+fn attach_watcher_removed(
+    watcher: &DeviceWatcher,
+    events: &Arc<EventQueue<M05Event>>,
+) -> Option<i64> {
+    let ev = Arc::clone(events);
+    watcher
+        .Removed(
+            &TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(
+                move |_, upd: Ref<'_, DeviceInformationUpdate>| {
+                    let id = upd
+                        .as_ref()
+                        .and_then(|d| d.Id().ok())
+                        .map_or_else(String::new, |s| s.to_string_lossy());
+                    let _ = ev.push(M05Event::BtWatcherEvent {
+                        event: "removed",
+                        id,
+                    });
+                    Ok(())
+                },
+            ),
+        )
+        .ok()
+}
+
+fn attach_watcher_stopped(
+    watcher: &DeviceWatcher,
+    events: &Arc<EventQueue<M05Event>>,
+    stopped_notify: &Arc<tokio::sync::Notify>,
+) -> Option<i64> {
+    let ev = Arc::clone(events);
+    let stop_n = Arc::clone(stopped_notify);
+    watcher
+        .Stopped(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(
+            move |_, _| {
+                let _ = ev.push(M05Event::BtWatcherEvent {
+                    event: "stopped",
+                    id: String::new(),
+                });
+                stop_n.notify_waiters();
+                Ok(())
+            },
+        ))
+        .ok()
 }

@@ -30,79 +30,24 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 
-use super::{ActorCancel, OwnedWinHandle, from_wide_z, shared_runtime};
+use super::{
+    ActorCancel, M05Event, OwnedWinHandle, acquire_m05_session_queue, from_wide_z, shared_runtime,
+};
+use crate::events::EventQueue;
 
 const MAX_RECENT_NOTIFICATIONS: usize = 64;
+const WINRT_POLL_INTERVAL: Duration = Duration::from_millis(1_100);
 
-/// Host behind `NotificationMonitorHandle`.
-pub struct NotificationMonitorHost {
+struct NotificationInner {
     enabled: AtomicBool,
     ring: Mutex<SeenNotificationRing>,
     scratch: Mutex<NotificationEvalScratch>,
     recent: Mutex<VecDeque<NotificationEvalResult>>,
-    cancel: Arc<ActorCancel>,
-    worker_abort: Mutex<Option<AbortHandle>>,
+    events: Arc<EventQueue<M05Event>>,
 }
 
-impl Default for NotificationMonitorHost {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for NotificationMonitorHost {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        if let Some(abort) = self.worker_abort.lock().take() {
-            abort.abort();
-        }
-    }
-}
-
-impl NotificationMonitorHost {
-    /// Creates an inactive notification monitor host.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            enabled: AtomicBool::new(false),
-            ring: Mutex::new(SeenNotificationRing::new()),
-            scratch: Mutex::new(NotificationEvalScratch::default()),
-            recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
-            cancel: Arc::new(ActorCancel::new()),
-            worker_abort: Mutex::new(None),
-        }
-    }
-
-    /// Enables or disables WinRT `UserNotificationListener` ingestion.
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
-        if !enabled {
-            self.ring.lock().reset();
-            self.recent.lock().clear();
-        }
-    }
-
-    /// Returns whether ingestion is enabled.
-    #[must_use]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
-    }
-
-    /// Resets the deduplication ring and recent buffer.
-    pub fn reset_state(&self) {
-        self.ring.lock().reset();
-        self.recent.lock().clear();
-    }
-
-    /// Seeds an already-seen OS toast notification ID.
-    pub fn seed_existing_id(&self, notification_id: u32, creation_unix_ms: i64) {
-        self.ring
-            .lock()
-            .seed_existing_id(notification_id, creation_unix_ms);
-    }
-
-    /// Evaluates one notification payload through [`SeenNotificationRing`].
-    pub fn evaluate_and_format(&self, input: NotificationEvalInput<'_>) -> NotificationEvalResult {
+impl NotificationInner {
+    fn evaluate_and_format(&self, input: NotificationEvalInput<'_>) -> NotificationEvalResult {
         let mut ring = self.ring.lock();
         let mut scratch = self.scratch.lock();
         let Some(hash) = ring.evaluate_and_format_into(input, &mut scratch) else {
@@ -121,12 +66,14 @@ impl NotificationMonitorHost {
                 let _ = recent.pop_front();
             }
             recent.push_back(res.clone());
+            let _ = self
+                .events
+                .push(M05Event::AppNotificationReceived(res.clone()));
         }
         res
     }
 
-    /// Polls WinRT `UserNotificationListener` if access is allowed and seeds/ingests toasts.
-    pub fn poll_winrt_notifications(&self) {
+    fn poll_winrt_notifications(&self) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
@@ -158,8 +105,99 @@ impl NotificationMonitorHost {
             });
         }
     }
+}
 
-    /// Schedules a cancel-safe background listener tick loop.
+/// Host behind `NotificationMonitorHandle`.
+pub struct NotificationMonitorHost {
+    inner: Arc<NotificationInner>,
+    cancel: Arc<ActorCancel>,
+    worker_abort: Mutex<Option<AbortHandle>>,
+}
+
+impl Default for NotificationMonitorHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for NotificationMonitorHost {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(abort) = self.worker_abort.lock().take() {
+            abort.abort();
+        }
+    }
+}
+
+impl NotificationMonitorHost {
+    /// Creates an inactive notification monitor host without a shared session.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::for_session(0)
+    }
+
+    /// Creates an inactive notification monitor host bound to `session`'s event queue.
+    #[must_use]
+    pub fn for_session(session: i64) -> Self {
+        Self {
+            inner: Arc::new(NotificationInner {
+                enabled: AtomicBool::new(false),
+                ring: Mutex::new(SeenNotificationRing::new()),
+                scratch: Mutex::new(NotificationEvalScratch::default()),
+                recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
+                events: acquire_m05_session_queue(session),
+            }),
+            cancel: Arc::new(ActorCancel::new()),
+            worker_abort: Mutex::new(None),
+        }
+    }
+
+    /// Returns the shared session event queue.
+    #[must_use]
+    pub fn events(&self) -> &Arc<EventQueue<M05Event>> {
+        &self.inner.events
+    }
+
+    /// Enables or disables WinRT `UserNotificationListener` ingestion.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.inner.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.inner.ring.lock().reset();
+            self.inner.recent.lock().clear();
+        }
+    }
+
+    /// Returns whether ingestion is enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.inner.enabled.load(Ordering::Acquire)
+    }
+
+    /// Resets the deduplication ring and recent buffer.
+    pub fn reset_state(&self) {
+        self.inner.ring.lock().reset();
+        self.inner.recent.lock().clear();
+    }
+
+    /// Seeds an already-seen OS toast notification ID.
+    pub fn seed_existing_id(&self, notification_id: u32, creation_unix_ms: i64) {
+        self.inner
+            .ring
+            .lock()
+            .seed_existing_id(notification_id, creation_unix_ms);
+    }
+
+    /// Evaluates one notification payload through [`SeenNotificationRing`].
+    pub fn evaluate_and_format(&self, input: NotificationEvalInput<'_>) -> NotificationEvalResult {
+        self.inner.evaluate_and_format(input)
+    }
+
+    /// Polls WinRT `UserNotificationListener` if access is allowed and seeds/ingests toasts.
+    pub fn poll_winrt_notifications(&self) {
+        self.inner.poll_winrt_notifications();
+    }
+
+    /// Schedules a cancel-safe background `1100 ms` `UserNotificationListener` poll loop.
     pub fn try_schedule_restart(&self) {
         let mut guard = self.worker_abort.lock();
         if guard.is_some() || self.cancel.is_cancelled() {
@@ -169,11 +207,24 @@ impl NotificationMonitorHost {
             return;
         };
         let cancel = Arc::clone(&self.cancel);
+        let inner = Arc::clone(&self.inner);
         let handle = rt.spawn(async move {
             let notifier = cancel.notifier();
-            tokio::select! {
-                () = notifier.notified() => {}
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            let mut interval = tokio::time::interval(WINRT_POLL_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = notifier.notified() => break,
+                    _ = interval.tick() => {
+                        if inner.enabled.load(Ordering::Acquire) {
+                            let inner_clone = Arc::clone(&inner);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                inner_clone.poll_winrt_notifications();
+                            })
+                            .await;
+                        }
+                    }
+                }
             }
         });
         *guard = Some(handle.abort_handle());

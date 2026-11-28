@@ -1,17 +1,26 @@
 //! M05 OS integration seams (`Power/Bluetooth`, `Privacy/CoreAudio`, `Notifications`, `AI Usage`, `Weather`, `Countdown`).
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
+use parking_lot::Mutex;
+use serde::Serialize;
 use tokio::runtime::{Builder as TokioBuilder, Runtime};
 use vnotch_core::VnCoreError;
+use vnotch_core::notify::NotificationEvalResult;
+use vnotch_core::power::{
+    BatterySnapshot, BluetoothBatteryDevice, CountdownTickPod, WeatherForecast,
+};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Registry::{HKEY, RegCloseKey};
+
+use crate::events::{EventQueue, WM_VNOTCH_WAKE};
 
 pub mod ai_usage;
 pub mod countdown;
@@ -26,6 +35,97 @@ pub use notifications::*;
 pub use power::*;
 pub use privacy::*;
 pub use weather::*;
+
+/// Unified M05 event emitted onto the session [`EventQueue`] for WPF UI consumers.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum M05Event {
+    /// Updated system/AC battery snapshot.
+    BatteryChanged(BatterySnapshot),
+    /// Updated Bluetooth battery device list from `PnP` / watcher.
+    BtDevicesUpdated {
+        /// Deduplicated Bluetooth battery snapshots.
+        devices: Vec<BluetoothBatteryDevice>,
+    },
+    /// WinRT `DeviceWatcher` lifecycle or topology change.
+    BtWatcherEvent {
+        /// Event name (`"added"`, `"removed"`, `"stopped"`).
+        event: &'static str,
+        /// Optional AEP device identifier.
+        id: String,
+    },
+    /// Bluetooth notification banner show request.
+    BtNotificationShow {
+        /// Monotonic notification generation ID.
+        generation: u64,
+        /// Optional caller-supplied device JSON payload.
+        device_json: String,
+    },
+    /// Bluetooth notification banner dismiss / auto-expire request.
+    BtNotificationDismiss {
+        /// Generation ID being dismissed.
+        generation: u64,
+    },
+    /// Privacy capability or screen-recorder state transition.
+    PrivacyChanged(PrivacyStateSnapshot),
+    /// Newly accepted and normalized OS toast notification.
+    AppNotificationReceived(NotificationEvalResult),
+    /// Updated AI usage (`Codex` / `Claude`) and threshold alerts.
+    AiUsageUpdated(AiUsageCombinedSnapshot),
+    /// Updated Open-Meteo weather forecast (or cleared when disabled).
+    WeatherUpdated(Option<WeatherForecast>),
+    /// Countdown timer tick or completion edge.
+    CountdownTick(CountdownTickPod),
+    /// 30-second local calendar date check & midnight rollover signal.
+    CalendarTick {
+        /// Current local year.
+        local_year: i32,
+        /// Current local month (`1..=12`).
+        local_month: u8,
+        /// Current local day of month (`1..=31`).
+        local_day: u8,
+        /// `true` when the local date changed since the previous tick.
+        day_rollover: bool,
+    },
+}
+
+const M05_SESSION_QUEUE_CAP: usize = 4096;
+
+static SESSION_EVENT_QUEUES: Mutex<Option<HashMap<i64, Weak<EventQueue<M05Event>>>>> =
+    Mutex::new(None);
+
+/// Acquires (or creates) the shared bounded [`EventQueue<M05Event>`] for `session`.
+///
+/// Passing `session <= 0` creates a dedicated local queue; `session > 0` shares one queue across all
+/// M05 handles created under that session until the last `Arc` drops.
+#[must_use]
+pub fn acquire_m05_session_queue(session: i64) -> Arc<EventQueue<M05Event>> {
+    if session <= 0 {
+        return Arc::new(EventQueue::new(M05_SESSION_QUEUE_CAP, 0, WM_VNOTCH_WAKE));
+    }
+    let mut guard = SESSION_EVENT_QUEUES.lock();
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&session).and_then(Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let queue = Arc::new(EventQueue::new(M05_SESSION_QUEUE_CAP, 0, WM_VNOTCH_WAKE));
+    map.insert(session, Arc::downgrade(&queue));
+    queue
+}
+
+/// Drains up to `max_items` queued [`M05Event`]s for `session`, returning the count appended.
+pub fn drain_m05_session_events(session: i64, out: &mut Vec<M05Event>, max_items: usize) -> usize {
+    if session <= 0 {
+        return 0;
+    }
+    let maybe_q = SESSION_EVENT_QUEUES
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&session))
+        .and_then(Weak::upgrade);
+    maybe_q.map_or(0, |q| q.drain_into(out, max_items))
+}
 
 /// Returns the shared multi-threaded Tokio runtime for M05 background tasks, HTTP, and stdio RPC.
 ///
