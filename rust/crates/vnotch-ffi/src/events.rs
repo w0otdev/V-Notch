@@ -307,6 +307,23 @@ pub enum ShellEvent {
         /// New `InvisibleMode` state to persist.
         invisible_mode: bool,
     },
+    /// Audio loopback capture device switched or disconnected.
+    AudioLoopbackDeviceChanged {
+        /// New active WASAPI device ID (`""` if unknown/unavailable).
+        device_id: String,
+    },
+    /// `CoreAudio` endpoint state or default device changed (`0 = render, 1 = capture, 2 = all`).
+    AudioVolumeEndpointsChanged {
+        /// Endpoint flow filter (`0 = render`, `1 = capture`, `2 = all`).
+        flow: i32,
+    },
+    /// Procedural white noise playback failed during `waveOutOpen` or streaming.
+    AudioNoisePlaybackFailed {
+        /// Human-readable `WinMM` failure reason.
+        reason: String,
+    },
+    /// Audio mixer endpoint or session state changed.
+    AudioMixerChanged,
 }
 
 static SHELL_SESSIONS: HandleRegistry<EventQueue<ShellEvent>> = HandleRegistry::new();
