@@ -60,6 +60,35 @@ mod tests {
     }
 
     #[test]
+    fn abi_v2_noise_invalid_guards() {
+        let invalid = VnStatus::InvalidArg as i32;
+        let mut noise_h = 0i64;
+        assert_eq!(vn_noise_create(0, ptr::null(), 0, ptr::null_mut()), invalid);
+        assert_eq!(
+            vn_noise_create(0, ptr::null(), 4, &raw mut noise_h),
+            invalid
+        );
+        let mut st = VnNoiseStatePod::default();
+        let cmd_nan = VnNoiseCommandPod {
+            op: 3,
+            kind: 0,
+            value_f32: f32::NAN,
+            flag: 0,
+            _reserved: [0; 3],
+        };
+        assert_eq!(
+            vn_noise_handle_command(999_999, &raw const cmd_nan, &raw mut st),
+            invalid
+        );
+        assert_eq!(
+            vn_noise_handle_command(999_999, ptr::null(), &raw mut st),
+            invalid
+        );
+        assert_eq!(vn_noise_destroy(999_999), invalid);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn abi_v2_noise_handle_roundtrips_safely() {
         let (ok, invalid) = (VnStatus::Ok as i32, VnStatus::InvalidArg as i32);
         assert_eq!(vn_noise_create(0, ptr::null(), 0, ptr::null_mut()), invalid);
@@ -226,13 +255,14 @@ mod tests {
             ),
             ok
         );
+        let alias_ptr = starts.as_mut_ptr();
         assert_eq!(
             vn_visualizer_spectrum_update_ranges(
                 48_000,
                 64,
                 33,
-                starts.as_mut_ptr(),
-                starts.as_mut_ptr(),
+                alias_ptr,
+                alias_ptr,
                 &raw mut last_bin
             ),
             invalid

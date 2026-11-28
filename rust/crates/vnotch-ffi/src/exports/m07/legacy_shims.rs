@@ -22,9 +22,10 @@ use vnotch_core::audio::{
 
 use super::pods::{
     VnAudioDeviceState, VnAudioSessionState, VnInteractionGateState, VnLoopbackFormat,
-    VnSpectrumComplex, VnVisualizerDspState, ensure_all_disjoint, ensure_out_ptr, ensure_out_u8,
-    read_opt_u16, read_slice_strict, read_u16_strict, read_unaligned_req, to_status, write_out,
-    write_out_bool, write_slice_mut_strict, write_u16_out, write_unaligned_out,
+    VnSpectrumComplex, VnVisualizerDspState, check_slice_ro, check_slice_rw, ensure_all_disjoint,
+    ensure_out_ptr, ensure_out_u8, read_opt_u16, read_slice_strict, read_u16_strict,
+    read_unaligned_req, to_status, write_out, write_out_bool, write_slice_mut_strict,
+    write_u16_out, write_unaligned_out,
 };
 use crate::abi::{VnStatus, ffi_guard};
 use crate::simd::windowed_fft_fast;
@@ -148,11 +149,12 @@ pub extern "system" fn vn_visualizer_read_sample(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_sample)?;
-        let bytes = read_slice_strict(buffer, length)?;
+        let byte_len = check_slice_ro(buffer, length)?;
         ensure_all_disjoint(&[
-            (buffer.addr(), bytes.len()),
+            (buffer.addr(), byte_len),
             (out_sample.addr(), size_of::<f32>()),
         ])?;
+        let bytes = read_slice_strict(buffer, length)?;
         let off = usize::try_from(offset).map_err(|_| VnStatus::InvalidArg)?;
         let val = decode_sample(bytes, off, is_float != 0, bits_per_sample).map_err(to_status)?;
         write_out(out_sample, val)
@@ -174,21 +176,20 @@ pub extern "system" fn vn_visualizer_mix_frames_to_mono(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_frames_written)?;
-        write_out(out_frames_written, 0)?;
-        let src = read_slice_strict(buffer, length)?;
-        if bytes_recorded < 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        let recorded = usize::try_from(bytes_recorded).map_err(|_| VnStatus::InvalidArg)?;
-        if recorded > src.len() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let dst = write_slice_mut_strict(out_mono, mono_cap)?;
+        let src_bytes = check_slice_ro(buffer, length)?;
+        let dst_bytes = check_slice_rw(out_mono, mono_cap)?;
         ensure_all_disjoint(&[
-            (buffer.addr(), src.len()),
-            (out_mono.addr(), std::mem::size_of_val(dst)),
+            (buffer.addr(), src_bytes),
+            (out_mono.addr(), dst_bytes),
             (out_frames_written.addr(), size_of::<i32>()),
         ])?;
+        write_out(out_frames_written, 0)?;
+        let recorded = usize::try_from(bytes_recorded).map_err(|_| VnStatus::InvalidArg)?;
+        if recorded > src_bytes {
+            return Err(VnStatus::InvalidArg);
+        }
+        let src = read_slice_strict(buffer, length)?;
+        let dst = write_slice_mut_strict(out_mono, mono_cap)?;
         let fmt = MixFormat {
             channel_count,
             bits_per_sample,
@@ -216,12 +217,11 @@ pub extern "system" fn vn_visualizer_windowed_fft(
     out_fft: *mut VnSpectrumComplex,
 ) -> i32 {
     ffi_guard(|| {
+        let src_bytes = check_slice_ro(samples, length)?;
+        let dst_bytes = check_slice_rw(out_fft, length)?;
+        ensure_all_disjoint(&[(samples.addr(), src_bytes), (out_fft.addr(), dst_bytes)])?;
         let src = read_slice_strict(samples, length)?;
         let dst = write_slice_mut_strict(out_fft, length)?;
-        ensure_all_disjoint(&[
-            (samples.addr(), std::mem::size_of_val(src)),
-            (out_fft.addr(), std::mem::size_of_val(dst)),
-        ])?;
         let n = src.len();
         if n > MAX_FFT_LENGTH {
             return Err(VnStatus::InvalidArg);
@@ -267,16 +267,19 @@ pub extern "system" fn vn_visualizer_compute_display_targets(
     out_targets: *mut f32,
 ) -> i32 {
     ffi_guard(|| {
+        let bar_cnt = i32::try_from(BAR_COUNT).unwrap_or(5);
+        let in_bytes = check_slice_ro(energies, energy_count)?;
+        let out_bytes = check_slice_rw(out_targets, bar_cnt)?;
+        ensure_all_disjoint(&[
+            (energies.addr(), in_bytes),
+            (io_state.addr(), size_of::<VnVisualizerDspState>()),
+            (out_targets.addr(), out_bytes),
+        ])?;
         let band_slice = read_slice_strict(energies, energy_count)?;
         let bands: &[f64; BAND_COUNT] = band_slice.try_into().map_err(|_| VnStatus::InvalidArg)?;
-        let out_slice = write_slice_mut_strict(out_targets, i32::try_from(BAR_COUNT).unwrap_or(5))?;
+        let out_slice = write_slice_mut_strict(out_targets, bar_cnt)?;
         let out_arr: &mut [f32; BAR_COUNT] =
             out_slice.try_into().map_err(|_| VnStatus::InvalidArg)?;
-        ensure_all_disjoint(&[
-            (energies.addr(), std::mem::size_of_val(band_slice)),
-            (io_state.addr(), size_of::<VnVisualizerDspState>()),
-            (out_targets.addr(), std::mem::size_of_val(out_arr)),
-        ])?;
         let mut state = core_dsp_from_pod(read_unaligned_req(io_state)?);
         compute_display_targets(bands, rms_normalized, &mut state, out_arr).map_err(to_status)?;
         write_unaligned_out(io_state, pod_from_core_dsp(state))
@@ -292,18 +295,17 @@ pub extern "system" fn vn_visualizer_compute_hashes(
     out_floor_hash: *mut u32,
 ) -> i32 {
     ffi_guard(|| {
-        let sid_units = read_opt_u16(sid, sid_len)?.unwrap_or(&[]);
         let bar_cnt = i32::try_from(BAR_COUNT).unwrap_or(5);
-        let no_audio_slice = write_slice_mut_strict(out_no_audio_hash, bar_cnt)?;
-        let floor_slice = write_slice_mut_strict(out_floor_hash, bar_cnt)?;
+        let sid_units = read_opt_u16(sid, sid_len)?.unwrap_or(&[]);
+        let na_bytes = check_slice_rw(out_no_audio_hash, bar_cnt)?;
+        let fl_bytes = check_slice_rw(out_floor_hash, bar_cnt)?;
         ensure_all_disjoint(&[
             (sid.addr(), std::mem::size_of_val(sid_units)),
-            (
-                out_no_audio_hash.addr(),
-                std::mem::size_of_val(no_audio_slice),
-            ),
-            (out_floor_hash.addr(), std::mem::size_of_val(floor_slice)),
+            (out_no_audio_hash.addr(), na_bytes),
+            (out_floor_hash.addr(), fl_bytes),
         ])?;
+        let no_audio_slice = write_slice_mut_strict(out_no_audio_hash, bar_cnt)?;
+        let floor_slice = write_slice_mut_strict(out_floor_hash, bar_cnt)?;
         let no_audio: &mut [u32; BAR_COUNT] = no_audio_slice
             .try_into()
             .map_err(|_| VnStatus::InvalidArg)?;
@@ -378,35 +380,29 @@ fn validate_and_step_bar_frame(
     let bar_cnt = i32::try_from(BAR_COUNT).unwrap_or(5);
     ensure_out_ptr(opacity)?;
     ensure_out_u8(settled)?;
+    ensure_all_disjoint(&[
+        (levels.addr(), check_slice_ro(levels, bar_cnt)?),
+        (no_audio.addr(), check_slice_ro(no_audio, bar_cnt)?),
+        (floor.addr(), check_slice_ro(floor, bar_cnt)?),
+        (opacity.addr(), size_of::<f64>()),
+        (heights.addr(), check_slice_rw(heights, bar_cnt)?),
+        (smoothed.addr(), check_slice_rw(smoothed, bar_cnt)?),
+        (sorted.addr(), check_slice_rw(sorted, bar_cnt)?),
+        (draw.addr(), check_slice_rw(draw, bar_cnt)?),
+        (settled.addr(), size_of::<u8>()),
+    ])?;
     let (lvl_s, na_s, fl_s) = (
         read_slice_strict(levels, bar_cnt)?,
         read_slice_strict(no_audio, bar_cnt)?,
         read_slice_strict(floor, bar_cnt)?,
     );
-    let (h_buf, smooth_buf, sorted_buf, draw_buf) = (
+    let bufs = [
         write_slice_mut_strict(heights, bar_cnt)?,
         write_slice_mut_strict(smoothed, bar_cnt)?,
         write_slice_mut_strict(sorted, bar_cnt)?,
         write_slice_mut_strict(draw, bar_cnt)?,
-    );
-    ensure_all_disjoint(&[
-        (levels.addr(), std::mem::size_of_val(lvl_s)),
-        (no_audio.addr(), std::mem::size_of_val(na_s)),
-        (floor.addr(), std::mem::size_of_val(fl_s)),
-        (opacity.addr(), size_of::<f64>()),
-        (heights.addr(), std::mem::size_of_val(h_buf)),
-        (smoothed.addr(), std::mem::size_of_val(smooth_buf)),
-        (sorted.addr(), std::mem::size_of_val(sorted_buf)),
-        (draw.addr(), std::mem::size_of_val(draw_buf)),
-        (settled.addr(), size_of::<u8>()),
-    ])?;
-    step_validated_bar_frame(
-        meta,
-        (lvl_s, na_s, fl_s),
-        opacity,
-        settled,
-        [h_buf, smooth_buf, sorted_buf, draw_buf],
-    )
+    ];
+    step_validated_bar_frame(meta, (lvl_s, na_s, fl_s), opacity, settled, bufs)
 }
 
 fn step_validated_bar_frame(
@@ -463,13 +459,13 @@ pub extern "system" fn vn_visualizer_spectrum_update_ranges(
     ffi_guard(|| {
         let band_cnt = i32::try_from(BAND_COUNT).unwrap_or(11);
         ensure_out_ptr(out_last_bin)?;
-        let starts = write_slice_mut_strict(out_starts, band_cnt)?;
-        let ends = write_slice_mut_strict(out_ends, band_cnt)?;
         ensure_all_disjoint(&[
-            (out_starts.addr(), std::mem::size_of_val(starts)),
-            (out_ends.addr(), std::mem::size_of_val(ends)),
+            (out_starts.addr(), check_slice_rw(out_starts, band_cnt)?),
+            (out_ends.addr(), check_slice_rw(out_ends, band_cnt)?),
             (out_last_bin.addr(), size_of::<i32>()),
         ])?;
+        let starts = write_slice_mut_strict(out_starts, band_cnt)?;
+        let ends = write_slice_mut_strict(out_ends, band_cnt)?;
         let ranges =
             update_spectrum_ranges(sample_rate, fft_length, powers_length).map_err(to_status)?;
         starts.copy_from_slice(&ranges.starts);
@@ -509,19 +505,22 @@ pub extern "system" fn vn_visualizer_spectrum_compute(
 ) -> i32 {
     ffi_guard(|| {
         let band_cnt = i32::try_from(BAND_COUNT).unwrap_or(11);
+        let scratch_len = last_bin.checked_add(1).ok_or(VnStatus::InvalidArg)?;
+        ensure_all_disjoint(&[
+            (fft.addr(), check_slice_ro(fft, fft_length)?),
+            (starts.addr(), check_slice_ro(starts, band_cnt)?),
+            (ends.addr(), check_slice_ro(ends, band_cnt)?),
+            (
+                powers_scratch.addr(),
+                check_slice_rw(powers_scratch, scratch_len)?,
+            ),
+            (out_energies.addr(), check_slice_rw(out_energies, band_cnt)?),
+        ])?;
         let fft_slice = read_slice_strict(fft, fft_length)?;
         let starts_s = read_slice_strict(starts, band_cnt)?;
         let ends_s = read_slice_strict(ends, band_cnt)?;
-        let scratch_len = last_bin.checked_add(1).ok_or(VnStatus::InvalidArg)?;
         let scratch_s = write_slice_mut_strict(powers_scratch, scratch_len)?;
         let out_s = write_slice_mut_strict(out_energies, band_cnt)?;
-        ensure_all_disjoint(&[
-            (fft.addr(), std::mem::size_of_val(fft_slice)),
-            (starts.addr(), std::mem::size_of_val(starts_s)),
-            (ends.addr(), std::mem::size_of_val(ends_s)),
-            (powers_scratch.addr(), std::mem::size_of_val(scratch_s)),
-            (out_energies.addr(), std::mem::size_of_val(out_s)),
-        ])?;
         let cfg = SpectrumBandsConfig {
             starts: starts_s.try_into().map_err(|_| VnStatus::InvalidArg)?,
             ends: ends_s.try_into().map_err(|_| VnStatus::InvalidArg)?,

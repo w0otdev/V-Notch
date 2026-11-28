@@ -8,7 +8,9 @@ use std::arch::x86_64::{
     _mm256_sub_ps,
 };
 use vnotch_core::VnCoreError;
-use vnotch_core::audio::dsp::{fft_forward, fft_twiddles};
+use vnotch_core::audio::dsp::fft_forward;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use vnotch_core::audio::dsp::fft_twiddles;
 use vnotch_core::audio::{ComplexF32, hamming_window, is_valid_fft_length};
 
 /// Computes Hamming-windowed forward FFT (scaled by `1/N`), using AVX2+FMA when supported.
@@ -60,6 +62,7 @@ pub fn fft_forward_fast(data: &mut [ComplexF32]) -> Result<(), VnCoreError> {
     fft_forward(data)
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 const fn complex_mul(v: ComplexF32, w: ComplexF32) -> ComplexF32 {
     ComplexF32 {
@@ -68,6 +71,7 @@ const fn complex_mul(v: ComplexF32, w: ComplexF32) -> ComplexF32 {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 const fn complex_add(a: ComplexF32, b: ComplexF32) -> ComplexF32 {
     ComplexF32 {
@@ -76,6 +80,7 @@ const fn complex_add(a: ComplexF32, b: ComplexF32) -> ComplexF32 {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 const fn complex_sub(a: ComplexF32, b: ComplexF32) -> ComplexF32 {
     ComplexF32 {
@@ -84,6 +89,7 @@ const fn complex_sub(a: ComplexF32, b: ComplexF32) -> ComplexF32 {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 fn bit_reverse_permute(data: &mut [ComplexF32]) {
     let n = data.len();
     let i2 = n >> 1;

@@ -55,11 +55,13 @@ pub fn ensure_all_disjoint(regions: &[(usize, usize)]) -> Result<(), VnStatus> {
     Ok(())
 }
 
-/// Validates and borrows an immutable aligned slice of `count` elements (always rejects null/misaligned/negative).
+/// Validates null, alignment, count, and byte overflow for an immutable slice WITHOUT constructing a Rust reference.
+///
+/// Call [`ensure_all_disjoint`] on all returned `(addr, bytes)` pairs before invoking [`read_slice_strict`].
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] on null, unaligned pointer, negative count, or byte-size overflow.
-pub fn read_slice_strict<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T], VnStatus> {
+pub fn check_slice_ro<T>(ptr: *const T, count: i32) -> Result<usize, VnStatus> {
     if ptr.is_null() || !ptr.is_aligned() || count < 0 {
         return Err(VnStatus::InvalidArg);
     }
@@ -70,6 +72,26 @@ pub fn read_slice_strict<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T], Vn
     if bytes > isize::MAX as usize {
         return Err(VnStatus::InvalidArg);
     }
+    Ok(bytes)
+}
+
+/// Validates null, alignment, count, and byte overflow for a mutable slice WITHOUT constructing a Rust reference.
+///
+/// Call [`ensure_all_disjoint`] on all returned `(addr, bytes)` pairs before invoking [`write_slice_mut_strict`].
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] on null, unaligned pointer, negative count, or byte-size overflow.
+pub fn check_slice_rw<T>(ptr: *mut T, count: i32) -> Result<usize, VnStatus> {
+    check_slice_ro(ptr.cast_const(), count)
+}
+
+/// Validates and borrows an immutable aligned slice of `count` elements (always rejects null/misaligned/negative).
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] on null, unaligned pointer, negative count, or byte-size overflow.
+pub fn read_slice_strict<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T], VnStatus> {
+    check_slice_ro(ptr, count)?;
+    let len = usize::try_from(count).map_err(|_| VnStatus::InvalidArg)?;
     // SAFETY: Verified non-null, aligned for `T`, and `bytes <= isize::MAX`.
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
@@ -79,16 +101,8 @@ pub fn read_slice_strict<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T], Vn
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] on null, unaligned pointer, negative count, or byte-size overflow.
 pub fn write_slice_mut_strict<'a, T>(ptr: *mut T, count: i32) -> Result<&'a mut [T], VnStatus> {
-    if ptr.is_null() || !ptr.is_aligned() || count < 0 {
-        return Err(VnStatus::InvalidArg);
-    }
+    check_slice_rw(ptr, count)?;
     let len = usize::try_from(count).map_err(|_| VnStatus::InvalidArg)?;
-    let bytes = len
-        .checked_mul(size_of::<T>())
-        .ok_or(VnStatus::InvalidArg)?;
-    if bytes > isize::MAX as usize {
-        return Err(VnStatus::InvalidArg);
-    }
     // SAFETY: Verified non-null, aligned for `T`, and `bytes <= isize::MAX`.
     Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
 }
