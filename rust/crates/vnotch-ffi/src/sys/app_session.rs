@@ -1,10 +1,10 @@
 //! Immortal process-lifetime `AppSession` owning Tokio runtime, event queue, and install jobs.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -280,11 +280,27 @@ struct InstallJobRun<'a> {
     queue: &'a EventQueue<AppSessionEvent>,
 }
 
+static RECOVERY_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_unique_recovery_dir(temp_root: &Path, job_id: u64) -> PathBuf {
+    let base = temp_root.join(APP_NAME);
+    let _ = std::fs::create_dir_all(&base);
+    let pid = std::process::id();
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    loop {
+        let seq = RECOVERY_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("job-{job_id}-{pid}-{epoch_ms}-{seq}.recovery"));
+        if std::fs::create_dir(&candidate).is_ok() || !base.is_dir() {
+            return candidate;
+        }
+    }
+}
+
 fn run_install_job_blocking(run: &InstallJobRun<'_>) {
     let folders = query_known_setup_folders();
-    let recovery_dir = Path::new(&folders.temp_dir)
-        .join(APP_NAME)
-        .join(format!("job-{}.recovery", run.job_id));
+    let recovery_dir = allocate_unique_recovery_dir(Path::new(&folders.temp_dir), run.job_id);
     let combined_cancel = AtomicBool::new(
         run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire),
     );
@@ -391,5 +407,27 @@ impl SetupInstallHost for Win32InstallHost {
             .join(APP_NAME)
             .join("settings.json");
         initialize_settings_file(&settings_path, language)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn allocate_unique_recovery_dir_never_collides_across_same_job_id() {
+        let temp_root = std::env::temp_dir().join(format!("vnotch-rec-{}", std::process::id()));
+        let first = allocate_unique_recovery_dir(&temp_root, 1);
+        let second = allocate_unique_recovery_dir(&temp_root, 1);
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        assert_eq!(first.extension().and_then(|e| e.to_str()), Some("recovery"));
+        assert_eq!(
+            second.extension().and_then(|e| e.to_str()),
+            Some("recovery")
+        );
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

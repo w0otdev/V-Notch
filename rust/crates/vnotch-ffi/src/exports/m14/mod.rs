@@ -462,11 +462,18 @@ impl UninstallStepHost for Win32UninstallStepsHost {
             || Path::new(&folders.user_profile).join(".claude"),
             PathBuf::from,
         );
+        let allowed_unc = [
+            folders.local_app_data.clone(),
+            folders.roaming_app_data.clone(),
+            folders.user_profile.clone(),
+            claude_dir.to_string_lossy().into_owned(),
+        ];
         let _ = remove_claude_usage_bridge(
             &Path::new(&folders.local_app_data)
                 .join(APP_NAME)
                 .join("ai-usage"),
             &claude_dir.join("settings.json"),
+            &allowed_unc,
             &Win32ReparseInspector,
         );
         let _ = remove_runtime_logs(

@@ -310,7 +310,7 @@ fn collect_payload_recursive(
         if path.is_dir() {
             collect_payload_recursive(root, &path, inspector, out)?;
         } else if let Ok(rel) = path.strip_prefix(root) {
-            let rel_str = rel.to_string_lossy().into_owned();
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
             if !rel_str.eq_ignore_ascii_case(MANIFEST_FILE_NAME) {
                 out.push(PayloadEntry {
                     source_path: path,
@@ -322,6 +322,17 @@ fn collect_payload_recursive(
     Ok(())
 }
 
+fn normalize_manifest_key(rel_path: &str) -> String {
+    rel_path.replace('\\', "/").to_ascii_lowercase()
+}
+
+fn join_manifest_rel_path(root: &Path, rel_path: &str) -> PathBuf {
+    rel_path
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .fold(root.to_path_buf(), |acc, seg| acc.join(seg))
+}
+
 fn load_previous_map(
     install_dir: &Path,
     inspector: &dyn FileReparseInspector,
@@ -329,7 +340,7 @@ fn load_previous_map(
     let entries = read_manifest_from_dir(install_dir, inspector)?;
     let mut map = HashMap::with_capacity(entries.len());
     for entry in entries {
-        map.insert(entry.path.to_ascii_lowercase(), entry.sha256);
+        map.insert(normalize_manifest_key(&entry.path), entry.sha256);
     }
     Ok(map)
 }
@@ -396,7 +407,7 @@ fn emit_indeterminate(
 fn copy_payload_files(ctx: &mut InstallContext<'_>, total: u32) -> Result<(), VnCoreError> {
     for (idx, item) in ctx.payload.iter().enumerate() {
         check_cancelled(ctx.cancel)?;
-        let dst = ctx.install_dir.join(&item.relative_path);
+        let dst = join_manifest_rel_path(ctx.install_dir, &item.relative_path);
         if let Some(parent) = dst.parent() {
             let parent_str = parent.to_string_lossy();
             validate_directory(&parent_str, ctx.host.inspector(), &|r| {
@@ -451,7 +462,7 @@ fn backup_existing_file(
         .originals
         .push((dst.to_path_buf(), Some(saved.clone())));
 
-    let key = rel_path.to_ascii_lowercase();
+    let key = normalize_manifest_key(rel_path);
     let owned = ctx.previous_files.get(&key).is_some_and(|expected| {
         hash_file_sha256_upper(&saved, ctx.host.inspector())
             .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
@@ -483,8 +494,9 @@ fn write_new_manifest(
     let mut files = Vec::with_capacity(payload.len());
     let mut owned = HashSet::with_capacity(payload.len());
     for item in payload {
-        let sha256 = hash_file_sha256_upper(&install_dir.join(&item.relative_path), inspector)?;
-        owned.insert(item.relative_path.to_ascii_lowercase());
+        let full_path = join_manifest_rel_path(install_dir, &item.relative_path);
+        let sha256 = hash_file_sha256_upper(&full_path, inspector)?;
+        owned.insert(normalize_manifest_key(&item.relative_path));
         files.push(InstalledFile {
             path: item.relative_path.clone(),
             sha256,
@@ -506,7 +518,7 @@ fn prune_stale_files(
         if owned_paths.contains(rel_lower) {
             continue;
         }
-        let stale = install_dir.join(rel_lower);
+        let stale = join_manifest_rel_path(install_dir, rel_lower);
         if stale.is_file()
             && hash_file_sha256_upper(&stale, inspector)
                 .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected_sha))
@@ -837,6 +849,59 @@ mod tests {
         assert_eq!(out2.preserved_recovery_dir, None);
         assert!(!dest.join("stale.dll").exists());
         assert!(!rec3.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn seed_forward_slash_v1_install(dest: &Path) {
+        fs::create_dir_all(dest.join("sub")).unwrap();
+        let pairs = [
+            (APP_EXE_NAME, &b"exe-v1"[..]),
+            ("sub/app.dll", &b"dll-v1"[..]),
+            ("sub/old.dll", &b"old-v1"[..]),
+        ];
+        let mut files = Vec::with_capacity(pairs.len());
+        for (rel, content) in pairs {
+            let full = join_manifest_rel_path(dest, rel);
+            fs::write(&full, content).unwrap();
+            files.push(InstalledFile {
+                path: rel.to_owned(),
+                sha256: hash_file_sha256_upper(&full, &StdInspector).unwrap(),
+            });
+        }
+        let prev = InstallManifest { version: 2, files };
+        fs::write(
+            dest.join(MANIFEST_FILE_NAME),
+            serde_json::to_string(&prev).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn upgrade_over_forward_slash_v2_manifest_preserves_owned_files() {
+        let base = std::env::temp_dir().join(format!("vnotch-inst-slash-{}", std::process::id()));
+        let (src_v2, dest) = (base.join("src_v2"), base.join("dest"));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(src_v2.join("sub")).unwrap();
+        seed_forward_slash_v1_install(&dest);
+
+        fs::write(src_v2.join(APP_EXE_NAME), b"exe-v2").unwrap();
+        fs::write(src_v2.join("sub").join("app.dll"), b"dll-v2").unwrap();
+        let rec = base.join("upgrade.recovery");
+        let outcome = run_test_install(&src_v2, &dest, &rec, false);
+
+        assert_eq!(outcome.preserved_recovery_dir, None);
+        assert!(!rec.exists());
+        assert_eq!(
+            fs::read(dest.join("sub").join("app.dll")).unwrap(),
+            b"dll-v2"
+        );
+        assert!(!dest.join("sub").join("old.dll").exists());
+        let written_files = crate::setup::manifest::parse_manifest_str(
+            &fs::read_to_string(dest.join(MANIFEST_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert!(written_files.iter().any(|f| f.path == "sub/app.dll"));
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -108,9 +108,11 @@ fn parse_cleanup_worker_args(args: &[String]) -> Option<(u32, String)> {
     Some((pid?, dir?))
 }
 
-fn run_cleanup_worker(parent_pid: u32, install_dir: &str) -> ExitCode {
-    let _ = wait_for_process_exit(parent_pid, CLEANUP_WORKER_WAIT_PARENT_MS);
-    let mut cleaned = false;
+fn should_run_worker_cleanup(wait_result: &Result<bool, VnCoreError>) -> bool {
+    matches!(wait_result, Ok(true))
+}
+
+fn cleanup_installed_files_with_retries(install_dir: &str) -> bool {
     for _ in 0..CLEANUP_RETRY_ATTEMPTS {
         let res = remove_installed_app_files(
             Path::new(install_dir),
@@ -119,11 +121,17 @@ fn run_cleanup_worker(parent_pid: u32, install_dir: &str) -> ExitCode {
             &Win32AtomicVerifyDeleter,
         );
         if res.is_ok() {
-            cleaned = true;
-            break;
+            return true;
         }
         thread::sleep(Duration::from_millis(CLEANUP_RETRY_DELAY_MS));
     }
+    false
+}
+
+fn run_cleanup_worker(parent_pid: u32, install_dir: &str) -> ExitCode {
+    let wait_res = wait_for_process_exit(parent_pid, CLEANUP_WORKER_WAIT_PARENT_MS);
+    let cleaned =
+        should_run_worker_cleanup(&wait_res) && cleanup_installed_files_with_retries(install_dir);
     if let Ok((worker_exe, temp_dir)) = current_exe_and_dir() {
         let _ = spawn_self_delete_cmd(&worker_exe, &temp_dir);
     }
@@ -247,10 +255,29 @@ fn run_best_effort_cleanup(
         loc.get("uninstall.action.removeShortcuts"),
         remove_shortcuts(),
     );
+    remove_claude_bridge_best_effort(folders, loc, errors);
+    record_err(
+        errors,
+        loc.get("uninstall.action.removeData"),
+        remove_app_data_and_temp(install_dir, folders),
+    );
+}
+
+fn remove_claude_bridge_best_effort(
+    folders: &KnownSetupFolders,
+    loc: &LocCatalog,
+    errors: &mut Vec<String>,
+) {
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(
         || Path::new(&folders.user_profile).join(".claude"),
         PathBuf::from,
     );
+    let claude_allowed_unc = [
+        folders.local_app_data.clone(),
+        folders.roaming_app_data.clone(),
+        folders.user_profile.clone(),
+        claude_dir.to_string_lossy().into_owned(),
+    ];
     record_err(
         errors,
         loc.get("aiUsage.remove"),
@@ -259,14 +286,10 @@ fn run_best_effort_cleanup(
                 .join(APP_NAME)
                 .join("ai-usage"),
             &claude_dir.join("settings.json"),
+            &claude_allowed_unc,
             &Win32ReparseInspector,
         )
         .map(|_| ()),
-    );
-    record_err(
-        errors,
-        loc.get("uninstall.action.removeData"),
-        remove_app_data_and_temp(install_dir, folders),
     );
 }
 
@@ -415,5 +438,14 @@ mod tests {
             Some((4242, r"C:\Apps\V-Notch".to_owned()))
         );
         assert_eq!(parse_cleanup_worker_args(&["/S".to_owned()]), None);
+    }
+
+    #[test]
+    fn worker_skips_cleanup_when_parent_wait_times_out_or_errors() {
+        assert!(should_run_worker_cleanup(&Ok(true)));
+        assert!(!should_run_worker_cleanup(&Ok(false)));
+        assert!(!should_run_worker_cleanup(&Err(VnCoreError::Failure(
+            "access denied".to_owned(),
+        ))));
     }
 }

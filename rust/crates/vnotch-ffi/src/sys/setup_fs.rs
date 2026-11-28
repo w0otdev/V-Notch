@@ -1,17 +1,18 @@
 //! Win32 setup filesystem primitives: atomic verify-then-delete, known folders, admin token check, retry copy.
 
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::fs::File;
+use std::mem::{ManuallyDrop, size_of, zeroed};
+use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use vnotch_core::VnCoreError;
 use vnotch_core::security::paths::{is_blocked_reparse_tag, is_reparse_point_attr};
 use vnotch_core::setup::cleanup::AtomicVerifyDeleter;
-use vnotch_core::setup::manifest::encode_upper_hex;
+use vnotch_core::setup::manifest::hash_reader_sha256_upper;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND,
     ERROR_SHARING_VIOLATION, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
@@ -22,7 +23,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CopyFileW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_TAG_INFO,
     FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FileAttributeTagInfo,
-    FileDispositionInfo, GetDriveTypeW, GetFileInformationByHandleEx, OPEN_EXISTING, ReadFile,
+    FileDispositionInfo, GetDriveTypeW, GetFileInformationByHandleEx, OPEN_EXISTING,
     SetFileAttributesW, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -34,7 +35,6 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::GUID;
 
 const DRIVE_REMOTE: u32 = 4;
-const VERIFY_READ_BUF_BYTES: usize = 16 * 1024;
 
 /// Encodes `s` as NUL-terminated UTF-16LE, rejecting interior NUL bytes.
 ///
@@ -136,32 +136,10 @@ fn check_handle_reparse(handle: HANDLE) -> Result<(), VnCoreError> {
 }
 
 fn hash_open_handle_upper(handle: HANDLE) -> Result<String, VnCoreError> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; VERIFY_READ_BUF_BYTES];
-    let buf_cap = u32::try_from(buf.len()).unwrap_or(16_384);
-    loop {
-        let mut bytes_read = 0u32;
-        // SAFETY: `handle` is an open `GENERIC_READ` handle and `buf` has `buf_cap` writable bytes.
-        let ok = unsafe {
-            ReadFile(
-                handle,
-                buf.as_mut_ptr(),
-                buf_cap,
-                &raw mut bytes_read,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(VnCoreError::Failure(
-                "ReadFile failed during hash".to_owned(),
-            ));
-        }
-        if bytes_read == 0 {
-            break;
-        }
-        hasher.update(&buf[..bytes_read as usize]);
-    }
-    Ok(encode_upper_hex(&hasher.finalize()))
+    // SAFETY: `handle` is an open `GENERIC_READ` file handle owned by `OwnedHandle`; `ManuallyDrop`
+    // ensures `File::drop` does not close `handle` before `SetFileInformationByHandle`.
+    let mut file = ManuallyDrop::new(unsafe { File::from_raw_handle(handle as RawHandle) });
+    hash_reader_sha256_upper(&mut *file)
 }
 
 fn mark_handle_for_deletion(handle: HANDLE) -> Result<(), VnCoreError> {

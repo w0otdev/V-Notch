@@ -8,7 +8,8 @@ use vnotch_core::VnCoreError;
 use vnotch_core::security::paths::{SafeDeleteMode, safe_delete_path};
 use vnotch_core::setup::{APP_EXE_NAME, APP_NAME};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LPARAM,
+    WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -126,10 +127,20 @@ fn post_wm_close_to_pid(target_pid: u32) {
     }
 }
 
+fn classify_open_process_error(pid: u32, err: u32) -> Result<bool, VnCoreError> {
+    if err == ERROR_INVALID_PARAMETER {
+        return Ok(true);
+    }
+    Err(VnCoreError::Failure(format!(
+        "OpenProcess({pid}) failed (win32={err})."
+    )))
+}
+
 /// Waits up to `timeout_ms` for `pid` to terminate (`Ok(true)` if exited or already absent).
 ///
 /// # Errors
-/// Returns [`VnCoreError::Failure`] if `OpenProcess` fails for reasons other than already-exited.
+/// Returns [`VnCoreError::Failure`] if `OpenProcess` or `WaitForSingleObject` fails (e.g.
+/// `ERROR_ACCESS_DENIED` on an elevated process), while `ERROR_INVALID_PARAMETER` reports `Ok(true)`.
 pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> Result<bool, VnCoreError> {
     if pid == 0 {
         return Ok(true);
@@ -137,11 +148,20 @@ pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> Result<bool, VnCoreEr
     // SAFETY: Requests `SYNCHRONIZE` access to wait on `pid`.
     let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if raw.is_null() {
-        return Ok(true);
+        // SAFETY: Reads thread-local Win32 error code immediately after `OpenProcess` returned null.
+        let err = unsafe { GetLastError() };
+        return classify_open_process_error(pid, err);
     }
     let handle = OwnedHandle(raw);
     // SAFETY: `handle.0` is an open process handle with `SYNCHRONIZE` right.
     let rc = unsafe { WaitForSingleObject(handle.0, timeout_ms) };
+    if rc == WAIT_FAILED {
+        // SAFETY: Reads thread-local Win32 error code immediately after `WaitForSingleObject` failed.
+        let err = unsafe { GetLastError() };
+        return Err(VnCoreError::Failure(format!(
+            "WaitForSingleObject({pid}) failed (win32={err})."
+        )));
+    }
     Ok(rc == WAIT_OBJECT_0)
 }
 
@@ -354,5 +374,28 @@ fn save_shell_link(
         persist
             .Save(PCWSTR(shortcut_h.as_ptr()), true)
             .map_err(|e| VnCoreError::Failure(format!("IPersistFile::Save failed: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE};
+
+    use super::*;
+
+    #[test]
+    fn open_process_error_only_treats_invalid_parameter_as_exited() {
+        assert!(classify_open_process_error(1234, ERROR_INVALID_PARAMETER).unwrap());
+        assert!(classify_open_process_error(1234, ERROR_ACCESS_DENIED).is_err());
+        assert!(classify_open_process_error(1234, ERROR_GEN_FAILURE).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn wait_for_process_exit_handles_missing_and_self_pid() {
+        assert!(wait_for_process_exit(u32::MAX - 3, 0).unwrap());
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
+        let self_pid = unsafe { GetCurrentProcessId() };
+        assert!(!wait_for_process_exit(self_pid, 0).unwrap());
     }
 }
