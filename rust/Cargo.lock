@@ -2257,8 +2257,10 @@ dependencies = [
  "criterion",
  "serde",
  "serde_json",
+ "sha2",
  "vnotch-core",
  "vnotch-ffi",
+ "zip",
 ]
 
 [[package]]
