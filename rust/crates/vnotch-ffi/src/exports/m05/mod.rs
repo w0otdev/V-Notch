@@ -21,6 +21,44 @@ pub use power_abi::*;
 pub use privacy_abi::*;
 pub use weather_abi::*;
 
+use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::sys::m05::{drain_m05_session_events, set_m05_session_wake_hwnd};
+
+/// Drains up to `max_events` queued M05 session events as a UTF-8 JSON array (`vn_m05_poll_events`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates `out_events_json` nullness and alignment before writing inside ffi_guard"
+)]
+pub extern "system" fn vn_m05_poll_events(
+    session: i64,
+    max_events: u32,
+    out_events_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_events_json.is_null() || !out_events_json.is_aligned() || session <= 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        let cap = usize::try_from(max_events.min(4096)).unwrap_or(4096);
+        let mut events = Vec::with_capacity(cap.min(256));
+        let _ = drain_m05_session_events(session, &mut events, cap);
+        // SAFETY: `out_events_json` was validated non-null and aligned above.
+        unsafe { pods::write_owned_json(out_events_json, &events) }
+    })
+}
+
+/// Registers or clears (`hwnd == 0`) the Win32 `PostMessageW` wakeup `HWND` for `session` (`vn_m05_set_wake_hwnd`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_m05_set_wake_hwnd(session: i64, hwnd: isize) -> i32 {
+    ffi_guard(|| {
+        if session <= 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        set_m05_session_wake_hwnd(session, hwnd);
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ptr::null_mut;
@@ -78,37 +116,42 @@ mod tests {
     }
 
     #[test]
-    fn abi22_countdown_and_calendar_roundtrip() {
+    fn abi22_countdown_parse_and_custom_duration_roundtrip() {
         let mut handle = 0i64;
         assert_eq!(vn_countdown_create(0, &raw mut handle), VN_OK);
         assert!(handle > 0);
 
-        let dur_txt = b"1:30";
         let mut ticks = 0i64;
         let mut ok = 0u8;
         assert_eq!(
-            vn_countdown_parse_duration(dur_txt.as_ptr(), 4, &raw mut ticks, &raw mut ok),
+            vn_countdown_parse_duration(b"1:30".as_ptr(), 4, &raw mut ticks, &raw mut ok),
             VN_OK
         );
-        assert_eq!(ok, 1);
-        assert_eq!(ticks, 900_000_000);
+        assert_eq!((ok, ticks), (1, 900_000_000));
 
-        let mut snap = VnCountdownSnapshotPod {
-            duration_ticks: 0,
-            remaining_ticks: 0,
-            progress: 0.0,
-            is_running: 0,
-            completed_edge: 0,
-            reserved: [0; 6],
-            active_run_id: 0,
-        };
+        let mut snap = zeroed_countdown_pod();
         assert_eq!(vn_countdown_command(handle, 6, ticks, &raw mut snap), VN_OK);
         assert_eq!(snap.duration_ticks, 900_000_000);
-        assert_eq!(vn_countdown_command(handle, 1, 0, &raw mut snap), VN_OK);
-        assert_eq!(snap.is_running, 1);
+        assert_eq!(vn_countdown_command(handle, 7, 0, &raw mut snap), VN_OK);
         assert_eq!(vn_calendar_set_day_tick_enabled(handle, 0), VN_OK);
         assert_eq!(vn_countdown_destroy(handle), VN_OK);
         assert_eq!(vn_countdown_destroy(handle), VN_ERR_INVALID_ARG);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn abi22_countdown_and_calendar_roundtrip() {
+        let mut handle = 0i64;
+        assert_eq!(vn_countdown_create(0, &raw mut handle), VN_OK);
+        let mut snap = zeroed_countdown_pod();
+        assert_eq!(
+            vn_countdown_command(handle, 6, 900_000_000, &raw mut snap),
+            VN_OK
+        );
+        assert_eq!(vn_countdown_command(handle, 1, 0, &raw mut snap), VN_OK);
+        assert_eq!(snap.is_running, 1);
+        assert_eq!(vn_calendar_set_day_tick_enabled(handle, 1), VN_OK);
+        assert_eq!(vn_countdown_destroy(handle), VN_OK);
     }
 
     #[test]
@@ -257,6 +300,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn abi22_bt_trailing_out_validation_is_atomic() {
         let mut bt_h = 0i64;
@@ -410,6 +454,7 @@ mod tests {
         assert_eq!(vn_power_bt_destroy(bt), VN_OK);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn m05_session_event_queue_delivers_countdown_events() {
         use crate::sys::m05::{M05Event, drain_m05_session_events};
@@ -476,5 +521,230 @@ mod tests {
             assert!(t.join().is_ok_and(|res| res.is_ok()));
         }
         assert_eq!(provider.0.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn abi22_bt_and_poll_events_null_guards_are_miri_safe() {
+        let mut bat = VnBatterySnapshotPod {
+            percentage: 55,
+            is_charging: 0,
+            is_plugged_in: 0,
+            is_battery_saver: 0,
+            has_battery: 0,
+            remaining_minutes: 0,
+            pad0: [0; 4],
+            power_watts: 0.0,
+            has_power_rate: 0,
+            reserved: [0; 7],
+        };
+        let query = VnBtBatteryQueryRequest {
+            device_id_utf8: std::ptr::null(),
+            id_len: 0,
+            pad0: 0,
+        };
+        let bad_bytes = std::ptr::without_provenance_mut::<VnOwnedBytes>(9);
+        assert_eq!(
+            vn_power_bt_query_battery(999_999, &raw const query, &raw mut bat, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(bat.percentage, 55);
+        let mut dummy_bytes = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_m05_poll_events(0, 8, &raw mut dummy_bytes),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(vn_m05_poll_events(1, 8, null_mut()), VN_ERR_INVALID_ARG);
+        assert_eq!(vn_m05_poll_events(1, 8, bad_bytes), VN_ERR_INVALID_ARG);
+        assert_eq!(vn_m05_set_wake_hwnd(0, 0x10), VN_ERR_INVALID_ARG);
+    }
+
+    #[test]
+    fn vn_m05_poll_events_and_wake_hwnd_roundtrip() {
+        use crate::sys::m05::{M05Event, acquire_m05_session_queue};
+
+        const S: i64 = 9_301;
+        assert_eq!(vn_m05_set_wake_hwnd(S, 0x1234), VN_OK);
+        let q = acquire_m05_session_queue(S);
+        assert_eq!(q.target_hwnd(), 0x1234);
+        assert_eq!(vn_m05_set_wake_hwnd(S, 0), VN_OK);
+        assert_eq!(q.target_hwnd(), 0);
+
+        assert!(
+            q.push(M05Event::CalendarTick {
+                local_year: 2026,
+                local_month: 11,
+                local_day: 28,
+                day_rollover: true,
+            })
+            .is_ok()
+        );
+
+        let mut bytes = VnOwnedBytes::empty();
+        assert_eq!(vn_m05_poll_events(S, 16, &raw mut bytes), VN_OK);
+        assert!(!bytes.ptr.is_null() && bytes.len > 0);
+        // SAFETY: `bytes` was returned by `vn_m05_poll_events` with valid UTF-8 JSON.
+        let json = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len as usize) };
+        let text = std::str::from_utf8(json).unwrap_or("");
+        assert!(
+            text.contains("\"kind\":\"calendarTick\"") && text.contains("\"day_rollover\":true")
+        );
+        assert_eq!(vn_free_bytes(bytes.ptr, bytes.len), VN_OK);
+    }
+
+    #[test]
+    fn privacy_filetime_non_packaged_and_location_snapshot_checks() {
+        use crate::sys::m05::{
+            PrivacyStateSnapshot, decode_non_packaged_path, is_ignored_mic_consumer_with_services,
+        };
+        use vnotch_core::privacy::{FILETIME_OFFSET_TICKS, has_min_active_duration};
+
+        let sample_ft = 134_000_000_000_000_000i64;
+        let utc_ticks = sample_ft + FILETIME_OFFSET_TICKS + 10_000_000;
+        assert!(has_min_active_duration(sample_ft, utc_ticks, 0));
+        assert!(!has_min_active_duration(sample_ft, sample_ft, 0));
+
+        assert_eq!(
+            decode_non_packaged_path(r"C:#Program Files#MySvc#agent.exe").as_deref(),
+            Some(r"C:\Program Files\MySvc\agent.exe")
+        );
+        let svcs = vec![r"C:\Program Files\MySvc\agent.exe".to_owned()];
+        assert!(is_ignored_mic_consumer_with_services(
+            r"C:#Program Files#MySvc#agent.exe",
+            &svcs
+        ));
+        assert!(is_ignored_mic_consumer_with_services("audiodg", &svcs));
+        assert!(!is_ignored_mic_consumer_with_services(
+            r"C:#Apps#Discord.exe",
+            &svcs
+        ));
+
+        let snap = PrivacyStateSnapshot {
+            location_apps: vec!["Maps".to_owned()],
+            location_in_use: true,
+            ..PrivacyStateSnapshot::default()
+        };
+        let encoded = serde_json::to_string(&snap).unwrap_or_default();
+        assert!(
+            encoded.contains("\"locationApps\":[\"Maps\"]")
+                && encoded.contains("\"locationInUse\":true")
+        );
+    }
+
+    #[test]
+    fn winrt_toast_text_joining_and_countdown_ops_are_miri_safe() {
+        use crate::sys::m05::{
+            COUNTDOWN_OP_SNAPSHOT, COUNTDOWN_OP_TICK, join_toast_text_elements,
+            parse_retry_after_header_ms, winrt_datetime_to_unix_ms,
+        };
+
+        assert_eq!(
+            join_toast_text_elements(&[]),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            join_toast_text_elements(&["Title", "B1", "B2"]),
+            ("Title".into(), "B1\nB2".into())
+        );
+        assert_eq!(
+            winrt_datetime_to_unix_ms(116_444_736_000_000_000 + 25_000_000),
+            2_500
+        );
+        assert_eq!((COUNTDOWN_OP_TICK, COUNTDOWN_OP_SNAPSHOT), (0, 7));
+
+        assert_eq!(parse_retry_after_header_ms("42", 1_000), Some(42_000));
+        assert_eq!(
+            parse_retry_after_header_ms("Wed, 21 Oct 2015 07:28:30 GMT", 1_445_412_480_000),
+            Some(30_000)
+        );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn single_flight_pnp_releases_guard_on_provider_panic() {
+        use crate::sys::m05::{BluetoothPnPProvider, PowerBtMonitorHost};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vnotch_core::VnCoreError;
+        use vnotch_core::power::RawBtBatteryCandidate;
+
+        struct PanicOnceProvider(AtomicUsize);
+        impl BluetoothPnPProvider for PanicOnceProvider {
+            fn collect_candidates(
+                &self,
+            ) -> Result<(Vec<String>, Vec<RawBtBatteryCandidate>), VnCoreError> {
+                assert_ne!(
+                    self.0.fetch_add(1, Ordering::AcqRel),
+                    0,
+                    "simulated PnP panic"
+                );
+                Ok((Vec::new(), Vec::new()))
+            }
+        }
+
+        let prov = Arc::new(PanicOnceProvider(AtomicUsize::new(0)));
+        let host = PowerBtMonitorHost::with_session_and_provider(0, prov);
+        assert!(host.refresh_devices_blocking(true).is_err());
+        assert!(host.refresh_devices_blocking(true).is_ok());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn bt_notify_try_show_honors_inline_auto_dismiss_ms() {
+        const S: i64 = 9_302;
+        let (mut bt_h, mut shown) = (0i64, 0u8);
+        assert_eq!(vn_power_bt_create(S, &raw mut bt_h), VN_OK);
+        let req = VnBtNotifyCommandRequest {
+            device_json: br#"{"id":1}"#.as_ptr(),
+            json_len: 8,
+            op: 0,
+            flags: 0b11,
+            auto_dismiss_ms: 60,
+        };
+        assert_eq!(
+            vn_power_bt_notification_command(bt_h, &raw const req, &raw mut shown),
+            VN_OK
+        );
+        assert_eq!(shown, 1);
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        let mut bytes = VnOwnedBytes::empty();
+        assert_eq!(vn_m05_poll_events(S, 16, &raw mut bytes), VN_OK);
+        // SAFETY: Valid UTF-8 JSON returned by `vn_m05_poll_events`.
+        let text = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(bytes.ptr, bytes.len as usize))
+                .unwrap_or("")
+        };
+        assert!(text.contains("btNotificationShow") && text.contains("btNotificationDismiss"));
+        assert_eq!(vn_free_bytes(bytes.ptr, bytes.len), VN_OK);
+        assert_eq!(vn_power_bt_destroy(bt_h), VN_OK);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn abi_hosts_autostart_and_destroy_cleanly() {
+        let (mut n, mut a, mut w, mut c) = (0i64, 0i64, 0i64, 0i64);
+        assert_eq!(vn_notify_create(9_303, 1, &raw mut n), VN_OK);
+        assert_eq!(vn_ai_usage_create(9_303, &raw mut a), VN_OK);
+        let ai_cfg = br#"{"enableCodex":false,"enableClaude":true}"#;
+        let ai_len = u32::try_from(ai_cfg.len()).unwrap_or(0);
+        assert_eq!(
+            vn_ai_usage_apply_settings(a, ai_cfg.as_ptr(), ai_len),
+            VN_OK
+        );
+        assert_eq!(vn_weather_create(9_303, &raw mut w), VN_OK);
+        let w_cfg = br#"{"enableWeather":true,"localOnly":false,"allowOnline":true,"city":"Hanoi","lastRefreshMs":0,"nowMs":0}"#;
+        let w_len = u32::try_from(w_cfg.len()).unwrap_or(0);
+        assert_eq!(vn_weather_apply_settings(w, w_cfg.as_ptr(), w_len), VN_OK);
+        assert_eq!(vn_countdown_create(9_303, &raw mut c), VN_OK);
+        let mut snap = zeroed_countdown_pod();
+        assert_eq!(vn_countdown_command(c, 1, 0, &raw mut snap), VN_OK);
+        assert_eq!(
+            (
+                vn_notify_destroy(n),
+                vn_ai_usage_destroy(a),
+                vn_weather_destroy(w),
+                vn_countdown_destroy(c)
+            ),
+            (VN_OK, VN_OK, VN_OK, VN_OK)
+        );
     }
 }

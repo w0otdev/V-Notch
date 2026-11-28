@@ -22,9 +22,9 @@ pub extern "system" fn vn_power_bt_create(session: i64, out_handle: *mut i64) ->
         if out_handle.is_null() || !out_handle.is_aligned() {
             return Err(VnStatus::InvalidArg);
         }
-        let handle = POWER_BT_HOSTS
-            .insert(PowerBtMonitorHost::for_session(session))
-            .map_err(|e| map_core_err(&e))?;
+        let host = PowerBtMonitorHost::for_session(session);
+        host.try_schedule_restart();
+        let handle = POWER_BT_HOSTS.insert(host).map_err(|e| map_core_err(&e))?;
         // SAFETY: `out_handle` was checked non-null and aligned above.
         unsafe { write_aligned_pod(out_handle, handle) }
     })
