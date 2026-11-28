@@ -11,6 +11,7 @@ authors.workspace = true
 vnotch-core = { path = "../vnotch-core" }
 vnotch-ffi = { path = "../vnotch-ffi" }
 criterion.workspace = true
+image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
@@ -32,6 +33,10 @@ harness = false
 
 [[bench]]
 name = "m04_platform_shell"
+harness = false
+
+[[bench]]
+name = "m08_clipboard"
 harness = false
 
 [lints]
