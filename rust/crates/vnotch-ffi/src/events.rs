@@ -1,13 +1,14 @@
 //! Bounded `crossbeam-channel` event queue with coalesced `PostMessageW` UI wakeups.
 
-#[cfg(test)]
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering, fence};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
+use serde::Serialize;
 use vnotch_core::VnCoreError;
+
+use crate::handles::HandleRegistry;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -267,6 +268,78 @@ impl<E> EventQueue<E> {
             )
         }
     }
+}
+
+/// Platform shell event emitted from dedicated Win32 hook/watch threads and coordinator commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ShellEvent {
+    /// Spotlight low-level keyboard hook action (`2 = Toggle`, `3 = Escape`).
+    SpotlightKeyAction {
+        /// `SpotlightKeyboardAction` discriminant.
+        action: i32,
+    },
+    /// Raw mouse left-button down click captured outside the WPF window.
+    RawLeftClick {
+        /// Screen cursor X coordinate.
+        x: i32,
+        /// Screen cursor Y coordinate.
+        y: i32,
+        /// Win32 message timestamp (`GetMessageTime` / tick).
+        msg_time: u32,
+    },
+    /// Foreground window change evaluated against fullscreen policy.
+    ForegroundChanged {
+        /// Foreground window HWND.
+        hwnd: i64,
+        /// Classified `FullscreenType` (`0=None, 1=Exclusive, 2=Windowed`).
+        fullscreen_type: i32,
+        /// Whether notch should auto-hide under the configured flags.
+        should_hide: bool,
+    },
+    /// Registry watch key modification observed.
+    RegistryChanged {
+        /// Caller-supplied `watch_tag`.
+        watch_tag: u64,
+    },
+    /// Asynchronous settings save requested by `InvisibleMode` toggle.
+    InvisibleSaveRequested {
+        /// New `InvisibleMode` state to persist.
+        invisible_mode: bool,
+    },
+}
+
+static SHELL_SESSIONS: HandleRegistry<EventQueue<ShellEvent>> = HandleRegistry::new();
+
+/// Creates a bounded [`ShellEvent`] queue registered as an opaque session handle.
+///
+/// # Errors
+/// Returns [`VnCoreError::LimitExceeded`] if handle registry capacity is exhausted.
+pub fn create_shell_event_session(target_hwnd: isize) -> Result<i64, VnCoreError> {
+    SHELL_SESSIONS.insert(EventQueue::new(256, target_hwnd, WM_VNOTCH_WAKE))
+}
+
+/// Resolves a live [`ShellEvent`] queue for `session` (`0` or unknown session allocates a local detached queue).
+#[must_use]
+pub fn resolve_shell_event_queue(session: i64) -> Arc<EventQueue<ShellEvent>> {
+    if session > 0
+        && let Some(lease) = SHELL_SESSIONS.acquire(session)
+    {
+        return lease;
+    }
+    Arc::new(EventQueue::new(256, 0, WM_VNOTCH_WAKE))
+}
+
+/// Acquires an existing [`ShellEvent`] session queue without fallback allocation.
+#[must_use]
+pub fn acquire_shell_event_session(session: i64) -> Option<Arc<EventQueue<ShellEvent>>> {
+    SHELL_SESSIONS.acquire(session)
+}
+
+/// Destroys a [`ShellEvent`] session handle.
+#[must_use]
+pub fn destroy_shell_event_session(session: i64) -> bool {
+    SHELL_SESSIONS.remove(session)
 }
 
 #[cfg(test)]
