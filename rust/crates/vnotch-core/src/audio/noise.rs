@@ -1,6 +1,7 @@
 //! Procedural ambient noise DSP (`44.1 kHz` stereo) and `WhiteNoiseService` state/preferences.
 
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 use crate::audio::dsp::clamp_volume_scalar;
 use crate::error::VnCoreError;
@@ -110,6 +111,54 @@ fn one_pole_coef(cutoff_hz: f32) -> f32 {
     #[allow(clippy::cast_precision_loss, reason = "44100 is exact in f32")]
     let sr = NOISE_SAMPLE_RATE as f32;
     1.0 - (-2.0 * PI * cutoff_hz / sr).exp()
+}
+
+#[derive(Clone, Copy)]
+struct NoiseCoefs {
+    c0_07: f32,
+    c0_2: f32,
+    c0_3: f32,
+    c0_35: f32,
+    c8: f32,
+    c12: f32,
+    c250: f32,
+    c260: f32,
+    c350: f32,
+    c700: f32,
+    c900: f32,
+    c1200: f32,
+    c1500: f32,
+    c3000: f32,
+    c3500: f32,
+    c3800: f32,
+    c5000: f32,
+    c5500: f32,
+    c6500: f32,
+}
+
+fn noise_coefs() -> &'static NoiseCoefs {
+    static COEFS: OnceLock<NoiseCoefs> = OnceLock::new();
+    COEFS.get_or_init(|| NoiseCoefs {
+        c0_07: one_pole_coef(0.07),
+        c0_2: one_pole_coef(0.2),
+        c0_3: one_pole_coef(0.3),
+        c0_35: one_pole_coef(0.35),
+        c8: one_pole_coef(8.0),
+        c12: one_pole_coef(12.0),
+        c250: one_pole_coef(250.0),
+        c260: one_pole_coef(260.0),
+        c350: one_pole_coef(350.0),
+        c700: one_pole_coef(700.0),
+        c900: one_pole_coef(900.0),
+        c1200: one_pole_coef(1200.0),
+        c1500: one_pole_coef(1500.0),
+        c3000: one_pole_coef(3000.0),
+        c3500: one_pole_coef(3500.0),
+        c3800: one_pole_coef(3800.0),
+        c5000: one_pole_coef(5000.0),
+        c5500: one_pole_coef(5500.0),
+        c6500: one_pole_coef(6500.0),
+    })
 }
 
 #[inline]
@@ -227,37 +276,50 @@ impl NoiseVoice {
 
     /// Generates the next audio sample for `kind`.
     pub fn next_sample(&mut self, kind: NoiseKind) -> f32 {
-        let w = self.white();
+        let coefs = noise_coefs();
         match kind {
-            NoiseKind::White => {
-                let c = one_pole_coef(6500.0);
-                self.lp1 += c * (w - self.lp1);
-                self.lp2 += c * (self.lp1 - self.lp2);
-                self.lp2 * 0.35
-            }
-            NoiseKind::Pink => {
-                let pk = self.pink(w);
-                self.lp1 += one_pole_coef(5500.0) * (pk - self.lp1);
-                self.lp1 * 1.2
-            }
-            NoiseKind::Brown => {
-                self.brown = 0.998 * self.brown + 0.04 * w;
-                self.brown * 0.42
-            }
-            NoiseKind::Fan => self.next_fan(w),
-            NoiseKind::Rain => self.next_rain(w),
-            NoiseKind::Ocean => self.next_ocean(w),
-            NoiseKind::Wind => self.next_wind(w),
-            NoiseKind::Stream => self.next_stream(w),
+            NoiseKind::White => self.next_white(coefs),
+            NoiseKind::Pink => self.next_pink(coefs),
+            NoiseKind::Brown => self.next_brown(coefs),
+            NoiseKind::Fan => self.next_fan_fast(coefs),
+            NoiseKind::Rain => self.next_rain_fast(coefs),
+            NoiseKind::Ocean => self.next_ocean_fast(coefs),
+            NoiseKind::Wind => self.next_wind_fast(coefs),
+            NoiseKind::Stream => self.next_stream_fast(coefs),
         }
     }
 
-    fn next_fan(&mut self, w: f32) -> f32 {
+    #[inline]
+    fn next_white(&mut self, coefs: &NoiseCoefs) -> f32 {
+        let w = self.white();
+        self.lp1 += coefs.c6500 * (w - self.lp1);
+        self.lp2 += coefs.c6500 * (self.lp1 - self.lp2);
+        self.lp2 * 0.35
+    }
+
+    #[inline]
+    fn next_pink(&mut self, coefs: &NoiseCoefs) -> f32 {
+        let w = self.white();
+        let pk = self.pink(w);
+        self.lp1 += coefs.c5500 * (pk - self.lp1);
+        self.lp1 * 1.2
+    }
+
+    #[inline]
+    fn next_brown(&mut self, _coefs: &NoiseCoefs) -> f32 {
+        let w = self.white();
+        self.brown = 0.998 * self.brown + 0.04 * w;
+        self.brown * 0.42
+    }
+
+    #[inline]
+    fn next_fan_fast(&mut self, coefs: &NoiseCoefs) -> f32 {
         #[allow(clippy::cast_precision_loss, reason = "44100 is exact in f32")]
         let sr = NOISE_SAMPLE_RATE as f32;
+        let w = self.white();
         let pk = self.pink(w);
-        self.lp1 += one_pole_coef(900.0) * (pk * 1.6 - self.lp1);
-        self.lp2 += one_pole_coef(260.0) * (self.lp1 - self.lp2);
+        self.lp1 += coefs.c900 * (pk * 1.6 - self.lp1);
+        self.lp2 += coefs.c260 * (self.lp1 - self.lp2);
         self.hum_phase += 2.0 * PI * 96.0 / sr;
         if self.hum_phase > 2.0 * PI {
             self.hum_phase -= 2.0 * PI;
@@ -273,70 +335,75 @@ impl NoiseVoice {
         (self.lp1 * 0.75 + self.lp2 * 0.6) * flutter + hum
     }
 
-    fn next_rain(&mut self, w: f32) -> f32 {
+    #[inline]
+    fn next_rain_fast(&mut self, coefs: &NoiseCoefs) -> f32 {
+        let w = self.white();
         let pk = self.pink(w);
-        self.hp1 += one_pole_coef(350.0) * (pk - self.hp1);
-        let c5k = one_pole_coef(5000.0);
-        self.lp1 += c5k * ((pk - self.hp1) - self.lp1);
-        self.lp2 += c5k * (self.lp1 - self.lp2);
+        self.hp1 += coefs.c350 * (pk - self.hp1);
+        self.lp1 += coefs.c5000 * ((pk - self.hp1) - self.lp1);
+        self.lp2 += coefs.c5000 * (self.lp1 - self.lp2);
         self.brown = 0.998 * self.brown + 0.04 * w;
-        let roll = 0.85 + 0.15 * self.wander_a(one_pole_coef(0.3));
+        let roll = 0.85 + 0.15 * self.wander_a(coefs.c0_3);
         if self.uniform() < 0.012 {
             self.drop_env = 0.25 + 0.75 * self.uniform();
         }
         self.drop_env *= 0.994;
         let x = self.white() * self.drop_env;
-        self.d1 += one_pole_coef(3800.0) * (x - self.d1);
-        self.d2 += one_pole_coef(1200.0) * (self.d1 - self.d2);
+        self.d1 += coefs.c3800 * (x - self.d1);
+        self.d2 += coefs.c1200 * (self.d1 - self.d2);
         let drops = (self.d1 - self.d2) * 1.1;
         (self.lp2 * 1.25 + drops * 0.55 + self.brown * 0.12) * roll
     }
 
-    fn next_ocean(&mut self, w: f32) -> f32 {
+    #[inline]
+    fn next_ocean_fast(&mut self, coefs: &NoiseCoefs) -> f32 {
+        let w = self.white();
         self.brown = 0.998 * self.brown + 0.04 * w;
-        self.lp1 += one_pole_coef(700.0) * (self.brown * 1.2 - self.lp1);
-        let drift = self.wander_a(one_pole_coef(0.07));
+        self.lp1 += coefs.c700 * (self.brown * 1.2 - self.lp1);
+        let drift = self.wander_a(coefs.c0_07);
         self.lfo_phase += self.lfo_rate * (1.0 + 0.35 * drift);
         if self.lfo_phase > 2.0 * PI {
             self.lfo_phase -= 2.0 * PI;
         }
         let swell = 0.5 + 0.5 * self.lfo_phase.sin();
         let env = 0.25 + 0.75 * swell * swell;
-        self.lp2 += one_pole_coef(3500.0) * (w - self.lp2);
+        self.lp2 += coefs.c3500 * (w - self.lp2);
         let hiss = (w - self.lp2) * 0.06 * swell * swell * swell;
         (self.lp1 * 0.6 + hiss) * env * 1.4
     }
 
-    fn next_wind(&mut self, w: f32) -> f32 {
+    #[inline]
+    fn next_wind_fast(&mut self, coefs: &NoiseCoefs) -> f32 {
         #[allow(clippy::cast_precision_loss, reason = "44100 is exact in f32")]
         let sr = NOISE_SAMPLE_RATE as f32;
-        let g = self.wander_a(one_pole_coef(0.35));
+        let w = self.white();
+        let g = self.wander_a(coefs.c0_35);
         let fc = 450.0 + 350.0 * g;
         let f = 2.0 * (PI * fc / sr).sin();
-        let q = 0.45;
         self.svf_low += f * self.svf_band;
-        let high = w * 0.35 - self.svf_low - q * self.svf_band;
+        let high = w * 0.35 - self.svf_low - 0.45 * self.svf_band;
         self.svf_band += f * high;
-        let gain = 0.65 + 0.35 * self.wander_b(one_pole_coef(0.2));
+        let gain = 0.65 + 0.35 * self.wander_b(coefs.c0_2);
         self.svf_band * gain * 0.85
     }
 
-    fn next_stream(&mut self, w: f32) -> f32 {
+    #[inline]
+    fn next_stream_fast(&mut self, coefs: &NoiseCoefs) -> f32 {
         #[allow(clippy::cast_precision_loss, reason = "44100 is exact in f32")]
         let sr = NOISE_SAMPLE_RATE as f32;
-        self.lp1 += one_pole_coef(1500.0) * (w - self.lp1);
-        self.hp1 += one_pole_coef(250.0) * (self.lp1 - self.hp1);
+        let w = self.white();
+        self.lp1 += coefs.c1500 * (w - self.lp1);
+        self.hp1 += coefs.c250 * (self.lp1 - self.hp1);
         let body = self.lp1 - self.hp1;
-        let g = self.wander_a(one_pole_coef(12.0));
+        let g = self.wander_a(coefs.c12);
         let fc = 750.0 + 500.0 * g;
         let f = 2.0 * (PI * fc / sr).sin();
-        let q = 0.25;
         self.svf_low += f * self.svf_band;
-        let high = w * 0.25 - self.svf_low - q * self.svf_band;
+        let high = w * 0.25 - self.svf_low - 0.25 * self.svf_band;
         self.svf_band += f * high;
-        let bubble = self.wander_b(one_pole_coef(8.0));
+        let bubble = self.wander_b(coefs.c8);
         let gate = 0.35 + 0.65 * bubble.max(0.0);
-        self.lp2 += one_pole_coef(3000.0) * ((body * 0.9 + self.svf_band * 0.7 * gate) - self.lp2);
+        self.lp2 += coefs.c3000 * ((body * 0.9 + self.svf_band * 0.7 * gate) - self.lp2);
         self.lp2
     }
 }
@@ -397,44 +464,59 @@ impl NoiseSynthPair {
         self.norm = NORM_GAIN[k_idx];
     }
 
-    /// Fills an interleaved stereo `i16` buffer (`2 * frames`) with zero heap allocations.
-    ///
-    /// Returns `true` when the output has faded to silence and `want_on` (or matching kind) is false.
-    pub fn fill_stereo_i16_buffer(&mut self, out: &mut [i16], params: NoiseSynthParams) -> bool {
+    fn fill_with<F: Fn(&mut NoiseVoice, &NoiseCoefs) -> f32>(
+        &mut self,
+        out: &mut [i16],
+        params: NoiseSynthParams,
+        step: F,
+    ) -> bool {
+        let coefs = noise_coefs();
         #[allow(clippy::cast_precision_loss, reason = "44100 is exact in f32")]
         let sr = NOISE_SAMPLE_RATE as f32;
-        let vol_coef = one_pole_coef(12.0);
-        let fade_up = 1.0 / (0.25 * sr);
-        let fade_down = 1.0 / (params.fade_out_seconds.max(0.05) * sr);
+        let (fade_up, fade_down) = (
+            1.0 / (0.25 * sr),
+            1.0 / (params.fade_out_seconds.max(0.05) * sr),
+        );
         let target_vol = clamp_volume_scalar(params.want_volume);
         let target_gain = if params.want_on && self.kind == params.want_kind {
             1.0
         } else {
             0.0
         };
-        let frames = out.len() / 2;
-        for frame in 0..frames {
-            self.volume += vol_coef * (target_vol - self.volume);
-            if self.gain < target_gain {
-                self.gain = (self.gain + fade_up).min(target_gain);
-            } else if self.gain > target_gain {
-                self.gain = (self.gain - fade_down).max(target_gain);
-            }
+        for [l_slot, r_slot] in out.as_chunks_mut::<2>().0 {
+            self.volume += coefs.c12 * (target_vol - self.volume);
+            self.gain = if self.gain < target_gain {
+                (self.gain + fade_up).min(target_gain)
+            } else {
+                (self.gain - fade_down).max(target_gain)
+            };
             let scale = self.gain * self.volume * 0.5;
-            let l = soft_limit(self.left.next_sample(self.kind) * self.norm) * scale;
-            let r = soft_limit(self.right.next_sample(self.kind) * self.norm) * scale;
+            let l = (soft_limit(step(&mut self.left, coefs) * self.norm) * scale).clamp(-1.0, 1.0);
+            let r = (soft_limit(step(&mut self.right, coefs) * self.norm) * scale).clamp(-1.0, 1.0);
             #[allow(
                 clippy::cast_possible_truncation,
-                reason = "Clamped to [-1.0, 1.0] * 32767.0 matching C++ `static_cast<int16_t>`"
+                reason = "Clamped to [-1.0, 1.0] * 32767.0"
             )]
-            let (li, ri) = (
-                (l.clamp(-1.0, 1.0) * 32_767.0) as i16,
-                (r.clamp(-1.0, 1.0) * 32_767.0) as i16,
-            );
-            out[frame * 2] = li;
-            out[frame * 2 + 1] = ri;
+            let (li, ri) = ((l * 32_767.0) as i16, (r * 32_767.0) as i16);
+            (*l_slot, *r_slot) = (li, ri);
         }
         self.gain <= 0.0 && target_gain <= 0.0
+    }
+
+    /// Fills an interleaved stereo `i16` buffer (`2 * frames`) with zero heap allocations.
+    ///
+    /// Returns `true` when the output has faded to silence and `want_on` (or matching kind) is false.
+    pub fn fill_stereo_i16_buffer(&mut self, out: &mut [i16], params: NoiseSynthParams) -> bool {
+        match self.kind {
+            NoiseKind::White => self.fill_with(out, params, NoiseVoice::next_white),
+            NoiseKind::Pink => self.fill_with(out, params, NoiseVoice::next_pink),
+            NoiseKind::Brown => self.fill_with(out, params, NoiseVoice::next_brown),
+            NoiseKind::Fan => self.fill_with(out, params, NoiseVoice::next_fan_fast),
+            NoiseKind::Rain => self.fill_with(out, params, NoiseVoice::next_rain_fast),
+            NoiseKind::Ocean => self.fill_with(out, params, NoiseVoice::next_ocean_fast),
+            NoiseKind::Wind => self.fill_with(out, params, NoiseVoice::next_wind_fast),
+            NoiseKind::Stream => self.fill_with(out, params, NoiseVoice::next_stream_fast),
+        }
     }
 }
 
