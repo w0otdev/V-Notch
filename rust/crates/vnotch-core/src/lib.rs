@@ -15,5 +15,6 @@ pub mod seam;
 pub mod security;
 pub mod settings;
 pub mod updater;
+pub mod webcam;
 
 pub use error::{TranslationError, VnCoreError};
