@@ -415,22 +415,69 @@ fn blur_horizontal_row(
 ) {
     let ([width, radius], reciprocal) = geom_and_recip;
     let last_x = width - 1;
-    for x in 0..width {
+    let mid_start = radius.min(width);
+    let mid_end = width.saturating_sub(radius + 1).max(mid_start);
+
+    blur_horiz_clamped(src, dst, sum, (0..mid_start, [radius, last_x], reciprocal));
+    blur_horiz_interior(src, dst, sum, ([mid_start, mid_end, radius], reciprocal));
+    blur_horiz_clamped(
+        src,
+        dst,
+        sum,
+        (mid_end..width, [radius, last_x], reciprocal),
+    );
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "sum[c] * reciprocal >> 24 fits u8"
+)]
+fn blur_horiz_clamped(
+    src: &[u8],
+    dst: &mut [u8],
+    sum: &mut [u32; 4],
+    cfg: (std::ops::Range<usize>, [usize; 2], u32),
+) {
+    let (range, [radius, last_x], reciprocal) = cfg;
+    for x in range {
         let out_off = x * 4;
         for c in 0..4 {
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "sum[c] * reciprocal >> 24 is in 0..=255"
-            )]
-            {
-                dst[out_off + c] = ((sum[c] * reciprocal) >> 24) as u8;
-            }
+            dst[out_off + c] = ((sum[c] * reciprocal) >> 24) as u8;
         }
         let out_x = x.saturating_sub(radius) * 4;
         let in_x = (x + 1 + radius).min(last_x) * 4;
         for c in 0..4 {
             sum[c] = sum[c] + u32::from(src[in_x + c]) - u32::from(src[out_x + c]);
         }
+    }
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "sum[c] * reciprocal >> 24 fits u8"
+)]
+fn blur_horiz_interior(src: &[u8], dst: &mut [u8], sum: &mut [u32; 4], cfg: ([usize; 3], u32)) {
+    let ([start, end, radius], reciprocal) = cfg;
+    if start >= end {
+        return;
+    }
+    let count = end - start;
+    let (dst_px, _) = dst[start * 4..end * 4].as_chunks_mut::<4>();
+    let (in_px, _) = src[(start + radius + 1) * 4..].as_chunks::<4>();
+    let (out_px, _) = src[(start - radius) * 4..].as_chunks::<4>();
+    for ((d, &inp), &outp) in dst_px.iter_mut().zip(&in_px[..count]).zip(&out_px[..count]) {
+        *d = [
+            ((sum[0] * reciprocal) >> 24) as u8,
+            ((sum[1] * reciprocal) >> 24) as u8,
+            ((sum[2] * reciprocal) >> 24) as u8,
+            ((sum[3] * reciprocal) >> 24) as u8,
+        ];
+        sum[0] = sum[0] + u32::from(inp[0]) - u32::from(outp[0]);
+        sum[1] = sum[1] + u32::from(inp[1]) - u32::from(outp[1]);
+        sum[2] = sum[2] + u32::from(inp[2]) - u32::from(outp[2]);
+        sum[3] = sum[3] + u32::from(inp[3]) - u32::from(outp[3]);
     }
 }
 
@@ -500,18 +547,41 @@ fn run_vertical_strip(
         let out_row = &source[out_off..out_off + count];
         let in_row = &source[in_off..in_off + count];
         let dst_row = &mut target[dst_off..dst_off + count];
+        step_vertical_row(dst_row, &mut sums[..count], (in_row, out_row), reciprocal);
+    }
+}
 
-        for c in 0..count {
-            #[allow(
-                clippy::cast_sign_loss,
-                clippy::cast_possible_truncation,
-                reason = "sums[c] >= 0 and scaled result fits in u8"
-            )]
-            {
-                dst_row[c] = (((sums[c] as u32) * reciprocal) >> 24) as u8;
-            }
-            sums[c] += i32::from(in_row[c]) - i32::from(out_row[c]);
+#[inline]
+#[allow(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    reason = "sums[c] >= 0 and scaled result fits in u8"
+)]
+fn step_vertical_row(
+    dst_row: &mut [u8],
+    sums: &mut [i32],
+    src_rows: (&[u8], &[u8]),
+    reciprocal: u32,
+) {
+    let (in_row, out_row) = src_rows;
+    let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<16>();
+    let (sum_chunks, sum_tail) = sums.as_chunks_mut::<16>();
+    let (in_chunks, in_tail) = in_row.as_chunks::<16>();
+    let (out_chunks, out_tail) = out_row.as_chunks::<16>();
+    for (((d, s), inp), outp) in dst_chunks
+        .iter_mut()
+        .zip(sum_chunks)
+        .zip(in_chunks)
+        .zip(out_chunks)
+    {
+        for c in 0..16 {
+            d[c] = (((s[c] as u32) * reciprocal) >> 24) as u8;
+            s[c] += i32::from(inp[c]) - i32::from(outp[c]);
         }
+    }
+    for (((d, s), &inp), &outp) in dst_tail.iter_mut().zip(sum_tail).zip(in_tail).zip(out_tail) {
+        *d = (((*s as u32) * reciprocal) >> 24) as u8;
+        *s += i32::from(inp) - i32::from(outp);
     }
 }
 
@@ -540,30 +610,46 @@ fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 
 fn blend_composite_row(bg_row: &mut [u8], sub_row: &[u8], ellipse: [f32; 3]) {
     const FEATHER: f32 = 0.40;
+    const OUTER_SQ: f32 = (1.0 + FEATHER) * (1.0 + FEATHER);
     let [ellipse_x, rx, dy_sq] = ellipse;
     let (bg_pxs, _) = bg_row.as_chunks_mut::<4>();
+    if dy_sq >= OUTER_SQ {
+        for bg_px in bg_pxs {
+            bg_px[3] = 255;
+        }
+        return;
+    }
     let (sub_pxs, _) = sub_row.as_chunks::<4>();
     for (x, (bg_px, sub_px)) in bg_pxs.iter_mut().zip(sub_pxs.iter()).enumerate() {
         #[allow(clippy::cast_precision_loss, reason = "x < 16384")]
         let dx = (x as f32 - ellipse_x) / rx;
-        let t = compute_blend_weight(dx * dx + dy_sq, FEATHER);
-        for c in 0..3 {
-            #[allow(
-                clippy::cast_precision_loss,
-                reason = "difference in -255..=255 exact in f32"
-            )]
-            let diff = (i32::from(sub_px[c]) - i32::from(bg_px[c])) as f32;
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "t in [0,1] keeps interpolated channel in [0,255]"
-            )]
-            {
-                bg_px[c] = (f32::from(bg_px[c]) + diff * t) as u8;
-            }
+        let d2 = dx * dx + dy_sq;
+        if d2 <= 1.0 {
+            *bg_px = [sub_px[0], sub_px[1], sub_px[2], 255];
+        } else if d2 >= OUTER_SQ {
+            bg_px[3] = 255;
+        } else {
+            let t = compute_blend_weight(d2, FEATHER);
+            blend_pixel_feather(bg_px, *sub_px, t);
         }
-        bg_px[3] = 255;
     }
+}
+
+#[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "t in [0,1] keeps interpolated channel in [0,255]"
+)]
+fn blend_pixel_feather(bg_px: &mut [u8; 4], sub_px: [u8; 4], t: f32) {
+    bg_px[0] =
+        (f32::from(bg_px[0]) + (i32::from(sub_px[0]) - i32::from(bg_px[0])) as f32 * t) as u8;
+    bg_px[1] =
+        (f32::from(bg_px[1]) + (i32::from(sub_px[1]) - i32::from(bg_px[1])) as f32 * t) as u8;
+    bg_px[2] =
+        (f32::from(bg_px[2]) + (i32::from(sub_px[2]) - i32::from(bg_px[2])) as f32 * t) as u8;
+    bg_px[3] = 255;
 }
 
 #[allow(clippy::cast_sign_loss, reason = "Checked positive dimensions")]
