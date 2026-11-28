@@ -213,7 +213,7 @@ pub fn parse_unique_tokens_utf8_into(
             let tok = NavTabTokenSlice { offset, length };
             if !is_dup_token_utf8(raw, all_ascii, &out_slices[..written], tok) {
                 if written >= out_slices.len() {
-                    let req = u32::try_from(written + 1).unwrap_or(u32::MAX);
+                    let req = u32::try_from(parse_unique_tokens(raw).len()).unwrap_or(u32::MAX);
                     return Err(VnCoreError::BufferTooSmall { required: req });
                 }
                 out_slices[written] = tok;
@@ -336,6 +336,20 @@ mod tests {
         let mut out = [NavTabTokenSlice::default(); 1];
         let err = parse_unique_tokens_utf16_into(&raw, &mut out);
         assert!(matches!(err, Err(VnCoreError::BufferTooSmall { .. })));
+    }
+
+    #[test]
+    fn parse_unique_tokens_utf8_reports_exact_required_count_when_too_small() {
+        let huge: String = (0..70)
+            .map(|i| format!("Tab{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut out = [NavTabTokenSlice::default(); 64];
+        let err = parse_unique_tokens_utf8_into(&huge, &mut out);
+        assert!(matches!(
+            err,
+            Err(VnCoreError::BufferTooSmall { required: 70 })
+        ));
     }
 
     proptest! {

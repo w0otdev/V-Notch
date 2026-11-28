@@ -1,5 +1,4 @@
-using System;
-using System.Runtime.InteropServices;
+using VNotch.Interop;
 using static VNotch.Services.Win32Interop;
 
 namespace VNotch.Services;
@@ -11,29 +10,27 @@ internal enum FullscreenType
     WindowedFullscreen
 }
 
-internal static partial class FullscreenDetector
+internal static class FullscreenDetector
 {
-    public static FullscreenType DetectFullscreenType(IntPtr hwnd, IntPtr notchHwnd)
-    {
-        return DetectFullscreenType(hwnd, notchHwnd, IntPtr.Zero);
-    }
+    private const uint FlagHideExclusive = 1u;
+    private const uint FlagHideWindowed = 2u;
+
+    public static FullscreenType DetectFullscreenType(IntPtr hwnd, IntPtr notchHwnd) =>
+        DetectFullscreenType(hwnd, notchHwnd, IntPtr.Zero);
 
     public static FullscreenType DetectFullscreenType(IntPtr hwnd, IntPtr notchHwnd, IntPtr notchMonitor)
     {
-        vn_fullscreen_detect_type(hwnd, notchHwnd, notchMonitor, out int type);
+        NativeResult.RequireSuccess(
+            PlatformShellNative.vn_shell_fullscreen_detect_type_v2(hwnd, notchHwnd, notchMonitor, out int type),
+            nameof(PlatformShellNative.vn_shell_fullscreen_detect_type_v2));
         return (FullscreenType)type;
     }
 
-    public static bool IsForegroundWindowFullscreen(IntPtr hwnd, IntPtr notchHwnd)
-    {
-        return DetectFullscreenType(hwnd, notchHwnd) != FullscreenType.None;
-    }
+    public static bool IsForegroundWindowFullscreen(IntPtr hwnd, IntPtr notchHwnd) =>
+        DetectFullscreenType(hwnd, notchHwnd) != FullscreenType.None;
 
-    public static IntPtr GetWindowMonitor(IntPtr hwnd)
-    {
-        vn_fullscreen_get_window_monitor(hwnd, out IntPtr monitor);
-        return monitor;
-    }
+    public static IntPtr GetWindowMonitor(IntPtr hwnd) =>
+        PlatformShellNative.vn_monitor_from_window_v2(hwnd, out IntPtr monitor) == 0 ? monitor : IntPtr.Zero;
 
     public static string TryGetProcessName(IntPtr hwnd)
     {
@@ -51,49 +48,22 @@ internal static partial class FullscreenDetector
         return ProcessNameResolver.TryGetName(processId) ?? string.Empty;
     }
 
-    internal static bool IsBlockedClass(IntPtr hwnd)
-    {
-        vn_fullscreen_is_blocked_class(hwnd, out byte blocked);
-        return blocked != 0;
-    }
+    internal static bool IsBlockedClass(IntPtr hwnd) =>
+        PlatformShellNative.vn_shell_fullscreen_is_blocked_window(hwnd, out byte blocked) == 0 && blocked != 0;
 
-    internal static unsafe bool IsBlockedClassName(ReadOnlySpan<char> className)
-    {
-        if (className.IsEmpty) return false;
-        fixed (char* ptr = className)
-        {
-            vn_fullscreen_is_blocked_class_name(ptr, className.Length, out byte blocked);
-            return blocked != 0;
-        }
-    }
+    internal static bool IsBlockedClassName(ReadOnlySpan<char> className) =>
+        PlatformShellNative.IsBlockedWindowClass(className);
 
-    internal static bool ShouldHideForFullscreen(IntPtr hwnd, IntPtr notchHwnd, bool hideOnExclusive, bool hideOnWindowed)
+    internal static bool ShouldHideForFullscreen(
+        IntPtr hwnd,
+        IntPtr notchHwnd,
+        bool hideOnExclusive,
+        bool hideOnWindowed)
     {
-        vn_fullscreen_should_hide_for_hwnd(
-            hwnd, notchHwnd,
-            hideOnExclusive ? (byte)1 : (byte)0,
-            hideOnWindowed ? (byte)1 : (byte)0,
-            out byte shouldHide);
+        uint hideFlags = (hideOnExclusive ? FlagHideExclusive : 0u) | (hideOnWindowed ? FlagHideWindowed : 0u);
+        NativeResult.RequireSuccess(
+            PlatformShellNative.vn_shell_fullscreen_should_hide_v2(hwnd, notchHwnd, hideFlags, out byte shouldHide),
+            nameof(PlatformShellNative.vn_shell_fullscreen_should_hide_v2));
         return shouldHide != 0;
     }
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_fullscreen_detect_type(
-        IntPtr hwnd, IntPtr notch_hwnd, IntPtr notch_monitor, out int out_type);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_fullscreen_get_window_monitor(
-        IntPtr hwnd, out IntPtr out_monitor);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_fullscreen_is_blocked_class(
-        IntPtr hwnd, out byte out_blocked);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_fullscreen_is_blocked_class_name(
-        char* name_ptr, int name_len, out byte out_blocked);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_fullscreen_should_hide_for_hwnd(
-        IntPtr hwnd, IntPtr notch_hwnd, byte hide_on_exclusive, byte hide_on_windowed, out byte out_should_hide);
 }

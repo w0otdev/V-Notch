@@ -7,6 +7,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.Services.Translation;
 
@@ -444,27 +445,21 @@ public partial class TranslationWindow : Window
         else rotation.BeginAnimation(RotateTransform.AngleProperty, Motion(rotation.Angle, target, 180));
     }
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_translation_clamp_placement(
-        double selLeft,
-        double selTop,
-        double selBottom,
-        double workLeft,
-        double workTop,
-        double workRight,
-        double workBottom,
-        double width,
-        double height,
-        out double outX,
-        out double outY);
-
-    internal static Point ClampPlacement(Rect selection, Rect work, double width, double height)
+    internal static unsafe Point ClampPlacement(Rect selection, Rect work, double width, double height)
     {
-        _ = vn_translation_clamp_placement(
-            selection.Left, selection.Top, selection.Bottom,
-            work.Left, work.Top, work.Right, work.Bottom,
-            width, height,
-            out double x, out double y);
+        var req = new PlatformShellNative.VnTranslationClampRequest
+        {
+            SelLeft = selection.Left,
+            SelTop = selection.Top,
+            SelBottom = selection.Bottom,
+            WorkLeft = work.Left,
+            WorkTop = work.Top,
+            WorkRight = work.Right,
+            WorkBottom = work.Bottom,
+            Width = width,
+            Height = height
+        };
+        _ = PlatformShellNative.vn_shell_translation_clamp_placement_v2(&req, out double x, out double y);
         return new(x, y);
     }
 

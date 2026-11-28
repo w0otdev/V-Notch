@@ -6,6 +6,7 @@ pub mod input_policies;
 pub mod nav_tabs;
 pub mod rules;
 pub mod shell_state;
+pub mod timer;
 
 pub use arbiter::{
     CompactPillAcquireResult, CompactPillArbiter, CompactPillRawOutcome, CompactPillRawState,
@@ -16,10 +17,11 @@ pub use geometry::{
     DragPositionRequest, ExpandedWidthFlags, NotchGeometry, NotchGeometryRequest, NotchPosition,
     PointI32, RectI32, RoundedRegionRequest, RoundedWindowRegion, ScreenPosition,
     ScreenPositionRequest, ShellVisibilityFlags, TranslationClampRequest,
-    calc_rounded_window_region, calculate_centered_bounds, clamp_translation_placement,
-    compute_expanded_width, compute_notch_geometry, compute_screen_position,
-    compute_translation_drag_position, compute_translation_popup_limits,
-    compute_translation_viewport_height, is_effectively_notch_visible, round_to_i32_ties_even,
+    calc_rounded_window_region, calc_scaled_pixels, calculate_centered_bounds,
+    clamp_translation_placement, compute_expanded_width, compute_notch_geometry,
+    compute_screen_position, compute_translation_drag_position, compute_translation_popup_limits,
+    compute_translation_viewport_height, is_effectively_notch_visible,
+    notch_position_ratio_from_anchor, round_to_i32_ties_even,
 };
 pub use input_policies::{
     DragReleaseInput, DragReleaseOutput, DragStepInput, DragStepOutput, GestureEndInput,
@@ -54,6 +56,7 @@ pub use shell_state::{
     ShellCoordinator, TransitionDispatchOutcome, TransitionPlan, compute_zorder_burst_delays,
     should_process_foreground_event, should_throttle_topmost_assert,
 };
+pub use timer::{compute_due_timestamp, compute_wakeup_delay_ms};
 
 #[cfg(test)]
 pub(super) fn miri_safe_proptest_config() -> proptest::test_runner::Config {

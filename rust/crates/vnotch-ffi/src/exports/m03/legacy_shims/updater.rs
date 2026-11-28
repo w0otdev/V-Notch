@@ -261,15 +261,20 @@ pub extern "system" fn vn_update_verify_authenticode(
     out_trusted: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        const MAX_PATH_CHARS: i32 = 32_768;
         if out_trusted.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: Caller guarantees valid UTF-16 slice.
+        // SAFETY: `out_trusted` checked non-null (`*mut u8` has alignment 1).
+        unsafe { ptr::write(out_trusted, 0) };
+        if path.is_null() || !path.is_aligned() || path_length <= 0 || path_length >= MAX_PATH_CHARS
+        {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `path` verified non-null, aligned, and `1 <= path_length < 32768`.
         let raw = unsafe { crate::exports::m03::pods::read_utf16_slice(path, path_length)? };
-        if raw.is_empty() || raw.contains(&0) {
-            // SAFETY: `out_trusted` checked non-null.
-            unsafe { ptr::write(out_trusted, 0) };
-            return Ok(());
+        if raw.contains(&0) {
+            return Err(VnStatus::InvalidArg);
         }
         let mut wide = Vec::with_capacity(raw.len() + 1);
         wide.extend_from_slice(raw);
@@ -279,4 +284,37 @@ pub extern "system" fn vn_update_verify_authenticode(
         unsafe { ptr::write(out_trusted, u8::from(trusted)) };
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr::{null, null_mut};
+
+    use crate::abi::VnStatus;
+
+    use super::vn_update_verify_authenticode;
+
+    fn assert_invalid_authenticode(path: *const u16, len: i32) {
+        let mut trusted = 99u8;
+        assert_eq!(
+            vn_update_verify_authenticode(path, len, &raw mut trusted),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(trusted, 0);
+    }
+
+    #[test]
+    fn verify_authenticode_rejects_null_empty_oversized_and_embedded_null() {
+        assert_eq!(
+            vn_update_verify_authenticode(null(), 0, null_mut()),
+            VnStatus::InvalidArg as i32
+        );
+        assert_invalid_authenticode(null(), 0);
+        let valid_chars = [u16::from(b'C'), u16::from(b':')];
+        assert_invalid_authenticode(valid_chars.as_ptr(), 0);
+        assert_invalid_authenticode(valid_chars.as_ptr(), -1);
+        assert_invalid_authenticode(valid_chars.as_ptr(), 32_768);
+        let embedded_nul = [u16::from(b'a'), 0u16, u16::from(b'b')];
+        assert_invalid_authenticode(embedded_nul.as_ptr(), 3);
+    }
 }

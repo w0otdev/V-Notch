@@ -1,13 +1,36 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Windows.Interop;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed class InputMonitorServiceTests
+public sealed partial class InputMonitorServiceTests
 {
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static partial int vn_input_monitor_is_left_button_down(
+        ReadOnlySpan<byte> packetPtr,
+        int packetLen,
+        int ptrSize,
+        out byte outIsDown);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static partial int vn_input_monitor_decode_message_position(
+        uint packed,
+        out int outX,
+        out int outY);
+
+    private static bool IsLeftButtonDown(ReadOnlySpan<byte> packet) =>
+        vn_input_monitor_is_left_button_down(packet, packet.Length, IntPtr.Size, out byte isDown) == 0 && isDown != 0;
+
+    private static (int X, int Y) DecodeMessagePosition(uint packed)
+    {
+        _ = vn_input_monitor_decode_message_position(packed, out int x, out int y);
+        return (x, y);
+    }
     [Fact]
     public void WindowSubscriptionsAndTheNotchKeepIndependentLifetimes() => SharedStaTestRunner.Run(() =>
     {
@@ -64,9 +87,8 @@ public sealed class InputMonitorServiceTests
         {
             InputMonitorService.Start(source.Handle);
             Assert.True(InputMonitorService.IsStarted);
-            var worker = Assert.IsType<System.Windows.Threading.Dispatcher>(InputMonitorService.InputDispatcher);
-            Assert.False(worker.CheckAccess());
-            Assert.Equal(BackgroundTestWindowTests.CurrentDesktopName(), worker.Invoke(BackgroundTestWindowTests.CurrentDesktopName));
+            Assert.True(source.Dispatcher.CheckAccess());
+            Assert.True(InputMonitorService.SetExcludedWindow(source.Handle));
             InputMonitorService.Start(source.Handle);
             InputMonitorService.Stop();
             Assert.False(InputMonitorService.IsStarted);
@@ -87,9 +109,9 @@ public sealed class InputMonitorServiceTests
     public void OnlyLeftButtonPressPacketsTriggerAnAction(ushort flags, bool expected)
     {
         var packet = MousePacket(flags);
-        Assert.Equal(expected, InputMonitorService.IsLeftButtonDown(packet));
+        Assert.Equal(expected, IsLeftButtonDown(packet));
         BinaryPrimitives.WriteUInt32LittleEndian(packet, 1); // keyboard header
-        Assert.False(InputMonitorService.IsLeftButtonDown(packet));
+        Assert.False(IsLeftButtonDown(packet));
     }
 
     [Fact]
@@ -97,11 +119,11 @@ public sealed class InputMonitorServiceTests
     {
         var packet = MousePacket(1);
         for (int length = 0; length < packet.Length; length++)
-            Assert.False(InputMonitorService.IsLeftButtonDown(packet.AsSpan(0, length)));
+            Assert.False(IsLeftButtonDown(packet.AsSpan(0, length)));
         BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(4), uint.MaxValue);
-        Assert.False(InputMonitorService.IsLeftButtonDown(packet));
+        Assert.False(IsLeftButtonDown(packet));
         BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(4), 8);
-        Assert.False(InputMonitorService.IsLeftButtonDown(packet));
+        Assert.False(IsLeftButtonDown(packet));
     }
 
     [Theory]
@@ -111,9 +133,9 @@ public sealed class InputMonitorServiceTests
     public void QueuedMessagePositionPreservesNegativeMonitorCoordinates(int x, int y)
     {
         uint packed = (uint)(ushort)x | ((uint)(ushort)y << 16);
-        var point = InputMonitorService.DecodeMessagePosition(packed);
-        Assert.Equal(x, point.x);
-        Assert.Equal(y, point.y);
+        var point = DecodeMessagePosition(packed);
+        Assert.Equal(x, point.X);
+        Assert.Equal(y, point.Y);
     }
 
     private static byte[] MousePacket(ushort flags)

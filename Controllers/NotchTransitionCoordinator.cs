@@ -1,62 +1,26 @@
-using System;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 
 namespace VNotch.Controllers;
 
-public sealed class TransitionRequestEventArgs : EventArgs
-{
-    public long TransitionId { get; }
-    public NotchView FromView { get; }
-    public NotchShapeState FromShape { get; }
-    public NotchView TargetView { get; }
-    public NotchShapeState TargetShape { get; }
-    public string Reason { get; }
-
-    public TransitionRequestEventArgs(
-        long transitionId,
-        NotchView fromView,
-        NotchView targetView,
-        NotchShapeState targetShape,
-        string reason,
-        NotchShapeState fromShape)
-    {
-        TransitionId = transitionId;
-        FromView = fromView;
-        FromShape = fromShape;
-        TargetView = targetView;
-        TargetShape = targetShape;
-        Reason = reason;
-    }
-}
-
-/// <summary>
-/// Quản lý tập trung toàn bộ trạng thái điều hướng notch, phiên chuyển cảnh và quyền hiển thị.
-/// Nguồn chân lý duy nhất cho Navigation State theo Workstream A (implement.md).
-/// </summary>
 public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
 {
     private const string LogTag = "NOTCH-COORDINATOR";
+    private const uint OpRequestView = 0;
+    private const uint OpCompleteTransition = 1;
+    private const uint OpCancelTransition = 2;
+    private const uint OpBeginSpotlight = 3;
+    private const uint OpCompleteSpotlight = 4;
+    private const uint OpNotifyCountdown = 5;
+    private const uint OpForceState = 6;
+    private const uint OpSetEffectivelyVisible = 7;
+    private const uint OpNextGeneration = 8;
 
     private readonly object _lock = new();
-    private NotchView _currentView = NotchView.Compact;
-    private NotchView _targetView = NotchView.Compact;
-    private NotchShapeState _shapeState = NotchShapeState.Collapsed;
-    private NotchShapeState _stableShape = NotchShapeState.Collapsed;
-    private NotchShapeState _targetStableShape = NotchShapeState.Collapsed;
-    private long _activeTransitionId;
-    private bool _isTransitionActive;
-    private DisplayOwnership _ownership = DisplayOwnership.Notch;
-    private long _spotlightSessionId;
-    private NotchView _viewToRestoreOnSpotlightClose = NotchView.Compact;
-    private NotchShapeState _shapeToRestoreOnSpotlightClose = NotchShapeState.Collapsed;
-    private bool _hasPendingCountdownCompletion;
-    private bool _isEffectivelyVisible = true;
+    private readonly ShellCoordinatorSafeHandle _coordinator = ShellCoordinatorSafeHandle.Create();
     private bool _isDisposed;
 
-    /// <summary>
-    /// Cho phép view/window đăng ký tiền điều kiện từ chối yêu cầu chuyển cảnh trước khi cấp token (tránh kẹt animation).
-    /// </summary>
     public Func<NotchView, string, bool>? CanInitiateTransition { get; set; }
 
     public event EventHandler<NotchTransitionSnapshot>? StateChanged;
@@ -68,63 +32,42 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
         {
             lock (_lock)
             {
-                return new NotchTransitionSnapshot(
-                    _currentView,
-                    _targetView,
-                    _shapeState,
-                    _activeTransitionId,
-                    _isTransitionActive,
-                    _ownership,
-                    _viewToRestoreOnSpotlightClose,
-                    _hasPendingCountdownCompletion,
-                    _isEffectivelyVisible);
+                if (_isDisposed)
+                {
+                    return new NotchTransitionSnapshot(
+                        NotchView.Compact,
+                        NotchView.Compact,
+                        NotchShapeState.Collapsed,
+                        0,
+                        false,
+                        DisplayOwnership.Notch,
+                        NotchView.Compact,
+                        false,
+                        true);
+                }
+
+                return ToManagedSnapshot(_coordinator.GetSnapshot());
             }
         }
     }
 
-    public NotchView CurrentView
-    {
-        get { lock (_lock) return _currentView; }
-    }
+    public NotchView CurrentView => Snapshot.CurrentView;
 
-    public NotchView TargetView
-    {
-        get { lock (_lock) return _targetView; }
-    }
+    public NotchView TargetView => Snapshot.TargetView;
 
-    public NotchShapeState ShapeState
-    {
-        get { lock (_lock) return _shapeState; }
-    }
+    public NotchShapeState ShapeState => Snapshot.ShapeState;
 
-    public bool IsExpanded
-    {
-        get
-        {
-            lock (_lock)
-            {
-                return _shapeState is NotchShapeState.Expanded
-                    or NotchShapeState.Expanding
-                    or NotchShapeState.MusicExpanded
-                    or NotchShapeState.MusicExpanding;
-            }
-        }
-    }
+    public bool IsExpanded =>
+        ShapeState is NotchShapeState.Expanded
+            or NotchShapeState.Expanding
+            or NotchShapeState.MusicExpanded
+            or NotchShapeState.MusicExpanding;
 
-    public bool IsTransitionActive
-    {
-        get { lock (_lock) return _isTransitionActive; }
-    }
+    public bool IsTransitionActive => Snapshot.IsTransitionActive;
 
-    public long ActiveTransitionId
-    {
-        get { lock (_lock) return _activeTransitionId; }
-    }
+    public long ActiveTransitionId => Snapshot.ActiveTransitionId;
 
-    public DisplayOwnership Ownership
-    {
-        get { lock (_lock) return _ownership; }
-    }
+    public DisplayOwnership Ownership => Snapshot.Ownership;
 
     public bool RequestView(NotchView target, string reason, bool isMusic = false)
     {
@@ -145,91 +88,53 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return false;
             }
 
-            // Quy tắc: Spotlight đang giữ quyền hiển thị
-            if (_ownership == DisplayOwnership.Spotlight)
+            var preSnap = _coordinator.GetSnapshot();
+            bool isCountdownFlag = preSnap.Ownership == (int)DisplayOwnership.Spotlight
+                ? target == NotchView.Timer && reason.Contains("Countdown", StringComparison.OrdinalIgnoreCase)
+                : string.Equals(reason, "CountdownCompletion", StringComparison.OrdinalIgnoreCase);
+
+            uint flags = (isMusic ? 1u : 0u) | (isCountdownFlag ? 2u : 0u);
+            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
             {
-                if (target == NotchView.Timer && reason.Contains("Countdown", StringComparison.OrdinalIgnoreCase))
-                {
-                    _hasPendingCountdownCompletion = true;
-                    RuntimeLog.Log(LogTag, "Countdown completed while Spotlight has ownership; recorded pending completion");
-                }
-                else
-                {
-                    RuntimeLog.Log(LogTag, $"RequestView({target}) deferred: Spotlight has ownership ({reason})");
-                }
+                Op = OpRequestView,
+                Flags = flags,
+                View = (int)target,
+                Shape = 0,
+                IdArg = 0
+            }, out var plan);
+
+            if (pod.Won == 0 || plan.ShouldDispatch == 0)
+            {
                 return false;
             }
 
-            bool isCountdownCompletion = string.Equals(reason, "CountdownCompletion", StringComparison.OrdinalIgnoreCase);
-
-            // Quy tắc: Yêu cầu lại đúng đích đang mở và không trong chuyển cảnh
-            var expandedShape = isMusic ? NotchShapeState.MusicExpanded : NotchShapeState.Expanded;
-            var stableShape = target == NotchView.Compact
-                ? NotchShapeState.Collapsed
-                : expandedShape;
-            if (target == _currentView && stableShape == _stableShape && !_isTransitionActive && !isCountdownCompletion)
-            {
-                RuntimeLog.Debug(LogTag, () => $"RequestView({target}) ignored: already in target view ({reason})");
-                return false;
-            }
-
-            // Đang chuyển tới đúng đích đó rồi
-            if (target == _targetView && stableShape == _targetStableShape && _isTransitionActive && !isCountdownCompletion)
-            {
-                RuntimeLog.Debug(LogTag, () => $"RequestView({target}) ignored: already transitioning to target ({reason})");
-                return false;
-            }
-
-            long transitionId = ++_activeTransitionId;
-            _targetView = target;
-            _isTransitionActive = true;
-            _targetStableShape = stableShape;
-
-            NotchShapeState targetShape;
-            if (target == NotchView.Compact)
-            {
-                targetShape = isMusic || _stableShape == NotchShapeState.MusicExpanded
-                    ? NotchShapeState.MusicCollapsing : NotchShapeState.Collapsing;
-            }
-            else
-            {
-                var nonMusicShape = target == _currentView && _stableShape == NotchShapeState.MusicExpanded
-                    ? NotchShapeState.MusicCollapsing : NotchShapeState.Expanding;
-                targetShape = isMusic ? NotchShapeState.MusicExpanding : nonMusicShape;
-
-
-            }
-
-            var fromShape = _shapeState;
-            _shapeState = targetShape;
-
-            requestArgs = new TransitionRequestEventArgs(
-                transitionId,
-                _currentView,
-                _targetView,
-                targetShape,
-                reason,
-                fromShape);
-
-            newSnapshot = CreateSnapshotUnderLock();
+            requestArgs = ToEventArgs(plan, reason);
+            newSnapshot = ToManagedSnapshot(pod);
         }
 
         RuntimeLog.Log(LogTag, $"Transition #{requestArgs.TransitionId} requested: {requestArgs.FromView} -> {requestArgs.TargetView} (Shape: {requestArgs.TargetShape}, Reason: {requestArgs.Reason})");
         StateChanged?.Invoke(this, newSnapshot);
-        // State listeners may synchronously cancel or supersede this request.
+
         lock (_lock)
         {
-            if (_isDisposed || !_isTransitionActive || requestArgs.TransitionId != _activeTransitionId)
+            if (_isDisposed)
+            {
                 return false;
+            }
+
+            var current = _coordinator.GetSnapshot();
+            if (current.IsTransitionActive == 0 || current.ActiveTransitionId != requestArgs.TransitionId)
+            {
+                return false;
+            }
         }
+
         TransitionRequested?.Invoke(this, requestArgs);
         return true;
     }
 
-    public bool RequestCollapse(string reason, bool isMusic = false)
-    {
-        return RequestView(NotchView.Compact, reason, isMusic);
-    }
+    public bool RequestCollapse(string reason, bool isMusic = false) =>
+        RequestView(NotchView.Compact, reason, isMusic);
 
     public long BeginSpotlightHandoff(string reason)
     {
@@ -238,19 +143,17 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
 
         lock (_lock)
         {
-            if (_isTransitionActive)
+            if (_isDisposed)
             {
-                ++_activeTransitionId;
-                _isTransitionActive = false;
-                _currentView = _targetView;
-                _shapeState = _stableShape = _targetStableShape;
+                return 0;
             }
-            _viewToRestoreOnSpotlightClose = _currentView;
-            _shapeToRestoreOnSpotlightClose = _stableShape;
 
-            _ownership = DisplayOwnership.Spotlight;
-            sessionId = ++_spotlightSessionId;
-            newSnapshot = CreateSnapshotUnderLock();
+            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            {
+                Op = OpBeginSpotlight
+            }, out var plan);
+            sessionId = plan.TransitionId;
+            newSnapshot = ToManagedSnapshot(pod);
         }
 
         RuntimeLog.Log(LogTag, $"Spotlight handoff session #{sessionId} started ({reason})");
@@ -261,107 +164,135 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
     public void CompleteSpotlightHandoff(long sessionId, bool restorePreviousView = false)
     {
         NotchTransitionSnapshot? newSnapshot = null;
-        NotchView? restoreView = null;
-        bool showDeferredCountdown = false;
-        bool restoreMusic = false;
+        TransitionRequestEventArgs? pendingRequest = null;
 
         lock (_lock)
         {
-            if (sessionId != _spotlightSessionId)
+            if (_isDisposed)
             {
-                RuntimeLog.Warn(LogTag, $"CompleteSpotlightHandoff rejected: session #{sessionId} != active #{_spotlightSessionId}");
                 return;
             }
 
-            _ownership = DisplayOwnership.Notch;
-
-            if (_hasPendingCountdownCompletion)
+            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
             {
-                _hasPendingCountdownCompletion = false;
-                showDeferredCountdown = true;
-                restoreView = NotchView.Timer;
-            }
-            else if (restorePreviousView)
+                Op = OpCompleteSpotlight,
+                IdArg = sessionId,
+                Flags = restorePreviousView ? 1u : 0u
+            }, out var plan);
+
+            if (pod.Won == 0)
             {
-                restoreView = _viewToRestoreOnSpotlightClose;
-                restoreMusic = _shapeToRestoreOnSpotlightClose == NotchShapeState.MusicExpanded;
+                RuntimeLog.Warn(LogTag, $"CompleteSpotlightHandoff rejected: session #{sessionId}");
+                return;
             }
 
-            newSnapshot = CreateSnapshotUnderLock();
+            newSnapshot = ToManagedSnapshot(pod);
+            if (plan.ShouldDispatch != 0)
+            {
+                string followUpReason = plan.IsDeferredCountdown != 0
+                    ? "CountdownCompletion"
+                    : "SpotlightHandoffRestoration";
+                if (CanInitiateTransition != null && !CanInitiateTransition((NotchView)plan.TargetView, followUpReason))
+                {
+                    var cancelled = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+                    {
+                        Op = OpCancelTransition,
+                        IdArg = plan.TransitionId
+                    }, out _);
+                    newSnapshot = ToManagedSnapshot(cancelled);
+                }
+                else
+                {
+                    pendingRequest = ToEventArgs(plan, followUpReason);
+                }
+            }
         }
 
         RuntimeLog.Log(LogTag, $"Spotlight handoff session #{sessionId} completed");
         StateChanged?.Invoke(this, newSnapshot);
-
-        if (showDeferredCountdown)
-        {
-            RequestView(NotchView.Timer, "CountdownCompletion");
-        }
-        else if (restoreView.HasValue)
-        {
-            RequestView(restoreView.Value, "SpotlightHandoffRestoration", isMusic: restoreMusic);
-        }
+        DispatchFollowUpIfStillActive(pendingRequest);
     }
 
     public long NextGeneration()
     {
         lock (_lock)
         {
-            return ++_activeTransitionId;
+            if (_isDisposed)
+            {
+                return 0;
+            }
+
+            _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest { Op = OpNextGeneration }, out var plan);
+            return plan.TransitionId;
         }
     }
 
     public void NotifyCountdownCompleted()
     {
-        bool requestNow = false;
+        NotchTransitionSnapshot? newSnapshot = null;
+        TransitionRequestEventArgs? requestArgs = null;
 
         lock (_lock)
         {
-            if (_ownership == DisplayOwnership.Spotlight)
+            if (_isDisposed)
             {
-                _hasPendingCountdownCompletion = true;
-                RuntimeLog.Log(LogTag, "Countdown completion received during Spotlight; deferred");
                 return;
             }
 
-            requestNow = true;
+            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            {
+                Op = OpNotifyCountdown
+            }, out var plan);
+
+            if (pod.Won == 0 || plan.ShouldDispatch == 0)
+            {
+                return;
+            }
+
+            if (CanInitiateTransition != null && !CanInitiateTransition((NotchView)plan.TargetView, "CountdownCompletion"))
+            {
+                _ = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+                {
+                    Op = OpCancelTransition,
+                    IdArg = plan.TransitionId
+                }, out _);
+                return;
+            }
+
+            newSnapshot = ToManagedSnapshot(pod);
+            requestArgs = ToEventArgs(plan, "CountdownCompletion");
         }
 
-        if (requestNow)
-        {
-            RequestView(NotchView.Timer, "CountdownCompletion");
-        }
+        StateChanged?.Invoke(this, newSnapshot);
+        DispatchFollowUpIfStillActive(requestArgs);
     }
 
     public void CompleteTransition(long transitionId)
     {
         NotchTransitionSnapshot? newSnapshot = null;
-        NotchView finalView;
 
         lock (_lock)
         {
-            // Quy tắc: Callback phiên cũ đến muộn -> Bỏ qua, không được sửa state
-            if (_isDisposed || !_isTransitionActive || transitionId != _activeTransitionId)
+            if (_isDisposed)
             {
-                RuntimeLog.Debug(LogTag, () => $"CompleteTransition ignored for stale transition #{transitionId} (active is #{_activeTransitionId})");
                 return;
             }
 
-            _currentView = _targetView;
-            finalView = _currentView;
-            _isTransitionActive = false;
-
-            _stableShape = _targetStableShape;
-            _shapeState = _stableShape;
-            if (_currentView != NotchView.Compact)
+            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
             {
-                _viewToRestoreOnSpotlightClose = _currentView;
+                Op = OpCompleteTransition,
+                IdArg = transitionId
+            }, out _);
+            if (pod.Won == 0)
+            {
+                RuntimeLog.Debug(LogTag, () => $"CompleteTransition ignored for stale transition #{transitionId}");
+                return;
             }
 
-            newSnapshot = CreateSnapshotUnderLock();
+            newSnapshot = ToManagedSnapshot(pod);
         }
 
-        RuntimeLog.Log(LogTag, $"Transition #{transitionId} completed: View={finalView}, Shape={newSnapshot.ShapeState}");
+        RuntimeLog.Log(LogTag, $"Transition #{transitionId} completed: View={newSnapshot.CurrentView}, Shape={newSnapshot.ShapeState}");
         StateChanged?.Invoke(this, newSnapshot);
     }
 
@@ -371,21 +302,23 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
 
         lock (_lock)
         {
-            if (_isDisposed || !_isTransitionActive || transitionId != _activeTransitionId)
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            {
+                Op = OpCancelTransition,
+                IdArg = transitionId
+            }, out _);
+            if (pod.Won == 0)
             {
                 RuntimeLog.Debug(LogTag, () => $"CancelTransition ignored for stale transition #{transitionId}");
                 return;
             }
 
-            _isTransitionActive = false;
-            // Invalidate every delayed callback belonging to the canceled session.
-            ++_activeTransitionId;
-            // Roll back shape state to match current stable view
-            _shapeState = _stableShape;
-            _targetStableShape = _stableShape;
-            _targetView = _currentView;
-
-            newSnapshot = CreateSnapshotUnderLock();
+            newSnapshot = ToManagedSnapshot(pod);
         }
 
         RuntimeLog.Log(LogTag, $"Transition #{transitionId} canceled: {reason}");
@@ -398,16 +331,18 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
 
         lock (_lock)
         {
-            _activeTransitionId++;
-            _currentView = view;
-            _targetView = view;
-            _shapeState = shape;
-            _stableShape = shape;
-            _targetStableShape = shape;
-            _isTransitionActive = false;
-            _viewToRestoreOnSpotlightClose = view;
+            if (_isDisposed)
+            {
+                return;
+            }
 
-            newSnapshot = CreateSnapshotUnderLock();
+            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            {
+                Op = OpForceState,
+                View = (int)view,
+                Shape = (int)shape
+            }, out _);
+            newSnapshot = ToManagedSnapshot(pod);
         }
 
         RuntimeLog.Warn(LogTag, $"ForceState: View={view}, Shape={shape} ({reason})");
@@ -420,9 +355,22 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
 
         lock (_lock)
         {
-            if (_isEffectivelyVisible == isVisible) return;
-            _isEffectivelyVisible = isVisible;
-            newSnapshot = CreateSnapshotUnderLock();
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            {
+                Op = OpSetEffectivelyVisible,
+                Flags = isVisible ? 1u : 0u
+            }, out _);
+            if (pod.Won == 0)
+            {
+                return;
+            }
+
+            newSnapshot = ToManagedSnapshot(pod);
         }
 
         RuntimeLog.Log(LogTag, $"Visibility changed to {isVisible} ({reason})");
@@ -433,23 +381,60 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
     {
         lock (_lock)
         {
+            if (_isDisposed)
+            {
+                return;
+            }
+
             _isDisposed = true;
-            _isTransitionActive = false;
-            _activeTransitionId++;
+            _coordinator.Dispose();
         }
     }
 
-    private NotchTransitionSnapshot CreateSnapshotUnderLock()
+    private void DispatchFollowUpIfStillActive(TransitionRequestEventArgs? requestArgs)
     {
-        return new NotchTransitionSnapshot(
-            _currentView,
-            _targetView,
-            _shapeState,
-            _activeTransitionId,
-            _isTransitionActive,
-            _ownership,
-            _viewToRestoreOnSpotlightClose,
-            _hasPendingCountdownCompletion,
-            _isEffectivelyVisible);
+        if (requestArgs == null)
+        {
+            return;
+        }
+
+        lock (_lock)
+        {
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            var current = _coordinator.GetSnapshot();
+            if (current.IsTransitionActive == 0 || current.ActiveTransitionId != requestArgs.TransitionId)
+            {
+                return;
+            }
+        }
+
+        TransitionRequested?.Invoke(this, requestArgs);
     }
+
+    private static TransitionRequestEventArgs ToEventArgs(
+        PlatformShellNative.VnTransitionPlanPod plan,
+        string reason) =>
+        new(
+            plan.TransitionId,
+            (NotchView)plan.FromView,
+            (NotchView)plan.TargetView,
+            (NotchShapeState)plan.TargetShape,
+            reason,
+            (NotchShapeState)plan.FromShape);
+
+    private static NotchTransitionSnapshot ToManagedSnapshot(PlatformShellNative.VnTransitionSnapshotPod pod) =>
+        new(
+            (NotchView)pod.CurrentView,
+            (NotchView)pod.TargetView,
+            (NotchShapeState)pod.ShapeState,
+            pod.ActiveTransitionId,
+            pod.IsTransitionActive != 0,
+            (DisplayOwnership)pod.Ownership,
+            (NotchView)pod.RestoreViewOnSpotlight,
+            pod.HasPendingCountdown != 0,
+            pod.IsEffectivelyVisible != 0);
 }

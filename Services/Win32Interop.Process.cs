@@ -1,21 +1,19 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
 // Process, registry, file and trust queries. Native side: Native/Services/SystemInterop.cpp.
 internal static unsafe partial class Win32Interop
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VnProcessEntry
     {
         public uint ProcessId;
         public uint ParentProcessId;
         public fixed char ExecutableFile[260];
     }
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_process_snapshot")]
-    private static partial int NativeProcessSnapshot(VnProcessEntry* buffer, int capacity, out int written, out int total);
 
     [LibraryImport(NativeDll, EntryPoint = "vn_process_image_path_equals", StringMarshalling = StringMarshalling.Utf16)]
     private static partial int NativeProcessImagePathEquals(uint processId, string expected, int expectedLength, out byte equal);
@@ -41,7 +39,7 @@ internal static unsafe partial class Win32Interop
     {
         total = 0;
         fixed (VnProcessEntry* pinned = buffer)
-            return NativeProcessSnapshot(pinned, buffer.Length, out int written, out total) == 0 ? written : 0;
+            return PlatformShellNative.vn_process_snapshot(pinned, buffer.Length, out int written, out total) == 0 ? written : 0;
     }
 
     /// <summary>True when the process image path equals <paramref name="expectedPath"/> (ordinal, ignore case).</summary>

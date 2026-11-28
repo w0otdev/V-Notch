@@ -1,6 +1,5 @@
-using System;
-using System.Threading;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using static VNotch.Services.Win32Interop;
@@ -9,25 +8,26 @@ namespace VNotch.Controllers;
 
 public sealed class FullscreenAutoHideController : IDisposable
 {
-    private const long FullscreenStateCooldownMs = 180;
-    private const long ThrottleIntervalMs = 50;
     private const int PollIntervalMs = 300;
+    private const uint FlagHideExclusive = 1u;
+    private const uint FlagHideWindowed = 2u;
+    private const uint FlagSuppressed = 4u;
+    private const uint FlagForce = 8u;
+    private const uint FlagFrozen = 16u;
+    private const uint FlagCurrentHidden = 32u;
+    private const uint FlagSyncHidden = 64u;
 
     private readonly Func<IntPtr> _getNotchHwnd;
     private readonly Func<bool>? _isAutoHideSuppressed;
     private readonly Func<bool>? _isVisibilityFrozen;
+    private readonly ShellCoordinatorSafeHandle _coordinator = ShellCoordinatorSafeHandle.Create();
     private NotchSettings _settings;
-    // Window queries run on a thread-pool timer so a slow Win32 call never stalls the UI thread.
-    // The dispatcher is only woken when the sampled state differs from the applied one.
     private readonly Timer _pollTimer;
     private readonly Dispatcher _dispatcher;
     private readonly Action _applyPolledState;
     private int _pollRunning;
     private int _wakePending;
     private bool _pollActive;
-
-    private long _lastCheckTick;
-    private long _lastStateChangeTick;
     private bool _isHiddenByFullscreen;
     private bool _disposed;
 
@@ -37,8 +37,11 @@ public sealed class FullscreenAutoHideController : IDisposable
 
     public event Action? RecheckNeeded;
 
-    public FullscreenAutoHideController(Func<IntPtr> getNotchHwnd, NotchSettings settings,
-        Func<bool>? isAutoHideSuppressed = null, Func<bool>? isVisibilityFrozen = null)
+    public FullscreenAutoHideController(
+        Func<IntPtr> getNotchHwnd,
+        NotchSettings settings,
+        Func<bool>? isAutoHideSuppressed = null,
+        Func<bool>? isVisibilityFrozen = null)
     {
         _getNotchHwnd = getNotchHwnd ?? throw new ArgumentNullException(nameof(getNotchHwnd));
         _isAutoHideSuppressed = isAutoHideSuppressed;
@@ -51,34 +54,138 @@ public sealed class FullscreenAutoHideController : IDisposable
         SyncTimerState();
     }
 
+    public void UpdateSettings(NotchSettings settings)
+    {
+        Volatile.Write(ref _settings, settings ?? throw new ArgumentNullException(nameof(settings)));
+        SyncTimerState();
+        Evaluate(default, force: true);
+    }
+
+    public bool Evaluate(IntPtr foregroundHwnd = default, bool force = false)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        IntPtr notchHwnd = _getNotchHwnd();
+        if (notchHwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        bool frozen = _isVisibilityFrozen?.Invoke() == true;
+        bool suppressed = _isAutoHideSuppressed?.Invoke() == true;
+        IntPtr targetHwnd = !frozen && foregroundHwnd == IntPtr.Zero && !suppressed
+            && (_settings.HideOnExclusiveFullscreen || _settings.HideOnWindowedFullscreen)
+            ? GetForegroundWindow()
+            : foregroundHwnd;
+
+        bool currentHidden = Volatile.Read(ref _isHiddenByFullscreen);
+        uint flags = (_settings.HideOnExclusiveFullscreen ? FlagHideExclusive : 0u)
+            | (_settings.HideOnWindowedFullscreen ? FlagHideWindowed : 0u)
+            | (suppressed ? FlagSuppressed : 0u)
+            | (force ? FlagForce : 0u)
+            | (frozen ? FlagFrozen : 0u)
+            | (currentHidden ? FlagCurrentHidden : 0u)
+            | FlagSyncHidden;
+
+        var eval = _coordinator.EvaluateFullscreen(new PlatformShellNative.VnFullscreenEvalRequest
+        {
+            FgHwnd = targetHwnd,
+            NotchHwnd = notchHwnd,
+            NowMs = Environment.TickCount64,
+            Flags = flags
+        });
+
+        if (eval.RecheckNeeded != 0)
+        {
+            RecheckNeeded?.Invoke();
+        }
+
+        if (eval.Changed == 0)
+        {
+            return false;
+        }
+
+        Volatile.Write(ref _isHiddenByFullscreen, eval.Hidden != 0);
+        HideStateChanged?.Invoke(eval.Hidden != 0);
+        return true;
+    }
+
+    public void Reset()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        bool wasHidden = Volatile.Read(ref _isHiddenByFullscreen);
+        var eval = _coordinator.EvaluateFullscreen(new PlatformShellNative.VnFullscreenEvalRequest
+        {
+            FgHwnd = IntPtr.Zero,
+            NotchHwnd = IntPtr.Zero,
+            NowMs = Environment.TickCount64,
+            Flags = FlagSuppressed | FlagForce | (wasHidden ? FlagCurrentHidden : 0u) | FlagSyncHidden
+        });
+
+        Volatile.Write(ref _isHiddenByFullscreen, false);
+        if (wasHidden || eval.Changed != 0)
+        {
+            HideStateChanged?.Invoke(false);
+        }
+    }
+
     private void SyncTimerState()
     {
-        if (_disposed) return;
+        if (_disposed)
+        {
+            return;
+        }
+
         bool enabled = _settings.HideOnExclusiveFullscreen || _settings.HideOnWindowedFullscreen;
-        if (enabled == _pollActive) return;
+        if (enabled == _pollActive)
+        {
+            return;
+        }
+
         _pollActive = enabled;
         _pollTimer.Change(enabled ? PollIntervalMs : Timeout.Infinite, enabled ? PollIntervalMs : Timeout.Infinite);
     }
 
-    // Thread-pool thread: no UI state is touched except lock-free reads of values the UI thread owns.
     private void PollTimer_Tick(object? state)
     {
-        if (_disposed || Interlocked.Exchange(ref _pollRunning, 1) != 0) return;
+        if (_disposed || Interlocked.Exchange(ref _pollRunning, 1) != 0)
+        {
+            return;
+        }
+
         try
         {
             var settings = Volatile.Read(ref _settings);
             IntPtr notchHwnd = _getNotchHwnd();
-            if (notchHwnd == IntPtr.Zero) return;
+            if (notchHwnd == IntPtr.Zero || _isVisibilityFrozen?.Invoke() == true)
+            {
+                return;
+            }
+
             bool hidden = Volatile.Read(ref _isHiddenByFullscreen);
-            // While hidden and an auto-hide suppressor exists, the UI re-evaluates (the suppressor lives on the UI thread).
             bool wake = hidden && _isAutoHideSuppressed != null;
             if (!wake)
             {
                 IntPtr foreground = GetForegroundWindow();
                 wake = FullscreenDetector.ShouldHideForFullscreen(
-                    foreground, notchHwnd, settings.HideOnExclusiveFullscreen, settings.HideOnWindowedFullscreen) != hidden;
+                    foreground,
+                    notchHwnd,
+                    settings.HideOnExclusiveFullscreen,
+                    settings.HideOnWindowedFullscreen) != hidden;
             }
-            if (!wake || _dispatcher.HasShutdownStarted || Interlocked.Exchange(ref _wakePending, 1) != 0) return;
+
+            if (!wake || _dispatcher.HasShutdownStarted || Interlocked.Exchange(ref _wakePending, 1) != 0)
+            {
+                return;
+            }
+
             _dispatcher.BeginInvoke(DispatcherPriority.Background, _applyPolledState);
         }
         catch (Exception)
@@ -94,82 +201,22 @@ public sealed class FullscreenAutoHideController : IDisposable
     private void ApplyPolledState()
     {
         Volatile.Write(ref _wakePending, 0);
-        if (_disposed) return;
-        Evaluate(default, force: false);
-    }
-
-    public void UpdateSettings(NotchSettings settings)
-    {
-        Volatile.Write(ref _settings, settings ?? throw new ArgumentNullException(nameof(settings)));
-        SyncTimerState();
-        Evaluate(default, force: true);
-    }
-
-    public bool Evaluate(IntPtr foregroundHwnd = default, bool force = false)
-    {
-        IntPtr notchHwnd = _getNotchHwnd();
-        if (notchHwnd == IntPtr.Zero) return false;
-        if (_isVisibilityFrozen?.Invoke() == true) return false;
-
-        if (_isAutoHideSuppressed?.Invoke() == true ||
-            (!_settings.HideOnExclusiveFullscreen && !_settings.HideOnWindowedFullscreen))
+        if (!_disposed)
         {
-            if (_isHiddenByFullscreen)
-            {
-                _isHiddenByFullscreen = false;
-                _lastStateChangeTick = Environment.TickCount64;
-                HideStateChanged?.Invoke(false);
-                return true;
-            }
-            return false;
-        }
-
-        long nowTick = Environment.TickCount64;
-        if (!force && _lastCheckTick != 0 && (nowTick - _lastCheckTick) < ThrottleIntervalMs)
-            return false;
-
-        _lastCheckTick = nowTick;
-
-        var targetHwnd = foregroundHwnd == IntPtr.Zero ? GetForegroundWindow() : foregroundHwnd;
-        bool shouldHide = ShouldHideForFullscreen(targetHwnd, notchHwnd);
-
-        if (shouldHide == _isHiddenByFullscreen)
-            return false;
-
-        if (!force && shouldHide && _lastStateChangeTick != 0 && (nowTick - _lastStateChangeTick) < FullscreenStateCooldownMs)
-        {
-            RecheckNeeded?.Invoke();
-            return false;
-        }
-
-        _isHiddenByFullscreen = shouldHide;
-        _lastStateChangeTick = nowTick;
-        HideStateChanged?.Invoke(shouldHide);
-        return true;
-    }
-
-    public void Reset()
-    {
-        if (_isHiddenByFullscreen)
-        {
-            _isHiddenByFullscreen = false;
-            _lastStateChangeTick = Environment.TickCount64;
-            HideStateChanged?.Invoke(false);
+            Evaluate(default, force: false);
         }
     }
-
-    private bool ShouldHideForFullscreen(IntPtr hwnd, IntPtr notchHwnd) =>
-        FullscreenDetector.ShouldHideForFullscreen(
-            hwnd, notchHwnd,
-            _settings.HideOnExclusiveFullscreen,
-            _settings.HideOnWindowedFullscreen);
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (_disposed)
+        {
+            return;
+        }
 
+        _disposed = true;
         _pollActive = false;
         _pollTimer.Dispose();
+        _coordinator.Dispose();
     }
 }

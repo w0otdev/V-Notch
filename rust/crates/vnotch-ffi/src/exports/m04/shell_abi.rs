@@ -25,17 +25,17 @@ use crate::sys::m04::desktop_probe::{fullscreen_classify_for_hwnd, fullscreen_ge
 use crate::sys::m04::hooks::{
     RegistryWatchParams, consume_registry_watch, create_registry_watch, destroy_input_hook,
     destroy_registry_watch, install_foreground_hook, install_keyboard_hook, install_raw_mouse_hook,
-    set_keyboard_spotlight_config,
+    set_keyboard_spotlight_config, set_raw_mouse_excluded_hwnd,
 };
 use crate::sys::m04::single_instance::SingleInstanceMutex;
 use crate::sys::m04::win32_misc::last_win32_error;
 
 use super::pods::{
     VnCompactPillOut, VnCompactPillRequest, VnFullscreenEvalOut, VnFullscreenEvalRequest,
-    VnHoverStepOut, VnHoverStepRequest, VnIdleHideStepOut, VnIdleHideStepRequest,
-    VnRegistryWatchCreateRequest, VnShellDispatchRequest, VnSingleInstanceAcquireReq,
-    VnTransitionPlanPod, VnTransitionSnapshotPod, ensure_out_ptr, read_req, read_utf8, to_status,
-    write_out, write_out_bool,
+    VnHoverConfigureRequest, VnHoverStepOut, VnHoverStepRequest, VnIdleHideStepOut,
+    VnIdleHideStepRequest, VnRegistryWatchCreateRequest, VnShellDispatchRequest,
+    VnSingleInstanceAcquireReq, VnTransitionPlanPod, VnTransitionSnapshotPod, ensure_out_ptr,
+    read_req, read_utf8, to_status, write_out, write_out_bool,
 };
 
 struct ShellCoordinatorHandle {
@@ -116,8 +116,12 @@ pub extern "system" fn vn_shell_events_poll(
         let cap = usize::try_from(max_events).unwrap_or(256).min(1024);
         let mut events = Vec::with_capacity(cap.min(64));
         let _ = queue.drain_into(&mut events, cap);
-        let json = serde_json::to_vec(&events).map_err(|_| VnStatus::Fail)?;
-        let owned = VnOwnedBytes::from_vec(json).map_err(to_status)?;
+        let owned = if events.is_empty() {
+            VnOwnedBytes::empty()
+        } else {
+            let json = serde_json::to_vec(&events).map_err(|_| VnStatus::Fail)?;
+            VnOwnedBytes::from_vec(json).map_err(to_status)?
+        };
         write_out(out_json_utf8, owned)?;
         Ok(())
     })
@@ -232,6 +236,18 @@ pub extern "system" fn vn_input_hook_create_foreground(
         let hwnd = isize::try_from(notch_hwnd).map_err(|_| VnStatus::InvalidArg)?;
         let handle = install_foreground_hook(queue, hwnd, policy).map_err(to_status)?;
         write_out(out_handle, handle)?;
+        Ok(())
+    })
+}
+
+/// Updates the excluded WPF window HWND for an active raw-mouse hook handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_input_hook_set_raw_mouse_excluded_hwnd(
+    hook_handle: i64,
+    excluded_hwnd: isize,
+) -> i32 {
+    ffi_guard(|| {
+        set_raw_mouse_excluded_hwnd(hook_handle, excluded_hwnd).map_err(to_status)?;
         Ok(())
     })
 }
@@ -614,6 +630,37 @@ pub extern "system" fn vn_shell_compact_pill_command(
     })
 }
 
+/// Updates hover bounds, margin, responsiveness, or resets hover hysteresis (`flags: bit0=responsive, bit1=reset, bit2=update_bounds`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_hover_configure(
+    coord: i64,
+    req: *const VnHoverConfigureRequest,
+) -> i32 {
+    ffi_guard(|| {
+        let parsed = read_req(req)?;
+        let Some(lease) = SHELL_COORDS.acquire(coord) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        let mut guard = lease.state.lock();
+        if (parsed.flags & 4) != 0 {
+            guard.hover.update_bounds((
+                parsed.notch_left,
+                parsed.notch_top,
+                parsed.notch_width,
+                parsed.notch_height,
+            ));
+        }
+        if parsed.hover_zone_margin >= 0 {
+            guard.hover.hover_zone_margin = parsed.hover_zone_margin;
+        }
+        guard.hover.responsive = (parsed.flags & 1) != 0;
+        if (parsed.flags & 2) != 0 {
+            guard.hover.reset();
+        }
+        Ok(())
+    })
+}
+
 /// Advances hover hysteresis state for `(px, py)` at `now_ms`.
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_shell_step_hover(
@@ -660,9 +707,11 @@ pub extern "system" fn vn_shell_step_idle_hide(
             return Err(VnStatus::InvalidArg);
         };
         let flags = vnotch_core::platform::IdleHideStepFlags {
-            enabled: (parsed.flags & 1) != 0,
-            frozen: (parsed.flags & 2) != 0,
-            empty_and_idle: (parsed.flags & 4) != 0,
+            enabled: (parsed.flags & VnIdleHideStepRequest::FLAG_ENABLED) != 0,
+            frozen: (parsed.flags & VnIdleHideStepRequest::FLAG_FROZEN) != 0,
+            empty_and_idle: (parsed.flags & VnIdleHideStepRequest::FLAG_EMPTY_AND_IDLE) != 0,
+            caller_hidden_override: ((parsed.flags & VnIdleHideStepRequest::FLAG_SYNC_HIDDEN) != 0)
+                .then_some((parsed.flags & VnIdleHideStepRequest::FLAG_CURRENT_HIDDEN) != 0),
         };
         let step = lease
             .state
@@ -682,6 +731,25 @@ pub extern "system" fn vn_shell_step_idle_hide(
     })
 }
 
+fn build_fullscreen_eval_params(
+    parsed: VnFullscreenEvalRequest,
+    fullscreen_type: vnotch_core::platform::FullscreenType,
+) -> FullscreenEvalParams {
+    FullscreenEvalParams {
+        fullscreen_type,
+        policy: FullscreenHidePolicy {
+            hide_on_exclusive: (parsed.flags & VnFullscreenEvalRequest::FLAG_HIDE_EXCLUSIVE) != 0,
+            hide_on_windowed: (parsed.flags & VnFullscreenEvalRequest::FLAG_HIDE_WINDOWED) != 0,
+        },
+        suppressed: (parsed.flags & VnFullscreenEvalRequest::FLAG_SUPPRESSED) != 0,
+        frozen: (parsed.flags & VnFullscreenEvalRequest::FLAG_FROZEN) != 0,
+        force: (parsed.flags & VnFullscreenEvalRequest::FLAG_FORCE) != 0,
+        caller_hidden_override: ((parsed.flags & VnFullscreenEvalRequest::FLAG_SYNC_HIDDEN) != 0)
+            .then_some((parsed.flags & VnFullscreenEvalRequest::FLAG_CURRENT_HIDDEN) != 0),
+        now_ms: parsed.now_ms,
+    }
+}
+
 /// Evaluates foreground fullscreen auto-hide state with throttle & cooldown.
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_shell_eval_fullscreen(
@@ -698,17 +766,7 @@ pub extern "system" fn vn_shell_eval_fullscreen(
         let notch_monitor = fullscreen_get_window_monitor(parsed.notch_hwnd);
         let fullscreen_type =
             fullscreen_classify_for_hwnd(parsed.fg_hwnd, parsed.notch_hwnd, notch_monitor);
-        let params = FullscreenEvalParams {
-            fullscreen_type,
-            policy: FullscreenHidePolicy {
-                hide_on_exclusive: (parsed.flags & 1) != 0,
-                hide_on_windowed: (parsed.flags & 2) != 0,
-            },
-            suppressed: (parsed.flags & 4) != 0,
-            frozen: (parsed.flags & 16) != 0,
-            force: (parsed.flags & 8) != 0,
-            now_ms: parsed.now_ms,
-        };
+        let params = build_fullscreen_eval_params(parsed, fullscreen_type);
         let res = lease.state.lock().fullscreen_hide.evaluate(params);
         write_out(
             out_res,

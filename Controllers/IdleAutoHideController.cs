@@ -1,5 +1,5 @@
-using System;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 
@@ -8,7 +8,11 @@ namespace VNotch.Controllers;
 public sealed class IdleAutoHideController : IDisposable
 {
     private const int IdleHidePollIntervalMs = 100;
-    private const int HiddenPollIntervalMs = 500;
+    private const uint FlagEnabled = 1u;
+    private const uint FlagFrozen = 2u;
+    private const uint FlagEmptyAndIdle = 4u;
+    private const uint FlagCurrentHidden = 8u;
+    private const uint FlagSyncHidden = 16u;
 
     private readonly NotchShellState _shellState;
     private readonly Func<NotchSettings> _getSettings;
@@ -19,7 +23,7 @@ public sealed class IdleAutoHideController : IDisposable
     private readonly Func<bool>? _isVisibilityFrozen;
 
     private readonly UiScheduledTimer _timer;
-    private long? _idleSinceTick;
+    private readonly ShellCoordinatorSafeHandle _coordinator = ShellCoordinatorSafeHandle.Create();
     private bool _disposed;
 
     public IdleAutoHideController(
@@ -56,28 +60,46 @@ public sealed class IdleAutoHideController : IDisposable
 
     public void ApplySettings()
     {
-        if (_disposed) return;
-        var settings = _getSettings();
+        if (_disposed)
+        {
+            return;
+        }
 
+        var settings = _getSettings();
         if (settings.EnableIdleAutoHide)
         {
-            _idleSinceTick = null;
-            if (!_timer.IsEnabled)
-                _timer.Start();
-            Recheck();
-        }
-        else
-        {
-            _timer.Stop();
-            _idleSinceTick = null;
-
-            if (IsHiddenByIdle)
+            _coordinator.StepIdleHide(new PlatformShellNative.VnIdleHideStepRequest
             {
-                IsHiddenByIdle = false;
-                _applyVisibilityState();
-                if (_shellState.IsEffectivelyNotchVisible)
-                    _onRevealed();
+                DelayMs = settings.IdleAutoHideDelay,
+                NowMs = Environment.TickCount64,
+                Flags = BuildSyncFlags(0u)
+            });
+            if (!_timer.IsEnabled)
+            {
+                _timer.Start();
             }
+
+            Recheck();
+            return;
+        }
+
+        _timer.Stop();
+        _coordinator.StepIdleHide(new PlatformShellNative.VnIdleHideStepRequest
+        {
+            DelayMs = settings.IdleAutoHideDelay,
+            NowMs = Environment.TickCount64,
+            Flags = BuildSyncFlags(0u)
+        });
+        if (!IsHiddenByIdle)
+        {
+            return;
+        }
+
+        IsHiddenByIdle = false;
+        _applyVisibilityState();
+        if (_shellState.IsEffectivelyNotchVisible)
+        {
+            _onRevealed();
         }
     }
 
@@ -87,96 +109,125 @@ public sealed class IdleAutoHideController : IDisposable
 
     internal void EvaluateIdleState(long nowTick)
     {
-        if (_disposed) return;
-        var settings = _getSettings();
+        if (_disposed)
+        {
+            return;
+        }
 
+        var settings = _getSettings();
         if (!settings.EnableIdleAutoHide)
         {
             _timer.Stop();
-            _idleSinceTick = null;
+            _coordinator.StepIdleHide(new PlatformShellNative.VnIdleHideStepRequest
+            {
+                DelayMs = settings.IdleAutoHideDelay,
+                NowMs = nowTick,
+                Flags = BuildSyncFlags(0u)
+            });
+            return;
+        }
+
+        bool frozen = _isVisibilityFrozen?.Invoke() == true;
+        bool idle = !frozen && _isNotchEmptyAndIdle();
+        uint flags = BuildSyncFlags(FlagEnabled | (frozen ? FlagFrozen : 0u) | (idle ? FlagEmptyAndIdle : 0u));
+        var step = _coordinator.StepIdleHide(new PlatformShellNative.VnIdleHideStepRequest
+        {
+            DelayMs = settings.IdleAutoHideDelay,
+            NowMs = nowTick,
+            Flags = flags
+        });
+
+        if (frozen)
+        {
+            return;
+        }
+
+        SetNextCheck(step.NextPollMs > 0 ? step.NextPollMs : IdleHidePollIntervalMs);
+        bool shouldHide = step.Hidden != 0;
+        if (step.Changed == 0 && shouldHide == IsHiddenByIdle)
+        {
+            return;
+        }
+
+        if (shouldHide)
+        {
+            HideForIdle(settings.IdleAutoHideDelay);
+            return;
+        }
+
+        RevealFromIdle("Notch revealed from idle (not idle)");
+    }
+
+    public void Wake()
+    {
+        if (_disposed || !_getSettings().EnableIdleAutoHide)
+        {
             return;
         }
 
         if (_isVisibilityFrozen?.Invoke() == true)
         {
-            _idleSinceTick = null;
-            return;
-        }
-        bool idle = _isNotchEmptyAndIdle();
-
-        if (!idle)
-        {
-            _idleSinceTick = null;
-            if (IsHiddenByIdle)
-                Wake();
-            SetNextCheck(IdleHidePollIntervalMs);
             return;
         }
 
-        if (IsHiddenByIdle)
+        bool wasHidden = IsHiddenByIdle;
+        var step = _coordinator.StepIdleHide(new PlatformShellNative.VnIdleHideStepRequest
         {
-            SetNextCheck(HiddenPollIntervalMs);
+            DelayMs = _getSettings().IdleAutoHideDelay,
+            NowMs = Environment.TickCount64,
+            Flags = BuildSyncFlags(FlagEnabled)
+        });
+
+        SetNextCheck(step.NextPollMs > 0 ? step.NextPollMs : IdleHidePollIntervalMs);
+        if (!wasHidden && step.Changed == 0)
+        {
             return;
         }
 
-        _idleSinceTick ??= nowTick;
-        long remainingMs = settings.IdleAutoHideDelay - (nowTick - _idleSinceTick.Value);
-        if (remainingMs <= 0)
-        {
-            HideForIdle();
-            SetNextCheck(HiddenPollIntervalMs);
-        }
-        else
-        {
-            // Honor the deadline even for delays shorter than a polling interval.
-            SetNextCheck((int)Math.Min(IdleHidePollIntervalMs, remainingMs));
-        }
+        RevealFromIdle("Notch revealed from idle (activity detected)");
     }
+
+    private uint BuildSyncFlags(uint baseFlags) =>
+        baseFlags | (IsHiddenByIdle ? FlagCurrentHidden : 0u) | FlagSyncHidden;
 
     private void SetNextCheck(int milliseconds)
     {
         var interval = TimeSpan.FromMilliseconds(milliseconds);
         if (_timer.Interval != interval)
+        {
             _timer.Interval = interval;
+        }
     }
 
-    private void HideForIdle()
+    private void HideForIdle(int delayMs)
     {
-        if (IsHiddenByIdle) return;
-
         IsHiddenByIdle = true;
-        RuntimeLog.Log("IDLE-HIDE", $"Notch hidden after {_getSettings().IdleAutoHideDelay}ms idle");
-
+        RuntimeLog.Log("IDLE-HIDE", $"Notch hidden after {delayMs}ms idle");
         _stopHoverTimers();
-
         _applyVisibilityState();
     }
 
-    public void Wake()
+    private void RevealFromIdle(string message)
     {
-        if (_disposed || !_getSettings().EnableIdleAutoHide) return;
-        if (_isVisibilityFrozen?.Invoke() == true) return;
-
-        _idleSinceTick = null;
-        SetNextCheck(IdleHidePollIntervalMs);
-
-        if (!IsHiddenByIdle) return;
-
         IsHiddenByIdle = false;
-        RuntimeLog.Log("IDLE-HIDE", "Notch revealed from idle (activity detected)");
-
+        RuntimeLog.Log("IDLE-HIDE", message);
         _applyVisibilityState();
-
         if (_shellState.IsEffectivelyNotchVisible)
+        {
             _onRevealed();
+        }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (_disposed)
+        {
+            return;
+        }
 
+        _disposed = true;
         _timer.Tick -= IdleHideTimer_Tick;
         _timer.Dispose();
+        _coordinator.Dispose();
     }
 }

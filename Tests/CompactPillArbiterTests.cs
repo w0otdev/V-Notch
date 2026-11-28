@@ -3,9 +3,11 @@ using Xunit;
 
 namespace VNotch.Tests;
 
-public class CompactPillArbiterTests
+public class CompactPillArbiterTests : IDisposable
 {
     private readonly CompactPillArbiter _arbiter = new();
+
+    public void Dispose() => _arbiter.Dispose();
 
     #region Initial / IsActive
 

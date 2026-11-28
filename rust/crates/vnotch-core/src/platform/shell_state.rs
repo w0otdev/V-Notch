@@ -766,6 +766,8 @@ pub struct IdleHideStepFlags {
     pub frozen: bool,
     /// Whether the notch has no active content and user input is idle.
     pub empty_and_idle: bool,
+    /// Optional caller idle-hidden state synchronized before evaluation (`Some(hidden)`).
+    pub caller_hidden_override: Option<bool>,
 }
 
 /// Output of [`IdleAutoHideState::step`].
@@ -795,6 +797,9 @@ impl IdleAutoHideState {
         now_ms: i64,
         flags: IdleHideStepFlags,
     ) -> IdleHideStepOutput {
+        if let Some(current_hidden) = flags.caller_hidden_override {
+            self.hidden = current_hidden;
+        }
         if !flags.enabled || !flags.empty_and_idle {
             self.idle_since_ms = None;
             let changed = self.hidden && (!flags.enabled || !flags.frozen);
@@ -868,6 +873,8 @@ pub struct FullscreenEvalParams {
     pub frozen: bool,
     /// Bypass throttle and cooldown checks.
     pub force: bool,
+    /// Optional caller fullscreen-hidden state synchronized before evaluation (`Some(hidden)`).
+    pub caller_hidden_override: Option<bool>,
     /// Monotonic timestamp in ms.
     pub now_ms: i64,
 }
@@ -895,6 +902,9 @@ pub struct FullscreenAutoHideState {
 impl FullscreenAutoHideState {
     /// Evaluates fullscreen auto-hide state with `50 ms` check throttle and `180 ms` hide cooldown.
     pub fn evaluate(&mut self, params: FullscreenEvalParams) -> FullscreenEvalOutput {
+        if let Some(current_hidden) = params.caller_hidden_override {
+            self.hidden = current_hidden;
+        }
         if params.frozen {
             return self.unchanged(false);
         }
@@ -911,6 +921,14 @@ impl FullscreenAutoHideState {
         }
         self.last_check_ms = params.now_ms;
         let should_hide = should_hide_for_fullscreen_type(params.fullscreen_type, params.policy);
+        self.apply_transition(should_hide, &params)
+    }
+
+    fn apply_transition(
+        &mut self,
+        should_hide: bool,
+        params: &FullscreenEvalParams,
+    ) -> FullscreenEvalOutput {
         if should_hide == self.hidden {
             return self.unchanged(false);
         }
@@ -1062,6 +1080,7 @@ mod tests {
             enabled: true,
             frozen: false,
             empty_and_idle: true,
+            ..Default::default()
         };
         assert!(!idle.step(500, 1000, flags).hidden);
         assert!(!idle.step(500, 1499, flags).hidden);
@@ -1077,6 +1096,48 @@ mod tests {
         assert!(hover.step(0.0, 0.0, 1200).hovering);
         let leave = hover.step(0.0, 0.0, 1600);
         assert!(!leave.hovering && leave.leave_edge);
+    }
+
+    #[test]
+    fn idle_hide_sync_preserves_caller_hidden_across_frozen_unfreeze() {
+        let mut idle = IdleAutoHideState::default();
+        let frozen_flags = IdleHideStepFlags {
+            enabled: true,
+            frozen: true,
+            empty_and_idle: true,
+            caller_hidden_override: Some(true),
+        };
+        let initial = idle.step(500, 0, frozen_flags);
+        assert!(initial.hidden && !initial.changed);
+        let middle = idle.step(500, 10_000, frozen_flags);
+        assert!(middle.hidden && !middle.changed);
+
+        let unfrozen = IdleHideStepFlags {
+            frozen: false,
+            ..frozen_flags
+        };
+        let resumed = idle.step(500, 11_000, unfrozen);
+        assert!(resumed.hidden && !resumed.changed);
+    }
+
+    #[test]
+    fn fullscreen_sync_clears_caller_hidden_when_suppressed() {
+        let mut fs = FullscreenAutoHideState::default();
+        assert!(!fs.hidden);
+        let out = fs.evaluate(FullscreenEvalParams {
+            fullscreen_type: FullscreenType::None,
+            policy: FullscreenHidePolicy {
+                hide_on_exclusive: true,
+                hide_on_windowed: true,
+            },
+            suppressed: true,
+            frozen: false,
+            force: false,
+            caller_hidden_override: Some(true),
+            now_ms: 1000,
+        });
+        assert!(!out.hidden && out.changed);
+        assert!(!fs.hidden);
     }
 
     proptest! {

@@ -1047,34 +1047,33 @@ pub extern "system" fn vn_startup_set_enabled(
     out_win32_error: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if enable > 1 || out_win32_err_null(out_win32_error) {
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        ensure_out_ptr(out_win32_error)?;
+        write_out(out_win32_error, ERROR_INVALID_PARAMETER)?;
+        if enable > 1 {
             return Err(VnStatus::InvalidArg);
         }
-        write_out(out_win32_error, 0)?;
-        let units = if enable == 1 {
-            let s = read_u16_view(exe_path, exe_path_len)?;
-            let is_blank = s.is_empty()
-                || s.iter()
+        let units = read_u16_view(exe_path, exe_path_len)?;
+        if enable == 1 {
+            let is_blank = units.is_empty()
+                || units
+                    .iter()
                     .all(|&c| char::from_u32(u32::from(c)).is_some_and(char::is_whitespace));
-            if is_blank || s.contains(&u16::from(b'"')) || s.contains(&0) {
+            if is_blank || units.contains(&u16::from(b'"')) || units.contains(&0) {
                 return Err(VnStatus::InvalidArg);
             }
-            s
-        } else {
-            &[]
-        };
+        }
         match startup_set_enabled_u16(enable != 0, units) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                write_out(out_win32_error, 0)?;
+                Ok(())
+            }
             Err(win32) => {
                 write_out(out_win32_error, win32)?;
                 Err(VnStatus::Fail)
             }
         }
     })
-}
-
-fn out_win32_err_null(ptr: *mut i32) -> bool {
-    ptr.is_null() || !ptr.is_aligned()
 }
 
 /// Legacy ABI 2.1 `vn_startup_greeting_uses_vietnamese`.

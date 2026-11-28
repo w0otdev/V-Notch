@@ -15,7 +15,6 @@ internal static unsafe partial class Win32Interop
 {
     private const string NativeDll = VNotch.Interop.NativeAbi.LibraryName;
 
-    #region Native exports
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_foreground_window")]
     private static partial int NativeGetForegroundWindow(out long hwnd);
@@ -80,15 +79,6 @@ internal static unsafe partial class Win32Interop
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_display_frequency", StringMarshalling = StringMarshalling.Utf16)]
     private static partial int NativeGetDisplayFrequency(ReadOnlySpan<char> deviceName, int deviceNameLength, out uint hz);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_invalidate_desktop_host_cache")]
-    private static partial int NativeInvalidateDesktopHostCache();
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_is_window_directly_above_desktop")]
-    private static partial int NativeIsWindowDirectlyAboveDesktop(long window, out byte isAbove, out long requiredAnchor);
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_desktop_layer_insert_after")]
-    private static partial int NativeGetDesktopLayerInsertAfter(long window, out long insertAfter);
-
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_keyboard_hook_install")]
     private static partial int NativeKeyboardHookInstall(nint callback, long context, out int slot, out int lastError);
 
@@ -110,9 +100,7 @@ internal static unsafe partial class Win32Interop
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_process_memory_info")]
     private static partial int NativeGetProcessMemoryInfo(long process, out PROCESS_MEMORY_COUNTERS_EX counters);
 
-    #endregion
 
-    #region Windows
 
     public static IntPtr GetForegroundWindow() =>
         NativeGetForegroundWindow(out long hwnd) == 0 ? (IntPtr)hwnd : IntPtr.Zero;
@@ -193,9 +181,7 @@ internal static unsafe partial class Win32Interop
         return NativeGetDisplayFrequency(name, name.Length, out uint hz) == 0 && hz > 1 ? (int)hz : null;
     }
 
-    #endregion
 
-    #region Windows (visibility, clipboard listener, DPI, capture-tool detection)
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_is_window_visible")]
     private static partial int NativeIsWindowVisible(long hwnd, out byte visible);
@@ -208,9 +194,6 @@ internal static unsafe partial class Win32Interop
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_remove_clipboard_format_listener")]
     private static partial int NativeRemoveClipboardFormatListener(long hwnd);
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_monitor_dpi_for_window")]
-    private static partial int NativeGetMonitorDpiForWindow(long hwnd, uint monitorFlags, out uint dpiX, out uint dpiY);
 
     public static bool IsWindowVisible(IntPtr hWnd) => NativeIsWindowVisible(hWnd, out byte visible) == 0 && visible != 0;
 
@@ -225,13 +208,7 @@ internal static unsafe partial class Win32Interop
 
     public static bool RemoveClipboardFormatListener(IntPtr hwnd) => NativeRemoveClipboardFormatListener(hwnd) == 0;
 
-    /// <summary>Effective horizontal DPI of the monitor nearest to the window, or 0 when unavailable.</summary>
-    public static uint GetMonitorDpiForWindow(IntPtr hwnd, uint monitorFlags = MONITOR_DEFAULTTONEAREST) =>
-        NativeGetMonitorDpiForWindow(hwnd, monitorFlags, out uint dpiX, out _) == 0 ? dpiX : 0;
 
-    #endregion
-
-    #region Timers, DWM and GDI capture
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_time_begin_period")]
     private static partial int NativeTimeBeginPeriod(uint periodMs, out uint result);
@@ -325,9 +302,7 @@ internal static unsafe partial class Win32Interop
     public static bool CaptureScreenRect(IntPtr destDc, int width, int height, IntPtr sourceDc, int srcX, int srcY) =>
         NativeCaptureScreenRect(destDc, width, height, sourceDc, srcX, srcY) == 0;
 
-    #endregion
 
-    #region Threads, monitors, window enumeration and text
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_current_thread_id")]
     private static partial int NativeGetCurrentThreadId(out uint threadId);
@@ -439,9 +414,7 @@ internal static unsafe partial class Win32Interop
         return written;
     }
 
-    #endregion
 
-    #region GDI DIB surface
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     internal struct VnDibSurface
@@ -466,9 +439,7 @@ internal static unsafe partial class Win32Interop
 
     internal static void DestroyDibSurface(ref VnDibSurface surface) => NativeDestroyDibSurface(ref surface);
 
-    #endregion
 
-    #region Shell, clipboard and files
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_clipboard_sequence_number")]
     private static partial int NativeGetClipboardSequenceNumber(out uint sequence);
@@ -511,9 +482,7 @@ internal static unsafe partial class Win32Interop
         return false;
     }
 
-    #endregion
 
-    #region Desktop layer
 
     static Win32Interop()
     {
@@ -527,11 +496,13 @@ internal static unsafe partial class Win32Interop
         }
     }
 
-    public static void InvalidateDesktopHostCache() => NativeInvalidateDesktopHostCache();
+    public static void InvalidateDesktopHostCache() =>
+        _ = VNotch.Interop.PlatformShellNative.vn_win32_invalidate_desktop_host_cache();
 
     public static bool IsWindowDirectlyAboveDesktop(IntPtr window, out IntPtr requiredAnchor)
     {
-        if (NativeIsWindowDirectlyAboveDesktop(window, out byte isAbove, out long anchor) != 0)
+        if (VNotch.Interop.PlatformShellNative.vn_win32_is_window_directly_above_desktop_v2(
+            window, out byte isAbove, out long anchor) != 0)
         {
             requiredAnchor = HWND_NOTOPMOST;
             return false;
@@ -542,11 +513,11 @@ internal static unsafe partial class Win32Interop
     }
 
     public static IntPtr GetDesktopLayerInsertAfter(IntPtr window) =>
-        NativeGetDesktopLayerInsertAfter(window, out long insertAfter) == 0 ? (IntPtr)insertAfter : HWND_NOTOPMOST;
+        VNotch.Interop.PlatformShellNative.vn_win32_get_desktop_layer_insert_after(window, out long insertAfter) == 0
+            ? (IntPtr)insertAfter
+            : HWND_NOTOPMOST;
 
-    #endregion
 
-    #region Low-level keyboard hook
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct KeyboardHookEvent
@@ -809,9 +780,7 @@ internal static unsafe partial class Win32Interop
         }
     }
 
-    #endregion
 
-    #region Constants
 
     public const int SM_XVIRTUALSCREEN = 76;
     public const int SM_YVIRTUALSCREEN = 77;
@@ -865,9 +834,7 @@ internal static unsafe partial class Win32Interop
     public const uint VK_SPACE = 0x20;
     public const uint LLKHF_ALTDOWN = 0x20;
 
-    #endregion
 
-    #region Structs
 
     [StructLayout(LayoutKind.Sequential)]
     public struct KBDLLHOOKSTRUCT
@@ -907,9 +874,7 @@ internal static unsafe partial class Win32Interop
         public int Bottom;
     }
 
-    #endregion
 
-    #region Performance & system metrics
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct FILETIME_METRICS
@@ -956,5 +921,4 @@ internal static unsafe partial class Win32Interop
     public static bool GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMORY_COUNTERS_EX counters) =>
         NativeGetProcessMemoryInfo(hProcess, out counters) == 0;
 
-    #endregion
 }

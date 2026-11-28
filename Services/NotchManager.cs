@@ -1,43 +1,19 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Forms;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services;
 
-public sealed partial class NotchManager : IDisposable
+public sealed unsafe class NotchManager : IDisposable
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnNotchGeometryOut
-    {
-        public double NotchLeft;
-        public double NotchTop;
-        public double NotchWidth;
-        public double NotchHeight;
-        public double SafeLeft;
-        public double SafeTop;
-        public double SafeWidth;
-        public double SafeHeight;
-    }
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_notch_manager_compute_geometry")]
-    private static partial int NativeComputeGeometry(
-        int screenLeft,
-        int screenTop,
-        int screenWidth,
-        double settingsWidth,
-        double settingsHeight,
-        double scale,
-        double margin,
-        out VnNotchGeometryOut outGeom);
+    private const double SafeAreaMarginDip = 4.0;
 
     private NotchSettings _settings;
     private readonly HoverDetectionService? _hoverService;
 
     private Screen? _currentScreen;
-    private VnNotchGeometryOut _geometry;
+    private PlatformShellNative.VnNotchGeometryV2 _geometry;
     internal Func<System.Drawing.Point?>? GetAnchor { get; set; }
     private Rect _safeArea;
     private bool _disposed;
@@ -45,9 +21,11 @@ public sealed partial class NotchManager : IDisposable
     internal int GeometryComputeCount { get; private set; }
 
     public HoverDetectionService HoverService => _hoverService!;
+
     public Rect SafeArea => _safeArea;
 
     public event EventHandler<Rect>? SafeAreaChanged;
+
     public event EventHandler? PositionUpdated;
 
     public NotchManager(Window window, NotchSettings settings)
@@ -60,10 +38,7 @@ public sealed partial class NotchManager : IDisposable
         }
     }
 
-    internal NotchManager(NotchSettings settings)
-    {
-        _settings = settings;
-    }
+    internal NotchManager(NotchSettings settings) => _settings = settings;
 
     public void UpdateSettings(NotchSettings settings)
     {
@@ -80,9 +55,7 @@ public sealed partial class NotchManager : IDisposable
     public void UpdatePosition()
     {
         _currentScreen = GetTargetScreen();
-
         AnimationConfig.Refresh(_currentScreen.DeviceName);
-
         ComputeGeometry(_currentScreen, out _geometry);
         RefreshAnchor();
         PositionUpdated?.Invoke(this, EventArgs.Empty);
@@ -100,50 +73,48 @@ public sealed partial class NotchManager : IDisposable
             geom.NotchTop += dy;
             geom.SafeTop += dy;
         }
+
         _hoverService?.UpdateNotchBounds(geom.NotchLeft, geom.NotchTop, geom.NotchWidth, geom.NotchHeight);
-
         ApplySafeArea(in geom);
-    }
-
-    private void ComputeGeometry(Screen screen, out VnNotchGeometryOut geom)
-    {
-        GeometryComputeCount++;
-        var workingArea = screen.Bounds;
-        double scale = MonitorSelection.GetScale(screen);
-        _ = NativeComputeGeometry(
-            workingArea.Left,
-            workingArea.Top,
-            workingArea.Width,
-            _settings.Width,
-            _settings.Height,
-            scale,
-            4.0,
-            out geom);
-    }
-
-    private void ApplySafeArea(in VnNotchGeometryOut geom)
-    {
-        _safeArea = new Rect(
-            geom.SafeLeft,
-            geom.SafeTop,
-            geom.SafeWidth,
-            geom.SafeHeight
-        );
-
-        SafeAreaChanged?.Invoke(this, _safeArea);
-    }
-
-    private Screen GetTargetScreen()
-    {
-        return MonitorSelection.Resolve(_settings);
     }
 
     public void Dispose()
     {
-        if (!_disposed)
+        if (_disposed)
         {
-            _hoverService?.Dispose();
-            _disposed = true;
+            return;
         }
+
+        _hoverService?.Dispose();
+        _disposed = true;
     }
+
+    private void ComputeGeometry(Screen screen, out PlatformShellNative.VnNotchGeometryV2 geom)
+    {
+        GeometryComputeCount++;
+        var bounds = screen.Bounds;
+        var req = new PlatformShellNative.VnNotchGeometryRequest
+        {
+            SettingsWidth = _settings.Width,
+            SettingsHeight = _settings.Height,
+            Scale = MonitorSelection.GetScale(screen),
+            Margin = SafeAreaMarginDip,
+            ScreenLeft = bounds.Left,
+            ScreenTop = bounds.Top,
+            ScreenWidth = bounds.Width
+        };
+        PlatformShellNative.VnNotchGeometryV2 outGeom = default;
+        NativeResult.RequireSuccess(
+            PlatformShellNative.vn_shell_notch_compute_geometry_v2(&req, &outGeom),
+            nameof(PlatformShellNative.vn_shell_notch_compute_geometry_v2));
+        geom = outGeom;
+    }
+
+    private void ApplySafeArea(in PlatformShellNative.VnNotchGeometryV2 geom)
+    {
+        _safeArea = new Rect(geom.SafeLeft, geom.SafeTop, geom.SafeWidth, geom.SafeHeight);
+        SafeAreaChanged?.Invoke(this, _safeArea);
+    }
+
+    private Screen GetTargetScreen() => MonitorSelection.Resolve(_settings);
 }

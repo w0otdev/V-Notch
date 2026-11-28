@@ -13,6 +13,7 @@ using System.Windows;
 using System.Windows.Interop;
 using Microsoft.Win32;
 using VNotch.Controllers;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using Xunit;
@@ -849,7 +850,7 @@ public sealed partial class M04_PlatformShellBaselineTests : IDisposable
         using JsonDocument doc = LoadGolden("compact-pill-arbiter.json");
         foreach (JsonElement seq in doc.RootElement.GetProperty("sequences").EnumerateArray())
         {
-            var arbiter = new CompactPillArbiter();
+            using var arbiter = new CompactPillArbiter();
             Assert.Equal(CompactPillSlot.None, arbiter.ActiveSlot);
             Assert.Equal(0, arbiter.ActiveToken);
             Assert.Equal(0, arbiter.Revision);
@@ -898,7 +899,7 @@ public sealed partial class M04_PlatformShellBaselineTests : IDisposable
         }
 
         // Concurrent acquisition & release invariants
-        var sharedArbiter = new CompactPillArbiter();
+        using var sharedArbiter = new CompactPillArbiter();
         Parallel.For(0, 64, i =>
         {
             var slot = (CompactPillSlot)((i % 5) + 1);
@@ -1138,31 +1139,66 @@ public sealed partial class M04_PlatformShellBaselineTests : IDisposable
         Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_spotlight_kbd_process(
             1, 1, 1, 0, null, &oe, &ofb, &oes, &sd, &ed, &lst, 0x20, 0x20, 10, Win32Interop.WM_KEYDOWN, &action));
 
-        // Managed SpotlightKeyboardState
-        var kbd = new SpotlightKeyboardState();
+        // Direct native state-machine sequence via ABI 2.1
+        byte kbdEnabled = 0, kbdFallback = 0, kbdOpen = 0;
+        int kbdEscSession = 0;
+        byte hasObs = 0;
+        oe = 0; ofb = 0; oes = 0; sd = 0; ed = 0; lst = 0;
+
+        static int StepKbd(
+            byte en, byte fb, byte op, int escSession,
+            ref byte rHasObs, ref byte rOe, ref byte rOfb, ref int rOes,
+            ref byte rSd, ref byte rEd, ref uint rLst,
+            Win32Interop.KBDLLHOOKSTRUCT ev, int msg)
+        {
+            fixed (byte* pHo = &rHasObs, pOe = &rOe, pOfb = &rOfb, pSd = &rSd, pEd = &rEd)
+            fixed (int* pOes = &rOes)
+            fixed (uint* pLst = &rLst)
+            {
+                int act = 0;
+                Assert.Equal(VnOk, NativeBoundary.vn_spotlight_kbd_process(
+                    en, fb, op, escSession,
+                    pHo, pOe, pOfb, pOes, pSd, pEd, pLst,
+                    ev.vkCode, ev.flags, ev.time, msg, &act));
+                return act;
+            }
+        }
+
+        static void ConfigureKbd(ref byte cEn, ref byte cFb, ref byte cOp, ref int cEsc, bool en, bool fb, bool op)
+        {
+            byte nextEn = en ? (byte)1 : (byte)0;
+            byte nextFb = fb ? (byte)1 : (byte)0;
+            byte nextOp = op ? (byte)1 : (byte)0;
+            if (cEn == nextEn && cFb == nextFb && cOp == nextOp) return;
+            if (cOp != nextOp || cEn != nextEn) cEsc++;
+            cEn = nextEn;
+            cFb = nextFb;
+            cOp = nextOp;
+        }
+
         var altSpace = new Win32Interop.KBDLLHOOKSTRUCT { vkCode = Win32Interop.VK_SPACE, flags = Win32Interop.LLKHF_ALTDOWN, time = 1000 };
         var escape = new Win32Interop.KBDLLHOOKSTRUCT { vkCode = 0x1B, flags = 0, time = 1100 };
 
-        // Disabled -> None
-        Assert.Equal(SpotlightKeyboardAction.None, kbd.Process(altSpace, Win32Interop.WM_SYSKEYDOWN));
+        // Disabled -> None (0)
+        Assert.Equal(0, StepKbd(kbdEnabled, kbdFallback, kbdOpen, kbdEscSession, ref hasObs, ref oe, ref ofb, ref oes, ref sd, ref ed, ref lst, altSpace, Win32Interop.WM_SYSKEYDOWN));
 
-        // Enabled + fallback -> Toggle on first Alt+Space down, Suppress on repeat <= 500ms, Suppress on keyup
-        kbd.Configure(enabled: true, fallback: true, open: false);
-        Assert.Equal(SpotlightKeyboardAction.Toggle, kbd.Process(altSpace, Win32Interop.WM_SYSKEYDOWN));
+        // Enabled + fallback -> Toggle (2) on first Alt+Space down, Suppress (1) on repeat <= 500ms, Suppress on keyup
+        ConfigureKbd(ref kbdEnabled, ref kbdFallback, ref kbdOpen, ref kbdEscSession, en: true, fb: true, op: false);
+        Assert.Equal(2, StepKbd(kbdEnabled, kbdFallback, kbdOpen, kbdEscSession, ref hasObs, ref oe, ref ofb, ref oes, ref sd, ref ed, ref lst, altSpace, Win32Interop.WM_SYSKEYDOWN));
         altSpace.time = 1200;
-        Assert.Equal(SpotlightKeyboardAction.Suppress, kbd.Process(altSpace, Win32Interop.WM_SYSKEYDOWN));
+        Assert.Equal(1, StepKbd(kbdEnabled, kbdFallback, kbdOpen, kbdEscSession, ref hasObs, ref oe, ref ofb, ref oes, ref sd, ref ed, ref lst, altSpace, Win32Interop.WM_SYSKEYDOWN));
         altSpace.time = 1701;
-        Assert.Equal(SpotlightKeyboardAction.Toggle, kbd.Process(altSpace, Win32Interop.WM_SYSKEYDOWN));
-        Assert.Equal(SpotlightKeyboardAction.Suppress, kbd.Process(altSpace, Win32Interop.WM_SYSKEYUP));
+        Assert.Equal(2, StepKbd(kbdEnabled, kbdFallback, kbdOpen, kbdEscSession, ref hasObs, ref oe, ref ofb, ref oes, ref sd, ref ed, ref lst, altSpace, Win32Interop.WM_SYSKEYDOWN));
+        Assert.Equal(1, StepKbd(kbdEnabled, kbdFallback, kbdOpen, kbdEscSession, ref hasObs, ref oe, ref ofb, ref oes, ref sd, ref ed, ref lst, altSpace, Win32Interop.WM_SYSKEYUP));
 
-        // Escape when open -> Escape on down, Suppress on repeat/up; re-configuring open=false resets escape session
-        kbd.Configure(enabled: true, fallback: true, open: true);
-        Assert.Equal(SpotlightKeyboardAction.Escape, kbd.Process(escape, Win32Interop.WM_KEYDOWN));
-        Assert.Equal(SpotlightKeyboardAction.Suppress, kbd.Process(escape, Win32Interop.WM_KEYDOWN));
-        Assert.Equal(SpotlightKeyboardAction.Suppress, kbd.Process(escape, Win32Interop.WM_KEYUP));
+        // Escape when open -> Escape (3) on down, Suppress (1) on repeat/up; re-configuring open=false resets escape session
+        ConfigureKbd(ref kbdEnabled, ref kbdFallback, ref kbdOpen, ref kbdEscSession, en: true, fb: true, op: true);
+        Assert.Equal(3, StepKbd(kbdEnabled, kbdFallback, kbdOpen, kbdEscSession, ref hasObs, ref oe, ref ofb, ref oes, ref sd, ref ed, ref lst, escape, Win32Interop.WM_KEYDOWN));
+        Assert.Equal(1, StepKbd(kbdEnabled, kbdFallback, kbdOpen, kbdEscSession, ref hasObs, ref oe, ref ofb, ref oes, ref sd, ref ed, ref lst, escape, Win32Interop.WM_KEYDOWN));
+        Assert.Equal(1, StepKbd(kbdEnabled, kbdFallback, kbdOpen, kbdEscSession, ref hasObs, ref oe, ref ofb, ref oes, ref sd, ref ed, ref lst, escape, Win32Interop.WM_KEYUP));
 
-        kbd.Configure(enabled: true, fallback: true, open: false);
-        Assert.Equal(SpotlightKeyboardAction.None, kbd.Process(escape, Win32Interop.WM_KEYDOWN));
+        ConfigureKbd(ref kbdEnabled, ref kbdFallback, ref kbdOpen, ref kbdEscSession, en: true, fb: true, op: false);
+        Assert.Equal(0, StepKbd(kbdEnabled, kbdFallback, kbdOpen, kbdEscSession, ref hasObs, ref oe, ref ofb, ref oes, ref sd, ref ed, ref lst, escape, Win32Interop.WM_KEYDOWN));
     }
 
     // =========================================================================
@@ -2009,5 +2045,432 @@ public sealed partial class M04_PlatformShellBaselineTests : IDisposable
                 window.Close();
             }
         });
+    }
+
+    [Fact]
+    public unsafe void DualBackendRouter_M04RepresentativeExports_MatchCppAndRust()
+    {
+        using var router = new NativeBackendRouter();
+
+        // 1. Compact pill arbitration
+        var cppPill = (delegate* unmanaged[Stdcall]<int, int*, int*, int*, long*, byte*, int*, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_compact_pill_try_acquire");
+        var rustPill = (delegate* unmanaged[Stdcall]<int, int*, int*, int*, long*, byte*, int*, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_compact_pill_try_acquire");
+        int sC = 1, tC = 10, nC = 11, pC = 0, tkC = 0;
+        int sR = 1, tR = 10, nR = 11, pR = 0, tkR = 0;
+        long revC = 5, revR = 5;
+        byte wonC = 0, wonR = 0;
+        NativeBackendRouter.CompareStatus("m04", "vn_compact_pill_try_acquire",
+            cppPill(4, &sC, &tC, &nC, &revC, &wonC, &pC, &tkC),
+            rustPill(4, &sR, &tR, &nR, &revR, &wonR, &pR, &tkR));
+        Assert.Equal((sC, tC, nC, revC, wonC, pC, tkC), (sR, tR, nR, revR, wonR, pR, tkR));
+
+        // 2. Nav tab hysteresis & neighbor offset
+        var cppHyst = (delegate* unmanaged[Stdcall]<int, double, double, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_nav_tabs_calculate_target_slot_hysteresis");
+        var rustHyst = (delegate* unmanaged[Stdcall]<int, double, double, int, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_nav_tabs_calculate_target_slot_hysteresis");
+        int slotC = 0, slotR = 0;
+        NativeBackendRouter.CompareStatus("m04", "vn_nav_tabs_calculate_target_slot_hysteresis",
+            cppHyst(1, 79.2, 44.0, 6, &slotC),
+            rustHyst(1, 79.2, 44.0, 6, &slotR));
+        Assert.Equal(slotC, slotR);
+
+        var cppNbr = (delegate* unmanaged[Stdcall]<int, int, int, double, double*, int>)
+            router.GetExportPointer(router.CppModule, "vn_nav_tabs_calculate_neighbor_offset");
+        var rustNbr = (delegate* unmanaged[Stdcall]<int, int, int, double, double*, int>)
+            router.GetExportPointer(router.RustModule, "vn_nav_tabs_calculate_neighbor_offset");
+        double offC = 0, offR = 0;
+        NativeBackendRouter.CompareStatus("m04", "vn_nav_tabs_calculate_neighbor_offset",
+            cppNbr(2, 0, 3, 44.0, &offC),
+            rustNbr(2, 0, 3, 44.0, &offR));
+        Assert.Equal(offC, offR, 12);
+
+        // 3. Hotkey parsing & reserved lookup
+        var cppHotkey = (delegate* unmanaged[Stdcall]<char*, int, uint*, int*, int*, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_hotkey_parse_modifiers");
+        var rustHotkey = (delegate* unmanaged[Stdcall]<char*, int, uint*, int*, int*, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_hotkey_parse_modifiers");
+        string hk = "Ctrl+Alt+V";
+        uint modsC = 0, modsR = 0;
+        int ksC = 0, klC = 0, ksR = 0, klR = 0;
+        byte hvC = 0, hvR = 0;
+        fixed (char* pHk = hk)
+        {
+            NativeBackendRouter.CompareStatus("m04", "vn_hotkey_parse_modifiers",
+                cppHotkey(pHk, hk.Length, &modsC, &ksC, &klC, &hvC),
+                rustHotkey(pHk, hk.Length, &modsR, &ksR, &klR, &hvR));
+        }
+        Assert.Equal((modsC, ksC, klC, hvC), (modsR, ksR, klR, hvR));
+
+        var cppReserved = (delegate* unmanaged[Stdcall]<uint, uint, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_hotkey_is_os_reserved");
+        var rustReserved = (delegate* unmanaged[Stdcall]<uint, uint, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_hotkey_is_os_reserved");
+        byte resC = 0, resR = 0;
+        NativeBackendRouter.CompareStatus("m04", "vn_hotkey_is_os_reserved",
+            cppReserved(8, 0x56, &resC),
+            rustReserved(8, 0x56, &resR));
+        Assert.Equal(resC, resR);
+        Assert.Equal(1, resR);
+
+        // 4. Priority, greeting, shell state, eviction & blocked classes
+        var cppPrio = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_process_priority_is_high");
+        var rustPrio = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_process_priority_is_high");
+        string prioText = "HIGH";
+        byte hpC = 0, hpR = 0;
+        fixed (char* pPrio = prioText)
+        {
+            NativeBackendRouter.CompareStatus("m04", "vn_process_priority_is_high",
+                cppPrio(pPrio, prioText.Length, &hpC),
+                rustPrio(pPrio, prioText.Length, &hpR));
+        }
+        Assert.Equal(hpC, hpR);
+        Assert.Equal(1, hpR);
+
+        var cppGreetVi = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_startup_greeting_uses_vietnamese");
+        var rustGreetVi = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_startup_greeting_uses_vietnamese");
+        string viLang = "  vI\t";
+        byte gC = 0, gR = 0;
+        fixed (char* pLang = viLang)
+        {
+            NativeBackendRouter.CompareStatus("m04", "vn_startup_greeting_uses_vietnamese",
+                cppGreetVi(pLang, viLang.Length, &gC),
+                rustGreetVi(pLang, viLang.Length, &gR));
+        }
+        Assert.Equal(gC, gR);
+        Assert.Equal(1, gR);
+
+        var cppEvict = (delegate* unmanaged[Stdcall]<int, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_file_icon_provider_compute_evict_count");
+        var rustEvict = (delegate* unmanaged[Stdcall]<int, int, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_file_icon_provider_compute_evict_count");
+        int evC = 0, evR = 0;
+        NativeBackendRouter.CompareStatus("m04", "vn_file_icon_provider_compute_evict_count",
+            cppEvict(64, 64, &evC),
+            rustEvict(64, 64, &evR));
+        Assert.Equal(evC, evR);
+
+        var cppBlocked = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_fullscreen_is_blocked_class_name");
+        var rustBlocked = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_fullscreen_is_blocked_class_name");
+        string clsName = "Progman";
+        byte blC = 0, blR = 0;
+        fixed (char* pCls = clsName)
+        {
+            NativeBackendRouter.CompareStatus("m04", "vn_fullscreen_is_blocked_class_name",
+                cppBlocked(pCls, clsName.Length, &blC),
+                rustBlocked(pCls, clsName.Length, &blR));
+        }
+        Assert.Equal(blC, blR);
+        Assert.Equal(1, blR);
+
+        // 5. Verify all M04 ABI 2.2 exports exist on router.RustModule
+        string[] abi22Exports =
+        [
+            "vn_shell_events_create",
+            "vn_shell_events_poll",
+            "vn_shell_events_destroy",
+            "vn_input_hook_create_keyboard",
+            "vn_input_hook_set_spotlight_config",
+            "vn_input_hook_create_raw_mouse",
+            "vn_input_hook_create_foreground",
+            "vn_input_hook_destroy",
+            "vn_registry_watch_create_utf8",
+            "vn_registry_watch_consume",
+            "vn_registry_watch_destroy",
+            "vn_single_instance_acquire",
+            "vn_single_instance_wait",
+            "vn_single_instance_destroy",
+            "vn_shell_coordinator_create",
+            "vn_shell_coordinator_destroy",
+            "vn_shell_coordinator_dispatch",
+            "vn_shell_coordinator_snapshot",
+            "vn_shell_compact_pill_command",
+            "vn_shell_hover_configure",
+            "vn_shell_step_hover",
+            "vn_shell_step_idle_hide",
+            "vn_shell_eval_fullscreen",
+            "vn_shell_calc_centered_bounds_v2",
+            "vn_shell_calc_scaled_pixels_v2",
+            "vn_notch_position_from_anchor_v2",
+            "vn_shell_compute_expanded_width_v2",
+            "vn_shell_is_effectively_visible_v2",
+            "vn_shell_zorder_should_throttle_topmost_v2",
+            "vn_shell_zorder_compute_burst_delays_v2",
+            "vn_shell_zorder_should_process_foreground_v2",
+            "vn_win32_is_window_directly_above_desktop_v2",
+            "vn_monitor_from_window_v2",
+            "vn_shell_fullscreen_is_blocked_window",
+            "vn_shell_fullscreen_is_blocked_class_utf8",
+            "vn_file_icon_can_probe_local_path_v2",
+            "vn_file_icon_compute_evict_count_v2",
+            "vn_input_hook_set_raw_mouse_excluded_hwnd",
+            "vn_shell_calc_screen_geometry_v2",
+            "vn_shell_notch_compute_geometry_v2",
+            "vn_notch_position_resolve",
+            "vn_shell_calc_rounded_region_v2",
+            "vn_shell_translation_clamp_placement_v2",
+            "vn_shell_translation_compute_popup_limits_v2",
+            "vn_shell_translation_compute_viewport_height_v2",
+            "vn_shell_translation_compute_drag_position_v2",
+            "vn_shell_nav_tabs_target_slot_hysteresis_v2",
+            "vn_shell_nav_tabs_neighbor_offset_v2",
+            "vn_shell_nav_tabs_parse_unique_tokens_v2",
+            "vn_shell_gesture_evaluate_move_v2",
+            "vn_shell_gesture_evaluate_end_v2",
+            "vn_shell_appnotify_step_drag_v2",
+            "vn_shell_appnotify_eval_release_v2",
+            "vn_shell_step_volume_wheel_v2",
+            "vn_shell_is_top_edge_reveal_v2",
+            "vn_hotkey_parse_modifiers_utf8",
+            "vn_hotkey_is_os_reserved",
+            "vn_monitor_get_scale",
+            "vn_monitor_get_device_id_utf8",
+            "vn_shell_fullscreen_should_hide_v2",
+            "vn_shell_fullscreen_detect_type_v2",
+            "vn_desktop_edge_probe_notch_obscured",
+            "vn_win32_get_desktop_layer_insert_after",
+            "vn_win32_invalidate_desktop_host_cache",
+            "vn_process_snapshot",
+            "vn_process_resolver_get_name_and_exec_utf8",
+            "vn_process_priority_is_high_utf8",
+            "vn_startup_is_enabled",
+            "vn_startup_set_enabled_utf8",
+            "vn_startup_greeting_policy_utf8",
+            "vn_file_icon_classify_extension_utf8",
+            "vn_file_icon_parse_msc_icon_xml_utf8",
+            "vn_shell_get_icon_or_thumbnail_utf8",
+            "vn_win32_send_unicode_text_utf8"
+        ];
+        foreach (string export in abi22Exports)
+        {
+            Assert.NotEqual(0, router.GetExportPointer(router.RustModule, export));
+        }
+    }
+
+    [Fact]
+    public unsafe void M04SafeHandles_RepeatedCreateDestroy1000CyclesAndErrorPaths_DoNotLeak()
+    {
+        // Exact layout checks matching rust/crates/vnotch-ffi/src/exports/m04/pods.rs
+        Assert.Equal(528, sizeof(Win32Interop.VnProcessEntry));
+        Assert.Equal(32, sizeof(PlatformShellNative.VnTransitionSnapshotPod));
+        Assert.Equal(32, sizeof(PlatformShellNative.VnTransitionPlanPod));
+        Assert.Equal(16, sizeof(PlatformShellNative.VnShellIconHeader));
+        Assert.Equal(20, sizeof(PlatformShellNative.VnRoundedWindowRegionV2));
+        Assert.Equal(8, sizeof(PlatformShellNative.VnNavTabTokenSliceV2));
+        Assert.Equal(64, sizeof(PlatformShellNative.VnNotchGeometryV2));
+        Assert.Equal(40, sizeof(PlatformShellNative.VnAppNotifyDragStateV2));
+        Assert.Equal(32, sizeof(PlatformShellNative.VnVolumeWheelStateV2));
+        Assert.Equal(8, sizeof(PlatformShellNative.VnFileIconExtensionFlagsV2));
+        Assert.Equal(32, sizeof(PlatformShellNative.VnRegistryWatchCreateRequest));
+        Assert.Equal(16, sizeof(PlatformShellNative.VnSingleInstanceAcquireReq));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnShellDispatchRequest));
+        Assert.Equal(16, sizeof(PlatformShellNative.VnCompactPillRequest));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnCompactPillOut));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnHoverStepRequest));
+        Assert.Equal(8, sizeof(PlatformShellNative.VnHoverStepOut));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnIdleHideStepRequest));
+        Assert.Equal(8, sizeof(PlatformShellNative.VnIdleHideStepOut));
+        Assert.Equal(32, sizeof(PlatformShellNative.VnFullscreenEvalRequest));
+        Assert.Equal(4, sizeof(PlatformShellNative.VnFullscreenEvalOut));
+        Assert.Equal(48, sizeof(PlatformShellNative.VnScreenPosRequest));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnScreenPosOut));
+        Assert.Equal(48, sizeof(PlatformShellNative.VnNotchGeometryRequest));
+        Assert.Equal(40, sizeof(PlatformShellNative.VnNotchPositionRequest));
+        Assert.Equal(40, sizeof(PlatformShellNative.VnRoundedRegionRequest));
+        Assert.Equal(72, sizeof(PlatformShellNative.VnTranslationClampRequest));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnViewportHeightRequest));
+        Assert.Equal(48, sizeof(PlatformShellNative.VnDragPositionRequest));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnNavSlotHysteresisRequest));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnNavNeighborOffsetRequest));
+        Assert.Equal(16, sizeof(PlatformShellNative.VnNavTokenSliceBuffer));
+        Assert.Equal(40, sizeof(PlatformShellNative.VnGestureMoveRequest));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnGestureMoveOut));
+        Assert.Equal(40, sizeof(PlatformShellNative.VnGestureEndRequest));
+        Assert.Equal(40, sizeof(PlatformShellNative.VnDragStepRequest));
+        Assert.Equal(32, sizeof(PlatformShellNative.VnDragStepOut));
+        Assert.Equal(48, sizeof(PlatformShellNative.VnDragReleaseRequest));
+        Assert.Equal(8, sizeof(PlatformShellNative.VnDragReleaseOut));
+        Assert.Equal(16, sizeof(PlatformShellNative.VnVolumeWheelStepRequest));
+        Assert.Equal(8, sizeof(PlatformShellNative.VnVolumeWheelStepOut));
+        Assert.Equal(56, sizeof(PlatformShellNative.VnTopEdgeZoneRequest));
+        Assert.Equal(16, sizeof(PlatformShellNative.VnHotkeyParseOut));
+        Assert.Equal(32, sizeof(PlatformShellNative.VnProcessInfoOut));
+        Assert.Equal(16, sizeof(PlatformShellNative.VnMscIconParseOut));
+        Assert.Equal(24, sizeof(PlatformShellNative.VnShellIconRequest));
+        Assert.Equal(32, sizeof(PlatformShellNative.VnCenteredBoundsRequest));
+        Assert.Equal(32, Marshal.SizeOf<PlatformShellNative.VnCenteredBoundsRequest>());
+        Assert.Equal(12, sizeof(PlatformShellNative.VnCenteredBoundsOut));
+        Assert.Equal(12, Marshal.SizeOf<PlatformShellNative.VnCenteredBoundsOut>());
+        Assert.Equal(32, sizeof(PlatformShellNative.VnZOrderThrottleRequest));
+        Assert.Equal(32, Marshal.SizeOf<PlatformShellNative.VnZOrderThrottleRequest>());
+        Assert.Equal(40, sizeof(PlatformShellNative.VnHoverConfigureRequest));
+        Assert.Equal(40, Marshal.SizeOf<PlatformShellNative.VnHoverConfigureRequest>());
+
+        string mutexName = $"Local\\vnotch-m04-leak-{Guid.NewGuid():N}";
+        for (int i = 0; i < 1000; i++)
+        {
+            using var events = ShellEventsSafeHandle.Create(IntPtr.Zero);
+            Assert.False(events.IsInvalid);
+            Assert.Empty(events.PollEvents());
+
+            using var coord = ShellCoordinatorSafeHandle.Create((long)events.DangerousGetHandle());
+            Assert.False(coord.IsInvalid);
+            var pill = coord.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
+            {
+                Op = 0,
+                SlotOrToken = 2
+            });
+            Assert.Equal((byte)1, pill.Ok);
+            _ = coord.GetSnapshot();
+            coord.ConfigureHover(new PlatformShellNative.VnHoverConfigureRequest
+            {
+                NotchLeft = 100,
+                NotchTop = 0,
+                NotchWidth = 220,
+                NotchHeight = 32,
+                HoverZoneMargin = 50,
+                Flags = 5u
+            });
+            _ = coord.StepHover(new PlatformShellNative.VnHoverStepRequest { Px = 10, Py = 10, NowMs = i });
+            _ = coord.StepIdleHide(new PlatformShellNative.VnIdleHideStepRequest { DelayMs = 1000, NowMs = i, Flags = 5 });
+            _ = coord.EvaluateFullscreen(new PlatformShellNative.VnFullscreenEvalRequest { NowMs = i, Flags = 1 });
+
+            var (mutex, isOwner) = SingleInstanceSafeHandle.Acquire(mutexName, 0);
+            using (mutex)
+            {
+                Assert.False(mutex.IsInvalid);
+                Assert.True(isOwner);
+                Assert.True(mutex.Wait(0));
+            }
+
+            using var reg = RegistryWatchSafeHandle.Create(0, "Environment", (long)events.DangerousGetHandle(), (ulong)i);
+            Assert.False(reg.IsInvalid);
+            Assert.True(reg.ConsumeChanged());
+            Assert.False(reg.ConsumeChanged());
+        }
+
+        // Raw destroy error-path checks
+        Assert.Equal(VnOk, ShellEventsSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnOk, ShellEventsSafeHandle.DestroyRaw(-1));
+        Assert.Equal(VnOk, ShellCoordinatorSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnOk, ShellCoordinatorSafeHandle.DestroyRaw(-1));
+        Assert.Equal(VnOk, InputHookSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnOk, InputHookSafeHandle.DestroyRaw(-1));
+        Assert.Equal(VnOk, RegistryWatchSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnOk, RegistryWatchSafeHandle.DestroyRaw(-1));
+        Assert.Equal(VnOk, SingleInstanceSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnOk, SingleInstanceSafeHandle.DestroyRaw(-1));
+
+        // ObjectDisposedException checks after explicit disposal
+        using (var events = ShellEventsSafeHandle.Create(IntPtr.Zero))
+        {
+            events.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => events.PollEvents());
+        }
+
+        using (var coord = ShellCoordinatorSafeHandle.Create())
+        {
+            coord.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => coord.GetSnapshot());
+            Assert.Throws<ObjectDisposedException>(() => coord.ExecuteCompactPillCommand(default));
+            Assert.Throws<ObjectDisposedException>(() => coord.ConfigureHover(default));
+            Assert.Throws<ObjectDisposedException>(() => coord.StepHover(default));
+            Assert.Throws<ObjectDisposedException>(() => coord.StepIdleHide(default));
+            Assert.Throws<ObjectDisposedException>(() => coord.EvaluateFullscreen(default));
+        }
+
+        using (var reg = RegistryWatchSafeHandle.Create(0, "Environment"))
+        {
+            reg.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => reg.ConsumeChanged());
+        }
+
+        var (singleHandle, _) = SingleInstanceSafeHandle.Acquire(mutexName, 0);
+        using (singleHandle)
+        {
+            singleHandle.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => singleHandle.Wait(0));
+        }
+
+        // ABI 2.2 null/invalid-arg error paths
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_calc_screen_geometry_v2(null, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_notch_compute_geometry_v2(null, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_notch_position_resolve(null, out _, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_calc_rounded_region_v2(null, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_translation_clamp_placement_v2(null, out _, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_translation_compute_popup_limits_v2(100, 0, out _, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_translation_compute_viewport_height_v2(null, out _, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_translation_compute_drag_position_v2(null, out _, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_nav_tabs_target_slot_hysteresis_v2(null, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_nav_tabs_neighbor_offset_v2(null, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_nav_tabs_parse_unique_tokens_v2(null, 0, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_gesture_evaluate_move_v2(null, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_gesture_evaluate_end_v2(null, out _, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_appnotify_step_drag_v2(null, null, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_appnotify_eval_release_v2(null, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_step_volume_wheel_v2(null, null, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_is_top_edge_reveal_v2(null, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_hotkey_parse_modifiers_utf8(null, 0, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_monitor_get_device_id_utf8(null, 0, out _));
+        Assert.Equal(VnOk, PlatformShellNative.vn_win32_get_desktop_layer_insert_after(0, out long desktopAnchor));
+        Assert.NotEqual(0, desktopAnchor);
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_process_resolver_get_name_and_exec_utf8(0, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_process_priority_is_high_utf8(null, 0, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_startup_set_enabled_utf8(2, null, 0, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_startup_greeting_policy_utf8(null, 0, out _, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_file_icon_classify_extension_utf8(null, 0, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_file_icon_parse_msc_icon_xml_utf8(null, 0, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_get_icon_or_thumbnail_utf8(null, null, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_win32_send_unicode_text_utf8(null, 0, out _, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_calc_centered_bounds_v2(null, null));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_calc_scaled_pixels_v2(double.NaN, 1.0, out _));
+        Assert.Equal(VnOk, PlatformShellNative.vn_shell_calc_scaled_pixels_v2(100.0, 1.5, out int scaledPx));
+        Assert.Equal(150, scaledPx);
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_notch_position_from_anchor_v2(double.NaN, 0, 1920, out _));
+        Assert.Equal(VnOk, PlatformShellNative.vn_notch_position_from_anchor_v2(960.0, 0, 1920, out double anchorRatio));
+        Assert.Equal(0.5, anchorRatio, 6);
+        Assert.Equal(VnOk, PlatformShellNative.vn_shell_compute_expanded_width_v2(1u, out double expandedWidth));
+        Assert.Equal(328.0, expandedWidth);
+        Assert.Equal(VnOk, PlatformShellNative.vn_shell_is_effectively_visible_v2(1u, out byte visibleOk));
+        Assert.Equal(1, visibleOk);
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_zorder_should_throttle_topmost_v2(null, out _));
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_zorder_compute_burst_delays_v2(-1, 0, out _, out _));
+        Assert.Equal(VnOk, PlatformShellNative.vn_shell_zorder_should_process_foreground_v2(0, 0, 0, out byte shouldProcess));
+        Assert.Equal(0, shouldProcess);
+        Assert.Equal(VnOk, PlatformShellNative.vn_win32_is_window_directly_above_desktop_v2(0, out byte aboveDesktop, out _));
+        Assert.Equal(0, aboveDesktop);
+        Assert.Equal(VnOk, PlatformShellNative.vn_monitor_from_window_v2(0, out nint monZero));
+        Assert.Equal(0, monZero);
+        Assert.Equal(VnOk, PlatformShellNative.vn_shell_fullscreen_is_blocked_window(0, out byte blockedZero));
+        Assert.Equal(0, blockedZero);
+        byte emptyClassByte = 0;
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_fullscreen_is_blocked_class_utf8(null, 0, out _));
+        Assert.Equal(VnOk, PlatformShellNative.vn_shell_fullscreen_is_blocked_class_utf8(&emptyClassByte, 0, out byte blockedEmpty));
+        Assert.Equal(0, blockedEmpty);
+        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_file_icon_can_probe_local_path_v2(null, 0, out _));
+        byte emptyPathByte = 0;
+        Assert.Equal(VnOk, PlatformShellNative.vn_file_icon_can_probe_local_path_v2(&emptyPathByte, 0, out byte probeEmpty));
+        Assert.Equal(0, probeEmpty);
+        Assert.Equal(VnOk, PlatformShellNative.vn_file_icon_compute_evict_count_v2(63, 64, out int evictZero));
+        Assert.Equal(0, evictZero);
+        Assert.Equal(VnErrInvalidArg, InputHookSafeHandle.SetRawMouseExcludedHwndRaw(0, 0));
+        Assert.Equal(VnErrInvalidArg, ShellCoordinatorSafeHandle.ConfigureHoverRaw(0, default));
+    }
+
+    [Fact]
+    public void NavTabOrdering_ParseUniqueNavTabTokens_MoreThan64UniqueTokens_UsesArrayPoolRetry()
+    {
+        var expected = Enumerable.Range(0, 75).Select(i => $"tab{i:D2}").ToArray();
+        string raw = string.Join(",", expected);
+        IReadOnlyList<string> parsed = PlatformShellNative.ParseUniqueNavTabTokens(raw);
+        Assert.Equal(expected, parsed);
     }
 }

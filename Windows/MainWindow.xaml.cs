@@ -791,6 +791,7 @@ public partial class MainWindow : Window
             _transitionCoordinator.CanInitiateTransition = null;
         // Only the optional coordinator constructed by this window is view-owned.
         if (_ownsTransitionCoordinator) _transitionCoordinator.Dispose();
+        _compactPillArbiter.Dispose();
     }
 
     private void OnCoordinatorStateChanged(object? sender, VNotch.Models.NotchTransitionSnapshot snapshot)

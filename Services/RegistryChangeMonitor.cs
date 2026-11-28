@@ -1,51 +1,235 @@
-using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
-// The native thread-pool wait rearms registry notifications before waking the worker.
-internal sealed partial class RegistryChangeMonitor : IDisposable
+internal sealed class RegistryChangeMonitor : IDisposable
 {
+    private const long RetryCooldownMs = 30_000;
+    private const int EventPollIntervalMs = 15;
+
     private readonly RegistryKey _hive;
     private readonly string _path;
     private readonly Func<long>? _tickCount;
     private readonly Action? _onChanged;
-    private readonly AutoResetEvent _changed = new(false);
-    private readonly RegisteredWaitHandle? _wait;
     private readonly object _sync = new();
+    private readonly ManualResetEventSlim? _stopEvent;
+    private readonly Thread? _pollThread;
+
     [ThreadStatic]
     private static RegistryChangeMonitor? s_currentCallbackMonitor;
+
+    private ShellEventsSafeHandle? _events;
+    private RegistryWatchSafeHandle? _handle;
     private bool _disposed;
     private int _inFlightCallbacks;
     private long _nextRetry;
-    private WatchHandle? _handle;
-    private sealed class WatchHandle() : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid(true)
-    {
-        protected override bool ReleaseHandle() => vn_registry_watch_close(handle.ToInt64()) == 0;
-    }
 
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_registry_watch_create(Microsoft.Win32.SafeHandles.SafeRegistryHandle hive, string path, int length,
-        Microsoft.Win32.SafeHandles.SafeWaitHandle signal, out WatchHandle handle);
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_registry_watch_consume(WatchHandle handle, out byte changed);
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_registry_watch_close(long handle);
-
-    internal RegistryChangeMonitor(RegistryKey hive, string path, Func<long>? tickCount = null, Action? onChanged = null)
+    internal RegistryChangeMonitor(
+        RegistryKey hive,
+        string path,
+        Func<long>? tickCount = null,
+        Action? onChanged = null)
     {
-        _hive = hive; _path = path; _tickCount = tickCount; _onChanged = onChanged;
+        _hive = hive;
+        _path = path;
+        _tickCount = tickCount;
+        _onChanged = onChanged;
         if (onChanged != null)
-            _wait = ThreadPool.RegisterWaitForSingleObject(_changed, static (state, _) => ((RegistryChangeMonitor)state!).OnWaitSignaled(),
-                this, Timeout.Infinite, false);
+        {
+            _events = ShellEventsSafeHandle.Create(IntPtr.Zero);
+            _stopEvent = new ManualResetEventSlim(false);
+            _pollThread = new Thread(PollEventsLoop)
+            {
+                IsBackground = true,
+                Name = "VNotch registry watch poll"
+            };
+            _pollThread.Start();
+        }
     }
 
-    private void OnWaitSignaled()
+    internal bool ConsumeChange()
+    {
+        lock (_sync)
+        {
+            return !_disposed && ConsumeChangeLocked();
+        }
+    }
+
+    public void Dispose()
+    {
+        RegistryWatchSafeHandle? handle;
+        ShellEventsSafeHandle? events = null;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            handle = _handle;
+            _handle = null;
+            if (_pollThread == null)
+            {
+                events = _events;
+                _events = null;
+            }
+        }
+
+        _stopEvent?.Set();
+        handle?.Dispose();
+
+        if (_pollThread != null && s_currentCallbackMonitor != this)
+        {
+            _pollThread.Join();
+        }
+
+        if (s_currentCallbackMonitor != this)
+        {
+            lock (_sync)
+            {
+                while (_inFlightCallbacks > 0)
+                {
+                    Monitor.Wait(_sync);
+                }
+            }
+        }
+
+        if (_pollThread == null)
+        {
+            events?.Dispose();
+            _stopEvent?.Dispose();
+        }
+    }
+
+    private bool ConsumeChangeLocked()
+    {
+        long now = _tickCount?.Invoke() ?? Environment.TickCount64;
+        if (_handle == null && now < _nextRetry)
+        {
+            return false;
+        }
+
+        if (_handle == null && !TryCreateWatchLocked())
+        {
+            _nextRetry = now + RetryCooldownMs;
+            return true;
+        }
+
+        try
+        {
+            if (_handle is { IsInvalid: false, IsClosed: false })
+            {
+                return _handle.ConsumeChanged();
+            }
+        }
+        catch (Exception)
+        {
+            // Fall through to cooldown backoff below.
+        }
+
+        _handle?.Dispose();
+        _handle = null;
+        _nextRetry = now + RetryCooldownMs;
+        return true;
+    }
+
+    private bool TryCreateWatchLocked()
+    {
+        if (!TryMapHiveId(_hive, out uint hiveId))
+        {
+            return false;
+        }
+
+        long session = _events is { IsInvalid: false, IsClosed: false }
+            ? (long)_events.DangerousGetHandle()
+            : 0;
+        try
+        {
+            _handle = RegistryWatchSafeHandle.Create(hiveId, _path, session, watchTag: 1);
+            return true;
+        }
+        catch (Exception)
+        {
+            _handle = null;
+            return false;
+        }
+    }
+
+    private void PollEventsLoop()
+    {
+        try
+        {
+            while (_stopEvent != null && !_stopEvent.IsSet)
+            {
+                if (TryReadRegistryChangeEvent())
+                {
+                    InvokeChangeCallback();
+                }
+
+                if (_stopEvent.Wait(EventPollIntervalMs))
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            ShellEventsSafeHandle? events;
+            lock (_sync)
+            {
+                events = _events;
+                _events = null;
+            }
+
+            events?.Dispose();
+            _stopEvent?.Dispose();
+        }
+    }
+
+    private bool TryReadRegistryChangeEvent()
+    {
+        ShellEventsSafeHandle? events;
+        lock (_sync)
+        {
+            if (_disposed || _events is null or { IsInvalid: true } or { IsClosed: true })
+            {
+                return false;
+            }
+
+            events = _events;
+        }
+
+        try
+        {
+            var items = events.PollEvents();
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (string.Equals(items[i].Kind, "registryChanged", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
+        return false;
+    }
+
+    private void InvokeChangeCallback()
     {
         Action? callback;
         lock (_sync)
         {
-            if (_disposed || _onChanged == null) return;
+            if (_disposed || _onChanged == null)
+            {
+                return;
+            }
+
             callback = _onChanged;
             _inFlightCallbacks++;
         }
@@ -62,54 +246,40 @@ internal sealed partial class RegistryChangeMonitor : IDisposable
             lock (_sync)
             {
                 if (--_inFlightCallbacks == 0 && _disposed)
+                {
                     Monitor.PulseAll(_sync);
+                }
             }
         }
     }
 
-    internal bool ConsumeChange()
+    private static bool TryMapHiveId(RegistryKey hive, out uint hiveId)
     {
-        lock (_sync) return !_disposed && ConsumeChangeLocked();
-    }
+        if (ReferenceEquals(hive, Registry.CurrentUser))
+        {
+            hiveId = 0;
+            return true;
+        }
 
-    private bool ConsumeChangeLocked()
-    {
-        long now = _tickCount?.Invoke() ?? Environment.TickCount64;
-        if (_handle == null && now < _nextRetry) return false;
-        if (_handle == null)
-            vn_registry_watch_create(_hive.Handle, _path, _path.Length, _changed.SafeWaitHandle, out _handle);
-        if (!_handle.IsInvalid && vn_registry_watch_consume(_handle, out byte changed) == 0) return changed != 0;
-        _handle.Dispose();
-        _handle = null;
-        _nextRetry = now + 30_000;
-        return true;
-    }
+        if (ReferenceEquals(hive, Registry.LocalMachine))
+        {
+            hiveId = 1;
+            return true;
+        }
 
-    public void Dispose()
-    {
-        WatchHandle? handle;
-        lock (_sync)
+        if (ReferenceEquals(hive, Registry.ClassesRoot))
         {
-            if (_disposed) return;
-            _disposed = true;
-            handle = _handle;
-            _handle = null;
+            hiveId = 2;
+            return true;
         }
-        handle?.Dispose();
-        if (_wait != null)
+
+        if (ReferenceEquals(hive, Registry.Users))
         {
-            using var unregistered = new ManualResetEvent(false);
-            if (_wait.Unregister(unregistered))
-                unregistered.WaitOne();
+            hiveId = 3;
+            return true;
         }
-        if (s_currentCallbackMonitor != this)
-        {
-            lock (_sync)
-            {
-                while (_inFlightCallbacks > 0)
-                    Monitor.Wait(_sync);
-            }
-        }
-        _changed.Dispose();
+
+        hiveId = 0;
+        return false;
     }
 }

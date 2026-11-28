@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
@@ -8,6 +9,7 @@ namespace VNotch.Services;
 internal static unsafe partial class Win32Interop
 {
     private const int ChildWindowCapacity = 1024;
+    private const int UnicodeTextStackThreshold = 512;
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_gui_thread_focus")]
     private static partial int NativeGetGuiThreadFocus(uint threadId, out long focus);
@@ -20,9 +22,6 @@ internal static unsafe partial class Win32Interop
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_enum_child_windows")]
     private static partial int NativeEnumChildWindows(long parent, long* buffer, int capacity, out int written);
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_send_unicode_text")]
-    private static partial int NativeSendUnicodeText(char* text, int length, out int sent, out int expected);
 
     /// <summary>Focused control of the foreground GUI thread that owns <paramref name="window"/>, or zero.</summary>
     public static IntPtr GetFocusedControl(IntPtr window)
@@ -103,8 +102,30 @@ internal static unsafe partial class Win32Interop
     /// <summary>Types the text as Unicode keystrokes; true when every key event was accepted.</summary>
     public static bool SendUnicodeText(string text)
     {
-        if (string.IsNullOrEmpty(text)) return false;
-        fixed (char* chars = text)
-            return NativeSendUnicodeText(chars, text.Length, out _, out _) == 0;
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        byte[]? rented = null;
+        try
+        {
+            ReadOnlySpan<byte> utf8 = PlatformShellNative.EncodeUtf8(
+                text,
+                stackalloc byte[UnicodeTextStackThreshold],
+                out rented);
+            fixed (byte* pUtf8 = utf8)
+            {
+                return PlatformShellNative.vn_win32_send_unicode_text_utf8(
+                    pUtf8,
+                    (uint)utf8.Length,
+                    out _,
+                    out _) == (int)NativeStatus.Ok;
+            }
+        }
+        finally
+        {
+            PlatformShellNative.ReturnBuffer(rented);
+        }
     }
 }

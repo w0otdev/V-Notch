@@ -11,7 +11,7 @@ namespace VNotch.Services;
 /// </summary>
 public sealed partial class UiScheduledTimer : VNotch.Contracts.IModuleTimer
 {
-    private const string NativeDll = "VNotch.Native.dll";
+    private const string NativeDll = Interop.NativeAbi.RustLibraryName;
 
     [LibraryImport(NativeDll, EntryPoint = "vn_ui_scheduled_timer_compute_due_timestamp")]
     private static partial int NativeComputeDueTimestamp(

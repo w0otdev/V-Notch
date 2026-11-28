@@ -32,8 +32,9 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageTime, GetMessageW, GetWindowRect, HHOOK,
-    HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_INPUT, WM_QUIT,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WINEVENT_OUTOFCONTEXT, WM_INPUT, WM_QUIT,
 };
 
 use crate::events::{EventQueue, ShellEvent};
@@ -378,28 +379,70 @@ struct KeyboardWorkerLaunch {
     escape_session: i32,
 }
 
-fn wait_worker_startup(
-    rx: &Receiver<Result<u32, VnCoreError>>,
-    stop: &AtomicBool,
-    done_rx: &Receiver<()>,
+struct StartupWait<'a> {
+    stop: &'a AtomicBool,
+    stop_event: Option<&'a OwnedWinHandle>,
+    done_rx: &'a Receiver<()>,
+}
+
+impl<'a> StartupWait<'a> {
+    fn new(stop: &'a AtomicBool, done_rx: &'a Receiver<()>) -> Self {
+        Self {
+            stop,
+            stop_event: None,
+            done_rx,
+        }
+    }
+
+    fn with_stop_event(
+        stop: &'a AtomicBool,
+        stop_event: &'a OwnedWinHandle,
+        done_rx: &'a Receiver<()>,
+    ) -> Self {
+        Self {
+            stop,
+            stop_event: Some(stop_event),
+            done_rx,
+        }
+    }
+}
+
+fn wait_worker_startup<T>(
+    rx: &Receiver<Result<T, VnCoreError>>,
+    wait: &StartupWait<'_>,
     join: JoinHandle<()>,
-) -> Result<(u32, WorkerJoinSlot), VnCoreError> {
+) -> Result<(T, WorkerJoinSlot), VnCoreError> {
     match rx.recv_timeout(WORKER_WAIT_TIMEOUT) {
-        Ok(Ok(tid)) => Ok((tid, Mutex::new(Some(join)))),
+        Ok(Ok(val)) => Ok((val, Mutex::new(Some(join)))),
         Ok(Err(err)) => {
-            stop.store(true, Ordering::Release);
+            wait.stop.store(true, Ordering::Release);
+            if let Some(ev) = wait.stop_event {
+                ev.signal();
+            }
             let mutex = Mutex::new(Some(join));
-            join_with_timeout(done_rx, &mutex);
+            join_with_timeout(wait.done_rx, &mutex);
             Err(err)
         }
         Err(_) => {
-            stop.store(true, Ordering::Release);
+            wait.stop.store(true, Ordering::Release);
+            if let Some(ev) = wait.stop_event {
+                ev.signal();
+            }
             let mutex = Mutex::new(Some(join));
-            join_with_timeout(done_rx, &mutex);
+            join_with_timeout(wait.done_rx, &mutex);
             Err(VnCoreError::Failure(
                 "hook thread timed out during startup".to_owned(),
             ))
         }
+    }
+}
+
+fn ensure_thread_message_queue() {
+    let mut msg = MSG::default();
+    // SAFETY: `PeekMessageW(..., PM_NOREMOVE)` forces Win32 thread message queue creation before
+    // returning `GetCurrentThreadId()` so `PostThreadMessageW(WM_QUIT)` cannot race startup.
+    unsafe {
+        let _ = PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
     }
 }
 
@@ -432,6 +475,7 @@ fn keyboard_worker_body(
             hhook,
         });
     });
+    ensure_thread_message_queue();
     // SAFETY: `GetCurrentThreadId` returns the calling OS thread ID.
     let _ = tx.send(Ok(unsafe { GetCurrentThreadId() }));
     run_message_pump(stop);
@@ -470,7 +514,7 @@ pub fn install_keyboard_hook(
             keyboard_worker_body(launch, &stop_worker, &tx);
         })
         .map_err(|_| VnCoreError::Failure("failed to spawn keyboard hook thread".to_owned()))?;
-    let (thread_id, join) = wait_worker_startup(&rx, &stop, &done_rx, raw_join)?;
+    let (thread_id, join) = wait_worker_startup(&rx, &StartupWait::new(&stop, &done_rx), raw_join)?;
     INPUT_HOOKS.insert(InputHookHandle {
         stop,
         thread_id,
@@ -582,6 +626,7 @@ fn raw_mouse_worker_body(
             excluded_hwnd,
         });
     });
+    ensure_thread_message_queue();
     // SAFETY: `GetCurrentThreadId` returns the calling OS thread ID.
     let _ = tx.send(Ok(unsafe { GetCurrentThreadId() }));
     run_message_pump(stop);
@@ -613,7 +658,7 @@ pub fn install_raw_mouse_hook(
             raw_mouse_worker_body(queue, excluded_worker, &stop_worker, &tx);
         })
         .map_err(|_| VnCoreError::Failure("failed to spawn raw mouse hook thread".to_owned()))?;
-    let (thread_id, join) = wait_worker_startup(&rx, &stop, &done_rx, raw_join)?;
+    let (thread_id, join) = wait_worker_startup(&rx, &StartupWait::new(&stop, &done_rx), raw_join)?;
     INPUT_HOOKS.insert(InputHookHandle {
         stop,
         thread_id,
@@ -660,6 +705,7 @@ fn foreground_worker_body(
             policy: launch.policy,
         });
     });
+    ensure_thread_message_queue();
     // SAFETY: `GetCurrentThreadId` returns the calling OS thread ID.
     let _ = tx.send(Ok(unsafe { GetCurrentThreadId() }));
     run_message_pump(stop);
@@ -695,7 +741,7 @@ pub fn install_foreground_hook(
             foreground_worker_body(launch, &stop_worker, &tx);
         })
         .map_err(|_| VnCoreError::Failure("failed to spawn foreground hook thread".to_owned()))?;
-    let (thread_id, join) = wait_worker_startup(&rx, &stop, &done_rx, raw_join)?;
+    let (thread_id, join) = wait_worker_startup(&rx, &StartupWait::new(&stop, &done_rx), raw_join)?;
     INPUT_HOOKS.insert(InputHookHandle {
         stop,
         thread_id,
@@ -778,9 +824,25 @@ pub struct RegistryWatchParams {
     pub watch_tag: u64,
 }
 
-fn registry_watch_worker(params: &RegistryWorkerParams) {
+fn emit_registry_change(params: &RegistryWorkerParams) {
+    params.changed.store(true, Ordering::Release);
+    if let Some(ref sig) = params.caller_signal {
+        sig.signal();
+    }
+    if let Some(ref q) = params.queue {
+        let _ = q.push(ShellEvent::RegistryChanged {
+            watch_tag: params.watch_tag,
+        });
+    }
+}
+
+fn registry_watch_worker(
+    params: &RegistryWorkerParams,
+    ready_tx: &Sender<Result<(), VnCoreError>>,
+) {
     let filter = REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME;
     let handles = [params.notify_event.raw(), params.stop_event.raw()];
+    let mut signaled_ready = false;
     while !params.stop.load(Ordering::Acquire) {
         // SAFETY: `hkey` and `notify_event` remain valid for the duration of the async watch.
         let status = unsafe {
@@ -793,22 +855,23 @@ fn registry_watch_worker(params: &RegistryWorkerParams) {
             )
         };
         if status != 0 {
+            if !signaled_ready {
+                let _ = ready_tx.send(Err(VnCoreError::Failure(format!(
+                    "RegNotifyChangeKeyValue failed: {status}"
+                ))));
+            }
             break;
+        }
+        if !signaled_ready {
+            signaled_ready = true;
+            let _ = ready_tx.send(Ok(()));
         }
         // SAFETY: Both event handles in `handles` are valid non-null Win32 events owned here.
         let waited = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
         if params.stop.load(Ordering::Acquire) || waited != WAIT_OBJECT_0 {
             break;
         }
-        params.changed.store(true, Ordering::Release);
-        if let Some(ref sig) = params.caller_signal {
-            sig.signal();
-        }
-        if let Some(ref q) = params.queue {
-            let _ = q.push(ShellEvent::RegistryChanged {
-                watch_tag: params.watch_tag,
-            });
-        }
+        emit_registry_change(params);
     }
 }
 
@@ -861,20 +924,26 @@ pub fn create_registry_watch(
     let stop = Arc::clone(&worker_params.stop);
     let stop_event = Arc::clone(&worker_params.stop_event);
     let changed = Arc::clone(&worker_params.changed);
+    let (ready_tx, ready_rx) = bounded::<Result<(), VnCoreError>>(1);
     let (done_tx, done_rx) = bounded::<()>(1);
-    let join = thread::Builder::new()
+    let raw_join = thread::Builder::new()
         .name("vnotch-regwatch".to_owned())
         .spawn(move || {
             let _done = SignalOnDrop(done_tx);
-            registry_watch_worker(&worker_params);
+            registry_watch_worker(&worker_params, &ready_tx);
         })
         .map_err(|_| VnCoreError::Failure("failed to spawn registry watch thread".to_owned()))?;
+    let ((), join) = wait_worker_startup(
+        &ready_rx,
+        &StartupWait::with_stop_event(&stop, &stop_event, &done_rx),
+        raw_join,
+    )?;
     REGISTRY_WATCHES.insert(RegistryWatchHandle {
         stop,
         stop_event,
         changed,
         done_rx,
-        join: Mutex::new(Some(join)),
+        join,
     })
 }
 
@@ -889,4 +958,115 @@ pub fn consume_registry_watch(handle: i64) -> Option<bool> {
 #[must_use]
 pub fn destroy_registry_watch(handle: i64) -> bool {
     REGISTRY_WATCHES.remove(handle)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_DWORD, REG_OPTION_NON_VOLATILE, RegCloseKey,
+        RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
+    };
+
+    use super::{
+        RegistryWatchParams, consume_registry_watch, create_registry_watch, destroy_registry_watch,
+    };
+    use crate::events::{EventQueue, ShellEvent};
+
+    struct EphemeralHkcuKey {
+        subkey_wide: Vec<u16>,
+        hkey: HKEY,
+    }
+
+    impl EphemeralHkcuKey {
+        fn create(name: &str) -> Self {
+            let subkey_wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut hkey: HKEY = std::ptr::null_mut();
+            // SAFETY: `subkey_wide` is NUL-terminated UTF-16 and `hkey` receives the created handle.
+            let status = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey_wide.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_ALL_ACCESS,
+                    std::ptr::null(),
+                    &raw mut hkey,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(status, 0);
+            Self { subkey_wide, hkey }
+        }
+
+        fn write_dword(&self, value: u32) {
+            let name: Vec<u16> = "Tick".encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = value.to_le_bytes();
+            // SAFETY: `self.hkey` is open with `KEY_ALL_ACCESS`, `name` is NUL-terminated, and `bytes` is 4 bytes.
+            let status = unsafe {
+                RegSetValueExW(self.hkey, name.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4)
+            };
+            assert_eq!(status, 0);
+        }
+    }
+
+    impl Drop for EphemeralHkcuKey {
+        fn drop(&mut self) {
+            // SAFETY: `self.hkey` is open and `self.subkey_wide` is NUL-terminated.
+            unsafe {
+                let _ = RegCloseKey(self.hkey);
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, self.subkey_wide.as_ptr());
+            }
+        }
+    }
+
+    fn verify_single_regwatch_iteration(key: &EphemeralHkcuKey, iter: u32) {
+        let queue = std::sync::Arc::new(EventQueue::new(16, 0, 0));
+        let created = create_registry_watch(
+            &key.subkey_wide,
+            RegistryWatchParams {
+                root_hkey: 0,
+                caller_signal_handle: 0,
+                queue: Some(std::sync::Arc::clone(&queue)),
+                watch_tag: u64::from(iter),
+            },
+        );
+        assert!(created.is_ok(), "create_registry_watch failed: {created:?}");
+        let Ok(handle) = created else { return };
+
+        assert_eq!(consume_registry_watch(handle), Some(true));
+        assert_eq!(consume_registry_watch(handle), Some(false));
+        key.write_dword(iter);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        let (mut seen_consume, mut seen_event) = (false, false);
+        while Instant::now() < deadline {
+            seen_consume |= consume_registry_watch(handle) == Some(true);
+            let _ = queue.drain_into(&mut events, 8);
+            seen_event |= events.iter().any(|ev| {
+                matches!(ev, ShellEvent::RegistryChanged { watch_tag } if *watch_tag == u64::from(iter))
+            });
+            if seen_consume && seen_event {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(destroy_registry_watch(handle));
+        assert!(seen_consume && seen_event, "missed write {iter}");
+    }
+
+    #[test]
+    fn rapid_create_write_consume_never_misses_immediate_write() {
+        let subkey = format!(
+            "Software\\VNotch.Tests\\RegWatchArmRace-{}",
+            std::process::id()
+        );
+        let key = EphemeralHkcuKey::create(&subkey);
+        for iter in 0..10u32 {
+            verify_single_regwatch_iteration(&key, iter);
+        }
+    }
 }

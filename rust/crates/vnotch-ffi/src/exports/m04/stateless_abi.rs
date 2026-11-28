@@ -5,27 +5,33 @@
     reason = "Every extern \"system\" FFI export validates pointer nullness, lengths, and alignment inside ffi_guard"
 )]
 
+use vnotch_core::VnCoreError;
 use vnotch_core::platform::{
     CenteredBoundsRequest, DragPositionRequest, DragReleaseInput, DragStepInput,
-    FullscreenHidePolicy, GestureEndInput, GestureMoveInput, NavTabTokenSlice,
+    ExpandedWidthFlags, FullscreenHidePolicy, GestureEndInput, GestureMoveInput, NavTabTokenSlice,
     NotchGeometryRequest, NotchPosition, NotificationDragState, PointI32, RectI32,
-    RoundedRegionRequest, ScreenPositionRequest, TopEdgeZoneInput, TranslationClampRequest,
-    VolumeWheelState, calc_rounded_window_region, calculate_centered_bounds,
-    calculate_neighbor_offset, calculate_target_slot_hysteresis, clamp_translation_placement,
-    classify_file_icon_extension, compute_notch_geometry, compute_screen_position,
-    compute_translation_drag_position, compute_translation_popup_limits,
-    compute_translation_viewport_height, eval_notification_drag_release, evaluate_gesture_end,
+    RoundedRegionRequest, ScreenPositionRequest, ShellVisibilityFlags, TopEdgeZoneInput,
+    TranslationClampRequest, VolumeWheelState, calc_rounded_window_region, calc_scaled_pixels,
+    calculate_centered_bounds, calculate_neighbor_offset, calculate_target_slot_hysteresis,
+    can_probe_local_filesystem_path, clamp_translation_placement, classify_file_icon_extension,
+    compute_due_timestamp, compute_expanded_width, compute_file_icon_evict_count,
+    compute_notch_geometry, compute_screen_position, compute_translation_drag_position,
+    compute_translation_popup_limits, compute_translation_viewport_height, compute_wakeup_delay_ms,
+    compute_zorder_burst_delays, eval_notification_drag_release, evaluate_gesture_end,
     evaluate_gesture_move, greeting_uses_english_handwriting, greeting_uses_vietnamese,
-    is_high_process_priority, is_in_top_edge_reveal_zone, is_os_reserved_hotkey,
+    is_blocked_window_class, is_effectively_notch_visible, is_high_process_priority,
+    is_in_top_edge_reveal_zone, is_os_reserved_hotkey, notch_position_ratio_from_anchor,
     parse_hotkey_modifiers_utf8, parse_msc_icon_xml, parse_unique_tokens_utf8_into,
-    step_notification_drag, step_volume_wheel,
+    should_process_foreground_event, should_throttle_topmost_assert, step_notification_drag,
+    step_volume_wheel,
 };
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::sys::m03::to_wide_null;
 use crate::sys::m04::desktop_probe::{
-    desktop_edge_probe_notch_obscured, fullscreen_detect_type, fullscreen_should_hide,
-    get_desktop_layer_insert_after, invalidate_desktop_host_cache, monitor_get_device_id_utf8,
+    desktop_edge_probe_notch_obscured, fullscreen_detect_type, fullscreen_get_window_monitor,
+    fullscreen_is_blocked_class, fullscreen_should_hide, get_desktop_layer_insert_after,
+    invalidate_desktop_host_cache, is_window_directly_above_desktop, monitor_get_device_id_utf8,
     monitor_get_scale,
 };
 use crate::sys::m04::process_startup::{
@@ -36,16 +42,17 @@ use crate::sys::m04::shell_icons::extract_icon_or_thumbnail_bgra8;
 use crate::sys::m04::win32_misc::send_unicode_text_u16;
 
 use super::pods::{
-    VnAppNotifyDragStateV2, VnDragPositionRequest, VnDragReleaseOut, VnDragReleaseRequest,
-    VnDragStepOut, VnDragStepRequest, VnFileIconExtensionFlagsV2, VnGestureEndRequest,
-    VnGestureMoveOut, VnGestureMoveRequest, VnHotkeyParseOut, VnMscIconParseOut,
-    VnNavNeighborOffsetRequest, VnNavSlotHysteresisRequest, VnNavTabTokenSliceV2,
-    VnNavTokenSliceBuffer, VnNotchGeometryRequest, VnNotchGeometryV2, VnNotchPositionRequest,
-    VnProcessEntry, VnProcessInfoOut, VnRoundedRegionRequest, VnRoundedWindowRegionV2,
-    VnScreenPosOut, VnScreenPosRequest, VnShellIconHeader, VnShellIconRequest,
-    VnTopEdgeZoneRequest, VnTranslationClampRequest, VnViewportHeightRequest, VnVolumeWheelStateV2,
-    VnVolumeWheelStepOut, VnVolumeWheelStepRequest, ensure_out_ptr, ensure_out_u8, read_mut,
-    read_req, read_utf8, to_status, write_out, write_out_bool,
+    VnAppNotifyDragStateV2, VnCenteredBoundsOut, VnCenteredBoundsRequest, VnDragPositionRequest,
+    VnDragReleaseOut, VnDragReleaseRequest, VnDragStepOut, VnDragStepRequest,
+    VnFileIconExtensionFlagsV2, VnGestureEndRequest, VnGestureMoveOut, VnGestureMoveRequest,
+    VnHotkeyParseOut, VnMscIconParseOut, VnNavNeighborOffsetRequest, VnNavSlotHysteresisRequest,
+    VnNavTabTokenSliceV2, VnNavTokenSliceBuffer, VnNotchGeometryRequest, VnNotchGeometryV2,
+    VnNotchPositionRequest, VnProcessEntry, VnProcessInfoOut, VnRoundedRegionRequest,
+    VnRoundedWindowRegionV2, VnScreenPosOut, VnScreenPosRequest, VnShellIconHeader,
+    VnShellIconRequest, VnTopEdgeZoneRequest, VnTranslationClampRequest, VnViewportHeightRequest,
+    VnVolumeWheelStateV2, VnVolumeWheelStepOut, VnVolumeWheelStepRequest, VnZOrderThrottleRequest,
+    ensure_out_ptr, ensure_out_u8, read_mut, read_req, read_utf8, to_status, write_out,
+    write_out_bool,
 };
 
 // ---------------------------------------------------------------------------
@@ -282,6 +289,87 @@ pub fn calc_centered_bounds_helper(req: CenteredBoundsRequest) -> (i32, i32, i32
     calculate_centered_bounds(req)
 }
 
+/// Computes horizontally centered `(x, width, height)` pixel bounds for an overlay window.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_calc_centered_bounds_v2(
+    req: *const VnCenteredBoundsRequest,
+    out_bounds: *mut VnCenteredBoundsOut,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_bounds)?;
+        let p = read_req(req)?;
+        let (x, width, height) = calc_centered_bounds_helper(CenteredBoundsRequest {
+            screen_left: p.screen_left,
+            screen_width: p.screen_width,
+            width_dip: p.width_dip,
+            height_dip: p.height_dip,
+            dpi_scale: p.dpi_scale,
+        });
+        write_out(out_bounds, VnCenteredBoundsOut { x, width, height })?;
+        Ok(())
+    })
+}
+
+/// Computes expanded notch width in DIPs (`flags: bit0=no_widget, bit1=lyrics, bit2=music_expanded`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_compute_expanded_width_v2(flags: u32, out_width: *mut f64) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_width)?;
+        let width = compute_expanded_width(ExpandedWidthFlags {
+            is_no_widget_mode: (flags & 1) != 0,
+            is_lyrics_active: (flags & 2) != 0,
+            is_music_expanded: (flags & 4) != 0,
+        });
+        write_out(out_width, width)?;
+        Ok(())
+    })
+}
+
+/// Computes effective notch visibility (`flags: bit0=visible, bit1=fullscreen_hidden, bit2=idle_hidden`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_is_effectively_visible_v2(flags: u32, out_visible: *mut u8) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_visible)?;
+        let visible = is_effectively_notch_visible(ShellVisibilityFlags {
+            is_notch_visible: (flags & 1) != 0,
+            is_hidden_by_fullscreen: (flags & 2) != 0,
+            is_hidden_by_idle: (flags & 4) != 0,
+        });
+        write_out_bool(out_visible, visible)?;
+        Ok(())
+    })
+}
+
+/// Scales DIPs into physical pixels using round-half-to-even.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_calc_scaled_pixels_v2(
+    dip: f64,
+    scale: f64,
+    out_px: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let px = calc_scaled_pixels(dip, scale).map_err(to_status)?;
+        write_out(out_px, px)?;
+        Ok(())
+    })
+}
+
+/// Computes the clamped normalized horizontal anchor ratio `[0.0, 1.0]` within a screen span.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_notch_position_from_anchor_v2(
+    anchor_x: f64,
+    screen_left: i32,
+    screen_width: i32,
+    out_ratio: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        let ratio = notch_position_ratio_from_anchor(anchor_x, screen_left, screen_width)
+            .map_err(to_status)?;
+        write_out(out_ratio, ratio)?;
+        Ok(())
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Nav Tabs & Input Policies
 // ---------------------------------------------------------------------------
@@ -346,7 +434,15 @@ pub extern "system" fn vn_shell_nav_tabs_parse_unique_tokens_v2(
             heap.resize(cap.min(max_possible), NavTabTokenSlice::default());
             &mut heap
         };
-        let written = parse_unique_tokens_utf8_into(text, scratch).map_err(to_status)?;
+        let written = match parse_unique_tokens_utf8_into(text, scratch) {
+            Ok(n) => n,
+            Err(VnCoreError::BufferTooSmall { required }) => {
+                buf.written = required;
+                write_out(io_buf, buf)?;
+                return Err(VnStatus::BufferTooSmall);
+            }
+            Err(err) => return Err(to_status(err)),
+        };
         // SAFETY: `buf.slices` is non-null, 4-byte aligned, and valid for `buf.cap >= written` elements.
         let dest = unsafe { std::slice::from_raw_parts_mut(buf.slices, cap) };
         for (dst, &src) in dest.iter_mut().zip(&scratch[..written]) {
@@ -709,6 +805,116 @@ pub extern "system" fn vn_win32_invalidate_desktop_host_cache() -> i32 {
     })
 }
 
+/// Checks whether `window` sits immediately above the desktop host layer and returns the anchor HWND.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_win32_is_window_directly_above_desktop_v2(
+    window: i64,
+    out_above: *mut u8,
+    out_anchor: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_above)?;
+        ensure_out_ptr(out_anchor)?;
+        let (above, anchor) = is_window_directly_above_desktop(window);
+        write_out_bool(out_above, above)?;
+        write_out(out_anchor, anchor)?;
+        Ok(())
+    })
+}
+
+/// Returns the nearest `HMONITOR` handle for `hwnd` (`0` when `hwnd == 0`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_monitor_from_window_v2(hwnd: isize, out_monitor: *mut isize) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_monitor)?;
+        write_out(out_monitor, fullscreen_get_window_monitor(hwnd))?;
+        Ok(())
+    })
+}
+
+/// Returns whether `hwnd`'s Win32 class name is in the blocked shell/IME set.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_fullscreen_is_blocked_window(
+    hwnd: isize,
+    out_blocked: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_blocked)?;
+        write_out_bool(out_blocked, fullscreen_is_blocked_class(hwnd))?;
+        Ok(())
+    })
+}
+
+/// Returns whether a UTF-8 Win32 class name is in the blocked shell/IME set.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_fullscreen_is_blocked_class_utf8(
+    name_utf8: *const u8,
+    name_len: u32,
+    out_blocked: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_blocked)?;
+        let name = read_utf8(name_utf8, name_len)?;
+        write_out_bool(out_blocked, is_blocked_window_class(name))?;
+        Ok(())
+    })
+}
+
+/// Evaluates whether topmost Z-order re-assertion should be throttled.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_zorder_should_throttle_topmost_v2(
+    req: *const VnZOrderThrottleRequest,
+    out_throttle: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_throttle)?;
+        let p = read_req(req)?;
+        let throttle =
+            should_throttle_topmost_assert(p.force != 0, p.now_tick, p.last_tick, p.throttle_ms);
+        write_out_bool(out_throttle, throttle)?;
+        Ok(())
+    })
+}
+
+/// Computes the two-stage Z-order re-assertion burst delays in milliseconds.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_zorder_compute_burst_delays_v2(
+    duration_ms: i64,
+    aggressive: u8,
+    out_first_delay_ms: *mut i64,
+    out_remaining_ms: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_first_delay_ms)?;
+        ensure_out_ptr(out_remaining_ms)?;
+        if duration_ms < 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        let (first, remaining) = compute_zorder_burst_delays(duration_ms, aggressive != 0);
+        write_out(out_first_delay_ms, first)?;
+        write_out(out_remaining_ms, remaining)?;
+        Ok(())
+    })
+}
+
+/// Returns whether a `WinEvent` foreground notification should be processed for `hwnd`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_shell_zorder_should_process_foreground_v2(
+    event_type: u32,
+    hwnd: i64,
+    self_hwnd: i64,
+    out_process: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_process)?;
+        write_out_bool(
+            out_process,
+            should_process_foreground_event(event_type, hwnd, self_hwnd),
+        )?;
+        Ok(())
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Process, Startup, File Icons & Unicode SendInput
 // ---------------------------------------------------------------------------
@@ -800,10 +1006,12 @@ pub extern "system" fn vn_startup_set_enabled_utf8(
     out_win32_err: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if enable > 1 || out_win32_err.is_null() || !out_win32_err.is_aligned() {
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        ensure_out_ptr(out_win32_err)?;
+        write_out(out_win32_err, ERROR_INVALID_PARAMETER)?;
+        if enable > 1 || (path_len > 0 && exe_path_utf8.is_null()) {
             return Err(VnStatus::InvalidArg);
         }
-        write_out(out_win32_err, 0)?;
         let wide_exe = if enable == 1 {
             let s = read_utf8(exe_path_utf8, path_len)?;
             if s.trim().is_empty() || s.contains('"') || s.as_bytes().contains(&0) {
@@ -811,10 +1019,16 @@ pub extern "system" fn vn_startup_set_enabled_utf8(
             }
             s.encode_utf16().collect::<Vec<u16>>()
         } else {
+            if path_len > 0 {
+                let _ = read_utf8(exe_path_utf8, path_len)?;
+            }
             Vec::new()
         };
         match startup_set_enabled_u16(enable != 0, &wide_exe) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                write_out(out_win32_err, 0)?;
+                Ok(())
+            }
             Err(win32) => {
                 write_out(out_win32_err, win32)?;
                 Err(VnStatus::Fail)
@@ -839,6 +1053,37 @@ pub extern "system" fn vn_startup_greeting_policy_utf8(
         write_out_bool(
             out_uses_en_handwriting,
             greeting_uses_english_handwriting(lang),
+        )?;
+        Ok(())
+    })
+}
+
+/// Returns whether a UTF-8 path is eligible for local filesystem icon probing.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_file_icon_can_probe_local_path_v2(
+    path_utf8: *const u8,
+    path_len: u32,
+    out_can_probe: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_can_probe)?;
+        let path = read_utf8(path_utf8, path_len)?;
+        write_out_bool(out_can_probe, can_probe_local_filesystem_path(path))?;
+        Ok(())
+    })
+}
+
+/// Computes how many entries to evict from the file icon cache.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_file_icon_compute_evict_count_v2(
+    current_count: i32,
+    max_cache_size: i32,
+    out_remove_count: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        write_out(
+            out_remove_count,
+            compute_file_icon_evict_count(current_count, max_cache_size),
         )?;
         Ok(())
     })
@@ -964,6 +1209,36 @@ pub extern "system" fn vn_win32_send_unicode_text_utf8(
         let (sent, expected) = send_unicode_text_u16(&units).map_err(to_status)?;
         write_out(out_sent, sent)?;
         write_out(out_expected, expected)?;
+        Ok(())
+    })
+}
+
+/// Computes the next stopwatch due timestamp in ticks, clamped against `i64` overflow.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_ui_scheduled_timer_compute_due_timestamp(
+    now_timestamp: i64,
+    interval_seconds: f64,
+    stopwatch_frequency: i64,
+    out_due_timestamp: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        let due = compute_due_timestamp(now_timestamp, interval_seconds, stopwatch_frequency);
+        write_out(out_due_timestamp, due)?;
+        Ok(())
+    })
+}
+
+/// Computes the clamped ceiling wake-up delay in milliseconds `[1.0, i32::MAX as f64]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_ui_scheduled_timer_compute_wakeup_delay_ms(
+    next_timestamp: i64,
+    now_timestamp: i64,
+    stopwatch_frequency: i64,
+    out_delay_ms: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        let delay_ms = compute_wakeup_delay_ms(next_timestamp, now_timestamp, stopwatch_frequency);
+        write_out(out_delay_ms, delay_ms)?;
         Ok(())
     })
 }

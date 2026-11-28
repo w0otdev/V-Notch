@@ -90,32 +90,21 @@ public partial class SpotifyLoginWindow : Window
             regionBounds.CornerDiameter);
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnRoundedWindowRegion
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-        public int CornerDiameter;
-    }
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_window_calc_rounded_region(
-        double widthDip,
-        double heightDip,
-        double marginDip,
-        double cornerRadiusDip,
-        double dpiScale,
-        out VnRoundedWindowRegion outRegion);
-
-    internal static RoundedWindowRegion CalculateRoundedWindowRegion(
+    internal static unsafe RoundedWindowRegion CalculateRoundedWindowRegion(
         double widthDip,
         double heightDip,
         double dpiScale)
     {
-        _ = vn_window_calc_rounded_region(
-            widthDip, heightDip, ShellMarginDip, ShellCornerRadiusDip, dpiScale, out var r);
+        var req = new PlatformShellNative.VnRoundedRegionRequest
+        {
+            WidthDip = widthDip,
+            HeightDip = heightDip,
+            MarginDip = ShellMarginDip,
+            CornerRadiusDip = ShellCornerRadiusDip,
+            DpiScale = dpiScale
+        };
+        PlatformShellNative.VnRoundedWindowRegionV2 r = default;
+        _ = PlatformShellNative.vn_shell_calc_rounded_region_v2(&req, &r);
         return new RoundedWindowRegion(r.Left, r.Top, r.Right, r.Bottom, r.CornerDiameter);
     }
 

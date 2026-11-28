@@ -117,4 +117,45 @@ public sealed class RegistryChangeMonitorTests
             }
         }
     }
+
+    [Fact]
+    public async Task DisposeInsideOnChangedCallbackCompletesWithoutObjectDisposedException()
+    {
+        string path = @"Software\VNotch.Tests\SelfDispose-" + Guid.NewGuid().ToString("N");
+        using var key = Registry.CurrentUser.CreateSubKey(path);
+        using var child = key.CreateSubKey("microphone");
+        try
+        {
+            using var completed = new ManualResetEventSlim(false);
+            Exception? callbackException = null;
+            RegistryChangeMonitor? monitor = null;
+
+            monitor = new RegistryChangeMonitor(Registry.CurrentUser, path, onChanged: () =>
+            {
+                try
+                {
+                    monitor?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    callbackException = ex;
+                }
+                finally
+                {
+                    completed.Set();
+                }
+            });
+
+            Assert.True(monitor.ConsumeChange());
+            child.SetValue("LastUsedTimeStop", 42);
+
+            Assert.True(completed.Wait(TimeSpan.FromSeconds(5)));
+            await Task.Delay(50);
+            Assert.Null(callbackException);
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(path, throwOnMissingSubKey: false);
+        }
+    }
 }

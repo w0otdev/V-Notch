@@ -41,22 +41,6 @@ public static partial class VNotchNative
         byte allowFuzzy,
         out int outScore);
 
-    [LibraryImport(DllName)]
-    internal static partial int vn_nav_tabs_calculate_target_slot_hysteresis(
-        int current_target,
-        double visual_pos,
-        double pitch,
-        int total_slots,
-        out int out_slot);
-
-    [LibraryImport(DllName)]
-    internal static partial int vn_nav_tabs_calculate_neighbor_offset(
-        int index,
-        int initial_slot,
-        int target_slot,
-        double pitch,
-        out double out_offset);
-
     [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf16)]
     internal static partial int vn_media_detection_build_session_instance_key(
         nint unkPtr,

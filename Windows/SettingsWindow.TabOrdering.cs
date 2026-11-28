@@ -13,18 +13,16 @@ using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using VNotch.Controllers;
 using VNotch.Controls;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Modules;
 using VNotch.Presenters;
 using VNotch.Services;
-using static VNotch.Services.VNotchNative;
 
 namespace VNotch;
 
 public partial class SettingsWindow
 {
-    #region Navigation Tabs Drag Reordering in Settings
-
     private FrameworkElement? _settingsNavDragRow = null;
     private Point _settingsNavDragStartPoint;
     private bool _isSettingsNavRowDragging = false;
@@ -43,21 +41,6 @@ public partial class SettingsWindow
     private double _settingsNavRowPitch = 44.0;
     private readonly Dictionary<FrameworkElement, double> _settingsNavNeighborOffsets = new();
     private bool _isSyncingCameraVisibility = false;
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnNavTabTokenSlice
-    {
-        public int Offset;
-        public int Length;
-    }
-
-    [LibraryImport("VNotch.Native")]
-    private static unsafe partial int vn_nav_tabs_parse_unique_tokens(
-        char* raw_ptr,
-        int raw_len,
-        VnNavTabTokenSlice* out_slices,
-        int slice_cap,
-        out int out_written);
 
     private static TranslateTransform? FindSettingsRowTranslateTransform(TransformGroup group)
     {
@@ -81,7 +64,7 @@ public partial class SettingsWindow
         return null;
     }
 
-    internal static unsafe List<string> ParseUniqueTabTokens(string? rawOrder)
+    internal static List<string> ParseUniqueTabTokens(string? rawOrder)
     {
         string source = rawOrder ?? DefaultNavTabs;
         if (source.Length == 0)
@@ -89,40 +72,10 @@ public partial class SettingsWindow
             return new List<string>(5);
         }
 
-        const int stackSliceCap = 32;
-        Span<VnNavTabTokenSlice> stackSlices = stackalloc VnNavTabTokenSlice[stackSliceCap];
-
-        fixed (char* rawPtr = source)
-        fixed (VnNavTabTokenSlice* slicePtr = stackSlices)
-        {
-            int status = vn_nav_tabs_parse_unique_tokens(rawPtr, source.Length, slicePtr, stackSliceCap, out int written);
-            if (status == 0)
-            {
-                var orderTokens = new List<string>(written + 5);
-                for (int i = 0; i < written; i++)
-                {
-                    orderTokens.Add(source.Substring(stackSlices[i].Offset, stackSlices[i].Length));
-                }
-                return orderTokens;
-            }
-        }
-
-        int fallbackCap = (source.Length / 2) + 2;
-        var heapSlices = new VnNavTabTokenSlice[fallbackCap];
-        fixed (char* rawPtr = source)
-        fixed (VnNavTabTokenSlice* slicePtr = heapSlices)
-        {
-            int status = vn_nav_tabs_parse_unique_tokens(rawPtr, source.Length, slicePtr, fallbackCap, out int written);
-            var orderTokens = new List<string>((status == 0 ? written : 0) + 5);
-            if (status == 0)
-            {
-                for (int i = 0; i < written; i++)
-                {
-                    orderTokens.Add(source.Substring(heapSlices[i].Offset, heapSlices[i].Length));
-                }
-            }
-            return orderTokens;
-        }
+        IReadOnlyList<string> parsed = PlatformShellNative.ParseUniqueNavTabTokens(source);
+        var orderTokens = new List<string>(parsed.Count + 5);
+        orderTokens.AddRange(parsed);
+        return orderTokens;
     }
 
     private static readonly string[] SupportedNavTabKeys = [NavTabMedia, "Secondary", "Timer", "AudioMixer", "Camera", "AiUsage"];
@@ -438,16 +391,30 @@ public partial class SettingsWindow
         }
     }
 
-    private static double CalculateNeighborDesiredOffset(int index, int initialSlot, int targetSlot, double pitch)
+    private static unsafe double CalculateNeighborDesiredOffset(int index, int initialSlot, int targetSlot, double pitch)
     {
-        return vn_nav_tabs_calculate_neighbor_offset(index, initialSlot, targetSlot, pitch, out double offset) == 0
+        var req = new PlatformShellNative.VnNavNeighborOffsetRequest
+        {
+            Pitch = pitch,
+            Index = index,
+            InitialSlot = initialSlot,
+            TargetSlot = targetSlot
+        };
+        return PlatformShellNative.vn_shell_nav_tabs_neighbor_offset_v2(&req, out double offset) == (int)NativeStatus.Ok
             ? offset
             : 0.0;
     }
 
-    private static int CalculateSettingsTargetSlotWithHysteresis(int currentTarget, double visualPos, double pitch, int totalSlots)
+    private static unsafe int CalculateSettingsTargetSlotWithHysteresis(int currentTarget, double visualPos, double pitch, int totalSlots)
     {
-        return vn_nav_tabs_calculate_target_slot_hysteresis(currentTarget, visualPos, pitch, totalSlots, out int slot) == 0
+        var req = new PlatformShellNative.VnNavSlotHysteresisRequest
+        {
+            VisualPos = visualPos,
+            Pitch = pitch,
+            CurrentTarget = currentTarget,
+            TotalSlots = totalSlots
+        };
+        return PlatformShellNative.vn_shell_nav_tabs_target_slot_hysteresis_v2(&req, out int slot) == (int)NativeStatus.Ok
             ? slot
             : Math.Clamp(currentTarget, 0, Math.Max(0, totalSlots - 1));
     }
@@ -651,6 +618,4 @@ public partial class SettingsWindow
             }
         }
     }
-
-    #endregion
 }

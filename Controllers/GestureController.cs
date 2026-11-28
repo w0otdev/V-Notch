@@ -1,11 +1,14 @@
-using System;
-using System.Runtime.InteropServices;
 using System.Windows;
+using VNotch.Interop;
 
 namespace VNotch.Controllers;
 
-public sealed partial class GestureController
+public sealed unsafe class GestureController
 {
+    private const int GestureLeft = 1;
+    private const int GestureRight = 2;
+    private const int GestureDown = 3;
+
     private bool _isTracking;
     private Point _startPoint;
     private double _accumulatedX;
@@ -28,63 +31,92 @@ public sealed partial class GestureController
 
     public bool UpdateTracking(Point currentPosition)
     {
-        if (!_isTracking || _gestureTriggered) return false;
+        if (!_isTracking || _gestureTriggered)
+        {
+            return false;
+        }
 
-        double elapsedMs = (DateTime.UtcNow - _lastSwipeTime).TotalMilliseconds;
-        vn_gesture_evaluate_move(
-            _startPoint.X, _startPoint.Y,
-            currentPosition.X, currentPosition.Y,
-            elapsedMs,
-            out _accumulatedX, out _,
-            out int gestureKind);
+        var req = new PlatformShellNative.VnGestureMoveRequest
+        {
+            StartX = _startPoint.X,
+            StartY = _startPoint.Y,
+            CurrentX = currentPosition.X,
+            CurrentY = currentPosition.Y,
+            ElapsedMs = (DateTime.UtcNow - _lastSwipeTime).TotalMilliseconds
+        };
+        PlatformShellNative.VnGestureMoveOut res = default;
+        NativeResult.RequireSuccess(
+            PlatformShellNative.vn_shell_gesture_evaluate_move_v2(&req, &res),
+            nameof(PlatformShellNative.vn_shell_gesture_evaluate_move_v2));
 
-        if (gestureKind == 0) return false;
+        _accumulatedX = res.Dx;
+        if (res.GestureKind == 0)
+        {
+            return false;
+        }
 
         _gestureTriggered = true;
         _lastSwipeTime = DateTime.UtcNow;
-
-        switch (gestureKind)
-        {
-            case 1:
-                SwipeLeft?.Invoke();
-                break;
-            case 2:
-                SwipeRight?.Invoke();
-                break;
-            case 3:
-                SwipeDown?.Invoke();
-                break;
-        }
+        DispatchSwipe(res.GestureKind);
         return true;
     }
 
     public bool EndTracking(Point position)
     {
-        if (!_isTracking) return false;
-        _isTracking = false;
-
-        if (_gestureTriggered) return false;
-
-        var now = DateTime.UtcNow;
-        double elapsedTapMs = (now - _lastTapTime).TotalMilliseconds;
-        vn_gesture_evaluate_end(
-            _startPoint.X, _startPoint.Y,
-            position.X, position.Y,
-            elapsedTapMs,
-            out byte isTap, out byte isDoubleTap);
-
-        if (isTap != 0)
+        if (!_isTracking)
         {
-            if (isDoubleTap != 0)
-            {
-                _lastTapTime = DateTime.MinValue;
-                DoubleTap?.Invoke();
-                return true;
-            }
-            _lastTapTime = now;
+            return false;
         }
 
+        _isTracking = false;
+        if (_gestureTriggered)
+        {
+            return false;
+        }
+
+        var now = DateTime.UtcNow;
+        var req = new PlatformShellNative.VnGestureEndRequest
+        {
+            StartX = _startPoint.X,
+            StartY = _startPoint.Y,
+            EndX = position.X,
+            EndY = position.Y,
+            ElapsedTapMs = (now - _lastTapTime).TotalMilliseconds
+        };
+        NativeResult.RequireSuccess(
+            PlatformShellNative.vn_shell_gesture_evaluate_end_v2(&req, out byte isTap, out byte isDoubleTap),
+            nameof(PlatformShellNative.vn_shell_gesture_evaluate_end_v2));
+
+        if (isTap == 0)
+        {
+            return false;
+        }
+
+        if (isDoubleTap != 0)
+        {
+            _lastTapTime = DateTime.MinValue;
+            DoubleTap?.Invoke();
+            return true;
+        }
+
+        _lastTapTime = now;
         return false;
+    }
+
+    private void DispatchSwipe(int gestureKind)
+    {
+        switch (gestureKind)
+        {
+            case GestureLeft:
+                SwipeLeft?.Invoke();
+                break;
+            case GestureRight:
+                SwipeRight?.Invoke();
+                break;
+            case GestureDown:
+                SwipeDown?.Invoke();
+                break;
+        }
     }
 
     public bool IsTracking => _isTracking;
@@ -94,25 +126,4 @@ public sealed partial class GestureController
     public bool GestureTriggered => _gestureTriggered;
 
     public double AccumulatedX => _accumulatedX;
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_gesture_evaluate_move(
-        double start_x,
-        double start_y,
-        double current_x,
-        double current_y,
-        double elapsed_since_last_swipe_ms,
-        out double out_delta_x,
-        out double out_delta_y,
-        out int out_gesture_kind);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_gesture_evaluate_end(
-        double start_x,
-        double start_y,
-        double end_x,
-        double end_y,
-        double elapsed_since_last_tap_ms,
-        out byte out_is_tap,
-        out byte out_is_double_tap);
 }

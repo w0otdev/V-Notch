@@ -7,10 +7,10 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using static VNotch.Services.AnimationPrimitives;
-using static VNotch.Services.VNotchNative;
 
 namespace VNotch;
 
@@ -66,8 +66,6 @@ public partial class MainWindow
         }
         return _visibleNavChildrenBuffer;
     }
-
-    #region Hold-to-Drag Reordering Handlers
 
     private void NavIcon_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
@@ -168,17 +166,35 @@ public partial class MainWindow
             var child = visibleChildren[i];
             if (child == _navDragItem) continue;
 
-            double desiredOffset = vn_nav_tabs_calculate_neighbor_offset(i, initialSlot, targetSlot, NavTabSlotWidth, out double offset) == 0
-                ? offset
-                : 0.0;
-
+            double desiredOffset = CalculateNavNeighborOffset(i, initialSlot, targetSlot, NavTabSlotWidth);
             AnimateElementToX(child, desiredOffset);
         }
     }
 
-    private static int CalculateNavTargetSlotWithHysteresis(int currentTarget, double visualPos, double pitch, int totalSlots)
+    private static unsafe double CalculateNavNeighborOffset(int index, int initialSlot, int targetSlot, double pitch)
     {
-        return vn_nav_tabs_calculate_target_slot_hysteresis(currentTarget, visualPos, pitch, totalSlots, out int slot) == 0
+        var req = new PlatformShellNative.VnNavNeighborOffsetRequest
+        {
+            Pitch = pitch,
+            Index = index,
+            InitialSlot = initialSlot,
+            TargetSlot = targetSlot
+        };
+        return PlatformShellNative.vn_shell_nav_tabs_neighbor_offset_v2(&req, out double offset) == (int)NativeStatus.Ok
+            ? offset
+            : 0.0;
+    }
+
+    private static unsafe int CalculateNavTargetSlotWithHysteresis(int currentTarget, double visualPos, double pitch, int totalSlots)
+    {
+        var req = new PlatformShellNative.VnNavSlotHysteresisRequest
+        {
+            VisualPos = visualPos,
+            Pitch = pitch,
+            CurrentTarget = currentTarget,
+            TotalSlots = totalSlots
+        };
+        return PlatformShellNative.vn_shell_nav_tabs_target_slot_hysteresis_v2(&req, out int slot) == (int)NativeStatus.Ok
             ? slot
             : Math.Clamp(currentTarget, 0, Math.Max(0, totalSlots - 1));
     }
@@ -565,10 +581,6 @@ public partial class MainWindow
         }
     }
 
-    #endregion
-
-    #region Tab Sequence & Universal Navigation
-
     public void ApplyNavTabOrderAndVisibility()
     {
         if (NavTabsStackPanel == null) return;
@@ -678,6 +690,4 @@ public partial class MainWindow
             _transitionCoordinator.TargetView == NotchView.Compact)) return;
         _transitionCoordinator.RequestView(targetView, "NavTabClick");
     }
-
-    #endregion
 }

@@ -1,20 +1,11 @@
-using System;
 using System.Security.Principal;
-using System.Threading;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
 public sealed class SingleInstanceGuard : IDisposable
 {
-    internal static string GetCurrentUserMutexName()
-    {
-        using var identity = WindowsIdentity.GetCurrent();
-        var sid = identity.User?.Value ?? throw new InvalidOperationException("The current user SID is unavailable.");
-        // Scope to this Windows session and user; same-user processes are still a trust boundary limitation.
-        return $@"Local\VNotch_SingleInstance_{sid}";
-    }
-
-    private Mutex? _mutex;
+    private SingleInstanceSafeHandle? _handle;
     private bool _ownsMutex;
     private bool _disposed;
 
@@ -22,67 +13,63 @@ public sealed class SingleInstanceGuard : IDisposable
 
     public bool IsOwned => _ownsMutex;
 
-    public SingleInstanceGuard(string mutexName)
+    public SingleInstanceGuard(string mutexName) => MutexName = mutexName;
+
+    internal static string GetCurrentUserMutexName()
     {
-        MutexName = mutexName;
+        using var identity = WindowsIdentity.GetCurrent();
+        var sid = identity.User?.Value ?? throw new InvalidOperationException("The current user SID is unavailable.");
+        return $@"Local\VNotch_SingleInstance_{sid}";
     }
 
     public bool TryAcquire()
     {
-        _mutex = new Mutex(true, MutexName, out bool createdNew);
-        _ownsMutex = createdNew;
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _handle?.Dispose();
+        (_handle, _ownsMutex) = SingleInstanceSafeHandle.Acquire(MutexName, waitForRestartMs: 0);
         return _ownsMutex;
     }
 
     public bool TryWaitForPreviousInstance(TimeSpan timeout)
     {
-        if (_mutex == null)
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_handle is null or { IsInvalid: true } or { IsClosed: true })
+        {
             return false;
-
-        try
-        {
-            if (_mutex.WaitOne(timeout))
-            {
-                _ownsMutex = true;
-                return true;
-            }
-        }
-        catch (AbandonedMutexException)
-        {
-            // Previous instance terminated without releasing — we now own it.
-            _ownsMutex = true;
-            return true;
         }
 
-        return false;
+        uint timeoutMs = timeout <= TimeSpan.Zero
+            ? 0u
+            : (uint)Math.Min(uint.MaxValue, (long)timeout.TotalMilliseconds);
+        if (!_handle.Wait(timeoutMs))
+        {
+            return false;
+        }
+
+        _ownsMutex = true;
+        return true;
     }
 
     public void Release()
     {
-        if (!_ownsMutex || _mutex == null)
+        if (_handle == null)
+        {
             return;
-
-        try
-        {
-            _mutex.ReleaseMutex();
-        }
-        catch (ApplicationException ex)
-        {
-            // Swallow: shutting down, don't crash on mutex release failure.
-            System.Diagnostics.Debug.WriteLine($"SingleInstanceGuard: ReleaseMutex failed: {ex.Message}");
         }
 
+        _handle.Dispose();
+        _handle = null;
         _ownsMutex = false;
     }
 
     public void Dispose()
     {
         if (_disposed)
+        {
             return;
+        }
 
         Release();
-        _mutex?.Dispose();
-        _mutex = null;
         _disposed = true;
     }
 }

@@ -1,51 +1,31 @@
-using System.Runtime.InteropServices;
+using System.Windows.Interop;
 using System.Windows.Threading;
+using VNotch.Interop;
 using static VNotch.Services.Win32Interop;
 
 namespace VNotch.Services;
 
-public sealed partial class ZOrderManager : IDisposable
+public sealed class ZOrderManager : IDisposable
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_zorder_manager_should_throttle_assert(
-        byte force,
-        long nowTick,
-        long lastTick,
-        long throttleMs,
-        out byte outThrottle);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_zorder_manager_compute_burst_delays(
-        long durationMs,
-        byte aggressive,
-        out long outFirstDelayMs,
-        out long outRemainingMs);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_zorder_manager_should_process_foreground(
-        uint eventType,
-        long hwnd,
-        long selfHwnd,
-        out byte outProcess);
+    private const long TopmostThrottleMs = 80;
+    private const uint HidePolicyNone = 0u;
 
     private readonly Func<IntPtr> _getHwnd;
     private readonly Func<bool> _isEffectivelyVisible;
     private readonly Func<bool> _isSuspended;
     private readonly Func<bool> _stayBehindWindows;
     private readonly Action<IntPtr> _onForegroundChanged;
-
     private readonly Dispatcher _dispatcher;
 
-    private WinEventHook? _foregroundHook;
+    private ShellEventsSafeHandle? _shellEvents;
+    private InputHookSafeHandle? _foregroundHook;
+    private HwndSource? _hookSource;
     private IntPtr _pendingForegroundWindow;
     private int _foregroundDispatchQueued;
-
     private long _lastTopmostAssertTick = long.MinValue;
     private CancellationTokenSource? _burstCancellation;
+    private volatile bool _disposed;
 
-    private const long TopmostThrottleMs = 80;
     public ZOrderManager(
         Func<IntPtr> getHwnd,
         Func<bool> isEffectivelyVisible,
@@ -63,7 +43,10 @@ public sealed partial class ZOrderManager : IDisposable
 
     public void TriggerBurst(TimeSpan duration, bool aggressive = false)
     {
-        if (_disposed || duration <= TimeSpan.Zero) return;
+        if (_disposed || duration <= TimeSpan.Zero)
+        {
+            return;
+        }
 
         EnsureTopmost(force: true);
         var cancellation = new CancellationTokenSource();
@@ -73,53 +56,230 @@ public sealed partial class ZOrderManager : IDisposable
         ReassertAfterForegroundTransitionAsync(duration, aggressive, cancellation.Token)
             .SafeFireAndForget("ZORDER-BURST");
     }
-    public void EnsureTopmost(bool force = false)
+
+    public unsafe void EnsureTopmost(bool force = false)
     {
-        if (_disposed) return;
-        var hwnd = _getHwnd();
-        if (hwnd == IntPtr.Zero || !_isEffectivelyVisible()) return;
-
-        // Desktop mode opts out of topmost watchdog so maximized apps own screen space
-        // while notch remains accessible on desktop reveal.
-        if (_stayBehindWindows())
+        if (_disposed)
         {
-            if (!force && IsWindowDirectlyAboveDesktop(hwnd, out _))
-                return;
-
-            SetWindowPos(hwnd, GetDesktopLayerInsertAfter(hwnd), 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             return;
         }
 
-        if (_isSuspended()) return;
+        IntPtr hwnd = _getHwnd();
+        if (hwnd == IntPtr.Zero || !_isEffectivelyVisible())
+        {
+            return;
+        }
+
+        if (_stayBehindWindows())
+        {
+            EnsureDesktopLayer(hwnd, force);
+            return;
+        }
+
+        if (_isSuspended())
+        {
+            return;
+        }
 
         long nowTick = Environment.TickCount64;
-        long lastTick = Interlocked.Read(ref _lastTopmostAssertTick);
-        if (vn_zorder_manager_should_throttle_assert(force ? (byte)1 : (byte)0, nowTick, lastTick, TopmostThrottleMs, out byte throttle) == 0 && throttle != 0)
+        var req = new PlatformShellNative.VnZOrderThrottleRequest
+        {
+            NowTick = nowTick,
+            LastTick = Interlocked.Read(ref _lastTopmostAssertTick),
+            ThrottleMs = TopmostThrottleMs,
+            Force = (byte)(force ? 1 : 0)
+        };
+        if (PlatformShellNative.vn_shell_zorder_should_throttle_topmost_v2(&req, out byte throttle) == (int)NativeStatus.Ok
+            && throttle != 0)
+        {
             return;
+        }
 
         if (force || Win32Interop.GetWindow(hwnd, GW_HWNDPREV) != IntPtr.Zero)
         {
             Interlocked.Exchange(ref _lastTopmostAssertTick, nowTick);
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
 
-    private void ForegroundWindowChanged(uint eventType, IntPtr hwnd)
-    {
-        if (vn_zorder_manager_should_process_foreground(eventType, hwnd.ToInt64(), _getHwnd().ToInt64(), out byte shouldProcess) == 0 && shouldProcess == 0)
-            return;
+    public void AssertNow() => EnsureTopmost(force: true);
 
-        var dispatcher = _dispatcher;
-        if (_disposed || dispatcher.HasShutdownStarted) return;
-        System.Threading.Interlocked.Exchange(ref _pendingForegroundWindow, hwnd);
-        if (System.Threading.Interlocked.Exchange(ref _foregroundDispatchQueued, 1) != 0) return;
-        dispatcher.BeginInvoke(new Action(() =>
+    public void Start()
+    {
+        if (!_dispatcher.CheckAccess())
         {
-            System.Threading.Interlocked.Exchange(ref _foregroundDispatchQueued, 0);
-            IntPtr pending = System.Threading.Interlocked.Exchange(ref _pendingForegroundWindow, IntPtr.Zero);
-            if (!_disposed && pending != IntPtr.Zero) _onForegroundChanged(pending);
+            _dispatcher.Invoke(Start);
+            return;
+        }
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (_foregroundHook == null)
+        {
+            AttachForegroundHook();
+        }
+
+        AssertNow();
+    }
+
+    public void Stop()
+    {
+        if (!_dispatcher.CheckAccess())
+        {
+            _dispatcher.Invoke(Stop);
+            return;
+        }
+
+        var cancellation = Interlocked.Exchange(ref _burstCancellation, null);
+        cancellation?.Cancel();
+        cancellation?.Dispose();
+
+        DetachForegroundHook();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        Stop();
+    }
+
+    private static void EnsureDesktopLayer(IntPtr hwnd, bool force)
+    {
+        if (!force
+            && PlatformShellNative.vn_win32_is_window_directly_above_desktop_v2(hwnd, out byte isAbove, out _) == (int)NativeStatus.Ok
+            && isAbove != 0)
+        {
+            return;
+        }
+
+        IntPtr insertAfter = PlatformShellNative.vn_win32_get_desktop_layer_insert_after(hwnd, out long anchor) == (int)NativeStatus.Ok
+            ? (IntPtr)anchor
+            : HWND_NOTOPMOST;
+        SetWindowPos(
+            hwnd,
+            insertAfter,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    private void AttachForegroundHook()
+    {
+        IntPtr hwnd = _getHwnd();
+        var source = hwnd != IntPtr.Zero ? HwndSource.FromHwnd(hwnd) : null;
+        if (source is { IsDisposed: true })
+        {
+            source = null;
+        }
+
+        var events = ShellEventsSafeHandle.Create(source?.Handle ?? IntPtr.Zero);
+        if (!InputHookSafeHandle.TryCreateForeground(
+            (long)events.DangerousGetHandle(),
+            hwnd,
+            HidePolicyNone,
+            out var hook) || hook == null)
+        {
+            events.Dispose();
+            return;
+        }
+
+        _shellEvents = events;
+        _foregroundHook = hook;
+        if (source != null)
+        {
+            source.AddHook(WndProc);
+            _hookSource = source;
+        }
+    }
+
+    private void DetachForegroundHook()
+    {
+        if (_hookSource is { IsDisposed: false } source)
+        {
+            source.RemoveHook(WndProc);
+        }
+
+        _hookSource = null;
+        _foregroundHook?.Dispose();
+        _foregroundHook = null;
+        _shellEvents?.Dispose();
+        _shellEvents = null;
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg != ShellEventsSafeHandle.WakeMessage || _disposed)
+        {
+            return IntPtr.Zero;
+        }
+
+        var events = _shellEvents;
+        if (events is null or { IsInvalid: true } or { IsClosed: true })
+        {
+            return IntPtr.Zero;
+        }
+
+        var items = events.PollEvents();
+        for (int i = 0; i < items.Count; i++)
+        {
+            var evt = items[i];
+            if (string.Equals(evt.Kind, "foregroundChanged", StringComparison.Ordinal) && evt.Hwnd.HasValue)
+            {
+                OnForegroundWindowChanged((IntPtr)evt.Hwnd.Value);
+            }
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private void OnForegroundWindowChanged(IntPtr hwnd)
+    {
+        if (PlatformShellNative.vn_shell_zorder_should_process_foreground_v2(
+                EVENT_SYSTEM_FOREGROUND,
+                hwnd,
+                _getHwnd(),
+                out byte shouldProcess) != (int)NativeStatus.Ok
+            || shouldProcess == 0)
+        {
+            return;
+        }
+
+        if (_disposed || _dispatcher.HasShutdownStarted)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _pendingForegroundWindow, hwnd);
+        if (Interlocked.Exchange(ref _foregroundDispatchQueued, 1) != 0)
+        {
+            return;
+        }
+
+        _dispatcher.BeginInvoke(new Action(() =>
+        {
+            Interlocked.Exchange(ref _foregroundDispatchQueued, 0);
+            IntPtr pending = Interlocked.Exchange(ref _pendingForegroundWindow, IntPtr.Zero);
+            if (!_disposed && pending != IntPtr.Zero)
+            {
+                _onForegroundChanged(pending);
+            }
         }), DispatcherPriority.Background);
     }
 
@@ -131,75 +291,40 @@ public sealed partial class ZOrderManager : IDisposable
         try
         {
             long durationMs = (long)duration.TotalMilliseconds;
-            _ = vn_zorder_manager_compute_burst_delays(durationMs, aggressive ? (byte)1 : (byte)0, out long firstMs, out long remMs);
-            TimeSpan firstDelay = TimeSpan.FromMilliseconds(firstMs);
-            await Task.Delay(firstDelay, cancellationToken).ConfigureAwait(false);
+            if (PlatformShellNative.vn_shell_zorder_compute_burst_delays_v2(
+                    durationMs,
+                    (byte)(aggressive ? 1 : 0),
+                    out long firstMs,
+                    out long remainingMs) != (int)NativeStatus.Ok)
+            {
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(firstMs), cancellationToken).ConfigureAwait(false);
             await ReassertOnDispatcherAsync(cancellationToken).ConfigureAwait(false);
 
-            if (remMs > 0)
+            if (remainingMs > 0)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(remMs), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(remainingMs), cancellationToken).ConfigureAwait(false);
                 await ReassertOnDispatcherAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // Expected when cancellation is requested.
+            // Expected when superseded or stopped.
         }
     }
 
     private Task ReassertOnDispatcherAsync(CancellationToken cancellationToken)
     {
         if (_disposed || _dispatcher.HasShutdownStarted || cancellationToken.IsCancellationRequested)
+        {
             return Task.CompletedTask;
+        }
 
         return _dispatcher.InvokeAsync(
             () => EnsureTopmost(force: true),
             DispatcherPriority.Background,
             cancellationToken).Task;
-    }
-
-    private volatile bool _disposed;
-
-    public void Dispose()
-    {
-        if (_disposed) return;
-        _disposed = true;
-        Stop();
-    }
-
-    public void Start()
-    {
-        if (!_dispatcher.CheckAccess()) { _dispatcher.Invoke(Start); return; }
-        if (_disposed) return;
-        if (_foregroundHook == null)
-        {
-            var hook = new WinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, ForegroundWindowChanged);
-            if (hook.Install())
-            {
-                _foregroundHook = hook;
-            }
-        }
-        AssertNow();
-    }
-
-    public void Stop()
-    {
-        if (!_dispatcher.CheckAccess()) { _dispatcher.Invoke(Stop); return; }
-        var cancellation = Interlocked.Exchange(ref _burstCancellation, null);
-        cancellation?.Cancel();
-        cancellation?.Dispose();
-
-        var foregroundHook = _foregroundHook;
-        if (foregroundHook != null)
-        {
-            foregroundHook.Dispose();
-            if (!foregroundHook.IsInstalled) _foregroundHook = null;
-        }
-    }
-
-    public void AssertNow()
-    {
-        EnsureTopmost(force: true);
     }
 }

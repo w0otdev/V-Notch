@@ -469,10 +469,23 @@ pub struct VnIdleHideStepRequest {
     pub delay_ms: i64,
     /// Monotonic tick in milliseconds.
     pub now_ms: i64,
-    /// `bit0=enabled, bit1=frozen, bit2=empty_and_idle`.
+    /// `bit0=enabled, bit1=frozen, bit2=empty_and_idle, bit3=current_hidden, bit4=sync_hidden`.
     pub flags: u32,
     /// Alignment padding.
     pub pad0: u32,
+}
+
+impl VnIdleHideStepRequest {
+    /// `flags` bit: idle auto-hide is enabled.
+    pub const FLAG_ENABLED: u32 = 1;
+    /// `flags` bit: visibility changes are frozen.
+    pub const FLAG_FROZEN: u32 = 2;
+    /// `flags` bit: notch has no active content and user input is idle.
+    pub const FLAG_EMPTY_AND_IDLE: u32 = 4;
+    /// `flags` bit: caller's current idle-hidden state.
+    pub const FLAG_CURRENT_HIDDEN: u32 = 8;
+    /// `flags` bit: synchronize coordinator `hidden` state from [`Self::FLAG_CURRENT_HIDDEN`].
+    pub const FLAG_SYNC_HIDDEN: u32 = 16;
 }
 
 /// Output struct for `vn_shell_step_idle_hide` (`8` bytes).
@@ -499,10 +512,27 @@ pub struct VnFullscreenEvalRequest {
     pub notch_hwnd: isize,
     /// Monotonic tick in milliseconds.
     pub now_ms: i64,
-    /// `bit0=hide_exclusive, bit1=hide_windowed, bit2=suppressed, bit3=force`.
+    /// `bit0=hide_exclusive, bit1=hide_windowed, bit2=suppressed, bit3=force, bit4=frozen, bit5=current_hidden, bit6=sync_hidden`.
     pub flags: u32,
     /// Alignment padding.
     pub pad0: u32,
+}
+
+impl VnFullscreenEvalRequest {
+    /// `flags` bit: hide on exclusive fullscreen.
+    pub const FLAG_HIDE_EXCLUSIVE: u32 = 1;
+    /// `flags` bit: hide on windowed/borderless fullscreen.
+    pub const FLAG_HIDE_WINDOWED: u32 = 2;
+    /// `flags` bit: fullscreen auto-hide is temporarily suppressed.
+    pub const FLAG_SUPPRESSED: u32 = 4;
+    /// `flags` bit: bypass throttle and cooldown checks.
+    pub const FLAG_FORCE: u32 = 8;
+    /// `flags` bit: visibility changes are frozen.
+    pub const FLAG_FROZEN: u32 = 16;
+    /// `flags` bit: caller's current fullscreen-hidden state.
+    pub const FLAG_CURRENT_HIDDEN: u32 = 32;
+    /// `flags` bit: synchronize coordinator `hidden` state from [`Self::FLAG_CURRENT_HIDDEN`].
+    pub const FLAG_SYNC_HIDDEN: u32 = 64;
 }
 
 /// Output struct for `vn_shell_eval_fullscreen` (`4` bytes).
@@ -938,6 +968,68 @@ pub struct VnShellIconRequest {
     pub flags: u32,
 }
 
+/// Request struct for `vn_shell_calc_centered_bounds_v2` (`32` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnCenteredBoundsRequest {
+    /// Target width in DIPs.
+    pub width_dip: f64,
+    /// Target height in DIPs.
+    pub height_dip: f64,
+    /// Monitor DPI scale factor.
+    pub dpi_scale: f64,
+    /// Screen left pixel.
+    pub screen_left: i32,
+    /// Screen width in pixels.
+    pub screen_width: i32,
+}
+
+/// Output struct for `vn_shell_calc_centered_bounds_v2` (`12` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnCenteredBoundsOut {
+    /// Horizontally centered pixel X coordinate.
+    pub x: i32,
+    /// Scaled pixel width.
+    pub width: i32,
+    /// Scaled pixel height.
+    pub height: i32,
+}
+
+/// Request struct for `vn_shell_zorder_should_throttle_topmost_v2` (`32` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnZOrderThrottleRequest {
+    /// Current tick count in milliseconds.
+    pub now_tick: i64,
+    /// Last topmost assertion tick count in milliseconds.
+    pub last_tick: i64,
+    /// Throttle window in milliseconds.
+    pub throttle_ms: i64,
+    /// Non-zero when topmost assertion is forced.
+    pub force: u8,
+    /// Explicit alignment padding.
+    pub reserved: [u8; 7],
+}
+
+/// Request struct for `vn_shell_hover_configure` (`40` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnHoverConfigureRequest {
+    /// Notch left coordinate.
+    pub notch_left: f64,
+    /// Notch top coordinate.
+    pub notch_top: f64,
+    /// Notch width.
+    pub notch_width: f64,
+    /// Notch height.
+    pub notch_height: f64,
+    /// Horizontal/bottom hover expansion margin (`< 0` preserves current margin).
+    pub hover_zone_margin: i32,
+    /// Flags: `bit0=responsive`, `bit1=reset_state`, `bit2=update_bounds`.
+    pub flags: u32,
+}
+
 // Compile-time layout assertions (must match `docs/migration/adr/m04-platform-shell.md:486-532`)
 const _: () = assert!(size_of::<VnProcessEntry>() == 528);
 const _: () = assert!(size_of::<VnTransitionSnapshotPod>() == 32);
@@ -985,6 +1077,10 @@ const _: () = assert!(size_of::<VnHotkeyParseOut>() == 16);
 const _: () = assert!(size_of::<VnProcessInfoOut>() == 32);
 const _: () = assert!(size_of::<VnMscIconParseOut>() == 16);
 const _: () = assert!(size_of::<VnShellIconRequest>() == 24);
+const _: () = assert!(size_of::<VnCenteredBoundsRequest>() == 32);
+const _: () = assert!(size_of::<VnCenteredBoundsOut>() == 12);
+const _: () = assert!(size_of::<VnZOrderThrottleRequest>() == 32);
+const _: () = assert!(size_of::<VnHoverConfigureRequest>() == 40);
 
 // ===========================================================================
 // Frozen ABI 2.1 Legacy Packed PODs (`Pack = 1`, read/write via unaligned)

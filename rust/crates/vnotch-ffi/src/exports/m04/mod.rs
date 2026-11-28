@@ -233,10 +233,359 @@ mod tests {
             vn_startup_set_enabled(2, null(), 0, &raw mut err),
             VnStatus::InvalidArg as i32
         );
+        assert_eq!(err, 87);
         assert_eq!(
             vn_process_priority_is_high(null(), 0, null_mut()),
             VnStatus::InvalidArg as i32
         );
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_startup_set_enabled_sets_invalid_arg_win32_error_under_miri() {
+        for (enable, len) in [(2u8, 0i32), (1, 0), (1, -1), (1, 1), (0, -1), (0, 1)] {
+            let mut err = 0i32;
+            assert_eq!(
+                vn_startup_set_enabled(enable, null(), len, &raw mut err),
+                VnStatus::InvalidArg as i32
+            );
+            assert_eq!(err, 87);
+        }
+        let blank: [u16; 2] = [u16::from(b' '), u16::from(b'\t')];
+        let mut err = 0i32;
+        assert_eq!(
+            vn_startup_set_enabled(1, blank.as_ptr(), 2, &raw mut err),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(err, 87);
+        let quoted: [u16; 3] = [u16::from(b'a'), u16::from(b'"'), u16::from(b'b')];
+        err = 0;
+        assert_eq!(
+            vn_startup_set_enabled(1, quoted.as_ptr(), 3, &raw mut err),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(err, 87);
+    }
+
+    #[test]
+    fn abi_v2_ui_scheduled_timer_math_roundtrip_under_miri() {
+        let mut due = 0i64;
+        assert_eq!(
+            vn_ui_scheduled_timer_compute_due_timestamp(1000, 0.5, 10_000_000, &raw mut due),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(due, 5_001_000);
+        assert_eq!(
+            vn_ui_scheduled_timer_compute_due_timestamp(1000, 0.5, 10_000_000, null_mut()),
+            VnStatus::InvalidArg as i32
+        );
+
+        let mut delay_ms = 0.0f64;
+        assert_eq!(
+            vn_ui_scheduled_timer_compute_wakeup_delay_ms(
+                5_001_000,
+                1000,
+                10_000_000,
+                &raw mut delay_ms
+            ),
+            VnStatus::Ok as i32
+        );
+        assert!((delay_ms - 500.0).abs() < f64::EPSILON);
+        assert_eq!(
+            vn_ui_scheduled_timer_compute_wakeup_delay_ms(5_001_000, 1000, 10_000_000, null_mut()),
+            VnStatus::InvalidArg as i32
+        );
+    }
+
+    fn slice_token(csv: &str, s: VnNavTabTokenSliceV2) -> &str {
+        let off = usize::try_from(s.offset).unwrap_or(0);
+        let len = usize::try_from(s.length).unwrap_or(0);
+        &csv[off..off + len]
+    }
+
+    #[test]
+    fn abi_v2_nav_tabs_overflow_populates_written_and_retries_under_miri() {
+        let csv: String = (0..70)
+            .map(|i| format!("Tab{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let len = u32::try_from(csv.len()).unwrap_or(0);
+        let mut stack = [VnNavTabTokenSliceV2::default(); 64];
+        let mut buf = VnNavTokenSliceBuffer {
+            slices: stack.as_mut_ptr(),
+            cap: 64,
+            written: 0,
+        };
+        assert_eq!(
+            vn_shell_nav_tabs_parse_unique_tokens_v2(csv.as_ptr(), len, &raw mut buf),
+            VnStatus::BufferTooSmall as i32
+        );
+        assert_eq!(buf.written, 70);
+
+        let mut heap = vec![VnNavTabTokenSliceV2::default(); buf.written as usize];
+        buf.slices = heap.as_mut_ptr();
+        buf.cap = buf.written;
+        buf.written = 0;
+        assert_eq!(
+            vn_shell_nav_tabs_parse_unique_tokens_v2(csv.as_ptr(), len, &raw mut buf),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(buf.written, 70);
+        assert_eq!(slice_token(&csv, heap[0]), "Tab0");
+        assert_eq!(slice_token(&csv, heap[69]), "Tab69");
+    }
+
+    #[test]
+    fn abi_v2_startup_set_enabled_utf8_invalid_args_set_win32_87_under_miri() {
+        for (enable, len) in [(2u8, 0u32), (1, 0), (0, 1)] {
+            let mut win32 = 0i32;
+            assert_eq!(
+                vn_startup_set_enabled_utf8(enable, null(), len, &raw mut win32),
+                VnStatus::InvalidArg as i32
+            );
+            assert_eq!(win32, 87);
+        }
+        for bad in [b"  \t".as_slice(), b"C:\\a\"b.exe".as_slice()] {
+            let mut win32 = 0i32;
+            assert_eq!(
+                vn_startup_set_enabled_utf8(
+                    1,
+                    bad.as_ptr(),
+                    u32::try_from(bad.len()).unwrap_or(0),
+                    &raw mut win32
+                ),
+                VnStatus::InvalidArg as i32
+            );
+            assert_eq!(win32, 87);
+        }
+    }
+
+    #[test]
+    fn abi_v2_centered_bounds_work_under_miri() {
+        let req = VnCenteredBoundsRequest {
+            width_dip: 400.0,
+            height_dip: 300.0,
+            dpi_scale: 1.5,
+            screen_left: 100,
+            screen_width: 1920,
+        };
+        let mut out = VnCenteredBoundsOut::default();
+        assert_eq!(
+            vn_shell_calc_centered_bounds_v2(&raw const req, &raw mut out),
+            0
+        );
+        assert_eq!((out.x, out.width, out.height), (760, 600, 450));
+    }
+
+    #[test]
+    fn abi_v2_expanded_width_and_visibility_work_under_miri() {
+        let mut width = 0.0f64;
+        assert_eq!(vn_shell_compute_expanded_width_v2(1, &raw mut width), 0);
+        assert!((width - 328.0).abs() < f64::EPSILON);
+        assert_eq!(vn_shell_compute_expanded_width_v2(3, &raw mut width), 0);
+        assert!((width - 480.0).abs() < f64::EPSILON);
+
+        let mut vis = 0u8;
+        assert_eq!(vn_shell_is_effectively_visible_v2(1, &raw mut vis), 0);
+        assert_eq!(vis, 1);
+        assert_eq!(vn_shell_is_effectively_visible_v2(3, &raw mut vis), 0);
+        assert_eq!(vis, 0);
+    }
+
+    #[test]
+    fn abi_v2_zorder_policies_work_under_miri() {
+        let z_req = VnZOrderThrottleRequest {
+            now_tick: 120,
+            last_tick: 100,
+            throttle_ms: 80,
+            force: 0,
+            reserved: [0; 7],
+        };
+        let mut throttle = 0u8;
+        assert_eq!(
+            vn_shell_zorder_should_throttle_topmost_v2(&raw const z_req, &raw mut throttle),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(throttle, 1);
+
+        let (mut first, mut rem) = (0i64, 0i64);
+        assert_eq!(
+            vn_shell_zorder_compute_burst_delays_v2(600, 1, &raw mut first, &raw mut rem),
+            VnStatus::Ok as i32
+        );
+        assert_eq!((first, rem), (250, 350));
+        assert_eq!(
+            vn_shell_zorder_compute_burst_delays_v2(-1, 1, &raw mut first, &raw mut rem),
+            VnStatus::InvalidArg as i32
+        );
+
+        let mut proc_fg = 0u8;
+        assert_eq!(
+            vn_shell_zorder_should_process_foreground_v2(3, 123, 456, &raw mut proc_fg),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(proc_fg, 1);
+    }
+
+    #[test]
+    fn abi_v2_file_icon_and_blocked_class_policies_work_under_miri() {
+        let unc = b"\\\\server\\share\\file.txt";
+        let mut can_probe = 1u8;
+        assert_eq!(
+            vn_file_icon_can_probe_local_path_v2(unc.as_ptr(), 23, &raw mut can_probe),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(can_probe, 0);
+
+        let mut evict = -1i32;
+        assert_eq!(
+            vn_file_icon_compute_evict_count_v2(100, 128, &raw mut evict),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(evict, 0);
+        assert_eq!(
+            vn_file_icon_compute_evict_count_v2(150, 128, &raw mut evict),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(evict, 32);
+
+        let cls = b"Shell_TrayWnd";
+        let mut blocked = 0u8;
+        assert_eq!(
+            vn_shell_fullscreen_is_blocked_class_utf8(cls.as_ptr(), 13, &raw mut blocked),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(blocked, 1);
+    }
+
+    #[test]
+    fn abi_v2_hover_configure_updates_bounds_and_steps_under_miri() {
+        let mut coord = 0i64;
+        assert_eq!(
+            vn_shell_coordinator_create(0, &raw mut coord),
+            VnStatus::Ok as i32
+        );
+        let cfg = VnHoverConfigureRequest {
+            notch_left: 100.0,
+            notch_top: 0.0,
+            notch_width: 200.0,
+            notch_height: 32.0,
+            hover_zone_margin: 50,
+            flags: 1 | 4,
+        };
+        assert_eq!(vn_shell_hover_configure(coord, &raw const cfg), 0);
+        let s1 = VnHoverStepRequest {
+            px: 150.0,
+            py: 10.0,
+            now_ms: 1000,
+        };
+        let s2 = VnHoverStepRequest {
+            px: 150.0,
+            py: 10.0,
+            now_ms: 1200,
+        };
+        let mut out = VnHoverStepOut::default();
+        assert_eq!(vn_shell_step_hover(coord, &raw const s1, &raw mut out), 0);
+        assert_eq!(out.hovering, 0);
+        assert_eq!(vn_shell_step_hover(coord, &raw const s2, &raw mut out), 0);
+        assert_eq!((out.hovering, out.enter_edge), (1, 1));
+        assert_eq!(vn_shell_coordinator_destroy(coord), 0);
+    }
+
+    #[test]
+    fn abi_v2_events_poll_empty_returns_empty_owned_bytes_under_miri() {
+        let mut session = 0i64;
+        assert_eq!(vn_shell_events_create(0, &raw mut session), 0);
+        let mut owned = VnOwnedBytes {
+            ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+            len: 99,
+            _reserved: 0,
+        };
+        assert_eq!(vn_shell_events_poll(session, 16, &raw mut owned), 0);
+        assert!(owned.ptr.is_null());
+        assert_eq!(owned.len, 0);
+        assert_eq!(vn_shell_events_destroy(session), 0);
+    }
+
+    #[test]
+    fn abi_v2_idle_hide_sync_flags_work_under_miri() {
+        let mut coord = 0i64;
+        assert_eq!(vn_shell_coordinator_create(0, &raw mut coord), 0);
+        let sync_frozen = VnIdleHideStepRequest::FLAG_ENABLED
+            | VnIdleHideStepRequest::FLAG_FROZEN
+            | VnIdleHideStepRequest::FLAG_EMPTY_AND_IDLE
+            | VnIdleHideStepRequest::FLAG_CURRENT_HIDDEN
+            | VnIdleHideStepRequest::FLAG_SYNC_HIDDEN;
+        let mut out = VnIdleHideStepOut::default();
+        let req = VnIdleHideStepRequest {
+            delay_ms: 500,
+            now_ms: 0,
+            flags: sync_frozen,
+            pad0: 0,
+        };
+        assert_eq!(
+            vn_shell_step_idle_hide(coord, &raw const req, &raw mut out),
+            0
+        );
+        assert_eq!((out.hidden, out.changed), (1, 0));
+        let unfrozen = VnIdleHideStepRequest {
+            now_ms: 11_000,
+            flags: sync_frozen & !VnIdleHideStepRequest::FLAG_FROZEN,
+            ..req
+        };
+        assert_eq!(
+            vn_shell_step_idle_hide(coord, &raw const unfrozen, &raw mut out),
+            0
+        );
+        assert_eq!((out.hidden, out.changed), (1, 0));
+        assert_eq!(vn_shell_coordinator_destroy(coord), 0);
+    }
+
+    #[test]
+    fn abi_v2_scaled_pixels_and_anchor_ratio_work_under_miri() {
+        let mut px = 0i32;
+        assert_eq!(vn_shell_calc_scaled_pixels_v2(100.5, 1.5, &raw mut px), 0);
+        assert_eq!(px, 151);
+        assert_eq!(
+            vn_shell_calc_scaled_pixels_v2(100.0, 0.0, &raw mut px),
+            VnStatus::InvalidArg as i32
+        );
+
+        let mut ratio = -1.0f64;
+        assert_eq!(
+            vn_notch_position_from_anchor_v2(960.0, 0, 1920, &raw mut ratio),
+            0
+        );
+        assert!((ratio - 0.5).abs() < f64::EPSILON);
+        assert_eq!(
+            vn_notch_position_from_anchor_v2(960.0, 0, 0, &raw mut ratio),
+            VnStatus::InvalidArg as i32
+        );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn abi_v2_fullscreen_sync_clears_hidden_when_suppressed() {
+        let mut coord = 0i64;
+        assert_eq!(vn_shell_coordinator_create(0, &raw mut coord), 0);
+        let req = VnFullscreenEvalRequest {
+            fg_hwnd: 0,
+            notch_hwnd: 0,
+            now_ms: 1000,
+            flags: VnFullscreenEvalRequest::FLAG_HIDE_EXCLUSIVE
+                | VnFullscreenEvalRequest::FLAG_HIDE_WINDOWED
+                | VnFullscreenEvalRequest::FLAG_SUPPRESSED
+                | VnFullscreenEvalRequest::FLAG_CURRENT_HIDDEN
+                | VnFullscreenEvalRequest::FLAG_SYNC_HIDDEN,
+            pad0: 0,
+        };
+        let mut out = VnFullscreenEvalOut::default();
+        assert_eq!(
+            vn_shell_eval_fullscreen(coord, &raw const req, &raw mut out),
+            0
+        );
+        assert_eq!((out.hidden, out.changed), (0, 1));
+        assert_eq!(vn_shell_coordinator_destroy(coord), 0);
     }
 
     #[repr(C, align(16))]

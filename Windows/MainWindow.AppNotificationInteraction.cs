@@ -11,45 +11,6 @@ namespace VNotch;
 
 public partial class MainWindow
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnAppNotifyDragState
-    {
-        public double LastX;
-        public double LastY;
-        public long LastTimestamp;
-        public double Velocity;
-        public byte IsDragging;
-        public byte Reserved0;
-        public byte Reserved1;
-        public byte Reserved2;
-    }
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_appnotify_step_drag_interaction(
-        ref VnAppNotifyDragState ioState,
-        double pointX,
-        double pointY,
-        double originX,
-        double originY,
-        long timestamp,
-        out double outTranslateX,
-        out double outTranslateY,
-        out double outOpacity,
-        out byte outMoved,
-        out byte outStartedDragging);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_appnotify_eval_drag_release(
-        double pointX,
-        double originX,
-        long lastTimestamp,
-        long timestamp,
-        double velocity,
-        byte isDragging,
-        out byte outDismiss,
-        out int outDismissDirection,
-        out byte outIsClick);
-
     private bool _appNotificationPointerDown;
     private bool _appNotificationDragging;
     private Point _appNotificationPointerOrigin;
@@ -59,7 +20,11 @@ public partial class MainWindow
 
     internal void BeginAppNotificationInteraction(Point point, long timestamp)
     {
-        if (!_isAppNotificationBannerVisible || _isAppNotificationBannerExiting || _appNotificationPointerDown) return;
+        if (!_isAppNotificationBannerVisible || _isAppNotificationBannerExiting || _appNotificationPointerDown)
+        {
+            return;
+        }
+
         _appNotificationPointerDown = true;
         _appNotificationDragging = false;
         _appNotificationPointerOrigin = _appNotificationLastPointer = point;
@@ -69,11 +34,14 @@ public partial class MainWindow
         AnimateAppNotificationHoverFeedback();
     }
 
-    internal void UpdateAppNotificationInteraction(Point point, long timestamp)
+    internal unsafe void UpdateAppNotificationInteraction(Point point, long timestamp)
     {
-        if (!_appNotificationPointerDown) return;
+        if (!_appNotificationPointerDown)
+        {
+            return;
+        }
 
-        var dragState = new VnAppNotifyDragState
+        var dragState = new PlatformShellNative.VnAppNotifyDragStateV2
         {
             LastX = _appNotificationLastPointer.X,
             LastY = _appNotificationLastPointer.Y,
@@ -81,25 +49,21 @@ public partial class MainWindow
             Velocity = _appNotificationPointerVelocity,
             IsDragging = _appNotificationDragging ? (byte)1 : (byte)0
         };
-
-        if (vn_appnotify_step_drag_interaction(
-                ref dragState,
-                point.X,
-                point.Y,
-                _appNotificationPointerOrigin.X,
-                _appNotificationPointerOrigin.Y,
-                timestamp,
-                out double x,
-                out double y,
-                out double opacity,
-                out byte moved,
-                out byte startedDragging) != 0 ||
-            moved == 0)
+        var req = new PlatformShellNative.VnDragStepRequest
+        {
+            PointX = point.X,
+            PointY = point.Y,
+            OriginX = _appNotificationPointerOrigin.X,
+            OriginY = _appNotificationPointerOrigin.Y,
+            Timestamp = timestamp
+        };
+        PlatformShellNative.VnDragStepOut res = default;
+        if (PlatformShellNative.vn_shell_appnotify_step_drag_v2(&dragState, &req, &res) != (int)NativeStatus.Ok || res.Moved == 0)
         {
             return;
         }
 
-        if (startedDragging != 0)
+        if (res.Started != 0)
         {
             _appNotificationDragging = true;
             SetAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty, AppNotificationBannerTranslate.Y);
@@ -113,38 +77,48 @@ public partial class MainWindow
         _appNotificationPointerVelocity = dragState.Velocity;
         _appNotificationLastPointer = new Point(dragState.LastX, dragState.LastY);
         _appNotificationLastPointerTime = dragState.LastTimestamp;
-        SetAppNotificationValue(AppNotificationShellTranslate, TranslateTransform.XProperty, x);
-        SetAppNotificationValue(AppNotificationShadowTranslate, TranslateTransform.XProperty, x);
-        SetAppNotificationValue(AppNotificationShellTranslate, TranslateTransform.YProperty, y);
-        SetAppNotificationValue(AppNotificationShadowTranslate, TranslateTransform.YProperty, y);
-        SetAppNotificationOpacity(AppNotificationBanner, opacity);
+        SetAppNotificationValue(AppNotificationShellTranslate, TranslateTransform.XProperty, res.Tx);
+        SetAppNotificationValue(AppNotificationShadowTranslate, TranslateTransform.XProperty, res.Tx);
+        SetAppNotificationValue(AppNotificationShellTranslate, TranslateTransform.YProperty, res.Ty);
+        SetAppNotificationValue(AppNotificationShadowTranslate, TranslateTransform.YProperty, res.Ty);
+        SetAppNotificationOpacity(AppNotificationBanner, res.Opacity);
         _liquidGlass?.SetLiveRegion(GetGlassCaptureRegion());
     }
 
-    internal bool EndAppNotificationInteraction(Point point, long timestamp)
+    internal unsafe bool EndAppNotificationInteraction(Point point, long timestamp)
     {
-        if (!_appNotificationPointerDown) return false;
+        if (!_appNotificationPointerDown)
+        {
+            return false;
+        }
 
-        _ = vn_appnotify_eval_drag_release(
-            point.X,
-            _appNotificationPointerOrigin.X,
-            _appNotificationLastPointerTime,
-            timestamp,
-            _appNotificationPointerVelocity,
-            _appNotificationDragging ? (byte)1 : (byte)0,
-            out byte dismissByte,
-            out int dismissDirection,
-            out byte isClickByte);
+        var req = new PlatformShellNative.VnDragReleaseRequest
+        {
+            PointX = point.X,
+            OriginX = _appNotificationPointerOrigin.X,
+            Velocity = _appNotificationPointerVelocity,
+            LastTs = _appNotificationLastPointerTime,
+            Ts = timestamp,
+            IsDragging = _appNotificationDragging ? (byte)1 : (byte)0
+        };
+        PlatformShellNative.VnDragReleaseOut res = default;
+        _ = PlatformShellNative.vn_shell_appnotify_eval_release_v2(&req, &res);
 
         ResetAppNotificationPointer();
-        if (dismissByte != 0) BeginAppNotificationDismiss(dismissDirection);
+        if (res.Dismiss != 0)
+        {
+            BeginAppNotificationDismiss(res.Dir);
+        }
         else
         {
             SnapAppNotificationBack();
             if (!_isAppNotificationHovered && AutoDismissAppNotification)
+            {
                 ScheduleAppNotificationDismiss(_appNotificationRemainingMs, _appNotificationGeneration);
+            }
         }
-        return isClickByte != 0;
+
+        return res.IsClick != 0;
     }
 
     private void SnapAppNotificationBack()

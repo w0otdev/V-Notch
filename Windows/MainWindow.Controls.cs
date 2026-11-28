@@ -259,65 +259,46 @@ public partial class MainWindow
         _isCompactVolumeWheelActive = false;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnVolumeWheelState
-    {
-        public double Accumulator;
-        public long LastWheelUtcTicks;
-        public long SuppressUntilUtcTicks;
-        public byte IsWheelActive;
-        public byte Reserved0;
-        public byte Reserved1;
-        public byte Reserved2;
-    }
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_mainwindow_step_volume_wheel(
-        ref VnVolumeWheelState ioState,
-        int rawDelta,
-        long nowUtcTicks,
-        byte isIndicatorActive,
-        out int outVolumeDelta,
-        out byte outAccepted,
-        out byte outSuppressed);
-
-    private bool TryGetCompactVolumeWheelDelta(int rawDelta, out int volumeDelta)
+    private unsafe bool TryGetCompactVolumeWheelDelta(int rawDelta, out int volumeDelta)
     {
         volumeDelta = 0;
-        if (rawDelta == 0) return false;
+        if (rawDelta == 0)
+        {
+            return false;
+        }
 
-        var state = new VnVolumeWheelState
+        var state = new PlatformShellNative.VnVolumeWheelStateV2
         {
             Accumulator = _compactVolumeWheelAccumulator,
             LastWheelUtcTicks = _lastCompactVolumeWheelUtc.Ticks,
             SuppressUntilUtcTicks = _suppressCompactVolumeWheelUntilUtc.Ticks,
             IsWheelActive = _isCompactVolumeWheelActive ? (byte)1 : (byte)0
         };
-
-        if (vn_mainwindow_step_volume_wheel(
-                ref state,
-                rawDelta,
-                DateTime.UtcNow.Ticks,
-                _isVolumeIndicatorActive ? (byte)1 : (byte)0,
-                out volumeDelta,
-                out byte accepted,
-                out byte suppressed) != 0)
+        var req = new PlatformShellNative.VnVolumeWheelStepRequest
+        {
+            NowUtcTicks = DateTime.UtcNow.Ticks,
+            RawDelta = rawDelta,
+            IndicatorActive = _isVolumeIndicatorActive ? (byte)1 : (byte)0
+        };
+        PlatformShellNative.VnVolumeWheelStepOut res = default;
+        if (PlatformShellNative.vn_shell_step_volume_wheel_v2(&state, &req, &res) != (int)NativeStatus.Ok)
         {
             return false;
         }
 
-        if (suppressed != 0)
+        if (res.Suppressed != 0)
         {
             ResetCompactVolumeWheelIntent();
             return false;
         }
 
+        volumeDelta = res.VolumeDelta;
         _compactVolumeWheelAccumulator = state.Accumulator;
         _lastCompactVolumeWheelUtc = state.LastWheelUtcTicks <= 0
             ? DateTime.MinValue
             : new DateTime(state.LastWheelUtcTicks, DateTimeKind.Utc);
         _isCompactVolumeWheelActive = state.IsWheelActive != 0;
-        return accepted != 0;
+        return res.Accepted != 0;
     }
 
     private bool _volumeBaselinePending;

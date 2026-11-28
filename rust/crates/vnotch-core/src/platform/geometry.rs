@@ -461,6 +461,36 @@ pub fn calculate_centered_bounds(req: CenteredBoundsRequest) -> (i32, i32, i32) 
     (x, width, height)
 }
 
+/// Scales DIPs into physical pixels using round-half-to-even.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if `dip` or `scale` is non-finite or `scale <= 0.0`.
+pub fn calc_scaled_pixels(dip: f64, scale: f64) -> Result<i32, VnCoreError> {
+    if !dip.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return Err(VnCoreError::InvalidArg(
+            "dip and scale must be finite with positive scale",
+        ));
+    }
+    Ok(round_to_i32_ties_even(dip * scale))
+}
+
+/// Computes the clamped normalized horizontal anchor ratio `[0.0, 1.0]` within a screen span.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if `anchor_x` is non-finite or `screen_width <= 0`.
+pub fn notch_position_ratio_from_anchor(
+    anchor_x: f64,
+    screen_left: i32,
+    screen_width: i32,
+) -> Result<f64, VnCoreError> {
+    if !anchor_x.is_finite() || screen_width <= 0 {
+        return Err(VnCoreError::InvalidArg(
+            "anchor_x must be finite and screen_width must be positive",
+        ));
+    }
+    Ok(((anchor_x - f64::from(screen_left)) / f64::from(screen_width)).clamp(0.0, 1.0))
+}
+
 /// Returns whether the notch is effectively visible given fullscreen and idle hide states.
 #[must_use]
 pub const fn is_effectively_notch_visible(flags: ShellVisibilityFlags) -> bool {
