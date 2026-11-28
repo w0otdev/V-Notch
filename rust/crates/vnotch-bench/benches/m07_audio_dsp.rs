@@ -150,11 +150,27 @@ fn bench_sfx_and_noise(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_poll_spectrum(c: &mut Criterion) {
+    let seqlock = vnotch_rust::sys::m07::seqlock::AudioLevelsSeqLock::new();
+    seqlock.write(vnotch_rust::sys::m07::seqlock::AudioLevelsSnapshot {
+        levels: [0.2, 0.4, 0.6, 0.3, 0.1],
+        beat_accent: 0.25,
+        timestamp_ms: 12_345,
+        is_active: 1,
+        has_fresh_audio: 1,
+        reserved: [0; 6],
+    });
+    c.bench_function("m07_audio_dsp/audio_poll_spectrum_seqlock", |b| {
+        b.iter(|| black_box(seqlock.read()));
+    });
+}
+
 criterion_group!(
     benches,
     bench_fft_sizes,
     bench_dsp_512,
     bench_stream_512,
-    bench_sfx_and_noise
+    bench_sfx_and_noise,
+    bench_poll_spectrum
 );
 criterion_main!(benches);
