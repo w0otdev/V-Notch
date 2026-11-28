@@ -1,6 +1,12 @@
 //! Exact BGRA8 sliding-window horizontal and vertical box blur kernels.
 
-#[cfg(not(miri))]
+#[cfg_attr(
+    miri,
+    allow(
+        unused_imports,
+        reason = "rayon parallel stripes run sequentially under Miri"
+    )
+)]
 use rayon::prelude::*;
 
 use crate::error::VnCoreError;

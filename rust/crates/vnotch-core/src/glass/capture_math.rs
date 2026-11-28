@@ -374,7 +374,7 @@ pub fn inspect_layer_hit(wpx: &[u32], stride_px: usize, hw: usize, hh: usize) ->
             saw_zero_alpha |= zero_alpha;
             saw_alpha |= !zero_alpha;
             any_pixel |= px != 0;
-            all_opaque &= px != 0 && alpha == 255;
+            all_opaque &= px != 0 || alpha == 255;
             if (zero_alpha && saw_alpha) || (!zero_alpha && (alpha < 255 || saw_zero_alpha)) {
                 return HitPixelSummary {
                     any_pixel,
@@ -490,6 +490,31 @@ mod tests {
         assert!(!case(10, 10, 9, 10, 40, 400));
         assert!(!case(10, 10, 10, 10, 36, 400));
         assert!(case(10, 10, 10, 10, 44, 440));
+    }
+
+    #[test]
+    fn inspect_layer_hit_handles_gdi_opaque_zero_alpha_and_mixed_alpha() {
+        let hit = |any_pixel, needs_blend, all_opaque| HitPixelSummary {
+            any_pixel,
+            needs_blend,
+            all_opaque,
+        };
+        assert_eq!(
+            inspect_layer_hit(&[0x0012_3456u32; 4], 2, 2, 2),
+            hit(true, false, true)
+        );
+        assert_eq!(
+            inspect_layer_hit(&[0u32; 4], 2, 2, 2),
+            hit(false, false, false)
+        );
+        assert_eq!(
+            inspect_layer_hit(&[0xFF00_0000u32; 4], 2, 2, 2),
+            hit(true, false, true)
+        );
+        assert_eq!(
+            inspect_layer_hit(&[0x0012_3456u32, 0x8012_3456u32, 0, 0], 2, 2, 2),
+            hit(true, true, false)
+        );
     }
 
     proptest! {

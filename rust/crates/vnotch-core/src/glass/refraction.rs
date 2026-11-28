@@ -1,6 +1,12 @@
 //! Squircle LUT, refraction LUT, per-pixel refraction map builder, and gather kernels.
 
-#[cfg(not(miri))]
+#[cfg_attr(
+    miri,
+    allow(
+        unused_imports,
+        reason = "rayon parallel gather falls back to sequential under Miri"
+    )
+)]
 use rayon::prelude::*;
 
 use crate::error::VnCoreError;
@@ -267,6 +273,7 @@ pub fn pack_sample_coord(input: SampleCoordInput) -> (i32, i32) {
 }
 
 /// Bilinearly interpolates a single BGRA channel from packed coordinate `(idx, aux)`.
+/// Out-of-bounds offsets saturate to `0` so callers cannot trigger a slice panic.
 #[must_use]
 pub fn bilerp_channel(src: &[u8], idx_aux: (usize, i32), stride: usize, chan: usize) -> i32 {
     let (idx, aux) = idx_aux;
@@ -275,15 +282,39 @@ pub fn bilerp_channel(src: &[u8], idx_aux: (usize, i32), stride: usize, chan: us
     let wx = (aux >> 2) & 0x1FF;
     let wy = (aux >> 12) & 0x1FF;
 
-    let bas = idx + chan;
-    let p00 = i32::from(src[bas]);
-    let p10 = i32::from(src[bas + step_x]);
-    let p01 = i32::from(src[bas + step_y]);
-    let p11 = i32::from(src[bas + step_x + step_y]);
+    let Some(bas) = idx.checked_add(chan) else {
+        return 0;
+    };
+    let read = |off: Option<usize>| i32::from(off.and_then(|o| src.get(o).copied()).unwrap_or(0));
+    let p00 = read(Some(bas));
+    let p10 = read(bas.checked_add(step_x));
+    let p01 = read(bas.checked_add(step_y));
+    let p11 = read(bas.checked_add(step_x).and_then(|o| o.checked_add(step_y)));
 
     let top = (p00 << 8) + (p10 - p00) * wx;
     let bot = (p01 << 8) + (p11 - p01) * wx;
     ((top << 8) + (bot - top) * wy) >> 16
+}
+
+fn bilerp_channel_checked(
+    src: &[u8],
+    idx_aux: (usize, i32),
+    stride: usize,
+    chan: usize,
+) -> Result<i32, VnCoreError> {
+    let (idx, aux) = idx_aux;
+    let step_x = if (aux & 1) != 0 { 4 } else { 0 };
+    let step_y = if (aux & 2) != 0 { stride } else { 0 };
+    let max_off = idx
+        .checked_add(chan)
+        .and_then(|b| b.checked_add(step_x))
+        .and_then(|o| o.checked_add(step_y))
+        .filter(|&off| off < src.len())
+        .ok_or(VnCoreError::InvalidArg(
+            "refract source index out of bounds",
+        ))?;
+    let _ = max_off;
+    Ok(bilerp_channel(src, idx_aux, stride, chan))
 }
 
 /// Builds the 1D optical refraction curve LUT (`out_lut.len() >= 2`).
@@ -608,24 +639,39 @@ fn read_footprint(src: &[u8], m: &[i32; 6], stride: usize) -> Result<[i32; 3], V
     let weights = [128 + chroma / 2, 128, 128 - 58 * chroma / 256];
     let mut colors = [0i32; 3];
     for ch in 0..3 {
-        let outer = bilerp_channel(src, (idx0, m[1]), stride, ch);
-        let inner = bilerp_channel(src, (idx1, m[3]), stride, ch);
+        let outer = bilerp_channel_checked(src, (idx0, m[1]), stride, ch)?;
+        let inner = bilerp_channel_checked(src, (idx1, m[3]), stride, ch)?;
         colors[ch] = (outer * (256 - weights[ch]) + inner * weights[ch] + 128) >> 8;
     }
     Ok(colors)
 }
 
 #[inline]
-fn sample_mono_pixel(src: &[u8], b_u: usize, aux_b: i32, stride: usize) -> [i32; 3] {
+fn sample_mono_pixel(
+    src: &[u8],
+    b_u: usize,
+    aux_b: i32,
+    stride: usize,
+) -> Result<[i32; 3], VnCoreError> {
     if (aux_b >> 2) == 0 {
-        return [
-            i32::from(src[b_u]),
-            i32::from(src[b_u + 1]),
-            i32::from(src[b_u + 2]),
-        ];
+        let px = src
+            .get(b_u..b_u.saturating_add(3))
+            .ok_or(VnCoreError::InvalidArg(
+                "refract source index out of bounds",
+            ))?;
+        return Ok([i32::from(px[0]), i32::from(px[1]), i32::from(px[2])]);
     }
     let step_x = if (aux_b & 1) != 0 { 4 } else { 0 };
     let step_y = if (aux_b & 2) != 0 { stride } else { 0 };
+    let max_end = b_u
+        .checked_add(step_x)
+        .and_then(|o| o.checked_add(step_y))
+        .and_then(|o| o.checked_add(3))
+        .filter(|&end| end <= src.len())
+        .ok_or(VnCoreError::InvalidArg(
+            "refract source index out of bounds",
+        ))?;
+    let _ = max_end;
     let wx = (aux_b >> 2) & 0x1FF;
     let wy = (aux_b >> 12) & 0x1FF;
     let inv_w = (256 - wx, 256 - wy);
@@ -637,7 +683,7 @@ fn sample_mono_pixel(src: &[u8], b_u: usize, aux_b: i32, stride: usize) -> [i32;
         let p11 = i32::from(src[b_u + step_x + step_y + ch]);
         out[ch] = ((p00 * inv_w.0 + p10 * wx) * inv_w.1 + (p01 * inv_w.0 + p11 * wx) * wy) >> 16;
     }
-    out
+    Ok(out)
 }
 
 #[inline]
@@ -645,7 +691,7 @@ fn sample_pixel_bgr(src: &[u8], m: &[i32; 6], stride: usize) -> Result<[i32; 3],
     let [idx_b, aux_b, idx_g, aux_g, idx_r, aux_r] = *m;
     let b_u = usize::try_from(idx_b).map_err(|_| VnCoreError::InvalidArg("negative map index"))?;
     if idx_b == idx_r && aux_b == aux_r {
-        Ok(sample_mono_pixel(src, b_u, aux_b, stride))
+        sample_mono_pixel(src, b_u, aux_b, stride)
     } else if idx_r == FILTERED_FOOTPRINT {
         read_footprint(src, m, stride)
     } else {
@@ -654,9 +700,9 @@ fn sample_pixel_bgr(src: &[u8], m: &[i32; 6], stride: usize) -> Result<[i32; 3],
         let r_u =
             usize::try_from(idx_r).map_err(|_| VnCoreError::InvalidArg("negative map index"))?;
         Ok([
-            bilerp_channel(src, (b_u, aux_b), stride, 0),
-            bilerp_channel(src, (g_u, aux_g), stride, 1),
-            bilerp_channel(src, (r_u, aux_r), stride, 2),
+            bilerp_channel_checked(src, (b_u, aux_b), stride, 0)?,
+            bilerp_channel_checked(src, (g_u, aux_g), stride, 1)?,
+            bilerp_channel_checked(src, (r_u, aux_r), stride, 2)?,
         ])
     }
 }
@@ -880,6 +926,25 @@ mod tests {
         });
         assert_eq!(idx, 0);
         assert_eq!(aux, 3);
+    }
+
+    #[test]
+    fn refract_gather_rejects_oob_map_entries_and_bilerp_saturates() {
+        let src = [10u8, 20, 30, 255];
+        let mut dst = [0u8; 4];
+        let oob_bilerp = [0, 7, 0, 7, 0, 7];
+        let oob_exact = [4, 0, 4, 0, 4, 0];
+        let cfg = RefractGatherConfig {
+            src_stride: 4,
+            start_pixel: 0,
+            end_pixel: 1,
+            adjust_color: false,
+            sat_factor: 1.0,
+            bright_add: 0.0,
+        };
+        assert!(refract_gather(&src, &mut dst, &oob_bilerp, cfg).is_err());
+        assert!(refract_gather(&src, &mut dst, &oob_exact, cfg).is_err());
+        assert_eq!(bilerp_channel(&src, (usize::MAX - 1, 3), 8, 2), 0);
     }
 
     proptest! {
