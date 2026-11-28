@@ -781,23 +781,45 @@ mod tests {
     }
 
     #[cfg(not(miri))]
-    #[test]
-    fn weather_refresh_wakes_actor_immediately() {
-        use crate::sys::m05::{WeatherEngineHost, WeatherHostSettings};
-        use vnotch_core::power::{WeatherAction, WeatherForecast};
-
-        let host = WeatherEngineHost::for_session(9_304);
-        let forecast = WeatherForecast {
-            city: "Da Nang".to_owned(),
-            temperature: 28,
-            high: 31,
-            low: 24,
+    fn make_test_forecast(city: &str, temperature: i32) -> vnotch_core::power::WeatherForecast {
+        vnotch_core::power::WeatherForecast {
+            city: city.to_owned(),
+            temperature,
+            high: temperature + 3,
+            low: temperature - 4,
             weather_code: 0,
             condition: "Clear".to_owned(),
             localization_key: "ClearSky".to_owned(),
             is_day: true,
-        };
-        host.seed_cached_forecast_for_test(Some("Da Nang"), forecast.clone(), 1_000);
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn wait_weather_snapshot(
+        host: &crate::sys::m05::WeatherEngineHost,
+        expected: &vnotch_core::power::WeatherForecast,
+    ) {
+        for _ in 0..50 {
+            if host.snapshot().as_ref() == Some(expected) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(host.snapshot().as_ref(), Some(expected));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn weather_refresh_wakes_actor_immediately() {
+        use crate::sys::m05::{WeatherEngineHost, WeatherHostSettings};
+        use vnotch_core::power::WeatherAction;
+
+        let host = WeatherEngineHost::for_session(9_304);
+        let hanoi = make_test_forecast("Hanoi", 24);
+        let da_nang = make_test_forecast("Da Nang", 28);
+        host.seed_cached_forecast_for_test(Some("Hanoi"), hanoi.clone(), 1_000);
+        host.seed_cached_forecast_for_test(Some("Da Nang"), da_nang.clone(), 1_000);
+
         let mut cfg = WeatherHostSettings {
             enable_weather: true,
             local_only: false,
@@ -807,14 +829,10 @@ mod tests {
             now_ms: 1_000,
         };
         assert_eq!(host.apply_settings(cfg.clone()), WeatherAction::Start);
+        wait_weather_snapshot(&host, &hanoi);
+
         cfg.city = "Da Nang".to_owned();
         assert_eq!(host.apply_settings(cfg), WeatherAction::Refresh);
-        for _ in 0..50 {
-            if host.snapshot().as_ref() == Some(&forecast) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(host.snapshot(), Some(forecast));
+        wait_weather_snapshot(&host, &da_nang);
     }
 }
