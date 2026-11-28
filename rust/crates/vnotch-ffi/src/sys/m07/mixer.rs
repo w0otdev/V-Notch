@@ -542,6 +542,12 @@ unsafe impl Sync for VolumeSource {}
 
 static VOLUME_SOURCES: ImmortalRegistry<VolumeSource> = ImmortalRegistry::new();
 
+/// Returns `true` when `handle` identifies a live [`VolumeSource`] in [`VOLUME_SOURCES`].
+#[must_use]
+pub fn is_valid_volume_source(handle: i64) -> bool {
+    VOLUME_SOURCES.acquire(handle).is_some()
+}
+
 /// Creates a `CoreAudio` endpoint notification source registered in [`VOLUME_SOURCES`].
 ///
 /// # Errors

@@ -2196,6 +2196,7 @@ dependencies = [
  "crossbeam-channel",
  "p256",
  "parking_lot",
+ "postcard",
  "reqwest",
  "serde",
  "serde_json",
