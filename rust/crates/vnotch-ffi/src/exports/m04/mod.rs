@@ -133,15 +133,8 @@ mod tests {
 
     #[test]
     fn abi_v2_stateless_alignment_checks_under_miri() {
-        let mut unaligned_buf = [0u8; 64];
-        #[allow(
-            clippy::cast_ptr_alignment,
-            reason = "Intentional misaligned test pointer"
-        )]
-        let bad_ptr = unaligned_buf
-            .as_mut_ptr()
-            .wrapping_add(1)
-            .cast::<VnScreenPosOut>();
+        let mut unaligned_buf = AlignedTestBuf([0u8; 64]);
+        let bad_ptr = unaligned_mut::<VnScreenPosOut>(&mut unaligned_buf);
         let screen_req = VnScreenPosRequest {
             origin_x: 100.0,
             origin_y: 20.0,
@@ -246,12 +239,15 @@ mod tests {
         );
     }
 
-    fn unaligned_mut<T>(buf: &mut [u8; 64]) -> *mut T {
+    #[repr(C, align(16))]
+    struct AlignedTestBuf([u8; 64]);
+
+    fn unaligned_mut<T>(buf: &mut AlignedTestBuf) -> *mut T {
         #[allow(
             clippy::cast_ptr_alignment,
-            reason = "Intentional misaligned test pointer"
+            reason = "Intentional misaligned test pointer (16-byte base + 1 byte)"
         )]
-        buf.as_mut_ptr().wrapping_add(1).cast::<T>()
+        buf.0.as_mut_ptr().wrapping_add(1).cast::<T>()
     }
 
     #[test]
@@ -261,7 +257,7 @@ mod tests {
             vn_shell_coordinator_create(0, &raw mut coord),
             VnStatus::Ok as i32
         );
-        let mut unaligned = [0u8; 64];
+        let mut unaligned = AlignedTestBuf([0u8; 64]);
         let bad_pill = unaligned_mut::<VnCompactPillOut>(&mut unaligned);
         let acq = VnCompactPillRequest {
             expected_rev: 0,
@@ -293,7 +289,7 @@ mod tests {
             VnStatus::InvalidArg as i32
         );
         let dev = br"\\.\DISPLAY1";
-        let mut unaligned = [0u8; 64];
+        let mut unaligned = AlignedTestBuf([0u8; 64]);
         let bad_bytes = unaligned_mut::<VnOwnedBytes>(&mut unaligned);
         assert_eq!(
             vn_monitor_get_device_id_utf8(
