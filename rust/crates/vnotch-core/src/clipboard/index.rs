@@ -349,20 +349,8 @@ pub fn plan_prune(
     max_unpinned_entries: i32,
     max_unpinned_bytes: i64,
 ) -> PrunePlan {
-    let mut expired = Vec::new();
-    let mut active_indices = Vec::new();
-    let mut active_bytes = 0i64;
-    for (idx, c) in candidates.iter().enumerate() {
-        if c.is_personal || c.is_pinned || c.is_archived {
-            continue;
-        }
-        if c.copied_utc_ticks < cutoff_utc_ticks {
-            expired.push(c.entry_index);
-        } else {
-            active_indices.push(idx);
-            active_bytes = active_bytes.saturating_add(c.byte_size.max(0));
-        }
-    }
+    let (expired, mut active_indices, active_bytes) =
+        partition_prune_candidates(candidates, cutoff_utc_ticks);
     let active_count = i32::try_from(active_indices.len()).unwrap_or(i32::MAX);
     if expired.is_empty()
         && active_count <= max_unpinned_entries.max(0)
@@ -388,6 +376,27 @@ pub fn plan_prune(
         evict_candidate_indices,
         total_active_bytes: active_bytes,
     }
+}
+
+fn partition_prune_candidates(
+    candidates: &[PruneCandidate],
+    cutoff_utc_ticks: i64,
+) -> (Vec<i32>, Vec<usize>, i64) {
+    let mut expired = Vec::new();
+    let mut active_indices = Vec::new();
+    let mut active_bytes = 0i64;
+    for (idx, c) in candidates.iter().enumerate() {
+        if c.is_personal || c.is_pinned || c.is_archived {
+            continue;
+        }
+        if c.copied_utc_ticks < cutoff_utc_ticks {
+            expired.push(c.entry_index);
+        } else {
+            active_indices.push(idx);
+            active_bytes = active_bytes.saturating_add(c.byte_size.max(0));
+        }
+    }
+    (expired, active_indices, active_bytes)
 }
 
 /// Sensitive auto-expiry action (`0 = Keep`, `1 = Protected`, `2 = Expired`).

@@ -156,6 +156,11 @@ fn golden_classifier_matches_baseline() -> TestResult {
         assert_eq!(got.is_some(), c.expected_ok, "{:?}", c.input);
         assert_eq!(format!("{:08X}", got.unwrap_or(0)), c.expected_argb_hex);
     }
+    verify_classifier_tokens(&data);
+    Ok(())
+}
+
+fn verify_classifier_tokens(data: &ClassifierGolden) {
     for c in &data.extract_hex_color {
         let got = try_extract_hex_color(&c.input);
         assert_eq!(got.is_some(), c.expected_ok, "{:?}", c.input);
@@ -175,7 +180,6 @@ fn golden_classifier_matches_baseline() -> TestResult {
     for c in &data.secret_filename {
         assert_eq!(is_sensitive_file_name(&c.path), c.expected, "{:?}", c.path);
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -295,18 +299,10 @@ fn verify_index_rows(rows: &[IndexEntryRow]) -> TestResult {
     Ok(())
 }
 
-fn verify_search_batch(data: &IndexSearchGolden) -> TestResult {
-    let labels: Vec<ClipboardLabel> = data
-        .search_batch_labels
-        .iter()
-        .map(|l| ClipboardLabel {
-            id: l.id.clone(),
-            name: l.name.clone(),
-        })
-        .collect();
-    let entries: Vec<(ClipboardEntry, String)> = data
-        .search_batch_entries
-        .iter()
+fn build_search_entries(
+    rows: &[SearchBatchEntry],
+) -> Result<Vec<(ClipboardEntry, String)>, Box<dyn Error>> {
+    rows.iter()
         .enumerate()
         .map(|(i, e)| {
             Ok((
@@ -326,7 +322,19 @@ fn verify_search_batch(data: &IndexSearchGolden) -> TestResult {
                 e.full_text.clone(),
             ))
         })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        .collect()
+}
+
+fn verify_search_batch(data: &IndexSearchGolden) -> TestResult {
+    let labels: Vec<ClipboardLabel> = data
+        .search_batch_labels
+        .iter()
+        .map(|l| ClipboardLabel {
+            id: l.id.clone(),
+            name: l.name.clone(),
+        })
+        .collect();
+    let entries = build_search_entries(&data.search_batch_entries)?;
     for c in &data.search_batch_cases {
         let tokens = tokenize_query(&c.query);
         let cat_filter = parse_category_filter(&c.category);
@@ -449,6 +457,10 @@ fn golden_passcode_and_blob_matches_baseline() -> TestResult {
         );
         assert_eq!(digits_u16.to_vec(), c.expected_ascii_bytes);
     }
+    verify_blob_and_vault_golden(&data)
+}
+
+fn verify_blob_and_vault_golden(data: &PasscodeBlobGolden) -> TestResult {
     for c in &data.blob_nonce_aad {
         let sid: [u8; 12] = decode_hex(&c.stream_id_hex)?
             .try_into()
@@ -604,24 +616,7 @@ fn golden_selection_model_matches_baseline() -> TestResult {
 
 fn verify_lasso_and_order(data: &SelectionModelGolden) -> TestResult {
     for c in &data.lasso_range {
-        let got = compute_lasso_range(LassoRangeInput {
-            card_count: c.card_count,
-            ref_index: c.ref_index,
-            container_width: c.container_width,
-            margin_left: c.margin_left,
-            margin_right: c.margin_right,
-            origin_x: c.origin_x,
-            origin_y: c.origin_y,
-            container_height: c.container_height,
-            scroll_offset: c.scroll_offset,
-            rect_left: c.rect_left,
-            rect_top: c.rect_top,
-            rect_right: c.rect_right,
-            rect_bottom: c.rect_bottom,
-            row_top: c.row_top,
-            row_bottom: c.row_bottom,
-            swept: c.swept,
-        });
+        let got = compute_lasso_range(lasso_input_from(c));
         assert_eq!(
             (got.first, got.last, got.hits_row, got.expand_vertical),
             (
@@ -647,6 +642,27 @@ fn verify_lasso_and_order(data: &SelectionModelGolden) -> TestResult {
         assert_eq!(&out[..n], c.expected.as_slice());
     }
     Ok(())
+}
+
+fn lasso_input_from(c: &LassoRangeCase) -> LassoRangeInput {
+    LassoRangeInput {
+        card_count: c.card_count,
+        ref_index: c.ref_index,
+        container_width: c.container_width,
+        margin_left: c.margin_left,
+        margin_right: c.margin_right,
+        origin_x: c.origin_x,
+        origin_y: c.origin_y,
+        container_height: c.container_height,
+        scroll_offset: c.scroll_offset,
+        rect_left: c.rect_left,
+        rect_top: c.rect_top,
+        rect_right: c.rect_right,
+        rect_bottom: c.rect_bottom,
+        row_top: c.row_top,
+        row_bottom: c.row_bottom,
+        swept: c.swept,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -796,8 +812,7 @@ struct StripHtmlCase {
 fn golden_ssrf_and_drop_extraction_matches_baseline() -> TestResult {
     let data: SsrfIpDropGolden = load_golden("ssrf-ip-drop-cases.json")?;
     for c in &data.ip_public_private {
-        let addr: IpAddr = c.ip.parse()?;
-        let bytes = match addr {
+        let bytes = match c.ip.parse::<IpAddr>()? {
             IpAddr::V4(v4) => v4.octets().to_vec(),
             IpAddr::V6(v6) => v6.octets().to_vec(),
         };
@@ -816,14 +831,19 @@ fn golden_ssrf_and_drop_extraction_matches_baseline() -> TestResult {
             c.path
         );
     }
-    for c in &data.drop_extraction.download_url {
+    verify_drop_extraction(&data.drop_extraction);
+    Ok(())
+}
+
+fn verify_drop_extraction(drop: &DropExtractionCases) {
+    for c in &drop.download_url {
         let got = extract_download_url_image(&c.input);
         assert_eq!(
             (got.is_some(), got.unwrap_or_default()),
             (c.expected_found, c.expected_url.as_str())
         );
     }
-    for c in &data.drop_extraction.data_uri {
+    for c in &drop.data_uri {
         let got = validate_data_uri_image(&c.uri, c.max_bytes);
         assert_eq!(got.is_some(), c.expected_valid);
         assert_eq!(
@@ -831,22 +851,21 @@ fn golden_ssrf_and_drop_extraction_matches_baseline() -> TestResult {
             c.expected_comma
         );
     }
-    for c in &data.drop_extraction.html_img_src {
+    for c in &drop.html_img_src {
         let got = extract_html_img_src(&c.html).map(|(off, len)| &c.html[off..off + len]);
         assert_eq!(
             (got.is_some(), got.unwrap_or_default()),
             (c.expected_found, c.expected_src.as_str())
         );
     }
-    for c in &data.drop_extraction.source_url {
+    for c in &drop.source_url {
         let got = extract_source_url(&c.html).map(|(off, len)| &c.html[off..off + len]);
         assert_eq!(
             (got.is_some(), got.unwrap_or_default()),
             (c.expected_found, c.expected_url.as_str())
         );
     }
-    for c in &data.drop_extraction.strip_html_fragment {
+    for c in &drop.strip_html_fragment {
         assert_eq!(strip_html_fragment_tags(&c.html), c.expected);
     }
-    Ok(())
 }

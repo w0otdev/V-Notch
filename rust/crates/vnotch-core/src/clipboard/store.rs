@@ -89,6 +89,13 @@ struct SearchContext<'a> {
     tokens: &'a [&'a str],
 }
 
+struct ValidatedSingle<'a> {
+    capture: &'a ClipboardCapture,
+    paths: &'a [&'a str],
+    byte_size: i64,
+    to_personal: bool,
+}
+
 struct PendingEntry<'a> {
     id: EntryId,
     capture: &'a ClipboardCapture,
@@ -568,14 +575,26 @@ impl ClipboardStore {
                 ..ClipboardImportResult::default()
             });
         }
-        let kind = detect_kind(capture);
-        let now_ticks = self.effective_ticks(capture.copied_utc.0);
-        let fingerprint = compute_fingerprint(capture, kind, &paths, byte_size);
-        let dedup = DedupQuery {
+        self.import_validated_single(&ValidatedSingle {
             capture,
+            paths: &paths,
+            byte_size,
+            to_personal,
+        })
+    }
+
+    fn import_validated_single(
+        &mut self,
+        req: &ValidatedSingle<'_>,
+    ) -> Result<ClipboardImportResult, VnCoreError> {
+        let kind = detect_kind(req.capture);
+        let now_ticks = self.effective_ticks(req.capture.copied_utc.0);
+        let fingerprint = compute_fingerprint(req.capture, kind, req.paths, req.byte_size);
+        let dedup = DedupQuery {
+            capture: req.capture,
             kind,
             fingerprint: &fingerprint,
-            to_personal,
+            to_personal: req.to_personal,
             now_ticks,
         };
         if let Some(existing) = self.find_dedup_match(&dedup) {
@@ -583,22 +602,21 @@ impl ClipboardStore {
             return Ok(ClipboardImportResult {
                 entry: Some(updated.clone()),
                 byte_size: updated.byte_size,
-                imported_count: i32::from(!paths.is_empty()),
+                imported_count: i32::from(!req.paths.is_empty()),
                 entries: vec![updated],
                 ..ClipboardImportResult::default()
             });
         }
-        let pending = PendingEntry {
+        self.persist_new_entry(&PendingEntry {
             id: EntryId::new_random()?,
-            capture,
+            capture: req.capture,
             kind,
-            paths: &paths,
-            byte_size,
+            paths: req.paths,
+            byte_size: req.byte_size,
             fingerprint: &fingerprint,
-            to_personal,
+            to_personal: req.to_personal,
             now_ticks,
-        };
-        self.persist_new_entry(&pending)
+        })
     }
 
     fn persist_new_entry(
@@ -1279,20 +1297,7 @@ impl ClipboardStore {
         deleted: &mut Vec<EntryId>,
     ) -> Result<(), VnCoreError> {
         let snapshot = self.index.snapshot(false);
-        let candidates: Vec<PruneCandidate> = snapshot
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, e)| {
-                Some(PruneCandidate {
-                    entry_index: i32::try_from(idx).ok()?,
-                    is_personal: e.is_personal,
-                    is_pinned: e.is_pinned,
-                    is_archived: e.is_archived,
-                    copied_utc_ticks: e.copied_utc.0,
-                    byte_size: e.byte_size,
-                })
-            })
-            .collect();
+        let candidates = build_prune_candidates(&snapshot);
         let cutoff_ticks =
             now_ticks.saturating_sub(i64::from(self.policy.retention_days.max(0)) * TICKS_PER_DAY);
         let plan = plan_prune(
@@ -1633,6 +1638,23 @@ fn compute_fingerprint(
     hex_lower(&h.finalize())
 }
 
+fn build_prune_candidates(snapshot: &[ClipboardEntry]) -> Vec<PruneCandidate> {
+    snapshot
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            Some(PruneCandidate {
+                entry_index: i32::try_from(idx).ok()?,
+                is_personal: e.is_personal,
+                is_pinned: e.is_pinned,
+                is_archived: e.is_archived,
+                copied_utc_ticks: e.copied_utc.0,
+                byte_size: e.byte_size,
+            })
+        })
+        .collect()
+}
+
 fn build_entry_metadata(
     pending: &PendingEntry<'_>,
     files: &[ClipboardFile],
@@ -1646,14 +1668,6 @@ fn build_entry_metadata(
     );
     let is_sensitive = sens.should_mask() || files.iter().any(|f| is_sensitive_file_name(&f.name));
     let (title, preview, masked_preview) = resolve_entry_display(capture, files, is_sensitive);
-    let primary_extension = if files.len() == 1 && !files[0].is_directory {
-        Path::new(&files[0].name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map_or_else(String::new, |e| format!(".{}", e.to_ascii_lowercase()))
-    } else {
-        String::new()
-    };
     ClipboardEntry {
         id: pending.id,
         kind: pending.kind,
@@ -1661,7 +1675,7 @@ fn build_entry_metadata(
         preview,
         masked_preview,
         file_count: i32::try_from(files.len()).unwrap_or(i32::MAX),
-        primary_extension,
+        primary_extension: primary_file_ext(files),
         fingerprint: pending.fingerprint.to_owned(),
         source_app: capture.source_app.clone(),
         source_executable: capture.source_executable.clone(),
@@ -1673,6 +1687,17 @@ fn build_entry_metadata(
         is_pinned: false,
         is_personal: pending.to_personal,
         is_archived: false,
+    }
+}
+
+fn primary_file_ext(files: &[ClipboardFile]) -> String {
+    if files.len() == 1 && !files[0].is_directory {
+        Path::new(&files[0].name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map_or_else(String::new, |e| format!(".{}", e.to_ascii_lowercase()))
+    } else {
+        String::new()
     }
 }
 

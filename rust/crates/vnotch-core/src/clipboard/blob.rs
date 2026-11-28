@@ -69,7 +69,16 @@ pub fn build_public_blob_nonce_aad(
     (nonce, aad)
 }
 
-/// Computes `VNPBLOB1` chunk counts and total plaintext length from `file_len`.
+const fn empty_blob_geom(error_kind: i32, total_chunks: i64) -> PublicBlobGeometry {
+    PublicBlobGeometry {
+        total_chunks,
+        last_plain_len: 0,
+        plain_length: 0,
+        error_kind,
+    }
+}
+
+/// Computes `VNPBLOB1` chunk geometry from on-disk byte length.
 #[must_use]
 #[allow(
     clippy::cast_possible_truncation,
@@ -81,30 +90,15 @@ pub const fn compute_public_blob_geometry(file_len: i64) -> PublicBlobGeometry {
     const TAG: i64 = 16;
     const DISK_CHUNK: i64 = CHUNK + TAG;
     if file_len < HEADER + TAG {
-        return PublicBlobGeometry {
-            total_chunks: 0,
-            last_plain_len: 0,
-            plain_length: 0,
-            error_kind: 1,
-        };
+        return empty_blob_geom(1, 0);
     }
     let body_len = file_len - HEADER;
     if body_len == TAG {
-        return PublicBlobGeometry {
-            total_chunks: 1,
-            last_plain_len: 0,
-            plain_length: 0,
-            error_kind: 0,
-        };
+        return empty_blob_geom(0, 1);
     }
     let rem = body_len % DISK_CHUNK;
     if rem > 0 && rem <= TAG {
-        return PublicBlobGeometry {
-            total_chunks: 0,
-            last_plain_len: 0,
-            plain_length: 0,
-            error_kind: 2,
-        };
+        return empty_blob_geom(2, 0);
     }
     let (total_chunks, last_plain_len) = if rem == 0 {
         (body_len / DISK_CHUNK, 65_536)
@@ -530,6 +524,33 @@ impl PublicBlobEncryptedState {
         } else {
             PUBLIC_BLOB_CHUNK_SIZE
         };
+        let tag_bytes = self.read_chunk_raw(chunk_index, plain_len)?;
+        let (nonce_bytes, aad) = build_public_blob_nonce_aad(
+            &self.stream_id,
+            u64::try_from(chunk_index).unwrap_or(0),
+            plain_len as i32,
+            is_final,
+        );
+        decrypt_vnc1_chunk_compat(
+            &self.cipher,
+            (&nonce_bytes, &tag_bytes),
+            &aad,
+            &mut self.plain_chunk[..plain_len],
+        )
+        .inspect_err(|_| {
+            self.plain_chunk.zeroize();
+            self.cached_chunk_index = -1;
+        })?;
+        self.cached_chunk_index = chunk_index;
+        self.cached_plain_len = plain_len;
+        Ok(())
+    }
+
+    fn read_chunk_raw(
+        &mut self,
+        chunk_index: i64,
+        plain_len: usize,
+    ) -> Result<[u8; AES_GCM_TAG_SIZE], VnCoreError> {
         let offset = (PUBLIC_BLOB_HEADER_SIZE as u64)
             + u64::try_from(chunk_index).unwrap_or(0) * (PUBLIC_BLOB_DISK_CHUNK_SIZE as u64);
         self.file
@@ -544,35 +565,7 @@ impl PublicBlobEncryptedState {
                 .read_exact(&mut self.plain_chunk[..plain_len])
                 .map_err(|e| VnCoreError::Failure(format!("read chunk: {e}")))?;
         }
-        let (nonce_bytes, aad) = build_public_blob_nonce_aad(
-            &self.stream_id,
-            u64::try_from(chunk_index).unwrap_or(0),
-            plain_len as i32,
-            is_final,
-        );
-        let nonce = Nonce::try_from(nonce_bytes.as_slice())
-            .map_err(|_| VnCoreError::Failure("invalid nonce".to_owned()))?;
-        let tag = Tag::try_from(tag_bytes.as_slice())
-            .map_err(|_| VnCoreError::Failure("invalid tag".to_owned()))?;
-        if self
-            .cipher
-            .decrypt_inout_detached(
-                &nonce,
-                &aad,
-                InOutBuf::from(&mut self.plain_chunk[..plain_len]),
-                &tag,
-            )
-            .is_err()
-        {
-            self.plain_chunk.zeroize();
-            self.cached_chunk_index = -1;
-            return Err(VnCoreError::Unauthorized(
-                "VNPBLOB1 chunk authentication failed",
-            ));
-        }
-        self.cached_chunk_index = chunk_index;
-        self.cached_plain_len = plain_len;
-        Ok(())
+        Ok(tag_bytes)
     }
 
     fn read_slice(&mut self, mut buf: &mut [u8]) -> io::Result<usize> {
@@ -597,6 +590,22 @@ impl PublicBlobEncryptedState {
         }
         Ok(total_read)
     }
+}
+
+fn decrypt_vnc1_chunk_compat(
+    cipher: &Aes256Gcm,
+    nonce_and_tag: (&[u8; AES_GCM_NONCE_SIZE], &[u8; AES_GCM_TAG_SIZE]),
+    aad: &[u8],
+    plain_buf: &mut [u8],
+) -> Result<(), VnCoreError> {
+    let (nonce_bytes, tag_bytes) = nonce_and_tag;
+    let nonce = Nonce::try_from(nonce_bytes.as_slice())
+        .map_err(|_| VnCoreError::Failure("invalid nonce".to_owned()))?;
+    let tag = Tag::try_from(tag_bytes.as_slice())
+        .map_err(|_| VnCoreError::Failure("invalid tag".to_owned()))?;
+    cipher
+        .decrypt_inout_detached(&nonce, aad, InOutBuf::from(plain_buf), &tag)
+        .map_err(|_| VnCoreError::Unauthorized("VNPBLOB1 chunk authentication failed"))
 }
 
 impl Read for PublicBlobReader {
@@ -721,6 +730,21 @@ pub fn decrypt_vnc1_stream(
         .flush()
         .map_err(|e| VnCoreError::Failure(format!("flush VNC1 plaintext: {e}")))?;
     Ok(total)
+}
+
+/// Decrypts an entire `VNC1` stream using a raw 256-bit AES-GCM key.
+///
+/// # Errors
+/// Returns [`VnCoreError`] on invalid key, I/O, corrupt header/length, or AEAD failure.
+pub fn decrypt_vnc1_stream_with_key(
+    key: &[u8; 32],
+    input: &mut dyn Read,
+    stream_len: u64,
+    output: &mut dyn Write,
+) -> Result<u64, VnCoreError> {
+    let cipher = <Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(key)
+        .map_err(|_| VnCoreError::InvalidArg("invalid VNC1 AES-256 key"))?;
+    decrypt_vnc1_stream(&cipher, input, stream_len, output)
 }
 
 struct Vnc1StreamReader<'a> {

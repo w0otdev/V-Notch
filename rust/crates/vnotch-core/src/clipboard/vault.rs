@@ -489,31 +489,7 @@ where
 {
     let (destination, spool_path) = paths;
     let (spool_cipher, vault_cipher) = ciphers;
-    let plain_len = {
-        let mut spool_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(spool_path)
-            .map_err(|e| VnCoreError::Failure(format!("create spool: {e}")))?;
-        let mut buf = Zeroizing::new(Vec::new());
-        let written = write_fn(&mut *buf)?;
-        let expected_len = if written > 0 {
-            written
-        } else {
-            buf.len() as u64
-        };
-        write_vnc1_stream(
-            spool_cipher,
-            &mut io::Cursor::new(&*buf),
-            expected_len,
-            &mut spool_file,
-        )?;
-        spool_file
-            .sync_data()
-            .map_err(|e| VnCoreError::Failure(format!("sync spool: {e}")))?;
-        expected_len
-    };
+    let plain_len = spool_plaintext_to_vnc1(spool_path, spool_cipher, write_fn)?;
     let mut reader = Vnc1FileReader::open(spool_path, spool_cipher.clone())?;
     let mut writer = create_temp_file_near(destination)?;
     let enc_res = (|| -> Result<(), VnCoreError> {
@@ -528,6 +504,39 @@ where
         return Err(err);
     }
     writer.commit(destination)
+}
+
+fn spool_plaintext_to_vnc1<F>(
+    spool_path: &Path,
+    spool_cipher: &Aes256Gcm,
+    write_fn: F,
+) -> Result<u64, VnCoreError>
+where
+    F: FnOnce(&mut dyn Write) -> Result<u64, VnCoreError>,
+{
+    let mut spool_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(spool_path)
+        .map_err(|e| VnCoreError::Failure(format!("create spool: {e}")))?;
+    let mut buf = Zeroizing::new(Vec::new());
+    let written = write_fn(&mut *buf)?;
+    let expected_len = if written > 0 {
+        written
+    } else {
+        buf.len() as u64
+    };
+    write_vnc1_stream(
+        spool_cipher,
+        &mut io::Cursor::new(&*buf),
+        expected_len,
+        &mut spool_file,
+    )?;
+    spool_file
+        .sync_data()
+        .map_err(|e| VnCoreError::Failure(format!("sync spool: {e}")))?;
+    Ok(expected_len)
 }
 
 pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), VnCoreError> {
@@ -594,13 +603,16 @@ mod tests {
     }
 
     #[test]
-    fn passcode_and_vault_lifecycle_and_backoff() {
+    fn passcode_digit_validation() {
         let mut digits = [0u8; 6];
         assert!(try_copy_passcode_digits("246810", &mut digits));
         assert_eq!(&digits, b"246810");
         assert!(!try_copy_passcode_digits("12345a", &mut digits));
         assert_eq!(digits, [0u8; 6]);
+    }
 
+    #[test]
+    fn vault_lifecycle_seal_and_backoff() {
         let mut nonce = [0u8; 8];
         fill_random(&mut nonce).unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -608,30 +620,27 @@ mod tests {
             super::super::blob::hex_8(nonce)
         ));
         fs::create_dir_all(&root).unwrap();
-
         let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000_000_000)));
         let mut vault =
             ClipboardVault::with_iterations(&root, clock.clone(), Arc::new(FakeProtector), 100);
         assert!(!vault.is_configured());
         assert!(!vault.unlock("246810", false).succeeded());
         assert!(vault.unlock("246810", true).succeeded());
-        assert!(vault.is_configured());
-        assert!(vault.is_unlocked());
-
+        assert!(vault.is_configured() && vault.is_unlocked());
         let sealed = vault.seal(b"secret payload").unwrap();
         assert_eq!(vault.open(&sealed).unwrap().as_slice(), b"secret payload");
-        let mut tampered = sealed.clone();
+        let mut tampered = sealed;
         *tampered.last_mut().unwrap() ^= 1;
         assert!(vault.open(&tampered).is_err());
-
         vault.lock();
         assert!(!vault.is_unlocked());
         let bad = vault.unlock("111111", false);
         assert_eq!(bad.status, ClipboardUnlockStatus::InvalidPin);
         assert_eq!(bad.retry_after_utc.0, 1_000_000_000_000 + TICKS_PER_SECOND);
-        let limited = vault.unlock("246810", false);
-        assert_eq!(limited.status, ClipboardUnlockStatus::RateLimited);
-
+        assert_eq!(
+            vault.unlock("246810", false).status,
+            ClipboardUnlockStatus::RateLimited
+        );
         clock.0.fetch_add(2 * TICKS_PER_SECOND, Ordering::Relaxed);
         assert!(vault.unlock("246810", false).succeeded());
         vault.reset();

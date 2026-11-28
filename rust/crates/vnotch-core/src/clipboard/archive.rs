@@ -249,33 +249,34 @@ pub fn extract_archive_directory<R: Read + Seek>(
     let mut archive =
         ZipArchive::new(input).map_err(|e| VnCoreError::Failure(format!("open zip: {e}")))?;
     let mut total_bytes = 0i64;
+    let ctx = ExtractContext {
+        abs_dest: &abs_dest,
+        root_prefix: &root_prefix,
+        max_total_bytes,
+        max_entries,
+    };
     for idx in 0..archive.len() {
-        total_bytes = extract_archive_entry(
-            &mut archive,
-            idx,
-            &abs_dest,
-            &root_prefix,
-            max_total_bytes,
-            max_entries,
-            total_bytes,
-        )?;
+        total_bytes = extract_archive_entry(&mut archive, idx, &ctx, total_bytes)?;
     }
     Ok(total_bytes)
+}
+
+struct ExtractContext<'a> {
+    abs_dest: &'a Path,
+    root_prefix: &'a str,
+    max_total_bytes: i64,
+    max_entries: i32,
 }
 
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    clippy::too_many_arguments,
     reason = "Internal ZipArchive extraction loop; indices and limits fit in i32/i64"
 )]
 fn extract_archive_entry<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     idx: usize,
-    abs_dest: &Path,
-    root_prefix: &str,
-    max_total_bytes: i64,
-    max_entries: i32,
+    ctx: &ExtractContext<'_>,
     total_bytes: i64,
 ) -> Result<i64, VnCoreError> {
     let mut entry = archive
@@ -285,6 +286,27 @@ fn extract_archive_entry<R: Read + Seek>(
         .name()
         .map_err(|_| VnCoreError::InvalidArg("archive contains invalid UTF-8 entry name"))?
         .into_owned();
+    let resolved = resolve_and_validate_entry(ctx, idx, &raw_name, (entry.size(), total_bytes))?;
+    if entry.is_dir() || raw_name.ends_with(['/', '\\']) {
+        fs::create_dir_all(&resolved)
+            .map_err(|e| VnCoreError::Failure(format!("mkdir extract: {e}")))?;
+        return Ok(total_bytes);
+    }
+    copy_archive_file_entry(&mut entry, &resolved, ctx.max_total_bytes, total_bytes)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "Internal ZipArchive extraction validation; indices and sizes fit in i32/i64"
+)]
+fn resolve_and_validate_entry(
+    ctx: &ExtractContext<'_>,
+    idx: usize,
+    raw_name: &str,
+    size_and_total: (u64, i64),
+) -> Result<PathBuf, VnCoreError> {
+    let (entry_size, total_bytes) = size_and_total;
     let trimmed = raw_name.trim_end_matches(['/', '\\']);
     if raw_name.contains(':')
         || raw_name.contains('\0')
@@ -293,35 +315,39 @@ fn extract_archive_entry<R: Read + Seek>(
     {
         return Err(VnCoreError::InvalidArg("archive contains unsafe path"));
     }
-    let resolved = resolve_zip_target(abs_dest, &raw_name)?;
+    let resolved = resolve_zip_target(ctx.abs_dest, raw_name)?;
     let resolved_str = resolved.to_string_lossy();
     if !validate_archive_extract_step(ArchiveStepInput {
         entry_index: idx as i32,
-        max_entries,
-        declared_length: i64::try_from(entry.size()).unwrap_or(i64::MAX),
+        max_entries: ctx.max_entries,
+        declared_length: i64::try_from(entry_size).unwrap_or(i64::MAX),
         accumulated_bytes: total_bytes,
-        max_total_bytes,
-        root_prefix,
+        max_total_bytes: ctx.max_total_bytes,
+        root_prefix: ctx.root_prefix,
         resolved_path: &resolved_str,
     }) {
         return Err(VnCoreError::LimitExceeded(
             "invalid archive path or extraction quota exceeded",
         ));
     }
-    if entry.is_dir() || raw_name.ends_with(['/', '\\']) {
-        fs::create_dir_all(&resolved)
-            .map_err(|e| VnCoreError::Failure(format!("mkdir extract: {e}")))?;
-        return Ok(total_bytes);
-    }
+    Ok(resolved)
+}
+
+fn copy_archive_file_entry<R: Read>(
+    entry: &mut R,
+    resolved: &Path,
+    max_total_bytes: i64,
+    total_bytes: i64,
+) -> Result<i64, VnCoreError> {
     if let Some(parent) = resolved.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| VnCoreError::Failure(format!("mkdir extract parent: {e}")))?;
     }
-    let mut out = File::create(&resolved)
+    let mut out = File::create(resolved)
         .map_err(|e| VnCoreError::Failure(format!("create extract file: {e}")))?;
     let remaining = u64::try_from((max_total_bytes - total_bytes).max(0)).unwrap_or(0);
-    Ok(total_bytes
-        + i64::try_from(copy_stream_bounded(&mut entry, &mut out, remaining)?).unwrap_or(i64::MAX))
+    let written = copy_stream_bounded(entry, &mut out, remaining)?;
+    Ok(total_bytes + i64::try_from(written).unwrap_or(i64::MAX))
 }
 
 /// Default extraction limits wrapper.
@@ -409,7 +435,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn archive_step_validation_and_pack_unpack_roundtrip() {
+    fn archive_step_validation() {
         let step = |resolved_path| {
             validate_archive_extract_step(ArchiveStepInput {
                 entry_index: 0,
@@ -424,6 +450,10 @@ mod tests {
         assert!(step(r"C:\safe\out\ok.txt"));
         assert!(!step(r"C:\safe\out\CON"));
         assert!(!step(r"C:\other\evil.txt"));
+    }
+
+    #[test]
+    fn archive_pack_unpack_roundtrip() {
         let mut nonce = [0u8; 8];
         super::super::blob::fill_random(&mut nonce).unwrap();
         let root = std::env::temp_dir().join(format!(

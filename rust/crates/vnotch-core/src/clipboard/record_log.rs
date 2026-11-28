@@ -850,25 +850,18 @@ mod tests {
     }
 
     #[test]
-    fn record_log_append_read_migrate_and_tamper() {
+    fn record_log_append_read_and_tamper() {
         let mut nonce = [0u8; 8];
         fill_random(&mut nonce).unwrap();
         let root = std::env::temp_dir().join(format!("vnotch-rec-test-{}", hex_8(nonce)));
         let item_dir = root.join("items").join("00000000000000000000000000000001");
         fs::create_dir_all(&item_dir).unwrap();
         let rec_path = item_dir.join("entry.json");
-        let legacy_path = item_dir.join("legacy.json");
-
         let mut log = RecordLog::new(root.clone(), Arc::new(TestProtector), None);
         assert_eq!(
             log.read(&rec_path, false).unwrap(),
             RecordReadStatus::NotFound
         );
-        assert!(
-            log.read(&root.join("..").join("outside.json"), false)
-                .is_err()
-        );
-
         log.append(&rec_path, br#"{"Id":1}"#).unwrap();
         let big = format!("{{\"Id\":2,\"Pad\":\"{}\"}}", "x".repeat(5000));
         log.append(&rec_path, big.as_bytes()).unwrap();
@@ -876,7 +869,27 @@ mod tests {
             log.read(&rec_path, false).unwrap(),
             RecordReadStatus::Authenticated(big.into_bytes())
         );
+        let mut raw = fs::read(&rec_path).unwrap();
+        let idx = raw.len() - 4048;
+        raw[idx] ^= 0xFF;
+        fs::write(&rec_path, &raw).unwrap();
+        assert!(log.read(&rec_path, false).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
 
+    #[test]
+    fn record_log_migrate_and_boundary() {
+        let mut nonce = [0u8; 8];
+        fill_random(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!("vnotch-rec-mig-{}", hex_8(nonce)));
+        let item_dir = root.join("items").join("00000000000000000000000000000002");
+        fs::create_dir_all(&item_dir).unwrap();
+        let legacy_path = item_dir.join("legacy.json");
+        let mut log = RecordLog::new(root.clone(), Arc::new(TestProtector), None);
+        assert!(
+            log.read(&root.join("..").join("outside.json"), false)
+                .is_err()
+        );
         fs::write(&legacy_path, br#"{"Id":3}"#).unwrap();
         assert_eq!(
             log.read(&legacy_path, false).unwrap(),
@@ -887,14 +900,6 @@ mod tests {
             log.read(&legacy_path, false).unwrap(),
             RecordReadStatus::Authenticated(br#"{"Id":3}"#.to_vec())
         );
-
-        // Tampering ciphertext fails auth.
-        let mut raw = fs::read(&rec_path).unwrap();
-        let idx = raw.len() - 4048;
-        raw[idx] ^= 0xFF;
-        fs::write(&rec_path, &raw).unwrap();
-        assert!(log.read(&rec_path, false).is_err());
-
         let _ = fs::remove_dir_all(&root);
     }
 }
