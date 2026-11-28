@@ -499,6 +499,20 @@ pub fn classify_groups(text: &str) -> u32 {
     mask
 }
 
+/// Returns `true` if `name` matches Windows temporary screenshot filename `{...}.png`.
+#[must_use]
+pub fn is_screenshot_file_name(name: &str) -> bool {
+    name.starts_with('{') && name.len() >= 6 && name[name.len() - 6..].eq_ignore_ascii_case("}.png")
+}
+
+/// Returns `true` if `source_app` is a known Windows screenshot capture host.
+#[must_use]
+pub fn is_screenshot_source_app(source_app: &str) -> bool {
+    source_app.eq_ignore_ascii_case("svchost")
+        || source_app.eq_ignore_ascii_case("SnippingTool")
+        || source_app.eq_ignore_ascii_case("ScreenClippingHost")
+}
+
 /// Returns ordered group names matching `ClipboardClassifier.Classify`.
 #[must_use]
 pub fn classify_group_names(text: &str) -> Vec<&'static str> {

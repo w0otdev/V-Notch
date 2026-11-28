@@ -49,7 +49,11 @@ mod proptests {
     fn prop_cfg() -> ProptestConfig {
         #[cfg(miri)]
         {
-            ProptestConfig::with_cases(4)
+            ProptestConfig {
+                cases: 2,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
         }
         #[cfg(not(miri))]
         {

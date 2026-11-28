@@ -452,6 +452,7 @@ mod tests {
         assert!(!step(r"C:\other\evil.txt"));
     }
 
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn archive_pack_unpack_roundtrip() {
         let mut nonce = [0u8; 8];

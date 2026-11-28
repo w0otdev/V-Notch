@@ -134,6 +134,7 @@ struct SecretFilenameCase {
     expected: bool,
 }
 
+#[cfg_attr(miri, ignore)]
 #[test]
 fn golden_classifier_matches_baseline() -> TestResult {
     let data: ClassifierGolden = load_golden("classifier-cases.json")?;
@@ -249,6 +250,7 @@ struct SearchBatchCase {
     expected_matches: Vec<i32>,
 }
 
+#[cfg_attr(miri, ignore)]
 #[test]
 fn golden_index_and_search_matches_baseline() -> TestResult {
     let data: IndexSearchGolden = load_golden("index-search-cases.json")?;
@@ -439,6 +441,7 @@ struct VaultAttachmentLenCase {
     expected_valid: bool,
 }
 
+#[cfg_attr(miri, ignore)]
 #[test]
 fn golden_passcode_and_blob_matches_baseline() -> TestResult {
     let data: PasscodeBlobGolden = load_golden("passcode-blob-cases.json")?;
@@ -585,6 +588,7 @@ struct MergeOptimisticCase {
     expected: Vec<i32>,
 }
 
+#[cfg_attr(miri, ignore)]
 #[test]
 fn golden_selection_model_matches_baseline() -> TestResult {
     let data: SelectionModelGolden = load_golden("selection-model-cases.json")?;
@@ -698,6 +702,7 @@ struct JwtCase {
     expected_mask: bool,
 }
 
+#[cfg_attr(miri, ignore)]
 #[test]
 fn golden_sensitive_and_jwt_matches_baseline() -> TestResult {
     let data: SensitiveJwtGolden = load_golden("sensitive-jwt-cases.json")?;
@@ -808,6 +813,7 @@ struct StripHtmlCase {
     expected: String,
 }
 
+#[cfg_attr(miri, ignore)]
 #[test]
 fn golden_ssrf_and_drop_extraction_matches_baseline() -> TestResult {
     let data: SsrfIpDropGolden = load_golden("ssrf-ip-drop-cases.json")?;

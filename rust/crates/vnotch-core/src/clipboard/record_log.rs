@@ -98,6 +98,84 @@ impl RecordLog {
         Ok(abs_target)
     }
 
+    /// Preloads `.history-key.dpapi` if present so concurrent `read_shared` calls avoid DPAPI unprotect.
+    pub fn warm_cipher_if_present(&mut self) {
+        if self.cipher.is_none() && self.root.join(".history-key.dpapi").exists() {
+            let _ = self.ensure_cipher(false);
+        }
+    }
+
+    /// Reads and authenticates a record using `&self` so callers can run under a shared read lock.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] on path violation, missing key, corrupt log, or auth failure.
+    pub fn read_shared(&self, path: &Path) -> Result<RecordReadStatus, VnCoreError> {
+        let full = self.validate_child_path(path)?;
+        let mut file = match OpenOptions::new().read(true).open(&full) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RecordReadStatus::NotFound),
+            Err(e) => return Err(VnCoreError::Failure(format!("open record: {e}"))),
+        };
+        let size = file
+            .metadata()
+            .map_err(|e| VnCoreError::Failure(format!("stat record: {e}")))
+            .map(|m| m.len())?;
+        if size == 0 {
+            return Err(VnCoreError::Failure("record file is empty".to_owned()));
+        }
+        let prefix_len = usize::try_from(size.min(RECORD_HEADER_SIZE as u64)).unwrap_or(0);
+        let mut scratch = Zeroizing::new(vec![0u8; RECORD_HEADER_SIZE]);
+        file.read_exact(&mut scratch[..prefix_len])
+            .map_err(|e| VnCoreError::Failure(format!("read record header: {e}")))?;
+        if is_legacy_bytes(&scratch[..prefix_len])? {
+            return Ok(RecordReadStatus::LegacyPlaintext);
+        }
+        self.read_encrypted_shared(&mut file, &mut scratch, (prefix_len, size))
+    }
+
+    fn read_encrypted_shared(
+        &self,
+        file: &mut File,
+        scratch: &mut Zeroizing<Vec<u8>>,
+        prefix_and_size: (usize, u64),
+    ) -> Result<RecordReadStatus, VnCoreError> {
+        let (prefix_len, size) = prefix_and_size;
+        let header = parse_header(&scratch[..prefix_len], size)?;
+        let commit = latest_commit(&header, size)?;
+        let commit_size = usize::try_from(commit.size)
+            .map_err(|_| VnCoreError::LimitExceeded("commit too large"))?;
+        if commit_size <= RECORD_HEADER_BYTES
+            || commit_size - RECORD_HEADER_BYTES > RECORD_MAX_PAYLOAD
+        {
+            return Err(VnCoreError::Failure(
+                "invalid record payload length".to_owned(),
+            ));
+        }
+        if scratch.len() < commit_size {
+            scratch.resize(commit_size, 0);
+        }
+        file.seek(SeekFrom::Start(commit.offset))
+            .and_then(|_| file.read_exact(&mut scratch[..commit_size]))
+            .map_err(|e| VnCoreError::Failure(format!("read record commit: {e}")))?;
+        if let Some(cipher) = self.cipher.as_ref() {
+            return Ok(RecordReadStatus::Authenticated(decrypt_record_slice(
+                cipher,
+                &header,
+                &commit,
+                &mut scratch[..commit_size],
+            )?));
+        }
+        let secret = self.load_or_create_key_bytes(&self.root.join(".history-key.dpapi"), false)?;
+        let cipher = Aes256Gcm::new_from_slice(&*secret)
+            .map_err(|_| VnCoreError::Failure("invalid AES-256 history key".to_owned()))?;
+        Ok(RecordReadStatus::Authenticated(decrypt_record_slice(
+            &cipher,
+            &header,
+            &commit,
+            &mut scratch[..commit_size],
+        )?))
+    }
+
     /// Reads and authenticates a record into `out_plain` (reusing caller buffer).
     ///
     /// # Errors
@@ -849,6 +927,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn record_log_append_read_and_tamper() {
         let mut nonce = [0u8; 8];
@@ -877,6 +956,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn record_log_migrate_and_boundary() {
         let mut nonce = [0u8; 8];

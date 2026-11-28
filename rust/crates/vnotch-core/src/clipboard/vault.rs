@@ -18,8 +18,8 @@ use crate::error::VnCoreError;
 use crate::seam::{Clock, SecretProtector};
 
 use super::blob::{
-    Vnc1FileReader, create_temp_file_near, decrypt_vnc1_stream, fill_random, open_vault_bytes,
-    seal_vault_bytes, write_vnc1_stream,
+    Vnc1FileReader, create_temp_file_near, decrypt_vnc1_stream, fill_random, is_vault_stream_magic,
+    open_vault_bytes, seal_vault_bytes, write_vnc1_stream,
 };
 use super::model::{ClipboardUnlockResult, ClipboardUnlockStatus, UtcTicks};
 
@@ -88,6 +88,36 @@ enum VaultState {
     },
 }
 
+/// Snapshot of vault config and rate-limit state taken without holding a write lock.
+pub struct UnlockSnapshot {
+    config_path: PathBuf,
+    protector: Arc<dyn SecretProtector>,
+    iterations: u32,
+    expected_epoch: u64,
+    rate_limited_until: Option<i64>,
+}
+
+impl UnlockSnapshot {
+    /// Returns `Some(retry_after_utc)` if the vault is currently in exponential backoff.
+    #[must_use]
+    pub const fn rate_limited_result(&self) -> Option<ClipboardUnlockResult> {
+        match self.rate_limited_until {
+            Some(ticks) => Some(ClipboardUnlockResult {
+                status: ClipboardUnlockStatus::RateLimited,
+                retry_after_utc: UtcTicks(ticks),
+            }),
+            None => None,
+        }
+    }
+}
+
+/// Prepared result of running PBKDF2-HMAC-SHA256 outside any store lock.
+pub struct PreparedUnlock {
+    expected_epoch: u64,
+    new_config_json: Option<Vec<u8>>,
+    outcome: Result<Zeroizing<[u8; 32]>, ()>,
+}
+
 /// Personal vault session state machine with `Zeroizing` key material and exponential backoff.
 pub struct ClipboardVault {
     config_path: PathBuf,
@@ -148,6 +178,88 @@ impl ClipboardVault {
     pub const fn epoch(&self) -> u64 {
         match &self.state {
             VaultState::Locked { epoch, .. } | VaultState::Unlocked { epoch, .. } => *epoch,
+        }
+    }
+
+    /// Captures config path, clock, protector, and rate-limit state so PBKDF2 can run lock-free.
+    #[must_use]
+    pub fn snapshot_unlock_inputs(&self) -> UnlockSnapshot {
+        let now_ticks = self.clock.utc_ticks();
+        let rate_limited_until = match self.state {
+            VaultState::Locked {
+                retry_after_utc_ticks,
+                ..
+            } if now_ticks < retry_after_utc_ticks => Some(retry_after_utc_ticks),
+            _ => None,
+        };
+        UnlockSnapshot {
+            config_path: self.config_path.clone(),
+            protector: Arc::clone(&self.protector),
+            iterations: self.iterations,
+            expected_epoch: self.epoch(),
+            rate_limited_until,
+        }
+    }
+
+    /// Runs PIN validation and 600k-iteration PBKDF2-HMAC-SHA256 without holding any store lock.
+    #[must_use]
+    pub fn derive_unlock_off_lock(
+        snapshot: &UnlockSnapshot,
+        pin: &str,
+        create_if_missing: bool,
+    ) -> Option<PreparedUnlock> {
+        if snapshot.rate_limited_until.is_some() {
+            return None;
+        }
+        let mut digits = Zeroizing::new([0u8; PASSCODE_LENGTH]);
+        let configured = snapshot.config_path.exists();
+        if !try_copy_passcode_digits(pin, &mut *digits) || (!configured && !create_if_missing) {
+            return Some(PreparedUnlock {
+                expected_epoch: snapshot.expected_epoch,
+                new_config_json: None,
+                outcome: Err(()),
+            });
+        }
+        let (outcome, new_config_json) =
+            match derive_with_digits_from_paths(snapshot, &*digits, configured) {
+                Ok(derived) => (Ok(derived.key), derived.new_config_json),
+                Err(()) => (Err(()), None),
+            };
+        Some(PreparedUnlock {
+            expected_epoch: snapshot.expected_epoch,
+            new_config_json,
+            outcome,
+        })
+    }
+
+    /// Commits a pre-derived unlock outcome under the vault write lock.
+    pub fn commit_prepared_unlock(&mut self, prepared: PreparedUnlock) -> ClipboardUnlockResult {
+        let now_ticks = self.clock.utc_ticks();
+        if let VaultState::Locked {
+            retry_after_utc_ticks,
+            ..
+        } = self.state
+            && now_ticks < retry_after_utc_ticks
+        {
+            return ClipboardUnlockResult {
+                status: ClipboardUnlockStatus::RateLimited,
+                retry_after_utc: UtcTicks(retry_after_utc_ticks),
+            };
+        }
+        if self.epoch() != prepared.expected_epoch {
+            return self.record_failed_attempt(now_ticks);
+        }
+        match prepared.outcome {
+            Ok(key) => {
+                if let Some(json) = prepared.new_config_json
+                    && !self.is_configured()
+                    && atomic_write_bytes(&self.config_path, &json).is_err()
+                {
+                    return self.record_failed_attempt(now_ticks);
+                }
+                self.publish_unlocked(key)
+            }
+            Err(()) => self.record_failed_attempt(now_ticks),
         }
     }
 
@@ -442,6 +554,67 @@ impl ClipboardVault {
         Vnc1FileReader::open(path, cipher)
     }
 
+    /// Atomically encrypts `plain` bytes into a `VNC1` chunked stream at `destination`.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] if locked or I/O / AEAD encryption fails.
+    pub fn write_encrypted_bytes(
+        &self,
+        destination: &Path,
+        plain: &[u8],
+    ) -> Result<(), VnCoreError> {
+        let cipher = self.cipher()?;
+        let mut writer = create_temp_file_near(destination)?;
+        let res = (|| -> Result<(), VnCoreError> {
+            let file = writer.file_mut()?;
+            write_vnc1_stream(
+                cipher,
+                &mut io::Cursor::new(plain),
+                plain.len() as u64,
+                file,
+            )?;
+            file.sync_data()
+                .map_err(|e| VnCoreError::Failure(format!("sync VNC1 file: {e}")))?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            writer.cleanup();
+            return Err(err);
+        }
+        writer.commit(destination)
+    }
+
+    /// Reads and authenticates either a `VNC1` chunked stream or a sealed `[nonce|tag|ct]` vault file.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] if locked, I/O fails, or AEAD authentication fails.
+    pub fn read_encrypted_bytes(&self, source: &Path) -> Result<Zeroizing<Vec<u8>>, VnCoreError> {
+        let cipher = self.cipher()?;
+        let mut file = File::open(source)
+            .map_err(|e| VnCoreError::Failure(format!("open encrypted vault file: {e}")))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| VnCoreError::Failure(format!("stat encrypted vault file: {e}")))?
+            .len();
+        if file_len >= 44 {
+            let mut magic = [0u8; 4];
+            if io::Read::read_exact(&mut file, &mut magic).is_ok() && is_vault_stream_magic(&magic)
+            {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| VnCoreError::Failure(format!("seek VNC1 file: {e}")))?;
+                let mut out = Zeroizing::new(Vec::new());
+                decrypt_vnc1_stream(cipher, &mut file, file_len, &mut *out)?;
+                return Ok(out);
+            }
+        }
+        drop(file);
+        let sealed = Zeroizing::new(
+            fs::read(source)
+                .map_err(|e| VnCoreError::Failure(format!("read sealed vault file: {e}")))?,
+        );
+        open_vault_bytes(cipher, &sealed)
+    }
+
     /// Decrypts a sealed `image.png.enc` file into memory (`Zeroizing<Vec<u8>>`).
     ///
     /// # Errors
@@ -466,6 +639,95 @@ impl ClipboardVault {
             VaultState::Locked { .. } => Err(VnCoreError::Unauthorized("Personal vault is locked")),
         }
     }
+}
+
+struct DerivedUnlockKey {
+    key: Zeroizing<[u8; 32]>,
+    new_config_json: Option<Vec<u8>>,
+}
+
+fn derive_with_digits_from_paths(
+    snapshot: &UnlockSnapshot,
+    digits: &[u8],
+    configured: bool,
+) -> Result<DerivedUnlockKey, ()> {
+    let protector = &*snapshot.protector;
+    let mut config = if configured {
+        serde_json::from_str::<VaultConfiguration>(
+            &fs::read_to_string(&snapshot.config_path).map_err(|_| ())?,
+        )
+        .map_err(|_| ())?
+    } else {
+        create_initial_config_with(protector).map_err(|_| ())?
+    };
+    let salt = BASE64_STANDARD.decode(&config.salt).map_err(|_| ())?;
+    if config.version != 1 || salt.len() != 32 || config.pepper.trim().is_empty() {
+        return Err(());
+    }
+    let pepper = decode_pepper_with(protector, &config.pepper).map_err(|_| ())?;
+    let mut password = Zeroizing::new(Vec::with_capacity(digits.len() + pepper.len()));
+    password.extend_from_slice(digits);
+    password.extend_from_slice(&pepper);
+    let mut candidate = Zeroizing::new([0u8; 32]);
+    pbkdf2::<Hmac<Sha256>>(&password, &salt, snapshot.iterations, &mut *candidate)
+        .map_err(|_| ())?;
+    let cipher = Aes256Gcm::new_from_slice(candidate.as_slice()).map_err(|_| ())?;
+    if configured {
+        verify_config_marker(&cipher, &config.verification)?;
+        return Ok(DerivedUnlockKey {
+            key: candidate,
+            new_config_json: None,
+        });
+    }
+    let sealed = seal_vault_bytes(&cipher, VERIFICATION_MARKER).map_err(|_| ())?;
+    config.verification = BASE64_STANDARD.encode(&sealed);
+    let json = serde_json::to_vec(&config).map_err(|_| ())?;
+    Ok(DerivedUnlockKey {
+        key: candidate,
+        new_config_json: Some(json),
+    })
+}
+
+fn verify_config_marker(cipher: &Aes256Gcm, verification: &str) -> Result<(), ()> {
+    let ver_bytes = BASE64_STANDARD.decode(verification).map_err(|_| ())?;
+    if ver_bytes.len() < 28 {
+        return Err(());
+    }
+    let plain = open_vault_bytes(cipher, &ver_bytes).map_err(|_| ())?;
+    constant_time_eq(&plain, VERIFICATION_MARKER)
+        .then_some(())
+        .ok_or(())
+}
+
+fn create_initial_config_with(
+    protector: &dyn SecretProtector,
+) -> Result<VaultConfiguration, VnCoreError> {
+    let mut salt = [0u8; 32];
+    fill_random(&mut salt)?;
+    let mut random = Zeroizing::new([0u8; 32]);
+    fill_random(&mut *random)?;
+    let pepper_b64 = Zeroizing::new(BASE64_STANDARD.encode(*random));
+    let protected = protector.protect(pepper_b64.as_bytes())?;
+    Ok(VaultConfiguration {
+        version: 1,
+        salt: BASE64_STANDARD.encode(salt),
+        pepper: format!("enc:{}", BASE64_STANDARD.encode(protected)),
+        verification: String::new(),
+    })
+}
+
+fn decode_pepper_with(
+    protector: &dyn SecretProtector,
+    pepper: &str,
+) -> Result<Zeroizing<Vec<u8>>, VnCoreError> {
+    let Some(rest) = pepper.strip_prefix("enc:") else {
+        return Err(VnCoreError::Unauthorized("unrecognized pepper format"));
+    };
+    let raw = BASE64_STANDARD
+        .decode(rest)
+        .map_err(|_| VnCoreError::Unauthorized("invalid base64 pepper"))?;
+    let plain = protector.unprotect(&raw)?;
+    Ok(Zeroizing::new(plain))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -611,6 +873,7 @@ mod tests {
         assert_eq!(digits, [0u8; 6]);
     }
 
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn vault_lifecycle_seal_and_backoff() {
         let mut nonce = [0u8; 8];

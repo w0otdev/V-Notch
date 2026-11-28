@@ -656,6 +656,12 @@ impl SearchTextCache {
         }
     }
 
+    /// Looks up cached full text without mutating LRU order.
+    #[must_use]
+    pub fn peek(&self, id: EntryId) -> Option<&str> {
+        self.items.get(&id).map(|s| s.as_str())
+    }
+
     /// Looks up cached full text and promotes `id` to MRU.
     pub fn try_get(&mut self, id: EntryId) -> Option<&str> {
         if !self.items.contains_key(&id) {

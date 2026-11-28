@@ -283,23 +283,136 @@ pub fn write_public_blob_bytes(
     cipher: &Aes256Gcm,
     plain: &[u8],
 ) -> Result<(), VnCoreError> {
-    let mut writer = create_temp_file_near(destination)?;
-    let write_res = (|| -> Result<(), VnCoreError> {
-        let mut pb = PublicBlobWriter::new(writer.file_mut()?, cipher)?;
-        pb.write_all(plain)
+    write_public_blob_with(destination, cipher, |w| {
+        w.write_all(plain)
             .map_err(|e| VnCoreError::Failure(format!("write public blob: {e}")))?;
+        Ok(plain.len() as u64)
+    })
+    .map(|_| ())
+}
+
+/// Atomically writes unknown-length plaintext produced by `write_fn` into a `VNPBLOB1` file.
+///
+/// # Errors
+/// Returns [`VnCoreError`] on CSPRNG, AEAD, closure, or I/O failure.
+pub fn write_public_blob_with<F>(
+    destination: &Path,
+    cipher: &Aes256Gcm,
+    write_fn: F,
+) -> Result<u64, VnCoreError>
+where
+    F: FnOnce(&mut dyn Write) -> Result<u64, VnCoreError>,
+{
+    let mut writer = create_temp_file_near(destination)?;
+    let write_res = (|| -> Result<u64, VnCoreError> {
+        let mut pb = PublicBlobWriter::new(writer.file_mut()?, cipher)?;
+        let written = write_fn(&mut pb)?;
         pb.finish()?;
         writer
             .file_mut()?
             .sync_data()
             .map_err(|e| VnCoreError::Failure(format!("sync public blob: {e}")))?;
-        Ok(())
+        Ok(written)
     })();
-    if let Err(err) = write_res {
-        writer.cleanup();
-        return Err(err);
+    match write_res {
+        Ok(written) => {
+            writer.commit(destination)?;
+            Ok(written)
+        }
+        Err(err) => {
+            writer.cleanup();
+            Err(err)
+        }
     }
-    writer.commit(destination)
+}
+
+/// Copies plaintext from `source` to `destination` encrypted as a `VNPBLOB1` file.
+///
+/// # Errors
+/// Returns [`VnCoreError`] on I/O or AEAD failure.
+pub fn copy_file_to_public_blob(
+    source: &Path,
+    destination: &Path,
+    cipher: &Aes256Gcm,
+) -> Result<u64, VnCoreError> {
+    let mut input =
+        File::open(source).map_err(|e| VnCoreError::Failure(format!("open source blob: {e}")))?;
+    write_public_blob_with(destination, cipher, |out| {
+        let mut buf = Zeroizing::new(vec![0u8; PUBLIC_BLOB_CHUNK_SIZE]);
+        let mut total = 0u64;
+        loop {
+            let n = input
+                .read(&mut buf)
+                .map_err(|e| VnCoreError::Failure(format!("read source blob: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| VnCoreError::Failure(format!("write public blob: {e}")))?;
+            total = total.saturating_add(n as u64);
+        }
+        Ok(total)
+    })
+}
+
+/// Decrypts a `VNPBLOB1` (or legacy plaintext) file to a new plaintext file at `destination`.
+///
+/// # Errors
+/// Returns [`VnCoreError`] on missing key, I/O, or AEAD failure.
+pub fn copy_public_blob_to_plain_file(
+    source: &Path,
+    destination: &Path,
+    key: Option<&[u8; 32]>,
+) -> Result<u64, VnCoreError> {
+    let mut reader = PublicBlobReader::open(source, key)?;
+    let mut writer = create_temp_file_near(destination)?;
+    let res = (|| -> Result<u64, VnCoreError> {
+        let mut buf = Zeroizing::new(vec![0u8; PUBLIC_BLOB_CHUNK_SIZE]);
+        let mut total = 0u64;
+        let out = writer.file_mut()?;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| VnCoreError::Failure(format!("read public blob: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| VnCoreError::Failure(format!("write plain export: {e}")))?;
+            total = total.saturating_add(n as u64);
+        }
+        out.sync_data()
+            .map_err(|e| VnCoreError::Failure(format!("sync plain export: {e}")))?;
+        Ok(total)
+    })();
+    match res {
+        Ok(total) => {
+            writer.commit(destination)?;
+            Ok(total)
+        }
+        Err(err) => {
+            writer.cleanup();
+            Err(err)
+        }
+    }
+}
+
+/// Reads an entire `VNPBLOB1` (or legacy plaintext) file into a `Zeroizing<Vec<u8>>`.
+///
+/// # Errors
+/// Returns [`VnCoreError`] on missing key, I/O, or AEAD failure.
+pub fn read_public_blob_to_vec(
+    source: &Path,
+    key: Option<&[u8; 32]>,
+) -> Result<Zeroizing<Vec<u8>>, VnCoreError> {
+    let mut reader = PublicBlobReader::open(source, key)?;
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(reader.plain_length().min(16 * 1024 * 1024)).unwrap_or(0),
+    ));
+    reader
+        .read_to_end(&mut out)
+        .map_err(|e| VnCoreError::Failure(format!("read public blob: {e}")))?;
+    Ok(out)
 }
 
 /// Streaming encrypted `VNPBLOB1` writer using reusable 64 KiB `Zeroizing` buffers.

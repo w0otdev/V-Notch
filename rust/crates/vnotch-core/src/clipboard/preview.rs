@@ -116,6 +116,22 @@ fn probe_dimensions(encoded: &[u8], max_pixels: u64) -> Result<(u32, u32), VnCor
     Ok((w, h))
 }
 
+fn zeroize_dynamic_image(decoded: &mut image::DynamicImage) {
+    match decoded {
+        image::DynamicImage::ImageLuma8(buf) => buf.as_mut().zeroize(),
+        image::DynamicImage::ImageLumaA8(buf) => buf.as_mut().zeroize(),
+        image::DynamicImage::ImageRgb8(buf) => buf.as_mut().zeroize(),
+        image::DynamicImage::ImageRgba8(buf) => buf.as_mut().zeroize(),
+        image::DynamicImage::ImageLuma16(buf) => buf.as_mut().zeroize(),
+        image::DynamicImage::ImageLumaA16(buf) => buf.as_mut().zeroize(),
+        image::DynamicImage::ImageRgb16(buf) => buf.as_mut().zeroize(),
+        image::DynamicImage::ImageRgba16(buf) => buf.as_mut().zeroize(),
+        image::DynamicImage::ImageRgb32F(buf) => buf.as_mut().zeroize(),
+        image::DynamicImage::ImageRgba32F(buf) => buf.as_mut().zeroize(),
+        _ => {}
+    }
+}
+
 fn decode_and_scale(
     encoded: &[u8],
     src_size: (u32, u32),
@@ -127,10 +143,18 @@ fn decode_and_scale(
     let reader = ImageReader::new(Cursor::new(encoded))
         .with_guessed_format()
         .map_err(|e| VnCoreError::Failure(format!("re-open image reader: {e}")))?;
-    let decoded = reader
+    let mut decoded = reader
         .decode()
         .map_err(|e| VnCoreError::Failure(format!("decode image: {e}")))?;
-    let mut rgba = decoded.to_rgba8();
+    let mut rgba = if let image::DynamicImage::ImageRgba8(img) = &mut decoded {
+        std::mem::take(img)
+    } else {
+        let converted = decoded.to_rgba8();
+        if is_personal {
+            zeroize_dynamic_image(&mut decoded);
+        }
+        converted
+    };
     let scaled = if scaled_w != w || scaled_h != h {
         image::imageops::resize(&rgba, scaled_w, scaled_h, FilterType::Triangle)
     } else {
@@ -155,14 +179,22 @@ pub fn reencode_to_png(
     let reader = ImageReader::new(Cursor::new(encoded))
         .with_guessed_format()
         .map_err(|e| VnCoreError::Failure(format!("re-open image reader: {e}")))?;
-    let decoded = reader
+    let mut decoded = reader
         .decode()
         .map_err(|e| VnCoreError::Failure(format!("decode image: {e}")))?;
-    let rgba = decoded.to_rgba8();
+    let mut rgba = if let image::DynamicImage::ImageRgba8(img) = &mut decoded {
+        std::mem::take(img)
+    } else {
+        let converted = decoded.to_rgba8();
+        zeroize_dynamic_image(&mut decoded);
+        converted
+    };
     let mut out = Vec::with_capacity((w as usize).saturating_mul(h as usize).min(256 * 1024));
-    PngEncoder::new(&mut out)
+    let encode_res = PngEncoder::new(&mut out)
         .write_image(rgba.as_raw(), w, h, ColorType::Rgba8.into())
-        .map_err(|e| VnCoreError::Failure(format!("encode png: {e}")))?;
+        .map_err(|e| VnCoreError::Failure(format!("encode png: {e}")));
+    rgba.as_mut().zeroize();
+    encode_res?;
     if out.len() > max_out_bytes {
         return Err(VnCoreError::LimitExceeded("encoded PNG exceeds max bytes"));
     }
@@ -574,6 +606,7 @@ fn copy_rgba_crop_to_bgra(img: &image::RgbaImage, crop: (u32, u32, u32, u32), ou
 mod tests {
     use super::*;
 
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn png_roundtrip_preview_and_hash() {
         let mut rgba = vec![0u8; 840 * 420 * 4];
