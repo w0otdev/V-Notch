@@ -7,6 +7,7 @@
 
 pub mod error;
 pub mod foundation;
+pub mod glass;
 pub mod i18n;
 pub mod log;
 pub mod perf;

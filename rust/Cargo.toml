@@ -85,6 +85,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 unicode-normalization = "0.1"
 crossbeam-channel = "0.5"
 parking_lot = "0.13"
+rayon = "1.12"
 quick-xml = "0.41"
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 sha2 = "0.11"
