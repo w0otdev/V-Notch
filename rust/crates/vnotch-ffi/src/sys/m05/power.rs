@@ -693,6 +693,14 @@ fn next_bt_restart_delay(attempts: &Mutex<u32>) -> Option<Duration> {
     Some(Duration::from_millis(compute_bt_restart_delay_ms(attempt)))
 }
 
+const BT_HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
+
+fn reset_attempts_if_healthy(attempts: &Mutex<u32>, started_at: Instant, threshold: Duration) {
+    if started_at.elapsed() >= threshold {
+        *attempts.lock() = 0;
+    }
+}
+
 async fn run_bt_watcher_actor(
     inner: Arc<PowerBtInner>,
     cancel: Arc<ActorCancel>,
@@ -704,12 +712,16 @@ async fn run_bt_watcher_actor(
     while !cancel.is_cancelled() {
         let stopped_notify = Arc::new(tokio::sync::Notify::new());
         if let Some(watcher_guard) = start_bt_device_watcher(&inner.events, &stopped_notify) {
+            let started_at = Instant::now();
             tokio::select! {
                 () = notifier.notified() => {
                     drop(watcher_guard);
                     break;
                 }
-                () = stopped_notify.notified() => drop(watcher_guard),
+                () = stopped_notify.notified() => {
+                    drop(watcher_guard);
+                    reset_attempts_if_healthy(&inner.restart_attempts, started_at, BT_HEALTHY_UPTIME_RESET);
+                }
             }
         }
         let Some(delay) = next_bt_restart_delay(&inner.restart_attempts) else {

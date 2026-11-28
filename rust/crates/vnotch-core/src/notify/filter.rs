@@ -397,7 +397,7 @@ pub fn extract_friendly_app_name_from_aumid(app_id: &str) -> String {
     {
         trimmed = &trimmed[slash_pos + 1..];
     }
-    if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+    if trimmed.len() > 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".exe") {
         trimmed = &trimmed[..trimmed.len() - 4];
     }
     if let Some(dot_pos) = trimmed.rfind('.')
@@ -716,6 +716,13 @@ mod tests {
         assert_eq!(collapse_single_line("a\x0Bb\u{00A0}c", 64), "a b c");
         assert_eq!(normalize_body_text("a\x0Bb\nc", 64), "a b\nc");
         assert_eq!(normalize_body_text("a\x0Bb\nc\u{00A0}", 64), "a b\nc");
+    }
+
+    #[test]
+    fn extract_friendly_app_name_handles_multibyte_utf8_near_exe_suffix_boundary() {
+        assert_eq!(extract_friendly_app_name_from_aumid("a😀"), "a😀");
+        assert_eq!(extract_friendly_app_name_from_aumid("😀.exe"), "😀");
+        assert_eq!(extract_friendly_app_name_from_aumid(r"C:\Apps\a😀"), "a😀");
     }
 
     proptest! {

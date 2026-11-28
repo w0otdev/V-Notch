@@ -119,8 +119,7 @@ use windows::Win32::Media::Audio::{
     IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eMultimedia,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::core::{HSTRING, Interface};
 use windows_sys::Wdk::System::Threading::{
@@ -677,19 +676,15 @@ struct ComScope {
 
 impl ComScope {
     fn enter() -> Option<Self> {
-        // SAFETY: Initialize COM MTA (falling back cleanly if caller is already STA).
+        // SAFETY: Initialize COM MTA; if caller thread is already STA (`RPC_E_CHANGED_MODE`),
+        // succeed without re-initializing or matching `CoUninitialize`.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
             return Some(Self { needs_uninit: true });
         }
-        if hr.0 == RPC_E_CHANGED_MODE {
-            // SAFETY: Thread already initialized STA; check succeeds without owning uninit.
-            let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            return Some(Self {
-                needs_uninit: false,
-            });
-        }
-        None
+        (hr.0 == RPC_E_CHANGED_MODE).then_some(Self {
+            needs_uninit: false,
+        })
     }
 }
 
@@ -1562,7 +1557,11 @@ fn extract_service_exe_token(raw: &str) -> &str {
     if let Some(after_quote) = trimmed.strip_prefix('"') {
         return after_quote.split('"').next().unwrap_or("");
     }
-    if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+    if let Some(idx) = trimmed
+        .as_bytes()
+        .windows(4)
+        .position(|w| w.eq_ignore_ascii_case(b".exe"))
+    {
         return &trimmed[..idx + 4];
     }
     trimmed.split_whitespace().next().unwrap_or("")
@@ -1571,7 +1570,11 @@ fn extract_service_exe_token(raw: &str) -> &str {
 fn normalize_win_executable_path(path: &str) -> String {
     let trimmed = path.trim().trim_matches('"');
     let mut expanded = expand_env_vars(trimmed).replace('/', "\\");
-    if expanded.len() >= 12 && expanded[..12].eq_ignore_ascii_case(r"\SystemRoot\") {
+    if expanded
+        .as_bytes()
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"\SystemRoot\"))
+    {
         let win_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
         expanded = format!("{}\\{}", win_dir.trim_end_matches('\\'), &expanded[12..]);
     }
@@ -1616,8 +1619,11 @@ fn extract_file_stem(path: &str) -> String {
 }
 
 fn strip_exe_suffix(name: &str) -> &str {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &name[..name.len() - 4]
+    let bytes = name.as_bytes();
+    if let Some(tail) = bytes.len().checked_sub(4).and_then(|s| bytes.get(s..))
+        && tail.eq_ignore_ascii_case(b".exe")
+    {
+        &name[..bytes.len() - 4]
     } else {
         name
     }

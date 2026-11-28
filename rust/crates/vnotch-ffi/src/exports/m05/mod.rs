@@ -4,19 +4,27 @@
 pub mod ai_usage_abi;
 pub mod countdown_abi;
 #[cfg(feature = "legacy-shims")]
-pub mod legacy_shims;
+#[path = "legacy_shims/mod.rs"]
+mod m05_legacy_shims;
+#[path = "pods.rs"]
+mod m05_pods;
 pub mod notify_abi;
-pub mod pods;
 pub mod power_abi;
 pub mod privacy_abi;
 pub mod weather_abi;
 
+use m05_pods as pods;
+
 pub use ai_usage_abi::*;
 pub use countdown_abi::*;
 #[cfg(feature = "legacy-shims")]
-pub use legacy_shims::*;
+pub use m05_legacy_shims::*;
+pub use m05_pods::{
+    VnBatterySnapshotPod, VnBtBatteryQueryRequest, VnBtNotifyCommandRequest, VnCalendarGeometryPod,
+    VnCalendarScrollRequest, VnCalendarScrollResultPod, VnCountdownSnapshotPod,
+    VnNotifyActivateRequest,
+};
 pub use notify_abi::*;
-pub use pods::*;
 pub use power_abi::*;
 pub use privacy_abi::*;
 pub use weather_abi::*;
@@ -746,5 +754,67 @@ mod tests {
             ),
             (VN_OK, VN_OK, VN_OK, VN_OK)
         );
+    }
+
+    #[test]
+    fn non_ascii_paths_and_http_date_year_bounds_never_panic() {
+        use crate::sys::m05::{
+            decode_non_packaged_path, is_ignored_mic_consumer_with_services,
+            parse_retry_after_header_ms,
+        };
+
+        assert!(!is_ignored_mic_consumer_with_services("a😀", &[]));
+        assert!(is_ignored_mic_consumer_with_services("audiodg.exe", &[]));
+        assert!(decode_non_packaged_path(r"#SystemRoot#a😀").is_some());
+        assert_eq!(
+            parse_retry_after_header_ms("Wed, 21 Oct 1969 07:28:30 GMT", 0),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_header_ms("Wed, 21 Oct 10000 07:28:30 GMT", 0),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_header_ms("Wed, 21 Oct 999999999999999999 07:28:30 GMT", 0),
+            None
+        );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn weather_refresh_wakes_actor_immediately() {
+        use crate::sys::m05::{WeatherEngineHost, WeatherHostSettings};
+        use vnotch_core::power::{WeatherAction, WeatherForecast};
+
+        let host = WeatherEngineHost::for_session(9_304);
+        let forecast = WeatherForecast {
+            city: "Da Nang".to_owned(),
+            temperature: 28,
+            high: 31,
+            low: 24,
+            weather_code: 0,
+            condition: "Clear".to_owned(),
+            localization_key: "ClearSky".to_owned(),
+            is_day: true,
+        };
+        host.seed_cached_forecast_for_test(Some("Da Nang"), forecast.clone(), 1_000);
+        let mut cfg = WeatherHostSettings {
+            enable_weather: true,
+            local_only: false,
+            allow_online: true,
+            city: "Hanoi".to_owned(),
+            last_refresh_ms: 0,
+            now_ms: 1_000,
+        };
+        assert_eq!(host.apply_settings(cfg.clone()), WeatherAction::Start);
+        cfg.city = "Da Nang".to_owned();
+        assert_eq!(host.apply_settings(cfg), WeatherAction::Refresh);
+        for _ in 0..50 {
+            if host.snapshot().as_ref() == Some(&forecast) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(host.snapshot(), Some(forecast));
     }
 }

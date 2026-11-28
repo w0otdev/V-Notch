@@ -64,14 +64,17 @@ pub fn bandicam_is_supported_output_path(path: &str) -> bool {
     if !validate_path_segments(rest) {
         return false;
     }
-    if path.len() < 4 {
+    let Some(ext) = path
+        .len()
+        .checked_sub(4)
+        .and_then(|start| path.as_bytes().get(start..))
+    else {
         return false;
-    }
-    let ext = &path[path.len() - 4..];
-    ext.eq_ignore_ascii_case(".mp4")
-        || ext.eq_ignore_ascii_case(".avi")
-        || ext.eq_ignore_ascii_case(".wav")
-        || ext.eq_ignore_ascii_case(".mp3")
+    };
+    ext.eq_ignore_ascii_case(b".mp4")
+        || ext.eq_ignore_ascii_case(b".avi")
+        || ext.eq_ignore_ascii_case(b".wav")
+        || ext.eq_ignore_ascii_case(b".mp3")
 }
 
 fn skip_win_spaces(chars: &[char], idx: &mut usize) {
@@ -401,6 +404,8 @@ mod tests {
     fn bandicam_and_ffmpeg_edge_cases() {
         assert!(bandicam_is_supported_output_path(r"C:\Videos\capture.mp4"));
         assert!(!bandicam_is_supported_output_path(r"C:\Videos\CON.mp4"));
+        assert!(!bandicam_is_supported_output_path(r"C:\a😀"));
+        assert!(bandicam_is_supported_output_path(r"C:\😀\clip.mp4"));
         assert!(ffmpeg_is_screen_capture_command(
             r#""C:\ffmpeg\bin\ffmpeg.exe" -f gdigrab -i "title=My Window" out.mp4"#
         ));

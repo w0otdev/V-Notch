@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use vnotch_core::VnCoreError;
 use vnotch_core::power::{
@@ -84,6 +85,7 @@ struct WeatherInner {
     tracker: Mutex<WeatherStateTracker>,
     latest: Mutex<Option<WeatherForecast>>,
     events: Arc<EventQueue<M05Event>>,
+    wake: Arc<Notify>,
 }
 
 /// Host behind `WeatherEngineHandle`.
@@ -132,6 +134,7 @@ impl WeatherEngineHost {
                 tracker: Mutex::new(WeatherStateTracker::default()),
                 latest: Mutex::new(None),
                 events: acquire_m05_session_queue(session),
+                wake: Arc::new(Notify::new()),
             }),
             cancel: Arc::new(ActorCancel::new()),
             worker_abort: Mutex::new(None),
@@ -154,6 +157,7 @@ impl WeatherEngineHost {
         };
         if matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
             self.try_schedule_restart();
+            self.inner.wake.notify_one();
         }
         action
     }
@@ -176,6 +180,7 @@ impl WeatherEngineHost {
         };
         if matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
             self.try_schedule_restart();
+            self.inner.wake.notify_one();
         }
     }
 
@@ -192,11 +197,15 @@ impl WeatherEngineHost {
         let inner = Arc::clone(&self.inner);
         let handle = rt.spawn(async move {
             let notifier = cancel.notifier();
+            let wake = Arc::clone(&inner.wake);
             let mut interval = tokio::time::interval(WEATHER_ACTOR_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     () = notifier.notified() => break,
+                    () = wake.notified() => {
+                        let _ = inner.refresh_async(false, &cancel).await;
+                    }
                     _ = interval.tick() => {
                         let _ = inner.refresh_async(false, &cancel).await;
                     }
@@ -204,6 +213,19 @@ impl WeatherEngineHost {
             }
         });
         *guard = Some(handle.abort_handle());
+    }
+
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn seed_cached_forecast_for_test(
+        &self,
+        city: Option<&str>,
+        forecast: WeatherForecast,
+        now_ms: i64,
+    ) {
+        self.inner
+            .cache
+            .lock()
+            .insert_forecast(city, forecast, now_ms);
     }
 
     /// Returns the latest cached [`WeatherForecast`], if any.
@@ -411,26 +433,30 @@ pub fn parse_retry_after_header_ms(raw: &str, now_ms: i64) -> Option<i64> {
     (delta > 0).then(|| delta.max(1_000))
 }
 
+fn parse_http_month(name: &str) -> Option<u8> {
+    match name {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
 fn parse_http_date_unix_ms(raw: &str) -> Option<i64> {
     // Supports IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
     let (_, rest) = raw.split_once(',')?;
     let mut parts = rest.split_whitespace();
     let day = parts.next()?.parse::<u8>().ok()?;
-    let mon = match parts.next()? {
-        "Jan" => 1u8,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
+    let mon = parse_http_month(parts.next()?)?;
     let year = parts.next()?.parse::<i64>().ok()?;
     let time = parts.next()?;
     if !parts.next()?.eq_ignore_ascii_case("GMT") {
@@ -440,22 +466,28 @@ fn parse_http_date_unix_ms(raw: &str) -> Option<i64> {
     let h = hms.next()?.parse::<u8>().ok()?;
     let m = hms.next()?.parse::<u8>().ok()?;
     let s = hms.next()?.parse::<u8>().ok()?;
-    if day == 0 || day > 31 || h > 23 || m > 59 || s > 60 {
+    if !(1970..=9999).contains(&year) || day == 0 || day > 31 || h > 23 || m > 59 || s > 60 {
         return None;
     }
-    let days = civil_days_from_epoch(year, mon, day);
-    let secs = days * 86_400 + i64::from(h) * 3_600 + i64::from(m) * 60 + i64::from(s);
-    Some(secs.saturating_mul(1_000))
+    let days = civil_days_from_epoch(year, mon, day)?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(h) * 3_600)?
+        .checked_add(i64::from(m) * 60)?
+        .checked_add(i64::from(s))?;
+    secs.checked_mul(1_000)
 }
 
-fn civil_days_from_epoch(year: i64, month: u8, day: u8) -> i64 {
-    let y = year - i64::from(month <= 2);
+fn civil_days_from_epoch(year: i64, month: u8, day: u8) -> Option<i64> {
+    let y = year.checked_sub(i64::from(month <= 2))?;
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let m = i64::from(month);
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 fn parse_retry_after_ms(resp: &reqwest::Response, now_ms: i64) -> Option<i64> {
