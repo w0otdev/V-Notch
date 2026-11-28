@@ -115,11 +115,13 @@ pub fn compute_notification_content_hash(app: &str, title: &str, body: &str) -> 
     mix_hash_text(h, body)
 }
 
+#[inline]
+const fn is_ascii_ws_byte(b: u8) -> bool {
+    matches!(b, b'\t'..=b'\r' | b' ')
+}
+
 fn is_clean_single_line_ascii(bytes: &[u8]) -> bool {
-    if bytes.is_empty()
-        || bytes[0].is_ascii_whitespace()
-        || bytes[bytes.len() - 1].is_ascii_whitespace()
-    {
+    if bytes.is_empty() || is_ascii_ws_byte(bytes[0]) || is_ascii_ws_byte(bytes[bytes.len() - 1]) {
         return false;
     }
     let mut prev_space = false;
@@ -131,7 +133,7 @@ fn is_clean_single_line_ascii(bytes: &[u8]) -> bool {
                 return false;
             }
             prev_space = true;
-        } else if b.is_ascii_whitespace() {
+        } else if is_ascii_ws_byte(b) {
             return false;
         } else {
             prev_space = false;
@@ -150,7 +152,7 @@ fn collapse_ascii_single_line_into(input: &str, cap: usize, out: &mut String) {
     let mut len = 0usize;
     let mut pending_space = false;
     for &b in bytes {
-        if b.is_ascii_whitespace() {
+        if is_ascii_ws_byte(b) {
             if len > 0 {
                 pending_space = true;
             }
@@ -310,7 +312,7 @@ fn normalize_ascii_body_into(bytes: &[u8], cap: usize, out: &mut String) {
             if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
                 i += 1;
             }
-        } else if b.is_ascii_whitespace() {
+        } else if is_ascii_ws_byte(b) {
             if st.len > 0 && !st.pending_nl {
                 st.pending_space = true;
             }
@@ -706,6 +708,14 @@ mod tests {
             body: "",
         });
         assert!(evicted.accepted);
+    }
+
+    #[test]
+    fn vertical_tab_collapses_identically_in_ascii_and_unicode_paths() {
+        assert_eq!(collapse_single_line("a\x0Bb", 64), "a b");
+        assert_eq!(collapse_single_line("a\x0Bb\u{00A0}c", 64), "a b c");
+        assert_eq!(normalize_body_text("a\x0Bb\nc", 64), "a b\nc");
+        assert_eq!(normalize_body_text("a\x0Bb\nc\u{00A0}", 64), "a b\nc");
     }
 
     proptest! {

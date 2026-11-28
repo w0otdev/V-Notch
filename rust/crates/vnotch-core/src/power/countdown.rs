@@ -1,5 +1,7 @@
 //! Countdown timer state machine and calendar day-rollover tracker reusing `foundation::controls`.
 
+use serde::Serialize;
+
 use crate::foundation::controls::{
     CALENDAR_CELL_WIDTH, CALENDAR_HIGHLIGHT_DIAMETER, CALENDAR_TOTAL_DAYS, CalendarScrollStep,
     calendar_compute_scroll_step, timer_compute_adjust_ticks, timer_compute_progress,
@@ -55,7 +57,8 @@ pub fn compute_progress(duration_ticks: i64, remaining_ticks: i64) -> f64 {
 }
 
 /// Allocation-free copyable snapshot emitted on each countdown tick.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CountdownTickPod {
     /// Configured duration in 100ns ticks.
     pub duration_ticks: i64,
