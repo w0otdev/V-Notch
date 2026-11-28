@@ -21,8 +21,7 @@ use crate::events::{
 };
 use crate::handles::HandleRegistry;
 use crate::sys::m03::to_wide_null;
-use crate::sys::m04::desktop_probe::fullscreen_detect_type;
-use crate::sys::m04::desktop_probe::fullscreen_get_window_monitor;
+use crate::sys::m04::desktop_probe::{fullscreen_classify_for_hwnd, fullscreen_get_window_monitor};
 use crate::sys::m04::hooks::{
     RegistryWatchParams, consume_registry_watch, create_registry_watch, destroy_input_hook,
     destroy_registry_watch, install_foreground_hook, install_keyboard_hook, install_raw_mouse_hook,
@@ -35,8 +34,8 @@ use super::pods::{
     VnCompactPillOut, VnCompactPillRequest, VnFullscreenEvalOut, VnFullscreenEvalRequest,
     VnHoverStepOut, VnHoverStepRequest, VnIdleHideStepOut, VnIdleHideStepRequest,
     VnRegistryWatchCreateRequest, VnShellDispatchRequest, VnSingleInstanceAcquireReq,
-    VnTransitionPlanPod, VnTransitionSnapshotPod, read_req, read_utf8, to_status, write_out,
-    write_out_bool,
+    VnTransitionPlanPod, VnTransitionSnapshotPod, ensure_out_ptr, read_req, read_utf8, to_status,
+    write_out, write_out_bool,
 };
 
 struct ShellCoordinatorHandle {
@@ -93,6 +92,7 @@ fn outcome_to_snapshot_pod(outcome: &TransitionDispatchOutcome) -> VnTransitionS
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_shell_events_create(target_hwnd: isize, out_session: *mut i64) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_session)?;
         let handle = create_shell_event_session(target_hwnd).map_err(to_status)?;
         write_out(out_session, handle)?;
         Ok(())
@@ -521,6 +521,7 @@ pub extern "system" fn vn_shell_coordinator_snapshot(
     out_snapshot: *mut VnTransitionSnapshotPod,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_snapshot)?;
         let Some(lease) = SHELL_COORDS.acquire(coord) else {
             return Err(VnStatus::InvalidArg);
         };
@@ -599,6 +600,7 @@ pub extern "system" fn vn_shell_compact_pill_command(
     out_res: *mut VnCompactPillOut,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_res)?;
         let parsed = read_req(req)?;
         let Some(lease) = SHELL_COORDS.acquire(coord) else {
             return Err(VnStatus::InvalidArg);
@@ -620,6 +622,7 @@ pub extern "system" fn vn_shell_step_hover(
     out_res: *mut VnHoverStepOut,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_res)?;
         let parsed = read_req(req)?;
         let Some(lease) = SHELL_COORDS.acquire(coord) else {
             return Err(VnStatus::InvalidArg);
@@ -651,6 +654,7 @@ pub extern "system" fn vn_shell_step_idle_hide(
     out_res: *mut VnIdleHideStepOut,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_res)?;
         let parsed = read_req(req)?;
         let Some(lease) = SHELL_COORDS.acquire(coord) else {
             return Err(VnStatus::InvalidArg);
@@ -686,13 +690,14 @@ pub extern "system" fn vn_shell_eval_fullscreen(
     out_res: *mut VnFullscreenEvalOut,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_res)?;
         let parsed = read_req(req)?;
         let Some(lease) = SHELL_COORDS.acquire(coord) else {
             return Err(VnStatus::InvalidArg);
         };
         let notch_monitor = fullscreen_get_window_monitor(parsed.notch_hwnd);
         let fullscreen_type =
-            fullscreen_detect_type(parsed.fg_hwnd, parsed.notch_hwnd, notch_monitor);
+            fullscreen_classify_for_hwnd(parsed.fg_hwnd, parsed.notch_hwnd, notch_monitor);
         let params = FullscreenEvalParams {
             fullscreen_type,
             policy: FullscreenHidePolicy {

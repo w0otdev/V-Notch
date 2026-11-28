@@ -2,13 +2,16 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use vnotch_core::VnCoreError;
 use vnotch_core::platform::{
     FullscreenHidePolicy, SpotlightKeyEvent, SpotlightKeyboardAction, SpotlightKeyboardConfig,
-    SpotlightKeyboardState, is_raw_mouse_left_button_down, should_process_foreground_event,
+    SpotlightKeyboardState, is_raw_mouse_left_button_down, should_hide_for_fullscreen_type,
+    should_process_foreground_event,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HWND, LPARAM, LRESULT, POINT,
@@ -35,9 +38,35 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::events::{EventQueue, ShellEvent};
 use crate::handles::HandleRegistry;
-use crate::sys::m04::desktop_probe::{
-    fullscreen_detect_type, fullscreen_get_window_monitor, fullscreen_should_hide,
-};
+use crate::sys::m04::desktop_probe::{fullscreen_classify_for_hwnd, fullscreen_get_window_monitor};
+
+const WORKER_WAIT_TIMEOUT: Duration = Duration::from_millis(2000);
+
+type WorkerJoinSlot = Mutex<Option<JoinHandle<()>>>;
+
+struct SignalOnDrop(Sender<()>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+fn join_with_timeout(done_rx: &Receiver<()>, join: &Mutex<Option<JoinHandle<()>>>) {
+    let Some(handle) = join
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    else {
+        return;
+    };
+    match done_rx.recv_timeout(WORKER_WAIT_TIMEOUT) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+        }
+        Err(RecvTimeoutError::Timeout) => {}
+    }
+}
 
 struct OwnedWinHandle(isize);
 
@@ -131,6 +160,7 @@ pub struct InputHookHandle {
     thread_id: u32,
     excluded_hwnd: Arc<AtomicIsize>,
     spotlight_flags: Arc<AtomicU32>,
+    done_rx: Receiver<()>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -143,14 +173,7 @@ impl Drop for InputHookHandle {
                 let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
             }
         }
-        if let Some(handle) = self
-            .join
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = handle.join();
-        }
+        join_with_timeout(&self.done_rx, &self.join);
     }
 }
 
@@ -323,8 +346,8 @@ unsafe extern "system" fn foreground_event_proc(
             return;
         }
         let notch_monitor = fullscreen_get_window_monitor(ctx.notch_hwnd);
-        let ftype = fullscreen_detect_type(hwnd_val, ctx.notch_hwnd, notch_monitor);
-        let hide = fullscreen_should_hide(hwnd_val, ctx.notch_hwnd, ctx.policy);
+        let ftype = fullscreen_classify_for_hwnd(hwnd_val, ctx.notch_hwnd, notch_monitor);
+        let hide = should_hide_for_fullscreen_type(ftype, ctx.policy);
         let _ = ctx.queue.push(ShellEvent::ForegroundChanged {
             hwnd: hwnd_val as i64,
             fullscreen_type: ftype as i32,
@@ -355,10 +378,35 @@ struct KeyboardWorkerLaunch {
     escape_session: i32,
 }
 
+fn wait_worker_startup(
+    rx: &Receiver<Result<u32, VnCoreError>>,
+    stop: &AtomicBool,
+    done_rx: &Receiver<()>,
+    join: JoinHandle<()>,
+) -> Result<(u32, WorkerJoinSlot), VnCoreError> {
+    match rx.recv_timeout(WORKER_WAIT_TIMEOUT) {
+        Ok(Ok(tid)) => Ok((tid, Mutex::new(Some(join)))),
+        Ok(Err(err)) => {
+            stop.store(true, Ordering::Release);
+            let mutex = Mutex::new(Some(join));
+            join_with_timeout(done_rx, &mutex);
+            Err(err)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Release);
+            let mutex = Mutex::new(Some(join));
+            join_with_timeout(done_rx, &mutex);
+            Err(VnCoreError::Failure(
+                "hook thread timed out during startup".to_owned(),
+            ))
+        }
+    }
+}
+
 fn keyboard_worker_body(
     launch: KeyboardWorkerLaunch,
     stop: &AtomicBool,
-    tx: &mpsc::SyncSender<Result<u32, VnCoreError>>,
+    tx: &Sender<Result<u32, VnCoreError>>,
 ) {
     // SAFETY: Installs a global `WH_KEYBOARD_LL` hook owned by this message-pump thread.
     let hhook = unsafe {
@@ -413,20 +461,23 @@ pub fn install_keyboard_hook(
         spotlight_flags: Arc::clone(&spotlight_flags),
         escape_session: config.escape_session,
     };
-    let (tx, rx) = mpsc::sync_channel::<Result<u32, VnCoreError>>(1);
-    let join = thread::Builder::new()
+    let (tx, rx) = bounded::<Result<u32, VnCoreError>>(1);
+    let (done_tx, done_rx) = bounded::<()>(1);
+    let raw_join = thread::Builder::new()
         .name("vnotch-kbd-hook".to_owned())
-        .spawn(move || keyboard_worker_body(launch, &stop_worker, &tx))
+        .spawn(move || {
+            let _done = SignalOnDrop(done_tx);
+            keyboard_worker_body(launch, &stop_worker, &tx);
+        })
         .map_err(|_| VnCoreError::Failure("failed to spawn keyboard hook thread".to_owned()))?;
-    let thread_id = rx
-        .recv()
-        .map_err(|_| VnCoreError::Failure("keyboard hook thread aborted startup".to_owned()))??;
+    let (thread_id, join) = wait_worker_startup(&rx, &stop, &done_rx, raw_join)?;
     INPUT_HOOKS.insert(InputHookHandle {
         stop,
         thread_id,
         excluded_hwnd: Arc::new(AtomicIsize::new(0)),
         spotlight_flags,
-        join: Mutex::new(Some(join)),
+        done_rx,
+        join,
     })
 }
 
@@ -499,7 +550,7 @@ fn raw_mouse_worker_body(
     queue: Arc<EventQueue<ShellEvent>>,
     excluded_hwnd: Arc<AtomicIsize>,
     stop: &AtomicBool,
-    tx: &mpsc::SyncSender<Result<u32, VnCoreError>>,
+    tx: &Sender<Result<u32, VnCoreError>>,
 ) {
     let Ok(hwnd) = create_message_only_sink(raw_mouse_wnd_proc) else {
         let _ = tx.send(Err(VnCoreError::Failure(
@@ -553,20 +604,23 @@ pub fn install_raw_mouse_hook(
     let stop_worker = Arc::clone(&stop);
     let excluded_hwnd = Arc::new(AtomicIsize::new(excluded_hwnd_initial));
     let excluded_worker = Arc::clone(&excluded_hwnd);
-    let (tx, rx) = mpsc::sync_channel::<Result<u32, VnCoreError>>(1);
-    let join = thread::Builder::new()
+    let (tx, rx) = bounded::<Result<u32, VnCoreError>>(1);
+    let (done_tx, done_rx) = bounded::<()>(1);
+    let raw_join = thread::Builder::new()
         .name("vnotch-rawmouse".to_owned())
-        .spawn(move || raw_mouse_worker_body(queue, excluded_worker, &stop_worker, &tx))
+        .spawn(move || {
+            let _done = SignalOnDrop(done_tx);
+            raw_mouse_worker_body(queue, excluded_worker, &stop_worker, &tx);
+        })
         .map_err(|_| VnCoreError::Failure("failed to spawn raw mouse hook thread".to_owned()))?;
-    let thread_id = rx
-        .recv()
-        .map_err(|_| VnCoreError::Failure("raw mouse thread aborted startup".to_owned()))??;
+    let (thread_id, join) = wait_worker_startup(&rx, &stop, &done_rx, raw_join)?;
     INPUT_HOOKS.insert(InputHookHandle {
         stop,
         thread_id,
         excluded_hwnd,
         spotlight_flags: Arc::new(AtomicU32::new(0)),
-        join: Mutex::new(Some(join)),
+        done_rx,
+        join,
     })
 }
 
@@ -579,7 +633,7 @@ struct ForegroundWorkerLaunch {
 fn foreground_worker_body(
     launch: ForegroundWorkerLaunch,
     stop: &AtomicBool,
-    tx: &mpsc::SyncSender<Result<u32, VnCoreError>>,
+    tx: &Sender<Result<u32, VnCoreError>>,
 ) {
     // SAFETY: Installs an out-of-context foreground WinEvent hook on this message-pump thread.
     let hook = unsafe {
@@ -632,20 +686,23 @@ pub fn install_foreground_hook(
         notch_hwnd,
         policy,
     };
-    let (tx, rx) = mpsc::sync_channel::<Result<u32, VnCoreError>>(1);
-    let join = thread::Builder::new()
+    let (tx, rx) = bounded::<Result<u32, VnCoreError>>(1);
+    let (done_tx, done_rx) = bounded::<()>(1);
+    let raw_join = thread::Builder::new()
         .name("vnotch-fghook".to_owned())
-        .spawn(move || foreground_worker_body(launch, &stop_worker, &tx))
+        .spawn(move || {
+            let _done = SignalOnDrop(done_tx);
+            foreground_worker_body(launch, &stop_worker, &tx);
+        })
         .map_err(|_| VnCoreError::Failure("failed to spawn foreground hook thread".to_owned()))?;
-    let thread_id = rx
-        .recv()
-        .map_err(|_| VnCoreError::Failure("foreground hook thread aborted startup".to_owned()))??;
+    let (thread_id, join) = wait_worker_startup(&rx, &stop, &done_rx, raw_join)?;
     INPUT_HOOKS.insert(InputHookHandle {
         stop,
         thread_id,
         excluded_hwnd: Arc::new(AtomicIsize::new(0)),
         spotlight_flags: Arc::new(AtomicU32::new(0)),
-        join: Mutex::new(Some(join)),
+        done_rx,
+        join,
     })
 }
 
@@ -684,6 +741,7 @@ pub struct RegistryWatchHandle {
     stop: Arc<AtomicBool>,
     stop_event: Arc<OwnedWinHandle>,
     changed: Arc<AtomicBool>,
+    done_rx: Receiver<()>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -691,14 +749,7 @@ impl Drop for RegistryWatchHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.stop_event.signal();
-        if let Some(handle) = self
-            .join
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = handle.join();
-        }
+        join_with_timeout(&self.done_rx, &self.join);
     }
 }
 
@@ -810,14 +861,19 @@ pub fn create_registry_watch(
     let stop = Arc::clone(&worker_params.stop);
     let stop_event = Arc::clone(&worker_params.stop_event);
     let changed = Arc::clone(&worker_params.changed);
+    let (done_tx, done_rx) = bounded::<()>(1);
     let join = thread::Builder::new()
         .name("vnotch-regwatch".to_owned())
-        .spawn(move || registry_watch_worker(&worker_params))
+        .spawn(move || {
+            let _done = SignalOnDrop(done_tx);
+            registry_watch_worker(&worker_params);
+        })
         .map_err(|_| VnCoreError::Failure("failed to spawn registry watch thread".to_owned()))?;
     REGISTRY_WATCHES.insert(RegistryWatchHandle {
         stop,
         stop_event,
         changed,
+        done_rx,
         join: Mutex::new(Some(join)),
     })
 }

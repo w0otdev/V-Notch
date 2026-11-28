@@ -140,8 +140,13 @@ fn bench_keyboard_and_raw_mouse(group: &mut BenchmarkGroup<'_, WallTime>) {
 
     group.bench_function("raw_mouse_wm_input_left_down_48b", |b| {
         let mut packet = [0u8; 48];
+        packet[4..8].copy_from_slice(&48u32.to_le_bytes());
         packet[28] = 1;
-        b.iter(|| black_box(is_raw_mouse_left_button_down(black_box(&packet), 8)));
+        b.iter(|| {
+            let down = is_raw_mouse_left_button_down(black_box(&packet), 8);
+            assert!(down);
+            black_box(down);
+        });
     });
 }
 

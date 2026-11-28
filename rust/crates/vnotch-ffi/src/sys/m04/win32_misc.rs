@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use vnotch_core::VnCoreError;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    POINT, RECT, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+    TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DEVMODEW,
@@ -56,16 +56,6 @@ pub struct DibSurfaceHandles {
 pub fn last_win32_error() -> i32 {
     // SAFETY: `GetLastError` reads thread-local last error with no pointer dereferences.
     unsafe { GetLastError().cast_signed() }
-}
-
-/// Closes a generic Win32 kernel handle.
-#[must_use]
-pub fn close_handle(handle: isize) -> bool {
-    if handle == 0 {
-        return false;
-    }
-    // SAFETY: Caller transfers ownership of a valid Win32 handle.
-    unsafe { CloseHandle(handle as HANDLE) != 0 }
 }
 
 fn unicode_key_input(scan: u16, key_up: bool) -> INPUT {

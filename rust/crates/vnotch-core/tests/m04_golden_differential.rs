@@ -188,7 +188,7 @@ fn verify_notch_and_overlay_bounds(doc: &Value) -> TestResult {
             x_fraction: jf64(item, "xFraction")?,
             y_fraction: jf64(item, "yFraction")?,
         };
-        let resolved = pos.resolve(screen, ji32(item, "notchW")?, ji32(item, "notchH")?);
+        let resolved = pos.resolve(screen, ji32(item, "notchW")?, ji32(item, "notchH")?)?;
         assert_eq!(
             resolved,
             PointI32 {

@@ -14,7 +14,7 @@ use crate::sys::m04::process_startup::{
 };
 use crate::sys::m04::shell_icons::get_file_info_icon_raw;
 use crate::sys::m04::win32_misc::{
-    DibSurfaceHandles, SendMessageTimeoutArgs, WindowPosArgs, cancel_waitable_timer, close_handle,
+    DibSurfaceHandles, SendMessageTimeoutArgs, WindowPosArgs, cancel_waitable_timer,
     create_delete_on_close_file, create_dib_surface, create_hard_link, create_high_res_timer,
     delete_gdi_object, destroy_dib_surface, destroy_icon, enum_child_windows,
     enum_top_level_windows, find_window_by_class, get_class_name_u16, get_current_process,
@@ -448,19 +448,6 @@ pub extern "system" fn vn_win32_wait_for_any_of_two(
         let res = wait_for_any_of_two(f, s, timeout_ms).map_err(to_status)?;
         write_out(out_result, res)?;
         Ok(())
-    })
-}
-
-/// Legacy ABI 2.1 `vn_win32_close_handle`.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_close_handle(handle: i64) -> i32 {
-    ffi_guard(|| {
-        let h = isize::try_from(handle).map_err(|_| VnStatus::InvalidArg)?;
-        if close_handle(h) {
-            Ok(())
-        } else {
-            Err(VnStatus::Fail)
-        }
     })
 }
 

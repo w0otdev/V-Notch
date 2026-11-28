@@ -213,8 +213,20 @@ impl NotchPosition {
     }
 
     /// Resolves pixel anchor coordinates within `screen` for a notch of `(notch_width, notch_height)`.
-    #[must_use]
-    pub fn resolve(self, screen: RectI32, notch_width: i32, notch_height: i32) -> PointI32 {
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::InvalidArg`] if `screen.width <= 0` or `screen.height <= 0`.
+    pub fn resolve(
+        self,
+        screen: RectI32,
+        notch_width: i32,
+        notch_height: i32,
+    ) -> Result<PointI32, VnCoreError> {
+        if screen.width <= 0 || screen.height <= 0 {
+            return Err(VnCoreError::InvalidArg(
+                "screen dimensions must be positive",
+            ));
+        }
         let width = notch_width.clamp(0, screen.width);
         let height = notch_height.clamp(0, screen.height);
         let x_frac = if self.x_fraction.is_finite() {
@@ -233,10 +245,10 @@ impl NotchPosition {
         let clamped_x = raw_x.clamp(min_x, max_x);
         let raw_y = round_to_i32_ties_even(y_frac * f64::from(screen.height));
         let clamped_y = raw_y.min(screen.height - height);
-        PointI32 {
-            x: screen.left + clamped_x,
-            y: screen.top + clamped_y,
-        }
+        Ok(PointI32 {
+            x: screen.left.saturating_add(clamped_x),
+            y: screen.top.saturating_add(clamped_y),
+        })
     }
 }
 
@@ -509,7 +521,10 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        assert_eq!(nan_pos.resolve(screen, 200, 32), PointI32 { x: 960, y: 0 });
+        assert_eq!(
+            nan_pos.resolve(screen, 200, 32),
+            Ok(PointI32 { x: 960, y: 0 })
+        );
         let clamped = NotchPosition::from_anchor(screen, PointI32 { x: -100, y: 2000 });
         assert_eq!(
             clamped,
@@ -518,6 +533,26 @@ mod tests {
                 y_fraction: 1.0
             }
         );
+    }
+
+    #[test]
+    fn notch_position_rejects_non_positive_screen_dimensions() {
+        let pos = NotchPosition {
+            x_fraction: 0.5,
+            y_fraction: 0.0,
+        };
+        for (w, h) in [(-1, 1080), (1920, 0), (0, -5)] {
+            let screen = RectI32 {
+                left: 0,
+                top: 0,
+                width: w,
+                height: h,
+            };
+            assert!(matches!(
+                pos.resolve(screen, 200, 32),
+                Err(VnCoreError::InvalidArg(_))
+            ));
+        }
     }
 
     #[test]
@@ -594,7 +629,9 @@ mod tests {
             nh in 0i32..1500,
         ) {
             let screen = RectI32 { left: 100, top: 50, width: 1920, height: 1080 };
-            let pos = NotchPosition { x_fraction: xf, y_fraction: yf }.resolve(screen, nw, nh);
+            let pos = NotchPosition { x_fraction: xf, y_fraction: yf }
+                .resolve(screen, nw, nh)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
             prop_assert!(pos.x >= screen.left && pos.x <= screen.left + screen.width);
             prop_assert!(pos.y >= screen.top && pos.y <= screen.top + screen.height);
         }

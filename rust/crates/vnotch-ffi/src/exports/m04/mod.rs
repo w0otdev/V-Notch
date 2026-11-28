@@ -246,6 +246,157 @@ mod tests {
         );
     }
 
+    fn unaligned_mut<T>(buf: &mut [u8; 64]) -> *mut T {
+        #[allow(
+            clippy::cast_ptr_alignment,
+            reason = "Intentional misaligned test pointer"
+        )]
+        buf.as_mut_ptr().wrapping_add(1).cast::<T>()
+    }
+
+    #[test]
+    fn abi_v2_invalid_out_ptr_causes_zero_state_mutation_under_miri() {
+        let mut coord = 0i64;
+        assert_eq!(
+            vn_shell_coordinator_create(0, &raw mut coord),
+            VnStatus::Ok as i32
+        );
+        let mut unaligned = [0u8; 64];
+        let bad_pill = unaligned_mut::<VnCompactPillOut>(&mut unaligned);
+        let acq = VnCompactPillRequest {
+            expected_rev: 0,
+            op: 0,
+            slot_or_token: 2,
+        };
+        assert_eq!(
+            vn_shell_compact_pill_command(coord, &raw const acq, bad_pill),
+            VnStatus::InvalidArg as i32
+        );
+        let check = VnCompactPillRequest {
+            expected_rev: 0,
+            op: 3,
+            slot_or_token: 0,
+        };
+        let mut pill = VnCompactPillOut::default();
+        assert_eq!(
+            vn_shell_compact_pill_command(coord, &raw const check, &raw mut pill),
+            VnStatus::Ok as i32
+        );
+        assert_eq!((pill.rev, pill.token), (0, 0));
+        assert_eq!(vn_shell_coordinator_destroy(coord), VnStatus::Ok as i32);
+    }
+
+    #[test]
+    fn abi_v2_invalid_out_ptr_on_io_and_owned_bytes_under_miri() {
+        assert_eq!(
+            vn_shell_events_create(0, null_mut()),
+            VnStatus::InvalidArg as i32
+        );
+        let dev = br"\\.\DISPLAY1";
+        let mut unaligned = [0u8; 64];
+        let bad_bytes = unaligned_mut::<VnOwnedBytes>(&mut unaligned);
+        assert_eq!(
+            vn_monitor_get_device_id_utf8(
+                dev.as_ptr(),
+                u32::try_from(dev.len()).unwrap_or(0),
+                bad_bytes
+            ),
+            VnStatus::InvalidArg as i32
+        );
+
+        let mut wheel = VnVolumeWheelStateV2::default();
+        let wheel_req = VnVolumeWheelStepRequest {
+            now_utc_ticks: 1000,
+            raw_delta: 120,
+            indicator_active: 1,
+            reserved: [0; 3],
+        };
+        assert_eq!(
+            vn_shell_step_volume_wheel_v2(&raw mut wheel, &raw const wheel_req, null_mut()),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!((wheel.last_wheel_utc_ticks, wheel.is_wheel_active), (0, 0));
+    }
+
+    #[test]
+    fn abi_v2_nav_tabs_and_notch_position_edges_under_miri() {
+        let csv: String = (0..70)
+            .map(|i| format!("tab{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut slices = vec![VnNavTabTokenSliceV2::default(); 75];
+        let mut buf = VnNavTokenSliceBuffer {
+            slices: slices.as_mut_ptr(),
+            cap: 75,
+            written: 0,
+        };
+        assert_eq!(
+            vn_shell_nav_tabs_parse_unique_tokens_v2(
+                csv.as_ptr(),
+                u32::try_from(csv.len()).unwrap_or(0),
+                &raw mut buf
+            ),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(buf.written, 70);
+
+        let bad_req = VnNotchPositionRequest {
+            x_frac: 0.5,
+            y_frac: 0.0,
+            scr_x: 0,
+            scr_y: 0,
+            scr_w: -100,
+            scr_h: 1080,
+            notch_w: 200,
+            notch_h: 32,
+        };
+        let (mut ox, mut oy) = (0i32, 0i32);
+        assert_eq!(
+            vn_notch_position_resolve(&raw const bad_req, &raw mut ox, &raw mut oy),
+            VnStatus::InvalidArg as i32
+        );
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_shims_validate_out_ptrs_and_large_nav_tabs_under_miri() {
+        let (mut slot, mut tok, mut next, mut rev) = (0i32, 0i32, 1i32, 0i64);
+        assert_eq!(
+            vn_compact_pill_try_acquire(
+                2,
+                &raw mut slot,
+                &raw mut tok,
+                &raw mut next,
+                &raw mut rev,
+                null_mut(),
+                &raw mut slot,
+                &raw mut tok
+            ),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!((slot, tok, next, rev), (0, 0, 1, 0));
+
+        let csv: Vec<u16> = (0..70)
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+            .encode_utf16()
+            .collect();
+        let mut out = vec![VnNavTabTokenSliceLegacy::default(); 72];
+        let mut written = 0i32;
+        assert_eq!(
+            vn_nav_tabs_parse_unique_tokens(
+                csv.as_ptr(),
+                i32::try_from(csv.len()).unwrap_or(0),
+                out.as_mut_ptr(),
+                72,
+                &raw mut written
+            ),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(written, 70);
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn win32_live_process_snapshot_and_startup_probe_succeed() {

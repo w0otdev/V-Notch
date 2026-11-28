@@ -52,14 +52,31 @@ pub fn read_mut<T: Copy>(ptr: *mut T) -> Result<T, VnStatus> {
     Ok(unsafe { ptr.read() })
 }
 
+/// Validates that a caller-supplied aligned `out_*` pointer is non-null and aligned for `T`.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `ptr` is null or misaligned.
+pub fn ensure_out_ptr<T>(ptr: *mut T) -> Result<(), VnStatus> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    Ok(())
+}
+
+/// Validates that a caller-supplied `u8` output pointer is non-null.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `ptr` is null.
+pub fn ensure_out_u8(ptr: *mut u8) -> Result<(), VnStatus> {
+    ensure_out_ptr(ptr)
+}
+
 /// Writes `value` into an aligned non-null `ptr`.
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `ptr` is null or misaligned for `T`.
 pub fn write_out<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
-    if ptr.is_null() || !ptr.is_aligned() {
-        return Err(VnStatus::InvalidArg);
-    }
+    ensure_out_ptr(ptr)?;
     // SAFETY: Checked non-null and aligned for `T`; caller supplies writable POD storage.
     unsafe {
         ptr.write(value);

@@ -210,12 +210,11 @@ const fn to_screen_rect(r: RECT) -> ScreenRect {
     }
 }
 
-fn check_fullscreen_behind(
+fn find_fullscreen_behind(
     start_hwnd: HWND,
     notch_monitor: HMONITOR,
     notch_hwnd: HWND,
-    policy: FullscreenHidePolicy,
-) -> bool {
+) -> FullscreenType {
     let mut my_pid = 0u32;
     // SAFETY: `my_pid` is a valid stack `u32` out-parameter.
     unsafe {
@@ -242,28 +241,28 @@ fn check_fullscreen_behind(
                     notch_monitor as isize,
                 );
                 if !matches!(kind, FullscreenType::None) {
-                    return should_hide_for_fullscreen_type(kind, policy);
+                    return kind;
                 }
             }
         }
         // SAFETY: `GetWindow(GW_HWNDNEXT)` advances to the next sibling HWND.
         next = unsafe { GetWindow(next, GW_HWNDNEXT) };
     }
-    false
+    FullscreenType::None
 }
 
-/// Evaluates whether the notch should hide when `hwnd` (or a window behind self) is fullscreen.
+/// Classifies effective fullscreen status for `hwnd` (walking behind self-owned HWNDs).
 #[must_use]
-pub fn fullscreen_should_hide(
+pub fn fullscreen_classify_for_hwnd(
     hwnd: isize,
     notch_hwnd: isize,
-    policy: FullscreenHidePolicy,
-) -> bool {
-    let notch_monitor = fullscreen_get_window_monitor(notch_hwnd) as HMONITOR;
+    notch_monitor: isize,
+) -> FullscreenType {
     let hwnd_raw = hwnd as HWND;
     let notch_raw = notch_hwnd as HWND;
+    let monitor_raw = notch_monitor as HMONITOR;
     if hwnd_raw == notch_raw {
-        return check_fullscreen_behind(notch_raw, notch_monitor, notch_raw, policy);
+        return find_fullscreen_behind(notch_raw, monitor_raw, notch_raw);
     }
     if !hwnd_raw.is_null() {
         let mut fg_pid = 0u32;
@@ -274,10 +273,21 @@ pub fn fullscreen_should_hide(
             GetWindowThreadProcessId(notch_raw, &raw mut my_pid);
         }
         if fg_pid == my_pid {
-            return check_fullscreen_behind(hwnd_raw, notch_monitor, notch_raw, policy);
+            return find_fullscreen_behind(hwnd_raw, monitor_raw, notch_raw);
         }
     }
-    let kind = fullscreen_detect_type(hwnd, notch_hwnd, notch_monitor as isize);
+    fullscreen_detect_type(hwnd, notch_hwnd, notch_monitor)
+}
+
+/// Evaluates whether the notch should hide when `hwnd` (or a window behind self) is fullscreen.
+#[must_use]
+pub fn fullscreen_should_hide(
+    hwnd: isize,
+    notch_hwnd: isize,
+    policy: FullscreenHidePolicy,
+) -> bool {
+    let notch_monitor = fullscreen_get_window_monitor(notch_hwnd);
+    let kind = fullscreen_classify_for_hwnd(hwnd, notch_hwnd, notch_monitor);
     should_hide_for_fullscreen_type(kind, policy)
 }
 

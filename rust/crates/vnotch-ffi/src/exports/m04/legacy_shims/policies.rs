@@ -38,8 +38,9 @@ use crate::sys::m04::process_startup::{
 
 use super::super::pods::{
     VnAppNotifyDragStateLegacy, VnFileIconExtensionFlagsLegacy, VnNavTabTokenSliceLegacy,
-    VnNotchGeometryLegacy, VnRoundedWindowRegionLegacy, VnVolumeWheelStateLegacy,
-    read_unaligned_req, to_status, write_out, write_out_bool, write_u16_out, write_unaligned_out,
+    VnNotchGeometryLegacy, VnRoundedWindowRegionLegacy, VnVolumeWheelStateLegacy, ensure_out_ptr,
+    ensure_out_u8, read_unaligned_req, to_status, write_out, write_out_bool, write_u16_out,
+    write_unaligned_out,
 };
 
 pub(super) fn read_u16_view<'a>(ptr: *const u16, len: i32) -> Result<&'a [u16], VnStatus> {
@@ -75,6 +76,9 @@ pub extern "system" fn vn_window_screen_geometry_compute_position(
     out_finite: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_x)?;
+        ensure_out_ptr(out_y)?;
+        ensure_out_u8(out_finite)?;
         let res = compute_screen_position(ScreenPositionRequest {
             origin_x,
             origin_y,
@@ -106,6 +110,8 @@ pub extern "system" fn vn_translation_clamp_placement(
     out_y: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_x)?;
+        ensure_out_ptr(out_y)?;
         let (x, y) = clamp_translation_placement(TranslationClampRequest {
             sel_left,
             sel_top,
@@ -167,6 +173,8 @@ pub extern "system" fn vn_translation_compute_popup_limits(
     out_panel_max_height: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_max_height)?;
+        ensure_out_ptr(out_panel_max_height)?;
         let (max_h, panel_max_h) =
             compute_translation_popup_limits(work_height, dpi_scale_y).map_err(to_status)?;
         write_out(out_max_height, max_h)?;
@@ -185,6 +193,8 @@ pub extern "system" fn vn_translation_compute_viewport_height(
     out_changed: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_height)?;
+        ensure_out_u8(out_changed)?;
         let (h, changed) = compute_translation_viewport_height(
             panel_max_height,
             chrome_height,
@@ -210,6 +220,8 @@ pub extern "system" fn vn_translation_compute_drag_position(
     out_y: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_x)?;
+        ensure_out_ptr(out_y)?;
         let (x, y) = compute_translation_drag_position(DragPositionRequest {
             origin_x,
             origin_y,
@@ -361,11 +373,17 @@ pub extern "system" fn vn_nav_tabs_parse_unique_tokens(
             return Err(VnStatus::InvalidArg);
         }
         let cap = usize::try_from(slice_cap).map_err(|_| VnStatus::InvalidArg)?;
-        let mut tmp = [NavTabTokenSlice::default(); 64];
-        let max_stack = cap.min(tmp.len());
-        let written =
-            parse_unique_tokens_utf16_into(units, &mut tmp[..max_stack]).map_err(to_status)?;
-        for (idx, &src) in tmp[..written].iter().enumerate() {
+        let mut stack = [NavTabTokenSlice::default(); 64];
+        let mut heap = Vec::new();
+        let scratch: &mut [NavTabTokenSlice] = if cap <= stack.len() {
+            &mut stack[..cap]
+        } else {
+            let max_possible = units.len().div_ceil(2).saturating_add(1);
+            heap.resize(cap.min(max_possible), NavTabTokenSlice::default());
+            &mut heap
+        };
+        let written = parse_unique_tokens_utf16_into(units, scratch).map_err(to_status)?;
+        for (idx, &src) in scratch[..written].iter().enumerate() {
             let pod = VnNavTabTokenSliceLegacy {
                 offset: i32::try_from(src.offset).unwrap_or(0),
                 length: i32::try_from(src.length).unwrap_or(0),
@@ -388,6 +406,7 @@ pub extern "system" fn vn_monitor_get_device_id(
     out_len: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_len)?;
         let units = read_u16_view(dev_name_ptr, dev_name_len)?;
         let id_u16 = monitor_get_device_id_u16(units);
         write_u16_out(out_buf, out_cap, out_len, &id_u16)?;
@@ -422,6 +441,8 @@ pub extern "system" fn vn_zorder_manager_compute_burst_delays(
     out_remaining_ms: *mut i64,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_first_delay_ms)?;
+        ensure_out_ptr(out_remaining_ms)?;
         if duration_ms < 0 {
             return Err(VnStatus::InvalidArg);
         }
@@ -458,6 +479,7 @@ pub extern "system" fn vn_fullscreen_detect_type(
     out_type: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_type)?;
         let ftype = fullscreen_detect_type(hwnd, notch_hwnd, notch_monitor);
         write_out(out_type, ftype as i32)?;
         Ok(())
@@ -471,6 +493,7 @@ pub extern "system" fn vn_fullscreen_get_window_monitor(
     out_monitor: *mut isize,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_monitor)?;
         write_out(out_monitor, fullscreen_get_window_monitor(hwnd))?;
         Ok(())
     })
@@ -480,6 +503,7 @@ pub extern "system" fn vn_fullscreen_get_window_monitor(
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_fullscreen_is_blocked_class(hwnd: isize, out_blocked: *mut u8) -> i32 {
     ffi_guard(|| {
+        ensure_out_u8(out_blocked)?;
         write_out_bool(out_blocked, fullscreen_is_blocked_class(hwnd))?;
         Ok(())
     })
@@ -493,6 +517,7 @@ pub extern "system" fn vn_fullscreen_is_blocked_class_name(
     out_blocked: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_u8(out_blocked)?;
         let name = read_u16_view(name_ptr, name_len)?;
         write_out_bool(out_blocked, is_blocked_window_class_u16(name))?;
         Ok(())
@@ -509,6 +534,7 @@ pub extern "system" fn vn_fullscreen_should_hide_for_hwnd(
     out_should_hide: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_u8(out_should_hide)?;
         let hide = fullscreen_should_hide(
             hwnd,
             notch_hwnd,
@@ -539,6 +565,9 @@ pub extern "system" fn vn_compact_pill_try_acquire(
     out_token: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_u8(out_won)?;
+        ensure_out_ptr(out_preempted)?;
+        ensure_out_ptr(out_token)?;
         if io_active_slot.is_null()
             || !io_active_slot.is_aligned()
             || io_active_token.is_null()
@@ -584,6 +613,9 @@ pub extern "system" fn vn_gesture_evaluate_move(
     out_gesture_kind: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_delta_x)?;
+        ensure_out_ptr(out_delta_y)?;
+        ensure_out_ptr(out_gesture_kind)?;
         let res = evaluate_gesture_move(GestureMoveInput {
             start_x,
             start_y,
@@ -610,6 +642,8 @@ pub extern "system" fn vn_gesture_evaluate_end(
     out_is_double_tap: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_u8(out_is_tap)?;
+        ensure_out_u8(out_is_double_tap)?;
         let res = evaluate_gesture_end(GestureEndInput {
             start_x,
             start_y,
@@ -662,6 +696,11 @@ pub extern "system" fn vn_appnotify_step_drag_interaction(
     out_started_dragging: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_translate_x)?;
+        ensure_out_ptr(out_translate_y)?;
+        ensure_out_ptr(out_opacity)?;
+        ensure_out_u8(out_moved)?;
+        ensure_out_u8(out_started_dragging)?;
         let mut legacy = read_unaligned_req(io_state)?;
         let step = run_legacy_drag_step(
             &mut legacy,
@@ -697,6 +736,9 @@ pub extern "system" fn vn_appnotify_eval_drag_release(
     out_is_click: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_u8(out_dismiss)?;
+        ensure_out_ptr(out_dismiss_direction)?;
+        ensure_out_u8(out_is_click)?;
         let res = eval_notification_drag_release(DragReleaseInput {
             point_x,
             origin_x,
@@ -724,6 +766,9 @@ pub extern "system" fn vn_mainwindow_step_volume_wheel(
     out_suppressed: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_volume_delta)?;
+        ensure_out_u8(out_accepted)?;
+        ensure_out_u8(out_suppressed)?;
         let legacy = read_unaligned_req(io_state)?;
         let mut st = VolumeWheelState {
             accumulator: legacy.accumulator,
@@ -858,6 +903,7 @@ pub extern "system" fn vn_spotlight_kbd_process(
     out_action: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_action)?;
         let ptrs = SpotlightIoPtrs {
             has_observed: io_has_observed,
             obs_enabled: io_obs_enabled,
@@ -899,6 +945,10 @@ pub extern "system" fn vn_hotkey_parse_modifiers(
     out_valid: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_modifiers)?;
+        ensure_out_ptr(out_key_start)?;
+        ensure_out_ptr(out_key_len)?;
+        ensure_out_u8(out_valid)?;
         let units = read_u16_view(text, text_len)?;
         let parsed = parse_hotkey_modifiers_utf16(units);
         write_out(out_modifiers, parsed.modifiers)?;
@@ -1035,6 +1085,7 @@ pub extern "system" fn vn_startup_greeting_uses_vietnamese(
     out_result: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_u8(out_result)?;
         let units = read_u16_view(lang_ptr, lang_len)?;
         write_out_bool(out_result, greeting_uses_vietnamese_u16(units))?;
         Ok(())
@@ -1049,6 +1100,7 @@ pub extern "system" fn vn_startup_greeting_uses_english_handwriting(
     out_result: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_u8(out_result)?;
         let units = read_u16_view(lang_ptr, lang_len)?;
         let utf8 = String::from_utf16_lossy(units);
         write_out_bool(out_result, greeting_uses_english_handwriting(&utf8))?;
@@ -1064,6 +1116,7 @@ pub extern "system" fn vn_file_icon_can_probe_local_path(
     out_can_probe: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_u8(out_can_probe)?;
         let units = read_u16_view(path, len)?;
         write_out_bool(out_can_probe, can_probe_local_filesystem_path_u16(units))?;
         Ok(())
@@ -1078,6 +1131,9 @@ pub extern "system" fn vn_file_icon_provider_classify_extension(
     out_flags: *mut VnFileIconExtensionFlagsLegacy,
 ) -> i32 {
     ffi_guard(|| {
+        if out_flags.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
         let units = read_u16_view(ext, ext_len)?;
         let f = classify_file_icon_extension_u16(units);
         write_unaligned_out(
@@ -1106,6 +1162,10 @@ pub extern "system" fn vn_file_icon_provider_parse_msc_icon_xml(
     out_matched: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_index)?;
+        ensure_out_ptr(out_file_start)?;
+        ensure_out_ptr(out_file_len)?;
+        ensure_out_u8(out_matched)?;
         let units = read_u16_view(xml, xml_len)?;
         let parsed = parse_msc_icon_xml_u16(units);
         write_out(out_index, parsed.index)?;
