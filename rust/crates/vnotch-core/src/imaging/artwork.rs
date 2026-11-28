@@ -1,0 +1,722 @@
+//! Artwork FNV-1a fingerprinting, mat/dark frame detection, icon bounds, and thumbnail heuristics.
+
+use crate::error::VnCoreError;
+
+use super::{CoreRect, IconCropBounds, SmtcThumbnailDecision, SmtcThumbnailInputs};
+
+const FNV_OFFSET_BASIS: u64 = 14_695_981_039_346_656_037;
+const FNV_PRIME: u64 = 1_099_511_628_211;
+const MAX_IMAGE_DIM: i32 = 16_384;
+
+/// Computes the 64-bit FNV-1a artwork fingerprint over dimensions and BGRA sample bytes.
+#[must_use]
+pub fn artwork_fingerprint_fnv1a(
+    pixels: &[u8],
+    source_size: [i32; 2],
+    sampled_size: [i32; 2],
+) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    hash = mix_i32(hash, source_size[0]);
+    hash = mix_i32(hash, source_size[1]);
+    hash = mix_i32(hash, sampled_size[0]);
+    hash = mix_i32(hash, sampled_size[1]);
+    for &b in pixels {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+#[inline]
+const fn mix_i32(mut hash: u64, value: i32) -> u64 {
+    let bytes = value.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+/// Detects a uniform white border/mat in a downscaled BGRA8 sample and scales to source size.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if dimensions are out of range or `pixels` is too small.
+pub fn detect_white_frame(
+    pixels: &[u8],
+    sample_dims: [i32; 2],
+    source_dims: [i32; 2],
+) -> Result<Option<CoreRect>, VnCoreError> {
+    validate_frame_dims(pixels.len(), sample_dims, source_dims)?;
+    Ok(detect_white_frame_core(pixels, sample_dims, source_dims))
+}
+
+/// Detects either a white mat frame or a dark textured border in a downscaled BGRA8 sample.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if dimensions are out of range or `pixels` is too small.
+pub fn detect_any_frame(
+    pixels: &[u8],
+    sample_dims: [i32; 2],
+    source_dims: [i32; 2],
+) -> Result<Option<CoreRect>, VnCoreError> {
+    validate_frame_dims(pixels.len(), sample_dims, source_dims)?;
+    if let Some(rect) = detect_white_frame_core(pixels, sample_dims, source_dims) {
+        return Ok(Some(rect));
+    }
+    Ok(detect_dark_textured_frame_core(
+        pixels,
+        sample_dims,
+        source_dims,
+    ))
+}
+
+/// Computes padded opaque icon bounding box for BGRA8 notification icons (`dims = [w, h, stride]`).
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if dimensions, stride, or buffer size are invalid.
+pub fn icon_crop_bounds(
+    bgra: &[u8],
+    dims: [i32; 3],
+    alpha_threshold: u8,
+) -> Result<IconCropBounds, VnCoreError> {
+    let [width, height, stride] = dims;
+    validate_icon_bounds(bgra.len(), width, height, stride)?;
+    let Some(raw) = scan_opaque_bounds(bgra, dims, alpha_threshold) else {
+        return Ok(IconCropBounds::default());
+    };
+    Ok(build_padded_icon_bounds(raw, width, height))
+}
+
+#[allow(clippy::cast_sign_loss, reason = "Positive validated dimensions")]
+fn validate_icon_bounds(
+    buf_len: usize,
+    width: i32,
+    height: i32,
+    stride: i32,
+) -> Result<(), VnCoreError> {
+    if width <= 0 || height <= 0 || i64::from(stride) < i64::from(width) * 4 {
+        return Err(VnCoreError::InvalidArg("invalid icon dimensions or stride"));
+    }
+    let (w, h, row_stride) = (width as usize, height as usize, stride as usize);
+    let required = (h - 1).saturating_mul(row_stride).saturating_add(w * 4);
+    if buf_len < required {
+        return Err(VnCoreError::InvalidArg("icon buffer smaller than H*stride"));
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "Dimensions validated positive <= i32::MAX"
+)]
+fn scan_opaque_bounds(bgra: &[u8], dims: [i32; 3], alpha_threshold: u8) -> Option<[i32; 4]> {
+    let [width, height, stride] = dims;
+    let (w, h, row_stride) = (width as usize, height as usize, stride as usize);
+    let (mut left, mut top, mut right, mut bottom) = (width, height, -1i32, -1i32);
+
+    for y in 0..h {
+        let row = &bgra[y * row_stride..y * row_stride + w * 4];
+        let (chunks, _) = row.as_chunks::<4>();
+        let yi = y as i32;
+        for (x, px) in chunks.iter().enumerate() {
+            if px[3] <= alpha_threshold {
+                continue;
+            }
+            let xi = x as i32;
+            left = left.min(xi);
+            top = top.min(yi);
+            right = right.max(xi);
+            bottom = bottom.max(yi);
+        }
+    }
+    (right >= left).then_some([left, top, right, bottom])
+}
+
+fn build_padded_icon_bounds(bounds: [i32; 4], width: i32, height: i32) -> IconCropBounds {
+    let [mut left, mut top, mut right, mut bottom] = bounds;
+    let max_span = (right - left + 1).max(bottom - top + 1);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "padding <= ceil(max_span * 0.04)"
+    )]
+    let padding = ((f64::from(max_span) * 0.04).ceil() as i32).max(1);
+
+    left = (left - padding).max(0);
+    top = (top - padding).max(0);
+    right = (right + padding).min(width - 1);
+    bottom = (bottom + padding).min(height - 1);
+
+    let should_crop = !(left == 0 && top == 0 && right == width - 1 && bottom == height - 1);
+    IconCropBounds {
+        crop: CoreRect {
+            x: left,
+            y: top,
+            width: right - left + 1,
+            height: bottom - top + 1,
+        },
+        has_opaque: true,
+        should_crop,
+    }
+}
+
+#[derive(Default)]
+struct ProfileStats {
+    bins: [u64; 8],
+    lum_bins: u64,
+    saturation_sum: f64,
+    near_gray_count: i32,
+    bright_count: i32,
+    transparent_count: i32,
+    opaque_count: i32,
+}
+
+/// Evaluates whether a sampled BGRA8 thumbnail has a low-entropy placeholder/icon profile.
+#[must_use]
+pub fn has_placeholder_profile(
+    pixels: &[u8],
+    pixel_count: i32,
+    reject_simple_color_icons: bool,
+) -> bool {
+    if pixel_count <= 0 {
+        return false;
+    }
+    let stats = collect_profile_stats(pixels);
+    if stats.opaque_count <= 0 {
+        return true;
+    }
+    if reject_simple_color_icons && stats.transparent_count.saturating_mul(50) >= pixel_count {
+        return true;
+    }
+
+    let unique_bins: u32 = stats.bins.iter().map(|w| w.count_ones()).sum();
+    let unique_lum = stats.lum_bins.count_ones();
+    let avg_sat = stats.saturation_sum / f64::from(stats.opaque_count);
+    let gray_ratio = f64::from(stats.near_gray_count) / f64::from(stats.opaque_count);
+    let bright_ratio = f64::from(stats.bright_count) / f64::from(stats.opaque_count);
+
+    (reject_simple_color_icons && unique_bins <= 18 && unique_lum < 12)
+        || (unique_bins <= 18
+            && unique_lum <= 12
+            && avg_sat <= 0.08
+            && gray_ratio >= 0.84
+            && bright_ratio >= 0.02)
+}
+
+fn collect_profile_stats(pixels: &[u8]) -> ProfileStats {
+    let mut stats = ProfileStats::default();
+    let (chunks, _) = pixels.as_chunks::<4>();
+    for px in chunks {
+        if px[3] < 200 {
+            stats.transparent_count += 1;
+            continue;
+        }
+        stats.opaque_count += 1;
+        let (b, g, r) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        let max_c = r.max(g.max(b));
+        let min_c = r.min(g.min(b));
+        let delta = max_c - min_c;
+        if delta <= 12 {
+            stats.near_gray_count += 1;
+        }
+        if max_c >= 220 && min_c >= 220 {
+            stats.bright_count += 1;
+        }
+        #[allow(clippy::cast_sign_loss, reason = "bin in 0..=511")]
+        let bin = (((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5)) as usize;
+        stats.bins[bin >> 6] |= 1u64 << (bin & 63);
+        let lum = (r * 77 + g * 150 + b * 29) >> 10;
+        stats.lum_bins |= 1u64 << (lum & 63);
+        stats.saturation_sum += if max_c == 0 {
+            0.0
+        } else {
+            f64::from(delta) / f64::from(max_c)
+        };
+    }
+    stats
+}
+
+/// Evaluates SMTC thumbnail accept/reject/skip policy from session & source flags.
+#[must_use]
+pub fn decide_smtc_thumbnail(x: &SmtcThumbnailInputs) -> SmtcThumbnailDecision {
+    let aspect = if x.pixel_height == 0 {
+        0.0
+    } else {
+        f64::from(x.pixel_width) / f64::from(x.pixel_height)
+    };
+    if should_reject_smtc_thumbnail(x, aspect) {
+        return SmtcThumbnailDecision::Reject;
+    }
+
+    let is_square = (aspect - 1.0).abs() < 0.05;
+    let should_prefer_verified_yt =
+        x.is_youtube_like_source != 0 && x.has_verified_youtube_thumb == 0 && x.track_changed == 0;
+
+    if !is_generic_or_placeholder_icon(x, is_square) && !should_prefer_verified_yt {
+        SmtcThumbnailDecision::Accept
+    } else {
+        SmtcThumbnailDecision::Skip
+    }
+}
+
+fn should_reject_smtc_thumbnail(x: &SmtcThumbnailInputs, aspect: f64) -> bool {
+    if x.is_soundcloud_source != 0
+        && x.has_verified_soundcloud_thumb == 0
+        && x.likely_soundcloud_artwork == 0
+        && (x.track_changed != 0 || (x.recent_track_change != 0 && x.cached_thumbnail_is_null != 0))
+    {
+        return true;
+    }
+    if x.is_youtube_like_source != 0
+        && x.browser_session_changed != 0
+        && x.track_changed != 0
+        && x.has_verified_youtube_thumb == 0
+    {
+        return true;
+    }
+    x.is_youtube_like_source != 0
+        && aspect > 1.3
+        && (x.track_changed != 0 || (x.recent_track_change != 0 && x.cached_thumbnail_is_null != 0))
+}
+
+fn is_generic_or_placeholder_icon(x: &SmtcThumbnailInputs, is_square: bool) -> bool {
+    if x.likely_soundcloud_artwork != 0 && x.is_youtube_like_source == 0 {
+        return false;
+    }
+    if !is_square {
+        return false;
+    }
+    let is_sc_placeholder = x.is_soundcloud_source != 0
+        && x.has_verified_soundcloud_thumb == 0
+        && x.likely_soundcloud_artwork == 0;
+    if is_sc_placeholder {
+        return true;
+    }
+    let is_unverified_browser_icon = x.is_browser_session != 0 && x.has_verified_youtube_thumb == 0;
+    (x.is_browser_or_youtube_platform != 0 && x.pixel_width <= 300) || is_unverified_browser_icon
+}
+
+#[allow(clippy::cast_sign_loss, reason = "Validated >= 8")]
+fn validate_frame_dims(
+    buf_len: usize,
+    sample_dims: [i32; 2],
+    source_dims: [i32; 2],
+) -> Result<(), VnCoreError> {
+    let [w, h] = sample_dims;
+    let [width, height] = source_dims;
+    if w < 8 || h < 8 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || width <= 0 || height <= 0 {
+        return Err(VnCoreError::InvalidArg("invalid frame detector dimensions"));
+    }
+    let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if buf_len < needed {
+        return Err(VnCoreError::InvalidArg("frame buffer smaller than w*h*4"));
+    }
+    Ok(())
+}
+
+#[inline]
+#[allow(
+    clippy::cast_sign_loss,
+    reason = "Caller ensures 0 <= x < w and 0 <= y < h"
+)]
+fn pixel_brightness(pixels: &[u8], w: i32, x: i32, y: i32) -> f64 {
+    let idx = (y as usize * w as usize + x as usize) * 4;
+    f64::from(i32::from(pixels[idx]) + i32::from(pixels[idx + 1]) + i32::from(pixels[idx + 2]))
+        / 3.0
+}
+
+#[inline]
+#[allow(
+    clippy::cast_sign_loss,
+    reason = "Caller ensures 0 <= x < w and 0 <= y < h"
+)]
+fn is_white_pixel(pixels: &[u8], width: i32, px_x: i32, px_y: i32) -> bool {
+    let idx = (px_y as usize * width as usize + px_x as usize) * 4;
+    let blue = i32::from(pixels[idx]);
+    let green = i32::from(pixels[idx + 1]);
+    let red = i32::from(pixels[idx + 2]);
+    let alpha = i32::from(pixels[idx + 3]);
+    let min_ch = blue.min(green.min(red));
+    let max_ch = blue.max(green.max(red));
+    alpha >= 240 && min_ch >= 225 && (max_ch - min_ch) <= 24
+}
+
+fn is_mat_line(pixels: &[u8], dims: [i32; 2], pads: [i32; 2], row_or_col: (i32, bool)) -> bool {
+    let [w, h] = dims;
+    let [pad_x, pad_y] = pads;
+    let (position, is_row) = row_or_col;
+    let start = if is_row { pad_x } else { pad_y };
+    let end = if is_row { w - pad_x } else { h - pad_y };
+    let mut white = 0i32;
+    for p in start..end {
+        let (x, y) = if is_row { (p, position) } else { (position, p) };
+        if is_white_pixel(pixels, w, x, y) {
+            white += 1;
+        }
+    }
+    f64::from(white) >= f64::from(end - start) * 0.85
+}
+
+fn has_picture_edge(pixels: &[u8], w: i32, bounds: [i32; 4], row_or_col: (i32, bool)) -> bool {
+    let [left, right, top, bottom] = bounds;
+    let (position, is_row) = row_or_col;
+    let start = if is_row { left } else { top };
+    let end = if is_row { right } else { bottom };
+    let mut content = 0i32;
+    for p in start..=end {
+        let (x, y) = if is_row { (p, position) } else { (position, p) };
+        if !is_white_pixel(pixels, w, x, y) {
+            content += 1;
+        }
+    }
+    f64::from(content) >= f64::from(end - start + 1) * 0.7
+}
+
+fn detect_white_frame_core(
+    pixels: &[u8],
+    sample_dims: [i32; 2],
+    source_dims: [i32; 2],
+) -> Option<CoreRect> {
+    let [w, h] = sample_dims;
+    let [width, height] = source_dims;
+    #[allow(clippy::cast_possible_truncation, reason = "w,h <= 16384")]
+    let pad_x = ((f64::from(w) * 0.02).ceil() as i32).max(1);
+    #[allow(clippy::cast_possible_truncation, reason = "w,h <= 16384")]
+    let pad_y = ((f64::from(h) * 0.02).ceil() as i32).max(1);
+    let pads = [pad_x, pad_y];
+
+    let mut left = pad_x;
+    let mut right = w - pad_x - 1;
+    let mut top = pad_y;
+    let mut bottom = h - pad_y - 1;
+    while left < w / 3 && is_mat_line(pixels, sample_dims, pads, (left, false)) {
+        left += 1;
+    }
+    while right > (w * 2) / 3 && is_mat_line(pixels, sample_dims, pads, (right, false)) {
+        right -= 1;
+    }
+    while top < h / 3 && is_mat_line(pixels, sample_dims, pads, (top, true)) {
+        top += 1;
+    }
+    while bottom > (h * 2) / 3 && is_mat_line(pixels, sample_dims, pads, (bottom, true)) {
+        bottom -= 1;
+    }
+
+    let bounds = [left, right, top, bottom];
+    if !valid_white_mat_bounds(bounds, sample_dims, pads)
+        || !all_edges_have_picture(pixels, w, bounds)
+    {
+        return None;
+    }
+    Some(scale_white_rect(bounds, sample_dims, [width, height]))
+}
+
+fn valid_white_mat_bounds(bounds: [i32; 4], sample_dims: [i32; 2], pads: [i32; 2]) -> bool {
+    let [left, right, top, bottom] = bounds;
+    let [w, h] = sample_dims;
+    let [pad_x, pad_y] = pads;
+    left > pad_x
+        && right < w - pad_x - 1
+        && top > pad_y
+        && bottom < h - pad_y - 1
+        && left < w / 3
+        && right > (w * 2) / 3
+        && top < h / 3
+        && bottom > (h * 2) / 3
+}
+
+fn all_edges_have_picture(pixels: &[u8], w: i32, bounds: [i32; 4]) -> bool {
+    let [left, right, top, bottom] = bounds;
+    has_picture_edge(pixels, w, bounds, (left, false))
+        && has_picture_edge(pixels, w, bounds, (right, false))
+        && has_picture_edge(pixels, w, bounds, (top, true))
+        && has_picture_edge(pixels, w, bounds, (bottom, true))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Scaled coordinates fit i32"
+)]
+fn scale_white_rect(bounds: [i32; 4], sample_dims: [i32; 2], source_dims: [i32; 2]) -> CoreRect {
+    let [left, right, top, bottom] = bounds;
+    let [w, h] = sample_dims;
+    let [width, height] = source_dims;
+    let x = (f64::from(left + 1) * f64::from(width) / f64::from(w)).ceil() as i32;
+    let y = (f64::from(top + 1) * f64::from(height) / f64::from(h)).ceil() as i32;
+    let x2 = (f64::from(right) * f64::from(width) / f64::from(w)).floor() as i32;
+    let y2 = (f64::from(bottom) * f64::from(height) / f64::from(h)).floor() as i32;
+    CoreRect {
+        x,
+        y,
+        width: x2 - x,
+        height: y2 - y,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CandidateScore {
+    position: i32,
+    score: f64,
+}
+
+fn edge_support(pixels: &[u8], w: i32, edge: (i32, bool, i32), span: [i32; 2]) -> f64 {
+    let (position, is_row, direction) = edge;
+    let [start, end] = span;
+    if end <= start {
+        return 0.0;
+    }
+    let mut supported = 0i32;
+    let in_pos = position + direction * 2;
+    let out_pos = position - direction * 2;
+    for p in start..end {
+        let (inside, outside) = if is_row {
+            (
+                pixel_brightness(pixels, w, p, in_pos),
+                pixel_brightness(pixels, w, p, out_pos),
+            )
+        } else {
+            (
+                pixel_brightness(pixels, w, in_pos, p),
+                pixel_brightness(pixels, w, out_pos, p),
+            )
+        };
+        if outside <= 85.0 && (inside - outside) >= 30.0 {
+            supported += 1;
+        }
+    }
+    f64::from(supported) / f64::from(end - start)
+}
+
+fn find_edge_candidates(
+    pixels: &[u8],
+    sample_dims: [i32; 2],
+    is_row: bool,
+    direction: i32,
+) -> ([i32; 4], usize) {
+    let [w, h] = sample_dims;
+    let length = if is_row { h } else { w };
+    let across = if is_row { w } else { h };
+    let (start, end) = edge_scan_range(length, direction);
+    if start >= end {
+        return ([0; 4], 0);
+    }
+
+    let ac_span = [(across * 2) / 5, (across * 3) / 5];
+    let mut stack_buf = [CandidateScore::default(); 256];
+    let mut stack_len = 0usize;
+    let mut overflow: Vec<CandidateScore> = Vec::new();
+    for p in start..end {
+        let score = edge_support(pixels, w, (p, is_row, direction), ac_span);
+        if score >= 0.8 {
+            push_candidate(
+                CandidateScore { position: p, score },
+                &mut stack_buf,
+                &mut stack_len,
+                &mut overflow,
+            );
+        }
+    }
+    let slice = if overflow.is_empty() {
+        &mut stack_buf[..stack_len]
+    } else {
+        overflow.as_mut_slice()
+    };
+    slice.sort_by(|a, b| b.score.total_cmp(&a.score));
+    select_spaced_candidates(slice)
+}
+
+fn edge_scan_range(length: i32, direction: i32) -> (i32, i32) {
+    if direction > 0 {
+        (3.max(length / 25), (length * 2) / 5)
+    } else {
+        ((length * 3) / 5, (length - 3).min((length * 24) / 25))
+    }
+}
+
+fn push_candidate(
+    cand: CandidateScore,
+    stack_buf: &mut [CandidateScore; 256],
+    stack_len: &mut usize,
+    overflow: &mut Vec<CandidateScore>,
+) {
+    if !overflow.is_empty() {
+        overflow.push(cand);
+    } else if *stack_len < stack_buf.len() {
+        stack_buf[*stack_len] = cand;
+        *stack_len += 1;
+    } else {
+        overflow.extend_from_slice(stack_buf);
+        overflow.push(cand);
+    }
+}
+
+fn select_spaced_candidates(sorted: &[CandidateScore]) -> ([i32; 4], usize) {
+    let mut selected = [0i32; 4];
+    let mut count = 0usize;
+    for candidate in sorted {
+        let far_enough = selected[..count]
+            .iter()
+            .all(|&pos| (pos - candidate.position).abs() > 3);
+        if far_enough {
+            selected[count] = candidate.position;
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
+    }
+    (selected, count)
+}
+
+fn detect_dark_textured_frame_core(
+    pixels: &[u8],
+    sample_dims: [i32; 2],
+    source_dims: [i32; 2],
+) -> Option<CoreRect> {
+    let (lefts, n_lefts) = find_edge_candidates(pixels, sample_dims, false, 1);
+    let (rights, n_rights) = find_edge_candidates(pixels, sample_dims, false, -1);
+    let (tops, n_tops) = find_edge_candidates(pixels, sample_dims, true, 1);
+    let (bottoms, n_bottoms) = find_edge_candidates(pixels, sample_dims, true, -1);
+    let dims = [
+        sample_dims[0],
+        sample_dims[1],
+        source_dims[0],
+        source_dims[1],
+    ];
+
+    let mut best_score = 0.0f64;
+    let mut best_rect: Option<CoreRect> = None;
+    for &left in &lefts[..n_lefts] {
+        for &right in &rights[..n_rights] {
+            for &top in &tops[..n_tops] {
+                for &bottom in &bottoms[..n_bottoms] {
+                    if let Some((score, rect)) =
+                        score_dark_frame_quad(pixels, dims, [left, right, top, bottom])
+                        && score > best_score
+                    {
+                        best_score = score;
+                        best_rect = Some(rect);
+                    }
+                }
+            }
+        }
+    }
+    best_rect
+}
+
+fn score_dark_frame_quad(pixels: &[u8], dims: [i32; 4], quad: [i32; 4]) -> Option<(f64, CoreRect)> {
+    let [w, h, _, _] = dims;
+    let [left, right, top, bottom] = quad;
+    let (cw, ch) = (right - left, bottom - top);
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    let aspect = f64::from(cw) / f64::from(ch);
+    if !(0.85..=1.15).contains(&aspect)
+        || f64::from(cw) < f64::from(w) * 0.3
+        || f64::from(ch) < f64::from(h) * 0.45
+    {
+        return None;
+    }
+
+    let s_left = edge_support(pixels, w, (left, false, 1), [top + 3, bottom - 3]);
+    let s_right = edge_support(pixels, w, (right, false, -1), [top + 3, bottom - 3]);
+    let s_top = edge_support(pixels, w, (top, true, 1), [left + 3, right - 3]);
+    let s_bottom = edge_support(pixels, w, (bottom, true, -1), [left + 3, right - 3]);
+    if s_left.min(s_right).min(s_top.min(s_bottom)) < 0.85 {
+        return None;
+    }
+
+    let score =
+        (s_left + s_right + s_top + s_bottom) * 0.25 + 0.05 * f64::from(cw * ch) / f64::from(w * h);
+    Some((score, scale_dark_quad(quad, dims)))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Scaled coordinates fit i32"
+)]
+fn scale_dark_quad(quad: [i32; 4], dims: [i32; 4]) -> CoreRect {
+    let [left, right, top, bottom] = quad;
+    let [w, h, width, height] = dims;
+    let x = ((f64::from(left) + 3.0) * f64::from(width) / f64::from(w)).ceil() as i32;
+    let y = ((f64::from(top) + 3.0) * f64::from(height) / f64::from(h)).ceil() as i32;
+    let x2 = ((f64::from(right) - 3.0) * f64::from(width) / f64::from(w)).floor() as i32;
+    let y2 = ((f64::from(bottom) - 3.0) * f64::from(height) / f64::from(h)).floor() as i32;
+    CoreRect {
+        x,
+        y,
+        width: x2 - x,
+        height: y2 - y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn miri_safe_proptest_config() -> ProptestConfig {
+        #[cfg(miri)]
+        {
+            ProptestConfig {
+                cases: 8,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+        #[cfg(not(miri))]
+        {
+            ProptestConfig::default()
+        }
+    }
+
+    #[test]
+    fn icon_crop_bounds_handles_empty_and_padded() {
+        let empty = vec![0u8; 16 * 16 * 4];
+        let res = icon_crop_bounds(&empty, [16, 16, 64], 10).unwrap();
+        assert!(!res.has_opaque);
+        assert!(!res.should_crop);
+
+        let mut padded = vec![50u8; 16 * 80];
+        for y in 4..12 {
+            for x in 4..12 {
+                let i = y * 80 + x * 4;
+                padded[i..i + 4].copy_from_slice(&[200, 210, 220, 255]);
+            }
+        }
+        let cropped = icon_crop_bounds(&padded, [16, 16, 80], 128).unwrap();
+        assert!(cropped.has_opaque);
+        assert!(cropped.should_crop);
+        assert_eq!(
+            cropped.crop,
+            CoreRect {
+                x: 3,
+                y: 3,
+                width: 10,
+                height: 10
+            }
+        );
+    }
+
+    proptest! {
+        #![proptest_config(miri_safe_proptest_config())]
+
+        #[test]
+        fn fingerprint_is_deterministic_and_sensitive_to_dimensions(
+            sw in any::<i32>(), sh in any::<i32>(),
+            dw in any::<i32>(), dh in any::<i32>(),
+            bytes in prop::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let h1 = artwork_fingerprint_fnv1a(&bytes, [sw, sh], [dw, dh]);
+            let h2 = artwork_fingerprint_fnv1a(&bytes, [sw, sh], [dw, dh]);
+            prop_assert_eq!(h1, h2);
+            let h3 = artwork_fingerprint_fnv1a(&bytes, [sw.wrapping_add(1), sh], [dw, dh]);
+            prop_assert_ne!(h1, h3);
+        }
+    }
+}

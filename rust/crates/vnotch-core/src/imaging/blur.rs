@@ -1,0 +1,739 @@
+//! Separable sliding-window box blur, darkening/brightening, and subject-aware layer compositing.
+
+use crate::error::VnCoreError;
+
+/// Maximum supported box-blur radius (`2 * 256 + 1 = 513` prevents 24-bit reciprocal overflow).
+pub const MAX_BLUR_RADIUS: i32 = 256;
+const MAX_IMAGE_DIM: i32 = 16_384;
+const VERTICAL_STRIP_WIDTH: usize = 1024;
+
+/// Parameters for [`fast_blur_bgra32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastBlurParams {
+    /// Image width in pixels.
+    pub width: i32,
+    /// Image height in pixels.
+    pub height: i32,
+    /// Box blur radius in `[0, 256]`.
+    pub radius: i32,
+    /// Number of horizontal+vertical blur passes (`>= 0`).
+    pub passes: i32,
+    /// Brightness multiplier applied after blurring (`[0.0, 1.0]`).
+    pub darken_factor: f32,
+}
+
+/// Parameters for [`composite_subject_layers`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubjectCompositeParams {
+    /// Image width in pixels.
+    pub width: i32,
+    /// Image height in pixels.
+    pub height: i32,
+    /// Background row stride in bytes (`>= width * 4`).
+    pub bg_stride: i32,
+    /// Subject layer row stride in bytes (`>= width * 4`).
+    pub sub_stride: i32,
+    /// Normalized ellipse center X in `[0.0, 1.0]`.
+    pub center_x: f32,
+    /// Normalized ellipse center Y in `[0.0, 1.0]`.
+    pub center_y: f32,
+    /// Normalized subject width in `[0.0, 1.0]`.
+    pub sub_width: f32,
+    /// Normalized subject height in `[0.0, 1.0]`.
+    pub sub_height: f32,
+}
+
+/// Parameters for [`subject_blur_bgra32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubjectBlurParams {
+    /// Image width in pixels.
+    pub width: i32,
+    /// Image height in pixels.
+    pub height: i32,
+    /// Background row stride in bytes (`>= width * 4`).
+    pub stride: i32,
+    /// Normalized ellipse center X in `[0.0, 1.0]`.
+    pub center_x: f32,
+    /// Normalized ellipse center Y in `[0.0, 1.0]`.
+    pub center_y: f32,
+    /// Normalized subject width in `[0.0, 1.0]`.
+    pub sub_width: f32,
+    /// Normalized subject height in `[0.0, 1.0]`.
+    pub sub_height: f32,
+    /// Background box-blur radius in `[0, 256]`.
+    pub bg_radius: i32,
+    /// Subject-layer box-blur radius in `[0, 256]`.
+    pub sub_radius: i32,
+    /// Background darkening factor in `[0.0, 1.0]`.
+    pub bg_darken: f32,
+    /// Subject brightening factor.
+    pub sub_brighten: f32,
+}
+
+#[derive(Clone, Copy)]
+struct BlurPlaneSpec {
+    width: usize,
+    height: usize,
+    src_stride: usize,
+    dst_stride: usize,
+    radius: i32,
+}
+
+/// Returns the 24-bit fixed-point reciprocal `((1 << 24) + window - 1) / window`.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if `window` is outside `1..=513`.
+pub const fn window_reciprocal(window: i32) -> Result<u32, VnCoreError> {
+    if window <= 0 || window > 2 * MAX_BLUR_RADIUS + 1 {
+        return Err(VnCoreError::InvalidArg("blur window out of range"));
+    }
+    #[allow(clippy::cast_sign_loss, reason = "window > 0 checked above")]
+    let w = window as u32;
+    Ok((1u32 << 24).div_ceil(w))
+}
+
+/// Validates blur dimensions (`w > 0`, `h > 0`, `0 <= radius <= 256`, `w * h <= i32::MAX / 4`).
+#[must_use]
+pub const fn is_valid_blur_dimensions(w: i32, h: i32, radius: i32) -> bool {
+    w > 0
+        && h > 0
+        && radius >= 0
+        && radius <= MAX_BLUR_RADIUS
+        && (w as i64) * (h as i64) <= (i32::MAX as i64) / 4
+}
+
+/// Multiplies BGR channels in-place by `factor` clamped to `[0.0, 1.0]`, preserving alpha.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if `factor` is non-finite.
+pub fn darken_pixels_in_place(pixels: &mut [u8], factor: f32) -> Result<(), VnCoreError> {
+    if !factor.is_finite() {
+        return Err(VnCoreError::InvalidArg("darken factor must be finite"));
+    }
+    let clamped = factor.clamp(0.0, 1.0);
+    for chunk in pixels.chunks_mut(4) {
+        if chunk.len() < 3 {
+            break;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped is in [0.0, 1.0]; product fits in u8"
+        )]
+        {
+            chunk[0] = (f32::from(chunk[0]) * clamped) as u8;
+            chunk[1] = (f32::from(chunk[1]) * clamped) as u8;
+            chunk[2] = (f32::from(chunk[2]) * clamped) as u8;
+        }
+    }
+    Ok(())
+}
+
+/// Multiplies BGR channels in-place by `factor` clamped to `[0.0, 255.0]` (non-finite defaults to `1.0`).
+pub fn brighten_bgra_in_place(pixels: &mut [u8], factor: f32) {
+    let safe_factor = if factor.is_finite() {
+        factor.clamp(0.0, 255.0)
+    } else {
+        1.0
+    };
+    for chunk in pixels.chunks_mut(4) {
+        if chunk.len() < 3 {
+            break;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "Product is clamped to [0.0, 255.0]"
+        )]
+        {
+            chunk[0] = (f32::from(chunk[0]) * safe_factor).min(255.0) as u8;
+            chunk[1] = (f32::from(chunk[1]) * safe_factor).min(255.0) as u8;
+            chunk[2] = (f32::from(chunk[2]) * safe_factor).min(255.0) as u8;
+        }
+    }
+}
+
+/// Performs a horizontal sliding-window box blur from `source` to `target` (tightly packed BGRA).
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if dimensions/radius are invalid or slices are too small.
+pub fn box_blur_horizontal(
+    source: &[u8],
+    target: &mut [u8],
+    dims: [i32; 3],
+) -> Result<(), VnCoreError> {
+    let spec = validate_packed_spec([source.len(), target.len()], dims)?;
+    box_blur_horizontal_strided(source, target, spec);
+    Ok(())
+}
+
+/// Performs a vertical sliding-window box blur from `source` to `target` (tightly packed BGRA).
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if dimensions/radius are invalid or slices are too small.
+pub fn box_blur_vertical(
+    source: &[u8],
+    target: &mut [u8],
+    dims: [i32; 3],
+) -> Result<(), VnCoreError> {
+    let spec = validate_packed_spec([source.len(), target.len()], dims)?;
+    box_blur_vertical_strided(source, target, spec);
+    Ok(())
+}
+
+/// Runs `passes` separable box blur passes followed by in-place darkening on tightly packed BGRA.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if dimensions, `passes`, `darken_factor`, or slice sizes are invalid.
+pub fn fast_blur_bgra32(
+    pixels: &mut [u8],
+    scratch: &mut [u8],
+    params: FastBlurParams,
+) -> Result<(), VnCoreError> {
+    if params.passes < 0 || !params.darken_factor.is_finite() {
+        return Err(VnCoreError::InvalidArg("invalid fast-blur parameters"));
+    }
+    let spec = validate_packed_spec(
+        [pixels.len(), scratch.len()],
+        [params.width, params.height, params.radius],
+    )?;
+    if params.radius >= 1 {
+        for _ in 0..params.passes {
+            box_blur_horizontal_strided(pixels, scratch, spec);
+            box_blur_vertical_strided(scratch, pixels, spec);
+        }
+    }
+    let packed_len = spec.width * spec.height * 4;
+    darken_pixels_in_place(&mut pixels[..packed_len], params.darken_factor)
+}
+
+/// Composites `subject_layer` onto `background` using an elliptical smoothstep mask.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if dimensions, strides, or buffer lengths are invalid.
+pub fn composite_subject_layers(
+    background: &mut [u8],
+    subject_layer: &[u8],
+    params: SubjectCompositeParams,
+) -> Result<(), VnCoreError> {
+    validate_composite_bounds(background.len(), subject_layer.len(), params)?;
+
+    let norm_x = finite_clamp(params.center_x, 0.0, 1.0, 0.5);
+    let norm_y = finite_clamp(params.center_y, 0.0, 1.0, 0.5);
+    let norm_w = finite_clamp(params.sub_width, 0.0, 1.0, 0.36);
+    let norm_h = finite_clamp(params.sub_height, 0.0, 1.0, 0.44);
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        reason = "Dimensions and strides are positive and <= 16384"
+    )]
+    let (w, h, bg_s, sub_s) = (
+        params.width as usize,
+        params.height as usize,
+        params.bg_stride as usize,
+        params.sub_stride as usize,
+    );
+    #[allow(clippy::cast_precision_loss, reason = "w, h <= 16384 exact in f32")]
+    let (wf, hf) = (w as f32, h as f32);
+    let ellipse_x = norm_x * wf;
+    let ellipse_y = norm_y * hf;
+    let rx = (wf * 0.18).max(norm_w * wf * 0.55);
+    let ry = (hf * 0.22).max(norm_h * hf * 0.55);
+
+    for y in 0..h {
+        #[allow(clippy::cast_precision_loss, reason = "y < 16384")]
+        let dy = (y as f32 - ellipse_y) / ry;
+        let bg_row = &mut background[y * bg_s..y * bg_s + w * 4];
+        let sub_row = &subject_layer[y * sub_s..y * sub_s + w * 4];
+        blend_composite_row(bg_row, sub_row, [ellipse_x, rx, dy * dy]);
+    }
+    Ok(())
+}
+
+/// Executes full subject-aware blur + darken + brighten + composite with zero heap allocations.
+///
+/// Preserves row padding bytes in `background` when `stride > width * 4`.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if dimensions, strides, radii, or slice lengths are invalid.
+pub fn subject_blur_bgra32(
+    background: &mut [u8],
+    subject_layer: &mut [u8],
+    scratch: &mut [u8],
+    params: SubjectBlurParams,
+) -> Result<(), VnCoreError> {
+    validate_subject_blur_params(background.len(), subject_layer.len(), scratch.len(), params)?;
+    #[allow(clippy::cast_sign_loss, reason = "Positive validated dimensions")]
+    let (w, h, stride) = (
+        params.width as usize,
+        params.height as usize,
+        params.stride as usize,
+    );
+    let packed_stride = w * 4;
+    let packed_len = packed_stride * h;
+
+    copy_strided_to_packed(background, stride, &mut subject_layer[..packed_len], [w, h]);
+    blur_subject_background(background, scratch, [w, h, stride], params.bg_radius);
+    darken_strided_bgra(background, [w, h, stride], params.bg_darken)?;
+    blur_and_brighten_subject(
+        &mut subject_layer[..packed_len],
+        &mut scratch[..packed_len],
+        [w, h],
+        (params.sub_radius, params.sub_brighten),
+    );
+
+    composite_subject_layers(
+        background,
+        &subject_layer[..packed_len],
+        SubjectCompositeParams {
+            width: params.width,
+            height: params.height,
+            bg_stride: params.stride,
+            sub_stride: i32::try_from(packed_stride).unwrap_or(i32::MAX),
+            center_x: params.center_x,
+            center_y: params.center_y,
+            sub_width: params.sub_width,
+            sub_height: params.sub_height,
+        },
+    )
+}
+
+fn blur_subject_background(
+    background: &mut [u8],
+    scratch: &mut [u8],
+    geom: [usize; 3],
+    bg_radius: i32,
+) {
+    if bg_radius < 1 {
+        return;
+    }
+    let [w, h, stride] = geom;
+    let packed_stride = w * 4;
+    let to_scratch = BlurPlaneSpec {
+        width: w,
+        height: h,
+        src_stride: stride,
+        dst_stride: packed_stride,
+        radius: bg_radius,
+    };
+    let to_bg = BlurPlaneSpec {
+        width: w,
+        height: h,
+        src_stride: packed_stride,
+        dst_stride: stride,
+        radius: bg_radius,
+    };
+    for _ in 0..2 {
+        box_blur_horizontal_strided(background, scratch, to_scratch);
+        box_blur_vertical_strided(scratch, background, to_bg);
+    }
+}
+
+fn blur_and_brighten_subject(
+    subject_layer: &mut [u8],
+    scratch: &mut [u8],
+    dims: [usize; 2],
+    sub_opts: (i32, f32),
+) {
+    let [w, h] = dims;
+    let (sub_radius, sub_brighten) = sub_opts;
+    let packed_stride = w * 4;
+    if sub_radius >= 1 {
+        let spec = BlurPlaneSpec {
+            width: w,
+            height: h,
+            src_stride: packed_stride,
+            dst_stride: packed_stride,
+            radius: sub_radius,
+        };
+        box_blur_horizontal_strided(subject_layer, scratch, spec);
+        box_blur_vertical_strided(scratch, subject_layer, spec);
+    }
+    brighten_bgra_in_place(subject_layer, sub_brighten);
+}
+
+#[allow(
+    clippy::cast_sign_loss,
+    reason = "Dimensions are positive and checked against i32::MAX / 4"
+)]
+fn validate_packed_spec(lens: [usize; 2], dims: [i32; 3]) -> Result<BlurPlaneSpec, VnCoreError> {
+    let [src_len, dst_len] = lens;
+    let [w, h, radius] = dims;
+    if !is_valid_blur_dimensions(w, h, radius) {
+        return Err(VnCoreError::InvalidArg("invalid blur dimensions or radius"));
+    }
+    let width = w as usize;
+    let height = h as usize;
+    let stride = width * 4;
+    let needed = stride * height;
+    if src_len < needed || dst_len < needed {
+        return Err(VnCoreError::InvalidArg("blur buffer smaller than W*H*4"));
+    }
+    Ok(BlurPlaneSpec {
+        width,
+        height,
+        src_stride: stride,
+        dst_stride: stride,
+        radius,
+    })
+}
+
+fn box_blur_horizontal_strided(source: &[u8], target: &mut [u8], spec: BlurPlaneSpec) {
+    let window = 2 * spec.radius + 1;
+    let reciprocal = window_reciprocal(window).unwrap_or(1u32 << 24);
+    #[allow(clippy::cast_sign_loss, reason = "radius >= 0")]
+    let radius = spec.radius as usize;
+    let first_edge_count = u32::try_from(radius + 1).unwrap_or(1);
+    let last_x = spec.width - 1;
+
+    for y in 0..spec.height {
+        let src = &source[y * spec.src_stride..y * spec.src_stride + spec.width * 4];
+        let dst = &mut target[y * spec.dst_stride..y * spec.dst_stride + spec.width * 4];
+        let mut sum = [
+            u32::from(src[0]) * first_edge_count,
+            u32::from(src[1]) * first_edge_count,
+            u32::from(src[2]) * first_edge_count,
+            u32::from(src[3]) * first_edge_count,
+        ];
+        for dx in 1..=radius {
+            let nx = dx.min(last_x) * 4;
+            for c in 0..4 {
+                sum[c] += u32::from(src[nx + c]);
+            }
+        }
+        blur_horizontal_row(src, dst, &mut sum, ([spec.width, radius], reciprocal));
+    }
+}
+
+#[inline]
+fn blur_horizontal_row(
+    src: &[u8],
+    dst: &mut [u8],
+    sum: &mut [u32; 4],
+    geom_and_recip: ([usize; 2], u32),
+) {
+    let ([width, radius], reciprocal) = geom_and_recip;
+    let last_x = width - 1;
+    for x in 0..width {
+        let out_off = x * 4;
+        for c in 0..4 {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "sum[c] * reciprocal >> 24 is in 0..=255"
+            )]
+            {
+                dst[out_off + c] = ((sum[c] * reciprocal) >> 24) as u8;
+            }
+        }
+        let out_x = x.saturating_sub(radius) * 4;
+        let in_x = (x + 1 + radius).min(last_x) * 4;
+        for c in 0..4 {
+            sum[c] = sum[c] + u32::from(src[in_x + c]) - u32::from(src[out_x + c]);
+        }
+    }
+}
+
+fn box_blur_vertical_strided(source: &[u8], target: &mut [u8], spec: BlurPlaneSpec) {
+    let window = 2 * spec.radius + 1;
+    let reciprocal = window_reciprocal(window).unwrap_or(1u32 << 24);
+    #[allow(clippy::cast_sign_loss, reason = "radius >= 0")]
+    let radius = spec.radius as usize;
+    let first_edge_count = i32::try_from(radius + 1).unwrap_or(1);
+    let row_bytes = spec.width * 4;
+    let mut sums = [0i32; VERTICAL_STRIP_WIDTH];
+
+    for strip in (0..row_bytes).step_by(VERTICAL_STRIP_WIDTH) {
+        let count = VERTICAL_STRIP_WIDTH.min(row_bytes - strip);
+        init_vertical_strip(
+            source,
+            spec,
+            [strip, count, radius],
+            (first_edge_count, &mut sums),
+        );
+        run_vertical_strip(
+            (source, target),
+            spec,
+            [strip, count, radius],
+            (reciprocal, &mut sums),
+        );
+    }
+}
+
+fn init_vertical_strip(
+    source: &[u8],
+    spec: BlurPlaneSpec,
+    strip_dims: [usize; 3],
+    state: (i32, &mut [i32; VERTICAL_STRIP_WIDTH]),
+) {
+    let [strip, count, radius] = strip_dims;
+    let (first_edge_count, sums) = state;
+    let first_row = &source[strip..strip + count];
+    for c in 0..count {
+        sums[c] = i32::from(first_row[c]) * first_edge_count;
+    }
+    let last_y = spec.height - 1;
+    for dy in 1..=radius {
+        let row_off = dy.min(last_y) * spec.src_stride + strip;
+        let row = &source[row_off..row_off + count];
+        for c in 0..count {
+            sums[c] += i32::from(row[c]);
+        }
+    }
+}
+
+fn run_vertical_strip(
+    planes: (&[u8], &mut [u8]),
+    spec: BlurPlaneSpec,
+    strip_dims: [usize; 3],
+    state: (u32, &mut [i32; VERTICAL_STRIP_WIDTH]),
+) {
+    let (source, target) = planes;
+    let [strip, count, radius] = strip_dims;
+    let (reciprocal, sums) = state;
+    let last_y = spec.height - 1;
+    for y in 0..spec.height {
+        let out_off = y.saturating_sub(radius) * spec.src_stride + strip;
+        let in_off = (y + radius + 1).min(last_y) * spec.src_stride + strip;
+        let dst_off = y * spec.dst_stride + strip;
+
+        let out_row = &source[out_off..out_off + count];
+        let in_row = &source[in_off..in_off + count];
+        let dst_row = &mut target[dst_off..dst_off + count];
+
+        for c in 0..count {
+            #[allow(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "sums[c] >= 0 and scaled result fits in u8"
+            )]
+            {
+                dst_row[c] = (((sums[c] as u32) * reciprocal) >> 24) as u8;
+            }
+            sums[c] += i32::from(in_row[c]) - i32::from(out_row[c]);
+        }
+    }
+}
+
+#[inline]
+fn compute_blend_weight(distance_squared: f32, feather: f32) -> f32 {
+    if distance_squared <= 1.0 {
+        return 1.0;
+    }
+    let outer = (1.0 + feather) * (1.0 + feather);
+    if distance_squared >= outer {
+        return 0.0;
+    }
+    let dist = distance_squared.sqrt();
+    let u = (dist - 1.0) / feather;
+    1.0 - u * u * (3.0 - 2.0 * u)
+}
+
+#[inline]
+fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+fn blend_composite_row(bg_row: &mut [u8], sub_row: &[u8], ellipse: [f32; 3]) {
+    const FEATHER: f32 = 0.40;
+    let [ellipse_x, rx, dy_sq] = ellipse;
+    let (bg_pxs, _) = bg_row.as_chunks_mut::<4>();
+    let (sub_pxs, _) = sub_row.as_chunks::<4>();
+    for (x, (bg_px, sub_px)) in bg_pxs.iter_mut().zip(sub_pxs.iter()).enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "x < 16384")]
+        let dx = (x as f32 - ellipse_x) / rx;
+        let t = compute_blend_weight(dx * dx + dy_sq, FEATHER);
+        for c in 0..3 {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "difference in -255..=255 exact in f32"
+            )]
+            let diff = (i32::from(sub_px[c]) - i32::from(bg_px[c])) as f32;
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "t in [0,1] keeps interpolated channel in [0,255]"
+            )]
+            {
+                bg_px[c] = (f32::from(bg_px[c]) + diff * t) as u8;
+            }
+        }
+        bg_px[3] = 255;
+    }
+}
+
+#[allow(clippy::cast_sign_loss, reason = "Checked positive dimensions")]
+fn validate_composite_bounds(
+    bg_len: usize,
+    sub_len: usize,
+    params: SubjectCompositeParams,
+) -> Result<(), VnCoreError> {
+    if params.width <= 0
+        || params.height <= 0
+        || params.width > MAX_IMAGE_DIM
+        || params.height > MAX_IMAGE_DIM
+        || i64::from(params.bg_stride) < i64::from(params.width) * 4
+        || i64::from(params.sub_stride) < i64::from(params.width) * 4
+    {
+        return Err(VnCoreError::InvalidArg("invalid composite dimensions"));
+    }
+    let w = params.width as usize;
+    let h = params.height as usize;
+    let bg_req = (h - 1) * (params.bg_stride as usize) + w * 4;
+    let sub_req = (h - 1) * (params.sub_stride as usize) + w * 4;
+    if bg_len < bg_req || sub_len < sub_req {
+        return Err(VnCoreError::InvalidArg("composite buffer too small"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::cast_sign_loss, reason = "Checked positive dimensions")]
+fn validate_subject_blur_params(
+    bg_len: usize,
+    sub_len: usize,
+    scratch_len: usize,
+    params: SubjectBlurParams,
+) -> Result<(), VnCoreError> {
+    if params.width <= 0
+        || params.height <= 0
+        || params.width > MAX_IMAGE_DIM
+        || params.height > MAX_IMAGE_DIM
+        || i64::from(params.stride) < i64::from(params.width) * 4
+        || i64::from(params.stride) * i64::from(params.height) > i64::from(i32::MAX)
+        || params.bg_radius < 0
+        || params.bg_radius > MAX_BLUR_RADIUS
+        || params.sub_radius < 0
+        || params.sub_radius > MAX_BLUR_RADIUS
+    {
+        return Err(VnCoreError::InvalidArg("invalid subject-blur parameters"));
+    }
+    let w = params.width as usize;
+    let h = params.height as usize;
+    let bg_req = (h - 1) * (params.stride as usize) + w * 4;
+    let packed_req = w * 4 * h;
+    if bg_len < bg_req || sub_len < packed_req || scratch_len < packed_req {
+        return Err(VnCoreError::InvalidArg("subject-blur buffer too small"));
+    }
+    Ok(())
+}
+
+fn copy_strided_to_packed(src: &[u8], src_stride: usize, dst: &mut [u8], dims: [usize; 2]) {
+    let [width, height] = dims;
+    let row_bytes = width * 4;
+    if src_stride == row_bytes {
+        dst.copy_from_slice(&src[..row_bytes * height]);
+        return;
+    }
+    for y in 0..height {
+        let s_row = &src[y * src_stride..y * src_stride + row_bytes];
+        let d_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        d_row.copy_from_slice(s_row);
+    }
+}
+
+fn darken_strided_bgra(
+    pixels: &mut [u8],
+    geom: [usize; 3],
+    factor: f32,
+) -> Result<(), VnCoreError> {
+    let [width, height, stride] = geom;
+    let row_bytes = width * 4;
+    if stride == row_bytes {
+        return darken_pixels_in_place(&mut pixels[..row_bytes * height], factor);
+    }
+    for y in 0..height {
+        let row = &mut pixels[y * stride..y * stride + row_bytes];
+        darken_pixels_in_place(row, factor)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn miri_safe_proptest_config() -> ProptestConfig {
+        #[cfg(miri)]
+        {
+            ProptestConfig {
+                cases: 8,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+        #[cfg(not(miri))]
+        {
+            ProptestConfig::default()
+        }
+    }
+
+    #[test]
+    fn fast_blur_preserves_uniform_image_and_darkens() {
+        let mut pixels = [200u8, 120, 80, 255].repeat(16 * 16);
+        let mut scratch = vec![0u8; pixels.len()];
+        fast_blur_bgra32(
+            &mut pixels,
+            &mut scratch,
+            FastBlurParams {
+                width: 16,
+                height: 16,
+                radius: 2,
+                passes: 2,
+                darken_factor: 0.5,
+            },
+        )
+        .unwrap();
+        assert_eq!(&pixels[..4], &[100, 60, 40, 255]);
+    }
+
+    #[test]
+    fn subject_blur_preserves_row_padding_sentinel() {
+        let (w, h, stride) = (16, 16, 80);
+        let mut bg = vec![0u8; h * stride];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * stride + x * 4;
+                bg[i..i + 4].copy_from_slice(&[100, 100, 100, 90]);
+            }
+        }
+        bg[w * 4] = 0xAB;
+        let (mut sub, mut scratch) = (vec![0u8; w * 4 * h], vec![0u8; w * 4 * h]);
+        let params = SubjectBlurParams {
+            width: 16,
+            height: 16,
+            stride: 80,
+            center_x: 0.5,
+            center_y: 0.5,
+            sub_width: 0.25,
+            sub_height: 0.25,
+            bg_radius: 2,
+            sub_radius: 1,
+            bg_darken: 0.5,
+            sub_brighten: 1.5,
+        };
+        subject_blur_bgra32(&mut bg, &mut sub, &mut scratch, params).unwrap();
+        assert_eq!(bg[w * 4], 0xAB);
+        let center_idx = (h / 2) * stride + (w / 2) * 4;
+        assert_eq!(&bg[center_idx..center_idx + 4], &[150, 150, 150, 255]);
+        assert_eq!(&bg[0..4], &[50, 50, 50, 255]);
+    }
+
+    proptest! {
+        #![proptest_config(miri_safe_proptest_config())]
+
+        #[test]
+        fn window_reciprocal_never_overflows_for_max_sum(window in 1i32..=513) {
+            let recip = window_reciprocal(window).unwrap();
+            #[allow(clippy::cast_sign_loss, reason = "window is in 1..=513")]
+            let max_sum = 255u32 * (window as u32);
+            let scaled = max_sum.checked_mul(recip).unwrap() >> 24;
+            prop_assert!(scaled <= 255);
+        }
+    }
+}
