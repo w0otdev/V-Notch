@@ -49,7 +49,6 @@ struct PlayerControl {
     want_kind: NoiseKind,
     want_volume: f32,
     fade_out_seconds: f32,
-    reset_fade: bool,
 }
 
 impl Default for PlayerControl {
@@ -59,7 +58,6 @@ impl Default for PlayerControl {
             want_kind: NoiseKind::White,
             want_volume: 0.3,
             fade_out_seconds: 0.25,
-            reset_fade: false,
         }
     }
 }
@@ -349,7 +347,6 @@ fn start_playback_on(session: &NoiseSession, kind: NoiseKind, volume: f32) {
     ctrl.want_on = true;
     ctrl.want_kind = kind;
     ctrl.want_volume = volume.clamp(0.0, 1.0);
-    ctrl.reset_fade = false;
     drop(ctrl);
     session.wake_event.signal();
 }
@@ -362,7 +359,11 @@ fn set_playback_volume_on(session: &NoiseSession, volume: f32) {
 fn stop_playback_on(session: &NoiseSession, fade_seconds: f32) {
     let mut ctrl = session.control.lock();
     ctrl.want_on = false;
-    ctrl.fade_out_seconds = fade_seconds.max(0.05);
+    ctrl.fade_out_seconds = if fade_seconds.is_finite() {
+        fade_seconds.clamp(0.05, 10.0)
+    } else {
+        0.05
+    };
     drop(ctrl);
     session.wake_event.signal();
 }
@@ -498,13 +499,13 @@ impl NoiseAudioDevice {
     }
 }
 
-fn handle_open_failure(ctx: &NoiseWorkerContext, kind: i32, mm_code: u32) {
+fn handle_playback_failure(ctx: &NoiseWorkerContext, kind: i32, mm_code: u32, stage: &str) {
     ctx.control.lock().want_on = false;
     {
         let mut st = ctx.state.lock();
         let _ = st.handle_playback_failed(kind);
     }
-    let reason = format!("waveOutOpen failed ({mm_code})");
+    let reason = format!("{stage} failed ({mm_code})");
     if let Some(q) = &ctx.queue {
         let _ = q.push(ShellEvent::AudioNoisePlaybackFailed { reason });
     }
@@ -514,6 +515,13 @@ fn handle_open_failure(ctx: &NoiseWorkerContext, kind: i32, mm_code: u32) {
         unsafe {
             cb(kind, code);
         }
+    }
+}
+
+fn handle_stream_result(ctx: &NoiseWorkerContext, stream_res: Result<(), u32>) {
+    if let Err(mm_code) = stream_res {
+        let kind = ctx.control.lock().want_kind as i32;
+        handle_playback_failure(ctx, kind, mm_code, "waveOutWrite");
     }
 }
 
@@ -530,10 +538,13 @@ fn run_noise_worker(ctx: &NoiseWorkerContext) {
         }
         match NoiseAudioDevice::open() {
             Ok(mut dev) => {
-                stream_until_idle(&mut dev, &ctx.control, &ctx.shutdown);
+                let stream_res = stream_until_idle(&mut dev, &ctx.control, &ctx.shutdown);
                 dev.cleanup();
+                handle_stream_result(ctx, stream_res);
             }
-            Err(mm_code) => handle_open_failure(ctx, snapshot.want_kind as i32, mm_code),
+            Err(mm_code) => {
+                handle_playback_failure(ctx, snapshot.want_kind as i32, mm_code, "waveOutOpen");
+            }
         }
     }
 }
@@ -548,7 +559,7 @@ fn fill_and_submit_noise_buf(
     idx: usize,
     synth: &mut NoiseSynthPair,
     c: PlayerControl,
-) -> bool {
+) -> Result<bool, u32> {
     let params = NoiseSynthParams {
         want_on: c.want_on,
         want_kind: c.want_kind,
@@ -563,11 +574,12 @@ fn fill_and_submit_noise_buf(
     if !faded {
         let hdr_size = u32::try_from(size_of::<WAVEHDR>()).unwrap_or(0);
         // SAFETY: Header is prepared and idle (`WHDR_DONE` or initial prime).
-        unsafe {
-            let _ = waveOutWrite(dev.wave_out.0, &raw mut dev.headers[idx], hdr_size);
+        let mm = unsafe { waveOutWrite(dev.wave_out.0, &raw mut dev.headers[idx], hdr_size) };
+        if mm != 0 {
+            return Err(mm);
         }
     }
-    faded
+    Ok(faded)
 }
 
 fn refill_completed_buffers(
@@ -575,7 +587,7 @@ fn refill_completed_buffers(
     stream: &mut StreamState,
     control: &Mutex<PlayerControl>,
     shutdown: &AtomicBool,
-) -> bool {
+) -> Result<bool, u32> {
     let shutting_down = shutdown.load(Ordering::Acquire);
     let mut all_faded = true;
     for idx in 0..BUFFER_COUNT {
@@ -587,19 +599,19 @@ fn refill_completed_buffers(
         stream.submitted[idx] = false;
         let mut c = *control.lock();
         c.want_on = c.want_on && !shutting_down;
-        if !fill_and_submit_noise_buf(dev, idx, &mut stream.synth, c) {
+        if !fill_and_submit_noise_buf(dev, idx, &mut stream.synth, c)? {
             stream.submitted[idx] = true;
             all_faded = false;
         }
     }
-    all_faded && !control.lock().want_on
+    Ok(all_faded && !control.lock().want_on)
 }
 
 fn stream_until_idle(
     dev: &mut NoiseAudioDevice,
     control: &Mutex<PlayerControl>,
     shutdown: &AtomicBool,
-) {
+) -> Result<(), u32> {
     let mut stream = {
         let c = *control.lock();
         StreamState {
@@ -610,21 +622,22 @@ fn stream_until_idle(
     for idx in 0..BUFFER_COUNT {
         let mut c = *control.lock();
         c.want_on = c.want_on && !shutdown.load(Ordering::Acquire);
-        stream.submitted[idx] = !fill_and_submit_noise_buf(dev, idx, &mut stream.synth, c);
+        stream.submitted[idx] = !fill_and_submit_noise_buf(dev, idx, &mut stream.synth, c)?;
     }
     if !stream.submitted.iter().any(|&s| s) && !control.lock().want_on {
-        return;
+        return Ok(());
     }
     let handles = [dev.done_event.0];
     while !shutdown.load(Ordering::Acquire) {
         // SAFETY: Waits for next WinMM buffer completion event.
         let waited = unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, 200) };
         if (waited != WAIT_OBJECT_0 && waited != 258)
-            || refill_completed_buffers(dev, &mut stream, control, shutdown)
+            || refill_completed_buffers(dev, &mut stream, control, shutdown)?
         {
             break;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -635,10 +648,17 @@ mod tests {
 
     static CAPTURED_KIND: AtomicI32 = AtomicI32::new(-1);
     static CAPTURED_ERR: AtomicI32 = AtomicI32::new(0);
+    static MID_CAPTURED_KIND: AtomicI32 = AtomicI32::new(-1);
+    static MID_CAPTURED_ERR: AtomicI32 = AtomicI32::new(0);
 
     unsafe extern "system" fn record_failure_cb(kind: i32, err: i32) {
         CAPTURED_KIND.store(kind, Ordering::SeqCst);
         CAPTURED_ERR.store(err, Ordering::SeqCst);
+    }
+
+    unsafe extern "system" fn record_midstream_failure_cb(kind: i32, err: i32) {
+        MID_CAPTURED_KIND.store(kind, Ordering::SeqCst);
+        MID_CAPTURED_ERR.store(err, Ordering::SeqCst);
     }
 
     #[cfg_attr(miri, ignore)]
@@ -661,12 +681,47 @@ mod tests {
             queue: None,
             legacy_cb: Arc::new(Mutex::new(Some(record_failure_cb))),
         };
-        handle_open_failure(&ctx, 3, 42);
+        handle_playback_failure(&ctx, 3, 42, "waveOutOpen");
         let locked = ctx.state.lock();
         assert_eq!(locked.playing_kind, -1);
         assert_eq!(locked.failed_kind, 3);
         assert!(!ctx.control.lock().want_on);
         assert_eq!(CAPTURED_KIND.load(Ordering::SeqCst), 3);
         assert_eq!(CAPTURED_ERR.load(Ordering::SeqCst), 42);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn midstream_write_failure_updates_state_event_and_callback() {
+        let mut st = WhiteNoiseState::default();
+        let _ = st.play(2);
+        let Ok(wake) = SharedEvent::create(false) else {
+            return;
+        };
+        let queue = Arc::new(EventQueue::new(8, 0, 0));
+        let ctx = NoiseWorkerContext {
+            state: Arc::new(Mutex::new(st)),
+            control: Arc::new(Mutex::new(PlayerControl {
+                want_on: true,
+                want_kind: NoiseKind::Brown,
+                ..PlayerControl::default()
+            })),
+            wake: Arc::new(wake),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            queue: Some(Arc::clone(&queue)),
+            legacy_cb: Arc::new(Mutex::new(Some(record_midstream_failure_cb))),
+        };
+        handle_stream_result(&ctx, Err(11));
+        assert_eq!(ctx.state.lock().playing_kind, -1);
+        assert_eq!(ctx.state.lock().failed_kind, 2);
+        assert!(!ctx.control.lock().want_on);
+        assert_eq!(MID_CAPTURED_KIND.load(Ordering::SeqCst), 2);
+        assert_eq!(MID_CAPTURED_ERR.load(Ordering::SeqCst), 11);
+        let mut drained = Vec::new();
+        assert_eq!(queue.drain_into(&mut drained, 4), 1);
+        assert!(matches!(
+            &drained[0],
+            ShellEvent::AudioNoisePlaybackFailed { reason } if reason.contains("waveOutWrite failed (11)")
+        ));
     }
 }

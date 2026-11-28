@@ -172,17 +172,24 @@ pub fn enumerate_devices(flow: i32) -> Result<Vec<AudioDeviceInfo>, i32> {
     Ok(out)
 }
 
+pub(crate) fn build_endpoint_id_z(device_id_utf16: &[u16]) -> Option<Vec<u16>> {
+    if device_id_utf16.is_empty() || device_id_utf16.len() >= 512 {
+        return None;
+    }
+    let mut wide_z = Vec::with_capacity(device_id_utf16.len() + 1);
+    wide_z.extend_from_slice(device_id_utf16);
+    wide_z.push(0);
+    Some(wide_z)
+}
+
 /// Switches the default audio endpoint for Console, Multimedia, and Communications roles via `IPolicyConfig`.
 ///
 /// Returns `(console_hr, multimedia_hr, communications_hr)`.
 #[must_use]
 pub fn set_default_endpoint(device_id_utf16: &[u16]) -> (i32, i32, i32) {
-    if device_id_utf16.is_empty() || device_id_utf16.len() >= 512 {
+    let Some(wide_z) = build_endpoint_id_z(device_id_utf16) else {
         return (-2_147_024_809_i32, -2_147_024_809_i32, -2_147_024_809_i32);
-    }
-    let mut wide_z = Vec::with_capacity(device_id_utf16.len() + 1);
-    wide_z.extend_from_slice(device_id_utf16);
-    wide_z.push(0);
+    };
     let _com = ComMtaGuard::enter();
     let mut raw: *mut c_void = std::ptr::null_mut();
     // SAFETY: `CoCreateInstance` with exact COM CLSID/IID for `IPolicyConfig`; released by `OwnedComVtblPtr`.
@@ -679,4 +686,28 @@ pub fn volume_source_destroy(handle: i64) -> bool {
             .UnregisterEndpointNotificationCallback(&lease.client.0);
     }
     VOLUME_SOURCES.remove(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_endpoint_id_z_accepts_511_with_single_nul_and_rejects_512() {
+        assert!(build_endpoint_id_z(&[]).is_none());
+        let id_511 = [u16::from(b'a'); 511];
+        let wide_z = build_endpoint_id_z(&id_511);
+        assert!(wide_z.as_ref().is_some_and(|w| w.len() == 512));
+        if let Some(w) = wide_z {
+            assert_eq!(&w[..511], &id_511[..]);
+            assert_eq!(w[511], 0);
+        }
+
+        let id_512 = [u16::from(b'a'); 512];
+        assert!(build_endpoint_id_z(&id_512).is_none());
+        assert_eq!(
+            set_default_endpoint(&id_512),
+            (-2_147_024_809_i32, -2_147_024_809_i32, -2_147_024_809_i32)
+        );
+    }
 }

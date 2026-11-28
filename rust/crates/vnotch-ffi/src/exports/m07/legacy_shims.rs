@@ -1134,10 +1134,7 @@ pub extern "system" fn vn_audio_set_default_endpoint(
             (out_multimedia_hr.addr(), size_of::<i32>()),
             (out_communications_hr.addr(), size_of::<i32>()),
         ])?;
-        let mut z = Vec::with_capacity(units.len() + 1);
-        z.extend_from_slice(units);
-        z.push(0);
-        let (c_hr, m_hr, comm_hr) = set_default_endpoint(&z);
+        let (c_hr, m_hr, comm_hr) = set_default_endpoint(units);
         write_out(out_console_hr, c_hr)?;
         write_out(out_multimedia_hr, m_hr)?;
         write_out(out_communications_hr, comm_hr)?;
@@ -1732,6 +1729,9 @@ pub extern "system" fn vn_loopback_resolve_device_id(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_length)?;
+        if !(0..=MAX_LOOPBACK_DEV_ID_LEN).contains(&requested_length) {
+            return Err(VnStatus::InvalidArg);
+        }
         let req_units = read_opt_u16(requested, requested_length)?;
         ensure_all_disjoint(&[
             (requested.addr(), req_units.map_or(0, std::mem::size_of_val)),

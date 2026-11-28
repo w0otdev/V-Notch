@@ -394,4 +394,22 @@ mod tests {
             invalid
         );
     }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_loopback_resolve_rejects_oversize_request() {
+        let invalid = VnStatus::InvalidArg as i32;
+        let over_req = [u16::from(b'd'); 1025];
+        let mut out_len = 0i32;
+        assert_eq!(
+            vn_loopback_resolve_device_id(
+                over_req.as_ptr(),
+                1025,
+                ptr::null_mut(),
+                0,
+                &raw mut out_len
+            ),
+            invalid
+        );
+    }
 }

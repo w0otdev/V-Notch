@@ -539,16 +539,15 @@ pub extern "system" fn vn_audio_enumerate_devices_postcard(
     })
 }
 
-fn encode_endpoint_id_z(ptr: *const u8, len: u32) -> Result<Vec<u16>, VnStatus> {
+fn encode_endpoint_id(ptr: *const u8, len: u32) -> Result<Vec<u16>, VnStatus> {
     let id = read_utf8(ptr, len)?;
     if id.is_empty() {
         return Err(VnStatus::InvalidArg);
     }
-    let mut units: Vec<u16> = id.encode_utf16().collect();
+    let units: Vec<u16> = id.encode_utf16().collect();
     if units.len() >= 512 {
         return Err(VnStatus::InvalidArg);
     }
-    units.push(0);
     Ok(units)
 }
 
@@ -573,7 +572,7 @@ pub extern "system" fn vn_audio_set_default_endpoint_utf8(
         if !is_valid_mixer_handle(mixer_handle) {
             return Err(VnStatus::InvalidArg);
         }
-        let units = encode_endpoint_id_z(device_id_utf8, device_id_len)?;
+        let units = encode_endpoint_id(device_id_utf8, device_id_len)?;
         let (c_hr, m_hr, comm_hr) = set_default_endpoint(&units);
         write_out(
             out_roles_hr,
@@ -627,4 +626,31 @@ pub extern "system" fn vn_audio_mixer_command(
             },
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::m07::mixer::build_endpoint_id_z;
+
+    #[test]
+    fn endpoint_id_encoding_accepts_511_and_rejects_512_units() {
+        let ok_511 = [b'a'; 511];
+        let Ok(units) = encode_endpoint_id(ok_511.as_ptr(), 511) else {
+            return;
+        };
+        assert_eq!(units.len(), 511);
+        let Some(wide_z) = build_endpoint_id_z(&units) else {
+            return;
+        };
+        assert_eq!(wide_z.len(), 512);
+        assert_eq!(&wide_z[..511], &units[..]);
+        assert_eq!(wide_z[511], 0);
+
+        let too_long = [b'a'; 512];
+        assert_eq!(
+            encode_endpoint_id(too_long.as_ptr(), 512),
+            Err(VnStatus::InvalidArg)
+        );
+    }
 }

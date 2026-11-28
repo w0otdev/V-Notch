@@ -29,7 +29,6 @@ const TOTAL_CACHED_WAVES: usize = CUE_COUNT * VARIANT_COUNT;
 const INTERACTION_VOICES: usize = 4;
 const SPOTLIGHT_VOICES: usize = 2;
 const INTERACTION_SAMPLE_RATE: u32 = 44_100;
-const SPOTLIGHT_LOWPASS_COEF: f64 = 0.26;
 const SPOTLIGHT_MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 const WHDR_DONE_FLAG: u32 = 0x0000_0001;
 const WHDR_PREPARED_FLAG: u32 = 0x0000_0002;
@@ -423,7 +422,6 @@ fn decode_media_foundation_pcm(path_utf16: &[u16]) -> Result<(Vec<i16>, u32, u32
         .map(|&b| i16::from_le_bytes(b))
         .collect();
     soften_and_normalize_pcm(&mut pcm, usize::try_from(channels).unwrap_or(1));
-    let _ = SPOTLIGHT_LOWPASS_COEF;
     Ok((pcm, channels, sample_rate))
 }
 
