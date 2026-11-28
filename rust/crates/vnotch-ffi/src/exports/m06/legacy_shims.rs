@@ -38,7 +38,8 @@ use crate::abi::{VnStatus, ffi_guard};
 use crate::exports::m06::abi_v2::SMARTCROP_SESSIONS;
 use crate::exports::m06::pods::{
     VnCoreDetection, VnCoreRect, VnPaletteResult, VnSmtcThumbnailInputs, VnSubjectBounds, core_err,
-    mut_slice_from_raw, pos_usize, slice_from_raw, validate_aligned_out, write_aligned,
+    ensure_disjoint_slices, mut_slice_from_raw, pos_usize, slice_from_raw, validate_aligned_out,
+    write_aligned,
 };
 use crate::ml::ort_dml::SmartCropSession;
 
@@ -266,9 +267,12 @@ pub extern "system" fn vn_dicolor_to_hsl(
     out_l: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
-        let (hue, sat, lum) = to_hsl([red, green, blue]);
-        // SAFETY: `write_aligned` validates null/alignment for all `f64` out pointers.
+        // SAFETY: Validates null/alignment for all three `f64` out pointers before writing any output.
         unsafe {
+            validate_aligned_out(out_h)?;
+            validate_aligned_out(out_s)?;
+            validate_aligned_out(out_l)?;
+            let (hue, sat, lum) = to_hsl([red, green, blue]);
             write_aligned(out_h, hue)?;
             write_aligned(out_s, sat)?;
             write_aligned(out_l, lum)
@@ -700,12 +704,12 @@ pub extern "system" fn vn_fast_blur_darken_pixels(
     factor: f32,
 ) -> i32 {
     ffi_guard(|| {
-        if pixels.is_null() || length < 0 {
-            return Err(VnStatus::InvalidArg);
-        }
         let len = pos_usize(length)?;
-        // SAFETY: `pixels` is non-null mutable storage of `length` bytes.
-        let px = unsafe { slice::from_raw_parts_mut(pixels, len) };
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `mut_slice_from_raw` validates non-null mutable storage of `len` bytes.
+        let px = unsafe { mut_slice_from_raw(pixels, len)? };
         darken_pixels_in_place(px, factor).map_err(core_err)
     })
 }
@@ -726,7 +730,8 @@ pub extern "system" fn vn_fast_blur_box_horizontal(
 ) -> i32 {
     ffi_guard(|| {
         let len = checked_stride_bytes(w, h, w.saturating_mul(4))?;
-        // SAFETY: Validated source and target buffers for `w * h * 4` bytes.
+        ensure_disjoint_slices(&[(source, len), (target.cast_const(), len)])?;
+        // SAFETY: Validated disjoint source and target buffers for `w * h * 4` bytes.
         unsafe {
             let src = slice_from_raw(source, len)?;
             let dst = mut_slice_from_raw(target, len)?;
@@ -751,7 +756,8 @@ pub extern "system" fn vn_fast_blur_box_vertical(
 ) -> i32 {
     ffi_guard(|| {
         let len = checked_stride_bytes(w, h, w.saturating_mul(4))?;
-        // SAFETY: Validated source and target buffers for `w * h * 4` bytes.
+        ensure_disjoint_slices(&[(source, len), (target.cast_const(), len)])?;
+        // SAFETY: Validated disjoint source and target buffers for `w * h * 4` bytes.
         unsafe {
             let src = slice_from_raw(source, len)?;
             let dst = mut_slice_from_raw(target, len)?;
@@ -778,6 +784,7 @@ pub extern "system" fn vn_fast_blur_process_bgra32(
 ) -> i32 {
     ffi_guard(|| {
         let len = checked_stride_bytes(w, h, w.saturating_mul(4))?;
+        ensure_disjoint_slices(&[(pixels.cast_const(), len), (scratch.cast_const(), len)])?;
         // SAFETY: Non-overlapping `pixels` and `scratch` verified writable for `w * h * 4` bytes.
         unsafe {
             let px = mut_slice_from_raw(pixels, len)?;
@@ -806,12 +813,12 @@ pub extern "system" fn vn_fast_blur_process_bgra32(
 )]
 pub extern "system" fn vn_subject_blur_brighten(pixels: *mut u8, buf_len: i32, factor: f32) -> i32 {
     ffi_guard(|| {
-        if pixels.is_null() || buf_len < 0 {
-            return Err(VnStatus::InvalidArg);
-        }
         let len = pos_usize(buf_len)?;
+        if len == 0 {
+            return Ok(());
+        }
         // SAFETY: Verified non-null mutable `pixels` with length `buf_len`.
-        let px = unsafe { slice::from_raw_parts_mut(pixels, len) };
+        let px = unsafe { mut_slice_from_raw(pixels, len)? };
         brighten_bgra_in_place(px, factor);
         Ok(())
     })
@@ -837,7 +844,8 @@ pub extern "system" fn vn_subject_blur_composite(
 ) -> i32 {
     ffi_guard(|| {
         let len = checked_stride_bytes(width, height, stride)?;
-        // SAFETY: Background and subject layers verified for `stride * height` bytes.
+        ensure_disjoint_slices(&[(background.cast_const(), len), (subject_layer, len)])?;
+        // SAFETY: Disjoint background and subject layers verified for `stride * height` bytes.
         unsafe {
             let bg = mut_slice_from_raw(background, len)?;
             let sub = slice_from_raw(subject_layer, len)?;
@@ -886,6 +894,11 @@ pub extern "system" fn vn_subject_blur_process_bgra32(
     ffi_guard(|| {
         let bg_len = checked_stride_bytes(w, h, stride)?;
         let tight_len = checked_stride_bytes(w, h, w.saturating_mul(4))?;
+        ensure_disjoint_slices(&[
+            (background.cast_const(), bg_len),
+            (subject_layer.cast_const(), tight_len),
+            (scratch.cast_const(), tight_len),
+        ])?;
         // SAFETY: Distinct mutable buffers validated for exact byte requirements.
         unsafe {
             let bg = mut_slice_from_raw(background, bg_len)?;

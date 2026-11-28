@@ -26,8 +26,8 @@ use crate::abi::{VnStatus, ffi_guard};
 use crate::exports::m06::pods::{
     VnArtworkDetectRequest, VnBlurRequest, VnColorRequest, VnColorResult, VnSmartCropAnalyzeReq,
     VnSmartCropEngineConfig, VnSmartCropInferReq, VnSmartCropRequest, VnSmartCropSessionCreateReq,
-    VnThumbnailEvalRequest, core_err, mut_slice_from_raw, pos_usize, read_aligned, slice_from_raw,
-    utf8_path_from_raw, validate_aligned_out, write_aligned,
+    VnThumbnailEvalRequest, core_err, ensure_disjoint_slices, mut_slice_from_raw, pos_usize,
+    read_aligned, slice_from_raw, utf8_path_from_raw, validate_aligned_out, write_aligned,
 };
 use crate::handles::ImmortalRegistry;
 use crate::ml::ort_dml::{SmartCropEngine, SmartCropEngineConfig, SmartCropSession};
@@ -328,6 +328,9 @@ pub extern "system" fn vn_dicolor_extract_palette_v2(
         unsafe {
             validate_aligned_out(out_res)?;
             let r = read_aligned(req)?;
+            if r.byte_len < 0 {
+                return Err(VnStatus::InvalidArg);
+            }
             let res =
                 if r.pixels.is_null() || r.width <= 0 || r.height <= 0 || r.stride < r.width * 4 {
                     extract_palette_fast(&[], r.width, r.height, r.stride)
@@ -508,12 +511,17 @@ fn dispatch_blur_mode(r: &VnBlurRequest) -> Result<(), VnCoreError> {
 
 unsafe fn dispatch_fast_blur(r: &VnBlurRequest) -> Result<(), VnCoreError> {
     let needed = checked_image_bytes(r.width, r.height, r.width.saturating_mul(4))?;
-    // SAFETY: Non-null mutable buffers of at least `needed` bytes verified.
+    ensure_disjoint_slices(&[
+        (r.background.cast_const(), needed),
+        (r.scratch.cast_const(), needed),
+    ])
+    .map_err(|_| VnCoreError::InvalidArg("overlapping background and scratch buffers"))?;
+    // SAFETY: Non-null, disjoint mutable buffers of at least `needed` bytes verified.
     let px = unsafe {
         mut_slice_from_raw(r.background, needed)
             .map_err(|_| VnCoreError::InvalidArg("invalid background ptr"))?
     };
-    // SAFETY: `scratch` has at least `needed` writable bytes.
+    // SAFETY: `scratch` has at least `needed` writable bytes and is disjoint from `px`.
     let scr = unsafe {
         mut_slice_from_raw(r.scratch, needed)
             .map_err(|_| VnCoreError::InvalidArg("invalid scratch ptr"))?
@@ -547,52 +555,62 @@ unsafe fn dispatch_tint_pass(r: &VnBlurRequest) -> Result<(), VnCoreError> {
     }
 }
 
+fn subject_blur_params(r: &VnBlurRequest) -> SubjectBlurParams {
+    SubjectBlurParams {
+        width: r.width,
+        height: r.height,
+        stride: r.stride,
+        center_x: r.center_x,
+        center_y: r.center_y,
+        sub_width: r.sub_width,
+        sub_height: r.sub_height,
+        bg_radius: r.bg_radius,
+        sub_radius: r.sub_radius,
+        bg_darken: r.bg_darken,
+        sub_brighten: r.sub_brighten,
+    }
+}
+
 unsafe fn dispatch_subject_blur(r: &VnBlurRequest) -> Result<(), VnCoreError> {
     let bg_len = checked_image_bytes(r.width, r.height, r.stride)?;
     let tight_len = checked_image_bytes(r.width, r.height, r.width.saturating_mul(4))?;
+    ensure_disjoint_slices(&[
+        (r.background.cast_const(), bg_len),
+        (r.subject_layer.cast_const(), tight_len),
+        (r.scratch.cast_const(), tight_len),
+    ])
+    .map_err(|_| VnCoreError::InvalidArg("overlapping subject blur buffers"))?;
     // SAFETY: Caller supplies non-overlapping mutable BGRA buffers of required byte lengths.
     let bg = unsafe {
         mut_slice_from_raw(r.background, bg_len)
             .map_err(|_| VnCoreError::InvalidArg("invalid background"))?
     };
-    // SAFETY: Subject layer matches tightly packed `w * 4 * h`.
+    // SAFETY: Subject layer matches tightly packed `w * 4 * h` and is disjoint from `bg`/`scr`.
     let sub = unsafe {
         mut_slice_from_raw(r.subject_layer, tight_len)
             .map_err(|_| VnCoreError::InvalidArg("invalid subject_layer"))?
     };
-    // SAFETY: Scratch matches tightly packed `w * 4 * h`.
+    // SAFETY: Scratch matches tightly packed `w * 4 * h` and is disjoint from `bg`/`sub`.
     let scr = unsafe {
         mut_slice_from_raw(r.scratch, tight_len)
             .map_err(|_| VnCoreError::InvalidArg("invalid scratch"))?
     };
-    subject_blur_bgra32(
-        bg,
-        sub,
-        scr,
-        SubjectBlurParams {
-            width: r.width,
-            height: r.height,
-            stride: r.stride,
-            center_x: r.center_x,
-            center_y: r.center_y,
-            sub_width: r.sub_width,
-            sub_height: r.sub_height,
-            bg_radius: r.bg_radius,
-            sub_radius: r.sub_radius,
-            bg_darken: r.bg_darken,
-            sub_brighten: r.sub_brighten,
-        },
-    )
+    subject_blur_bgra32(bg, sub, scr, subject_blur_params(r))
 }
 
 unsafe fn dispatch_box_pass(r: &VnBlurRequest) -> Result<(), VnCoreError> {
     let needed = checked_image_bytes(r.width, r.height, r.width.saturating_mul(4))?;
-    // SAFETY: Source and target buffers verified writable/readable for `needed` bytes.
+    ensure_disjoint_slices(&[
+        (r.background.cast_const(), needed),
+        (r.scratch.cast_const(), needed),
+    ])
+    .map_err(|_| VnCoreError::InvalidArg("overlapping source and target buffers"))?;
+    // SAFETY: Source and target buffers verified disjoint and readable/writable for `needed` bytes.
     let src = unsafe {
         slice_from_raw(r.background.cast_const(), needed)
             .map_err(|_| VnCoreError::InvalidArg("invalid source"))?
     };
-    // SAFETY: Target scratch verified writable for `needed` bytes.
+    // SAFETY: Target scratch verified disjoint and writable for `needed` bytes.
     let dst = unsafe {
         mut_slice_from_raw(r.scratch, needed)
             .map_err(|_| VnCoreError::InvalidArg("invalid target"))?
@@ -606,12 +624,17 @@ unsafe fn dispatch_box_pass(r: &VnBlurRequest) -> Result<(), VnCoreError> {
 
 unsafe fn dispatch_composite(r: &VnBlurRequest) -> Result<(), VnCoreError> {
     let bg_len = checked_image_bytes(r.width, r.height, r.stride)?;
-    // SAFETY: Background buffer validated for `stride * height` bytes.
+    ensure_disjoint_slices(&[
+        (r.background.cast_const(), bg_len),
+        (r.subject_layer.cast_const(), bg_len),
+    ])
+    .map_err(|_| VnCoreError::InvalidArg("overlapping background and subject buffers"))?;
+    // SAFETY: Background buffer validated disjoint for `stride * height` bytes.
     let bg = unsafe {
         mut_slice_from_raw(r.background, bg_len)
             .map_err(|_| VnCoreError::InvalidArg("invalid background"))?
     };
-    // SAFETY: Subject buffer validated for `stride * height` bytes.
+    // SAFETY: Subject buffer validated disjoint for `stride * height` bytes.
     let sub = unsafe {
         slice_from_raw(r.subject_layer.cast_const(), bg_len)
             .map_err(|_| VnCoreError::InvalidArg("invalid subject_layer"))?

@@ -521,17 +521,25 @@ impl SmartCropEngine {
         if params.mode != 0 {
             return Err(VnCoreError::InvalidArg("invalid SmartCrop mode"));
         }
-        let cache_key = (
+        if !is_croppable_geometry(params) {
+            return Ok(None);
+        }
+        let eff_params = CropRequestParams {
+            use_object_detection: params.use_object_detection && params.target_square_size > 96,
+            ..params
+        };
+        let key = (
             fingerprint,
-            params.target_square_size,
-            params.use_object_detection,
+            eff_params.target_square_size,
+            eff_params.use_object_detection,
         );
-        if let Some(cached) = g.cache.get_cached_crop(cache_key) {
+        if let Some(cached) = g.cache.get_cached_crop(key) {
             return Ok(Some(cached));
         }
-        let rect = self.compute_uncached_crop(&mut g, (pixels, params), (fingerprint, parent))?;
+        let rect =
+            self.compute_uncached_crop(&mut g, (pixels, eff_params), (fingerprint, parent))?;
         if fingerprint != 0 {
-            g.cache.insert_crop(cache_key, rect);
+            g.cache.insert_crop(key, rect);
         }
         Ok(Some(rect))
     }
@@ -545,29 +553,19 @@ impl SmartCropEngine {
         let (pixels, params) = input;
         let (fingerprint, parent) = cache_ctx;
         let dims = [params.width, params.height, params.stride];
-        if params.width < 64 || params.height < 64 {
-            let crop_size = params
-                .target_square_size
-                .min(params.width.min(params.height));
-            return Ok(CoreRect {
-                x: ((params.width - crop_size) / 2).max(0),
-                y: ((params.height - crop_size) / 2).max(0),
-                width: crop_size.max(0),
-                height: crop_size.max(0),
-            });
-        }
         if !params.use_object_detection {
             return g
                 .cache
                 .saliency_fallback_crop(pixels, dims, (64.0, params.target_square_size));
         }
-        if let Some(cached_det) = g
-            .cache
-            .get_or_translate_cached_detections(fingerprint, parent)
-        {
-            return g
-                .cache
-                .hybrid_crop_from_detections(&cached_det, pixels, params);
+        let cached_det = (fingerprint != 0)
+            .then(|| {
+                g.cache
+                    .get_or_translate_cached_detections(fingerprint, parent)
+            })
+            .flatten();
+        if let Some(dets) = cached_det {
+            return g.cache.hybrid_crop_from_detections(&dets, pixels, params);
         }
         if let Some(detections) = self.try_infer_cached(g, (pixels, dims), fingerprint) {
             return g
@@ -596,11 +594,23 @@ impl SmartCropEngine {
             }
         }
         let sess = g.session.as_ref().map(Arc::clone)?;
-        let (count, _) = sess.infer(pixels, dims, &mut g.scratch_detections).ok()?;
+        let Ok((count, _)) = sess.infer(pixels, dims, &mut g.scratch_detections) else {
+            g.session = None;
+            return None;
+        };
         let dets = g.scratch_detections[..count].to_vec();
-        g.cache.insert_inference(fingerprint, dets.clone());
+        if fingerprint != 0 {
+            g.cache.insert_inference(fingerprint, dets.clone());
+        }
         Some(dets)
     }
+}
+
+const fn is_croppable_geometry(params: CropRequestParams) -> bool {
+    params.target_square_size > 0
+        && params.width >= 64
+        && params.height >= 64
+        && (params.width - params.height).abs() >= 10
 }
 
 fn spawn_idle_evictor(
@@ -680,6 +690,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn session_create_rejects_missing_and_corrupt_models() {
         let missing = Path::new(r"Z:\__vnotch_missing__\yolox_nano.onnx");
         assert!(matches!(
@@ -698,9 +709,8 @@ mod tests {
         let _ = std::fs::remove_file(&corrupt);
     }
 
-    #[test]
-    fn engine_analyze_and_crop_work_without_model() {
-        let engine = SmartCropEngine::new(
+    fn test_engine() -> SmartCropEngine {
+        SmartCropEngine::new(
             1,
             SmartCropEngineConfig {
                 model_path: PathBuf::from(r"Z:\__vnotch_missing__\yolox_nano.onnx"),
@@ -709,20 +719,51 @@ mod tests {
                 max_cache_entries: 24,
                 prefer_dml: false,
             },
-        );
-        let px = vec![128u8; 128 * 128 * 4];
+        )
+    }
+
+    #[test]
+    fn engine_analyze_and_crop_work_without_model() {
+        let engine = test_engine();
+        let sq_px = vec![128u8; 128 * 128 * 4];
         let bounds = engine
-            .analyze_bgra32(&px, [128, 128, 128 * 4], (42, None))
+            .analyze_bgra32(&sq_px, [128, 128, 128 * 4], (42, None))
             .unwrap();
         assert!(bounds.is_none());
+
+        let rect_px = vec![128u8; 160 * 120 * 4];
         let rect = engine
             .crop_bgra32(
-                &px,
+                &rect_px,
                 CropRequestParams {
-                    width: 128,
-                    height: 128,
-                    stride: 128 * 4,
-                    target_square_size: 96,
+                    width: 160,
+                    height: 120,
+                    stride: 160 * 4,
+                    target_square_size: 100,
+                    use_object_detection: false,
+                    mode: 0,
+                },
+                (42, None),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!((rect.width, rect.height), (100, 100));
+        engine.unload(true);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn engine_object_detection_falls_back_when_model_missing() {
+        let engine = test_engine();
+        let rect_px = vec![128u8; 160 * 120 * 4];
+        let rect = engine
+            .crop_bgra32(
+                &rect_px,
+                CropRequestParams {
+                    width: 160,
+                    height: 120,
+                    stride: 160 * 4,
+                    target_square_size: 100,
                     use_object_detection: true,
                     mode: 0,
                 },
@@ -730,7 +771,34 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!((rect.width, rect.height), (96, 96));
+        assert_eq!((rect.width, rect.height), (100, 100));
         engine.unload(true);
+    }
+
+    #[test]
+    fn engine_crop_returns_none_for_small_near_square_or_non_positive_target() {
+        let engine = test_engine();
+        let cases = [
+            (vec![128u8; 48 * 64 * 4], [48, 64, 48 * 4], 48),
+            (vec![128u8; 160 * 120 * 4], [160, 120, 160 * 4], 0),
+            (vec![128u8; 160 * 120 * 4], [160, 120, 160 * 4], -4),
+            (vec![128u8; 128 * 128 * 4], [128, 128, 128 * 4], 96),
+        ];
+        for (px, [width, height, stride], target_square_size) in cases {
+            let params = CropRequestParams {
+                width,
+                height,
+                stride,
+                target_square_size,
+                use_object_detection: true,
+                mode: 0,
+            };
+            assert!(
+                engine
+                    .crop_bgra32(&px, params, (7, None))
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }

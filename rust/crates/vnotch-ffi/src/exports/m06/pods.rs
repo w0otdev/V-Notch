@@ -553,6 +553,29 @@ pub(crate) fn pos_usize(v: i32) -> Result<usize, VnStatus> {
     usize::try_from(v).map_err(|_| VnStatus::InvalidArg)
 }
 
+pub(crate) fn buffers_overlap(a: (*const u8, usize), b: (*const u8, usize)) -> bool {
+    if a.1 == 0 || b.1 == 0 {
+        return false;
+    }
+    let a_start = a.0.addr();
+    let b_start = b.0.addr();
+    let (Some(a_end), Some(b_end)) = (a_start.checked_add(a.1), b_start.checked_add(b.1)) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
+}
+
+pub(crate) fn ensure_disjoint_slices(bufs: &[(*const u8, usize)]) -> Result<(), VnStatus> {
+    for (i, &lhs) in bufs.iter().enumerate() {
+        for &rhs in &bufs[i + 1..] {
+            if buffers_overlap(lhs, rhs) {
+                return Err(VnStatus::InvalidArg);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) unsafe fn read_aligned<T: Copy>(p: *const T) -> Result<T, VnStatus> {
     if p.is_null() || !p.is_aligned() {
         return Err(VnStatus::InvalidArg);
