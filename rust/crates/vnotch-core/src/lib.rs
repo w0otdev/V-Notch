@@ -14,6 +14,7 @@ pub mod platform;
 pub mod seam;
 pub mod security;
 pub mod settings;
+pub mod spotlight;
 pub mod updater;
 
 pub use error::{TranslationError, VnCoreError};

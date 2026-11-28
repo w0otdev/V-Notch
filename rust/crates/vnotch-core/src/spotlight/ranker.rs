@@ -1,0 +1,879 @@
+//! Spotlight item ranking, contiguous-arena `AppSearchIndex`, and top-K batch merging.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+use crate::settings::search::{get_normalized_score, normalize};
+
+use super::catalog::SpotlightResultKind;
+use super::presentation::{PresentationFlags, resolve_presentation};
+use super::visibility::{
+    equals_icase, get_extension, get_file_name, is_path_fully_qualified,
+};
+
+/// Maximum normalized query length in UTF-16/char units (`SpotlightSearchService.cpp`).
+pub const MAX_SEARCH_QUERY_LEN: usize = 256;
+/// Maximum results returned by Spotlight search (`SpotlightSearchService.cpp`).
+pub const MAX_SEARCH_RESULTS: usize = 50;
+
+const POPULAR_EXECUTABLES: &[&str] = &[
+    "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+    "wt", "wt.exe", "bash", "bash.exe", "wsl", "wsl.exe",
+    "calc", "calc.exe", "notepad", "notepad.exe",
+    "explorer", "explorer.exe", "taskmgr", "taskmgr.exe",
+    "regedit", "regedit.exe", "control", "control.exe",
+    "mstsc", "mstsc.exe", "mspaint", "mspaint.exe", "paint", "paint.exe",
+    "snippingtool", "snippingtool.exe", "cleanmgr", "cleanmgr.exe",
+    "dxdiag", "dxdiag.exe", "msconfig", "msconfig.exe",
+    "resmon", "resmon.exe", "perfmon", "perfmon.exe",
+    "cmdkey", "cmdkey.exe", "ping", "ping.exe", "ipconfig", "ipconfig.exe",
+    "systeminfo", "systeminfo.exe", "taskkill", "taskkill.exe",
+    "services", "services.msc", "ncpa", "ncpa.cpl",
+    "sysdm", "sysdm.cpl", "appwiz", "appwiz.cpl",
+    "devmgmt", "devmgmt.msc", "diskmgmt", "diskmgmt.msc",
+    "compmgmt", "compmgmt.msc", "eventvwr", "eventvwr.msc",
+    "main.cpl", "powercfg.cpl", "firewall.cpl",
+    "chrome", "chrome.exe", "msedge", "msedge.exe",
+    "firefox", "firefox.exe", "brave", "brave.exe", "opera", "opera.exe",
+    "code", "code.exe", "devenv", "devenv.exe",
+    "rider", "rider64", "rider64.exe", "datagrip", "datagrip64", "datagrip64.exe",
+    "pycharm", "pycharm64", "pycharm64.exe", "idea", "idea64", "idea64.exe",
+    "discord", "discord.exe", "spotify", "spotify.exe",
+    "vlc", "vlc.exe", "steam", "steam.exe",
+    "everything", "everything.exe", "putty", "putty.exe",
+    "winscp", "winscp.exe", "7z", "7z.exe", "7zfm", "7zfm.exe",
+    "python", "python.exe", "node", "node.exe", "git", "git.exe",
+    "docker", "docker.exe", "word", "winword", "winword.exe",
+    "excel", "excel.exe", "powerpnt", "powerpnt.exe",
+];
+
+const EXECUTABLE_EXTENSIONS: &[&str] = &[
+    ".exe",
+    ".cmd",
+    ".bat",
+    ".msc",
+    ".cpl",
+    ".com",
+    ".ps1",
+    ".appref-ms",
+    ".lnk",
+];
+
+const ASSET_JUNK_EXTENSIONS: &[&str] = &[
+    ".dds", ".bmp", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".tga", ".tif",
+    ".tiff", ".psd", ".ai", ".dll", ".sys", ".drv", ".ocx", ".ax", ".so", ".dylib", ".lib", ".a",
+    ".o", ".obj", ".exp", ".ilk", ".pdb", ".dat", ".tmp", ".temp", ".log", ".cache", ".bak",
+    ".chk", ".dmp", ".swp", ".meta", ".asset", ".mat", ".prefab", ".unity", ".nfo", ".manifest",
+];
+
+/// Canonical Spotlight search item carried between core, providers, and `postcard` snapshots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpotlightSearchItem {
+    /// Stable deduplication/history ID (e.g., `app:...`, `file:...`, `calc:...`).
+    pub id: String,
+    /// Item classification.
+    pub kind: SpotlightResultKind,
+    /// Raw title.
+    pub title: String,
+    /// Raw subtitle.
+    pub subtitle: String,
+    /// Launchable target path, URI, or copyable calculation value.
+    pub target: String,
+    /// Optional icon source path.
+    pub icon_path: Option<String>,
+    /// Computed relevance score.
+    pub score: f64,
+    /// Whether this item was surfaced via recent usage history.
+    pub is_recent: bool,
+    /// Whether this item is pinned by user preferences.
+    pub is_pinned: bool,
+}
+
+impl SpotlightSearchItem {
+    /// Creates a new item with empty subtitle, score `0.0`, and `is_recent = false, is_pinned = false`.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        kind: SpotlightResultKind,
+        title: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            title: title.into(),
+            subtitle: String::new(),
+            target: target.into(),
+            icon_path: None,
+            score: 0.0,
+            is_recent: false,
+            is_pinned: false,
+        }
+    }
+
+    /// Attaches a subtitle string using builder style.
+    #[must_use]
+    pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = subtitle.into();
+        self
+    }
+}
+
+/// Inputs required to score one Spotlight item against a query.
+#[derive(Debug, Clone, Copy)]
+pub struct RankerInput<'a> {
+    /// Display title (usually extension-stripped for files/apps).
+    pub display_title: &'a str,
+    /// Raw unmodified title.
+    pub raw_title: &'a str,
+    /// Raw subtitle (may be a `spotlight.*` localization key).
+    pub subtitle: &'a str,
+    /// Resolved display subtitle used when `subtitle` starts with `"spotlight."`.
+    pub display_subtitle: &'a str,
+    /// Item target path or URI.
+    pub target: &'a str,
+    /// Item kind.
+    pub kind: SpotlightResultKind,
+}
+
+/// Prepared normalized keys for one Spotlight item.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PreparedRankKeys {
+    /// Normalized display title.
+    pub title: String,
+    /// Normalized subtitle.
+    pub subtitle: String,
+    /// Normalized extensionless stem when distinct from `display_title`.
+    pub stem: String,
+    /// Normalized filename when `target` is a fully-qualified path for apps/files.
+    pub filename: String,
+}
+
+/// Returns `true` when `ext` is an executable Spotlight extension.
+#[must_use]
+pub fn is_executable_extension(ext: &str) -> bool {
+    in_set_icase(ext, EXECUTABLE_EXTENSIONS)
+}
+
+/// Returns `true` when `input` trims to a non-empty query and positive clamped limit (`<= 50`).
+#[must_use]
+pub fn try_normalize_search_input(query: &str, limit: i32) -> Option<(&str, usize)> {
+    let trimmed = query.trim();
+    let clamped_limit = usize::try_from(limit.clamp(0, 50)).unwrap_or(0);
+    if trimmed.is_empty() || clamped_limit == 0 {
+        return None;
+    }
+    let clamped_query = clamp_chars(trimmed, MAX_SEARCH_QUERY_LEN);
+    if clamped_query.is_empty() {
+        return None;
+    }
+    Some((clamped_query, clamped_limit))
+}
+
+fn clamp_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Composite sort key `(score, title, id)` for Spotlight ranking tie-breaks.
+#[derive(Debug, Clone, Copy)]
+pub struct SearchSortKey<'a> {
+    /// Relevance score (higher ranks first).
+    pub score: f64,
+    /// Item title.
+    pub title: &'a str,
+    /// Unique item identifier.
+    pub id: &'a str,
+}
+
+/// Compares two Spotlight items by `(score DESC, title ASC, id ASC)` with NaN handling.
+#[must_use]
+pub fn compare_search_keys(lhs: SearchSortKey<'_>, rhs: SearchSortKey<'_>) -> Ordering {
+    compare_search_keys_with(lhs, rhs, cmp_icase_fallback)
+}
+
+/// Compares two Spotlight items using a caller-supplied locale-aware title comparator.
+#[must_use]
+pub fn compare_search_keys_with<F>(
+    lhs: SearchSortKey<'_>,
+    rhs: SearchSortKey<'_>,
+    title_cmp: F,
+) -> Ordering
+where
+    F: FnOnce(&str, &str) -> Ordering,
+{
+    match (lhs.score.is_nan(), rhs.score.is_nan()) {
+        (true, true) => {}
+        (false, true) => return Ordering::Less,
+        (true, false) => return Ordering::Greater,
+        (false, false) => {
+            if rhs.score > lhs.score {
+                return Ordering::Greater;
+            }
+            if rhs.score < lhs.score {
+                return Ordering::Less;
+            }
+        }
+    }
+    if lhs.title.is_empty() || rhs.title.is_empty() {
+        if lhs.title.len() != rhs.title.len() {
+            return if lhs.title.is_empty() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+    } else {
+        let ord = title_cmp(lhs.title, rhs.title);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    lhs.id.cmp(rhs.id)
+}
+
+fn cmp_icase_fallback(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    let la = a.to_lowercase();
+    let lb = b.to_lowercase();
+    la.cmp(&lb)
+}
+
+/// Prepares normalized ranker keys matching `SpotlightRanker.cpp::prepare_keys`.
+#[must_use]
+pub fn prepare_rank_keys(
+    display_title: &str,
+    subtitle: &str,
+    target: &str,
+    kind: SpotlightResultKind,
+) -> PreparedRankKeys {
+    let title = normalize(display_title, None);
+    let norm_sub = normalize(subtitle, None);
+    let stem_raw = get_title_without_any_extension(display_title);
+    let stem = if stem_raw == display_title {
+        String::new()
+    } else {
+        normalize(stem_raw, None)
+    };
+    let filename = if matches!(
+        kind,
+        SpotlightResultKind::Application | SpotlightResultKind::File
+    ) && is_path_fully_qualified(target)
+    {
+        normalize(get_file_name(target), None)
+    } else {
+        String::new()
+    };
+    PreparedRankKeys {
+        title,
+        subtitle: norm_sub,
+        stem,
+        filename,
+    }
+}
+
+/// Scores normalized keys against normalized `query`.
+#[must_use]
+pub fn score_prepared_keys(keys: &PreparedRankKeys, norm_query: &str) -> f64 {
+    score_prepared_slices(
+        (keys.title.as_str(), keys.subtitle.as_str()),
+        (keys.stem.as_str(), keys.filename.as_str()),
+        norm_query,
+    )
+}
+
+fn score_prepared_slices(
+    primary: (&str, &str),
+    secondary: (&str, &str),
+    norm_query: &str,
+) -> f64 {
+    let (title, subtitle) = primary;
+    let (stem, filename) = secondary;
+    let mut score = calculate_lexical_score(title, subtitle, norm_query);
+    if !filename.is_empty() {
+        score = score.max(calculate_lexical_score(filename, "", norm_query));
+    }
+    if !stem.is_empty() && stem != title {
+        score = score.max(calculate_lexical_score(stem, "", norm_query));
+    }
+    score
+}
+
+/// Computes the Spotlight ranker score for an item and raw query (`SpotlightRanker.cpp`).
+#[must_use]
+pub fn score_search_item(input: RankerInput<'_>, query: &str) -> f64 {
+    let norm_q = normalize(query, None);
+    if norm_q.is_empty() {
+        return 0.0;
+    }
+    let sub = if input.subtitle.starts_with("spotlight.") {
+        input.display_subtitle
+    } else {
+        input.subtitle
+    };
+    let keys = prepare_rank_keys(input.display_title, sub, input.target, input.kind);
+    let mut score = score_prepared_keys(&keys, &norm_q);
+    if score <= 0.0 {
+        return 0.0;
+    }
+    if is_executable_or_app(input.kind, input.raw_title, input.target) {
+        score += f64::from(executable_bonus(input.raw_title, input.target));
+    } else if input.kind == SpotlightResultKind::Folder {
+        score += 50.0;
+    } else if is_asset_junk(input.raw_title, input.target) {
+        score = (score - 300.0).max(10.0);
+    }
+    score
+}
+
+/// Scores a [`SpotlightSearchItem`] using resolved presentation title/subtitle.
+#[must_use]
+pub fn score_item_with_presentation(item: &SpotlightSearchItem, query: &str) -> f64 {
+    let pres = resolve_presentation(
+        super::presentation::PresentationInput {
+            kind: item.kind,
+            title: &item.title,
+            subtitle: &item.subtitle,
+            target: &item.target,
+        },
+        PresentationFlags::default(),
+    );
+    score_search_item(
+        RankerInput {
+            display_title: &pres.display_title,
+            raw_title: &item.title,
+            subtitle: &item.subtitle,
+            display_subtitle: &pres.display_subtitle,
+            target: &item.target,
+            kind: item.kind,
+        },
+        query,
+    )
+}
+
+/// Computes executable popularity bonus (`400` popular, `300` standard).
+#[must_use]
+pub fn executable_bonus(raw_title: &str, target: &str) -> i32 {
+    if is_popular_executable(raw_title, target) {
+        400
+    } else {
+        300
+    }
+}
+
+fn calculate_lexical_score(title: &str, subtitle: &str, norm_query: &str) -> f64 {
+    if title.is_empty() {
+        return 0.0;
+    }
+    if title == norm_query {
+        return 1000.0;
+    }
+    if title.starts_with(norm_query) {
+        let diff = utf16_len(title).saturating_sub(utf16_len(norm_query));
+        let penalty = i32::try_from(diff.min(100)).unwrap_or(100);
+        return 900.0 - f64::from(penalty);
+    }
+    let word_score = match_word_boundaries(title, norm_query);
+    if word_score > 0.0 {
+        return word_score;
+    }
+    if title.contains(norm_query) {
+        return 700.0;
+    }
+    if get_normalized_score(title, norm_query, true) > 0 {
+        return 500.0;
+    }
+    if !subtitle.is_empty() && subtitle.contains(norm_query) {
+        return 350.0;
+    }
+    if !subtitle.is_empty() && get_normalized_score(subtitle, norm_query, true) > 0 {
+        return 250.0;
+    }
+    0.0
+}
+
+fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
+fn match_word_boundaries(title: &str, query: &str) -> f64 {
+    let mut prefix_match = false;
+    for word in title.split(' ').filter(|w| !w.is_empty()) {
+        if word == query {
+            return 850.0;
+        }
+        if !prefix_match && word.starts_with(query) {
+            prefix_match = true;
+        }
+    }
+    if prefix_match { 800.0 } else { 0.0 }
+}
+
+fn is_executable_or_app(kind: SpotlightResultKind, raw_title: &str, target: &str) -> bool {
+    if kind == SpotlightResultKind::Application {
+        return true;
+    }
+    let mut ext = get_extension(raw_title);
+    if ext.is_empty() && !target.is_empty() {
+        ext = get_extension(target);
+    }
+    in_set_icase(ext, EXECUTABLE_EXTENSIONS)
+}
+
+fn is_asset_junk(raw_title: &str, target: &str) -> bool {
+    let mut ext = get_extension(raw_title);
+    if ext.is_empty() && !target.is_empty() {
+        ext = get_extension(target);
+    }
+    in_set_icase(ext, ASSET_JUNK_EXTENSIONS)
+}
+
+fn is_popular_executable(raw_title: &str, target: &str) -> bool {
+    if in_set_icase(raw_title, POPULAR_EXECUTABLES)
+        || in_set_icase(get_title_without_any_extension(raw_title), POPULAR_EXECUTABLES)
+    {
+        return true;
+    }
+    if !target.is_empty() {
+        let name = get_file_name(target);
+        return in_set_icase(name, POPULAR_EXECUTABLES)
+            || in_set_icase(get_title_without_any_extension(name), POPULAR_EXECUTABLES);
+    }
+    false
+}
+
+fn in_set_icase(value: &str, set: &[&str]) -> bool {
+    !value.is_empty() && set.iter().any(|&item| equals_icase(value, item))
+}
+
+fn get_title_without_any_extension(title: &str) -> &str {
+    if title.trim().is_empty() {
+        return "";
+    }
+    match title.rfind('.') {
+        Some(idx) if idx > 0 => &title[..idx],
+        _ => title,
+    }
+}
+
+/// Byte-slice descriptor for one indexed application inside [`AppSearchIndex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppIndexRow {
+    raw_start: usize,
+    raw_len: usize,
+    title_len: usize,
+    subtitle_len: usize,
+    stem_len: usize,
+    filename_len: usize,
+    bonus: i32,
+}
+
+impl AppIndexRow {
+    fn raw_title<'a>(&self, arena: &'a str) -> &'a str {
+        &arena[self.raw_start..self.raw_start + self.raw_len]
+    }
+
+    fn fields<'a>(&self, arena: &'a str) -> (&'a str, &'a str, &'a str, &'a str) {
+        let title_start = self.raw_start + self.raw_len;
+        let sub_start = title_start + self.title_len;
+        let stem_start = sub_start + self.subtitle_len;
+        let file_start = stem_start + self.stem_len;
+        (
+            &arena[title_start..sub_start],
+            &arena[sub_start..stem_start],
+            &arena[stem_start..file_start],
+            &arena[file_start..file_start + self.filename_len],
+        )
+    }
+}
+
+/// Ranked application match returned by [`AppSearchIndex::search`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppRankMatch {
+    /// Composite score (`lexical + popularity bonus`).
+    pub score: f64,
+    /// Original index in the catalog passed to [`AppSearchIndex::new`].
+    pub index: usize,
+}
+
+struct HeapMatch<'a, F> {
+    score: f64,
+    raw_title: &'a str,
+    index: usize,
+    cmp: &'a F,
+}
+
+impl<F> PartialEq for HeapMatch<'_, F> {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && self.score.to_bits() == other.score.to_bits()
+    }
+}
+
+impl<F> Eq for HeapMatch<'_, F> {}
+
+impl<F: Fn(&str, &str) -> Ordering> PartialOrd for HeapMatch<'_, F> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<F: Fn(&str, &str) -> Ordering> Ord for HeapMatch<'_, F> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // `BinaryHeap` is a max-heap; putting the *worst* retained item at the top
+        // gives O(N log K) top-K eviction when `better` puts best items first.
+        let ord = compare_search_keys_with(
+            SearchSortKey {
+                score: self.score,
+                title: self.raw_title,
+                id: "",
+            },
+            SearchSortKey {
+                score: other.score,
+                title: other.raw_title,
+                id: "",
+            },
+            |a, b| (self.cmp)(a, b),
+        );
+        if ord == Ordering::Equal {
+            self.index.cmp(&other.index)
+        } else {
+            ord
+        }
+    }
+}
+
+/// Contiguous UTF-8 arena and top-K min-heap index for installed applications.
+#[derive(Debug, Clone)]
+pub struct AppSearchIndex {
+    items: Vec<SpotlightSearchItem>,
+    rows: Vec<AppIndexRow>,
+    arena: String,
+}
+
+impl AppSearchIndex {
+    /// Builds a contiguous UTF-8 arena from `apps` with zero per-query re-normalization of candidates.
+    #[must_use]
+    pub fn new(apps: Vec<SpotlightSearchItem>) -> Self {
+        let mut rows = Vec::with_capacity(apps.len());
+        let mut arena = String::with_capacity(apps.len().saturating_mul(64));
+        for item in &apps {
+            let pres = resolve_presentation(
+                super::presentation::PresentationInput {
+                    kind: item.kind,
+                    title: &item.title,
+                    subtitle: &item.subtitle,
+                    target: &item.target,
+                },
+                PresentationFlags::default(),
+            );
+            let sub = if item.subtitle.starts_with("spotlight.") {
+                pres.display_subtitle.as_str()
+            } else {
+                item.subtitle.as_str()
+            };
+            let keys = prepare_rank_keys(&pres.display_title, sub, &item.target, item.kind);
+            let raw_start = arena.len();
+            arena.push_str(&item.title);
+            arena.push_str(&keys.title);
+            arena.push_str(&keys.subtitle);
+            arena.push_str(&keys.stem);
+            arena.push_str(&keys.filename);
+            rows.push(AppIndexRow {
+                raw_start,
+                raw_len: item.title.len(),
+                title_len: keys.title.len(),
+                subtitle_len: keys.subtitle.len(),
+                stem_len: keys.stem.len(),
+                filename_len: keys.filename.len(),
+                bonus: executable_bonus(&item.title, &item.target),
+            });
+        }
+        Self { items: apps, rows, arena }
+    }
+
+    /// Returns the indexed application catalog slice.
+    #[must_use]
+    pub fn items(&self) -> &[SpotlightSearchItem] {
+        &self.items
+    }
+
+    /// Ranks indexed apps against `query` returning up to `limit` items sorted best-first.
+    #[must_use]
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SpotlightSearchItem> {
+        self.search_with_cmp(query, limit, cmp_icase_fallback)
+    }
+
+    /// Ranks indexed apps using a custom title tie-break comparator (e.g., Win32 `CompareStringEx`).
+    #[must_use]
+    pub fn search_with_cmp<F>(&self, query: &str, limit: usize, cmp: F) -> Vec<SpotlightSearchItem>
+    where
+        F: Fn(&str, &str) -> Ordering,
+    {
+        let matches = self.rank_matches_with_cmp(query, limit, cmp);
+        matches
+            .into_iter()
+            .filter_map(|m| {
+                let mut item = self.items.get(m.index)?.clone();
+                item.score = m.score;
+                Some(item)
+            })
+            .collect()
+    }
+
+    /// Returns raw `(score, index)` top-K matches without cloning items.
+    #[must_use]
+    pub fn rank_matches_with_cmp<F>(
+        &self,
+        query: &str,
+        limit: usize,
+        cmp: F,
+    ) -> Vec<AppRankMatch>
+    where
+        F: Fn(&str, &str) -> Ordering,
+    {
+        let cap = limit.min(self.rows.len());
+        let norm_q = normalize(query, None);
+        if cap == 0 || norm_q.is_empty() {
+            return Vec::new();
+        }
+        let mut heap: BinaryHeap<HeapMatch<'_, F>> = BinaryHeap::with_capacity(cap + 1);
+        for (idx, row) in self.rows.iter().enumerate() {
+            let (title, subtitle, stem, filename) = row.fields(&self.arena);
+            let lexical = score_prepared_slices((title, subtitle), (stem, filename), &norm_q);
+            if lexical <= 0.0 {
+                continue;
+            }
+            push_top_k(
+                &mut heap,
+                cap,
+                HeapMatch {
+                    score: lexical + f64::from(row.bonus),
+                    raw_title: row.raw_title(&self.arena),
+                    index: idx,
+                    cmp: &cmp,
+                },
+            );
+        }
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|m| AppRankMatch {
+                score: m.score,
+                index: m.index,
+            })
+            .collect()
+    }
+}
+
+fn push_top_k<T: Ord>(heap: &mut BinaryHeap<T>, cap: usize, candidate: T) {
+    if heap.len() < cap {
+        heap.push(candidate);
+    } else if let Some(worst) = heap.peek()
+        && candidate < *worst
+    {
+        heap.pop();
+        heap.push(candidate);
+    }
+}
+
+struct MergeHeapEntry<'a, F> {
+    item: SpotlightSearchItem,
+    cmp: &'a F,
+}
+
+impl<F> PartialEq for MergeHeapEntry<'_, F> {
+    fn eq(&self, other: &Self) -> bool {
+        self.item.id == other.item.id && self.item.score.to_bits() == other.item.score.to_bits()
+    }
+}
+
+impl<F> Eq for MergeHeapEntry<'_, F> {}
+
+impl<F: Fn(&str, &str) -> Ordering> PartialOrd for MergeHeapEntry<'_, F> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<F: Fn(&str, &str) -> Ordering> Ord for MergeHeapEntry<'_, F> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_search_keys_with(
+            SearchSortKey {
+                score: self.item.score,
+                title: &self.item.title,
+                id: &self.item.id,
+            },
+            SearchSortKey {
+                score: other.item.score,
+                title: &other.item.title,
+                id: &other.item.id,
+            },
+            |a, b| (self.cmp)(a, b),
+        )
+    }
+}
+
+/// Deduplicates provider batches by case-insensitive `target` and returns the top-`limit` items.
+#[must_use]
+pub fn merge_provider_batches(
+    batches: &[Vec<SpotlightSearchItem>],
+    limit: usize,
+) -> Vec<SpotlightSearchItem> {
+    merge_provider_batches_with_cmp(batches, limit, cmp_icase_fallback)
+}
+
+/// Deduplicates provider batches and ranks top-`limit` items using `cmp` for title tie-breaks.
+#[must_use]
+pub fn merge_provider_batches_with_cmp<F>(
+    batches: &[Vec<SpotlightSearchItem>],
+    limit: usize,
+    cmp: F,
+) -> Vec<SpotlightSearchItem>
+where
+    F: Fn(&str, &str) -> Ordering,
+{
+    if limit == 0 {
+        return Vec::new();
+    }
+    let best_by_target = dedup_best_by_target(batches);
+    if best_by_target.is_empty() {
+        return Vec::new();
+    }
+    let cap = limit.min(best_by_target.len());
+    let mut heap: BinaryHeap<MergeHeapEntry<'_, F>> = BinaryHeap::with_capacity(cap + 1);
+    for (_, item) in best_by_target {
+        push_top_k(&mut heap, cap, MergeHeapEntry { item, cmp: &cmp });
+    }
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|e| e.item)
+        .collect()
+}
+
+fn dedup_best_by_target(batches: &[Vec<SpotlightSearchItem>]) -> HashMap<String, SpotlightSearchItem> {
+    let total_hint: usize = batches.iter().map(Vec::len).sum();
+    let mut best_by_target: HashMap<String, SpotlightSearchItem> =
+        HashMap::with_capacity(total_hint);
+    for group in batches {
+        for item in group {
+            let key = ascii_or_unicode_lower(&item.target);
+            match best_by_target.get_mut(&key) {
+                Some(existing) if item.score > existing.score => *existing = item.clone(),
+                None => {
+                    best_by_target.insert(key, item.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    best_by_target
+}
+
+fn ascii_or_unicode_lower(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_lowercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn app_index_500_top10_matches_baseline() {
+        let apps: Vec<SpotlightSearchItem> = (0..500)
+            .map(|i| {
+                let title = if i == 420 {
+                    "Alpha".to_owned()
+                } else {
+                    format!("AlphaApp {i:03}")
+                };
+                SpotlightSearchItem::new(
+                    format!("app:{i:03}"),
+                    SpotlightResultKind::Application,
+                    title,
+                    format!(r"C:\Apps\app{i:03}.exe"),
+                )
+                .with_subtitle("Application")
+            })
+            .collect();
+        let idx = AppSearchIndex::new(apps);
+        let top10 = idx.search("alpha", 10);
+        assert_eq!(top10.len(), 10);
+        assert_eq!(top10[0].id, "app:420");
+        assert!((top10[0].score - 1300.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn merge_dedups_by_target_case_insensitive_and_orders() {
+        let mut low = SpotlightSearchItem::new(
+            "a:low",
+            SpotlightResultKind::File,
+            "Alpha",
+            r"C:\x\alpha.txt",
+        );
+        low.score = 500.0;
+        let mut high = SpotlightSearchItem::new(
+            "a:high",
+            SpotlightResultKind::File,
+            "Alpha",
+            r"C:\X\ALPHA.TXT",
+        );
+        high.score = 900.0;
+        let mut beta = SpotlightSearchItem::new(
+            "b:1",
+            SpotlightResultKind::File,
+            "Beta",
+            r"C:\x\beta.txt",
+        );
+        beta.score = 700.0;
+
+        let merged = merge_provider_batches(&[vec![low, beta], vec![high]], 10);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "a:high");
+        assert_eq!(merged[1].id, "b:1");
+        assert_eq!(merge_provider_batches(&[vec![]], 0), Vec::new());
+    }
+
+    proptest! {
+        #[test]
+        fn ranker_never_panics_and_returns_finite_non_negative(
+            title in "\\PC{0,64}",
+            sub in "\\PC{0,64}",
+            target in "\\PC{0,64}",
+            query in "\\PC{0,64}"
+        ) {
+            let s = score_search_item(
+                RankerInput {
+                    display_title: &title,
+                    raw_title: &title,
+                    subtitle: &sub,
+                    display_subtitle: &sub,
+                    target: &target,
+                    kind: SpotlightResultKind::File,
+                },
+                &query,
+            );
+            prop_assert!(s.is_finite() && s >= 0.0);
+        }
+    }
+}
