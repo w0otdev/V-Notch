@@ -334,8 +334,14 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
         #[test]
-        fn visibility_never_panics_on_arbitrary_utf8(target in "\\PC{0,128}", query in "\\PC{0,64}", is_folder in any::<bool>(), hidden in any::<bool>()) {
+        fn visibility_never_panics_on_arbitrary_utf8(
+            target in super::super::arb_unicode_string(128),
+            query in super::super::arb_unicode_string(64),
+            is_folder in any::<bool>(),
+            hidden in any::<bool>()
+        ) {
             let _ = should_include(&target, &query, VisibilityFlags { is_folder, is_under_hidden_root: hidden });
             let _ = is_explicit_path(&query);
             let _ = is_file_name_query(&query);

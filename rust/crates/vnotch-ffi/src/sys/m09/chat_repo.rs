@@ -259,52 +259,79 @@ fn actor_loop(
     mut rx: mpsc::Receiver<ActorCmd>,
 ) {
     while let Some(cmd) = rx.blocking_recv() {
-        match cmd {
-            ActorCmd::DrainSaves => drain_save_queue(&mut store, save_queue, events),
-            ActorCmd::List {
-                offset,
-                count,
-                reply,
-            } => {
-                let _ = reply.send(store.list(offset, count));
-            }
-            ActorCmd::Load {
-                id,
-                before,
-                count,
-                reply,
-            } => {
-                let _ = reply.send(store.load(&id, before, count));
-            }
-            ActorCmd::Latest {
-                provider,
-                model,
-                reply,
-            } => {
-                let _ = reply.send(Ok(store.latest(&provider, &model)));
-            }
-            ActorCmd::Delete { id, reply } => {
-                let _ = reply.send(store.delete(&id));
-            }
-            ActorCmd::Flush { reply } => {
-                let _ = save_queue.lock().requeue_failed();
-                drain_save_queue(&mut store, save_queue, events);
-                let errs = save_queue.lock().failed_errors();
-                let res = if let Some(first) = errs.first() {
-                    Err(VnCoreError::Failure(first.clone()))
-                } else {
-                    store.flush()
-                };
-                let _ = reply.send(res);
-            }
-            ActorCmd::Shutdown { reply } => {
-                let _ = save_queue.lock().requeue_failed();
-                drain_save_queue(&mut store, save_queue, events);
-                let _ = store.flush();
-                let _ = reply.send(());
-                break;
-            }
+        if !handle_actor_cmd(&mut store, save_queue, events, cmd) {
+            break;
         }
+    }
+}
+
+fn handle_actor_cmd(
+    store: &mut EncryptedChatStore<Win32SecretProtector, Win32FileReplacer>,
+    save_queue: &Mutex<ChatSaveQueue>,
+    events: &EventQueue<SpotlightEvent>,
+    cmd: ActorCmd,
+) -> bool {
+    match cmd {
+        ActorCmd::DrainSaves => drain_save_queue(store, save_queue, events),
+        ActorCmd::Delete { id, reply } => {
+            let _ = reply.send(store.delete(&id));
+        }
+        ActorCmd::Flush { reply } => {
+            let _ = reply.send(flush_actor_store(store, save_queue, events));
+        }
+        ActorCmd::Shutdown { reply } => {
+            let _ = flush_actor_store(store, save_queue, events);
+            let _ = reply.send(());
+            return false;
+        }
+        other => handle_query_cmd(store, other),
+    }
+    true
+}
+
+fn handle_query_cmd(
+    store: &mut EncryptedChatStore<Win32SecretProtector, Win32FileReplacer>,
+    cmd: ActorCmd,
+) {
+    match cmd {
+        ActorCmd::List {
+            offset,
+            count,
+            reply,
+        } => {
+            let _ = reply.send(store.list(offset, count));
+        }
+        ActorCmd::Load {
+            id,
+            before,
+            count,
+            reply,
+        } => {
+            let _ = reply.send(store.load(&id, before, count));
+        }
+        ActorCmd::Latest {
+            provider,
+            model,
+            reply,
+        } => {
+            let _ = reply.send(Ok(store.latest(&provider, &model)));
+        }
+        _ => {}
+    }
+}
+
+fn flush_actor_store(
+    store: &mut EncryptedChatStore<Win32SecretProtector, Win32FileReplacer>,
+    save_queue: &Mutex<ChatSaveQueue>,
+    events: &EventQueue<SpotlightEvent>,
+) -> Result<(), VnCoreError> {
+    let _ = save_queue.lock().requeue_failed();
+    drain_save_queue(store, save_queue, events);
+    let errs = save_queue.lock().failed_errors();
+    if let Some(first) = errs.first() {
+        Err(VnCoreError::Failure(first.clone()))
+    } else {
+        store.flush()
     }
 }
 

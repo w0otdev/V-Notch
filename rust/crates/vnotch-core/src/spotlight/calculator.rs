@@ -285,6 +285,7 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
         #[test]
         fn arbitrary_calculator_inputs_never_panic_and_reject_over_64(s in "\\PC{0,128}") {
             let trimmed = s.trim();

@@ -519,26 +519,28 @@ fn open_rowset(sql: *const u16, cancel: HANDLE) -> Result<ComPtr, HRESULT> {
     execute_command_rowset(&command)
 }
 
+type GetDsFn = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    *const u16,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type InitDsFn = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+type CreateSubFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+type SetTextFn = unsafe extern "system" fn(*mut c_void, *const GUID, *const u16) -> HRESULT;
+
 fn get_search_data_source(initializer: &ComPtr) -> Result<ComPtr, HRESULT> {
-    type GetDsFn = unsafe extern "system" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        *const u16,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
-    type InitFn = unsafe extern "system" fn(*mut c_void) -> HRESULT;
-    let Ok(conn) =
+    let conn =
         to_wide_null("Provider=Search.CollatorDSO;Extended Properties='Application=Windows'")
-    else {
-        return Err(E_INVALIDARG);
-    };
+            .map_err(|_| E_INVALIDARG)?;
     let mut ds_ptr: *mut c_void = null_mut();
     // SAFETY: `IDataInitialize::GetDataSource` is vtable slot 3.
     let hr = unsafe {
-        let func: GetDsFn = std::mem::transmute(initializer.vtable_slot(3));
-        func(
+        let f: GetDsFn = std::mem::transmute(initializer.vtable_slot(3));
+        f(
             initializer.0,
             null_mut(),
             CLSCTX_INPROC_SERVER,
@@ -547,13 +549,13 @@ fn get_search_data_source(initializer: &ComPtr) -> Result<ComPtr, HRESULT> {
             &raw mut ds_ptr,
         )
     };
-    if hr < 0 {
-        return Err(hr);
-    }
-    let source = ComPtr::from_raw(ds_ptr).ok_or(hr)?;
+    let source = (hr >= 0)
+        .then(|| ComPtr::from_raw(ds_ptr))
+        .flatten()
+        .ok_or(hr)?;
     // SAFETY: `IDBInitialize::Initialize` is vtable slot 3.
     let hr_init = unsafe {
-        let init: InitFn = std::mem::transmute(source.vtable_slot(3));
+        let init: InitDsFn = std::mem::transmute(source.vtable_slot(3));
         init(source.0)
     };
     if hr_init < 0 {
@@ -563,58 +565,26 @@ fn get_search_data_source(initializer: &ComPtr) -> Result<ComPtr, HRESULT> {
     }
 }
 
-fn create_command_text(source: &ComPtr, sql: *const u16) -> Result<ComPtr, HRESULT> {
-    type CreateSessFn = unsafe extern "system" fn(
-        *mut c_void,
-        *mut c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
-    type CreateCmdFn = unsafe extern "system" fn(
-        *mut c_void,
-        *mut c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
-    type SetTextFn = unsafe extern "system" fn(*mut c_void, *const GUID, *const u16) -> HRESULT;
+fn create_sub_object(parent: &ComPtr, iid: &GUID) -> Result<ComPtr, HRESULT> {
+    let mut ptr: *mut c_void = null_mut();
+    // SAFETY: `IDBCreateSession::CreateSession` and `IDBCreateCommand::CreateCommand` are slot 3.
+    let hr = unsafe {
+        let f: CreateSubFn = std::mem::transmute(parent.vtable_slot(3));
+        f(parent.0, null_mut(), iid, &raw mut ptr)
+    };
+    (hr >= 0).then(|| ComPtr::from_raw(ptr)).flatten().ok_or(hr)
+}
 
+fn create_command_text(source: &ComPtr, sql: *const u16) -> Result<ComPtr, HRESULT> {
     let sessions = source.query_interface(&IID_IDB_CREATE_SESSION)?;
-    let mut cmd_unk: *mut c_void = null_mut();
-    // SAFETY: `IDBCreateSession::CreateSession` is vtable slot 3.
-    let hr1 = unsafe {
-        let f: CreateSessFn = std::mem::transmute(sessions.vtable_slot(3));
-        f(
-            sessions.0,
-            null_mut(),
-            &IID_IDB_CREATE_COMMAND,
-            &raw mut cmd_unk,
-        )
-    };
-    if hr1 < 0 {
-        return Err(hr1);
-    }
-    let commands = ComPtr::from_raw(cmd_unk).ok_or(hr1)?;
-    let mut text_ptr: *mut c_void = null_mut();
-    // SAFETY: `IDBCreateCommand::CreateCommand` is vtable slot 3.
-    let hr2 = unsafe {
-        let f: CreateCmdFn = std::mem::transmute(commands.vtable_slot(3));
-        f(
-            commands.0,
-            null_mut(),
-            &IID_ICOMMAND_TEXT,
-            &raw mut text_ptr,
-        )
-    };
-    if hr2 < 0 {
-        return Err(hr2);
-    }
-    let cmd = ComPtr::from_raw(text_ptr).ok_or(hr2)?;
+    let commands = create_sub_object(&sessions, &IID_IDB_CREATE_COMMAND)?;
+    let cmd = create_sub_object(&commands, &IID_ICOMMAND_TEXT)?;
     // SAFETY: `ICommandText::SetCommandText` is vtable slot 7.
-    let hr3 = unsafe {
+    let hr = unsafe {
         let f: SetTextFn = std::mem::transmute(cmd.vtable_slot(7));
         f(cmd.0, &DBGUID_DEFAULT, sql)
     };
-    if hr3 < 0 { Err(hr3) } else { Ok(cmd) }
+    if hr < 0 { Err(hr) } else { Ok(cmd) }
 }
 
 fn set_command_timeout_1s(command: &ComPtr) {

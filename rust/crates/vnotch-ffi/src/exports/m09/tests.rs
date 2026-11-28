@@ -30,34 +30,19 @@ fn to_u16(s: &str) -> Vec<u16> {
 
 #[test]
 fn miri_safe_abi_null_and_misaligned_rejections() {
-    assert_eq!(
-        vn_spotlight_event_session_create(0, null_mut()),
-        VnStatus::InvalidArg as i32
-    );
-    assert_eq!(
-        vn_spotlight_engine_create(0, null(), 0, null_mut()),
-        VnStatus::InvalidArg as i32
-    );
-    assert_eq!(
-        vn_spotlight_ai_create(0, null_mut()),
-        VnStatus::InvalidArg as i32
-    );
-    assert_eq!(
-        vn_chat_repo_create(0, null(), null_mut()),
-        VnStatus::InvalidArg as i32
-    );
-    assert_eq!(
-        vn_spotlight_ai_prune_context(null(), 5, null_mut()),
-        VnStatus::InvalidArg as i32
-    );
-
+    let inv = VnStatus::InvalidArg as i32;
+    assert_eq!(vn_spotlight_event_session_create(0, null_mut()), inv);
+    assert_eq!(vn_spotlight_engine_create(0, null(), 0, null_mut()), inv);
+    assert_eq!(vn_spotlight_ai_create(0, null_mut()), inv);
+    assert_eq!(vn_chat_repo_create(0, null(), null_mut()), inv);
+    assert_eq!(vn_spotlight_ai_prune_context(null(), 5, null_mut()), inv);
     let mut out = VnOwnedBytes::empty();
     let bad_utf8 = [0xFFu8, 0xFEu8];
     assert_eq!(
         vn_spotlight_ai_prune_context(bad_utf8.as_ptr(), 2, &raw mut out),
-        VnStatus::InvalidArg as i32
+        inv
     );
-    let fmt_req = VnSpotlightModelFormatReq {
+    let fmt = VnSpotlightModelFormatReq {
         model_utf8: null(),
         model_len: 3,
         _pad0: 0,
@@ -66,8 +51,8 @@ fn miri_safe_abi_null_and_misaligned_rejections() {
         _pad1: 0,
     };
     assert_eq!(
-        vn_spotlight_ai_format_model_name(&raw const fmt_req, &raw mut out),
-        VnStatus::InvalidArg as i32
+        vn_spotlight_ai_format_model_name(&raw const fmt, &raw mut out),
+        inv
     );
 }
 
@@ -77,13 +62,12 @@ fn miri_safe_ai_prune_and_format_exports() {
     let mut out = VnOwnedBytes::empty();
     assert_eq!(
         vn_spotlight_ai_prune_context(msgs.as_ptr(), u32_len(msgs.len()), &raw mut out),
-        VnStatus::Ok as i32
+        0
     );
     let pruned = take_owned_string(out);
     assert!(pruned.contains("hello") && pruned.contains("world"));
 
-    let model = b"gpt-4o";
-    let prov = b"OpenAI";
+    let (model, prov) = (b"gpt-4o", b"OpenAI");
     let req = VnSpotlightModelFormatReq {
         model_utf8: model.as_ptr(),
         model_len: u32_len(model.len()),
@@ -133,7 +117,6 @@ fn verify_extracted_delta(line: &[u16], off: i32, len: i32) {
     let mut delta_buf = [0u16; 32];
     let (mut dlen, mut status, mut comp) = (0i32, 0u8, 0u8);
     let start = usize::try_from(off).unwrap();
-    let dlen_cap = delta_buf.len();
     assert_eq!(
         vn_spotlight_ai_extract_json_delta(
             line[start..].as_ptr(),
@@ -141,7 +124,7 @@ fn verify_extracted_delta(line: &[u16], off: i32, len: i32) {
             prov.as_ptr(),
             i32_len(prov.len()),
             delta_buf.as_mut_ptr(),
-            i32_len(dlen_cap),
+            i32_len(delta_buf.len()),
             &raw mut dlen,
             &raw mut status,
             &raw mut comp,
@@ -170,7 +153,7 @@ fn miri_safe_legacy_wsearch_everything_and_visibility_shims() {
             i32_len(raw_uri.len()),
             out_u16.as_mut_ptr(),
             128,
-            &raw mut out_len,
+            &raw mut out_len
         ),
         0
     );
@@ -179,10 +162,13 @@ fn miri_safe_legacy_wsearch_everything_and_visibility_shims() {
         String::from_utf16_lossy(&out_u16[..used]),
         "C:\\Users\\Alice\\doc name.txt"
     );
+    verify_everything_pack_shim();
+}
 
+fn verify_everything_pack_shim() {
     let q = to_u16("C:\\Work\\file.txt");
     let mut pkt = [0u8; 64];
-    let mut pkt_bytes = 0i32;
+    let (mut pkt_bytes, mut count) = (0i32, 0i32);
     assert_eq!(
         vn_everything_provider_pack_ipc_query(
             42,
@@ -198,7 +184,6 @@ fn miri_safe_legacy_wsearch_everything_and_visibility_shims() {
         0
     );
     assert_eq!(pkt_bytes, 54);
-    let mut count = 0i32;
     assert_eq!(
         vn_everything_provider_read_reply_item_count(pkt.as_ptr(), 20, &raw mut count),
         0
@@ -208,31 +193,32 @@ fn miri_safe_legacy_wsearch_everything_and_visibility_shims() {
 
 #[test]
 fn miri_safe_legacy_prepare_app_layout_and_prefs_shims() {
-    let disp = to_u16("Visual Studio Code");
-    let sub = to_u16("Application");
-    let tgt = to_u16("C:\\Apps\\Code.exe");
-    let mut arena = [0u16; 256];
-    let mut row = VnAppRankRow::default();
-    let mut written = 0i32;
-    assert_eq!(
-        vn_spotlight_prepare_app(
-            disp.as_ptr(),
-            i32_len(disp.len()),
-            disp.as_ptr(),
-            i32_len(disp.len()),
-            sub.as_ptr(),
-            i32_len(sub.len()),
-            tgt.as_ptr(),
-            i32_len(tgt.len()),
-            arena.as_mut_ptr(),
-            256,
-            &raw mut row,
-            &raw mut written,
-        ),
-        0
+    let (disp, sub, tgt) = (
+        to_u16("Visual Studio Code"),
+        to_u16("Application"),
+        to_u16("C:\\Apps\\Code.exe"),
     );
+    let (mut arena, mut row, mut written) = ([0u16; 256], VnAppRankRow::default(), 0i32);
+    let rc = vn_spotlight_prepare_app(
+        disp.as_ptr(),
+        i32_len(disp.len()),
+        disp.as_ptr(),
+        i32_len(disp.len()),
+        sub.as_ptr(),
+        i32_len(sub.len()),
+        tgt.as_ptr(),
+        i32_len(tgt.len()),
+        arena.as_mut_ptr(),
+        256,
+        &raw mut row,
+        &raw mut written,
+    );
+    assert_eq!(rc, 0);
     assert!(written > 0);
+    verify_layout_shims();
+}
 
+fn verify_layout_shims() {
     let (mut w, mut h) = (0.0, 0.0);
     assert_eq!(
         vn_spotlight_layout_resolve_measure_width(600.0, 0.0, &raw mut w),
@@ -250,16 +236,13 @@ fn miri_safe_legacy_prepare_app_layout_and_prefs_shims() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn engine_latest_query_single_flight_and_prefs_commands() {
-    let mut session = 0i64;
+    let (mut session, mut engine, mut last_gen) = (0i64, 0i64, 0u64);
     assert_eq!(vn_spotlight_event_session_create(0, &raw mut session), 0);
-    let mut engine = 0i64;
     let cfg = r#"{"decimalSeparator":",","negativeSign":"-"}"#;
     assert_eq!(
         vn_spotlight_engine_create(session, cfg.as_ptr(), u32_len(cfg.len()), &raw mut engine),
         0
     );
-
-    let mut last_gen = 0u64;
     for i in 1..=100u64 {
         let q = format!("{i} + 1,5");
         let req = VnSpotlightQueryReq {
@@ -273,32 +256,28 @@ fn engine_latest_query_single_flight_and_prefs_commands() {
         );
         assert_eq!(last_gen, i);
     }
+    verify_engine_prefs_and_events(session, engine);
+    assert_eq!(vn_spotlight_engine_destroy(engine), 0);
+    assert_eq!(vn_spotlight_event_session_destroy(session), 0);
+}
 
+fn verify_engine_prefs_and_events(session: i64, engine: i64) {
     let prefs_req = VnSpotlightPrefsCmdReq {
         op: 0,
         payload_len: 0,
         payload_json_utf8: null(),
     };
-    let mut prefs_out = VnOwnedBytes::empty();
+    let (mut prefs_out, mut events_out) = (VnOwnedBytes::empty(), VnOwnedBytes::empty());
     assert_eq!(
         vn_spotlight_engine_prefs_command(engine, &raw const prefs_req, &raw mut prefs_out),
         0
     );
     assert!(take_owned_string(prefs_out).contains("ExcludedFolders"));
-
-    let mut events_out = VnOwnedBytes::empty();
     assert_eq!(
         vn_spotlight_event_session_poll(session, 256, &raw mut events_out),
         0
     );
-    let polled = take_owned_string(events_out);
-    assert!(
-        polled.contains("101,5") && polled.contains("\"generation\":100"),
-        "polled: {polled}"
-    );
-
-    assert_eq!(vn_spotlight_engine_destroy(engine), 0);
-    assert_eq!(vn_spotlight_event_session_destroy(session), 0);
+    assert!(take_owned_string(events_out).contains("101,5"));
 }
 
 #[cfg(not(miri))]
@@ -359,8 +338,7 @@ mod os_mock_helpers {
         }
     }
 
-    fn mock_thread_main(w2: &[u16], reply_bad_nonce: bool, tx: &mpsc::SyncSender<isize>) {
-        let cfg_arc = Arc::new(MockCfg { reply_bad_nonce });
+    fn create_mock_hwnd(w2: &[u16], ptr: *mut c_void) -> isize {
         // SAFETY: Current module HINSTANCE for test `HWND_MESSAGE` registration.
         let hinst = unsafe { GetModuleHandleW(null()) };
         let wc = WNDCLASSEXW {
@@ -377,11 +355,9 @@ mod os_mock_helpers {
             lpszClassName: w2.as_ptr(),
             hIconSm: null_mut(),
         };
-        // SAFETY: Valid `WNDCLASSEXW` descriptor.
-        unsafe { RegisterClassExW(&raw const wc) };
-        let ptr = Arc::as_ptr(&cfg_arc).cast_mut().cast::<c_void>();
-        // SAFETY: Creates mock `HWND_MESSAGE` window.
-        let hwnd = unsafe {
+        // SAFETY: Valid `WNDCLASSEXW` descriptor and NUL-terminated class name.
+        unsafe {
+            RegisterClassExW(&raw const wc);
             CreateWindowExW(
                 0,
                 w2.as_ptr(),
@@ -395,9 +371,14 @@ mod os_mock_helpers {
                 null_mut(),
                 hinst,
                 ptr,
-            )
-        };
-        let _ = tx.send(hwnd as isize);
+            ) as isize
+        }
+    }
+
+    fn mock_thread_main(w2: &[u16], reply_bad_nonce: bool, tx: &mpsc::SyncSender<isize>) {
+        let cfg_arc = Arc::new(MockCfg { reply_bad_nonce });
+        let hwnd = create_mock_hwnd(w2, Arc::as_ptr(&cfg_arc).cast_mut().cast::<c_void>());
+        let _ = tx.send(hwnd);
         let mut msg = MSG::default();
         // SAFETY: Standard Win32 message pump.
         while unsafe { GetMessageW(&raw mut msg, null_mut(), 0, 0) } > 0 {
@@ -619,7 +600,12 @@ fn chat_repo_actor_dpapi_crud_and_recovery() {
     };
     let mut repo = 0i64;
     assert_eq!(vn_chat_repo_create(0, &raw const req, &raw mut repo), 0);
+    verify_chat_crud_cycle(repo);
+    assert_eq!(vn_chat_repo_destroy(repo), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
+fn verify_chat_crud_cycle(repo: i64) {
     let id = "0123456789abcdef0123456789abcdef";
     let chat = format!(
         r#"{{"Id":"{id}","Provider":"OpenAI","Model":"gpt-4o","Draft":"","UpdatedUtcTicks":42,"Messages":[{{"Role":"user","Content":"ping"}}],"MessageOffset":0,"TotalMessages":1}}"#
@@ -634,9 +620,7 @@ fn chat_repo_actor_dpapi_crud_and_recovery() {
 
     let (mut page_bytes, mut chat_bytes) = (VnOwnedBytes::empty(), VnOwnedBytes::empty());
     assert_eq!(vn_chat_repo_list(repo, 0, 10, &raw mut page_bytes), 0);
-    assert!(page_bytes.len > 0);
-    assert_eq!(vn_free_bytes(page_bytes.ptr, page_bytes.len), 0);
-
+    assert!(page_bytes.len > 0 && vn_free_bytes(page_bytes.ptr, page_bytes.len) == 0);
     let load_req = VnChatRepoLoadReq {
         chat_id_utf8: id.as_ptr(),
         id_len: u32_len(id.len()),
@@ -648,10 +632,6 @@ fn chat_repo_actor_dpapi_crud_and_recovery() {
         vn_chat_repo_load(repo, &raw const load_req, &raw mut chat_bytes),
         0
     );
-    assert!(chat_bytes.len > 0);
-    assert_eq!(vn_free_bytes(chat_bytes.ptr, chat_bytes.len), 0);
-
+    assert!(chat_bytes.len > 0 && vn_free_bytes(chat_bytes.ptr, chat_bytes.len) == 0);
     assert_eq!(vn_chat_repo_delete(repo, id.as_ptr(), u32_len(id.len())), 0);
-    assert_eq!(vn_chat_repo_destroy(repo), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }

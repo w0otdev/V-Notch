@@ -415,8 +415,9 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
         #[test]
-        fn sanitize_and_normalize_never_panic_on_arbitrary_strings(s in "\\PC{0,320}") {
+        fn sanitize_and_normalize_never_panic_on_arbitrary_strings(s in super::super::arb_unicode_string(320)) {
             let clean = sanitize_wsearch_query(&s);
             prop_assert!(clean.encode_utf16().count() <= MAX_QUERY_UNITS);
             let _ = normalize_wsearch_result_path(&s);

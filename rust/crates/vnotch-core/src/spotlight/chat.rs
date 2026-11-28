@@ -957,6 +957,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Host filesystem temp_dir / CreateFileW not available under Miri isolation.
     fn encrypted_chat_store_chunks_recovers_bak_and_blocks_corrupt_overwrite() {
         let root = std::env::temp_dir().join(format!("vnotch-chat-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -986,10 +987,16 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(miri)]
+    const CHAT_VEC_CAP: usize = 6;
+    #[cfg(not(miri))]
+    const CHAT_VEC_CAP: usize = 30;
+
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
         #[test]
         fn title_and_prune_respect_caps(
-            contents in proptest::collection::vec("\\PC{0,100}", 0..30)
+            contents in proptest::collection::vec(super::super::arb_unicode_string(100), 0..CHAT_VEC_CAP)
         ) {
             let msgs: Vec<SpotlightAiMessage> = contents
                 .into_iter()

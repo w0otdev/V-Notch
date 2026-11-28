@@ -424,29 +424,20 @@ fn extract_row_fields<'a>(
     arena: &'a [u16],
     row: &VnAppRankRow,
 ) -> Result<(&'a [u16], PreparedRankKeys), VnStatus> {
-    let vals = [
-        row.offset,
+    let raw = [
         row.raw_title,
         row.title,
         row.subtitle,
         row.stem,
         row.filename,
     ];
-    if vals.iter().any(|&v| v < 0) {
+    if row.offset < 0 || raw.iter().any(|&v| v < 0) {
         return Err(VnStatus::InvalidArg);
     }
     let start = usize::try_from(row.offset).map_err(|_| VnStatus::InvalidArg)?;
-    let lens = [
-        row.raw_title,
-        row.title,
-        row.subtitle,
-        row.stem,
-        row.filename,
-    ]
-    .map(|v| usize::try_from(v).unwrap_or(0));
+    let lens = raw.map(|v| usize::try_from(v).unwrap_or(0));
     let total: usize = lens.iter().sum();
-    let end = start.checked_add(total).ok_or(VnStatus::InvalidArg)?;
-    if end > arena.len() {
+    if start.checked_add(total).is_none_or(|end| end > arena.len()) {
         return Err(VnStatus::InvalidArg);
     }
     let mut pos = start;

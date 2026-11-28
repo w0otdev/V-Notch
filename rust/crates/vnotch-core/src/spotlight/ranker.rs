@@ -705,6 +705,37 @@ pub struct AppSearchIndex {
     arena: String,
 }
 
+fn push_app_index_row(item: &SpotlightSearchItem, arena: &mut String) -> AppIndexRow {
+    let input = super::presentation::PresentationInput {
+        kind: item.kind,
+        title: &item.title,
+        subtitle: &item.subtitle,
+        target: &item.target,
+    };
+    let pres = resolve_presentation(input, PresentationFlags::default());
+    let sub = if item.subtitle.starts_with("spotlight.") {
+        pres.display_subtitle.as_str()
+    } else {
+        item.subtitle.as_str()
+    };
+    let keys = prepare_rank_keys(&pres.display_title, sub, &item.target, item.kind);
+    let raw_start = arena.len();
+    arena.push_str(&item.title);
+    arena.push_str(&keys.title);
+    arena.push_str(&keys.subtitle);
+    arena.push_str(&keys.stem);
+    arena.push_str(&keys.filename);
+    AppIndexRow {
+        raw_start,
+        raw_len: item.title.len(),
+        title_len: keys.title.len(),
+        subtitle_len: keys.subtitle.len(),
+        stem_len: keys.stem.len(),
+        filename_len: keys.filename.len(),
+        bonus: executable_bonus(&item.title, &item.target),
+    }
+}
+
 impl AppSearchIndex {
     /// Builds a contiguous UTF-8 arena from `apps` with zero per-query re-normalization of candidates.
     #[must_use]
@@ -712,36 +743,7 @@ impl AppSearchIndex {
         let mut rows = Vec::with_capacity(apps.len());
         let mut arena = String::with_capacity(apps.len().saturating_mul(64));
         for item in &apps {
-            let pres = resolve_presentation(
-                super::presentation::PresentationInput {
-                    kind: item.kind,
-                    title: &item.title,
-                    subtitle: &item.subtitle,
-                    target: &item.target,
-                },
-                PresentationFlags::default(),
-            );
-            let sub = if item.subtitle.starts_with("spotlight.") {
-                pres.display_subtitle.as_str()
-            } else {
-                item.subtitle.as_str()
-            };
-            let keys = prepare_rank_keys(&pres.display_title, sub, &item.target, item.kind);
-            let raw_start = arena.len();
-            arena.push_str(&item.title);
-            arena.push_str(&keys.title);
-            arena.push_str(&keys.subtitle);
-            arena.push_str(&keys.stem);
-            arena.push_str(&keys.filename);
-            rows.push(AppIndexRow {
-                raw_start,
-                raw_len: item.title.len(),
-                title_len: keys.title.len(),
-                subtitle_len: keys.subtitle.len(),
-                stem_len: keys.stem.len(),
-                filename_len: keys.filename.len(),
-                bonus: executable_bonus(&item.title, &item.target),
-            });
+            rows.push(push_app_index_row(item, &mut arena));
         }
         Self {
             items: apps,
@@ -937,9 +939,13 @@ mod tests {
 
     #[test]
     fn app_index_500_top10_matches_baseline() {
-        let apps: Vec<SpotlightSearchItem> = (0..500)
+        #[cfg(miri)]
+        let (count, exact_idx, exact_id) = (16usize, 12usize, "app:012");
+        #[cfg(not(miri))]
+        let (count, exact_idx, exact_id) = (500usize, 420usize, "app:420");
+        let apps: Vec<SpotlightSearchItem> = (0..count)
             .map(|i| {
-                let title = if i == 420 {
+                let title = if i == exact_idx {
                     "Alpha".to_owned()
                 } else {
                     format!("AlphaApp {i:03}")
@@ -956,7 +962,7 @@ mod tests {
         let idx = AppSearchIndex::new(apps);
         let top10 = idx.search("alpha", 10);
         assert_eq!(top10.len(), 10);
-        assert_eq!(top10[0].id, "app:420");
+        assert_eq!(top10[0].id, exact_id);
         assert!((top10[0].score - 1300.0).abs() < 1e-6);
     }
 
@@ -988,12 +994,13 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
         #[test]
         fn ranker_never_panics_and_returns_finite_non_negative(
-            title in "\\PC{0,64}",
-            sub in "\\PC{0,64}",
-            target in "\\PC{0,64}",
-            query in "\\PC{0,64}"
+            title in super::super::arb_unicode_string(64),
+            sub in super::super::arb_unicode_string(64),
+            target in super::super::arb_unicode_string(64),
+            query in super::super::arb_unicode_string(64)
         ) {
             let s = score_search_item(
                 RankerInput {

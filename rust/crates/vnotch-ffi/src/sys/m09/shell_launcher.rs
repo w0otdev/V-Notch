@@ -435,6 +435,10 @@ fn collect_start_menu_utf8(root: &str, apps: &mut HashMap<String, SpotlightSearc
     ) {
         return;
     }
+    insert_packed_shortcuts(&buf, apps);
+}
+
+fn insert_packed_shortcuts(buf: &[u16], apps: &mut HashMap<String, SpotlightSearchItem>) {
     let mut pos = 0usize;
     while pos < buf.len() {
         let Some(t_end) = buf[pos..].iter().position(|&c| c == 0) else {
@@ -448,8 +452,7 @@ fn collect_start_menu_utf8(root: &str, apps: &mut HashMap<String, SpotlightSearc
         let shortcut = String::from_utf16_lossy(&buf[pos..pos + p_end]);
         pos += p_end + 1;
         if !shortcut.is_empty() {
-            let key = shortcut.to_lowercase();
-            apps.entry(key).or_insert_with(|| {
+            apps.entry(shortcut.to_lowercase()).or_insert_with(|| {
                 let mut item = SpotlightSearchItem::new(
                     format!("app:{shortcut}"),
                     SpotlightResultKind::Application,

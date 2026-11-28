@@ -98,6 +98,34 @@ pub enum SearchCompleteness {
     Unavailable = 2,
 }
 
+#[cfg(test)]
+pub(super) fn miri_safe_proptest_config() -> proptest::test_runner::Config {
+    #[cfg(miri)]
+    {
+        proptest::test_runner::Config {
+            cases: 4,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        }
+    }
+    #[cfg(not(miri))]
+    {
+        proptest::test_runner::Config::default()
+    }
+}
+
+#[cfg(test)]
+pub(super) fn arb_unicode_string(
+    max_len: usize,
+) -> impl proptest::strategy::Strategy<Value = String> {
+    use proptest::prelude::*;
+    #[cfg(miri)]
+    let cap = max_len.min(16);
+    #[cfg(not(miri))]
+    let cap = max_len;
+    proptest::collection::vec(any::<char>(), 0..=cap).prop_map(|cs| cs.into_iter().collect())
+}
+
 /// Role of a file search provider in Spotlight orchestration (`FileSearchRole`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileSearchRole {

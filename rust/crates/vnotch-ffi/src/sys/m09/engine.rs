@@ -188,39 +188,7 @@ impl SpotlightSearchEngine {
     /// Returns [`VnCoreError::InvalidArg`] or [`VnCoreError::Failure`].
     pub fn prefs_command(&self, op: u32, payload_json: &str) -> Result<String, VnCoreError> {
         let mut guard = self.state.write();
-        let env_lookup = |k: &str| std::env::var(k).ok();
-        match op {
-            0 => {}
-            1 => {
-                let cmd: PrefsCommandPayload = serde_json::from_str(payload_json)
-                    .map_err(|_| VnCoreError::InvalidArg("invalid SetApp payload"))?;
-                let item = cmd.item.ok_or(VnCoreError::InvalidArg("missing item"))?;
-                guard.prefs.set_app(&item, cmd.pinned, &cmd.alias);
-            }
-            2 => {
-                let cmd: PrefsCommandPayload = serde_json::from_str(payload_json)
-                    .map_err(|_| VnCoreError::InvalidArg("invalid SetExcluded payload"))?;
-                guard.prefs.set_excluded_folders(&cmd.folders, env_lookup)?;
-            }
-            3 => {
-                let cmd: PrefsCommandPayload = serde_json::from_str(payload_json)
-                    .map_err(|_| VnCoreError::InvalidArg("invalid AddExcluded payload"))?;
-                guard.prefs.add_excluded_folder(&cmd.folder, env_lookup)?;
-            }
-            4 => {
-                let cmd: PrefsCommandPayload = serde_json::from_str(payload_json)
-                    .map_err(|_| VnCoreError::InvalidArg("invalid RemoveExcluded payload"))?;
-                let _ = guard
-                    .prefs
-                    .remove_excluded_folder(&cmd.folder, env_lookup)?;
-            }
-            5 => {
-                if let Some(path) = &guard.prefs_path {
-                    guard.prefs.save_to_path(path, &Win32FileReplacer)?;
-                }
-            }
-            _ => return Err(VnCoreError::InvalidArg("unknown prefs op")),
-        }
+        apply_prefs_op(&mut guard, op, payload_json)?;
         serde_json::to_string(guard.prefs.state())
             .map_err(|e| VnCoreError::Failure(format!("prefs serialize failed: {e}")))
     }
@@ -680,4 +648,38 @@ fn collect_wsearch_items(
 
 fn is_valid_local_target_str(target: &str) -> bool {
     target.starts_with("shell:") || target.starts_with("ms-settings:") || Path::new(target).exists()
+}
+
+fn apply_prefs_op(state: &mut EngineState, op: u32, payload_json: &str) -> Result<(), VnCoreError> {
+    let env_lookup = |k: &str| std::env::var(k).ok();
+    let parse_cmd = || {
+        serde_json::from_str::<PrefsCommandPayload>(payload_json)
+            .map_err(|_| VnCoreError::InvalidArg("invalid prefs command payload"))
+    };
+    match op {
+        0 => {}
+        1 => {
+            let cmd = parse_cmd()?;
+            let item = cmd.item.ok_or(VnCoreError::InvalidArg("missing item"))?;
+            state.prefs.set_app(&item, cmd.pinned, &cmd.alias);
+        }
+        2 => state
+            .prefs
+            .set_excluded_folders(&parse_cmd()?.folders, env_lookup)?,
+        3 => state
+            .prefs
+            .add_excluded_folder(&parse_cmd()?.folder, env_lookup)?,
+        4 => {
+            let _ = state
+                .prefs
+                .remove_excluded_folder(&parse_cmd()?.folder, env_lookup)?;
+        }
+        5 => {
+            if let Some(path) = &state.prefs_path {
+                state.prefs.save_to_path(path, &Win32FileReplacer)?;
+            }
+        }
+        _ => return Err(VnCoreError::InvalidArg("unknown prefs op")),
+    }
+    Ok(())
 }

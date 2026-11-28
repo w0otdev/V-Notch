@@ -1078,6 +1078,7 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(super::super::miri_safe_proptest_config())]
         #[test]
         fn sse_and_response_parsers_never_panic(data in proptest::collection::vec(any::<u8>(), 0..512)) {
             let mut dec = SseStreamDecoder::new(AiProvider::OpenAi, AiUsageSnapshot::default());

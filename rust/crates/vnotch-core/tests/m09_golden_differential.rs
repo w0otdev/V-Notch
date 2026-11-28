@@ -159,7 +159,12 @@ fn verify_prefs_cases(doc: &Value) -> TestResult {
 #[test]
 fn golden_ranking_and_app_index_cases_match_baseline() -> TestResult {
     let doc = load_golden("ranking-and-app-index-cases.json")?;
-    for c in jarr(&doc, "rankerCases")? {
+    verify_ranker_cases(&doc)?;
+    verify_app_index_cases(&doc)
+}
+
+fn verify_ranker_cases(doc: &Value) -> TestResult {
+    for c in jarr(doc, "rankerCases")? {
         let item = SpotlightSearchItem::new(
             jstr(c, "id")?,
             parse_kind(jstr(c, "kind")?)?,
@@ -170,6 +175,10 @@ fn golden_ranking_and_app_index_cases_match_baseline() -> TestResult {
         let actual = score_item_with_presentation(&item, jstr(c, "query")?);
         assert_near(actual, jf64(c, "expectedScore")?, 1e-6, jstr(c, "name")?);
     }
+    Ok(())
+}
+
+fn build_app_index_fixture() -> AppSearchIndex {
     let catalog = vec![
         SpotlightSearchItem::new(
             "app:decode",
@@ -196,8 +205,12 @@ fn golden_ranking_and_app_index_cases_match_baseline() -> TestResult {
             r"C:\Windows\System32\notepad.exe",
         ),
     ];
-    let index = AppSearchIndex::new(catalog);
-    for c in jarr(&doc, "appIndexCases")? {
+    AppSearchIndex::new(catalog)
+}
+
+fn verify_app_index_cases(doc: &Value) -> TestResult {
+    let index = build_app_index_fixture();
+    for c in jarr(doc, "appIndexCases")? {
         let limit = usize::try_from(ji32(c, "limit")?)?;
         let found = index.search(jstr(c, "query")?, limit);
         let ids: Vec<&str> = found.iter().map(|i| i.id.as_str()).collect();
@@ -322,30 +335,41 @@ fn verify_ai_sse_cases(doc: &Value) -> TestResult {
         }
     }
     for c in jarr(doc, "sseStreams")? {
-        let provider = AiProvider::parse(jstr(c, "provider")?)
-            .ok_or_else(|| format!("unknown provider '{}'", jstr(c, "provider").unwrap_or("")))?;
-        let mut decoder = SseStreamDecoder::new(provider, AiUsageSnapshot::default());
-        let mut events = Vec::new();
-        decoder.feed_bytes(jstr(c, "rawSse")?.as_bytes(), &mut events)?;
-        decoder.finish(&mut events)?;
-        let deltas: Vec<&str> = events
-            .iter()
-            .filter_map(|e| match e {
-                SseDecodedEvent::Delta(d) => Some(d.as_str()),
-                _ => None,
-            })
-            .collect();
-        let expected: Vec<&str> = jarr(c, "expectedDeltas")?
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert_eq!(deltas, expected, "{}", jstr(c, "name")?);
-        let last_tokens = events.iter().rev().find_map(|e| match e {
-            SseDecodedEvent::Usage(u) => u.tokens,
-            _ => None,
-        });
-        assert_eq!(last_tokens, c["expectedTokens"].as_i64());
+        verify_single_sse_stream(c)?;
     }
+    Ok(())
+}
+
+fn verify_single_sse_stream(c: &Value) -> TestResult {
+    let provider = AiProvider::parse(jstr(c, "provider")?)
+        .ok_or_else(|| format!("unknown provider '{}'", jstr(c, "provider").unwrap_or("")))?;
+    let mut decoder = SseStreamDecoder::new(provider, AiUsageSnapshot::default());
+    let mut events = Vec::new();
+    decoder.feed_bytes(jstr(c, "rawSse")?.as_bytes(), &mut events)?;
+    decoder.finish(&mut events)?;
+    let deltas: Vec<&str> = events
+        .iter()
+        .filter_map(|e| {
+            if let SseDecodedEvent::Delta(d) = e {
+                Some(d.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let expected: Vec<&str> = jarr(c, "expectedDeltas")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(deltas, expected, "{}", jstr(c, "name")?);
+    let last_tokens = events.iter().rev().find_map(|e| {
+        if let SseDecodedEvent::Usage(u) = e {
+            u.tokens
+        } else {
+            None
+        }
+    });
+    assert_eq!(last_tokens, c["expectedTokens"].as_i64());
     Ok(())
 }
 
