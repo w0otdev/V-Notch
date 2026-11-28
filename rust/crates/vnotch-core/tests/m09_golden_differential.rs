@@ -9,8 +9,8 @@ use vnotch_core::spotlight::{
     calculate_entrance_size, compute_preference_score, extract_fallback_len, extract_response_text,
     format_model_name, has_valid_folder_syntax, is_explicit_path, is_file_name_query,
     is_known_system_target, is_path_under_folder, normalize_wsearch_result_path,
-    parse_sse_data_line, requires_system_confirmation, resolve_measure_width,
-    resolve_presentation, resolve_provider_error, resolve_stream_error, sanitize_wsearch_query,
+    parse_sse_data_line, requires_system_confirmation, resolve_measure_width, resolve_presentation,
+    resolve_provider_error, resolve_stream_error, sanitize_wsearch_query,
     score_item_with_presentation, should_include, should_search, try_evaluate_calculator,
     try_evaluate_canonical,
 };
@@ -269,7 +269,10 @@ fn verify_catalog_cases(doc: &Value) -> TestResult {
 fn golden_windows_search_cases_match_baseline() -> TestResult {
     let doc = load_golden("windows-search-cases.json")?;
     for c in jarr(&doc, "sanitizeCases")? {
-        assert_eq!(sanitize_wsearch_query(jstr(c, "input")?), jstr(c, "expected")?);
+        assert_eq!(
+            sanitize_wsearch_query(jstr(c, "input")?),
+            jstr(c, "expected")?
+        );
     }
     for c in jarr(&doc, "normalizePathCases")? {
         assert_eq!(

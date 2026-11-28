@@ -13,13 +13,14 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["ffi-exports", "legacy-shims"]
-ffi-exports = ["dep:reqwest", "dep:tokio", "dep:windows"]
+ffi-exports = ["dep:postcard", "dep:reqwest", "dep:tokio", "dep:windows"]
 legacy-shims = ["ffi-exports"]
 
 [dependencies]
 vnotch-core = { path = "../vnotch-core" }
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+postcard = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

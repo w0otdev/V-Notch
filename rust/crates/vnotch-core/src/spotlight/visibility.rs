@@ -99,7 +99,8 @@ pub fn is_unc_path(path: &str) -> bool {
         if rest.is_empty() || matches!(rest.as_bytes()[0], b'/' | b'\\') {
             return false;
         }
-        if starts_with_ascii_icase(rest, "localhost/") || starts_with_ascii_icase(rest, "localhost\\")
+        if starts_with_ascii_icase(rest, "localhost/")
+            || starts_with_ascii_icase(rest, "localhost\\")
         {
             return false;
         }
@@ -115,11 +116,7 @@ pub fn is_unc_path(path: &str) -> bool {
     if !starts_back && !starts_forward {
         return false;
     }
-    if bytes.len() >= 4
-        && starts_back
-        && matches!(bytes[2], b'?' | b'.')
-        && bytes[3] == b'\\'
-    {
+    if bytes.len() >= 4 && starts_back && matches!(bytes[2], b'?' | b'.') && bytes[3] == b'\\' {
         let rest = &s[4..];
         return starts_with_ascii_icase(rest, "UNC\\") || starts_with_ascii_icase(rest, "UNC/");
     }
@@ -156,7 +153,9 @@ pub fn should_include(target: &str, query: &str, flags: VisibilityFlags) -> bool
         return true;
     }
     let ext = get_extension(&norm_path);
-    !HIDDEN_EXTENSIONS.iter().any(|&h| ext.eq_ignore_ascii_case(h))
+    !HIDDEN_EXTENSIONS
+        .iter()
+        .any(|&h| ext.eq_ignore_ascii_case(h))
 }
 
 /// Evaluates whether `target` falls under any of `hidden_roots` (case-insensitive boundary check).

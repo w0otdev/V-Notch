@@ -37,8 +37,7 @@ pub fn resolve_presentation(
 ) -> SpotlightPresentation {
     let sys = find_system_entry_by_target(input.target).filter(|e| e.kind == input.kind);
     let display_title = resolve_display_title(sys, input.kind, input.title, input.target);
-    let display_subtitle =
-        resolve_display_subtitle(sys, input.kind, input.subtitle, input.target);
+    let display_subtitle = resolve_display_subtitle(sys, input.kind, input.subtitle, input.target);
     let section_key = resolve_section_key(input.kind, flags);
     let glyph = sys.map_or_else(|| default_glyph(input.kind), |e| e.glyph);
     SpotlightPresentation {

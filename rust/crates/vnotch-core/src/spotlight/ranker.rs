@@ -9,9 +9,7 @@ use crate::settings::search::{get_normalized_score, normalize};
 
 use super::catalog::SpotlightResultKind;
 use super::presentation::{PresentationFlags, resolve_presentation};
-use super::visibility::{
-    equals_icase, get_extension, get_file_name, is_path_fully_qualified,
-};
+use super::visibility::{equals_icase, get_extension, get_file_name, is_path_fully_qualified};
 
 /// Maximum normalized query length in UTF-16/char units (`SpotlightSearchService.cpp`).
 pub const MAX_SEARCH_QUERY_LEN: usize = 256;
@@ -19,34 +17,136 @@ pub const MAX_SEARCH_QUERY_LEN: usize = 256;
 pub const MAX_SEARCH_RESULTS: usize = 50;
 
 const POPULAR_EXECUTABLES: &[&str] = &[
-    "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
-    "wt", "wt.exe", "bash", "bash.exe", "wsl", "wsl.exe",
-    "calc", "calc.exe", "notepad", "notepad.exe",
-    "explorer", "explorer.exe", "taskmgr", "taskmgr.exe",
-    "regedit", "regedit.exe", "control", "control.exe",
-    "mstsc", "mstsc.exe", "mspaint", "mspaint.exe", "paint", "paint.exe",
-    "snippingtool", "snippingtool.exe", "cleanmgr", "cleanmgr.exe",
-    "dxdiag", "dxdiag.exe", "msconfig", "msconfig.exe",
-    "resmon", "resmon.exe", "perfmon", "perfmon.exe",
-    "cmdkey", "cmdkey.exe", "ping", "ping.exe", "ipconfig", "ipconfig.exe",
-    "systeminfo", "systeminfo.exe", "taskkill", "taskkill.exe",
-    "services", "services.msc", "ncpa", "ncpa.cpl",
-    "sysdm", "sysdm.cpl", "appwiz", "appwiz.cpl",
-    "devmgmt", "devmgmt.msc", "diskmgmt", "diskmgmt.msc",
-    "compmgmt", "compmgmt.msc", "eventvwr", "eventvwr.msc",
-    "main.cpl", "powercfg.cpl", "firewall.cpl",
-    "chrome", "chrome.exe", "msedge", "msedge.exe",
-    "firefox", "firefox.exe", "brave", "brave.exe", "opera", "opera.exe",
-    "code", "code.exe", "devenv", "devenv.exe",
-    "rider", "rider64", "rider64.exe", "datagrip", "datagrip64", "datagrip64.exe",
-    "pycharm", "pycharm64", "pycharm64.exe", "idea", "idea64", "idea64.exe",
-    "discord", "discord.exe", "spotify", "spotify.exe",
-    "vlc", "vlc.exe", "steam", "steam.exe",
-    "everything", "everything.exe", "putty", "putty.exe",
-    "winscp", "winscp.exe", "7z", "7z.exe", "7zfm", "7zfm.exe",
-    "python", "python.exe", "node", "node.exe", "git", "git.exe",
-    "docker", "docker.exe", "word", "winword", "winword.exe",
-    "excel", "excel.exe", "powerpnt", "powerpnt.exe",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "wt",
+    "wt.exe",
+    "bash",
+    "bash.exe",
+    "wsl",
+    "wsl.exe",
+    "calc",
+    "calc.exe",
+    "notepad",
+    "notepad.exe",
+    "explorer",
+    "explorer.exe",
+    "taskmgr",
+    "taskmgr.exe",
+    "regedit",
+    "regedit.exe",
+    "control",
+    "control.exe",
+    "mstsc",
+    "mstsc.exe",
+    "mspaint",
+    "mspaint.exe",
+    "paint",
+    "paint.exe",
+    "snippingtool",
+    "snippingtool.exe",
+    "cleanmgr",
+    "cleanmgr.exe",
+    "dxdiag",
+    "dxdiag.exe",
+    "msconfig",
+    "msconfig.exe",
+    "resmon",
+    "resmon.exe",
+    "perfmon",
+    "perfmon.exe",
+    "cmdkey",
+    "cmdkey.exe",
+    "ping",
+    "ping.exe",
+    "ipconfig",
+    "ipconfig.exe",
+    "systeminfo",
+    "systeminfo.exe",
+    "taskkill",
+    "taskkill.exe",
+    "services",
+    "services.msc",
+    "ncpa",
+    "ncpa.cpl",
+    "sysdm",
+    "sysdm.cpl",
+    "appwiz",
+    "appwiz.cpl",
+    "devmgmt",
+    "devmgmt.msc",
+    "diskmgmt",
+    "diskmgmt.msc",
+    "compmgmt",
+    "compmgmt.msc",
+    "eventvwr",
+    "eventvwr.msc",
+    "main.cpl",
+    "powercfg.cpl",
+    "firewall.cpl",
+    "chrome",
+    "chrome.exe",
+    "msedge",
+    "msedge.exe",
+    "firefox",
+    "firefox.exe",
+    "brave",
+    "brave.exe",
+    "opera",
+    "opera.exe",
+    "code",
+    "code.exe",
+    "devenv",
+    "devenv.exe",
+    "rider",
+    "rider64",
+    "rider64.exe",
+    "datagrip",
+    "datagrip64",
+    "datagrip64.exe",
+    "pycharm",
+    "pycharm64",
+    "pycharm64.exe",
+    "idea",
+    "idea64",
+    "idea64.exe",
+    "discord",
+    "discord.exe",
+    "spotify",
+    "spotify.exe",
+    "vlc",
+    "vlc.exe",
+    "steam",
+    "steam.exe",
+    "everything",
+    "everything.exe",
+    "putty",
+    "putty.exe",
+    "winscp",
+    "winscp.exe",
+    "7z",
+    "7z.exe",
+    "7zfm",
+    "7zfm.exe",
+    "python",
+    "python.exe",
+    "node",
+    "node.exe",
+    "git",
+    "git.exe",
+    "docker",
+    "docker.exe",
+    "word",
+    "winword",
+    "winword.exe",
+    "excel",
+    "excel.exe",
+    "powerpnt",
+    "powerpnt.exe",
 ];
 
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
@@ -62,10 +162,50 @@ const EXECUTABLE_EXTENSIONS: &[&str] = &[
 ];
 
 const ASSET_JUNK_EXTENSIONS: &[&str] = &[
-    ".dds", ".bmp", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".tga", ".tif",
-    ".tiff", ".psd", ".ai", ".dll", ".sys", ".drv", ".ocx", ".ax", ".so", ".dylib", ".lib", ".a",
-    ".o", ".obj", ".exp", ".ilk", ".pdb", ".dat", ".tmp", ".temp", ".log", ".cache", ".bak",
-    ".chk", ".dmp", ".swp", ".meta", ".asset", ".mat", ".prefab", ".unity", ".nfo", ".manifest",
+    ".dds",
+    ".bmp",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".ico",
+    ".webp",
+    ".tga",
+    ".tif",
+    ".tiff",
+    ".psd",
+    ".ai",
+    ".dll",
+    ".sys",
+    ".drv",
+    ".ocx",
+    ".ax",
+    ".so",
+    ".dylib",
+    ".lib",
+    ".a",
+    ".o",
+    ".obj",
+    ".exp",
+    ".ilk",
+    ".pdb",
+    ".dat",
+    ".tmp",
+    ".temp",
+    ".log",
+    ".cache",
+    ".bak",
+    ".chk",
+    ".dmp",
+    ".swp",
+    ".meta",
+    ".asset",
+    ".mat",
+    ".prefab",
+    ".unity",
+    ".nfo",
+    ".manifest",
 ];
 
 /// Canonical Spotlight search item carried between core, providers, and `postcard` snapshots.
@@ -294,11 +434,7 @@ pub fn score_prepared_keys(keys: &PreparedRankKeys, norm_query: &str) -> f64 {
     )
 }
 
-fn score_prepared_slices(
-    primary: (&str, &str),
-    secondary: (&str, &str),
-    norm_query: &str,
-) -> f64 {
+fn score_prepared_slices(primary: (&str, &str), secondary: (&str, &str), norm_query: &str) -> f64 {
     let (title, subtitle) = primary;
     let (stem, filename) = secondary;
     let mut score = calculate_lexical_score(title, subtitle, norm_query);
@@ -446,7 +582,10 @@ fn is_asset_junk(raw_title: &str, target: &str) -> bool {
 
 fn is_popular_executable(raw_title: &str, target: &str) -> bool {
     if in_set_icase(raw_title, POPULAR_EXECUTABLES)
-        || in_set_icase(get_title_without_any_extension(raw_title), POPULAR_EXECUTABLES)
+        || in_set_icase(
+            get_title_without_any_extension(raw_title),
+            POPULAR_EXECUTABLES,
+        )
     {
         return true;
     }
@@ -604,7 +743,11 @@ impl AppSearchIndex {
                 bonus: executable_bonus(&item.title, &item.target),
             });
         }
-        Self { items: apps, rows, arena }
+        Self {
+            items: apps,
+            rows,
+            arena,
+        }
     }
 
     /// Returns the indexed application catalog slice.
@@ -638,12 +781,7 @@ impl AppSearchIndex {
 
     /// Returns raw `(score, index)` top-K matches without cloning items.
     #[must_use]
-    pub fn rank_matches_with_cmp<F>(
-        &self,
-        query: &str,
-        limit: usize,
-        cmp: F,
-    ) -> Vec<AppRankMatch>
+    pub fn rank_matches_with_cmp<F>(&self, query: &str, limit: usize, cmp: F) -> Vec<AppRankMatch>
     where
         F: Fn(&str, &str) -> Ordering,
     {
@@ -759,13 +897,12 @@ where
     for (_, item) in best_by_target {
         push_top_k(&mut heap, cap, MergeHeapEntry { item, cmp: &cmp });
     }
-    heap.into_sorted_vec()
-        .into_iter()
-        .map(|e| e.item)
-        .collect()
+    heap.into_sorted_vec().into_iter().map(|e| e.item).collect()
 }
 
-fn dedup_best_by_target(batches: &[Vec<SpotlightSearchItem>]) -> HashMap<String, SpotlightSearchItem> {
+fn dedup_best_by_target(
+    batches: &[Vec<SpotlightSearchItem>],
+) -> HashMap<String, SpotlightSearchItem> {
     let total_hint: usize = batches.iter().map(Vec::len).sum();
     let mut best_by_target: HashMap<String, SpotlightSearchItem> =
         HashMap::with_capacity(total_hint);
@@ -839,12 +976,8 @@ mod tests {
             r"C:\X\ALPHA.TXT",
         );
         high.score = 900.0;
-        let mut beta = SpotlightSearchItem::new(
-            "b:1",
-            SpotlightResultKind::File,
-            "Beta",
-            r"C:\x\beta.txt",
-        );
+        let mut beta =
+            SpotlightSearchItem::new("b:1", SpotlightResultKind::File, "Beta", r"C:\x\beta.txt");
         beta.score = 700.0;
 
         let merged = merge_provider_batches(&[vec![low, beta], vec![high]], 10);

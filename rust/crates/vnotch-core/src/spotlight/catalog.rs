@@ -187,12 +187,7 @@ pub const SYSTEM_CATALOG_ENTRIES: &[SystemCatalogEntry] = &[
         "Control Panel;bang dieu khien",
         false,
     ),
-    tool(
-        "terminal",
-        "cmd.exe",
-        "Command Prompt;cmd;dong lenh",
-        false,
-    ),
+    tool("terminal", "cmd.exe", "Command Prompt;cmd;dong lenh", false),
     tool(
         "powershell",
         r"WindowsPowerShell\v1.0\powershell.exe",
@@ -391,8 +386,7 @@ pub fn find_system_entry_by_target(target: &str) -> Option<&'static SystemCatalo
                     return Some(entry);
                 }
             }
-            CatalogTargetTemplate::WindowsTool(file)
-            | CatalogTargetTemplate::SystemTool(file) => {
+            CatalogTargetTemplate::WindowsTool(file) | CatalogTargetTemplate::SystemTool(file) => {
                 if equals_icase(trimmed, file) || ends_with_path_suffix(trimmed, file) {
                     return Some(entry);
                 }
@@ -436,7 +430,10 @@ pub fn score_normalized_command_term(term: &str, norm_query: &str) -> f64 {
         return 1450.0;
     }
     if term.starts_with(norm_query) {
-        let diff = term.chars().count().saturating_sub(norm_query.chars().count());
+        let diff = term
+            .chars()
+            .count()
+            .saturating_sub(norm_query.chars().count());
         let penalty = i32::try_from(diff.min(100)).unwrap_or(100);
         return 1250.0 - f64::from(penalty);
     }
@@ -511,13 +508,9 @@ fn contains_icase(haystack: &str, needle: &str) -> bool {
     if haystack.is_ascii() && needle.is_ascii() {
         let hb = haystack.as_bytes();
         let nb = needle.as_bytes();
-        return hb
-            .windows(nb.len())
-            .any(|w| w.eq_ignore_ascii_case(nb));
+        return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
     }
-    haystack
-        .to_lowercase()
-        .contains(&needle.to_lowercase())
+    haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
 /// Classifies a file in `System32` / `SysWOW64` / `Windows` for `SystemFileSearchProvider`.

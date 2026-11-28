@@ -33,10 +33,10 @@ pub use catalog::{
     score_system_file, should_use_fallback,
 };
 pub use chat::{
-    CHAT_CHUNK_SIZE, ChatPage, ChatRecoveryIssue, ChatSaveQueue, ChatSummary,
-    EncryptedChatStore, MAX_CHAT_SAVE_QUEUE, MAX_CONTEXT_CHARS, MAX_CONTEXT_MESSAGES,
-    SpotlightAiMessage, SpotlightSavedChat, prune_chat_request_context, sha256_upper_hex,
-    spotlight_saved_chat_title, validate_guid_n,
+    CHAT_CHUNK_SIZE, ChatPage, ChatRecoveryIssue, ChatSaveQueue, ChatSummary, EncryptedChatStore,
+    MAX_CHAT_SAVE_QUEUE, MAX_CONTEXT_CHARS, MAX_CONTEXT_MESSAGES, SpotlightAiMessage,
+    SpotlightSavedChat, prune_chat_request_context, sha256_upper_hex, spotlight_saved_chat_title,
+    validate_guid_n,
 };
 pub use dir_cache::{
     CachedDirectoryEntry, DIR_CHANGE_RECONCILE_MS, DirChangeProbe, DirectoryCache,

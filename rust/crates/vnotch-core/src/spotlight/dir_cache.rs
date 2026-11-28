@@ -166,10 +166,11 @@ impl<P: DirChangeProbe> DirectoryCache<P> {
         let Some(slot) = self.slots.get_mut(&ticket.path) else {
             return;
         };
-        if self
-            .probe
-            .has_changed(&mut slot.change_state, &ticket.path, DIR_CHANGE_RECONCILE_MS)
-        {
+        if self.probe.has_changed(
+            &mut slot.change_state,
+            &ticket.path,
+            DIR_CHANGE_RECONCILE_MS,
+        ) {
             self.total_bytes = self.total_bytes.saturating_sub(slot.bytes);
             slot.bytes = 0;
             slot.entries = None;

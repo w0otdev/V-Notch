@@ -94,11 +94,7 @@ pub fn spotlight_saved_chat_title(messages: &[SpotlightAiMessage]) -> String {
     let Some(first_user) = messages.iter().find(|m| m.role == "user") else {
         return "…".to_owned();
     };
-    let line = first_user
-        .content
-        .split(['\r', '\n'])
-        .next()
-        .unwrap_or("");
+    let line = first_user.content.split(['\r', '\n']).next().unwrap_or("");
     let mut utf16_len = 0usize;
     let mut end_byte = 0usize;
     for (idx, ch) in line.char_indices() {
@@ -308,7 +304,10 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
     ///
     /// # Errors
     /// Returns `VnCoreError::Failure` on fatal directory/filesystem errors or legacy migration I/O outage.
-    pub fn ensure_initialized(&mut self, legacy_chats: &[SpotlightSavedChat]) -> Result<(), VnCoreError> {
+    pub fn ensure_initialized(
+        &mut self,
+        legacy_chats: &[SpotlightSavedChat],
+    ) -> Result<(), VnCoreError> {
         if self.initialized {
             return Ok(());
         }
@@ -545,11 +544,18 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
             .get(&chat.id)
             .is_some_and(|issue| !issue.recovered_from_backup);
         if unrecovered {
-            return Err(VnCoreError::Failure("Cannot overwrite a damaged conversation.".to_owned()));
+            return Err(VnCoreError::Failure(
+                "Cannot overwrite a damaged conversation.".to_owned(),
+            ));
         }
-        let prev_count = self.chats.get(&chat.id).map_or(0, |m| m.summary.message_count);
+        let prev_count = self
+            .chats
+            .get(&chat.id)
+            .map_or(0, |m| m.summary.message_count);
         if chat.message_offset > prev_count {
-            return Err(VnCoreError::InvalidArg("chat tail does not follow stored conversation"));
+            return Err(VnCoreError::InvalidArg(
+                "chat tail does not follow stored conversation",
+            ));
         }
         Ok(())
     }
@@ -586,8 +592,8 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         previous: Option<&ChatManifest>,
     ) -> Result<(Vec<ChunkMeta>, Vec<SpotlightAiMessage>), VnCoreError> {
         let keep_chunks = chat.message_offset / CHAT_CHUNK_SIZE;
-        let chunks: Vec<ChunkMeta> = previous
-            .map_or_default(|p| p.chunks.iter().take(keep_chunks).cloned().collect());
+        let chunks: Vec<ChunkMeta> =
+            previous.map_or_default(|p| p.chunks.iter().take(keep_chunks).cloned().collect());
         let mut tail = Vec::new();
         let rem = chat.message_offset % CHAT_CHUNK_SIZE;
         if rem != 0
@@ -687,7 +693,10 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         Ok(())
     }
 
-    fn read_encrypted_json<T: for<'de> Deserialize<'de>>(&self, path: &Path) -> Result<T, VnCoreError> {
+    fn read_encrypted_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &Path,
+    ) -> Result<T, VnCoreError> {
         let raw = fs::read_to_string(path)
             .map_err(|e| VnCoreError::Failure(format!("failed to read encrypted record: {e}")))?;
         let plain = unprotect_string(&raw, &self.protector)?;
@@ -695,7 +704,11 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
             .map_err(|e| VnCoreError::Failure(format!("failed to parse encrypted JSON: {e}")))
     }
 
-    fn read_chunk(&self, id: &str, chunk: &ChunkMeta) -> Result<Vec<SpotlightAiMessage>, VnCoreError> {
+    fn read_chunk(
+        &self,
+        id: &str,
+        chunk: &ChunkMeta,
+    ) -> Result<Vec<SpotlightAiMessage>, VnCoreError> {
         let raw = fs::read_to_string(self.root.join(id).join(&chunk.file))
             .map_err(|e| VnCoreError::Failure(format!("failed to read chunk: {e}")))?;
         let plain = unprotect_string(&raw, &self.protector)?;
@@ -790,11 +803,7 @@ fn build_preview_text(chat: &SpotlightSavedChat, previous: Option<&ChatManifest>
     capped.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
-fn cleanup_unreferenced_chunks(
-    dir: &Path,
-    chunks: &[ChunkMeta],
-    previous: Option<&ChatManifest>,
-) {
+fn cleanup_unreferenced_chunks(dir: &Path, chunks: &[ChunkMeta], previous: Option<&ChatManifest>) {
     let mut retained: HashSet<&str> = chunks.iter().map(|c| c.file.as_str()).collect();
     if let Some(prev) = previous {
         retained.extend(prev.chunks.iter().map(|c| c.file.as_str()));
@@ -848,7 +857,9 @@ fn validate_manifest(manifest: &ChatManifest, expected_id: &str) -> Result<(), V
         let stem = &chunk.file[..chunk.file.len() - 4];
         validate_guid_n(stem)?;
         if idx + 1 < manifest.chunks.len() && chunk.count != CHAT_CHUNK_SIZE {
-            return Err(VnCoreError::Failure("non-final chunk is partial".to_owned()));
+            return Err(VnCoreError::Failure(
+                "non-final chunk is partial".to_owned(),
+            ));
         }
         total = total.saturating_add(chunk.count);
     }
@@ -894,8 +905,7 @@ mod tests {
                 let bak = dst.with_extension("enc.bak");
                 let _ = fs::copy(dst, bak);
             }
-            fs::rename(temp_source, destination)
-                .map_err(|e| VnCoreError::Failure(e.to_string()))
+            fs::rename(temp_source, destination).map_err(|e| VnCoreError::Failure(e.to_string()))
         }
     }
 
@@ -922,7 +932,11 @@ mod tests {
         assert_eq!(pruned[1].content, "a1");
     }
 
-    fn make_sample_chat(chat_id: &str, range: std::ops::Range<usize>, offset: usize) -> SpotlightSavedChat {
+    fn make_sample_chat(
+        chat_id: &str,
+        range: std::ops::Range<usize>,
+        offset: usize,
+    ) -> SpotlightSavedChat {
         SpotlightSavedChat {
             id: chat_id.to_owned(),
             provider: "OpenAI".to_owned(),
@@ -949,8 +963,12 @@ mod tests {
         let mut store = EncryptedChatStore::new(root.clone(), TestProtector, TestReplacer);
         store.ensure_initialized(&[]).unwrap();
         let chat_id = "0123456789abcdef0123456789abcdef";
-        store.save_chat(&make_sample_chat(chat_id, 0..70, 0)).unwrap();
-        store.save_chat(&make_sample_chat(chat_id, 70..75, 70)).unwrap();
+        store
+            .save_chat(&make_sample_chat(chat_id, 0..70, 0))
+            .unwrap();
+        store
+            .save_chat(&make_sample_chat(chat_id, 70..75, 70))
+            .unwrap();
         store.flush().unwrap();
 
         let page = store.load(chat_id, 40, 10).unwrap().unwrap();

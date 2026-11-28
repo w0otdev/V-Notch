@@ -80,11 +80,7 @@ pub struct ShellTargetFlags {
 
 /// Classifies a Shell item target into a launch resolution mode.
 #[must_use]
-pub fn classify_shell_target(
-    path: &str,
-    app_id: &str,
-    flags: ShellTargetFlags,
-) -> ShellTargetMode {
+pub fn classify_shell_target(path: &str, app_id: &str, flags: ShellTargetFlags) -> ShellTargetMode {
     if flags.is_unc {
         return ShellTargetMode::Empty;
     }

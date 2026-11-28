@@ -419,7 +419,11 @@ impl SpotlightPreferencesModel {
     ///
     /// # Errors
     /// Returns `VnCoreError::Failure` on serialization or filesystem failure.
-    pub fn save_to_path(&self, path: &Path, replacer: &dyn FileReplacer) -> Result<(), VnCoreError> {
+    pub fn save_to_path(
+        &self,
+        path: &Path,
+        replacer: &dyn FileReplacer,
+    ) -> Result<(), VnCoreError> {
         let json = serde_json::to_string(&self.state)
             .map_err(|e| VnCoreError::Failure(format!("failed to serialize preferences: {e}")))?;
         write_atomic_json(path, &json, replacer)
@@ -435,7 +439,8 @@ pub fn compute_usage_boost(
     remembered: bool,
 ) -> f64 {
     let safe_count = count.max(0);
-    let count_boost = (COUNT_BOOST_FACTOR * (1.0 + f64::from(safe_count)).log2()).min(COUNT_BOOST_CAP);
+    let count_boost =
+        (COUNT_BOOST_FACTOR * (1.0 + f64::from(safe_count)).log2()).min(COUNT_BOOST_CAP);
     let mut recency_boost = 0.0;
     if safe_count > 0 {
         let age_days = if now_utc_ticks > last_launched_utc_ticks {
@@ -632,12 +637,7 @@ impl SpotlightUsageModel {
 
     /// Computes normalized usage boost for `(id, norm_query)` at `now_utc_ticks`.
     #[must_use]
-    pub fn get_boost_normalized(
-        &self,
-        id: &str,
-        norm_query: &str,
-        now_utc_ticks: i64,
-    ) -> f64 {
+    pub fn get_boost_normalized(&self, id: &str, norm_query: &str, now_utc_ticks: i64) -> f64 {
         if !self.enabled {
             return 0.0;
         }
@@ -699,7 +699,11 @@ impl SpotlightUsageModel {
     ///
     /// # Errors
     /// Returns `VnCoreError::Failure` on serialization or I/O error.
-    pub fn save_to_path(&self, path: &Path, replacer: &dyn FileReplacer) -> Result<(), VnCoreError> {
+    pub fn save_to_path(
+        &self,
+        path: &Path,
+        replacer: &dyn FileReplacer,
+    ) -> Result<(), VnCoreError> {
         let json = serde_json::to_string(&self.entries)
             .map_err(|e| VnCoreError::Failure(format!("failed to serialize usage store: {e}")))?;
         write_atomic_json(path, &json, replacer)
@@ -786,7 +790,12 @@ mod tests {
     #[test]
     fn preferences_enforce_pin_cap_10_and_alias_80() {
         let mut prefs = SpotlightPreferencesModel::new();
-        let file = SpotlightSearchItem::new("file:1", SpotlightResultKind::File, "doc", r"C:\docs\doc.txt");
+        let file = SpotlightSearchItem::new(
+            "file:1",
+            SpotlightResultKind::File,
+            "doc",
+            r"C:\docs\doc.txt",
+        );
         assert!(!prefs.set_app(&file, true, "doc"));
         for i in 0..MAX_PINNED_APPS {
             let app = SpotlightSearchItem::new(
@@ -816,7 +825,11 @@ mod tests {
     #[test]
     fn preferences_reject_relative_excluded_folder() {
         let mut prefs = SpotlightPreferencesModel::new();
-        assert!(prefs.set_excluded_folders(&["relative\\path".to_owned()], |_| None).is_err());
+        assert!(
+            prefs
+                .set_excluded_folders(&["relative\\path".to_owned()], |_| None)
+                .is_err()
+        );
     }
 
     #[test]

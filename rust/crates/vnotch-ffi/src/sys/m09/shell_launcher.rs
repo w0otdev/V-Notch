@@ -1,0 +1,581 @@
+//! Win32 linguistic string comparison, Explorer reveal/ShellExecute, Start Menu & `shell:AppsFolder` discovery.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::os::windows::process::CommandExt as _;
+use std::path::Path;
+use std::process::Command;
+use std::ptr::{null, null_mut};
+
+use vnotch_core::VnCoreError;
+use vnotch_core::spotlight::{
+    ShellTargetFlags, SpotlightResultKind, SpotlightSearchItem, SystemActionKind,
+    classify_system_action, is_target_string_safe, is_unc_path, resolve_shell_target,
+};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, BHID_PropertyStore, IEnumShellItems, ILFree, IShellItem,
+    SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+};
+use windows::core::{GUID, HRESULT, Interface as _, PCWSTR};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Globalization::{CompareStringEx, LINGUISTIC_IGNORECASE};
+use windows_sys::Win32::Storage::FileSystem::{
+    FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, WIN32_FIND_DATAW,
+};
+use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
+
+use crate::sys::m03::to_wide_null;
+
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SW_SHOWNORMAL: i32 = 1;
+const MAX_START_MENU_DEPTH: usize = 32;
+const VT_LPWSTR: u16 = 31;
+
+#[repr(C)]
+struct PropertyKey {
+    fmtid: GUID,
+    pid: u32,
+}
+
+const PKEY_APP_USER_MODEL_ID: PropertyKey = PropertyKey {
+    fmtid: GUID::from_u128(0x9F4C_2855_9F79_4B39_A8D0_E1D4_2DE1_D5F3),
+    pid: 5,
+};
+
+const IID_IPROPERTY_STORE: GUID = GUID::from_u128(0x886D_8EEB_8CF2_4446_8D02_CDBA_1DBD_CF99);
+
+#[repr(C)]
+struct PropVariantRaw {
+    vt: u16,
+    w_reserved1: u16,
+    w_reserved2: u16,
+    w_reserved3: u16,
+    ptr_val: *mut u16,
+    _pad: u64,
+}
+const _: () = assert!(size_of::<PropVariantRaw>() == 24);
+
+struct StaScope(bool);
+
+impl StaScope {
+    fn enter() -> Result<Self, VnCoreError> {
+        // SAFETY: Enters STA apartment for Shell COM APIs; balanced by `CoUninitialize` on drop.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let changed_mode = hr.0 == -2_147_417_850_i32; // RPC_E_CHANGED_MODE
+        if hr.is_err() && !changed_mode {
+            return Err(VnCoreError::Failure(format!(
+                "CoInitializeEx failed: 0x{:08X}",
+                hr.0
+            )));
+        }
+        Ok(Self(hr.is_ok()))
+    }
+}
+
+impl Drop for StaScope {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Matches successful `CoInitializeEx` in `StaScope::enter`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Compares `lhs` and `rhs` using Windows `CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE)`.
+#[must_use]
+pub fn compare_strings_linguistic_icase(lhs: &str, rhs: &str) -> Ordering {
+    let lhs_u16: Vec<u16> = lhs.encode_utf16().collect();
+    let rhs_u16: Vec<u16> = rhs.encode_utf16().collect();
+    let Ok(lhs_len) = i32::try_from(lhs_u16.len()) else {
+        return lhs.cmp(rhs);
+    };
+    let Ok(rhs_len) = i32::try_from(rhs_u16.len()) else {
+        return lhs.cmp(rhs);
+    };
+    // SAFETY: Passes valid UTF-16 slice pointers and exact lengths to `CompareStringEx` (`LOCALE_NAME_USER_DEFAULT` = null).
+    let res = unsafe {
+        CompareStringEx(
+            null(),
+            LINGUISTIC_IGNORECASE,
+            lhs_u16.as_ptr(),
+            lhs_len,
+            rhs_u16.as_ptr(),
+            rhs_len,
+            null(),
+            null(),
+            0,
+        )
+    };
+    match res {
+        1 => Ordering::Less,
+        2 => Ordering::Equal,
+        3 => Ordering::Greater,
+        _ => lhs.to_lowercase().cmp(&rhs.to_lowercase()),
+    }
+}
+
+/// Reveals `target` inside Windows Explorer using `SHParseDisplayName` + `SHOpenFolderAndSelectItems`.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] on unsafe path or [`VnCoreError::Failure`] if Shell fails.
+pub fn reveal_in_explorer(target: &str) -> Result<(), VnCoreError> {
+    if target.is_empty() || target.len() >= 32768 || !is_target_string_safe(target) {
+        return Err(VnCoreError::InvalidArg("unsafe reveal path"));
+    }
+    let wide = to_wide_null(target)?;
+    reveal_in_explorer_u16(&wide)
+}
+
+/// Reveals a NUL-terminated UTF-16 path in Explorer (`vn_spotlight_launcher_reveal_in_explorer` seam).
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] if STA COM or Shell parsing/selection fails.
+pub fn reveal_in_explorer_u16(wide_null: &[u16]) -> Result<(), VnCoreError> {
+    let _sta = StaScope::enter()?;
+    let mut pidl = null_mut();
+    // SAFETY: `wide_null` is NUL-terminated UTF-16; `pidl` is freed with `ILFree` below.
+    let hr_parse =
+        unsafe { SHParseDisplayName(PCWSTR(wide_null.as_ptr()), None, &raw mut pidl, 0, None) };
+    if let Err(err) = hr_parse {
+        return Err(VnCoreError::Failure(format!(
+            "SHParseDisplayName failed: 0x{:08X}",
+            err.code().0
+        )));
+    }
+    if pidl.is_null() {
+        return Err(VnCoreError::Failure(
+            "SHParseDisplayName returned null".to_owned(),
+        ));
+    }
+    // SAFETY: `pidl` is a valid absolute PIDL owned by this function and freed immediately after.
+    let hr_sel = unsafe {
+        let res = SHOpenFolderAndSelectItems(pidl, None, 0);
+        ILFree(Some(pidl));
+        res
+    };
+    hr_sel.map_err(|e| {
+        VnCoreError::Failure(format!(
+            "SHOpenFolderAndSelectItems failed: 0x{:08X}",
+            e.code().0
+        ))
+    })
+}
+
+/// Executes a Spotlight target string or reveals it in Explorer, returning the classified [`SystemActionKind`].
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] or [`VnCoreError::Failure`] if execution fails.
+pub fn execute_target(target: &str, reveal: bool) -> Result<SystemActionKind, VnCoreError> {
+    if !is_target_string_safe(target) {
+        return Err(VnCoreError::InvalidArg("unsafe execution target"));
+    }
+    if reveal {
+        reveal_in_explorer(target)?;
+        return Ok(SystemActionKind::Unknown);
+    }
+    let (action, _wait_ms) = classify_system_action(target);
+    match action {
+        SystemActionKind::Unknown => shell_execute_open(target).map(|()| SystemActionKind::Unknown),
+        SystemActionKind::RecycleBin => {
+            shell_execute_open("shell:RecycleBinFolder").map(|()| SystemActionKind::RecycleBin)
+        }
+        SystemActionKind::Lock => {
+            // SAFETY: `LockWorkStation` takes no parameters.
+            let ok = unsafe { LockWorkStation() };
+            if ok == 0 {
+                Err(VnCoreError::Failure("LockWorkStation failed".to_owned()))
+            } else {
+                Ok(SystemActionKind::Lock)
+            }
+        }
+        SystemActionKind::Restart => run_shutdown(&["/r", "/t", "0"]).map(|()| action),
+        SystemActionKind::Shutdown => run_shutdown(&["/s", "/t", "0"]).map(|()| action),
+        SystemActionKind::SignOut => run_shutdown(&["/l"]).map(|()| action),
+        SystemActionKind::Hibernate => run_shutdown(&["/h"]).map(|()| action),
+        SystemActionKind::AdvancedRestart => {
+            run_shutdown(&["/r", "/o", "/t", "0"]).map(|()| action)
+        }
+    }
+}
+
+fn shell_execute_open(target: &str) -> Result<(), VnCoreError> {
+    let target_w = to_wide_null(target)?;
+    let verb_w = to_wide_null("open")?;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).unwrap_or(112),
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: null_mut(),
+        lpVerb: verb_w.as_ptr(),
+        lpFile: target_w.as_ptr(),
+        lpParameters: null(),
+        lpDirectory: null(),
+        nShow: SW_SHOWNORMAL,
+        hInstApp: null_mut(),
+        lpIDList: null_mut(),
+        lpClass: null(),
+        hkeyClass: null_mut(),
+        dwHotKey: 0,
+        Anonymous: windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW_0::default(),
+        hProcess: null_mut(),
+    };
+    // SAFETY: `info` is valid for the duration of `ShellExecuteExW` with NUL-terminated wide buffers.
+    let ok = unsafe { ShellExecuteExW(&raw mut info) };
+    if ok == 0 {
+        Err(VnCoreError::Failure("ShellExecuteExW failed".to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
+fn run_shutdown(args: &[&str]) -> Result<(), VnCoreError> {
+    let sys_dir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let exe = Path::new(&sys_dir).join("System32").join("shutdown.exe");
+    let mut child = Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| VnCoreError::Failure(format!("shutdown.exe spawn failed: {e}")))?;
+    let _ = child.try_wait();
+    Ok(())
+}
+
+/// Scans `start_menu_root` recursively for `.lnk` shortcuts, writing packed UTF-16 `title\0path\0` pairs.
+///
+/// Returns `(total_u16_units_needed, fit_in_buffer)`.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if `start_menu_root` is empty.
+struct ShortcutScanOut<'a> {
+    queue: VecDeque<(Vec<u16>, usize)>,
+    out_buf: Option<&'a mut [u16]>,
+    written: usize,
+    overflow: bool,
+}
+
+/// Scans `start_menu_root` recursively for `.lnk` shortcuts into packed UTF-16 `title\0path\0` pairs.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] on overflow or invalid input.
+pub fn scan_start_menu_u16_pairs(
+    start_menu_root: &[u16],
+    out_buf: Option<&mut [u16]>,
+) -> Result<(usize, bool), VnCoreError> {
+    if start_menu_root.is_empty() {
+        return Ok((0, true));
+    }
+    let mut state = ShortcutScanOut {
+        queue: VecDeque::from([(start_menu_root.to_vec(), 0usize)]),
+        out_buf,
+        written: 0,
+        overflow: false,
+    };
+
+    while let Some((dir, depth)) = state.queue.pop_front() {
+        let mut pattern = dir.clone();
+        pattern.extend_from_slice(&[u16::from(b'\\'), u16::from(b'*'), 0]);
+        scan_dir_shortcuts(&dir, &pattern, depth, &mut state);
+    }
+    Ok((state.written, !state.overflow))
+}
+
+struct FindGuard(HANDLE);
+
+impl Drop for FindGuard {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: Owned find handle returned by `FindFirstFileExW`.
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+}
+
+fn scan_dir_shortcuts(
+    dir: &[u16],
+    pattern_null: &[u16],
+    depth: usize,
+    state: &mut ShortcutScanOut<'_>,
+) {
+    let mut fd = WIN32_FIND_DATAW::default();
+    // SAFETY: `pattern_null` is NUL-terminated UTF-16; `fd` is stack-allocated.
+    let raw = unsafe {
+        FindFirstFileExW(
+            pattern_null.as_ptr(),
+            FindExInfoBasic,
+            (&raw mut fd).cast::<c_void>(),
+            FindExSearchNameMatch,
+            null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let guard = FindGuard(raw);
+    loop {
+        process_shortcut_entry(dir, &fd, depth, state);
+        // SAFETY: `guard.0` is an open `FindFirstFileExW` handle; `fd` is writable.
+        if unsafe { FindNextFileW(guard.0, &raw mut fd) } == 0 {
+            break;
+        }
+    }
+}
+
+fn process_shortcut_entry(
+    dir: &[u16],
+    fd: &WIN32_FIND_DATAW,
+    depth: usize,
+    state: &mut ShortcutScanOut<'_>,
+) {
+    let name_len = fd
+        .cFileName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fd.cFileName.len());
+    let name = &fd.cFileName[..name_len];
+    if name.is_empty() || name == [u16::from(b'.')] || name == [u16::from(b'.'), u16::from(b'.')] {
+        return;
+    }
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        if depth < MAX_START_MENU_DEPTH && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        {
+            let mut sub = Vec::with_capacity(dir.len() + 1 + name.len());
+            sub.extend_from_slice(dir);
+            sub.push(u16::from(b'\\'));
+            sub.extend_from_slice(name);
+            state.queue.push_back((sub, depth + 1));
+        }
+        return;
+    }
+    if !ends_with_lnk_u16(name) {
+        return;
+    }
+    let title = &name[..name.len() - 4];
+    let needed = title.len() + 1 + dir.len() + 1 + name.len() + 1;
+    if !state.overflow
+        && let Some(buf) = state.out_buf.as_deref_mut()
+        && state.written + needed <= buf.len()
+    {
+        write_pair_to_buf(buf, &mut state.written, title, (dir, name));
+    } else {
+        state.overflow = true;
+        state.written += needed;
+    }
+}
+
+fn write_pair_to_buf(
+    buf: &mut [u16],
+    pos: &mut usize,
+    title: &[u16],
+    (dir, name): (&[u16], &[u16]),
+) {
+    buf[*pos..*pos + title.len()].copy_from_slice(title);
+    *pos += title.len();
+    buf[*pos] = 0;
+    *pos += 1;
+    buf[*pos..*pos + dir.len()].copy_from_slice(dir);
+    *pos += dir.len();
+    buf[*pos] = u16::from(b'\\');
+    *pos += 1;
+    buf[*pos..*pos + name.len()].copy_from_slice(name);
+    *pos += name.len();
+    buf[*pos] = 0;
+    *pos += 1;
+}
+
+fn ends_with_lnk_u16(name: &[u16]) -> bool {
+    name.len() >= 4
+        && name[name.len() - 4..]
+            .iter()
+            .zip(b".lnk")
+            .all(|(&u, &b)| u8::try_from(u).is_ok_and(|ch| ch.eq_ignore_ascii_case(&b)))
+}
+
+/// Discovers installed Start Menu shortcuts and `shell:AppsFolder` applications.
+#[must_use]
+pub fn build_app_catalog() -> Vec<SpotlightSearchItem> {
+    let mut apps = HashMap::<String, SpotlightSearchItem>::new();
+    for env_key in ["APPDATA", "ProgramData"] {
+        if let Ok(base) = std::env::var(env_key) {
+            let root = Path::new(&base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu");
+            collect_start_menu_utf8(&root.to_string_lossy(), &mut apps);
+        }
+    }
+    collect_apps_folder_items(&mut apps);
+    apps.into_values().collect()
+}
+
+fn collect_start_menu_utf8(root: &str, apps: &mut HashMap<String, SpotlightSearchItem>) {
+    let root_u16: Vec<u16> = root.encode_utf16().collect();
+    let Ok((needed, _)) = scan_start_menu_u16_pairs(&root_u16, None) else {
+        return;
+    };
+    if needed == 0 {
+        return;
+    }
+    let mut buf = vec![0u16; needed];
+    if !matches!(
+        scan_start_menu_u16_pairs(&root_u16, Some(&mut buf)),
+        Ok((_, true))
+    ) {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some(t_end) = buf[pos..].iter().position(|&c| c == 0) else {
+            break;
+        };
+        let title = String::from_utf16_lossy(&buf[pos..pos + t_end]);
+        pos += t_end + 1;
+        let Some(p_end) = buf[pos..].iter().position(|&c| c == 0) else {
+            break;
+        };
+        let shortcut = String::from_utf16_lossy(&buf[pos..pos + p_end]);
+        pos += p_end + 1;
+        if !shortcut.is_empty() {
+            let key = shortcut.to_lowercase();
+            apps.entry(key).or_insert_with(|| {
+                let mut item = SpotlightSearchItem::new(
+                    format!("app:{shortcut}"),
+                    SpotlightResultKind::Application,
+                    title,
+                    shortcut.clone(),
+                )
+                .with_subtitle("spotlight.kind.application");
+                item.icon_path = Some(shortcut);
+                item
+            });
+        }
+    }
+}
+
+fn collect_apps_folder_items(apps: &mut HashMap<String, SpotlightSearchItem>) {
+    let Ok(_sta) = StaScope::enter() else { return };
+    let Ok(apps_w) = to_wide_null("shell:AppsFolder") else {
+        return;
+    };
+    // SAFETY: `apps_w` is NUL-terminated UTF-16 inside an initialized STA apartment.
+    let Ok(folder): Result<IShellItem, _> =
+        (unsafe { SHCreateItemFromParsingName(PCWSTR(apps_w.as_ptr()), None) })
+    else {
+        return;
+    };
+    // SAFETY: Binds `BHID_EnumItems` to obtain `IEnumShellItems`.
+    let Ok(enumerator): Result<IEnumShellItems, _> =
+        (unsafe { folder.BindToHandler(None, &BHID_EnumItems) })
+    else {
+        return;
+    };
+    loop {
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        // SAFETY: Queries next shell item into `batch`.
+        let hr = unsafe { enumerator.Next(&mut batch, Some(&raw mut fetched)) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        if let Some(item) = batch[0].take() {
+            insert_shell_app_item(&item, apps);
+        }
+    }
+}
+
+fn insert_shell_app_item(item: &IShellItem, apps: &mut HashMap<String, SpotlightSearchItem>) {
+    let name = read_shell_display_name(item, SIGDN_NORMALDISPLAY);
+    let path = read_shell_display_name(item, SIGDN_FILESYSPATH);
+    let app_id = read_app_user_model_id(item)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| read_shell_display_name(item, SIGDN_PARENTRELATIVEPARSING));
+    let exists = !path.is_empty() && Path::new(&path).exists();
+    let target = resolve_shell_target(
+        &path,
+        &app_id,
+        ShellTargetFlags {
+            is_unc: is_unc_path(&path),
+            exists_on_disk: exists,
+        },
+    );
+    if name.is_empty() || target.is_empty() {
+        return;
+    }
+    let key = target.to_lowercase();
+    apps.entry(key).or_insert_with(|| {
+        let mut entry = SpotlightSearchItem::new(
+            format!("app:{target}"),
+            SpotlightResultKind::Application,
+            name,
+            target,
+        )
+        .with_subtitle("spotlight.kind.application");
+        entry.icon_path = exists.then_some(path);
+        entry
+    });
+}
+
+fn read_shell_display_name(item: &IShellItem, sigdn: windows::Win32::UI::Shell::SIGDN) -> String {
+    // SAFETY: `IShellItem::GetDisplayName` returns a `CoTaskMemFree`-owned PWSTR.
+    let Ok(pwstr) = (unsafe { item.GetDisplayName(sigdn) }) else {
+        return String::new();
+    };
+    // SAFETY: `pwstr` is a valid NUL-terminated UTF-16 string returned by `GetDisplayName`.
+    let s = unsafe { pwstr.to_string() }.unwrap_or_default();
+    // SAFETY: Frees PWSTR returned by `IShellItem::GetDisplayName`.
+    unsafe { CoTaskMemFree(Some(pwstr.0.cast::<c_void>())) };
+    s
+}
+
+fn read_app_user_model_id(item: &IShellItem) -> Option<String> {
+    type GetValueFn =
+        unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariantRaw) -> HRESULT;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    let store: windows::core::IUnknown =
+        // SAFETY: Binds `BHID_PropertyStore` requesting `IPropertyStore`.
+        unsafe { item.BindToHandler(None, &BHID_PropertyStore) }.ok()?;
+    let mut prop_ptr: *mut c_void = null_mut();
+    // SAFETY: Queries `IPropertyStore` interface.
+    let hr_qi = unsafe { store.query(&IID_IPROPERTY_STORE, &raw mut prop_ptr) };
+    if hr_qi.is_err() || prop_ptr.is_null() {
+        return None;
+    }
+    let mut pv = PropVariantRaw {
+        vt: 0,
+        w_reserved1: 0,
+        w_reserved2: 0,
+        w_reserved3: 0,
+        ptr_val: null_mut(),
+        _pad: 0,
+    };
+    // SAFETY: `IPropertyStore::GetValue` is slot 5; `IUnknown::Release` is slot 2.
+    unsafe {
+        let vtbl = *prop_ptr.cast::<*const *const c_void>();
+        let get_val: GetValueFn = std::mem::transmute(*vtbl.add(5));
+        let hr = get_val(prop_ptr, &PKEY_APP_USER_MODEL_ID, &raw mut pv);
+        let rel: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+        let _ = rel(prop_ptr);
+        if hr.is_ok() && pv.vt == VT_LPWSTR && !pv.ptr_val.is_null() {
+            let len = (0..32768usize)
+                .take_while(|&i| *pv.ptr_val.add(i) != 0)
+                .count();
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(pv.ptr_val, len));
+            CoTaskMemFree(Some(pv.ptr_val.cast::<c_void>()));
+            Some(text)
+        } else {
+            None
+        }
+    }
+}

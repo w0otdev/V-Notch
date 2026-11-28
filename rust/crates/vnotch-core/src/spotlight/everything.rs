@@ -109,8 +109,8 @@ pub fn pack_everything_ipc_query_u16(
     let total_bytes = EVERYTHING_QUERY_HEADER_BYTES
         .checked_add(string_bytes)
         .ok_or(VnCoreError::InvalidArg("packet length overflow"))?;
-    let required = u32::try_from(total_bytes)
-        .map_err(|_| VnCoreError::InvalidArg("packet exceeds u32"))?;
+    let required =
+        u32::try_from(total_bytes).map_err(|_| VnCoreError::InvalidArg("packet exceeds u32"))?;
     if out_buf.len() < total_bytes {
         return Err(VnCoreError::BufferTooSmall { required });
     }

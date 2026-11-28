@@ -137,8 +137,8 @@ impl AiUsageSnapshot {
                 if let Some(claude) = target.get("usage") {
                     self.input = json_non_neg_i64(claude, "input_tokens").unwrap_or(self.input);
                     self.output = json_non_neg_i64(claude, "output_tokens").unwrap_or(self.output);
-                    self.cache_read =
-                        json_non_neg_i64(claude, "cache_read_input_tokens").unwrap_or(self.cache_read);
+                    self.cache_read = json_non_neg_i64(claude, "cache_read_input_tokens")
+                        .unwrap_or(self.cache_read);
                     self.cache_created = json_non_neg_i64(claude, "cache_creation_input_tokens")
                         .unwrap_or(self.cache_created);
                     self.tokens =
@@ -158,10 +158,7 @@ impl AiUsageSnapshot {
 }
 
 fn json_non_neg_i64(obj: &Value, key: &str) -> Option<i64> {
-    obj.as_object()?
-        .get(key)?
-        .as_i64()
-        .filter(|&n| n >= 0)
+    obj.as_object()?.get(key)?.as_i64().filter(|&n| n >= 0)
 }
 
 /// Validates an API key (`1..=4096` printable non-space ASCII characters `'!'..='~'`).
@@ -202,7 +199,10 @@ pub fn resolve_provider_error(code: i32, streaming: bool) -> (&'static str, Stri
 #[must_use]
 pub fn resolve_stream_error(label: &str, code: i32) -> (&'static str, String) {
     if label == "insufficient_quota" {
-        return ("spotlight.ai.billingError", "API insufficient_quota".to_owned());
+        return (
+            "spotlight.ai.billingError",
+            "API insufficient_quota".to_owned(),
+        );
     }
     if label == "context_length_exceeded" {
         return (
@@ -495,7 +495,9 @@ fn extract_claude_response(map: &serde_json::Map<String, Value>) -> Option<Strin
 /// Formats an AI model identifier for concise UI display (`SpotlightAiModelName.cs`).
 #[must_use]
 pub fn format_model_name(model: &str, provider: &str) -> String {
-    const FAMILIES: &[&str] = &["gpt", "claude", "gemini", "deepseek", "sol", "o1", "o3", "o4"];
+    const FAMILIES: &[&str] = &[
+        "gpt", "claude", "gemini", "deepseek", "sol", "o1", "o3", "o4",
+    ];
     let trimmed = model.trim();
     if trimmed.is_empty() {
         return provider.to_owned();
@@ -777,7 +779,11 @@ impl SseStreamDecoder {
         }
     }
 
-    fn emit_delta(&mut self, root: &Value, out: &mut Vec<SseDecodedEvent>) -> Result<(), VnCoreError> {
+    fn emit_delta(
+        &mut self,
+        root: &Value,
+        out: &mut Vec<SseDecodedEvent>,
+    ) -> Result<(), VnCoreError> {
         let delta = read_sse_delta(root, self.provider);
         if delta.is_empty() {
             return Ok(());
@@ -886,7 +892,9 @@ pub struct AiRequestParams<'a> {
 ///
 /// # Errors
 /// Returns `VnCoreError::InvalidArg` on missing/invalid configuration or API key.
-pub fn build_ai_request_spec(params: AiRequestParams<'_>) -> Result<AiHttpRequestSpec, VnCoreError> {
+pub fn build_ai_request_spec(
+    params: AiRequestParams<'_>,
+) -> Result<AiHttpRequestSpec, VnCoreError> {
     let key = params.api_key.trim();
     let model = params.model.trim();
     if key.is_empty() || model.is_empty() {
@@ -955,9 +963,8 @@ fn build_gemini_request_spec(
     } else {
         "generateContent"
     };
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{escaped_model}:{action}"
-    );
+    let url =
+        format!("https://generativelanguage.googleapis.com/v1beta/models/{escaped_model}:{action}");
     let contents: Vec<Value> = history
         .iter()
         .map(|m| {
@@ -965,7 +972,11 @@ fn build_gemini_request_spec(
                 Some(p) if !p.is_empty() => Value::Array(p.clone()),
                 _ => serde_json::json!([{ "text": m.content }]),
             };
-            let role = if m.role == "assistant" { "model" } else { "user" };
+            let role = if m.role == "assistant" {
+                "model"
+            } else {
+                "user"
+            };
             serde_json::json!({ "role": role, "parts": parts })
         })
         .collect();

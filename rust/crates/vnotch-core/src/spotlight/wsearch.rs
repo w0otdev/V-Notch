@@ -299,7 +299,10 @@ pub fn normalize_wsearch_result_path(raw_path: &str) -> String {
 }
 
 fn normalize_file_uri(mut rest: &str) -> String {
-    let slash_count = rest.bytes().take_while(|&b| b == b'/' || b == b'\\').count();
+    let slash_count = rest
+        .bytes()
+        .take_while(|&b| b == b'/' || b == b'\\')
+        .count();
     let mut out = String::with_capacity(rest.len());
     let after = &rest[slash_count..];
     let after_bytes = after.as_bytes();

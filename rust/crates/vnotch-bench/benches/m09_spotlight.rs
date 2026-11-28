@@ -12,12 +12,14 @@ use serde_json::Value;
 use vnotch_core::spotlight::{
     AiProvider, AiUsageSnapshot, AppSearchIndex, CachedDirectoryEntry, DirChangeProbe,
     DirectoryCache, LocaleNumberFormat, ScanDirContext, SpotlightAiMessage, SpotlightResultKind,
-    SpotlightSearchItem, SseStreamDecoder, WSearchSqlRequest, build_wsearch_query_sql, merge_provider_batches,
-    normalize_wsearch_result_path, parse_everything_reply_bytes, prune_chat_request_context,
-    sanitize_wsearch_query, scan_cached_entries, sha256_upper_hex, try_evaluate_calculator,
+    SpotlightSearchItem, SseStreamDecoder, WSearchSqlRequest, build_wsearch_query_sql,
+    merge_provider_batches, normalize_wsearch_result_path, parse_everything_reply_bytes,
+    prune_chat_request_context, sanitize_wsearch_query, scan_cached_entries, sha256_upper_hex,
+    try_evaluate_calculator,
 };
 
-const CALC_GOLDEN: &str = include_str!("../../../../Tests/golden/m09-spotlight/calculator-cases.json");
+const CALC_GOLDEN: &str =
+    include_str!("../../../../Tests/golden/m09-spotlight/calculator-cases.json");
 const WSEARCH_GOLDEN: &str =
     include_str!("../../../../Tests/golden/m09-spotlight/windows-search-cases.json");
 const AI_GOLDEN: &str =
@@ -51,8 +53,13 @@ fn build_app_fixture(count: usize) -> Vec<SpotlightSearchItem> {
             let base = prefixes[i % prefixes.len()];
             let title = format!("{base} {i}");
             let target = format!("C:\\Program Files\\Vendor{i}\\{base}.exe");
-            SpotlightSearchItem::new(format!("app:{i}"), SpotlightResultKind::Application, title, target)
-                .with_subtitle("Application")
+            SpotlightSearchItem::new(
+                format!("app:{i}"),
+                SpotlightResultKind::Application,
+                title,
+                target,
+            )
+            .with_subtitle("Application")
         })
         .collect()
 }
@@ -171,7 +178,10 @@ fn build_everything_reply_buffer(count: usize) -> Vec<u8> {
         let name_off = u32::try_from(strings_start + strings.len()).unwrap_or(0);
         push_u16_nul(&mut strings, &format!("document_{i}.pdf"));
         let path_off = u32::try_from(strings_start + strings.len()).unwrap_or(0);
-        push_u16_nul(&mut strings, &format!("C:\\Users\\Alice\\Work\\Folder{}", i % 32));
+        push_u16_nul(
+            &mut strings,
+            &format!("C:\\Users\\Alice\\Work\\Folder{}", i % 32),
+        );
         table.extend_from_slice(&flags.to_le_bytes());
         table.extend_from_slice(&name_off.to_le_bytes());
         table.extend_from_slice(&path_off.to_le_bytes());
@@ -323,7 +333,9 @@ fn build_chat_chunk_fixture() -> (Vec<u8>, Vec<SpotlightAiMessage>) {
 
 fn bench_chat_chunk_hash_and_prune_64k(group: &mut BenchmarkGroup<'_, WallTime>) {
     let (json_bytes, messages) = build_chat_chunk_fixture();
-    group.throughput(Throughput::Bytes(u64::try_from(json_bytes.len()).unwrap_or(0)));
+    group.throughput(Throughput::Bytes(
+        u64::try_from(json_bytes.len()).unwrap_or(0),
+    ));
     group.bench_function("chat_chunk_hash_and_prune_64k", |b| {
         b.iter(|| {
             let hash = sha256_upper_hex(black_box(&json_bytes));
