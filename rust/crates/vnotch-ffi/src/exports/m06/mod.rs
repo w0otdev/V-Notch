@@ -282,4 +282,60 @@ mod tests {
             VnStatus::InvalidArg as i32
         );
     }
+
+    #[test]
+    fn smartcrop_infer_req_rejects_overlapping_buffers() {
+        let mut backing = vec![CoreDetection::default(); 3550];
+        let det_ptr = backing.as_mut_ptr();
+        let px_ptr = det_ptr.cast::<u8>();
+        let det_bytes = 3549 * size_of::<CoreDetection>();
+        assert_eq!(
+            pods::ensure_disjoint_slices(&[(px_ptr, 64), (det_ptr.cast::<u8>(), det_bytes)]),
+            Err(VnStatus::InvalidArg)
+        );
+        let req = VnSmartCropInferReq {
+            pixels: px_ptr,
+            length: 64,
+            width: 4,
+            height: 4,
+            stride: 16,
+            capacity: 3549,
+            _pad: 0,
+            detections: det_ptr,
+        };
+        let (mut count, mut dml) = (0i32, 0u8);
+        assert_eq!(
+            vn_smartcrop_session_infer_req(0, &raw const req, &raw mut count, &raw mut dml),
+            VnStatus::InvalidArg as i32
+        );
+    }
+
+    #[test]
+    fn palette_v2_stride_check_avoids_i32_overflow() {
+        let dummy_px = [0u8; 64];
+        let mut out_pal = PaletteResult::default();
+        let wide_req = VnColorRequest {
+            op: 0,
+            width: i32::MAX / 2,
+            height: 8,
+            stride: 100,
+            byte_len: 0,
+            pixel_count: 0,
+            pixels: dummy_px.as_ptr(),
+            mut_pixels: ptr::null_mut(),
+            left_or_h: 0.0,
+            top_or_s: 0.0,
+            right_or_l: 0.0,
+            bottom_or_ratio: 0.0,
+            color1_rgba: 0,
+            color2_rgba: 0,
+            is_empty: 0,
+            _reserved: [0; 7],
+        };
+        assert_eq!(
+            vn_dicolor_extract_palette_v2(&raw const wide_req, &raw mut out_pal),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(out_pal.is_monotone, 1);
+    }
 }

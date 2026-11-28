@@ -20,7 +20,7 @@ use vnotch_core::imaging::palette::{
     hsl_to_color, to_hsl,
 };
 use vnotch_core::imaging::smartcrop::cache::{CropRequestParams, ParentCropInfo};
-use vnotch_core::imaging::{CoreRect, PaletteResult, SubjectBounds};
+use vnotch_core::imaging::{CoreDetection, CoreRect, PaletteResult, SubjectBounds};
 
 use crate::abi::{VnStatus, ffi_guard};
 use crate::exports::m06::pods::{
@@ -293,6 +293,13 @@ pub extern "system" fn vn_smartcrop_session_infer_req(
             if cap < 3549 {
                 return Err(VnStatus::InvalidArg);
             }
+            let det_bytes = cap
+                .checked_mul(std::mem::size_of::<CoreDetection>())
+                .ok_or(VnStatus::InvalidArg)?;
+            ensure_disjoint_slices(&[
+                (r.pixels, len),
+                (r.detections.cast::<u8>().cast_const(), det_bytes),
+            ])?;
             let sess = SMARTCROP_SESSIONS
                 .acquire(handle)
                 .ok_or(VnStatus::InvalidArg)?;
@@ -331,19 +338,22 @@ pub extern "system" fn vn_dicolor_extract_palette_v2(
             if r.byte_len < 0 {
                 return Err(VnStatus::InvalidArg);
             }
-            let res =
-                if r.pixels.is_null() || r.width <= 0 || r.height <= 0 || r.stride < r.width * 4 {
-                    extract_palette_fast(&[], r.width, r.height, r.stride)
+            let res = if r.pixels.is_null()
+                || r.width <= 0
+                || r.height <= 0
+                || i64::from(r.stride) < i64::from(r.width) * 4
+            {
+                extract_palette_fast(&[], r.width, r.height, r.stride)
+            } else {
+                let len = if r.byte_len > 0 {
+                    pos_usize(r.byte_len)?
                 } else {
-                    let len = if r.byte_len > 0 {
-                        pos_usize(r.byte_len)?
-                    } else {
-                        usize::try_from(i64::from(r.stride) * i64::from(r.height))
-                            .map_err(|_| VnStatus::InvalidArg)?
-                    };
-                    let pixels = slice_from_raw(r.pixels, len)?;
-                    extract_palette_fast(pixels, r.width, r.height, r.stride)
+                    usize::try_from(i64::from(r.stride) * i64::from(r.height))
+                        .map_err(|_| VnStatus::InvalidArg)?
                 };
+                let pixels = slice_from_raw(r.pixels, len)?;
+                extract_palette_fast(pixels, r.width, r.height, r.stride)
+            };
             write_aligned(out_res, res)
         }
     })

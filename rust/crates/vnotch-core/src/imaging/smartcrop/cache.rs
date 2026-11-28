@@ -109,6 +109,9 @@ impl SmartCropCacheState {
         fingerprint: u64,
         parent: Option<ParentCropInfo>,
     ) -> Option<Vec<CoreDetection>> {
+        if fingerprint == 0 {
+            return None;
+        }
         if let Some((dets, seq)) = self.inference_cache.get_mut(&fingerprint) {
             self.access_seq += 1;
             *seq = self.access_seq;
@@ -133,6 +136,9 @@ impl SmartCropCacheState {
 
     /// Inserts detections into the bounded LRU inference cache.
     pub fn insert_inference(&mut self, fingerprint: u64, detections: Vec<CoreDetection>) {
+        if fingerprint == 0 {
+            return;
+        }
         if self.inference_cache.len() >= self.max_entries
             && !self.inference_cache.contains_key(&fingerprint)
             && let Some((&oldest_key, _)) =
@@ -373,5 +379,8 @@ mod tests {
         state.insert_inference(30, vec![CoreDetection::default()]);
         assert!(state.get_or_translate_cached_detections(20, None).is_none());
         assert!(state.get_or_translate_cached_detections(10, None).is_some());
+
+        state.insert_inference(0, vec![CoreDetection::default()]);
+        assert!(state.get_or_translate_cached_detections(0, None).is_none());
     }
 }
