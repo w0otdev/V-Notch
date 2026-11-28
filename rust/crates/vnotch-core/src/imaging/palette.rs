@@ -190,6 +190,70 @@ fn combine_brightness_dim(avg_luminance: f64, bright_ratio: f64) -> f64 {
     combined.clamp(0.0, 0.65)
 }
 
+/// Safe streaming 36-bucket Oklab accumulator shared by safe scalar and SIMD kernels.
+pub struct PaletteAccumulator {
+    buckets: BucketAccumulators,
+    total_pixels: i32,
+    total_color_pixels: i32,
+}
+
+impl Default for PaletteAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PaletteAccumulator {
+    /// Creates an empty 36-bucket palette accumulator.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buckets: BucketAccumulators::new(),
+            total_pixels: 0,
+            total_color_pixels: 0,
+        }
+    }
+
+    /// Validates BGRA buffer bounds for palette extraction (`dims = [width, height, stride]`).
+    #[must_use]
+    pub fn is_valid_bounds(buf_len: usize, dims: [i32; 3]) -> bool {
+        is_valid_palette_bounds(buf_len, dims[0], dims[1], dims[2])
+    }
+
+    /// Accumulates one precomputed pixel sample (`metrics = [lab_l, chroma, zone_weight]`).
+    #[inline]
+    pub fn push_sample(&mut self, bgra: [u8; 4], metrics: [f32; 3], bucket: usize) {
+        if bgra[3] < 80 {
+            return;
+        }
+        self.total_pixels += 1;
+        let [lab_l, chroma, zone_weight] = metrics;
+        if lab_l < 0.10 || chroma < 0.025 || bucket >= NUM_HUE_BUCKETS {
+            return;
+        }
+        self.total_color_pixels += 1;
+        record_bucket_sample(
+            &mut self.buckets,
+            bucket,
+            [chroma, lab_l, zone_weight],
+            bgra,
+        );
+    }
+
+    /// Finalizes dominant primary, secondary, accent, and WCAG-checked text colors.
+    #[must_use]
+    pub fn finish(&mut self) -> PaletteResult {
+        #[allow(clippy::cast_precision_loss, reason = "total_pixels <= 16384^2")]
+        if self.total_pixels > 0
+            && (self.total_color_pixels as f32 / self.total_pixels as f32) < 0.08
+        {
+            return PaletteResult::default();
+        }
+        let top = select_top_hue_buckets(&mut self.buckets, self.total_color_pixels);
+        finalize_palette_result(&self.buckets, &top)
+    }
+}
+
 /// Extracts an Oklab-bucketed color palette from a BGRA8 image.
 #[must_use]
 pub fn extract_advanced_palette(
