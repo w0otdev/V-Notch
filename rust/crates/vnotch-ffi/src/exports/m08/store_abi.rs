@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::slice;
 
+use serde::Deserialize;
 use vnotch_core::clipboard::model::{
     ClipboardCapture, ClipboardKind, ClipboardPolicy, ClipboardUnlockStatus, EntryId,
 };
@@ -140,6 +141,15 @@ pub extern "system" fn vn_clipboard_store_close(store_handle: i64) -> i32 {
     })
 }
 
+/// Postcard request payload for `vn_clipboard_store_capture` carrying approval state.
+#[derive(Deserialize)]
+pub struct AbiCaptureRequest {
+    /// Captured clipboard payload.
+    pub capture: ClipboardCapture,
+    /// Explicit caller approval for large imports exceeding `approval_threshold_bytes`.
+    pub approved: bool,
+}
+
 /// Captures a clipboard item and returns postcard-encoded `ClipboardImportResult` (`vn_clipboard_store_capture`).
 #[unsafe(no_mangle)]
 #[allow(
@@ -158,10 +168,15 @@ pub extern "system" fn vn_clipboard_store_capture(
             .acquire(store_handle)
             .ok_or(VnStatus::InvalidArg)?;
         let raw = borrow_bytes(req_postcard, req_len)?;
-        let capture: ClipboardCapture =
-            postcard::from_bytes(raw).map_err(|_| VnStatus::InvalidArg)?;
+        let (capture, approved) = if let Ok(req) = postcard::from_bytes::<AbiCaptureRequest>(raw) {
+            (req.capture, req.approved)
+        } else {
+            let cap: ClipboardCapture =
+                postcard::from_bytes(raw).map_err(|_| VnStatus::InvalidArg)?;
+            (cap, false)
+        };
         let res = host
-            .capture(capture, false)
+            .capture(capture, approved)
             .map_err(|e| VnStatus::from(&e))?;
         let encoded = postcard::to_allocvec(&res).map_err(|_| VnStatus::Fail)?;
         write_owned(out_resp_postcard, encoded)
@@ -249,7 +264,7 @@ pub extern "system" fn vn_clipboard_store_unlock(
             .acquire(store_handle)
             .ok_or(VnStatus::InvalidArg)?;
         let pod = read_aligned_pod(req)?;
-        let pin = borrow_utf8(pod.pin_utf8, pod.pin_len)?.to_owned();
+        let pin = borrow_utf8(pod.pin_utf8, pod.pin_len)?;
         let res = host
             .unlock(pin, pod.create_if_missing != 0)
             .map_err(|e| VnStatus::from(&e))?;
@@ -337,14 +352,14 @@ pub extern "system" fn vn_clipboard_store_delete(
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_clipboard_store_prune(
     store_handle: i64,
-    _now_utc_ticks: i64,
+    now_utc_ticks: i64,
     prune_kind: u8,
 ) -> i32 {
     ffi_guard(|| {
         let host = STORE_HANDLES
             .acquire(store_handle)
             .ok_or(VnStatus::InvalidArg)?;
-        host.prune(prune_kind != 0)
+        host.prune_at(now_utc_ticks, prune_kind != 0)
             .map(|_| ())
             .map_err(|e| VnStatus::from(&e))
     })
@@ -509,18 +524,18 @@ fn eval_selection_index_op(pod: &VnClipboardSelectionReq) -> Result<i32, VnStatu
     let count = usize::try_from(pod.item_count).map_err(|_| VnStatus::InvalidArg)?;
     let in_slice = if pod.indices_len == 0 {
         &[][..]
-    } else if pod.indices_ptr.is_null() {
+    } else if pod.indices_ptr.is_null() || !pod.indices_ptr.is_aligned() {
         return Err(VnStatus::InvalidArg);
     } else {
-        // SAFETY: Caller passed `indices_ptr` valid for `indices_len` `i32` items.
+        // SAFETY: Caller passed non-null, 4-byte aligned `indices_ptr` valid for `indices_len` `i32` items.
         unsafe { slice::from_raw_parts(pod.indices_ptr, pod.indices_len as usize) }
     };
     let out_slice = if pod.out_indices_cap == 0 {
         &mut [][..]
-    } else if pod.out_indices_ptr.is_null() {
+    } else if pod.out_indices_ptr.is_null() || !pod.out_indices_ptr.is_aligned() {
         return Err(VnStatus::InvalidArg);
     } else {
-        // SAFETY: Caller passed `out_indices_ptr` valid for `out_indices_cap` mutable `i32` items.
+        // SAFETY: Caller passed non-null, 4-byte aligned `out_indices_ptr` valid for `out_indices_cap` mutable `i32` items.
         unsafe { slice::from_raw_parts_mut(pod.out_indices_ptr, pod.out_indices_cap as usize) }
     };
     if out_slice.len() < count {
@@ -569,23 +584,23 @@ fn eval_tray_op(pod: &VnClipboardTrayReq) -> Result<VnClipboardTrayResp, VnStatu
 }
 
 fn eval_reconcile_pod(pod: &VnClipboardTrayReq) -> Result<i32, VnStatus> {
-    let desired = if pod.desired_count <= 0 {
+    let desired_len = usize::try_from(pod.desired_count).map_err(|_| VnStatus::InvalidArg)?;
+    let existing_len = usize::try_from(pod.existing_count).map_err(|_| VnStatus::InvalidArg)?;
+    let desired = if desired_len == 0 {
         &[][..]
-    } else if pod.desired_to_existing_ptr.is_null() {
+    } else if pod.desired_to_existing_ptr.is_null() || !pod.desired_to_existing_ptr.is_aligned() {
         return Err(VnStatus::InvalidArg);
     } else {
-        let len = usize::try_from(pod.desired_count).unwrap_or(0);
-        // SAFETY: Caller passed `desired_to_existing_ptr` valid for `desired_count` elements.
-        unsafe { slice::from_raw_parts(pod.desired_to_existing_ptr, len) }
+        // SAFETY: Caller passed non-null, 4-byte aligned `desired_to_existing_ptr` valid for `desired_count` elements.
+        unsafe { slice::from_raw_parts(pod.desired_to_existing_ptr, desired_len) }
     };
-    let mask = if pod.existing_count <= 0 {
+    let mask = if existing_len == 0 {
         &mut [][..]
     } else if pod.out_survivor_mask_ptr.is_null() {
         return Err(VnStatus::InvalidArg);
     } else {
-        let len = usize::try_from(pod.existing_count).unwrap_or(0);
-        // SAFETY: Caller passed `out_survivor_mask_ptr` valid for `existing_count` bytes.
-        unsafe { slice::from_raw_parts_mut(pod.out_survivor_mask_ptr, len) }
+        // SAFETY: Caller passed non-null `out_survivor_mask_ptr` valid for `existing_count` bytes.
+        unsafe { slice::from_raw_parts_mut(pod.out_survivor_mask_ptr, existing_len) }
     };
     Ok(compute_reconcile_diff(desired, mask))
 }

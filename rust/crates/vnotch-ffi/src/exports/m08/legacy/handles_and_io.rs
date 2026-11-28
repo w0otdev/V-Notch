@@ -116,6 +116,9 @@ pub extern "system" fn vn_clipboard_index_put(
     personal: u8,
 ) -> i32 {
     ffi_guard(|| {
+        if slot < 0 {
+            return Err(VnStatus::InvalidArg);
+        }
         let idx = INDEX_HANDLES.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         let fp = borrow_utf16_as_string(fingerprint, length)?;
         let id = EntryId::from_u64_pair(a, b);
@@ -232,7 +235,7 @@ pub extern "system" fn vn_clipboard_hash_append(handle: i64, bytes: *const u8, l
     })
 }
 
-/// Appends UTF-16LE bytes (optionally length-framed) to SHA-256 (`vn_clipboard_hash_append_utf16`).
+/// Converts UTF-16LE text to UTF-8 and appends (optionally length-framed) to SHA-256 (`vn_clipboard_hash_append_utf16`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_clipboard_hash_append_utf16(
     handle: i64,
@@ -243,13 +246,14 @@ pub extern "system" fn vn_clipboard_hash_append_utf16(
     ffi_guard(|| {
         let hasher = HASH_HANDLES.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         let u16s = borrow_u16_slice(text, length)?;
+        let utf8 = Zeroizing::new(String::from_utf16_lossy(u16s));
+        let byte_len = i32::try_from(utf8.len()).map_err(|_| VnStatus::LimitExceeded)?;
         let mut guard = hasher.lock();
         if framed != 0 {
-            let byte_len = i32::try_from(u16s.len().saturating_mul(2)).unwrap_or(i32::MAX);
             guard.update(byte_len.to_le_bytes());
         }
-        for unit in u16s {
-            guard.update(unit.to_le_bytes());
+        if !utf8.is_empty() {
+            guard.update(utf8.as_bytes());
         }
         Ok(())
     })
@@ -628,9 +632,10 @@ fn run_directory_scan_ffi(
     let Ok(excl_u16) = borrow_u16_slice(excluded, excluded_length) else {
         return VnStatus::InvalidArg as i32;
     };
-    let Ok(lim) = usize::try_from(limit) else {
+    if !(1..=100_001).contains(&limit) {
         return VnStatus::InvalidArg as i32;
-    };
+    }
+    let lim = limit.cast_unsigned() as usize;
     match scan_directory_u16(root_u16, excl_u16, lim) {
         Ok(data) => {
             let count = i32::try_from(data.rows.len()).unwrap_or(i32::MAX);
@@ -759,7 +764,7 @@ pub extern "system" fn vn_clipboard_stream_copy(
         if maximum < 0 {
             return Err(VnStatus::InvalidArg);
         }
-        let mut buf = vec![0u8; 65_536];
+        let mut buf = Zeroizing::new(vec![0u8; 65_536]);
         let mut total = 0i64;
         while total < maximum {
             let cap = i64::try_from(buf.len()).unwrap_or(65_536);
@@ -838,16 +843,24 @@ fn load_preview_bytes(
     encoded: *const u8,
     encoded_length: i32,
 ) -> Result<std::borrow::Cow<'static, [u8]>, VnStatus> {
-    if encoded_length > 0 && !encoded.is_null() {
+    if path_length > 32_767 {
+        return Err(VnStatus::InvalidArg);
+    }
+    let has_path = !path.is_null() && path_length > 0;
+    let has_encoded = !encoded.is_null() && encoded_length > 0;
+    if (path_length > 0 && path.is_null())
+        || (encoded_length > 0 && encoded.is_null())
+        || has_path == has_encoded
+    {
+        return Err(VnStatus::InvalidArg);
+    }
+    if has_encoded {
         // SAFETY: Caller pinned `encoded` for `encoded_length` bytes; slice only used within call scope.
         let bytes =
             unsafe { slice::from_raw_parts(encoded, encoded_length.cast_unsigned() as usize) };
         return Ok(std::borrow::Cow::Owned(bytes.to_vec()));
     }
-    if path_length > 0 && !path.is_null() {
-        let p = borrow_utf16_as_string(path, path_length)?;
-        let owned = std::fs::read(p).map_err(|_| VnStatus::Fail)?;
-        return Ok(std::borrow::Cow::Owned(owned));
-    }
-    Err(VnStatus::InvalidArg)
+    let p = borrow_utf16_as_string(path, path_length)?;
+    let owned = std::fs::read(p).map_err(|_| VnStatus::Fail)?;
+    Ok(std::borrow::Cow::Owned(owned))
 }

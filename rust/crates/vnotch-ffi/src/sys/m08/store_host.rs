@@ -1,5 +1,6 @@
 //! Stateful M08 clipboard store host: bounded writer worker, preemptible search, HTTP drop resolve, and Win32 seams.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,19 +15,22 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use vnotch_core::VnCoreError;
 use vnotch_core::clipboard::model::{
-    ClipboardCapture, ClipboardContent, ClipboardImportResult, ClipboardPolicy,
+    ClipboardCapture, ClipboardContent, ClipboardImportResult, ClipboardKind, ClipboardPolicy,
     ClipboardSearchPage, ClipboardUnlockResult, DEFAULT_MAX_DROP_IMAGE_BYTES, EntryId, UtcTicks,
 };
 use vnotch_core::clipboard::preview::{
-    BgraImageDims, PreviewDecodeOptions, decode_preview_bgra, encode_bgra32_to_png,
+    BgraImageDims, MAX_DROP_PIXELS, PreviewDecodeOptions, decode_preview_bgra,
+    encode_bgra32_to_png, reencode_to_png,
 };
 use vnotch_core::clipboard::ssrf::{
-    decode_data_uri_image, extract_download_url_image, extract_html_img_src, extract_source_url,
-    is_local_import_path, strip_html_fragment_tags,
+    decode_data_uri_image, decode_html_entities, extract_download_url_image, extract_html_img_src,
+    extract_source_url, is_local_import_path, strip_html_fragment_tags,
 };
 use vnotch_core::clipboard::store::{
     AttachmentLookup, ClipboardStore, ClipboardStoreDeps, SearchPageRequest,
 };
+use vnotch_core::clipboard::vault::ClipboardVault;
+use zeroize::Zeroize;
 
 use super::fs_win32::{ExportLeaseGuard, available_disk_bytes, sweep_stale_export_leases};
 use super::http::M08HttpFetcher;
@@ -103,6 +107,7 @@ pub struct ClipboardStoreHost {
     cancel_tx: watch::Sender<bool>,
     allow_network_artwork: bool,
     export_lease_dir: PathBuf,
+    active_export_leases: Mutex<HashMap<PathBuf, ExportLeaseGuard>>,
 }
 
 impl ClipboardStoreHost {
@@ -137,6 +142,7 @@ impl ClipboardStoreHost {
             cancel_tx,
             allow_network_artwork,
             export_lease_dir,
+            active_export_leases: Mutex::new(HashMap::new()),
         })
     }
 
@@ -197,13 +203,19 @@ impl ClipboardStoreHost {
         req: &SearchPageRequest,
     ) -> Result<(u64, ClipboardSearchPage), VnCoreError> {
         let my_gen = self.search_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut guard = self.store.write();
+        let (page, backfill) = {
+            let guard = self.store.read();
+            guard.search_page_cancellable(req, || {
+                self.search_gen.load(Ordering::Acquire) != my_gen
+            })?
+        };
         if self.search_gen.load(Ordering::Acquire) != my_gen {
             return Err(VnCoreError::Cancelled);
         }
-        let page = guard.search_page(req);
-        if self.search_gen.load(Ordering::Acquire) != my_gen {
-            return Err(VnCoreError::Cancelled);
+        if !backfill.is_empty()
+            && let Some(mut wg) = self.store.try_write()
+        {
+            wg.absorb_search_cache_backfill(backfill);
         }
         Ok((my_gen, page))
     }
@@ -218,10 +230,10 @@ impl ClipboardStoreHost {
         flags: u32,
         target_size: (i32, i32),
     ) -> Result<Vec<u8>, VnCoreError> {
-        let mut guard = self.store.write();
+        let guard = self.store.read();
         if (flags & 2) != 0 {
             let png = guard
-                .read_preview_image(id)?
+                .read_preview_image_shared(id)?
                 .ok_or(VnCoreError::InvalidArg("preview image not found"))?;
             return decode_optional_scaled_preview(&png, target_size);
         }
@@ -235,10 +247,10 @@ impl ClipboardStoreHost {
     /// # Errors
     /// Returns [`VnCoreError`] if the entry does not exist or personal vault is locked.
     pub fn get_content(&self, id: EntryId, want_preview: bool) -> Result<Vec<u8>, VnCoreError> {
-        let mut guard = self.store.write();
+        let guard = self.store.read();
         if want_preview {
             return guard
-                .read_preview_image(id)?
+                .read_preview_image_shared(id)?
                 .ok_or(VnCoreError::InvalidArg("preview image not found"));
         }
         let content: ClipboardContent = guard.read_content(id)?;
@@ -246,16 +258,30 @@ impl ClipboardStoreHost {
             .map_err(|e| VnCoreError::Failure(format!("serialize clipboard content: {e}")))
     }
 
-    /// Unlocks or initializes the personal vault with a 6-digit passcode.
+    /// Unlocks or initializes the personal vault with a 6-digit passcode (PBKDF2 runs lock-free).
     ///
     /// # Errors
     /// Returns [`VnCoreError`] on writer worker failure.
     pub fn unlock(
         &self,
-        pin: String,
+        pin: &str,
         create_if_missing: bool,
     ) -> Result<ClipboardUnlockResult, VnCoreError> {
-        let res = self.run_write(move |store| store.unlock_personal(&pin, create_if_missing))?;
+        let snapshot = { self.store.read().snapshot_unlock_inputs() };
+        if let Some(rate_limited) = snapshot.rate_limited_result() {
+            return Ok(rate_limited);
+        }
+        let Some(prepared) =
+            ClipboardVault::derive_unlock_off_lock(&snapshot, pin, create_if_missing)
+        else {
+            return Ok(snapshot
+                .rate_limited_result()
+                .unwrap_or(ClipboardUnlockResult {
+                    status: vnotch_core::clipboard::model::ClipboardUnlockStatus::InvalidPin,
+                    retry_after_utc: UtcTicks(0),
+                }));
+        };
+        let res = self.run_write(move |store| store.commit_prepared_unlock(prepared))?;
         if res.succeeded() {
             self.emit_event(6, true, None);
         }
@@ -267,6 +293,8 @@ impl ClipboardStoreHost {
     /// # Errors
     /// Returns [`VnCoreError`] if resetting fails or the store is closing.
     pub fn lock(&self, reset_vault: bool) -> Result<(), VnCoreError> {
+        let personal_exports = { self.store.read().root().join("exports").join("personal") };
+        self.release_personal_export_leases(&personal_exports);
         self.run_write(move |store| {
             if reset_vault {
                 store.reset_personal()?;
@@ -277,6 +305,19 @@ impl ClipboardStoreHost {
         })?;
         self.emit_event(5, true, None);
         Ok(())
+    }
+
+    fn release_personal_export_leases(&self, personal_exports_root: &Path) {
+        let mut leases = self.active_export_leases.lock();
+        let personal_dirs: Vec<PathBuf> = leases
+            .keys()
+            .filter(|dir| dir.starts_with(personal_exports_root))
+            .cloned()
+            .collect();
+        for dir in personal_dirs {
+            leases.remove(&dir);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// Exports an attachment to `dest_path` after verifying disk space and acquiring an export lease.
@@ -351,10 +392,11 @@ impl ClipboardStoreHost {
         match op {
             0 => self.materialize_export_entries(&exports_root, ids),
             1 => {
-                release_export_paths(&exports_root, paths);
+                release_export_paths(&exports_root, paths, &self.active_export_leases);
                 Ok(Vec::new())
             }
             2 => {
+                self.keep_export_paths(&exports_root, paths)?;
                 sweep_stale_export_leases(&exports_root);
                 Ok(paths.to_vec())
             }
@@ -362,43 +404,55 @@ impl ClipboardStoreHost {
         }
     }
 
+    fn keep_export_paths(&self, exports_root: &Path, paths: &[String]) -> Result<(), VnCoreError> {
+        let Ok(canon_root) = exports_root.canonicalize() else {
+            return Ok(());
+        };
+        let mut leases = self.active_export_leases.lock();
+        for p in paths {
+            if let Ok(canon) = Path::new(p).canonicalize()
+                && canon.starts_with(&canon_root)
+                && let Some(dir) = canon.parent()
+                && dir != canon_root
+                && !leases.contains_key(dir)
+            {
+                leases.insert(
+                    dir.to_path_buf(),
+                    ExportLeaseGuard::acquire(&self.export_lease_dir)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn materialize_export_entries(
         &self,
         exports_root: &Path,
         ids: &[EntryId],
     ) -> Result<Vec<String>, VnCoreError> {
-        let _lease = ExportLeaseGuard::acquire(&self.export_lease_dir)?;
         let mut out_paths = Vec::new();
         for &id in ids {
-            let content = {
-                let mut guard = self.store.write();
-                guard.read_content(id)?
+            let guard = self.store.read();
+            let content = guard.read_content(id)?;
+            let scope = if content.entry.is_personal {
+                "personal"
+            } else {
+                "public"
             };
-            let entry_dir = exports_root.join(format!("vnotch-export-{}", id.to_d_string()));
-            fs::create_dir_all(&entry_dir)
+            let export_dir = exports_root
+                .join(scope)
+                .join(EntryId::new_random()?.to_n_string());
+            fs::create_dir_all(&export_dir)
                 .map_err(|e| VnCoreError::Failure(format!("create export dir: {e}")))?;
-            if available_disk_bytes(&entry_dir)? < MIN_FREE_DISK_MARGIN {
+            if available_disk_bytes(&export_dir)? < MIN_FREE_DISK_MARGIN {
+                let _ = fs::remove_dir_all(&export_dir);
                 return Err(VnCoreError::LimitExceeded(
                     "insufficient disk space for export",
                 ));
             }
-            let guard = self.store.read();
-            for file in &content.files {
-                let safe_name = Path::new(&file.name)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("attachment");
-                let dest = entry_dir.join(safe_name);
-                guard.materialize_attachment_to(
-                    &AttachmentLookup {
-                        id,
-                        stored_name: &file.stored_name,
-                        is_directory: file.is_directory,
-                    },
-                    &dest,
-                )?;
-                out_paths.push(dest.to_string_lossy().into_owned());
-            }
+            materialize_single_export(&guard, (id, &content), &export_dir, &mut out_paths)?;
+            let lease = ExportLeaseGuard::acquire(&self.export_lease_dir)?;
+            self.active_export_leases.lock().insert(export_dir, lease);
         }
         Ok(out_paths)
     }
@@ -408,6 +462,18 @@ impl ClipboardStoreHost {
     /// # Errors
     /// Returns [`VnCoreError`] on store persistence error.
     pub fn prune(&self, clear_public_unpinned: bool) -> Result<i32, VnCoreError> {
+        self.prune_at(0, clear_public_unpinned)
+    }
+
+    /// Runs expiry/retention pruning at an explicit UTC tick timestamp (`<= 0` uses current clock).
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] on store persistence error.
+    pub fn prune_at(
+        &self,
+        now_utc_ticks: i64,
+        clear_public_unpinned: bool,
+    ) -> Result<i32, VnCoreError> {
         let exports_root = {
             let guard = self.store.read();
             guard.root().join("exports")
@@ -419,7 +485,7 @@ impl ClipboardStoreHost {
                 store.clear_unpinned_public()
             } else {
                 store
-                    .purge_expired()
+                    .purge_expired_at(now_utc_ticks)
                     .map(|ids| i32::try_from(ids.len()).unwrap_or(i32::MAX))
             }
         })?;
@@ -458,7 +524,7 @@ impl ClipboardStoreHost {
         let max_bytes = usize::try_from(DEFAULT_MAX_DROP_IMAGE_BYTES).unwrap_or(20 * 1024 * 1024);
         if let Some(url) = pick_drop_image_url(req) {
             capture.image_png =
-                self.fetch_or_decode_drop_url(&url, req.allow_network, max_bytes)?;
+                Some(self.fetch_or_decode_drop_url(&url, req.allow_network, max_bytes)?);
         }
         Ok(capture)
     }
@@ -468,24 +534,24 @@ impl ClipboardStoreHost {
         url: &str,
         allow_network: bool,
         max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, VnCoreError> {
+    ) -> Result<Vec<u8>, VnCoreError> {
         let max_i32 = i32::try_from(max_bytes).unwrap_or(i32::MAX);
         if url.starts_with("data:") {
-            return Ok(Some(decode_data_uri_image(url, max_i32)?));
+            let decoded = decode_data_uri_image(url, max_i32)?;
+            return reencode_to_png(&decoded, MAX_DROP_PIXELS, max_bytes);
         }
-        if allow_network && self.allow_network_artwork {
-            let mut cancel_rx = self.cancel_tx.subscribe();
-            let fetcher = self
-                .http
-                .as_ref()
-                .ok_or_else(|| VnCoreError::Failure("HTTP fetcher unavailable".to_owned()))?;
-            return Ok(Some(fetcher.fetch_bounded(
-                url,
-                max_bytes,
-                &mut cancel_rx,
-            )?));
+        if !(allow_network && self.allow_network_artwork) {
+            return Err(VnCoreError::Unauthorized(
+                "Network artwork download is disabled",
+            ));
         }
-        Ok(None)
+        let mut cancel_rx = self.cancel_tx.subscribe();
+        let fetcher = self
+            .http
+            .as_ref()
+            .ok_or_else(|| VnCoreError::Failure("HTTP fetcher unavailable".to_owned()))?;
+        let raw = fetcher.fetch_bounded(url, max_bytes, &mut cancel_rx)?;
+        reencode_to_png(&raw, MAX_DROP_PIXELS, max_bytes)
     }
 
     fn policy_max_items(&self) -> usize {
@@ -513,12 +579,12 @@ impl ClipboardStoreHost {
         html: Option<&str>,
         max_bytes: usize,
     ) -> Result<DropResolveOutput, VnCoreError> {
-        let stripped_text = html.map(strip_html_fragment_tags);
+        let stripped_text = html.map(|h| decode_html_entities(&strip_html_fragment_tags(h)));
         let source_url =
             html.and_then(|h| extract_source_url(h).map(|(off, len)| h[off..off + len].to_owned()));
         let candidate_url = resolve_drop_image_candidate(text, html);
         let image_png = match candidate_url.as_deref() {
-            Some(url) => self.fetch_or_decode_drop_url(url, true, max_bytes)?,
+            Some(url) => Some(self.fetch_or_decode_drop_url(url, true, max_bytes)?),
             None => None,
         };
         Ok(DropResolveOutput {
@@ -532,6 +598,7 @@ impl ClipboardStoreHost {
     /// Shuts down cancellation watchers and drains the bounded writer queue up to 3 seconds.
     pub fn close(&self) {
         let _ = self.cancel_tx.send(true);
+        self.active_export_leases.lock().clear();
         let (handle, done_rx) = {
             let mut guard = self.writer.lock();
             drop(guard.tx.take());
@@ -584,6 +651,38 @@ fn spawn_writer_worker(
     ))
 }
 
+fn materialize_single_export(
+    guard: &ClipboardStore,
+    id_and_content: (EntryId, &ClipboardContent),
+    export_dir: &Path,
+    out_paths: &mut Vec<String>,
+) -> Result<(), VnCoreError> {
+    let (id, content) = id_and_content;
+    for file in &content.files {
+        let safe_name = Path::new(&file.name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment");
+        let dest = export_dir.join(safe_name);
+        guard.materialize_attachment_to(
+            &AttachmentLookup {
+                id,
+                stored_name: &file.stored_name,
+                is_directory: file.is_directory,
+            },
+            &dest,
+        )?;
+        out_paths.push(dest.to_string_lossy().into_owned());
+    }
+    if content.entry.kind == ClipboardKind::Image && content.files.is_empty() {
+        let dest = export_dir.join("Image.png");
+        if guard.materialize_preview_png_to(id, &dest)? {
+            out_paths.push(dest.to_string_lossy().into_owned());
+        }
+    }
+    Ok(())
+}
+
 fn decode_optional_scaled_preview(
     png: &[u8],
     target_size: (i32, i32),
@@ -598,7 +697,7 @@ fn decode_optional_scaled_preview(
         .saturating_mul(4)
         .max(4096);
     let mut bgra = vec![0u8; cap];
-    let decoded = decode_preview_bgra(
+    let decoded = match decode_preview_bgra(
         png,
         PreviewDecodeOptions {
             target_width,
@@ -606,7 +705,13 @@ fn decode_optional_scaled_preview(
             is_personal: false,
         },
         &mut bgra,
-    )?;
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            bgra.zeroize();
+            return Err(err);
+        }
+    };
     let used = usize::try_from(decoded.width.max(0))
         .unwrap_or(0)
         .saturating_mul(usize::try_from(decoded.height.max(0)).unwrap_or(0))
@@ -642,9 +747,26 @@ fn resolve_drop_image_candidate(text: Option<&str>, html: Option<&str>) -> Optio
     if let Some(h) = html
         && let Some((off, len)) = extract_html_img_src(h)
     {
-        return Some(h[off..off + len].to_owned());
+        let decoded = decode_html_entities(&h[off..off + len]);
+        if let Some(resolved) = resolve_img_src_against_source_url(&decoded, h) {
+            return Some(resolved);
+        }
     }
     text.and_then(|t| extract_download_url_image(t).map(str::to_owned))
+}
+
+fn resolve_img_src_against_source_url(candidate: &str, html: &str) -> Option<String> {
+    if let Ok(parsed) = reqwest::Url::parse(candidate) {
+        let scheme = parsed.scheme();
+        if scheme == "http" || scheme == "https" || scheme == "data" {
+            return Some(candidate.to_owned());
+        }
+    }
+    let (off, len) = extract_source_url(html)?;
+    let page = reqwest::Url::parse(html[off..off + len].trim()).ok()?;
+    let joined = page.join(candidate).ok()?;
+    let scheme = joined.scheme();
+    (scheme == "http" || scheme == "https" || scheme == "data").then(|| joined.into())
 }
 
 fn apply_update_command(
@@ -779,10 +901,15 @@ struct AbiLabelUpdate {
     name: String,
 }
 
-fn release_export_paths(exports_root: &Path, paths: &[String]) {
+fn release_export_paths(
+    exports_root: &Path,
+    paths: &[String],
+    active_leases: &Mutex<HashMap<PathBuf, ExportLeaseGuard>>,
+) {
     let Ok(canon_root) = exports_root.canonicalize() else {
         return;
     };
+    let mut leases = active_leases.lock();
     for p in paths {
         let candidate = Path::new(p);
         if let Ok(canon) = candidate.canonicalize()
@@ -793,9 +920,16 @@ fn release_export_paths(exports_root: &Path, paths: &[String]) {
                 && parent != canon_root
             {
                 let _ = fs::remove_dir(parent);
+                leases.remove(parent);
             }
         }
     }
+}
+
+fn encode_entry_opt(
+    res: Result<Option<vnotch_core::clipboard::model::ClipboardEntry>, VnCoreError>,
+) -> Result<Vec<u8>, VnCoreError> {
+    postcard::to_allocvec(&res?).map_err(|e| VnCoreError::Failure(e.to_string()))
 }
 
 fn apply_abi_update(
@@ -803,11 +937,13 @@ fn apply_abi_update(
     cmd: &AbiUpdateRequest,
 ) -> Result<Vec<u8>, VnCoreError> {
     match cmd.op {
-        0 => postcard::to_allocvec(&store.set_pinned(cmd.id, cmd.flag)?)
-            .map_err(|e| VnCoreError::Failure(e.to_string())),
-        1 => postcard::to_allocvec(&store.set_archived(cmd.id, cmd.flag)?)
-            .map_err(|e| VnCoreError::Failure(e.to_string())),
-        2 => Ok(Vec::new()),
+        0 => encode_entry_opt(store.set_pinned(cmd.id, cmd.flag)),
+        1 => encode_entry_opt(store.set_archived(cmd.id, cmd.flag)),
+        2 => {
+            let groups: Vec<String> = postcard::from_bytes(&cmd.payload)
+                .map_err(|_| VnCoreError::InvalidArg("invalid groups payload"))?;
+            encode_entry_opt(store.set_groups(cmd.id, &groups))
+        }
         3 => {
             let entry = if cmd.flag {
                 store.move_to_personal(cmd.id)?
@@ -862,13 +998,22 @@ fn resolve_drop_text_and_paths(
     req: &DropResolveInput<'_>,
     max_items: usize,
 ) -> Result<ClipboardCapture, VnCoreError> {
+    if req.file_paths.len() > max_items {
+        return Err(VnCoreError::LimitExceeded(
+            "drop exceeds maximum import items",
+        ));
+    }
+    if req.file_paths.iter().any(|p| !is_local_import_path(p)) {
+        return Err(VnCoreError::InvalidArg("only local paths can be dropped"));
+    }
     let mut text = req.text.map_or_else(String::new, str::to_owned);
     if text.trim().is_empty()
         && let Some(html) = req.html
     {
-        let stripped = strip_html_fragment_tags(html);
-        if !stripped.trim().is_empty() {
-            text = stripped;
+        let stripped = decode_html_entities(&strip_html_fragment_tags(html));
+        let trimmed = stripped.trim();
+        if !trimmed.is_empty() {
+            trimmed.clone_into(&mut text);
         } else if let Some((off, len)) = extract_source_url(html) {
             html[off..off + len].clone_into(&mut text);
         }
@@ -881,20 +1026,10 @@ fn resolve_drop_text_and_paths(
     {
         first.trim().clone_into(&mut text);
     }
-    let valid_paths: Vec<String> = req
-        .file_paths
-        .iter()
-        .filter(|p| is_local_import_path(p))
-        .take(max_items)
-        .cloned()
-        .collect();
-    if !req.file_paths.is_empty() && valid_paths.is_empty() {
-        return Err(VnCoreError::InvalidArg("no valid local import paths"));
-    }
     Ok(ClipboardCapture {
         text,
         html: req.html.map_or_else(String::new, str::to_owned),
-        file_paths: valid_paths,
+        file_paths: req.file_paths.clone(),
         ..ClipboardCapture::default()
     })
 }
@@ -919,7 +1054,7 @@ fn encode_or_validate_drop_image(req: &DropResolveInput<'_>) -> Result<Vec<u8>, 
             max_bytes,
         );
     }
-    Ok(req.raw_image_bytes.to_vec())
+    reencode_to_png(req.raw_image_bytes, MAX_DROP_PIXELS, max_bytes)
 }
 
 /// Validates and sweeps orphaned temp export artifacts under `dir` (re-exported helper for tests).

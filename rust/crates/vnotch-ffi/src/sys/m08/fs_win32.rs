@@ -13,15 +13,15 @@ use vnotch_core::VnCoreError;
 use vnotch_core::clipboard::archive::ScannedEntry;
 use vnotch_core::clipboard::ssrf::is_cloud_placeholder_tag;
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_NO_MORE_FILES,
     FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_DELETE_ON_CLOSE, FindClose, FindFirstFileW, FindNextFileW, GetDiskFreeSpaceExW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    WIN32_FIND_DATAW,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
 };
 
 use crate::abi::VnStatus;
@@ -233,7 +233,12 @@ pub fn scan_directory_u16(
     excluded: &[u16],
     limit: usize,
 ) -> Result<DirectoryScanResult, (VnStatus, i32)> {
-    if root.is_empty() || root.contains(&0) || excluded.contains(&0) {
+    if root.is_empty()
+        || root.contains(&0)
+        || excluded.contains(&0)
+        || limit == 0
+        || limit > 100_001
+    {
         return Err((VnStatus::InvalidArg, 0));
     }
     let clean_root = trim_trailing_seps_u16(root).to_vec();
@@ -256,11 +261,40 @@ pub fn scan_directory_u16(
     Ok(result)
 }
 
+fn validate_dir_attrs(dir: &[u16]) -> Result<(), (VnStatus, i32)> {
+    let mut dir_nul = Vec::with_capacity(dir.len() + 1);
+    dir_nul.extend_from_slice(dir);
+    dir_nul.push(0);
+    // SAFETY: `dir_nul` is NUL-terminated UTF-16.
+    let dir_attrs = unsafe { GetFileAttributesW(dir_nul.as_ptr()) };
+    if dir_attrs == INVALID_FILE_ATTRIBUTES {
+        return Err((VnStatus::Fail, last_win32_error()));
+    }
+    validate_reparse_gate(dir, dir_attrs)
+}
+
+fn validate_reparse_gate(path_u16: &[u16], attrs: u32) -> Result<(), (VnStatus, i32)> {
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return Ok(());
+    }
+    let (kind, err) = validate_reparse_point_u16(path_u16, attrs).map_err(|status| (status, 0))?;
+    if kind == 0 {
+        return Ok(());
+    }
+    let win32_err = if err != 0 {
+        err
+    } else {
+        ERROR_ACCESS_DENIED.cast_signed()
+    };
+    Err((VnStatus::Fail, win32_err))
+}
+
 fn scan_single_dir(
     dir: &[u16],
     scope: &DirScanScope<'_>,
     state: &mut DirScanState<'_>,
 ) -> Result<(), (VnStatus, i32)> {
+    validate_dir_attrs(dir)?;
     let mut pattern = Vec::with_capacity(dir.len() + 3);
     pattern.extend_from_slice(dir);
     pattern.extend_from_slice(&[u16::from(b'\\'), u16::from(b'*'), 0]);
@@ -270,10 +304,11 @@ fn scan_single_dir(
     let handle = unsafe { FindFirstFileW(pattern.as_ptr(), &raw mut data) };
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         let err = last_win32_error();
-        if err == ERROR_FILE_NOT_FOUND.cast_signed() || err == ERROR_PATH_NOT_FOUND.cast_signed() {
-            return Ok(());
-        }
-        return Err((VnStatus::Fail, err));
+        return if err == ERROR_FILE_NOT_FOUND.cast_signed() {
+            Ok(())
+        } else {
+            Err((VnStatus::Fail, err))
+        };
     }
     let res = collect_find_loop(handle, &mut data, (dir, scope), state);
     // SAFETY: `handle` is a valid search handle from `FindFirstFileW`.
@@ -327,14 +362,27 @@ fn record_find_entry(
     }
     let attrs = data.dwFileAttributes;
     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    validate_reparse_gate(&full, attrs)?;
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && !is_dir {
+        return Ok(());
+    }
     if is_dir && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
         state.stack.push(full.clone());
     }
+    push_dir_scan_row(state, &full, attrs, data)
+}
+
+fn push_dir_scan_row(
+    state: &mut DirScanState<'_>,
+    full: &[u16],
+    attrs: u32,
+    data: &WIN32_FIND_DATAW,
+) -> Result<(), (VnStatus, i32)> {
     let offset =
         i32::try_from(state.out.text_utf16.len()).map_err(|_| (VnStatus::LimitExceeded, 0))?;
     let length = i32::try_from(full.len()).map_err(|_| (VnStatus::LimitExceeded, 0))?;
-    state.out.text_utf16.extend_from_slice(&full);
-    let size = if is_dir {
+    state.out.text_utf16.extend_from_slice(full);
+    let size = if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
         0
     } else {
         pack_u64_i64(data.nFileSizeHigh, data.nFileSizeLow)
@@ -527,7 +575,9 @@ fn strip_verbatim_prefix(s: &[u16]) -> &[u16] {
     }
 }
 
-fn equals_u16_icase(a: &[u16], b: &[u16]) -> bool {
+/// Compares two UTF-16 slices ordinally ignoring ASCII/Unicode ordinal case (`CompareStringOrdinal`).
+#[must_use]
+pub fn equals_u16_icase(a: &[u16], b: &[u16]) -> bool {
     let Ok(a_len) = i32::try_from(a.len()) else {
         return false;
     };

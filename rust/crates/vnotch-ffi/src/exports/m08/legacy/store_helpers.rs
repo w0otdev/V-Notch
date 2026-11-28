@@ -13,6 +13,7 @@ use vnotch_core::clipboard::blob::{
     build_public_blob_nonce_aad, compute_public_blob_geometry, is_vault_stream_magic,
     validate_encrypted_attachment_length,
 };
+use vnotch_core::clipboard::classifier::{is_screenshot_file_name, is_screenshot_source_app};
 use vnotch_core::clipboard::index::{
     CategoryMatchInput, PruneCandidate, SearchEvalInput, SearchMatchOutcome, SensitiveExpiryAction,
     SensitiveExpiryInput, evaluate_entry_search, evaluate_sensitive_expiry,
@@ -29,6 +30,7 @@ use vnotch_core::clipboard::vault::try_copy_passcode_digits_u16;
 
 use super::{borrow_u16_slice, borrow_utf16_as_string, write_u16_out, write_val};
 use crate::abi::{VnStatus, ffi_guard};
+use crate::sys::m08::fs_win32::equals_u16_icase;
 
 /// Packed entry metadata matching `VnClipboardEntryCategoryMeta`.
 #[repr(C, packed(1))]
@@ -182,9 +184,7 @@ pub extern "system" fn vn_clipboard_store_is_screenshot_file_name(
     ffi_guard(|| {
         write_val(out_is_screenshot, 0)?;
         let s = borrow_utf16_as_string(name, name_len)?;
-        let matched =
-            s.starts_with('{') && s.len() >= 6 && s[s.len() - 6..].eq_ignore_ascii_case("}.png");
-        write_val(out_is_screenshot, u8::from(matched))
+        write_val(out_is_screenshot, u8::from(is_screenshot_file_name(&s)))
     })
 }
 
@@ -198,10 +198,10 @@ pub extern "system" fn vn_clipboard_store_is_screenshot_source_app(
     ffi_guard(|| {
         write_val(out_is_screenshot_app, 0)?;
         let s = borrow_utf16_as_string(source_app, source_app_len)?;
-        let matched = s.eq_ignore_ascii_case("svchost")
-            || s.eq_ignore_ascii_case("SnippingTool")
-            || s.eq_ignore_ascii_case("ScreenClippingHost");
-        write_val(out_is_screenshot_app, u8::from(matched))
+        write_val(
+            out_is_screenshot_app,
+            u8::from(is_screenshot_source_app(&s)),
+        )
     })
 }
 
@@ -278,9 +278,9 @@ pub extern "system" fn vn_clipboard_store_equals_icase(
 ) -> i32 {
     ffi_guard(|| {
         write_val(out_equals, 0)?;
-        let sa = borrow_utf16_as_string(a, a_len)?;
-        let sb = borrow_utf16_as_string(b, b_len)?;
-        write_val(out_equals, u8::from(sa.to_lowercase() == sb.to_lowercase()))
+        let sa = borrow_u16_slice(a, a_len)?;
+        let sb = borrow_u16_slice(b, b_len)?;
+        write_val(out_equals, u8::from(equals_u16_icase(sa, sb)))
     })
 }
 
@@ -362,7 +362,10 @@ fn copy_prune_plan(
         return Err(VnStatus::BufferTooSmall);
     }
     if total_needed > 0 {
-        // SAFETY: `out_ordered_indices` has capacity `max_indices >= total_needed`.
+        if out_ordered_indices.is_null() || !out_ordered_indices.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_ordered_indices` is non-null, aligned, and has capacity `max_indices >= total_needed`.
         let out = unsafe { slice::from_raw_parts_mut(out_ordered_indices, total_needed) };
         out[..expired_n].copy_from_slice(&plan.expired_indices);
         out[expired_n..total_needed].copy_from_slice(&plan.evict_candidate_indices);
@@ -578,14 +581,14 @@ pub extern "system" fn vn_clipboard_store_filter_entries_batch(
         if count == 0 {
             return Ok(());
         }
-        if entries.is_null() || matches.is_null() {
+        if entries.is_null() || !entries.is_aligned() || matches.is_null() {
             return Err(VnStatus::InvalidArg);
         }
         let pool_u16 = borrow_u16_slice(pool, pool_length)?;
         let query_s = borrow_utf16_as_string(query, query_length)?;
         let cat_s = borrow_utf16_as_string(category, category_length)?;
         let n_entries = count.cast_unsigned() as usize;
-        // SAFETY: Validated non-null pointers and non-negative counts above.
+        // SAFETY: Validated non-null aligned pointers and non-negative counts above.
         let entry_rows = unsafe { slice::from_raw_parts(entries, n_entries) };
         let group_rows = borrow_opt_slice(groups, group_count)?;
         let label_rows = borrow_opt_slice(labels, label_count)?;
@@ -603,10 +606,10 @@ pub extern "system" fn vn_clipboard_store_filter_entries_batch(
 fn borrow_opt_slice<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T], VnStatus> {
     if count == 0 {
         Ok(&[])
-    } else if ptr.is_null() {
+    } else if ptr.is_null() || !ptr.is_aligned() {
         Err(VnStatus::InvalidArg)
     } else {
-        // SAFETY: Validated non-null pointer with non-negative `count`.
+        // SAFETY: Validated non-null aligned pointer with non-negative `count`.
         Ok(unsafe { slice::from_raw_parts(ptr, count.cast_unsigned() as usize) })
     }
 }
@@ -634,10 +637,10 @@ fn eval_filter_batch(
     let cat_filter = parse_category_filter(cat_s);
     for (idx, row) in entry_rows.iter().enumerate() {
         let entry = build_search_entry(pool_u16, group_rows, row)?;
-        let full_text = slice_pool_str(pool_u16, row.full_text)?;
+        let full_text = slice_pool_opt_str(pool_u16, row.full_text)?;
         let outcome = evaluate_entry_search(&SearchEvalInput {
             entry: &entry,
-            full_text: Some(&full_text),
+            full_text: full_text.as_deref(),
             labels: &parsed_labels,
             tokens: &tokens,
             category: cat_s,
@@ -651,6 +654,13 @@ fn eval_filter_batch(
         };
     }
     Ok(())
+}
+
+fn slice_pool_opt_str(pool: &[u16], s: LegacySearchSlice) -> Result<Option<String>, VnStatus> {
+    if s.length == -1 {
+        return Ok(None);
+    }
+    slice_pool_str(pool, s).map(Some)
 }
 
 fn build_search_entry(
@@ -909,18 +919,21 @@ pub extern "system" fn vn_clipboard_selection_filter_ordered_indices(
         let n_cards = card_count.cast_unsigned() as usize;
         let sel = if n_sel == 0 {
             &[][..]
-        } else if selected_indices.is_null() {
+        } else if selected_indices.is_null() || !selected_indices.is_aligned() {
             return Err(VnStatus::InvalidArg);
         } else {
-            // SAFETY: Caller passed `selected_indices` valid for `selected_count` elements.
+            // SAFETY: Caller passed non-null, 4-byte aligned `selected_indices` valid for `selected_count` elements.
             unsafe { slice::from_raw_parts(selected_indices, n_sel) }
         };
         let (mask, out) = if n_cards == 0 {
             (&mut [][..], &mut [][..])
-        } else if scratch_mask.is_null() || out_ordered_indices.is_null() {
+        } else if scratch_mask.is_null()
+            || out_ordered_indices.is_null()
+            || !out_ordered_indices.is_aligned()
+        {
             return Err(VnStatus::InvalidArg);
         } else {
-            // SAFETY: Caller allocated `scratch_mask` and `out_ordered_indices` of length `card_count`.
+            // SAFETY: Caller allocated `scratch_mask` and 4-byte aligned `out_ordered_indices` of length `card_count`.
             unsafe {
                 (
                     slice::from_raw_parts_mut(scratch_mask, n_cards),
@@ -952,18 +965,22 @@ pub extern "system" fn vn_clipboard_selection_merge_optimistic_order(
         let n_opt = optimistic_count.cast_unsigned() as usize;
         let opt = if n_opt == 0 {
             &[][..]
-        } else if optimistic_to_desired_index.is_null() {
+        } else if optimistic_to_desired_index.is_null() || !optimistic_to_desired_index.is_aligned()
+        {
             return Err(VnStatus::InvalidArg);
         } else {
-            // SAFETY: Caller passed `optimistic_to_desired_index` valid for `optimistic_count`.
+            // SAFETY: Caller passed non-null, 4-byte aligned `optimistic_to_desired_index` valid for `optimistic_count`.
             unsafe { slice::from_raw_parts(optimistic_to_desired_index, n_opt) }
         };
         let (mask, out) = if n_des == 0 {
             (&mut [][..], &mut [][..])
-        } else if scratch_taken_mask.is_null() || out_merged_desired_indices.is_null() {
+        } else if scratch_taken_mask.is_null()
+            || out_merged_desired_indices.is_null()
+            || !out_merged_desired_indices.is_aligned()
+        {
             return Err(VnStatus::InvalidArg);
         } else {
-            // SAFETY: Caller allocated `scratch_taken_mask` and `out_merged_desired_indices` of length `desired_count`.
+            // SAFETY: Caller allocated `scratch_taken_mask` and 4-byte aligned `out_merged_desired_indices` of length `desired_count`.
             unsafe {
                 (
                     slice::from_raw_parts_mut(scratch_taken_mask, n_des),
@@ -992,10 +1009,10 @@ pub extern "system" fn vn_clipboard_tray_compute_reconcile_diff(
         }
         let desired = if desired_count == 0 {
             &[][..]
-        } else if desired_to_existing_index.is_null() {
+        } else if desired_to_existing_index.is_null() || !desired_to_existing_index.is_aligned() {
             return Err(VnStatus::InvalidArg);
         } else {
-            // SAFETY: Caller passed `desired_to_existing_index` valid for `desired_count` elements.
+            // SAFETY: Caller passed non-null, 4-byte aligned `desired_to_existing_index` valid for `desired_count` elements.
             unsafe {
                 slice::from_raw_parts(
                     desired_to_existing_index,

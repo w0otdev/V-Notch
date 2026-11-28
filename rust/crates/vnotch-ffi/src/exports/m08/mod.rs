@@ -146,6 +146,10 @@ mod tests {
         assert_eq!(vn_clipboard_index_create(&raw mut idx_h), 0);
         let fp: Vec<u16> = "fp-1".encode_utf16().collect();
         assert_eq!(
+            vn_clipboard_index_put(idx_h, 1, 2, -1, fp.as_ptr(), 4, 100, 0),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(
             vn_clipboard_index_put(idx_h, 1, 2, 7, fp.as_ptr(), 4, 100, 0),
             0
         );
@@ -161,5 +165,235 @@ mod tests {
         assert_eq!(vn_clipboard_hash_finish(hash_h, digest.as_mut_ptr(), 32), 0);
         assert_eq!(digest[0], 0xBA);
         assert_eq!(vn_clipboard_hash_close(hash_h), 0);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_utf16_hash_matches_utf8_bytes_under_miri() {
+        let mut utf16_h = 0i64;
+        assert_eq!(vn_clipboard_hash_create(&raw mut utf16_h), 0);
+        let txt: Vec<u16> = "hi".encode_utf16().collect();
+        assert_eq!(
+            vn_clipboard_hash_append_utf16(utf16_h, txt.as_ptr(), 2, 1),
+            0
+        );
+        let mut framed_u8_digest = [0u8; 32];
+        assert_eq!(
+            vn_clipboard_hash_finish(utf16_h, framed_u8_digest.as_mut_ptr(), 32),
+            0
+        );
+        let mut expected_bytes = Vec::from(2i32.to_le_bytes());
+        expected_bytes.extend_from_slice(b"hi");
+        let mut expected_digest = [0u8; 32];
+        let exp_len = i32::try_from(expected_bytes.len()).unwrap_or(0);
+        assert_eq!(
+            vn_clipboard_hash_bytes(
+                expected_bytes.as_ptr(),
+                exp_len,
+                expected_digest.as_mut_ptr(),
+                32
+            ),
+            0
+        );
+        assert_eq!(framed_u8_digest, expected_digest);
+        assert_eq!(vn_clipboard_hash_close(utf16_h), 0);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    fn empty_legacy_search_entry() -> LegacySearchEntry {
+        let zero = LegacySearchSlice {
+            offset: 0,
+            length: 0,
+        };
+        LegacySearchEntry {
+            title: zero,
+            preview: zero,
+            source: zero,
+            full_text: LegacySearchSlice {
+                offset: 0,
+                length: -1,
+            },
+            group_start: 0,
+            group_count: 0,
+            kind: 0,
+            personal: 0,
+            archived: 0,
+            pinned: 0,
+            sensitive: 0,
+        }
+    }
+
+    fn zero_tray_req() -> VnClipboardTrayReq {
+        VnClipboardTrayReq {
+            op: 0,
+            desired_count: 0,
+            existing_count: 0,
+            file_count: 0,
+            desired_to_existing_ptr: null(),
+            out_survivor_mask_ptr: null_mut(),
+            now_utc_ticks: 0,
+            copied_utc_ticks: 0,
+            byte_size: 0,
+            primary_ext_utf8: null(),
+            primary_ext_len: 0,
+            kind: 0,
+        }
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_filter_deferred_under_miri() {
+        let e = empty_legacy_search_entry();
+        let mut sens = e;
+        sens.sensitive = 1;
+        let rows = [e, sens];
+        let mut matches = [0u8; 2];
+        let q: Vec<u16> = "needle".encode_utf16().collect();
+        let cat: Vec<u16> = "All".encode_utf16().collect();
+        let rc = vn_clipboard_store_filter_entries_batch(
+            rows.as_ptr(),
+            2,
+            null(),
+            0,
+            null(),
+            0,
+            null(),
+            0,
+            q.as_ptr(),
+            6,
+            cat.as_ptr(),
+            3,
+            0,
+            matches.as_mut_ptr(),
+            2,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(matches, [2, 0]);
+    }
+
+    #[test]
+    fn abi_v2_tray_alignment_and_negative_guards_under_miri() {
+        let unaligned_i32 = [0u8; 16];
+        #[allow(
+            clippy::cast_ptr_alignment,
+            reason = "Intentional misaligned test pointer to verify FFI alignment guard"
+        )]
+        let unaligned_ptr = unaligned_i32[1..].as_ptr().cast::<i32>();
+        let tray_bad_align = VnClipboardTrayReq {
+            desired_count: 1,
+            existing_count: 1,
+            desired_to_existing_ptr: unaligned_ptr,
+            ..zero_tray_req()
+        };
+        let mut tray_resp = VnClipboardTrayResp::default();
+        assert_eq!(
+            vn_clipboard_tray_eval(&raw const tray_bad_align, &raw mut tray_resp),
+            VnStatus::InvalidArg as i32
+        );
+        let tray_neg = VnClipboardTrayReq {
+            desired_count: -1,
+            ..zero_tray_req()
+        };
+        assert_eq!(
+            vn_clipboard_tray_eval(&raw const tray_neg, &raw mut tray_resp),
+            VnStatus::InvalidArg as i32
+        );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_drop_and_http_guards() {
+        use crate::sys::m08::store_host::{ClipboardStoreHost, DropResolveInput};
+        use vnotch_core::VnCoreError;
+        use vnotch_core::clipboard::model::{ClipboardPolicy, EntryId};
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_drop_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let host =
+            ClipboardStoreHost::open(root.clone(), ClipboardPolicy::default(), false, 0).unwrap();
+        let dis_drop = DropResolveInput {
+            html: Some("SourceURL:https://example.com/page/\r\n<img src=\"img/pic&amp;1.png\">"),
+            allow_network: true,
+            ..empty_drop_input()
+        };
+        assert!(matches!(
+            host.drop_resolve_capture(&dis_drop),
+            Err(VnCoreError::Unauthorized(_))
+        ));
+        let bad_drop = DropResolveInput {
+            file_paths: vec![r"C:\ok.txt".to_owned(), r"\\server\share\x.txt".to_owned()],
+            ..empty_drop_input()
+        };
+        assert!(matches!(
+            host.drop_resolve_capture(&bad_drop),
+            Err(VnCoreError::InvalidArg(_))
+        ));
+        let fetcher = crate::sys::m08::http::M08HttpFetcher::new().unwrap();
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        assert!(matches!(
+            fetcher.fetch_bounded("https://user:pass@example.com/a.png", 1024, &mut rx),
+            Err(VnCoreError::InvalidArg(_))
+        ));
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_export_image_and_set_groups() {
+        use crate::sys::m08::store_host::{AbiUpdateRequest, ClipboardStoreHost, DropResolveInput};
+        use vnotch_core::clipboard::model::{ClipboardEntry, ClipboardPolicy, EntryId};
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_exp_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let host =
+            ClipboardStoreHost::open(root.clone(), ClipboardPolicy::default(), false, 0).unwrap();
+        let bgra_drop = DropResolveInput {
+            raw_image_bytes: &[255, 0, 0, 255, 0, 255, 0, 255],
+            raw_width: 2,
+            raw_height: 1,
+            raw_stride: 8,
+            ..empty_drop_input()
+        };
+        let capture = host.drop_resolve_capture(&bgra_drop).unwrap();
+        let imported = host.capture(capture, true).unwrap().entry.unwrap();
+        let exported = host.export_batch(0, &[imported.id], &[]).unwrap();
+        assert!(exported.len() == 1 && exported[0].ends_with("Image.png"));
+        assert!(std::path::Path::new(&exported[0]).is_file());
+        let _ = host.export_batch(1, &[], &exported).unwrap();
+
+        let grp_payload = postcard::to_allocvec(&vec!["Work".to_owned()]).unwrap();
+        let bytes = host
+            .update_abi(AbiUpdateRequest {
+                op: 2,
+                id: imported.id,
+                flag: false,
+                payload: grp_payload,
+            })
+            .unwrap();
+        let updated: Option<ClipboardEntry> = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(updated.unwrap().groups, vec!["Work".to_owned()]);
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn empty_drop_input<'a>() -> crate::sys::m08::store_host::DropResolveInput<'a> {
+        crate::sys::m08::store_host::DropResolveInput {
+            text: None,
+            html: None,
+            download_url: None,
+            uri_list: None,
+            image_url: None,
+            raw_image_bytes: &[],
+            raw_width: 0,
+            raw_height: 0,
+            raw_stride: 0,
+            file_paths: Vec::new(),
+            allow_network: false,
+        }
     }
 }

@@ -20,10 +20,10 @@ pub(super) fn borrow_u16_slice<'a>(ptr: *const u16, len: i32) -> Result<&'a [u16
     if len == 0 {
         return Ok(&[]);
     }
-    if ptr.is_null() {
+    if ptr.is_null() || !ptr.is_aligned() {
         return Err(VnStatus::InvalidArg);
     }
-    // SAFETY: Caller guarantees `ptr` points to `len` readable UTF-16 code units for the call duration.
+    // SAFETY: Caller guarantees `ptr` is non-null, 2-byte aligned, and valid for `len` `u16` elements.
     Ok(unsafe { slice::from_raw_parts(ptr, len.cast_unsigned() as usize) })
 }
 

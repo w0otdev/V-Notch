@@ -62,6 +62,10 @@ fn is_public_ip_addr(ip: IpAddr) -> bool {
     }
 }
 
+fn has_user_info(url: &reqwest::Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
 fn validate_redirect_target(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
     if attempt.previous().len() >= MAX_REDIRECT_HOPS {
         return attempt.error("too many redirects");
@@ -70,6 +74,9 @@ fn validate_redirect_target(attempt: reqwest::redirect::Attempt<'_>) -> reqwest:
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return attempt.error("unsupported redirect scheme");
+    }
+    if has_user_info(url) {
+        return attempt.error("redirect URL credentials blocked");
     }
     if attempt
         .previous()
@@ -108,7 +115,10 @@ impl M08HttpFetcher {
             .thread_name("vnotch-m08-http")
             .build()
             .map_err(|e| VnCoreError::Failure(format!("m08 http runtime: {e}")))?;
+        // Cookies disabled at build time (`cookies` feature not enabled on workspace `reqwest`).
+        // Proxy disabled so SSRF DNS pinning cannot be bypassed by system/env HTTP proxies.
         let client = Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .redirect(Policy::custom(validate_redirect_target))
@@ -122,8 +132,8 @@ impl M08HttpFetcher {
     ///
     /// # Errors
     /// Returns `Unauthorized` if network artwork is disabled, `Cancelled` if aborted,
-    /// `InvalidArg` for invalid/non-HTTP URLs, `LimitExceeded` if body exceeds `max_bytes`,
-    /// or `Failure` on HTTP/network failure.
+    /// `InvalidArg` for invalid/non-HTTP URLs or embedded credentials,
+    /// `LimitExceeded` if body exceeds `max_bytes`, or `Failure` on HTTP/network failure.
     pub fn fetch_bounded(
         &self,
         url: &str,
@@ -132,8 +142,10 @@ impl M08HttpFetcher {
     ) -> Result<Vec<u8>, VnCoreError> {
         let parsed = reqwest::Url::parse(url)
             .map_err(|_| VnCoreError::InvalidArg("invalid image download URL"))?;
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err(VnCoreError::InvalidArg("URL scheme must be http or https"));
+        if (parsed.scheme() != "http" && parsed.scheme() != "https") || has_user_info(&parsed) {
+            return Err(VnCoreError::InvalidArg(
+                "unsupported or credentialed image URL",
+            ));
         }
         if let Some(host) = parsed.host_str()
             && let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
