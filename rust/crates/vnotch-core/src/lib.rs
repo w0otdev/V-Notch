@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clipboard;
 pub mod error;
 pub mod foundation;
 pub mod i18n;
