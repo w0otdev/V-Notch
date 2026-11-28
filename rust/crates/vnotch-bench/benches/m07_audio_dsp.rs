@@ -42,11 +42,18 @@ fn bench_fft_sizes(c: &mut Criterion) {
                 y: 0.0,
             };
         }
-        group.bench_function(format!("n_{n}"), |b| {
+        group.bench_function(format!("n_{n}_scalar"), |b| {
             let mut scratch = bins.clone();
             b.iter(|| {
                 scratch.copy_from_slice(&bins);
                 let _ = fft_forward(black_box(&mut scratch));
+            });
+        });
+        group.bench_function(format!("n_{n}_avx2"), |b| {
+            let mut scratch = bins.clone();
+            b.iter(|| {
+                scratch.copy_from_slice(&bins);
+                let _ = vnotch_rust::simd::fft_forward_fast(black_box(&mut scratch));
             });
         });
     }
