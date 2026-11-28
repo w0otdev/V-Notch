@@ -1774,6 +1774,169 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
     }
 
     // =========================================================================
+    // 7. Language Detection golden dataset, threshold & boundary tests
+    // =========================================================================
+
+    [Fact]
+    public void LanguageDetection_Detect_MatchesGoldenDataset()
+    {
+        using var doc = LoadGoldenJson("language-detection-cases.json");
+        foreach (var item in doc.RootElement.GetProperty("detectCases").EnumerateArray())
+        {
+            string id = item.GetProperty("id").GetString()!;
+            string text = item.GetProperty("text").GetString()!;
+            string? expected = item.GetProperty("expected").GetString();
+
+            Assert.True(expected == TranslationLanguages.Detect(text), $"Detect mismatch for '{id}'.");
+
+            if (item.TryGetProperty("checkFormD", out var formD) && formD.GetBoolean())
+            {
+                string decomposed = text.Normalize(NormalizationForm.FormD);
+                Assert.True(expected == TranslationLanguages.Detect(decomposed), $"FormD Detect mismatch for '{id}'.");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LanguageDetection_AnalyzeAsync_MatchesGoldenDataset()
+    {
+        using var doc = LoadGoldenJson("language-detection-cases.json");
+        foreach (var item in doc.RootElement.GetProperty("analyzeCases").EnumerateArray())
+        {
+            string id = item.GetProperty("id").GetString()!;
+            string text = item.GetProperty("text").GetString()!;
+            var analysis = await TranslationLanguages.AnalyzeAsync(text, CancellationToken.None);
+            AssertGoldenAnalyzeCase(item, id, text, analysis);
+
+            if (item.TryGetProperty("alsoTestFormD", out var formD) && formD.GetBoolean())
+            {
+                string decomposed = text.Normalize(NormalizationForm.FormD);
+                var formDAnalysis = await TranslationLanguages.AnalyzeAsync(decomposed, CancellationToken.None);
+                AssertGoldenAnalyzeCase(item, id + "-FormD", decomposed, formDAnalysis);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LanguageDetection_DetectForPassthrough_MatchesGoldenDataset()
+    {
+        using var doc = LoadGoldenJson("language-detection-cases.json");
+        foreach (var item in doc.RootElement.GetProperty("passthroughCases").EnumerateArray())
+        {
+            string id = item.GetProperty("id").GetString()!;
+            string text = item.GetProperty("text").GetString()!;
+            string? expected = item.GetProperty("expectedPassthrough").GetString();
+            string matchingTarget = item.GetProperty("matchingTarget").GetString()!;
+            string nonMatchingTarget = item.GetProperty("nonMatchingTarget").GetString()!;
+            bool expectSame = item.GetProperty("expectSameLanguageOnMatch").GetBoolean();
+
+            string? actual = TranslationLanguages.DetectForPassthrough(text);
+            Assert.True(expected == actual, $"DetectForPassthrough mismatch for '{id}': expected '{expected}', got '{actual}'.");
+
+            var sameMatch = LocalTranslationService.TrySameLanguage(text, "auto", matchingTarget);
+            Assert.Equal(expectSame, sameMatch != null);
+            Assert.Null(LocalTranslationService.TrySameLanguage(text, "auto", nonMatchingTarget));
+            Assert.Null(LocalTranslationService.TrySameLanguage(text, "auto", "invalid-target"));
+
+            var analysis = await TranslationLanguages.AnalyzeAsync(text, CancellationToken.None);
+            Assert.Equal(expected, analysis.PassthroughLanguage);
+        }
+    }
+
+    [Fact]
+    public async Task LanguageDetection_BoundaryAndHugePayloads_WorkDeterministically()
+    {
+        Assert.Equal(100, TranslationLanguages.Codes.Length);
+        Assert.Equal(TranslationLanguages.Codes.Length, TranslationLanguages.All.Length);
+        Assert.True(TranslationLanguages.IsSupported("en"));
+        Assert.False(TranslationLanguages.IsSupported(null));
+        Assert.False(TranslationLanguages.IsSupported("invalid"));
+
+        string hugeEnglish = string.Join(", ", Enumerable.Repeat("please send the updated invoice before Friday afternoon", 340)) + ".";
+        Assert.True(hugeEnglish.Length > 16384);
+        Assert.Equal("en", TranslationLanguages.Detect(hugeEnglish));
+        Assert.Equal("en", TranslationLanguages.DetectForPassthrough(hugeEnglish));
+        var hugeAnalysis = await TranslationLanguages.AnalyzeAsync(hugeEnglish, CancellationToken.None);
+        Assert.Equal("en", hugeAnalysis.DetectedLanguage);
+        Assert.Equal("en", hugeAnalysis.PassthroughLanguage);
+
+        string multi20 = string.Join(" ", Enumerable.Range(1, 20)
+            .Select(i => $"Sentence number {i} is clearly written in standard English so the language detector reaches full confidence every single time."));
+        Assert.Equal("en", TranslationLanguages.DetectForPassthrough(multi20));
+    }
+
+    [Fact]
+    public async Task LanguageDetection_ConcurrentAndCancellationPaths_WorkSafely()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => TranslationLanguages.PrepareAsync(cts.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => TranslationLanguages.AnalyzeAsync("Please send the updated invoice.", cts.Token));
+        await TranslationLanguages.PrepareAsync(CancellationToken.None);
+
+        var tasks = Enumerable.Range(0, 16).Select(i => Task.Run(async () =>
+        {
+            string sample = i % 2 == 0
+                ? "Please send the updated invoice before Friday afternoon."
+                : "Đây là một đoạn văn tiếng Việt đủ dài để kiểm tra việc nhận diện ngôn ngữ tự động.";
+            string expected = i % 2 == 0 ? "en" : "vi";
+            Assert.Equal(expected, TranslationLanguages.Detect(sample));
+            Assert.Equal(expected, TranslationLanguages.DetectForPassthrough(sample));
+            var res = await TranslationLanguages.AnalyzeAsync(sample, CancellationToken.None);
+            Assert.Equal(expected, res.DetectedLanguage);
+            Assert.Equal(expected, res.PassthroughLanguage);
+        }));
+        await Task.WhenAll(tasks);
+    }
+
+    private static void AssertGoldenAnalyzeCase(JsonElement item, string id, string inputText, TranslationLanguageAnalysis analysis)
+    {
+        if (item.TryGetProperty("checkTextPreserved", out var preserve) && preserve.GetBoolean())
+        {
+            Assert.Equal(inputText, analysis.Text);
+        }
+
+        if (item.TryGetProperty("allowedDetected", out var allowedProp))
+        {
+            string[] allowed = allowedProp.EnumerateArray().Select(e => e.GetString()!).ToArray();
+            Assert.Contains(analysis.DetectedLanguage, allowed);
+        }
+        else
+        {
+            string? expectedDetected = item.GetProperty("expectedDetected").GetString();
+            Assert.True(expectedDetected == analysis.DetectedLanguage, $"AnalyzeAsync DetectedLanguage mismatch for '{id}'.");
+        }
+
+        string expectConf = item.GetProperty("expectConfidence").GetString()!;
+        AssertAnalyzeConfidence(id, expectConf, analysis.Confidence);
+
+        string? expectedPassthrough = item.GetProperty("expectedPassthrough").GetString();
+        Assert.True(expectedPassthrough == analysis.PassthroughLanguage, $"AnalyzeAsync PassthroughLanguage mismatch for '{id}'.");
+    }
+
+    private static void AssertAnalyzeConfidence(string id, string expectation, double? confidence)
+    {
+        switch (expectation)
+        {
+            case "null":
+                Assert.True(confidence is null, $"Expected null confidence for '{id}', got {confidence}.");
+                break;
+            case "aboveThreshold":
+                Assert.True(confidence >= 0.995, $"Expected confidence >= 0.995 for '{id}', got {confidence}.");
+                break;
+            case "belowThreshold":
+                Assert.True(confidence is < 0.995, $"Expected confidence < 0.995 for '{id}', got {confidence}.");
+                break;
+            case "nullOrBelowThreshold":
+                Assert.True(confidence is null or < 0.995, $"Expected null or < 0.995 confidence for '{id}', got {confidence}.");
+                break;
+            default:
+                Assert.Fail($"Unknown expectConfidence '{expectation}' for '{id}'.");
+                break;
+        }
+    }
+
+    // =========================================================================
     // Test doubles
     // =========================================================================
 
