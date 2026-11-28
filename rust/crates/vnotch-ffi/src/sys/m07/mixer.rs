@@ -18,7 +18,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Variant::VT_LPWSTR;
-use windows::core::{GUID, HRESULT, PWSTR};
+use windows::core::{GUID, PWSTR};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 use crate::events::{EventQueue, ShellEvent};
@@ -433,6 +433,7 @@ mod com_sink {
         eCapture, eMultimedia, eRender,
     };
     use windows::core::{PCWSTR, implement};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
     use super::LegacyEndpointCallback;
     use crate::events::{EventQueue, ShellEvent};
@@ -442,13 +443,14 @@ mod com_sink {
         pub(super) disconnected: AtomicBool,
         pub(super) all_endpoints: bool,
         pub(super) in_flight: AtomicU32,
+        pub(super) callback_thread: AtomicU32,
         pub(super) legacy: Mutex<Option<(LegacyEndpointCallback, i64)>>,
         pub(super) queue: Option<Arc<EventQueue<ShellEvent>>>,
     }
 
     impl EndpointNotificationSink {
         fn dispatch(&self, relevant: bool, flow_tag: i32) {
-            if !relevant || self.disconnected.load(Ordering::Acquire) {
+            if !relevant || self.disconnected.load(Ordering::SeqCst) {
                 return;
             }
             if let Some(q) = &self.queue {
@@ -456,21 +458,29 @@ mod com_sink {
             }
             let cb_opt = *self.legacy.lock();
             if let Some((cb, ctx)) = cb_opt {
-                self.in_flight.fetch_add(1, Ordering::AcqRel);
-                if !self.disconnected.load(Ordering::Acquire) {
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                // SAFETY: `GetCurrentThreadId` has no preconditions.
+                let tid = unsafe { GetCurrentThreadId() };
+                let prev = self.callback_thread.swap(tid, Ordering::SeqCst);
+                if !self.disconnected.load(Ordering::SeqCst) {
                     // SAFETY: Legacy callback invoked outside `legacy` lock.
                     unsafe {
                         cb(ctx);
                     }
                 }
-                self.in_flight.fetch_sub(1, Ordering::Release);
+                self.callback_thread.store(prev, Ordering::SeqCst);
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
             }
         }
 
         pub(super) fn disconnect(&self) {
-            self.disconnected.store(true, Ordering::Release);
+            self.disconnected.store(true, Ordering::SeqCst);
             *self.legacy.lock() = None;
-            while self.in_flight.load(Ordering::Acquire) > 0 {
+            // SAFETY: `GetCurrentThreadId` has no preconditions.
+            let self_tid = unsafe { GetCurrentThreadId() };
+            while self.in_flight.load(Ordering::SeqCst) > 0
+                && self.callback_thread.load(Ordering::SeqCst) != self_tid
+            {
                 std::thread::yield_now();
             }
         }
@@ -570,6 +580,7 @@ pub fn volume_source_create(
         disconnected: AtomicBool::new(false),
         all_endpoints,
         in_flight: AtomicU32::new(0),
+        callback_thread: AtomicU32::new(0),
         legacy: Mutex::new(legacy),
         queue,
     };
@@ -668,12 +679,4 @@ pub fn volume_source_destroy(handle: i64) -> bool {
             .UnregisterEndpointNotificationCallback(&lease.client.0);
     }
     VOLUME_SOURCES.remove(handle)
-}
-
-#[allow(
-    dead_code,
-    reason = "Used to assert HRESULT alias compatibility in COM modules"
-)]
-const fn _hr_ok() -> HRESULT {
-    HRESULT(0)
 }

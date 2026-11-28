@@ -545,7 +545,7 @@ fn encode_endpoint_id_z(ptr: *const u8, len: u32) -> Result<Vec<u16>, VnStatus> 
         return Err(VnStatus::InvalidArg);
     }
     let mut units: Vec<u16> = id.encode_utf16().collect();
-    if units.len() > 256 {
+    if units.len() >= 512 {
         return Err(VnStatus::InvalidArg);
     }
     units.push(0);
@@ -583,7 +583,7 @@ pub extern "system" fn vn_audio_set_default_endpoint_utf8(
                 communications_hr: comm_hr,
             },
         )?;
-        if c_hr < 0 || m_hr < 0 || comm_hr < 0 {
+        if m_hr < 0 {
             Err(VnStatus::Fail)
         } else {
             Ok(())

@@ -476,91 +476,159 @@ pub fn audio_volume_close(handle: i64) -> bool {
     VOLUME_LEASES.remove(handle)
 }
 
-fn find_matching_session_volume(process_id: u32) -> Result<ISimpleAudioVolume, i32> {
-    let snap = build_session_list(false)?;
-    for s in snap.sessions {
-        let matched = if process_id == 0 {
-            s.is_system_sounds
-        } else {
-            !s.is_system_sounds && s.process_id == process_id
-        };
-        if matched && let Some(vol) = s.volume {
-            return Ok(vol);
-        }
+const SESSION_STATE_ACTIVE: i32 = 1;
+const SESSION_STATE_EXPIRED: i32 = 2;
+const HRESULT_NOT_FOUND: i32 = -2_147_023_728_i32;
+
+fn session_matches(s: &CapturedSession, process_id: u32) -> bool {
+    if process_id == 0 {
+        s.is_system_sounds
+    } else {
+        !s.is_system_sounds && s.process_id == process_id
     }
-    Err(-2_147_023_728_i32) // ERROR_NOT_FOUND HRESULT
 }
 
-fn apply_with_cached_session<F>(process_id: u32, mut op: F) -> i32
-where
-    F: FnMut(&ISimpleAudioVolume) -> i32,
-{
+fn apply_single_session_volume(vol: &ISimpleAudioVolume, clamped: f32) -> i32 {
+    // SAFETY: Valid COM call on `ISimpleAudioVolume`.
+    let hr = unsafe { vol.SetMasterVolume(clamped, std::ptr::null()) }
+        .err()
+        .map_or(0, |e| e.code().0);
+    if hr >= 0 && clamped > 0.001 {
+        // SAFETY: Auto-unmute on positive slider drag if currently muted.
+        if unsafe { vol.GetMute() }.is_ok_and(windows::core::BOOL::as_bool) {
+            // SAFETY: Valid COM unmute call.
+            let _ = unsafe { vol.SetMute(false, std::ptr::null()) };
+        }
+    }
+    hr
+}
+
+fn try_cached_session_volume(
+    guard: &mut SetVolumeCache,
+    process_id: u32,
+    clamped: f32,
+    now: u64,
+) -> Option<i32> {
     let is_sys = process_id == 0;
-    let mut guard = SET_CACHE.lock();
-    // SAFETY: `GetTickCount64` has no preconditions.
-    let now = unsafe { GetTickCount64() };
     let cache_valid = guard.volume.is_some()
         && guard.pid == process_id
         && guard.is_system == is_sys
         && now.saturating_sub(guard.tick) < SET_CACHE_LIFETIME_MS;
     if cache_valid && let Some(ref vol) = guard.volume {
-        let hr = op(vol);
+        let hr = apply_single_session_volume(vol, clamped);
         if hr >= 0 {
-            return hr;
+            return Some(hr);
         }
     }
     guard.volume = None;
-    match find_matching_session_volume(process_id) {
-        Ok(vol) => {
-            let hr = op(&vol);
-            if hr >= 0 {
-                guard.volume = Some(vol);
-                guard.pid = process_id;
-                guard.is_system = is_sys;
-                guard.tick = now;
-            }
-            hr
-        }
-        Err(hr) => hr,
-    }
+    None
 }
 
-/// Sets per-process session volume (`0` = system sounds), unmuting if `scalar > 0.001`.
+fn apply_volume_to_matching_sessions(
+    sessions: &[CapturedSession],
+    process_id: u32,
+    clamped: f32,
+) -> (usize, bool, Option<ISimpleAudioVolume>) {
+    let (mut matched_count, mut updated_any) = (0usize, false);
+    let mut cache_candidate: Option<ISimpleAudioVolume> = None;
+    for s in sessions {
+        if s.state == SESSION_STATE_EXPIRED || !session_matches(s, process_id) {
+            continue;
+        }
+        let Some(ref vol) = s.volume else { continue };
+        matched_count += 1;
+        if apply_single_session_volume(vol, clamped) >= 0 {
+            updated_any = true;
+            if s.state == SESSION_STATE_ACTIVE || cache_candidate.is_none() {
+                cache_candidate = Some(vol.clone());
+            }
+        }
+    }
+    (matched_count, updated_any, cache_candidate)
+}
+
+/// Sets per-process session volume (`0` = system sounds), applying to all active/inactive matching sessions.
 #[must_use]
 pub fn set_session_volume(process_id: u32, scalar: f32) -> i32 {
     let _com = ComMtaGuard::enter();
     let clamped = scalar.clamp(0.0, 1.0);
-    apply_with_cached_session(process_id, |vol| {
-        // SAFETY: Valid COM call on `ISimpleAudioVolume`.
-        let hr = unsafe { vol.SetMasterVolume(clamped, std::ptr::null()) }
-            .err()
-            .map_or(0, |e| e.code().0);
-        if hr >= 0 && clamped > 0.001 {
-            // SAFETY: Auto-unmute on positive slider drag.
-            let _ = unsafe { vol.SetMute(false, std::ptr::null()) };
-        }
-        hr
-    })
+    let mut guard = SET_CACHE.lock();
+    // SAFETY: `GetTickCount64` has no preconditions.
+    let now = unsafe { GetTickCount64() };
+    if let Some(hr) = try_cached_session_volume(&mut guard, process_id, clamped, now) {
+        return hr;
+    }
+    let Ok(snap) = build_session_list(false) else {
+        return -2_147_467_259_i32;
+    };
+    let (matched_count, updated_any, cache_candidate) =
+        apply_volume_to_matching_sessions(&snap.sessions, process_id, clamped);
+    if !updated_any {
+        return HRESULT_NOT_FOUND;
+    }
+    if matched_count == 1
+        && let Some(vol) = cache_candidate
+    {
+        guard.volume = Some(vol);
+        guard.pid = process_id;
+        guard.is_system = process_id == 0;
+        guard.tick = now;
+    }
+    0
 }
 
-/// Toggles mute state for `process_id`, returning `(new_muted, hresult)`.
+fn determine_target_mute(sessions: &[CapturedSession], process_id: u32) -> Option<bool> {
+    let mut target = None;
+    for s in sessions {
+        if s.state == SESSION_STATE_EXPIRED || !session_matches(s, process_id) {
+            continue;
+        }
+        let Some(ref vol) = s.volume else { continue };
+        // SAFETY: Valid COM query for current mute state.
+        if let Ok(muted) = unsafe { vol.GetMute() } {
+            target = Some(!muted.as_bool());
+            if s.state == SESSION_STATE_ACTIVE {
+                break;
+            }
+        }
+    }
+    target
+}
+
+/// Toggles mute state across all non-expired matching sessions for `process_id`, returning `(new_muted, hresult)`.
 #[must_use]
 pub fn toggle_session_mute(process_id: u32) -> (bool, i32) {
     let _com = ComMtaGuard::enter();
-    let mut new_muted = false;
-    let hr = apply_with_cached_session(process_id, |vol| {
-        // SAFETY: Valid COM query for current mute state.
-        let cur = match unsafe { vol.GetMute() } {
-            Ok(b) => b.as_bool(),
-            Err(e) => return e.code().0,
-        };
-        new_muted = !cur;
+    {
+        let mut cache = SET_CACHE.lock();
+        cache.volume = None;
+        cache.pid = 0;
+        cache.is_system = false;
+        cache.tick = 0;
+    }
+    let snap = match build_session_list(false) {
+        Ok(s) => s,
+        Err(hr) => return (false, hr),
+    };
+    let Some(target_mute) = determine_target_mute(&snap.sessions, process_id) else {
+        return (false, HRESULT_NOT_FOUND);
+    };
+    let mut updated_any = false;
+    for s in &snap.sessions {
+        if s.state == SESSION_STATE_EXPIRED || !session_matches(s, process_id) {
+            continue;
+        }
+        let Some(ref vol) = s.volume else { continue };
         // SAFETY: Valid COM mute update.
-        unsafe { vol.SetMute(new_muted, std::ptr::null()) }
-            .err()
-            .map_or(0, |e| e.code().0)
-    });
-    (new_muted, hr)
+        if unsafe { vol.SetMute(target_mute, std::ptr::null()) }.is_ok() {
+            updated_any = true;
+        }
+    }
+    if updated_any {
+        (target_mute, 0)
+    } else {
+        (false, HRESULT_NOT_FOUND)
+    }
 }
 
 /// Invalidates the cached `ISimpleAudioVolume` and resolved process metadata cache.
@@ -764,12 +832,17 @@ pub fn collect_raw_session_records() -> Result<Vec<RawSessionRecord>, i32> {
         let Ok(muted) = (unsafe { vol.GetMute() }) else {
             continue;
         };
-        let meta = resolve_session_metadata(s.process_id, &s.identifier, &s.display_name);
+        let (display_name, exe_path) = if s.is_system_sounds {
+            ("System Sounds".to_owned(), None)
+        } else {
+            let meta = resolve_session_metadata(s.process_id, &s.identifier, &s.display_name);
+            (meta.display_name, meta.exe_path)
+        };
         out.push(RawSessionRecord {
             process_id: s.process_id,
-            display_name: meta.display_name,
-            exe_path: meta.exe_path,
-            raw_identifier: s.identifier,
+            display_name,
+            exe_path,
+            raw_identifier: s.display_name,
             volume: scalar,
             is_muted: muted.as_bool(),
             state: s.state,

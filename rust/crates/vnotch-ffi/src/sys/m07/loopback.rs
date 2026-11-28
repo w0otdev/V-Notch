@@ -107,6 +107,7 @@ impl Drop for OwnedWin32Event {
 pub struct LoopbackSession {
     format: LoopbackFormat,
     device_id: String,
+    device: Mutex<SendCom<IMMDevice>>,
     seqlock: Arc<AudioLevelsSeqLock>,
     stop_flag: Arc<AtomicBool>,
     stop_event: Arc<OwnedWin32Event>,
@@ -586,7 +587,7 @@ fn run_capture_loop(
 fn open_activated_capture(
     device_id_utf16: Option<&[u16]>,
     data_event: &OwnedWin32Event,
-) -> Result<(String, ActivatedClient), (VnCoreError, i32)> {
+) -> Result<(String, IMMDevice, ActivatedClient), (VnCoreError, i32)> {
     // SAFETY: `MMDeviceEnumerator` COM instantiation under initialized MTA scope.
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|e| {
@@ -608,12 +609,13 @@ fn open_activated_capture(
             hr,
         )
     })?;
-    Ok((resolved_id, activated))
+    Ok((resolved_id, device, activated))
 }
 
 struct LoopbackLaunch {
     device_id_utf16: Vec<u16>,
     resolved_id: String,
+    device: IMMDevice,
     activated: ActivatedClient,
     queue: Option<Arc<EventQueue<ShellEvent>>>,
     legacy: LegacyCallbacks,
@@ -658,6 +660,7 @@ fn launch_loopback(
         .insert(LoopbackSession {
             format,
             device_id: launch.resolved_id,
+            device: Mutex::new(SendCom(launch.device)),
             seqlock,
             stop_flag,
             stop_event,
@@ -683,10 +686,11 @@ pub fn start_loopback(
     );
     let data_event = OwnedWin32Event::create(false)
         .map_err(|hr| (VnCoreError::Failure("CreateEventW failed".to_owned()), hr))?;
-    let (resolved_id, activated) = open_activated_capture(device_id_utf16, &data_event)?;
+    let (resolved_id, device, activated) = open_activated_capture(device_id_utf16, &data_event)?;
     let launch = LoopbackLaunch {
         device_id_utf16: device_id_utf16.unwrap_or(&[]).to_vec(),
         resolved_id,
+        device,
         activated,
         queue,
         legacy,
@@ -701,25 +705,35 @@ pub fn poll_loopback_levels(handle: i64) -> Option<AudioLevelsSnapshot> {
     Some(lease.seqlock.read())
 }
 
-/// Stops and destroys a loopback capture session cleanly.
+fn join_or_detach_worker(worker: &Mutex<Option<JoinHandle<()>>>) {
+    let thread_opt = worker.lock().take();
+    if let Some(join_handle) = thread_opt
+        && join_handle.thread().id() != thread::current().id()
+    {
+        let _ = join_handle.join();
+    }
+}
+
+/// Stops and destroys a loopback capture session cleanly, detaching if called from the worker thread itself.
 pub fn stop_loopback(handle: i64) -> bool {
     let Some(lease) = LOOPBACKS.acquire(handle) else {
         return false;
     };
     lease.stop_flag.store(true, Ordering::Release);
     lease.stop_event.signal();
-    let thread_opt = lease.worker.lock().take();
-    if let Some(join_handle) = thread_opt {
-        let _ = join_handle.join();
-    }
+    join_or_detach_worker(&lease.worker);
     LOOPBACKS.remove(handle)
 }
 
-/// Copies the active capture device ID as UTF-16 units for a live handle.
+/// Queries `(device_id_utf16, is_device_active)` for a live loopback handle.
 #[must_use]
-pub fn get_loopback_device_id(handle: i64) -> Option<Vec<u16>> {
+pub fn get_loopback_device_status(handle: i64) -> Option<(Vec<u16>, bool)> {
     let lease = LOOPBACKS.acquire(handle)?;
-    Some(lease.device_id.encode_utf16().collect())
+    let _com = ComMtaGuard::enter();
+    let dev = lease.device.lock();
+    // SAFETY: `IMMDevice::GetState` is a valid MTA COM query on live `lease.device`.
+    let active = unsafe { dev.0.GetState() }.is_ok_and(|s| s == DEVICE_STATE_ACTIVE);
+    Some((lease.device_id.encode_utf16().collect(), active))
 }
 
 /// Resolves the active render device ID (validating `requested` or falling back to default render endpoint).
@@ -750,4 +764,33 @@ pub fn device_id_utf8_to_u16(s: &str) -> Result<Vec<u16>, VnCoreError> {
     let mut wide = to_wide_null(s)?;
     wide.pop();
     Ok(wide)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_from_self_thread_detaches_without_deadlock() {
+        let slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let ready = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let slot_bg = Arc::clone(&slot);
+        let ready_bg = Arc::clone(&ready);
+        let done_bg = Arc::clone(&done);
+        let handle = thread::spawn(move || {
+            while !ready_bg.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            join_or_detach_worker(&slot_bg);
+            done_bg.store(true, Ordering::Release);
+        });
+        *slot.lock() = Some(handle);
+        ready.store(true, Ordering::Release);
+        while !done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        assert!(slot.lock().is_none());
+    }
 }

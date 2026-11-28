@@ -329,4 +329,69 @@ mod tests {
         assert_eq!(vn_loopback_stop(0), invalid);
         assert_eq!(vn_loopback_stop(999_999_999), ok);
     }
+
+    #[test]
+    fn two_call_u16_query_returns_buffer_too_small_for_null_zero_cap() {
+        let mut out_len = -1i32;
+        assert_eq!(
+            write_u16_two_call(ptr::null_mut(), 0, &raw mut out_len, &[65, 66]),
+            Err(VnStatus::BufferTooSmall)
+        );
+        assert_eq!(out_len, 2);
+
+        let mut small = [0u16; 1];
+        assert_eq!(
+            write_u16_two_call(small.as_mut_ptr(), 1, &raw mut out_len, &[65, 66]),
+            Err(VnStatus::BufferTooSmall)
+        );
+        assert_eq!(out_len, 2);
+
+        let mut exact = [0u16; 2];
+        assert_eq!(
+            write_u16_two_call(exact.as_mut_ptr(), 2, &raw mut out_len, &[65, 66]),
+            Ok(())
+        );
+        assert_eq!(exact, [65, 66]);
+        assert_eq!(
+            write_u16_two_call(ptr::null_mut(), 0, &raw mut out_len, &[]),
+            Ok(())
+        );
+        assert_eq!(out_len, 0);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_spotlight_endpoint_open_and_default_endpoint_guards() {
+        let invalid = VnStatus::InvalidArg as i32;
+        let fail = VnStatus::Fail as i32;
+        let (mut ep, mut hr) = (0i64, 0i32);
+        assert_eq!(
+            vn_volume_endpoint_open(0, &raw mut ep, &raw mut hr),
+            invalid
+        );
+        assert_eq!(vn_interaction_play(-1, 0, 1.0, 0), invalid);
+        assert_eq!(vn_interaction_play(10, 0, 1.0, 0), invalid);
+        assert_eq!(vn_interaction_play(0, 6, 1.0, 0), invalid);
+        assert_eq!(vn_interaction_play(0, 0, f32::NAN, 0), invalid);
+
+        let long_path = vec![u16::from(b'a'); 32_768];
+        assert_eq!(
+            vn_spotlight_sfx_load(long_path.as_ptr(), 32_768, &raw mut hr),
+            invalid
+        );
+        assert_eq!(vn_spotlight_sfx_play(0.5), fail);
+
+        let long_id = [u16::from(b'x'); 512];
+        let (mut console_hr, mut media_hr, mut comms_hr) = (0i32, 0i32, 0i32);
+        assert_eq!(
+            vn_audio_set_default_endpoint(
+                long_id.as_ptr(),
+                512,
+                &raw mut console_hr,
+                &raw mut media_hr,
+                &raw mut comms_hr
+            ),
+            invalid
+        );
+    }
 }

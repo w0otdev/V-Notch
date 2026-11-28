@@ -145,6 +145,42 @@ pub fn read_opt_u16<'a>(ptr: *const u16, len: i32) -> Result<Option<&'a [u16]>, 
     Ok((!units.is_empty()).then_some(units))
 }
 
+/// Writes UTF-16 code units with two-step query semantics: always writes `*out_len = units.len()`
+/// and returns [`VnStatus::BufferTooSmall`] when `out_buf` is null or `out_cap < units.len()`.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] on bad pointers/capacity, or [`VnStatus::BufferTooSmall`] if too small.
+pub fn write_u16_two_call(
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+    units: &[u16],
+) -> Result<(), VnStatus> {
+    if out_len.is_null() || !out_len.is_aligned() || out_cap < 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    if (out_buf.is_null() && out_cap > 0) || (!out_buf.is_null() && !out_buf.is_aligned()) {
+        return Err(VnStatus::InvalidArg);
+    }
+    let cap = usize::try_from(out_cap).map_err(|_| VnStatus::InvalidArg)?;
+    ensure_all_disjoint(&[
+        (out_buf.addr(), cap.saturating_mul(size_of::<u16>())),
+        (out_len.addr(), size_of::<i32>()),
+    ])?;
+    let needed = i32::try_from(units.len()).map_err(|_| VnStatus::InvalidArg)?;
+    write_out(out_len, needed)?;
+    if cap < units.len() || (out_buf.is_null() && !units.is_empty()) {
+        return Err(VnStatus::BufferTooSmall);
+    }
+    if !units.is_empty() {
+        // SAFETY: Checked non-null, aligned, disjoint from `out_len`, and `cap >= units.len()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), out_buf, units.len());
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // ABI 2.2 Naturally Aligned PODs (docs/migration/adr/m07-audio-dsp.md §5.1)
 // ---------------------------------------------------------------------------

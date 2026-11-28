@@ -247,10 +247,7 @@ fn submit_pcm_slot(
     }
     let hdr_size = u32::try_from(size_of::<WAVEHDR>()).unwrap_or(0);
     if slot.prepared {
-        if (slot.header.dwFlags & WHDR_DONE_FLAG) == 0 {
-            return Ok(());
-        }
-        // SAFETY: `WHDR_DONE` is set so WinMM has finished reading `slot.pcm`.
+        // SAFETY: Caller already waited for `WHDR_DONE` or reset active voices with `waveOutReset`.
         unsafe {
             let _ = waveOutUnprepareHeader(hwo, &raw mut slot.header, hdr_size);
         }
@@ -267,6 +264,63 @@ fn submit_pcm_slot(
         *dst = scaled;
     }
     prepare_and_write_slot(hwo, slot)
+}
+
+fn select_interaction_voice_slot(slots: &[VoiceSlot], next_slot: &mut usize) -> (usize, bool) {
+    for attempt in 0..slots.len() {
+        let idx = (*next_slot + attempt) % slots.len();
+        let slot = &slots[idx];
+        if !slot.prepared || (slot.header.dwFlags & WHDR_DONE_FLAG) != 0 {
+            *next_slot = (idx + 1) % slots.len();
+            return (idx, false);
+        }
+    }
+    let idx = *next_slot % slots.len();
+    *next_slot = (idx + 1) % slots.len();
+    (idx, true)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Clamped ducking factor in [0.82, 1.0] matches C++ float"
+)]
+fn interaction_duck_factor(burst_count: i32) -> f32 {
+    if burst_count > 0 {
+        (1.0_f64 - f64::from(burst_count) * 0.035).max(0.82) as f32
+    } else {
+        1.0
+    }
+}
+
+fn play_interaction_pcm(
+    st: &mut InteractionState,
+    cue: i32,
+    variant: i32,
+    gain: f32,
+) -> Result<(), VnCoreError> {
+    ensure_waves_loaded(st)?;
+    let cue_idx = usize::try_from(cue).map_err(|_| VnCoreError::InvalidArg("bad cue"))?;
+    let var_idx = usize::try_from(variant).map_err(|_| VnCoreError::InvalidArg("bad variant"))?;
+    let slot_idx = cue_idx * VARIANT_COUNT + var_idx;
+    if st.waves.as_ref().is_none_or(|w| slot_idx >= w.len()) {
+        return Err(VnCoreError::Failure(
+            "interaction wave unavailable".to_owned(),
+        ));
+    }
+    ensure_wave_out_open(&mut st.wave_out, 1, INTERACTION_SAMPLE_RATE)?;
+    let hwo = st.wave_out.0;
+    let (voice_idx, needs_reset) = select_interaction_voice_slot(&st.slots, &mut st.next_slot);
+    if needs_reset {
+        // SAFETY: All voice slots are busy; `waveOutReset` marks active buffers `WHDR_DONE`.
+        unsafe {
+            let _ = waveOutReset(hwo);
+        }
+    }
+    let InteractionState { waves, slots, .. } = st;
+    let Some(waves_vec) = waves.as_ref() else {
+        return Ok(());
+    };
+    submit_pcm_slot(hwo, &mut slots[voice_idx], &waves_vec[slot_idx], gain)
 }
 
 fn build_all_cached_waves() -> Result<Vec<Vec<i16>>, VnCoreError> {
@@ -308,31 +362,12 @@ fn play_interaction_on(
         return Ok(());
     }
     let mut st = engine.interaction.lock();
-    ensure_waves_loaded(&mut st)?;
     let decision: GateDecision = st.gate.evaluate(input)?;
     if !decision.allow {
         return Ok(());
     }
-    let cue_idx = usize::try_from(input.cue).unwrap_or(0);
-    let var_idx = usize::try_from(decision.variant).unwrap_or(0);
-    let slot_idx = cue_idx * VARIANT_COUNT + var_idx;
-    if st.waves.as_ref().is_none_or(|w| slot_idx >= w.len()) {
-        return Ok(());
-    }
-    ensure_wave_out_open(&mut st.wave_out, 1, INTERACTION_SAMPLE_RATE)?;
-    let hwo = st.wave_out.0;
-    let voice_idx = st.next_slot % INTERACTION_VOICES;
-    st.next_slot = (voice_idx + 1) % INTERACTION_VOICES;
-    let InteractionState { waves, slots, .. } = &mut *st;
-    let Some(waves_vec) = waves.as_ref() else {
-        return Ok(());
-    };
-    submit_pcm_slot(
-        hwo,
-        &mut slots[voice_idx],
-        &waves_vec[slot_idx],
-        clamped_vol,
-    )
+    let gain = clamped_vol * interaction_duck_factor(decision.burst_count);
+    play_interaction_pcm(&mut st, input.cue, decision.variant, gain)
 }
 
 fn configure_pcm_reader(reader: &IMFSourceReader, stream_idx: u32) -> Result<(u32, u32), i32> {
@@ -392,6 +427,14 @@ fn decode_media_foundation_pcm(path_utf16: &[u16]) -> Result<(Vec<i16>, u32, u32
     Ok((pcm, channels, sample_rate))
 }
 
+fn check_decoded_byte_limit(current_len: usize, incoming: usize) -> Result<(), i32> {
+    if current_len.saturating_add(incoming) > SPOTLIGHT_MAX_DECODED_BYTES {
+        Err(-2_147_024_882_i32) // E_OUTOFMEMORY matching SpotlightSfx.cpp:122
+    } else {
+        Ok(())
+    }
+}
+
 fn append_sample_bytes(sample: &IMFSample, raw: &mut Vec<u8>) -> Result<(), i32> {
     // SAFETY: Valid `IMFSample` buffer conversion and contiguous byte lock/unlock.
     unsafe {
@@ -401,10 +444,11 @@ fn append_sample_bytes(sample: &IMFSample, raw: &mut Vec<u8>) -> Result<(), i32>
             .Lock(&raw mut ptr, None, Some(&raw mut len))
             .map_err(|e| e.code().0)?;
         let take = usize::try_from(len).unwrap_or(0);
-        if !ptr.is_null()
-            && take > 0
-            && raw.len().saturating_add(take) <= SPOTLIGHT_MAX_DECODED_BYTES
-        {
+        if let Err(hr) = check_decoded_byte_limit(raw.len(), take) {
+            let _ = buffer.Unlock();
+            return Err(hr);
+        }
+        if !ptr.is_null() && take > 0 {
             raw.extend_from_slice(std::slice::from_raw_parts(ptr, take));
         }
         let _ = buffer.Unlock();
@@ -442,11 +486,17 @@ unsafe fn read_all_audio_bytes(reader: &IMFSourceReader, stream_idx: u32) -> Res
 }
 
 fn load_spotlight_on(engine: &SfxEngine, path_utf16: &[u16]) -> Result<(), i32> {
+    if engine.spotlight.lock().loaded {
+        return Ok(());
+    }
     let (pcm, channels, sample_rate) = decode_media_foundation_pcm(path_utf16)?;
     if pcm.is_empty() || channels == 0 || sample_rate == 0 {
         return Err(-2_147_467_259_i32);
     }
     let mut st = engine.spotlight.lock();
+    if st.loaded {
+        return Ok(());
+    }
     st.stop();
     st.pcm = pcm;
     st.channels = channels;
@@ -456,18 +506,30 @@ fn load_spotlight_on(engine: &SfxEngine, path_utf16: &[u16]) -> Result<(), i32> 
 }
 
 fn play_spotlight_on(engine: &SfxEngine, volume: f32) -> Result<(), VnCoreError> {
-    let clamped = volume.clamp(0.0, 1.0);
-    if !clamped.is_finite() || clamped <= 0.001 {
-        return Ok(());
+    if !volume.is_finite() {
+        return Err(VnCoreError::InvalidArg("non-finite volume"));
     }
     let mut st = engine.spotlight.lock();
     if !st.loaded || st.pcm.is_empty() {
-        return Ok(());
+        return Err(VnCoreError::Failure(
+            "spotlight audio not loaded".to_owned(),
+        ));
     }
+    let clamped = volume.clamp(0.0, 1.0);
     let ch = u16::try_from(st.channels).map_err(|_| VnCoreError::InvalidArg("bad channels"))?;
     let sr = st.sample_rate;
     ensure_wave_out_open(&mut st.wave_out, ch, sr)?;
     let hwo = st.wave_out.0;
+    if st
+        .slots
+        .iter()
+        .any(|s| s.prepared && (s.header.dwFlags & WHDR_DONE_FLAG) == 0)
+    {
+        // SAFETY: SpotlightSfx replaces any active voice immediately on replay.
+        unsafe {
+            let _ = waveOutReset(hwo);
+        }
+    }
     let voice_idx = st.next_slot % SPOTLIGHT_VOICES;
     st.next_slot = (voice_idx + 1) % SPOTLIGHT_VOICES;
     let SpotlightState { pcm, slots, .. } = &mut *st;
@@ -560,26 +622,24 @@ fn legacy_engine() -> &'static Arc<SfxEngine> {
     LEGACY_SFX.get_or_init(|| Arc::new(SfxEngine::default()))
 }
 
-/// Legacy ABI 2.1 `vn_interaction_play` adapter.
+/// Legacy ABI 2.1 `vn_interaction_play` direct voice adapter (honors explicit `variant` and `burst_count` ducking without mutating `InteractionGate`).
 ///
 /// # Errors
-/// Returns [`VnCoreError`] on invalid cue or `WinMM` error.
+/// Returns [`VnCoreError`] on out-of-range cue/variant or `WinMM` error.
 pub fn legacy_interaction_play(
     cue: i32,
+    variant: i32,
     volume: f32,
-    now_ms: i64,
-    random: u32,
+    burst_count: i32,
 ) -> Result<(), VnCoreError> {
-    play_interaction_on(
-        legacy_engine(),
-        GateEvalInput {
-            cue,
-            now_ms,
-            has_override: false,
-            random,
-        },
-        volume,
-    )
+    if !(0..10).contains(&cue) || !(0..6).contains(&variant) || !volume.is_finite() {
+        return Err(VnCoreError::InvalidArg(
+            "invalid interaction cue, variant, or volume",
+        ));
+    }
+    let gain = volume.clamp(0.0, 1.0) * interaction_duck_factor(burst_count);
+    let mut st = legacy_engine().interaction.lock();
+    play_interaction_pcm(&mut st, cue, variant, gain)
 }
 
 /// Legacy ABI 2.1 `vn_interaction_stop` adapter.
@@ -612,4 +672,47 @@ pub fn legacy_spotlight_stop() {
 #[must_use]
 pub fn legacy_spotlight_is_loaded() -> bool {
     legacy_engine().spotlight.lock().loaded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spotlight_play_requires_loaded_and_load_is_idempotent() {
+        let engine = SfxEngine::default();
+        let err = play_spotlight_on(&engine, 0.5);
+        assert!(matches!(err, Err(VnCoreError::Failure(_))));
+
+        {
+            let mut st = engine.spotlight.lock();
+            st.loaded = true;
+            st.pcm = vec![100, -100];
+        }
+        assert_eq!(load_spotlight_on(&engine, &[0]), Ok(()));
+        assert_eq!(engine.spotlight.lock().pcm, vec![100, -100]);
+        assert!(check_decoded_byte_limit(SPOTLIGHT_MAX_DECODED_BYTES, 1).is_err());
+        assert!(check_decoded_byte_limit(SPOTLIGHT_MAX_DECODED_BYTES - 4, 4).is_ok());
+    }
+
+    #[test]
+    fn interaction_ducking_and_voice_selection_match_cpp_rules() {
+        assert!((interaction_duck_factor(0) - 1.0).abs() < 1e-6);
+        assert!((interaction_duck_factor(3) - 0.895).abs() < 1e-5);
+        assert!((interaction_duck_factor(20) - 0.82).abs() < 1e-6);
+
+        let mut slots: [VoiceSlot; 4] = std::array::from_fn(|_| VoiceSlot::default());
+        slots[0].prepared = true;
+        slots[0].header.dwFlags = 0; // busy
+        let mut next = 0usize;
+        let (idx, reset) = select_interaction_voice_slot(&slots, &mut next);
+        assert_eq!((idx, reset, next), (1, false, 2));
+
+        for s in &mut slots {
+            s.prepared = true;
+            s.header.dwFlags = 0;
+        }
+        let (idx_busy, reset_busy) = select_interaction_voice_slot(&slots, &mut next);
+        assert_eq!((idx_busy, reset_busy, next), (2, true, 3));
+    }
 }

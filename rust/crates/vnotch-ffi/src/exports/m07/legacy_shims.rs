@@ -25,13 +25,13 @@ use super::pods::{
     VnSpectrumComplex, VnVisualizerDspState, check_slice_ro, check_slice_rw, ensure_all_disjoint,
     ensure_out_ptr, ensure_out_u8, read_opt_u16, read_slice_strict, read_u16_strict,
     read_unaligned_req, to_status, write_out, write_out_bool, write_slice_mut_strict,
-    write_u16_out, write_unaligned_out,
+    write_u16_two_call, write_unaligned_out,
 };
 use crate::abi::{VnStatus, ffi_guard};
 use crate::simd::windowed_fft_fast;
 use crate::sys::m07::loopback::{
     LegacyCallbacks, LegacyDataCallback, LegacyLevelsCallback, LegacyStoppedCallback,
-    get_loopback_device_id, resolve_loopback_device_id, start_loopback, stop_loopback,
+    get_loopback_device_status, resolve_loopback_device_id, start_loopback, stop_loopback,
 };
 use crate::sys::m07::mixer::{
     LegacyEndpointCallback, capture_volume_get, capture_volume_invalidate, capture_volume_set,
@@ -56,7 +56,7 @@ use crate::sys::m07::sfx::{
 };
 
 const MAX_LOOPBACK_DEV_ID_LEN: i32 = 1024;
-const MAX_ENDPOINT_ID_LEN: i32 = 256;
+const MAX_ENDPOINT_ID_LEN: i32 = 512;
 
 // ---------------------------------------------------------------------------
 // Conversion & Validation Helpers
@@ -649,17 +649,7 @@ pub extern "system" fn vn_interaction_play(
     volume: f32,
     burst_count: i32,
 ) -> i32 {
-    ffi_guard(|| {
-        if !(0..10).contains(&cue)
-            || !(0..6).contains(&variant)
-            || burst_count < 0
-            || !volume.is_finite()
-        {
-            return Err(VnStatus::InvalidArg);
-        }
-        legacy_interaction_play(cue, volume, 0, u32::try_from(variant).unwrap_or(0))
-            .map_err(to_status)
-    })
+    ffi_guard(|| legacy_interaction_play(cue, variant, volume, burst_count).map_err(to_status))
 }
 
 /// Stops legacy interaction playback.
@@ -682,7 +672,7 @@ pub extern "system" fn vn_spotlight_sfx_load(
         ensure_out_ptr(out_hresult)?;
         write_out(out_hresult, 0)?;
         let units = read_u16_strict(path, path_length)?;
-        if units.is_empty() {
+        if units.is_empty() || units.len() >= 32_768 {
             return Err(VnStatus::InvalidArg);
         }
         ensure_all_disjoint(&[
@@ -857,7 +847,7 @@ pub extern "system" fn vn_volume_endpoint_open(
         ])?;
         write_out(out_handle, 0)?;
         write_out(out_hresult, 0)?;
-        if source_handle != 0 && !is_valid_volume_source(source_handle) {
+        if !is_valid_volume_source(source_handle) {
             return Err(VnStatus::InvalidArg);
         }
         match volume_endpoint_open() {
@@ -1135,7 +1125,7 @@ pub extern "system" fn vn_audio_set_default_endpoint(
             (out_communications_hr.addr(), size_of::<i32>()),
         ])?;
         let units = read_u16_strict(device_id, device_id_length)?;
-        if units.is_empty() || units.len() > usize::try_from(MAX_ENDPOINT_ID_LEN).unwrap_or(256) {
+        if units.is_empty() || units.len() >= usize::try_from(MAX_ENDPOINT_ID_LEN).unwrap_or(512) {
             return Err(VnStatus::InvalidArg);
         }
         ensure_all_disjoint(&[
@@ -1151,7 +1141,7 @@ pub extern "system" fn vn_audio_set_default_endpoint(
         write_out(out_console_hr, c_hr)?;
         write_out(out_multimedia_hr, m_hr)?;
         write_out(out_communications_hr, comm_hr)?;
-        if c_hr < 0 || m_hr < 0 || comm_hr < 0 {
+        if m_hr < 0 {
             Err(VnStatus::Fail)
         } else {
             Ok(())
@@ -1275,7 +1265,7 @@ pub extern "system" fn vn_audio_session_get_string(
         ensure_out_ptr(out_length)?;
         let idx = usize::try_from(index).map_err(|_| VnStatus::InvalidArg)?;
         let units = session_get_string(snapshot, idx, kind).map_err(to_status)?;
-        write_u16_out(buffer, capacity, out_length, &units)
+        write_u16_two_call(buffer, capacity, out_length, &units)
     })
 }
 
@@ -1725,9 +1715,9 @@ pub extern "system" fn vn_loopback_get_device(
             (out_length.addr(), size_of::<i32>()),
             (out_active.addr(), size_of::<u8>()),
         ])?;
-        let units = get_loopback_device_id(handle).ok_or(VnStatus::InvalidArg)?;
-        write_out_bool(out_active, true)?;
-        write_u16_out(buffer, capacity, out_length, &units)
+        let (units, active) = get_loopback_device_status(handle).ok_or(VnStatus::InvalidArg)?;
+        write_out_bool(out_active, active)?;
+        write_u16_two_call(buffer, capacity, out_length, &units)
     })
 }
 
@@ -1752,6 +1742,6 @@ pub extern "system" fn vn_loopback_resolve_device_id(
             (out_length.addr(), size_of::<i32>()),
         ])?;
         let resolved = resolve_loopback_device_id(req_units).map_err(|_| VnStatus::Fail)?;
-        write_u16_out(buffer, capacity, out_length, &resolved)
+        write_u16_two_call(buffer, capacity, out_length, &resolved)
     })
 }
