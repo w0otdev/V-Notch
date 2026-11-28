@@ -15,7 +15,7 @@ use vnotch_core::media::artwork::{
 };
 use vnotch_core::media::platform::{
     MediaPlatform, detect_from_app_id, extract_title_from_window, is_browser_app,
-    parse_spotify_window_title,
+    parse_soundcloud_title, parse_spotify_window_title,
 };
 use vnotch_core::media::policy::{
     CarryYouTubeSourceInput, SessionGapEvalInput, YouTubeAdEvalInputs, YouTubeJunkEvalInput,
@@ -322,18 +322,27 @@ fn golden_platform_link_metadata_cases() -> TestResult {
         );
     }
     for case in jarr(&root, "windowTitleParsing")? {
-        let extracted =
-            extract_title_from_window(jstr(case, "windowTitle")?, jstr(case, "platform")?);
-        assert_eq!(extracted, jstr(case, "expectedExtracted")?);
-        if let Some(exp_artist) = case["expectedSpotifyArtist"].as_str() {
-            let pair = parse_spotify_window_title(&extracted).ok_or("expected spotify pair")?;
-            assert_eq!(pair.0, exp_artist);
-            assert_eq!(pair.1, jstr(case, "expectedSpotifyTrack")?);
-        }
+        verify_window_title_case(case)?;
     }
     verify_soundcloud_golden(&root["soundcloudMatching"])?;
     verify_youtube_golden(&root)?;
     verify_spotify_golden(&root["spotifyMatching"])
+}
+
+fn verify_window_title_case(case: &Value) -> TestResult {
+    let extracted = extract_title_from_window(jstr(case, "windowTitle")?, jstr(case, "platform")?);
+    assert_eq!(extracted, jstr(case, "expectedExtracted")?);
+    if let Some(exp_artist) = case["expectedSpotifyArtist"].as_str() {
+        let pair = parse_spotify_window_title(&extracted).ok_or("expected spotify pair")?;
+        assert_eq!(pair.0, exp_artist);
+        assert_eq!(pair.1, jstr(case, "expectedSpotifyTrack")?);
+    }
+    if let Some(exp_sc_artist) = case["expectedScArtist"].as_str() {
+        let pair = parse_soundcloud_title(&extracted);
+        assert_eq!(pair.0, exp_sc_artist);
+        assert_eq!(pair.1, jstr(case, "expectedScTrack")?);
+    }
+    Ok(())
 }
 
 fn verify_youtube_golden(root: &Value) -> TestResult {
@@ -458,11 +467,11 @@ fn verify_timeline_solver_case(case: &Value) -> TestResult {
     });
     let name = jstr(case, "name")?;
     assert!(
-        (res.position_seconds - jf64(case, "expectedPositionSeconds")?).abs() < 0.05,
+        (res.position_seconds - jf64(case, "expectedPositionSeconds")?).abs() < 0.001,
         "{name}"
     );
     assert!(
-        (res.duration_seconds - jf64(case, "expectedDurationSeconds")?).abs() < 0.05,
+        (res.duration_seconds - jf64(case, "expectedDurationSeconds")?).abs() < 0.001,
         "{name}"
     );
     assert_eq!(
@@ -589,14 +598,9 @@ fn verify_krc_and_artwork_contracts() -> TestResult {
 
     let mut px = vec![10u8, 12, 14, 255, 16, 18, 20, 255];
     assert!(apply_brightness_bgra(&mut px)?);
-    let bounds = detect_content_bounds(ArtworkBoundsInput {
-        pixels: &[0u8; 400],
-        width: 10,
-        height: 10,
-        stride: 40,
-        threshold: 24,
-    });
+    let bounds = detect_content_bounds(ArtworkBoundsInput::unscaled(&[0u8; 400], 10, 10, 40));
     assert!(!bounds.has_letterbox);
-    assert_eq!(compute_square_crop_metrics(0, 10, 160, 90).size, 90);
+    assert_eq!(compute_square_crop_metrics(160, 90).size, 87);
+    assert_eq!(compute_square_crop_metrics(100, 100).size, 100);
     Ok(())
 }

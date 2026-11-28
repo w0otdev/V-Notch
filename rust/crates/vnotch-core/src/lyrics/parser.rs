@@ -604,8 +604,10 @@ enum LineKind {
 }
 
 fn parse_line_format(source: &str, kind: LineKind, filter_credit: bool, out: &mut ParsedLyrics) {
-    for raw_line in source.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line in source.split(['\r', '\n']) {
+        if line.is_empty() {
+            continue;
+        }
         match kind {
             LineKind::Lrc => {
                 let Some((time, start, len)) = try_parse_lrc_line(line) else {

@@ -12,6 +12,11 @@ const MIN_GAMMA: f64 = 0.45;
 /// # Errors
 /// Returns `VnCoreError::InvalidArg` if `pixels.len()` is not a multiple of 4 (`0` bytes is valid).
 pub fn apply_brightness_bgra(pixels: &mut [u8]) -> Result<bool, VnCoreError> {
+    if !pixels.len().is_multiple_of(4) {
+        return Err(VnCoreError::InvalidArg(
+            "BGRA buffer byte length must be a multiple of 4",
+        ));
+    }
     if pixels.is_empty() {
         return Ok(false);
     }

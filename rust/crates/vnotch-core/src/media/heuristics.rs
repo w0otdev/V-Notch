@@ -1,7 +1,5 @@
 //! Track heuristics, published-track matching, source caching, window activation, and thumbnail planning.
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 
 use super::platform::{MediaPlatform, contains_icase, is_browser_app, is_known_browser_process};
@@ -212,14 +210,17 @@ impl MediaSourceCacheStore {
         self.lru.is_empty()
     }
 
-    /// Sets both full identity and track-only identity keys to `source`.
+    /// Sets both full identity and track-only identity keys to `source` (`MediaSourceCache.SetBoth`).
     pub fn set_both(&mut self, full_key: &str, track_only_key: &str, source: &str) {
-        if !track_only_key.is_empty() {
-            self.lru
-                .insert(track_only_key.to_owned(), source.to_owned());
+        if source.is_empty() {
+            return;
         }
         if !full_key.is_empty() {
             self.lru.insert(full_key.to_owned(), source.to_owned());
+        }
+        if !track_only_key.is_empty() {
+            self.lru
+                .insert(track_only_key.to_owned(), source.to_owned());
         }
     }
 
@@ -250,21 +251,47 @@ impl MediaSourceCacheStore {
         self.lru.clear();
     }
 
-    /// Serializes the cache map as JSON.
+    /// Serializes the cache as JSON ordered least-recently-used to most-recently-used.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let map: HashMap<&String, &String> = self.lru.iter().collect();
-        serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_owned())
+        use core::fmt::Write as _;
+        let mut entries: Vec<(&String, &String)> = self.lru.iter().collect();
+        entries.reverse();
+        let mut json = String::from("{");
+        for (idx, (k, v)) in entries.into_iter().enumerate() {
+            if idx > 0 {
+                json.push(',');
+            }
+            let ek = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned());
+            let ev = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_owned());
+            let _ = write!(&mut json, "{ek}:{ev}");
+        }
+        json.push('}');
+        json
     }
 
-    /// Loads entries from JSON, keeping up to capacity.
+    /// Loads entries from JSON while preserving entry order in the LRU cache.
     pub fn load_json(&mut self, json: &str) {
         self.lru.clear();
-        if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(json) {
-            for (k, v) in map {
-                self.lru.insert(k, v);
-            }
+        let mut de = serde_json::Deserializer::from_str(json);
+        let _ = serde::Deserializer::deserialize_map(&mut de, OrderedLruVisitor(&mut self.lru));
+    }
+}
+
+struct OrderedLruVisitor<'a>(&'a mut BoundedLruCache<String, String>);
+
+impl<'de> serde::de::Visitor<'de> for OrderedLruVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a JSON object mapping track keys to source names")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some((k, v)) = map.next_entry::<String, String>()? {
+            self.0.insert(k, v);
         }
+        Ok(())
     }
 }
 
@@ -561,8 +588,8 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.set_both("t2|a2", "", "YouTube");
         assert_eq!(cache.len(), 2);
-        assert!(cache.has_source("t1|a1", "", "Spotify"));
-        assert!(!cache.has_source("", "t1|", "Spotify"));
+        assert!(!cache.has_source("t1|a1", "", "Spotify"));
+        assert!(cache.has_source("", "t1|", "Spotify"));
         assert!(cache.has_source("t2|a2", "", "YouTube"));
 
         let plan = classify_thumbnail_sources(&ThumbnailSourceInputs {

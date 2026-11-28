@@ -43,6 +43,17 @@ pub struct YoutubeVideoItem {
     pub is_live: bool,
 }
 
+/// Generic row output matching `VnYoutubeJsonRow` / `YouTubeMetadataParsing.cpp`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct YoutubeJsonRow {
+    /// Five UTF-8 string fields matching `VnYoutubeJsonRow.offset/length[0..5]`.
+    pub fields: [String; 5],
+    /// Timestamp or duration in `.NET` ticks.
+    pub ticks: i64,
+    /// Row flags (`1` for auto-generated caption track, etc.).
+    pub flags: i32,
+}
+
 /// Unified parsed payload returned by [`parse_youtube_payload`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct YoutubeParsedPayload {
@@ -50,62 +61,93 @@ pub struct YoutubeParsedPayload {
     pub videos: Vec<YoutubeVideoItem>,
     /// Parsed caption tracks.
     pub subtitle_tracks: Vec<YoutubeSubtitleTrack>,
+    /// Exact row outputs matching `YouTubeMetadataParsing.cpp` for `0..=12`.
+    pub rows: Vec<YoutubeJsonRow>,
+    /// Whether the source collection array was present (`has_collection`).
+    pub has_collection: bool,
     /// Extracted `InnerTube` API key or continuation token when present.
     pub token_or_key: String,
     /// Extracted scalar boolean result (for error/quota/flag kinds).
     pub flag: bool,
 }
 
-/// `YouTube` API payload parse kind matching `vn_youtube_parse_utf8`.
+/// `YouTube` API payload parse kind matching `YouTubeMetadataParsing.cpp` (`0..=12`) + extended kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum YoutubeParseKind {
-    /// `YouTube` Data API v3 `videos?part=snippet,contentDetails,liveStreamingDetails`.
-    DataApiVideos = 0,
-    /// `YouTube` Data API v3 `search?part=snippet`.
-    DataApiSearch = 1,
-    /// `YouTube` Data API v3 `oembed` JSON.
-    Oembed = 2,
-    /// `InnerTube` `/youtubei/v1/player` JSON.
-    InnerTubePlayer = 3,
-    /// Watch page HTML containing `ytInitialPlayerResponse` / `ytInitialData`.
-    WatchHtml = 4,
-    /// Search page HTML containing `ytInitialData`.
-    SearchHtml = 5,
-    /// `InnerTube` `/youtubei/v1/search` JSON.
-    InnerTubeSearch = 6,
-    /// `InnerTube` `/youtubei/v1/next` JSON.
-    InnerTubeNext = 7,
-    /// Google Suggest / `YouTube` autocomplete JSONP or JSON array.
-    Autocomplete = 8,
-    /// Quota exceeded / API error JSON classification.
-    ApiError = 9,
-    /// `YouTube` Music / browse JSON.
-    BrowseJson = 10,
-    /// Caption tracklist JSON fragment.
-    CaptionTracks = 11,
-    /// ISO-8601 duration string (`PT...`).
-    IsoDuration = 12,
+    /// `YouTube` Data API v3 `search` (`kind = 0`).
+    DataApiSearch = 0,
+    /// Piped search/streams JSON (`kind = 1`).
+    Piped = 1,
+    /// Invidious search JSON array (`kind = 2`).
+    Invidious = 2,
+    /// `YouTube` oEmbed JSON (`kind = 3`).
+    Oembed = 3,
+    /// `YouTube` Data API v3 `videos?part=snippet,contentDetails` (`kind = 4`).
+    DataApiVideos = 4,
+    /// `InnerTube` caption tracks JSON (`kind = 5`).
+    CaptionTracks = 5,
+    /// `TimedText` `JSON3` caption cues (`kind = 6`).
+    Json3Cues = 6,
+    /// `NetEase` search `data[]` selector (`kind = 7`).
+    CatalogSearchData = 7,
+    /// `NetEase` lyric JSON fields (`kind = 8`).
+    CatalogNetEaseLyric = 8,
+    /// `QQ Music` lyric JSON field (`kind = 9`).
+    CatalogQqLyric = 9,
+    /// Kugou download JSON field (`kind = 10`).
+    CatalogKugouDownload = 10,
+    /// `lrc mux` metadata envelope (`kind = 11`).
+    CatalogLrcMuxMeta = 11,
+    /// `InnerTube` original audio language + title (`kind = 12`).
+    InnertubeAudioLangTitle = 12,
+    /// `InnerTube` `/youtubei/v1/player` JSON (`kind = 100`).
+    InnerTubePlayer = 100,
+    /// Watch page HTML (`kind = 101`).
+    WatchHtml = 101,
+    /// Search page HTML (`kind = 102`).
+    SearchHtml = 102,
+    /// `InnerTube` `/youtubei/v1/search` JSON (`kind = 103`).
+    InnerTubeSearch = 103,
+    /// `InnerTube` `/youtubei/v1/next` JSON (`kind = 104`).
+    InnerTubeNext = 104,
+    /// Google Suggest / `YouTube` autocomplete (`kind = 105`).
+    Autocomplete = 105,
+    /// Quota exceeded / API error JSON (`kind = 106`).
+    ApiError = 106,
+    /// `YouTube` Music / browse JSON (`kind = 107`).
+    BrowseJson = 107,
+    /// ISO-8601 duration string (`kind = 108`).
+    IsoDuration = 108,
 }
 
 impl YoutubeParseKind {
-    /// Converts a raw ABI `i32` parse kind into [`YoutubeParseKind`].
+    /// Converts a raw ABI `i32` parse kind into [`YoutubeParseKind`] (`0..=12` for legacy ABI 2.1).
     #[must_use]
     pub const fn from_raw(raw: i32) -> Option<Self> {
         match raw {
-            0 => Some(Self::DataApiVideos),
-            1 => Some(Self::DataApiSearch),
-            2 => Some(Self::Oembed),
-            3 => Some(Self::InnerTubePlayer),
-            4 => Some(Self::WatchHtml),
-            5 => Some(Self::SearchHtml),
-            6 => Some(Self::InnerTubeSearch),
-            7 => Some(Self::InnerTubeNext),
-            8 => Some(Self::Autocomplete),
-            9 => Some(Self::ApiError),
-            10 => Some(Self::BrowseJson),
-            11 => Some(Self::CaptionTracks),
-            12 => Some(Self::IsoDuration),
+            0 => Some(Self::DataApiSearch),
+            1 => Some(Self::Piped),
+            2 => Some(Self::Invidious),
+            3 => Some(Self::Oembed),
+            4 => Some(Self::DataApiVideos),
+            5 => Some(Self::CaptionTracks),
+            6 => Some(Self::Json3Cues),
+            7 => Some(Self::CatalogSearchData),
+            8 => Some(Self::CatalogNetEaseLyric),
+            9 => Some(Self::CatalogQqLyric),
+            10 => Some(Self::CatalogKugouDownload),
+            11 => Some(Self::CatalogLrcMuxMeta),
+            12 => Some(Self::InnertubeAudioLangTitle),
+            100 => Some(Self::InnerTubePlayer),
+            101 => Some(Self::WatchHtml),
+            102 => Some(Self::SearchHtml),
+            103 => Some(Self::InnerTubeSearch),
+            104 => Some(Self::InnerTubeNext),
+            105 => Some(Self::Autocomplete),
+            106 => Some(Self::ApiError),
+            107 => Some(Self::BrowseJson),
+            108 => Some(Self::IsoDuration),
             _ => None,
         }
     }
@@ -269,13 +311,66 @@ pub fn select_best_subtitle_track<'a>(
     })
 }
 
-/// Parses a `YouTube` response payload according to [`YoutubeParseKind`].
+/// Validates that a `YouTube` caption `baseUrl` uses HTTPS on `youtube.com` or `*.youtube.com`
+/// with no userinfo and default port (`Services/YouTubeSubtitleService.cs:299-311`).
+#[must_use]
+pub fn is_allowed_caption_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some((h, port)) = authority.split_once(':') {
+        if port != "443" {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    let lower = host.to_ascii_lowercase();
+    (lower == "youtube.com" || lower.ends_with(".youtube.com"))
+        && !lower.starts_with('.')
+        && !lower.contains("..")
+}
+
+/// Checks loose normalized title matching (`YouTubeLookupResult.cpp`).
+#[must_use]
+pub fn youtube_title_matches(title: &str, expected: &str) -> bool {
+    if title.is_empty() || expected.is_empty() {
+        return false;
+    }
+    let t1 = crate::foundation::catalog_match::normalize_for_loose_match(title);
+    let t2 = crate::foundation::catalog_match::normalize_for_loose_match(expected);
+    !t1.is_empty() && !t2.is_empty() && (t1.contains(&t2) || t2.contains(&t1))
+}
+
+/// Parses a `YouTube` response payload without an expected title/id filter.
 ///
 /// # Errors
 /// Returns [`VnCoreError::InvalidArg`] on empty payloads or [`VnCoreError::Failure`] on malformed JSON.
 pub fn parse_youtube_payload(
     kind: YoutubeParseKind,
     payload: &str,
+) -> Result<YoutubeParsedPayload, VnCoreError> {
+    parse_youtube_payload_with_expected(kind, payload, "")
+}
+
+/// Parses a `YouTube` response payload using `expected` matching C++ `YouTubeMetadataParsing.cpp`.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] on empty payloads or [`VnCoreError::Failure`] on malformed JSON.
+pub fn parse_youtube_payload_with_expected(
+    kind: YoutubeParseKind,
+    payload: &str,
+    expected: &str,
 ) -> Result<YoutubeParsedPayload, VnCoreError> {
     let trimmed = payload.trim();
     if trimmed.is_empty() {
@@ -289,11 +384,20 @@ pub fn parse_youtube_payload(
             }],
             ..Default::default()
         }),
-        YoutubeParseKind::DataApiVideos => parse_data_api_videos(trimmed),
-        YoutubeParseKind::DataApiSearch => parse_data_api_search(trimmed),
-        YoutubeParseKind::Oembed => parse_oembed(trimmed),
-        YoutubeParseKind::InnerTubePlayer => parse_innertube_player(trimmed),
+        YoutubeParseKind::DataApiSearch
+        | YoutubeParseKind::Piped
+        | YoutubeParseKind::Invidious
+        | YoutubeParseKind::Oembed
+        | YoutubeParseKind::DataApiVideos => parse_metadata_kind(kind, trimmed, expected),
         YoutubeParseKind::CaptionTracks => parse_caption_tracks_json(trimmed),
+        YoutubeParseKind::Json3Cues => parse_json3_cues(trimmed),
+        YoutubeParseKind::CatalogSearchData
+        | YoutubeParseKind::CatalogNetEaseLyric
+        | YoutubeParseKind::CatalogQqLyric
+        | YoutubeParseKind::CatalogKugouDownload
+        | YoutubeParseKind::CatalogLrcMuxMeta => parse_catalog_helper_kind(kind, trimmed),
+        YoutubeParseKind::InnertubeAudioLangTitle => parse_innertube_audio_lang(trimmed),
+        YoutubeParseKind::InnerTubePlayer => parse_innertube_player(trimmed),
         YoutubeParseKind::ApiError => parse_api_error(trimmed),
         YoutubeParseKind::WatchHtml
         | YoutubeParseKind::SearchHtml
@@ -304,100 +408,367 @@ pub fn parse_youtube_payload(
     }
 }
 
-fn parse_data_api_videos(payload: &str) -> Result<YoutubeParsedPayload, VnCoreError> {
-    let root: serde_json::Value = serde_json::from_str(payload)
-        .map_err(|e| VnCoreError::Failure(format!("invalid YouTube videos JSON: {e}")))?;
+const TICKS_PER_SECOND: i64 = 10_000_000;
+
+fn parse_oembed_payload(root: &serde_json::Value, expected: &str) -> YoutubeParsedPayload {
     let mut out = YoutubeParsedPayload::default();
-    if let Some(items) = root.get("items").and_then(serde_json::Value::as_array) {
-        out.videos = items.iter().map(parse_data_api_video_item).collect();
+    if !root.is_object() {
+        return out;
     }
-    Ok(out)
+    let title = str_field(Some(root), "title");
+    let author = str_field(Some(root), "author_name");
+    let thumb = str_field(Some(root), "thumbnail_url");
+    out.rows.push(YoutubeJsonRow {
+        fields: [
+            expected.to_owned(),
+            title.clone(),
+            author.clone(),
+            String::new(),
+            String::new(),
+        ],
+        ..Default::default()
+    });
+    out.videos.push(YoutubeVideoItem {
+        video_id: expected.to_owned(),
+        title,
+        channel_title: author,
+        thumbnail_url: thumb,
+        duration_seconds: 0,
+        is_live: false,
+    });
+    out
 }
 
-fn parse_data_api_video_item(item: &serde_json::Value) -> YoutubeVideoItem {
-    let snippet = item.get("snippet");
-    let dur_iso = item
-        .get("contentDetails")
-        .and_then(|c| c.get("duration"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let live_details = item.get("liveStreamingDetails");
-    let active_stream = live_details
-        .and_then(|l| l.get("actualStartTime"))
-        .is_some()
-        && live_details.and_then(|l| l.get("actualEndTime")).is_none();
-    YoutubeVideoItem {
-        video_id: str_field(Some(item), "id"),
-        title: str_field(snippet, "title"),
-        channel_title: str_field(snippet, "channelTitle"),
-        thumbnail_url: pick_best_thumbnail(snippet.and_then(|s| s.get("thumbnails"))),
-        duration_seconds: parse_iso8601_duration_seconds(dur_iso).unwrap_or(0),
-        is_live: str_field(snippet, "liveBroadcastContent") == "live" || active_stream,
-    }
-}
-
-fn parse_data_api_search(payload: &str) -> Result<YoutubeParsedPayload, VnCoreError> {
+fn parse_metadata_kind(
+    kind: YoutubeParseKind,
+    payload: &str,
+    expected: &str,
+) -> Result<YoutubeParsedPayload, VnCoreError> {
     let root: serde_json::Value = serde_json::from_str(payload)
-        .map_err(|e| VnCoreError::Failure(format!("invalid YouTube search JSON: {e}")))?;
+        .map_err(|e| VnCoreError::Failure(format!("invalid YouTube metadata JSON: {e}")))?;
+    if kind == YoutubeParseKind::Oembed {
+        return Ok(parse_oembed_payload(&root, expected));
+    }
     let mut out = YoutubeParsedPayload::default();
-    if let Some(items) = root.get("items").and_then(serde_json::Value::as_array) {
+    let items_val = if kind == YoutubeParseKind::Invidious {
+        Some(&root)
+    } else {
+        root.get("items")
+    };
+    out.has_collection = items_val.is_some_and(serde_json::Value::is_array);
+    if let Some(items) = items_val.and_then(serde_json::Value::as_array) {
         for item in items {
-            let id = item
-                .get("id")
-                .and_then(|i| i.get("videoId").or(Some(i)))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if id.is_empty() {
-                continue;
+            if let Some((row, video)) = parse_metadata_row(kind, item, expected) {
+                out.rows.push(row);
+                out.videos.push(video);
+                if (kind as i32) >= 3 {
+                    break;
+                }
             }
-            let snippet = item.get("snippet");
-            let title = str_field(snippet, "title");
-            let channel_title = str_field(snippet, "channelTitle");
-            let thumbnail_url = pick_best_thumbnail(snippet.and_then(|s| s.get("thumbnails")));
-            let is_live = str_field(snippet, "liveBroadcastContent") == "live";
-            out.videos.push(YoutubeVideoItem {
-                video_id: id,
-                title,
-                channel_title,
-                thumbnail_url,
-                duration_seconds: 0,
-                is_live,
-            });
         }
     }
     Ok(out)
 }
 
-fn parse_oembed(payload: &str) -> Result<YoutubeParsedPayload, VnCoreError> {
-    let root: serde_json::Value = serde_json::from_str(payload)
-        .map_err(|e| VnCoreError::Failure(format!("invalid oembed JSON: {e}")))?;
-    let title = root
-        .get("title")
+fn fields_data_api_search(item: &serde_json::Value) -> (String, String, String, String, i64) {
+    let snippet = item.get("snippet");
+    let id = item
+        .get("id")
+        .and_then(|i| i.get("videoId").or(Some(i)))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
-        .to_string();
-    let author = root
-        .get("author_name")
+        .to_owned();
+    (
+        id,
+        str_field(snippet, "title"),
+        str_field(snippet, "channelTitle"),
+        String::new(),
+        0,
+    )
+}
+
+fn fields_piped(item: &serde_json::Value) -> Option<(String, String, String, String, i64)> {
+    let id = extract_youtube_video_id_with_mode(&str_field(Some(item), "url"), 2)?;
+    let secs = item
+        .get("duration")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    Some((
+        id,
+        str_field(Some(item), "title"),
+        str_field(Some(item), "uploaderName"),
+        str_field(Some(item), "thumbnail"),
+        secs,
+    ))
+}
+
+fn fields_data_api_videos(
+    item: &serde_json::Value,
+    expected: &str,
+) -> (String, String, String, String, i64) {
+    let snippet = item.get("snippet");
+    let dur_iso = item
+        .get("contentDetails")
+        .and_then(|c| c.get("duration"))
         .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let thumbnail_url = root
-        .get("thumbnail_url")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    Ok(YoutubeParsedPayload {
-        videos: vec![YoutubeVideoItem {
-            video_id: String::new(),
-            title,
-            channel_title: author,
-            thumbnail_url,
-            duration_seconds: 0,
-            is_live: false,
-        }],
-        ..Default::default()
+        .unwrap_or("");
+    let secs = parse_iso8601_duration_seconds(dur_iso).unwrap_or(0);
+    (
+        expected.to_owned(),
+        str_field(snippet, "title"),
+        str_field(snippet, "channelTitle"),
+        pick_best_thumbnail(snippet.and_then(|s| s.get("thumbnails"))),
+        secs,
+    )
+}
+
+fn extract_metadata_fields(
+    kind: YoutubeParseKind,
+    item: &serde_json::Value,
+    expected: &str,
+) -> Option<(String, String, String, String, i64)> {
+    match kind {
+        YoutubeParseKind::DataApiSearch => Some(fields_data_api_search(item)),
+        YoutubeParseKind::Piped => fields_piped(item),
+        YoutubeParseKind::Invidious => Some((
+            str_field(Some(item), "videoId"),
+            str_field(Some(item), "title"),
+            str_field(Some(item), "author"),
+            String::new(),
+            item.get("lengthSeconds")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+        )),
+        YoutubeParseKind::DataApiVideos => Some(fields_data_api_videos(item, expected)),
+        _ => None,
+    }
+}
+
+fn parse_metadata_row(
+    kind: YoutubeParseKind,
+    item: &serde_json::Value,
+    expected: &str,
+) -> Option<(YoutubeJsonRow, YoutubeVideoItem)> {
+    let (id, title, author, thumb, secs) = extract_metadata_fields(kind, item, expected)?;
+    let ticks = secs.checked_mul(TICKS_PER_SECOND)?;
+    if id.is_empty() || ((kind as i32) < 3 && !youtube_title_matches(&title, expected)) {
+        return None;
+    }
+    let row = YoutubeJsonRow {
+        fields: [
+            id.clone(),
+            title.clone(),
+            author.clone(),
+            thumb.clone(),
+            String::new(),
+        ],
+        ticks,
+        flags: 0,
+    };
+    let video = YoutubeVideoItem {
+        video_id: id,
+        title,
+        channel_title: author,
+        thumbnail_url: thumb,
+        duration_seconds: secs,
+        is_live: false,
+    };
+    Some((row, video))
+}
+
+fn parse_json3_event_row(ev: &serde_json::Value) -> Option<YoutubeJsonRow> {
+    let segs = ev.get("segs").and_then(serde_json::Value::as_array)?;
+    let start_ms = ev.get("tStartMs").and_then(serde_json::Value::as_i64)?;
+    let mut raw = String::new();
+    for seg in segs {
+        if let Some(u) = seg.get("utf8").and_then(serde_json::Value::as_str) {
+            raw.push_str(u);
+        }
+    }
+    let norm = crate::lyrics::normalize_cue_text(&raw, false);
+    if norm.is_empty() {
+        return None;
+    }
+    let ticks = crate::lyrics::clamp_youtube_xml_timestamp(start_ms, 0.0, false)?;
+    Some(YoutubeJsonRow {
+        fields: [
+            norm,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
+        ticks,
+        flags: 0,
     })
+}
+
+fn parse_json3_cues(payload: &str) -> Result<YoutubeParsedPayload, VnCoreError> {
+    let root: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|e| VnCoreError::Failure(format!("invalid JSON3 cues payload: {e}")))?;
+    let mut out = YoutubeParsedPayload::default();
+    let events = root.get("events");
+    out.has_collection = events.is_some_and(serde_json::Value::is_array);
+    if let Some(arr) = events.and_then(serde_json::Value::as_array) {
+        out.rows
+            .extend(arr.iter().filter_map(parse_json3_event_row));
+    }
+    out.rows.sort_by_key(|r| r.ticks);
+    Ok(out)
+}
+
+fn parse_catalog_search_rows(root: &serde_json::Value, out: &mut YoutubeParsedPayload) {
+    if let Some(arr) = root.get("data").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            let id = item
+                .get("id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            if id > 0 {
+                out.rows.push(YoutubeJsonRow {
+                    fields: [
+                        str_field(Some(item), "title"),
+                        str_field(item.get("album"), "title"),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    ],
+                    ticks: id,
+                    flags: 0,
+                });
+            }
+        }
+    }
+}
+
+fn catalog_pair(kind: YoutubeParseKind, root: &serde_json::Value) -> Option<(String, String)> {
+    match kind {
+        YoutubeParseKind::CatalogNetEaseLyric
+            if !root
+                .get("nolyric")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false) =>
+        {
+            Some((
+                str_field(root.get("yrc"), "lyric"),
+                str_field(root.get("lrc"), "lyric"),
+            ))
+        }
+        YoutubeParseKind::CatalogQqLyric => Some((str_field(Some(root), "lyric"), String::new())),
+        YoutubeParseKind::CatalogKugouDownload => {
+            Some((str_field(Some(root), "content"), String::new()))
+        }
+        YoutubeParseKind::CatalogLrcMuxMeta
+            if root.get("lines").is_some_and(serde_json::Value::is_array) =>
+        {
+            let meta = root.get("meta");
+            Some((
+                str_field(meta, "level"),
+                str_field(meta.and_then(|m| m.get("source")), "name"),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn parse_catalog_helper_kind(
+    kind: YoutubeParseKind,
+    payload: &str,
+) -> Result<YoutubeParsedPayload, VnCoreError> {
+    let root: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|e| VnCoreError::Failure(format!("invalid catalog helper JSON: {e}")))?;
+    let mut out = YoutubeParsedPayload::default();
+    if kind == YoutubeParseKind::CatalogSearchData {
+        parse_catalog_search_rows(&root, &mut out);
+    } else if let Some((f0, f1)) = catalog_pair(kind, &root) {
+        out.rows.push(YoutubeJsonRow {
+            fields: [f0, f1, String::new(), String::new(), String::new()],
+            ..Default::default()
+        });
+    }
+    Ok(out)
+}
+
+fn parse_innertube_audio_lang(payload: &str) -> Result<YoutubeParsedPayload, VnCoreError> {
+    let root: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|e| VnCoreError::Failure(format!("invalid InnerTube audio JSON: {e}")))?;
+    let mut lang = str_field(root.get("videoDetails"), "defaultAudioLanguage");
+    if lang.is_empty() {
+        lang = str_field(
+            root.get("microformat")
+                .and_then(|m| m.get("playerMicroformatRenderer")),
+            "defaultAudioLanguage",
+        );
+    }
+    if lang.is_empty() {
+        lang = find_original_audio_lang(&root).unwrap_or_default();
+    }
+    if lang.is_empty() {
+        lang = fallback_audio_track_lang(&root);
+    }
+    if let Some((base, _)) = lang.split_once('.') {
+        let base_len = base.len();
+        lang.truncate(base_len);
+    }
+    let title = str_field(root.get("videoDetails"), "title");
+    let mut out = YoutubeParsedPayload::default();
+    out.rows.push(YoutubeJsonRow {
+        fields: [lang, title, String::new(), String::new(), String::new()],
+        ticks: 0,
+        flags: 0,
+    });
+    Ok(out)
+}
+
+fn find_original_audio_lang(root: &serde_json::Value) -> Option<String> {
+    for key in ["adaptiveFormats", "formats"] {
+        if let Some(arr) = root
+            .get("streamingData")
+            .and_then(|s| s.get(key))
+            .and_then(serde_json::Value::as_array)
+        {
+            for fmt in arr {
+                let audio = fmt.get("audioTrack");
+                let disp = str_field(audio, "displayName");
+                if disp.to_ascii_lowercase().contains("original") {
+                    let id = str_field(audio, "id");
+                    if !id.is_empty() {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fallback_audio_track_lang(root: &serde_json::Value) -> String {
+    let Some(renderer) = root
+        .get("captions")
+        .and_then(|c| c.get("playerCaptionsTracklistRenderer"))
+    else {
+        return String::new();
+    };
+    let Some(tracks) = renderer
+        .get("audioTracks")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return String::new();
+    };
+    let idx = renderer
+        .get("defaultAudioTrackIndex")
+        .and_then(serde_json::Value::as_i64);
+    let selected = match idx {
+        Some(i) if i >= 0 => usize::try_from(i).ok().and_then(|u| tracks.get(u)),
+        None if tracks.len() == 1 => tracks.first(),
+        _ => None,
+    };
+    let code = str_field(selected, "languageCode");
+    if code.is_empty() {
+        str_field(selected, "audioTrackId")
+    } else {
+        code
+    }
 }
 
 fn parse_innertube_player(payload: &str) -> Result<YoutubeParsedPayload, VnCoreError> {
@@ -713,20 +1084,22 @@ fn pick_innertube_thumbnail(thumbs: Option<&serde_json::Value>) -> String {
         .to_string()
 }
 
-/// SHA-256 hex digest helper used to key `YouTube` Data API quota cooldown entries.
+/// SHA-256 hex digest helper used to key `YouTube` Data API quota cooldown entries (`YouTubeQuotaCooldown.cpp`).
 #[must_use]
 pub fn hash_api_key(api_key: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(api_key.as_bytes());
+    hasher.update(api_key.trim().as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
+        let _ = write!(&mut hex, "{byte:02X}");
     }
     hex
 }
 
-/// Tracks per-API-key `YouTube` Data API quota cooldown timestamps in Unix seconds.
+const MAX_QUOTA_COOLDOWN_ENTRIES: usize = 32;
+
+/// Tracks per-API-key `YouTube` Data API quota cooldown timestamps in Unix seconds (capped at `32` keys).
 #[derive(Debug, Default)]
 pub struct YoutubeQuotaCooldown {
     cooldowns_unix_sec: HashMap<String, i64>,
@@ -739,14 +1112,29 @@ impl YoutubeQuotaCooldown {
         Self::default()
     }
 
-    /// Marks `api_key` as quota-exhausted until the next `YouTube` quota reset window (`08:00 UTC`).
+    /// Marks `api_key` as quota-exhausted until `date + 1d + 8h` (`YouTubeQuotaCooldown.cpp`).
     pub fn record_quota_exceeded(&mut self, api_key: &str, now_unix_sec: i64) {
         if api_key.trim().is_empty() {
             return;
         }
+        let key = hash_api_key(api_key);
         let reset_at = next_quota_reset_unix_sec(now_unix_sec);
-        self.cooldowns_unix_sec
-            .insert(hash_api_key(api_key), reset_at);
+        if !self.cooldowns_unix_sec.contains_key(&key)
+            && self.cooldowns_unix_sec.len() >= MAX_QUOTA_COOLDOWN_ENTRIES
+        {
+            self.cooldowns_unix_sec
+                .retain(|_, until| *until > now_unix_sec);
+            if self.cooldowns_unix_sec.len() >= MAX_QUOTA_COOLDOWN_ENTRIES
+                && let Some(oldest_k) = self
+                    .cooldowns_unix_sec
+                    .iter()
+                    .min_by_key(|(_, until)| **until)
+                    .map(|(k, _)| k.clone())
+            {
+                self.cooldowns_unix_sec.remove(&oldest_k);
+            }
+        }
+        self.cooldowns_unix_sec.insert(key, reset_at);
     }
 
     /// Returns `true` when `api_key` is still inside its quota cooldown period at `now_unix_sec`.
@@ -761,14 +1149,26 @@ impl YoutubeQuotaCooldown {
     }
 }
 
-/// Computes the next `08:00 UTC` (Pacific midnight standard) timestamp in Unix seconds.
+/// Computes `date + 1d + 8h` in `.NET` ticks matching `YouTubeQuotaCooldown.cpp:66-69`.
+#[must_use]
+pub const fn next_quota_reset_ticks(now_ticks: i64) -> i64 {
+    const TICKS_PER_DAY: i64 = 86_400 * TICKS_PER_SECOND;
+    const TICKS_PER_8H: i64 = 8 * 3_600 * TICKS_PER_SECOND;
+    let date_ticks = now_ticks - (now_ticks % TICKS_PER_DAY);
+    date_ticks
+        .saturating_add(TICKS_PER_DAY)
+        .saturating_add(TICKS_PER_8H)
+}
+
+/// Computes `date + 1d + 8h` in Unix seconds matching `YouTubeQuotaCooldown.cpp:66-69`.
 #[must_use]
 pub const fn next_quota_reset_unix_sec(now_unix_sec: i64) -> i64 {
     const DAY_SECS: i64 = 86_400;
     const EIGHT_HOURS: i64 = 8 * 3_600;
-    let shifted = now_unix_sec.saturating_sub(EIGHT_HOURS);
-    let next_day_start = shifted.div_euclid(DAY_SECS).saturating_add(1) * DAY_SECS;
-    next_day_start.saturating_add(EIGHT_HOURS)
+    let date_sec = now_unix_sec - (now_unix_sec % DAY_SECS);
+    date_sec
+        .saturating_add(DAY_SECS)
+        .saturating_add(EIGHT_HOURS)
 }
 
 #[cfg(test)]

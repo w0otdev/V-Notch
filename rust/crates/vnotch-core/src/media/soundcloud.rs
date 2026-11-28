@@ -3,36 +3,68 @@
 use crate::foundation::catalog_match::normalize_for_loose_match;
 
 const BLOCKED_ROOT_SEGMENTS: &[&str] = &[
-    "discover",
     "search",
+    "charts",
+    "discover",
+    "stream",
+    "you",
+    "terms",
+    "privacy",
+    "mobile",
     "upload",
     "signin",
-    "signup",
-    "charts",
-    "people",
-    "pages",
-    "terms-of-use",
-    "imprint",
+    "login",
+    "settings",
     "jobs",
-    "mobile",
-    "pro",
-    "you",
-    "stream",
+    "blog",
+    "developers",
+    "pages",
+    "playlists",
     "stations",
+    "likes",
+    "messages",
+    "pro",
+    "for-artists",
+    "popular",
+    "tracks",
+    "explore",
+    "featured",
 ];
 
 const BLOCKED_SECOND_SEGMENTS: &[&str] = &[
     "sets",
+    "tracks",
     "likes",
     "reposts",
+    "spotlight",
+    "albums",
     "following",
     "followers",
-    "albums",
-    "tracks",
     "popular-tracks",
-    "comments",
     "recommended",
+    "comments",
+    "related",
+    "stats",
+    "stations",
 ];
+
+/// Validates `SoundCloud` `(user, slug)` pair against reserved routes and malformed segments.
+#[must_use]
+pub fn is_valid_track_candidate(user: &str, slug: &str) -> bool {
+    if user.trim().is_empty() || slug.trim().is_empty() {
+        return false;
+    }
+    if user.contains('.') || slug.len() < 2 {
+        return false;
+    }
+    let blocked_root = BLOCKED_ROOT_SEGMENTS
+        .iter()
+        .any(|seg| seg.eq_ignore_ascii_case(user));
+    let blocked_second = BLOCKED_SECOND_SEGMENTS
+        .iter()
+        .any(|seg| seg.eq_ignore_ascii_case(slug));
+    !blocked_root && !blocked_second
+}
 
 /// Extracts raw `href` attribute values from `<a>` tags in HTML.
 #[must_use]
@@ -83,16 +115,7 @@ pub fn extract_track_url(href: &str) -> Option<String> {
     let mut parts = clean_path.split('/');
     let user = parts.next()?;
     let track = parts.next()?;
-    if parts.next().is_some() || user.is_empty() || track.is_empty() {
-        return None;
-    }
-    let blocked_root = BLOCKED_ROOT_SEGMENTS
-        .iter()
-        .any(|seg| seg.eq_ignore_ascii_case(user));
-    let blocked_second = BLOCKED_SECOND_SEGMENTS
-        .iter()
-        .any(|seg| seg.eq_ignore_ascii_case(track));
-    if blocked_root || blocked_second {
+    if parts.next().is_some() || !is_valid_track_candidate(user, track) {
         return None;
     }
     Some(format!("https://soundcloud.com/{user}/{track}"))
@@ -140,6 +163,154 @@ pub fn extract_track_urls_from_search_html(html: &str, max_results: usize) -> Ve
         }
     }
     out
+}
+
+/// Extracts and ranks `SoundCloud` track URLs from search HTML against `(target_title, target_artist)`.
+#[must_use]
+pub fn extract_ranked_track_urls_from_search_html(
+    html: &str,
+    target_title: &str,
+    target_artist: &str,
+    max_results: usize,
+) -> Vec<String> {
+    let urls = extract_track_urls_from_search_html(html, 0);
+    let norm_title = normalize_for_loose_match(&sanitize_search_text(target_title));
+    let norm_artist = normalize_for_loose_match(target_artist);
+    let mut scored: Vec<(i32, usize, String)> = urls
+        .into_iter()
+        .enumerate()
+        .map(|(idx, url)| {
+            let (user, slug) = split_user_slug(&url);
+            let s = score_user_slug_against_target(user, slug, &norm_title, &norm_artist);
+            (s, idx, url)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let limit = if max_results == 0 { 10 } else { max_results };
+    scored.into_iter().take(limit).map(|(_, _, u)| u).collect()
+}
+
+fn split_user_slug(canonical_url: &str) -> (&str, &str) {
+    let rest = canonical_url
+        .strip_prefix("https://soundcloud.com/")
+        .unwrap_or(canonical_url);
+    rest.split_once('/').unwrap_or(("", ""))
+}
+
+/// Sanitizes `SoundCloud` search titles matching `SoundCloudMatching.cpp` (`sc_sanitize_search_text_impl`).
+#[must_use]
+pub fn sanitize_search_text(value: &str) -> String {
+    if value.trim().is_empty() {
+        return String::new();
+    }
+    let replaced = value.replace(['\u{2013}', '\u{2014}'], "-");
+    let sv = replaced.trim();
+    let pass1 = strip_sc_bracket_noise(sv);
+    let mut out = String::with_capacity(pass1.len());
+    let mut in_ws = false;
+    for ch in pass1.chars() {
+        let mapped = if matches!(ch, '[' | ']' | '(' | ')' | '"' | '\'') {
+            ' '
+        } else {
+            ch
+        };
+        if mapped.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(mapped);
+            in_ws = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn strip_sc_bracket_noise(sv: &str) -> String {
+    let chars: Vec<char> = sv.chars().collect();
+    let mut out = String::with_capacity(sv.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '(' || chars[i] == '[' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != ')' && chars[j] != ']' {
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner: String = chars[i + 1..j].iter().collect();
+                if is_sc_bracket_noise(&inner) {
+                    out.push(' ');
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_sc_bracket_noise(inner: &str) -> bool {
+    let t = inner.trim();
+    let lower = t.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("official").map(str::trim_start)
+        && !t[8..].starts_with(|c: char| !c.is_whitespace())
+    {
+        return matches!(rest, "audio" | "video" | "music video" | "lyric video");
+    }
+    if let Some(after) = lower.strip_prefix("prod") {
+        let tail = after.strip_prefix('.').unwrap_or(after);
+        return tail.starts_with(char::is_whitespace) && !tail.trim().is_empty();
+    }
+    if let Some(rest) = lower.strip_prefix("free").map(str::trim_start)
+        && !t[4..].starts_with(|c: char| !c.is_whitespace())
+    {
+        return matches!(rest, "dl" | "download");
+    }
+    false
+}
+
+/// Scores `(user, slug)` URL tokens against normalized `(norm_title, norm_artist)` (`SoundCloudMatching.cpp`).
+#[must_use]
+pub fn score_user_slug_against_target(
+    user: &str,
+    slug: &str,
+    norm_title: &str,
+    norm_artist: &str,
+) -> i32 {
+    let norm_slug = normalize_for_loose_match(&slug.to_lowercase());
+    let norm_user = normalize_for_loose_match(&user.to_lowercase());
+    let mut score = if norm_title.is_empty() || norm_slug.is_empty() {
+        0
+    } else if norm_slug == norm_title {
+        8
+    } else if (norm_title.len() >= 3 && norm_slug.contains(norm_title))
+        || (norm_slug.len() >= 4
+            && (norm_slug.contains(' ') || norm_slug.len() * 2 >= norm_title.len())
+            && norm_title.contains(&norm_slug))
+    {
+        5
+    } else {
+        norm_title
+            .split_whitespace()
+            .filter(|tok| tok.len() >= 3 && norm_slug.contains(tok))
+            .count()
+            .try_into()
+            .unwrap_or(0)
+    };
+    let meaningful_artist =
+        !norm_artist.is_empty() && !matches!(norm_artist, "soundcloud" | "browser" | "unknown");
+    if meaningful_artist
+        && norm_user.len() >= 2
+        && (norm_user == norm_artist
+            || (norm_artist.len() >= 2 && norm_user.contains(norm_artist))
+            || (norm_user.len() >= 3 && norm_artist.contains(&norm_user)))
+    {
+        score += 3;
+    }
+    score
 }
 
 /// Candidate metadata comparison input for [`score_candidate`].

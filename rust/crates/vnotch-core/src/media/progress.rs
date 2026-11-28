@@ -6,10 +6,14 @@ use core::time::Duration;
 pub const TICKS_PER_MILLISECOND: i64 = 10_000;
 /// Windows `TimeSpan` / `.NET` ticks per second (`10_000_000`).
 pub const TICKS_PER_SECOND: i64 = 10_000_000;
-/// Maximum reasonable track duration treated as finite (24 hours in ticks).
-pub const MAX_FINITE_DURATION_TICKS: i64 = 24 * 3600 * TICKS_PER_SECOND;
-/// Maximum snapshot age compensated forward for SMTC staleness (10 seconds).
-const MAX_COMPENSATION_TICKS: i64 = 10 * TICKS_PER_SECOND;
+/// Windows `TimeSpan` / `.NET` ticks per minute.
+pub const TICKS_PER_MINUTE: i64 = 60 * TICKS_PER_SECOND;
+/// Windows `TimeSpan` / `.NET` ticks per hour.
+pub const TICKS_PER_HOUR: i64 = 60 * TICKS_PER_MINUTE;
+/// Windows `TimeSpan` / `.NET` ticks per day.
+pub const TICKS_PER_DAY: i64 = 24 * TICKS_PER_HOUR;
+/// Maximum track duration treated as finite (`30` days in ticks, matching `TimelinePositionSolver.cpp`).
+pub const MAX_FINITE_DURATION_TICKS: i64 = 30 * TICKS_PER_DAY;
 /// Default rewind-to-start threshold on previous-track command (3 seconds).
 pub const DEFAULT_REWIND_THRESHOLD_MS: i64 = 3_000;
 
@@ -103,16 +107,40 @@ impl MediaTimelinePolicy {
     }
 }
 
-/// Normalizes a reported playback rate according to source reliability.
-#[must_use]
-pub fn normalize_playback_rate(reported_rate: f64, is_youtube: bool) -> f64 {
+fn normalize_playback_rate_raw(reported_rate: f64) -> f64 {
     if !reported_rate.is_finite() || reported_rate <= 0.0 {
         return 1.0;
     }
-    if is_youtube && !(0.25..=4.0).contains(&reported_rate) {
-        return 1.0;
+    reported_rate.clamp(0.5, 2.5)
+}
+
+/// Normalizes a reported playback rate matching `ProgressEngine.cpp` (`[0.5, 2.5]` with YT/non-YT deadbands).
+#[must_use]
+pub fn normalize_playback_rate(reported_rate: f64, is_youtube: bool) -> f64 {
+    let mut r = normalize_playback_rate_raw(reported_rate);
+    if is_youtube && (r - 1.0).abs() <= 0.12 {
+        r = 1.0;
     }
-    reported_rate.clamp(0.1, 16.0)
+    if (r - 1.0).abs() <= 0.035 { 1.0 } else { r }
+}
+
+/// Computes maximum snapshot staleness compensation window matching `ProgressEngine.cpp`.
+#[must_use]
+pub const fn calculate_max_compensation_window_ticks(is_youtube: bool, duration_ticks: i64) -> i64 {
+    if !is_youtube {
+        return 10 * TICKS_PER_SECOND;
+    }
+    if duration_ticks > 0 {
+        let dur_win = duration_ticks.saturating_add(5 * TICKS_PER_SECOND);
+        let four_hours = 4 * TICKS_PER_HOUR;
+        if dur_win < four_hours {
+            dur_win
+        } else {
+            four_hours
+        }
+    } else {
+        2 * TICKS_PER_MINUTE
+    }
 }
 
 /// Parameters for [`effective_snapshot_position`].
@@ -140,23 +168,45 @@ pub struct EffectiveSnapshotParams {
     pub now_utc_ticks: i64,
 }
 
-/// Compensates a reported SMTC snapshot position forward to `now_utc_ticks` when playing.
+/// Compensates a reported SMTC snapshot position forward to `now_utc_ticks` (`ProgressEngine.cpp`).
 #[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Tick spans <= 30d stay exact within f64 53-bit mantissa"
+)]
 pub fn effective_snapshot_position(params: EffectiveSnapshotParams) -> i64 {
-    let clamped_raw = clamp_position(params.position_ticks, params.duration_ticks);
-    if !params.is_playing || params.is_indeterminate_effective || params.snapshot_ts_ticks <= 0 {
-        return clamped_raw;
-    }
-    let elapsed_ticks = params
+    let future_limit = params
         .now_utc_ticks
-        .saturating_sub(params.snapshot_ts_ticks);
-    if elapsed_ticks <= 0 {
-        return clamped_raw;
+        .saturating_add(250 * TICKS_PER_MILLISECOND);
+    if params.is_indeterminate_effective
+        || !params.is_playing
+        || params.snapshot_ts_ticks <= 0
+        || params.snapshot_ts_ticks > future_limit
+    {
+        return params.position_ticks;
     }
-    let capped_elapsed = elapsed_ticks.min(MAX_COMPENSATION_TICKS);
-    let rate = normalize_playback_rate(params.playback_rate, params.is_youtube);
-    let advanced = scale_ticks(capped_elapsed, rate);
-    clamp_position(clamped_raw.saturating_add(advanced), params.duration_ticks)
+    let age_ticks = params.now_utc_ticks - params.snapshot_ts_ticks;
+    if age_ticks <= 100 * TICKS_PER_MILLISECOND {
+        return params.position_ticks;
+    }
+    let max_win = calculate_max_compensation_window_ticks(params.is_youtube, params.duration_ticks);
+    if age_ticks > max_win {
+        return params.position_ticks;
+    }
+    let norm_rate = normalize_playback_rate_raw(params.playback_rate);
+    let age_sec = (age_ticks as f64) / (TICKS_PER_SECOND as f64);
+    let delta_ticks = nearbyint_i64(age_sec * norm_rate * (TICKS_PER_SECOND as f64));
+    let mut effective = params.position_ticks.saturating_add(delta_ticks);
+    if params.duration_ticks > 0 && effective > params.duration_ticks {
+        effective = params.duration_ticks;
+    }
+    if params.duration_ticks > 0
+        && (params.position_ticks as f64) < 5.0 * (TICKS_PER_SECOND as f64)
+        && (effective as f64) > (params.duration_ticks as f64) * 0.9
+    {
+        return params.position_ticks;
+    }
+    effective
 }
 
 /// Parameters for [`predict_position`].
@@ -178,39 +228,33 @@ pub struct PredictPositionParams {
     pub state: ProgressState,
 }
 
-/// Predicts current playback position in ticks from the last anchor state.
+/// Predicts current playback position in ticks matching `ProgressEngine.cpp`.
 #[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Tick spans <= 30d stay exact within f64 53-bit mantissa"
+)]
 pub fn predict_position(params: PredictPositionParams) -> i64 {
-    if params.is_indeterminate || params.base_time_ticks <= 0 {
-        return params.base_pos_ticks.max(0);
-    }
-    let actively_advancing = params.is_playing
+    let advancing = !params.is_indeterminate
+        && params.is_playing
         && matches!(
             params.state,
             ProgressState::Playing | ProgressState::Seeking
-        );
-    if !actively_advancing {
-        return params.base_pos_ticks.max(0);
+        )
+        && params.base_time_ticks > 0;
+    if !advancing {
+        return params.base_pos_ticks;
     }
-    let elapsed = params.now_utc_ticks.saturating_sub(params.base_time_ticks);
-    if elapsed <= 0 {
-        return params.base_pos_ticks.max(0);
-    }
-    let rate = if params.playback_rate.is_finite() && params.playback_rate > 0.0 {
-        params.playback_rate.clamp(0.1, 16.0)
-    } else {
-        1.0
-    };
-    params
-        .base_pos_ticks
-        .max(0)
-        .saturating_add(scale_ticks(elapsed, rate))
+    let elapsed_ticks = (params.now_utc_ticks - params.base_time_ticks).max(0);
+    let elapsed_sec = (elapsed_ticks as f64) / (TICKS_PER_SECOND as f64);
+    let add_ticks = nearbyint_i64(elapsed_sec * params.playback_rate * (TICKS_PER_SECOND as f64));
+    params.base_pos_ticks.saturating_add(add_ticks)
 }
 
 /// Clamps `pos_ticks` into `[0, dur_ticks]` when `dur_ticks > 0`, otherwise `[0, i64::MAX]`.
 #[must_use]
 pub const fn clamp_position(pos_ticks: i64, dur_ticks: i64) -> i64 {
-    if pos_ticks <= 0 {
+    if pos_ticks < 0 {
         return 0;
     }
     if dur_ticks > 0 && pos_ticks > dur_ticks {
@@ -220,48 +264,67 @@ pub const fn clamp_position(pos_ticks: i64, dur_ticks: i64) -> i64 {
     }
 }
 
-/// Returns `true` when duration changed meaningfully beyond source jitter tolerance.
+/// Returns `true` when duration changed beyond proportional jitter tolerance (`ProgressEngine.cpp`).
 #[must_use]
-pub const fn did_duration_change(prev_ticks: i64, curr_ticks: i64, is_youtube: bool) -> bool {
-    if prev_ticks == curr_ticks {
-        return false;
-    }
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Track durations fit cleanly in f64 53-bit mantissa"
+)]
+pub fn did_duration_change(prev_ticks: i64, curr_ticks: i64, is_youtube: bool) -> bool {
     if prev_ticks <= 0 || curr_ticks <= 0 {
-        return true;
+        return (prev_ticks > 0) != (curr_ticks > 0);
     }
-    let diff = prev_ticks.abs_diff(curr_ticks);
-    let tolerance = if is_youtube {
-        1_500 * TICKS_PER_MILLISECOND as u64
-    } else {
-        500 * TICKS_PER_MILLISECOND as u64
-    };
-    diff > tolerance
+    let prev_sec = (prev_ticks as f64) / (TICKS_PER_SECOND as f64);
+    let curr_sec = (curr_ticks as f64) / (TICKS_PER_SECOND as f64);
+    let diff_sec = (curr_sec - prev_sec).abs();
+    let pct_threshold: f64 = if is_youtube { 0.05 } else { 0.02 };
+    let abs_threshold: f64 = if is_youtube { 3.0 } else { 1.0 };
+    diff_sec >= abs_threshold.max(prev_sec * pct_threshold)
 }
 
-/// Applies damped drift correction (`25%` `YouTube`, `40%` native) inside `[0, dur_ticks]`.
+/// Applies asymmetric drift smoothing (`0.15` / `0.9` with backstep caps) matching `ProgressEngine.cpp`.
 #[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Tick spans <= 30d stay exact within f64 53-bit mantissa"
+)]
 pub fn smooth_correction(
     diff_ticks: i64,
     predicted_now_ticks: i64,
     dur_ticks: i64,
     is_youtube: bool,
 ) -> i64 {
-    let gain = if is_youtube { 0.25 } else { 0.40 };
-    let delta = scale_ticks(diff_ticks, gain);
-    clamp_position(predicted_now_ticks.saturating_add(delta), dur_ticks)
+    let diff_sec = (diff_ticks as f64) / (TICKS_PER_SECOND as f64);
+    let pred_sec = (predicted_now_ticks as f64) / (TICKS_PER_SECOND as f64);
+    if !is_youtube && diff_ticks < 0 {
+        let corrected_sec = (pred_sec + diff_sec * 0.15).max(pred_sec - 0.05);
+        return clamp_position(
+            nearbyint_i64(corrected_sec * (TICKS_PER_SECOND as f64)),
+            dur_ticks,
+        );
+    }
+    let mut corrected_sec2 = pred_sec + diff_sec * 0.9;
+    if diff_ticks < 0 {
+        corrected_sec2 = corrected_sec2.max(pred_sec - 0.4);
+    }
+    clamp_position(
+        nearbyint_i64(corrected_sec2 * (TICKS_PER_SECOND as f64)),
+        dur_ticks,
+    )
 }
 
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Tick differences <= 24h (8.64e11) stay exact within f64 53-bit mantissa (~9e15)"
+    reason = "Rounds finite double into clamped i64 ticks matching std::nearbyint"
 )]
-fn scale_ticks(ticks: i64, factor: f64) -> i64 {
-    if !factor.is_finite() {
-        return ticks;
+fn nearbyint_i64(value: f64) -> i64 {
+    if !value.is_finite() {
+        return 0;
     }
-    let scaled = (ticks as f64) * factor;
-    scaled.clamp(i64::MIN as f64, i64::MAX as f64).round() as i64
+    value
+        .round_ties_even()
+        .clamp(i64::MIN as f64, i64::MAX as f64) as i64
 }
 
 /// Input parameters for [`TimelinePositionSolver::solve`].
@@ -421,44 +484,144 @@ pub struct RewindDecisionInput {
     pub same_session: bool,
 }
 
+/// Tick-accurate input parameters matching `VnTimelineSolveInputs` (`TimelinePositionSolver.cpp`).
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Mirrors VnTimelineSolveInputs ABI struct fields verbatim"
+)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TimelineSolveTicksInput {
+    /// Reported position in `.NET` ticks.
+    pub position_ticks: i64,
+    /// Timeline start bound in `.NET` ticks.
+    pub start_time_ticks: i64,
+    /// Timeline end bound in `.NET` ticks.
+    pub end_time_ticks: i64,
+    /// Max seek time in `.NET` ticks.
+    pub max_seek_time_ticks: i64,
+    /// SMTC `LastUpdatedTime` converted to `.NET` UTC ticks.
+    pub last_updated_utc_ticks: i64,
+    /// SMTC `LastUpdatedTime` offset ticks.
+    pub last_updated_offset_ticks: i64,
+    /// Current evaluation UTC ticks.
+    pub now_utc_ticks: i64,
+    /// Current evaluation local offset ticks.
+    pub now_offset_ticks: i64,
+    /// Reported playback rate.
+    pub playback_rate: f64,
+    /// Live timeline classification flag.
+    pub is_live_timeline: bool,
+    /// Browser timeline track flag.
+    pub is_browser_timeline_track: bool,
+    /// Initial snapshot or large track jump flag.
+    pub is_initial_or_big_change: bool,
+    /// Newly switched track flag.
+    pub is_new_track: bool,
+    /// Currently playing flag.
+    pub is_playing: bool,
+}
+
+/// Tick-accurate solved result matching `VnTimelineSolveResult` (`TimelinePositionSolver.cpp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimelineSolveTicksResult {
+    /// Solved clamped position in `.NET` ticks.
+    pub position_ticks: i64,
+    /// Finite duration in `.NET` ticks (`0` when indeterminate).
+    pub duration_ticks: i64,
+    /// Preserved or updated UTC timestamp ticks.
+    pub last_updated_utc_ticks: i64,
+    /// Preserved or updated offset ticks.
+    pub last_updated_offset_ticks: i64,
+    /// Whether the timeline is indeterminate.
+    pub is_indeterminate: bool,
+}
+
+const fn duration_compensation_window_ticks(duration_ticks: i64) -> i64 {
+    let window = if duration_ticks > 0 {
+        duration_ticks.saturating_add(5 * TICKS_PER_SECOND)
+    } else {
+        10 * TICKS_PER_MINUTE
+    };
+    let four_hours = 4 * TICKS_PER_HOUR;
+    if window < four_hours {
+        window
+    } else {
+        four_hours
+    }
+}
+
 impl TimelinePositionSolver {
-    /// Solves seconds-based SMTC bounds and latency compensation (`TimelinePositionSolver.cpp`).
+    /// Tick-exact `TimelinePositionSolver.cpp` implementation (`vn_timeline_solver_solve`).
     #[must_use]
-    pub fn solve_bounds(input: TimelineBoundsSolveInput) -> TimelineBoundsSolveResult {
-        let effective_end = if input.end_seconds > input.start_seconds {
-            input.end_seconds
-        } else {
-            input.max_seek_seconds.max(input.end_seconds)
-        };
-        let raw_duration = (effective_end - input.start_seconds).max(0.0);
-        let rel = (input.position_seconds - input.start_seconds).max(0.0);
-        if input.is_live_timeline || raw_duration <= 0.0 || raw_duration > 86_400.0 {
-            return TimelineBoundsSolveResult {
-                position_seconds: rel,
-                duration_seconds: 0.0,
-                is_indeterminate: true,
-            };
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Track durations <= 30d stay exact inside f64 53-bit mantissa"
+    )]
+    pub fn solve_ticks(x: &TimelineSolveTicksInput) -> TimelineSolveTicksResult {
+        let mut duration = x.end_time_ticks.saturating_sub(x.start_time_ticks);
+        if duration <= 0 {
+            duration = x.max_seek_time_ticks;
         }
-        let stale = input.is_new_track
-            && ((!input.is_browser_timeline_track
-                && rel >= (raw_duration - 5.0).max(raw_duration * 0.85))
-                || (input.is_browser_timeline_track && rel > 10.0 && input.latency_ms >= 1_000.0));
-        let solved = if stale {
-            0.0
+        let indeterminate = MediaTimelinePolicy::is_indeterminate(duration, x.is_live_timeline);
+        if !MediaTimelinePolicy::has_finite_duration(duration) {
+            duration = 0;
+        }
+        let (mut chosen_pos, force_start) = resolve_initial_position(x, duration, indeterminate);
+        let mut updated_utc = if force_start {
+            x.now_utc_ticks
         } else {
-            let rate =
-                normalize_playback_rate(input.playback_rate, input.is_browser_timeline_track);
-            let comp = if input.is_playing && input.latency_ms > 0.0 {
-                (input.latency_ms.clamp(0.0, 10_000.0) / 1_000.0) * rate
-            } else {
-                0.0
-            };
-            (rel + comp).clamp(0.0, raw_duration)
+            x.last_updated_utc_ticks
         };
+        let mut updated_off = if force_start {
+            x.now_offset_ticks
+        } else {
+            x.last_updated_offset_ticks
+        };
+        if !indeterminate && !force_start && x.is_playing {
+            (chosen_pos, updated_utc, updated_off) =
+                compensate_solve_latency(x, duration, chosen_pos, (updated_utc, updated_off));
+        }
+        chosen_pos = clamp_position(chosen_pos, duration);
+        TimelineSolveTicksResult {
+            position_ticks: chosen_pos,
+            duration_ticks: duration,
+            last_updated_utc_ticks: updated_utc,
+            last_updated_offset_ticks: updated_off,
+            is_indeterminate: indeterminate,
+        }
+    }
+
+    /// Solves seconds-based SMTC bounds by delegating directly to [`Self::solve_ticks`].
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Tick-to-second division stays well within f64 precision"
+    )]
+    pub fn solve_bounds(input: TimelineBoundsSolveInput) -> TimelineBoundsSolveResult {
+        const REF_NOW_TICKS: i64 = 10_000_000_000;
+        let to_ticks = |s: f64| -> i64 { nearbyint_i64(s * (TICKS_PER_SECOND as f64)) };
+        let latency_ticks =
+            nearbyint_i64(input.latency_ms.max(0.0) * (TICKS_PER_MILLISECOND as f64));
+        let solved = Self::solve_ticks(&TimelineSolveTicksInput {
+            position_ticks: to_ticks(input.position_seconds),
+            start_time_ticks: to_ticks(input.start_seconds),
+            end_time_ticks: to_ticks(input.end_seconds),
+            max_seek_time_ticks: to_ticks(input.max_seek_seconds),
+            last_updated_utc_ticks: REF_NOW_TICKS.saturating_sub(latency_ticks),
+            last_updated_offset_ticks: 0,
+            now_utc_ticks: REF_NOW_TICKS,
+            now_offset_ticks: 0,
+            playback_rate: input.playback_rate,
+            is_live_timeline: input.is_live_timeline,
+            is_browser_timeline_track: input.is_browser_timeline_track,
+            is_initial_or_big_change: input.is_initial_or_big_change,
+            is_new_track: input.is_new_track,
+            is_playing: input.is_playing,
+        });
         TimelineBoundsSolveResult {
-            position_seconds: solved,
-            duration_seconds: raw_duration,
-            is_indeterminate: false,
+            position_seconds: (solved.position_ticks as f64) / (TICKS_PER_SECOND as f64),
+            duration_seconds: (solved.duration_ticks as f64) / (TICKS_PER_SECOND as f64),
+            is_indeterminate: solved.is_indeterminate,
         }
     }
 
@@ -525,6 +688,93 @@ impl TimelinePositionSolver {
             is_indeterminate: false,
             rate_milli,
         }
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Track durations <= 30d stay exact inside f64 53-bit mantissa"
+)]
+fn resolve_initial_position(
+    x: &TimelineSolveTicksInput,
+    duration: i64,
+    indeterminate: bool,
+) -> (i64, bool) {
+    let duration_sec = (duration as f64) / (TICKS_PER_SECOND as f64);
+    let rem_ms = ((duration - x.position_ticks) as f64) / (TICKS_PER_MILLISECOND as f64);
+    let is_nearly_end = duration_sec > 0.0 && rem_ms < 800.0;
+    let is_browser_live_edge = x.is_browser_timeline_track
+        && duration > 0
+        && (duration - x.position_ticks) <= (5 * TICKS_PER_SECOND);
+    let mut chosen = x.position_ticks;
+    let mut force_start = false;
+    if !indeterminate && !x.is_browser_timeline_track && x.is_new_track && is_nearly_end {
+        chosen = 0;
+        force_start = true;
+    }
+    if !indeterminate
+        && !is_browser_live_edge
+        && x.is_browser_timeline_track
+        && x.is_new_track
+        && x.is_playing
+    {
+        let timeline_age = (x.now_utc_ticks - x.last_updated_utc_ticks).max(0);
+        let chosen_sec = (chosen as f64) / (TICKS_PER_SECOND as f64);
+        let suspicious =
+            chosen_sec > 20.0 && (duration_sec <= 0.0 || chosen_sec > duration_sec * 0.2);
+        if suspicious && timeline_age > (900 * TICKS_PER_MILLISECOND) {
+            chosen = 0;
+            force_start = true;
+        }
+    }
+    (chosen, force_start)
+}
+
+fn solve_latency_max_window(x: &TimelineSolveTicksInput, duration: i64) -> i64 {
+    if x.is_initial_or_big_change {
+        duration_compensation_window_ticks(duration)
+    } else if x.is_browser_timeline_track {
+        2 * TICKS_PER_MINUTE
+    } else {
+        15 * TICKS_PER_SECOND
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Tick latencies <= 4h stay exact inside f64 53-bit mantissa"
+)]
+fn compensate_solve_latency(
+    x: &TimelineSolveTicksInput,
+    duration: i64,
+    chosen_pos: i64,
+    updated: (i64, i64),
+) -> (i64, i64, i64) {
+    let (raw_utc, now_utc) = (x.last_updated_utc_ticks, x.now_utc_ticks);
+    let latency = now_utc - raw_utc;
+    let valid_ts = raw_utc > 0
+        && raw_utc <= now_utc.saturating_add(250 * TICKS_PER_MILLISECOND)
+        && (0..=solve_latency_max_window(x, duration)).contains(&latency);
+    let latency_ms = (latency as f64) / (TICKS_PER_MILLISECOND as f64);
+    if !(valid_ts && latency_ms > 100.0) {
+        return (chosen_pos, updated.0, updated.1);
+    }
+    let rate = if x.playback_rate > 0.0 && x.playback_rate.is_finite() {
+        x.playback_rate
+    } else {
+        1.0
+    };
+    let delta_ticks = nearbyint_i64(
+        ((latency as f64) / (TICKS_PER_SECOND as f64)) * rate * (TICKS_PER_SECOND as f64),
+    );
+    let mut compensated = chosen_pos.saturating_add(delta_ticks);
+    if duration > 0 && compensated > duration {
+        compensated = duration;
+    }
+    if compensated > chosen_pos {
+        (compensated, now_utc, x.now_offset_ticks)
+    } else {
+        (chosen_pos, updated.0, updated.1)
     }
 }
 
@@ -1119,8 +1369,14 @@ mod tests {
     fn normalize_rate_guards_bad_youtube_and_invalid_values() {
         assert!((normalize_playback_rate(f64::NAN, false) - 1.0).abs() < f64::EPSILON);
         assert!((normalize_playback_rate(-1.0, false) - 1.0).abs() < f64::EPSILON);
-        assert!((normalize_playback_rate(8.0, true) - 1.0).abs() < f64::EPSILON);
+        assert!((normalize_playback_rate(5.0, false) - 2.5).abs() < f64::EPSILON);
+        assert!((normalize_playback_rate(1.10, true) - 1.0).abs() < f64::EPSILON);
+        assert!((normalize_playback_rate(1.03, false) - 1.0).abs() < f64::EPSILON);
         assert!((normalize_playback_rate(1.5, true) - 1.5).abs() < f64::EPSILON);
+        assert!(MediaTimelinePolicy::has_finite_duration(30 * TICKS_PER_DAY));
+        assert!(!MediaTimelinePolicy::has_finite_duration(
+            30 * TICKS_PER_DAY + 1
+        ));
     }
 
     #[test]
