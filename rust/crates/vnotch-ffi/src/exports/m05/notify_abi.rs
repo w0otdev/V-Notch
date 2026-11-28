@@ -36,12 +36,11 @@ struct BannerMetricsJsonRequest {
     reason = "FFI entry validates pointer nullness and alignment before writing inside ffi_guard"
 )]
 pub extern "system" fn vn_notify_create(session: i64, enabled: u8, out_handle: *mut i64) -> i32 {
-    let _ = session;
     ffi_guard(|| {
         if out_handle.is_null() || !out_handle.is_aligned() {
             return Err(VnStatus::InvalidArg);
         }
-        let host = NotificationMonitorHost::new();
+        let host = NotificationMonitorHost::for_session(session);
         host.set_enabled(enabled != 0);
         let handle = NOTIFY_HOSTS.insert(host).map_err(|e| map_core_err(&e))?;
         // SAFETY: `out_handle` was checked non-null and aligned above.
@@ -83,6 +82,9 @@ pub extern "system" fn vn_notify_activate_app(
     out_activated: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        if out_activated.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
         let host = NOTIFY_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
         let r = unsafe { read_aligned_pod(req) }?;
@@ -108,7 +110,7 @@ pub extern "system" fn vn_notify_compute_banner_metrics(
     out_metrics_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req_len == 0 {
+        if out_metrics_json.is_null() || !out_metrics_json.is_aligned() || req_len == 0 {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `read_utf8_slice` validates non-null pointer and UTF-8.

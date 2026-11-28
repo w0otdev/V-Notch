@@ -14,13 +14,12 @@ static AI_USAGE_HOSTS: HandleRegistry<AiUsageMonitorHost> = HandleRegistry::new(
     reason = "FFI entry validates pointer nullness and alignment before writing inside ffi_guard"
 )]
 pub extern "system" fn vn_ai_usage_create(session: i64, out_handle: *mut i64) -> i32 {
-    let _ = session;
     ffi_guard(|| {
         if out_handle.is_null() || !out_handle.is_aligned() {
             return Err(VnStatus::InvalidArg);
         }
         let handle = AI_USAGE_HOSTS
-            .insert(AiUsageMonitorHost::new())
+            .insert(AiUsageMonitorHost::for_session(session))
             .map_err(|e| map_core_err(&e))?;
         // SAFETY: `out_handle` was checked non-null and aligned above.
         unsafe { write_aligned_pod(out_handle, handle) }
@@ -67,10 +66,11 @@ pub extern "system" fn vn_ai_usage_apply_settings(
 /// Refreshes enabled AI usage monitors (`vn_ai_usage_refresh`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_ai_usage_refresh(handle: i64, force_codex: u8) -> i32 {
-    let _ = force_codex;
     ffi_guard(|| {
         let host = AI_USAGE_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
-        host.refresh().map(|_| ()).map_err(|e| map_core_err(&e))
+        host.refresh(force_codex != 0)
+            .map(|_| ())
+            .map_err(|e| map_core_err(&e))
     })
 }
 
@@ -82,6 +82,9 @@ pub extern "system" fn vn_ai_usage_refresh(handle: i64, force_codex: u8) -> i32 
 )]
 pub extern "system" fn vn_ai_usage_snapshot(handle: i64, out_json: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
+        if out_json.is_null() || !out_json.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
         let host = AI_USAGE_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         let snap = host.snapshot();
         // SAFETY: `write_owned_json` validates non-null and natural alignment on `out_json`.
@@ -101,6 +104,9 @@ pub extern "system" fn vn_ai_usage_claude_bridge_op(
     out_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
+        if out_json.is_null() || !out_json.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
         let host = AI_USAGE_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         let result = host.claude_bridge_op(op).map_err(|e| map_core_err(&e))?;
         // SAFETY: `write_owned_json` validates non-null and alignment on `out_json`.

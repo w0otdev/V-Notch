@@ -24,13 +24,12 @@ static COUNTDOWN_HOSTS: HandleRegistry<CountdownHost> = HandleRegistry::new();
     reason = "FFI entry validates pointer nullness and natural alignment before writing inside ffi_guard"
 )]
 pub extern "system" fn vn_countdown_create(session: i64, out_handle: *mut i64) -> i32 {
-    let _ = session;
     ffi_guard(|| {
         if out_handle.is_null() || !out_handle.is_aligned() {
             return Err(VnStatus::InvalidArg);
         }
         let handle = COUNTDOWN_HOSTS
-            .insert(CountdownHost::new())
+            .insert(CountdownHost::for_session(session))
             .map_err(|e| map_core_err(&e))?;
         // SAFETY: `out_handle` was checked non-null and aligned above.
         unsafe { write_aligned_pod(out_handle, handle) }
@@ -62,6 +61,9 @@ pub extern "system" fn vn_countdown_command(
     out_snapshot: *mut VnCountdownSnapshotPod,
 ) -> i32 {
     ffi_guard(|| {
+        if out_snapshot.is_null() || !out_snapshot.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
         let host = COUNTDOWN_HOSTS
             .acquire(handle)
             .ok_or(VnStatus::InvalidArg)?;
@@ -95,6 +97,9 @@ pub extern "system" fn vn_countdown_parse_duration(
     out_ok: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        if out_ticks.is_null() || !out_ticks.is_aligned() || out_ok.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
         // SAFETY: `read_utf8_slice` handles `len == 0` and validates UTF-8.
         let text = unsafe { read_utf8_slice(text_utf8, len) }?;
         let parsed = parse_custom_duration_ticks(text);
@@ -142,6 +147,9 @@ pub extern "system" fn vn_calendar_scroll_step(
     out_res: *mut VnCalendarScrollResultPod,
 ) -> i32 {
     ffi_guard(|| {
+        if out_res.is_null() || !out_res.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
         // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
         let r = unsafe { read_aligned_pod(req) }?;
         let step = calendar_scroll_step(r.accumulator, r.delta, r.current_center_idx);

@@ -23,8 +23,7 @@ use super::{read_utf16_arg, write_unaligned_out, write_utf16_out};
 use crate::abi::{VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
 use crate::sys::m05::{
-    register_ai_preview_hwnd, send_ai_quota_preview, try_activate_app_window,
-    unregister_ai_preview_hwnd,
+    register_ai_preview_hwnd, send_ai_quota_preview, unregister_ai_preview_hwnd,
 };
 
 /// Packed legacy `VnAppNotificationFilterResult` (`sizeof == 21`).
@@ -357,34 +356,6 @@ pub extern "system" fn vn_appnotify_compute_banner_metrics(
         };
         // SAFETY: `out_metrics` verified non-null.
         unsafe { write_unaligned_out(out_metrics, pod) }
-    })
-}
-
-/// Legacy `vn_appnotify_try_activate_app`.
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    reason = "Frozen ABI 2.1 shim signature required until Gate C"
-)]
-pub extern "system" fn vn_appnotify_try_activate_app(
-    app_id_ptr: *const u16,
-    app_id_len: i32,
-    app_name_ptr: *const u16,
-    app_name_len: i32,
-    out_activated: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if out_activated.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Validated inside `read_utf16_arg`.
-        let app_id = unsafe { read_utf16_arg(app_id_ptr, app_id_len) }?;
-        // SAFETY: Validated inside `read_utf16_arg`.
-        let app_name = unsafe { read_utf16_arg(app_name_ptr, app_name_len) }?;
-        let activated = try_activate_app_window(&app_id, &app_name);
-        // SAFETY: `out_activated` verified non-null.
-        unsafe { write_unaligned_out(out_activated, u8::from(activated)) }
     })
 }
 
@@ -832,7 +803,11 @@ pub extern "system" fn vn_weather_service_clean_city(
     out_has_value: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if out_has_value.is_null() {
+        if out_has_value.is_null()
+            || out_len.is_null()
+            || out_cap < 0
+            || (out_cap > 0 && out_buf.is_null())
+        {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `read_utf16_arg` validates length and nullness.

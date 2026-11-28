@@ -7,7 +7,7 @@ use super::pods::{
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
-use crate::sys::m05::PowerBtMonitorHost;
+use crate::sys::m05::{BtNotifyCommandInput, PowerBtMonitorHost};
 
 static POWER_BT_HOSTS: HandleRegistry<PowerBtMonitorHost> = HandleRegistry::new();
 
@@ -18,13 +18,12 @@ static POWER_BT_HOSTS: HandleRegistry<PowerBtMonitorHost> = HandleRegistry::new(
     reason = "FFI entry validates pointer nullness and natural alignment before writing inside ffi_guard"
 )]
 pub extern "system" fn vn_power_bt_create(session: i64, out_handle: *mut i64) -> i32 {
-    let _ = session;
     ffi_guard(|| {
         if out_handle.is_null() || !out_handle.is_aligned() {
             return Err(VnStatus::InvalidArg);
         }
         let handle = POWER_BT_HOSTS
-            .insert(PowerBtMonitorHost::default())
+            .insert(PowerBtMonitorHost::for_session(session))
             .map_err(|e| map_core_err(&e))?;
         // SAFETY: `out_handle` was checked non-null and aligned above.
         unsafe { write_aligned_pod(out_handle, handle) }
@@ -56,6 +55,13 @@ pub extern "system" fn vn_power_bt_query_battery(
     out_device_name_utf8: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
+        if out_battery.is_null()
+            || !out_battery.is_aligned()
+            || out_device_name_utf8.is_null()
+            || !out_device_name_utf8.is_aligned()
+        {
+            return Err(VnStatus::InvalidArg);
+        }
         let host = POWER_BT_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
         let req_val = unsafe { read_aligned_pod(req) }?;
@@ -91,6 +97,9 @@ pub extern "system" fn vn_power_bt_snapshot_devices(
     out_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
+        if out_json.is_null() || !out_json.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
         let host = POWER_BT_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         let devices = host.snapshot_devices();
         // SAFETY: `write_owned_json` validates non-null and aligned `out_json`.
@@ -110,14 +119,20 @@ pub extern "system" fn vn_power_bt_notification_command(
     out_shown: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        if out_shown.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
         let host = POWER_BT_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         // SAFETY: `read_aligned_pod` validates non-null and alignment of `req`.
         let cmd = unsafe { read_aligned_pod(req) }?;
-        if cmd.json_len > 0 {
-            // SAFETY: Validates optional JSON descriptor if caller passed one.
-            let _ = unsafe { read_utf8_slice(cmd.device_json, cmd.json_len) }?;
-        }
-        let (shown, _) = host.notification_command(cmd.op, cmd.flags, cmd.auto_dismiss_ms);
+        // SAFETY: `read_utf8_slice` validates `json_len == 0` or readable UTF-8 JSON.
+        let device_json = unsafe { read_utf8_slice(cmd.device_json, cmd.json_len) }?;
+        let (shown, _) = host.notification_command(&BtNotifyCommandInput {
+            op: cmd.op,
+            flags: cmd.flags,
+            auto_dismiss_ms: cmd.auto_dismiss_ms,
+            device_json,
+        });
         // SAFETY: `write_u8_flag` validates non-null `out_shown`.
         unsafe { write_u8_flag(out_shown, shown) }
     })

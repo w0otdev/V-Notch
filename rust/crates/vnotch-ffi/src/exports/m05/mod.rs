@@ -106,7 +106,7 @@ mod tests {
         assert_eq!(snap.duration_ticks, 900_000_000);
         assert_eq!(vn_countdown_command(handle, 1, 0, &raw mut snap), VN_OK);
         assert_eq!(snap.is_running, 1);
-        assert_eq!(vn_calendar_set_day_tick_enabled(handle, 1), VN_OK);
+        assert_eq!(vn_calendar_set_day_tick_enabled(handle, 0), VN_OK);
         assert_eq!(vn_countdown_destroy(handle), VN_OK);
         assert_eq!(vn_countdown_destroy(handle), VN_ERR_INVALID_ARG);
     }
@@ -243,5 +243,238 @@ mod tests {
             countdown.try_schedule_restart();
             drop(countdown);
         }
+    }
+
+    fn zeroed_countdown_pod() -> VnCountdownSnapshotPod {
+        VnCountdownSnapshotPod {
+            duration_ticks: 0,
+            remaining_ticks: 0,
+            progress: 0.0,
+            is_running: 0,
+            completed_edge: 0,
+            reserved: [0; 6],
+            active_run_id: 0,
+        }
+    }
+
+    #[test]
+    fn abi22_bt_trailing_out_validation_is_atomic() {
+        let mut bt_h = 0i64;
+        assert_eq!(vn_power_bt_create(9_101, &raw mut bt_h), VN_OK);
+        let mut bat = VnBatterySnapshotPod {
+            percentage: 77,
+            is_charging: 0,
+            is_plugged_in: 0,
+            is_battery_saver: 0,
+            has_battery: 0,
+            remaining_minutes: 0,
+            pad0: [0; 4],
+            power_watts: 0.0,
+            has_power_rate: 0,
+            reserved: [0; 7],
+        };
+        let query = VnBtBatteryQueryRequest {
+            device_id_utf8: std::ptr::null(),
+            id_len: 0,
+            pad0: 0,
+        };
+        let unaligned_bytes = std::ptr::without_provenance_mut::<VnOwnedBytes>(9);
+        assert_eq!(
+            vn_power_bt_query_battery(bt_h, &raw const query, &raw mut bat, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_power_bt_query_battery(bt_h, &raw const query, &raw mut bat, unaligned_bytes),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(bat.percentage, 77);
+        assert_eq!(vn_power_bt_destroy(bt_h), VN_OK);
+    }
+
+    #[test]
+    fn abi22_countdown_trailing_out_validation_is_atomic() {
+        let mut cd_h = 0i64;
+        assert_eq!(vn_countdown_create(0, &raw mut cd_h), VN_OK);
+        let unaligned_snap = std::ptr::without_provenance_mut::<VnCountdownSnapshotPod>(9);
+        assert_eq!(
+            vn_countdown_command(cd_h, 1, 0, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_countdown_command(cd_h, 1, 0, unaligned_snap),
+            VN_ERR_INVALID_ARG
+        );
+        let mut snap = zeroed_countdown_pod();
+        assert_eq!(vn_countdown_command(cd_h, 7, 0, &raw mut snap), VN_OK);
+        assert_eq!(snap.is_running, 0);
+        assert_eq!(vn_countdown_destroy(cd_h), VN_OK);
+
+        let mut ticks = -999i64;
+        let mut ok = 99u8;
+        let unaligned_i64 = std::ptr::without_provenance_mut::<i64>(9);
+        assert_eq!(
+            vn_countdown_parse_duration(b"1:30".as_ptr(), 4, &raw mut ticks, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_countdown_parse_duration(b"1:30".as_ptr(), 4, unaligned_i64, &raw mut ok),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!((ticks, ok), (-999, 99));
+    }
+
+    #[test]
+    fn abi22_notify_and_ai_trailing_out_validation() {
+        let mut notify_h = 0i64;
+        assert_eq!(vn_notify_create(0, 0, &raw mut notify_h), VN_OK);
+        let act_req = VnNotifyActivateRequest {
+            app_id_utf8: b"app".as_ptr(),
+            app_name_utf8: b"App".as_ptr(),
+            id_len: 3,
+            name_len: 3,
+        };
+        let rc = vn_notify_activate_app(notify_h, &raw const act_req, null_mut());
+        assert_eq!(rc, VN_ERR_INVALID_ARG);
+        assert_eq!(vn_notify_destroy(notify_h), VN_OK);
+
+        let mut ai_h = 0i64;
+        assert_eq!(vn_ai_usage_create(0, &raw mut ai_h), VN_OK);
+        let bad = std::ptr::without_provenance_mut::<VnOwnedBytes>(9);
+        assert_eq!(
+            vn_ai_usage_claude_bridge_op(ai_h, 1, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_ai_usage_claude_bridge_op(ai_h, 1, bad),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(vn_ai_usage_destroy(ai_h), VN_OK);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_clean_city_trailing_out_validation() {
+        let city = [u16::from(b'H'), u16::from(b'a'), u16::from(b'n')];
+        let mut has_val = 99u8;
+        let rc = vn_weather_service_clean_city(
+            city.as_ptr(),
+            3,
+            null_mut(),
+            0,
+            null_mut(),
+            &raw mut has_val,
+        );
+        assert_eq!(rc, VN_ERR_INVALID_ARG);
+        assert_eq!(has_val, 99);
+    }
+
+    #[cfg(not(miri))]
+    fn bt_notify_req(op: u32, json: &'static [u8]) -> VnBtNotifyCommandRequest {
+        VnBtNotifyCommandRequest {
+            device_json: if json.is_empty() {
+                std::ptr::null()
+            } else {
+                json.as_ptr()
+            },
+            json_len: u32::try_from(json.len()).unwrap_or(0),
+            op,
+            flags: if op == 0 { 0b11 } else { 0 },
+            auto_dismiss_ms: 0,
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn m05_session_event_queue_delivers_bt_events() {
+        use crate::sys::m05::{M05Event, drain_m05_session_events};
+
+        const S: i64 = 9_202;
+        let (mut bt, mut shown) = (0i64, 0u8);
+        assert_eq!(vn_power_bt_create(S, &raw mut bt), VN_OK);
+        let show_r = bt_notify_req(0, br#"{"name":"AirPods"}"#);
+        let dismiss_r = bt_notify_req(1, b"");
+        let rc1 = vn_power_bt_notification_command(bt, &raw const show_r, &raw mut shown);
+        let rc2 = vn_power_bt_notification_command(bt, &raw const dismiss_r, &raw mut shown);
+        assert_eq!((rc1, rc2), (VN_OK, VN_OK));
+
+        let mut ev = Vec::new();
+        assert!(drain_m05_session_events(S, &mut ev, 16) >= 2);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            M05Event::BtNotificationShow { generation: 1, device_json } if device_json == r#"{"name":"AirPods"}"#
+        )));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, M05Event::BtNotificationDismiss { generation: 1 }))
+        );
+        assert_eq!(vn_power_bt_destroy(bt), VN_OK);
+    }
+
+    #[test]
+    fn m05_session_event_queue_delivers_countdown_events() {
+        use crate::sys::m05::{M05Event, drain_m05_session_events};
+
+        const S: i64 = 9_203;
+        let mut cd = 0i64;
+        assert_eq!(vn_countdown_create(S, &raw mut cd), VN_OK);
+        let mut snap = zeroed_countdown_pod();
+        assert_eq!(
+            vn_countdown_command(cd, 6, 100_000_000, &raw mut snap),
+            VN_OK
+        );
+        assert_eq!(vn_countdown_command(cd, 1, 0, &raw mut snap), VN_OK);
+        assert_eq!(
+            vn_countdown_command(cd, 0, 2_000_000_000, &raw mut snap),
+            VN_OK
+        );
+        assert_eq!(snap.completed_edge, 1);
+
+        let mut ev = Vec::new();
+        assert!(drain_m05_session_events(S, &mut ev, 16) >= 1);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            M05Event::CountdownTick(p) if p.completed_edge
+        )));
+        assert_eq!(vn_countdown_destroy(cd), VN_OK);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn single_flight_pnp_coalesces_overlapping_refreshes() {
+        use crate::sys::m05::{BluetoothPnPProvider, PowerBtMonitorHost};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use vnotch_core::VnCoreError;
+        use vnotch_core::power::RawBtBatteryCandidate;
+
+        struct CountingProvider(AtomicUsize);
+        impl BluetoothPnPProvider for CountingProvider {
+            fn collect_candidates(
+                &self,
+            ) -> Result<(Vec<String>, Vec<RawBtBatteryCandidate>), VnCoreError> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(120));
+                Ok((Vec::new(), Vec::new()))
+            }
+        }
+
+        let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+        let host = Arc::new(PowerBtMonitorHost::with_session_and_provider(
+            0,
+            Arc::clone(&provider) as Arc<dyn BluetoothPnPProvider>,
+        ));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn({
+                    let h = Arc::clone(&host);
+                    move || h.refresh_devices_blocking(true)
+                })
+            })
+            .collect();
+        for t in threads {
+            assert!(t.join().is_ok_and(|res| res.is_ok()));
+        }
+        assert_eq!(provider.0.load(Ordering::Acquire), 1);
     }
 }

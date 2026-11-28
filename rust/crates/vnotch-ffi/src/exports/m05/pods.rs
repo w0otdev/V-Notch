@@ -113,11 +113,11 @@ pub struct VnBtNotifyCommandRequest {
     pub device_json: *const u8,
     /// Byte length of `device_json`.
     pub json_len: u32,
-    /// Operation code (`0 = try_show`, `1 = expire`, `2 = dismiss`).
+    /// Operation code (`0 = try_show`, `1 = mark_dismissed`, `2 = set_auto_dismiss_ms`).
     pub op: u32,
     /// State bitflags (`bit0=connected`, `bit1=notch_visible`, `bit2=animating`, `bit3=expanded`, `bit4=music_expanded`).
     pub flags: u32,
-    /// Auto-dismiss ms (for `op == 0`) or generation ID (for `op == 1`).
+    /// Auto-dismiss duration ms (for `op == 0` or `op == 2`).
     pub auto_dismiss_ms: u32,
 }
 

@@ -18,13 +18,12 @@ pub extern "system" fn vn_privacy_create(
     active_poll_ms: u32,
     out_handle: *mut i64,
 ) -> i32 {
-    let _ = (session, active_poll_ms);
     ffi_guard(|| {
         if out_handle.is_null() || !out_handle.is_aligned() {
             return Err(VnStatus::InvalidArg);
         }
         let handle = PRIVACY_HOSTS
-            .insert(PrivacyMonitorHost::new())
+            .insert(PrivacyMonitorHost::for_session(session, active_poll_ms))
             .map_err(|e| map_core_err(&e))?;
         // SAFETY: `out_handle` was checked non-null and aligned above.
         unsafe { write_aligned_pod(out_handle, handle) }
@@ -61,6 +60,9 @@ pub extern "system" fn vn_privacy_set_enabled(handle: i64, enabled: u8) -> i32 {
 )]
 pub extern "system" fn vn_privacy_snapshot_state(handle: i64, out_json: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
+        if out_json.is_null() || !out_json.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
         let host = PRIVACY_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         let snap = host.snapshot_state();
         // SAFETY: `write_owned_json` validates non-null and natural alignment on `out_json`.
