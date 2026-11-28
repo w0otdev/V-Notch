@@ -44,6 +44,18 @@ struct WeatherFetchError {
     err: VnCoreError,
     host: &'static str,
     retry_after_ms: Option<i64>,
+    record_cooldown: bool,
+}
+
+impl WeatherFetchError {
+    const fn no_cooldown(err: VnCoreError, host: &'static str) -> Self {
+        Self {
+            err,
+            host,
+            retry_after_ms: None,
+            record_cooldown: false,
+        }
+    }
 }
 
 /// Weather configuration passed to [`WeatherEngineHost::apply_settings`].
@@ -65,7 +77,7 @@ pub struct WeatherHostSettings {
 }
 
 struct WeatherInner {
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
     settings: Mutex<WeatherHostSettings>,
     cache: Mutex<WeatherForecastCache>,
     cooldowns: Mutex<WeatherCooldownTracker>,
@@ -110,7 +122,7 @@ impl WeatherEngineHost {
             .timeout(WEATHER_HTTP_TIMEOUT)
             .user_agent("V-Notch/2.4.2")
             .build()
-            .unwrap_or_default();
+            .ok();
         Self {
             inner: Arc::new(WeatherInner {
                 client,
@@ -132,51 +144,39 @@ impl WeatherEngineHost {
         &self.inner.events
     }
 
-    /// Updates settings and evaluates [`decide_weather_settings_change`].
+    /// Updates settings and evaluates [`decide_weather_settings_change`] atomically.
     pub fn apply_settings(&self, next: WeatherHostSettings) -> WeatherAction {
-        let prev = self.inner.settings.lock().clone();
-        let mut tracker = self.inner.tracker.lock();
-        let (action, should_clear) = decide_weather_settings_change(
-            WeatherSettingsInput {
-                previous: to_flags(&prev),
-                current: to_flags(&next),
-                is_running: tracker.is_running,
-                is_fetching: tracker.is_fetching,
-            },
-            &prev.city,
-            &next.city,
-        );
-        if should_clear {
-            *self.inner.latest.lock() = None;
-            self.inner.cache.lock().clear();
-            let _ = self.inner.events.push(M05Event::WeatherUpdated(None));
+        let action = {
+            let mut settings = self.inner.settings.lock();
+            let action = self.inner.apply_settings_locked(&settings, &next);
+            *settings = next;
+            action
+        };
+        if matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
+            self.try_schedule_restart();
         }
-        match action {
-            WeatherAction::Start | WeatherAction::Refresh => tracker.is_running = true,
-            WeatherAction::Disable => {
-                tracker.is_running = false;
-                tracker.is_fetching = false;
-            }
-            WeatherAction::None => {}
-        }
-        *self.inner.settings.lock() = next;
         action
     }
 
-    /// Updates `city` when non-empty under a single lock and evaluates settings transitions.
+    /// Updates `city` when non-empty under a single `settings` lock RMW.
     pub fn update_manual_city(&self, city: &str) {
         if city.is_empty() {
             return;
         }
-        let mut next = {
-            let guard = self.inner.settings.lock();
-            if guard.city == city {
+        let action = {
+            let mut settings = self.inner.settings.lock();
+            if settings.city == city {
                 return;
             }
-            guard.clone()
+            let mut next = settings.clone();
+            city.clone_into(&mut next.city);
+            let action = self.inner.apply_settings_locked(&settings, &next);
+            *settings = next;
+            action
         };
-        city.clone_into(&mut next.city);
-        let _ = self.apply_settings(next);
+        if matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
+            self.try_schedule_restart();
+        }
     }
 
     /// Schedules a cancel-safe background `15 min` weather refresh actor loop.
@@ -225,6 +225,38 @@ impl WeatherEngineHost {
 }
 
 impl WeatherInner {
+    fn apply_settings_locked(
+        &self,
+        prev: &WeatherHostSettings,
+        next: &WeatherHostSettings,
+    ) -> WeatherAction {
+        let mut tracker = self.tracker.lock();
+        let (action, should_clear) = decide_weather_settings_change(
+            WeatherSettingsInput {
+                previous: to_flags(prev),
+                current: to_flags(next),
+                is_running: tracker.is_running,
+                is_fetching: tracker.is_fetching,
+            },
+            &prev.city,
+            &next.city,
+        );
+        if should_clear {
+            *self.latest.lock() = None;
+            self.cache.lock().clear();
+            let _ = self.events.push(M05Event::WeatherUpdated(None));
+        }
+        match action {
+            WeatherAction::Start | WeatherAction::Refresh => tracker.is_running = true,
+            WeatherAction::Disable => {
+                tracker.is_running = false;
+                tracker.is_fetching = false;
+            }
+            WeatherAction::None => {}
+        }
+        action
+    }
+
     async fn refresh_async(
         &self,
         force: bool,
@@ -237,24 +269,23 @@ impl WeatherInner {
             unix_now_ms()
         };
         let manual_city = clean_city(&cfg.city);
-        if let Some(cached) = self
-            .cache
-            .lock()
-            .get_forecast(manual_city.as_deref(), now_ms)
-            .cloned()
-        {
-            *self.latest.lock() = Some(cached.clone());
+        if let Some(cached) = self.cached_forecast(manual_city.as_deref(), now_ms) {
             return Ok(Some(cached));
         }
         let Some(_fetching_guard) = self.acquire_fetch_guard(&cfg, now_ms, force) else {
             return Ok(self.latest.lock().clone());
+        };
+        let Some(client) = self.client.as_ref() else {
+            return Err(VnCoreError::Failure(
+                "weather HTTP client unavailable".to_owned(),
+            ));
         };
         let cached_ip = manual_city
             .is_none()
             .then(|| self.cache.lock().get_ip_location(now_ms).cloned())
             .flatten();
         let ctx = RemoteWeatherCtx {
-            client: &self.client,
+            client,
             manual_city: manual_city.as_deref(),
             cached_ip,
             cooldowns: &self.cooldowns,
@@ -262,6 +293,16 @@ impl WeatherInner {
         };
         let fetched = run_cancellable_weather_fetch(&ctx, cancel).await;
         self.finish_refresh(manual_city.as_deref(), now_ms, fetched)
+    }
+
+    fn cached_forecast(&self, manual_city: Option<&str>, now_ms: i64) -> Option<WeatherForecast> {
+        let cached = self
+            .cache
+            .lock()
+            .get_forecast(manual_city, now_ms)
+            .cloned()?;
+        *self.latest.lock() = Some(cached.clone());
+        Some(cached)
     }
 
     fn acquire_fetch_guard(
@@ -317,9 +358,11 @@ impl WeatherInner {
                 Ok(Some(info))
             }
             Err(fail) => {
-                self.cooldowns
-                    .lock()
-                    .record_failure(fail.host, now_ms, fail.retry_after_ms);
+                if fail.record_cooldown {
+                    self.cooldowns
+                        .lock()
+                        .record_failure(fail.host, now_ms, fail.retry_after_ms);
+                }
                 Err(fail.err)
             }
         }
@@ -356,22 +399,81 @@ fn encode_query_component(raw: &str) -> String {
     out
 }
 
-fn parse_retry_after_ms(resp: &reqwest::Response) -> Option<i64> {
+/// Parses an HTTP `Retry-After` header value (delta seconds or RFC 1123 IMF-fixdate) into milliseconds.
+#[must_use]
+pub fn parse_retry_after_header_ms(raw: &str, now_ms: i64) -> Option<i64> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<i64>() {
+        return (secs > 0).then(|| secs.saturating_mul(1_000));
+    }
+    let target_ms = parse_http_date_unix_ms(trimmed)?;
+    let delta = target_ms.saturating_sub(now_ms);
+    (delta > 0).then(|| delta.max(1_000))
+}
+
+fn parse_http_date_unix_ms(raw: &str) -> Option<i64> {
+    // Supports IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+    let (_, rest) = raw.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day = parts.next()?.parse::<u8>().ok()?;
+    let mon = match parts.next()? {
+        "Jan" => 1u8,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let time = parts.next()?;
+    if !parts.next()?.eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let h = hms.next()?.parse::<u8>().ok()?;
+    let m = hms.next()?.parse::<u8>().ok()?;
+    let s = hms.next()?.parse::<u8>().ok()?;
+    if day == 0 || day > 31 || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    let days = civil_days_from_epoch(year, mon, day);
+    let secs = days * 86_400 + i64::from(h) * 3_600 + i64::from(m) * 60 + i64::from(s);
+    Some(secs.saturating_mul(1_000))
+}
+
+fn civil_days_from_epoch(year: i64, month: u8, day: u8) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_retry_after_ms(resp: &reqwest::Response, now_ms: i64) -> Option<i64> {
     let raw = resp
         .headers()
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?;
-    let secs = raw.trim().parse::<i64>().ok()?;
-    (secs > 0).then(|| secs.saturating_mul(1_000))
+    parse_retry_after_header_ms(raw, now_ms)
 }
 
 async fn send_bounded_get(
-    client: &reqwest::Client,
+    ctx: &RemoteWeatherCtx<'_>,
     url: &str,
     host: &'static str,
 ) -> Result<Vec<u8>, WeatherFetchError> {
-    let resp = client
+    let resp = ctx
+        .client
         .get(url)
         .send()
         .await
@@ -379,13 +481,19 @@ async fn send_bounded_get(
             err: VnCoreError::Failure(e.to_string()),
             host,
             retry_after_ms: None,
+            record_cooldown: true,
         })?;
+    let status = resp.status().as_u16();
     if !resp.status().is_success() {
-        let retry_after_ms = parse_retry_after_ms(&resp);
+        let should_backoff = status == 429 || status >= 500;
+        let retry_after_ms = should_backoff
+            .then(|| parse_retry_after_ms(&resp, ctx.now_ms))
+            .flatten();
         return Err(WeatherFetchError {
-            err: VnCoreError::Failure(format!("{host} HTTP {}", resp.status().as_u16())),
+            err: VnCoreError::Failure(format!("{host} HTTP {status}")),
             host,
             retry_after_ms,
+            record_cooldown: should_backoff,
         });
     }
     read_bounded_body(resp, host).await
@@ -398,24 +506,23 @@ async fn read_bounded_body(
     if let Some(len) = resp.content_length()
         && len > u64::try_from(MAX_WEATHER_RESPONSE_BYTES).unwrap_or(u64::MAX)
     {
-        return Err(WeatherFetchError {
-            err: VnCoreError::LimitExceeded("weather response exceeds 512 KiB"),
+        return Err(WeatherFetchError::no_cooldown(
+            VnCoreError::LimitExceeded("weather response exceeds 512 KiB"),
             host,
-            retry_after_ms: None,
-        });
+        ));
     }
     let mut buf = Vec::with_capacity(8 * 1024);
     while let Some(chunk) = resp.chunk().await.map_err(|e| WeatherFetchError {
         err: VnCoreError::Failure(e.to_string()),
         host,
         retry_after_ms: None,
+        record_cooldown: true,
     })? {
         if buf.len().saturating_add(chunk.len()) > MAX_WEATHER_RESPONSE_BYTES {
-            return Err(WeatherFetchError {
-                err: VnCoreError::LimitExceeded("weather response exceeds 512 KiB"),
+            return Err(WeatherFetchError::no_cooldown(
+                VnCoreError::LimitExceeded("weather response exceeds 512 KiB"),
                 host,
-                retry_after_ms: None,
-            });
+            ));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -436,12 +543,18 @@ async fn run_cancellable_weather_fetch(
 ) -> Result<(WeatherForecast, Option<ResolvedLocation>), WeatherFetchError> {
     let notifier = cancel.notifier();
     tokio::select! {
-        () = notifier.notified() => Err(WeatherFetchError {
-            err: VnCoreError::Cancelled,
-            host: OPEN_METEO_FORECAST_HOST,
-            retry_after_ms: None,
-        }),
-        res = fetch_weather_remote(ctx) => res,
+        () = notifier.notified() => Err(WeatherFetchError::no_cooldown(
+            VnCoreError::Cancelled,
+            OPEN_METEO_FORECAST_HOST,
+        )),
+        timed = tokio::time::timeout(WEATHER_HTTP_TIMEOUT, fetch_weather_remote(ctx)) => {
+            timed.unwrap_or(Err(WeatherFetchError {
+                err: VnCoreError::TimedOut("weather HTTP request timed out after 8s"),
+                host: OPEN_METEO_FORECAST_HOST,
+                retry_after_ms: None,
+                record_cooldown: true,
+            }))
+        }
     }
 }
 
@@ -454,27 +567,23 @@ async fn geocode_city_remote(
         .lock()
         .is_cooling_down(OPEN_METEO_GEOCODE_HOST, ctx.now_ms)
     {
-        return Err(WeatherFetchError {
-            err: VnCoreError::TimedOut("geocoding host in cooldown"),
-            host: OPEN_METEO_GEOCODE_HOST,
-            retry_after_ms: None,
-        });
+        return Err(WeatherFetchError::no_cooldown(
+            VnCoreError::TimedOut("geocoding host in cooldown"),
+            OPEN_METEO_GEOCODE_HOST,
+        ));
     }
     let url = format!(
         "{OPEN_METEO_GEOCODE_URL}?name={}&count=1&language=en&format=json",
         encode_query_component(city)
     );
-    let body = send_bounded_get(ctx.client, &url, OPEN_METEO_GEOCODE_HOST).await?;
+    let body = send_bounded_get(ctx, &url, OPEN_METEO_GEOCODE_HOST).await?;
     parse_geocoding_json(&body, city)
-        .map_err(|err| WeatherFetchError {
-            err,
-            host: OPEN_METEO_GEOCODE_HOST,
-            retry_after_ms: None,
-        })?
-        .ok_or_else(|| WeatherFetchError {
-            err: VnCoreError::Failure("geocoding location not found".to_owned()),
-            host: OPEN_METEO_GEOCODE_HOST,
-            retry_after_ms: None,
+        .map_err(|err| WeatherFetchError::no_cooldown(err, OPEN_METEO_GEOCODE_HOST))?
+        .ok_or_else(|| {
+            WeatherFetchError::no_cooldown(
+                VnCoreError::Failure("geocoding location not found".to_owned()),
+                OPEN_METEO_GEOCODE_HOST,
+            )
         })
 }
 
@@ -486,23 +595,19 @@ async fn lookup_ip_location_remote(
         .lock()
         .is_cooling_down(IPWHOIS_HOST, ctx.now_ms)
     {
-        return Err(WeatherFetchError {
-            err: VnCoreError::TimedOut("ipwho.is host in cooldown"),
-            host: IPWHOIS_HOST,
-            retry_after_ms: None,
-        });
+        return Err(WeatherFetchError::no_cooldown(
+            VnCoreError::TimedOut("ipwho.is host in cooldown"),
+            IPWHOIS_HOST,
+        ));
     }
-    let body = send_bounded_get(ctx.client, IPWHOIS_URL, IPWHOIS_HOST).await?;
+    let body = send_bounded_get(ctx, IPWHOIS_URL, IPWHOIS_HOST).await?;
     parse_ipwhois_json(&body)
-        .map_err(|err| WeatherFetchError {
-            err,
-            host: IPWHOIS_HOST,
-            retry_after_ms: None,
-        })?
-        .ok_or_else(|| WeatherFetchError {
-            err: VnCoreError::Failure("ipwho.is location unavailable".to_owned()),
-            host: IPWHOIS_HOST,
-            retry_after_ms: None,
+        .map_err(|err| WeatherFetchError::no_cooldown(err, IPWHOIS_HOST))?
+        .ok_or_else(|| {
+            WeatherFetchError::no_cooldown(
+                VnCoreError::Failure("ipwho.is location unavailable".to_owned()),
+                IPWHOIS_HOST,
+            )
         })
 }
 
@@ -527,11 +632,8 @@ async fn fetch_weather_remote(
         "{OPEN_METEO_FORECAST_URL}?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
         geo.lat, geo.lon
     );
-    let body = send_bounded_get(ctx.client, &url, OPEN_METEO_FORECAST_HOST).await?;
-    let forecast = parse_forecast_json(&body, &geo.city).map_err(|err| WeatherFetchError {
-        err,
-        host: OPEN_METEO_FORECAST_HOST,
-        retry_after_ms: None,
-    })?;
+    let body = send_bounded_get(ctx, &url, OPEN_METEO_FORECAST_HOST).await?;
+    let forecast = parse_forecast_json(&body, &geo.city)
+        .map_err(|err| WeatherFetchError::no_cooldown(err, OPEN_METEO_FORECAST_HOST))?;
     Ok((forecast, fresh_ip))
 }

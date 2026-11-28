@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use vnotch_core::VnCoreError;
 use vnotch_core::notify::{
@@ -18,7 +19,7 @@ use vnotch_core::notify::{
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
-use windows::UI::Notifications::NotificationKinds;
+use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::System::Threading::{
@@ -37,13 +38,16 @@ use crate::events::EventQueue;
 
 const MAX_RECENT_NOTIFICATIONS: usize = 64;
 const WINRT_POLL_INTERVAL: Duration = Duration::from_millis(1_100);
+const WINRT_EPOCH_TO_UNIX_100NS: i64 = 116_444_736_000_000_000;
 
 struct NotificationInner {
     enabled: AtomicBool,
+    seeded: AtomicBool,
     ring: Mutex<SeenNotificationRing>,
     scratch: Mutex<NotificationEvalScratch>,
     recent: Mutex<VecDeque<NotificationEvalResult>>,
     events: Arc<EventQueue<M05Event>>,
+    wake: Arc<Notify>,
 }
 
 impl NotificationInner {
@@ -73,6 +77,15 @@ impl NotificationInner {
         res
     }
 
+    fn seed_winrt_toasts(&self, toasts: impl IntoIterator<Item = UserNotification>, now_ms: i64) {
+        let mut ring = self.ring.lock();
+        for notif in toasts {
+            let id = notif.Id().unwrap_or(0);
+            let created_ms = extract_winrt_creation_ms(&notif, now_ms);
+            ring.seed_existing_id(id, created_ms);
+        }
+    }
+
     fn poll_winrt_notifications(&self) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
@@ -83,26 +96,29 @@ impl NotificationInner {
         if listener.GetAccessStatus() != Ok(UserNotificationListenerAccessStatus::Allowed) {
             return;
         }
-        let Ok(async_op) = listener.GetNotificationsAsync(NotificationKinds::Toast) else {
+        let Ok(list) = listener
+            .GetNotificationsAsync(NotificationKinds::Toast)
+            .and_then(|op| op.join())
+        else {
             return;
         };
-        let Ok(list) = async_op.join() else {
+        let now_ms = unix_now_ms();
+        if !self.seeded.swap(true, Ordering::AcqRel) {
+            self.seed_winrt_toasts(list, now_ms);
             return;
-        };
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+        }
         for notif in list {
-            let (id, app_id, app_name) = extract_winrt_notif_meta(&notif);
-            let _ = self.evaluate_and_format(NotificationEvalInput {
-                notification_id: id,
-                creation_unix_ms: now_ms,
-                now_unix_ms: now_ms,
-                app_id: &app_id,
-                app_name: &app_name,
-                title: "",
-                body: "",
-            });
+            if let Some(d) = extract_winrt_notif(&notif, now_ms) {
+                let _ = self.evaluate_and_format(NotificationEvalInput {
+                    notification_id: d.id,
+                    creation_unix_ms: d.creation_ms,
+                    now_unix_ms: now_ms,
+                    app_id: &d.app_id,
+                    app_name: &d.app_name,
+                    title: &d.title,
+                    body: &d.body,
+                });
+            }
         }
     }
 }
@@ -142,10 +158,12 @@ impl NotificationMonitorHost {
         Self {
             inner: Arc::new(NotificationInner {
                 enabled: AtomicBool::new(false),
+                seeded: AtomicBool::new(false),
                 ring: Mutex::new(SeenNotificationRing::new()),
                 scratch: Mutex::new(NotificationEvalScratch::default()),
                 recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
                 events: acquire_m05_session_queue(session),
+                wake: Arc::new(Notify::new()),
             }),
             cancel: Arc::new(ActorCancel::new()),
             worker_abort: Mutex::new(None),
@@ -160,8 +178,14 @@ impl NotificationMonitorHost {
 
     /// Enables or disables WinRT `UserNotificationListener` ingestion.
     pub fn set_enabled(&self, enabled: bool) {
-        self.inner.enabled.store(enabled, Ordering::Release);
-        if !enabled {
+        let prev = self.inner.enabled.swap(enabled, Ordering::AcqRel);
+        if enabled {
+            self.try_schedule_restart();
+            if !prev {
+                self.inner.wake.notify_one();
+            }
+        } else {
+            self.inner.seeded.store(false, Ordering::Release);
             self.inner.ring.lock().reset();
             self.inner.recent.lock().clear();
         }
@@ -173,8 +197,9 @@ impl NotificationMonitorHost {
         self.inner.enabled.load(Ordering::Acquire)
     }
 
-    /// Resets the deduplication ring and recent buffer.
+    /// Resets the deduplication ring, startup seed flag, and recent buffer.
     pub fn reset_state(&self) {
+        self.inner.seeded.store(false, Ordering::Release);
         self.inner.ring.lock().reset();
         self.inner.recent.lock().clear();
     }
@@ -209,23 +234,7 @@ impl NotificationMonitorHost {
         let cancel = Arc::clone(&self.cancel);
         let inner = Arc::clone(&self.inner);
         let handle = rt.spawn(async move {
-            let notifier = cancel.notifier();
-            let mut interval = tokio::time::interval(WINRT_POLL_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    () = notifier.notified() => break,
-                    _ = interval.tick() => {
-                        if inner.enabled.load(Ordering::Acquire) {
-                            let inner_clone = Arc::clone(&inner);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                inner_clone.poll_winrt_notifications();
-                            })
-                            .await;
-                        }
-                    }
-                }
-            }
+            run_winrt_notify_actor(inner, cancel).await;
         });
         *guard = Some(handle.abort_handle());
     }
@@ -243,12 +252,101 @@ impl NotificationMonitorHost {
     }
 }
 
-fn extract_winrt_notif_meta(
-    notif: &windows::UI::Notifications::UserNotification,
-) -> (u32, String, String) {
-    let id = notif.Id().unwrap_or(0);
+async fn run_winrt_notify_actor(inner: Arc<NotificationInner>, cancel: Arc<ActorCancel>) {
+    let notifier = cancel.notifier();
+    let wake = Arc::clone(&inner.wake);
+    let mut interval = tokio::time::interval(WINRT_POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            () = notifier.notified() => break,
+            () = wake.notified() => poll_winrt_if_enabled(&inner).await,
+            _ = interval.tick() => poll_winrt_if_enabled(&inner).await,
+        }
+    }
+}
+
+async fn poll_winrt_if_enabled(inner: &Arc<NotificationInner>) {
+    if !inner.enabled.load(Ordering::Acquire) {
+        return;
+    }
+    let inner_clone = Arc::clone(inner);
+    let _ = tokio::task::spawn_blocking(move || {
+        inner_clone.poll_winrt_notifications();
+    })
+    .await;
+}
+
+struct WinRtToastData {
+    id: u32,
+    creation_ms: i64,
+    app_id: String,
+    app_name: String,
+    title: String,
+    body: String,
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
+}
+
+/// Converts a WinRT `Windows.Foundation.DateTime.UniversalTime` (100ns since 1601) to Unix ms.
+#[must_use]
+pub const fn winrt_datetime_to_unix_ms(universal_time: i64) -> i64 {
+    universal_time.saturating_sub(WINRT_EPOCH_TO_UNIX_100NS) / 10_000
+}
+
+/// Formats `ToastGeneric` text elements (`texts[0]` title, `texts[1]` + `texts[2]` body).
+#[must_use]
+pub fn join_toast_text_elements(texts: &[&str]) -> (String, String) {
+    let Some(&first) = texts.first() else {
+        return (String::new(), String::new());
+    };
+    let title = first.to_owned();
+    let body = match texts.len() {
+        0 | 1 => String::new(),
+        2 => texts[1].to_owned(),
+        _ => {
+            let line1 = texts[1];
+            let line2 = texts[2];
+            if line1.is_empty() {
+                line2.to_owned()
+            } else if line2.is_empty() {
+                line1.to_owned()
+            } else {
+                format!("{line1}\n{line2}")
+            }
+        }
+    };
+    (title, body)
+}
+
+fn extract_winrt_creation_ms(notif: &UserNotification, fallback_ms: i64) -> i64 {
+    notif.CreationTime().ok().map_or(fallback_ms, |dt| {
+        winrt_datetime_to_unix_ms(dt.UniversalTime)
+    })
+}
+
+fn extract_winrt_notif(notif: &UserNotification, fallback_ms: i64) -> Option<WinRtToastData> {
+    let id = notif.Id().ok()?;
+    let creation_ms = extract_winrt_creation_ms(notif, fallback_ms);
+    let (app_id, app_name) = extract_winrt_app_info(notif);
+    let (title, body) = extract_winrt_toast_text(notif)?;
+    Some(WinRtToastData {
+        id,
+        creation_ms,
+        app_id,
+        app_name,
+        title,
+        body,
+    })
+}
+
+fn extract_winrt_app_info(notif: &UserNotification) -> (String, String) {
     let Ok(app_info) = notif.AppInfo() else {
-        return (id, String::new(), String::new());
+        return (String::new(), String::new());
     };
     let app_id = app_info
         .AppUserModelId()
@@ -258,7 +356,29 @@ fn extract_winrt_notif_meta(
         .ok()
         .and_then(|d| d.DisplayName().ok())
         .map_or_else(String::new, |s| s.to_string_lossy());
-    (id, app_id, app_name)
+    (app_id, app_name)
+}
+
+fn extract_winrt_toast_text(notif: &UserNotification) -> Option<(String, String)> {
+    let n = notif.Notification().ok()?;
+    let visual = n.Visual().ok()?;
+    let toast_generic = KnownNotificationBindings::ToastGeneric().ok()?;
+    let Ok(binding) = visual.GetBinding(&toast_generic) else {
+        return Some((String::new(), String::new()));
+    };
+    let texts = binding.GetTextElements().ok()?;
+    let count = texts.Size().ok()?.min(3);
+    let mut owned = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for idx in 0..count {
+        let line = texts
+            .GetAt(idx)
+            .ok()
+            .and_then(|t| t.Text().ok())
+            .map_or_else(String::new, |s| s.to_string_lossy());
+        owned.push(line);
+    }
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    Some(join_toast_text_elements(&refs))
 }
 
 struct ActivateCtx<'a> {

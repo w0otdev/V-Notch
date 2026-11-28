@@ -93,6 +93,7 @@ const M05_SESSION_QUEUE_CAP: usize = 4096;
 
 static SESSION_EVENT_QUEUES: Mutex<Option<HashMap<i64, Weak<EventQueue<M05Event>>>>> =
     Mutex::new(None);
+static SESSION_WAKE_HWNDS: Mutex<Option<HashMap<i64, isize>>> = Mutex::new(None);
 
 /// Acquires (or creates) the shared bounded [`EventQueue<M05Event>`] for `session`.
 ///
@@ -109,9 +110,42 @@ pub fn acquire_m05_session_queue(session: i64) -> Arc<EventQueue<M05Event>> {
         return existing;
     }
     map.retain(|_, weak| weak.strong_count() > 0);
-    let queue = Arc::new(EventQueue::new(M05_SESSION_QUEUE_CAP, 0, WM_VNOTCH_WAKE));
+    let wake_hwnd = SESSION_WAKE_HWNDS
+        .lock()
+        .as_ref()
+        .and_then(|h| h.get(&session).copied())
+        .unwrap_or(0);
+    let queue = Arc::new(EventQueue::new(
+        M05_SESSION_QUEUE_CAP,
+        wake_hwnd,
+        WM_VNOTCH_WAKE,
+    ));
     map.insert(session, Arc::downgrade(&queue));
     queue
+}
+
+/// Updates the `PostMessageW` wake `HWND` (`0` disables wakeups) for `session`.
+pub fn set_m05_session_wake_hwnd(session: i64, hwnd: isize) {
+    if session <= 0 {
+        return;
+    }
+    {
+        let mut hwnds = SESSION_WAKE_HWNDS.lock();
+        let map = hwnds.get_or_insert_with(HashMap::new);
+        if hwnd == 0 {
+            map.remove(&session);
+        } else {
+            map.insert(session, hwnd);
+        }
+    }
+    let maybe_q = SESSION_EVENT_QUEUES
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&session))
+        .and_then(Weak::upgrade);
+    if let Some(q) = maybe_q {
+        q.set_target_hwnd(hwnd);
+    }
 }
 
 /// Drains up to `max_items` queued [`M05Event`]s for `session`, returning the count appended.

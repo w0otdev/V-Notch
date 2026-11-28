@@ -791,6 +791,10 @@ fn open_capture_session_enumerator() -> Option<IAudioSessionEnumerator> {
 /// Snapshot returned by `vn_privacy_snapshot_state`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "JSON wire DTO mirrors C# PrivacyIndicatorState with 4 independent indicator flags"
+)]
 pub struct PrivacyStateSnapshot {
     /// Whether privacy monitoring is enabled.
     pub is_enabled: bool,
@@ -800,10 +804,14 @@ pub struct PrivacyStateSnapshot {
     pub mic_apps: Vec<String>,
     /// Active screen-recording consumer names or overlay indicators.
     pub screen_apps: Vec<String>,
+    /// Active location consumer names (`ConsentStore\location`).
+    pub location_apps: Vec<String>,
     /// Whether any microphone audio signal is actively above threshold/hold.
     pub mic_signal_active: bool,
     /// Whether any active screen/window recorder (OBS, Bandicam, `FFmpeg`, `ConsentStore`) was detected.
     pub screen_recording_active: bool,
+    /// Whether any location consumer is active.
+    pub location_in_use: bool,
 }
 
 /// Recorder status flags returned by `vn_privacy_poll_recorders`.
@@ -880,7 +888,14 @@ impl ObsIncrementalLog {
 #[must_use]
 pub fn poll_screen_recorders(obs_log: &mut ObsIncrementalLog) -> RecorderPollResult {
     let procs = take_process_snapshot();
-    let (has_obs, has_bandicam, ffmpeg_recording) = scan_recorder_processes(&procs);
+    poll_screen_recorders_with_procs(&procs, obs_log)
+}
+
+fn poll_screen_recorders_with_procs(
+    procs: &[ProcessSnapshotItem],
+    obs_log: &mut ObsIncrementalLog,
+) -> RecorderPollResult {
+    let (has_obs, has_bandicam, ffmpeg_recording) = scan_recorder_processes(procs);
     let obs_recording = if has_obs {
         poll_obs_latest_log(obs_log)
     } else {
@@ -888,7 +903,7 @@ pub fn poll_screen_recorders(obs_log: &mut ObsIncrementalLog) -> RecorderPollRes
         false
     };
     let bandicam_recording = has_bandicam && is_bandicam_recording_locked();
-    let capture_overlay_visible = detect_capture_overlay_window(&procs);
+    let capture_overlay_visible = detect_capture_overlay_window(procs);
 
     let mut mask = 0u8;
     if obs_recording {
@@ -1235,6 +1250,15 @@ struct PrivacyInner {
     wake: Arc<Notify>,
 }
 
+#[derive(Default)]
+struct CollectedCapabilities {
+    mic_apps: Vec<String>,
+    mic_raw_names: Vec<String>,
+    camera_apps: Vec<String>,
+    screen_apps: Vec<String>,
+    location_apps: Vec<String>,
+}
+
 impl PrivacyInner {
     fn snapshot_and_emit(&self) -> PrivacyStateSnapshot {
         if !self.enabled.load(Ordering::Acquire) {
@@ -1242,23 +1266,31 @@ impl PrivacyInner {
         }
         let now_ticks = utc_now_dotnet_ticks();
         let now_ms = unix_now_ms();
-        let now_file_time = now_ticks.saturating_sub(504_911_232_000_000_000);
         let reg_changed = self.consent_cache.check_and_rearm();
 
-        let (mic_apps, camera_apps, mut screen_apps) =
-            self.collect_capability_apps(reg_changed, now_ms, now_file_time);
-        let rec = poll_screen_recorders(&mut self.obs_log.lock());
-        append_recorder_names(&mut screen_apps, rec);
-        let (mic_signal_active, _) = self.mic_probe.sample(now_ticks, !mic_apps.is_empty());
-        let screen_recording_active = !screen_apps.is_empty() || rec.any_active();
+        let mut collected = self.collect_capability_apps(reg_changed, now_ms, now_ticks);
+        let procs = take_process_snapshot();
+        let rec = poll_screen_recorders_with_procs(&procs, &mut self.obs_log.lock());
+        append_recorder_names(&mut collected.screen_apps, rec);
+
+        let mic_pids =
+            collect_mic_candidate_pids(&procs, &collected.mic_raw_names, &collected.mic_apps);
+        let _ = self.mic_probe.rebuild(&mic_pids);
+        let (mic_signal_active, _) = self
+            .mic_probe
+            .sample(now_ticks, !collected.mic_apps.is_empty());
+        let screen_recording_active = !collected.screen_apps.is_empty() || rec.any_active();
+        let location_in_use = !collected.location_apps.is_empty();
 
         let snap = PrivacyStateSnapshot {
             is_enabled: true,
-            camera_apps,
-            mic_apps,
-            screen_apps,
+            camera_apps: collected.camera_apps,
+            mic_apps: collected.mic_apps,
+            screen_apps: collected.screen_apps,
+            location_apps: collected.location_apps,
             mic_signal_active,
             screen_recording_active,
+            location_in_use,
         };
         let mut last = self.last_snapshot.lock();
         if *last != snap {
@@ -1272,27 +1304,35 @@ impl PrivacyInner {
         &self,
         reg_changed: bool,
         now_ms: i64,
-        now_file_time: i64,
-    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        utc_now_ticks: i64,
+    ) -> CollectedCapabilities {
         let now_sec = now_ms / 1_000;
         let mut cache = self.usage_cache.lock();
         let Ok(slots) = cache.get_snapshot(reg_changed, now_ms, |cap_name| {
             Ok(scan_capability_usages(
                 cap_name,
-                now_file_time,
+                utc_now_ticks,
                 now_sec,
                 &self.consumers,
             ))
         }) else {
-            return (Vec::new(), Vec::new(), Vec::new());
+            return CollectedCapabilities::default();
         };
         let mic_apps = merge_capability_names(&slots[0]);
-        let cam_apps = merge_capability_names(&slots[1]);
+        let mic_raw_names = slots[0].iter().map(|u| u.raw_name.clone()).collect();
+        let camera_apps = merge_capability_names(&slots[1]);
         let mut screen_combined = Vec::with_capacity(slots[2].len() + slots[3].len());
         screen_combined.extend_from_slice(&slots[2]);
         screen_combined.extend_from_slice(&slots[3]);
         let screen_apps = merge_capability_names(&screen_combined);
-        (mic_apps, cam_apps, screen_apps)
+        let location_apps = merge_capability_names(&slots[4]);
+        CollectedCapabilities {
+            mic_apps,
+            mic_raw_names,
+            camera_apps,
+            screen_apps,
+            location_apps,
+        }
     }
 }
 
@@ -1412,6 +1452,7 @@ async fn run_privacy_actor(inner: Arc<PrivacyInner>, cancel: Arc<ActorCancel>) {
                     || !s.screen_apps.is_empty()
                     || s.mic_signal_active
                     || s.screen_recording_active
+                    || s.location_in_use
             })
             .await
             .unwrap_or(false);
@@ -1442,7 +1483,7 @@ fn unix_now_ms() -> i64 {
 
 fn scan_capability_usages(
     cap_name: &str,
-    now_file_time: i64,
+    utc_now_ticks: i64,
     now_sec: i64,
     consumers: &PrivacyConsumersHost,
 ) -> Vec<CapabilityUsage> {
@@ -1450,10 +1491,10 @@ fn scan_capability_usages(
     let raw_entries = scan_consent_store(cap_name);
     let mut parsed = Vec::with_capacity(raw_entries.len());
     for entry in raw_entries {
-        if is_mic && is_ignored_mic_process(&entry.app_name) {
+        if is_mic && is_ignored_mic_consumer(&entry.app_name) {
             continue;
         }
-        if !has_min_active_duration(entry.last_used_start_file_time, now_file_time, 0) {
+        if !has_min_active_duration(entry.last_used_start_file_time, utc_now_ticks, 0) {
             continue;
         }
         let display = consumers.resolve_package_display(&entry.app_name, now_sec);
@@ -1464,6 +1505,151 @@ fn scan_capability_usages(
         });
     }
     parsed
+}
+
+fn is_ignored_mic_consumer(raw_consumer: &str) -> bool {
+    is_ignored_mic_consumer_with_services(raw_consumer, cached_normalized_service_paths())
+}
+
+/// Evaluates whether a raw `ConsentStore` consumer key is an ignored mic daemon/service.
+#[must_use]
+pub fn is_ignored_mic_consumer_with_services(
+    raw_consumer: &str,
+    normalized_service_paths: &[String],
+) -> bool {
+    let decoded = decode_non_packaged_path(raw_consumer);
+    let proc_name = decoded.as_deref().map_or_else(
+        || {
+            let (s, l) = normalize_app_name_slice_utf8(raw_consumer);
+            strip_exe_suffix(&raw_consumer[s..s + l]).to_owned()
+        },
+        extract_file_stem,
+    );
+    if is_ignored_mic_process(&proc_name) {
+        return true;
+    }
+    let Some(ref exe_path) = decoded else {
+        return false;
+    };
+    normalized_service_paths
+        .iter()
+        .any(|svc| svc.eq_ignore_ascii_case(exe_path))
+}
+
+/// Decodes a `NonPackaged` `#`-delimited executable path into a normalized Win32 path.
+#[must_use]
+pub fn decode_non_packaged_path(raw_consumer: &str) -> Option<String> {
+    if raw_consumer.trim().is_empty() || !raw_consumer.contains('#') {
+        return None;
+    }
+    let replaced = raw_consumer.replace('#', "\\");
+    Some(normalize_win_executable_path(&replaced))
+}
+
+fn cached_normalized_service_paths() -> &'static [String] {
+    static NORMALIZED: OnceLock<Vec<String>> = OnceLock::new();
+    NORMALIZED.get_or_init(|| {
+        cached_service_image_paths()
+            .iter()
+            .map(|raw| normalize_win_executable_path(extract_service_exe_token(raw)))
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+fn extract_service_exe_token(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_quote) = trimmed.strip_prefix('"') {
+        return after_quote.split('"').next().unwrap_or("");
+    }
+    if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+        return &trimmed[..idx + 4];
+    }
+    trimmed.split_whitespace().next().unwrap_or("")
+}
+
+fn normalize_win_executable_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    let mut expanded = expand_env_vars(trimmed).replace('/', "\\");
+    if expanded.len() >= 12 && expanded[..12].eq_ignore_ascii_case(r"\SystemRoot\") {
+        let win_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        expanded = format!("{}\\{}", win_dir.trim_end_matches('\\'), &expanded[12..]);
+    }
+    let unc = expanded.starts_with(r"\\");
+    let mut clean = String::with_capacity(expanded.len());
+    for (idx, ch) in expanded.chars().enumerate() {
+        if ch == '\\' && clean.ends_with('\\') && !(unc && idx == 1) {
+            continue;
+        }
+        clean.push(ch);
+    }
+    clean.trim_end_matches('\\').to_owned()
+}
+
+fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let var_name = &after[..end];
+        if let Ok(val) = std::env::var(var_name) {
+            out.push_str(&val);
+        } else {
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_file_stem(path: &str) -> String {
+    let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    strip_exe_suffix(base).to_owned()
+}
+
+fn strip_exe_suffix(name: &str) -> &str {
+    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+fn collect_mic_candidate_pids(
+    procs: &[ProcessSnapshotItem],
+    raw_names: &[String],
+    display_names: &[String],
+) -> Vec<u32> {
+    if raw_names.is_empty() && display_names.is_empty() {
+        return Vec::new();
+    }
+    let needles: Vec<String> = raw_names
+        .iter()
+        .map(|raw| {
+            decode_non_packaged_path(raw)
+                .as_deref()
+                .map_or_else(|| strip_exe_suffix(raw).to_owned(), extract_file_stem)
+        })
+        .chain(display_names.iter().cloned())
+        .collect();
+    procs
+        .iter()
+        .filter(|p| {
+            let stem = strip_exe_suffix(&p.exe_name);
+            needles
+                .iter()
+                .any(|n| stem.eq_ignore_ascii_case(n) || contains_consumer_icase(stem, n))
+        })
+        .map(|p| p.pid)
+        .collect()
 }
 
 fn merge_capability_names(items: &[CapabilityUsage]) -> Vec<String> {

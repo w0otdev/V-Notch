@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use vnotch_core::VnCoreError;
 use vnotch_core::ai_usage::{
@@ -188,6 +189,7 @@ struct AiUsageInner {
     tracker: Mutex<AiQuotaNotificationsTracker>,
     snapshot: Mutex<AiUsageCombinedSnapshot>,
     events: Arc<EventQueue<M05Event>>,
+    wake: Arc<Notify>,
 }
 
 impl AiUsageInner {
@@ -293,6 +295,7 @@ impl AiUsageMonitorHost {
                 tracker: Mutex::new(AiQuotaNotificationsTracker::default()),
                 snapshot: Mutex::new(AiUsageCombinedSnapshot::default()),
                 events: acquire_m05_session_queue(session),
+                wake: Arc::new(Notify::new()),
             }),
             cancel: Arc::new(ActorCancel::new()),
             worker_abort: Mutex::new(None),
@@ -305,13 +308,19 @@ impl AiUsageMonitorHost {
         &self.inner.events
     }
 
-    /// Updates monitor settings and resets failure backoff/cadence counters.
+    /// Updates monitor settings, resets backoff/cadence counters, and starts background actor if enabled.
     pub fn apply_settings(&self, next: AiUsageMonitorSettings) {
+        let active = next.enable_codex || next.enable_claude;
         *self.inner.settings.lock() = next;
         let mut codex = self.inner.codex_state.lock();
         codex.policy.reset();
         codex.next_poll_sec = 0;
+        drop(codex);
         self.inner.claude_policy.lock().reset();
+        if active {
+            self.try_schedule_restart();
+            self.inner.wake.notify_one();
+        }
     }
 
     /// Schedules a cancel-safe `30 s` background poll loop emitting [`M05Event::AiUsageUpdated`].
@@ -326,22 +335,7 @@ impl AiUsageMonitorHost {
         let cancel = Arc::clone(&self.cancel);
         let inner = Arc::clone(&self.inner);
         let handle = rt.spawn(async move {
-            let notifier = cancel.notifier();
-            let mut interval = tokio::time::interval(AI_POLL_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    () = notifier.notified() => break,
-                    _ = interval.tick() => {
-                        let inner_c = Arc::clone(&inner);
-                        let cancel_c = Arc::clone(&cancel);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = inner_c.refresh(false, &cancel_c);
-                        })
-                        .await;
-                    }
-                }
-            }
+            run_ai_usage_actor(inner, cancel).await;
         });
         *guard = Some(handle.abort_handle());
     }
@@ -380,6 +374,36 @@ impl AiUsageMonitorHost {
             _ => Err(VnCoreError::InvalidArg("unknown claude_bridge_op")),
         }
     }
+}
+
+async fn run_ai_usage_actor(inner: Arc<AiUsageInner>, cancel: Arc<ActorCancel>) {
+    let notifier = cancel.notifier();
+    let wake = Arc::clone(&inner.wake);
+    let mut interval = tokio::time::interval(AI_POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            () = notifier.notified() => break,
+            () = wake.notified() => poll_ai_usage_if_enabled(&inner, &cancel).await,
+            _ = interval.tick() => poll_ai_usage_if_enabled(&inner, &cancel).await,
+        }
+    }
+}
+
+async fn poll_ai_usage_if_enabled(inner: &Arc<AiUsageInner>, cancel: &Arc<ActorCancel>) {
+    let any_enabled = {
+        let cfg = inner.settings.lock();
+        cfg.enable_codex || cfg.enable_claude
+    };
+    if !any_enabled {
+        return;
+    }
+    let inner_c = Arc::clone(inner);
+    let cancel_c = Arc::clone(cancel);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = inner_c.refresh(false, &cancel_c);
+    })
+    .await;
 }
 
 fn unix_now_sec() -> i64 {

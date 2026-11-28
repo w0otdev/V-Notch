@@ -398,7 +398,7 @@ struct PowerBtInner {
 pub struct PowerBtMonitorHost {
     inner: Arc<PowerBtInner>,
     cancel: Arc<ActorCancel>,
-    watcher_abort: Mutex<Option<AbortHandle>>,
+    watcher_abort: Arc<Mutex<Option<AbortHandle>>>,
     dismiss_abort: Mutex<Option<AbortHandle>>,
 }
 
@@ -452,7 +452,7 @@ impl PowerBtMonitorHost {
                 events: acquire_m05_session_queue(session),
             }),
             cancel: Arc::new(ActorCancel::new()),
-            watcher_abort: Mutex::new(None),
+            watcher_abort: Arc::new(Mutex::new(None)),
             dismiss_abort: Mutex::new(None),
         }
     }
@@ -507,11 +507,12 @@ impl PowerBtMonitorHost {
         if !force && let Some(cached) = self.fresh_cached_devices() {
             return Ok(cached);
         }
+        let rt = shared_runtime()?;
         if !self.inner.single_flight.try_begin() {
             return self.wait_coalesced_pnp();
         }
-        let rt = shared_runtime()?;
-        let merged = run_pnp_with_timeout(rt, &self.inner, &self.cancel)?;
+        let sf_guard = SingleFlightGuard(Arc::clone(&self.inner.single_flight));
+        let merged = run_pnp_with_timeout(rt, &self.inner, &self.cancel, sf_guard)?;
         let mut guard = self.inner.cache.lock();
         guard.devices.clone_from(&merged);
         guard.fetched_at = Some(Instant::now());
@@ -539,35 +540,22 @@ impl PowerBtMonitorHost {
         if guard.is_some() || self.cancel.is_cancelled() {
             return;
         }
-        let Some(attempt) = self.next_restart_attempt() else {
-            return;
-        };
         let Ok(rt) = shared_runtime() else {
             return;
         };
-        let delay = Duration::from_millis(compute_bt_restart_delay_ms(attempt));
         let cancel = Arc::clone(&self.cancel);
         let inner = Arc::clone(&self.inner);
+        let abort_slot = Arc::clone(&self.watcher_abort);
         let handle = rt.spawn(async move {
-            run_bt_watcher_actor(inner, cancel, delay).await;
+            run_bt_watcher_actor(inner, cancel, abort_slot).await;
         });
         *guard = Some(handle.abort_handle());
-    }
-
-    fn next_restart_attempt(&self) -> Option<i32> {
-        let mut attempts = self.inner.restart_attempts.lock();
-        if *attempts >= MAX_BT_CONSECUTIVE_RESTARTS {
-            return None;
-        }
-        let cur = i32::try_from(*attempts).unwrap_or(i32::MAX);
-        *attempts += 1;
-        Some(cur)
     }
 
     /// Applies one notification state machine command (`0 = TryShow`, `1 = MarkDismissed`, `2 = SetAutoDismissMs`).
     pub fn notification_command(&self, cmd: &BtNotifyCommandInput<'_>) -> (bool, u64) {
         match cmd.op {
-            0 => self.try_show_notification(cmd.flags, cmd.device_json),
+            0 => self.try_show_notification(cmd.flags, cmd.auto_dismiss_ms, cmd.device_json),
             1 => self.mark_notification_dismissed(),
             2 => {
                 let mut tracker = self.inner.notify_state.lock();
@@ -581,8 +569,16 @@ impl PowerBtMonitorHost {
         }
     }
 
-    fn try_show_notification(&self, flags: u32, device_json: &str) -> (bool, u64) {
+    fn try_show_notification(
+        &self,
+        flags: u32,
+        auto_dismiss_ms: u32,
+        device_json: &str,
+    ) -> (bool, u64) {
         let mut tracker = self.inner.notify_state.lock();
+        if auto_dismiss_ms > 0 {
+            tracker.state.set_auto_dismiss_ms(auto_dismiss_ms);
+        }
         let Some(gen_id) = tracker.state.try_show(BtNotifyShowContext { flags }) else {
             return (false, tracker.last_generation);
         };
@@ -650,14 +646,14 @@ fn run_pnp_with_timeout(
     rt: &tokio::runtime::Runtime,
     inner: &Arc<PowerBtInner>,
     cancel: &Arc<ActorCancel>,
+    sf_guard: SingleFlightGuard,
 ) -> Result<Vec<BluetoothBatteryDevice>, VnCoreError> {
     let provider = Arc::clone(&inner.provider);
-    let sf = Arc::clone(&inner.single_flight);
     let inner_clone = Arc::clone(inner);
     let cancel_clone = Arc::clone(cancel);
     rt.block_on(async move {
         let mut join = tokio::task::spawn_blocking(move || {
-            let _guard = SingleFlightGuard(sf);
+            let _guard = sf_guard;
             let res = provider.collect_candidates()?;
             let merged = dedup_merge_bt_devices(&res.0, &res.1);
             let mut cache = inner_clone.cache.lock();
@@ -679,28 +675,51 @@ fn run_pnp_with_timeout(
     })
 }
 
+struct WatcherAbortReset(Arc<Mutex<Option<AbortHandle>>>);
+
+impl Drop for WatcherAbortReset {
+    fn drop(&mut self) {
+        *self.0.lock() = None;
+    }
+}
+
+fn next_bt_restart_delay(attempts: &Mutex<u32>) -> Option<Duration> {
+    let mut guard = attempts.lock();
+    if *guard >= MAX_BT_CONSECUTIVE_RESTARTS {
+        return None;
+    }
+    let attempt = i32::try_from(*guard).unwrap_or(i32::MAX);
+    *guard += 1;
+    Some(Duration::from_millis(compute_bt_restart_delay_ms(attempt)))
+}
+
 async fn run_bt_watcher_actor(
     inner: Arc<PowerBtInner>,
     cancel: Arc<ActorCancel>,
-    initial_delay: Duration,
+    abort_slot: Arc<Mutex<Option<AbortHandle>>>,
 ) {
+    let _reset = WatcherAbortReset(abort_slot);
     let notifier = cancel.notifier();
-    tokio::select! {
-        () = notifier.notified() => return,
-        () = tokio::time::sleep(initial_delay) => {}
+    tokio::task::yield_now().await;
+    while !cancel.is_cancelled() {
+        let stopped_notify = Arc::new(tokio::sync::Notify::new());
+        if let Some(watcher_guard) = start_bt_device_watcher(&inner.events, &stopped_notify) {
+            tokio::select! {
+                () = notifier.notified() => {
+                    drop(watcher_guard);
+                    break;
+                }
+                () = stopped_notify.notified() => drop(watcher_guard),
+            }
+        }
+        let Some(delay) = next_bt_restart_delay(&inner.restart_attempts) else {
+            break;
+        };
+        tokio::select! {
+            () = notifier.notified() => break,
+            () = tokio::time::sleep(delay) => {}
+        }
     }
-    if cancel.is_cancelled() {
-        return;
-    }
-    let stopped_notify = Arc::new(tokio::sync::Notify::new());
-    let Some(watcher_guard) = start_bt_device_watcher(&inner.events, &stopped_notify) else {
-        return;
-    };
-    tokio::select! {
-        () = notifier.notified() => {}
-        () = stopped_notify.notified() => {}
-    }
-    drop(watcher_guard);
 }
 
 struct WatcherGuard {

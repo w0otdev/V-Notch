@@ -14,7 +14,7 @@ use super::{ActorCancel, M05Event, acquire_m05_session_queue, shared_runtime};
 use crate::events::EventQueue;
 
 /// Countdown command codes passed to `vn_countdown_command`.
-pub const COUNTDOWN_OP_SNAPSHOT: u32 = 0;
+pub const COUNTDOWN_OP_TICK: u32 = 0;
 /// Start countdown.
 pub const COUNTDOWN_OP_START: u32 = 1;
 /// Pause countdown.
@@ -27,8 +27,8 @@ pub const COUNTDOWN_OP_RESET: u32 = 4;
 pub const COUNTDOWN_OP_ADJUST_DURATION: u32 = 5;
 /// Set custom duration in ticks (`param`).
 pub const COUNTDOWN_OP_SET_CUSTOM_TICKS: u32 = 6;
-/// Advance running timer to current wall tick (`param == 0` uses elapsed monotonic ticks).
-pub const COUNTDOWN_OP_TICK: u32 = 7;
+/// Read current countdown snapshot without advancing.
+pub const COUNTDOWN_OP_SNAPSHOT: u32 = 7;
 
 struct CountdownInner {
     epoch: Instant,
@@ -181,7 +181,11 @@ impl CountdownHost {
 
     /// Executes one state-machine operation and returns the resulting [`CountdownTickPod`].
     pub fn command(&self, op: u32, param: i64) -> CountdownTickPod {
-        self.inner.command(op, param)
+        let pod = self.inner.command(op, param);
+        if matches!(op, COUNTDOWN_OP_START | COUNTDOWN_OP_RESUME) {
+            self.try_schedule_restart();
+        }
+        pod
     }
 
     /// Enables or disables the 30s calendar day-rollover tick flag.
@@ -191,6 +195,7 @@ impl CountdownHost {
             .store(enabled, Ordering::Release);
         if enabled {
             self.inner.tick_local_calendar();
+            self.try_schedule_restart();
         }
     }
 
