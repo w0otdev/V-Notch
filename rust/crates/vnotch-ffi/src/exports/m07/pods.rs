@@ -1,0 +1,446 @@
+//! Naturally aligned C ABI 2.2 POD structs, legacy packed PODs, and pointer/overlap guards for M07.
+
+#![allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Pointer validation helpers enforce non-null, alignment, capacity, and disjointness before raw reads/writes"
+)]
+
+use std::mem::size_of;
+use std::slice;
+
+use crate::abi::VnStatus;
+pub use crate::exports::m04::{
+    ensure_out_ptr, ensure_out_u8, read_mut, read_req, read_u16_strict, read_unaligned_req,
+    read_utf8, to_status, write_out, write_out_bool, write_u16_out, write_unaligned_out,
+};
+
+// ---------------------------------------------------------------------------
+// Slice, string & disjointness validation helpers
+// ---------------------------------------------------------------------------
+
+/// Checks overflow-safe byte disjointness between two caller regions.
+///
+/// Zero-byte regions never alias. Overflowing `addr + bytes` returns [`VnStatus::InvalidArg`].
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] on address overflow or overlapping non-empty byte ranges.
+pub fn ensure_disjoint_slices(
+    a_addr: usize,
+    a_bytes: usize,
+    b_addr: usize,
+    b_bytes: usize,
+) -> Result<(), VnStatus> {
+    if a_bytes == 0 || b_bytes == 0 {
+        return Ok(());
+    }
+    let a_end = a_addr.checked_add(a_bytes).ok_or(VnStatus::InvalidArg)?;
+    let b_end = b_addr.checked_add(b_bytes).ok_or(VnStatus::InvalidArg)?;
+    if a_end <= b_addr || b_end <= a_addr {
+        Ok(())
+    } else {
+        Err(VnStatus::InvalidArg)
+    }
+}
+
+/// Verifies all `(addr, byte_len)` pairs in `regions` are pairwise disjoint and overflow-free.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if any two non-empty regions overlap or overflow `usize`.
+pub fn ensure_all_disjoint(regions: &[(usize, usize)]) -> Result<(), VnStatus> {
+    for (i, &(a_addr, a_bytes)) in regions.iter().enumerate() {
+        for &(b_addr, b_bytes) in &regions[i + 1..] {
+            ensure_disjoint_slices(a_addr, a_bytes, b_addr, b_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates and borrows an immutable aligned slice of `count` elements (always rejects null/misaligned/negative).
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] on null, unaligned pointer, negative count, or byte-size overflow.
+pub fn read_slice_strict<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T], VnStatus> {
+    if ptr.is_null() || !ptr.is_aligned() || count < 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    let len = usize::try_from(count).map_err(|_| VnStatus::InvalidArg)?;
+    let bytes = len
+        .checked_mul(size_of::<T>())
+        .ok_or(VnStatus::InvalidArg)?;
+    if bytes > isize::MAX as usize {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Verified non-null, aligned for `T`, and `bytes <= isize::MAX`.
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// Validates and borrows a mutable aligned slice of `count` elements (always rejects null/misaligned/negative).
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] on null, unaligned pointer, negative count, or byte-size overflow.
+pub fn write_slice_mut_strict<'a, T>(ptr: *mut T, count: i32) -> Result<&'a mut [T], VnStatus> {
+    if ptr.is_null() || !ptr.is_aligned() || count < 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    let len = usize::try_from(count).map_err(|_| VnStatus::InvalidArg)?;
+    let bytes = len
+        .checked_mul(size_of::<T>())
+        .ok_or(VnStatus::InvalidArg)?;
+    if bytes > isize::MAX as usize {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Verified non-null, aligned for `T`, and `bytes <= isize::MAX`.
+    Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
+}
+
+/// Validates an optional UTF-8 byte pointer (`null` + `len == 0` -> `Ok(None)`; `null` + `len > 0` -> `Err`).
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] on null with nonzero length or invalid UTF-8.
+pub fn read_opt_utf8<'a>(ptr: *const u8, len: u32) -> Result<Option<&'a str>, VnStatus> {
+    if ptr.is_null() {
+        return if len == 0 {
+            Ok(None)
+        } else {
+            Err(VnStatus::InvalidArg)
+        };
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    let s = read_utf8(ptr, len)?;
+    Ok((!s.is_empty()).then_some(s))
+}
+
+/// Validates an optional UTF-16 slice (`null` + `len == 0` -> `Ok(None)`; `null` + `len != 0` -> `Err`).
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] on negative length, misalignment, or null with nonzero length.
+pub fn read_opt_u16<'a>(ptr: *const u16, len: i32) -> Result<Option<&'a [u16]>, VnStatus> {
+    if len < 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    if ptr.is_null() {
+        return if len == 0 {
+            Ok(None)
+        } else {
+            Err(VnStatus::InvalidArg)
+        };
+    }
+    let units = read_u16_strict(ptr, len)?;
+    Ok((!units.is_empty()).then_some(units))
+}
+
+// ---------------------------------------------------------------------------
+// ABI 2.2 Naturally Aligned PODs (docs/migration/adr/m07-audio-dsp.md §5.1)
+// ---------------------------------------------------------------------------
+
+/// Pollable 5-band visualizer levels snapshot (40 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnAudioLevelsPod {
+    /// Target normalized bar levels `0.0..=1.0`.
+    pub levels: [f32; 5],
+    /// Beat transient accent `0.0..=1.0`.
+    pub beat_accent: f32,
+    /// Monotonic tick timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    /// `1` while capture loop is running, `0` once stopped.
+    pub is_active: u8,
+    /// `1` if fresh audio frame has been produced, `0` otherwise.
+    pub has_fresh_audio: u8,
+    /// Explicit zero padding for 8-byte natural alignment.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 6],
+}
+const _: () = assert!(size_of::<VnAudioLevelsPod>() == 40);
+
+/// Aligned ABI 2.2 loopback capture format descriptor (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnLoopbackFormatPod {
+    /// Sample rate in Hz.
+    pub sample_rate: i32,
+    /// Channel count.
+    pub channels: i32,
+    /// Bits per sample.
+    pub bits_per_sample: i32,
+    /// `1` for IEEE float samples, `0` for PCM.
+    pub is_float: u8,
+    /// Explicit tail padding.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 3],
+}
+const _: () = assert!(size_of::<VnLoopbackFormatPod>() == 16);
+
+/// Input request for `vn_loopback_create` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnLoopbackCreateReq {
+    /// UTF-8 device ID pointer (`null` or `device_id_len == 0` selects default render endpoint).
+    pub device_id_utf8: *const u8,
+    /// Byte length of `device_id_utf8`.
+    pub device_id_len: u32,
+    /// Explicit padding.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: u32,
+}
+const _: () = assert!(size_of::<VnLoopbackCreateReq>() == 16);
+
+/// Response from `vn_loopback_create` (20 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnLoopbackCreateResp {
+    /// Negotiated loopback stream format.
+    pub format: VnLoopbackFormatPod,
+    /// COM `HRESULT` (`0` = `S_OK`).
+    pub hresult: i32,
+}
+const _: () = assert!(size_of::<VnLoopbackCreateResp>() == 20);
+
+/// Input request for `vn_sfx_interaction_play` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSfxInteractionPlayReq {
+    /// Interaction cue index `0..=9`.
+    pub cue: i32,
+    /// Scalar volume `0.0..=1.0`.
+    pub volume: f32,
+    /// Monotonic timestamp in milliseconds.
+    pub now_ms: i64,
+    /// Caller RNG draw used to pick non-repeating sound variants.
+    pub random: u32,
+    /// Explicit tail padding.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: u32,
+}
+const _: () = assert!(size_of::<VnSfxInteractionPlayReq>() == 24);
+
+/// COM `HRESULT` triplet for console/multimedia/communications endpoint role switches (12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnEndpointRolesHr {
+    /// `ERole::eConsole` result.
+    pub console_hr: i32,
+    /// `ERole::eMultimedia` result.
+    pub multimedia_hr: i32,
+    /// `ERole::eCommunications` result.
+    pub communications_hr: i32,
+}
+const _: () = assert!(size_of::<VnEndpointRolesHr>() == 12);
+
+/// Input command POD for `vn_audio_mixer_command` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnAudioMixerCommandPod {
+    /// Operation (`0..=6`).
+    pub op: u32,
+    /// Target process ID for session operations (`0` = system sounds).
+    pub process_id: u32,
+    /// Scalar volume input (`0.0..=1.0`).
+    pub scalar: f32,
+    /// Mute flag (`op == 6`).
+    pub muted: u8,
+    /// Explicit tail padding.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 3],
+}
+const _: () = assert!(size_of::<VnAudioMixerCommandPod>() == 16);
+
+/// Result POD returned by `vn_audio_mixer_command` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnAudioMixerCommandResultPod {
+    /// Scalar volume output (`op == 3`).
+    pub scalar: f32,
+    /// COM `HRESULT` (`0` = `S_OK`).
+    pub hresult: i32,
+    /// Segoe Fluent icon codepoint (`op == 6`).
+    pub glyph_codepoint: u32,
+    /// New mute flag (`op == 1`).
+    pub muted: u8,
+    /// Explicit tail padding.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 3],
+}
+const _: () = assert!(size_of::<VnAudioMixerCommandResultPod>() == 16);
+
+/// Input command POD for `vn_noise_handle_command` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnNoiseCommandPod {
+    /// Operation (`0..=7`).
+    pub op: u32,
+    /// Noise kind `0..=7`.
+    pub kind: i32,
+    /// Scalar volume (`op == 3`).
+    pub value_f32: f32,
+    /// Boolean flag (`op == 4` or `op == 5`).
+    pub flag: u8,
+    /// Explicit tail padding.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 3],
+}
+const _: () = assert!(size_of::<VnNoiseCommandPod>() == 16);
+
+/// Snapshot POD returned by `vn_noise_handle_command` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnNoiseStatePod {
+    /// Currently playing noise kind (`-1` if stopped).
+    pub playing_kind: i32,
+    /// Last failed noise kind (`-1` if none).
+    pub failed_kind: i32,
+    /// Persisted volume `0.0..=1.0`.
+    pub volume: f32,
+    /// Mute flag (`0`/`1`).
+    pub muted: u8,
+    /// Timer sync preference (`0`/`1`).
+    pub sync_with_timer: u8,
+    /// Explicit tail padding.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 2],
+}
+const _: () = assert!(size_of::<VnNoiseStatePod>() == 16);
+
+// ---------------------------------------------------------------------------
+// Frozen Legacy ABI 2.1 Packed Structs (legacy-shims only)
+// ---------------------------------------------------------------------------
+
+/// Complex FFT bin matching C# `SpectrumComplex` (8 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSpectrumComplex {
+    /// Real component.
+    pub x: f32,
+    /// Imaginary component.
+    pub y: f32,
+}
+const _: () = assert!(size_of::<VnSpectrumComplex>() == 8);
+
+/// Frozen ABI 2.1 packed loopback format (`13` bytes).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnLoopbackFormat {
+    /// Sample rate in Hz.
+    pub sample_rate: i32,
+    /// Channel count.
+    pub channels: i32,
+    /// Bits per sample.
+    pub bits_per_sample: i32,
+    /// `1` if IEEE float, `0` if PCM.
+    pub is_float: u8,
+}
+const _: () = assert!(size_of::<VnLoopbackFormat>() == 13);
+
+/// Frozen ABI 2.1 packed audio endpoint state (`17` bytes).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnAudioDeviceState {
+    /// Start offset of device ID in UTF-16 text arena.
+    pub id_offset: i32,
+    /// UTF-16 code unit count of device ID.
+    pub id_length: i32,
+    /// Start offset of friendly name in UTF-16 text arena.
+    pub name_offset: i32,
+    /// UTF-16 code unit count of friendly name.
+    pub name_length: i32,
+    /// `1` if default multimedia endpoint, `0` otherwise.
+    pub is_default: u8,
+}
+const _: () = assert!(size_of::<VnAudioDeviceState>() == 17);
+
+/// Frozen ABI 2.1 packed audio session state (`34` bytes).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnAudioSessionState {
+    /// Owning Windows PID (`0` = system sounds).
+    pub process_id: u32,
+    /// Scalar volume `0.0..=1.0`.
+    pub volume: f32,
+    /// Mute flag (`0`/`1`).
+    pub muted: u8,
+    /// System sounds flag (`0`/`1`).
+    pub system_sounds: u8,
+    /// Display name UTF-16 start offset.
+    pub name_offset: i32,
+    /// Display name UTF-16 length.
+    pub name_length: i32,
+    /// Exe path UTF-16 start offset.
+    pub path_offset: i32,
+    /// Exe path UTF-16 length.
+    pub path_length: i32,
+    /// Session identifier UTF-16 start offset.
+    pub raw_offset: i32,
+    /// Session identifier UTF-16 length.
+    pub raw_length: i32,
+}
+const _: () = assert!(size_of::<VnAudioSessionState>() == 34);
+
+/// Frozen ABI 2.1 packed visualizer DSP AGC/beat state (`108` bytes).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnVisualizerDspState {
+    /// Tracked AGC envelope peak.
+    pub agc_peak: f64,
+    /// Previous frame kick band energy.
+    pub prev_kick_energy: f64,
+    /// Previous frame snare band energy.
+    pub prev_snare_energy: f64,
+    /// Current kick transient accent.
+    pub kick_accent: f64,
+    /// Current snare transient accent.
+    pub snare_accent: f64,
+    /// Previous RMS value used for beat flux.
+    pub prev_rms_for_beat: f64,
+    /// Current beat accent output.
+    pub beat_accent: f64,
+    /// Per-role running peak envelope `[5]`.
+    pub role_peaks: [f64; 5],
+    /// Accumulated sum-of-squares for current display window.
+    pub rms_sum_squares: f64,
+    /// Number of frames accumulated in `rms_sum_squares`.
+    pub rms_sample_count: i32,
+}
+const _: () = assert!(size_of::<VnVisualizerDspState>() == 108);
+
+/// Frozen ABI 2.1 packed interaction sound cooldown state (`133` bytes).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnInteractionGateState {
+    /// Timestamp (ms) of last played cue.
+    pub last_played: i64,
+    /// Nonzero if any cue has played previously.
+    pub has_last: u8,
+    /// Per-cue last play timestamps.
+    pub last_cue_played: [i64; 10],
+    /// Last selected variant index per cue.
+    pub last_variants: [i32; 10],
+    /// Consecutive rapid cue counter.
+    pub rapid_burst_count: i32,
+}
+const _: () = assert!(size_of::<VnInteractionGateState>() == 133);
