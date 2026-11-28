@@ -67,11 +67,20 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Accessibility",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 tokio = { version = "1.50", features = ["rt-multi-thread", "sync", "time", "macros"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "http2", "charset", "system-proxy"] }
@@ -86,7 +95,10 @@ unicode-normalization = "0.1"
 crossbeam-channel = "0.5"
 parking_lot = "0.13"
 quick-xml = "0.41"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+hmac = "0.13"
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+sha1 = "0.11"
 sha2 = "0.11"
 zeroize = { version = "1.9", features = ["derive"] }
 criterion = "0.7"

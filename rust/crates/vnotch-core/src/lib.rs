@@ -9,6 +9,8 @@ pub mod error;
 pub mod foundation;
 pub mod i18n;
 pub mod log;
+pub mod lyrics;
+pub mod media;
 pub mod perf;
 pub mod platform;
 pub mod seam;
