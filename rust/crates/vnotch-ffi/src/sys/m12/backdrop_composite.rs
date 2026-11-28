@@ -386,10 +386,10 @@ pub fn composite_frame(
     let minimum = allocate_min_publication(&mut shared, publication.as_deref_mut());
     if let Some(slot_idx) = newest_covering_slot(&shared.slots, mon, area, minimum) {
         return Some(serve_cached_slot(
-            &mut shared,
+            (eng, &mut shared),
             slot_idx,
-            (area, tight, dest, publication),
-            now_ms,
+            (mon, area, tight, minimum, wait_ms, now_ms),
+            (dest, publication),
         ));
     }
     Some(wait_and_read_slot(
@@ -478,32 +478,65 @@ pub fn shutdown() {
     }
 }
 
-fn serve_cached_slot(
+fn queue_stale_slot(
     shared: &mut SharedState,
     slot_idx: usize,
-    args: (RECT, RECT, &mut [u32], Option<&mut u64>),
+    tight: RECT,
     now_ms: i64,
-) -> bool {
-    let (area, tight, dest, publication) = args;
+) -> (bool, bool, u64) {
     let wake = shared.wake;
-    let slot = &mut shared.slots[slot_idx];
-    slot.last_access_ms = now_ms;
-    merge_next_wanted(slot, tight);
-    let stale = now_ms.saturating_sub(slot.updated_ms) >= slot.ttl_ms;
-    copy_slot_crop(slot, area, dest);
-    if let Some(pub_ref) = publication {
-        *pub_ref = slot.publication;
-    }
-    if stale && !slot.has(StripSlot::QUEUED) {
-        slot.set(StripSlot::QUEUED, true);
+    let (stale, live, need_queue) = {
+        let slot = &mut shared.slots[slot_idx];
+        slot.last_access_ms = now_ms;
+        merge_next_wanted(slot, tight);
+        let stale = now_ms.saturating_sub(slot.updated_ms) >= slot.ttl_ms;
+        (
+            stale,
+            slot.has(StripSlot::LIVE),
+            stale && !slot.has(StripSlot::QUEUED),
+        )
+    };
+    if need_queue {
         shared.global_seq += 1;
-        slot.request_gen = shared.global_seq;
+        let seq = shared.global_seq;
+        let slot = &mut shared.slots[slot_idx];
+        slot.set(StripSlot::QUEUED, true);
+        slot.request_gen = seq;
         if wake != 0 {
             // SAFETY: `wake` is our live Win32 event handle.
             unsafe {
                 let _ = SetEvent(wake as HANDLE);
             }
         }
+    }
+    let slot = &shared.slots[slot_idx];
+    (stale, live && slot.has(StripSlot::QUEUED), slot.request_gen)
+}
+
+fn serve_cached_slot(
+    (eng, shared): (
+        &CompositorEngine,
+        &mut parking_lot::MutexGuard<'_, SharedState>,
+    ),
+    slot_idx: usize,
+    params: (isize, RECT, RECT, u64, i32, i64),
+    (dest, publication): (&mut [u32], Option<&mut u64>),
+) -> bool {
+    let (mon, area, tight, minimum, wait_ms, now_ms) = params;
+    let live = shared.slots[slot_idx].has(StripSlot::LIVE);
+    let (stale, live_queued, req_gen) = queue_stale_slot(shared, slot_idx, tight, now_ms);
+    if wait_ms > 0 && (stale || live_queued) {
+        let cap_ms = if live { wait_ms.min(8) } else { wait_ms.min(2) };
+        let _ = eng.done.wait_while_for(
+            shared,
+            |s| !s.stopping && s.slots[slot_idx].completed_gen < req_gen,
+            Duration::from_millis(u64::try_from(cap_ms).unwrap_or(0)),
+        );
+    }
+    let pick = newest_covering_slot(&shared.slots, mon, area, minimum).unwrap_or(slot_idx);
+    copy_slot_crop(&shared.slots[pick], area, dest);
+    if let Some(pub_ref) = publication {
+        *pub_ref = shared.slots[pick].publication;
     }
     true
 }
@@ -799,7 +832,9 @@ fn compose_with_screen(
         if state.layers.is_empty() || !retry_mismatched_layer(scratch, screen, area, &state) {
             *out_metrics = metrics;
             out.resize(usize::try_from(width * height).unwrap_or(0), 0);
-            out.copy_from_slice(scratch.target.as_slice());
+            for (d, s) in out.iter_mut().zip(scratch.target.as_slice()) {
+                *d = *s | 0xFF00_0000;
+            }
             return true;
         }
     }
@@ -867,7 +902,9 @@ fn draw_wallpaper_base(scratch: &mut Scratch, screen: HDC, area: RECT) -> bool {
     for row in 0..height {
         let s0 = (oy + row) * src_w + ox;
         let d0 = row * width;
-        dst[d0..d0 + width].copy_from_slice(&src[s0..s0 + width]);
+        for (d, s) in dst[d0..d0 + width].iter_mut().zip(&src[s0..s0 + width]) {
+            *d = *s | 0xFF00_0000;
+        }
     }
     true
 }
@@ -945,7 +982,7 @@ fn composite_window_layer(
             (metrics, out_all_opaque),
         );
     }
-    let previously_live = track_live_capture(&mut scratch.live_windows, layer.hwnd, false);
+    let previously_live = is_live_capture(&scratch.live_windows, layer.hwnd);
     if previously_live || scratch.window_capture.has_window(layer.hwnd) {
         return false;
     }
@@ -1059,7 +1096,9 @@ fn blit_or_blend_region(
         for row in 0..hh {
             let s0 = row * src_stride;
             let d0 = (dy + row) * dst_stride + dx;
-            dst[d0..d0 + hw].copy_from_slice(&src[s0..s0 + hw]);
+            for (d, s) in dst[d0..d0 + hw].iter_mut().zip(&src[s0..s0 + hw]) {
+                *d = *s | 0xFF00_0000;
+            }
         }
         return;
     }
@@ -1643,30 +1682,57 @@ fn prune_compose_caches(scratch: &mut Scratch) {
         .retain(|e| now.saturating_sub(e.used_ms) <= 2000 && is_valid_win(e.hwnd));
 }
 
-fn track_live_capture(live: &mut Vec<LiveWindow>, hwnd: isize, captured: bool) -> bool {
-    let now = now_u64();
-    let (pid, thread) = window_pid_thread(hwnd);
-    live.retain(|e| now.saturating_sub(e.used_ms) <= 1000 && e.hwnd != hwnd);
-    if captured {
-        if pid != 0 && thread != 0 {
-            live.push(LiveWindow {
-                hwnd,
-                pid,
-                thread,
-                used_ms: now,
-            });
-        }
-        false
-    } else {
-        live.iter()
-            .any(|e| e.hwnd == hwnd && e.pid == pid && e.thread == thread)
+fn update_live_capture(
+    live: &mut Vec<LiveWindow>,
+    hwnd: isize,
+    owner: (u32, u32),
+    (captured, now): (bool, u64),
+) -> bool {
+    let (pid, thread) = owner;
+    live.retain(|e| now.saturating_sub(e.used_ms) <= 2000);
+    let previously_live = pid != 0
+        && thread != 0
+        && live
+            .iter()
+            .any(|e| e.hwnd == hwnd && e.pid == pid && e.thread == thread);
+    live.retain(|e| e.hwnd != hwnd);
+    if captured && pid != 0 && thread != 0 {
+        live.push(LiveWindow {
+            hwnd,
+            pid,
+            thread,
+            used_ms: now,
+        });
     }
+    previously_live
 }
 
-fn may_omit_failed_layer(scratch: &Scratch, hwnd: isize) -> bool {
+fn track_live_capture(live: &mut Vec<LiveWindow>, hwnd: isize, captured: bool) -> bool {
+    update_live_capture(live, hwnd, window_pid_thread(hwnd), (captured, now_u64()))
+}
+
+fn is_live_capture(live: &[LiveWindow], hwnd: isize) -> bool {
+    let (pid, thread) = window_pid_thread(hwnd);
+    if pid == 0 || thread == 0 {
+        return false;
+    }
+    let now = now_u64();
+    live.iter().any(|e| {
+        e.hwnd == hwnd
+            && e.pid == pid
+            && e.thread == thread
+            && now.saturating_sub(e.used_ms) <= 2000
+    })
+}
+
+fn may_omit_failed_layer(scratch: &mut Scratch, hwnd: isize) -> bool {
     let (_, thread) = window_pid_thread(hwnd);
     if thread == 0 {
         return true;
+    }
+    let was_live = track_live_capture(&mut scratch.live_windows, hwnd, false);
+    if was_live {
+        return false;
     }
     // SAFETY: reads extended style of valid `hwnd`.
     let ex = unsafe { GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE) };
@@ -1791,4 +1857,19 @@ fn is_valid_win(hwnd: isize) -> bool {
 fn now_u64() -> u64 {
     // SAFETY: `GetTickCount64` is always safe.
     unsafe { GetTickCount64() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_capture_tracking_checks_previously_live_before_mutating_with_2s_ttl() {
+        let mut live = Vec::new();
+        assert!(!update_live_capture(&mut live, 101, (7, 8), (true, 1_000)));
+        assert!(update_live_capture(&mut live, 101, (7, 8), (false, 2_900)));
+        assert!(!update_live_capture(&mut live, 101, (7, 8), (false, 3_000)));
+        assert!(!update_live_capture(&mut live, 202, (7, 8), (true, 1_000)));
+        assert!(!update_live_capture(&mut live, 202, (7, 8), (false, 3_001)));
+    }
 }

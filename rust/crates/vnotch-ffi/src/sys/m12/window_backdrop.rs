@@ -169,14 +169,30 @@ struct WindowEntry {
     first_resized_at: u64,
     first_resized_sample: i64,
     recreate_cooldown_until: u64,
+    confirm_initial_color_at: u64,
+    initial_color: u32,
+    initial_color_confirmed: bool,
 }
 
 impl WindowEntry {
+    fn clear_cpu_cache(&mut self) {
+        self.copied_frame = false;
+        self.copied_rect = RECT::default();
+        self.pixels.clear();
+        self.confirm_initial_color_at = 0;
+        self.initial_color_confirmed = false;
+    }
+
     fn resize_pool(&mut self, device: &IDirect3DDevice, next: SizeInt32) {
+        let now = now_ms();
+        if now < self.recreate_cooldown_until {
+            return;
+        }
         self.size = next;
         self.awaiting_repaint = true;
         self.first_resized_at = 0;
-        self.recreate_cooldown_until = now_ms() + 100;
+        self.recreate_cooldown_until = now + 100;
+        self.clear_cpu_cache();
         if next.Width > 0 && next.Height > 0 {
             let _ = self.pool.Recreate(
                 device,
@@ -441,7 +457,7 @@ impl WindowCaptureCache {
         let entry = &mut self.entries[idx];
         let fresh = match drain_newest_frame(&entry.pool) {
             Some(frame) => {
-                read_cpu_frame_into_entry(entry, (&device, &context, &cap_dev), &frame, visible)?
+                read_cpu_frame_into_entry(entry, (&device, &context, &cap_dev), &frame, rects)?
             }
             None => false,
         };
@@ -540,20 +556,21 @@ fn build_entry_texture_region(
     let (hit, visible, window) = rects;
     entry.gpu_view.as_ref()?;
     let bounds = match_capture_bounds(entry.size, visible, window)?;
-    let crop = RECT {
-        left: hit.left - bounds.left,
-        top: hit.top - bounds.top,
-        right: hit.right - bounds.left,
-        bottom: hit.bottom - bounds.top,
-    };
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     if let Some(ref tex) = entry.gpu_texture {
         // SAFETY: `tex` is a valid `ID3D11Texture2D`.
         unsafe { tex.GetDesc(&raw mut desc) };
     }
-    if !crop_fits_texture(crop, desc.Width, desc.Height) {
-        return None;
-    }
+    let crop = clamp_crop_to_dims(
+        RECT {
+            left: hit.left - bounds.left,
+            top: hit.top - bounds.top,
+            right: hit.right - bounds.left,
+            bottom: hit.bottom - bounds.top,
+        },
+        desc.Width,
+        desc.Height,
+    )?;
     if (after_pixel_upload != 0 || entry.awaiting_repaint)
         && !check_repaint_and_timestamp(entry, after_pixel_upload)
     {
@@ -578,14 +595,17 @@ fn extract_copied_subrect(
         return None;
     }
     let bounds = match_capture_bounds(entry.size, visible, window)?;
-    let sub = RECT {
-        left: hit.left - bounds.left,
-        top: hit.top - bounds.top,
-        right: hit.right - bounds.left,
-        bottom: hit.bottom - bounds.top,
-    };
+    let sub = clamp_subrect_to_copied(
+        RECT {
+            left: hit.left - bounds.left,
+            top: hit.top - bounds.top,
+            right: hit.right - bounds.left,
+            bottom: hit.bottom - bounds.top,
+        },
+        entry.copied_rect,
+    )?;
     let cw = entry.copied_rect.right - entry.copied_rect.left;
-    if !rect_contains(entry.copied_rect, sub) || !entry.repaint_ready(entry.copied_at) {
+    if !entry.repaint_ready(entry.copied_at) {
         return None;
     }
     let sub_x = usize::try_from(sub.left - entry.copied_rect.left).unwrap_or(0);
@@ -650,9 +670,16 @@ fn create_window_entry(
         size,
     )?;
     attach_wake_handler(&pool, wake);
-    let session = pool.CreateCaptureSession(&item)?;
+    let Ok(session) = pool.CreateCaptureSession(&item) else {
+        let _ = pool.Close();
+        return Err(windows::core::Error::from(E_PENDING_HR));
+    };
     configure_capture_session(&session);
-    session.StartCapture()?;
+    if let Err(err) = session.StartCapture() {
+        let _ = session.Close();
+        let _ = pool.Close();
+        return Err(err);
+    }
     Ok(new_window_entry(hwnd, meta, (item, pool, session, size)))
 }
 
@@ -702,6 +729,9 @@ fn new_window_entry(
         first_resized_at: 0,
         first_resized_sample: 0,
         recreate_cooldown_until: 0,
+        confirm_initial_color_at: 0,
+        initial_color: 0,
+        initial_color_confirmed: false,
     }
 }
 
@@ -750,7 +780,7 @@ fn read_cpu_frame_into_entry(
     entry: &mut WindowEntry,
     d3d: (&ID3D11Device, &ID3D11DeviceContext, &IDirect3DDevice),
     frame: &Direct3D11CaptureFrame,
-    visible: RECT,
+    (hit, visible, window): (RECT, RECT, RECT),
 ) -> windows::core::Result<bool> {
     let (device, context, cap_dev) = d3d;
     let size = frame.ContentSize()?;
@@ -759,27 +789,58 @@ fn read_cpu_frame_into_entry(
         entry.resize_pool(cap_dev, size);
         return Ok(false);
     }
+    let Some(bounds) = match_capture_bounds(size, visible, window) else {
+        let _ = frame.Close();
+        return Ok(false);
+    };
     let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
     // SAFETY: queries underlying `ID3D11Texture2D` from WGC surface.
     let tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: fills `desc` from `tex`.
     unsafe { tex.GetDesc(&raw mut desc) };
-    let copy_w =
-        (visible.right - visible.left).clamp(1, i32::try_from(desc.Width).unwrap_or(i32::MAX));
-    let copy_h =
-        (visible.bottom - visible.top).clamp(1, i32::try_from(desc.Height).unwrap_or(i32::MAX));
+    let Some((copy_rect, sub)) = compute_padded_copy_rect(hit, bounds, desc.Width, desc.Height)
+    else {
+        let _ = frame.Close();
+        return Ok(false);
+    };
     let copied = copy_frame_to_entry(
         entry,
         (device, context),
         (&tex, desc.Format),
-        (copy_w, copy_h),
+        (copy_rect, sub),
     )?;
     if copied {
         entry.copied_at = frame.SystemRelativeTime().map_or(0, |t| t.Duration);
     }
     let _ = frame.Close();
     Ok(copied)
+}
+
+fn compute_padded_copy_rect(
+    hit: RECT,
+    bounds: RECT,
+    tex_w: u32,
+    tex_h: u32,
+) -> Option<(RECT, RECT)> {
+    const CACHE_PAD: i32 = 192;
+    let tw = i32::try_from(tex_w).ok()?;
+    let th = i32::try_from(tex_h).ok()?;
+    let raw_sub = RECT {
+        left: hit.left - bounds.left,
+        top: hit.top - bounds.top,
+        right: hit.right - bounds.left,
+        bottom: hit.bottom - bounds.top,
+    };
+    let sub = clamp_crop_to_dims(raw_sub, tex_w, tex_h)?;
+    let copy_rect = RECT {
+        left: (sub.left - CACHE_PAD).clamp(0, tw),
+        top: (sub.top - CACHE_PAD).clamp(0, th),
+        right: (sub.right + CACHE_PAD).clamp(0, tw),
+        bottom: (sub.bottom + CACHE_PAD).clamp(0, th),
+    };
+    (copy_rect.right > copy_rect.left && copy_rect.bottom > copy_rect.top)
+        .then_some((copy_rect, sub))
 }
 
 fn copy_frame_to_entry(
@@ -789,29 +850,31 @@ fn copy_frame_to_entry(
         &ID3D11Texture2D,
         windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     ),
-    (copy_w, copy_h): (i32, i32),
+    (copy_rect, sub): (RECT, RECT),
 ) -> windows::core::Result<bool> {
+    let cw = copy_rect.right - copy_rect.left;
+    let ch = copy_rect.bottom - copy_rect.top;
     let (tex_w, tex_h) = (
-        u32::try_from(copy_w).unwrap_or(1),
-        u32::try_from(copy_h).unwrap_or(1),
+        u32::try_from(cw).unwrap_or(1),
+        u32::try_from(ch).unwrap_or(1),
     );
     ensure_staging_texture(entry, device, (tex_w, tex_h), format)?;
     let Some(staging) = entry.staging.clone() else {
         return Ok(false);
     };
     let box_rect = D3D11_BOX {
-        left: 0,
-        top: 0,
+        left: u32::try_from(copy_rect.left).unwrap_or(0),
+        top: u32::try_from(copy_rect.top).unwrap_or(0),
         front: 0,
-        right: tex_w,
-        bottom: tex_h,
+        right: u32::try_from(copy_rect.right).unwrap_or(0),
+        bottom: u32::try_from(copy_rect.bottom).unwrap_or(0),
         back: 1,
     };
-    // SAFETY: copies bounded subrectangle `[0..tex_w, 0..tex_h]` into staging texture.
+    // SAFETY: copies bounded `[copy_rect]` subrectangle into staging texture `(0, 0)`.
     unsafe {
         context.CopySubresourceRegion(&staging, 0, 0, 0, 0, tex, 0, Some(&raw const box_rect));
     }
-    map_staging_into_entry(entry, context, &staging, (copy_w, copy_h))
+    map_staging_into_entry(entry, context, &staging, (copy_rect, sub))
 }
 
 fn ensure_staging_texture(
@@ -859,9 +922,10 @@ fn map_staging_into_entry(
     entry: &mut WindowEntry,
     context: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
-    dims: (i32, i32),
+    (copy_rect, sub): (RECT, RECT),
 ) -> windows::core::Result<bool> {
-    let (w, h) = dims;
+    let w = copy_rect.right - copy_rect.left;
+    let h = copy_rect.bottom - copy_rect.top;
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: maps staging texture for synchronous CPU read.
     unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped)) }?;
@@ -869,7 +933,6 @@ fn map_staging_into_entry(
     let h_u = usize::try_from(h).unwrap_or(0);
     entry.pixels.resize(w_u * h_u, 0);
     let pitch = usize::try_from(mapped.RowPitch).unwrap_or(0);
-    let mut visible = false;
     // SAFETY: `mapped.pData` stays valid with pitch `pitch` across `h_u` rows until `Unmap`.
     unsafe {
         let base = mapped.pData.cast::<u8>();
@@ -877,27 +940,97 @@ fn map_staging_into_entry(
             let row_bytes = core::slice::from_raw_parts(base.add(row * pitch), w_u * 4);
             let dst = &mut entry.pixels[row * w_u..(row + 1) * w_u];
             for (d, c) in dst.iter_mut().zip(row_bytes.as_chunks::<4>().0) {
-                let px = u32::from_le_bytes(*c);
-                visible |= (px & 0xFF00_0000) != 0;
-                *d = px;
+                *d = u32::from_le_bytes(*c);
             }
         }
         context.Unmap(staging, 0);
     }
-    entry.copied_rect = RECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
+    entry.copied_rect = copy_rect;
+    let crop_ok = observe_crop_and_visibility(entry, copy_rect, sub, now_ms());
+    entry.copied_frame = crop_ok;
+    Ok(crop_ok)
+}
+
+fn observe_crop_and_visibility(
+    entry: &mut WindowEntry,
+    copy_rect: RECT,
+    sub: RECT,
+    now: u64,
+) -> bool {
+    let mut state = (
+        entry.confirm_initial_color_at,
+        entry.initial_color,
+        entry.initial_color_confirmed,
+    );
+    let ok = observe_crop_pixels(&entry.pixels, (copy_rect, sub), &mut state, now);
+    (
+        entry.confirm_initial_color_at,
+        entry.initial_color,
+        entry.initial_color_confirmed,
+    ) = state;
+    ok
+}
+
+fn scan_crop_pixels(pixels: &[u32], copy_rect: RECT, sub: RECT) -> Option<(bool, bool, u32)> {
+    let cw = usize::try_from(copy_rect.right - copy_rect.left).unwrap_or(0);
+    let ox = usize::try_from(sub.left - copy_rect.left).unwrap_or(0);
+    let oy = usize::try_from(sub.top - copy_rect.top).unwrap_or(0);
+    let sw = usize::try_from(sub.right - sub.left).unwrap_or(0);
+    let sh = usize::try_from(sub.bottom - sub.top).unwrap_or(0);
+    let (mut has_visible, mut uniform, mut first) = (false, true, None::<u32>);
+    for r in 0..sh {
+        let start = (oy + r) * cw + ox;
+        for &px in &pixels[start..start + sw] {
+            has_visible |= (px & 0xFF00_0000) != 0;
+            match first {
+                None => first = Some(px),
+                Some(f) => uniform &= px == f,
+            }
+        }
+    }
+    first.map(|px| (has_visible, uniform, px))
+}
+
+fn observe_crop_pixels(
+    pixels: &[u32],
+    (copy_rect, sub): (RECT, RECT),
+    state: &mut (u64, u32, bool),
+    now: u64,
+) -> bool {
+    let Some((has_visible, uniform, first_px)) = scan_crop_pixels(pixels, copy_rect, sub) else {
+        return false;
     };
-    entry.copied_frame = true;
-    Ok(visible)
+    if !has_visible {
+        return false;
+    }
+    if !state.2 {
+        if !uniform {
+            state.2 = true;
+            return true;
+        }
+        if state.0 == 0 || first_px != state.1 {
+            *state = (now.max(1), first_px, false);
+            return false;
+        }
+        if now.saturating_sub(state.0) < 150 {
+            return false;
+        }
+        state.2 = true;
+    }
+    true
+}
+
+const fn near_dim(a: i32, b: i32) -> bool {
+    a.abs_diff(b) <= 2
 }
 
 fn match_capture_bounds(size: SizeInt32, visible: RECT, window: RECT) -> Option<RECT> {
-    if size.Width == visible.right - visible.left && size.Height == visible.bottom - visible.top {
+    if near_dim(size.Width, visible.right - visible.left)
+        && near_dim(size.Height, visible.bottom - visible.top)
+    {
         Some(visible)
-    } else if size.Width == window.right - window.left && size.Height == window.bottom - window.top
+    } else if near_dim(size.Width, window.right - window.left)
+        && near_dim(size.Height, window.bottom - window.top)
     {
         Some(window)
     } else {
@@ -905,18 +1038,36 @@ fn match_capture_bounds(size: SizeInt32, visible: RECT, window: RECT) -> Option<
     }
 }
 
-fn crop_fits_texture(crop: RECT, tex_w: u32, tex_h: u32) -> bool {
-    crop.left >= 0
-        && crop.top >= 0
-        && u32::try_from(crop.right).is_ok_and(|r| r <= tex_w)
-        && u32::try_from(crop.bottom).is_ok_and(|b| b <= tex_h)
+fn clamp_crop_to_dims(crop: RECT, tex_w: u32, tex_h: u32) -> Option<RECT> {
+    let tw = i32::try_from(tex_w).ok()?;
+    let th = i32::try_from(tex_h).ok()?;
+    if crop.left < 0 || crop.top < 0 || crop.right - tw > 2 || crop.bottom - th > 2 {
+        return None;
+    }
+    let clamped = RECT {
+        left: crop.left,
+        top: crop.top,
+        right: crop.right.min(tw),
+        bottom: crop.bottom.min(th),
+    };
+    (clamped.right > clamped.left && clamped.bottom > clamped.top).then_some(clamped)
 }
 
-fn rect_contains(outer: RECT, inner: RECT) -> bool {
-    inner.left >= outer.left
-        && inner.top >= outer.top
-        && inner.right <= outer.right
-        && inner.bottom <= outer.bottom
+fn clamp_subrect_to_copied(sub: RECT, outer: RECT) -> Option<RECT> {
+    if sub.left < outer.left
+        || sub.top < outer.top
+        || sub.right - outer.right > 2
+        || sub.bottom - outer.bottom > 2
+    {
+        return None;
+    }
+    let clamped = RECT {
+        left: sub.left,
+        top: sub.top,
+        right: sub.right.min(outer.right),
+        bottom: sub.bottom.min(outer.bottom),
+    };
+    (clamped.right > clamped.left && clamped.bottom > clamped.top).then_some(clamped)
 }
 
 fn check_repaint_and_timestamp(entry: &mut WindowEntry, after_pixel_upload: i64) -> bool {
@@ -981,5 +1132,64 @@ fn now_ms() -> u64 {
     } else {
         // SAFETY: `GetTickCount64` has no preconditions.
         unsafe { GetTickCount64() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn match_capture_bounds_allows_2px_dwm_tolerance_and_clamps() {
+        let vis = rect(100, 50, 300, 200);
+        let win = rect(90, 40, 310, 210);
+        let sz = |width, height| SizeInt32 {
+            Width: width,
+            Height: height,
+        };
+        assert_eq!(match_capture_bounds(sz(198, 149), vis, win), Some(vis));
+        assert!(match_capture_bounds(sz(197, 150), vis, win).is_none());
+        let crop = rect(110, 60, 299, 199);
+        let (copy_rect, sub) = compute_padded_copy_rect(crop, vis, 198, 149).unwrap();
+        assert_eq!(
+            (copy_rect.left, copy_rect.right, sub.right, sub.bottom),
+            (0, 198, 198, 149)
+        );
+    }
+
+    #[test]
+    fn observe_crop_holds_initial_uniform_frame_until_confirmed() {
+        let copy_rect = rect(0, 0, 4, 4);
+        let sub = rect(0, 0, 4, 4);
+        let uniform = vec![0xFF10_2030u32; 16];
+        let mut st = (0u64, 0u32, false);
+        assert!(!observe_crop_pixels(
+            &uniform,
+            (copy_rect, sub),
+            &mut st,
+            1_000
+        ));
+        assert!(!observe_crop_pixels(
+            &uniform,
+            (copy_rect, sub),
+            &mut st,
+            1_100
+        ));
+        assert!(observe_crop_pixels(
+            &uniform,
+            (copy_rect, sub),
+            &mut st,
+            1_200
+        ));
+        assert!(st.2);
     }
 }

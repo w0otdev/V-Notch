@@ -1161,6 +1161,8 @@ impl GpuGlass {
 
     /// Renders opaque top-level windows directly on the GPU using `WindowBackdropGpu`.
     pub fn render_windows(&mut self, frame: &GpuFrame) -> i32 {
+        let cmds = Arc::clone(&self.shared_device);
+        let _guard = cmds.commands.lock();
         if self.state.has(FrameRenderState::PENDING) {
             return S_FALSE.0;
         }
@@ -1168,10 +1170,13 @@ impl GpuGlass {
             self.reset_capture();
             self.upload.set(UploadTracking::ACTIVE, true);
         }
-        let Some(composed) = self.capture_windows_into_target(frame) else {
-            return E_PENDING_HR.0;
-        };
-        self.finish_uploaded_frame(frame, composed, true)
+        match self.capture_windows_into_target(frame) {
+            WindowCaptureOutcome::Ready(target, changed) => {
+                self.finish_uploaded_frame_locked(frame, (target, changed), true)
+            }
+            WindowCaptureOutcome::UnchangedPending => S_FALSE.0,
+            WindowCaptureOutcome::Pending => E_PENDING_HR.0,
+        }
     }
 
     /// Uploads caller BGRA pixels (`stride` bytes/row) and runs Dual-Kawase + refraction.
@@ -1334,14 +1339,12 @@ impl GpuGlass {
         self.output_desc.Rotation = DXGI_MODE_ROTATION_IDENTITY;
     }
 
-    fn finish_uploaded_frame(
+    fn finish_uploaded_frame_locked(
         &mut self,
         frame: &GpuFrame,
         (composed, changed): (Target, bool),
         count_cap: bool,
     ) -> i32 {
-        let cmds = Arc::clone(&self.shared_device);
-        let _guard = cmds.commands.lock();
         let tex_changed = self.cap.desktop_texture.as_ref().map(Interface::as_raw)
             != composed.texture.as_ref().map(Interface::as_raw);
         if tex_changed || changed {
@@ -2505,13 +2508,11 @@ impl GpuGlass {
         Ok(())
     }
 
-    fn capture_windows_into_target(&mut self, frame: &GpuFrame) -> Option<(Target, bool)> {
+    fn capture_windows_into_target(&mut self, frame: &GpuFrame) -> WindowCaptureOutcome {
         if self.window_backdrop.is_none() {
-            self.window_backdrop = WindowBackdropGpu::new(
-                Arc::clone(&self.shared_device),
-                self.window_frame_wake.0.0 as isize,
-            )
-            .ok();
+            let wake = self.window_frame_wake.0.0 as isize;
+            self.window_backdrop =
+                WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake).ok();
         }
         let area = RECT {
             left: frame.x,
@@ -2520,17 +2521,24 @@ impl GpuGlass {
             bottom: frame.y + frame.height,
         };
         let (eligible, snap) = enumerate_window_snapshot(area);
+        let Some(wb) = self.window_backdrop.as_mut() else {
+            return WindowCaptureOutcome::Pending;
+        };
         let now = now_ms();
-        let wb = self.window_backdrop.as_mut()?;
-        if now < wb.retry_at_ms {
-            return None;
+        let Some((ready, mut changed)) = (now >= wb.retry_at_ms)
+            .then(|| update_wb_validation(wb, eligible, (area, &snap), now))
+            .flatten()
+        else {
+            return WindowCaptureOutcome::Pending;
+        };
+        if ready
+            && self
+                .submit_window_composition(frame, area, (&snap, &mut changed))
+                .is_none()
+        {
+            return WindowCaptureOutcome::Pending;
         }
-        let (ready, mut changed) = update_wb_validation(wb, eligible, (area, &snap), now)?;
-        if ready {
-            self.submit_window_composition(frame, area, (&snap, &mut changed))?;
-        }
-        let wb_ref = self.window_backdrop.as_ref()?;
-        wb_ref.valid.then(|| (wb_ref.front.clone(), changed))
+        window_capture_outcome(self.window_backdrop.as_ref(), changed)
     }
 
     fn submit_window_composition(
@@ -2668,6 +2676,25 @@ impl GpuGlass {
             (dst.rtv, vp),
             (&self.shared_device.opaque_window, &mut data),
         );
+    }
+}
+
+enum WindowCaptureOutcome {
+    Ready(Target, bool),
+    UnchangedPending,
+    Pending,
+}
+
+fn window_capture_outcome(wb: Option<&WindowBackdropGpu>, changed: bool) -> WindowCaptureOutcome {
+    let Some(wb_ref) = wb else {
+        return WindowCaptureOutcome::Pending;
+    };
+    if wb_ref.valid {
+        WindowCaptureOutcome::Ready(wb_ref.front.clone(), changed)
+    } else if wb_ref.pending && wb_ref.pending_current {
+        WindowCaptureOutcome::UnchangedPending
+    } else {
+        WindowCaptureOutcome::Pending
     }
 }
 
@@ -2971,29 +2998,40 @@ const DXCORE_DLL_W: [u16; 11] = [
     0,
 ];
 
+fn dxcore_create_fn() -> Option<unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT>
+{
+    type CreateFn = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
+    static FN: OnceLock<Option<CreateFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        // SAFETY: dynamically loads `dxcore.dll` once per process from System32.
+        unsafe {
+            let h = LoadLibraryExW(
+                DXCORE_DLL_W.as_ptr(),
+                core::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            let sym = (!h.is_null())
+                .then(|| GetProcAddress(h, c"DXCoreCreateAdapterFactory".as_ptr().cast()))??;
+            Some(core::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                CreateFn,
+            >(sym))
+        }
+    })
+}
+
 fn try_create_dxcore_factory() -> Option<ComObj> {
     const IID_FACTORY: GUID = GUID::from_u128(0x78ee_5945_c36e_4b13_a669_005d_d11c_0f06);
-    type CreateFn = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-    };
-    // SAFETY: dynamically loads `dxcore.dll` from System32 so older Windows builds still load.
-    unsafe {
-        let h = LoadLibraryExW(
-            DXCORE_DLL_W.as_ptr(),
-            core::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_SYSTEM32,
-        );
-        let sym = (!h.is_null())
-            .then(|| GetProcAddress(h, c"DXCoreCreateAdapterFactory".as_ptr().cast()))??;
-        let func: CreateFn =
-            core::mem::transmute::<unsafe extern "system" fn() -> isize, CreateFn>(sym);
-        let (iid_factory, mut raw) = (IID_FACTORY, core::ptr::null_mut());
-        if func(&raw const iid_factory, &raw mut raw).is_err() || raw.is_null() {
-            return None;
-        }
-        Some(ComObj(raw.cast()))
+    let func = dxcore_create_fn()?;
+    let (iid_factory, mut raw) = (IID_FACTORY, core::ptr::null_mut());
+    // SAFETY: `func` was resolved from `DXCoreCreateAdapterFactory` with matching signature.
+    if unsafe { func(&raw const iid_factory, &raw mut raw) }.is_err() || raw.is_null() {
+        return None;
     }
+    Some(ComObj(raw.cast()))
 }
 
 fn dxcore_is_integrated(factory: &ComObj, luid: LUID) -> bool {

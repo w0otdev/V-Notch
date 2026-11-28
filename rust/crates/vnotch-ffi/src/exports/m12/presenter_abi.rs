@@ -8,8 +8,10 @@
 use core::ffi::c_void;
 use parking_lot::Mutex;
 use vnotch_core::glass::score_d3d9_adapter;
-use windows::Win32::Foundation::{HANDLE, WAIT_FAILED};
-use windows::Win32::System::Threading::WaitForMultipleObjects;
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_FAILED,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, WaitForMultipleObjects};
 
 use super::pods::{
     VnGlassPresenterCreateRequest, VnGlassPresenterOpenResult, VnGlassPresenterRecreateRequest,
@@ -19,6 +21,47 @@ use crate::abi::{VnStatus, ffi_guard};
 use crate::sys::m12::backdrop_composite;
 use crate::sys::m12::d3d9_presenter::{D3D9Presenter, PRESENTERS};
 use crate::sys::m12::gpu_glass::GpuFrame;
+
+fn valid_ptr<T>(ptr: *const T) -> bool {
+    !ptr.is_null() && ptr.is_aligned()
+}
+
+fn valid_mut_ptr<T>(ptr: *mut T) -> bool {
+    !ptr.is_null() && ptr.is_aligned()
+}
+
+struct OwnedWaitHandle(HANDLE);
+
+impl Drop for OwnedWaitHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() && !cfg!(miri) {
+            // SAFETY: owns duplicated kernel event handle created by `dup_wait_handle`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn dup_wait_handle(raw_wake: isize) -> Option<OwnedWaitHandle> {
+    if raw_wake == 0 || cfg!(miri) {
+        return None;
+    }
+    let mut dup = HANDLE::default();
+    // SAFETY: duplicates presenter event handle while caller still holds presenter lock.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            HANDLE(raw_wake as *mut c_void),
+            GetCurrentProcess(),
+            &raw mut dup,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    ok.is_ok().then_some(OwnedWaitHandle(dup))
+}
 
 fn copy_adapter_name(name: &str, dst: *mut u8, cap: u32) -> u32 {
     if dst.is_null() || cap == 0 {
@@ -78,7 +121,7 @@ pub extern "system" fn vn_glass_presenter_create(
     out_res: *mut VnGlassPresenterOpenResult,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_res.is_null() {
+        if !valid_ptr(req) || !valid_mut_ptr(out_res) {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: both pointers are non-null and naturally aligned.
@@ -107,7 +150,7 @@ pub extern "system" fn vn_glass_presenter_recreate(
     out_res: *mut VnGlassPresenterOpenResult,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_res.is_null() {
+        if !valid_ptr(req) || !valid_mut_ptr(out_res) {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `req` is non-null and aligned.
@@ -205,14 +248,14 @@ pub extern "system" fn vn_glass_presenter_get_d3d9_device(
     out_device9_ptr: *mut isize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_device9_ptr.is_null() {
+        if !valid_mut_ptr(out_device9_ptr) {
             return Err(VnStatus::InvalidArg);
         }
         let Some(lease) = PRESENTERS.acquire(handle) else {
             return Err(VnStatus::InvalidArg);
         };
         let ptr = lease.lock().device9_ptr();
-        // SAFETY: `out_device9_ptr` is non-null and writable.
+        // SAFETY: `out_device9_ptr` is non-null, aligned, and writable.
         unsafe {
             *out_device9_ptr = ptr;
         }
@@ -228,7 +271,7 @@ pub extern "system" fn vn_glass_gpu_render_v2(
     out_hresult: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if frame.is_null() || out_hresult.is_null() {
+        if !valid_ptr(frame) || !valid_mut_ptr(out_hresult) {
             return Err(VnStatus::InvalidArg);
         }
         let Some(lease) = PRESENTERS.acquire(handle) else {
@@ -245,7 +288,7 @@ pub extern "system" fn vn_glass_gpu_render_v2(
         let Some(hr) = guard.render(&f) else {
             return Err(VnStatus::InvalidArg);
         };
-        // SAFETY: `out_hresult` is non-null and writable.
+        // SAFETY: `out_hresult` is non-null, aligned, and writable.
         unsafe {
             *out_hresult = hr;
         }
@@ -261,7 +304,7 @@ pub extern "system" fn vn_glass_gpu_render_windows_v2(
     out_hresult: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if frame.is_null() || out_hresult.is_null() {
+        if !valid_ptr(frame) || !valid_mut_ptr(out_hresult) {
             return Err(VnStatus::InvalidArg);
         }
         let Some(lease) = PRESENTERS.acquire(handle) else {
@@ -277,7 +320,7 @@ pub extern "system" fn vn_glass_gpu_render_windows_v2(
         let Some(hr) = guard.render_windows(&f) else {
             return Err(VnStatus::InvalidArg);
         };
-        // SAFETY: `out_hresult` is non-null and writable.
+        // SAFETY: `out_hresult` is non-null, aligned, and writable.
         unsafe {
             *out_hresult = hr;
         }
@@ -294,7 +337,7 @@ pub extern "system" fn vn_glass_gpu_render_pixels_v2(
     out_hresult: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if frame.is_null() || upload.is_null() || out_hresult.is_null() {
+        if !valid_ptr(frame) || !valid_ptr(upload) || !valid_mut_ptr(out_hresult) {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: pointers are non-null and naturally aligned.
@@ -342,7 +385,7 @@ pub extern "system" fn vn_glass_gpu_wait_backdrop_v2(
     out_wait_result: *mut u32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_wait_result.is_null() || interrupt_event == 0 {
+        if !valid_mut_ptr(out_wait_result) || interrupt_event == 0 {
             return Err(VnStatus::InvalidArg);
         }
         let Some(lease) = PRESENTERS.acquire(handle) else {
@@ -351,17 +394,14 @@ pub extern "system" fn vn_glass_gpu_wait_backdrop_v2(
         let Some(wake) = lease.lock().window_wake_handle() else {
             return Err(VnStatus::InvalidArg);
         };
-        drop(lease);
-        if wake == 0 {
+        let Some(dup_wake) = dup_wait_handle(wake) else {
             return Err(VnStatus::InvalidArg);
-        }
-        let events = [
-            HANDLE(interrupt_event as *mut c_void),
-            HANDLE(wake as *mut c_void),
-        ];
-        // SAFETY: waits for caller-owned `interrupt_event` and presenter-owned `wake` event.
+        };
+        drop(lease);
+        let events = [HANDLE(interrupt_event as *mut c_void), dup_wake.0];
+        // SAFETY: waits for caller-owned `interrupt_event` and RAII-duplicated `dup_wake`.
         let res = unsafe { WaitForMultipleObjects(&events, false, timeout_ms) }.0;
-        // SAFETY: `out_wait_result` is non-null and writable.
+        // SAFETY: `out_wait_result` is non-null, aligned, and writable.
         unsafe {
             *out_wait_result = res;
         }
@@ -381,7 +421,7 @@ pub extern "system" fn vn_glass_gpu_wait_ready_v2(
     out_hresult: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_hresult.is_null() || timeout_ms > 8 {
+        if !valid_mut_ptr(out_hresult) || timeout_ms > 8 {
             return Err(VnStatus::InvalidArg);
         }
         let Some(lease) = PRESENTERS.acquire(handle) else {
@@ -390,7 +430,7 @@ pub extern "system" fn vn_glass_gpu_wait_ready_v2(
         let Some(hr) = lease.lock().wait_ready(timeout_ms) else {
             return Err(VnStatus::InvalidArg);
         };
-        // SAFETY: `out_hresult` is non-null and writable.
+        // SAFETY: `out_hresult` is non-null, aligned, and writable.
         unsafe {
             *out_hresult = hr;
         }
@@ -402,7 +442,7 @@ pub extern "system" fn vn_glass_gpu_wait_ready_v2(
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_glass_gpu_present_ready_v2(handle: i64, out_hresult: *mut i32) -> i32 {
     ffi_guard(|| {
-        if out_hresult.is_null() {
+        if !valid_mut_ptr(out_hresult) {
             return Err(VnStatus::InvalidArg);
         }
         let Some(lease) = PRESENTERS.acquire(handle) else {
@@ -411,7 +451,7 @@ pub extern "system" fn vn_glass_gpu_present_ready_v2(handle: i64, out_hresult: *
         let Some(hr) = lease.lock().present_ready() else {
             return Err(VnStatus::InvalidArg);
         };
-        // SAFETY: `out_hresult` is non-null and writable.
+        // SAFETY: `out_hresult` is non-null, aligned, and writable.
         unsafe {
             *out_hresult = hr;
         }
@@ -426,7 +466,7 @@ pub extern "system" fn vn_glass_gpu_diagnostics(
     out_diag: *mut VnGpuDiagnostics,
 ) -> i32 {
     ffi_guard(|| {
-        if out_diag.is_null() {
+        if !valid_mut_ptr(out_diag) {
             return Err(VnStatus::InvalidArg);
         }
         let Some(lease) = PRESENTERS.acquire(handle) else {
@@ -471,7 +511,7 @@ pub extern "system" fn vn_glass_score_d3d9_adapter_utf8(
         let Ok(len_u) = usize::try_from(len) else {
             return Err(VnStatus::InvalidArg);
         };
-        if out_score.is_null() || (len_u > 0 && description.is_null()) {
+        if !valid_mut_ptr(out_score) || (len_u > 0 && description.is_null()) {
             return Err(VnStatus::InvalidArg);
         }
         let text = if len_u == 0 {

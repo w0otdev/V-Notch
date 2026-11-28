@@ -90,8 +90,6 @@ impl D3D9Presenter {
     /// # Errors
     /// Returns a Win32/D3D9 `HRESULT` error if recreation fails on the current adapter/window.
     pub fn recreate(&mut self, hwnd: isize) -> windows::core::Result<()> {
-        self.gpu_glass = None;
-        self.webcam_upload9 = None;
         let rebuilt = Self::create(hwnd, self.surface_width, self.surface_height, self.flags)?;
         *self = rebuilt;
         Ok(())

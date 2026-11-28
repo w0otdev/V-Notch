@@ -25,6 +25,14 @@ use crate::sys::m12::cadence_registry::{
     display_cadence_get_refresh_rate, read_system_transparency,
 };
 
+fn valid_ptr<T>(ptr: *const T) -> bool {
+    !ptr.is_null() && ptr.is_aligned()
+}
+
+fn valid_mut_ptr<T>(ptr: *mut T) -> bool {
+    !ptr.is_null() && ptr.is_aligned()
+}
+
 fn map_core_err(err: &vnotch_core::VnCoreError) -> VnStatus {
     match err {
         vnotch_core::VnCoreError::BufferTooSmall { .. } => VnStatus::BufferTooSmall,
@@ -79,11 +87,11 @@ pub extern "system" fn vn_glass_compute_squircle_lut(
     out_pow_sin: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_pow_cos.is_null() || out_pow_sin.is_null() || segments <= 1 {
+        if !valid_mut_ptr(out_pow_cos) || !valid_mut_ptr(out_pow_sin) || segments <= 1 {
             return Err(VnStatus::InvalidArg);
         }
         let len = usize::try_from(segments).unwrap_or(0);
-        // SAFETY: caller provides `segments` writable `f64` elements in both output buffers.
+        // SAFETY: caller provides `segments` writable aligned `f64` elements in both output buffers.
         let (cos_out, sin_out) = unsafe {
             (
                 core::slice::from_raw_parts_mut(out_pow_cos, len),
@@ -106,11 +114,11 @@ pub extern "system" fn vn_glass_build_refraction_lut(
     lut_len: i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_lut.is_null() || lut_len <= 1 {
+        if !valid_mut_ptr(out_lut) || lut_len <= 1 {
             return Err(VnStatus::InvalidArg);
         }
         let len = usize::try_from(lut_len).unwrap_or(0);
-        // SAFETY: caller provides `lut_len` writable `f64` elements.
+        // SAFETY: caller provides `lut_len` writable aligned `f64` elements.
         let lut = unsafe { core::slice::from_raw_parts_mut(out_lut, len) };
         let params = RefractionLutParams {
             f_power,
@@ -137,7 +145,7 @@ pub extern "system" fn vn_glass_build_refraction_rows(
         let Ok(lut_u) = usize::try_from(lut_len) else {
             return Err(VnStatus::InvalidArg);
         };
-        if map_params.is_null() || lut.is_null() || out_map.is_null() || lut_u <= 1 {
+        if map_params.is_null() || !valid_ptr(lut) || !valid_mut_ptr(out_map) || lut_u <= 1 {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `map_params` is packed ABI 2.1; `read_unaligned` handles arbitrary alignment.
@@ -215,7 +223,7 @@ pub extern "system" fn vn_glass_refract_gather(
         };
         if src.is_null()
             || dst.is_null()
-            || refract_map.is_null()
+            || !valid_ptr(refract_map)
             || src_stride <= 0
             || end_u < start_u
         {
@@ -395,7 +403,7 @@ pub extern "system" fn vn_glass_frame_hash_128(
         let Ok(len_u) = usize::try_from(length) else {
             return Err(VnStatus::InvalidArg);
         };
-        if out_lo.is_null() || out_hi.is_null() || (len_u > 0 && data.is_null()) {
+        if !valid_mut_ptr(out_lo) || !valid_mut_ptr(out_hi) || (len_u > 0 && data.is_null()) {
             return Err(VnStatus::InvalidArg);
         }
         let slice = if len_u == 0 {
@@ -423,7 +431,7 @@ pub extern "system" fn vn_glass_frame_fingerprint_compute(
     out_hash: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_hash.is_null() {
+        if !valid_mut_ptr(out_hash) {
             return Err(VnStatus::InvalidArg);
         }
         if pixels.is_null() || width <= 0 || height <= 0 {
@@ -462,7 +470,7 @@ pub extern "system" fn vn_glass_analyze_backdrop_samples(
         let Ok(len_u) = usize::try_from(sample_len) else {
             return Err(VnStatus::InvalidArg);
         };
-        if out_optics.is_null() || (len_u > 0 && rgb_samples.is_null()) {
+        if out_optics.is_null() || (len_u > 0 && !valid_ptr(rgb_samples)) {
             return Err(VnStatus::InvalidArg);
         }
         let samples = if len_u == 0 {
@@ -637,17 +645,23 @@ pub extern "system" fn vn_glass_upload_delta_copy_changed_rows(
     out_bottom: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if source.is_null() || destination.is_null() || out_top.is_null() || out_bottom.is_null() {
+        if source.is_null()
+            || destination.is_null()
+            || !valid_mut_ptr(out_top)
+            || !valid_mut_ptr(out_bottom)
+        {
             return Err(VnStatus::InvalidArg);
         }
-        let (Ok(row_u), Ok(h_u), Ok(ss_u), Ok(ds_u)) = (
-            usize::try_from(row_bytes),
-            usize::try_from(height),
-            usize::try_from(source_stride),
-            usize::try_from(destination_stride),
-        ) else {
-            return Err(VnStatus::InvalidArg);
+        let req = UploadDeltaRequest {
+            source_stride,
+            destination_stride,
+            row_bytes,
+            height,
         };
+        let row_u = usize::try_from(row_bytes).map_err(|_| VnStatus::InvalidArg)?;
+        let h_u = usize::try_from(height).map_err(|_| VnStatus::InvalidArg)?;
+        let ss_u = usize::try_from(source_stride).map_err(|_| VnStatus::InvalidArg)?;
+        let ds_u = usize::try_from(destination_stride).map_err(|_| VnStatus::InvalidArg)?;
         if ss_u < row_u || ds_u < row_u {
             return Err(VnStatus::InvalidArg);
         }
@@ -656,12 +670,6 @@ pub extern "system" fn vn_glass_upload_delta_copy_changed_rows(
             unsafe { (*out_top, *out_bottom) = (-1, -1) };
             return Ok(());
         }
-        let req = UploadDeltaRequest {
-            source_stride,
-            destination_stride,
-            row_bytes,
-            height,
-        };
         // SAFETY: validated strides, `height >= 1`, and non-null `out_top`/`out_bottom`.
         unsafe {
             run_upload_delta_shim(
@@ -708,7 +716,7 @@ pub extern "system" fn vn_glass_gaussian_box_radii(
         let Ok(cap_u) = usize::try_from(radii_cap) else {
             return Err(VnStatus::InvalidArg);
         };
-        if out_radii.is_null() || out_written.is_null() || cap_u == 0 {
+        if !valid_mut_ptr(out_radii) || !valid_mut_ptr(out_written) || cap_u == 0 {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `out_radii` holds `radii_cap` writable elements.
@@ -742,7 +750,7 @@ pub extern "system" fn vn_glass_compute_capture_interval_ms(
     out_interval_ms: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_interval_ms.is_null() {
+        if !valid_mut_ptr(out_interval_ms) {
             return Err(VnStatus::InvalidArg);
         }
         let val =
@@ -796,7 +804,7 @@ pub extern "system" fn vn_glass_score_d3d9_adapter(
         let Ok(len_u) = usize::try_from(desc_len) else {
             return Err(VnStatus::InvalidArg);
         };
-        if out_score.is_null() || (len_u > 0 && description.is_null()) {
+        if !valid_mut_ptr(out_score) || (len_u > 0 && !valid_ptr(description)) {
             return Err(VnStatus::InvalidArg);
         }
         let slice = if len_u == 0 {
@@ -822,7 +830,7 @@ pub extern "system" fn vn_glass_display_cadence_get_refresh_rate(
     out_hz: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_has_value.is_null() || out_hz.is_null() {
+        if out_has_value.is_null() || !valid_mut_ptr(out_hz) {
             return Err(VnStatus::InvalidArg);
         }
         let (has, hz) = match display_cadence_get_refresh_rate(hwnd) {

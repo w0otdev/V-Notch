@@ -254,18 +254,34 @@ mod tests {
         );
         assert_eq!(usable, 1);
         let mut out_px = vec![0u8; 8 * 8 * 4];
-        let dst_addr = out_px.as_mut_ptr().expose_provenance().cast_signed();
         assert_eq!(
-            vn_magcap_capture_into(handle, 0, 0, 8, 8, dst_addr, &raw mut ok),
+            vn_magcap_capture_into(handle, 0, 0, 8, 8, out_px.as_mut_ptr(), &raw mut ok),
             VnStatus::Ok as i32
         );
+        assert_eq!(ok, 1);
         assert_eq!(&out_px[..4], &[11, 22, 33, 255]);
+        assert_magcap_invalid_rect_returns_ok_zero(handle);
         assert_magcap_debug_ready(handle);
         let mut released = 0u8;
         assert_eq!(
             vn_magcap_destroy(handle, &raw mut released),
             VnStatus::Ok as i32
         );
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    fn assert_magcap_invalid_rect_returns_ok_zero(handle: i64) {
+        let (mut ok, mut usable) = (1u8, 1u8);
+        assert_eq!(
+            vn_magcap_capture_into(handle, 0, 0, 0, 8, core::ptr::null_mut(), &raw mut ok),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(ok, 0);
+        assert_eq!(
+            vn_magcap_has_usable_frame(handle, 0, 0, -1, 8, &raw mut usable),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(usable, 0);
     }
 
     #[cfg(feature = "legacy-shims")]
@@ -315,6 +331,60 @@ mod tests {
             VnStatus::InvalidArg as i32
         );
         assert_eq!(vn_backdrop_shutdown(), VnStatus::Ok as i32);
+    }
+
+    #[allow(
+        clippy::cast_ptr_alignment,
+        reason = "test intentionally produces misaligned pointers to verify FFI alignment checks"
+    )]
+    fn unaligned_ptr<T>(raw: &mut [u8; 64]) -> *mut T {
+        // SAFETY: `raw.as_mut_ptr().add(1)` stays within `raw` and intentionally misaligns by 1 byte.
+        unsafe { raw.as_mut_ptr().add(1) }.cast::<T>()
+    }
+
+    #[test]
+    fn alignment_guards_reject_misaligned_pointers() {
+        let mut raw = [0u8; 64];
+        let mut out_res = VnGlassPresenterOpenResult::default();
+        let mut out_ok = 0i32;
+        assert_eq!(
+            vn_glass_presenter_create(unaligned_ptr(&mut raw), &raw mut out_res),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(
+            vn_glass_gpu_render_v2(1, unaligned_ptr(&mut raw), &raw mut out_ok),
+            VnStatus::InvalidArg as i32
+        );
+        #[cfg(feature = "legacy-shims")]
+        assert_legacy_alignment_guards(&mut raw);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    fn assert_legacy_alignment_guards(raw: &mut [u8; 64]) {
+        let mut out_u8 = 1u8;
+        let mut out_hi = 0u64;
+        assert_eq!(
+            vn_glass_frame_hash_128([1u8; 4].as_ptr(), 4, unaligned_ptr(raw), &raw mut out_hi),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(
+            vn_backdrop_composite_frame(
+                0,
+                0,
+                4,
+                4,
+                unaligned_ptr(raw),
+                core::ptr::null_mut(),
+                0,
+                &raw mut out_u8
+            ),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(out_u8, 0);
+        assert_eq!(
+            vn_backdrop_freshness_debug(0, unaligned_ptr(raw)),
+            -2_147_024_809
+        );
     }
 
     #[cfg(feature = "legacy-shims")]

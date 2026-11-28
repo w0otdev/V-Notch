@@ -84,7 +84,7 @@ const MAG_CLS: &[u16] = &[
 
 /// Windows Magnification API `MAGIMAGEHEADER` callback struct (`40` bytes on x64).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct MagImageHeader {
     /// Width of captured image in pixels.
     pub width: u32,
@@ -299,6 +299,7 @@ struct FrameState {
     completed_filter_version: i32,
     frame_counter: u64,
     requested: CaptureRect,
+    active_rect: CaptureRect,
 }
 
 impl FrameState {
@@ -703,7 +704,7 @@ impl MagnifierSource {
         );
         format!(
             "ready={} running={} enabled={} hasFrame={} frames={} cbEnter={} srcFail={} filters={} \
-filterVer={}/{} (applied={}) ageMs={} zeroCrop={} frame={}x{}@({},{}) req=({},{},{},{})",
+filterVer={}/{} (applied={}) ageMs={} zeroCrop={} frame={}x{}@({},{}) req=({},{} {}x{})",
             i32::from(self.ready.load(Ordering::Acquire)),
             i32::from(self.running.load(Ordering::Acquire)),
             i32::from(self.capture_enabled.load(Ordering::Acquire)),
@@ -1006,12 +1007,15 @@ filterVer={}/{} (applied={}) ageMs={} zeroCrop={} frame={}x{}@({},{}) req=({},{}
         let settle =
             inside && now.saturating_sub(st.last_change_ms) >= SETTLE_MS && st.active != exact;
         if !inside || settle {
-            self.frame.lock().has_completed = false;
+            let mut f = self.frame.lock();
+            f.has_completed = false;
             st.active = if settle {
                 exact
             } else {
                 pad_request(req, moving_pad(req.width(), req.height()), vs)
             };
+            f.active_rect = st.active;
+            drop(f);
             resize_magnifier_windows(windows, st);
         }
     }
@@ -1025,7 +1029,10 @@ filterVer={}/{} (applied={}) ageMs={} zeroCrop={} frame={}x{}@({},{}) req=({},{}
         let dst_stride = w * 4;
         let needed = usize::try_from(dst_stride * rows).unwrap_or(0);
         let mut st = self.frame.lock();
-        if !self.capture_enabled.load(Ordering::Acquire) {
+        if !self.capture_enabled.load(Ordering::Acquire)
+            || w < st.active_rect.width()
+            || rows < st.active_rect.height()
+        {
             return false;
         }
         if st.completed.len() < needed {
@@ -1046,12 +1053,7 @@ filterVer={}/{} (applied={}) ageMs={} zeroCrop={} frame={}x{}@({},{}) req=({},{}
     }
 
     fn commit_scaled_frame(&self, st: &mut FrameState, w: i32, rows: i32) {
-        let vs = virtual_screen_bounds();
-        let active = pad_request(
-            st.requested,
-            moving_pad(st.requested.width(), st.requested.height()),
-            vs,
-        );
+        let active = st.active_rect;
         st.completed_rect = CaptureRect {
             left: active.left,
             top: active.top,
@@ -1258,3 +1260,41 @@ unsafe extern "system" fn reap_worker(param: *mut c_void) -> u32 {
 
 /// Global registry holding active `MagnifierSource` instances across the FFI boundary.
 pub static SOURCES: ImmortalRegistry<MagnifierSource> = ImmortalRegistry::new();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settled_commit_uses_active_rect_and_rejects_undersized_frames() {
+        let src = MagnifierSource::new();
+        src.capture_enabled.store(true, Ordering::Release);
+        let req = CaptureRect::from_xywh(120, 80, 64, 32);
+        {
+            let mut st = src.frame.lock();
+            st.requested = req;
+            st.active_rect = req;
+        }
+        let small = vec![0x7Fu8; 32 * 32 * 4];
+        let small_hdr = MagImageHeader {
+            width: 32,
+            height: 32,
+            stride: 32 * 4,
+            cb_size: small.len(),
+            offset: 0,
+            ..Default::default()
+        };
+        assert!(!src.on_scaling(small.as_ptr().cast(), small_hdr));
+        let exact = vec![0xAAu8; 64 * 32 * 4];
+        let exact_hdr = MagImageHeader {
+            width: 64,
+            height: 32,
+            stride: 64 * 4,
+            cb_size: exact.len(),
+            offset: 0,
+            ..Default::default()
+        };
+        assert!(src.on_scaling(exact.as_ptr().cast(), exact_hdr));
+        assert_eq!(src.frame.lock().completed_rect, req);
+    }
+}
