@@ -2211,6 +2211,7 @@ dependencies = [
 name = "vnotch-uninstall"
 version = "2.4.2"
 dependencies = [
+ "serde_json",
  "vnotch-core",
  "vnotch-ffi",
 ]

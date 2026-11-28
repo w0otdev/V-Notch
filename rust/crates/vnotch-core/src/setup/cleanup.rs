@@ -267,8 +267,9 @@ fn prune_empty_dirs(root: &Path, targets: &[super::manifest::InstalledFile], pre
         let mut parent = full.parent();
         while let Some(dir) = parent {
             let dir_str = dir.to_string_lossy();
-            if dir_str.len() < root_str.len()
-                || !dir_str[..root_str.len()].eq_ignore_ascii_case(&root_str)
+            if !dir_str
+                .get(..root_str.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&root_str))
             {
                 break;
             }
