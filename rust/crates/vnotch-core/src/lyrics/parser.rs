@@ -294,12 +294,9 @@ pub fn parse_enhanced(time_ticks: i64, source: &str) -> (String, Vec<ParsedLyric
         if source.as_bytes()[pos] == b'<'
             && let Some((tag_end, next_ticks)) = parse_enhanced_word_tag(&source[pos..])
         {
-            push_enhanced_segment(
-                &source[segment_start..pos],
-                ((word_start_ticks, next_ticks), total_tags),
-                &mut output,
-                &mut words,
-            );
+            let seg = &source[segment_start..pos];
+            let span = (word_start_ticks, next_ticks);
+            push_enhanced_segment(seg, (span, total_tags), &mut output, &mut words);
             total_tags += 1;
             word_start_ticks = next_ticks;
             segment_start = pos + tag_end;
@@ -308,12 +305,8 @@ pub fn parse_enhanced(time_ticks: i64, source: &str) -> (String, Vec<ParsedLyric
         }
         pos += source[pos..].chars().next().map_or(1, char::len_utf8);
     }
-    push_enhanced_segment(
-        &source[segment_start..],
-        ((word_start_ticks, word_start_ticks), total_tags),
-        &mut output,
-        &mut words,
-    );
+    let tail_span = ((word_start_ticks, word_start_ticks), total_tags);
+    push_enhanced_segment(&source[segment_start..], tail_span, &mut output, &mut words);
     if total_tags == 0
         || total_tags > MAX_WORDS_PER_LINE
         || !validate_words(time_ticks, &output, &words)
@@ -1126,17 +1119,23 @@ fn dispatch_xml_event(
         Event::Text(e) => dispatch_text_event(e.decode(), state)?,
         Event::CData(e) => dispatch_text_event(e.decode(), state)?,
         Event::GeneralRef(e) => {
-            let entity = e
-                .decode()
-                .map_err(|err| VnCoreError::Failure(format!("XML entity error: {err}")))?;
-            if let Some(ch) = resolve_xml_entity(&entity) {
-                let mut tmp = [0u8; 4];
-                state.push_cue_text(ch.encode_utf8(&mut tmp), state.nesting);
-            }
+            dispatch_entity_ref(e.decode(), state)?;
         }
         _ => {}
     }
     Ok(true)
+}
+
+fn dispatch_entity_ref(
+    decoded: Result<std::borrow::Cow<'_, str>, quick_xml::encoding::EncodingError>,
+    state: &mut XmlParseState,
+) -> Result<(), VnCoreError> {
+    let entity = decoded.map_err(|err| VnCoreError::Failure(format!("XML entity error: {err}")))?;
+    if let Some(ch) = resolve_xml_entity(&entity) {
+        let mut tmp = [0u8; 4];
+        state.push_cue_text(ch.encode_utf8(&mut tmp), state.nesting);
+    }
+    Ok(())
 }
 
 fn dispatch_text_event(
@@ -1341,24 +1340,24 @@ fn apply_xml_attr(
         (ResolveResult::Bound(ns), b"role") if ns.as_ref() == NS_TTML_META => {
             summary.suppressed = matches!(value, "x-translation" | "x-roman" | "x-bg");
         }
-        (ResolveResult::Unbound, b"t") if mode == XmlMode::Youtube => {
-            if let Ok(parsed) = value
-                .trim()
-                .strip_prefix('+')
-                .unwrap_or(value.trim())
-                .parse()
-            {
-                (summary.ms, summary.has_ms) = (parsed, true);
-            }
-        }
-        (ResolveResult::Unbound, b"start") if mode == XmlMode::Youtube => {
-            if let Ok(parsed) = value.trim().parse::<f64>()
-                && parsed.is_finite()
-            {
-                (summary.sec, summary.has_seconds) = (parsed, true);
-            }
+        (ResolveResult::Unbound, b"t" | b"start") if mode == XmlMode::Youtube => {
+            apply_youtube_attr(name, value, summary);
         }
         _ => {}
+    }
+}
+
+fn apply_youtube_attr(name: &[u8], value: &str, summary: &mut XmlAttrSummary) {
+    let trimmed = value.trim();
+    if name == b"t"
+        && let Ok(parsed) = trimmed.strip_prefix('+').unwrap_or(trimmed).parse()
+    {
+        (summary.ms, summary.has_ms) = (parsed, true);
+    } else if name == b"start"
+        && let Ok(parsed) = trimmed.parse::<f64>()
+        && parsed.is_finite()
+    {
+        (summary.sec, summary.has_seconds) = (parsed, true);
     }
 }
 

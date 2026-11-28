@@ -477,25 +477,18 @@ pub fn extract_track_from_next_data(html: &str) -> Option<SpotifyTrackCandidate>
     let body = &rest[json_start..];
     let json_end = body.find("</script>")?;
     let val: serde_json::Value = serde_json::from_str(body[..json_end].trim()).ok()?;
-    let entity = val
-        .get("props")?
-        .get("pageProps")?
-        .get("state")?
-        .get("data")?
-        .get("entity")?;
+    let entity = val.pointer("/props/pageProps/state/data/entity")?;
     let uri = entity
         .get("uri")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let track_id = spotify_extract_track_id(uri)
-        .unwrap_or_default()
-        .to_string();
+    let track_id = spotify_extract_track_id(uri).unwrap_or_default().to_owned();
     let title = entity
         .get("name")
         .or_else(|| entity.get("title"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
-        .to_string();
+        .to_owned();
     if title.is_empty() {
         return None;
     }

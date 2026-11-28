@@ -124,25 +124,7 @@ pub fn extract_youtube_video_id_with_mode(input: &str, mode: i32) -> Option<Stri
     if let Some(id) = extract_query_param_v(trimmed) {
         return Some(id);
     }
-    let prefixes: &[&str] = if mode <= 0 {
-        &["youtu.be/"]
-    } else if mode == 1 {
-        &[
-            "youtu.be/",
-            "youtube.com/embed/",
-            "youtube-nocookie.com/embed/",
-        ]
-    } else {
-        &[
-            "youtu.be/",
-            "youtube.com/shorts/",
-            "youtube.com/embed/",
-            "youtube.com/live/",
-            "youtube.com/v/",
-            "youtube-nocookie.com/embed/",
-        ]
-    };
-    for prefix in prefixes {
+    for prefix in youtube_url_prefixes(mode) {
         if let Some(idx) = trimmed.find(prefix) {
             let rest = &trimmed[idx + prefix.len()..];
             let candidate = rest.split(['?', '&', '#', '/']).next().unwrap_or("");
@@ -152,6 +134,25 @@ pub fn extract_youtube_video_id_with_mode(input: &str, mode: i32) -> Option<Stri
         }
     }
     None
+}
+
+const fn youtube_url_prefixes(mode: i32) -> &'static [&'static str] {
+    match mode {
+        m if m <= 0 => &["youtu.be/"],
+        1 => &[
+            "youtu.be/",
+            "youtube.com/embed/",
+            "youtube-nocookie.com/embed/",
+        ],
+        _ => &[
+            "youtu.be/",
+            "youtube.com/shorts/",
+            "youtube.com/embed/",
+            "youtube.com/live/",
+            "youtube.com/v/",
+            "youtube-nocookie.com/embed/",
+        ],
+    }
 }
 
 /// Extracts a valid 11-character `YouTube` video ID from a URL or bare ID string.

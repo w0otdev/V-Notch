@@ -386,32 +386,11 @@ pub fn detect_platform_from_metadata(title: &str, artist: &str, album: &str) -> 
         artist.to_lowercase(),
         album.to_lowercase(),
     );
-    if matches_meta_token(&t, &a, &al, "youtube")
-        || t.ends_with("- youtube")
-        || t.ends_with("\u{2013} youtube")
-    {
-        return MediaPlatform::YouTube;
-    }
-    if matches_meta_token(&t, &a, &al, "twitch")
-        || t.ends_with("- twitch")
-        || t.ends_with("\u{2013} twitch")
-    {
-        return MediaPlatform::Twitch;
-    }
-    if matches_meta_token(&t, &a, &al, "discord") {
-        return MediaPlatform::Discord;
-    }
-    if matches_meta_token(&t, &a, &al, "apple music") || al.contains("music.apple.com") {
-        return MediaPlatform::AppleMusic;
-    }
-    if a.contains("bilibili")
-        || t.contains("bilibili")
-        || a.contains("哔哩哔哩")
-        || t.contains("哔哩哔哩")
-    {
-        return MediaPlatform::Bilibili;
+    if let Some(plat) = detect_primary_meta_platform(&t, &a, &al) {
+        return plat;
     }
     [
+        ("discord", MediaPlatform::Discord),
         ("soundcloud", MediaPlatform::SoundCloud),
         ("tidal", MediaPlatform::Tidal),
         ("deezer", MediaPlatform::Deezer),
@@ -422,6 +401,29 @@ pub fn detect_platform_from_metadata(title: &str, artist: &str, album: &str) -> 
     .into_iter()
     .find(|(tok, _)| matches_meta_token(&t, &a, &al, tok))
     .map_or(MediaPlatform::Unknown, |(_, plat)| plat)
+}
+
+fn detect_primary_meta_platform(t: &str, a: &str, al: &str) -> Option<MediaPlatform> {
+    if matches_meta_token(t, a, al, "youtube")
+        || t.ends_with("- youtube")
+        || t.ends_with("\u{2013} youtube")
+    {
+        return Some(MediaPlatform::YouTube);
+    }
+    if matches_meta_token(t, a, al, "twitch")
+        || t.ends_with("- twitch")
+        || t.ends_with("\u{2013} twitch")
+    {
+        return Some(MediaPlatform::Twitch);
+    }
+    if matches_meta_token(t, a, al, "apple music") || al.contains("music.apple.com") {
+        return Some(MediaPlatform::AppleMusic);
+    }
+    (a.contains("bilibili")
+        || t.contains("bilibili")
+        || a.contains("哔哩哔哩")
+        || t.contains("哔哩哔哩"))
+    .then_some(MediaPlatform::Bilibili)
 }
 
 fn matches_meta_token(title: &str, artist: &str, album: &str, token: &str) -> bool {

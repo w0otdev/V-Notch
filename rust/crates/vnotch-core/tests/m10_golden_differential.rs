@@ -140,25 +140,23 @@ fn verify_junk_and_carry_cases(root: &Value, base_ticks: i64) -> TestResult {
     Ok(())
 }
 
+fn offset_ticks(base: i64, secs: f64) -> i64 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Test offsets fit cleanly in i64 ticks"
+    )]
+    {
+        base + (secs * 10_000_000.0) as i64
+    }
+}
+
 fn verify_youtube_ad_case(case: &Value, base_ticks: i64) -> TestResult {
     let started_off = case["transitionStartedOffsetSeconds"]
         .as_f64()
         .filter(|&s| s >= 0.0);
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "Test offsets fit cleanly in i64 ticks"
-    )]
-    let started = started_off.map_or(0, |s| base_ticks + (s * 10_000_000.0) as i64);
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "Test offsets fit cleanly in i64 ticks"
-    )]
-    let now_ticks = base_ticks + (jf64(case, "nowOffsetSeconds")? * 10_000_000.0) as i64;
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "Test durations fit cleanly in i64 ticks"
-    )]
-    let dur_ticks = (jf64(case, "durationSeconds")? * 10_000_000.0) as i64;
+    let started = started_off.map_or(0, |s| offset_ticks(base_ticks, s));
+    let now_ticks = offset_ticks(base_ticks, jf64(case, "nowOffsetSeconds")?);
+    let dur_ticks = offset_ticks(0, jf64(case, "durationSeconds")?);
     let dec = eval_likely_youtube_ad(&YouTubeAdEvalInputs {
         is_browser_session: jbool(case, "isBrowserSession")?,
         has_stable_track: jbool(case, "hasStableTrack")?,
@@ -268,32 +266,44 @@ fn verify_expected_lines(
             "{name}[{idx}] ticks"
         );
         if let Some(exp_words) = exp["words"].as_array() {
-            let words = parsed.line_words(line);
-            assert_eq!(words.len(), exp_words.len(), "{name}[{idx}] word count");
-            for (w_idx, ew) in exp_words.iter().enumerate() {
-                let w = words[w_idx];
-                assert_eq!(
-                    w.start_ticks,
-                    ji64(ew, "startMs")? * TICKS_PER_MILLISECOND,
-                    "{name}[{idx}].w[{w_idx}]"
-                );
-                assert_eq!(
-                    w.end_ticks,
-                    ji64(ew, "endMs")? * TICKS_PER_MILLISECOND,
-                    "{name}[{idx}].w[{w_idx}]"
-                );
-                assert_eq!(
-                    i64::from(w.utf8_offset),
-                    ji64(ew, "offset")?,
-                    "{name}[{idx}].w[{w_idx}] off"
-                );
-                assert_eq!(
-                    i64::from(w.utf8_len),
-                    ji64(ew, "length")?,
-                    "{name}[{idx}].w[{w_idx}] len"
-                );
-            }
+            verify_expected_words(
+                parsed.line_words(line),
+                exp_words,
+                &format!("{name}[{idx}]"),
+            )?;
         }
+    }
+    Ok(())
+}
+
+fn verify_expected_words(
+    words: &[vnotch_core::lyrics::ParsedLyricWord],
+    exp_words: &[Value],
+    prefix: &str,
+) -> TestResult {
+    assert_eq!(words.len(), exp_words.len(), "{prefix} word count");
+    for (w_idx, ew) in exp_words.iter().enumerate() {
+        let w = words[w_idx];
+        assert_eq!(
+            w.start_ticks,
+            ji64(ew, "startMs")? * TICKS_PER_MILLISECOND,
+            "{prefix}.w[{w_idx}]"
+        );
+        assert_eq!(
+            w.end_ticks,
+            ji64(ew, "endMs")? * TICKS_PER_MILLISECOND,
+            "{prefix}.w[{w_idx}]"
+        );
+        assert_eq!(
+            i64::from(w.utf8_offset),
+            ji64(ew, "offset")?,
+            "{prefix}.w[{w_idx}] off"
+        );
+        assert_eq!(
+            i64::from(w.utf8_len),
+            ji64(ew, "length")?,
+            "{prefix}.w[{w_idx}] len"
+        );
     }
     Ok(())
 }
@@ -312,9 +322,8 @@ fn golden_platform_link_metadata_cases() -> TestResult {
         );
     }
     for case in jarr(&root, "windowTitleParsing")? {
-        let win_title = jstr(case, "windowTitle")?;
-        let plat = jstr(case, "platform")?;
-        let extracted = extract_title_from_window(win_title, plat);
+        let extracted =
+            extract_title_from_window(jstr(case, "windowTitle")?, jstr(case, "platform")?);
         assert_eq!(extracted, jstr(case, "expectedExtracted")?);
         if let Some(exp_artist) = case["expectedSpotifyArtist"].as_str() {
             let pair = parse_spotify_window_title(&extracted).ok_or("expected spotify pair")?;
@@ -323,11 +332,16 @@ fn golden_platform_link_metadata_cases() -> TestResult {
         }
     }
     verify_soundcloud_golden(&root["soundcloudMatching"])?;
-    for case in jarr(&root, "youtubeIsoDurations")? {
+    verify_youtube_golden(&root)?;
+    verify_spotify_golden(&root["spotifyMatching"])
+}
+
+fn verify_youtube_golden(root: &Value) -> TestResult {
+    for case in jarr(root, "youtubeIsoDurations")? {
         let parsed = parse_iso8601_duration_seconds(jstr(case, "iso")?).unwrap_or(0);
         assert_eq!(parsed, ji64(case, "expectedSeconds")?);
     }
-    for case in jarr(&root, "youtubeVideoIdExtractions")? {
+    for case in jarr(root, "youtubeVideoIdExtractions")? {
         let mode = i32::try_from(ji64(case, "mode")?).unwrap_or(2);
         let found = extract_youtube_video_id_with_mode(jstr(case, "input")?, mode);
         assert_eq!(found.is_some(), jbool(case, "expectedFound")?);
@@ -335,7 +349,7 @@ fn golden_platform_link_metadata_cases() -> TestResult {
             assert_eq!(found.as_deref(), Some(exp_id));
         }
     }
-    verify_spotify_golden(&root["spotifyMatching"])
+    Ok(())
 }
 
 fn verify_soundcloud_golden(sc: &Value) -> TestResult {

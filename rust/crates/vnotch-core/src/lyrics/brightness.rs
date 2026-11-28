@@ -31,6 +31,16 @@ pub fn apply_brightness_bgra(pixels: &mut [u8]) -> Result<bool, VnCoreError> {
     let average = (luminance / weight).max(1.0);
     let gamma =
         ((BRIGHTNESS_THRESHOLD / 255.0).ln() / (average / 255.0).ln()).clamp(MIN_GAMMA, 1.0);
+    let lut = build_gamma_lut(gamma);
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px[0] = lut[usize::from(px[0])];
+        px[1] = lut[usize::from(px[1])];
+        px[2] = lut[usize::from(px[2])];
+    }
+    Ok(true)
+}
+
+fn build_gamma_lut(gamma: f64) -> [u8; 256] {
     let mut lut = [0u8; 256];
     for (idx, slot) in lut.iter_mut().enumerate() {
         let level = f64::from(u8::try_from(idx).unwrap_or(255));
@@ -44,13 +54,7 @@ pub fn apply_brightness_bgra(pixels: &mut [u8]) -> Result<bool, VnCoreError> {
             *slot = scaled.round_ties_even() as u8;
         }
     }
-
-    for px in pixels.as_chunks_mut::<4>().0 {
-        px[0] = lut[usize::from(px[0])];
-        px[1] = lut[usize::from(px[1])];
-        px[2] = lut[usize::from(px[2])];
-    }
-    Ok(true)
+    lut
 }
 
 #[cfg(test)]
