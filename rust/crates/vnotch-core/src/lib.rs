@@ -8,6 +8,7 @@
 pub mod error;
 pub mod foundation;
 pub mod i18n;
+pub mod imaging;
 pub mod log;
 pub mod perf;
 pub mod platform;
