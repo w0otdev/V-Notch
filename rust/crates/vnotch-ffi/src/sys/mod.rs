@@ -22,3 +22,5 @@ pub mod m11;
 pub mod m12;
 #[cfg(feature = "ffi-exports")]
 pub mod memory;
+#[cfg(feature = "ffi-exports")]
+pub mod webcam;

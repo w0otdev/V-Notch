@@ -13,7 +13,6 @@ pub mod exports;
 pub mod handles;
 #[cfg(feature = "ffi-exports")]
 pub mod ml;
-#[cfg(feature = "ffi-exports")]
 pub mod simd;
 pub mod sys;
 
@@ -43,3 +42,5 @@ pub use exports::m10::*;
 pub use exports::m11::*;
 #[cfg(feature = "ffi-exports")]
 pub use exports::m12::*;
+#[cfg(feature = "ffi-exports")]
+pub use exports::m13::*;

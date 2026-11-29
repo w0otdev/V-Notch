@@ -69,5 +69,9 @@ harness = false
 name = "m12_glass"
 harness = false
 
+[[bench]]
+name = "m13_webcam"
+harness = false
+
 [lints]
 workspace = true

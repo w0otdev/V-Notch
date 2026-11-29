@@ -27,5 +27,6 @@ pub mod settings;
 pub mod spotlight;
 pub mod translation;
 pub mod updater;
+pub mod webcam;
 
 pub use error::{TranslationError, VnCoreError};
