@@ -1,5 +1,6 @@
 //! Installation manifest (`installed-files.json` v2) validation, parsing, and SHA-256 hashing.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
@@ -11,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::VnCoreError;
 use crate::seam::FileReparseInspector;
-use crate::security::paths::validate_delete_path;
+use crate::security::paths::{is_reparse_point_attr, validate_delete_path};
 
 use super::{MANIFEST_FILE_NAME, MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES};
 
@@ -41,44 +42,50 @@ pub struct InstallManifest {
 /// Validates a UTF-8 relative path and 64-hex SHA-256 manifest entry without heap allocation.
 #[must_use]
 pub fn validate_manifest_entry_utf8(rel_path: &str, sha256: &str) -> bool {
+    let sha_bytes = sha256.as_bytes();
     if rel_path.is_empty()
-        || sha256.len() != SHA256_HEX_LEN
-        || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        || sha_bytes.len() != SHA256_HEX_LEN
+        || !sha_bytes.iter().all(u8::is_ascii_hexdigit)
     {
         return false;
     }
-
-    let mut has_non_ws = false;
-    for ch in rel_path.chars() {
-        if ch == '\0' {
-            return false;
-        }
-        if !ch.is_whitespace() {
-            has_non_ws = true;
-        }
-    }
-    if !has_non_ws {
+    if !scan_manifest_path_utf8(rel_path) {
         return false;
     }
-
-    let bytes = rel_path.as_bytes();
-    if matches!(bytes[0], b'/' | b'\\')
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        || rel_path.eq_ignore_ascii_case(MANIFEST_FILE_NAME)
-    {
-        return false;
-    }
-
-    validate_manifest_segments_utf8(rel_path)
+    !(rel_path.len() == MANIFEST_FILE_NAME.len()
+        && rel_path.eq_ignore_ascii_case(MANIFEST_FILE_NAME))
 }
 
-fn validate_manifest_segments_utf8(rel_path: &str) -> bool {
-    for segment in rel_path.split(['/', '\\']) {
-        if segment.is_empty() || segment == "." || segment == ".." || segment.contains(':') {
-            return false;
+#[inline]
+fn scan_manifest_path_utf8(rel_path: &str) -> bool {
+    let bytes = rel_path.as_bytes();
+    let (mut i, mut seg_len, mut seg_all_dots, mut has_non_ws) = (0usize, 0usize, true, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            match b {
+                0 | b':' => return false,
+                b'/' | b'\\' if seg_len == 0 || (seg_all_dots && seg_len <= 2) => return false,
+                b'/' | b'\\' => {
+                    (seg_len, seg_all_dots, has_non_ws) = (0, true, true);
+                }
+                _ => {
+                    seg_len += 1;
+                    seg_all_dots &= b == b'.';
+                    has_non_ws |= !matches!(b, b' ' | b'\t'..=b'\r');
+                }
+            }
+            i += 1;
+        } else {
+            let Some(ch) = rel_path[i..].chars().next() else {
+                return false;
+            };
+            (seg_len, seg_all_dots) = (seg_len + 1, false);
+            has_non_ws |= !ch.is_whitespace();
+            i += ch.len_utf8();
         }
     }
-    true
+    has_non_ws && seg_len > 0 && !(seg_all_dots && seg_len <= 2)
 }
 
 /// Validates a UTF-16 code-unit manifest entry matching `InstallerManifestValidation.cpp`.
@@ -339,10 +346,40 @@ pub fn read_manifest_from_dir(
     let raw =
         fs::read_to_string(&manifest_path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
     let entries = parse_manifest_str(&raw)?;
+    let mut checked_dirs: HashSet<&str> = HashSet::new();
     for entry in &entries {
-        validate_delete_path(&dir.join(&entry.path), &[], inspector)?;
+        validate_relative_ancestors_cached(dir, &entry.path, &mut checked_dirs, inspector)?;
+        if let Some(meta) = inspector.inspect_entry(&dir.join(&entry.path))?
+            && is_reparse_point_attr(meta.attributes)
+        {
+            return Err(VnCoreError::Failure(
+                "refusing deletion through reparse point or symlink".to_owned(),
+            ));
+        }
     }
     Ok(entries)
+}
+
+fn validate_relative_ancestors_cached<'a>(
+    root: &Path,
+    rel_path: &'a str,
+    checked_dirs: &mut HashSet<&'a str>,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
+    for (idx, b) in rel_path.bytes().enumerate() {
+        if matches!(b, b'/' | b'\\') {
+            let prefix = &rel_path[..idx];
+            if checked_dirs.insert(prefix)
+                && let Some(meta) = inspector.inspect_entry(&root.join(prefix))?
+                && is_reparse_point_attr(meta.attributes)
+            {
+                return Err(VnCoreError::Failure(
+                    "refusing deletion through reparse point or symlink".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Computes the uppercase 64-hex SHA-256 digest of `path` after validating path safety.
