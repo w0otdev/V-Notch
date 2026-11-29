@@ -71,10 +71,12 @@ pub struct SmtcRawSession {
     pub is_playing: bool,
     /// True when this session matches `GetCurrentSession()`.
     pub is_os_current: bool,
-    /// Position in `.NET` ticks.
+    /// Position in `.NET` ticks (`pos - start`).
     pub position_ticks: i64,
     /// Duration in `.NET` ticks (`end - start`).
     pub duration_ticks: i64,
+    /// Timeline `StartTime` in `.NET` ticks (`0` for VOD, `> 0` for live sliding windows).
+    pub seek_start_ticks: i64,
     /// Playback speed multiplier (`1.0` default).
     pub playback_rate: f64,
     /// Whether seek control is enabled.
@@ -231,7 +233,7 @@ mod winrt_impl {
                 active_ids.insert(identity);
                 self.bind_session_once(identity, &session);
                 if let Some(raw) =
-                    read_single_session(&session, idx, current_aumid.as_deref()).await
+                    read_single_session(&session, identity, current_aumid.as_deref()).await
                 {
                     out.push(raw);
                 }
@@ -347,18 +349,18 @@ mod winrt_impl {
 
     async fn read_single_session(
         session: &SmtcSession,
-        idx: u32,
+        identity: usize,
         current_aumid: Option<&str>,
     ) -> Option<SmtcRawSession> {
         let source_app_id = session.SourceAppUserModelId().ok()?.to_string_lossy();
         let is_os_current = current_aumid.is_some_and(|cur| cur == source_app_id);
         let (is_playing, playback_rate, is_seek_enabled) = read_playback_info(session);
-        let (position_ticks, duration_ticks, last_updated_utc_ticks) =
+        let (position_ticks, duration_ticks, seek_start_ticks, last_updated_utc_ticks) =
             read_timeline_fields(session);
         let (title, artist, album, has_thumbnail) = read_media_properties(session).await;
 
         Some(SmtcRawSession {
-            session_key: format!("{source_app_id}|{idx}"),
+            session_key: format!("{source_app_id}|{identity:#x}"),
             source_app_id,
             title,
             artist,
@@ -367,6 +369,7 @@ mod winrt_impl {
             is_os_current,
             position_ticks,
             duration_ticks,
+            seek_start_ticks,
             playback_rate,
             is_seek_enabled,
             has_thumbnail,
@@ -393,9 +396,9 @@ mod winrt_impl {
         (is_playing, rate, seek_ok)
     }
 
-    fn read_timeline_fields(session: &SmtcSession) -> (i64, i64, i64) {
+    fn read_timeline_fields(session: &SmtcSession) -> (i64, i64, i64, i64) {
         let Ok(tl) = session.GetTimelineProperties() else {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         };
         let pos = tl.Position().map_or(0, |t| t.Duration);
         let start = tl.StartTime().map_or(0, |t| t.Duration);
@@ -403,7 +406,12 @@ mod winrt_impl {
         let updated = tl.LastUpdatedTime().map_or(0, |dt| {
             dt.UniversalTime.saturating_add(FILETIME_TO_DOTNET_TICKS)
         });
-        ((pos - start).max(0), (end - start).max(0), updated)
+        (
+            (pos - start).max(0),
+            (end - start).max(0),
+            start.max(0),
+            updated,
+        )
     }
 
     async fn read_media_properties(session: &SmtcSession) -> (String, String, String, bool) {

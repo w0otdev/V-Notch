@@ -420,4 +420,45 @@ mod tests {
         assert_eq!(out_utc, expected_utc);
         assert_eq!(out_dur, 200_000_000);
     }
+
+    #[test]
+    fn legacy_youtube_caption_tracks_kind5_packing() {
+        let json = br#"{"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=en","languageCode":"en","vssId":".en"},{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=ja","languageCode":"ja","vssId":"a.ja","kind":"asr"}]}}}"#;
+        let (mut h, mut count, mut has_coll) = (0i64, 0i32, 0u8);
+        let (mut rows, mut chars) = (null::<VnYoutubeJsonRowLegacy>(), null::<u16>());
+        let st = vn_youtube_parse_utf8(
+            json.as_ptr(),
+            i32::try_from(json.len()).unwrap_or(0),
+            5,
+            null(),
+            0,
+            &raw mut h,
+            &raw mut rows,
+            &raw mut count,
+            &raw mut chars,
+            &raw mut has_coll,
+        );
+        assert_eq!(st, VnStatus::Ok as i32);
+        assert_eq!((count, has_coll), (2, 1));
+        // SAFETY: `vn_youtube_parse_utf8` populated 2 rows and valid UTF-16 pool until close.
+        let (r0, r1) = unsafe { (rows.read_unaligned(), rows.add(1).read_unaligned()) };
+        let read_f = |r: VnYoutubeJsonRowLegacy, i: usize| -> String {
+            let (off, len) = (
+                usize::try_from(r.offset[i]).unwrap_or(0),
+                usize::try_from(r.length[i]).unwrap_or(0),
+            );
+            // SAFETY: Valid offsets inside `chars`.
+            let s = unsafe { std::slice::from_raw_parts(chars.add(off), len) };
+            String::from_utf16_lossy(s)
+        };
+        assert_eq!(
+            (read_f(r0, 2), read_f(r0, 3), read_f(r0, 4), r0.flags),
+            ("en".into(), ".en".into(), String::new(), 0)
+        );
+        assert_eq!(
+            (read_f(r1, 2), read_f(r1, 3), read_f(r1, 4), r1.flags),
+            ("ja".into(), "a.ja".into(), String::new(), 1)
+        );
+        assert_eq!(vn_youtube_parsed_close(h), VnStatus::Ok as i32);
+    }
 }

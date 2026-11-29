@@ -139,6 +139,15 @@ impl BrowserTabAction {
     }
 }
 
+/// Queued browser UIA action executed strictly on the STA pump thread.
+#[cfg(all(windows, not(miri)))]
+#[derive(Debug)]
+pub(crate) struct BrowserActionCmd {
+    pub(crate) action: BrowserTabAction,
+    pub(crate) hwnd: isize,
+    pub(crate) reply: std::sync::mpsc::SyncSender<bool>,
+}
+
 /// Thread-safe handle to the background STA COM/WinEvent worker (zero-cost until `start`).
 #[derive(Debug)]
 pub struct StaUiaWorker {
@@ -150,6 +159,9 @@ pub struct StaUiaWorker {
     join: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
     #[cfg(all(windows, not(miri)))]
     exit_signal: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    #[cfg(all(windows, not(miri)))]
+    pending_actions:
+        std::sync::Arc<parking_lot::Mutex<std::collections::VecDeque<BrowserActionCmd>>>,
 }
 
 impl Default for StaUiaWorker {
@@ -173,6 +185,10 @@ impl StaUiaWorker {
             exit_signal: std::sync::Arc::new((
                 std::sync::Mutex::new(false),
                 std::sync::Condvar::new(),
+            )),
+            #[cfg(all(windows, not(miri)))]
+            pending_actions: std::sync::Arc::new(parking_lot::Mutex::new(
+                std::collections::VecDeque::new(),
             )),
         }
     }
@@ -213,12 +229,19 @@ impl StaUiaWorker {
             }
             let filter = std::sync::Arc::clone(&self.filter);
             let exit_sig = std::sync::Arc::clone(&self.exit_signal);
+            let actions = std::sync::Arc::clone(&self.pending_actions);
             let tid_out = ArcTidBridge::new();
             let tid_ref = std::sync::Arc::clone(&tid_out);
             let handle = std::thread::Builder::new()
                 .name("vnotch-sta-uia".to_owned())
                 .spawn(move || {
-                    win32_sta::run_sta_pump(&filter, on_caption, &tid_ref, &exit_sig);
+                    win32_sta::run_sta_pump(win32_sta::StaPumpArgs {
+                        filter: &filter,
+                        callback: on_caption,
+                        actions,
+                        tid_bridge: &tid_ref,
+                        exit_signal: &exit_sig,
+                    });
                 });
             if let Ok(jh) = handle {
                 let tid = tid_out.wait_tid();
@@ -261,13 +284,25 @@ impl StaUiaWorker {
         }
     }
 
-    /// Executes a browser tab activate or navigate-back action via UIA on the tracked HWND.
+    /// Dispatches a browser tab activate or navigate-back action onto the STA UIA worker thread.
     #[must_use]
     pub fn perform_browser_action(&self, action: BrowserTabAction) -> bool {
         #[cfg(all(windows, not(miri)))]
         {
+            let tid = self.thread_id.load(Ordering::Acquire);
             let hwnd = self.last_media_hwnd.load(Ordering::Acquire);
-            super::uia_com::perform_uia_browser_action(hwnd, action)
+            if tid == 0 || hwnd == 0 {
+                return false;
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.pending_actions.lock().push_back(BrowserActionCmd {
+                action,
+                hwnd,
+                reply: tx,
+            });
+            win32_sta::post_browser_action(tid);
+            rx.recv_timeout(std::time::Duration::from_millis(1500))
+                .unwrap_or(false)
         }
         #[cfg(not(all(windows, not(miri))))]
         {
@@ -336,9 +371,11 @@ impl ArcTidBridge {
 #[cfg(all(windows, not(miri)))]
 pub(crate) mod win32_sta {
     use super::{
-        ArcTidBridge, BrowserTabAction, MAX_WATCHED_PIDS, VisibleWindowInfo, WinEventCaptionFilter,
+        ArcTidBridge, BrowserActionCmd, BrowserTabAction, MAX_WATCHED_PIDS, VisibleWindowInfo,
+        WinEventCaptionFilter,
     };
     use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::sync::{Arc, Condvar, Mutex};
     use vnotch_core::media::platform::matches_platform_title;
@@ -363,6 +400,15 @@ pub(crate) mod win32_sta {
     use windows_sys::core::BOOL;
 
     const WM_APP_REHOOK: u32 = WM_APP + 1;
+    const WM_APP_BROWSER_ACTION: u32 = WM_APP + 2;
+
+    pub(crate) struct StaPumpArgs<'a> {
+        pub(crate) filter: &'a Arc<WinEventCaptionFilter>,
+        pub(crate) callback: Arc<dyn Fn(u32, String) + Send + Sync>,
+        pub(crate) actions: Arc<parking_lot::Mutex<VecDeque<BrowserActionCmd>>>,
+        pub(crate) tid_bridge: &'a ArcTidBridge,
+        pub(crate) exit_signal: &'a (Mutex<bool>, Condvar),
+    }
 
     struct HookTls {
         filter: Arc<WinEventCaptionFilter>,
@@ -418,14 +464,9 @@ pub(crate) mod win32_sta {
         });
     }
 
-    pub fn run_sta_pump(
-        filter: &Arc<WinEventCaptionFilter>,
-        callback: Arc<dyn Fn(u32, String) + Send + Sync>,
-        tid_bridge: &ArcTidBridge,
-        exit_signal: &(Mutex<bool>, Condvar),
-    ) {
+    pub(crate) fn run_sta_pump(args: StaPumpArgs<'_>) {
         // SAFETY: STA thread initializes COM once, pumps Win32 messages with per-PID hooks,
-        // and symmetrically unhooks + uninitializes COM on exit.
+        // executes queued UIA browser actions on-thread, and symmetrically unhooks + uninitializes COM.
         unsafe {
             let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
             let tid = GetCurrentThreadId();
@@ -433,30 +474,58 @@ pub(crate) mod win32_sta {
             PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, 0);
             STA_HOOK_CTX.with(|cell| {
                 *cell.borrow_mut() = Some(HookTls {
-                    filter: Arc::clone(filter),
-                    callback,
+                    filter: Arc::clone(args.filter),
+                    callback: args.callback,
                 });
             });
             let mut hooks = [std::ptr::null_mut(); MAX_WATCHED_PIDS];
-            rehook_watched_pids(filter, &mut hooks);
-            tid_bridge.publish(tid);
-            while GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                if msg.message == WM_APP_REHOOK {
-                    rehook_watched_pids(filter, &mut hooks);
-                    continue;
-                }
-                TranslateMessage(&raw const msg);
-                DispatchMessageW(&raw const msg);
-            }
+            rehook_watched_pids(args.filter, &mut hooks);
+            args.tid_bridge.publish(tid);
+            pump_sta_messages(&mut msg, args.filter, &args.actions, &mut hooks);
+            drain_pending_actions(&args.actions, false);
             unhook_all(&mut hooks);
             STA_HOOK_CTX.with(|cell| {
                 *cell.borrow_mut() = None;
             });
             CoUninitialize();
         }
-        if let Ok(mut done) = exit_signal.0.lock() {
+        if let Ok(mut done) = args.exit_signal.0.lock() {
             *done = true;
-            exit_signal.1.notify_all();
+            args.exit_signal.1.notify_all();
+        }
+    }
+
+    unsafe fn pump_sta_messages(
+        msg: &mut MSG,
+        filter: &Arc<WinEventCaptionFilter>,
+        actions: &parking_lot::Mutex<VecDeque<BrowserActionCmd>>,
+        hooks: &mut [HWINEVENTHOOK; MAX_WATCHED_PIDS],
+    ) {
+        // SAFETY: Runs exclusively on the STA pump thread initialized in `run_sta_pump`.
+        unsafe {
+            while GetMessageW(msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_APP_REHOOK {
+                    rehook_watched_pids(filter, hooks);
+                    continue;
+                }
+                if msg.message == WM_APP_BROWSER_ACTION {
+                    drain_pending_actions(actions, true);
+                    continue;
+                }
+                TranslateMessage(msg);
+                DispatchMessageW(msg);
+            }
+        }
+    }
+
+    fn drain_pending_actions(
+        actions: &parking_lot::Mutex<VecDeque<BrowserActionCmd>>,
+        execute: bool,
+    ) {
+        while let Some(cmd) = actions.lock().pop_front() {
+            let ok = execute
+                && crate::sys::m10::uia_com::perform_uia_browser_action(cmd.hwnd, cmd.action);
+            let _ = cmd.reply.send(ok);
         }
     }
 
@@ -497,6 +566,18 @@ pub(crate) mod win32_sta {
         // SAFETY: `tid` belongs to the active STA worker pump.
         unsafe {
             let _ = PostThreadMessageW(tid, WM_APP_REHOOK, WPARAM::default(), LPARAM::default());
+        }
+    }
+
+    pub fn post_browser_action(tid: u32) {
+        // SAFETY: `tid` belongs to the active STA worker pump.
+        unsafe {
+            let _ = PostThreadMessageW(
+                tid,
+                WM_APP_BROWSER_ACTION,
+                WPARAM::default(),
+                LPARAM::default(),
+            );
         }
     }
 

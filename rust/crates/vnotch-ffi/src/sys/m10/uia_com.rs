@@ -9,7 +9,7 @@ use vnotch_core::media::heuristics::{
 use vnotch_core::media::platform::MediaPlatform;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
@@ -57,9 +57,10 @@ struct ChromeScan {
 
 /// Activates or navigates back on the best matching browser tab across `windows`.
 pub fn activate_or_back_browser_tab(windows: &[isize], q: &TabActionQuery<'_>) -> bool {
-    let Some(api) = create_uia() else {
+    let Some(uia) = create_uia() else {
         return false;
     };
+    let api = &uia.api;
     // SAFETY: Valid COM UIA factory pointer initialized on COM apartment.
     let Ok(cond) = (unsafe { api.CreateTrueCondition() }) else {
         return false;
@@ -73,7 +74,7 @@ pub fn activate_or_back_browser_tab(windows: &[isize], q: &TabActionQuery<'_>) -
         return false;
     }
     let ctx = TabMatchCtx {
-        api: &api,
+        api,
         cond: &cond,
         q,
         norm_track: &norm_track,
@@ -89,7 +90,7 @@ pub fn activate_or_back_browser_tab(windows: &[isize], q: &TabActionQuery<'_>) -
     if !select_tab_element(&best) || !is_tab_selected(&best) {
         return false;
     }
-    navigate_tab_back(&api, &cond, best_hwnd)
+    navigate_tab_back(api, &cond, best_hwnd)
 }
 
 /// Dispatches `action` on `hwnd` via `IUIAutomation`, falling back to `ShowWindow`/`SetForegroundWindow`.
@@ -97,30 +98,21 @@ pub fn perform_uia_browser_action(hwnd: isize, action: BrowserTabAction) -> bool
     if hwnd == 0 {
         return false;
     }
-    let q = TabActionQuery {
-        back: action == BrowserTabAction::NavigateBack,
-        track: "",
-        artist: "",
-        youtube_title: "",
-        youtube_id: "",
-        source: "",
-        platform: 0,
-    };
     if action == BrowserTabAction::NavigateBack
-        && let Some(api) = create_uia()
+        && let Some(uia) = create_uia()
         // SAFETY: Valid COM UIA factory pointer initialized on COM apartment.
-        && let Ok(cond) = (unsafe { api.CreateTrueCondition() })
-        && navigate_tab_back(&api, &cond, hwnd)
+        && let Ok(cond) = (unsafe { uia.api.CreateTrueCondition() })
+        && navigate_tab_back(&uia.api, &cond, hwnd)
     {
         return true;
     }
-    let _ = &q;
     super::uia_winevent::win32_sta::activate_hwnd_fallback(hwnd, action)
 }
 
 /// Reads `(title, artists, track_url)` from a running `spotify.exe` Electron window via UIA.
 pub fn read_spotify_local_track(include_track_id: bool) -> Option<(String, String, String)> {
-    let api = create_uia()?;
+    let uia = create_uia()?;
+    let api = &uia.api;
     let doc_var = VARIANT::from(UIA_DocumentControlTypeId.0);
     // SAFETY: `CreatePropertyCondition` borrows `doc_var` for the duration of the COM call.
     let doc_cond =
@@ -145,7 +137,7 @@ pub fn read_spotify_local_track(include_track_id: bool) -> Option<(String, Strin
             continue;
         };
         let track_url = if include_track_id {
-            find_spotify_track_link(&api, &doc, &title, &doc_name)
+            find_spotify_track_link(api, &doc, &title, &doc_name)
         } else {
             String::new()
         };
@@ -154,12 +146,34 @@ pub fn read_spotify_local_track(include_track_id: bool) -> Option<(String, Strin
     None
 }
 
-fn create_uia() -> Option<IUIAutomation> {
-    // SAFETY: Initializing MTA tolerates already-initialized STA/MTA threads via `RPC_E_CHANGED_MODE`.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+struct ComScope {
+    should_uninit: bool,
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Matches a preceding `CoInitializeEx` returning `S_OK` or `S_FALSE` on this thread.
+            unsafe { CoUninitialize() };
+        }
     }
+}
+
+struct ComUia {
+    // Field order guarantees `api` is released before `_scope` calls `CoUninitialize`.
+    api: IUIAutomation,
+    _scope: ComScope,
+}
+
+fn create_uia() -> Option<ComUia> {
+    // SAFETY: Initializing MTA tolerates already-initialized STA/MTA threads via `RPC_E_CHANGED_MODE`.
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let scope = ComScope {
+        should_uninit: hr.is_ok(),
+    };
+    // SAFETY: `CoCreateInstance` runs while thread COM aperture is active (`scope` stays alive).
+    let api = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    Some(ComUia { api, _scope: scope })
 }
 
 struct TabMatchCtx<'a> {

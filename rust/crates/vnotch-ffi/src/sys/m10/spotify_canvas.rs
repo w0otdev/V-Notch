@@ -320,13 +320,7 @@ impl SpotifyCanvasHost {
         )
         .ok()?;
         let body = send_mxm(client, url).await?;
-        let list = parse_musixmatch_track_response(&body);
-        let best = list.into_iter().max_by_key(|c| {
-            score_musixmatch_candidate(c, req.title.trim(), req.artist.trim(), dur)
-        })?;
-        // Fallback track ID lookup only resolves if commontrack/track maps cleanly; return None if non-Spotify.
-        let id_str = best.commontrack_id.to_string();
-        normalize_track_uri(&id_str).ok()
+        pick_mxm_spotify_uri(&body, req, dur)
     }
 
     async fn get_musixmatch_token(&self, client: &Client) -> Option<String> {
@@ -405,6 +399,34 @@ fn build_canvas_key(req: &SpotifyCanvasFetchRequestJson) -> Result<String, VnCor
         return Err(VnCoreError::InvalidArg("empty Spotify Canvas track key"));
     }
     Ok(key)
+}
+
+fn pick_mxm_spotify_uri(
+    body: &str,
+    req: &SpotifyCanvasFetchRequestJson,
+    dur: i64,
+) -> Option<String> {
+    let list = parse_musixmatch_track_response(body);
+    if let Some(best) = list
+        .into_iter()
+        .filter(|c| !c.track_spotify_id.is_empty())
+        .max_by_key(|c| score_musixmatch_candidate(c, req.title.trim(), req.artist.trim(), dur))
+        && let Ok(uri) = normalize_track_uri(&best.track_spotify_id)
+    {
+        return Some(uri);
+    }
+    let q = CatalogQuery {
+        title: req.title.trim(),
+        artist: req.artist.trim(),
+        album: "",
+        target_ms: dur * 1000,
+        context_bytes: &[],
+        context_id: 0,
+    };
+    let sel = catalog_select(body.as_bytes(), CatalogKind::SpotifyGeneric, &q).ok()?;
+    (!sel.text.is_empty())
+        .then(|| normalize_track_uri(&sel.text).ok())
+        .flatten()
 }
 
 fn normalize_sp_dc(raw: &str) -> Option<&str> {

@@ -289,26 +289,44 @@ pub fn select_best_subtitle_track<'a>(
     tracks: &'a [YoutubeSubtitleTrack],
     preferred_lang: &str,
 ) -> Option<&'a YoutubeSubtitleTrack> {
-    if tracks.is_empty() {
-        return None;
-    }
     let pref = preferred_lang.trim().to_ascii_lowercase();
     let pref_base = pref.split('-').next().unwrap_or("");
-    tracks.iter().max_by_key(|track| {
-        let code = track.language_code.to_ascii_lowercase();
-        let base = code.split('-').next().unwrap_or("");
-        let lang_score: i32 = if !pref.is_empty() && code == pref {
-            400
-        } else if !pref_base.is_empty() && base == pref_base {
-            300
-        } else if code == "en" || base == "en" {
-            200
-        } else {
-            100
-        };
-        let manual_bonus = if track.is_auto_generated { 0 } else { 50 };
-        lang_score + manual_bonus
-    })
+    tracks
+        .iter()
+        .max_by_key(|track| score_subtitle_track(track, &pref, pref_base))
+}
+
+/// Returns all subtitle tracks sorted descending by preference score (`select_best_subtitle_track` order).
+#[must_use]
+pub fn order_subtitle_tracks<'a>(
+    tracks: &'a [YoutubeSubtitleTrack],
+    preferred_lang: &str,
+) -> Vec<&'a YoutubeSubtitleTrack> {
+    let pref = preferred_lang.trim().to_ascii_lowercase();
+    let pref_base = pref.split('-').next().unwrap_or("");
+    let mut ranked: Vec<(i32, usize, &'a YoutubeSubtitleTrack)> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (score_subtitle_track(t, &pref, pref_base), i, t))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, _, t)| t).collect()
+}
+
+fn score_subtitle_track(track: &YoutubeSubtitleTrack, pref: &str, pref_base: &str) -> i32 {
+    let code = track.language_code.to_ascii_lowercase();
+    let base = code.split('-').next().unwrap_or("");
+    let lang_score: i32 = if !pref.is_empty() && code == pref {
+        400
+    } else if !pref_base.is_empty() && base == pref_base {
+        300
+    } else if code == "en" || base == "en" {
+        200
+    } else {
+        100
+    };
+    let manual_bonus = if track.is_auto_generated { 0 } else { 50 };
+    lang_score + manual_bonus
 }
 
 /// Validates that a `YouTube` caption `baseUrl` uses HTTPS on `youtube.com` or `*.youtube.com`
@@ -815,11 +833,20 @@ fn parse_innertube_video_details(vd: &serde_json::Value) -> YoutubeVideoItem {
 fn parse_caption_tracks_json(payload: &str) -> Result<YoutubeParsedPayload, VnCoreError> {
     let root: serde_json::Value = serde_json::from_str(payload)
         .map_err(|e| VnCoreError::Failure(format!("invalid captionTracks JSON: {e}")))?;
-    let arr = root.as_array().or_else(|| {
-        root.get("captionTracks")
-            .and_then(serde_json::Value::as_array)
-    });
-    let mut out = YoutubeParsedPayload::default();
+    let arr = root
+        .get("captions")
+        .and_then(|c| c.get("playerCaptionsTracklistRenderer"))
+        .and_then(|r| r.get("captionTracks"))
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| {
+            root.get("captionTracks")
+                .and_then(serde_json::Value::as_array)
+        })
+        .or_else(|| root.as_array());
+    let mut out = YoutubeParsedPayload {
+        has_collection: arr.is_some(),
+        ..Default::default()
+    };
     if let Some(tracks) = arr {
         for track in tracks {
             out.subtitle_tracks.push(parse_caption_track_value(track));
@@ -1223,5 +1250,19 @@ mod tests {
         ];
         let best = select_best_subtitle_track(&tracks, "en-US");
         assert_eq!(best.map(|t| t.language_code.as_str()), Some("en-US"));
+    }
+
+    #[test]
+    fn parses_full_innertube_caption_tracks_path_and_has_collection() {
+        let player = r#"{"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=srv3","languageCode":"en","vssId":".en","name":{"runs":[{"text":"English"}]}},{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=ja","languageCode":"ja","vssId":"a.ja","kind":"asr"}]}}}"#;
+        let parsed = parse_youtube_payload(YoutubeParseKind::CaptionTracks, player);
+        assert!(parsed.is_ok());
+        let p = parsed.unwrap_or_default();
+        assert!(p.has_collection);
+        assert_eq!(p.subtitle_tracks.len(), 2);
+        assert_eq!(p.subtitle_tracks[0].language_code, "en");
+        assert_eq!(p.subtitle_tracks[0].name, "English");
+        assert!(!p.subtitle_tracks[0].is_auto_generated);
+        assert!(p.subtitle_tracks[1].is_auto_generated);
     }
 }

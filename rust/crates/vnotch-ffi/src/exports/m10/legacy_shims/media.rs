@@ -167,16 +167,20 @@ fn build_youtube_blob(
         });
     }
     for t in &parsed.subtitle_tracks {
+        let name_or_lang = if t.name.is_empty() {
+            &t.language_code
+        } else {
+            &t.name
+        };
         let f0 = push_u16_field(&mut chars_u16, &t.base_url);
         let f1 = push_u16_field(&mut chars_u16, &t.language_code);
-        let f2 = push_u16_field(&mut chars_u16, &t.name);
-        let f3 = push_u16_field(&mut chars_u16, &t.kind);
-        let f4 = push_u16_field(&mut chars_u16, &t.vss_id);
+        let f2 = push_u16_field(&mut chars_u16, name_or_lang);
+        let f3 = push_u16_field(&mut chars_u16, &t.vss_id);
         rows.push(VnYoutubeJsonRowLegacy {
-            offset: [f0.0, f1.0, f2.0, f3.0, f4.0],
-            length: [f0.1, f1.1, f2.1, f3.1, f4.1],
+            offset: [f0.0, f1.0, f2.0, f3.0, 0],
+            length: [f0.1, f1.1, f2.1, f3.1, 0],
             ticks: 0,
-            flags: i32::from(t.is_auto_generated) | (i32::from(t.is_translatable) << 1),
+            flags: i32::from(t.is_auto_generated),
         });
     }
     YoutubeParsedBlob { rows, chars_u16 }

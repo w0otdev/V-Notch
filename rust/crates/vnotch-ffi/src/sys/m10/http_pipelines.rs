@@ -12,14 +12,18 @@ use tokio::sync::watch;
 use tokio::sync::{mpsc, oneshot};
 use vnotch_core::VnCoreError;
 #[cfg(all(windows, not(miri)))]
-use vnotch_core::foundation::catalog_match::is_generic_platform_name;
+use vnotch_core::foundation::catalog_match::{is_generic_platform_name, normalize_for_loose_match};
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::heuristics::is_track_compatible_with_window_title;
 #[cfg(all(windows, not(miri)))]
-use vnotch_core::media::platform::{MediaPlatform, detect_from_app_id, is_junk_title};
+use vnotch_core::media::platform::{
+    MediaPlatform, WindowTitleDetectInput, detect_from_app_id, detect_from_window_title,
+    detect_platform_from_metadata, is_browser_app, is_junk_title,
+};
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::policy::{
-    SessionGapEvalInput, YouTubeAdEvalInputs, eval_likely_youtube_ad, eval_transient_session_gap,
+    MediaPublishInputs, SessionGapEvalInput, YouTubeAdEvalInputs, eval_likely_youtube_ad,
+    eval_transient_session_gap, evaluate_should_publish,
 };
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::progress::{MediaTimelineClassifier, ProgressSnapshot, TICKS_PER_SECOND};
@@ -119,6 +123,7 @@ struct ReconcileState {
     last_stable_track: String,
     last_stable_source: String,
     last_stable_session_key: String,
+    startup_sync_until_utc: i64,
 }
 
 /// Native coordinator owning `ProgressEngine`, WinRT SMTC adapter, and STA UIA worker.
@@ -345,8 +350,14 @@ impl MediaEngineHost {
             {
                 self.reconcile_sessions(&sessions);
             }
+            let deadline = self.next_reconcile_deadline();
             tokio::select! {
                 () = self.dirty.notified() => {}
+                () = sleep_until_opt(deadline) => {
+                    if let Ok(sessions) = adapter.collect_sessions().await {
+                        self.reconcile_sessions(&sessions);
+                    }
+                }
                 Some(cmd) = cmd_rx.recv() => {
                     let res = adapter.dispatch_transport(
                         cmd.preferred_app_id.as_deref(),
@@ -358,6 +369,38 @@ impl MediaEngineHost {
                 _ = shutdown.changed() => break,
             }
         }
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    fn next_reconcile_deadline(&self) -> Option<tokio::time::Instant> {
+        let rec = self.reconcile.lock();
+        let mut earliest_utc: Option<i64> = None;
+        let mut consider = |utc: i64| {
+            earliest_utc = Some(earliest_utc.map_or(utc, |cur| cur.min(utc)));
+        };
+        if rec.gap_started_utc > 0 {
+            consider(rec.gap_started_utc.saturating_add(2 * TICKS_PER_SECOND));
+        }
+        if rec.ad_transition_started_utc > 0 {
+            consider(
+                rec.ad_transition_started_utc
+                    .saturating_add(45 * TICKS_PER_SECOND),
+            );
+        }
+        if !rec.pending_best_key.is_empty() && rec.pending_started_utc > 0 {
+            consider(rec.pending_started_utc.saturating_add(3 * TICKS_PER_SECOND));
+        }
+        drop(rec);
+        let due_utc = earliest_utc?;
+        let now_utc = current_utc_dotnet_ticks();
+        let rem_ticks = (due_utc - now_utc).max(0);
+        let rem_ms = u64::try_from(rem_ticks / 10_000).unwrap_or(0);
+        let delay = if rem_ticks == 0 {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(rem_ms.saturating_add(25))
+        };
+        Some(tokio::time::Instant::now() + delay)
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -390,18 +433,7 @@ impl MediaEngineHost {
             return Some(pinned);
         }
         let mut rec = self.reconcile.lock();
-        update_session_timings(&mut rec, sessions, now_ticks);
-        let dedicated_playing = sessions.iter().any(|s| {
-            s.is_playing
-                && matches!(
-                    detect_from_app_id(&s.source_app_id),
-                    MediaPlatform::Spotify | MediaPlatform::AppleMusic
-                )
-        });
-        let best = sessions
-            .iter()
-            .max_by_key(|s| score_with_state(&mut rec, s, dedicated_playing, now_ticks))?;
-        Some(apply_switch_hysteresis(&mut rec, sessions, best, now_ticks))
+        select_winning_idx(&mut rec, sessions, now_ticks).map(|idx| &sessions[idx])
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -438,8 +470,7 @@ impl MediaEngineHost {
         windows: &[VisibleWindowInfo],
         now_ticks: i64,
     ) {
-        let plat = detect_from_app_id(&winner.source_app_id);
-        let clean_title = winner.title.trim().to_owned();
+        let (plat, clean_title) = refine_winner_platform(winner, windows);
         let clean_artist = winner.artist.trim().to_owned();
         if is_junk_title(&clean_title, &clean_artist) {
             return;
@@ -452,23 +483,61 @@ impl MediaEngineHost {
         if self.should_quarantine_youtube_ad(&ad_ref, windows, now_ticks) {
             return;
         }
-        let (dur_sec, pos_sec) = (
-            ticks_to_secs(winner.duration_ticks),
-            ticks_to_secs(winner.position_ticks),
-        );
-        let is_live = self.reconcile.lock().classifier.classify(
-            &winner.session_key,
-            (dur_sec, pos_sec.min(dur_sec), 0.0, winner.is_playing),
-        );
+        let is_live = self.classify_and_init_sync(winner, now_ticks);
         self.progress
             .lock()
             .on_media_snapshot(build_progress_snapshot(winner, plat, is_live), now_ticks);
         let is_pinned = self.update_pin_on_winner(winner, &clean_title);
         let snap = build_winner_snapshot(winner, plat, (clean_title, clean_artist), is_pinned);
-        *self.snapshot.write() = snap.clone();
-        let _ = self
-            .queue
-            .push(MediaEvent::SnapshotChanged { snapshot: snap });
+        self.publish_snapshot_if_changed(snap, now_ticks);
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    fn classify_and_init_sync(&self, winner: &SmtcRawSession, now_ticks: i64) -> bool {
+        let dur_sec = ticks_to_secs(winner.duration_ticks);
+        let seek_start_sec = ticks_to_secs(winner.seek_start_ticks);
+        let mut rec = self.reconcile.lock();
+        if rec.startup_sync_until_utc == 0 {
+            rec.startup_sync_until_utc = now_ticks.saturating_add(5 * TICKS_PER_SECOND);
+        }
+        rec.classifier.classify(
+            &winner.session_key,
+            (dur_sec, seek_start_sec, 0.0, winner.is_playing),
+        )
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    fn publish_snapshot_if_changed(&self, snap: MediaSnapshot, now_ticks: i64) {
+        let sync_until = self.reconcile.lock().startup_sync_until_utc;
+        let prev = self.snapshot.read();
+        let should_pub = evaluate_should_publish(&MediaPublishInputs {
+            force_refresh: prev.track.is_empty() && !snap.track.is_empty(),
+            metadata_changed: prev.track != snap.track
+                || prev.artist != snap.artist
+                || prev.album != snap.album
+                || prev.session_key != snap.session_key,
+            thumbnail_changed: false,
+            playback_changed: prev.is_playing != snap.is_playing,
+            timeline_changed: prev.duration_ticks != snap.duration_ticks,
+            source_changed: prev.media_source != snap.media_source,
+            seek_capability_changed: prev.is_seek_enabled != snap.is_seek_enabled,
+            pip_changed: false,
+            throttle_changed: false,
+            is_throttled: false,
+            is_playing: snap.is_playing,
+            position_ticks: snap.position_ticks,
+            last_position_ticks: prev.position_ticks,
+            duration_ticks: snap.duration_ticks,
+            now_utc_ticks: now_ticks,
+            startup_sync_until_utc_ticks: sync_until,
+        });
+        drop(prev);
+        if should_pub {
+            *self.snapshot.write() = snap.clone();
+            let _ = self
+                .queue
+                .push(MediaEvent::SnapshotChanged { snapshot: snap });
+        }
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -531,12 +600,93 @@ impl MediaEngineHost {
 }
 
 #[cfg(all(windows, not(miri)))]
-fn update_session_timings(rec: &mut ReconcileState, sessions: &[SmtcRawSession], now_ticks: i64) {
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+fn refine_winner_platform(
+    winner: &SmtcRawSession,
+    windows: &[VisibleWindowInfo],
+) -> (MediaPlatform, String) {
+    let mut plat = detect_from_app_id(&winner.source_app_id);
+    let mut title = winner.title.trim().to_owned();
+    if !matches!(plat, MediaPlatform::Unknown | MediaPlatform::Browser)
+        && !is_browser_app(&winner.source_app_id)
+    {
+        return (plat, title);
+    }
+    let meta_plat =
+        detect_platform_from_metadata(&title, winner.artist.trim(), winner.album.trim());
+    if meta_plat != MediaPlatform::Unknown {
+        plat = meta_plat;
+    }
+    let title_low = title.to_lowercase();
+    let title_norm = normalize_for_loose_match(&title_low);
+    for w in windows {
+        let inp = WindowTitleDetectInput {
+            win_title: &w.title,
+            track_lower: &title_low,
+            track_norm: &title_norm,
+            has_track: !title.is_empty(),
+            cur_track: &title,
+        };
+        if let Some((win_plat, better)) = detect_from_window_title(&inp) {
+            if matches!(plat, MediaPlatform::Unknown | MediaPlatform::Browser) {
+                plat = win_plat;
+            }
+            if let Some(better_title) = better {
+                title = better_title;
+            }
+            break;
+        }
+    }
+    (plat, title)
+}
+
+#[cfg(all(windows, not(miri)))]
+fn select_winning_idx(
+    rec: &mut ReconcileState,
+    sessions: &[SmtcRawSession],
+    now_ticks: i64,
+) -> Option<usize> {
+    let advances = update_session_timings(rec, sessions, now_ticks);
+    let dedicated_playing = sessions.iter().any(|s| {
+        s.is_playing
+            && matches!(
+                detect_from_app_id(&s.source_app_id),
+                MediaPlatform::Spotify | MediaPlatform::AppleMusic
+            )
+    });
+    let best_idx = (0..sessions.len()).max_by_key(|&i| {
+        score_with_state(
+            rec,
+            &sessions[i],
+            advances[i],
+            (dedicated_playing, now_ticks),
+        )
+    })?;
+    Some(apply_switch_hysteresis_idx(
+        rec, sessions, best_idx, now_ticks,
+    ))
+}
+
+#[cfg(all(windows, not(miri)))]
+fn update_session_timings(
+    rec: &mut ReconcileState,
+    sessions: &[SmtcRawSession],
+    now_ticks: i64,
+) -> Vec<TimelineAdvanceResult> {
+    let mut advances = Vec::with_capacity(sessions.len());
     for s in sessions {
         rec.store.set_playing_state(&s.session_key, s.is_playing);
-        let _ = rec
+        let adv = rec
             .store
             .record_timeline_position(&s.session_key, s.position_ticks, now_ticks);
+        advances.push(adv);
         let entry = rec.timings.entry(s.session_key.clone()).or_default();
         if s.is_playing {
             if !entry.was_playing {
@@ -547,6 +697,7 @@ fn update_session_timings(rec: &mut ReconcileState, sessions: &[SmtcRawSession],
         }
         entry.was_playing = s.is_playing;
     }
+    advances
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -572,16 +723,14 @@ fn age_ticks_secs(now_ticks: i64, then_ticks: i64) -> Option<f64> {
 
 #[cfg(all(windows, not(miri)))]
 fn score_with_state(
-    rec: &mut ReconcileState,
+    rec: &ReconcileState,
     s: &SmtcRawSession,
-    dedicated_playing: bool,
-    now_ticks: i64,
+    adv: TimelineAdvanceResult,
+    flags: (bool, i64),
 ) -> i32 {
+    let (dedicated_playing, now_ticks) = flags;
     let plat = detect_from_app_id(&s.source_app_id);
     let timing = rec.timings.get(&s.session_key).copied().unwrap_or_default();
-    let adv = rec
-        .store
-        .record_timeline_position(&s.session_key, s.position_ticks, now_ticks);
     let artist_trimmed = s.artist.trim();
     score_session(&SessionScoreInputs {
         has_title: !s.title.trim().is_empty(),
@@ -608,31 +757,33 @@ fn score_with_state(
 }
 
 #[cfg(all(windows, not(miri)))]
-fn apply_switch_hysteresis<'a>(
+fn apply_switch_hysteresis_idx(
     rec: &mut ReconcileState,
-    sessions: &'a [SmtcRawSession],
-    best: &'a SmtcRawSession,
+    sessions: &[SmtcRawSession],
+    best_idx: usize,
     now_ticks: i64,
-) -> &'a SmtcRawSession {
+) -> usize {
+    let best = &sessions[best_idx];
     if rec.current_session_key.is_empty() || rec.current_session_key == best.session_key {
         rec.current_session_key.clone_from(&best.session_key);
         rec.pending_best_key.clear();
-        return best;
+        return best_idx;
     }
-    let Some(curr) = sessions
+    let Some((curr_idx, curr)) = sessions
         .iter()
-        .find(|s| s.session_key == rec.current_session_key)
+        .enumerate()
+        .find(|(_, s)| s.session_key == rec.current_session_key)
     else {
         rec.current_session_key.clone_from(&best.session_key);
         rec.pending_best_key.clear();
-        return best;
+        return best_idx;
     };
     if eval_switch_hold(rec, curr, best, now_ticks) {
-        return curr;
+        return curr_idx;
     }
     rec.current_session_key.clone_from(&best.session_key);
     rec.pending_best_key.clear();
-    best
+    best_idx
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -720,5 +871,70 @@ fn build_winner_snapshot(
 impl Drop for MediaEngineHost {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(all(test, windows, not(miri)))]
+mod tests {
+    use super::*;
+
+    fn mk_raw(key: &str, pos_s: i64, dur_s: i64, seek_start_s: i64) -> SmtcRawSession {
+        SmtcRawSession {
+            source_app_id: "Spotify.exe".into(),
+            session_key: key.into(),
+            title: "Track".into(),
+            artist: "Artist".into(),
+            is_playing: true,
+            position_ticks: pos_s * TICKS_PER_SECOND,
+            duration_ticks: dur_s * TICKS_PER_SECOND,
+            seek_start_ticks: seek_start_s * TICKS_PER_SECOND,
+            playback_rate: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vod_playback_with_zero_seek_start_is_not_classified_live() {
+        let host = MediaEngineHost::new(0, &[]).ok();
+        assert!(host.is_some());
+        if let Some(h) = host {
+            let vod = mk_raw("s1", 30, 180, 0);
+            let live = mk_raw("s2", 30, 180, 10);
+            let now = 638_700_000_000_000_000_i64;
+            assert!(!h.classify_and_init_sync(&vod, now));
+            assert!(h.classify_and_init_sync(&live, now));
+        }
+    }
+
+    #[test]
+    fn single_record_timeline_position_produces_real_advance_and_stall_scores() {
+        let mut rec = ReconcileState::default();
+        let t0 = 638_700_000_000_000_000_i64;
+        let s_adv_0 = mk_raw("adv", 10, 180, 0);
+        let s_stall_0 = mk_raw("stall", 10, 180, 0);
+        let first_adv = update_session_timings(&mut rec, &[s_adv_0, s_stall_0], t0);
+        assert_eq!(
+            first_adv,
+            vec![
+                TimelineAdvanceResult::Indeterminate,
+                TimelineAdvanceResult::Indeterminate
+            ]
+        );
+
+        let t1 = t0 + 5 * TICKS_PER_SECOND;
+        let s_adv_1 = mk_raw("adv", 15, 180, 0);
+        let s_stall_1 = mk_raw("stall", 10, 180, 0);
+        let next_adv = update_session_timings(&mut rec, &[s_adv_1.clone(), s_stall_1.clone()], t1);
+        assert_eq!(
+            next_adv,
+            vec![
+                TimelineAdvanceResult::Advanced,
+                TimelineAdvanceResult::Stalled
+            ]
+        );
+
+        let adv_score = score_with_state(&rec, &s_adv_1, next_adv[0], (false, t1));
+        let stall_score = score_with_state(&rec, &s_stall_1, next_adv[1], (false, t1));
+        assert!(adv_score > stall_score);
     }
 }

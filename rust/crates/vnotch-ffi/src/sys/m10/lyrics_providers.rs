@@ -13,14 +13,14 @@ use vnotch_core::foundation::catalog_match::{
     lyrics_normalize_for_matching, spotify_extract_track_id,
 };
 use vnotch_core::lyrics::{
-    BoundedLruCache, LyricFormatKind, LyricsProvider, ParsedLyrics, decode_html_entities,
-    decode_krc_to_utf8, generate_search_candidates, is_credit_header_line,
+    BoundedLruCache, LyricFormatKind, LyricsProvider, ParsedLyricLine, ParsedLyrics,
+    decode_html_entities, decode_krc_to_utf8, generate_search_candidates, is_credit_header_line,
     normalize_provider_order, parse_lrc_mux_response, parse_lyrics, parse_provider_order,
     strip_title_extras,
 };
 use vnotch_core::media::youtube::{
-    YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url, parse_youtube_payload,
-    select_best_subtitle_track,
+    YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url, order_subtitle_tracks,
+    parse_youtube_payload,
 };
 
 use super::http_shared::{
@@ -214,11 +214,12 @@ impl LyricsSessionHost {
         let key_owned = cache_key.to_owned();
         if force {
             self.sub_cache.lock().remove(&key_owned);
-            self.sub_in_flight
-                .lock()
-                .entry(key_owned)
-                .or_default()
-                .push(job_id);
+            let mut flight = self.sub_in_flight.lock();
+            if let Some(waiters) = flight.get_mut(&key_owned) {
+                waiters.push(job_id);
+                return true;
+            }
+            flight.insert(key_owned, vec![job_id]);
             return false;
         }
         if let Some(hit) = self.sub_cache.lock().get(&key_owned).cloned() {
@@ -857,41 +858,29 @@ async fn fetch_youtube_subtitles(
     cfg: &SubtitleConfigJson,
 ) -> Option<(String, bool, Option<ParsedLyrics>)> {
     let client = http_client().ok()?;
-    let best = pick_youtube_caption_track(client, video_id, cfg).await?;
-    if !is_allowed_caption_base_url(&best.base_url) {
-        return None;
+    let candidates = fetch_ordered_youtube_tracks(client, video_id, cfg).await;
+    for track in candidates {
+        if let Some(cues) = try_fetch_caption_track(client, &track).await {
+            return Some((track.language_code, track.is_auto_generated, Some(cues)));
+        }
     }
-    let xml_resp = client
-        .get(&best.base_url)
-        .timeout(TIMEOUT_LRCLIB_YT)
-        .send()
-        .await
-        .ok()?;
-    if !xml_resp.status().is_success() {
-        return None;
-    }
-    let xml_bytes = read_limited_bytes(xml_resp, MAX_TEXT_RESPONSE_BYTES).await?;
-    let cues = parse_lyrics(&xml_bytes, false, LyricFormatKind::YouTubeXml).ok()?;
-    Some((
-        best.language_code.clone(),
-        best.is_auto_generated,
-        Some(cues),
-    ))
+    None
 }
 
-async fn pick_youtube_caption_track(
+async fn try_fetch_caption_track(
     client: &Client,
-    video_id: &str,
-    cfg: &SubtitleConfigJson,
-) -> Option<YoutubeSubtitleTrack> {
-    let payload = serde_json::json!({
-        "videoId": video_id,
-        "context": { "client": { "clientName": "ANDROID", "clientVersion": "20.10.38" } }
-    });
+    track: &YoutubeSubtitleTrack,
+) -> Option<ParsedLyrics> {
+    if !is_allowed_caption_base_url(&track.base_url) {
+        return None;
+    }
+    let clean_url = strip_fmt_srv3(&track.base_url);
+    if !is_allowed_caption_base_url(&clean_url) {
+        return None;
+    }
     let resp = client
-        .post("https://www.youtube.com/youtubei/v1/player")
+        .get(&clean_url)
         .timeout(TIMEOUT_LRCLIB_YT)
-        .json(&payload)
         .send()
         .await
         .ok()?;
@@ -899,14 +888,91 @@ async fn pick_youtube_caption_track(
         return None;
     }
     let bytes = read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let parsed_yt = parse_youtube_payload(YoutubeParseKind::InnerTubePlayer, text).ok()?;
+    let cues = parse_youtube_caption_bytes(&bytes)?;
+    (!cues.lines.is_empty()).then_some(cues)
+}
+
+fn parse_youtube_caption_bytes(bytes: &[u8]) -> Option<ParsedLyrics> {
+    if !is_json3_caption_bytes(bytes) {
+        return parse_lyrics(bytes, false, LyricFormatKind::YouTubeXml).ok();
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let payload = parse_youtube_payload(YoutubeParseKind::Json3Cues, text).ok()?;
+    let mut out = ParsedLyrics::default();
+    for row in payload.rows {
+        let off = u32::try_from(out.text.len()).ok()?;
+        let len = u32::try_from(row.fields[0].len()).ok()?;
+        out.text.push_str(&row.fields[0]);
+        out.lines.push(ParsedLyricLine {
+            start_ticks: row.ticks,
+            utf8_offset: off,
+            utf8_len: len,
+            word_offset: 0,
+            word_count: 0,
+        });
+    }
+    Some(out)
+}
+
+async fn fetch_ordered_youtube_tracks(
+    client: &Client,
+    video_id: &str,
+    cfg: &SubtitleConfigJson,
+) -> Vec<YoutubeSubtitleTrack> {
+    let payload = serde_json::json!({
+        "videoId": video_id,
+        "context": { "client": { "clientName": "ANDROID", "clientVersion": "20.10.38" } }
+    });
+    let Ok(resp) = client
+        .post("https://www.youtube.com/youtubei/v1/player")
+        .timeout(TIMEOUT_LRCLIB_YT)
+        .json(&payload)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Some(bytes) = read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    filter_and_order_tracks(text, cfg)
+}
+
+fn filter_and_order_tracks(text: &str, cfg: &SubtitleConfigJson) -> Vec<YoutubeSubtitleTrack> {
+    let Ok(parsed_yt) = parse_youtube_payload(YoutubeParseKind::InnerTubePlayer, text) else {
+        return Vec::new();
+    };
     let eligible: Vec<YoutubeSubtitleTrack> = parsed_yt
         .subtitle_tracks
         .into_iter()
         .filter(|t| cfg.allow_auto_generated || !t.is_auto_generated)
         .collect();
-    select_best_subtitle_track(&eligible, &cfg.preferred_language).cloned()
+    order_subtitle_tracks(&eligible, &cfg.preferred_language)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+fn strip_fmt_srv3(url: &str) -> String {
+    let mut out = url.to_owned();
+    while let Some(pos) = out.to_ascii_lowercase().find("&fmt=srv3") {
+        out.replace_range(pos..pos + 9, "");
+    }
+    out
+}
+
+fn is_json3_caption_bytes(bytes: &[u8]) -> bool {
+    let first = bytes
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace() && *b != 0xEF && *b != 0xBB && *b != 0xBF);
+    matches!(first, Some(b'{' | b'['))
 }
 
 fn wrap_hit(provider: &str, parsed: ParsedLyrics) -> ProviderOutcome {
@@ -938,5 +1004,34 @@ fn catalog_query(req: &LyricsFetchRequestJson) -> CatalogQuery<'_> {
         target_ms: req.duration_seconds.max(0) * 1000,
         context_bytes: &[],
         context_id: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_fmt_srv3_and_detects_json3_or_xml() {
+        assert_eq!(
+            strip_fmt_srv3("https://www.youtube.com/api/timedtext?v=1&FMT=SRV3&lang=en"),
+            "https://www.youtube.com/api/timedtext?v=1&lang=en"
+        );
+        let json3 = br#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Hi"}]}]}"#;
+        assert!(is_json3_caption_bytes(json3));
+        let parsed = parse_youtube_caption_bytes(json3);
+        assert_eq!(parsed.as_ref().map(|p| p.lines.len()), Some(1));
+        assert!(!is_json3_caption_bytes(
+            b"<transcript><text start=\"1\">hi</text></transcript>"
+        ));
+    }
+
+    #[test]
+    fn coalesces_concurrent_forced_subtitle_fetches() {
+        let host = LyricsSessionHost::new(0, 16);
+        assert!(!host.try_serve_or_coalesce_subtitles(("v1|en|true", "v1"), 1, true));
+        assert!(host.try_serve_or_coalesce_subtitles(("v1|en|true", "v1"), 2, true));
+        let waiters = host.sub_in_flight.lock().remove("v1|en|true");
+        assert_eq!(waiters, Some(vec![1, 2]));
     }
 }

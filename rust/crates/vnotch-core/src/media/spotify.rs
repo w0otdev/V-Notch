@@ -512,6 +512,8 @@ pub struct MusixmatchTrackMatch {
     pub track_id: i64,
     /// Common track ID.
     pub commontrack_id: i64,
+    /// Associated Spotify base62 track ID when returned by Musixmatch.
+    pub track_spotify_id: String,
     /// Track title.
     pub track_name: String,
     /// Artist name.
@@ -524,7 +526,7 @@ pub struct MusixmatchTrackMatch {
     pub has_lyrics: bool,
 }
 
-/// Parses a Musixmatch `matcher.track.get` or `track.search` JSON payload.
+/// Parses a Musixmatch `matcher.track.get`, `macro.subtitles.get`, or `track.search` JSON payload.
 #[must_use]
 pub fn parse_musixmatch_track_response(json: &str) -> Vec<MusixmatchTrackMatch> {
     let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
@@ -534,6 +536,19 @@ pub fn parse_musixmatch_track_response(json: &str) -> Vec<MusixmatchTrackMatch> 
         return Vec::new();
     };
     let mut matches = Vec::new();
+    collect_mxm_tracks_from_body(body, &mut matches);
+    if let Some(macro_body) = body
+        .get("macro_calls")
+        .and_then(|mc| mc.get("matcher.track.get"))
+        .and_then(|m| m.get("message"))
+        .and_then(|m| m.get("body"))
+    {
+        collect_mxm_tracks_from_body(macro_body, &mut matches);
+    }
+    matches
+}
+
+fn collect_mxm_tracks_from_body(body: &serde_json::Value, matches: &mut Vec<MusixmatchTrackMatch>) {
     if let Some(track) = body.get("track")
         && let Some(parsed) = parse_mxm_track_obj(track)
     {
@@ -546,41 +561,35 @@ pub fn parse_musixmatch_track_response(json: &str) -> Vec<MusixmatchTrackMatch> 
             }
         }
     }
-    matches
+}
+
+fn mxm_str(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn mxm_i64(v: &serde_json::Value, key: &str) -> i64 {
+    v.get(key).and_then(serde_json::Value::as_i64).unwrap_or(0)
 }
 
 fn parse_mxm_track_obj(track: &serde_json::Value) -> Option<MusixmatchTrackMatch> {
-    let track_id = track.get("track_id")?.as_i64()?;
-    let track_name = track
-        .get("track_name")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let artist_name = track
-        .get("artist_name")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let track_id = mxm_i64(track, "track_id");
+    let track_spotify_id = mxm_str(track, "track_spotify_id").trim().to_string();
+    let track_name = mxm_str(track, "track_name");
+    if track_id == 0 && track_spotify_id.is_empty() && track_name.is_empty() {
+        return None;
+    }
     Some(MusixmatchTrackMatch {
         track_id,
-        commontrack_id: track
-            .get("commontrack_id")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0),
+        commontrack_id: mxm_i64(track, "commontrack_id"),
+        track_spotify_id,
         track_name,
-        artist_name,
-        track_length_secs: track
-            .get("track_length")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0),
-        has_subtitles: track
-            .get("has_subtitles")
-            .and_then(serde_json::Value::as_i64)
-            .is_some_and(|v| v != 0),
-        has_lyrics: track
-            .get("has_lyrics")
-            .and_then(serde_json::Value::as_i64)
-            .is_some_and(|v| v != 0),
+        artist_name: mxm_str(track, "artist_name"),
+        track_length_secs: mxm_i64(track, "track_length"),
+        has_subtitles: mxm_i64(track, "has_subtitles") != 0,
+        has_lyrics: mxm_i64(track, "has_lyrics") != 0,
     })
 }
 
@@ -681,5 +690,17 @@ mod tests {
         let entries = parsed.unwrap_or_default();
         assert_eq!(entries.len(), 1);
         assert!(is_valid_canvas_url(&entries[0].canvas_url));
+    }
+
+    #[test]
+    fn parses_musixmatch_macro_track_spotify_id() {
+        let json = r#"{"message":{"body":{"macro_calls":{"matcher.track.get":{"message":{"body":{"track":{"track_name":"Never Gonna Give You Up","artist_name":"Rick Astley","track_length":213,"track_spotify_id":"4cOdK2wGLETKBW3PvgPWqT"}}}}}}}}"#;
+        let list = parse_musixmatch_track_response(json);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].track_spotify_id, "4cOdK2wGLETKBW3PvgPWqT");
+        assert!(
+            score_musixmatch_candidate(&list[0], "Never Gonna Give You Up", "Rick Astley", 213)
+                >= 90
+        );
     }
 }
