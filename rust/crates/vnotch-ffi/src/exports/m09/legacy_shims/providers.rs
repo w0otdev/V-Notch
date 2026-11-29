@@ -16,9 +16,9 @@ use vnotch_core::spotlight::{
     classify_shell_target, classify_system_action, compute_everything_final_score,
     compute_everything_search_params, extract_reply_item_offsets, is_apps_folder_target,
     is_explicit_path, is_file_name_query, is_launchable_system_ext, is_target_string_safe,
-    normalize_wsearch_result_path, pack_everything_ipc_query_u16, read_reply_item_count,
-    sanitize_wsearch_query, score_system_command_entry, score_system_file, should_include,
-    should_search,
+    is_unc_path, normalize_wsearch_result_path, pack_everything_ipc_query_u16,
+    read_reply_item_count, sanitize_wsearch_query, score_system_command_entry, score_system_file,
+    should_include, should_search,
 };
 
 use crate::abi::{VnStatus, ffi_guard};
@@ -170,7 +170,7 @@ pub extern "system" fn vn_spotlight_launcher_reveal_in_explorer(
         }
         let units = read_u16_view(path, path_len)?;
         let text = String::from_utf16_lossy(units);
-        if !is_target_string_safe(&text) {
+        if !is_target_string_safe(&text) || is_unc_path(&text) {
             return Err(VnStatus::InvalidArg);
         }
         let mut wide_null = Vec::with_capacity(units.len() + 1);

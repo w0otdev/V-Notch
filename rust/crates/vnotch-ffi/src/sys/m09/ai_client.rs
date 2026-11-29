@@ -363,11 +363,12 @@ fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
     let hh = hms.next()?.parse::<i64>().ok()?;
     let mm = hms.next()?.parse::<i64>().ok()?;
     let ss = hms.next()?.parse::<i64>().ok()?;
-    if !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 59 {
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 59 {
         return None;
     }
     let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+    days.checked_mul(86_400)?
+        .checked_add(hh * 3600 + mm * 60 + ss)
 }
 
 fn parse_http_month(m: &str) -> Option<i64> {
@@ -644,5 +645,31 @@ fn map_reqwest_error(err: &reqwest::Error, received_delta: bool) -> (String, Str
             "spotlight.ai.networkError".to_owned(),
             "network error".to_owned(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_date_parser_rejects_huge_year_overflow_and_accepts_imf_fixdate() {
+        assert_eq!(
+            parse_http_date_unix_secs("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        assert!(parse_http_date_unix_secs("Sun, 06 Nov 1994 08:49:37 GMT").is_some());
+        assert_eq!(
+            parse_http_date_unix_secs("Sun, 06 Nov 999999999999999999 08:49:37 GMT"),
+            None
+        );
+        assert_eq!(
+            parse_http_date_unix_secs("Sun, 06 Nov 10000 08:49:37 GMT"),
+            None
+        );
+        assert_eq!(
+            parse_http_date_unix_secs("Wed, 31 Dec 1969 23:59:59 GMT"),
+            None
+        );
     }
 }

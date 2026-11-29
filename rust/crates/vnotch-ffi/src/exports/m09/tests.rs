@@ -216,6 +216,11 @@ fn verify_everything_pack_shim() {
         0
     );
     assert_eq!(count, 0);
+    let unc = to_u16(r"\\server\share\file.txt");
+    assert_eq!(
+        vn_spotlight_launcher_reveal_in_explorer(unc.as_ptr(), i32_len(unc.len())),
+        VnStatus::InvalidArg as i32
+    );
 }
 
 #[test]

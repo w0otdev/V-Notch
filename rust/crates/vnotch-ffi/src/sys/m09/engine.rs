@@ -29,7 +29,7 @@ const SPOTLIGHT_DEFER_DELAY_MS: u64 = 75;
 use crate::events::EventQueue;
 use crate::sys::m03::{Win32Clock, Win32FileReplacer};
 
-use super::dir_walk::{LocalFileSearchSession, LocalWalkRequest, execute_local_walk};
+use super::dir_walk::{LocalWalkRequest, execute_local_walk};
 use super::events::SpotlightEvent;
 use super::everything_ipc::EverythingIpcClient;
 use super::shared_tokio_runtime;
@@ -130,7 +130,6 @@ pub struct SpotlightSearchEngine {
     queue: Arc<EventQueue<SpotlightEvent>>,
     everything: Arc<EverythingIpcClient>,
     wsearch: Arc<WSearchClient>,
-    local_session: Arc<LocalFileSearchSession>,
     app_index: RwLock<Option<Arc<AppSearchIndex>>>,
     state: RwLock<EngineState>,
     generation: AtomicU64,
@@ -153,7 +152,6 @@ impl SpotlightSearchEngine {
             queue,
             everything,
             wsearch: Arc::new(WSearchClient::default()),
-            local_session: Arc::new(LocalFileSearchSession::new()),
             app_index: RwLock::new(None),
             state: RwLock::new(parsed.state),
             generation: AtomicU64::new(0),
@@ -254,7 +252,6 @@ impl SpotlightSearchEngine {
         if let Some(tx) = self.active_watch.lock().take() {
             let _ = tx.send(true);
         }
-        self.local_session.cancel();
     }
 
     /// Submits a new query using `LatestQuery` single-flight generation cancellation and async provider fan-out.
