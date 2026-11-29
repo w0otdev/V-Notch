@@ -192,13 +192,9 @@ mod tests {
             vn_media_artwork_detect_bounds(&raw const art_req, &raw mut bounds),
             VnStatus::Ok as i32
         );
-        let core_bounds = detect_content_bounds(vnotch_core::media::artwork::ArtworkBoundsInput {
-            pixels: &bgra,
-            width: 4,
-            height: 4,
-            stride: 16,
-            threshold: 24,
-        });
+        let core_bounds = detect_content_bounds(
+            vnotch_core::media::artwork::ArtworkBoundsInput::unscaled(&bgra, 4, 4, 16),
+        );
         assert_eq!(bounds.x, core_bounds.x);
         assert_eq!(bounds.y, core_bounds.y);
         assert_eq!(
@@ -245,7 +241,7 @@ mod tests {
         let status = vn_youtube_parse_utf8(
             json3.as_ptr(),
             i32::try_from(json3.len()).unwrap_or(0),
-            2,
+            6,
             null(),
             0,
             &raw mut yt_h,
@@ -281,5 +277,147 @@ mod tests {
         );
         assert_eq!(vn_spotify_canvas_clear_cache(canvas_h), VnStatus::Ok as i32);
         assert_eq!(vn_spotify_canvas_destroy(canvas_h), VnStatus::Ok as i32);
+    }
+
+    #[test]
+    fn legacy_artwork_dark_bars_and_scale() {
+        let mut bgra = vec![0u8; 16 * 16 * 4];
+        for y in 3..13 {
+            for x in 0..16 {
+                let idx = (y * 16 + x) * 4;
+                bgra[idx..idx + 4].copy_from_slice(&[200, 200, 200, 255]);
+            }
+        }
+        let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+        let len = i32::try_from(bgra.len()).unwrap_or(0);
+        let status = vn_media_artwork_detect_content_bounds(
+            bgra.as_ptr(),
+            len,
+            64,
+            16,
+            16,
+            32,
+            32,
+            0.5,
+            0.5,
+            &raw mut x,
+            &raw mut y,
+            &raw mut w,
+            &raw mut h,
+        );
+        assert_eq!(status, VnStatus::Ok as i32);
+        assert_eq!((x, y, w, h), (0, 6, 32, 20));
+    }
+
+    #[test]
+    fn legacy_artwork_square_crop_zoom() {
+        let (mut aspect, mut sq, mut cx, mut cy) = (0.0f64, 0, 0, 0);
+        let st = vn_media_artwork_compute_square_crop_metrics(
+            100,
+            200,
+            &raw mut aspect,
+            &raw mut sq,
+            &raw mut cx,
+            &raw mut cy,
+        );
+        assert_eq!(st, VnStatus::Ok as i32);
+        assert!((aspect - 0.5).abs() < 1e-9);
+        assert_eq!(sq, 97);
+    }
+
+    #[test]
+    fn legacy_youtube_piped_invidious_and_oembed_parse() {
+        let cases: &[(i32, &[u8])] = &[
+            (
+                1,
+                br#"{"items":[{"url":"/watch?v=dQw4w9WgXcQ","title":"Never","uploaderName":"Rick","duration":212}]}"#,
+            ),
+            (
+                2,
+                br#"[{"videoId":"dQw4w9WgXcQ","title":"Never","author":"Rick","lengthSeconds":212}]"#,
+            ),
+            (3, br#"{"title":"Never","author_name":"Rick"}"#),
+        ];
+        let exp: Vec<u16> = "Never".encode_utf16().collect();
+        for &(kind, json) in cases {
+            let (mut h, mut count, mut has_coll) = (0i64, 0i32, 0u8);
+            let mut rows: *const VnYoutubeJsonRowLegacy = null();
+            let mut chars: *const u16 = null();
+            assert_eq!(
+                vn_youtube_parse_utf8(
+                    json.as_ptr(),
+                    i32::try_from(json.len()).unwrap_or(0),
+                    kind,
+                    exp.as_ptr(),
+                    i32::try_from(exp.len()).unwrap_or(0),
+                    &raw mut h,
+                    &raw mut rows,
+                    &raw mut count,
+                    &raw mut chars,
+                    &raw mut has_coll,
+                ),
+                VnStatus::Ok as i32
+            );
+            assert_eq!(count, 1, "expected 1 row for kind {kind}");
+            assert_eq!(vn_youtube_parsed_close(h), VnStatus::Ok as i32);
+        }
+    }
+
+    #[repr(C, packed)]
+    struct SolverInputsPacked {
+        start_time_ticks: i64,
+        end_time_ticks: i64,
+        max_seek_time_ticks: i64,
+        position_ticks: i64,
+        last_updated_utc_ticks: i64,
+        last_updated_offset_ticks: i64,
+        is_initial_or_big_change: u8,
+        is_new_track: u8,
+        is_browser_timeline_track: u8,
+        is_live_timeline: u8,
+        is_playing: u8,
+        playback_rate: f64,
+        now_utc_ticks: i64,
+        now_offset_ticks: i64,
+    }
+
+    #[repr(C, packed)]
+    #[derive(Default)]
+    struct SolverOutputPacked {
+        position_ticks: i64,
+        duration_ticks: i64,
+        last_updated_utc_ticks: i64,
+        last_updated_offset_ticks: i64,
+        is_indeterminate: u8,
+    }
+
+    #[test]
+    fn legacy_timeline_solver_preserves_last_updated_utc_ticks() {
+        let expected_utc = 638_700_000_000_000_000_i64;
+        let input = SolverInputsPacked {
+            start_time_ticks: 0,
+            end_time_ticks: 200_000_000,
+            max_seek_time_ticks: 0,
+            position_ticks: 10_000_000,
+            last_updated_utc_ticks: expected_utc,
+            last_updated_offset_ticks: 36_000_000_000,
+            is_initial_or_big_change: 0,
+            is_new_track: 0,
+            is_browser_timeline_track: 0,
+            is_live_timeline: 0,
+            is_playing: 1,
+            playback_rate: 1.0,
+            now_utc_ticks: expected_utc + 500_000,
+            now_offset_ticks: 36_000_000_000,
+        };
+        let mut out = SolverOutputPacked::default();
+        assert_eq!(
+            vn_timeline_solver_solve((&raw const input).cast(), (&raw mut out).cast()),
+            VnStatus::Ok as i32
+        );
+        let out_utc = out.last_updated_utc_ticks;
+        let out_dur = out.duration_ticks;
+        assert_eq!(out_utc, expected_utc);
+        assert_eq!(out_dur, 200_000_000);
     }
 }

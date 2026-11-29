@@ -6,7 +6,7 @@
 )]
 
 use vnotch_core::lyrics::{LyricFormatKind, decode_krc_to_utf8, parse_lyrics};
-use vnotch_core::media::artwork::{ArtworkBoundsInput, detect_content_bounds};
+use vnotch_core::media::artwork::{ArtworkBoundsInput, detect_content_bounds_checked};
 use vnotch_core::media::spotify::{DEFAULT_TOTP_DIGITS, DEFAULT_TOTP_PERIOD_SECS, generate_totp};
 
 use super::pods::{
@@ -16,13 +16,13 @@ use super::pods::{
     write_out, write_owned_bytes,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
-use crate::handles::HandleRegistry;
+use crate::handles::{HandleRegistry, ImmortalRegistry};
 use crate::sys::m10::{
     BrowserTabAction, LyricsSessionHost, MediaEngineHost, SpotifyCanvasHost, TransportAction,
     acquire_media_event_session, create_media_event_session, destroy_media_event_session,
 };
 
-static MEDIA_ENGINES: HandleRegistry<MediaEngineHost> = HandleRegistry::new();
+static MEDIA_ENGINES: ImmortalRegistry<MediaEngineHost> = ImmortalRegistry::new();
 static LYRICS_SESSIONS: HandleRegistry<LyricsSessionHost> = HandleRegistry::new();
 static SPOTIFY_CANVASES: HandleRegistry<SpotifyCanvasHost> = HandleRegistry::new();
 
@@ -239,13 +239,17 @@ pub extern "system" fn vn_media_artwork_detect_bounds(
         if r.width <= 0 || r.height <= 0 || r.stride <= 0 {
             return Err(VnStatus::InvalidArg);
         }
-        let bounds = detect_content_bounds(ArtworkBoundsInput {
+        let bounds = detect_content_bounds_checked(ArtworkBoundsInput {
             pixels,
+            stride: r.stride,
+            sw: if r.sw > 0 { r.sw } else { r.width },
+            sh: if r.sh > 0 { r.sh } else { r.height },
             width: r.width,
             height: r.height,
-            stride: r.stride,
-            threshold: 24,
-        });
+            scale_x: if r.scale_x > 0.0 { r.scale_x } else { 1.0 },
+            scale_y: if r.scale_y > 0.0 { r.scale_y } else { 1.0 },
+        })
+        .map_err(to_status)?;
         write_out(
             out_bounds,
             VnArtworkBoundsResult {

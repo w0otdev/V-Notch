@@ -1,4 +1,5 @@
 //! Criterion microbenchmarks for M10 Media & Lyrics (`vnotch-core` and `vnotch_rust`).
+#![forbid(unsafe_code)]
 #![allow(
     missing_docs,
     reason = "criterion_group! macro generates an undocumented pub fn benches()"
@@ -351,13 +352,7 @@ fn bench_artwork_bounds_1080p(group: &mut BenchmarkGroup<'_, WallTime>) {
     const H: i32 = 1080;
     let stride = W * 4;
     let pixels = make_1080p_letterbox_bgra();
-    let core_in = ArtworkBoundsInput {
-        pixels: &pixels,
-        width: W,
-        height: H,
-        stride,
-        threshold: 24,
-    };
+    let core_in = ArtworkBoundsInput::unscaled(&pixels, W, H, stride);
     let ffi_req = VnArtworkBoundsRequest {
         bgra_pixels: pixels.as_ptr(),
         scale_x: 1.0,

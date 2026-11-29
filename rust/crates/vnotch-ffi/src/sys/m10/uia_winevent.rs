@@ -1,15 +1,16 @@
 //! Dedicated STA UIA / `WinEventHook` worker thread and caption dedup filter.
 
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 
 const MAX_WATCHED_PIDS: usize = 4;
 const DEDUP_SLOTS: usize = 32;
 
-/// Compact 32-slot recent-caption hash cache and 4-PID watch filter (`<= 50 us` per `WinEvent`).
+/// Compact 32-slot `(hwnd, title_hash)` cache and 4-PID watch filter (`<= 50 us` per `WinEvent`).
 #[derive(Debug)]
 pub struct WinEventCaptionFilter {
     watched_pids: [AtomicU32; MAX_WATCHED_PIDS],
-    recent_hashes: [AtomicU32; DEDUP_SLOTS],
+    recent_hwnds: [AtomicIsize; DEDUP_SLOTS],
+    recent_hashes: [AtomicU64; DEDUP_SLOTS],
     cursor: AtomicU32,
 }
 
@@ -25,7 +26,8 @@ impl WinEventCaptionFilter {
     pub const fn new() -> Self {
         Self {
             watched_pids: [const { AtomicU32::new(0) }; MAX_WATCHED_PIDS],
-            recent_hashes: [const { AtomicU32::new(0) }; DEDUP_SLOTS],
+            recent_hwnds: [const { AtomicIsize::new(0) }; DEDUP_SLOTS],
+            recent_hashes: [const { AtomicU64::new(0) }; DEDUP_SLOTS],
             cursor: AtomicU32::new(0),
         }
     }
@@ -37,7 +39,19 @@ impl WinEventCaptionFilter {
         }
     }
 
-    /// Returns `true` when `pid` is either zero/unfiltered (none configured) or in the 4-PID watch set.
+    /// Returns a snapshot of the 4 configured PIDs (`0` means empty slot).
+    #[cfg(all(windows, not(miri)))]
+    #[must_use]
+    pub fn watched_pids_snapshot(&self) -> [u32; MAX_WATCHED_PIDS] {
+        [
+            self.watched_pids[0].load(Ordering::Acquire),
+            self.watched_pids[1].load(Ordering::Acquire),
+            self.watched_pids[2].load(Ordering::Acquire),
+            self.watched_pids[3].load(Ordering::Acquire),
+        ]
+    }
+
+    /// Returns `true` when `pid` is non-zero and matches the 4-PID watch set (or none configured).
     #[must_use]
     pub fn accepts_pid(&self, pid: u32) -> bool {
         if pid == 0 {
@@ -58,27 +72,34 @@ impl WinEventCaptionFilter {
 
     /// Returns `true` if `(pid, title)` has NOT been seen in the 32-slot ring buffer recently.
     pub fn should_emit_caption(&self, pid: u32, title: &str) -> bool {
+        let hwnd = isize::try_from(pid).unwrap_or(0);
+        self.should_emit_caption_for_hwnd(hwnd, pid, title)
+    }
+
+    /// Returns `true` if `(hwnd, title_hash)` has NOT been seen recently for a watched `pid`.
+    pub fn should_emit_caption_for_hwnd(&self, hwnd: isize, pid: u32, title: &str) -> bool {
         let trimmed = title.trim();
         if trimmed.is_empty() || !self.accepts_pid(pid) {
             return false;
         }
-        let sig = fnv1a_32(pid, trimmed);
-        for slot in &self.recent_hashes {
-            if slot.load(Ordering::Acquire) == sig {
+        let sig = fnv1a_64(trimmed);
+        for (h_slot, t_slot) in self.recent_hwnds.iter().zip(&self.recent_hashes) {
+            if h_slot.load(Ordering::Acquire) == hwnd && t_slot.load(Ordering::Acquire) == sig {
                 return false;
             }
         }
         let idx = (self.cursor.fetch_add(1, Ordering::Relaxed) as usize) % DEDUP_SLOTS;
+        self.recent_hwnds[idx].store(hwnd, Ordering::Release);
         self.recent_hashes[idx].store(sig, Ordering::Release);
         true
     }
 }
 
-fn fnv1a_32(pid: u32, title: &str) -> u32 {
-    let mut hash = 0x811C_9DC5_u32 ^ pid;
+fn fnv1a_64(title: &str) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
     for &b in title.as_bytes() {
-        hash ^= u32::from(b);
-        hash = hash.wrapping_mul(0x0100_0193);
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01B3);
     }
     if hash == 0 { 1 } else { hash }
 }
@@ -122,9 +143,13 @@ impl BrowserTabAction {
 #[derive(Debug)]
 pub struct StaUiaWorker {
     filter: std::sync::Arc<WinEventCaptionFilter>,
+    #[cfg(all(windows, not(miri)))]
     thread_id: AtomicU32,
     last_media_hwnd: AtomicIsize,
+    #[cfg(all(windows, not(miri)))]
     join: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    #[cfg(all(windows, not(miri)))]
+    exit_signal: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 impl Default for StaUiaWorker {
@@ -139,15 +164,29 @@ impl StaUiaWorker {
     pub fn new() -> Self {
         Self {
             filter: std::sync::Arc::new(WinEventCaptionFilter::new()),
+            #[cfg(all(windows, not(miri)))]
             thread_id: AtomicU32::new(0),
             last_media_hwnd: AtomicIsize::new(0),
+            #[cfg(all(windows, not(miri)))]
             join: parking_lot::Mutex::new(None),
+            #[cfg(all(windows, not(miri)))]
+            exit_signal: std::sync::Arc::new((
+                std::sync::Mutex::new(false),
+                std::sync::Condvar::new(),
+            )),
         }
     }
 
-    /// Updates watched browser/Spotify PIDs for the `WinEvent` prefilter.
+    /// Updates watched browser/Spotify PIDs and triggers per-PID `SetWinEventHook` rebinding.
     pub fn set_watched_pids(&self, pids: &[u32]) {
         self.filter.set_watched_pids(pids);
+        #[cfg(all(windows, not(miri)))]
+        {
+            let tid = self.thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                win32_sta::post_rehook(tid);
+            }
+        }
     }
 
     /// Records the most recently matched browser media HWND.
@@ -169,13 +208,17 @@ impl StaUiaWorker {
             if guard.is_some() {
                 return;
             }
+            if let Ok(mut done) = self.exit_signal.0.lock() {
+                *done = false;
+            }
             let filter = std::sync::Arc::clone(&self.filter);
+            let exit_sig = std::sync::Arc::clone(&self.exit_signal);
             let tid_out = ArcTidBridge::new();
             let tid_ref = std::sync::Arc::clone(&tid_out);
             let handle = std::thread::Builder::new()
                 .name("vnotch-sta-uia".to_owned())
                 .spawn(move || {
-                    win32_sta::run_sta_pump(filter, on_caption, &tid_ref);
+                    win32_sta::run_sta_pump(&filter, on_caption, &tid_ref, &exit_sig);
                 });
             if let Ok(jh) = handle {
                 let tid = tid_out.wait_tid();
@@ -187,7 +230,7 @@ impl StaUiaWorker {
         let _ = on_caption;
     }
 
-    /// Signals `WM_QUIT` to the STA thread and joins it cleanly.
+    /// Signals `WM_QUIT` to the STA thread and waits up to `500 ms` before detaching.
     pub fn stop(&self) {
         #[cfg(all(windows, not(miri)))]
         {
@@ -195,13 +238,17 @@ impl StaUiaWorker {
             if tid != 0 {
                 win32_sta::post_quit(tid);
             }
-            if let Some(jh) = self.join.lock().take() {
+            let finished =
+                wait_exit_signal(&self.exit_signal, std::time::Duration::from_millis(500));
+            if let Some(jh) = self.join.lock().take()
+                && finished
+            {
                 let _ = jh.join();
             }
         }
     }
 
-    /// Enumerates visible media-candidate windows on demand.
+    /// Enumerates visible root media-candidate windows on demand.
     #[must_use]
     pub fn scan_visible_windows(&self) -> Vec<VisibleWindowInfo> {
         #[cfg(all(windows, not(miri)))]
@@ -214,13 +261,13 @@ impl StaUiaWorker {
         }
     }
 
-    /// Executes a browser tab activate or navigate-back action on the tracked HWND.
+    /// Executes a browser tab activate or navigate-back action via UIA on the tracked HWND.
     #[must_use]
     pub fn perform_browser_action(&self, action: BrowserTabAction) -> bool {
         #[cfg(all(windows, not(miri)))]
         {
             let hwnd = self.last_media_hwnd.load(Ordering::Acquire);
-            win32_sta::perform_browser_action(hwnd, action)
+            super::uia_com::perform_uia_browser_action(hwnd, action)
         }
         #[cfg(not(all(windows, not(miri))))]
         {
@@ -237,7 +284,19 @@ impl Drop for StaUiaWorker {
 }
 
 #[cfg(all(windows, not(miri)))]
-struct ArcTidBridge {
+fn wait_exit_signal(
+    pair: &(std::sync::Mutex<bool>, std::sync::Condvar),
+    timeout: std::time::Duration,
+) -> bool {
+    let Ok(guard) = pair.0.lock() else {
+        return false;
+    };
+    let res = pair.1.wait_timeout_while(guard, timeout, |done| !*done);
+    res.is_ok_and(|(g, _)| *g)
+}
+
+#[cfg(all(windows, not(miri)))]
+pub(crate) struct ArcTidBridge {
     tid: AtomicU32,
     pair: (std::sync::Mutex<bool>, std::sync::Condvar),
 }
@@ -275,11 +334,13 @@ impl ArcTidBridge {
 }
 
 #[cfg(all(windows, not(miri)))]
-mod win32_sta {
-    use super::{ArcTidBridge, BrowserTabAction, VisibleWindowInfo, WinEventCaptionFilter};
+pub(crate) mod win32_sta {
+    use super::{
+        ArcTidBridge, BrowserTabAction, MAX_WATCHED_PIDS, VisibleWindowInfo, WinEventCaptionFilter,
+    };
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::sync::Arc;
+    use std::sync::{Arc, Condvar, Mutex};
     use vnotch_core::media::platform::matches_platform_title;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::Com::{
@@ -294,12 +355,14 @@ mod win32_sta {
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_LEFT, VK_MENU,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EnumWindows, GetMessageW, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG, PostThreadMessageW,
-        SW_RESTORE, SetForegroundWindow, ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-        WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+        DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EnumWindows, GA_ROOT, GetAncestor, GetMessageW,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG,
+        PeekMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT,
     };
     use windows_sys::core::BOOL;
+
+    const WM_APP_REHOOK: u32 = WM_APP + 1;
 
     struct HookTls {
         filter: Arc<WinEventCaptionFilter>,
@@ -315,18 +378,27 @@ mod win32_sta {
         event: u32,
         hwnd: HWND,
         id_object: i32,
-        _id_child: i32,
+        id_child: i32,
         _event_thread: u32,
         _event_ms: u32,
     ) {
-        if event != EVENT_OBJECT_NAMECHANGE || id_object != 0 || hwnd.is_null() {
-            return;
-        }
-        let mut pid = 0u32;
-        // SAFETY: `hwnd` is non-null from WinEvent callback; `&raw mut pid` is aligned stack memory.
-        unsafe {
-            GetWindowThreadProcessId(hwnd, &raw mut pid);
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if event != EVENT_OBJECT_NAMECHANGE || id_object != 0 || id_child != 0 || hwnd.is_null()
+            {
+                return;
+            }
+            // SAFETY: `GetAncestor(hwnd, GA_ROOT)` probes top-level root ownership safely.
+            if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+                return;
+            }
+            let mut pid = 0u32;
+            // SAFETY: `hwnd` is non-null root window; `&raw mut pid` is stack aligned.
+            unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+            handle_root_title_event(hwnd, pid);
+        }));
+    }
+
+    fn handle_root_title_event(hwnd: HWND, pid: u32) {
         STA_HOOK_CTX.with(|cell| {
             let borrow = cell.borrow();
             let Some(ctx) = borrow.as_ref() else {
@@ -336,64 +408,95 @@ mod win32_sta {
                 return;
             }
             let title = read_window_text(hwnd);
-            if matches_platform_title(&title) && ctx.filter.should_emit_caption(pid, &title) {
+            if matches_platform_title(&title)
+                && ctx
+                    .filter
+                    .should_emit_caption_for_hwnd(hwnd as isize, pid, &title)
+            {
                 (ctx.callback)(pid, title);
             }
         });
     }
 
     pub fn run_sta_pump(
-        filter: Arc<WinEventCaptionFilter>,
+        filter: &Arc<WinEventCaptionFilter>,
         callback: Arc<dyn Fn(u32, String) + Send + Sync>,
         tid_bridge: &ArcTidBridge,
+        exit_signal: &(Mutex<bool>, Condvar),
     ) {
-        // SAFETY: Dedicated STA thread initializes COM apartment once before UIA/WinEvent hooks
-        // and calls `CoUninitialize` symmetrically at thread exit.
+        // SAFETY: STA thread initializes COM once, pumps Win32 messages with per-PID hooks,
+        // and symmetrically unhooks + uninitializes COM on exit.
         unsafe {
             let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
             let tid = GetCurrentThreadId();
             let mut msg = MSG::default();
-            WindowsMsgQueuePrime::ensure_queue(&raw mut msg);
+            PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, 0);
             STA_HOOK_CTX.with(|cell| {
-                *cell.borrow_mut() = Some(HookTls { filter, callback });
+                *cell.borrow_mut() = Some(HookTls {
+                    filter: Arc::clone(filter),
+                    callback,
+                });
             });
-            let hook = SetWinEventHook(
-                EVENT_OBJECT_NAMECHANGE,
-                EVENT_OBJECT_NAMECHANGE,
-                std::ptr::null_mut(),
-                Some(win_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
+            let mut hooks = [std::ptr::null_mut(); MAX_WATCHED_PIDS];
+            rehook_watched_pids(filter, &mut hooks);
             tid_bridge.publish(tid);
             while GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_APP_REHOOK {
+                    rehook_watched_pids(filter, &mut hooks);
+                    continue;
+                }
                 TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);
             }
-            if !hook.is_null() {
-                UnhookWinEvent(hook);
-            }
+            unhook_all(&mut hooks);
             STA_HOOK_CTX.with(|cell| {
                 *cell.borrow_mut() = None;
             });
             CoUninitialize();
         }
+        if let Ok(mut done) = exit_signal.0.lock() {
+            *done = true;
+            exit_signal.1.notify_all();
+        }
     }
 
-    struct WindowsMsgQueuePrime;
-    impl WindowsMsgQueuePrime {
-        unsafe fn ensure_queue(msg: *mut MSG) {
-            // SAFETY: PeekMessageW with PM_NOREMOVE creates the thread message queue prior to tid publication.
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageW(
-                    msg,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                );
+    unsafe fn unhook_all(hooks: &mut [HWINEVENTHOOK; MAX_WATCHED_PIDS]) {
+        for slot in hooks.iter_mut() {
+            if !slot.is_null() {
+                // SAFETY: Valid hook created on this STA thread.
+                unsafe { UnhookWinEvent(*slot) };
+                *slot = std::ptr::null_mut();
             }
+        }
+    }
+
+    unsafe fn rehook_watched_pids(
+        filter: &WinEventCaptionFilter,
+        hooks: &mut [HWINEVENTHOOK; MAX_WATCHED_PIDS],
+    ) {
+        // SAFETY: Unhooking prior hooks and binding strictly to non-zero target PIDs on this STA thread.
+        unsafe {
+            unhook_all(hooks);
+            for (slot, pid) in hooks.iter_mut().zip(filter.watched_pids_snapshot()) {
+                if pid != 0 {
+                    *slot = SetWinEventHook(
+                        EVENT_OBJECT_NAMECHANGE,
+                        EVENT_OBJECT_NAMECHANGE,
+                        std::ptr::null_mut(),
+                        Some(win_event_proc),
+                        pid,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn post_rehook(tid: u32) {
+        // SAFETY: `tid` belongs to the active STA worker pump.
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_APP_REHOOK, WPARAM::default(), LPARAM::default());
         }
     }
 
@@ -407,8 +510,7 @@ mod win32_sta {
     pub fn enumerate_visible_windows() -> Vec<VisibleWindowInfo> {
         let mut results: Vec<VisibleWindowInfo> = Vec::new();
         let ptr = (&raw mut results).cast::<c_void>() as LPARAM;
-        // SAFETY: `enum_windows_cb` reads `lparam` back as `&mut Vec<VisibleWindowInfo>` synchronously
-        // during `EnumWindows`.
+        // SAFETY: `enum_windows_cb` reads `lparam` back as `&mut Vec<VisibleWindowInfo>` synchronously.
         unsafe {
             EnumWindows(Some(enum_windows_cb), ptr);
         }
@@ -416,45 +518,52 @@ mod win32_sta {
     }
 
     unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: `IsWindowVisible` checks window visibility; `lparam` points to caller stack Vec.
-        unsafe {
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `IsWindowVisible` & `GetAncestor(GA_ROOT)` filter strictly visible root windows.
+            unsafe {
+                if IsWindowVisible(hwnd) == 0 || GetAncestor(hwnd, GA_ROOT) != hwnd {
+                    return;
+                }
+                let title = read_window_text(hwnd);
+                if title.is_empty() || !matches_platform_title(&title) {
+                    return;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &raw mut pid);
+                let proc_name = read_process_stem_pub(pid);
+                let vec_ptr = lparam as *mut Vec<VisibleWindowInfo>;
+                if let Some(list) = vec_ptr.as_mut() {
+                    list.push(VisibleWindowInfo {
+                        hwnd: hwnd as isize,
+                        pid,
+                        process_name: proc_name,
+                        title,
+                    });
+                }
             }
-            let title = read_window_text(hwnd);
-            if title.is_empty() || !matches_platform_title(&title) {
-                return 1;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &raw mut pid);
-            let proc_name = read_process_stem(pid);
-            let vec_ptr = lparam as *mut Vec<VisibleWindowInfo>;
-            if let Some(list) = vec_ptr.as_mut() {
-                list.push(VisibleWindowInfo {
-                    hwnd: hwnd as isize,
-                    pid,
-                    process_name: proc_name,
-                    title,
-                });
-            }
-        }
+        }));
         1
     }
 
-    pub fn perform_browser_action(hwnd_val: isize, action: BrowserTabAction) -> bool {
+    pub fn activate_hwnd_only(hwnd_val: isize) -> bool {
         if hwnd_val == 0 {
             return false;
         }
         let hwnd = hwnd_val as HWND;
-        // SAFETY: `hwnd` was obtained from Win32 window enumeration; Win32 ignores stale HWNDs safely.
+        // SAFETY: Win32 handles stale HWNDs safely in `ShowWindow` / `SetForegroundWindow`.
         unsafe {
             ShowWindow(hwnd, SW_RESTORE);
-            let fg_ok = SetForegroundWindow(hwnd) != 0;
-            if action == BrowserTabAction::NavigateBack && fg_ok {
-                send_alt_left();
-            }
-            fg_ok
+            SetForegroundWindow(hwnd) != 0
         }
+    }
+
+    pub fn activate_hwnd_fallback(hwnd_val: isize, action: BrowserTabAction) -> bool {
+        let fg_ok = activate_hwnd_only(hwnd_val);
+        if action == BrowserTabAction::NavigateBack && fg_ok {
+            // SAFETY: Stack array of keyboard inputs for Alt+Left fallback.
+            unsafe { send_alt_left() };
+        }
+        fg_ok
     }
 
     unsafe fn send_alt_left() {
@@ -506,7 +615,7 @@ mod win32_sta {
         }
     }
 
-    fn read_process_stem(pid: u32) -> String {
+    pub fn read_process_stem_pub(pid: u32) -> String {
         if pid == 0 {
             return String::new();
         }
@@ -548,5 +657,8 @@ mod tests {
         assert!(filter.should_emit_caption(10, "Song - YouTube - Chrome"));
         assert!(!filter.should_emit_caption(10, "Song - YouTube - Chrome"));
         assert!(filter.should_emit_caption(20, "Song - YouTube - Chrome"));
+        assert!(filter.should_emit_caption_for_hwnd(1001, 10, "Clip - YouTube"));
+        assert!(!filter.should_emit_caption_for_hwnd(1001, 10, "Clip - YouTube"));
+        assert!(filter.should_emit_caption_for_hwnd(1002, 10, "Clip - YouTube"));
     }
 }

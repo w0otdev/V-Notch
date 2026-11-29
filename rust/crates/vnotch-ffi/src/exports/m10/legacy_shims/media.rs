@@ -14,13 +14,15 @@ use vnotch_core::foundation::catalog_match::{
 };
 use vnotch_core::lyrics::normalize_cue_text;
 use vnotch_core::lyrics::parser::clamp_youtube_xml_timestamp;
-use vnotch_core::media::artwork::{ArtworkBoundsInput, detect_content_bounds};
+use vnotch_core::media::artwork::{
+    ArtworkBoundsInput, compute_square_crop_metrics, detect_content_bounds,
+};
 use vnotch_core::media::heuristics::{resolve_source_cache_capacity, source_cache_should_evict};
 use vnotch_core::media::platform::{MediaPlatform, extract_title_from_window};
 use vnotch_core::media::policy::{YouTubeAdEvalInputs, eval_likely_youtube_ad};
 use vnotch_core::media::progress::{
     PredictPositionParams, ProgressState, RewindDecisionInput, TICKS_PER_SECOND,
-    TimelineBoundsSolveInput, TimelinePositionSolver, clamp_position, did_duration_change,
+    TimelinePositionSolver, TimelineSolveTicksInput, clamp_position, did_duration_change,
     normalize_playback_rate, predict_position, smooth_correction,
 };
 use vnotch_core::media::session::{
@@ -30,7 +32,7 @@ use vnotch_core::media::session::{
 use vnotch_core::media::spotify::build_canvas_request;
 use vnotch_core::media::youtube::{
     YoutubeParseKind, determine_is_auto_generated, extract_youtube_video_id_with_mode,
-    parse_youtube_payload,
+    parse_youtube_payload_with_expected,
 };
 
 use super::super::pods::{ensure_out_ptr, read_bytes, read_utf8, to_status, write_out};
@@ -100,12 +102,14 @@ pub extern "system" fn vn_youtube_parse_utf8(
         ensure_out_ptr(out_has_collection)?;
         let len_u32 = u32::try_from(length).map_err(|_| VnStatus::InvalidArg)?;
         let raw = read_utf8(bytes, len_u32)?;
-        let _exp = read_u16_slice(expected, expected_length)?;
+        let exp = read_u16_slice(expected, expected_length)?;
         let parsed_kind = YoutubeParseKind::from_raw(kind).ok_or(VnStatus::InvalidArg)?;
-        let parsed = parse_youtube_payload(parsed_kind, raw).map_err(to_status)?;
+        let parsed =
+            parse_youtube_payload_with_expected(parsed_kind, raw, &exp).map_err(to_status)?;
         let blob = build_youtube_blob(&parsed);
         publish_youtube_blob(
             blob,
+            u8::from(parsed.has_collection || !parsed.rows.is_empty()),
             (out_handle, out_count, out_has_collection),
             (out_rows, out_characters),
         )
@@ -114,10 +118,10 @@ pub extern "system" fn vn_youtube_parse_utf8(
 
 fn publish_youtube_blob(
     blob: YoutubeParsedBlob,
+    has_coll: u8,
     scalars: (*mut i64, *mut i32, *mut u8),
     ptrs: (*mut *const VnYoutubeJsonRowLegacy, *mut *const u16),
 ) -> Result<(), VnStatus> {
-    let has_coll = u8::from(!blob.rows.is_empty());
     let count_i32 = i32::try_from(blob.rows.len()).map_err(|_| VnStatus::LimitExceeded)?;
     let handle = YOUTUBE_PARSED_BLOBS.insert(blob).map_err(to_status)?;
     let lease = YOUTUBE_PARSED_BLOBS.acquire(handle).ok_or(VnStatus::Fail)?;
@@ -145,6 +149,9 @@ fn publish_youtube_blob(
 fn build_youtube_blob(
     parsed: &vnotch_core::media::youtube::YoutubeParsedPayload,
 ) -> YoutubeParsedBlob {
+    if !parsed.rows.is_empty() {
+        return push_youtube_rows_u16(&parsed.rows);
+    }
     let mut chars_u16 = Vec::new();
     let mut rows = Vec::new();
     for v in &parsed.videos {
@@ -170,6 +177,27 @@ fn build_youtube_blob(
             length: [f0.1, f1.1, f2.1, f3.1, f4.1],
             ticks: 0,
             flags: i32::from(t.is_auto_generated) | (i32::from(t.is_translatable) << 1),
+        });
+    }
+    YoutubeParsedBlob { rows, chars_u16 }
+}
+
+fn push_youtube_rows_u16(
+    src_rows: &[vnotch_core::media::youtube::YoutubeJsonRow],
+) -> YoutubeParsedBlob {
+    let mut chars_u16 = Vec::new();
+    let mut rows = Vec::with_capacity(src_rows.len());
+    for r in src_rows {
+        let f0 = push_u16_field(&mut chars_u16, &r.fields[0]);
+        let f1 = push_u16_field(&mut chars_u16, &r.fields[1]);
+        let f2 = push_u16_field(&mut chars_u16, &r.fields[2]);
+        let f3 = push_u16_field(&mut chars_u16, &r.fields[3]);
+        let f4 = push_u16_field(&mut chars_u16, &r.fields[4]);
+        rows.push(VnYoutubeJsonRowLegacy {
+            offset: [f0.0, f1.0, f2.0, f3.0, f4.0],
+            length: [f0.1, f1.1, f2.1, f3.1, f4.1],
+            ticks: r.ticks,
+            flags: r.flags,
         });
     }
     YoutubeParsedBlob { rows, chars_u16 }
@@ -534,12 +562,12 @@ pub extern "system" fn vn_media_artwork_detect_content_bounds(
     pixels: *const u8,
     pixels_len: i32,
     stride: i32,
-    _sw: i32,
-    _sh: i32,
+    sw: i32,
+    sh: i32,
     width: i32,
     height: i32,
-    _scale_x: f64,
-    _scale_y: f64,
+    scale_x: f64,
+    scale_y: f64,
     out_x: *mut i32,
     out_y: *mut i32,
     out_w: *mut i32,
@@ -554,10 +582,13 @@ pub extern "system" fn vn_media_artwork_detect_content_bounds(
         let raw = read_bytes(pixels, len_u32)?;
         let bounds = detect_content_bounds(ArtworkBoundsInput {
             pixels: raw,
+            stride,
+            sw: if sw > 0 { sw } else { width },
+            sh: if sh > 0 { sh } else { height },
             width,
             height,
-            stride,
-            threshold: 24,
+            scale_x: if scale_x > 0.0 { scale_x } else { 1.0 },
+            scale_y: if scale_y > 0.0 { scale_y } else { 1.0 },
         });
         write_out(out_x, bounds.x)?;
         write_out(out_y, bounds.y)?;
@@ -581,20 +612,11 @@ pub extern "system" fn vn_media_artwork_compute_square_crop_metrics(
         ensure_out_ptr(out_square_size)?;
         ensure_out_ptr(out_center_x)?;
         ensure_out_ptr(out_center_y)?;
-        if width <= 0 || height <= 0 {
-            write_out(out_aspect, 1.0)?;
-            write_out(out_square_size, 0)?;
-            write_out(out_center_x, 0)?;
-            return write_out(out_center_y, 0);
-        }
-        let aspect = f64::from(width) / f64::from(height);
-        let size = width.min(height);
-        let cx = (width - size) / 2;
-        let cy = (height - size) / 2;
-        write_out(out_aspect, aspect)?;
-        write_out(out_square_size, size)?;
-        write_out(out_center_x, cx)?;
-        write_out(out_center_y, cy)
+        let metrics = compute_square_crop_metrics(width, height);
+        write_out(out_aspect, metrics.aspect)?;
+        write_out(out_square_size, metrics.size)?;
+        write_out(out_center_x, metrics.x)?;
+        write_out(out_center_y, metrics.y)
     })
 }
 
@@ -858,25 +880,27 @@ pub extern "system" fn vn_timeline_solver_solve(
         }
         // SAFETY: Non-null caller pointers to `#[repr(C, packed)]` legacy solver structs.
         let raw = unsafe { x.cast::<VnTimelineSolveInputsLegacy>().read_unaligned() };
-        let latency_ticks = raw.now_utc_ticks.saturating_sub(raw.last_updated_utc_ticks);
-        let solved = TimelinePositionSolver::solve_bounds(TimelineBoundsSolveInput {
-            start_seconds: (raw.start_time_ticks as f64) / (TICKS_PER_SECOND as f64),
-            end_seconds: (raw.end_time_ticks as f64) / (TICKS_PER_SECOND as f64),
-            max_seek_seconds: (raw.max_seek_time_ticks as f64) / (TICKS_PER_SECOND as f64),
-            position_seconds: (raw.position_ticks as f64) / (TICKS_PER_SECOND as f64),
-            latency_ms: (latency_ticks as f64) / 10_000.0,
+        let solved = TimelinePositionSolver::solve_ticks(&TimelineSolveTicksInput {
+            start_time_ticks: raw.start_time_ticks,
+            end_time_ticks: raw.end_time_ticks,
+            max_seek_time_ticks: raw.max_seek_time_ticks,
+            position_ticks: raw.position_ticks,
+            last_updated_utc_ticks: raw.last_updated_utc_ticks,
+            last_updated_offset_ticks: raw.last_updated_offset_ticks,
             is_initial_or_big_change: raw.is_initial_or_big_change != 0,
             is_new_track: raw.is_new_track != 0,
             is_browser_timeline_track: raw.is_browser_timeline_track != 0,
             is_live_timeline: raw.is_live_timeline != 0,
             is_playing: raw.is_playing != 0,
             playback_rate: raw.playback_rate,
+            now_utc_ticks: raw.now_utc_ticks,
+            now_offset_ticks: raw.now_offset_ticks,
         });
         let packed = VnTimelineSolveResultLegacy {
-            position_ticks: (solved.position_seconds * (TICKS_PER_SECOND as f64)).round() as i64,
-            duration_ticks: (solved.duration_seconds * (TICKS_PER_SECOND as f64)).round() as i64,
-            last_updated_utc_ticks: raw.now_utc_ticks,
-            last_updated_offset_ticks: raw.now_offset_ticks,
+            position_ticks: solved.position_ticks,
+            duration_ticks: solved.duration_ticks,
+            last_updated_utc_ticks: solved.last_updated_utc_ticks,
+            last_updated_offset_ticks: solved.last_updated_offset_ticks,
             is_indeterminate: u8::from(solved.is_indeterminate),
         };
         // SAFETY: `out_res` is non-null caller buffer for `VnTimelineSolveResultLegacy`.

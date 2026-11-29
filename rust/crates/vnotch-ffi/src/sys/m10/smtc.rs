@@ -52,6 +52,10 @@ impl SmtcDirtyFlags {
 
 /// Normalized snapshot of one OS SMTC session.
 #[derive(Debug, Clone, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Mirrors independent SMTC playback, focus, seek, and thumbnail flags"
+)]
 pub struct SmtcRawSession {
     /// Windows AUMID or process identifier.
     pub source_app_id: String,
@@ -75,6 +79,8 @@ pub struct SmtcRawSession {
     pub playback_rate: f64,
     /// Whether seek control is enabled.
     pub is_seek_enabled: bool,
+    /// True when the OS SMTC session advertises album artwork/thumbnail.
+    pub has_thumbnail: bool,
     /// Timeline `LastUpdatedTime` converted to `.NET` UTC ticks.
     pub last_updated_utc_ticks: i64,
 }
@@ -113,6 +119,7 @@ mod winrt_impl {
         DIRTY_CURRENT, DIRTY_MEDIA_PROPS, DIRTY_PLAYBACK, DIRTY_SESSIONS, DIRTY_TIMELINE,
         FILETIME_TO_DOTNET_TICKS, SmtcDirtyFlags, SmtcRawSession, TransportAction,
     };
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use vnotch_core::VnCoreError;
     use windows::Foundation::TypedEventHandler;
@@ -122,6 +129,28 @@ mod winrt_impl {
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     };
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::core::Interface;
+
+    struct BoundSession {
+        session: SmtcSession,
+        media_tok: Option<i64>,
+        playback_tok: Option<i64>,
+        timeline_tok: Option<i64>,
+    }
+
+    impl BoundSession {
+        fn revoke(self) {
+            if let Some(tok) = self.media_tok {
+                let _ = self.session.RemoveMediaPropertiesChanged(tok);
+            }
+            if let Some(tok) = self.playback_tok {
+                let _ = self.session.RemovePlaybackInfoChanged(tok);
+            }
+            if let Some(tok) = self.timeline_tok {
+                let _ = self.session.RemoveTimelinePropertiesChanged(tok);
+            }
+        }
+    }
 
     /// Live WinRT SMTC session manager handle.
     pub struct WinRtSmtcAdapter {
@@ -129,6 +158,7 @@ mod winrt_impl {
         dirty: Arc<SmtcDirtyFlags>,
         sessions_tok: i64,
         current_tok: i64,
+        bound: HashMap<usize, BoundSession>,
     }
 
     impl WinRtSmtcAdapter {
@@ -171,14 +201,15 @@ mod winrt_impl {
                 dirty,
                 sessions_tok,
                 current_tok,
+                bound: HashMap::new(),
             })
         }
 
-        /// Reads all active SMTC sessions asynchronously and binds per-session change hooks.
+        /// Reads all active SMTC sessions asynchronously, binding new sessions once and revoking stale hooks.
         ///
         /// # Errors
         /// Returns [`VnCoreError::Failure`] if WinRT enumeration fails.
-        pub async fn collect_sessions(&self) -> Result<Vec<SmtcRawSession>, VnCoreError> {
+        pub async fn collect_sessions(&mut self) -> Result<Vec<SmtcRawSession>, VnCoreError> {
             let current_aumid = self
                 .manager
                 .GetCurrentSession()
@@ -190,18 +221,22 @@ mod winrt_impl {
                 .GetSessions()
                 .map_err(|e| VnCoreError::Failure(format!("SMTC GetSessions failed: {e}")))?;
             let count = list.Size().unwrap_or(0);
+            let mut active_ids = HashSet::with_capacity(usize::try_from(count).unwrap_or(0));
             let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
             for idx in 0..count {
                 let Ok(session) = list.GetAt(idx) else {
                     continue;
                 };
-                self.bind_session_events(&session);
+                let identity = session.as_raw() as usize;
+                active_ids.insert(identity);
+                self.bind_session_once(identity, &session);
                 if let Some(raw) =
                     read_single_session(&session, idx, current_aumid.as_deref()).await
                 {
                     out.push(raw);
                 }
             }
+            self.unbind_stale_sessions(&active_ids);
             Ok(out)
         }
 
@@ -249,27 +284,62 @@ mod winrt_impl {
                 .map_err(|e| VnCoreError::Failure(format!("SMTC GetCurrentSession failed: {e}")))
         }
 
-        fn bind_session_events(&self, session: &SmtcSession) {
+        fn bind_session_once(&mut self, identity: usize, session: &SmtcSession) {
+            if self.bound.contains_key(&identity) {
+                return;
+            }
             let d1 = Arc::clone(&self.dirty);
-            let _ = session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                d1.mark(DIRTY_MEDIA_PROPS);
-                Ok(())
-            }));
+            let media_tok = session
+                .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                    d1.mark(DIRTY_MEDIA_PROPS);
+                    Ok(())
+                }))
+                .ok();
             let d2 = Arc::clone(&self.dirty);
-            let _ = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                d2.mark(DIRTY_PLAYBACK);
-                Ok(())
-            }));
+            let playback_tok = session
+                .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                    d2.mark(DIRTY_PLAYBACK);
+                    Ok(())
+                }))
+                .ok();
             let d3 = Arc::clone(&self.dirty);
-            let _ = session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                d3.mark(DIRTY_TIMELINE);
-                Ok(())
-            }));
+            let timeline_tok = session
+                .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                    d3.mark(DIRTY_TIMELINE);
+                    Ok(())
+                }))
+                .ok();
+            self.bound.insert(
+                identity,
+                BoundSession {
+                    session: session.clone(),
+                    media_tok,
+                    playback_tok,
+                    timeline_tok,
+                },
+            );
+        }
+
+        fn unbind_stale_sessions(&mut self, active_ids: &HashSet<usize>) {
+            let stale: Vec<usize> = self
+                .bound
+                .keys()
+                .copied()
+                .filter(|id| !active_ids.contains(id))
+                .collect();
+            for id in stale {
+                if let Some(bound) = self.bound.remove(&id) {
+                    bound.revoke();
+                }
+            }
         }
     }
 
     impl Drop for WinRtSmtcAdapter {
         fn drop(&mut self) {
+            for (_, bound) in self.bound.drain() {
+                bound.revoke();
+            }
             let _ = self.manager.RemoveSessionsChanged(self.sessions_tok);
             let _ = self.manager.RemoveCurrentSessionChanged(self.current_tok);
         }
@@ -285,7 +355,7 @@ mod winrt_impl {
         let (is_playing, playback_rate, is_seek_enabled) = read_playback_info(session);
         let (position_ticks, duration_ticks, last_updated_utc_ticks) =
             read_timeline_fields(session);
-        let (title, artist, album) = read_media_properties(session).await;
+        let (title, artist, album, has_thumbnail) = read_media_properties(session).await;
 
         Some(SmtcRawSession {
             session_key: format!("{source_app_id}|{idx}"),
@@ -299,6 +369,7 @@ mod winrt_impl {
             duration_ticks,
             playback_rate,
             is_seek_enabled,
+            has_thumbnail,
             last_updated_utc_ticks,
         })
     }
@@ -335,17 +406,18 @@ mod winrt_impl {
         ((pos - start).max(0), (end - start).max(0), updated)
     }
 
-    async fn read_media_properties(session: &SmtcSession) -> (String, String, String) {
+    async fn read_media_properties(session: &SmtcSession) -> (String, String, String, bool) {
         let Ok(op) = session.TryGetMediaPropertiesAsync() else {
-            return (String::new(), String::new(), String::new());
+            return (String::new(), String::new(), String::new(), false);
         };
         let Ok(props) = op.await else {
-            return (String::new(), String::new(), String::new());
+            return (String::new(), String::new(), String::new(), false);
         };
         (
             props.Title().map_or_default(|s| s.to_string_lossy()),
             props.Artist().map_or_default(|s| s.to_string_lossy()),
             props.AlbumTitle().map_or_default(|s| s.to_string_lossy()),
+            props.Thumbnail().is_ok(),
         )
     }
 }

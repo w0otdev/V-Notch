@@ -1,7 +1,12 @@
 //! OS integration seams for M10 (`MediaEngine`, `WinRT` SMTC, STA UIA/WinEvent, HTTP lyrics/Canvas).
 
 pub mod http_pipelines;
+pub(crate) mod http_shared;
+pub(crate) mod lyrics_providers;
 pub mod smtc;
+pub(crate) mod spotify_canvas;
+#[cfg(all(windows, not(miri)))]
+pub(crate) mod uia_com;
 pub mod uia_winevent;
 
 pub use http_pipelines::{
