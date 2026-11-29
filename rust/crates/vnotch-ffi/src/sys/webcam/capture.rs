@@ -566,29 +566,6 @@ impl WebcamCaptureEngine {
         })
     }
 
-    /// Attaches or updates the `D3D9` device for GPU `SurfaceCopy` fast-path.
-    pub fn set_gpu_device9(&self, device9_ptr: isize, width: i32, height: i32) -> i32 {
-        let mut copy_guard = self.surface_copy.lock();
-        let prev = self.gpu_device9_ptr.swap(device9_ptr, Ordering::AcqRel);
-        if device9_ptr == 0 {
-            *copy_guard = None;
-            self.slot.lock().clear_gpu_pending(false);
-            return 0;
-        }
-        if prev != device9_ptr {
-            *copy_guard = None;
-            self.slot.lock().clear_gpu_pending(false);
-        }
-        // SAFETY: Caller passes borrowed `IDirect3DDevice9Ex*` from `D3D9Presenter`.
-        match unsafe { SurfaceCopy::from_raw_device9(device9_ptr, width, height) } {
-            Ok(copy) => {
-                *copy_guard = Some((device9_ptr, width, height, copy));
-                0
-            }
-            Err(hr) => hr,
-        }
-    }
-
     fn is_current(&self, generation: u64) -> bool {
         let snap = self.slot.lock().snapshot();
         snap.is_active() && snap.generation == generation
