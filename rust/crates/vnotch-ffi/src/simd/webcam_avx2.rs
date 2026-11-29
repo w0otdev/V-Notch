@@ -7,9 +7,9 @@
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    __m128i, __m256i, _mm_loadl_epi64, _mm_loadu_si128, _mm_shuffle_epi8, _mm_srli_si128,
-    _mm256_add_epi16, _mm256_add_epi32, _mm256_blend_epi16, _mm256_castsi256_si128,
-    _mm256_cvtepu8_epi32, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_max_epi32,
+    __m128i, __m256i, _mm_loadl_epi64, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32,
+    _mm_shuffle_epi8, _mm_srli_si128, _mm_storeu_si128, _mm256_add_epi16, _mm256_add_epi32,
+    _mm256_blend_epi16, _mm256_cvtepu8_epi32, _mm256_loadu_si256, _mm256_max_epi32,
     _mm256_min_epi32, _mm256_mullo_epi16, _mm256_mullo_epi32, _mm256_or_si256, _mm256_packus_epi16,
     _mm256_set_m128i, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setzero_si256,
     _mm256_shuffle_epi8, _mm256_shufflehi_epi16, _mm256_shufflelo_epi16, _mm256_slli_epi32,
@@ -259,89 +259,39 @@ pub unsafe fn nv12_two_rows_avx2(
     x
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn yuy2_shuffle_masks() -> (__m256i, __m256i, __m256i) {
-    // SAFETY: Caller verified AVX2; `load_i8x16` reads 16-byte stack arrays.
-    unsafe {
-        let luma128 = load_i8x16([0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1]);
-        let blue128 = load_i8x16([1, 1, 5, 5, 9, 9, 13, 13, -1, -1, -1, -1, -1, -1, -1, -1]);
-        let red128 = load_i8x16([3, 3, 7, 7, 11, 11, 15, 15, -1, -1, -1, -1, -1, -1, -1, -1]);
-        (
-            _mm256_set_m128i(luma128, luma128),
-            _mm256_set_m128i(blue128, blue128),
-            _mm256_set_m128i(red128, red128),
-        )
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn yuy2_16px_step_avx2(
-    src_ptr: *const u8,
-    dst_ptr: *mut u8,
-    masks: (__m256i, __m256i, __m256i),
-) {
-    let (shuf_luma, shuf_blue, shuf_red) = masks;
-    // SAFETY: Caller guarantees 32 readable bytes at `src_ptr` and 64 writable bytes at `dst_ptr`.
-    unsafe {
-        let p = _mm256_loadu_si256(src_ptr.cast::<__m256i>());
-        let (ys, us, vs) = (
-            _mm256_shuffle_epi8(p, shuf_luma),
-            _mm256_shuffle_epi8(p, shuf_blue),
-            _mm256_shuffle_epi8(p, shuf_red),
-        );
-        let bgra0 = yuv_to_bgra8_lanes(
-            _mm256_cvtepu8_epi32(_mm256_castsi256_si128(ys)),
-            _mm256_cvtepu8_epi32(_mm256_castsi256_si128(us)),
-            _mm256_cvtepu8_epi32(_mm256_castsi256_si128(vs)),
-        );
-        let bgra1 = yuv_to_bgra8_lanes(
-            _mm256_cvtepu8_epi32(_mm256_extracti128_si256::<1>(ys)),
-            _mm256_cvtepu8_epi32(_mm256_extracti128_si256::<1>(us)),
-            _mm256_cvtepu8_epi32(_mm256_extracti128_si256::<1>(vs)),
-        );
-        let out = dst_ptr.cast::<__m256i>();
-        _mm256_storeu_si256(out, bgra0);
-        _mm256_storeu_si256(out.add(1), bgra1);
-    }
-}
-
-/// Converts multiples of 16 packed `YUY2` pixels (with 8-pixel tail) to `BGRA8`.
+/// Converts multiples of 8 packed `YUY2` pixels to `BGRA8`.
 ///
 /// # Safety
 /// Caller must ensure `is_x86_feature_detected!("avx2")` is true, `src.len() >= pixel_count * 2`,
 /// and `dst.len() >= pixel_count * 4`.
 #[target_feature(enable = "avx2")]
 pub unsafe fn yuy2_to_bgra8_avx2(src: &[u8], pixel_count: usize, dst: &mut [u8]) -> usize {
-    // SAFETY: Caller verified AVX2 support.
-    let masks = unsafe { yuy2_shuffle_masks() };
-    let (shuf_luma, shuf_blue, shuf_red) = masks;
+    // SAFETY: Caller verified AVX2 support; `load_i8x16` reads 16-byte stack arrays.
+    let (shuf_luma, shuf_blue, shuf_red) = unsafe {
+        (
+            load_i8x16([0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1]),
+            load_i8x16([1, 1, 5, 5, 9, 9, 13, 13, -1, -1, -1, -1, -1, -1, -1, -1]),
+            load_i8x16([3, 3, 7, 7, 11, 11, 15, 15, -1, -1, -1, -1, -1, -1, -1, -1]),
+        )
+    };
     let mut i = 0usize;
-    while i + 16 <= pixel_count {
-        // SAFETY: `i + 16 <= pixel_count` ensures 32-byte `src` load and 64-byte `dst` store.
-        unsafe {
-            yuy2_16px_step_avx2(src.as_ptr().add(i * 2), dst.as_mut_ptr().add(i * 4), masks);
-        }
-        i += 16;
-    }
     while i + 8 <= pixel_count {
         // SAFETY: `i + 8 <= pixel_count` ensures 16-byte `src` load and 32-byte `dst` store.
         unsafe {
-            let packed = _mm_loadu_si128(src.as_ptr().add(i * 2).cast::<__m128i>());
+            let packed = _mm_loadu_si128(src.as_ptr().wrapping_add(i * 2).cast::<__m128i>());
             let bgra = yuv_to_bgra8_lanes(
-                _mm256_cvtepu8_epi32(_mm_shuffle_epi8(packed, _mm256_castsi256_si128(shuf_luma))),
-                _mm256_cvtepu8_epi32(_mm_shuffle_epi8(packed, _mm256_castsi256_si128(shuf_blue))),
-                _mm256_cvtepu8_epi32(_mm_shuffle_epi8(packed, _mm256_castsi256_si128(shuf_red))),
+                _mm256_cvtepu8_epi32(_mm_shuffle_epi8(packed, shuf_luma)),
+                _mm256_cvtepu8_epi32(_mm_shuffle_epi8(packed, shuf_blue)),
+                _mm256_cvtepu8_epi32(_mm_shuffle_epi8(packed, shuf_red)),
             );
-            _mm256_storeu_si256(dst.as_mut_ptr().add(i * 4).cast::<__m256i>(), bgra);
+            _mm256_storeu_si256(dst.as_mut_ptr().wrapping_add(i * 4).cast::<__m256i>(), bgra);
         }
         i += 8;
     }
     i
 }
 
-/// Converts packed 24-bit `RGB24` or `BGR24` pixels into `BGRA8` using AVX2 and returns processed pixel count.
+/// Converts packed 24-bit `RGB24` or `BGR24` pixels into `BGRA8` using SIMD shuffles and returns processed pixel count.
 ///
 /// # Safety
 /// Caller must ensure `is_x86_feature_detected!("avx2")` is true, `src.len() >= pixel_count * 3`,
@@ -361,19 +311,33 @@ pub unsafe fn rgb24_to_bgra8_avx2(
             load_i8x16([2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1])
         }
     };
-    let opaque_alpha = _mm256_set1_epi32(0xFF00_0000_u32.cast_signed());
+    let opaque_alpha = _mm_set1_epi32(0xFF00_0000_u32.cast_signed());
     let mut i = 0usize;
-    // Reading 16 bytes at `i * 3 + 12` requires `i * 3 + 28 <= pixel_count * 3`, satisfied by `i + 10 <= pixel_count`.
-    while i + 10 <= pixel_count {
-        // SAFETY: `i + 10 <= pixel_count` guarantees `i * 3 + 28 <= src.len()` and `(i + 8) * 4 <= dst.len()`.
+    while i + 18 <= pixel_count {
+        // SAFETY: `i + 18 <= pixel_count` guarantees `i * 3 + 52 <= src.len()` and `(i + 16) * 4 <= dst.len()`.
         unsafe {
             let p = src.as_ptr().add(i * 3);
-            let lo = _mm_shuffle_epi8(_mm_loadu_si128(p.cast::<__m128i>()), shuf);
-            let hi = _mm_shuffle_epi8(_mm_loadu_si128(p.add(12).cast::<__m128i>()), shuf);
-            let bgra = _mm256_or_si256(_mm256_set_m128i(hi, lo), opaque_alpha);
-            _mm256_storeu_si256(dst.as_mut_ptr().add(i * 4).cast::<__m256i>(), bgra);
+            let out = dst.as_mut_ptr().add(i * 4).cast::<__m128i>();
+            for k in 0..4usize {
+                let px = _mm_or_si128(
+                    _mm_shuffle_epi8(_mm_loadu_si128(p.add(k * 12).cast()), shuf),
+                    opaque_alpha,
+                );
+                _mm_storeu_si128(out.add(k), px);
+            }
         }
-        i += 8;
+        i += 16;
+    }
+    while i + 6 <= pixel_count {
+        // SAFETY: `i + 6 <= pixel_count` guarantees `i * 3 + 16 <= src.len()` and `(i + 4) * 4 <= dst.len()`.
+        unsafe {
+            let px = _mm_or_si128(
+                _mm_shuffle_epi8(_mm_loadu_si128(src.as_ptr().add(i * 3).cast()), shuf),
+                opaque_alpha,
+            );
+            _mm_storeu_si128(dst.as_mut_ptr().add(i * 4).cast::<__m128i>(), px);
+        }
+        i += 4;
     }
     i
 }

@@ -191,7 +191,7 @@ fn bench_plane_copy_nv12(c: &mut Criterion) {
         src: nv12_src.as_ptr(),
         desc,
         src_cap: u32::try_from(nv12_src.len()).unwrap_or(0),
-        format: 5,
+        format: 3,
         alpha_mode: 0,
         dst: nv12_dst.as_mut_ptr(),
         dst_pitch: 640 * 4,
