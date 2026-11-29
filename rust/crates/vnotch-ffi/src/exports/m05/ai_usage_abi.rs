@@ -310,6 +310,9 @@ pub extern "system" fn vn_ai_usage_resolve_account_windows_v2(
 )]
 pub extern "system" fn vn_ai_usage_preview_register(window: isize, out_message: *mut u32) -> i32 {
     ffi_guard(|| {
+        if out_message.is_null() || !out_message.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
         let msg = register_ai_preview_hwnd_v2(window).ok_or(VnStatus::InvalidArg)?;
         // SAFETY: `write_aligned_pod` validates non-null and natural alignment.
         unsafe { write_aligned_pod(out_message, msg) }

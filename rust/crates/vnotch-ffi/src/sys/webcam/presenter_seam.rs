@@ -60,15 +60,16 @@ pub fn register_presenter_resolver(resolver: PresenterResolverFn) {
     let _ = PRESENTER_RESOLVER.set(resolver);
 }
 
-/// Resolves a `presenter_handle` via the registered M12 presenter seam if available.
+/// Resolves a `presenter_handle` via an explicit test hook or M12 [`PRESENTERS`].
 #[must_use]
 pub fn resolve_presenter(handle: i64) -> Option<Arc<dyn WebcamPresenterSeam>> {
     if handle <= 0 {
         return None;
     }
-    PRESENTER_RESOLVER
-        .get()
-        .and_then(|resolver| resolver(handle))
+    if let Some(resolver) = PRESENTER_RESOLVER.get() {
+        return resolver(handle);
+    }
+    crate::sys::m12::d3d9_presenter::resolve_webcam_presenter(handle)
 }
 
 /// Helper executing `LockRect` copy + `StretchRect` using borrowed D3D9 COM interfaces.

@@ -2,8 +2,9 @@
 
 use core::ffi::c_void;
 use parking_lot::Mutex;
+use std::sync::Arc;
 use vnotch_core::glass::score_d3d9_adapter_u16;
-use windows::Win32::Foundation::{E_FAIL, HWND, LUID};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND, LUID};
 use windows::Win32::Graphics::Direct3D9::{
     D3DADAPTER_IDENTIFIER9, D3DCREATE_FPU_PRESERVE, D3DCREATE_HARDWARE_VERTEXPROCESSING,
     D3DCREATE_MULTITHREADED, D3DDEVTYPE_HAL, D3DFMT_A8R8G8B8, D3DFMT_UNKNOWN, D3DFMT_X8R8G8B8,
@@ -375,3 +376,64 @@ fn select_best_hardware_adapter(direct9: &IDirect3D9Ex) -> u32 {
 
 /// Global registry holding active `D3D9Presenter` handles across the FFI boundary.
 pub static PRESENTERS: ImmortalRegistry<Mutex<D3D9Presenter>> = ImmortalRegistry::new();
+
+impl crate::sys::webcam::WebcamPresenterSeam for Mutex<D3D9Presenter> {
+    fn surface9_ptr(&self) -> isize {
+        self.lock().surface9_ptr()
+    }
+
+    fn upload_surface9_ptr(&self) -> isize {
+        self.lock().webcam_upload9_ptr()
+    }
+
+    fn device9_ptr(&self) -> isize {
+        self.lock().device9_ptr()
+    }
+
+    fn max_dimensions(&self) -> (i32, i32) {
+        self.lock().max_dimensions()
+    }
+
+    fn upload_cpu_bgra8(&self, width: i32, height: i32, pixels: &[u8]) -> Result<(), i32> {
+        let guard = self.lock();
+        let (max_w, max_h) = guard.max_dimensions();
+        if width <= 0 || height <= 0 || width > max_w || height > max_h {
+            return Err(E_INVALIDARG.0);
+        }
+        let target = crate::sys::webcam::D3D9UploadTarget {
+            device9_ptr: guard.device9_ptr(),
+            upload_ptr: guard.webcam_upload9_ptr(),
+            render_target_ptr: guard.surface9_ptr(),
+        };
+        if target.device9_ptr == 0 || target.upload_ptr == 0 || target.render_target_ptr == 0 {
+            return Err(E_INVALIDARG.0);
+        }
+        // SAFETY: `guard` holds `Mutex<D3D9Presenter>`, keeping `device9`, `webcam_upload9`, and
+        // `render_target9` alive across `LockRect`/`StretchRect`, and bounds fit `max_dimensions()`.
+        unsafe { crate::sys::webcam::upload_cpu_bgra8_to_d3d9(target, width, height, pixels) }
+    }
+
+    fn present_upload_to_render_target(&self) -> Result<(), i32> {
+        let guard = self.lock();
+        let target = crate::sys::webcam::D3D9UploadTarget {
+            device9_ptr: guard.device9_ptr(),
+            upload_ptr: guard.webcam_upload9_ptr(),
+            render_target_ptr: guard.surface9_ptr(),
+        };
+        if target.device9_ptr == 0 || target.upload_ptr == 0 || target.render_target_ptr == 0 {
+            return Err(E_INVALIDARG.0);
+        }
+        // SAFETY: `guard` holds `Mutex<D3D9Presenter>`, keeping all three D3D9 COM interfaces alive.
+        unsafe { crate::sys::webcam::stretch_upload_to_render_target(target) }
+    }
+}
+
+/// Resolves an active [`D3D9Presenter`] handle as a [`WebcamPresenterSeam`] trait object.
+#[must_use]
+pub fn resolve_webcam_presenter(
+    handle: i64,
+) -> Option<Arc<dyn crate::sys::webcam::WebcamPresenterSeam>> {
+    PRESENTERS
+        .acquire(handle)
+        .map(|arc| arc as Arc<dyn crate::sys::webcam::WebcamPresenterSeam>)
+}

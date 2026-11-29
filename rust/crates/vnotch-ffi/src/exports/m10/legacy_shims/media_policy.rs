@@ -36,26 +36,6 @@ use super::super::pods::{ensure_out_ptr, write_out};
 use super::lyrics::{read_u16_slice, write_u16_buf};
 use crate::abi::{VnStatus, ffi_guard};
 
-/// Legacy ABI 2.1 `vn_memory_trim_working_set`.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_memory_trim_working_set() -> i32 {
-    ffi_guard(|| {
-        #[cfg(all(windows, not(miri)))]
-        {
-            use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-            use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            // SAFETY: Current process pseudo-handle is valid for process-lifetime working-set trim hints.
-            unsafe {
-                let proc = GetCurrentProcess();
-                let _ = SetProcessWorkingSetSizeEx(proc, usize::MAX, usize::MAX, 0);
-                let _ = EmptyWorkingSet(proc);
-            }
-        }
-        Ok(())
-    })
-}
-
 /// Legacy ABI 2.1 `vn_media_detection_resolve_heartbeat_interval_ms`.
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_media_detection_resolve_heartbeat_interval_ms(

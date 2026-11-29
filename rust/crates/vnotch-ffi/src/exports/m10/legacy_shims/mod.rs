@@ -3,7 +3,7 @@
 pub mod lyrics;
 pub mod media;
 pub mod media_policy;
-pub mod providers;
+mod providers;
 
 pub use lyrics::*;
 pub use media::*;

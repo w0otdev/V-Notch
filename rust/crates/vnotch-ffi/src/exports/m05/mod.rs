@@ -474,6 +474,15 @@ mod tests {
             vn_ai_usage_claude_bridge_op(ai_h, 1, bad),
             VN_ERR_INVALID_ARG
         );
+        let bad_u32 = std::ptr::without_provenance_mut::<u32>(3);
+        assert_eq!(
+            vn_ai_usage_preview_register(0x1234, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_ai_usage_preview_register(0x1234, bad_u32),
+            VN_ERR_INVALID_ARG
+        );
         assert_eq!(vn_ai_usage_destroy(ai_h), VN_OK);
     }
 

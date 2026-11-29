@@ -1,28 +1,23 @@
 //! Modular Claude Code usage bridge cleanup seam for `vnotch-uninstall`.
 //!
-//! M05 (`ai_usage::claude_bridge`) has not merged onto `development` yet; once M05 lands,
-//! `vnotch-uninstall` can delegate directly to `crate::ai_usage::claude_bridge::remove`.
+//! Delegates command construction and JSONC `settings.json` patching to
+//! [`crate::ai_usage::claude_bridge`] while enforcing NTFS reparse-point safety
+//! and atomic writes.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::Value;
-
+use crate::ai_usage::claude_bridge::{
+    build_claude_bridge_command_utf8, patch_claude_settings_remove,
+};
 use crate::error::VnCoreError;
 use crate::seam::FileReparseInspector;
 use crate::security::paths::{is_reparse_point_attr, validate_delete_path};
 
 const MAX_CLAUDE_SETTINGS_BYTES: usize = 1024 * 1024;
 static CLAUDE_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
-
-/// Builds the PowerShell status-line bridge command matching `ClaudeUsageBridge.Command`.
-#[must_use]
-pub fn build_claude_bridge_command(script_path: &str) -> String {
-    let escaped = script_path.replace('\'', "''");
-    format!("powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{escaped}'")
-}
 
 struct ClaudePathPolicy<'a> {
     allowed_unc_roots: &'a [String],
@@ -50,24 +45,12 @@ pub fn remove_claude_usage_bridge(
     };
     ensure_no_reparse_ancestors(settings_path, &policy)?;
     let original = read_bounded_utf8(settings_path, MAX_CLAUDE_SETTINGS_BYTES)?;
-    let mut root: Value = serde_json::from_str(&original)
-        .map_err(|_| VnCoreError::InvalidArg("Invalid Claude settings."))?;
-    let Some(obj) = root.as_object_mut() else {
-        return Err(VnCoreError::InvalidArg("Invalid Claude settings."));
-    };
     let expected_cmd =
-        build_claude_bridge_command(&data_dir.join("claude-statusline.ps1").to_string_lossy());
-    let matches_bridge = obj
-        .get("statusLine")
-        .and_then(Value::as_object)
-        .and_then(|line| line.get("command"))
-        .and_then(Value::as_str)
-        .is_some_and(|cmd| cmd == expected_cmd);
-    if !matches_bridge {
+        build_claude_bridge_command_utf8(&data_dir.join("claude-statusline.ps1").to_string_lossy());
+    let Some(patched_json) = patch_claude_settings_remove(&original, &expected_cmd)? else {
         return Ok(false);
-    }
-    let _ = obj.remove("statusLine");
-    write_settings_atomic(settings_path, &root, &original, &policy)?;
+    };
+    write_settings_atomic(settings_path, &patched_json, &original, &policy)?;
 
     let claude_json = data_dir.join("claude.json");
     ensure_no_reparse_ancestors(&claude_json, &policy)?;
@@ -115,7 +98,7 @@ fn next_claude_temp_file_name() -> String {
 
 fn write_settings_atomic(
     path: &Path,
-    root: &Value,
+    formatted: &str,
     original: &str,
     policy: &ClaudePathPolicy<'_>,
 ) -> Result<(), VnCoreError> {
@@ -126,9 +109,6 @@ fn write_settings_atomic(
             "Claude settings changed during setup. Retry.".to_owned(),
         ));
     }
-    let mut formatted =
-        serde_json::to_string_pretty(root).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-    formatted.push('\n');
     let parent = path
         .parent()
         .ok_or_else(|| VnCoreError::Failure("missing parent dir".to_owned()))?;
@@ -151,6 +131,8 @@ fn write_settings_atomic(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
     use crate::seam::FileEntryMeta;
 
@@ -176,13 +158,14 @@ mod tests {
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&claude_dir).unwrap();
         let settings_path = claude_dir.join("settings.json");
-        let cmd =
-            build_claude_bridge_command(&data_dir.join("claude-statusline.ps1").to_string_lossy());
-        let initial = serde_json::json!({
-            "theme": "dark",
-            "statusLine": { "type": "command", "command": cmd }
-        });
-        fs::write(&settings_path, initial.to_string()).unwrap();
+        let cmd = build_claude_bridge_command_utf8(
+            &data_dir.join("claude-statusline.ps1").to_string_lossy(),
+        );
+        let initial_jsonc = format!(
+            "// user comment\n{{\n  \"theme\": \"dark\",\n  \"statusLine\": {{ \"type\": \"command\", \"command\": {} }},\n}}\n",
+            serde_json::to_string(&cmd).unwrap()
+        );
+        fs::write(&settings_path, initial_jsonc).unwrap();
         fs::write(data_dir.join("claude.json"), "{}").unwrap();
 
         assert!(remove_claude_usage_bridge(&data_dir, &settings_path, &[], &StdInspector).unwrap());
@@ -190,6 +173,7 @@ mod tests {
         let updated: Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert!(updated.get("statusLine").is_none());
+        assert_eq!(updated.get("theme").and_then(Value::as_str), Some("dark"));
 
         let custom = serde_json::json!({ "statusLine": { "command": "custom-tool" } });
         fs::write(&settings_path, custom.to_string()).unwrap();

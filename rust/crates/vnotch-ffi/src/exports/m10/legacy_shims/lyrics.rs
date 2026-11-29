@@ -10,10 +10,9 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 use std::slice;
 
 use vnotch_core::lyrics::{
-    LyricFormatKind, apply_brightness_bgra, clean_artist_span, contains_whole_phrase,
-    decode_krc_payload, is_credit_header_line, is_generic_platform_name,
-    lyrics_normalize_for_matching, parse_enhanced, parse_lyrics, parse_provider_order,
-    strip_title_extras, try_parse_lrc_line,
+    LyricFormatKind, clean_artist_span, contains_whole_phrase, decode_krc_payload,
+    is_credit_header_line, is_generic_platform_name, lyrics_normalize_for_matching, parse_enhanced,
+    parse_lyrics, parse_provider_order, strip_title_extras, try_parse_lrc_line,
 };
 
 use super::super::pods::{ensure_out_ptr, read_bytes, to_status, write_out};
@@ -447,32 +446,6 @@ pub extern "system" fn vn_lyrics_decode_krc_payload(
             copy_nonoverlapping(decoded.as_ptr(), out_zlib_bytes, decoded.len());
         }
         Ok(())
-    })
-}
-
-/// Legacy ABI 2.1 `vn_lyrics_brightness_apply`.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_lyrics_brightness_apply(
-    pixels: *mut u8,
-    byte_count: i32,
-    out_modified: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_modified)?;
-        if byte_count < 0 || byte_count % 4 != 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        if byte_count == 0 {
-            return write_out(out_modified, 0);
-        }
-        if pixels.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let len = usize::try_from(byte_count).unwrap_or(0);
-        // SAFETY: Caller supplies mutable BGRA byte slice of `byte_count` bytes.
-        let slice = unsafe { slice::from_raw_parts_mut(pixels, len) };
-        let modified = apply_brightness_bgra(slice).map_err(to_status)?;
-        write_out(out_modified, u8::from(modified))
     })
 }
 
