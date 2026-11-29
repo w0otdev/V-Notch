@@ -152,7 +152,7 @@ public sealed class SpotlightNotchLocaleThumbnailTests
 
         Int32Rect? analysisRect = SmartThumbnailCropService.Analyze(bitmap, 120);
 
-        Assert.Equal(1, ArtworkFrameDetector.RentDownscaledPixelsCallCount);
+        Assert.Equal(0, ArtworkFrameDetector.RentDownscaledPixelsCallCount);
         Assert.True(analysisRect.HasValue);
         Assert.True(analysisRect.Value.Width > 0);
         Assert.True(analysisRect.Value.Height > 0);
@@ -162,7 +162,7 @@ public sealed class SpotlightNotchLocaleThumbnailTests
         using var service = new SmartThumbnailCropService();
         Int32Rect? smartRect = service.GetSmartCropRect(rectBitmap, 120);
 
-        Assert.Equal(1, ArtworkFrameDetector.RentDownscaledPixelsCallCount);
+        Assert.Equal(0, ArtworkFrameDetector.RentDownscaledPixelsCallCount);
         Assert.True(smartRect.HasValue);
         Assert.True(smartRect.Value.Width > 0);
         Assert.True(smartRect.Value.Height > 0);

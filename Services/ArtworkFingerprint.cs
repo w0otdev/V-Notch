@@ -1,56 +1,50 @@
 using System;
 using System.Buffers;
-using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
-internal readonly partial record struct ArtworkFingerprint(ulong ContentHash, int PixelWidth, int PixelHeight)
+internal readonly record struct ArtworkFingerprint(ulong ContentHash, int PixelWidth, int PixelHeight)
 {
     private sealed record Cached(ArtworkFingerprint Value);
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<BitmapSource, Cached> Fingerprints = new();
+
+    private static readonly ConditionalWeakTable<BitmapSource, Cached> _fingerprints = new();
     private const int SampleEdge = 64;
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_artwork_fingerprint_compute(
-        byte* pixels,
-        int byteCount,
-        int sourceWidth,
-        int sourceHeight,
-        int sampledWidth,
-        int sampledHeight,
-        out ulong outHash);
-
-    public static unsafe ArtworkFingerprint Create(BitmapSource source)
+    public static ArtworkFingerprint Create(BitmapSource source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        return source.IsFrozen ? Fingerprints.GetValue(source, static bitmap => new(Calculate(bitmap))).Value : Calculate(source);
+        return source.IsFrozen
+            ? _fingerprints.GetValue(source, static bitmap => new Cached(Calculate(bitmap))).Value
+            : Calculate(source);
     }
 
-    private static unsafe ArtworkFingerprint Calculate(BitmapSource source)
+    private static ArtworkFingerprint Calculate(BitmapSource source)
     {
         ArgumentNullException.ThrowIfNull(source);
 
         int sourceWidth = source.PixelWidth;
         int sourceHeight = source.PixelHeight;
         if (sourceWidth <= 0 || sourceHeight <= 0)
+        {
             return new ArtworkFingerprint(0, sourceWidth, sourceHeight);
+        }
 
         BitmapSource sampled = source;
         double scale = Math.Min(1.0, (double)SampleEdge / Math.Max(sourceWidth, sourceHeight));
         if (scale < 1.0)
         {
-            var resized = new TransformedBitmap(source, new ScaleTransform(scale, scale));
             // Do not freeze temporary resize wrapper; freezing propagates to mutable caller sources.
-            sampled = resized;
+            sampled = new TransformedBitmap(source, new ScaleTransform(scale, scale));
         }
 
         if (sampled.Format != PixelFormats.Bgra32)
         {
-            var converted = new FormatConvertedBitmap(sampled, PixelFormats.Bgra32, null, 0);
             // Do not freeze temporary format conversion wrapper.
-            sampled = converted;
+            sampled = new FormatConvertedBitmap(sampled, PixelFormats.Bgra32, null, 0);
         }
 
         int stride = sampled.PixelWidth * 4;
@@ -59,12 +53,13 @@ internal readonly partial record struct ArtworkFingerprint(ulong ContentHash, in
         try
         {
             sampled.CopyPixels(pixels, stride, 0);
-            fixed (byte* p = pixels)
-            {
-                _ = vn_artwork_fingerprint_compute(
-                    p, byteCount, sourceWidth, sourceHeight, sampled.PixelWidth, sampled.PixelHeight, out ulong hash);
-                return new ArtworkFingerprint(hash, sourceWidth, sourceHeight);
-            }
+            ulong hash = ImagingNative.ComputeArtworkFingerprint(
+                pixels.AsSpan(0, byteCount),
+                sourceWidth,
+                sourceHeight,
+                sampled.PixelWidth,
+                sampled.PixelHeight);
+            return new ArtworkFingerprint(hash, sourceWidth, sourceHeight);
         }
         finally
         {

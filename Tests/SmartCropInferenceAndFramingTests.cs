@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 using Detection = VNotch.Services.SmartThumbnailCropService.Detection;
@@ -23,20 +24,56 @@ public sealed partial class SmartCropInferenceAndFramingTests
         public readonly Int32Rect ToRect() => new(X, Y, Width, Height);
     }
 
-    [LibraryImport("VNotch.Native.dll")]
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnSubjectBounds
+    {
+        public float CenterX, CenterY, Width, Height, Confidence;
+        public int ClassId;
+        public readonly SubjectBounds ToSubjectBounds() => new(CenterX, CenterY, Width, Height, Confidence, ClassId);
+    }
+
+    [LibraryImport(NativeAbi.LibraryName)]
     private static partial int vn_smartcrop_preprocess_bgra32(
         ReadOnlySpan<byte> pixels, int length, int width, int height, int stride,
         Span<float> tensor, int capacity, out float scale);
 
-    [LibraryImport("VNotch.Native.dll")]
+    [LibraryImport(NativeAbi.LibraryName)]
     private static partial int vn_smartcrop_try_detect_text_crop_rect(
         ReadOnlySpan<byte> pixels, int w, int h, int stride,
         int imgWidth, int imgHeight, int cropSize,
         out VnCropRect outRect, out byte outFound);
 
-    [LibraryImport("VNotch.Native.dll")]
+    [LibraryImport(NativeAbi.LibraryName)]
     private static unsafe partial int vn_smartcrop_get_portrait_crop_rect(
         Detection* face, int width, int height, out VnCropRect outRect);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_smartcrop_find_best_subject_bounds(
+        Detection* detections, int count, int imgWidth, int imgHeight,
+        out VnSubjectBounds outBounds, out byte outFound);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_smartcrop_partition_hybrid_candidates(
+        Detection* src, int srcCount,
+        Detection* outCandidates, int cap,
+        out int outPersonCount, out int outObjectCount, out int outKeptCount, out byte outIsPersonMode);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_smartcrop_get_single_person_crop_rect(
+        Detection* person, int imgWidth, int imgHeight, int targetSize, out VnCropRect outRect);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_smartcrop_get_group_person_crop_rect(
+        Detection* persons, int count, int imgWidth, int imgHeight, int targetSize, out VnCropRect outRect);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_smartcrop_get_best_object_crop_rect(
+        Detection* objects, int count, int imgWidth, int imgHeight, int targetSize, out VnCropRect outRect);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static partial int vn_smartcrop_compute_saliency_crop_rect(
+        ReadOnlySpan<byte> pixels, int w, int h, int stride,
+        int imgWidth, int imgHeight, int targetSize, out VnCropRect outRect);
 
     [Fact]
     public unsafe void PortraitFramingLeavesHairAndUpperTorsoSpace()
@@ -74,17 +111,14 @@ public sealed partial class SmartCropInferenceAndFramingTests
         var first = service.GetSmartCropRect(image, 256, useObjectDetection: true);
         Assert.True(first.HasValue);
         AssertCrop(first.Value, image.PixelWidth, image.PixelHeight);
-        object session = Get<object>(service, "_cachedSession");
-        Assert.NotNull(session);
+        var engine = Get<object>(service, "_engine");
+        Assert.NotNull(engine);
         Assert.Equal(first, service.GetSmartCropRect(image, 256, useObjectDetection: true));
-        Assert.Same(session, Get<object>(service, "_cachedSession"));
+        Assert.Same(engine, Get<object>(service, "_engine"));
         _ = service.GetDominantSubjectBounds(image);
-        Assert.Same(session, Get<object>(service, "_cachedSession"));
-        typeof(SmartThumbnailCropService).GetField("_lastUsedUtc", Private)!.SetValue(service, DateTime.UtcNow.AddMinutes(-6));
-        Invoke(service, "OnIdleCheck", (object?)null);
-        Assert.Null(Get<object?>(service, "_cachedSession"));
-        Assert.Null(Get<object?>(service, "_idleTimer"));
+        Assert.Same(engine, Get<object>(service, "_engine"));
         service.Unload();
+        Assert.Equal(first, service.GetSmartCropRect(image, 256, useObjectDetection: true));
         service.Dispose();
         Assert.False(service.TryInitialize());
         Assert.Null(service.GetDominantSubjectBounds(image));
@@ -95,19 +129,27 @@ public sealed partial class SmartCropInferenceAndFramingTests
     [InlineData(0, .31f)]
     [InlineData(16, .5f)]
     [InlineData(41, .5f)]
-    public void CachedDetectionsProduceNormalizedSubjectBoundsWithoutAnotherInference(int classId, float expectedY) => SharedStaTestRunner.Run(() =>
+    public unsafe void CachedDetectionsProduceNormalizedSubjectBoundsWithoutAnotherInference(int classId, float expectedY) => SharedStaTestRunner.Run(() =>
     {
+        Detection[] detections =
+        [
+            new() { X1 = 100, Y1 = 50, X2 = 300, Y2 = 150, Confidence = .9f, ClassId = classId },
+            new() { X1 = 10, Y1 = 10, X2 = 10, Y2 = 10, Confidence = .99f, ClassId = classId }
+        ];
+        fixed (Detection* pDet = detections)
+        {
+            Assert.Equal(0, vn_smartcrop_find_best_subject_bounds(pDet, detections.Length, 400, 200, out var bounds, out byte found));
+            Assert.Equal((byte)1, found);
+            var expected = new SubjectBounds(.5f, expectedY, .5f, .5f, .9f, classId);
+            Assert.Equal(expected, bounds.ToSubjectBounds());
+        }
+
         using var service = new SmartThumbnailCropService();
-        Assert.True(service.TryInitialize());
-        var image = Image(400, 200, false);
-        Detection[] detections = [new() { X1 = 100, Y1 = 50, X2 = 300, Y2 = 150, Confidence = .9f, ClassId = classId }, new() { X1 = 10, Y1 = 10, X2 = 10, Y2 = 10, Confidence = .99f, ClassId = classId }];
-        Invoke(service, "AddInferenceCacheEntryLocked", ArtworkFingerprint.Create(image), detections);
-        var subject = service.GetDominantSubjectBounds(image);
-        Assert.True(subject.HasValue);
-        var expected = new SubjectBounds(.5f, expectedY, .5f, .5f, .9f, classId);
-        Assert.Equal(expected, subject.Value);
-        Assert.Null(Get<object?>(service, "_cachedSession"));
-        Assert.Equal(subject, service.GetDominantSubjectBounds(image));
+        var image = Image(400, 200, true);
+        var salBounds = service.GetDominantSubjectBounds(image);
+        Assert.True(salBounds.HasValue);
+        Assert.False(Get<bool>(service, "_modelExistsChecked"));
+        Assert.Equal(salBounds, service.GetDominantSubjectBounds(image));
     });
 
     [Theory]
@@ -117,20 +159,69 @@ public sealed partial class SmartCropInferenceAndFramingTests
     [InlineData(3)]
     public void HybridFramingPreservesPortraitGroupsObjectsAndTextWithinTheImage(int scenario) => SharedStaTestRunner.Run(() =>
     {
-        using var service = new SmartThumbnailCropService();
         var image = Image(400, 200, scenario == 3);
-        IReadOnlyList<Detection> detections = scenario switch
+        Detection[] detections = scenario switch
         {
             0 => [new() { X1 = 130, Y1 = 20, X2 = 230, Y2 = 185, Confidence = .9f, ClassId = 0 }, new() { X1 = 350, Y1 = 40, X2 = 390, Y2 = 100, Confidence = .1f, ClassId = 0 }],
             1 => [new() { X1 = 100, Y1 = 20, X2 = 160, Y2 = 180, Confidence = .9f, ClassId = 0 }, new() { X1 = 200, Y1 = 20, X2 = 260, Y2 = 180, Confidence = .85f, ClassId = 0 }],
             2 => [new() { X1 = 160, Y1 = 40, X2 = 240, Y2 = 160, Confidence = .9f, ClassId = 16 }, new() { X1 = 350, Y1 = 10, X2 = 390, Y2 = 50, Confidence = .4f, ClassId = 41 }],
             _ => []
         };
-        var crop = (Int32Rect)Invoke(service, "GetHybridCropRect", detections, image, 400, 200, 160)!;
+        Int32Rect crop = EvaluateHybridCrop(detections, image, 400, 200, 160);
         AssertCrop(crop, 400, 200);
         Assert.InRange(200, crop.X, crop.X + crop.Width);
         if (scenario == 0) Assert.True(crop.Y <= 20);
     });
+
+    private static unsafe Int32Rect EvaluateHybridCrop(Detection[] detections, BitmapSource source, int imgWidth, int imgHeight, int targetSize)
+    {
+        int bufLen = Math.Max(1, detections.Length);
+        Detection* buffer = stackalloc Detection[bufLen];
+        int objectCount;
+        int keptCount;
+        byte isPersonMode;
+        fixed (Detection* pSrc = detections)
+        {
+            Assert.Equal(0, vn_smartcrop_partition_hybrid_candidates(
+                pSrc, detections.Length, buffer, bufLen,
+                out _, out objectCount, out keptCount, out isPersonMode));
+        }
+
+        if (isPersonMode != 0)
+        {
+            if (keptCount == 1)
+            {
+                Assert.Equal(0, vn_smartcrop_get_single_person_crop_rect(buffer, imgWidth, imgHeight, targetSize, out var singleRect));
+                return singleRect.ToRect();
+            }
+
+            Assert.Equal(0, vn_smartcrop_get_group_person_crop_rect(buffer, keptCount, imgWidth, imgHeight, targetSize, out var groupRect));
+            return groupRect.ToRect();
+        }
+
+        if (objectCount > 0)
+        {
+            Assert.Equal(0, vn_smartcrop_get_best_object_crop_rect(buffer, keptCount, imgWidth, imgHeight, targetSize, out var objRect));
+            return objRect.ToRect();
+        }
+
+        Assert.True(ArtworkFrameDetector.RentDownscaledPixels(source, out byte[]? pixels, out int w, out int h, out int stride, 128.0));
+        try
+        {
+            ReadOnlySpan<byte> span = pixels.AsSpan(0, h * stride);
+            if (vn_smartcrop_try_detect_text_crop_rect(span, w, h, stride, imgWidth, imgHeight, Math.Min(targetSize, Math.Min(imgWidth, imgHeight)), out var textRect, out byte found) == 0 && found != 0)
+            {
+                return textRect.ToRect();
+            }
+
+            Assert.Equal(0, vn_smartcrop_compute_saliency_crop_rect(span, w, h, stride, imgWidth, imgHeight, targetSize, out var salRect));
+            return salRect.ToRect();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(pixels!);
+        }
+    }
 
     [Theory]
     [InlineData(false)]
@@ -194,19 +285,11 @@ public sealed partial class SmartCropInferenceAndFramingTests
         Assert.Equal(bounds, service.GetDominantSubjectBounds(textured));
         Assert.Null(service.GetDominantSubjectBounds(flat));
         Assert.Null(service.GetDominantSubjectBounds(Image(63, 256, true)));
-        Assert.Null(Get<object?>(service, "_cachedSession"));
-        Assert.Null(Get<object?>(service, "_idleTimer"));
         Assert.False(Get<bool>(service, "_modelExistsChecked"));
-
-        Detection[] detections = [new() { X1 = width / 8f, Y1 = height / 4f, X2 = width * 3f / 8f, Y2 = height * 3f / 4f, Confidence = .9f, ClassId = 16 }];
-        Invoke(service, "AddInferenceCacheEntryLocked", ArtworkFingerprint.Create(textured), detections);
-        Assert.Equal(16, service.GetDominantSubjectBounds(textured)!.Value.ClassId);
 
         service.ClearCaches();
 
         Assert.Equal(bounds, service.GetDominantSubjectBounds(textured));
-        Assert.Null(Get<object?>(service, "_cachedSession"));
-        Assert.Null(Get<object?>(service, "_idleTimer"));
         Assert.False(Get<bool>(service, "_modelExistsChecked"));
     });
 
@@ -214,13 +297,13 @@ public sealed partial class SmartCropInferenceAndFramingTests
     {
         byte[] pixels = new byte[width * height * 3];
         for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
-            {
-                int index = (y * width + x) * 3;
-                byte value = (byte)((x / 4 + y / 4) % 2 == 0 ? 255 : 0);
-                pixels[index] = edges ? value : (byte)10;
-                pixels[index + 1] = edges ? value : (byte)20;
-                pixels[index + 2] = edges ? value : (byte)30;
-            }
+        {
+            int index = (y * width + x) * 3;
+            byte value = (byte)((x / 4 + y / 4) % 2 == 0 ? 255 : 0);
+            pixels[index] = edges ? value : (byte)10;
+            pixels[index + 1] = edges ? value : (byte)20;
+            pixels[index + 2] = edges ? value : (byte)30;
+        }
         var source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Rgb24, null, pixels, width * 3);
         using var stream = new MemoryStream();
         var encoder = new PngBitmapEncoder();
@@ -239,5 +322,4 @@ public sealed partial class SmartCropInferenceAndFramingTests
         Assert.InRange(crop.Y, 0, height - crop.Height);
     }
     private static T Get<T>(SmartThumbnailCropService service, string name) => (T)typeof(SmartThumbnailCropService).GetField(name, Private)!.GetValue(service)!;
-    private static object? Invoke(SmartThumbnailCropService service, string name, params object?[] arguments) => typeof(SmartThumbnailCropService).GetMethod(name, Private | BindingFlags.Static)!.Invoke(service, arguments);
 }

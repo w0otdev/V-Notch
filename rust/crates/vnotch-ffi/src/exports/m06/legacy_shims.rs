@@ -465,13 +465,10 @@ pub extern "system" fn vn_artwork_fingerprint_compute(
 ) -> i32 {
     ffi_guard(|| {
         let len = pos_usize(byte_count)?;
-        // SAFETY: Validates non-null `pixels` (`byte_count > 0` or empty) and aligned `out_hash`.
+        // SAFETY: `slice_from_raw` allows `(null, 0)` as `&[]` while rejecting null with `len > 0`; `validate_aligned_out` validates `out_hash`.
         unsafe {
             validate_aligned_out(out_hash)?;
-            if pixels.is_null() {
-                return Err(VnStatus::InvalidArg);
-            }
-            let px = slice::from_raw_parts(pixels, len);
+            let px = slice_from_raw(pixels, len)?;
             let hash = artwork_fingerprint_fnv1a(
                 px,
                 [source_width, source_height],

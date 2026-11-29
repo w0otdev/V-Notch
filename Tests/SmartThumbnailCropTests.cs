@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Windows;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 using Detection = VNotch.Services.SmartThumbnailCropService.Detection;
@@ -9,10 +11,27 @@ namespace VNotch.Tests;
 
 public sealed partial class SmartThumbnailCropTests
 {
-    [LibraryImport("VNotch.Native.dll")]
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnCropRect
+    {
+        public int X, Y, Width, Height;
+        public readonly Int32Rect ToRect() => new(X, Y, Width, Height);
+    }
+
+    [LibraryImport(NativeAbi.LibraryName)]
     private static unsafe partial int vn_smartcrop_apply_nms(
         Detection* inDetections, int inCount,
         Detection* outDetections, int outCap, out int outCount);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_smartcrop_get_single_person_crop_rect(
+        Detection* person, int imgWidth, int imgHeight, int targetSize, out VnCropRect outRect);
+
+    private static unsafe Int32Rect GetSinglePersonCropRect(Detection person, int imgWidth, int imgHeight, int targetSize)
+    {
+        Assert.Equal(0, vn_smartcrop_get_single_person_crop_rect(&person, imgWidth, imgHeight, targetSize, out var rect));
+        return rect.ToRect();
+    }
 
     private static unsafe List<Detection> ApplyNms(List<Detection> detections)
     {
@@ -57,7 +76,7 @@ public sealed partial class SmartThumbnailCropTests
     public void PortraitCropPreservesHeadWhenFullBodyCannotFit()
     {
         var person = new Detection { X1 = 80, Y1 = 40, X2 = 220, Y2 = 550, Confidence = 0.9f };
-        var crop = SmartThumbnailCropService.GetSinglePersonCropRect(person, 300, 600, 300);
+        var crop = GetSinglePersonCropRect(person, 300, 600, 300);
 
         Assert.InRange(crop.Y, 0, (int)person.Y1);
         Assert.Equal(300, crop.Width);
@@ -69,7 +88,7 @@ public sealed partial class SmartThumbnailCropTests
     public void LandscapeCropKeepsWholePersonWhenTheyFit()
     {
         var person = new Detection { X1 = 350, Y1 = 30, X2 = 470, Y2 = 270, Confidence = 0.9f };
-        var crop = SmartThumbnailCropService.GetSinglePersonCropRect(person, 600, 300, 300);
+        var crop = GetSinglePersonCropRect(person, 600, 300, 300);
 
         Assert.True(crop.X <= person.X1 && crop.X + crop.Width >= person.X2);
         Assert.True(crop.Y <= person.Y1 && crop.Y + crop.Height >= person.Y2);

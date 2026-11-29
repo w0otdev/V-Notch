@@ -28,9 +28,6 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
     private const string NativeDll = NativeAbi.LibraryName;
 
     [LibraryImport(NativeDll)]
-    private static partial int vn_memory_trim_working_set();
-
-    [LibraryImport(NativeDll)]
     private static partial int vn_media_artwork_detect_content_bounds(
         ReadOnlySpan<byte> pixels,
         int pixelsLen,
@@ -118,7 +115,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         {
             System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(2, GCCollectionMode.Forced, blocking: false, compacting: true);
-            _ = vn_memory_trim_working_set();
+            _ = ImagingNative.TrimWorkingSet();
         }
     }
 

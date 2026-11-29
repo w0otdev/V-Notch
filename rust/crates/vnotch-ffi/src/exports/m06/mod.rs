@@ -338,4 +338,23 @@ mod tests {
         );
         assert_eq!(out_pal.is_monotone, 1);
     }
+
+    #[test]
+    fn artwork_fingerprint_legacy_shim_allows_null_zero_and_rejects_null_nonzero() {
+        let mut hash = 0u64;
+        assert_eq!(
+            vn_artwork_fingerprint_compute(ptr::null(), 0, 0, 0, 0, 0, &raw mut hash),
+            VnStatus::Ok as i32
+        );
+        assert_ne!(hash, 0);
+
+        assert_eq!(
+            vn_artwork_fingerprint_compute(ptr::null(), 4, 1, 1, 1, 1, &raw mut hash),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(
+            vn_artwork_fingerprint_compute(ptr::null(), -1, 0, 0, 0, 0, &raw mut hash),
+            VnStatus::InvalidArg as i32
+        );
+    }
 }

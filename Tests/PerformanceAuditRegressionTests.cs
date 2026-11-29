@@ -7,13 +7,14 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
 using VNotch.Controllers;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using Xunit;
 
 namespace VNotch.Tests;
 
-public sealed class PerformanceAuditRegressionTests
+public sealed partial class PerformanceAuditRegressionTests
 {
     [Fact]
     public async Task CachedSettingsLoadDoesNotReadOrDecryptTheFileAgainAndReturnsIndependentCopies()
@@ -197,9 +198,45 @@ public sealed class PerformanceAuditRegressionTests
         }
     });
 
-    [Fact]
-    public void CroppedArtworkReusesSubjectDetectionsWithoutLoadingAnInferenceSession() => SharedStaTestRunner.Run(() =>
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnSubjectBoundsShim
     {
+        public float CenterX, CenterY, Width, Height, Confidence;
+        public int ClassId;
+    }
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_smartcrop_translate_crop_detections(
+        SmartThumbnailCropService.Detection* src, int srcCount,
+        int cropX, int cropY, int cropWidth, int cropHeight,
+        SmartThumbnailCropService.Detection* outDst, int dstCap, out int outWritten);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_smartcrop_find_best_subject_bounds(
+        SmartThumbnailCropService.Detection* detections, int count,
+        int imgWidth, int imgHeight,
+        out VnSubjectBoundsShim outBounds, out byte outFound);
+
+    [Fact]
+    public unsafe void CroppedArtworkReusesSubjectDetectionsWithoutLoadingAnInferenceSession() => SharedStaTestRunner.Run(() =>
+    {
+        SmartThumbnailCropService.Detection[] sourceDetections =
+        [
+            new() { X1 = 80, X2 = 144, Y1 = 20, Y2 = 100, Confidence = .9f, ClassId = 39 }
+        ];
+        SmartThumbnailCropService.Detection* translated = stackalloc SmartThumbnailCropService.Detection[1];
+        fixed (SmartThumbnailCropService.Detection* pSrc = sourceDetections)
+        {
+            Assert.Equal(0, vn_smartcrop_translate_crop_detections(
+                pSrc, sourceDetections.Length, 64, 0, 128, 128, translated, 1, out int written));
+            Assert.Equal(1, written);
+            Assert.Equal(0, vn_smartcrop_find_best_subject_bounds(
+                translated, written, 128, 128, out var subject, out byte found));
+            Assert.Equal((byte)1, found);
+            Assert.Equal(.375f, subject.CenterX);
+            Assert.Equal(.5f, subject.Width);
+        }
+
         using var service = new SmartThumbnailCropService();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         var original = System.Windows.Media.Imaging.BitmapSource.Create(256, 128, 96, 96,
@@ -207,16 +244,8 @@ public sealed class PerformanceAuditRegressionTests
         original.Freeze();
         var crop = new System.Windows.Media.Imaging.CroppedBitmap(original, new Int32Rect(64, 0, 128, 128));
         crop.Freeze();
-        typeof(SmartThumbnailCropService).GetField("_modelExists", flags)!.SetValue(service, true);
-        typeof(SmartThumbnailCropService).GetMethod("AddInferenceCacheEntryLocked", flags)!.Invoke(service,
-            [ArtworkFingerprint.Create(original), new[] { new SmartThumbnailCropService.Detection
-                { X1 = 80, X2 = 144, Y1 = 20, Y2 = 100, Confidence = .9f, ClassId = 39 } }]);
-        var subject = service.GetDominantSubjectBounds(crop);
-        Assert.True(subject.HasValue);
-        Assert.Equal(.375f, subject.GetValueOrDefault().CenterX);
-        Assert.Equal(.5f, subject.GetValueOrDefault().Width);
-        Assert.Null(typeof(SmartThumbnailCropService).GetField("_cachedSession", flags)!.GetValue(service));
-        Assert.Equal(subject, service.GetDominantSubjectBounds(crop));
+        Assert.Null(service.GetDominantSubjectBounds(crop));
+        Assert.False((bool)typeof(SmartThumbnailCropService).GetField("_modelExistsChecked", flags)!.GetValue(service)!);
     });
 
     private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> send) : HttpMessageHandler

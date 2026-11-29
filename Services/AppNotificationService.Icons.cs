@@ -1,36 +1,17 @@
 using System;
 using System.Buffers;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
 public sealed partial class AppNotificationService
 {
     private const int AppIconDecodeSize = 128;
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnIconCropRect
-    {
-        public int X;
-        public int Y;
-        public int Width;
-        public int Height;
-    }
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_appnotify_compute_icon_crop_bounds(
-        ReadOnlySpan<byte> bgra,
-        int width,
-        int height,
-        int stride,
-        byte alphaThreshold,
-        out VnIconCropRect outCrop,
-        out byte outHasOpaque,
-        out byte outShouldCrop);
+    private const byte IconCropAlphaThreshold = 8;
 
     internal static bool TryComputeIconCropBounds(
         ReadOnlySpan<byte> bgra,
@@ -41,17 +22,13 @@ public sealed partial class AppNotificationService
         out bool shouldCrop)
     {
         cropRect = default;
-        shouldCrop = false;
-        if (vn_appnotify_compute_icon_crop_bounds(
-                bgra, width, height, stride, 8,
-                out var rect, out byte hasOpaque, out byte nativeShouldCrop) != 0 ||
-            hasOpaque == 0)
+        if (!ImagingNative.TryComputeIconCropBounds(
+                bgra, width, height, stride, IconCropAlphaThreshold, out var rect, out shouldCrop))
         {
             return false;
         }
 
         cropRect = new Int32Rect(rect.X, rect.Y, rect.Width, rect.Height);
-        shouldCrop = nativeShouldCrop != 0;
         return true;
     }
 

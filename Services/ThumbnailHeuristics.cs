@@ -1,12 +1,17 @@
 using System;
-using System.Runtime.InteropServices;
+using System.Buffers;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
-internal static partial class ThumbnailHeuristics
+internal static class ThumbnailHeuristics
 {
+    private const int SampleSize = 24;
+    private const int SmallSquareThreshold = 320;
+    private const int MinArtworkCandidateDimension = 120;
+
     public static bool IsLikelyPlaceholderThumbnail(BitmapSource? thumbnail)
     {
         if (thumbnail == null || thumbnail.PixelWidth <= 0 || thumbnail.PixelHeight <= 0)
@@ -21,7 +26,7 @@ internal static partial class ThumbnailHeuristics
             return false;
         }
 
-        if (thumbnail.PixelWidth <= 320 || thumbnail.PixelHeight <= 320)
+        if (thumbnail.PixelWidth <= SmallSquareThreshold || thumbnail.PixelHeight <= SmallSquareThreshold)
         {
             return !IsLikelyArtworkCandidate(thumbnail);
         }
@@ -43,22 +48,23 @@ internal static partial class ThumbnailHeuristics
             return false;
         }
 
-        return thumbnail.PixelWidth >= 120 &&
-               thumbnail.PixelHeight >= 120 &&
-               !HasPlaceholderProfile(thumbnail, rejectSimpleColorIcons: thumbnail.PixelWidth <= 320 || thumbnail.PixelHeight <= 320);
+        return thumbnail.PixelWidth >= MinArtworkCandidateDimension &&
+               thumbnail.PixelHeight >= MinArtworkCandidateDimension &&
+               !HasPlaceholderProfile(
+                   thumbnail,
+                   rejectSimpleColorIcons: thumbnail.PixelWidth <= SmallSquareThreshold || thumbnail.PixelHeight <= SmallSquareThreshold);
     }
 
-    public static bool HasLowEntropyMonochromeProfile(BitmapSource thumbnail)
-        => HasPlaceholderProfile(thumbnail, rejectSimpleColorIcons: false);
+    public static bool HasLowEntropyMonochromeProfile(BitmapSource thumbnail) =>
+        HasPlaceholderProfile(thumbnail, rejectSimpleColorIcons: false);
 
     private static bool HasPlaceholderProfile(BitmapSource thumbnail, bool rejectSimpleColorIcons)
     {
         try
         {
-            int sampleSize = 24;
             double scale = Math.Min(
                 1.0,
-                (double)sampleSize / Math.Max(thumbnail.PixelWidth, thumbnail.PixelHeight));
+                (double)SampleSize / Math.Max(thumbnail.PixelWidth, thumbnail.PixelHeight));
 
             BitmapSource source = thumbnail;
             if (scale < 1.0)
@@ -75,28 +81,15 @@ internal static partial class ThumbnailHeuristics
             int height = Math.Max(1, formatted.PixelHeight);
             int stride = width * 4;
             int bufLen = stride * height;
-            byte[] pixels = System.Buffers.ArrayPool<byte>.Shared.Rent(bufLen);
-
+            byte[] pixels = ArrayPool<byte>.Shared.Rent(bufLen);
             try
             {
                 formatted.CopyPixels(pixels, stride, 0);
-
-                byte hasProfile;
-                unsafe
-                {
-                    fixed (byte* p = pixels)
-                    {
-                        vn_thumbnail_has_placeholder_profile(
-                            p, bufLen, width * height,
-                            rejectSimpleColorIcons ? (byte)1 : (byte)0,
-                            out hasProfile);
-                    }
-                }
-                return hasProfile != 0;
+                return ImagingNative.HasPlaceholderProfile(pixels.AsSpan(0, bufLen), width * height, rejectSimpleColorIcons);
             }
             finally
             {
-                System.Buffers.ArrayPool<byte>.Shared.Return(pixels);
+                ArrayPool<byte>.Shared.Return(pixels);
             }
         }
         catch (Exception)
@@ -131,7 +124,7 @@ internal static partial class ThumbnailHeuristics
 
     public static SmtcThumbnailDecision DecideSmtcThumbnail(in SmtcThumbnailInputs x)
     {
-        var nInputs = new VnSmtcThumbnailInputs
+        ImagingNative.VnSmtcThumbnailInputs nInputs = new()
         {
             IsYouTubeLikeSource = x.IsYouTubeLikeSource ? (byte)1 : (byte)0,
             IsSoundCloudSource = x.IsSoundCloudSource ? (byte)1 : (byte)0,
@@ -147,33 +140,6 @@ internal static partial class ThumbnailHeuristics
             PixelWidth = x.PixelWidth,
             PixelHeight = x.PixelHeight,
         };
-        vn_thumbnail_decide_smtc(in nInputs, out int decision);
-        return (SmtcThumbnailDecision)decision;
+        return (SmtcThumbnailDecision)ImagingNative.DecideSmtcThumbnail(in nInputs);
     }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSmtcThumbnailInputs
-    {
-        public byte IsYouTubeLikeSource;
-        public byte IsSoundCloudSource;
-        public byte IsBrowserOrYouTubePlatform;
-        public byte IsBrowserSession;
-        public byte TrackChanged;
-        public byte BrowserSessionChanged;
-        public byte HasVerifiedYouTubeThumb;
-        public byte HasVerifiedSoundCloudThumb;
-        public byte LikelySoundCloudArtwork;
-        public byte RecentTrackChange;
-        public byte CachedThumbnailIsNull;
-        public int PixelWidth;
-        public int PixelHeight;
-    }
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_thumbnail_has_placeholder_profile(
-        byte* pixels, int buf_len, int pixel_count, byte reject_simple_color_icons, out byte out_has_profile);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_thumbnail_decide_smtc(
-        in VnSmtcThumbnailInputs inputs, out int out_decision);
 }

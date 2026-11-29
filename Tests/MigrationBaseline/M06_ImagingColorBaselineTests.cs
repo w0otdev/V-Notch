@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 
@@ -1805,5 +1806,199 @@ public sealed partial class M06_ImagingColorBaselineTests : IDisposable
                 }
             }
         }
+    }
+
+    // =========================================================================
+    // 10. ABI 2.2 POD Layout, SafeHandle Stress & DualBackendRouter Parity
+    // =========================================================================
+
+    [Fact]
+    public unsafe void AbiV2_PodSizes_And_SafeHandles_And_ErrorPaths_Pass()
+    {
+        Assert.Equal(18, sizeof(ImagingNative.VnPaletteResult));
+        Assert.Equal(18, Marshal.SizeOf<ImagingNative.VnPaletteResult>());
+        Assert.Equal(16, sizeof(ImagingNative.VnCoreRect));
+        Assert.Equal(16, Marshal.SizeOf<ImagingNative.VnCoreRect>());
+        Assert.Equal(24, sizeof(ImagingNative.VnCoreDetection));
+        Assert.Equal(24, Marshal.SizeOf<ImagingNative.VnCoreDetection>());
+        Assert.Equal(24, sizeof(ImagingNative.VnSubjectBounds));
+        Assert.Equal(24, Marshal.SizeOf<ImagingNative.VnSubjectBounds>());
+        Assert.Equal(20, sizeof(ImagingNative.VnSmtcThumbnailInputs));
+        Assert.Equal(20, Marshal.SizeOf<ImagingNative.VnSmtcThumbnailInputs>());
+        Assert.Equal(40, sizeof(ImagingNative.VnSmartCropEngineConfig));
+        Assert.Equal(40, Marshal.SizeOf<ImagingNative.VnSmartCropEngineConfig>());
+        Assert.Equal(32, sizeof(ImagingNative.VnSmartCropSessionCreateReq));
+        Assert.Equal(32, Marshal.SizeOf<ImagingNative.VnSmartCropSessionCreateReq>());
+        Assert.Equal(40, sizeof(ImagingNative.VnSmartCropInferReq));
+        Assert.Equal(40, Marshal.SizeOf<ImagingNative.VnSmartCropInferReq>());
+        Assert.Equal(64, sizeof(ImagingNative.VnSmartCropAnalyzeReq));
+        Assert.Equal(64, Marshal.SizeOf<ImagingNative.VnSmartCropAnalyzeReq>());
+        Assert.Equal(72, sizeof(ImagingNative.VnSmartCropRequest));
+        Assert.Equal(72, Marshal.SizeOf<ImagingNative.VnSmartCropRequest>());
+        Assert.Equal(88, sizeof(ImagingNative.VnColorRequest));
+        Assert.Equal(88, Marshal.SizeOf<ImagingNative.VnColorRequest>());
+        Assert.Equal(32, sizeof(ImagingNative.VnColorResult));
+        Assert.Equal(32, Marshal.SizeOf<ImagingNative.VnColorResult>());
+        Assert.Equal(80, sizeof(ImagingNative.VnBlurRequest));
+        Assert.Equal(80, Marshal.SizeOf<ImagingNative.VnBlurRequest>());
+        Assert.Equal(40, sizeof(ImagingNative.VnArtworkDetectRequest));
+        Assert.Equal(40, Marshal.SizeOf<ImagingNative.VnArtworkDetectRequest>());
+        Assert.Equal(40, sizeof(ImagingNative.VnThumbnailEvalRequest));
+        Assert.Equal(40, Marshal.SizeOf<ImagingNative.VnThumbnailEvalRequest>());
+
+        // ABI 2.2 null/invalid-arg error paths
+        ImagingNative.VnPaletteResult pal = default;
+        ImagingNative.VnCoreRect rect = default;
+        ImagingNative.VnColorResult col = default;
+        ulong hash = 0;
+        int dec = 0;
+        byte flag = 0;
+        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_dicolor_extract_palette_v2(null, &pal));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_dicolor_clamp_crop_v2(null, &rect, &flag));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_dicolor_ensure_contrast_v2(null, &col));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_dicolor_eval_v2(null, &col));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_blur_process_bgra32_v2(null));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_artwork_frame_detect_v2(null, &rect, &flag));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_artwork_icon_crop_v2(null, &rect, &flag));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_artwork_fingerprint_v2(null, &hash));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_smtc_thumbnail_crop_v2(null, &dec, &flag));
+        Assert.Equal(VnOk, ImagingNative.vn_memory_trim_working_set());
+
+        // Raw destroy error-path checks
+        Assert.Equal(VnOk, SmartCropEngineSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnOk, SmartCropEngineSafeHandle.DestroyRaw(-1));
+        Assert.Equal(VnOk, SmartCropSessionSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnOk, SmartCropSessionSafeHandle.DestroyRaw(-1));
+
+        // Repeated SmartCropEngineSafeHandle create/use/dispose leak check
+        string validDir = AppContext.BaseDirectory;
+        string modelPath = Path.Combine(validDir, "Models", "yolox_nano.onnx");
+        byte[] sampleImg = CreateSolidBgra(160, 96, 160 * 4, 90, 120, 150, 255);
+        for (int i = 0; i < 64; i++)
+        {
+            using var engine = SmartCropEngineSafeHandle.Create(modelPath, validDir, 5000, 24, preferDml: false);
+            Assert.False(engine.IsInvalid);
+            fixed (byte* pImg = sampleImg)
+            {
+                var analyzeReq = new ImagingNative.VnSmartCropAnalyzeReq
+                {
+                    Pixels = (nint)pImg,
+                    ByteLen = (uint)sampleImg.Length,
+                    Width = 160,
+                    Height = 96,
+                    Stride = 160 * 4,
+                    ArtworkFingerprint = (ulong)(i + 1),
+                };
+                Assert.False(engine.AnalyzeBgra32(in analyzeReq, out _));
+
+                var cropReq = new ImagingNative.VnSmartCropRequest
+                {
+                    Analyze = analyzeReq,
+                    TargetSquareSize = 96,
+                    UseObjectDetection = 0,
+                    Mode = ImagingNative.SmartCropModeCrop,
+                };
+                Assert.True(engine.CropBgra32(in cropReq, out ImagingNative.VnCoreRect outCrop));
+                Assert.Equal(96, outCrop.Width);
+                Assert.Equal(96, outCrop.Height);
+            }
+
+            engine.Unload(clearCaches: true);
+        }
+
+        // ObjectDisposedException checks after explicit disposal
+        var disposedEngine = SmartCropEngineSafeHandle.Create(modelPath, validDir);
+        disposedEngine.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => disposedEngine.Unload(true));
+        Assert.Throws<ObjectDisposedException>(() => disposedEngine.AnalyzeBgra32(default, out _));
+        Assert.Throws<ObjectDisposedException>(() => disposedEngine.CropBgra32(default, out _));
+
+        // SmartCropSessionSafeHandle create/infer/cancel/dispose check when model + ORT exist
+        bool hasOrt = File.Exists(Path.Combine(validDir, "onnxruntime.dll")) ||
+                      File.Exists(Path.Combine(validDir, "runtimes", "win-x64", "native", "onnxruntime.dll"));
+        if (File.Exists(modelPath) && hasOrt)
+        {
+            var dets = new ImagingNative.VnCoreDetection[SmartCropSessionSafeHandle.MinDetectionCapacity];
+            for (int cycle = 0; cycle < 4; cycle++)
+            {
+                var (session, usedDml) = SmartCropSessionSafeHandle.Create(modelPath, validDir, preferDml: false);
+                using (session)
+                {
+                    Assert.False(session.IsInvalid);
+                    Assert.False(usedDml);
+                    session.Cancel();
+                    int count = session.Infer(sampleImg, 160, 96, 160 * 4, dets, out bool inferDml);
+                    Assert.InRange(count, 0, dets.Length);
+                    Assert.False(inferDml);
+                }
+
+                Assert.Throws<ObjectDisposedException>(() => session.Cancel());
+                Assert.Throws<ObjectDisposedException>(() => session.Infer(sampleImg, 160, 96, 160 * 4, dets, out _));
+            }
+        }
+    }
+
+    [Fact]
+    public unsafe void DualBackend_AbiV2_MatchesCppBaseline()
+    {
+        if (!NativeBackendRouter.IsDualBackendRequested)
+        {
+            return;
+        }
+
+        using var router = new NativeBackendRouter();
+        var cppPalette = (delegate* unmanaged[Stdcall]<byte*, int, int, int, VnPaletteResult*, int>)
+            router.GetExportPointer(router.CppModule, "vn_dicolor_extract_advanced_palette");
+        var cppBlur = (delegate* unmanaged[Stdcall]<byte*, byte*, int, int, int, int, float, int>)
+            router.GetExportPointer(router.CppModule, "vn_fast_blur_process_bgra32");
+        var cppFingerprint = (delegate* unmanaged[Stdcall]<byte*, int, int, int, int, int, ulong*, int>)
+            router.GetExportPointer(router.CppModule, "vn_artwork_fingerprint_compute");
+        var cppBrighten = (delegate* unmanaged[Stdcall]<byte*, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_lyrics_brightness_apply");
+
+        byte[] img = CreateSolidBgra(36, 36, 36 * 4, 40, 100, 180, 255);
+        VnPaletteResult cppPal = default;
+        fixed (byte* pImg = img)
+        {
+            NativeBackendRouter.CompareStatus("M06", "extract_palette", cppPalette(pImg, 36, 36, 36 * 4, &cppPal), VnOk);
+        }
+
+        ImagingNative.VnPaletteResult rustPal = ImagingNative.ExtractPalette(img, 36, 36, 36 * 4);
+        Assert.Equal(cppPal.PrimaryR, rustPal.PrimaryR);
+        Assert.Equal(cppPal.PrimaryG, rustPal.PrimaryG);
+        Assert.Equal(cppPal.PrimaryB, rustPal.PrimaryB);
+        Assert.Equal(cppPal.IsMonotone, rustPal.IsMonotone);
+
+        byte[] cppBlurPx = CreateSolidBgra(32, 32, 128, 80, 120, 160, 255);
+        byte[] cppScr = new byte[cppBlurPx.Length];
+        byte[] rustBlurPx = (byte[])cppBlurPx.Clone();
+        byte[] rustScr = new byte[rustBlurPx.Length];
+        fixed (byte* pCpp = cppBlurPx, pCppScr = cppScr)
+        {
+            NativeBackendRouter.CompareStatus("M06", "fast_blur", cppBlur(pCpp, pCppScr, 32, 32, 4, 2, 0.96f), VnOk);
+        }
+
+        Assert.Equal(VnOk, ImagingNative.FastBlurBgra32(rustBlurPx, rustScr, 32, 32, 4, 2, 0.96f));
+        NativeBackendRouter.CompareBuffer("M06", "fast_blur", cppBlurPx, rustBlurPx);
+
+        ulong cppHash = 0;
+        fixed (byte* pImg = img)
+        {
+            NativeBackendRouter.CompareStatus("M06", "fingerprint", cppFingerprint(pImg, img.Length, 128, 128, 36, 36, &cppHash), VnOk);
+        }
+
+        Assert.Equal(cppHash, ImagingNative.ComputeArtworkFingerprint(img, 128, 128, 36, 36));
+
+        byte[] cppDark = CreateSolidBgra(16, 16, 64, 25, 45, 75, 255);
+        byte[] rustDark = (byte[])cppDark.Clone();
+        byte cppMod = 0;
+        fixed (byte* pCppDark = cppDark)
+        {
+            NativeBackendRouter.CompareStatus("M06", "lyrics_brightness", cppBrighten(pCppDark, cppDark.Length, &cppMod), VnOk);
+        }
+
+        bool rustMod = ImagingNative.LyricsBrightenInPlace(rustDark);
+        Assert.Equal(cppMod != 0, rustMod);
+        NativeBackendRouter.CompareBuffer("M06", "lyrics_brightness", cppDark, rustDark);
     }
 }
