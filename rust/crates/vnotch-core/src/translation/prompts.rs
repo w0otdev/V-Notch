@@ -310,14 +310,18 @@ pub fn build_summary_instruction(language: &str) -> String {
     )
 }
 
+/// Escapes HTML/chat-template-sensitive characters (`<`, `>`, `&`) inside serialized JSON.
+#[must_use]
+pub fn escape_json_html(json: &str) -> String {
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 /// Serializes `{ "text": input }` with HTML-sensitive characters escaped (`\u003c`, `\u003e`, `\u0026`).
 #[must_use]
 pub fn build_summary_input_json(text: &str) -> String {
-    serde_json::json!({ "text": text })
-        .to_string()
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
+    escape_json_html(&serde_json::json!({ "text": text }).to_string())
 }
 
 /// Extracts and trims the `"summary"` string from a strict single-field summary JSON object.
@@ -489,19 +493,27 @@ fn find_json_translation_value_start(raw: &str) -> Option<usize> {
     (bytes.get(i) == Some(&b'"')).then_some(i + 1)
 }
 
-fn step_json_escape(bytes: &[u8], slash_idx: usize) -> Option<usize> {
-    let esc = *bytes.get(slash_idx + 1)?;
-    if esc != b'u' {
-        return Some(slash_idx + 2);
+fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
+    let slice = bytes.get(start..start + 4)?;
+    if !slice.iter().all(u8::is_ascii_hexdigit) {
+        return None;
     }
-    let hex = std::str::from_utf8(bytes.get(slash_idx + 2..slash_idx + 6)?).ok()?;
-    let code = u16::from_str_radix(hex, 16).ok()?;
+    let hex = std::str::from_utf8(slice).ok()?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+fn step_json_escape(raw: &str, slash_idx: usize) -> Option<usize> {
+    let esc_ch = raw[slash_idx + 1..].chars().next()?;
+    if esc_ch != 'u' {
+        return Some(slash_idx + 1 + esc_ch.len_utf8());
+    }
+    let bytes = raw.as_bytes();
+    let code = parse_hex4(bytes, slash_idx + 2)?;
     if (0xD800..=0xDBFF).contains(&code) {
         if bytes.get(slash_idx + 6) != Some(&b'\\') || bytes.get(slash_idx + 7) != Some(&b'u') {
             return None;
         }
-        let low_hex = std::str::from_utf8(bytes.get(slash_idx + 8..slash_idx + 12)?).ok()?;
-        let low = u16::from_str_radix(low_hex, 16).ok()?;
+        let low = parse_hex4(bytes, slash_idx + 8)?;
         if !(0xDC00..=0xDFFF).contains(&low) {
             return None;
         }
@@ -524,7 +536,7 @@ pub fn read_json_string_prefix(raw: &str) -> String {
             break;
         }
         if b == b'\\' {
-            let Some(next) = step_json_escape(bytes, end) else {
+            let Some(next) = step_json_escape(raw, end) else {
                 break;
             };
             end = next;

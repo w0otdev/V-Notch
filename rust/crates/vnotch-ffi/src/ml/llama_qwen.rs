@@ -510,6 +510,7 @@ pub struct LlamaSession {
     context: LlamaContextPtr,
     vocab: LlamaVocabPtr,
     ctx_size: i32,
+    effective_gpu_layers: i32,
 }
 
 // SAFETY: `LlamaSession` is owned exclusively by the single M11 ML worker thread.
@@ -628,6 +629,14 @@ pub struct LlamaGenerateReq<'a> {
     pub grammar: LlamaGrammarKind,
 }
 
+fn resolve_llama_threads(configured: i32) -> i32 {
+    if configured > 0 {
+        return configured.clamp(1, 64);
+    }
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    i32::try_from(cores / 2).unwrap_or(4).clamp(1, 8)
+}
+
 fn create_context(
     api: &LlamaApi,
     model: LlamaModelPtr,
@@ -637,8 +646,8 @@ fn create_context(
     let mut cparams = (api.context_default_params)();
     cparams.n_ctx = u32::try_from(cfg.context_size.max(256)).unwrap_or(2048);
     cparams.n_batch = u32::try_from(cfg.batch_size.clamp(32, 2048)).unwrap_or(512);
-    cparams.n_threads = cfg.threads.max(1);
-    cparams.n_threads_batch = cfg.batch_threads.max(1);
+    cparams.n_threads = resolve_llama_threads(cfg.threads);
+    cparams.n_threads_batch = resolve_llama_threads(cfg.batch_threads);
     cparams.flash_attn = 1;
     // Type K/V: 8 = Q8_0 on GPU, 1 = F16 on CPU fallback (`QwenTranslationEngine.cs:333`).
     let kv_type = if gpu_layers > 0 { 8 } else { 1 };
@@ -714,6 +723,7 @@ impl LlamaSession {
             context,
             vocab,
             ctx_size: cfg.context_size,
+            effective_gpu_layers: gpu_layers,
         })
     }
 
@@ -882,6 +892,12 @@ impl LlamaSession {
     #[must_use]
     pub const fn ctx_size(&self) -> i32 {
         self.ctx_size
+    }
+
+    /// Actual GPU offload layer count active for this loaded session (`0` on CPU).
+    #[must_use]
+    pub const fn effective_gpu_layers(&self) -> i32 {
+        self.effective_gpu_layers
     }
 
     fn run_prefill_and_decode(

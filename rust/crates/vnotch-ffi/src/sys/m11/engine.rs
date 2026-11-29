@@ -14,9 +14,10 @@ use vnotch_core::translation::{
     PromptKind, TranslationCacheKey, TranslationLruCache, TranslationOptions,
     build_meaning_instruction, build_specialist_prompt, build_summary_input_json,
     build_summary_instruction, clean_text, describe_weekdays, detect_language, english_name,
-    english_statement_subject, format_translation_preview, glossary_hint, inspect_integrity,
-    prepare_input, preserves_statement_and_subject, preserves_weekdays, protect_literals,
-    protect_weekdays, requires_new_context, should_cache_result, summarize_with_loops,
+    english_statement_subject, escape_json_html, format_translation_preview, glossary_hint,
+    inspect_integrity, prepare_input, preserves_statement_and_subject, preserves_weekdays,
+    protect_literals, protect_weekdays, requires_new_context, should_cache_result,
+    summarize_with_loops,
 };
 use vnotch_core::{TranslationError, VnCoreError};
 
@@ -170,6 +171,9 @@ pub struct SummarizeRequestDto {
     pub language: String,
     /// Optional model identifier override (`PromptKind::General` required).
     pub model_id: Option<String>,
+    /// Whether the source selection was truncated before summarization.
+    #[serde(default, rename = "inputTruncated")]
+    pub input_truncated: bool,
 }
 
 /// Currency conversion request DTO accepted by `vn_translation_convert_currency`.
@@ -546,10 +550,10 @@ impl TranslationEngine {
         }
         Self::apply_numeric_options(&mut cfg.options, &dto);
         if let Some(v) = dto.threads {
-            cfg.options.threads = v.max(1);
+            cfg.options.threads = v.clamp(0, 64);
         }
         if let Some(v) = dto.batch_threads {
-            cfg.options.batch_threads = v.max(1);
+            cfg.options.batch_threads = v.clamp(0, 64);
         }
         if let Some(v) = dto.gpu_layers {
             cfg.options.gpu_layers = v.max(0);
@@ -942,7 +946,7 @@ impl MlWorkerState {
         let (model_path, runtime_dir) = paths;
         let eff_gpu = load_cfg.gpu_layers;
         match LlamaSession::open(model_path, runtime_dir, load_cfg, cancel) {
-            Ok(s) => Ok((eff_gpu, s)),
+            Ok(s) => Ok((s.effective_gpu_layers(), s)),
             Err(err)
                 if eff_gpu > 0
                     && is_recoverable_backend_error(&err)
@@ -1128,12 +1132,14 @@ fn build_general_input_json(
         literal_values.insert(k.as_str(), v.as_str());
     }
     let weekdays = describe_weekdays(prepared, hint_source);
-    let json = serde_json::json!({
-        "text": protected_days.text,
-        "literalValues": literal_values,
-        "weekdays": weekdays,
-    })
-    .to_string();
+    let json = escape_json_html(
+        &serde_json::json!({
+            "text": protected_days.text,
+            "literalValues": literal_values,
+            "weekdays": weekdays,
+        })
+        .to_string(),
+    );
     (json, protected_text, protected_days)
 }
 
@@ -1441,6 +1447,33 @@ impl MlWorkerState {
         summarize_with_loops(&job.req.text, fits, generate)
     }
 
+    fn validate_summarize_request(
+        req: &SummarizeRequestDto,
+        model_id: &str,
+    ) -> Result<(), VnCoreError> {
+        if req.text.trim().is_empty() {
+            return Err(VnCoreError::Failure(
+                "translation.summaryNoSelection".to_owned(),
+            ));
+        }
+        if req.input_truncated {
+            return Err(VnCoreError::Failure(
+                "translation.summaryIncompleteInput".to_owned(),
+            ));
+        }
+        let is_general = model_id != "ct2-lite"
+            && BUILTIN_GGUF_CATALOG
+                .iter()
+                .find(|p| p.id == model_id)
+                .is_none_or(|p| p.prompt_kind == PromptKind::General);
+        if !is_general {
+            return Err(VnCoreError::Failure(
+                "translation.summaryModelRequired".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn execute_summarize(
         &mut self,
         shared: &EngineShared,
@@ -1457,21 +1490,7 @@ impl MlWorkerState {
             .as_deref()
             .unwrap_or(&cfg.model_id)
             .to_owned();
-        let is_general = model_id != "ct2-lite"
-            && BUILTIN_GGUF_CATALOG
-                .iter()
-                .find(|p| p.id == model_id)
-                .is_none_or(|p| p.prompt_kind == PromptKind::General);
-        if !is_general {
-            return Err(VnCoreError::Failure(
-                "translation.summaryModelRequired".to_owned(),
-            ));
-        }
-        if job.req.text.trim().is_empty() {
-            return Err(VnCoreError::Failure(
-                "translation.summaryNoSelection".to_owned(),
-            ));
-        }
+        Self::validate_summarize_request(&job.req, &model_id)?;
         let _ = self.ensure_llama(&cfg, &model_id, &job.cancel)?;
         match self.run_summarize_attempt(&cfg, job) {
             Ok(sum) => Ok(sum),
@@ -1874,6 +1893,30 @@ mod tests {
         assert!(instr.contains("Vietnamese"));
         assert!(instr.contains("__VNT_"));
         assert!(instr.contains("Return exactly one JSON object"));
+        let (general_json, _, _) = build_general_input_json("A < B & C > D", "en", "vi");
+        assert!(general_json.contains("\\u003c"));
+        assert!(general_json.contains("\\u003e"));
+        assert!(general_json.contains("\\u0026"));
+    }
+
+    #[test]
+    fn configure_preserves_zero_auto_threads() {
+        let created = TranslationEngine::create("");
+        assert!(created.is_ok());
+        if let Ok(engine) = created {
+            assert!(
+                engine
+                    .configure(r#"{"threads":0,"batchThreads":0}"#)
+                    .is_ok()
+            );
+            let cfg = engine
+                .shared
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(cfg.options.threads, 0);
+            assert_eq!(cfg.options.batch_threads, 0);
+        }
     }
 
     #[test]
@@ -1926,6 +1969,23 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn summarize_rejects_truncated_input_before_model_check() {
+        let created = TranslationEngine::create(r#"{"modelId":"translategemma-4b"}"#);
+        assert!(created.is_ok());
+        if let Ok(engine) = created {
+            assert!(
+                engine
+                    .summarize(r#"{"text":"cut off","language":"en","inputTruncated":true}"#)
+                    .is_ok()
+            );
+            assert!(wait_for_event_substring(
+                &engine,
+                "translation.summaryIncompleteInput"
+            ));
+        }
     }
 
     #[test]

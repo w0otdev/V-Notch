@@ -64,9 +64,9 @@ pub use prompts::{
     ContextShape, JsonBoundaryState, OutputBudgetInput, PromptBuildParams,
     SPECIALIST_STOP_SEQUENCES, build_specialist_prompt, build_summary_input_json,
     build_summary_instruction, compute_output_budget, compute_trim_stop_sequence_end,
-    format_translation_preview, glossary_hint, is_hunyuan_language, is_hunyuan_supported,
-    qwen_try_read_output, read_json_string_prefix, requires_new_context, sanitize_control_tokens,
-    split_summary_chunks, summarize_with_loops, summary_try_read_output,
+    escape_json_html, format_translation_preview, glossary_hint, is_hunyuan_language,
+    is_hunyuan_supported, qwen_try_read_output, read_json_string_prefix, requires_new_context,
+    sanitize_control_tokens, split_summary_chunks, summarize_with_loops, summary_try_read_output,
 };
 pub use structured::{
     contains_emoji, has_markdown, is_only_icons, is_social_icon, normalize_social_icons,
@@ -244,6 +244,17 @@ mod tests {
             format_translation_preview("Hello world<end_of_turn", false, &[]),
             "Hello world"
         );
+        // Multi-byte UTF-8 after `\` and `+`-prefixed `\u` hex must never panic or decode.
+        assert_eq!(read_json_string_prefix(r#"{"translation":"\é""#), "");
+        assert_eq!(read_json_string_prefix(r#"{"translation":"hi\ệ"#), "");
+        assert_eq!(
+            read_json_string_prefix(r#"{"translation":"ok\u+123""#),
+            "ok"
+        );
+        assert_eq!(
+            read_json_string_prefix(r#"{"translation":"ok\uD83D\u+E00""#),
+            "ok"
+        );
     }
 
     fn miri_safe_proptest_config() -> ProptestConfig {
@@ -291,6 +302,8 @@ mod tests {
             let _ = qwen_try_read_output(&joined);
             let _ = summary_try_read_output(&joined);
             let _ = read_json_string_prefix(&joined);
+            let prefixed = format!(r#"{{"translation":"{joined}"#);
+            let _ = read_json_string_prefix(&prefixed);
             let _ = format_translation_preview(&joined, true, &[]);
             let _ = format_translation_preview(&joined, false, &[]);
             let _ = compute_trim_stop_sequence_end(&joined);
