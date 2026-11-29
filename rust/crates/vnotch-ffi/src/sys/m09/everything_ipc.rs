@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use vnotch_core::VnCoreError;
 use vnotch_core::spotlight::{
     EverythingIpcQueryHeader, EverythingReplyRow, pack_everything_ipc_query_vec,
@@ -39,6 +39,17 @@ const WM_STOP_RECEIVER: u32 = WM_APP + 0x42;
 static NEXT_BRIDGE_ID: AtomicU64 = AtomicU64::new(1);
 
 type PendingReply = Option<(u32, oneshot::Sender<Vec<u8>>)>;
+
+struct PendingClearGuard<'a> {
+    state: &'a ReceiverState,
+    nonce: u32,
+}
+
+impl Drop for PendingClearGuard<'_> {
+    fn drop(&mut self) {
+        self.state.clear_pending(self.nonce);
+    }
+}
 
 struct ReceiverState {
     pending: Mutex<PendingReply>,
@@ -94,6 +105,7 @@ pub struct EverythingIpcClient {
     class_utf16: Vec<u16>,
     thread: Mutex<Option<JoinHandle<()>>>,
     cooldown_until: Mutex<Option<Instant>>,
+    ipc_gate: AsyncMutex<()>,
     timeout_ms: u64,
 }
 
@@ -135,6 +147,7 @@ impl EverythingIpcClient {
             class_utf16,
             thread: Mutex::new(Some(handle)),
             cooldown_until: Mutex::new(None),
+            ipc_gate: AsyncMutex::new(()),
             timeout_ms,
         })
     }
@@ -169,12 +182,20 @@ impl EverythingIpcClient {
 
     /// Queries `req.window_class` over `WM_COPYDATA` with CSPRNG nonce verification and cooldown.
     ///
+    /// Serialized across concurrent callers via `ipc_gate` so in-flight `pending` replies are never clobbered.
+    ///
     /// # Errors
     /// Returns [`VnCoreError::TimedOut`], [`VnCoreError::Failure`], or [`VnCoreError::InvalidArg`].
     pub async fn query_window(
         &self,
         req: EverythingQueryReq<'_>,
     ) -> Result<Vec<EverythingReplyRow>, VnCoreError> {
+        let _gate = tokio::time::timeout(
+            Duration::from_millis(EVERYTHING_SEND_TIMEOUT_MS + self.timeout_ms),
+            self.ipc_gate.lock(),
+        )
+        .await
+        .map_err(|_| VnCoreError::TimedOut("everything ipc gate timed out"))?;
         if self.in_cooldown() {
             return Err(VnCoreError::Failure(
                 "everything ipc in cooldown".to_owned(),
@@ -197,6 +218,10 @@ impl EverythingIpcClient {
         };
         let packet = pack_everything_ipc_query_vec(hdr, req.query)?;
         let rx = self.dispatch_query_packet((target, reply_hwnd), nonce, &packet)?;
+        let _pending_guard = PendingClearGuard {
+            state: &self.state,
+            nonce,
+        };
         self.await_reply(nonce, rx).await
     }
 

@@ -13,7 +13,9 @@ use vnotch_core::spotlight::{
 
 use crate::abi::{VnStatus, ffi_guard};
 
-use super::super::pods::{read_u16_lossy_string, write_out, write_out_bool, write_u16_out};
+use super::super::pods::{
+    ensure_out_ptr, read_u16_lossy_string, write_out, write_out_bool, write_u16_out,
+};
 
 /// Validates an API key UTF-16 string (`vn_spotlight_ai_validate_api_key`).
 #[unsafe(no_mangle)]
@@ -114,9 +116,22 @@ pub extern "system" fn vn_spotlight_ai_extract_json_delta(
     out_completed: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        ensure_out_ptr(out_delta_len)?;
+        ensure_out_ptr(out_status)?;
+        ensure_out_ptr(out_completed)?;
+        let cap = usize::try_from(delta_cap).map_err(|_| VnStatus::InvalidArg)?;
+        if cap > 0 && (out_delta_buf.is_null() || !out_delta_buf.is_aligned()) {
+            return Err(VnStatus::InvalidArg);
+        }
         let payload = read_u16_lossy_string(payload_ptr, payload_len)?;
         let provider = read_u16_lossy_string(provider_ptr, provider_len)?;
         let outcome = extract_json_delta_fast(&payload, &provider);
+        let delta_u16_len = outcome.delta.encode_utf16().count();
+        if delta_u16_len > cap {
+            write_out(out_status, 0)?;
+            write_out_bool(out_completed, false)?;
+            return write_out(out_delta_len, 0);
+        }
         write_out(out_status, outcome.status)?;
         write_out_bool(out_completed, outcome.completed)?;
         write_u16_out(&outcome.delta, out_delta_buf, delta_cap, out_delta_len)

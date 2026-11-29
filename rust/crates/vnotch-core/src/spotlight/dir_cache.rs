@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::settings::search::normalize;
 
@@ -244,18 +246,31 @@ pub struct ScanDirContext<'a> {
     pub query: &'a str,
     /// Excluded OS hidden root directories.
     pub hidden_roots: &'a [String],
+    /// Optional cooperative cancellation flag polled periodically.
+    pub cancelled: Option<&'a AtomicBool>,
+    /// Optional monotonic deadline polled periodically.
+    pub deadline: Option<Instant>,
+}
+
+impl ScanDirContext<'_> {
+    fn should_stop(&self) -> bool {
+        self.cancelled.is_some_and(|c| c.load(Ordering::Acquire))
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
 }
 
 /// Evaluates cached directory entries for matches without allocating paths for non-matching files.
+///
+/// Returns `true` if all entries were scanned, or `false` if interrupted by cancellation or deadline.
 pub fn scan_cached_entries(
     ctx: ScanDirContext<'_>,
     out_subdirs: &mut Vec<String>,
     out_matches: &mut Vec<SpotlightSearchItem>,
-) {
+) -> bool {
     let norm_q = normalize(ctx.query, None);
     let explicit = is_explicit_path(ctx.query);
     if !explicit && norm_q.is_empty() {
-        return;
+        return true;
     }
     let mut state = ScanAccum {
         norm_q: &norm_q,
@@ -263,9 +278,13 @@ pub fn scan_cached_entries(
         subdirs: out_subdirs,
         matches: out_matches,
     };
-    for entry in ctx.entries {
+    for (idx, entry) in ctx.entries.iter().enumerate() {
+        if idx.trailing_zeros() >= 6 && ctx.should_stop() {
+            return false;
+        }
         scan_single_cached_entry(&ctx, entry, &mut state);
     }
+    true
 }
 
 struct ScanAccum<'a> {
@@ -416,18 +435,59 @@ mod tests {
         ];
         let mut subdirs = Vec::new();
         let mut matches = Vec::new();
-        scan_cached_entries(
+        let completed = scan_cached_entries(
             ScanDirContext {
                 directory: r"C:\Docs",
                 entries: &entries,
                 query: "budget",
                 hidden_roots: &[],
+                cancelled: None,
+                deadline: None,
             },
             &mut subdirs,
             &mut matches,
         );
+        assert!(completed);
         assert_eq!(subdirs, Vec::<String>::new());
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].target, r"C:\Docs\quarterly_budget.txt");
+    }
+
+    #[test]
+    fn scan_cached_entries_aborts_on_cancellation_and_deadline() {
+        let entries: Vec<CachedDirectoryEntry> = (0..128)
+            .map(|i| CachedDirectoryEntry::new(format!("budget_{i}.txt"), 0))
+            .collect();
+        let cancel = AtomicBool::new(true);
+        let mut subdirs = Vec::new();
+        let mut matches = Vec::new();
+        let completed_cancel = scan_cached_entries(
+            ScanDirContext {
+                directory: r"C:\Docs",
+                entries: &entries,
+                query: "budget",
+                hidden_roots: &[],
+                cancelled: Some(&cancel),
+                deadline: None,
+            },
+            &mut subdirs,
+            &mut matches,
+        );
+        assert!(!completed_cancel);
+        assert_eq!(matches.len(), 0);
+
+        let completed_deadline = scan_cached_entries(
+            ScanDirContext {
+                directory: r"C:\Docs",
+                entries: &entries,
+                query: "budget",
+                hidden_roots: &[],
+                cancelled: None,
+                deadline: Some(Instant::now()),
+            },
+            &mut subdirs,
+            &mut matches,
+        );
+        assert!(!completed_deadline);
     }
 }

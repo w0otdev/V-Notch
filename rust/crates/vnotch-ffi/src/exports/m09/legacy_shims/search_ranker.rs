@@ -369,9 +369,9 @@ impl Ord for LegacyAppMatch<'_> {
             .then_with(|| {
                 let ta = String::from_utf16_lossy(self.raw_title);
                 let tb = String::from_utf16_lossy(other.raw_title);
-                compare_strings_linguistic_icase(&tb, &ta)
+                compare_strings_linguistic_icase(&ta, &tb)
             })
-            .then_with(|| other.index.cmp(&self.index))
+            .then_with(|| self.index.cmp(&other.index))
     }
 }
 

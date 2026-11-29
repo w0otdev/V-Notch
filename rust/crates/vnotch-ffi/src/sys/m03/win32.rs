@@ -318,14 +318,25 @@ pub struct Win32FileReplacer;
 
 impl FileReplacer for Win32FileReplacer {
     fn replace_file(&self, temp_source: &str, destination: &str) -> Result<(), VnCoreError> {
+        self.replace_file_with_backup(temp_source, destination, None)
+    }
+
+    fn replace_file_with_backup(
+        &self,
+        temp_source: &str,
+        destination: &str,
+        backup_destination: Option<&str>,
+    ) -> Result<(), VnCoreError> {
         let dst_w = to_wide_null(destination)?;
         let src_w = to_wide_null(temp_source)?;
-        // SAFETY: Both `dst_w` and `src_w` are null-terminated UTF-16 paths.
+        let bak_w = backup_destination.map(to_wide_null).transpose()?;
+        let bak_ptr = bak_w.as_ref().map_or(null(), Vec::as_ptr);
+        // SAFETY: `dst_w`, `src_w`, and optional `bak_w` are null-terminated UTF-16 paths.
         let ok = unsafe {
             ReplaceFileW(
                 dst_w.as_ptr(),
                 src_w.as_ptr(),
-                null(),
+                bak_ptr,
                 REPLACEFILE_WRITE_THROUGH,
                 null(),
                 null(),
@@ -333,6 +344,13 @@ impl FileReplacer for Win32FileReplacer {
         };
         if ok != 0 {
             return Ok(());
+        }
+        // SAFETY: `GetLastError` reads thread-local Win32 error after `ReplaceFileW` failed.
+        let err = unsafe { GetLastError() };
+        if backup_destination.is_some() && std::path::Path::new(destination).exists() {
+            return Err(VnCoreError::Failure(format!(
+                "atomic file replace with backup failed (win32 error {err})"
+            )));
         }
         std::fs::rename(temp_source, destination)
             .map_err(|e| VnCoreError::Failure(format!("atomic file replace failed: {e}")))

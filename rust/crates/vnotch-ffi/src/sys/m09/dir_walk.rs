@@ -176,7 +176,14 @@ impl LocalFileSearchSession {
     /// Runs a synchronous round-robin directory walk and updates session results.
     #[must_use]
     pub fn run(&self, req: &LocalWalkRequest) -> LocalWalkOutcome {
-        self.cancelled.store(false, Ordering::Release);
+        if self.cancelled.load(Ordering::Acquire) {
+            let empty = LocalWalkOutcome {
+                items: Vec::new(),
+                partial: false,
+            };
+            self.set_results(Vec::new(), false);
+            return empty;
+        }
         self.set_results(Vec::new(), false);
         let outcome = execute_local_walk(req, &self.cancelled);
         self.set_results(outcome.items.clone(), outcome.partial);
@@ -367,7 +374,7 @@ fn run_round_robin(
                 partial = true;
                 break;
             }
-            if !step_volume_queue(q, ctx.req, ctx.query, &mut items) {
+            if !step_volume_queue(q, ctx, deadline, &mut items) {
                 partial = true;
                 break;
             }
@@ -386,8 +393,8 @@ fn run_round_robin(
 
 fn step_volume_queue(
     queue: &mut VecDeque<(String, usize)>,
-    req: &LocalWalkRequest,
-    query: &str,
+    ctx: &WalkTurnCtx<'_>,
+    deadline: Instant,
     items: &mut Vec<SpotlightSearchItem>,
 ) -> bool {
     let mut processed = 0usize;
@@ -398,16 +405,20 @@ fn step_volume_queue(
         let entries = load_cached_or_enum(&dir);
         processed += entries.len().max(1);
         let mut subdirs = Vec::new();
-        scan_cached_entries(
+        if !scan_cached_entries(
             ScanDirContext {
                 directory: &dir,
                 entries: &entries,
-                query,
-                hidden_roots: &req.hidden_roots,
+                query: ctx.query,
+                hidden_roots: &ctx.req.hidden_roots,
+                cancelled: Some(ctx.cancelled),
+                deadline: Some(deadline),
             },
             &mut subdirs,
             items,
-        );
+        ) {
+            return false;
+        }
         if depth < MAX_LOCAL_WALK_DEPTH {
             for sub in subdirs {
                 queue.push_back((sub, depth + 1));

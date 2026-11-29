@@ -9,7 +9,8 @@ use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use vnotch_core::VnCoreError;
 use vnotch_core::spotlight::{
-    ChatPage, ChatSaveQueue, ChatSummary, EncryptedChatStore, SpotlightSavedChat, validate_guid_n,
+    ChatPage, ChatSaveQueue, ChatSummary, EncryptedChatStore, SpotlightSavedChat,
+    parse_legacy_spotlight_chats_payload, validate_guid_n,
 };
 use zeroize::Zeroizing;
 
@@ -72,7 +73,7 @@ impl ChatRepoActor {
             return Err(VnCoreError::InvalidArg("store_dir is empty"));
         }
         let root = PathBuf::from(store_dir);
-        let legacy_chats = load_legacy_chats(legacy_path);
+        let legacy_chats = load_legacy_chats(&root, legacy_path, &Win32SecretProtector)?;
         let mut store = EncryptedChatStore::new(root, Win32SecretProtector, Win32FileReplacer);
         store.ensure_initialized(&legacy_chats)?;
 
@@ -240,16 +241,32 @@ fn wait_shutdown(mut rx: oneshot::Receiver<()>) -> bool {
     }
 }
 
-fn load_legacy_chats(legacy_path: Option<&str>) -> Vec<SpotlightSavedChat> {
+fn load_legacy_chats(
+    store_dir: &Path,
+    legacy_path: Option<&str>,
+    protector: &impl vnotch_core::seam::SecretProtector,
+) -> Result<Vec<SpotlightSavedChat>, VnCoreError> {
+    if store_dir.join("ready").exists() {
+        return Ok(Vec::new());
+    }
     let Some(raw) = legacy_path.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let path = Path::new(raw);
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
+    let bytes = match std::fs::read(path) {
+        Ok(b) => Zeroizing::new(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(VnCoreError::Failure(format!(
+                "failed to read legacy chats file: {e}"
+            )));
+        }
     };
-    let buf = Zeroizing::new(bytes);
-    serde_json::from_slice::<Vec<SpotlightSavedChat>>(&buf).unwrap_or_default()
+    let text =
+        Zeroizing::new(String::from_utf8(bytes.to_vec()).map_err(|_| {
+            VnCoreError::Failure("legacy chats file is not valid UTF-8".to_owned())
+        })?);
+    parse_legacy_spotlight_chats_payload(&text, protector)
 }
 
 fn actor_loop(

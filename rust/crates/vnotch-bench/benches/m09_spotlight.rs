@@ -11,11 +11,12 @@ use criterion::{BenchmarkGroup, Criterion, Throughput, criterion_group, criterio
 use serde_json::Value;
 use vnotch_core::spotlight::{
     AiProvider, AiUsageSnapshot, AppSearchIndex, CachedDirectoryEntry, DirChangeProbe,
-    DirectoryCache, LocaleNumberFormat, ScanDirContext, SpotlightAiMessage, SpotlightResultKind,
-    SpotlightSearchItem, SseStreamDecoder, WSearchSqlRequest, build_wsearch_query_sql,
-    merge_provider_batches, normalize_wsearch_result_path, parse_everything_reply_bytes,
-    prune_chat_request_context, sanitize_wsearch_query, scan_cached_entries, sha256_upper_hex,
-    try_evaluate_calculator,
+    DirectoryCache, EVERYTHING_ITEM_BYTES, EVERYTHING_LIST_HEADER_BYTES,
+    EVERYTHING_LIST_NUM_ITEMS_OFFSET, LocaleNumberFormat, ScanDirContext, SpotlightAiMessage,
+    SpotlightResultKind, SpotlightSearchItem, SseStreamDecoder, WSearchSqlRequest,
+    build_wsearch_query_sql, merge_provider_batches, normalize_wsearch_result_path,
+    parse_everything_reply_bytes, prune_chat_request_context, sanitize_wsearch_query,
+    scan_cached_entries, sha256_upper_hex, try_evaluate_calculator,
 };
 
 const CALC_GOLDEN: &str =
@@ -166,8 +167,8 @@ fn push_u16_nul(buf: &mut Vec<u8>, s: &str) {
 }
 
 fn build_everything_reply_buffer(count: usize) -> Vec<u8> {
-    let header_bytes = 24usize;
-    let item_bytes = 12usize;
+    let header_bytes = EVERYTHING_LIST_HEADER_BYTES;
+    let item_bytes = EVERYTHING_ITEM_BYTES;
     let table_start = header_bytes;
     let strings_start = table_start + count * item_bytes;
     let mut strings = Vec::with_capacity(count * 96);
@@ -189,9 +190,8 @@ fn build_everything_reply_buffer(count: usize) -> Vec<u8> {
 
     let mut out = vec![0u8; header_bytes];
     let cnt = u32::try_from(count).unwrap_or(0);
-    out[4..8].copy_from_slice(&cnt.to_le_bytes());
-    out[8..12].copy_from_slice(&cnt.to_le_bytes());
-    out[12..16].copy_from_slice(&cnt.to_le_bytes());
+    out[EVERYTHING_LIST_NUM_ITEMS_OFFSET..EVERYTHING_LIST_NUM_ITEMS_OFFSET + 4]
+        .copy_from_slice(&cnt.to_le_bytes());
     out.extend_from_slice(&table);
     out.extend_from_slice(&strings);
     out
@@ -199,6 +199,7 @@ fn build_everything_reply_buffer(count: usize) -> Vec<u8> {
 
 fn bench_everything_parse_reply_512(group: &mut BenchmarkGroup<'_, WallTime>) {
     let buf = build_everything_reply_buffer(512);
+    assert_eq!(parse_everything_reply_bytes(&buf).len(), 512);
     group.throughput(Throughput::Elements(512));
     group.bench_function("everything_parse_reply_512", |b| {
         b.iter(|| black_box(parse_everything_reply_bytes(black_box(&buf))));
@@ -267,12 +268,14 @@ fn bench_local_walk_cached_4k_entries(group: &mut BenchmarkGroup<'_, WallTime>) 
             let mut subdirs = Vec::with_capacity(256);
             let mut matches = Vec::with_capacity(32);
             if let Some(cached) = ticket.entries.as_ref() {
-                scan_cached_entries(
+                let _ = scan_cached_entries(
                     ScanDirContext {
                         directory: &ticket.path,
                         entries: cached,
                         query: "notes_v42",
                         hidden_roots: &hidden_roots,
+                        cancelled: None,
+                        deadline: None,
                     },
                     &mut subdirs,
                     &mut matches,

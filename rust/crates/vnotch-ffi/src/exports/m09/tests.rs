@@ -110,6 +110,33 @@ fn miri_safe_legacy_calculator_and_ai_shims() {
     );
     assert_eq!((off, is_data, is_done), (6, 1, 0));
     verify_extracted_delta(&line, off, len);
+    verify_delta_overflow_returns_ok_status_zero();
+}
+
+fn verify_delta_overflow_returns_ok_status_zero() {
+    let prov = to_u16("OpenAI");
+    let big = format!(
+        "{{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}",
+        "a".repeat(64)
+    );
+    let big_u16 = to_u16(&big);
+    let mut tiny = [0u16; 8];
+    let (mut dlen, mut status, mut comp) = (99i32, 9u8, 1u8);
+    assert_eq!(
+        vn_spotlight_ai_extract_json_delta(
+            big_u16.as_ptr(),
+            i32_len(big_u16.len()),
+            prov.as_ptr(),
+            i32_len(prov.len()),
+            tiny.as_mut_ptr(),
+            i32_len(tiny.len()),
+            &raw mut dlen,
+            &raw mut status,
+            &raw mut comp,
+        ),
+        0
+    );
+    assert_eq!((status, comp, dlen), (0, 0, 0));
 }
 
 fn verify_extracted_delta(line: &[u16], off: i32, len: i32) {
@@ -233,6 +260,68 @@ fn verify_layout_shims() {
     assert!((w - 608.0).abs() < 1e-9 && (h - 100.0).abs() < 1e-9);
 }
 
+fn build_rank_tie_break_fixture(titles: &[&str]) -> (Vec<u16>, Vec<VnAppRankRow>) {
+    let mut arena = Vec::<u16>::new();
+    let mut rows = Vec::<VnAppRankRow>::new();
+    for title in titles {
+        let off = i32_len(arena.len());
+        let (t, s, st) = (to_u16(title), to_u16("app"), to_u16("alpha"));
+        rows.push(VnAppRankRow {
+            offset: off,
+            raw_title: i32_len(t.len()),
+            title: i32_len(st.len()),
+            subtitle: i32_len(s.len()),
+            stem: i32_len(st.len()),
+            filename: i32_len(st.len()),
+            bonus: 0,
+        });
+        arena.extend_from_slice(&t);
+        arena.extend_from_slice(&st);
+        arena.extend_from_slice(&s);
+        arena.extend_from_slice(&st);
+        arena.extend_from_slice(&st);
+    }
+    (arena, rows)
+}
+
+fn run_rank_apps_query(
+    rows: &[VnAppRankRow],
+    arena: &[u16],
+    query: &[u16],
+    out: &mut [VnAppRankMatch],
+) -> i32 {
+    let mut found = 0i32;
+    let rc = vn_spotlight_rank_apps(
+        rows.as_ptr(),
+        i32_len(rows.len()),
+        arena.as_ptr(),
+        i32_len(arena.len()),
+        query.as_ptr(),
+        i32_len(query.len()),
+        out.as_mut_ptr(),
+        i32_len(out.len()),
+        &raw mut found,
+    );
+    assert_eq!(rc, 0);
+    found
+}
+
+#[cfg_attr(miri, ignore)]
+#[test]
+fn rank_apps_tie_breaking_matches_cpp_baseline() {
+    let (arena, rows) = build_rank_tie_break_fixture(&["Alpha", "Beta", "Alpha"]);
+    let query = to_u16("a");
+    let mut matches = [VnAppRankMatch::default(); 3];
+    let found3 = run_rank_apps_query(&rows, &arena, &query, &mut matches);
+    assert_eq!(
+        (found3, matches[0].index, matches[1].index, matches[2].index),
+        (3, 0, 2, 1)
+    );
+    let mut top1 = [VnAppRankMatch::default(); 1];
+    let found1 = run_rank_apps_query(&rows, &arena, &query, &mut top1);
+    assert_eq!((found1, top1[0].index), (1, 0));
+}
+
 #[cfg_attr(miri, ignore)]
 #[test]
 fn engine_latest_query_single_flight_and_prefs_commands() {
@@ -277,7 +366,22 @@ fn verify_engine_prefs_and_events(session: i64, engine: i64) {
         vn_spotlight_event_session_poll(session, 256, &raw mut events_out),
         0
     );
-    assert!(take_owned_string(events_out).contains("101,5"));
+    let polled = take_owned_string(events_out);
+    assert!(polled.contains("101,5"), "events: {polled}");
+    assert!(polled.contains("100 + 1,5 ="), "calc subtitle: {polled}");
+    assert!(polled.contains("1100.0"), "calc score: {polled}");
+
+    let clear_cfg = r#"{"preferences":{"apps":[],"excludedFolders":[]}}"#;
+    assert_eq!(
+        vn_spotlight_engine_update_prefs(engine, clear_cfg.as_ptr(), u32_len(clear_cfg.len())),
+        0
+    );
+    assert_eq!(
+        vn_spotlight_engine_prefs_command(engine, &raw const prefs_req, &raw mut prefs_out),
+        0
+    );
+    let cleared = take_owned_string(prefs_out);
+    assert!(cleared.contains("\"Apps\":[]"), "cleared: {cleared}");
 }
 
 #[cfg(not(miri))]
@@ -634,4 +738,216 @@ fn verify_chat_crud_cycle(repo: i64) {
     );
     assert!(chat_bytes.len > 0 && vn_free_bytes(chat_bytes.ptr, chat_bytes.len) == 0);
     assert_eq!(vn_chat_repo_delete(repo, id.as_ptr(), u32_len(id.len())), 0);
+}
+
+#[test]
+fn miri_safe_local_search_pre_cancel_and_copy_validation() {
+    let (mut handle, mut count, mut text_len) = (0i64, 99i32, 99i32);
+    let inv = VnStatus::InvalidArg as i32;
+    assert_eq!(vn_local_file_search_create(&raw mut handle), 0);
+    assert_eq!(vn_local_file_search_cancel(handle), 0);
+    let rc_null = vn_local_file_search_copy_results(
+        handle,
+        null_mut(),
+        4,
+        null_mut(),
+        0,
+        &raw mut count,
+        &raw mut text_len,
+    );
+    assert_eq!(rc_null, inv);
+    let mut res = [LegacyLocalNativeResult {
+        offset: 0,
+        length: 0,
+        kind: 0,
+        score: 0.0,
+    }];
+    let mut u16_raw = [0u16; 2];
+    let bad_text_ptr = u16_raw.as_mut_ptr().wrapping_byte_add(1);
+    let rc_unaligned = vn_local_file_search_copy_results(
+        handle,
+        res.as_mut_ptr(),
+        1,
+        bad_text_ptr,
+        2,
+        &raw mut count,
+        &raw mut text_len,
+    );
+    assert_eq!(rc_unaligned, inv);
+    assert_eq!(vn_local_file_search_close(handle), 0);
+}
+
+#[cfg_attr(miri, ignore)]
+#[test]
+fn round1_os_fixes_backup_legacy_migration_launcher_and_start_menu() {
+    use crate::sys::m03::Win32FileReplacer;
+    use crate::sys::m09::shell_launcher::execute_target;
+    use vnotch_core::seam::FileReplacer as _;
+
+    let root = std::env::temp_dir().join(format!("vn_m09_r1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (dst, bak, tmp) = (
+        root.join("index.enc"),
+        root.join("index.enc.bak"),
+        root.join("index.enc.tmp"),
+    );
+    std::fs::write(&dst, b"old-manifest").unwrap();
+    std::fs::write(&tmp, b"new-manifest").unwrap();
+    Win32FileReplacer
+        .replace_file_with_backup(
+            &tmp.to_string_lossy(),
+            &dst.to_string_lossy(),
+            Some(&bak.to_string_lossy()),
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(&bak).unwrap(), b"old-manifest");
+
+    verify_legacy_migration_and_abort(&root);
+    assert!(execute_target(r"\\server\share\evil.exe", false).is_err());
+    assert!(execute_target("https://example.com", false).is_err());
+    assert!(execute_target("ms-msdt:/id", false).is_err());
+
+    verify_start_menu_normalization_and_precancel(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn verify_legacy_migration_and_abort(root: &std::path::Path) {
+    use crate::sys::m03::Win32SecretProtector;
+    use crate::sys::m09::chat_repo::ChatRepoActor;
+    use vnotch_core::settings::protect_string;
+
+    let q = std::sync::Arc::new(crate::events::EventQueue::new(64, 0, 0));
+    let (bad_legacy, bad_store) = (root.join("bad-legacy.enc"), root.join("bad-store"));
+    std::fs::write(&bad_legacy, b"not-encrypted-corrupt").unwrap();
+    assert!(
+        ChatRepoActor::open(
+            &q,
+            &bad_store.to_string_lossy(),
+            Some(&bad_legacy.to_string_lossy())
+        )
+        .is_err()
+    );
+    assert!(!bad_store.join("ready").exists());
+
+    let chat_id = "0123456789abcdef0123456789abcdef";
+    let legacy_json = format!(
+        r#"[{{"Id":"{chat_id}","Provider":"OpenAI","Model":"gpt-4o","Draft":"","UpdatedUtc":"2026-11-28T08:30:00Z","Messages":[{{"Role":"user","Content":"legacy-hi"}}]}}]"#
+    );
+    let (good_legacy, good_store) = (root.join("good-legacy.enc"), root.join("good-store"));
+    let sealed = protect_string(&legacy_json, &Win32SecretProtector).unwrap();
+    std::fs::write(&good_legacy, sealed).unwrap();
+    let actor = ChatRepoActor::open(
+        &q,
+        &good_store.to_string_lossy(),
+        Some(&good_legacy.to_string_lossy()),
+    )
+    .unwrap();
+    assert_ne!(actor.load_postcard(chat_id, 10, 10).unwrap().len(), 0);
+    assert!(good_store.join("ready").exists());
+}
+
+fn verify_start_menu_normalization_and_precancel(root: &std::path::Path) {
+    use crate::sys::m09::{
+        dir_walk::{LocalFileSearchSession, LocalWalkRequest},
+        shell_launcher::scan_start_menu_u16_pairs,
+    };
+
+    let programs = root.join("StartMenu").join("Programs");
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::write(programs.join("AlphaTool.lnk"), b"").unwrap();
+    let padded = format!(
+        "  {}/StartMenu/  ",
+        root.to_string_lossy().replace('\\', "/")
+    );
+    let padded_u16 = to_u16(&padded);
+    let (needed, fit) = scan_start_menu_u16_pairs(&padded_u16, None).unwrap();
+    assert!(!fit && needed > 0);
+    let mut out = vec![0u16; needed];
+    let (written, ok) = scan_start_menu_u16_pairs(&padded_u16, Some(&mut out)).unwrap();
+    assert!(ok && written == needed);
+    let text = String::from_utf16_lossy(&out);
+    assert!(text.contains("AlphaTool"));
+
+    let session = LocalFileSearchSession::new();
+    session.cancel();
+    let outcome = session.run(&LocalWalkRequest {
+        query: "AlphaTool".to_owned(),
+        roots: vec![root.to_string_lossy().into_owned()],
+        hidden_roots: Vec::new(),
+        limit: 10,
+        budget_ms: 500,
+    });
+    assert!(outcome.items.is_empty() && !outcome.partial);
+}
+
+#[cfg(not(miri))]
+fn spawn_empty_sse_server() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n",
+        );
+    });
+    (addr, srv)
+}
+
+#[cfg(not(miri))]
+#[test]
+fn ai_client_rejects_ssrf_and_emits_empty_error_on_empty_stream() {
+    let (mut session, mut ai, mut req1, mut out_id) = (0i64, 0i64, 0u64, 0u64);
+    assert_eq!(vn_spotlight_event_session_create(0, &raw mut session), 0);
+    assert_eq!(vn_spotlight_ai_create(session, &raw mut ai), 0);
+    let ssrf = r#"{"provider":"OpenAI","apiKey":"sk-test-valid-key-1234","model":"gpt-4o","messages":[{"Role":"user","Content":"hi"}],"endpointOverride":"http://169.254.169.254/latest/meta-data"}"#;
+    assert_ne!(
+        vn_spotlight_ai_start_stream(ai, ssrf.as_ptr(), u32_len(ssrf.len()), &raw mut out_id),
+        0
+    );
+
+    let (addr, srv) = spawn_empty_sse_server();
+    let empty_req = format!(
+        r#"{{"provider":"OpenAI","apiKey":"sk-test-valid-key-1234","model":"gpt-4o","messages":[{{"Role":"user","Content":"hi"}}],"endpointOverride":"http://{addr}/v1/chat/completions"}}"#
+    );
+    let rc = vn_spotlight_ai_start_stream(
+        ai,
+        empty_req.as_ptr(),
+        u32_len(empty_req.len()),
+        &raw mut req1,
+    );
+    assert_eq!(rc, 0);
+    let events = poll_events_until(session, "spotlight.ai.emptyError");
+    assert!(
+        events.contains("spotlight.ai.emptyError"),
+        "events: {events}"
+    );
+    assert!(!events.contains("aiStreamCompleted"), "events: {events}");
+    srv.join().unwrap();
+    assert_eq!(vn_spotlight_ai_destroy(ai), 0);
+    assert_eq!(vn_spotlight_event_session_destroy(session), 0);
+}
+
+#[cfg(not(miri))]
+fn poll_events_until(session: i64, needle: &str) -> String {
+    let mut events = String::new();
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_spotlight_event_session_poll(session, 64, &raw mut out),
+            0
+        );
+        events.push_str(&take_owned_string(out));
+        if events.contains(needle) {
+            break;
+        }
+    }
+    events
 }

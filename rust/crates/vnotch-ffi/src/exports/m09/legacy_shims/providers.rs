@@ -8,7 +8,7 @@
 
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr::{null_mut, slice_from_raw_parts};
+use std::ptr::slice_from_raw_parts;
 
 use vnotch_core::spotlight::{
     EverythingIpcQueryHeader, ShellTargetFlags, SpotlightResultKind, VisibilityFlags,
@@ -614,6 +614,12 @@ pub extern "system" fn vn_local_file_search_copy_results(
         if capacity < 0 || text_capacity < 0 {
             return Err(VnStatus::InvalidArg);
         }
+        if capacity > 0 && (results.is_null() || !results.is_aligned()) {
+            return Err(VnStatus::InvalidArg);
+        }
+        if text_capacity > 0 && (text.is_null() || !text.is_aligned()) {
+            return Err(VnStatus::InvalidArg);
+        }
         let session = LOCAL_SEARCHES.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         let items = session.results_snapshot();
         let total_u16: usize = items.iter().map(|i| i.target.encode_utf16().count()).sum();
@@ -624,7 +630,12 @@ pub extern "system" fn vn_local_file_search_copy_results(
         if items.is_empty() {
             return Ok(());
         }
-        if results.is_null() || text.is_null() || capacity < count_i32 || text_capacity < text_i32 {
+        if results.is_null()
+            || text.is_null()
+            || !text.is_aligned()
+            || capacity < count_i32
+            || text_capacity < text_i32
+        {
             return Err(VnStatus::BufferTooSmall);
         }
         copy_local_results_into(&items, results, text)
@@ -685,12 +696,4 @@ pub extern "system" fn vn_local_file_search_get_result(
         write_out(score, item.score)?;
         write_u16_out(&item.target, path, capacity, length)
     })
-}
-
-#[allow(
-    dead_code,
-    reason = "Keep null_mut imported only if needed by future shims"
-)]
-const fn _unused_ptr_check() -> *mut u8 {
-    null_mut()
 }

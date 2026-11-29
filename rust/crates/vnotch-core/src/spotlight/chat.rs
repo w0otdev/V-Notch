@@ -743,9 +743,12 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
             fs::write(&tmp, content.as_bytes())
                 .map_err(|e| VnCoreError::Failure(format!("temp write failed: {e}")))?;
             if keep_backup && path.exists() {
+                let bak = path.with_extension("enc.bak");
                 let tmp_str = tmp.to_string_lossy();
                 let dst_str = path.to_string_lossy();
-                self.replacer.replace_file(&tmp_str, &dst_str)?;
+                let bak_str = bak.to_string_lossy();
+                self.replacer
+                    .replace_file_with_backup(&tmp_str, &dst_str, Some(&bak_str))?;
             } else {
                 fs::rename(&tmp, path)
                     .map_err(|e| VnCoreError::Failure(format!("atomic rename failed: {e}")))?;
@@ -881,6 +884,204 @@ pub fn sha256_upper_hex(bytes: &[u8]) -> String {
     out
 }
 
+const DOTNET_UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+const TICKS_PER_SECOND: i64 = 10_000_000;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct LegacySavedChatDto {
+    id: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    draft: String,
+    #[serde(default)]
+    updated_utc_ticks: i64,
+    #[serde(default)]
+    updated_utc: Option<String>,
+    messages: Option<Vec<Option<SpotlightAiMessage>>>,
+    #[serde(default)]
+    message_offset: usize,
+    #[serde(default)]
+    total_messages: usize,
+}
+
+/// Parses an ISO-8601 UTC/offset timestamp string (`ChatModels.cs:17`) into .NET `DateTime.Ticks`.
+#[must_use]
+pub fn parse_iso8601_utc_to_dotnet_ticks(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 || !s.is_ascii() || !has_iso8601_delimiters(s.as_bytes()) {
+        return None;
+    }
+    let (y, m, d) = (
+        s[0..4].parse::<i64>().ok()?,
+        s[5..7].parse::<i64>().ok()?,
+        s[8..10].parse::<i64>().ok()?,
+    );
+    let (hh, mm, ss) = (
+        s[11..13].parse::<i64>().ok()?,
+        s[14..16].parse::<i64>().ok()?,
+        s[17..19].parse::<i64>().ok()?,
+    );
+    if !(1..=12).contains(&m) || d < 1 || d > max_month_days(y, m) || hh > 23 || mm > 59 || ss > 59
+    {
+        return None;
+    }
+    let (frac_ticks, tz_secs) = parse_iso_fraction_and_tz(&s[19..])?;
+    let unix_secs = days_from_civil(y, m, d)
+        .checked_mul(86_400)?
+        .checked_add(hh * 3600 + mm * 60 + ss)?
+        .checked_sub(tz_secs)?;
+    DOTNET_UNIX_EPOCH_TICKS
+        .checked_add(unix_secs.checked_mul(TICKS_PER_SECOND)?)?
+        .checked_add(frac_ticks)
+}
+
+const fn has_iso8601_delimiters(b: &[u8]) -> bool {
+    matches!(b[10], b'T' | b't' | b' ')
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[13] == b':'
+        && b[16] == b':'
+}
+
+fn parse_iso_fraction_and_tz(tail: &str) -> Option<(i64, i64)> {
+    let (frac_ticks, tz_tail) = if let Some(rest) = tail.strip_prefix('.') {
+        let digits_end = rest
+            .bytes()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digits_end == 0 {
+            return None;
+        }
+        (
+            scale_fraction_to_ticks(&rest[..digits_end]),
+            &rest[digits_end..],
+        )
+    } else {
+        (0, tail)
+    };
+    let tz_secs = parse_iso_tz_offset_secs(tz_tail)?;
+    Some((frac_ticks, tz_secs))
+}
+
+fn scale_fraction_to_ticks(digits: &str) -> i64 {
+    let mut ticks = 0i64;
+    let mut weight = 1_000_000i64;
+    for b in digits.bytes().take(7) {
+        ticks += i64::from(b - b'0') * weight;
+        weight /= 10;
+    }
+    ticks
+}
+
+fn parse_iso_tz_offset_secs(tz: &str) -> Option<i64> {
+    if tz.is_empty() || tz.eq_ignore_ascii_case("Z") {
+        return Some(0);
+    }
+    let sign = match tz.as_bytes()[0] {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let rest = &tz[1..];
+    let (hh, mm) = if let Some((h_s, m_s)) = rest.split_once(':') {
+        (h_s.parse::<i64>().ok()?, m_s.parse::<i64>().ok()?)
+    } else if rest.len() == 4 {
+        (
+            rest[..2].parse::<i64>().ok()?,
+            rest[2..].parse::<i64>().ok()?,
+        )
+    } else if rest.len() == 2 {
+        (rest.parse::<i64>().ok()?, 0)
+    } else {
+        return None;
+    };
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+        return None;
+    }
+    Some(sign * (hh * 3600 + mm * 60))
+}
+
+const fn max_month_days(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Decrypts and parses a legacy DPAPI `"enc:..."` `spotlight-chats.enc` payload into [`SpotlightSavedChat`] entries.
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] or [`VnCoreError::Unauthorized`] if decryption, JSON structure, or timestamps fail validation.
+pub fn parse_legacy_spotlight_chats_payload(
+    raw_text: &str,
+    protector: &impl SecretProtector,
+) -> Result<Vec<SpotlightSavedChat>, VnCoreError> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err(VnCoreError::Failure(
+            "legacy chat payload is empty".to_owned(),
+        ));
+    }
+    let plain = Zeroizing::new(unprotect_string(trimmed, protector)?);
+    let dtos: Vec<LegacySavedChatDto> = serde_json::from_str(&plain)
+        .map_err(|e| VnCoreError::Failure(format!("invalid legacy chat JSON: {e}")))?;
+    dtos.into_iter().map(convert_legacy_chat_dto).collect()
+}
+
+fn convert_legacy_chat_dto(dto: LegacySavedChatDto) -> Result<SpotlightSavedChat, VnCoreError> {
+    let raw_msgs = dto
+        .messages
+        .ok_or_else(|| VnCoreError::Failure("legacy chat missing Messages list".to_owned()))?;
+    let mut messages = Vec::with_capacity(raw_msgs.len());
+    for opt in raw_msgs {
+        messages.push(
+            opt.ok_or_else(|| {
+                VnCoreError::Failure("legacy chat contains null message".to_owned())
+            })?,
+        );
+    }
+    let updated_utc_ticks = if dto.updated_utc_ticks > 0 {
+        dto.updated_utc_ticks
+    } else if let Some(iso) = dto.updated_utc.as_deref() {
+        parse_iso8601_utc_to_dotnet_ticks(iso)
+            .ok_or_else(|| VnCoreError::Failure("invalid legacy chat UpdatedUtc".to_owned()))?
+    } else {
+        0
+    };
+    Ok(SpotlightSavedChat {
+        id: dto.id,
+        provider: dto.provider,
+        model: dto.model,
+        draft: dto.draft,
+        updated_utc_ticks,
+        messages,
+        message_offset: dto.message_offset,
+        total_messages: dto.total_messages,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -900,9 +1101,19 @@ mod tests {
     struct TestReplacer;
     impl FileReplacer for TestReplacer {
         fn replace_file(&self, temp_source: &str, destination: &str) -> Result<(), VnCoreError> {
+            self.replace_file_with_backup(temp_source, destination, None)
+        }
+
+        fn replace_file_with_backup(
+            &self,
+            temp_source: &str,
+            destination: &str,
+            backup_destination: Option<&str>,
+        ) -> Result<(), VnCoreError> {
             let dst = Path::new(destination);
-            if dst.exists() {
-                let bak = dst.with_extension("enc.bak");
+            if let Some(bak) = backup_destination
+                && dst.exists()
+            {
                 let _ = fs::copy(dst, bak);
             }
             fs::rename(temp_source, destination).map_err(|e| VnCoreError::Failure(e.to_string()))
@@ -954,6 +1165,30 @@ mod tests {
             message_offset: offset,
             total_messages: 0,
         }
+    }
+
+    #[test]
+    fn legacy_payload_decrypt_and_iso8601_timestamps() {
+        let ticks_epoch = parse_iso8601_utc_to_dotnet_ticks("1970-01-01T00:00:00Z").unwrap();
+        assert_eq!(ticks_epoch, DOTNET_UNIX_EPOCH_TICKS);
+        let ticks_offset =
+            parse_iso8601_utc_to_dotnet_ticks("2026-11-28T10:30:00.5+02:00").unwrap();
+        let ticks_utc = parse_iso8601_utc_to_dotnet_ticks("2026-11-28T08:30:00.5000000Z").unwrap();
+        assert_eq!(ticks_offset, ticks_utc);
+
+        let chat_id = "abcdef0123456789abcdef0123456789";
+        let raw_json = format!(
+            r#"[{{"Id":"{chat_id}","Provider":"OpenAI","Model":"gpt-4o","Draft":"hi","UpdatedUtc":"2026-11-28T08:30:00.5000000Z","Messages":[{{"Role":"user","Content":"hello"}}]}}]"#
+        );
+        let sealed = protect_string(&raw_json, &TestProtector).unwrap();
+        let parsed = parse_legacy_spotlight_chats_payload(&sealed, &TestProtector).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, chat_id);
+        assert_eq!(parsed[0].updated_utc_ticks, ticks_utc);
+        assert_eq!(parsed[0].messages[0].content, "hello");
+
+        assert!(parse_legacy_spotlight_chats_payload(&raw_json, &TestProtector).is_err());
+        assert!(parse_legacy_spotlight_chats_payload("enc:!!!bad", &TestProtector).is_err());
     }
 
     #[test]

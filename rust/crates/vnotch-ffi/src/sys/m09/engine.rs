@@ -2,7 +2,7 @@
 //! immediate + 75 ms deferred/fallback providers, preferences, and launch usage boosts.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -12,15 +12,16 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use vnotch_core::VnCoreError;
 use vnotch_core::seam::Clock as _;
+use vnotch_core::settings::normalize;
 use vnotch_core::spotlight::{
     AppSearchIndex, HistoryFilterContext, LocaleNumberFormat, SYSTEM_CATALOG_ENTRIES,
-    SpotlightPreferencesModel, SpotlightResultKind, SpotlightSearchItem, SpotlightUsageModel,
-    VisibilityFlags, build_everything_query, build_windows_scope, classify_everything_item_kind,
-    compute_everything_final_score, compute_everything_search_params, compute_preference_score,
-    get_extension, get_file_name, is_explicit_path, is_known_system_target, is_unc_path,
-    merge_provider_batches_with_cmp, normalize_wsearch_result_path, score_item_with_presentation,
-    score_system_command_entry, should_include, should_search, try_evaluate_calculator,
-    try_normalize_search_input,
+    SearchCompleteness, SpotlightPreferencesModel, SpotlightResultKind, SpotlightSearchItem,
+    SpotlightUsageModel, VisibilityFlags, build_everything_query, build_windows_scope,
+    classify_everything_item_kind, compute_everything_final_score,
+    compute_everything_search_params, compute_preference_score, get_extension, get_file_name,
+    is_explicit_path, is_unc_path, merge_provider_batches_with_cmp, normalize_wsearch_result_path,
+    score_item_with_presentation, score_system_command_entry, should_include, should_search,
+    try_evaluate_calculator, try_normalize_search_input,
 };
 
 const SPOTLIGHT_DEFER_DELAY_MS: u64 = 75;
@@ -32,7 +33,10 @@ use super::dir_walk::{LocalFileSearchSession, LocalWalkRequest, execute_local_wa
 use super::events::SpotlightEvent;
 use super::everything_ipc::EverythingIpcClient;
 use super::shared_tokio_runtime;
-use super::shell_launcher::{build_app_catalog, compare_strings_linguistic_icase, execute_target};
+use super::shell_launcher::{
+    build_app_catalog, compare_strings_linguistic_icase, execute_target,
+    is_allowed_launcher_target, resolve_start_menu_roots,
+};
 use super::wsearch_oledb::WSearchClient;
 
 /// Initial configuration DTO parsed from `prefs_json_utf8` in `vn_spotlight_engine_create/update_prefs`.
@@ -111,6 +115,14 @@ struct EngineState {
     prefs_path: Option<PathBuf>,
     usage_path: Option<PathBuf>,
     hidden_roots: Vec<String>,
+    start_menu_root: String,
+    common_start_menu_root: String,
+}
+
+struct ParsedEngineConfig {
+    state: EngineState,
+    has_preferences: bool,
+    has_usage: bool,
 }
 
 /// Persistent Spotlight search orchestrator (`SpotlightSearchEngine`).
@@ -136,14 +148,14 @@ impl SpotlightSearchEngine {
         prefs_json: &str,
     ) -> Result<Self, VnCoreError> {
         let everything = Arc::new(EverythingIpcClient::new()?);
-        let engine_state = build_initial_state(prefs_json)?;
+        let parsed = build_initial_state(prefs_json)?;
         Ok(Self {
             queue,
             everything,
             wsearch: Arc::new(WSearchClient::default()),
             local_session: Arc::new(LocalFileSearchSession::new()),
             app_index: RwLock::new(None),
-            state: RwLock::new(engine_state),
+            state: RwLock::new(parsed.state),
             generation: AtomicU64::new(0),
             active_cancel: Mutex::new(None),
             active_watch: Mutex::new(None),
@@ -164,20 +176,21 @@ impl SpotlightSearchEngine {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] on malformed JSON.
     pub fn update_prefs(&self, prefs_json: &str) -> Result<(), VnCoreError> {
-        let next = build_initial_state(prefs_json)?;
+        let parsed = build_initial_state(prefs_json)?;
         let mut guard = self.state.write();
-        guard.locale = next.locale;
-        if next.prefs_path.is_some() {
-            guard.prefs_path = next.prefs_path;
+        guard.locale = parsed.state.locale;
+        if parsed.state.prefs_path.is_some() {
+            guard.prefs_path = parsed.state.prefs_path;
         }
-        if next.usage_path.is_some() {
-            guard.usage_path = next.usage_path;
+        if parsed.state.usage_path.is_some() {
+            guard.usage_path = parsed.state.usage_path;
         }
-        if !next.hidden_roots.is_empty() {
-            guard.hidden_roots = next.hidden_roots;
+        guard.hidden_roots = parsed.state.hidden_roots;
+        if parsed.has_preferences {
+            guard.prefs = parsed.state.prefs;
         }
-        if !next.prefs.state().apps.is_empty() || !next.prefs.state().excluded_folders.is_empty() {
-            guard.prefs = next.prefs;
+        if parsed.has_usage {
+            guard.usage = parsed.state.usage;
         }
         Ok(())
     }
@@ -345,17 +358,20 @@ impl SpotlightSearchEngine {
         params: &DeferredParams,
         hidden_roots: &[String],
     ) -> Vec<SpotlightSearchItem> {
-        let mut combined = self
+        let (mut combined, ev_completeness) = self
             .query_everything_and_wsearch(params, hidden_roots)
             .await;
-        if combined.is_empty() && !params.cancel_flag.load(Ordering::Acquire) {
-            combined = run_local_walk_fallback(
+        if ev_completeness != SearchCompleteness::Complete
+            && !params.cancel_flag.load(Ordering::Acquire)
+        {
+            let fallback = run_local_walk_fallback(
                 &params.raw_query,
                 hidden_roots,
                 params.cap,
                 &params.cancel_flag,
             )
             .await;
+            combined.extend(fallback);
         }
         combined
     }
@@ -364,19 +380,17 @@ impl SpotlightSearchEngine {
         &self,
         params: &DeferredParams,
         hidden_roots: &[String],
-    ) -> Vec<SpotlightSearchItem> {
+    ) -> (Vec<SpotlightSearchItem>, SearchCompleteness) {
         let query = params.raw_query.as_str();
-        let cap = params.cap;
         let (max_results, search_flags) =
-            compute_everything_search_params(query, i32::try_from(cap).unwrap_or(20));
+            compute_everything_search_params(query, i32::try_from(params.cap).unwrap_or(20));
         let ev_query = build_everything_query(query, hidden_roots);
         let scope = build_windows_scope(query, hidden_roots);
-        let explicit = is_explicit_path(query);
-        let fetch = i32::try_from((cap * 4).clamp(20, 200)).unwrap_or(40);
+        let fetch = i32::try_from((params.cap * 4).clamp(20, 200)).unwrap_or(40);
         let ws_req = super::wsearch_oledb::WSearchQueryParams {
             query,
             scope_clause: &scope,
-            is_explicit_path: explicit,
+            is_explicit_path: is_explicit_path(query),
             fetch_limit: fetch,
         };
         let (ev_res, wsearch_res) = tokio::join!(
@@ -386,16 +400,9 @@ impl SpotlightSearchEngine {
                 .search(&ws_req, Arc::clone(&params.cancel_flag))
         );
         if params.cancel_flag.load(Ordering::Acquire) {
-            return Vec::new();
+            return (Vec::new(), SearchCompleteness::Complete);
         }
-        let mut combined = Vec::new();
-        if let Ok(rows) = ev_res {
-            collect_everything_items(rows, query, hidden_roots, &mut combined);
-        }
-        if let Ok(rows) = wsearch_res {
-            collect_wsearch_items(rows, query, hidden_roots, &mut combined);
-        }
-        combined
+        merge_provider_results(ev_res, wsearch_res, query, hidden_roots)
     }
 
     fn run_immediate_providers(
@@ -407,14 +414,15 @@ impl SpotlightSearchEngine {
         let state = self.state.read();
         let mut batches = Vec::with_capacity(5);
         if let Some(calc) = try_evaluate_calculator(raw_query, &state.locale) {
+            let expr = raw_query.trim();
             let mut item = SpotlightSearchItem::new(
-                format!("calc:{}", calc.display),
+                format!("calc:{expr}"),
                 SpotlightResultKind::Calculation,
                 calc.display.clone(),
                 calc.display,
             )
-            .with_subtitle("spotlight.kind.calculator");
-            item.score = 10_000.0;
+            .with_subtitle(format!("{expr} ="));
+            item.score = 1100.0;
             batches.push(vec![item]);
         }
         batches.push(score_system_commands(norm_query));
@@ -422,14 +430,11 @@ impl SpotlightSearchEngine {
         if let Some(idx) = index {
             batches.push(idx.search_with_cmp(raw_query, cap, compare_strings_linguistic_icase));
         }
-        batches.push(state.prefs.search(raw_query, is_valid_local_target_str));
+        batches.push(state.prefs.search(raw_query, is_allowed_launcher_target));
         let ctx = HistoryFilterContext {
-            start_menu_root: "",
-            common_start_menu_root: "",
-            is_valid_target: |item: &SpotlightSearchItem| {
-                is_known_system_target(item.kind, &item.target)
-                    || is_valid_local_target_str(&item.target)
-            },
+            start_menu_root: &state.start_menu_root,
+            common_start_menu_root: &state.common_start_menu_root,
+            is_valid_target: |item: &SpotlightSearchItem| is_allowed_launcher_target(&item.target),
         };
         batches.push(
             state
@@ -452,9 +457,10 @@ impl SpotlightSearchEngine {
             batch.retain(|item| !state.prefs.is_excluded(&item.target));
             for item in batch.iter_mut() {
                 let alias = state.prefs.get_alias(&item.target);
+                let norm_alias = normalize(alias, None);
                 let pinned = state.prefs.is_pinned(&item.target);
                 item.is_pinned = pinned;
-                item.score = compute_preference_score(item.score, norm_query, alias, pinned);
+                item.score = compute_preference_score(item.score, norm_query, &norm_alias, pinned);
                 item.score += state
                     .usage
                     .get_boost_normalized(&item.id, norm_query, now_ticks);
@@ -499,7 +505,27 @@ struct DeferredParams {
     watch_rx: watch::Receiver<bool>,
 }
 
-fn build_initial_state(prefs_json: &str) -> Result<EngineState, VnCoreError> {
+fn merge_provider_results(
+    ev_res: Result<Vec<vnotch_core::spotlight::EverythingReplyRow>, VnCoreError>,
+    wsearch_res: Result<Vec<super::wsearch_oledb::WSearchRawRow>, VnCoreError>,
+    query: &str,
+    hidden_roots: &[String],
+) -> (Vec<SpotlightSearchItem>, SearchCompleteness) {
+    let mut combined = Vec::new();
+    let ev_completeness = match ev_res {
+        Ok(rows) => {
+            collect_everything_items(rows, query, hidden_roots, &mut combined);
+            SearchCompleteness::Complete
+        }
+        Err(_) => SearchCompleteness::Unavailable,
+    };
+    if let Ok(rows) = wsearch_res {
+        collect_wsearch_items(rows, query, hidden_roots, &mut combined);
+    }
+    (combined, ev_completeness)
+}
+
+fn build_initial_state(prefs_json: &str) -> Result<ParsedEngineConfig, VnCoreError> {
     let dto: EngineConfigDto = if prefs_json.trim().is_empty() {
         EngineConfigDto::default()
     } else {
@@ -507,32 +533,43 @@ fn build_initial_state(prefs_json: &str) -> Result<EngineState, VnCoreError> {
             .map_err(|_| VnCoreError::InvalidArg("malformed engine config JSON"))?
     };
     let env_lookup = |k: &str| std::env::var(k).ok();
-    let prefs = match &dto.preferences {
-        Some(v) => SpotlightPreferencesModel::from_json_str(&v.to_string(), env_lookup)?,
-        None => SpotlightPreferencesModel::new(),
-    };
-    let usage = match &dto.usage {
-        Some(v) => SpotlightUsageModel::from_json_str(&v.to_string())?,
-        None => SpotlightUsageModel::new(),
-    };
+    let prefs = dto.preferences.as_ref().map_or_else(
+        || Ok(SpotlightPreferencesModel::new()),
+        |v| SpotlightPreferencesModel::from_json_str(&v.to_string(), env_lookup),
+    )?;
+    let usage = dto.usage.as_ref().map_or_else(
+        || Ok(SpotlightUsageModel::new()),
+        |v| SpotlightUsageModel::from_json_str(&v.to_string()),
+    )?;
+    let (start_menu_root, common_start_menu_root) = resolve_start_menu_roots();
+    Ok(ParsedEngineConfig {
+        state: EngineState {
+            prefs,
+            usage,
+            locale: LocaleNumberFormat {
+                decimal_separator: dto.decimal_separator.unwrap_or_else(|| ".".to_owned()),
+                negative_sign: dto.negative_sign.unwrap_or_else(|| "-".to_owned()),
+            },
+            prefs_path: dto.prefs_path.map(PathBuf::from),
+            usage_path: dto.usage_path.map(PathBuf::from),
+            hidden_roots: merge_hidden_roots(dto.hidden_roots),
+            start_menu_root,
+            common_start_menu_root,
+        },
+        has_preferences: dto.preferences.is_some(),
+        has_usage: dto.usage.is_some(),
+    })
+}
+
+fn merge_hidden_roots(extra_roots: Vec<String>) -> Vec<String> {
     let mut hidden_roots = default_hidden_roots();
-    for extra in dto.hidden_roots {
+    for extra in extra_roots {
         if !extra.trim().is_empty() && !hidden_roots.iter().any(|h| h.eq_ignore_ascii_case(&extra))
         {
             hidden_roots.push(extra);
         }
     }
-    Ok(EngineState {
-        prefs,
-        usage,
-        locale: LocaleNumberFormat {
-            decimal_separator: dto.decimal_separator.unwrap_or_else(|| ".".to_owned()),
-            negative_sign: dto.negative_sign.unwrap_or_else(|| "-".to_owned()),
-        },
-        prefs_path: dto.prefs_path.map(PathBuf::from),
-        usage_path: dto.usage_path.map(PathBuf::from),
-        hidden_roots,
-    })
+    hidden_roots
 }
 
 fn default_hidden_roots() -> Vec<String> {
@@ -644,10 +681,6 @@ fn collect_wsearch_items(
             out.push(item);
         }
     }
-}
-
-fn is_valid_local_target_str(target: &str) -> bool {
-    target.starts_with("shell:") || target.starts_with("ms-settings:") || Path::new(target).exists()
 }
 
 fn apply_prefs_op(state: &mut EngineState, op: u32, payload_json: &str) -> Result<(), VnCoreError> {

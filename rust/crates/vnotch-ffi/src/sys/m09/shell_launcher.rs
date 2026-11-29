@@ -11,7 +11,8 @@ use std::ptr::{null, null_mut};
 use vnotch_core::VnCoreError;
 use vnotch_core::spotlight::{
     ShellTargetFlags, SpotlightResultKind, SpotlightSearchItem, SystemActionKind,
-    classify_system_action, is_target_string_safe, is_unc_path, resolve_shell_target,
+    classify_system_action, is_apps_folder_target, is_known_system_target, is_target_string_safe,
+    is_unc_path, resolve_shell_target,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -26,7 +27,7 @@ use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Globalization::{CompareStringEx, LINGUISTIC_IGNORECASE};
 use windows_sys::Win32::Storage::FileSystem::{
     FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, WIN32_FIND_DATAW,
+    FindNextFileW, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::UI::Shell::{
@@ -130,7 +131,11 @@ pub fn compare_strings_linguistic_icase(lhs: &str, rhs: &str) -> Ordering {
 /// # Errors
 /// Returns [`VnCoreError::InvalidArg`] on unsafe path or [`VnCoreError::Failure`] if Shell fails.
 pub fn reveal_in_explorer(target: &str) -> Result<(), VnCoreError> {
-    if target.is_empty() || target.len() >= 32768 || !is_target_string_safe(target) {
+    if target.is_empty()
+        || target.len() >= 32768
+        || !is_target_string_safe(target)
+        || is_unc_path(target)
+    {
         return Err(VnCoreError::InvalidArg("unsafe reveal path"));
     }
     let wide = to_wide_null(target)?;
@@ -172,28 +177,49 @@ pub fn reveal_in_explorer_u16(wide_null: &[u16]) -> Result<(), VnCoreError> {
     })
 }
 
+/// Returns `true` when a non-action Spotlight target satisfies the launcher allowlist (`SpotlightLauncher.cs:176-199`).
+#[must_use]
+pub(crate) fn is_allowed_launcher_target(target: &str) -> bool {
+    is_target_string_safe(target)
+        && !is_unc_path(target)
+        && (is_apps_folder_target(target)
+            || is_known_system_target(SpotlightResultKind::Settings, target)
+            || Path::new(target).exists())
+}
+
 /// Executes a Spotlight target string or reveals it in Explorer, returning the classified [`SystemActionKind`].
 ///
 /// # Errors
 /// Returns [`VnCoreError::InvalidArg`] or [`VnCoreError::Failure`] if execution fails.
 pub fn execute_target(target: &str, reveal: bool) -> Result<SystemActionKind, VnCoreError> {
-    if !is_target_string_safe(target) {
+    if !is_target_string_safe(target) || is_unc_path(target) {
         return Err(VnCoreError::InvalidArg("unsafe execution target"));
     }
     if reveal {
+        if !Path::new(target).exists() {
+            return Err(VnCoreError::InvalidArg("reveal target does not exist"));
+        }
         reveal_in_explorer(target)?;
         return Ok(SystemActionKind::Unknown);
     }
+    execute_non_reveal_target(target)
+}
+
+fn execute_non_reveal_target(target: &str) -> Result<SystemActionKind, VnCoreError> {
     let (action, _wait_ms) = classify_system_action(target);
     match action {
-        SystemActionKind::Unknown => shell_execute_open(target).map(|()| SystemActionKind::Unknown),
+        SystemActionKind::Unknown => {
+            if !is_allowed_launcher_target(target) {
+                return Err(VnCoreError::InvalidArg("disallowed launcher target"));
+            }
+            shell_execute_open(target).map(|()| SystemActionKind::Unknown)
+        }
         SystemActionKind::RecycleBin => {
             shell_execute_open("shell:RecycleBinFolder").map(|()| SystemActionKind::RecycleBin)
         }
         SystemActionKind::Lock => {
             // SAFETY: `LockWorkStation` takes no parameters.
-            let ok = unsafe { LockWorkStation() };
-            if ok == 0 {
+            if unsafe { LockWorkStation() } == 0 {
                 Err(VnCoreError::Failure("LockWorkStation failed".to_owned()))
             } else {
                 Ok(SystemActionKind::Lock)
@@ -271,11 +297,18 @@ pub fn scan_start_menu_u16_pairs(
     start_menu_root: &[u16],
     out_buf: Option<&mut [u16]>,
 ) -> Result<(usize, bool), VnCoreError> {
-    if start_menu_root.is_empty() {
+    let Some(programs) = normalize_start_menu_programs_dir(start_menu_root) else {
+        return Ok((0, true));
+    };
+    let mut programs_null = programs.clone();
+    programs_null.push(0);
+    // SAFETY: `programs_null` is NUL-terminated UTF-16.
+    let attrs = unsafe { GetFileAttributesW(programs_null.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
         return Ok((0, true));
     }
     let mut state = ShortcutScanOut {
-        queue: VecDeque::from([(start_menu_root.to_vec(), 0usize)]),
+        queue: VecDeque::from([(programs, 0usize)]),
         out_buf,
         written: 0,
         overflow: false,
@@ -287,6 +320,48 @@ pub fn scan_start_menu_u16_pairs(
         scan_dir_shortcuts(&dir, &pattern, depth, &mut state);
     }
     Ok((state.written, !state.overflow))
+}
+
+fn is_u16_whitespace(unit: u16) -> bool {
+    char::from_u32(u32::from(unit)).is_some_and(char::is_whitespace)
+}
+
+fn normalize_start_menu_programs_dir(start_menu_root: &[u16]) -> Option<Vec<u16>> {
+    let mut slice = start_menu_root;
+    while let Some(&first) = slice.first()
+        && is_u16_whitespace(first)
+    {
+        slice = &slice[1..];
+    }
+    while let Some(&last) = slice.last()
+        && (is_u16_whitespace(last) || last == u16::from(b'\\') || last == u16::from(b'/'))
+    {
+        slice = &slice[..slice.len() - 1];
+    }
+    if slice.is_empty() {
+        return None;
+    }
+    let suffix = [
+        u16::from(b'\\'),
+        u16::from(b'P'),
+        u16::from(b'r'),
+        u16::from(b'o'),
+        u16::from(b'g'),
+        u16::from(b'r'),
+        u16::from(b'a'),
+        u16::from(b'm'),
+        u16::from(b's'),
+    ];
+    let mut programs = Vec::with_capacity(slice.len() + suffix.len());
+    for &ch in slice {
+        programs.push(if ch == u16::from(b'/') {
+            u16::from(b'\\')
+        } else {
+            ch
+        });
+    }
+    programs.extend_from_slice(&suffix);
+    Some(programs)
 }
 
 struct FindGuard(HANDLE);
@@ -403,17 +478,36 @@ fn ends_with_lnk_u16(name: &[u16]) -> bool {
             .all(|(&u, &b)| u8::try_from(u).is_ok_and(|ch| ch.eq_ignore_ascii_case(&b)))
 }
 
+/// Resolves the per-user Start Menu and Common Start Menu directory roots.
+#[must_use]
+pub(crate) fn resolve_start_menu_roots() -> (String, String) {
+    let start_menu = start_menu_root_for_env("APPDATA");
+    let common_start_menu = start_menu_root_for_env("ProgramData");
+    (start_menu, common_start_menu)
+}
+
+fn start_menu_root_for_env(env_key: &str) -> String {
+    std::env::var(env_key)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(String::new, |base| {
+            Path::new(&base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
 /// Discovers installed Start Menu shortcuts and `shell:AppsFolder` applications.
 #[must_use]
 pub fn build_app_catalog() -> Vec<SpotlightSearchItem> {
     let mut apps = HashMap::<String, SpotlightSearchItem>::new();
-    for env_key in ["APPDATA", "ProgramData"] {
-        if let Ok(base) = std::env::var(env_key) {
-            let root = Path::new(&base)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu");
-            collect_start_menu_utf8(&root.to_string_lossy(), &mut apps);
+    let (user_root, common_root) = resolve_start_menu_roots();
+    for root in [&user_root, &common_root] {
+        if !root.is_empty() {
+            collect_start_menu_utf8(root, &mut apps);
         }
     }
     collect_apps_folder_items(&mut apps);

@@ -1,9 +1,10 @@
 //! Reqwest HTTP/2 + `SChannel` TLS AI client for `OpenAI`, Gemini, Claude, and `DeepSeek` SSE/non-streaming + balance.
 
 use std::collections::HashMap;
+use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -14,6 +15,9 @@ use vnotch_core::spotlight::{
     AiProvider, AiRequestParams, AiUsageSnapshot, SpotlightAiMessage, SseDecodedEvent,
     SseStreamDecoder, build_ai_request_spec, extract_response_text, format_deepseek_balance,
     prune_chat_request_context, resolve_provider_error, validate_api_key,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
 use zeroize::Zeroizing;
 
@@ -74,6 +78,7 @@ impl SpotlightAiClient {
     /// Returns [`VnCoreError::Failure`] if building the `reqwest::Client` fails.
     pub fn new(queue: Arc<EventQueue<SpotlightEvent>>) -> Result<Self, VnCoreError> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
             .build()
@@ -88,13 +93,23 @@ impl SpotlightAiClient {
 
     /// Starts an asynchronous SSE stream emitting deltas/completion/errors on `self.queue`.
     ///
+    /// Cancels any previously active stream before launching the replacement stream.
+    ///
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`], [`VnCoreError::Unauthorized`], or [`VnCoreError::Failure`].
     pub fn start_stream(&self, req_json: &str) -> Result<u64, VnCoreError> {
         let prepared = prepare_request(req_json, true)?;
         let request_id = self.next_id.fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = watch::channel(false);
-        self.active.lock().insert(request_id, tx);
+        let prior: Vec<_> = {
+            let mut active_guard = self.active.lock();
+            let prev: Vec<_> = active_guard.drain().collect();
+            active_guard.insert(request_id, tx);
+            prev
+        };
+        for (_, old_tx) in prior {
+            let _ = old_tx.send(true);
+        }
 
         let rt = shared_tokio_runtime()?;
         let client = self.http.clone();
@@ -141,14 +156,20 @@ impl SpotlightAiClient {
     /// # Errors
     /// Returns [`VnCoreError::Unauthorized`] or [`VnCoreError::Failure`].
     pub fn get_balance(&self, api_key: &str) -> Result<String, VnCoreError> {
-        self.get_balance_at(api_key, DEEPSEEK_BALANCE_URL)
+        self.fetch_balance_url(api_key, DEEPSEEK_BALANCE_URL)
     }
 
-    /// Fetches and formats balance from an explicit URL (used by local HTTP tests).
+    /// Fetches and formats balance from an explicit test loopback URL.
     ///
     /// # Errors
-    /// Returns [`VnCoreError::Unauthorized`] or [`VnCoreError::Failure`].
+    /// Returns [`VnCoreError::InvalidArg`], [`VnCoreError::Unauthorized`], or [`VnCoreError::Failure`].
+    #[cfg(test)]
     pub fn get_balance_at(&self, api_key: &str, url: &str) -> Result<String, VnCoreError> {
+        validate_test_loopback_url(url)?;
+        self.fetch_balance_url(api_key, url)
+    }
+
+    fn fetch_balance_url(&self, api_key: &str, url: &str) -> Result<String, VnCoreError> {
         let key = Zeroizing::new(api_key.trim().to_owned());
         if !validate_api_key(&key) {
             return Err(VnCoreError::Unauthorized("spotlight.ai.authError"));
@@ -191,7 +212,7 @@ fn prepare_request(req_json: &str, streaming: bool) -> Result<PreparedAiRequest,
             headers.insert(hn, hv);
         }
     }
-    let url = dto.endpoint_override.unwrap_or(spec.url);
+    let url = resolve_endpoint_url(dto.endpoint_override, spec.url)?;
     let idle_ms = dto
         .idle_timeout_ms
         .unwrap_or(AI_STREAM_IDLE_TIMEOUT_SECS * 1000)
@@ -203,6 +224,45 @@ fn prepare_request(req_json: &str, streaming: bool) -> Result<PreparedAiRequest,
         body: spec.body,
         idle_timeout: Duration::from_millis(idle_ms),
     })
+}
+
+fn resolve_endpoint_url(
+    endpoint_override: Option<String>,
+    default_url: String,
+) -> Result<String, VnCoreError> {
+    let Some(override_url) = endpoint_override else {
+        return Ok(default_url);
+    };
+    #[cfg(not(test))]
+    {
+        let _ = override_url;
+        Err(VnCoreError::InvalidArg(
+            "endpoint_override is only permitted in test builds",
+        ))
+    }
+    #[cfg(test)]
+    {
+        validate_test_loopback_url(&override_url)?;
+        Ok(override_url)
+    }
+}
+
+#[cfg(test)]
+fn validate_test_loopback_url(raw: &str) -> Result<(), VnCoreError> {
+    let url =
+        reqwest::Url::parse(raw).map_err(|_| VnCoreError::InvalidArg("invalid endpoint URL"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(VnCoreError::InvalidArg("unsupported endpoint scheme"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(VnCoreError::InvalidArg("endpoint credentials forbidden"));
+    }
+    if !matches!(url.host_str(), Some("127.0.0.1" | "::1" | "[::1]")) {
+        return Err(VnCoreError::InvalidArg(
+            "endpointOverride restricted to loopback IP in tests",
+        ));
+    }
+    Ok(())
 }
 
 async fn send_with_503_retry(
@@ -249,12 +309,85 @@ fn compute_503_delay(headers: &HeaderMap, attempt: usize) -> Duration {
     if let Some(raw) = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        && let Ok(secs) = raw.trim().parse::<u64>()
     {
-        return Duration::from_secs(secs);
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            return Duration::from_secs(secs);
+        }
+        if let Some(target_unix_s) = parse_http_date_unix_secs(raw) {
+            let now_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            let delta_s = u64::try_from(target_unix_s.saturating_sub(now_s)).unwrap_or(0);
+            return Duration::from_secs(delta_s);
+        }
     }
-    let backoff = 2u64.saturating_mul(1u64 << attempt.min(4));
-    Duration::from_secs(backoff)
+    let base_secs = 2u64.saturating_mul(1u64 << attempt.min(4));
+    let jitter_ms = csprng_jitter_ms();
+    Duration::from_millis(base_secs.saturating_mul(1000).saturating_add(jitter_ms))
+}
+
+fn csprng_jitter_ms() -> u64 {
+    let mut raw = [0u8; 4];
+    // SAFETY: `raw` is a valid 4-byte stack buffer populated by the system preferred RNG.
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            raw.as_mut_ptr(),
+            4,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        u64::from(u32::from_le_bytes(raw) % 1000)
+    } else {
+        0
+    }
+}
+
+fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let after_day = trimmed
+        .split_once(',')
+        .map_or(trimmed, |(_, rest)| rest)
+        .trim();
+    let mut parts = after_day.split_whitespace();
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let month = parse_http_month(parts.next()?)?;
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let time_str = parts.next()?;
+    let zone = parts.next()?;
+    if !zone.eq_ignore_ascii_case("GMT") && !zone.eq_ignore_ascii_case("UTC") {
+        return None;
+    }
+    let mut hms = time_str.split(':');
+    let hh = hms.next()?.parse::<i64>().ok()?;
+    let mm = hms.next()?.parse::<i64>().ok()?;
+    let ss = hms.next()?.parse::<i64>().ok()?;
+    if !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn parse_http_month(m: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    MONTHS
+        .iter()
+        .position(|&name| name.eq_ignore_ascii_case(m))
+        .and_then(|idx| i64::try_from(idx + 1).ok())
+}
+
+const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 struct StreamCtx {
@@ -312,24 +445,60 @@ async fn drive_sse_chunks(
             ChunkOutcome::Abort => return,
         };
         if let Err(err) = state.decoder.feed_bytes(&bytes, &mut state.events) {
-            emit_stream_error(
-                &ctx.queue,
-                ctx.request_id,
-                "spotlight.ai.streamInterrupted".to_owned(),
-                err.to_string(),
-            );
+            let (key, diag) = extract_sse_error(&err, "spotlight.ai.streamInterrupted");
+            emit_stream_error(&ctx.queue, ctx.request_id, key, diag);
             return;
         }
         flush_decoded_events(&ctx.queue, ctx.request_id, state);
     }
-    let _ = state.decoder.finish(&mut state.events);
-    flush_decoded_events(&ctx.queue, ctx.request_id, state);
-    if !state.completed_emitted {
-        let _ = ctx.queue.push(SpotlightEvent::AiStreamCompleted {
-            request_id: ctx.request_id,
-            usage: state.latest_usage.clone(),
-        });
+    finish_sse_stream(ctx, state);
+}
+
+fn finish_sse_stream(ctx: &StreamCtx, state: &mut StreamDecodeState) {
+    if let Err(err) = state.decoder.finish(&mut state.events) {
+        let (key, diag) = extract_sse_error(&err, "spotlight.ai.streamInterrupted");
+        emit_stream_error(&ctx.queue, ctx.request_id, key, diag);
+        return;
     }
+    flush_decoded_events(&ctx.queue, ctx.request_id, state);
+    if state.completed_emitted {
+        return;
+    }
+    if !state.decoder.received_delta {
+        emit_stream_error(
+            &ctx.queue,
+            ctx.request_id,
+            "spotlight.ai.emptyError".to_owned(),
+            "empty AI stream response".to_owned(),
+        );
+        return;
+    }
+    if !state.decoder.completed {
+        emit_stream_error(
+            &ctx.queue,
+            ctx.request_id,
+            "spotlight.ai.networkError".to_owned(),
+            "AI stream ended before completion".to_owned(),
+        );
+        return;
+    }
+    let _ = ctx.queue.push(SpotlightEvent::AiStreamCompleted {
+        request_id: ctx.request_id,
+        usage: state.latest_usage.clone(),
+    });
+}
+
+fn extract_sse_error(err: &VnCoreError, default_key: &str) -> (String, String) {
+    let msg = err.to_string();
+    if let Some((key, diag)) = msg.split_once('|')
+        && key.starts_with("spotlight.ai.")
+    {
+        return (key.to_owned(), diag.to_owned());
+    }
+    if msg.starts_with("spotlight.ai.") {
+        return (msg.clone(), msg);
+    }
+    (default_key.to_owned(), msg)
 }
 
 enum ChunkOutcome<T> {
