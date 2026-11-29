@@ -42,5 +42,9 @@ harness = false
 name = "m06_imaging_color"
 harness = false
 
+[[bench]]
+name = "m07_audio_dsp"
+harness = false
+
 [lints]
 workspace = true
