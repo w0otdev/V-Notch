@@ -1,5 +1,8 @@
 //! Windows OS integration seams for `vnotch-ffi`.
 
+#[cfg(feature = "ffi-exports")]
+pub mod app_session;
+pub mod cli_instance;
 pub mod dpapi;
 pub mod fs;
 #[cfg(feature = "ffi-exports")]
@@ -22,5 +25,9 @@ pub mod m11;
 pub mod m12;
 #[cfg(feature = "ffi-exports")]
 pub mod memory;
+pub mod setup_fs;
+pub mod setup_reg;
+pub mod setup_shell;
+pub mod uninstall_ui;
 #[cfg(feature = "ffi-exports")]
 pub mod webcam;

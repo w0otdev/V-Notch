@@ -73,5 +73,9 @@ harness = false
 name = "m13_webcam"
 harness = false
 
+[[bench]]
+name = "m14_app_setup"
+harness = false
+
 [lints]
 workspace = true
