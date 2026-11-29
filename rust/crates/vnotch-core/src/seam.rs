@@ -193,6 +193,20 @@ pub trait FileReplacer: Send + Sync {
     /// # Errors
     /// Returns `VnCoreError::Failure` if replacement fails.
     fn replace_file(&self, temp_source: &str, destination: &str) -> Result<(), VnCoreError>;
+
+    /// Atomically replaces `destination` with `temp_source`, saving prior contents to `backup_destination` when provided.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Failure` if replacement fails.
+    fn replace_file_with_backup(
+        &self,
+        temp_source: &str,
+        destination: &str,
+        backup_destination: Option<&str>,
+    ) -> Result<(), VnCoreError> {
+        let _ = backup_destination;
+        self.replace_file(temp_source, destination)
+    }
 }
 
 /// Extracted Windows Authenticode signature and certificate details for policy evaluation.

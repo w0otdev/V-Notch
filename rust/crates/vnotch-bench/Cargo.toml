@@ -51,5 +51,9 @@ harness = false
 name = "m08_clipboard"
 harness = false
 
+[[bench]]
+name = "m09_spotlight"
+harness = false
+
 [lints]
 workspace = true
