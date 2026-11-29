@@ -526,12 +526,34 @@ impl AsciiScanState {
     }
 }
 
+fn has_jwt_fast(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 10 <= bytes.len() {
+        let Some(rel) = memchr::memchr2(b'e', b'E', &bytes[i..bytes.len() - 9]) else {
+            return false;
+        };
+        let pos = i + rel;
+        if bytes[pos + 1..pos + 3].eq_ignore_ascii_case(b"yj")
+            && is_word_boundary(text, pos)
+            && try_jwt_at(text, pos) == Some(usize::MAX)
+        {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
 fn scan_credentials_single_pass(text: &str, hints: &TextScanHints) -> Option<SensitivityResult> {
-    if hints.has(HINT_AT) && hints.has(HINT_COLON) && matches_email_credential_whole(text) {
-        return Some(SensitivityResult {
-            reason: SensitivityReason::CredentialFormat,
-            confidence: SensitivityConfidence::High,
-        });
+    const CRED_FORMAT: SensitivityResult = SensitivityResult {
+        reason: SensitivityReason::CredentialFormat,
+        confidence: SensitivityConfidence::High,
+    };
+    if (hints.has(HINT_AT) && hints.has(HINT_COLON) && matches_email_credential_whole(text))
+        || (hints.has(HINT_DOT) && has_jwt_fast(text))
+    {
+        return Some(CRED_FORMAT);
     }
     let bytes = text.as_bytes();
     let (mut found_label, mut i, mut prev_is_word) = (false, 0usize, false);
@@ -539,15 +561,12 @@ fn scan_credentials_single_pass(text: &str, hints: &TextScanHints) -> Option<Sen
         let b = bytes[i];
         let (cur_is_word, step) = if b < 0x80 {
             let cur_is_word = b.is_ascii_alphanumeric() || b == b'_';
-            let state = AsciiScanState {
-                idx: i,
-                word_flags: u8::from(cur_is_word) | (u8::from(prev_is_word) << 1),
-            };
-            if step_ascii_credential(text, &state, hints, &mut found_label) {
-                return Some(SensitivityResult {
-                    reason: SensitivityReason::CredentialFormat,
-                    confidence: SensitivityConfidence::High,
-                });
+            let trigger = (cur_is_word && (!prev_is_word || (i > 0 && bytes[i - 1] == b'_')))
+                || b == b'-'
+                || (hints.has(HINT_COLON) && matches!(b, b'W' | b'w'));
+            let flags = u8::from(cur_is_word) | (u8::from(prev_is_word) << 1);
+            if trigger && step_ascii_credential(text, (i, flags), hints, &mut found_label) {
+                return Some(CRED_FORMAT);
             }
             (cur_is_word, 1)
         } else {
@@ -562,18 +581,23 @@ fn scan_credentials_single_pass(text: &str, hints: &TextScanHints) -> Option<Sen
     })
 }
 
+#[inline]
 fn step_ascii_credential(
     text: &str,
-    state: &AsciiScanState,
+    pos_flags: (usize, u8),
     hints: &TextScanHints,
     found_label: &mut bool,
 ) -> bool {
-    if ascii_credential_format_at(text, state, hints) {
+    let state = AsciiScanState {
+        idx: pos_flags.0,
+        word_flags: pos_flags.1,
+    };
+    if ascii_credential_format_at(text, &state, hints) {
         return true;
     }
     if !*found_label
         && (state.word_flags & AsciiScanState::CUR_WORD) != 0
-        && ascii_credential_label_at(text, state)
+        && ascii_credential_label_at(text, &state)
     {
         *found_label = true;
     }
