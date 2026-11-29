@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vnotch_core::translation::{
-    JsonBoundaryState, OutputBudgetInput, PromptKind, compute_output_budget,
-    compute_trim_stop_sequence_end, qwen_try_read_output, validate_gguf_header,
+    JsonBoundaryState, OutputBudgetInput, PromptKind, SPECIALIST_STOP_SEQUENCES,
+    compute_output_budget, compute_trim_stop_sequence_end, qwen_try_read_output,
+    summary_try_read_output, validate_gguf_header,
 };
 use vnotch_core::{TranslationError, VnCoreError};
 use windows_sys::Win32::Foundation::FreeLibrary;
@@ -675,9 +676,13 @@ fn load_model_handle(
         return Err(VnCoreError::Translation(TranslationError::Cancelled));
     }
     if model.is_null() {
-        return Err(VnCoreError::Translation(TranslationError::ModelInvalid(
-            "llama_model_load_from_file failed".to_owned(),
-        )));
+        return Err(if gpu_layers > 0 {
+            VnCoreError::Failure("llama_model_load_from_file GPU backend failed".to_owned())
+        } else {
+            VnCoreError::Translation(TranslationError::ModelInvalid(
+                "llama_model_load_from_file failed".to_owned(),
+            ))
+        });
     }
     Ok(model)
 }
@@ -873,26 +878,20 @@ impl LlamaSession {
         chain
     }
 
-    /// Runs bounded decoding over `req.prompt`, returning the post-processed translation.
-    pub fn generate_translation(
+    /// Configured KV cache context capacity in tokens.
+    #[must_use]
+    pub const fn ctx_size(&self) -> i32 {
+        self.ctx_size
+    }
+
+    fn run_prefill_and_decode(
         &self,
         req: &LlamaGenerateReq<'_>,
-        cancel: &AtomicBool,
-        mut on_preview: impl FnMut(&str),
+        cfg: &PrefillDecodeCfg<'_>,
+        on_preview: &mut impl FnMut(&str),
     ) -> Result<String, VnCoreError> {
         let mut tokens = self.tokenize(req.prompt, true)?;
         let prompt_len = i32::try_from(tokens.len()).unwrap_or(i32::MAX);
-        let max_out = compute_output_budget(OutputBudgetInput {
-            context_size: self.ctx_size,
-            used_tokens: prompt_len,
-            reserve_tokens: 128,
-            input_tokens: req.input_tokens,
-            max_output_tokens: req.max_output_tokens.max(16),
-        })
-        .ok_or(VnCoreError::Translation(TranslationError::TextTooLong {
-            len: usize::try_from(prompt_len).unwrap_or(0),
-            max: usize::try_from(self.ctx_size).unwrap_or(0),
-        }))?;
         // Always reset KV memory before decoding a fresh prompt on a reused context.
         self.api.clear_kv_cache(self.context);
         let batch = (self.api.batch_get_one)(tokens.as_mut_ptr(), prompt_len);
@@ -904,13 +903,70 @@ impl LlamaSession {
         let sampler = self.build_sampler_chain(req);
         let ctx = DecodeLoopCtx {
             sampler,
-            max_out,
-            prompt_kind: req.prompt_kind,
-            cancel,
+            max_out: cfg.max_out,
+            mode: cfg.mode,
+            cancel: cfg.cancel,
         };
-        let res = self.run_decode_steps(&ctx, &mut on_preview);
+        let res = self.run_decode_steps(&ctx, on_preview);
         (self.api.sampler_free)(sampler);
         res
+    }
+
+    /// Runs bounded decoding over `req.prompt`, returning the post-processed translation.
+    pub fn generate_translation(
+        &self,
+        req: &LlamaGenerateReq<'_>,
+        cancel: &AtomicBool,
+        mut on_preview: impl FnMut(&str),
+    ) -> Result<String, VnCoreError> {
+        let prompt_len = i32::try_from(self.tokenize(req.prompt, true)?.len()).unwrap_or(i32::MAX);
+        let max_out = compute_output_budget(OutputBudgetInput {
+            context_size: self.ctx_size,
+            used_tokens: prompt_len,
+            reserve_tokens: 128,
+            input_tokens: req.input_tokens,
+            max_output_tokens: req.max_output_tokens.max(16),
+        })
+        .ok_or(VnCoreError::Translation(TranslationError::TextTooLong {
+            len: usize::try_from(prompt_len).unwrap_or(0),
+            max: usize::try_from(self.ctx_size).unwrap_or(0),
+        }))?;
+        let mode = if req.prompt_kind == PromptKind::General {
+            DecodeMode::GeneralJson
+        } else {
+            DecodeMode::Specialist
+        };
+        let cfg = PrefillDecodeCfg {
+            max_out,
+            mode,
+            cancel,
+        };
+        self.run_prefill_and_decode(req, &cfg, &mut on_preview)
+    }
+
+    /// Runs a single-pass summary decode with `SummaryGrammar` (`QwenTranslationEngine.Summarization`).
+    pub fn generate_summary(
+        &self,
+        prompt: &str,
+        output_budget: i32,
+        cancel: &AtomicBool,
+    ) -> Result<String, VnCoreError> {
+        let req = LlamaGenerateReq {
+            prompt,
+            prompt_kind: PromptKind::General,
+            input_tokens: 0,
+            max_output_tokens: output_budget,
+            temperature_percent: 20,
+            top_p_percent: 80,
+            top_k: 20,
+            grammar: LlamaGrammarKind::SummaryJson,
+        };
+        let cfg = PrefillDecodeCfg {
+            max_out: output_budget.max(16),
+            mode: DecodeMode::SummaryJson,
+            cancel,
+        };
+        self.run_prefill_and_decode(&req, &cfg, &mut |_| {})
     }
 
     fn decode_single_token(&self, tok: i32) -> Result<(), VnCoreError> {
@@ -942,15 +998,14 @@ impl LlamaSession {
                 break;
             }
             generated += 1;
-            if self.append_piece(next_tok, ctx.prompt_kind, &mut out) {
+            if self.append_piece(next_tok, ctx.mode, &mut out) {
                 completed = true;
                 break;
             }
             on_preview(&out.raw);
             self.decode_single_token(next_tok)?;
         }
-        if out.utf8.flush(&mut out.raw, &mut out.boundary) && ctx.prompt_kind == PromptKind::General
-        {
+        if out.utf8.flush(&mut out.raw, &mut out.boundary) && ctx.mode.is_json() {
             completed = true;
         }
         let trimmed = out.raw[..compute_trim_stop_sequence_end(&out.raw)].trim();
@@ -964,31 +1019,16 @@ impl LlamaSession {
         )
     }
 
-    fn finalize_decoded_output(
+    fn validate_decoded_tokens(
         &self,
+        candidate: &str,
         ctx: &DecodeLoopCtx<'_>,
-        info: &DecodedFinishInfo<'_>,
-    ) -> Result<String, VnCoreError> {
-        let candidate = if ctx.prompt_kind == PromptKind::General {
-            let Some(parsed) = qwen_try_read_output(info.trimmed) else {
-                if !info.completed && info.generated_tokens >= ctx.max_out - 8 {
-                    return Err(VnCoreError::Translation(TranslationError::TextTooLong {
-                        len: usize::try_from(info.generated_tokens).unwrap_or(0),
-                        max: usize::try_from(ctx.max_out).unwrap_or(0),
-                    }));
-                }
-                return Err(VnCoreError::Failure("translation.failed".to_owned()));
-            };
-            parsed
-        } else if info.trimmed.is_empty() {
-            return Err(VnCoreError::Failure("translation.failed".to_owned()));
-        } else {
-            info.trimmed.to_owned()
-        };
+        generated_tokens: i32,
+    ) -> Result<(), VnCoreError> {
         let out_tokens = self
-            .tokenize(&candidate, false)
-            .map_or(info.generated_tokens, |t| {
-                i32::try_from(t.len()).unwrap_or(info.generated_tokens)
+            .tokenize(candidate, false)
+            .map_or(generated_tokens, |t| {
+                i32::try_from(t.len()).unwrap_or(generated_tokens)
             });
         if candidate.is_empty() || out_tokens >= ctx.max_out - 8 {
             return Err(VnCoreError::Translation(TranslationError::TextTooLong {
@@ -996,13 +1036,23 @@ impl LlamaSession {
                 max: usize::try_from(ctx.max_out).unwrap_or(0),
             }));
         }
-        Ok(candidate)
+        Ok(())
+    }
+
+    fn finalize_decoded_output(
+        &self,
+        ctx: &DecodeLoopCtx<'_>,
+        info: &DecodedFinishInfo<'_>,
+    ) -> Result<String, VnCoreError> {
+        finalize_mode_output(ctx.mode, ctx.max_out, info, |candidate| {
+            self.validate_decoded_tokens(candidate, ctx, info.generated_tokens)
+        })
     }
 
     fn append_piece(
         &self,
         token: LlamaToken,
-        kind: PromptKind,
+        mode: DecodeMode,
         out: &mut DecodeOutputState,
     ) -> bool {
         let cap = i32::try_from(out.piece_buf.len()).unwrap_or(256);
@@ -1036,10 +1086,57 @@ impl LlamaSession {
         let len = usize::try_from(n_bytes)
             .unwrap_or(0)
             .min(out.piece_buf.len());
-        let closed = out
-            .utf8
-            .push_bytes(&out.piece_buf[..len], &mut out.raw, &mut out.boundary);
-        kind == PromptKind::General && closed
+        out.push_buffered_piece(mode, len)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeMode {
+    GeneralJson,
+    SummaryJson,
+    Specialist,
+}
+
+impl DecodeMode {
+    const fn is_json(self) -> bool {
+        matches!(self, Self::GeneralJson | Self::SummaryJson)
+    }
+}
+
+fn finalize_mode_output(
+    mode: DecodeMode,
+    max_out: i32,
+    info: &DecodedFinishInfo<'_>,
+    check_tokens: impl FnOnce(&str) -> Result<(), VnCoreError>,
+) -> Result<String, VnCoreError> {
+    match mode {
+        DecodeMode::SummaryJson => {
+            if !info.completed {
+                return Err(VnCoreError::Failure("translation.summaryFailed".to_owned()));
+            }
+            summary_try_read_output(info.trimmed)
+                .ok_or_else(|| VnCoreError::Failure("translation.summaryFailed".to_owned()))
+        }
+        DecodeMode::GeneralJson => {
+            let Some(parsed) = qwen_try_read_output(info.trimmed) else {
+                if !info.completed && info.generated_tokens >= max_out - 8 {
+                    return Err(VnCoreError::Translation(TranslationError::TextTooLong {
+                        len: usize::try_from(info.generated_tokens).unwrap_or(0),
+                        max: usize::try_from(max_out).unwrap_or(0),
+                    }));
+                }
+                return Err(VnCoreError::Failure("translation.failed".to_owned()));
+            };
+            check_tokens(&parsed)?;
+            Ok(parsed)
+        }
+        DecodeMode::Specialist => {
+            if info.trimmed.is_empty() {
+                return Err(VnCoreError::Failure("translation.failed".to_owned()));
+            }
+            check_tokens(info.trimmed)?;
+            Ok(info.trimmed.to_owned())
+        }
     }
 }
 
@@ -1133,12 +1230,43 @@ impl DecodeOutputState {
             boundary: JsonBoundaryState::default(),
         }
     }
+
+    fn push_buffered_piece(&mut self, mode: DecodeMode, len: usize) -> bool {
+        let closed =
+            self.utf8
+                .push_bytes(&self.piece_buf[..len], &mut self.raw, &mut self.boundary);
+        Self::check_stop(mode, closed, &self.raw)
+    }
+
+    #[cfg(test)]
+    fn push_piece_bytes(&mut self, mode: DecodeMode, bytes: &[u8]) -> bool {
+        let closed = self
+            .utf8
+            .push_bytes(bytes, &mut self.raw, &mut self.boundary);
+        Self::check_stop(mode, closed, &self.raw)
+    }
+
+    fn check_stop(mode: DecodeMode, closed: bool, raw: &str) -> bool {
+        if mode.is_json() {
+            closed
+        } else {
+            SPECIALIST_STOP_SEQUENCES
+                .iter()
+                .any(|stop| raw.contains(stop))
+        }
+    }
+}
+
+struct PrefillDecodeCfg<'a> {
+    max_out: i32,
+    mode: DecodeMode,
+    cancel: &'a AtomicBool,
 }
 
 struct DecodeLoopCtx<'a> {
     sampler: LlamaSamplerPtr,
     max_out: i32,
-    prompt_kind: PromptKind,
+    mode: DecodeMode,
     cancel: &'a AtomicBool,
 }
 
@@ -1229,5 +1357,41 @@ mod tests {
         assert!(llama_progress_cancel_cb(0.5, ptr));
         cancel.store(true, Ordering::Release);
         assert!(!llama_progress_cancel_cb(0.5, ptr));
+    }
+
+    #[test]
+    fn specialist_stop_sequence_halts_decode_and_mode_finalization_matches() {
+        let mut out = DecodeOutputState::new();
+        assert!(!out.push_piece_bytes(DecodeMode::Specialist, b"Xin chao"));
+        assert!(out.push_piece_bytes(DecodeMode::Specialist, b"<end_of_turn>extra"));
+        let trimmed = out.raw[..compute_trim_stop_sequence_end(&out.raw)].trim();
+        assert_eq!(trimmed, "Xin chao");
+
+        assert_eq!(
+            finalize_mode_output(
+                DecodeMode::Specialist,
+                64,
+                &DecodedFinishInfo {
+                    trimmed: "",
+                    completed: false,
+                    generated_tokens: 1,
+                },
+                |_| Ok(()),
+            ),
+            Err(VnCoreError::Failure("translation.failed".to_owned()))
+        );
+        assert_eq!(
+            finalize_mode_output(
+                DecodeMode::SummaryJson,
+                64,
+                &DecodedFinishInfo {
+                    trimmed: "{\"summary\":\"partial",
+                    completed: false,
+                    generated_tokens: 4,
+                },
+                |_| Ok(()),
+            ),
+            Err(VnCoreError::Failure("translation.summaryFailed".to_owned()))
+        );
     }
 }

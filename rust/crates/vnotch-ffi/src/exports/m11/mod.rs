@@ -429,6 +429,31 @@ mod tests {
         assert!(meaning_need > 100);
     }
 
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_glossary_null_zero_probe_returns_buffer_too_small() {
+        let text = to_u16("yêu xa");
+        let src = to_u16("auto");
+        let (mut probe_src_len, mut probe_meaning_len, mut probe_found) = (0_i32, 0_i32, 0_u8);
+        let probe_rc = vn_translation_glossary_find(
+            text.as_ptr(),
+            i32_len(text.len()),
+            src.as_ptr(),
+            i32_len(src.len()),
+            null_mut(),
+            0,
+            &raw mut probe_src_len,
+            null_mut(),
+            0,
+            &raw mut probe_meaning_len,
+            &raw mut probe_found,
+        );
+        assert_eq!(probe_rc, VN_ERR_BUFFER_TOO_SMALL);
+        assert_eq!(probe_found, 1);
+        assert_eq!(probe_src_len, 2);
+        assert!(probe_meaning_len > 100);
+    }
+
     #[cfg_attr(
         miri,
         ignore = "Calls GlobalMemoryStatusEx / LoadLibraryExW unsupported under Miri"

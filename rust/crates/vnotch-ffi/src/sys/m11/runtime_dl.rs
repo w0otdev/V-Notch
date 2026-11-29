@@ -17,8 +17,8 @@ use vnotch_core::translation::currency::RateWindowInput;
 use vnotch_core::translation::{
     BUILTIN_GGUF_CATALOG, MAX_RUNTIME_NUPKG_BYTES, PromptKind, VULKAN_ASSETS,
     VULKAN_NUPKG_PREFIXES, convert_amount, extract_nupkg_assets, is_allowed_model_download_uri,
-    is_allowed_runtime_download_uri, is_split_gguf_file_name, is_valid_custom_model_id,
-    try_parse_selected_price, validate_gguf_header, validate_rate_window,
+    is_allowed_runtime_download_uri, is_split_gguf_file_name, is_supported_currency,
+    is_valid_custom_model_id, try_parse_selected_price, validate_gguf_header, validate_rate_window,
 };
 use vnotch_core::{TranslationError, VnCoreError};
 
@@ -60,17 +60,25 @@ fn redirect_target_allowed(initial: &reqwest::Url, target: &reqwest::Url) -> boo
     false
 }
 
+fn is_redirect_hop_allowed(
+    previous_count: usize,
+    initial: &reqwest::Url,
+    target: &reqwest::Url,
+) -> bool {
+    previous_count <= MAX_REDIRECT_HOPS && redirect_target_allowed(initial, target)
+}
+
 /// Builds the hardened M11 HTTP client (`no_proxy`, bounded `<= 5` redirects checked against allowlists).
 ///
 /// # Errors
 /// Returns [`VnCoreError::Failure`] if `reqwest::Client` construction fails.
 pub fn build_m11_http_client() -> Result<reqwest::Client, VnCoreError> {
     let policy = Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+        if attempt.previous().len() > MAX_REDIRECT_HOPS {
             return attempt.error("too many redirects");
         }
         let initial = attempt.previous().first().unwrap_or(attempt.url());
-        if !redirect_target_allowed(initial, attempt.url()) {
+        if !is_redirect_hop_allowed(attempt.previous().len(), initial, attempt.url()) {
             return attempt.error("disallowed redirect target");
         }
         attempt.follow()
@@ -279,6 +287,9 @@ async fn fetch_frankfurter_rate(
     to: &str,
     today: i32,
 ) -> Result<CachedCurrencyRate, VnCoreError> {
+    if !is_supported_currency(from) || !is_supported_currency(to) {
+        return Err(VnCoreError::InvalidArg("unsupported currency code"));
+    }
     let url = format!("https://api.frankfurter.dev/v2/rate/{from}/{to}");
     let resp = client
         .get(&url)
@@ -379,11 +390,17 @@ pub async fn convert_selected_price_with_backoff<S: ::std::hash::BuildHasher>(
     input: PriceConvertInput<'_>,
     retry_after: Option<&mut HashMap<String, Instant, S>>,
 ) -> Result<CurrencyConversionResult, VnCoreError> {
+    if !is_supported_currency(input.target_currency) {
+        return Err(VnCoreError::InvalidArg("unsupported target currency"));
+    }
     let parsed =
         try_parse_selected_price(input.text, input.source_lang, "", input.override_currency)
             .ok_or(VnCoreError::InvalidArg(
                 "selected text is not a valid price",
             ))?;
+    if !is_supported_currency(&parsed.currency) {
+        return Err(VnCoreError::InvalidArg("unsupported source currency"));
+    }
     let entry = resolve_currency_rate(
         client,
         cache_dir,
@@ -954,6 +971,32 @@ mod tests {
             assert!(!redirect_target_allowed(&hf, &evil));
             assert!(!redirect_target_allowed(&fk, &hf_cdn));
             assert!(redirect_target_allowed(&fk, &fk));
+            assert!(is_redirect_hop_allowed(5, &hf, &hf_cdn));
+            assert!(!is_redirect_hop_allowed(6, &hf, &hf_cdn));
+        }
+    }
+
+    #[test]
+    fn convert_selected_price_rejects_invalid_target_currency() {
+        let rt = tokio::runtime::Builder::new_current_thread().build();
+        let client = build_m11_http_client();
+        assert!(rt.is_ok() && client.is_ok());
+        if let (Ok(rt), Ok(client)) = (rt, client) {
+            let dir = std::env::temp_dir().join("vnotch-m11-cur-validate");
+            let res = rt.block_on(convert_selected_price_async(
+                &client,
+                &dir,
+                PriceConvertInput {
+                    text: "$10.00",
+                    source_lang: "en",
+                    target_currency: "../../evil",
+                    override_currency: "",
+                },
+            ));
+            assert!(matches!(
+                res,
+                Err(VnCoreError::InvalidArg("unsupported target currency"))
+            ));
         }
     }
 

@@ -1826,14 +1826,17 @@ impl ShiftHookCoordinator {
 }
 
 static SHIFT_COORDINATOR: Mutex<ShiftHookCoordinator> = Mutex::new(ShiftHookCoordinator::new());
+static SHIFT_SPAWN_GATE: Mutex<()> = Mutex::new(());
 
 fn rollback_shift_listener(id: u64) {
     let mut g = SHIFT_COORDINATOR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     g.listeners.retain(|(lid, _)| *lid != id);
-    g.pump_tid = 0;
-    g.pump_thread = None;
+    if g.listeners.is_empty() {
+        g.pump_tid = 0;
+        g.pump_thread = None;
+    }
 }
 
 fn spawn_shift_pump(id: u64) -> Result<(), VnCoreError> {
@@ -1870,6 +1873,9 @@ fn spawn_shift_pump(id: u64) -> Result<(), VnCoreError> {
 }
 
 fn register_shift_listener(ctx: &Arc<ShiftHookContext>) -> Result<u64, VnCoreError> {
+    let _spawn_gate = SHIFT_SPAWN_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (id, need_spawn) = {
         let mut guard = SHIFT_COORDINATOR
             .lock()
@@ -1890,6 +1896,9 @@ fn unregister_shift_listener(listener_id: u64) {
     if listener_id == 0 {
         return;
     }
+    let _spawn_gate = SHIFT_SPAWN_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (tid_to_quit, handle_to_join) = {
         let mut g = SHIFT_COORDINATOR
             .lock()
@@ -1996,8 +2005,9 @@ unsafe extern "system" fn ll_shift_hook_proc(code: i32, wparam: WPARAM, lparam: 
 /// Long-lived ABI 2.2 UIAutomation + keyboard shortcut selection coordinator.
 pub struct SelectionReaderHandle {
     events: Arc<EventQueue<SelectionEvent>>,
-    cmd_tx: Sender<ReaderCommand>,
+    cmd_tx: Option<Sender<ReaderCommand>>,
     wake: Arc<WakeEvent>,
+    shutdown: Arc<AtomicBool>,
     mta_thread: Mutex<Option<JoinHandle<()>>>,
     manual_version: Arc<AtomicU64>,
     hook_ctx: Arc<ShiftHookContext>,
@@ -2006,6 +2016,7 @@ pub struct SelectionReaderHandle {
 
 impl Drop for SelectionReaderHandle {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         self.hook_ctx.hook_active.store(false, Ordering::Release);
         if let Some(lid) = self
             .hook_listener_id
@@ -2015,7 +2026,9 @@ impl Drop for SelectionReaderHandle {
         {
             unregister_shift_listener(lid);
         }
-        let _ = self.cmd_tx.try_send(ReaderCommand::Shutdown);
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.try_send(ReaderCommand::Shutdown);
+        }
         self.wake.signal();
         if let Some(h) = self
             .mta_thread
@@ -2032,6 +2045,7 @@ struct MtaSpawnArgs<'a> {
     events: &'a Arc<EventQueue<SelectionEvent>>,
     cmd_rx: Receiver<ReaderCommand>,
     wake: &'a Arc<WakeEvent>,
+    shutdown: &'a Arc<AtomicBool>,
     manual_version: &'a Arc<AtomicU64>,
     policy: SelectionPolicyDto,
     listener_id: Option<u64>,
@@ -2090,6 +2104,7 @@ impl SelectionReaderHandle {
         ));
         let (cmd_tx, cmd_rx) = bounded(CMD_CAP);
         let wake = Arc::new(WakeEvent::new()?);
+        let shutdown = Arc::new(AtomicBool::new(false));
         let manual_version = Arc::new(AtomicU64::new(0));
         let hook_ctx = Self::build_hook_context(&events, &cmd_tx, &wake, &manual_version);
         let listener_id = Self::register_initial_hook(&hook_ctx, policy.enable_shift_hook)?;
@@ -2097,14 +2112,16 @@ impl SelectionReaderHandle {
             events: &events,
             cmd_rx,
             wake: &wake,
+            shutdown: &shutdown,
             manual_version: &manual_version,
             policy,
             listener_id,
         })?;
         Ok(Self {
             events,
-            cmd_tx,
+            cmd_tx: Some(cmd_tx),
             wake,
+            shutdown,
             mta_thread: Mutex::new(Some(mta_thread)),
             manual_version,
             hook_ctx,
@@ -2115,6 +2132,7 @@ impl SelectionReaderHandle {
     fn spawn_mta_worker(args: MtaSpawnArgs<'_>) -> Result<JoinHandle<()>, VnCoreError> {
         let init_events = Arc::clone(args.events);
         let init_wake = Arc::clone(args.wake);
+        let init_shutdown = Arc::clone(args.shutdown);
         let init_ver = Arc::clone(args.manual_version);
         let cmd_rx = args.cmd_rx;
         let policy = args.policy;
@@ -2126,6 +2144,7 @@ impl SelectionReaderHandle {
                     events: &init_events,
                     rx: &cmd_rx,
                     wake: &init_wake,
+                    shutdown: &init_shutdown,
                     manual_version: &init_ver,
                     policy,
                 });
@@ -2139,7 +2158,10 @@ impl SelectionReaderHandle {
     }
 
     fn send_cmd(&self, cmd: ReaderCommand) -> Result<(), VnCoreError> {
-        self.cmd_tx.try_send(cmd).map_err(|e| match e {
+        let Some(tx) = self.cmd_tx.as_ref() else {
+            return Err(VnCoreError::Failure("selection worker stopped".to_owned()));
+        };
+        tx.try_send(cmd).map_err(|e| match e {
             TrySendError::Full(_) => VnCoreError::LimitExceeded("selection queue full"),
             TrySendError::Disconnected(_) => {
                 VnCoreError::Failure("selection worker stopped".to_owned())
@@ -2371,7 +2393,51 @@ struct MtaWorker<'a> {
     prev_handle: i64,
 }
 
+impl Drop for MtaWorker<'_> {
+    fn drop(&mut self) {
+        self.clear_previous_handle();
+    }
+}
+
 impl MtaWorker<'_> {
+    fn clear_previous_handle(&mut self) {
+        if self.prev_handle != 0 {
+            let _ = LEGACY_SELECTIONS.remove(self.prev_handle);
+            self.prev_handle = 0;
+        }
+    }
+
+    fn is_duplicate_auto_selection(
+        &self,
+        obs: &ObservedEntry<'_>,
+        is_same: impl FnOnce(i64, i64) -> bool,
+    ) -> bool {
+        if obs.manual_version.is_some() || self.prev_handle == 0 || self.prev_handle == obs.id {
+            return false;
+        }
+        let Some(prev) = LEGACY_SELECTIONS.acquire(self.prev_handle) else {
+            return false;
+        };
+        prev.window == obs.entry.window
+            && prev.text == obs.entry.text
+            && is_same(self.prev_handle, obs.id)
+    }
+
+    fn commit_observed_selection(
+        &mut self,
+        obs: ObservedEntry<'_>,
+        is_same: impl FnOnce(i64, i64) -> bool,
+    ) {
+        if self.is_duplicate_auto_selection(&obs, is_same) {
+            let _ = LEGACY_SELECTIONS.remove(obs.id);
+            return;
+        }
+        if self.prev_handle != 0 && self.prev_handle != obs.id {
+            let _ = LEGACY_SELECTIONS.remove(self.prev_handle);
+        }
+        self.push_observed_entry(obs);
+    }
+
     fn push_observed_entry(&mut self, obs: ObservedEntry<'_>) {
         self.prev_handle = obs.id;
         let valid_rect = selection_valid_bounds(SelectionBounds {
@@ -2419,6 +2485,34 @@ impl MtaWorker<'_> {
         });
     }
 
+    fn dispatch_scan_outcome(
+        &mut self,
+        target: isize,
+        manual_version: Option<u64>,
+        outcome: (Option<i64>, bool),
+    ) {
+        let (maybe_id, protected) = outcome;
+        if let Some(id) = maybe_id
+            && let Some(entry) = LEGACY_SELECTIONS.acquire(id)
+        {
+            self.commit_observed_selection(
+                ObservedEntry {
+                    id,
+                    entry: &entry,
+                    protected,
+                    manual_version,
+                },
+                selections_are_same,
+            );
+        } else if protected {
+            self.clear_previous_handle();
+            self.push_protected_blank(manual_version);
+        } else {
+            self.clear_previous_handle();
+            self.publish_unavailable(target, manual_version);
+        }
+    }
+
     fn handle_scan(&mut self, window_hwnd: isize, focus_hwnd: isize, manual_version: Option<u64>) {
         if let Some(ver) = manual_version
             && ver < self.manual_version.load(Ordering::Acquire)
@@ -2431,7 +2525,7 @@ impl MtaWorker<'_> {
             // SAFETY: `GetForegroundWindow` is safe on any thread.
             (unsafe { GetForegroundWindow() }) as isize
         };
-        let Ok((maybe_id, protected)) = capture_selection_handle(SelectionCaptureReq {
+        let Ok(outcome) = capture_selection_handle(SelectionCaptureReq {
             window_hwnd: target,
             focus_hwnd,
             previous_handle: self.prev_handle,
@@ -2439,23 +2533,11 @@ impl MtaWorker<'_> {
             manual: manual_version.is_some(),
             limit: self.policy.limit.clamp(1, 65_536),
         }) else {
+            self.clear_previous_handle();
             self.publish_unavailable(target, manual_version);
             return;
         };
-        if let Some(id) = maybe_id
-            && let Some(entry) = LEGACY_SELECTIONS.acquire(id)
-        {
-            self.push_observed_entry(ObservedEntry {
-                id,
-                entry: &entry,
-                protected,
-                manual_version,
-            });
-        } else if protected {
-            self.push_protected_blank(manual_version);
-        } else {
-            self.publish_unavailable(target, manual_version);
-        }
+        self.dispatch_scan_outcome(target, manual_version, outcome);
     }
 }
 
@@ -2485,38 +2567,53 @@ fn handle_mta_replace(req: ReplaceReq<'_>) {
     }
 }
 
-fn drain_mta_commands(
-    rx: &Receiver<ReaderCommand>,
+fn dispatch_mta_cmd(
+    cmd: ReaderCommand,
     worker: &mut MtaWorker<'_>,
     hooks: &mut WinEventHooks,
 ) -> bool {
+    match cmd {
+        ReaderCommand::Shutdown => return false,
+        ReaderCommand::UpdatePolicy(next) => {
+            hooks.set_mode(WinWatchMode::from_policy(&next));
+            worker.policy = next;
+        }
+        ReaderCommand::ScanManual {
+            window_hwnd,
+            focus_hwnd,
+            version,
+        } => {
+            WIN_EVENT_DEADLINE.set(None);
+            worker.handle_scan(window_hwnd, focus_hwnd, version);
+        }
+        ReaderCommand::Replace {
+            selection_id,
+            expected,
+            replacement,
+            done_tx,
+        } => handle_mta_replace(ReplaceReq {
+            events: worker.events,
+            selection_id,
+            expected: &expected,
+            replacement: &replacement,
+            done_tx,
+        }),
+    }
+    true
+}
+
+fn drain_mta_commands(
+    rx: &Receiver<ReaderCommand>,
+    shutdown: &AtomicBool,
+    worker: &mut MtaWorker<'_>,
+    hooks: &mut WinEventHooks,
+) -> bool {
+    if shutdown.load(Ordering::Acquire) {
+        return false;
+    }
     while let Ok(cmd) = rx.try_recv() {
-        match cmd {
-            ReaderCommand::Shutdown => return false,
-            ReaderCommand::UpdatePolicy(next) => {
-                hooks.set_mode(WinWatchMode::from_policy(&next));
-                worker.policy = next;
-            }
-            ReaderCommand::ScanManual {
-                window_hwnd,
-                focus_hwnd,
-                version,
-            } => {
-                WIN_EVENT_DEADLINE.set(None);
-                worker.handle_scan(window_hwnd, focus_hwnd, version);
-            }
-            ReaderCommand::Replace {
-                selection_id,
-                expected,
-                replacement,
-                done_tx,
-            } => handle_mta_replace(ReplaceReq {
-                events: worker.events,
-                selection_id,
-                expected: &expected,
-                replacement: &replacement,
-                done_tx,
-            }),
+        if shutdown.load(Ordering::Acquire) || !dispatch_mta_cmd(cmd, worker, hooks) {
+            return false;
         }
     }
     true
@@ -2526,6 +2623,7 @@ struct MtaWorkerInit<'a> {
     events: &'a EventQueue<SelectionEvent>,
     rx: &'a Receiver<ReaderCommand>,
     wake: &'a WakeEvent,
+    shutdown: &'a AtomicBool,
     manual_version: &'a AtomicU64,
     policy: SelectionPolicyDto,
 }
@@ -2562,6 +2660,24 @@ fn process_win_event_deadline(worker: &mut MtaWorker<'_>) {
     }
 }
 
+fn wait_mta_wake(wake: &WakeEvent) {
+    let wait_ms = WIN_EVENT_DEADLINE.get().map_or(u32::MAX, |deadline| {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        u32::try_from(rem.as_millis()).unwrap_or(300).max(1)
+    });
+    let handles = [wake.0];
+    // SAFETY: Waits for command wake event, 300ms debounce deadline, or WinEvent messages.
+    unsafe {
+        let _ = MsgWaitForMultipleObjectsEx(
+            1,
+            handles.as_ptr(),
+            wait_ms,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        );
+    }
+}
+
 fn run_mta_worker(init: MtaWorkerInit<'_>) {
     let _com = ComMtaGuard::enter_mta();
     let mut msg = MSG::default();
@@ -2577,24 +2693,15 @@ fn run_mta_worker(init: MtaWorkerInit<'_>) {
         policy: init.policy,
         prev_handle: 0,
     };
-    while drain_mta_commands(init.rx, &mut worker, &mut hooks) {
+    while !init.shutdown.load(Ordering::Acquire)
+        && drain_mta_commands(init.rx, init.shutdown, &mut worker, &mut hooks)
+    {
         pump_mta_messages();
         process_win_event_deadline(&mut worker);
-        let wait_ms = WIN_EVENT_DEADLINE.get().map_or(u32::MAX, |deadline| {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            u32::try_from(rem.as_millis()).unwrap_or(300).max(1)
-        });
-        let handles = [init.wake.0];
-        // SAFETY: Waits for command wake event, 300ms debounce deadline, or WinEvent messages.
-        unsafe {
-            let _ = MsgWaitForMultipleObjectsEx(
-                1,
-                handles.as_ptr(),
-                wait_ms,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            );
+        if init.shutdown.load(Ordering::Acquire) {
+            break;
         }
+        wait_mta_wake(init.wake);
     }
 }
 
@@ -2640,8 +2747,14 @@ fn run_shift_hook_loop(ready_tx: &Sender<Result<u32, VnCoreError>>) {
 mod tests {
     use super::*;
 
+    // Serialize tests that assert process-global `SHIFT_COORDINATOR.listeners` counts.
+    static SHIFT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn concurrent_shift_readers_register_and_teardown_cleanly() {
+        let _test_guard = SHIFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let policy = r#"{"automaticWatching":false,"enableShiftHook":true}"#;
         let r1 = SelectionReaderHandle::create(policy);
         let r2 = SelectionReaderHandle::create(policy);
@@ -2663,5 +2776,126 @@ mod tests {
         assert!(g.listeners.is_empty());
         assert_eq!(g.pump_tid, 0);
         assert!(g.pump_thread.is_none());
+    }
+
+    fn assert_shift_pump_state(expected_listeners: usize, expect_active: bool) {
+        let g = SHIFT_COORDINATOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(g.listeners.len(), expected_listeners);
+        assert_eq!(g.pump_tid != 0, expect_active);
+        assert_eq!(g.pump_thread.is_some(), expect_active);
+    }
+
+    #[test]
+    fn concurrent_shift_hook_barrier_spawns_single_pump_thread() {
+        let _test_guard = SHIFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let b = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    b.wait();
+                    SelectionReaderHandle::create(
+                        r#"{"automaticWatching":false,"enableShiftHook":true}"#,
+                    )
+                })
+            })
+            .collect();
+        let readers: Vec<_> = threads
+            .into_iter()
+            .filter_map(|t| t.join().ok().and_then(Result::ok))
+            .collect();
+        assert_eq!(readers.len(), 4);
+        assert_shift_pump_state(4, true);
+        drop(readers);
+        assert_shift_pump_state(0, false);
+    }
+
+    #[test]
+    fn drop_full_cmd_channel_exits_without_deadlock() {
+        let created = SelectionReaderHandle::create(r#"{"automaticWatching":false}"#);
+        assert!(created.is_ok());
+        if let Ok(reader) = created {
+            for ver in 1..=u64::try_from(CMD_CAP).unwrap_or(32) {
+                if let Some(tx) = reader.cmd_tx.as_ref() {
+                    let _ = tx.try_send(ReaderCommand::ScanManual {
+                        window_hwnd: 0,
+                        focus_hwnd: 0,
+                        version: Some(ver),
+                    });
+                }
+            }
+            drop(reader);
+        }
+    }
+
+    fn insert_test_selection(table: &IGlobalInterfaceTable, window: isize, text: &str) -> i64 {
+        LEGACY_SELECTIONS
+            .insert(LegacySelection {
+                table: table.clone(),
+                api_cookie: 0,
+                element_cookie: 0,
+                range_cookie: 0,
+                window,
+                text: text.to_owned(),
+                bounds: [10.0, 20.0, 30.0, 12.0],
+                editable: false,
+                truncated: false,
+            })
+            .unwrap_or(0)
+    }
+
+    fn commit_test_id(worker: &mut MtaWorker<'_>, id: i64, same: bool) {
+        let entry = LEGACY_SELECTIONS.acquire(id);
+        assert!(entry.is_some());
+        if let Some(entry) = entry {
+            worker.commit_observed_selection(
+                ObservedEntry {
+                    id,
+                    entry: &entry,
+                    protected: false,
+                    manual_version: None,
+                },
+                |_, _| same,
+            );
+        }
+    }
+
+    #[test]
+    fn mta_worker_dedups_and_removes_superseded_and_dropped_handles() {
+        let _com = ComMtaGuard::enter_mta();
+        let table = create_git_table();
+        assert!(table.is_ok());
+        let Ok(table) = table else {
+            return;
+        };
+        let events = EventQueue::new(16, 0, WM_VNOTCH_WAKE);
+        let manual_version = AtomicU64::new(0);
+        let id1 = insert_test_selection(&table, 101, "alpha");
+        let id2 = insert_test_selection(&table, 101, "alpha");
+        let id3 = insert_test_selection(&table, 101, "beta");
+        assert!(id1 > 0 && id2 > 0 && id3 > 0);
+        {
+            let mut worker = MtaWorker {
+                events: &events,
+                manual_version: &manual_version,
+                policy: SelectionPolicyDto::default(),
+                prev_handle: 0,
+            };
+            commit_test_id(&mut worker, id1, true);
+            assert_eq!(worker.prev_handle, id1);
+            commit_test_id(&mut worker, id2, true);
+            assert!(LEGACY_SELECTIONS.acquire(id2).is_none());
+            assert_eq!(worker.prev_handle, id1);
+            commit_test_id(&mut worker, id3, false);
+            assert!(LEGACY_SELECTIONS.acquire(id1).is_none());
+            assert_eq!(worker.prev_handle, id3);
+        }
+        assert!(LEGACY_SELECTIONS.acquire(id3).is_none());
+        let mut drained = Vec::new();
+        assert_eq!(events.drain_into(&mut drained, 16), 2);
     }
 }

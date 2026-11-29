@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use vnotch_core::translation::{
     BUILTIN_GGUF_CATALOG, CacheEligibilityInput, CacheInsertValue, ContextShape, PromptBuildParams,
     PromptKind, TranslationCacheKey, TranslationLruCache, TranslationOptions,
-    build_meaning_instruction, build_specialist_prompt, clean_text, describe_weekdays,
-    detect_language, english_name, english_statement_subject, glossary_hint, inspect_integrity,
+    build_meaning_instruction, build_specialist_prompt, build_summary_input_json,
+    build_summary_instruction, clean_text, describe_weekdays, detect_language, english_name,
+    english_statement_subject, format_translation_preview, glossary_hint, inspect_integrity,
     prepare_input, preserves_statement_and_subject, preserves_weekdays, protect_literals,
-    protect_weekdays, requires_new_context, should_cache_result,
+    protect_weekdays, requires_new_context, should_cache_result, summarize_with_loops,
 };
 use vnotch_core::{TranslationError, VnCoreError};
 
@@ -158,6 +159,19 @@ pub struct TranslateRequestDto {
     pub bypass_cache: bool,
 }
 
+/// Summarization request DTO accepted by `vn_translation_summarize`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummarizeRequestDto {
+    /// Source text to summarize.
+    pub text: String,
+    /// Output language code or `"auto"` (accepts `"language"` or `"targetLang"`).
+    #[serde(default = "default_auto", alias = "targetLang")]
+    pub language: String,
+    /// Optional model identifier override (`PromptKind::General` required).
+    pub model_id: Option<String>,
+}
+
 /// Currency conversion request DTO accepted by `vn_translation_convert_currency`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -238,10 +252,18 @@ impl SharedRuntimeConfig {
     }
 }
 
+const MAX_QUEUED_PREVIEWS: usize = 4;
+
 struct TextJob {
     job_id: u64,
     req: TranslateRequestDto,
     prepared_text: String,
+    cancel: Arc<AtomicBool>,
+}
+
+struct SummarizeJob {
+    job_id: u64,
+    req: SummarizeRequestDto,
     cancel: Arc<AtomicBool>,
 }
 
@@ -252,6 +274,7 @@ enum MlCommand {
         cancel: Arc<AtomicBool>,
     },
     RunText(TextJob),
+    Summarize(SummarizeJob),
     ReleaseIdle {
         done_tx: Sender<bool>,
     },
@@ -277,11 +300,58 @@ struct EngineShared {
     cache: Mutex<TranslationLruCache>,
     cancellations: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     events: Arc<EventQueue<TranslationEvent>>,
+    shutdown: AtomicBool,
+    queued_previews: AtomicUsize,
+    coalesced_preview: Mutex<Option<(u64, String)>>,
+}
+
+fn event_terminal_job_id(event: &TranslationEvent) -> Option<u64> {
+    match event {
+        TranslationEvent::Completed { job_id, .. }
+        | TranslationEvent::Failed { job_id, .. }
+        | TranslationEvent::Cancelled { job_id } => Some(*job_id),
+        _ => None,
+    }
 }
 
 impl EngineShared {
     fn publish(&self, event: TranslationEvent) {
+        if let Some(done_id) = event_terminal_job_id(&event) {
+            let mut slot = self
+                .coalesced_preview
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.as_ref().is_some_and(|(id, _)| *id == done_id) {
+                *slot = None;
+            }
+        }
         let _ = self.events.push(event);
+    }
+
+    fn publish_preview(&self, job_id: u64, text: String) {
+        if self.queued_previews.load(Ordering::Acquire) < MAX_QUEUED_PREVIEWS {
+            {
+                let mut slot = self
+                    .coalesced_preview
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.as_ref().is_some_and(|(id, _)| *id == job_id) {
+                    *slot = None;
+                }
+            }
+            if self
+                .events
+                .push(TranslationEvent::Preview { job_id, text })
+                .is_ok()
+            {
+                self.queued_previews.fetch_add(1, Ordering::AcqRel);
+            }
+            return;
+        }
+        *self
+            .coalesced_preview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((job_id, text));
     }
 
     fn finish_job(&self, job_id: u64) {
@@ -310,6 +380,7 @@ impl EngineShared {
             VnCoreError::Translation(TranslationError::TextTooLong { .. }) => {
                 "translation.textTooLong"
             }
+            VnCoreError::Failure(msg) if msg.starts_with("translation.") => msg.as_str(),
             _ => "translation.failed",
         };
         self.publish(TranslationEvent::Failed {
@@ -335,16 +406,22 @@ type JoinPair = (JoinHandle<()>, JoinHandle<()>);
 pub struct TranslationEngine {
     shared: Arc<EngineShared>,
     next_job_id: AtomicU64,
-    ml_tx: Sender<MlCommand>,
-    io_tx: Sender<IoCommand>,
+    ml_tx: Option<Sender<MlCommand>>,
+    io_tx: Option<Sender<IoCommand>>,
     ml_thread: Mutex<Option<JoinHandle<()>>>,
     io_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for TranslationEngine {
     fn drop(&mut self) {
-        let _ = self.ml_tx.try_send(MlCommand::Shutdown);
-        let _ = self.io_tx.try_send(IoCommand::Shutdown);
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.cancel(0);
+        if let Some(tx) = self.ml_tx.take() {
+            let _ = tx.try_send(MlCommand::Shutdown);
+        }
+        if let Some(tx) = self.io_tx.take() {
+            let _ = tx.try_send(IoCommand::Shutdown);
+        }
         if let Some(handle) = self
             .ml_thread
             .lock()
@@ -402,13 +479,16 @@ impl TranslationEngine {
                 target_hwnd,
                 WM_VNOTCH_WAKE,
             )),
+            shutdown: AtomicBool::new(false),
+            queued_previews: AtomicUsize::new(0),
+            coalesced_preview: Mutex::new(None),
         });
         let ((ml_tx, io_tx), (ml_thread, io_thread)) = Self::spawn_workers(&shared)?;
         Ok(Self {
             shared,
             next_job_id: AtomicU64::new(1),
-            ml_tx,
-            io_tx,
+            ml_tx: Some(ml_tx),
+            io_tx: Some(io_tx),
             ml_thread: Mutex::new(Some(ml_thread)),
             io_thread: Mutex::new(Some(io_thread)),
         })
@@ -544,16 +624,14 @@ impl TranslationEngine {
     /// # Errors
     /// Returns `InvalidArg` on malformed JSON or `LimitExceeded`/`Failure` on queue errors.
     pub fn summarize(&self, req_json: &str) -> Result<u64, VnCoreError> {
-        let req: TranslateRequestDto = serde_json::from_str(req_json)
+        let req: SummarizeRequestDto = serde_json::from_str(req_json)
             .map_err(|_| VnCoreError::InvalidArg("invalid summarize JSON"))?;
         let (job_id, cancel) = self.alloc_job();
-        let prepared_text = req.text.clone();
         self.enqueue_ml(
             job_id,
-            MlCommand::RunText(TextJob {
+            MlCommand::Summarize(SummarizeJob {
                 job_id,
                 req,
-                prepared_text,
                 cancel,
             }),
         )?;
@@ -639,8 +717,11 @@ impl TranslationEngine {
     /// # Errors
     /// Returns [`VnCoreError::Failure`] if the ML worker has stopped.
     pub fn release_idle(&self) -> Result<bool, VnCoreError> {
+        let Some(ml_tx) = self.ml_tx.as_ref() else {
+            return Err(VnCoreError::Failure("ml worker disconnected".to_owned()));
+        };
         let (tx, rx) = bounded(1);
-        match self.ml_tx.try_send(MlCommand::ReleaseIdle { done_tx: tx }) {
+        match ml_tx.try_send(MlCommand::ReleaseIdle { done_tx: tx }) {
             Ok(()) => Ok(rx.recv().unwrap_or(false)),
             Err(TrySendError::Full(_)) => Ok(false),
             Err(TrySendError::Disconnected(_)) => {
@@ -657,6 +738,30 @@ impl TranslationEngine {
         let cap = max_events.clamp(1, 256);
         let mut events = Vec::with_capacity(cap.min(64));
         let _ = self.shared.events.drain_into(&mut events, cap);
+        let drained_previews = events
+            .iter()
+            .filter(|e| matches!(e, TranslationEvent::Preview { .. }))
+            .count();
+        if drained_previews > 0 {
+            let _ = self.shared.queued_previews.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(drained_previews)),
+            );
+        }
+        if events.len() < cap
+            && let Some((job_id, text)) = self
+                .shared
+                .coalesced_preview
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            && !events
+                .iter()
+                .any(|e| event_terminal_job_id(e) == Some(job_id))
+        {
+            events.push(TranslationEvent::Preview { job_id, text });
+        }
         serde_json::to_vec(&events)
             .map_err(|e| VnCoreError::Failure(format!("event serialize failed: {e}")))
     }
@@ -720,7 +825,11 @@ impl TranslationEngine {
     }
 
     fn enqueue_ml(&self, job_id: u64, cmd: MlCommand) -> Result<(), VnCoreError> {
-        self.ml_tx.try_send(cmd).map_err(|e| {
+        let Some(tx) = self.ml_tx.as_ref() else {
+            self.shared.finish_job(job_id);
+            return Err(VnCoreError::Failure("ml worker stopped".to_owned()));
+        };
+        tx.try_send(cmd).map_err(|e| {
             self.shared.finish_job(job_id);
             match e {
                 TrySendError::Full(_) => VnCoreError::LimitExceeded("ml job queue full"),
@@ -732,7 +841,11 @@ impl TranslationEngine {
     }
 
     fn enqueue_io(&self, job_id: u64, cmd: IoCommand) -> Result<(), VnCoreError> {
-        self.io_tx.try_send(cmd).map_err(|e| {
+        let Some(tx) = self.io_tx.as_ref() else {
+            self.shared.finish_job(job_id);
+            return Err(VnCoreError::Failure("io worker stopped".to_owned()));
+        };
+        tx.try_send(cmd).map_err(|e| {
             self.shared.finish_job(job_id);
             match e {
                 TrySendError::Full(_) => VnCoreError::LimitExceeded("io job queue full"),
@@ -794,15 +907,11 @@ struct OpenLlamaReq<'a> {
     cancel: &'a AtomicBool,
 }
 
-fn is_non_fallback_open_err(err: &VnCoreError) -> bool {
-    matches!(
-        err,
-        VnCoreError::Translation(
-            TranslationError::RuntimeMissing(_)
-                | TranslationError::ModelInvalid(_)
-                | TranslationError::Cancelled
-        )
-    )
+fn is_recoverable_backend_error(err: &VnCoreError) -> bool {
+    match err {
+        VnCoreError::Failure(msg) => !msg.starts_with("translation."),
+        _ => false,
+    }
 }
 
 impl MlWorkerState {
@@ -836,7 +945,7 @@ impl MlWorkerState {
             Ok(s) => Ok((eff_gpu, s)),
             Err(err)
                 if eff_gpu > 0
-                    && !is_non_fallback_open_err(&err)
+                    && is_recoverable_backend_error(&err)
                     && !cancel.load(Ordering::Acquire) =>
             {
                 self.recovery.record_failure(Instant::now());
@@ -1151,6 +1260,52 @@ struct TranslateSuccess {
     weekdays_preserved: bool,
 }
 
+const PREVIEW_THROTTLE: Duration = Duration::from_millis(50);
+
+struct PreviewEmitter<'a> {
+    shared: &'a EngineShared,
+    job_id: u64,
+    is_json: bool,
+    literals: Vec<(String, String)>,
+    last_sent: Option<Instant>,
+}
+
+impl<'a> PreviewEmitter<'a> {
+    fn from_call(
+        shared: &'a EngineShared,
+        job_id: u64,
+        call: &PreparedModelCall,
+        is_json: bool,
+    ) -> Self {
+        let mut literals = Vec::new();
+        if let Some(pt) = &call.protected_text {
+            literals.extend(pt.literals.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if let Some(pd) = &call.protected_days {
+            literals.extend(pd.values.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        Self {
+            shared,
+            job_id,
+            is_json,
+            literals,
+            last_sent: None,
+        }
+    }
+
+    fn report(&mut self, raw: &str, now: Instant) {
+        if self
+            .last_sent
+            .is_some_and(|prev| now.saturating_duration_since(prev) < PREVIEW_THROTTLE)
+        {
+            return;
+        }
+        self.last_sent = Some(now);
+        let formatted = format_translation_preview(raw, self.is_json, &self.literals);
+        self.shared.publish_preview(self.job_id, formatted);
+    }
+}
+
 impl MlWorkerState {
     fn run_llama_attempt(
         &self,
@@ -1180,11 +1335,10 @@ impl MlWorkerState {
             top_k: cfg.options.top_k,
             grammar: call.grammar.clone(),
         };
+        let is_json = prompt_kind == PromptKind::General;
+        let mut emitter = PreviewEmitter::from_call(args.shared, args.job_id, &call, is_json);
         let raw_out = session.generate_translation(&gen_req, args.cancel, |preview| {
-            args.shared.publish(TranslationEvent::Preview {
-                job_id: args.job_id,
-                text: preview.to_owned(),
-            });
+            emitter.report(preview, Instant::now());
         })?;
         let (text, literals_preserved, weekdays_preserved) =
             postprocess_model_output(&call, raw_out, args.prepared, &args.req.target_lang)?;
@@ -1195,13 +1349,12 @@ impl MlWorkerState {
         })
     }
 
-    fn retry_llama_on_cpu(
+    fn reload_llama_cpu(
         &mut self,
         cfg: &SharedRuntimeConfig,
-        target: (&str, PromptKind),
-        args: &TranslateExecArgs<'_>,
-    ) -> Result<TranslateSuccess, VnCoreError> {
-        let (model_id, prompt_kind) = target;
+        model_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), VnCoreError> {
         self.recovery.record_failure(Instant::now());
         let shape = ContextShape {
             threads: cfg.options.threads,
@@ -1215,13 +1368,17 @@ impl MlWorkerState {
             model_id,
             shape,
             force_cpu: true,
-            cancel: args.cancel,
+            cancel,
         })?;
-        args.shared.publish(TranslationEvent::Preview {
-            job_id: args.job_id,
-            text: String::new(),
-        });
-        self.run_llama_attempt(cfg, prompt_kind, args)
+        Ok(())
+    }
+
+    fn should_fallback_to_cpu(&self, err: &VnCoreError, cancel: &AtomicBool) -> bool {
+        self.llama
+            .as_ref()
+            .is_some_and(|l| l.effective_gpu_layers > 0)
+            && is_recoverable_backend_error(err)
+            && !cancel.load(Ordering::Acquire)
     }
 
     fn execute_llama_with_recovery(
@@ -1237,15 +1394,90 @@ impl MlWorkerState {
             .map_or(PromptKind::General, |p| p.prompt_kind);
         match self.run_llama_attempt(cfg, prompt_kind, args) {
             Ok(res) => Ok(res),
-            Err(err)
-                if self
-                    .llama
-                    .as_ref()
-                    .is_some_and(|l| l.effective_gpu_layers > 0)
-                    && !matches!(err, VnCoreError::Translation(_))
-                    && !args.cancel.load(Ordering::Acquire) =>
-            {
-                self.retry_llama_on_cpu(cfg, (model_id, prompt_kind), args)
+            Err(err) if self.should_fallback_to_cpu(&err, args.cancel) => {
+                self.reload_llama_cpu(cfg, model_id, args.cancel)?;
+                args.shared.publish_preview(args.job_id, String::new());
+                self.run_llama_attempt(cfg, prompt_kind, args)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn run_summarize_attempt(
+        &self,
+        cfg: &SharedRuntimeConfig,
+        job: &SummarizeJob,
+    ) -> Result<String, VnCoreError> {
+        let session = self
+            .llama
+            .as_ref()
+            .map(|l| &l.session)
+            .ok_or_else(|| VnCoreError::Failure("llama session unavailable".to_owned()))?;
+        let ctx_size = session.ctx_size();
+        let output_budget = cfg.options.output_tokens.min(ctx_size / 3).max(16);
+        let instruction = build_summary_instruction(&job.req.language);
+        let fits = |chunk: &str| -> bool {
+            if job.cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            let Ok(prompt) =
+                session.format_chat_prompt(&instruction, &build_summary_input_json(chunk))
+            else {
+                return false;
+            };
+            let Ok(toks) = session.tokenize(&prompt, true) else {
+                return false;
+            };
+            i32::try_from(toks.len()).is_ok_and(|n| n + output_budget + 16 <= ctx_size)
+        };
+        let generate = |chunk: &str| -> Result<String, VnCoreError> {
+            if job.cancel.load(Ordering::Acquire) {
+                return Err(VnCoreError::Translation(TranslationError::Cancelled));
+            }
+            let prompt =
+                session.format_chat_prompt(&instruction, &build_summary_input_json(chunk))?;
+            session.generate_summary(&prompt, output_budget, &job.cancel)
+        };
+        summarize_with_loops(&job.req.text, fits, generate)
+    }
+
+    fn execute_summarize(
+        &mut self,
+        shared: &EngineShared,
+        job: &SummarizeJob,
+    ) -> Result<String, VnCoreError> {
+        let cfg = shared
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let model_id = job
+            .req
+            .model_id
+            .as_deref()
+            .unwrap_or(&cfg.model_id)
+            .to_owned();
+        let is_general = model_id != "ct2-lite"
+            && BUILTIN_GGUF_CATALOG
+                .iter()
+                .find(|p| p.id == model_id)
+                .is_none_or(|p| p.prompt_kind == PromptKind::General);
+        if !is_general {
+            return Err(VnCoreError::Failure(
+                "translation.summaryModelRequired".to_owned(),
+            ));
+        }
+        if job.req.text.trim().is_empty() {
+            return Err(VnCoreError::Failure(
+                "translation.summaryNoSelection".to_owned(),
+            ));
+        }
+        let _ = self.ensure_llama(&cfg, &model_id, &job.cancel)?;
+        match self.run_summarize_attempt(&cfg, job) {
+            Ok(sum) => Ok(sum),
+            Err(err) if self.should_fallback_to_cpu(&err, &job.cancel) => {
+                self.reload_llama_cpu(&cfg, &model_id, &job.cancel)?;
+                self.run_summarize_attempt(&cfg, job)
             }
             Err(err) => Err(err),
         }
@@ -1353,6 +1585,26 @@ fn handle_release_idle_cmd(
     let _ = done_tx.send(released);
 }
 
+fn handle_ml_summarize(state: &mut MlWorkerState, shared: &EngineShared, job: &SummarizeJob) {
+    shared.publish(TranslationEvent::Started { job_id: job.job_id });
+    if job.cancel.load(Ordering::Acquire) {
+        shared.publish(TranslationEvent::Cancelled { job_id: job.job_id });
+        shared.finish_job(job.job_id);
+        return;
+    }
+    match state.execute_summarize(shared, job) {
+        Ok(summary) => {
+            shared.publish(TranslationEvent::Completed {
+                job_id: job.job_id,
+                output_json: serde_json::json!({ "summary": summary }).to_string(),
+            });
+            state.last_used = Instant::now();
+        }
+        Err(err) => shared.fail_job(job.job_id, &err),
+    }
+    shared.finish_job(job.job_id);
+}
+
 fn dispatch_ml_cmd(state: &mut MlWorkerState, shared: &EngineShared, cmd: MlCommand) -> bool {
     match cmd {
         MlCommand::Shutdown => return false,
@@ -1381,14 +1633,18 @@ fn dispatch_ml_cmd(state: &mut MlWorkerState, shared: &EngineShared, cmd: MlComm
             handle_ml_translate(state, &args);
             state.last_used = Instant::now();
         }
+        MlCommand::Summarize(job) => handle_ml_summarize(state, shared, &job),
     }
     true
 }
 
 fn run_ml_worker(shared: &EngineShared, rx: &Receiver<MlCommand>) {
     let mut state = MlWorkerState::new();
-    while let Ok(cmd) = rx.recv() {
-        if !dispatch_ml_cmd(&mut state, shared, cmd) {
+    while !shared.shutdown.load(Ordering::Acquire) {
+        let Ok(cmd) = rx.recv() else {
+            break;
+        };
+        if shared.shutdown.load(Ordering::Acquire) || !dispatch_ml_cmd(&mut state, shared, cmd) {
             break;
         }
     }
@@ -1461,6 +1717,27 @@ struct IoRuntime<'a> {
     rate_backoff: HashMap<String, Instant>,
 }
 
+fn dispatch_io_cmd(io_rt: &mut IoRuntime<'_>, cmd: IoCommand) -> bool {
+    match cmd {
+        IoCommand::Shutdown => return false,
+        IoCommand::ConvertCurrency {
+            job_id,
+            req,
+            cancel,
+        } => {
+            handle_currency_cmd(io_rt, job_id, &req, &cancel);
+        }
+        IoCommand::DownloadModel {
+            job_id,
+            model_id,
+            cancel,
+        } => {
+            handle_download_cmd(io_rt, job_id, &model_id, &cancel);
+        }
+    }
+    true
+}
+
 fn run_io_worker(shared: &EngineShared, rx: &Receiver<IoCommand>) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1477,23 +1754,12 @@ fn run_io_worker(shared: &EngineShared, rx: &Receiver<IoCommand>) {
         client: &client,
         rate_backoff: HashMap::new(),
     };
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            IoCommand::Shutdown => break,
-            IoCommand::ConvertCurrency {
-                job_id,
-                req,
-                cancel,
-            } => {
-                handle_currency_cmd(&mut io_rt, job_id, &req, &cancel);
-            }
-            IoCommand::DownloadModel {
-                job_id,
-                model_id,
-                cancel,
-            } => {
-                handle_download_cmd(&io_rt, job_id, &model_id, &cancel);
-            }
+    while !shared.shutdown.load(Ordering::Acquire) {
+        let Ok(cmd) = rx.recv() else {
+            break;
+        };
+        if shared.shutdown.load(Ordering::Acquire) || !dispatch_io_cmd(&mut io_rt, cmd) {
+            break;
         }
     }
 }
@@ -1608,5 +1874,90 @@ mod tests {
         assert!(instr.contains("Vietnamese"));
         assert!(instr.contains("__VNT_"));
         assert!(instr.contains("Return exactly one JSON object"));
+    }
+
+    #[test]
+    fn semantic_errors_never_trigger_cpu_fallback_while_backend_errors_do() {
+        assert!(!is_recoverable_backend_error(&VnCoreError::Failure(
+            "translation.meaningChanged".to_owned()
+        )));
+        assert!(!is_recoverable_backend_error(&VnCoreError::Failure(
+            "translation.failed".to_owned()
+        )));
+        assert!(!is_recoverable_backend_error(&VnCoreError::Translation(
+            TranslationError::ModelInvalid("bad gguf".to_owned())
+        )));
+        assert!(is_recoverable_backend_error(&VnCoreError::Failure(
+            "llama_model_load_from_file GPU backend failed".to_owned()
+        )));
+        assert!(is_recoverable_backend_error(&VnCoreError::Failure(
+            "llama_decode prompt failed".to_owned()
+        )));
+    }
+
+    #[test]
+    fn preview_coalescing_preserves_terminal_event_under_flood() {
+        let created = TranslationEngine::create("");
+        assert!(created.is_ok());
+        if let Ok(engine) = created {
+            for i in 0..500 {
+                engine.shared.publish_preview(7, format!("preview-{i}"));
+            }
+            engine.shared.publish(TranslationEvent::Completed {
+                job_id: 7,
+                output_json: r#"{"translatedText":"done","fromCache":false}"#.to_owned(),
+            });
+            let raw = engine.drain_events_json(64).unwrap_or_default();
+            let text = String::from_utf8_lossy(&raw);
+            assert!(text.contains(r#""kind":"completed""#));
+            assert!(text.contains("done"));
+        }
+    }
+
+    fn wait_for_event_substring(engine: &TranslationEngine, needle: &str) -> bool {
+        for _ in 0..40 {
+            let _ = engine
+                .shared
+                .events
+                .wait_non_empty(Duration::from_millis(50));
+            let ev_bytes = engine.drain_events_json(16).unwrap_or_default();
+            if String::from_utf8_lossy(&ev_bytes).contains(needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn drop_full_channels_completes_without_deadlock_and_summarize_validates_model() {
+        let created = TranslationEngine::create(r#"{"modelId":"translategemma-4b"}"#);
+        assert!(created.is_ok());
+        if let Ok(engine) = created {
+            let sum_id = engine
+                .summarize(r#"{"text":"Hello world","language":"en"}"#)
+                .unwrap_or(0);
+            assert!(sum_id > 0);
+            assert!(wait_for_event_substring(
+                &engine,
+                "translation.summaryModelRequired"
+            ));
+            for _ in 0..JOB_CHANNEL_CAP {
+                if let Some(tx) = engine.ml_tx.as_ref() {
+                    let _ = tx.try_send(MlCommand::Prepare {
+                        job_id: 99,
+                        model_id: "translategemma-4b".to_owned(),
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    });
+                }
+                if let Some(tx) = engine.io_tx.as_ref() {
+                    let _ = tx.try_send(IoCommand::DownloadModel {
+                        job_id: 100,
+                        model_id: "translategemma-4b".to_owned(),
+                        cancel: Arc::new(AtomicBool::new(true)),
+                    });
+                }
+            }
+            drop(engine);
+        }
     }
 }

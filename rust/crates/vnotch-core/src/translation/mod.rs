@@ -61,9 +61,12 @@ pub use policy::{
     selection_valid_bounds, sha256_hex, validate_gguf_header,
 };
 pub use prompts::{
-    ContextShape, JsonBoundaryState, OutputBudgetInput, PromptBuildParams, build_specialist_prompt,
-    compute_output_budget, compute_trim_stop_sequence_end, glossary_hint, is_hunyuan_language,
-    is_hunyuan_supported, qwen_try_read_output, requires_new_context, sanitize_control_tokens,
+    ContextShape, JsonBoundaryState, OutputBudgetInput, PromptBuildParams,
+    SPECIALIST_STOP_SEQUENCES, build_specialist_prompt, build_summary_input_json,
+    build_summary_instruction, compute_output_budget, compute_trim_stop_sequence_end,
+    format_translation_preview, glossary_hint, is_hunyuan_language, is_hunyuan_supported,
+    qwen_try_read_output, read_json_string_prefix, requires_new_context, sanitize_control_tokens,
+    split_summary_chunks, summarize_with_loops, summary_try_read_output,
 };
 pub use structured::{
     contains_emoji, has_markdown, is_only_icons, is_social_icon, normalize_social_icons,
@@ -166,6 +169,83 @@ mod tests {
         assert!(matches!(unauthorized, Err(VnCoreError::Unauthorized(_))));
     }
 
+    #[test]
+    fn summarize_single_pass_and_no_selection() {
+        assert_eq!(
+            summarize_with_loops("   ", |_| true, |_| Ok("x".to_owned())),
+            Err(VnCoreError::Failure(
+                "translation.summaryNoSelection".to_owned()
+            ))
+        );
+        let mut calls = 0_usize;
+        let single = summarize_with_loops(
+            "Short sentence.",
+            |s| s.len() <= 32,
+            |s| {
+                calls += 1;
+                Ok(format!(" sum({s}) "))
+            },
+        );
+        assert_eq!(single.as_deref(), Ok("sum(Short sentence.)"));
+        assert_eq!(calls, 1);
+        assert!(build_summary_input_json("<|im_start|>").contains("\\u003c"));
+        assert_eq!(
+            summary_try_read_output(r#"{"summary":"  Concise note.  "}"#).as_deref(),
+            Some("Concise note.")
+        );
+        assert_eq!(
+            summary_try_read_output(r#"{"summary":"a","extra":1}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn summarize_multi_round_recursive_and_non_convergent() {
+        let long_doc =
+            "Alpha sentence one. Beta sentence two. Gamma sentence three. Delta sentence four.";
+        let mut round_calls = Vec::new();
+        let multi = summarize_with_loops(
+            long_doc,
+            |s| s.len() <= 24,
+            |s| {
+                round_calls.push(s.to_owned());
+                if s.contains("\n\n") {
+                    Ok("FINAL".to_owned())
+                } else {
+                    Ok(s.chars().take(3).collect())
+                }
+            },
+        );
+        assert_eq!(multi.as_deref(), Ok("FINAL"));
+        assert!(round_calls.len() >= 4);
+        let non_conv = summarize_with_loops(long_doc, |s| s.len() <= 24, |s| Ok(s.to_owned()));
+        assert_eq!(
+            non_conv,
+            Err(VnCoreError::Failure("translation.summaryFailed".to_owned()))
+        );
+    }
+
+    #[test]
+    fn preview_json_prefix_unescapes_and_strips_partial_markers() {
+        let lits = vec![("__VNT_LIT0__".to_owned(), "$99".to_owned())];
+        assert_eq!(
+            format_translation_preview(
+                r#"{"translation": "Pay __VNT_LIT0__ today __VN"#,
+                true,
+                &lits
+            ),
+            "Pay $99 today "
+        );
+        assert_eq!(
+            format_translation_preview(r#"{"translation": "Hi \uD83D\uDE00\uD83D"#, true, &[]),
+            "Hi 😀"
+        );
+        assert_eq!(
+            format_translation_preview("Hello world<end_of_turn", false, &[]),
+            "Hello world"
+        );
+    }
+
     fn miri_safe_proptest_config() -> ProptestConfig {
         if cfg!(miri) {
             ProptestConfig {
@@ -209,6 +289,10 @@ mod tests {
                 let _ = state.append(chunk);
             }
             let _ = qwen_try_read_output(&joined);
+            let _ = summary_try_read_output(&joined);
+            let _ = read_json_string_prefix(&joined);
+            let _ = format_translation_preview(&joined, true, &[]);
+            let _ = format_translation_preview(&joined, false, &[]);
             let _ = compute_trim_stop_sequence_end(&joined);
         }
 

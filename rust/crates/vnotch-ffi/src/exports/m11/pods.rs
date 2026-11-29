@@ -87,10 +87,12 @@ pub(super) fn write_u16_out(
     let needed = i32::try_from(units.len()).map_err(|_| VnStatus::InvalidArg)?;
     write_out(out_len, needed)?;
     if out_buf.is_null() {
-        return if out_cap == 0 {
+        return if out_cap != 0 {
+            Err(VnStatus::InvalidArg)
+        } else if units.is_empty() {
             Ok(())
         } else {
-            Err(VnStatus::InvalidArg)
+            Err(VnStatus::BufferTooSmall)
         };
     }
     if !out_buf.is_aligned() {
