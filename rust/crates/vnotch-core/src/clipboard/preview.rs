@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{ColorType, ImageEncoder, ImageReader};
 use sha2::{Digest, Sha256};
@@ -201,6 +201,28 @@ pub fn reencode_to_png(
     Ok(out)
 }
 
+fn swizzle_bgra_to_rgba(bgra: &[u8], row_bytes: usize, stride: usize, height: usize) -> Vec<u8> {
+    let mut rgba = vec![0u8; row_bytes * height];
+    for (src_row, dst_row) in bgra
+        .chunks_exact(stride)
+        .take(height)
+        .zip(rgba.chunks_exact_mut(row_bytes))
+    {
+        for (src_px, dst_px) in src_row[..row_bytes]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = src_px[3];
+        }
+    }
+    rgba
+}
+
 /// Encodes raw `BGRA8` pixels (from WPF `BitmapSource`) to PNG bytes.
 ///
 /// # Errors
@@ -212,24 +234,19 @@ pub fn encode_bgra32_to_png(
 ) -> Result<Vec<u8>, VnCoreError> {
     validate_dimensions(dims.width, dims.height, MAX_DROP_PIXELS)?;
     let row_bytes = (dims.width as usize) * 4;
+    let height = dims.height as usize;
     let needed = dims
         .stride
-        .checked_mul(dims.height as usize)
+        .checked_mul(height)
         .ok_or(VnCoreError::InvalidArg("stride * height overflow"))?;
     if dims.stride < row_bytes || bgra.len() < needed {
         return Err(VnCoreError::InvalidArg(
             "BGRA buffer smaller than stride * height",
         ));
     }
-    let mut rgba = Vec::with_capacity(row_bytes * (dims.height as usize));
-    for y in 0..dims.height as usize {
-        let row = &bgra[y * dims.stride..y * dims.stride + row_bytes];
-        for px in row.as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-        }
-    }
-    let mut out = Vec::new();
-    PngEncoder::new(&mut out)
+    let rgba = swizzle_bgra_to_rgba(bgra, row_bytes, dims.stride, height);
+    let mut out = Vec::with_capacity((row_bytes * height) / 4);
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Sub)
         .write_image(&rgba, dims.width, dims.height, ColorType::Rgba8.into())
         .map_err(|e| VnCoreError::Failure(format!("encode bgra png: {e}")))?;
     if out.len() > max_out_bytes {

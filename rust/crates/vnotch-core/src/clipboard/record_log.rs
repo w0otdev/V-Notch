@@ -297,11 +297,14 @@ impl RecordLog {
         if size == 0 || size > MAX_LOG_SIZE {
             return Err(VnCoreError::Failure("invalid record file size".to_owned()));
         }
-        let prefix_len = usize::try_from(size.min(64)).unwrap_or(0);
-        let mut prefix = [0u8; 64];
-        file.read_exact(&mut prefix[..prefix_len])
+        let read_len = usize::try_from(size.min(RECORD_HEADER_SIZE as u64)).unwrap_or(0);
+        if self.scratch.len() < RECORD_HEADER_SIZE {
+            self.scratch.resize(RECORD_HEADER_SIZE, 0);
+        }
+        file.read_exact(&mut self.scratch[..read_len])
             .map_err(|e| VnCoreError::Failure(format!("read record prefix: {e}")))?;
-        if is_legacy_bytes(&prefix[..prefix_len])? {
+        let prefix_len = read_len.min(64);
+        if is_legacy_bytes(&self.scratch[..prefix_len])? {
             drop(file);
             self.ensure_cipher(true)?;
             return self.replace_file(&full, plain);
@@ -324,12 +327,6 @@ impl RecordLog {
                 "corrupt VNCLOG1 header size".to_owned(),
             ));
         }
-        if self.scratch.len() < RECORD_HEADER_SIZE {
-            self.scratch.resize(RECORD_HEADER_SIZE, 0);
-        }
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_exact(&mut self.scratch[..RECORD_HEADER_SIZE]))
-            .map_err(|e| VnCoreError::Failure(format!("read VNCLOG1 pages: {e}")))?;
         let header = parse_header(&self.scratch[..RECORD_HEADER_SIZE], size)?;
         let commit = latest_commit(&header, size)?;
         self.verify_existing_commit(file, &header, &commit)?;

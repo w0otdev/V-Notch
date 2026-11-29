@@ -305,6 +305,84 @@ pub fn luhn_check(candidate: &str) -> bool {
     !repeated && sum.is_multiple_of(10)
 }
 
+const HINT_ASCII: u8 = 1 << 0;
+const HINT_NON_WS: u8 = 1 << 1;
+const HINT_DOT: u8 = 1 << 2;
+const HINT_COLON: u8 = 1 << 3;
+const HINT_AT: u8 = 1 << 4;
+const HINT_SCHEME_SEP: u8 = 1 << 5;
+const HINT_HEX_32: u8 = 1 << 6;
+
+#[derive(Default)]
+struct TextScanHints {
+    flags: u8,
+    total_digits: usize,
+    max_digit_run: usize,
+}
+
+impl TextScanHints {
+    #[inline]
+    const fn has(&self, mask: u8) -> bool {
+        (self.flags & mask) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, mask: u8, cond: bool) {
+        if cond {
+            self.flags |= mask;
+        }
+    }
+}
+
+fn prescan_text_hints(text: &str) -> TextScanHints {
+    let bytes = text.as_bytes();
+    let mut hints = TextScanHints {
+        flags: HINT_ASCII,
+        ..TextScanHints::default()
+    };
+    let (mut cur_digits, mut cur_hex) = (0usize, 0usize);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b >= 0x80 {
+            hints.flags = (hints.flags & !HINT_ASCII) | HINT_NON_WS;
+            (cur_digits, cur_hex) = (0, 0);
+            continue;
+        }
+        hints.set(HINT_NON_WS, !matches!(b, b' ' | b'\t'..=b'\r'));
+        hints.set(HINT_DOT, b == b'.');
+        hints.set(HINT_AT, b == b'@');
+        if b == b':' {
+            hints.flags |= HINT_COLON;
+            hints.set(HINT_SCHEME_SEP, bytes.get(idx + 1..idx + 3) == Some(b"//"));
+        }
+        update_digit_hex_runs(b, &mut hints, &mut cur_digits, &mut cur_hex);
+    }
+    hints
+}
+
+#[inline]
+fn update_digit_hex_runs(
+    b: u8,
+    hints: &mut TextScanHints,
+    cur_digits: &mut usize,
+    cur_hex: &mut usize,
+) {
+    if b.is_ascii_digit() {
+        hints.total_digits += 1;
+        *cur_digits += 1;
+        hints.max_digit_run = hints.max_digit_run.max(*cur_digits);
+        *cur_hex += 1;
+        hints.set(HINT_HEX_32, *cur_hex >= 32);
+    } else {
+        *cur_digits = 0;
+        if matches!(b, b'a'..=b'f' | b'A'..=b'F') {
+            *cur_hex += 1;
+            hints.set(HINT_HEX_32, *cur_hex >= 32);
+        } else {
+            *cur_hex = 0;
+        }
+    }
+}
+
 /// Analyzes UTF-8 text and source app/exe for sensitive data.
 #[must_use]
 pub fn analyze(text: &str, app: &str, exe: &str) -> SensitivityResult {
@@ -314,6 +392,23 @@ pub fn analyze(text: &str, app: &str, exe: &str) -> SensitivityResult {
             confidence: SensitivityConfidence::High,
         };
     }
+    let hints = prescan_text_hints(text);
+    if hints.has(HINT_ASCII) {
+        if !hints.has(HINT_NON_WS) {
+            return SensitivityResult::default();
+        }
+        if text.len() > MAX_INSPECT_UTF16_LEN {
+            return SensitivityResult {
+                reason: SensitivityReason::InspectionLimit,
+                confidence: SensitivityConfidence::High,
+            };
+        }
+        return inspect_normalized_with_hints(text, &hints);
+    }
+    analyze_non_ascii(text, &hints)
+}
+
+fn analyze_non_ascii(text: &str, hints: &TextScanHints) -> SensitivityResult {
     if text.trim().is_empty() {
         return SensitivityResult::default();
     }
@@ -325,9 +420,10 @@ pub fn analyze(text: &str, app: &str, exe: &str) -> SensitivityResult {
     }
     if text.chars().any(|c| c >= '\u{0300}') {
         let normalized: Zeroizing<String> = Zeroizing::new(text.nfc().collect());
-        inspect_normalized_text(&normalized)
+        let norm_hints = prescan_text_hints(&normalized);
+        inspect_normalized_with_hints(&normalized, &norm_hints)
     } else {
-        inspect_normalized_text(text)
+        inspect_normalized_with_hints(text, hints)
     }
 }
 
@@ -365,30 +461,198 @@ const fn is_u16_ws(u: u16) -> bool {
     matches!(u, 0x09..=0x0D | 0x20 | 0x85 | 0xA0)
 }
 
-fn inspect_normalized_text(normalized: &str) -> SensitivityResult {
-    if contains_jwt(normalized) || contains_credential_format(normalized) {
-        return SensitivityResult {
-            reason: SensitivityReason::CredentialFormat,
-            confidence: SensitivityConfidence::High,
-        };
-    }
-    if contains_credential_label(normalized) {
-        return SensitivityResult {
-            reason: SensitivityReason::CredentialLabel,
-            confidence: SensitivityConfidence::High,
-        };
+fn inspect_normalized_with_hints(normalized: &str, hints: &TextScanHints) -> SensitivityResult {
+    if let Some(res) = scan_credentials_single_pass(normalized, hints) {
+        return res;
     }
     if normalized.len() >= 32
-        && has_hex_run_at_least_32(normalized)
+        && hints.has(HINT_HEX_32)
         && let Some(hex_res) = inspect_hex_payload(normalized)
     {
         return hex_res;
     }
-    inspect_codes_cards_and_standalone(normalized)
+    inspect_codes_cards_and_standalone(normalized, hints.total_digits, hints.max_digit_run)
 }
 
-fn inspect_codes_cards_and_standalone(normalized: &str) -> SensitivityResult {
-    let (total_digits, max_digit_run) = count_ascii_digits(normalized);
+#[inline]
+fn maybe_token_starter(bytes: &[u8], i: usize, has_scheme_sep: bool) -> bool {
+    let b0 = bytes[i].to_ascii_lowercase();
+    let b1 = bytes.get(i + 1).copied().unwrap_or(0).to_ascii_lowercase();
+    match b0 {
+        b's' => matches!(b1, b'k' | b'g') || has_scheme_sep,
+        b'g' => matches!(b1, b'h' | b'i') || has_scheme_sep,
+        b'a' => matches!(b1, b'k' | b'i') || has_scheme_sep,
+        b'x' => b1 == b'o' || has_scheme_sep,
+        b'r' => b1 == b'k' || has_scheme_sep,
+        b'b' => b1 == b'e' || has_scheme_sep,
+        b'm' | b'n' => (bytes.len() - i >= 59 && b1.is_ascii_alphanumeric()) || has_scheme_sep,
+        _ => has_scheme_sep && b0.is_ascii_alphabetic(),
+    }
+}
+
+#[inline]
+fn maybe_english_label_starter(bytes: &[u8], i: usize) -> bool {
+    let b0 = bytes[i].to_ascii_lowercase();
+    let b1 = bytes.get(i + 1).copied().unwrap_or(0).to_ascii_lowercase();
+    matches!(
+        (b0, b1),
+        (b's', b'e' | b'k')
+            | (b'p', b'a' | b'r' | b'w' | b'i')
+            | (b'a', b'p' | b'u' | b'c')
+            | (b'c', b'l')
+            | (b'r' | b'v', b'e')
+            | (b'i', b'd')
+            | (b't', b'o')
+            | (b'o', b't')
+            | (b'2', b'f')
+    )
+}
+
+struct AsciiScanState {
+    idx: usize,
+    word_flags: u8,
+}
+
+impl AsciiScanState {
+    const CUR_WORD: u8 = 1;
+    const PREV_WORD: u8 = 2;
+
+    const fn is_word_start(&self) -> bool {
+        (self.word_flags & (Self::CUR_WORD | Self::PREV_WORD)) == Self::CUR_WORD
+    }
+
+    const fn prev_is_word(&self) -> bool {
+        (self.word_flags & Self::PREV_WORD) != 0
+    }
+}
+
+fn scan_credentials_single_pass(text: &str, hints: &TextScanHints) -> Option<SensitivityResult> {
+    if hints.has(HINT_AT) && hints.has(HINT_COLON) && matches_email_credential_whole(text) {
+        return Some(SensitivityResult {
+            reason: SensitivityReason::CredentialFormat,
+            confidence: SensitivityConfidence::High,
+        });
+    }
+    let bytes = text.as_bytes();
+    let (mut found_label, mut i, mut prev_is_word) = (false, 0usize, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        let (cur_is_word, step) = if b < 0x80 {
+            let cur_is_word = b.is_ascii_alphanumeric() || b == b'_';
+            let state = AsciiScanState {
+                idx: i,
+                word_flags: u8::from(cur_is_word) | (u8::from(prev_is_word) << 1),
+            };
+            if step_ascii_credential(text, &state, hints, &mut found_label) {
+                return Some(SensitivityResult {
+                    reason: SensitivityReason::CredentialFormat,
+                    confidence: SensitivityConfidence::High,
+                });
+            }
+            (cur_is_word, 1)
+        } else {
+            step_non_ascii_credential(text, i, prev_is_word, &mut found_label)
+        };
+        prev_is_word = cur_is_word;
+        i += step;
+    }
+    found_label.then_some(SensitivityResult {
+        reason: SensitivityReason::CredentialLabel,
+        confidence: SensitivityConfidence::High,
+    })
+}
+
+fn step_ascii_credential(
+    text: &str,
+    state: &AsciiScanState,
+    hints: &TextScanHints,
+    found_label: &mut bool,
+) -> bool {
+    if ascii_credential_format_at(text, state, hints) {
+        return true;
+    }
+    if !*found_label
+        && (state.word_flags & AsciiScanState::CUR_WORD) != 0
+        && ascii_credential_label_at(text, state)
+    {
+        *found_label = true;
+    }
+    false
+}
+
+fn step_non_ascii_credential(
+    text: &str,
+    i: usize,
+    prev_is_word: bool,
+    found_label: &mut bool,
+) -> (bool, usize) {
+    let Some(ch) = text[i..].chars().next() else {
+        return (false, text.len() - i);
+    };
+    let cur_is_word = is_regex_word_char(ch);
+    if !*found_label
+        && cur_is_word
+        && !prev_is_word
+        && ch.eq_ignore_ascii_case(&'m')
+        && match_vietnamese_label_at(text, i)
+    {
+        *found_label = true;
+    }
+    (cur_is_word, ch.len_utf8())
+}
+
+#[inline]
+fn ascii_credential_format_at(text: &str, state: &AsciiScanState, hints: &TextScanHints) -> bool {
+    let bytes = text.as_bytes();
+    let i = state.idx;
+    let b = bytes[i];
+    if b == b'-' && bytes.get(i..i + 5) == Some(b"-----") && matches_pem_private_key_at(&text[i..])
+    {
+        return true;
+    }
+    if matches!(b, b'W' | b'w')
+        && hints.has(HINT_COLON)
+        && bytes
+            .get(i + 1)
+            .is_some_and(|&c| c.eq_ignore_ascii_case(&b'i'))
+        && matches_wifi_password_at(&text[i..])
+    {
+        return true;
+    }
+    if !state.is_word_start() {
+        return false;
+    }
+    if hints.has(HINT_DOT)
+        && i + 10 <= bytes.len()
+        && b.eq_ignore_ascii_case(&b'e')
+        && bytes[i + 1..i + 3].eq_ignore_ascii_case(b"yj")
+        && try_jwt_at(text, i) == Some(usize::MAX)
+    {
+        return true;
+    }
+    maybe_token_starter(bytes, i, hints.has(HINT_SCHEME_SEP))
+        && matches_token_format_at(text, i, char::from(b))
+}
+
+#[inline]
+fn ascii_credential_label_at(text: &str, state: &AsciiScanState) -> bool {
+    let bytes = text.as_bytes();
+    let i = state.idx;
+    let c0 = bytes[i].to_ascii_lowercase();
+    if c0 == b'm' {
+        return !state.prev_is_word() && match_vietnamese_label_at(text, i);
+    }
+    maybe_english_label_starter(bytes, i)
+        && (!state.prev_is_word()
+            || (i > 0 && bytes[i - 1] == b'_' && has_english_label_prefix_boundary(text, i)))
+        && match_english_label_at(text, i, char::from(c0))
+}
+
+fn inspect_codes_cards_and_standalone(
+    normalized: &str,
+    total_digits: usize,
+    max_digit_run: usize,
+) -> SensitivityResult {
     if max_digit_run >= 4 && contains_contextual_code(normalized) {
         return SensitivityResult {
             reason: SensitivityReason::VerificationCode,
@@ -408,37 +672,29 @@ fn inspect_codes_cards_and_standalone(normalized: &str) -> SensitivityResult {
             confidence: SensitivityConfidence::Likely,
         };
     }
-    let u16_len = candidate.encode_utf16().count();
-    if (8..=256).contains(&u16_len) {
-        let kind = if is_guid_candidate(candidate)
-            || is_email_candidate(candidate)
-            || is_version_candidate(candidate)
-        {
-            StandaloneShape::GuidEmailVersion
-        } else if is_identifier_candidate(candidate) {
-            StandaloneShape::Identifier
-        } else {
-            StandaloneShape::Normal
-        };
-        return analyze_standalone(candidate, kind);
-    }
-    SensitivityResult::default()
+    inspect_standalone_candidate(candidate)
 }
 
-fn count_ascii_digits(text: &str) -> (usize, usize) {
-    let mut total = 0usize;
-    let mut cur = 0usize;
-    let mut max_run = 0usize;
-    for b in text.bytes() {
-        if b.is_ascii_digit() {
-            total += 1;
-            cur += 1;
-            max_run = max_run.max(cur);
-        } else {
-            cur = 0;
-        }
+fn inspect_standalone_candidate(candidate: &str) -> SensitivityResult {
+    let u16_len = if candidate.is_ascii() {
+        candidate.len()
+    } else {
+        candidate.encode_utf16().count()
+    };
+    if !(8..=256).contains(&u16_len) {
+        return SensitivityResult::default();
     }
-    (total, max_run)
+    let kind = if is_guid_candidate(candidate)
+        || is_email_candidate(candidate)
+        || is_version_candidate(candidate)
+    {
+        StandaloneShape::GuidEmailVersion
+    } else if is_identifier_candidate(candidate) {
+        StandaloneShape::Identifier
+    } else {
+        StandaloneShape::Normal
+    };
+    analyze_standalone(candidate, kind)
 }
 
 fn get_file_name_without_ext(path: &str) -> &str {
@@ -517,28 +773,6 @@ fn match_greedy_with_boundary(
     None
 }
 
-fn contains_jwt(text: &str) -> bool {
-    if text.len() < 10 {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i + 8 < bytes.len() {
-        if bytes[i..i + 3].eq_ignore_ascii_case(b"eyj")
-            && is_word_boundary(text, i)
-            && let Some(next_i) = try_jwt_at(text, i)
-        {
-            if next_i == usize::MAX {
-                return true;
-            }
-            i = next_i;
-            continue;
-        }
-        i += next_char_len(text, i);
-    }
-    false
-}
-
 fn try_jwt_at(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut p0_end = start + 3;
@@ -569,27 +803,6 @@ fn try_jwt_at(text: &str, start: usize) -> Option<usize> {
     } else {
         Some(p2_end)
     }
-}
-
-fn contains_credential_format(text: &str) -> bool {
-    if matches_email_credential_whole(text) {
-        return true;
-    }
-    for (i, ch) in text.char_indices() {
-        if ch == '-' && matches_pem_private_key_at(&text[i..]) {
-            return true;
-        }
-        if matches!(ch, 'W' | 'w') && matches_wifi_password_at(&text[i..]) {
-            return true;
-        }
-        if !is_word_boundary(text, i) {
-            continue;
-        }
-        if matches_token_format_at(text, i, ch) {
-            return true;
-        }
-    }
-    false
 }
 
 fn matches_token_format_at(text: &str, i: usize, ch: char) -> bool {
@@ -807,28 +1020,6 @@ fn scan_url_cred_chars(s: &str) -> usize {
         }
     }
     s.len()
-}
-
-fn contains_credential_label(text: &str) -> bool {
-    for (i, ch) in text.char_indices() {
-        let c0 = ch.to_ascii_lowercase();
-        if !matches!(
-            c0,
-            's' | 'p' | 'a' | 'c' | 'r' | 'i' | 'v' | 't' | 'o' | '2' | 'm'
-        ) {
-            continue;
-        }
-        if c0 != 'm'
-            && has_english_label_prefix_boundary(text, i)
-            && match_english_label_at(text, i, c0)
-        {
-            return true;
-        }
-        if c0 == 'm' && is_word_boundary(text, i) && match_vietnamese_label_at(text, i) {
-            return true;
-        }
-    }
-    false
 }
 
 fn has_english_label_prefix_boundary(text: &str, kw_pos: usize) -> bool {
@@ -1062,36 +1253,10 @@ fn is_secret_suffix(mut rem: &str) -> bool {
     SECRET_SUFFIXES.iter().any(|s| eq_icase(rem, s))
 }
 
-fn has_hex_run_at_least_32(text: &str) -> bool {
-    let mut run = 0usize;
-    for b in text.bytes() {
-        if b.is_ascii_hexdigit() {
-            run += 1;
-            if run >= 32 {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    false
-}
-
 fn inspect_hex_payload(normalized: &str) -> Option<SensitivityResult> {
     let decoded = try_decode_hex_payload(normalized)?;
-    if contains_jwt(&decoded) || contains_credential_format(&decoded) {
-        return Some(SensitivityResult {
-            reason: SensitivityReason::CredentialFormat,
-            confidence: SensitivityConfidence::High,
-        });
-    }
-    if contains_credential_label(&decoded) {
-        return Some(SensitivityResult {
-            reason: SensitivityReason::CredentialLabel,
-            confidence: SensitivityConfidence::High,
-        });
-    }
-    None
+    let hints = prescan_text_hints(&decoded);
+    scan_credentials_single_pass(&decoded, &hints)
 }
 
 fn try_decode_hex_payload(text: &str) -> Option<Zeroizing<String>> {
@@ -1572,10 +1737,6 @@ fn skip_ws_offset(text: &str, mut pos: usize) -> usize {
         }
     }
     pos
-}
-
-fn next_char_len(text: &str, pos: usize) -> usize {
-    text[pos..].chars().next().map_or(1, char::len_utf8)
 }
 
 const fn is_ascii_alnum(b: u8) -> bool {

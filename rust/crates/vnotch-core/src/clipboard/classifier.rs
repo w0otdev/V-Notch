@@ -817,13 +817,30 @@ pub(crate) fn is_regex_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+#[inline]
+const fn is_ascii_regex_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 pub(crate) fn is_word_boundary(s: &str, byte_pos: usize) -> bool {
-    let left = byte_pos > 0
-        && s[..byte_pos]
+    let bytes = s.as_bytes();
+    let left = if byte_pos == 0 {
+        false
+    } else if bytes[byte_pos - 1] < 0x80 {
+        is_ascii_regex_word(bytes[byte_pos - 1])
+    } else {
+        s[..byte_pos]
             .chars()
             .next_back()
-            .is_some_and(is_regex_word_char);
-    let right = byte_pos < s.len() && s[byte_pos..].chars().next().is_some_and(is_regex_word_char);
+            .is_some_and(is_regex_word_char)
+    };
+    let right = if byte_pos >= bytes.len() {
+        false
+    } else if bytes[byte_pos] < 0x80 {
+        is_ascii_regex_word(bytes[byte_pos])
+    } else {
+        s[byte_pos..].chars().next().is_some_and(is_regex_word_char)
+    };
     left != right
 }
 

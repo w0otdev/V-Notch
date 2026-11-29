@@ -1,9 +1,10 @@
 //! In-memory deduplicating index, bounded LRU `SearchTextCache`, batch search, and prune planner.
 
+use std::borrow::Borrow;
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::model::{ClipboardEntry, ClipboardKind, ClipboardLabel, EntryId};
 
@@ -171,11 +172,26 @@ pub fn contains_icase(haystack: &str, needle: &str) -> bool {
 fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.len() == 1 {
         let target = needle[0].to_ascii_lowercase();
-        return haystack.iter().any(|b| b.to_ascii_lowercase() == target);
+        let upper = needle[0].to_ascii_uppercase();
+        return memchr::memchr2(target, upper, haystack).is_some();
     }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+    let n0_lo = needle[0].to_ascii_lowercase();
+    let n0_hi = needle[0].to_ascii_uppercase();
+    let tail = &needle[1..];
+    let mut pos = 0usize;
+    while pos + needle.len() <= haystack.len() {
+        let Some(rel) =
+            memchr::memchr2(n0_lo, n0_hi, &haystack[pos..=haystack.len() - needle.len()])
+        else {
+            return false;
+        };
+        let start = pos + rel;
+        if haystack[start + 1..start + needle.len()].eq_ignore_ascii_case(tail) {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
 }
 
 /// Splits `query` on ASCII spaces, trims Unicode whitespace per token, up to 256 tokens.
@@ -449,16 +465,26 @@ pub const fn evaluate_sensitive_expiry(input: &SensitiveExpiryInput) -> Sensitiv
     SensitiveExpiryAction::Expired
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FingerprintKey {
-    personal: bool,
-    value: Zeroizing<String>,
+#[derive(Debug, Clone)]
+struct SecretFp(Zeroizing<String>);
+
+impl PartialEq for SecretFp {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
 }
 
-impl std::hash::Hash for FingerprintKey {
+impl Eq for SecretFp {}
+
+impl std::hash::Hash for SecretFp {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.personal.hash(state);
-        self.value.as_str().hash(state);
+        self.0.as_str().hash(state);
+    }
+}
+
+impl Borrow<str> for SecretFp {
+    fn borrow(&self) -> &str {
+        self.0.as_str()
     }
 }
 
@@ -466,7 +492,7 @@ impl std::hash::Hash for FingerprintKey {
 #[derive(Debug, Default)]
 pub struct ClipboardIndex {
     entries: HashMap<EntryId, ClipboardEntry>,
-    fingerprints: HashMap<FingerprintKey, Vec<EntryId>>,
+    fingerprints: [HashMap<SecretFp, Vec<EntryId>>; 2],
     ordered: BTreeSet<(Reverse<i64>, EntryId)>,
 }
 
@@ -497,12 +523,14 @@ impl ClipboardIndex {
         }
         let id = entry.id;
         let ticks = entry.copied_utc.0;
-        let fp_key = FingerprintKey {
-            personal: entry.is_personal,
-            value: Zeroizing::new(entry.fingerprint.clone()),
-        };
+        let bucket = usize::from(entry.is_personal);
         self.ordered.insert((Reverse(ticks), id));
-        self.fingerprints.entry(fp_key).or_default().push(id);
+        if let Some(vec) = self.fingerprints[bucket].get_mut(entry.fingerprint.as_str()) {
+            vec.push(id);
+        } else {
+            let fp_key = SecretFp(Zeroizing::new(entry.fingerprint.clone()));
+            self.fingerprints[bucket].insert(fp_key, vec![id]);
+        }
         self.entries.insert(id, entry);
     }
 
@@ -515,15 +543,15 @@ impl ClipboardIndex {
     }
 
     fn unlink_fingerprint(&mut self, personal: bool, fp: &str, id: EntryId) {
-        let key = FingerprintKey {
-            personal,
-            value: Zeroizing::new(fp.to_owned()),
-        };
-        if let Some(vec) = self.fingerprints.get_mut(&key) {
+        let bucket = &mut self.fingerprints[usize::from(personal)];
+        let remove_key = if let Some(vec) = bucket.get_mut(fp) {
             vec.retain(|&x| x != id);
-            if vec.is_empty() {
-                self.fingerprints.remove(&key);
-            }
+            vec.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            bucket.remove(fp);
         }
     }
 
@@ -536,11 +564,7 @@ impl ClipboardIndex {
     /// Finds the newest duplicate entry matching `(fingerprint, personal)`.
     #[must_use]
     pub fn find_duplicate(&self, fingerprint: &str, personal: bool) -> Option<&ClipboardEntry> {
-        let key = FingerprintKey {
-            personal,
-            value: Zeroizing::new(fingerprint.to_owned()),
-        };
-        let ids = self.fingerprints.get(&key)?;
+        let ids = self.fingerprints[usize::from(personal)].get(fingerprint)?;
         ids.iter()
             .filter_map(|id| self.entries.get(id))
             .max_by_key(|e| e.copied_utc.0)
@@ -627,14 +651,26 @@ fn inc_count_icase(map: &mut HashMap<String, i32>, key: &str) {
     }
 }
 
-/// Bounded LRU cache for non-sensitive entry full text (`ClipboardSearchTextCache.cs` parity).
+#[derive(Debug)]
+struct CacheNode {
+    id: EntryId,
+    text: Zeroizing<String>,
+    char_len: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded `O(1)` LRU cache for non-sensitive entry full text (`ClipboardSearchTextCache.cs` parity).
 #[derive(Debug)]
 pub struct SearchTextCache {
     max_characters: usize,
     max_entries: usize,
     characters: usize,
-    items: HashMap<EntryId, Zeroizing<String>>,
-    recent: VecDeque<EntryId>,
+    map: HashMap<EntryId, usize>,
+    nodes: Vec<CacheNode>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
 }
 
 impl Default for SearchTextCache {
@@ -651,67 +687,134 @@ impl SearchTextCache {
             max_characters,
             max_entries,
             characters: 0,
-            items: HashMap::new(),
-            recent: VecDeque::new(),
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
         }
     }
 
     /// Looks up cached full text without mutating LRU order.
     #[must_use]
     pub fn peek(&self, id: EntryId) -> Option<&str> {
-        self.items.get(&id).map(|s| s.as_str())
+        let &idx = self.map.get(&id)?;
+        Some(self.nodes[idx].text.as_str())
     }
 
-    /// Looks up cached full text and promotes `id` to MRU.
+    /// Looks up cached full text and promotes `id` to MRU in `O(1)`.
     pub fn try_get(&mut self, id: EntryId) -> Option<&str> {
-        if !self.items.contains_key(&id) {
-            return None;
-        }
-        self.recent.retain(|&x| x != id);
-        self.recent.push_back(id);
-        self.items.get(&id).map(|s| s.as_str())
+        let &idx = self.map.get(&id)?;
+        self.move_to_tail(idx);
+        Some(self.nodes[idx].text.as_str())
     }
 
     /// Inserts or replaces cached text for `id`, evicting LRU entries to obey budgets.
     pub fn set(&mut self, id: EntryId, text: &str) {
         self.remove(id);
-        let char_len = text.encode_utf16().count();
+        let char_len = if text.is_ascii() {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        };
         if char_len > self.max_characters || self.max_entries == 0 {
             return;
         }
         while (self.characters > self.max_characters - char_len
-            || self.items.len() >= self.max_entries)
-            && let Some(oldest) = self.recent.front().copied()
+            || self.map.len() >= self.max_entries)
+            && let Some(oldest_idx) = self.head
         {
-            self.remove(oldest);
+            let oldest_id = self.nodes[oldest_idx].id;
+            self.remove(oldest_id);
         }
-        self.recent.push_back(id);
-        self.items.insert(id, Zeroizing::new(text.to_owned()));
+        self.push_tail_node(id, text, char_len);
+    }
+
+    fn push_tail_node(&mut self, id: EntryId, text: &str, char_len: usize) {
+        let node = CacheNode {
+            id,
+            text: Zeroizing::new(text.to_owned()),
+            char_len,
+            prev: self.tail,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = node;
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(node);
+            slot
+        };
+        if let Some(t) = self.tail {
+            self.nodes[t].next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        self.map.insert(id, idx);
         self.characters += char_len;
     }
 
-    /// Removes `id` and zeroes its cached string.
+    /// Removes `id` and zeroes its cached string in `O(1)`.
     pub fn remove(&mut self, id: EntryId) {
-        if let Some(old) = self.items.remove(&id) {
-            self.recent.retain(|&x| x != id);
-            self.characters = self.characters.saturating_sub(old.encode_utf16().count());
-        }
+        let Some(idx) = self.map.remove(&id) else {
+            return;
+        };
+        self.unlink(idx);
+        self.characters = self.characters.saturating_sub(self.nodes[idx].char_len);
+        self.nodes[idx].text.zeroize();
+        self.nodes[idx].char_len = 0;
+        self.free.push(idx);
     }
 
     /// Clears all cached strings and zeroes memory.
     pub fn clear(&mut self) {
-        self.items.clear();
-        self.recent.clear();
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
         self.characters = 0;
     }
 
     /// Trims cache down to `character_budget` and `entry_budget`.
     pub fn trim(&mut self, character_budget: usize, entry_budget: usize) {
-        while (self.characters > character_budget || self.items.len() > entry_budget)
-            && let Some(oldest) = self.recent.front().copied()
+        while (self.characters > character_budget || self.map.len() > entry_budget)
+            && let Some(oldest_idx) = self.head
         {
-            self.remove(oldest);
+            let oldest_id = self.nodes[oldest_idx].id;
+            self.remove(oldest_id);
         }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev.take();
+        let next = self.nodes[idx].next.take();
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        let old_tail = self.tail;
+        self.nodes[idx].prev = old_tail;
+        self.nodes[idx].next = None;
+        if let Some(t) = old_tail {
+            self.nodes[t].next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
     }
 }
 
