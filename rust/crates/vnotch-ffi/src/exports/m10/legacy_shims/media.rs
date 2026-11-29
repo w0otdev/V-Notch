@@ -19,7 +19,10 @@ use vnotch_core::media::artwork::{
 };
 use vnotch_core::media::heuristics::{resolve_source_cache_capacity, source_cache_should_evict};
 use vnotch_core::media::platform::{MediaPlatform, extract_title_from_window};
-use vnotch_core::media::policy::{YouTubeAdEvalInputs, eval_likely_youtube_ad};
+use vnotch_core::media::policy::{
+    CarryYouTubeSourceInput, YouTubeAdEvalInputs, YouTubeJunkEvalInput, eval_likely_youtube_ad,
+    eval_youtube_junk_metadata, should_carry_youtube_source,
+};
 use vnotch_core::media::progress::{
     PredictPositionParams, ProgressState, RewindDecisionInput, TICKS_PER_SECOND,
     TimelinePositionSolver, TimelineSolveTicksInput, clamp_position, did_duration_change,
@@ -29,7 +32,6 @@ use vnotch_core::media::session::{
     SessionScoreInputs, SessionSwitchInputs, VolumeSessionScoreInput, compute_volume_session_score,
     score_session, should_hold_current_session, volume_session_matches_source,
 };
-use vnotch_core::media::spotify::build_canvas_request;
 use vnotch_core::media::youtube::{
     YoutubeParseKind, determine_is_auto_generated, extract_youtube_video_id_with_mode,
     parse_youtube_payload_with_expected,
@@ -101,9 +103,12 @@ pub extern "system" fn vn_youtube_parse_utf8(
         ensure_out_ptr(out_characters)?;
         ensure_out_ptr(out_has_collection)?;
         let len_u32 = u32::try_from(length).map_err(|_| VnStatus::InvalidArg)?;
+        if len_u32 as usize > 2 * 1024 * 1024 {
+            return Err(VnStatus::InvalidArg);
+        }
+        let parsed_kind = YoutubeParseKind::from_raw(kind).ok_or(VnStatus::InvalidArg)?;
         let raw = read_utf8(bytes, len_u32)?;
         let exp = read_u16_slice(expected, expected_length)?;
-        let parsed_kind = YoutubeParseKind::from_raw(kind).ok_or(VnStatus::InvalidArg)?;
         let parsed =
             parse_youtube_payload_with_expected(parsed_kind, raw, &exp).map_err(to_status)?;
         let blob = build_youtube_blob(&parsed);
@@ -1072,6 +1077,96 @@ pub extern "system" fn vn_browser_media_eval_likely_youtube_ad(
     })
 }
 
+/// Legacy ABI 2.1 `vn_browser_media_eval_youtube_junk_metadata`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_browser_media_eval_youtube_junk_metadata(
+    is_browser_session: u8,
+    has_stable_track: u8,
+    last_source_ptr: *const u16,
+    last_source_len: i32,
+    has_youtube_window: u8,
+    transition_started_utc_ticks: i64,
+    now_utc_ticks: i64,
+    out_decision: *mut core::ffi::c_void,
+) -> i32 {
+    ffi_guard(|| {
+        if out_decision.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let last_source = read_u16_slice(last_source_ptr, last_source_len)?;
+        let dec = eval_youtube_junk_metadata(&YouTubeJunkEvalInput {
+            is_browser_session: is_browser_session != 0,
+            has_stable_track: has_stable_track != 0,
+            last_source: &last_source,
+            has_youtube_window: has_youtube_window != 0,
+            transition_started_utc_ticks,
+            now_utc_ticks,
+        });
+        let packed = VnBrowserAdTransitionDecisionLegacy {
+            should_hold: u8::from(dec.should_hold),
+            transition_started_utc_ticks: dec.transition_started_utc_ticks,
+            was_transition_active: u8::from(dec.was_transition_active),
+        };
+        // SAFETY: `out_decision` is non-null caller buffer for `VnBrowserAdTransitionDecisionLegacy`.
+        unsafe {
+            out_decision
+                .cast::<VnBrowserAdTransitionDecisionLegacy>()
+                .write_unaligned(packed);
+        }
+        Ok(())
+    })
+}
+
+/// Legacy ABI 2.1 `vn_browser_media_should_carry_youtube_source`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_browser_media_should_carry_youtube_source(
+    is_browser_session: u8,
+    hint_ptr: *const u16,
+    hint_len: i32,
+    last_source_ptr: *const u16,
+    last_source_len: i32,
+    stable_source_ptr: *const u16,
+    stable_source_len: i32,
+    is_completing_ad_transition: u8,
+    out_carry: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_carry)?;
+        let hint = read_u16_slice(hint_ptr, hint_len)?;
+        let last_source = read_u16_slice(last_source_ptr, last_source_len)?;
+        let stable_source = read_u16_slice(stable_source_ptr, stable_source_len)?;
+        let carry = should_carry_youtube_source(&CarryYouTubeSourceInput {
+            is_browser_session: is_browser_session != 0,
+            hint: &hint,
+            last_source: &last_source,
+            stable_source: &stable_source,
+            is_completing_ad_transition: is_completing_ad_transition != 0,
+        });
+        write_out(out_carry, u8::from(carry))
+    })
+}
+
+fn push_proto_varint(out: &mut Vec<u8>, mut value: usize) {
+    while value >= 0x80 {
+        out.push(u8::try_from((value & 0x7F) | 0x80).unwrap_or(0x80));
+        value >>= 7;
+    }
+    out.push(u8::try_from(value).unwrap_or(0));
+}
+
+fn build_legacy_canvas_request(id_bytes: &[u8]) -> Vec<u8> {
+    let mut entity = Vec::with_capacity(16 + id_bytes.len());
+    entity.push(0x0A);
+    push_proto_varint(&mut entity, 14 + id_bytes.len());
+    entity.extend_from_slice(b"spotify:track:");
+    entity.extend_from_slice(id_bytes);
+    let mut request = Vec::with_capacity(2 + entity.len());
+    request.push(0x0A);
+    push_proto_varint(&mut request, entity.len());
+    request.extend_from_slice(&entity);
+    request
+}
+
 /// Legacy ABI 2.1 `vn_spotify_canvas_build_request`.
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_spotify_canvas_build_request(
@@ -1083,23 +1178,25 @@ pub extern "system" fn vn_spotify_canvas_build_request(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_len)?;
-        let len_u32 = u32::try_from(track_id_len).map_err(|_| VnStatus::InvalidArg)?;
-        let id = read_utf8(track_id_utf8, len_u32)?;
-        let bytes = build_canvas_request(id).map_err(to_status)?;
-        let req_len = i32::try_from(bytes.len()).map_err(|_| VnStatus::LimitExceeded)?;
-        write_out(out_len, req_len)?;
-        if out_cap < 0 {
+        let len_usize = usize::try_from(track_id_len).map_err(|_| VnStatus::InvalidArg)?;
+        if len_usize > 0 && track_id_utf8.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        if out_cap < req_len {
+        let id_bytes = if len_usize == 0 {
+            &[][..]
+        } else {
+            // SAFETY: Non-null caller slice of `len_usize` bytes.
+            unsafe { std::slice::from_raw_parts(track_id_utf8, len_usize) }
+        };
+        let request = build_legacy_canvas_request(id_bytes);
+        let req_len = i32::try_from(request.len()).map_err(|_| VnStatus::LimitExceeded)?;
+        write_out(out_len, req_len)?;
+        if out_buf.is_null() || out_cap < req_len {
             return Err(VnStatus::BufferTooSmall);
         }
-        if out_buf.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `out_buf` is non-null with capacity `>= bytes.len()`.
+        // SAFETY: `out_buf` is non-null with capacity `>= request.len()`.
         unsafe {
-            copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+            copy_nonoverlapping(request.as_ptr(), out_buf, request.len());
         }
         Ok(())
     })

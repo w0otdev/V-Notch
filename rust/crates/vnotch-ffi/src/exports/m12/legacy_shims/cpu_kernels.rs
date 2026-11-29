@@ -668,7 +668,7 @@ pub extern "system" fn vn_glass_upload_delta_copy_changed_rows(
         }
         if row_u == 0 || h_u == 0 {
             // SAFETY: `out_top` and `out_bottom` are non-null and writable.
-            unsafe { (*out_top, *out_bottom) = (-1, -1) };
+            unsafe { (*out_top, *out_bottom) = (0, 0) };
             return Ok(());
         }
         // SAFETY: validated strides, `height >= 1`, and non-null `out_top`/`out_bottom`.

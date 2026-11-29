@@ -8,6 +8,7 @@ pub(crate) mod spotify_canvas;
 #[cfg(all(windows, not(miri)))]
 pub(crate) mod uia_com;
 pub mod uia_winevent;
+pub(crate) mod window_scan;
 
 pub use http_pipelines::{
     LyricsFetchRequestJson, LyricsSessionHost, MediaEngineConfig, MediaEngineHost, MediaEvent,

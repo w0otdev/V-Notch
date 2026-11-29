@@ -3,11 +3,12 @@
 use std::ptr;
 
 use vnotch_core::settings::{
-    LiquidGlassConfig, NormalizedRow, SearchRowSpan, append_csv_token_if_missing,
-    check_requires_restart, clamp_animation_fps, compute_dynamic_island_width_v3, evaluate_batch,
-    get_normalized_score, has_accepted_spotify_canvas_consent, is_generated_backup_name,
-    is_language_valid, is_match, normalize as normalize_search, normalize_liquid_glass,
-    normalize_row, score_row, should_revoke_canvas_consent,
+    LiquidGlassConfig, NetworkPrivacyFlags, NormalizedRow, SearchRowSpan,
+    append_csv_token_if_missing, check_requires_restart, clamp_animation_fps,
+    compute_dynamic_island_width_v3, evaluate_batch, get_normalized_score,
+    has_accepted_spotify_canvas_consent, is_generated_backup_name, is_language_valid, is_match,
+    network_privacy_allows, normalize as normalize_search, normalize_liquid_glass, normalize_row,
+    score_row, should_revoke_canvas_consent,
 };
 
 use super::{decode_utf16_lossy, write_utf16_out};
@@ -1135,4 +1136,47 @@ fn push_u16_subslice(
     let byte_start = arena_u8.len();
     arena_u8.push_str(&String::from_utf16_lossy(&arena_u16[start..end]));
     (byte_start, arena_u8.len() - byte_start)
+}
+
+/// Evaluates whether a network feature is permitted (`vn_netprivacy_allows`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Frozen legacy ABI 2.1 signature matching NetworkPrivacy.cs P/Invoke"
+)]
+pub extern "system" fn vn_netprivacy_allows(
+    enable_local_only_mode: u8,
+    feature: i32,
+    enable_online_artwork_lookup: u8,
+    enable_online_lyrics: u8,
+    allow_online_subtitles: u8,
+    allow_online_canvas: u8,
+    enable_spotify_canvas: u8,
+    canvas_consent_accepted: u8,
+    allow_online_weather: u8,
+    allow_online_ai: u8,
+    enable_currency_conversion: u8,
+    out_allowed: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_allowed.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let flags = NetworkPrivacyFlags {
+            enable_local_only_mode: enable_local_only_mode != 0,
+            enable_online_artwork_lookup: enable_online_artwork_lookup != 0,
+            enable_online_lyrics: enable_online_lyrics != 0,
+            allow_online_subtitles: allow_online_subtitles != 0,
+            allow_online_canvas: allow_online_canvas != 0,
+            enable_spotify_canvas: enable_spotify_canvas != 0,
+            canvas_consent_accepted: canvas_consent_accepted != 0,
+            allow_online_weather: allow_online_weather != 0,
+            allow_online_ai: allow_online_ai != 0,
+            enable_currency_conversion: enable_currency_conversion != 0,
+        };
+        // SAFETY: `out_allowed` is non-null caller byte pointer.
+        unsafe { out_allowed.write_unaligned(u8::from(network_privacy_allows(feature, flags))) };
+        Ok(())
+    })
 }

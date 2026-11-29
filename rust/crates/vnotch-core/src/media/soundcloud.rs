@@ -66,10 +66,10 @@ pub fn is_valid_track_candidate(user: &str, slug: &str) -> bool {
     !blocked_root && !blocked_second
 }
 
-/// Extracts raw `href` attribute values from `<a>` tags in HTML.
+/// Extracts UTF-8 byte `(offset, len)` spans for `href` attributes in `<a>` tags.
 #[must_use]
-pub fn extract_anchor_hrefs(html: &str) -> Vec<String> {
-    let mut hrefs = Vec::new();
+pub fn extract_anchor_href_spans(html: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
     let lower = html.to_ascii_lowercase();
     let mut pos = 0usize;
     while let Some(rel) = lower[pos..].find("<a") {
@@ -79,28 +79,41 @@ pub fn extract_anchor_hrefs(html: &str) -> Vec<String> {
         };
         let tag = &html[tag_start..tag_start + tag_end_rel];
         let tag_lower = &lower[tag_start..tag_start + tag_end_rel];
-        if let Some(href) = extract_href_attr(tag, tag_lower) {
-            hrefs.push(href);
+        if let Some((rel_off, len)) = extract_href_attr_span(tag, tag_lower) {
+            spans.push((tag_start + rel_off, len));
         }
         pos = tag_start + tag_end_rel + 1;
     }
-    hrefs
+    spans
 }
 
-fn extract_href_attr(tag: &str, tag_lower: &str) -> Option<String> {
+/// Extracts raw `href` attribute values from `<a>` tags in HTML.
+#[must_use]
+pub fn extract_anchor_hrefs(html: &str) -> Vec<String> {
+    extract_anchor_href_spans(html)
+        .into_iter()
+        .map(|(off, len)| html[off..off + len].to_string())
+        .collect()
+}
+
+fn extract_href_attr_span(tag: &str, tag_lower: &str) -> Option<(usize, usize)> {
     let idx = tag_lower.find("href=")?;
-    let rest = &tag[idx + 5..];
+    let val_base = idx + 5;
+    let rest = &tag[val_base..];
     let first = rest.as_bytes().first().copied()?;
-    if first == b'"' || first == b'\'' {
-        let q = first as char;
+    let (inner_start, raw) = if first == b'"' || first == b'\'' {
         let inner = &rest[1..];
-        let end = inner.find(q)?;
-        return Some(inner[..end].trim().to_string());
-    }
-    let end = rest
-        .find(|c: char| c.is_ascii_whitespace() || c == '>')
-        .unwrap_or(rest.len());
-    Some(rest[..end].trim().to_string())
+        let end = inner.find(first as char)?;
+        (val_base + 1, &inner[..end])
+    } else {
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        (val_base, &rest[..end])
+    };
+    let trimmed = raw.trim();
+    let lead = raw.len() - raw.trim_start().len();
+    Some((inner_start + lead, trimmed.len()))
 }
 
 /// Normalizes a relative or absolute `SoundCloud` href into a canonical track URL if valid.

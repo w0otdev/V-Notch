@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use vnotch_core::clipboard::blob::decrypt_vnc1_stream_with_key;
+use vnotch_core::clipboard::blob::decrypt_vault_image_bytes;
 use vnotch_core::clipboard::index::ClipboardIndex;
 use vnotch_core::clipboard::model::{ClipboardEntry, EntryId};
 use vnotch_core::clipboard::preview::{
@@ -714,10 +714,9 @@ pub extern "system" fn vn_clipboard_vault_load_image(
         let mut file = ManuallyDrop::new(unsafe { File::from_raw_handle(file_handle as HANDLE) });
         let stream_len = file.metadata().map_err(|_| VnStatus::Fail)?.len();
         file.seek(SeekFrom::Start(0)).map_err(|_| VnStatus::Fail)?;
-        let mut buf = Zeroizing::new(Vec::new());
-        let plain_len = decrypt_vnc1_stream_with_key(&key_bytes, &mut *file, stream_len, &mut *buf)
+        let buf = decrypt_vault_image_bytes(&key_bytes, &mut *file, stream_len)
             .map_err(|e| VnStatus::from(&e))?;
-        let out_len = i32::try_from(plain_len).map_err(|_| VnStatus::LimitExceeded)?;
+        let out_len = i32::try_from(buf.len()).map_err(|_| VnStatus::LimitExceeded)?;
         let handle = VAULT_IMG_HANDLES
             .insert(buf)
             .map_err(|e| VnStatus::from(&e))?;
@@ -765,55 +764,112 @@ pub extern "system" fn vn_clipboard_vault_close_image(handle: i64) -> i32 {
     })
 }
 
-/// Copies up to `maximum` bytes using stdcall callbacks (`vn_clipboard_stream_copy`).
+type StreamReadFn = unsafe extern "system" fn(isize, *mut u8, i32) -> i32;
+type StreamWriteFn = unsafe extern "system" fn(isize, *const u8, i32) -> i32;
+
+const STREAM_QUOTA_EXCEEDED: i32 = 1;
+
+fn stream_read_chunk(
+    source: isize,
+    read_fn: Option<StreamReadFn>,
+    context: isize,
+    buf: &mut [u8],
+    error: *mut i32,
+) -> Result<usize, i32> {
+    if source != 0 {
+        // SAFETY: Caller owns valid open Win32 file handle `source` for this call; `ManuallyDrop` avoids closing it.
+        let mut src = ManuallyDrop::new(unsafe { File::from_raw_handle(source as HANDLE) });
+        return src.read(buf).map_err(|e| {
+            let _ = write_val(error, e.raw_os_error().unwrap_or(-1));
+            VnStatus::Fail as i32
+        });
+    }
+    let Some(read) = read_fn else {
+        return Err(VnStatus::InvalidArg as i32);
+    };
+    let cap_i32 = i32::try_from(buf.len()).unwrap_or(65_536);
+    // SAFETY: Caller guarantees valid stdcall `read` callback and `context` pointer/handle.
+    let count = unsafe { read(context, buf.as_mut_ptr(), cap_i32) };
+    let Ok(n) = usize::try_from(count) else {
+        return Err(VnStatus::Fail as i32);
+    };
+    if n > buf.len() {
+        return Err(VnStatus::Fail as i32);
+    }
+    Ok(n)
+}
+
+fn stream_write_chunk(
+    destination: isize,
+    write_fn: Option<StreamWriteFn>,
+    context: isize,
+    data: &[u8],
+    error: *mut i32,
+) -> Result<(), i32> {
+    if destination != 0 {
+        // SAFETY: Caller owns valid open Win32 file handle `destination` for this call; `ManuallyDrop` avoids closing it.
+        let mut dst = ManuallyDrop::new(unsafe { File::from_raw_handle(destination as HANDLE) });
+        return dst.write_all(data).map_err(|e| {
+            let _ = write_val(error, e.raw_os_error().unwrap_or(-1));
+            VnStatus::Fail as i32
+        });
+    }
+    let Some(write) = write_fn else {
+        return Err(VnStatus::InvalidArg as i32);
+    };
+    let len_i32 = i32::try_from(data.len()).unwrap_or(i32::MAX);
+    // SAFETY: Caller guarantees valid stdcall `write` callback and `context` pointer/handle.
+    let rc = unsafe { write(context, data.as_ptr(), len_i32) };
+    if rc != 0 {
+        return Err(VnStatus::Fail as i32);
+    }
+    Ok(())
+}
+
+/// Copies up to `maximum` bytes using Win32 handles or stdcall callbacks (`vn_clipboard_stream_copy`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_clipboard_stream_copy(
     source: isize,
     destination: isize,
-    read_fn: Option<unsafe extern "system" fn(isize, *mut u8, i32) -> i32>,
-    write_fn: Option<unsafe extern "system" fn(isize, *const u8, i32) -> i32>,
+    read_fn: Option<StreamReadFn>,
+    write_fn: Option<StreamWriteFn>,
     context: isize,
     maximum: i64,
     written: *mut i64,
     error: *mut i32,
 ) -> i32 {
-    let _ = context;
-    ffi_guard(|| {
-        write_val(written, 0)?;
-        write_val(error, 0)?;
-        let (Some(read), Some(write)) = (read_fn, write_fn) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        if maximum < 0 {
-            return Err(VnStatus::InvalidArg);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if write_val(written, 0).is_err()
+            || write_val(error, 0).is_err()
+            || maximum < 0
+            || (source == 0 && read_fn.is_none())
+            || (destination == 0 && write_fn.is_none())
+        {
+            return VnStatus::InvalidArg as i32;
         }
         let mut buf = Zeroizing::new(vec![0u8; 65_536]);
         let mut total = 0i64;
-        while total < maximum {
-            let cap = i64::try_from(buf.len()).unwrap_or(65_536);
-            let want = i32::try_from((maximum - total).min(cap)).unwrap_or(65_536);
-            // SAFETY: Caller provided valid stdcall `read` callback and `source` handle.
-            let n = unsafe { read(source, buf.as_mut_ptr(), want) };
-            if n < 0 {
-                write_val(error, n)?;
-                return Err(VnStatus::Fail);
+        loop {
+            let n = match stream_read_chunk(source, read_fn, context, &mut buf, error) {
+                Ok(0) => return VnStatus::Ok as i32,
+                Ok(n) => n,
+                Err(code) => return code,
+            };
+            let n_i64 = i64::try_from(n).unwrap_or(i64::MAX);
+            if n_i64 > maximum - total {
+                return STREAM_QUOTA_EXCEEDED;
             }
-            if n == 0 {
-                break;
+            if let Err(code) = stream_write_chunk(destination, write_fn, context, &buf[..n], error)
+            {
+                return code;
             }
-            if total.saturating_add(i64::from(n)) > maximum {
-                return Err(VnStatus::LimitExceeded);
+            total += n_i64;
+            if write_val(written, total).is_err() {
+                return VnStatus::InvalidArg as i32;
             }
-            // SAFETY: Caller provided valid stdcall `write` callback and `destination` handle.
-            let w_rc = unsafe { write(destination, buf.as_ptr(), n) };
-            if w_rc < 0 {
-                write_val(error, w_rc)?;
-                return Err(VnStatus::Fail);
-            }
-            total += i64::from(n);
         }
-        write_val(written, total)
-    })
+    }))
+    .unwrap_or(VnStatus::Panic as i32)
 }
 
 /// Decodes and scales a clipboard preview image into BGRA32 pixels (`vn_clipboard_image_preview_sized`).

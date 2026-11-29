@@ -80,8 +80,8 @@ pub extern "system" fn vn_qwen_translation_try_read_output(
         let Some(output) = qwen_try_read_output(&json) else {
             return Ok(());
         };
-        write_str_as_u16_out(out_buf, out_cap, out_len, &output)?;
-        write_out_bool(out_ok, true)
+        write_out_bool(out_ok, true)?;
+        write_str_as_u16_out(out_buf, out_cap, out_len, &output)
     })
 }
 

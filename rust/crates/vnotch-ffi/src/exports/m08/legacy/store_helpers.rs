@@ -720,13 +720,16 @@ pub extern "system" fn vn_clipboard_passcode_try_copy_digits(
 ) -> i32 {
     ffi_guard(|| {
         write_val(out_ok, 0)?;
-        if dest_len < 6 || out_digits.is_null() {
-            return Err(VnStatus::InvalidArg);
+        if !out_digits.is_null() && dest_len > 0 {
+            // SAFETY: `out_digits` is non-null with `dest_len` writable bytes.
+            unsafe { ptr::write_bytes(out_digits, 0, dest_len.cast_unsigned() as usize) };
+        }
+        if pin_len != 6 || dest_len != 6 || unicode_ptr.is_null() || out_digits.is_null() {
+            return Ok(());
         }
         let u16s = borrow_u16_slice(unicode_ptr, pin_len)?;
-        // SAFETY: `out_digits` is valid for `dest_len >= 6` bytes.
-        let dst =
-            unsafe { slice::from_raw_parts_mut(out_digits, dest_len.cast_unsigned() as usize) };
+        // SAFETY: `out_digits` is valid for `dest_len == 6` bytes.
+        let dst = unsafe { slice::from_raw_parts_mut(out_digits, 6) };
         let ok = try_copy_passcode_digits_u16(u16s, dst);
         write_val(out_ok, u8::from(ok))
     })
@@ -749,7 +752,7 @@ pub extern "system" fn vn_clipboard_blob_build_nonce_aad(
         let sid_bytes = borrow_u8_slice(stream_id_ptr, stream_id_len)?;
         let sid: [u8; 12] = sid_bytes.try_into().map_err(|_| VnStatus::InvalidArg)?;
         if nonce_cap < 12 || aad_cap < 33 {
-            return Err(VnStatus::BufferTooSmall);
+            return Err(VnStatus::InvalidArg);
         }
         if out_nonce.is_null() || out_aad.is_null() {
             return Err(VnStatus::InvalidArg);

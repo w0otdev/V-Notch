@@ -9,7 +9,7 @@
 use vnotch_core::foundation::catalog_match::normalize_for_loose_match;
 use vnotch_core::lyrics::decode_html_entities;
 use vnotch_core::media::soundcloud::{
-    SoundcloudCandidate, extract_anchor_hrefs, extract_track_url, is_oembed_match,
+    SoundcloudCandidate, extract_anchor_href_spans, extract_track_url, is_oembed_match,
     is_valid_track_candidate, normalize_artwork_url, sanitize_search_text,
     score_user_slug_against_target,
 };
@@ -199,6 +199,28 @@ struct VnCoreTextSliceLegacy {
     length: i32,
 }
 
+fn build_utf16_href_spans(html: &str) -> Vec<(usize, usize)> {
+    let href_spans = extract_anchor_href_spans(html);
+    let mut spans = Vec::with_capacity(href_spans.len());
+    let mut prev_byte = 0usize;
+    let mut prev_u16 = 0usize;
+    for (byte_off, byte_len) in href_spans {
+        if byte_off >= prev_byte
+            && let Some(delta) = html.get(prev_byte..byte_off)
+        {
+            prev_u16 += delta.encode_utf16().count();
+        } else {
+            prev_u16 = html.get(..byte_off).map_or(0, |p| p.encode_utf16().count());
+        }
+        prev_byte = byte_off;
+        let len16 = html
+            .get(byte_off..byte_off + byte_len)
+            .map_or(0, |s| s.encode_utf16().count());
+        spans.push((prev_u16, len16));
+    }
+    spans
+}
+
 /// Legacy ABI 2.1 `vn_soundcloud_extract_anchor_hrefs`.
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_soundcloud_extract_anchor_hrefs(
@@ -214,15 +236,7 @@ pub extern "system" fn vn_soundcloud_extract_anchor_hrefs(
             return Err(VnStatus::InvalidArg);
         }
         let html = read_u16_slice(html_ptr, html_len)?;
-        let hrefs = extract_anchor_hrefs(&html);
-        let base_ptr = html.as_ptr() as usize;
-        let mut spans = Vec::with_capacity(hrefs.len());
-        for href in hrefs {
-            let byte_off = (href.as_ptr() as usize).saturating_sub(base_ptr);
-            let off16 = html.get(..byte_off).map_or(0, |p| p.encode_utf16().count());
-            let len16 = href.encode_utf16().count();
-            spans.push((off16, len16));
-        }
+        let spans = build_utf16_href_spans(&html);
         let total = i32::try_from(spans.len()).map_err(|_| VnStatus::LimitExceeded)?;
         write_out(out_total_count, total)?;
         if total > slice_cap {
@@ -651,31 +665,77 @@ pub extern "system" fn vn_spotify_script_find_hash(
     })
 }
 
+fn is_quote_u8(b: u8) -> bool {
+    b == b'"' || b == b'\''
+}
+
 fn find_op_hash(script: &str, op: &str) -> Option<String> {
-    if op.is_empty() {
+    if op.is_empty() || script.len() < op.len() + 74 {
         return None;
     }
-    let needle = format!("\"{op}\"");
-    for (idx, _) in script.match_indices(&needle) {
-        let after = script[idx + needle.len()..].trim_start();
-        let Some(c1) = after.strip_prefix(',').map(str::trim_start) else {
+    let bytes = script.as_bytes();
+    let op_bytes = op.as_bytes();
+    for i in 0..=bytes.len().saturating_sub(op_bytes.len() + 74) {
+        if !is_quote_u8(bytes[i]) {
             continue;
-        };
-        let Some(q) = c1.strip_prefix("\"query\"").map(str::trim_start) else {
-            continue;
-        };
-        let Some(c2) = q.strip_prefix(',').map(str::trim_start) else {
-            continue;
-        };
-        if let Some(rest) = c2.strip_prefix('"')
-            && rest.len() >= 65
-            && rest.as_bytes()[64] == b'"'
-            && rest[..64].bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Some(rest[..64].to_owned());
         }
+        let Some(hash) = match_op_hash_at(script, bytes, op_bytes, i + 1) else {
+            continue;
+        };
+        return Some(hash);
     }
     None
+}
+
+fn consume_quoted_ascii_icase(bytes: &[u8], pos: usize, needle: &[u8]) -> Option<usize> {
+    if !is_quote_u8(*bytes.get(pos)?) {
+        return None;
+    }
+    let start = pos + 1;
+    let slice = bytes.get(start..start + needle.len())?;
+    if !slice.eq_ignore_ascii_case(needle) || !is_quote_u8(*bytes.get(start + needle.len())?) {
+        return None;
+    }
+    Some(start + needle.len() + 1)
+}
+
+fn match_op_hash_at(script: &str, bytes: &[u8], op: &[u8], start: usize) -> Option<String> {
+    let pos = consume_quoted_ascii_icase(bytes, start.saturating_sub(1), op)?;
+    let pos = skip_ws_bounded(script, pos)?;
+    if *bytes.get(pos)? != b',' {
+        return None;
+    }
+    let pos = skip_ws_bounded(script, pos + 1)?;
+    let pos = consume_quoted_ascii_icase(bytes, pos, b"query")?;
+    let pos = skip_ws_bounded(script, pos)?;
+    if *bytes.get(pos)? != b',' {
+        return None;
+    }
+    let pos = skip_ws_bounded(script, pos + 1)?;
+    if !is_quote_u8(*bytes.get(pos)?) {
+        return None;
+    }
+    let hash_start = pos + 1;
+    let hash = bytes.get(hash_start..hash_start + 64)?;
+    if !hash.iter().all(u8::is_ascii_hexdigit) || !is_quote_u8(*bytes.get(hash_start + 64)?) {
+        return None;
+    }
+    String::from_utf8(hash.to_vec()).ok()
+}
+
+fn skip_ws_bounded(script: &str, mut pos: usize) -> Option<usize> {
+    let mut count = 0usize;
+    while let Some(ch) = script.get(pos..)?.chars().next() {
+        if !ch.is_whitespace() {
+            return Some(pos);
+        }
+        pos += ch.len_utf8();
+        count += 1;
+        if count > 128 {
+            return None;
+        }
+    }
+    Some(pos)
 }
 
 /// Legacy ABI 2.1 `vn_spotify_generate_totp`.

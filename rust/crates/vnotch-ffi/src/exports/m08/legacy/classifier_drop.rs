@@ -78,8 +78,8 @@ pub extern "system" fn vn_clipboard_try_extract_hex_color(
         let Some(hex) = try_extract_hex_color(&s) else {
             return Ok(());
         };
-        write_u16_out(&hex, out_buf, out_cap, out_len)?;
-        write_val(out_ok, 1)
+        write_val(out_ok, 1)?;
+        write_u16_out(&hex, out_buf, out_cap, out_len)
     })
 }
 

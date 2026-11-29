@@ -6,16 +6,19 @@
     reason = "Frozen legacy C++ ABI 2.1 compatibility shims matching C# [LibraryImport] signatures"
 )]
 
+use vnotch_core::foundation::catalog_match::normalize_for_loose_match;
 use vnotch_core::media::heuristics::{
     PublishedTrackQuery, PublishedTrackSnapshot, ThumbnailSourceInputs, build_source_override_key,
     build_track_identity, classify_thumbnail_sources, extract_core_track_name,
-    is_ignored_source_app, is_likely_soundcloud_placeholder_url, is_same_published_track,
-    is_track_compatible_with_window_title, normalize_track_for_comparison,
+    is_ignored_source_app, is_likely_soundcloud_placeholder_url, is_new_track_for_thumbnail,
+    is_same_published_track, is_track_compatible_with_window_title, normalize_track_for_comparison,
     spotify_title_contains_track,
 };
 use vnotch_core::media::platform::{
-    WindowTitleDetectInput, classify_app_id, detect_from_window_title,
-    detect_platform_from_metadata, is_junk_title, is_known_browser_process,
+    MediaPlatform, WindowTitleDetectInput, classify_app_id, detect_from_app_id,
+    detect_from_window_title, detect_platform_from_metadata, detect_single_window_title,
+    extract_title_from_window, is_browser_app, is_junk_title, is_known_browser_process,
+    parse_soundcloud_title, parse_spotify_title,
 };
 use vnotch_core::media::policy::{
     DetectionMode, DetectionModeInput, MediaPublishInputs, SessionGapEvalInput,
@@ -25,7 +28,7 @@ use vnotch_core::media::policy::{
     should_preserve_soundcloud, should_skip_heartbeat,
 };
 use vnotch_core::media::progress::{
-    EffectiveSnapshotParams, TICKS_PER_SECOND, effective_snapshot_position,
+    EffectiveSnapshotParams, MediaTimelinePolicy, TICKS_PER_SECOND, effective_snapshot_position,
 };
 use vnotch_core::media::session::{
     TimelineAdvanceState, extract_process_name_candidates, session_switch_hold_seconds,
@@ -484,7 +487,7 @@ pub extern "system" fn vn_media_recovery_should_continue_after_junk_title(
         ensure_out_ptr(out_continue)?;
         write_out(
             out_continue,
-            u8::from(is_junk != 0 && is_browser_session == 0),
+            u8::from(is_junk != 0 && is_browser_session != 0),
         )
     })
 }
@@ -1485,6 +1488,255 @@ pub extern "system" fn vn_timelinesim_compute_position_ticks(
             sim = duration_ticks;
         }
         write_out(out_sim_ticks, sim)
+    })
+}
+
+/// Legacy ABI 2.1 `vn_timeline_policy_has_finite_duration`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_timeline_policy_has_finite_duration(
+    duration_ticks: i64,
+    out_finite: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_finite)?;
+        write_out(
+            out_finite,
+            u8::from(MediaTimelinePolicy::has_finite_duration(duration_ticks)),
+        )
+    })
+}
+
+/// Legacy ABI 2.1 `vn_timeline_policy_is_indeterminate`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_timeline_policy_is_indeterminate(
+    duration_ticks: i64,
+    reported_indeterminate: u8,
+    out_indeterminate: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_indeterminate)?;
+        write_out(
+            out_indeterminate,
+            u8::from(MediaTimelinePolicy::is_indeterminate(
+                duration_ticks,
+                reported_indeterminate != 0,
+            )),
+        )
+    })
+}
+
+/// Legacy ABI 2.1 `vn_published_track_is_same_track`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_published_track_is_same_track(
+    last_track_id_ptr: *const u16,
+    last_track_id_len: i32,
+    last_track_only_ptr: *const u16,
+    last_track_only_len: i32,
+    last_app_id_ptr: *const u16,
+    last_app_id_len: i32,
+    last_session_key_ptr: *const u16,
+    last_session_key_len: i32,
+    exp_track_ptr: *const u16,
+    exp_track_len: i32,
+    exp_artist_ptr: *const u16,
+    exp_artist_len: i32,
+    exp_app_id_ptr: *const u16,
+    exp_app_id_len: i32,
+    exp_session_key_ptr: *const u16,
+    exp_session_key_len: i32,
+    out_same: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_same)?;
+        let last = PublishedTrackSnapshot {
+            track_identity: read_u16_slice(last_track_id_ptr, last_track_id_len)?,
+            track_only_identity: read_u16_slice(last_track_only_ptr, last_track_only_len)?,
+            app_id: read_u16_slice(last_app_id_ptr, last_app_id_len)?,
+            session_key: read_u16_slice(last_session_key_ptr, last_session_key_len)?,
+        };
+        let exp_track = read_u16_slice(exp_track_ptr, exp_track_len)?;
+        let exp_artist = read_u16_slice(exp_artist_ptr, exp_artist_len)?;
+        let exp_app_id = read_u16_slice(exp_app_id_ptr, exp_app_id_len)?;
+        let exp_session_key = read_u16_slice(exp_session_key_ptr, exp_session_key_len)?;
+        let same = is_same_published_track(
+            &last,
+            PublishedTrackQuery {
+                track: &exp_track,
+                artist: &exp_artist,
+                app_id: &exp_app_id,
+                session_key: &exp_session_key,
+            },
+        );
+        write_out(out_same, u8::from(same))
+    })
+}
+
+/// Legacy ABI 2.1 `vn_published_track_is_new_for_thumbnail`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_published_track_is_new_for_thumbnail(
+    last_track_only_ptr: *const u16,
+    last_track_only_len: i32,
+    cur_track_ptr: *const u16,
+    cur_track_len: i32,
+    out_is_new: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_is_new)?;
+        let last = read_u16_slice(last_track_only_ptr, last_track_only_len)?;
+        let cur = read_u16_slice(cur_track_ptr, cur_track_len)?;
+        write_out(
+            out_is_new,
+            u8::from(is_new_track_for_thumbnail(&last, &cur)),
+        )
+    })
+}
+
+/// Legacy ABI 2.1 `vn_platform_parse`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_platform_parse(
+    val_ptr: *const u16,
+    val_len: i32,
+    out_platform: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_platform)?;
+        let s = read_u16_slice(val_ptr, val_len)?;
+        write_out(out_platform, MediaPlatform::parse(&s) as i32)
+    })
+}
+
+/// Legacy ABI 2.1 `vn_platform_to_display_string`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_platform_to_display_string(
+    platform: i32,
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let disp = MediaPlatform::from_raw_id(platform).to_display_string();
+        write_u16_buf(disp, out_buf, out_cap, out_len)
+    })
+}
+
+/// Legacy ABI 2.1 `vn_platform_detect_from_app_id`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_platform_detect_from_app_id(
+    app_ptr: *const u16,
+    app_len: i32,
+    out_platform: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_platform)?;
+        let s = read_u16_slice(app_ptr, app_len)?;
+        write_out(out_platform, detect_from_app_id(&s) as i32)
+    })
+}
+
+/// Legacy ABI 2.1 `vn_platform_is_browser_app`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_platform_is_browser_app(
+    app_ptr: *const u16,
+    app_len: i32,
+    out_is_browser: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_is_browser)?;
+        let s = read_u16_slice(app_ptr, app_len)?;
+        write_out(out_is_browser, u8::from(is_browser_app(&s)))
+    })
+}
+
+/// Legacy ABI 2.1 `vn_platform_detect_single_window_title`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_platform_detect_single_window_title(
+    title_ptr: *const u16,
+    title_len: i32,
+    out_immediate_platform: *mut i32,
+    out_fallback_platform: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_immediate_platform)?;
+        ensure_out_ptr(out_fallback_platform)?;
+        let title = read_u16_slice(title_ptr, title_len)?;
+        let (imm, fb) = detect_single_window_title(&title);
+        write_out(out_immediate_platform, imm as i32)?;
+        write_out(out_fallback_platform, fb as i32)
+    })
+}
+
+/// Legacy ABI 2.1 `vn_platform_extract_title_from_window`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_platform_extract_title_from_window(
+    title_ptr: *const u16,
+    title_len: i32,
+    fallback_ptr: *const u16,
+    fallback_len: i32,
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let title = read_u16_slice(title_ptr, title_len)?;
+        let fb = read_u16_slice(fallback_ptr, fallback_len)?;
+        let res = extract_title_from_window(&title, &fb);
+        write_u16_buf(&res, out_buf, out_cap, out_len)
+    })
+}
+
+/// Legacy ABI 2.1 `vn_platform_parse_spotify_title`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_platform_parse_spotify_title(
+    title_ptr: *const u16,
+    title_len: i32,
+    out_artist_buf: *mut u16,
+    out_artist_cap: i32,
+    out_artist_len: *mut i32,
+    out_track_buf: *mut u16,
+    out_track_cap: i32,
+    out_track_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let title = read_u16_slice(title_ptr, title_len)?;
+        let (artist, track) = parse_spotify_title(&title);
+        write_u16_buf(&artist, out_artist_buf, out_artist_cap, out_artist_len)?;
+        write_u16_buf(&track, out_track_buf, out_track_cap, out_track_len)
+    })
+}
+
+/// Legacy ABI 2.1 `vn_platform_parse_soundcloud_title`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_platform_parse_soundcloud_title(
+    title_ptr: *const u16,
+    title_len: i32,
+    out_artist_buf: *mut u16,
+    out_artist_cap: i32,
+    out_artist_len: *mut i32,
+    out_track_buf: *mut u16,
+    out_track_cap: i32,
+    out_track_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let title = read_u16_slice(title_ptr, title_len)?;
+        let (artist, track) = parse_soundcloud_title(&title);
+        write_u16_buf(&artist, out_artist_buf, out_artist_cap, out_artist_len)?;
+        write_u16_buf(&track, out_track_buf, out_track_cap, out_track_len)
+    })
+}
+
+/// Legacy ABI 2.1 `vn_platform_normalize_for_loose_match`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_platform_normalize_for_loose_match(
+    val_ptr: *const u16,
+    val_len: i32,
+    out_buf: *mut u16,
+    out_cap: i32,
+    out_len: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let s = read_u16_slice(val_ptr, val_len)?;
+        let norm = normalize_for_loose_match(&s);
+        write_u16_buf(&norm, out_buf, out_cap, out_len)
     })
 }
 

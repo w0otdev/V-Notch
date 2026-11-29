@@ -366,6 +366,57 @@ pub fn trim_unicode_whitespace(s: &str) -> &str {
     s.trim_matches(is_unicode_whitespace)
 }
 
+/// Settings flags evaluated by [`network_privacy_allows`].
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Mirrors C# NetworkPrivacy policy settings flags verbatim"
+)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkPrivacyFlags {
+    /// Global local-only offline override.
+    pub enable_local_only_mode: bool,
+    /// Online artwork lookup toggle.
+    pub enable_online_artwork_lookup: bool,
+    /// Online lyrics lookup toggle.
+    pub enable_online_lyrics: bool,
+    /// Online subtitles lookup toggle.
+    pub allow_online_subtitles: bool,
+    /// Online canvas general toggle.
+    pub allow_online_canvas: bool,
+    /// Spotify Canvas feature toggle.
+    pub enable_spotify_canvas: bool,
+    /// Spotify Canvas consent accepted flag.
+    pub canvas_consent_accepted: bool,
+    /// Online weather lookup toggle.
+    pub allow_online_weather: bool,
+    /// Online AI lookup toggle.
+    pub allow_online_ai: bool,
+    /// Currency rate lookup toggle.
+    pub enable_currency_conversion: bool,
+}
+
+/// Evaluates whether `feature` is permitted under `flags` (`vn_netprivacy_allows`).
+#[must_use]
+pub const fn network_privacy_allows(feature: i32, flags: NetworkPrivacyFlags) -> bool {
+    if flags.enable_local_only_mode {
+        return false;
+    }
+    match feature {
+        1 => flags.enable_online_artwork_lookup,
+        2 => flags.enable_online_lyrics,
+        3 => flags.allow_online_subtitles,
+        4 => {
+            flags.allow_online_canvas
+                && flags.enable_spotify_canvas
+                && flags.canvas_consent_accepted
+        }
+        5 => flags.allow_online_weather,
+        6 => flags.allow_online_ai,
+        9 => flags.enable_currency_conversion,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

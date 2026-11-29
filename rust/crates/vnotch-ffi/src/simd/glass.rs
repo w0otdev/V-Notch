@@ -2,10 +2,11 @@
 
 use vnotch_core::VnCoreError;
 #[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
+use vnotch_core::glass::ExactByteAverage;
+#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
 use vnotch_core::glass::blur::{MAX_DIMENSION, MAX_RADIUS};
 use vnotch_core::glass::{
-    ExactByteAverage, RefractGatherConfig, VerticalBlurRegion, box_blur_vertical, frame_hash_128,
-    refract_gather,
+    RefractGatherConfig, VerticalBlurRegion, box_blur_vertical, frame_hash_128, refract_gather,
 };
 
 /// Computes the 128-bit frame hash, dispatching to AVX2 when supported.

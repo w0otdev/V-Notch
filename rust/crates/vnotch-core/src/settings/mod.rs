@@ -20,11 +20,11 @@ pub use model::{
     NotchSettings, SECRET_FIELD_KEYS, SYSTEM_BATTERY_DEVICE_ID, approx_eq_f64,
 };
 pub use normalize::{
-    MAX_ANIMATION_FPS, MIN_ANIMATION_FPS, PRIORITY_HIGH, PRIORITY_NORMAL, RestartCheckEndpoint,
-    SPOTIFY_CANVAS_CONSENT_VERSION, check_requires_restart, clean_manual_city,
-    compute_dynamic_island_width_v3, has_accepted_spotify_canvas_consent, is_generated_backup_name,
-    is_language_valid, normalize_liquid_glass, normalize_process_priority, normalize_settings,
-    round_to_even,
+    MAX_ANIMATION_FPS, MIN_ANIMATION_FPS, NetworkPrivacyFlags, PRIORITY_HIGH, PRIORITY_NORMAL,
+    RestartCheckEndpoint, SPOTIFY_CANVAS_CONSENT_VERSION, check_requires_restart,
+    clean_manual_city, compute_dynamic_island_width_v3, has_accepted_spotify_canvas_consent,
+    is_generated_backup_name, is_language_valid, network_privacy_allows, normalize_liquid_glass,
+    normalize_process_priority, normalize_settings, round_to_even,
 };
 pub use search::{
     DefaultUnicodeNormalizer, MAX_BATCH_MATCHES, NormalizedRow, SearchBatchOutcome,
