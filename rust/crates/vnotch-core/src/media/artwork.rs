@@ -214,37 +214,45 @@ fn is_row_dark(pixels: &[u8], row_offset: usize, start_x: i32, end_x: i32) -> bo
     if total <= 0 {
         return false;
     }
+    let sx_u = usize::try_from(start_x).unwrap_or(0);
+    let ex_u = usize::try_from(end_x).unwrap_or(0);
+    let Some(row) =
+        pixels.get(row_offset + sx_u * BYTES_PER_PIXEL..row_offset + ex_u * BYTES_PER_PIXEL)
+    else {
+        return false;
+    };
     let mut dark = 0i32;
-    for x in start_x..end_x {
-        let x_u = usize::try_from(x).unwrap_or(0);
-        let i = row_offset + x_u * BYTES_PER_PIXEL;
-        if let Some(px) = pixels.get(i..i + 3)
-            && px[0] < BLACK_THRESHOLD
-            && px[1] < BLACK_THRESHOLD
-            && px[2] < BLACK_THRESHOLD
-        {
+    for px in row.as_chunks::<BYTES_PER_PIXEL>().0 {
+        if px[0].max(px[1]).max(px[2]) < BLACK_THRESHOLD {
             dark += 1;
         }
     }
     (f64::from(dark) / f64::from(total)) > 0.85
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Sample pixel counts in artwork columns are small (< 1e6)"
+)]
 fn is_col_dark(pixels: &[u8], col_x: i32, stride: usize, y_span: (i32, i32)) -> bool {
     let (start_y, end_y) = y_span;
     let total = end_y - start_y;
     if total <= 0 {
         return false;
     }
-    let col_u = usize::try_from(col_x).unwrap_or(0);
+    let col_off = usize::try_from(col_x).unwrap_or(0) * BYTES_PER_PIXEL;
+    let row_start = usize::try_from(start_y).unwrap_or(0) * stride;
+    let row_end = usize::try_from(end_y).unwrap_or(0) * stride;
+    if col_off + 3 > stride {
+        return false;
+    }
+    let Some(span) = pixels.get(row_start..row_end) else {
+        return false;
+    };
     let mut dark = 0i32;
-    for y in start_y..end_y {
-        let y_u = usize::try_from(y).unwrap_or(0);
-        let i = y_u * stride + col_u * BYTES_PER_PIXEL;
-        if let Some(px) = pixels.get(i..i + 3)
-            && px[0] < BLACK_THRESHOLD
-            && px[1] < BLACK_THRESHOLD
-            && px[2] < BLACK_THRESHOLD
-        {
+    for row in span.chunks_exact(stride) {
+        let px = &row[col_off..col_off + 3];
+        if px[0].max(px[1]).max(px[2]) < BLACK_THRESHOLD {
             dark += 1;
         }
     }

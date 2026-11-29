@@ -1,8 +1,10 @@
 //! `YouTube` metadata parsing, ISO-8601 durations, subtitle normalization, and quota cooldowns.
 
-use core::fmt::Write;
+use core::fmt::{self, Write};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::error::VnCoreError;
@@ -594,43 +596,391 @@ fn parse_metadata_row(
     Some((row, video))
 }
 
-fn parse_json3_event_row(ev: &serde_json::Value) -> Option<YoutubeJsonRow> {
-    let segs = ev.get("segs").and_then(serde_json::Value::as_array)?;
-    let start_ms = ev.get("tStartMs").and_then(serde_json::Value::as_i64)?;
-    let mut raw = String::new();
-    for seg in segs {
-        if let Some(u) = seg.get("utf8").and_then(serde_json::Value::as_str) {
-            raw.push_str(u);
+struct LenientOptI64(Option<i64>);
+
+impl<'de> Deserialize<'de> for LenientOptI64 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientOptI64;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any json value")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientOptI64(Some(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientOptI64(i64::try_from(v).ok()))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientOptI64(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientOptI64(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientOptI64(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptI64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientOptI64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientOptI64(None))
+            }
         }
+        d.deserialize_any(V)
     }
-    let norm = crate::lyrics::normalize_cue_text(&raw, false);
-    if norm.is_empty() {
-        return None;
+}
+
+struct SegTextSeed<'a>(&'a mut String);
+
+impl<'de> DeserializeSeed<'de> for SegTextSeed<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(SegTextVisitor(self.0))
     }
-    let ticks = crate::lyrics::clamp_youtube_xml_timestamp(start_ms, 0.0, false)?;
-    Some(YoutubeJsonRow {
-        fields: [
-            norm,
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ],
-        ticks,
-        flags: 0,
-    })
+}
+
+struct SegTextVisitor<'a>(&'a mut String);
+
+impl<'de> Visitor<'de> for SegTextVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("json3 seg object")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<Cow<'_, str>>()? {
+            if key == "utf8" {
+                map.next_value_seed(AppendStrSeed(self.0))?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct AppendStrSeed<'a>(&'a mut String);
+
+impl<'de> DeserializeSeed<'de> for AppendStrSeed<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(AppendStrVisitor(self.0))
+    }
+}
+
+struct AppendStrVisitor<'a>(&'a mut String);
+
+impl<'de> Visitor<'de> for AppendStrVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("optional string")
+    }
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<(), E> {
+        self.0.push_str(s);
+        Ok(())
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct SegsSeqSeed<'a>(&'a mut String);
+
+impl<'de> DeserializeSeed<'de> for SegsSeqSeed<'_> {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_any(SegsSeqVisitor(self.0))
+    }
+}
+
+struct SegsSeqVisitor<'a>(&'a mut String);
+
+impl<'de> Visitor<'de> for SegsSeqVisitor<'_> {
+    type Value = bool;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("json3 segs array")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while seq.next_element_seed(SegTextSeed(self.0))?.is_some() {}
+        Ok(true)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+}
+
+struct Json3EventSeed<'a> {
+    raw: &'a mut String,
+    rows: &'a mut Vec<YoutubeJsonRow>,
+}
+
+impl<'de> DeserializeSeed<'de> for Json3EventSeed<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(Json3EventVisitor {
+            raw: self.raw,
+            rows: self.rows,
+        })
+    }
+}
+
+struct Json3EventVisitor<'a> {
+    raw: &'a mut String,
+    rows: &'a mut Vec<YoutubeJsonRow>,
+}
+
+impl<'de> Visitor<'de> for Json3EventVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("json3 event object")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        self.raw.clear();
+        let mut has_segs = false;
+        let mut start_ms = None;
+        while let Some(key) = map.next_key::<Cow<'_, str>>()? {
+            if key == "segs" {
+                has_segs = map.next_value_seed(SegsSeqSeed(self.raw))?;
+            } else if key == "tStartMs" {
+                start_ms = map.next_value::<LenientOptI64>()?.0;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        if has_segs && let Some(ms) = start_ms {
+            push_json3_row(self.raw, ms, self.rows);
+        }
+        Ok(())
+    }
+}
+
+fn push_json3_row(raw: &str, ms: i64, rows: &mut Vec<YoutubeJsonRow>) {
+    let norm = crate::lyrics::normalize_cue_text(raw, false);
+    if !norm.is_empty()
+        && let Some(ticks) = crate::lyrics::clamp_youtube_xml_timestamp(ms, 0.0, false)
+    {
+        rows.push(YoutubeJsonRow {
+            fields: [
+                norm,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+            ticks,
+            flags: 0,
+        });
+    }
+}
+
+struct Json3EventsSeed<'a> {
+    raw: &'a mut String,
+    out: &'a mut YoutubeParsedPayload,
+}
+
+impl<'de> DeserializeSeed<'de> for Json3EventsSeed<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(Json3EventsVisitor {
+            raw: self.raw,
+            out: self.out,
+        })
+    }
+}
+
+struct Json3EventsVisitor<'a> {
+    raw: &'a mut String,
+    out: &'a mut YoutubeParsedPayload,
+}
+
+impl<'de> Visitor<'de> for Json3EventsVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("json3 events array")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        self.out.has_collection = true;
+        while seq
+            .next_element_seed(Json3EventSeed {
+                raw: self.raw,
+                rows: &mut self.out.rows,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct Json3RootVisitor<'a> {
+    raw: &'a mut String,
+    out: &'a mut YoutubeParsedPayload,
+}
+
+impl<'de> Visitor<'de> for Json3RootVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("json3 root object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<Cow<'_, str>>()? {
+            if key == "events" {
+                map.next_value_seed(Json3EventsSeed {
+                    raw: self.raw,
+                    out: self.out,
+                })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
 }
 
 fn parse_json3_cues(payload: &str) -> Result<YoutubeParsedPayload, VnCoreError> {
-    let root: serde_json::Value = serde_json::from_str(payload)
-        .map_err(|e| VnCoreError::Failure(format!("invalid JSON3 cues payload: {e}")))?;
     let mut out = YoutubeParsedPayload::default();
-    let events = root.get("events");
-    out.has_collection = events.is_some_and(serde_json::Value::is_array);
-    if let Some(arr) = events.and_then(serde_json::Value::as_array) {
-        out.rows
-            .extend(arr.iter().filter_map(parse_json3_event_row));
-    }
+    let mut raw = String::with_capacity(128);
+    let mut de = serde_json::Deserializer::from_str(payload);
+    (&mut de)
+        .deserialize_any(Json3RootVisitor {
+            raw: &mut raw,
+            out: &mut out,
+        })
+        .map_err(|e| VnCoreError::Failure(format!("invalid JSON3 cues payload: {e}")))?;
+    de.end()
+        .map_err(|e| VnCoreError::Failure(format!("invalid JSON3 cues payload: {e}")))?;
     out.rows.sort_by_key(|r| r.ticks);
     Ok(out)
 }

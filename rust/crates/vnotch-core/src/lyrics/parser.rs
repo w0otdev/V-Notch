@@ -108,6 +108,15 @@ pub struct ParsedLyrics {
     pub text: String,
 }
 
+#[inline]
+fn utf16_unit_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
 impl ParsedLyrics {
     /// Returns the UTF-8 slice for `line`.
     #[must_use]
@@ -126,7 +135,7 @@ impl ParsedLyrics {
     }
 
     fn push_line(&mut self, time_ticks: i64, label: &str, words: &[ParsedLyricWord]) {
-        if label.trim().is_empty() || label.encode_utf16().count() > MAX_LINE_UTF16_UNITS {
+        if label.trim().is_empty() || utf16_unit_len(label) > MAX_LINE_UTF16_UNITS {
             return;
         }
         let valid = validate_words(time_ticks, label, words);
@@ -372,13 +381,17 @@ pub fn normalize_cue_text(raw_text: &str, strip_xml_tags: bool) -> String {
     if raw_text.is_empty() {
         return String::new();
     }
-    let processed = if strip_xml_tags {
+    if strip_xml_tags {
         let stripped = strip_angle_tags(raw_text);
-        decode_html_entities(&stripped)
-    } else {
-        raw_text.to_owned()
-    };
-    let trimmed = processed.trim();
+        let decoded = decode_html_entities(&stripped);
+        let trimmed = decoded.trim();
+        return if trimmed.is_empty() || trimmed == "\n" {
+            String::new()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+    let trimmed = raw_text.trim();
     if trimmed.is_empty() || trimmed == "\n" {
         String::new()
     } else {
@@ -963,6 +976,7 @@ struct XmlFrame {
 struct XmlParseState {
     frames: [XmlFrame; MAX_XML_DEPTH + 1],
     text: String,
+    text_utf16_len: usize,
     words: Vec<ParsedLyricWord>,
     mode: XmlMode,
     root_valid: bool,
@@ -980,8 +994,9 @@ impl XmlParseState {
     fn new(mode: XmlMode) -> Self {
         Self {
             frames: [XmlFrame::default(); MAX_XML_DEPTH + 1],
-            text: String::new(),
-            words: Vec::new(),
+            text: String::with_capacity(128),
+            text_utf16_len: 0,
+            words: Vec::with_capacity(16),
             mode,
             root_valid: mode == XmlMode::Youtube,
             in_body: false,
@@ -1064,10 +1079,12 @@ impl XmlParseState {
         {
             return;
         }
-        if self.text.encode_utf16().count() + value.encode_utf16().count() > MAX_LINE_UTF16_UNITS {
+        let add_len = utf16_unit_len(value);
+        if self.text_utf16_len + add_len > MAX_LINE_UTF16_UNITS {
             self.words_valid = false;
             return;
         }
+        self.text_utf16_len += add_len;
         self.text.push_str(value);
     }
 }
@@ -1076,7 +1093,7 @@ fn parse_xml(xml: &str, mode: XmlMode, output: &mut ParsedLyrics) -> Result<(), 
     let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut state = XmlParseState::new(mode);
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
 
     loop {
         buf.clear();
@@ -1269,6 +1286,7 @@ fn apply_xml_element_state(
                 state.line_begin = frame.begin;
                 state.line_end = frame.end;
                 state.text.clear();
+                state.text_utf16_len = 0;
                 state.words.clear();
                 state.words_valid = true;
                 frame.content = true;
@@ -1368,14 +1386,19 @@ fn parse_ttml_clock_time(raw: &str) -> Option<i64> {
     if input.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = input.split(':').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
+    let mut parts = [""; 3];
+    let mut count = 0usize;
+    for part in input.split(':') {
+        if count == 3 {
+            return None;
+        }
+        parts[count] = part;
+        count += 1;
     }
     let mut seconds = 0.0f64;
-    for (idx, part) in parts.iter().enumerate() {
-        let number = parse_clock_segment(part, idx + 1 == parts.len())?;
-        if parts.len() > 1 && (idx > 0 || parts.len() == 2) && number >= 60.0 {
+    for (idx, part) in parts[..count].iter().enumerate() {
+        let number = parse_clock_segment(part, idx + 1 == count)?;
+        if count > 1 && (idx > 0 || count == 2) && number >= 60.0 {
             return None;
         }
         seconds = seconds * 60.0 + number;
@@ -1395,16 +1418,16 @@ fn parse_clock_segment(part: &str, allow_fraction: bool) -> Option<f64> {
     let mut scale = 1.0f64;
     let mut dot = false;
     let mut digit = false;
-    for ch in part.chars() {
-        if ch == '.' && !dot && allow_fraction {
+    for b in part.bytes() {
+        if b == b'.' && !dot && allow_fraction {
             dot = true;
             continue;
         }
-        if !ch.is_ascii_digit() {
+        if !b.is_ascii_digit() {
             return None;
         }
         digit = true;
-        let d = f64::from(ch as u8 - b'0');
+        let d = f64::from(b - b'0');
         if dot {
             scale *= 10.0;
             number += d / scale;
