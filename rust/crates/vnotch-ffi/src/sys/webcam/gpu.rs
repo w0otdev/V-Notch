@@ -23,6 +23,7 @@ use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::core::{IUnknown, Interface};
 
 use crate::handles::ImmortalRegistry;
+use crate::sys::webcam::devices::WinRtMtaGuard;
 
 mod d3d9_consts {
     pub use windows::Win32::Graphics::Direct3D9::{
@@ -44,6 +45,7 @@ fn reap_sender() -> &'static Sender<FrameLease> {
         let _ = std::thread::Builder::new()
             .name("vnotch-webcam-reap".to_owned())
             .spawn(move || {
+                let _mta = WinRtMtaGuard::enter();
                 while let Ok(mut lease) = rx.recv() {
                     lease.drain();
                     drop(lease);
@@ -96,6 +98,9 @@ impl FrameLease {
         }
         while self.poll() == S_FALSE.0 {
             std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.Close();
         }
         self.queued = false;
     }
@@ -349,6 +354,28 @@ fn validate_bgra_texture_and_get_device(
     }
     // SAFETY: `source` is a valid `ID3D11Texture2D`.
     unsafe { source.GetDevice() }.map_err(|e| e.code().0)
+}
+
+/// Reads `(width, height)` from a borrowed WinRT `IDirect3DSurface` (`IUnknown*`).
+///
+/// # Safety
+/// If `surface_unknown != 0`, it must be a valid borrowed `IUnknown*` pointer.
+pub(crate) unsafe fn probe_surface_dimensions(surface_unknown: isize) -> Option<(i32, i32)> {
+    if surface_unknown == 0 {
+        return None;
+    }
+    let raw_surface = surface_unknown as *mut c_void;
+    // SAFETY: Caller guarantees `surface_unknown` is a valid borrowed `IUnknown*`.
+    let unk = unsafe { IUnknown::from_raw_borrowed(&raw_surface) }?;
+    let access: IDirect3DDxgiInterfaceAccess = unk.cast().ok()?;
+    // SAFETY: Valid COM `IDirect3DDxgiInterfaceAccess`.
+    let tex: ID3D11Texture2D = unsafe { access.GetInterface() }.ok()?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `tex` is a valid `ID3D11Texture2D`.
+    unsafe { tex.GetDesc(&raw mut desc) };
+    let w = i32::try_from(desc.Width).ok()?;
+    let h = i32::try_from(desc.Height).ok()?;
+    Some((w, h))
 }
 
 fn enqueue_gpu_copy(

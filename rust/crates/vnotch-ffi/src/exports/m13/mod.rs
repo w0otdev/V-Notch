@@ -129,6 +129,45 @@ mod tests {
     }
 
     #[test]
+    fn validate_and_copy_plane_rejects_bad_dims_and_cap_before_slicing_under_miri() {
+        let tiny_src = [1u8; 2];
+        let mut tiny_dst = [0u8; 1];
+        let mut req = VnWebcamPlaneCopyRequest {
+            src: tiny_src.as_ptr(),
+            desc: VnWebcamPlaneDesc {
+                width: 4,
+                height: 4,
+                start_index: 0,
+                stride: 16,
+                buffer_capacity: 2,
+            },
+            src_cap: 2,
+            format: 0,
+            alpha_mode: 0,
+            dst: tiny_dst.as_mut_ptr(),
+            dst_pitch: 4,
+            reserved: 0,
+        };
+        assert_eq!(
+            vn_webcam_validate_and_copy_plane(&raw const req),
+            VN_ERR_INVALID_ARG
+        );
+        req.desc.width = 0;
+        assert_eq!(
+            vn_webcam_validate_and_copy_plane(&raw const req),
+            VN_ERR_INVALID_ARG
+        );
+        req.desc.width = 1;
+        req.desc.height = 1;
+        req.desc.stride = 4;
+        req.desc.buffer_capacity = 64;
+        assert_eq!(
+            vn_webcam_validate_and_copy_plane(&raw const req),
+            VN_ERR_INVALID_ARG
+        );
+    }
+
+    #[test]
     fn capture_lifecycle_works_under_miri() {
         let mut handle = 0i64;
         assert_eq!(vn_webcam_capture_create(0, &raw mut handle), VN_OK);
@@ -164,6 +203,30 @@ mod tests {
 
         assert_eq!(vn_webcam_capture_destroy(handle), VN_OK);
         assert_eq!(vn_webcam_capture_destroy(handle), VN_ERR_INVALID_ARG);
+    }
+
+    #[test]
+    fn capture_events_and_session_validation_work_under_miri() {
+        let mut handle = 0i64;
+        assert_eq!(vn_webcam_capture_create(0, &raw mut handle), VN_OK);
+        let mut events = crate::abi::VnOwnedBytes::empty();
+        assert_eq!(
+            vn_webcam_capture_poll_events(handle, 16, &raw mut events),
+            VN_OK
+        );
+        assert!(events.ptr.is_null());
+        assert_eq!(events.len, 0);
+        assert_eq!(vn_webcam_capture_destroy(handle), VN_OK);
+
+        let mut bad_handle = 0i64;
+        assert_eq!(
+            vn_webcam_capture_create(-1, &raw mut bad_handle),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_webcam_capture_create(999_999, &raw mut bad_handle),
+            VN_ERR_INVALID_ARG
+        );
     }
 
     #[test]

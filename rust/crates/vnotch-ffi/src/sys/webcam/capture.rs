@@ -1,7 +1,8 @@
 //! WinRT `MediaCapture` + `MediaFrameReader` lifecycle, throttled frame arrival, and UI wakeup.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -19,8 +20,8 @@ use windows::Graphics::Imaging::{
     BitmapAlphaMode, BitmapBufferAccessMode, BitmapPixelFormat, BitmapSize, SoftwareBitmap,
 };
 use windows::Media::Capture::Frames::{
-    MediaFrameArrivedEventArgs, MediaFrameReader, MediaFrameReference, MediaFrameSource,
-    MediaFrameSourceGroup, MediaFrameSourceKind,
+    MediaFrameArrivedEventArgs, MediaFrameReader, MediaFrameReaderStartStatus, MediaFrameReference,
+    MediaFrameSource, MediaFrameSourceGroup, MediaFrameSourceKind,
 };
 use windows::Media::Capture::{
     MediaCapture, MediaCaptureFailedEventArgs, MediaCaptureFailedEventHandler,
@@ -31,10 +32,10 @@ use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::System::WinRT::IMemoryBufferByteAccess;
 use windows::core::{IInspectable, Interface};
 
-use crate::events::EventQueue;
+use crate::events::{EventQueue, ShellEvent, WM_VNOTCH_WAKE};
 use crate::handles::ImmortalRegistry;
 use crate::sys::webcam::devices::WinRtMtaGuard;
-use crate::sys::webcam::gpu::SurfaceCopy;
+use crate::sys::webcam::gpu::{SurfaceCopy, probe_surface_dimensions};
 use crate::sys::webcam::presenter_seam::{WebcamPresenterSeam, resolve_presenter};
 
 static WEBCAM_CAPTURES: ImmortalRegistry<WebcamCaptureEngine> = ImmortalRegistry::new();
@@ -128,6 +129,59 @@ struct TeardownTask {
     init: Option<InitializingCapture>,
 }
 
+/// Event routing target for [`WebcamCaptureEngine`] session notifications.
+#[derive(Clone)]
+pub enum WebcamEventSink {
+    /// Forwards `WebcamFrameReady` / `WebcamFailed` into an M04 [`ShellEvent`] session queue.
+    Shell(Arc<EventQueue<ShellEvent>>),
+    /// Records [`WebcamSessionEvent`] items locally for polling via `vn_webcam_capture_poll_events`.
+    Local(Arc<EventQueue<WebcamSessionEvent>>),
+}
+
+impl WebcamEventSink {
+    /// Allocates a detached local event queue for standalone capture sessions (`session == 0`).
+    #[must_use]
+    pub fn new_local() -> Self {
+        Self::Local(Arc::new(EventQueue::new(64, 0, WM_VNOTCH_WAKE)))
+    }
+
+    fn push_frame_ready(&self, generation: u64) {
+        match self {
+            Self::Shell(q) => {
+                let _ = q.push(ShellEvent::WebcamFrameReady { generation });
+            }
+            Self::Local(q) => {
+                let _ = q.push(WebcamSessionEvent::FrameReady { generation });
+            }
+        }
+    }
+
+    fn push_failed(&self, generation: u64, message: String) {
+        match self {
+            Self::Shell(q) => {
+                let _ = q.push(ShellEvent::WebcamFailed {
+                    generation,
+                    message,
+                });
+            }
+            Self::Local(q) => {
+                let _ = q.push(WebcamSessionEvent::Failed {
+                    generation,
+                    message,
+                });
+            }
+        }
+    }
+
+    fn drain_local(&self, max_events: usize) -> Vec<WebcamSessionEvent> {
+        let mut out = Vec::with_capacity(max_events.min(64));
+        if let Self::Local(q) = self {
+            let _ = q.drain_into(&mut out, max_events);
+        }
+        out
+    }
+}
+
 struct OpenParams<'a> {
     generation: u64,
     device_id: Option<&'a str>,
@@ -135,29 +189,74 @@ struct OpenParams<'a> {
     max_h: u32,
 }
 
+struct TeardownState {
+    enqueued_seq: u64,
+    completed_seq: u64,
+    queue: VecDeque<(u64, TeardownTask)>,
+    worker_running: bool,
+}
+
+struct TeardownLane {
+    state: Mutex<TeardownState>,
+    cv: Condvar,
+}
+
+impl TeardownLane {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TeardownState {
+                enqueued_seq: 0,
+                completed_seq: 0,
+                queue: VecDeque::new(),
+                worker_running: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn current_seq(&self) -> u64 {
+        self.state.lock().enqueued_seq
+    }
+
+    fn wait_until(&self, target_seq: u64) {
+        let mut guard = self.state.lock();
+        while guard.completed_seq < target_seq {
+            self.cv.wait(&mut guard);
+        }
+    }
+
+    fn complete_seq(&self, seq: u64) {
+        let mut guard = self.state.lock();
+        guard.completed_seq = guard.completed_seq.max(seq);
+        self.cv.notify_all();
+    }
+}
+
 /// Thread-safe webcam capture engine managing WinRT capture, GPU `SurfaceCopy`, and CPU ping-pong.
 pub struct WebcamCaptureEngine {
     slot: Mutex<WebcamFrameSlot>,
     stop_cv: Condvar,
+    gpu_device9_ptr: AtomicIsize,
     surface_copy: Mutex<Option<(isize, i32, i32, SurfaceCopy)>>,
     active: Mutex<Option<ActiveCaptureHandles>>,
     initializing: Mutex<Option<InitializingCapture>>,
-    teardown_gate: Mutex<()>,
+    teardown: TeardownLane,
     surface_busy: AtomicBool,
-    events: Option<Arc<EventQueue<WebcamSessionEvent>>>,
+    events: WebcamEventSink,
 }
 
 impl WebcamCaptureEngine {
-    /// Creates a new webcam capture engine optionally wired to a session event queue.
+    /// Creates a new webcam capture engine wired to `events`.
     #[must_use]
-    pub fn new(events: Option<Arc<EventQueue<WebcamSessionEvent>>>) -> Self {
+    pub fn new(events: WebcamEventSink) -> Self {
         Self {
             slot: Mutex::new(WebcamFrameSlot::default()),
             stop_cv: Condvar::new(),
+            gpu_device9_ptr: AtomicIsize::new(0),
             surface_copy: Mutex::new(None),
             active: Mutex::new(None),
             initializing: Mutex::new(None),
-            teardown_gate: Mutex::new(()),
+            teardown: TeardownLane::new(),
             surface_busy: AtomicBool::new(false),
             events,
         }
@@ -192,11 +291,13 @@ impl WebcamCaptureEngine {
         let Some(generation) = self.enter_start_state(cfg.target_fps) else {
             return Ok(self.slot.lock().snapshot().generation);
         };
+        let wait_for_seq = self.teardown.current_seq();
         let engine = Arc::clone(self);
         let device_id = cfg.device_id;
         std::thread::Builder::new()
             .name("vnotch-webcam-open".to_owned())
             .spawn(move || {
+                engine.teardown.wait_until(wait_for_seq);
                 engine.open_capture_worker(&OpenParams {
                     generation,
                     device_id: device_id.as_deref(),
@@ -211,6 +312,12 @@ impl WebcamCaptureEngine {
                 VnCoreError::Failure(format!("spawn webcam open thread failed: {err}"))
             })?;
         Ok(generation)
+    }
+
+    /// Drains up to `max_events` queued [`WebcamSessionEvent`] items for local (`session == 0`) engines.
+    #[must_use]
+    pub fn drain_local_events(&self, max_events: usize) -> Vec<WebcamSessionEvent> {
+        self.events.drain_local(max_events)
     }
 
     fn enter_start_state(&self, target_fps: u32) -> Option<u64> {
@@ -243,7 +350,7 @@ impl WebcamCaptureEngine {
             }
             return generation;
         }
-        self.spawn_teardown_worker(TeardownTask {
+        self.enqueue_teardown_task(TeardownTask {
             generation,
             is_graceful,
             active,
@@ -264,29 +371,65 @@ impl WebcamCaptureEngine {
         }
     }
 
-    fn spawn_teardown_worker(self: &Arc<Self>, task: TeardownTask) {
+    fn enqueue_teardown_task(self: &Arc<Self>, task: TeardownTask) {
+        let should_spawn = {
+            let mut state = self.teardown.state.lock();
+            state.enqueued_seq += 1;
+            let seq = state.enqueued_seq;
+            state.queue.push_back((seq, task));
+            if state.worker_running {
+                false
+            } else {
+                state.worker_running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
         let engine = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("vnotch-webcam-teardown".to_owned())
-            .spawn(move || {
-                let _guard = engine.teardown_gate.lock();
-                let _mta = WinRtMtaGuard::enter();
-                if let Some(handles) = task.active {
-                    if let Ok(op) = handles.reader.StopAsync() {
-                        let _ = op.join();
-                    }
-                    let _ = handles.reader.Close();
-                    let _ = handles.capture.Close();
+            .spawn(move || engine.run_teardown_loop())
+            .is_err()
+        {
+            self.run_teardown_loop();
+        }
+    }
+
+    fn run_teardown_loop(&self) {
+        let _mta = WinRtMtaGuard::enter();
+        loop {
+            let next = {
+                let mut state = self.teardown.state.lock();
+                if let Some(item) = state.queue.pop_front() {
+                    item
+                } else {
+                    state.worker_running = false;
+                    return;
                 }
-                if let Some(init_cap) = task.init {
-                    let _ = init_cap.0.Close();
-                }
-                if task.is_graceful {
-                    let mut slot = engine.slot.lock();
-                    let _ = slot.end_graceful_stop(task.generation);
-                    engine.stop_cv.notify_all();
-                }
-            });
+            };
+            self.execute_teardown_task(next.0, next.1);
+        }
+    }
+
+    fn execute_teardown_task(&self, seq: u64, task: TeardownTask) {
+        if let Some(handles) = task.active {
+            if let Ok(op) = handles.reader.StopAsync() {
+                let _ = op.join();
+            }
+            let _ = handles.reader.Close();
+            let _ = handles.capture.Close();
+        }
+        if let Some(init_cap) = task.init {
+            let _ = init_cap.0.Close();
+        }
+        if task.is_graceful {
+            let mut slot = self.slot.lock();
+            let _ = slot.end_graceful_stop(task.generation);
+            self.stop_cv.notify_all();
+        }
+        self.teardown.complete_seq(seq);
     }
 
     /// Polls GPU readiness or acquires the front CPU frame into `presenter_handle` or `cpu_dst`.
@@ -300,6 +443,9 @@ impl WebcamCaptureEngine {
         cpu_dst: Option<&mut [u8]>,
     ) -> Result<AcquiredFrame, VnCoreError> {
         let presenter = resolve_presenter(presenter_handle);
+        if let Some(p) = presenter.as_deref() {
+            self.bind_presenter_device9(p);
+        }
         let (state, snapshot) = {
             let slot = self.slot.lock();
             (slot.slot_state(), slot.snapshot())
@@ -310,6 +456,32 @@ impl WebcamCaptureEngine {
                 Ok(self.acquire_gpu_frame(snapshot.generation, presenter.as_deref()))
             }
             FrameSlotState::CpuReady => self.acquire_cpu_frame(presenter.as_deref(), cpu_dst),
+        }
+    }
+
+    fn bind_presenter_device9(&self, presenter: &dyn WebcamPresenterSeam) {
+        let dev9 = presenter.device9_ptr();
+        let prev = self.gpu_device9_ptr.swap(dev9, Ordering::AcqRel);
+        if dev9 == 0 {
+            *self.surface_copy.lock() = None;
+            return;
+        }
+        let mut copy_guard = self.surface_copy.lock();
+        if prev != dev9
+            && copy_guard
+                .as_ref()
+                .is_some_and(|(cached_dev, _, _, _)| *cached_dev != dev9)
+        {
+            *copy_guard = None;
+        }
+        if copy_guard.is_none() {
+            let (max_w, max_h) = presenter.max_dimensions();
+            if max_w > 0 && max_h > 0 {
+                // SAFETY: `dev9` is borrowed from live `D3D9Presenter`.
+                if let Ok(copy) = unsafe { SurfaceCopy::from_raw_device9(dev9, max_w, max_h) } {
+                    *copy_guard = Some((dev9, max_w, max_h, copy));
+                }
+            }
         }
     }
 
@@ -364,17 +536,23 @@ impl WebcamCaptureEngine {
         cpu_dst: Option<&mut [u8]>,
     ) -> Result<AcquiredFrame, VnCoreError> {
         let mut slot = self.slot.lock();
-        let Some((meta, pixels)) = slot.take_cpu_front() else {
-            return Ok(idle_frame(slot.snapshot().generation));
-        };
         if let Some(p) = presenter {
+            let Some((meta, pixels)) = slot.take_cpu_front() else {
+                return Ok(idle_frame(slot.snapshot().generation));
+            };
             let res = p.upload_cpu_bgra8(meta.width, meta.height, pixels);
             slot.release_cpu_lease();
             return Ok(cpu_presenter_result(p, meta, res));
         }
-        let copy_res = copy_cpu_pixels_to_caller(pixels, meta.byte_len, cpu_dst);
+        let Some((meta, pixels)) = slot.peek_cpu_front() else {
+            return Ok(idle_frame(slot.snapshot().generation));
+        };
+        validate_cpu_dst(meta.byte_len, cpu_dst.as_deref())?;
+        if let Some(dst) = cpu_dst {
+            dst[..meta.byte_len].copy_from_slice(pixels);
+        }
+        let _ = slot.take_cpu_front();
         slot.release_cpu_lease();
-        copy_res?;
         Ok(AcquiredFrame {
             generation: meta.generation,
             surface9_ptr: 0,
@@ -388,6 +566,7 @@ impl WebcamCaptureEngine {
 
     /// Attaches or updates the `D3D9` device for GPU `SurfaceCopy` fast-path.
     pub fn set_gpu_device9(&self, device9_ptr: isize, width: i32, height: i32) -> i32 {
+        self.gpu_device9_ptr.store(device9_ptr, Ordering::Release);
         if device9_ptr == 0 {
             *self.surface_copy.lock() = None;
             return 0;
@@ -407,14 +586,15 @@ impl WebcamCaptureEngine {
         snap.is_active() && snap.generation == generation
     }
 
-    fn push_event(&self, event: WebcamSessionEvent) {
-        if let Some(ref queue) = self.events {
-            let _ = queue.push(event);
-        }
+    fn push_frame_ready(&self, generation: u64) {
+        self.events.push_frame_ready(generation);
+    }
+
+    fn push_failed(&self, generation: u64, message: String) {
+        self.events.push_failed(generation, message);
     }
 
     fn open_capture_worker(self: &Arc<Self>, params: &OpenParams<'_>) {
-        let _teardown = self.teardown_gate.lock();
         if !self.is_current(params.generation) {
             self.slot
                 .lock()
@@ -439,10 +619,7 @@ impl WebcamCaptureEngine {
         self.slot
             .lock()
             .finish_start_attempt(generation, StartOutcome::FailedInactive);
-        self.push_event(WebcamSessionEvent::Failed {
-            generation,
-            message,
-        });
+        self.push_failed(generation, message);
     }
 
     fn open_winrt_capture(
@@ -510,7 +687,10 @@ impl WebcamCaptureEngine {
             self.subscribe_reader_events(generation, capture, reader)
         else {
             cleanup_capture_pair(capture, reader, 0, 0);
-            self.finish_attempt(generation, StartOutcome::FailedInactive);
+            self.fail_open(
+                generation,
+                "Failed to subscribe to camera events".to_owned(),
+            );
             return;
         };
         if !self.is_current(generation) {
@@ -524,18 +704,19 @@ impl WebcamCaptureEngine {
             arrived_token,
             failed_token,
         });
-        let started = reader.StartAsync().and_then(|op| op.join());
-        let outcome = if started.is_err() {
-            StartOutcome::FailedInactive
-        } else if !self.is_current(generation) {
-            StartOutcome::AbortedKeepActive
-        } else {
-            self.finish_attempt(generation, StartOutcome::AttachedReader);
+        if let Err(msg) = start_reader_blocking(reader) {
+            *self.active.lock() = None;
+            cleanup_capture_pair(capture, reader, arrived_token, failed_token);
+            self.fail_open(generation, msg);
             return;
-        };
-        *self.active.lock() = None;
-        cleanup_capture_pair(capture, reader, arrived_token, failed_token);
-        self.finish_attempt(generation, outcome);
+        }
+        if !self.is_current(generation) {
+            *self.active.lock() = None;
+            cleanup_capture_pair(capture, reader, arrived_token, failed_token);
+            self.finish_attempt(generation, StartOutcome::AbortedKeepActive);
+            return;
+        }
+        self.finish_attempt(generation, StartOutcome::AttachedReader);
     }
 
     fn finish_attempt(&self, generation: u64, outcome: StartOutcome) {
@@ -568,10 +749,7 @@ impl WebcamCaptureEngine {
                         || "Camera capture failed".to_owned(),
                         |s| s.to_string_lossy(),
                     );
-                    eng.push_event(WebcamSessionEvent::Failed {
-                        generation,
-                        message: msg,
-                    });
+                    eng.push_failed(generation, msg);
                 }
                 Ok(())
             },
@@ -600,7 +778,7 @@ impl WebcamCaptureEngine {
         };
         if let Ok(bitmap) = video.SoftwareBitmap() {
             if self.publish_software_bitmap(&bitmap, generation, now_ns) {
-                self.push_event(WebcamSessionEvent::FrameReady { generation });
+                self.push_frame_ready(generation);
             }
             let _ = bitmap.Close();
             return;
@@ -610,14 +788,14 @@ impl WebcamCaptureEngine {
         };
         let gpu_enabled = self.slot.lock().snapshot().gpu_enabled;
         if gpu_enabled && self.try_submit_gpu_frame(&surface, frame, (generation, now_ns)) {
-            self.push_event(WebcamSessionEvent::FrameReady { generation });
+            self.push_frame_ready(generation);
             return;
         }
         if let Ok(op) = SoftwareBitmap::CreateCopyFromSurfaceAsync(&surface)
             && let Ok(fallback) = op.join()
         {
             if self.publish_software_bitmap(&fallback, generation, now_ns) {
-                self.push_event(WebcamSessionEvent::FrameReady { generation });
+                self.push_frame_ready(generation);
             }
             let _ = fallback.Close();
         }
@@ -630,18 +808,18 @@ impl WebcamCaptureEngine {
         stamp: (u64, u64),
     ) -> bool {
         let (generation, now_ns) = stamp;
-        let copy_guard = self.surface_copy.lock();
-        let Some((_, _, _, ref copy)) = *copy_guard else {
+        let dev9 = self.gpu_device9_ptr.load(Ordering::Acquire);
+        if dev9 == 0 {
             return false;
-        };
+        }
         let surface_ptr = surface.as_raw() as isize;
         let Ok(owner) = frame.cast::<IClosable>() else {
             return false;
         };
         let owner_ptr = owner.as_raw() as isize;
-        // SAFETY: `surface_ptr` and `owner_ptr` are valid live WinRT interfaces borrowed for this call.
-        let hr = unsafe { copy.submit(surface_ptr, owner_ptr) };
-        drop(copy_guard);
+        let Some(hr) = self.submit_with_bound_copy(dev9, surface_ptr, owner_ptr) else {
+            return false;
+        };
         if hr == 0 {
             return self.slot.lock().mark_gpu_pending(generation, now_ns);
         }
@@ -649,6 +827,29 @@ impl WebcamCaptureEngine {
             self.slot.lock().clear_gpu_pending(true);
         }
         false
+    }
+
+    fn submit_with_bound_copy(
+        &self,
+        dev9: isize,
+        surface_ptr: isize,
+        owner_ptr: isize,
+    ) -> Option<i32> {
+        // SAFETY: `surface_ptr` is a valid borrowed WinRT `IDirect3DSurface`.
+        let (frame_w, frame_h) = unsafe { probe_surface_dimensions(surface_ptr) }?;
+        let mut copy_guard = self.surface_copy.lock();
+        let needs_rebind = match *copy_guard {
+            Some((cached_dev, cw, ch, _)) => cached_dev != dev9 || cw != frame_w || ch != frame_h,
+            None => true,
+        };
+        if needs_rebind {
+            // SAFETY: `dev9` is borrowed from the bound `D3D9Presenter`.
+            let copy = unsafe { SurfaceCopy::from_raw_device9(dev9, frame_w, frame_h) }.ok()?;
+            *copy_guard = Some((dev9, frame_w, frame_h, copy));
+        }
+        let (_, _, _, ref copy) = *copy_guard.as_ref()?;
+        // SAFETY: `surface_ptr` and `owner_ptr` are valid live WinRT interfaces borrowed for this call.
+        Some(unsafe { copy.submit(surface_ptr, owner_ptr) })
     }
 
     fn publish_software_bitmap(
@@ -780,11 +981,7 @@ fn cpu_presenter_result(
     }
 }
 
-fn copy_cpu_pixels_to_caller(
-    pixels: &[u8],
-    byte_len: usize,
-    cpu_dst: Option<&mut [u8]>,
-) -> Result<(), VnCoreError> {
+fn validate_cpu_dst(byte_len: usize, cpu_dst: Option<&[u8]>) -> Result<(), VnCoreError> {
     let Some(dst) = cpu_dst else {
         return Err(VnCoreError::InvalidArg(
             "cpu_dst required when presenter_handle is 0",
@@ -794,7 +991,6 @@ fn copy_cpu_pixels_to_caller(
         let required = u32::try_from(byte_len).unwrap_or(u32::MAX);
         return Err(VnCoreError::BufferTooSmall { required });
     }
-    dst[..byte_len].copy_from_slice(pixels);
     Ok(())
 }
 
@@ -814,6 +1010,17 @@ fn normalize_bitmap_for_slot(
         BitmapAlphaMode::Premultiplied,
     )
     .ok()
+}
+
+fn start_reader_blocking(reader: &MediaFrameReader) -> Result<(), String> {
+    let status = reader
+        .StartAsync()
+        .and_then(|op| op.join())
+        .map_err(|e| e.message())?;
+    if status != MediaFrameReaderStartStatus::Success {
+        return Err(format!("MediaFrameReader start failed: {}", status.0));
+    }
+    Ok(())
 }
 
 fn cleanup_capture_pair(
@@ -902,9 +1109,7 @@ fn create_preview_reader(
 ///
 /// # Errors
 /// Returns `VnCoreError::LimitExceeded` if the handle registry is full.
-pub fn capture_create(
-    events: Option<Arc<EventQueue<WebcamSessionEvent>>>,
-) -> Result<i64, VnCoreError> {
+pub fn capture_create(events: WebcamEventSink) -> Result<i64, VnCoreError> {
     WEBCAM_CAPTURES.insert(WebcamCaptureEngine::new(events))
 }
 
@@ -923,3 +1128,101 @@ pub fn capture_destroy(handle: i64) -> bool {
 }
 
 const _: fn(&IInspectable) -> *mut c_void = |x| x.as_raw();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_too_small_preserves_cpu_frame_for_retry() {
+        let engine = Arc::new(WebcamCaptureEngine::new(WebcamEventSink::new_local()));
+        let generation = engine.enter_start_state(30).unwrap();
+        let published = engine
+            .slot
+            .lock()
+            .publish_cpu_frame(
+                CpuPublishRequest {
+                    generation,
+                    width: 2,
+                    height: 1,
+                    now_ns: 50_000_000,
+                },
+                |dst| {
+                    dst.copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(published);
+
+        let mut tiny = [0u8; 4];
+        let err = engine.acquire_frame(0, Some(&mut tiny)).unwrap_err();
+        assert_eq!(err, VnCoreError::BufferTooSmall { required: 8 });
+        assert_eq!(engine.slot.lock().slot_state(), FrameSlotState::CpuReady);
+
+        let mut full = [0u8; 8];
+        let frame = engine.acquire_frame(0, Some(&mut full)).unwrap();
+        assert_eq!(frame.kind, WebcamFrameKind::CpuReady);
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 1);
+        assert_eq!(full, [10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(engine.slot.lock().slot_state(), FrameSlotState::Idle);
+    }
+
+    #[test]
+    fn fifo_teardown_lane_executes_tasks_in_order_and_unblocks_waiters() {
+        let engine = Arc::new(WebcamCaptureEngine::new(WebcamEventSink::new_local()));
+        let seq0 = engine.teardown.current_seq();
+        assert_eq!(seq0, 0);
+        engine.enqueue_teardown_task(TeardownTask {
+            generation: 1,
+            is_graceful: false,
+            active: None,
+            init: None,
+        });
+        engine.enqueue_teardown_task(TeardownTask {
+            generation: 2,
+            is_graceful: false,
+            active: None,
+            init: None,
+        });
+        let seq = engine.teardown.current_seq();
+        assert_eq!(seq, 2);
+        engine.teardown.wait_until(seq);
+        assert!(engine.teardown.state.lock().completed_seq >= 2);
+    }
+
+    #[test]
+    fn local_and_shell_event_sinks_emit_frame_ready_and_failed() {
+        let local_sink = WebcamEventSink::new_local();
+        let engine = WebcamCaptureEngine::new(local_sink);
+        engine.push_frame_ready(7);
+        engine.push_failed(8, "cam lost".to_owned());
+        let drained = engine.drain_local_events(8);
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(
+            drained[0],
+            WebcamSessionEvent::FrameReady { generation: 7 }
+        ));
+        assert!(matches!(
+            &drained[1],
+            WebcamSessionEvent::Failed { generation: 8, message } if message == "cam lost"
+        ));
+
+        let shell_q = Arc::new(EventQueue::new(16, 0, WM_VNOTCH_WAKE));
+        let shell_engine = WebcamCaptureEngine::new(WebcamEventSink::Shell(Arc::clone(&shell_q)));
+        shell_engine.push_frame_ready(9);
+        shell_engine.push_failed(10, "open fail".to_owned());
+        let mut shell_events = Vec::new();
+        let _ = shell_q.drain_into(&mut shell_events, 8);
+        assert_eq!(shell_events.len(), 2);
+        assert!(matches!(
+            shell_events[0],
+            ShellEvent::WebcamFrameReady { generation: 9 }
+        ));
+        assert!(matches!(
+            &shell_events[1],
+            ShellEvent::WebcamFailed { generation: 10, message } if message == "open fail"
+        ));
+    }
+}

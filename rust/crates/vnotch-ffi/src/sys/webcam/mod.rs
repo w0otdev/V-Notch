@@ -7,8 +7,8 @@ pub mod presenter_seam;
 pub mod surface;
 
 pub use capture::{
-    AcquiredFrame, CaptureStartConfig, WebcamCaptureEngine, WebcamSessionEvent, capture_acquire,
-    capture_create, capture_destroy,
+    AcquiredFrame, CaptureStartConfig, WebcamCaptureEngine, WebcamEventSink, WebcamSessionEvent,
+    capture_acquire, capture_create, capture_destroy,
 };
 pub use devices::{enumerate_color_devices, enumerate_devices_json};
 pub use gpu::{SurfaceCopy, gpu_create, gpu_destroy, gpu_present, gpu_submit};

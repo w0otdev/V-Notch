@@ -307,6 +307,18 @@ pub enum ShellEvent {
         /// New `InvisibleMode` state to persist.
         invisible_mode: bool,
     },
+    /// Webcam capture produced a new CPU or GPU frame ready for UI acquisition.
+    WebcamFrameReady {
+        /// Capture generation token (`fade_token`).
+        generation: u64,
+    },
+    /// Webcam capture failed or device disconnected.
+    WebcamFailed {
+        /// Capture generation token (`fade_token`).
+        generation: u64,
+        /// Diagnostic error message.
+        message: String,
+    },
 }
 
 static SHELL_SESSIONS: HandleRegistry<EventQueue<ShellEvent>> = HandleRegistry::new();

@@ -10,18 +10,19 @@ use std::slice;
 use vnotch_core::VnCoreError;
 use vnotch_core::webcam::{
     MAX_PIXELS, PlaneCopyParams, PlaneDesc, WebcamPixelFormat, convert_rgb24_to_bgra8,
-    copy_validated_plane,
+    copy_validated_plane, validate_surface_write_args,
 };
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::events::acquire_shell_event_session;
 use crate::exports::m04::{read_req, to_status, write_out};
 use crate::simd::webcam::{
     convert_gray8_to_bgra8_fast, convert_nv12_to_bgra8_fast, convert_rgb_in_place_fast,
     convert_yuy2_to_bgra8_fast,
 };
 use crate::sys::webcam::{
-    CaptureStartConfig, capture_acquire, capture_create, capture_destroy, enumerate_devices_json,
-    gpu_create, gpu_destroy, gpu_present, gpu_submit,
+    CaptureStartConfig, WebcamEventSink, capture_acquire, capture_create, capture_destroy,
+    enumerate_devices_json, gpu_create, gpu_destroy, gpu_present, gpu_submit,
 };
 
 use super::pods::{
@@ -63,12 +64,46 @@ pub extern "system" fn vn_webcam_enumerate_devices(out_json: *mut VnOwnedBytes) 
 }
 
 /// Creates a webcam capture engine instance and returns its generational handle.
+///
+/// When `session > 0`, forwards `WebcamFrameReady`/`WebcamFailed` to that M04 `ShellEvents` queue.
+/// When `session == 0`, binds a local queue drained by [`vn_webcam_capture_poll_events`].
 #[unsafe(no_mangle)]
-pub extern "system" fn vn_webcam_capture_create(_session: i64, out_handle: *mut i64) -> i32 {
+pub extern "system" fn vn_webcam_capture_create(session: i64, out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         write_out(out_handle, 0)?;
-        let handle = capture_create(None).map_err(to_status)?;
+        let sink = match session.cmp(&0) {
+            std::cmp::Ordering::Equal => WebcamEventSink::new_local(),
+            std::cmp::Ordering::Greater => {
+                let queue = acquire_shell_event_session(session).ok_or(VnStatus::InvalidArg)?;
+                WebcamEventSink::Shell(queue)
+            }
+            std::cmp::Ordering::Less => return Err(VnStatus::InvalidArg),
+        };
+        let handle = capture_create(sink).map_err(to_status)?;
         write_out(out_handle, handle)
+    })
+}
+
+/// Polls up to `max_events` queued webcam events as UTF-8 JSON for `session == 0` capture handles.
+///
+/// Caller must free non-empty `out_json_utf8` via `vn_free_bytes`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_webcam_capture_poll_events(
+    handle: i64,
+    max_events: u32,
+    out_json_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        write_out(out_json_utf8, VnOwnedBytes::empty())?;
+        let engine = capture_acquire(handle).ok_or(VnStatus::InvalidArg)?;
+        let cap = usize::try_from(max_events).unwrap_or(64).min(256);
+        let events = engine.drain_local_events(cap);
+        if events.is_empty() {
+            return Ok(());
+        }
+        let json = serde_json::to_vec(&events).map_err(|_| VnStatus::Fail)?;
+        let owned = VnOwnedBytes::from_vec(json).map_err(to_status)?;
+        write_out(out_json_utf8, owned)
     })
 }
 
@@ -279,6 +314,40 @@ pub extern "system" fn vn_webcam_gpu_destroy_v2(handle: i64) -> i32 {
     })
 }
 
+fn validate_plane_copy_request(
+    r: &VnWebcamPlaneCopyRequest,
+) -> Result<(PlaneCopyParams, usize, usize), VnStatus> {
+    if r.src.is_null() || r.dst.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    let format = WebcamPixelFormat::try_from(r.format).map_err(to_status)?;
+    validate_surface_write_args(r.desc.width, r.desc.height, r.dst_pitch).map_err(to_status)?;
+    if r.src_cap < r.desc.buffer_capacity {
+        return Err(VnStatus::InvalidArg);
+    }
+    let src_len = usize::try_from(r.src_cap).map_err(|_| VnStatus::InvalidArg)?;
+    let h = usize::try_from(r.desc.height).map_err(|_| VnStatus::InvalidArg)?;
+    let dst_pitch = usize::try_from(r.dst_pitch).map_err(|_| VnStatus::InvalidArg)?;
+    let dst_len = dst_pitch.checked_mul(h).ok_or(VnStatus::InvalidArg)?;
+    let max_slice = usize::try_from(isize::MAX).unwrap_or(usize::MAX);
+    if src_len > max_slice || dst_len > max_slice {
+        return Err(VnStatus::InvalidArg);
+    }
+    let params = PlaneCopyParams {
+        desc: PlaneDesc {
+            width: r.desc.width,
+            height: r.desc.height,
+            start_index: r.desc.start_index,
+            stride: r.desc.stride,
+            buffer_capacity: r.desc.buffer_capacity,
+        },
+        format,
+        alpha_mode: r.alpha_mode,
+        dst_pitch: r.dst_pitch,
+    };
+    Ok((params, src_len, dst_len))
+}
+
 /// Validates source plane geometry (`VnWebcamPlaneCopyRequest`) and copies/converts into strided `BGRA8`.
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_webcam_validate_and_copy_plane(
@@ -286,32 +355,13 @@ pub extern "system" fn vn_webcam_validate_and_copy_plane(
 ) -> i32 {
     ffi_guard(|| {
         let r = read_req(req)?;
-        if r.src.is_null() || r.dst.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let format = WebcamPixelFormat::try_from(r.format).map_err(to_status)?;
-        let src_len = usize::try_from(r.src_cap).map_err(|_| VnStatus::InvalidArg)?;
-        let h = usize::try_from(r.desc.height).map_err(|_| VnStatus::InvalidArg)?;
-        let dst_pitch = usize::try_from(r.dst_pitch).map_err(|_| VnStatus::InvalidArg)?;
-        let dst_len = dst_pitch.checked_mul(h).ok_or(VnStatus::InvalidArg)?;
-        // SAFETY: `src` and `dst` are non-null and validated for `src_len` and `dst_len` bytes.
+        let (params, src_len, dst_len) = validate_plane_copy_request(&r)?;
+        // SAFETY: `src` and `dst` are non-null and validated for surface bounds and capacities above.
         let (src, dst) = unsafe {
             (
                 slice::from_raw_parts(r.src, src_len),
                 slice::from_raw_parts_mut(r.dst, dst_len),
             )
-        };
-        let params = PlaneCopyParams {
-            desc: PlaneDesc {
-                width: r.desc.width,
-                height: r.desc.height,
-                start_index: r.desc.start_index,
-                stride: r.desc.stride,
-                buffer_capacity: r.desc.buffer_capacity,
-            },
-            format,
-            alpha_mode: r.alpha_mode,
-            dst_pitch: r.dst_pitch,
         };
         copy_validated_plane(src, &params, dst).map_err(to_status)
     })
