@@ -636,16 +636,18 @@ mod tests {
     #[test]
     fn endpoint_id_encoding_accepts_511_and_rejects_512_units() {
         let ok_511 = [b'a'; 511];
-        let Ok(units) = encode_endpoint_id(ok_511.as_ptr(), 511) else {
-            return;
-        };
-        assert_eq!(units.len(), 511);
-        let Some(wide_z) = build_endpoint_id_z(&units) else {
-            return;
-        };
-        assert_eq!(wide_z.len(), 512);
-        assert_eq!(&wide_z[..511], &units[..]);
-        assert_eq!(wide_z[511], 0);
+        let encoded = encode_endpoint_id(ok_511.as_ptr(), 511);
+        assert!(encoded.is_ok());
+        if let Ok(units) = encoded {
+            assert_eq!(units.len(), 511);
+            let wide_z = build_endpoint_id_z(&units);
+            assert!(wide_z.is_some());
+            if let Some(wide_z) = wide_z {
+                assert_eq!(wide_z.len(), 512);
+                assert_eq!(&wide_z[..511], &units[..]);
+                assert_eq!(wide_z[511], 0);
+            }
+        }
 
         let too_long = [b'a'; 512];
         assert_eq!(
