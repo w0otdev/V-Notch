@@ -461,22 +461,20 @@ impl WebcamCaptureEngine {
 
     fn bind_presenter_device9(&self, presenter: &dyn WebcamPresenterSeam) {
         let dev9 = presenter.device9_ptr();
+        let mut copy_guard = self.surface_copy.lock();
         let prev = self.gpu_device9_ptr.swap(dev9, Ordering::AcqRel);
         if dev9 == 0 {
-            *self.surface_copy.lock() = None;
+            *copy_guard = None;
             self.slot.lock().clear_gpu_pending(false);
             return;
         }
-        let mut copy_guard = self.surface_copy.lock();
         let cleared_or_changed = prev != dev9
             || copy_guard
                 .as_ref()
                 .is_some_and(|(cached_dev, _, _, _)| *cached_dev != dev9);
         if cleared_or_changed {
             *copy_guard = None;
-            drop(copy_guard);
             self.slot.lock().clear_gpu_pending(false);
-            copy_guard = self.surface_copy.lock();
         }
         if copy_guard.is_none() {
             let (max_w, max_h) = presenter.max_dimensions();
@@ -570,15 +568,21 @@ impl WebcamCaptureEngine {
 
     /// Attaches or updates the `D3D9` device for GPU `SurfaceCopy` fast-path.
     pub fn set_gpu_device9(&self, device9_ptr: isize, width: i32, height: i32) -> i32 {
-        self.gpu_device9_ptr.store(device9_ptr, Ordering::Release);
+        let mut copy_guard = self.surface_copy.lock();
+        let prev = self.gpu_device9_ptr.swap(device9_ptr, Ordering::AcqRel);
         if device9_ptr == 0 {
-            *self.surface_copy.lock() = None;
+            *copy_guard = None;
+            self.slot.lock().clear_gpu_pending(false);
             return 0;
+        }
+        if prev != device9_ptr {
+            *copy_guard = None;
+            self.slot.lock().clear_gpu_pending(false);
         }
         // SAFETY: Caller passes borrowed `IDirect3DDevice9Ex*` from `D3D9Presenter`.
         match unsafe { SurfaceCopy::from_raw_device9(device9_ptr, width, height) } {
             Ok(copy) => {
-                *self.surface_copy.lock() = Some((device9_ptr, width, height, copy));
+                *copy_guard = Some((device9_ptr, width, height, copy));
                 0
             }
             Err(hr) => hr,
@@ -606,7 +610,7 @@ impl WebcamCaptureEngine {
             return;
         }
         let Ok(_mta) = WinRtMtaGuard::enter() else {
-            self.fail_open(params.generation, "WinRT MTA init failed".to_owned());
+            self.finish_open_error(params.generation, "WinRT MTA init failed".to_owned());
             return;
         };
         match self.open_winrt_capture(params) {
@@ -617,18 +621,21 @@ impl WebcamCaptureEngine {
     }
 
     fn finish_open_error(&self, generation: u64, message: String) {
-        if self.is_current(generation) {
-            self.fail_open(generation, message);
-        } else {
-            self.finish_attempt(generation, StartOutcome::AbortedKeepActive);
+        let was_current = {
+            let mut slot = self.slot.lock();
+            let snap = slot.snapshot();
+            let active = snap.is_active() && snap.generation == generation;
+            let outcome = if active {
+                StartOutcome::FailedInactive
+            } else {
+                StartOutcome::AbortedKeepActive
+            };
+            slot.finish_start_attempt(generation, outcome);
+            active
+        };
+        if was_current {
+            self.push_failed(generation, message);
         }
-    }
-
-    fn fail_open(&self, generation: u64, message: String) {
-        self.slot
-            .lock()
-            .finish_start_attempt(generation, StartOutcome::FailedInactive);
-        self.push_failed(generation, message);
     }
 
     fn open_winrt_capture(
@@ -821,9 +828,8 @@ impl WebcamCaptureEngine {
         frame: &MediaFrameReference,
         stamp: (u64, u64),
     ) -> GpuSubmitOutcome {
-        let (generation, now_ns) = stamp;
-        let dev9 = self.gpu_device9_ptr.load(Ordering::Acquire);
-        if dev9 == 0 {
+        let expected_dev9 = self.gpu_device9_ptr.load(Ordering::Acquire);
+        if expected_dev9 == 0 {
             return GpuSubmitOutcome::FallbackCpu;
         }
         let surface_ptr = surface.as_raw() as isize;
@@ -831,7 +837,39 @@ impl WebcamCaptureEngine {
             return GpuSubmitOutcome::FallbackCpu;
         };
         let owner_ptr = owner.as_raw() as isize;
-        let Some(hr) = self.submit_with_bound_copy(dev9, surface_ptr, owner_ptr) else {
+        // SAFETY: `surface_ptr` is a valid borrowed WinRT `IDirect3DSurface`.
+        let Some((frame_w, frame_h)) = (unsafe { probe_surface_dimensions(surface_ptr) }) else {
+            return GpuSubmitOutcome::FallbackCpu;
+        };
+        self.submit_locked_gpu_frame(expected_dev9, stamp, |copy_guard, dev9| {
+            submit_with_bound_copy(
+                copy_guard,
+                dev9,
+                (frame_w, frame_h),
+                (surface_ptr, owner_ptr),
+            )
+        })
+    }
+
+    fn submit_locked_gpu_frame<F>(
+        &self,
+        expected_dev9: isize,
+        stamp: (u64, u64),
+        submit_op: F,
+    ) -> GpuSubmitOutcome
+    where
+        F: FnOnce(&mut Option<(isize, i32, i32, SurfaceCopy)>, isize) -> Option<i32>,
+    {
+        let (generation, now_ns) = stamp;
+        let mut copy_guard = self.surface_copy.lock();
+        let dev9 = self.gpu_device9_ptr.load(Ordering::Acquire);
+        if dev9 == 0 || dev9 != expected_dev9 {
+            return GpuSubmitOutcome::FallbackCpu;
+        }
+        if !self.slot.lock().can_accept_frame(generation, now_ns) {
+            return GpuSubmitOutcome::BusyDrop;
+        }
+        let Some(hr) = submit_op(&mut copy_guard, dev9) else {
             return GpuSubmitOutcome::FallbackCpu;
         };
         match classify_gpu_submit_hr(hr) {
@@ -850,29 +888,6 @@ impl WebcamCaptureEngine {
                 GpuSubmitOutcome::FallbackCpu
             }
         }
-    }
-
-    fn submit_with_bound_copy(
-        &self,
-        dev9: isize,
-        surface_ptr: isize,
-        owner_ptr: isize,
-    ) -> Option<i32> {
-        // SAFETY: `surface_ptr` is a valid borrowed WinRT `IDirect3DSurface`.
-        let (frame_w, frame_h) = unsafe { probe_surface_dimensions(surface_ptr) }?;
-        let mut copy_guard = self.surface_copy.lock();
-        let needs_rebind = match *copy_guard {
-            Some((cached_dev, cw, ch, _)) => cached_dev != dev9 || cw != frame_w || ch != frame_h,
-            None => true,
-        };
-        if needs_rebind {
-            // SAFETY: `dev9` is borrowed from the bound `D3D9Presenter`.
-            let copy = unsafe { SurfaceCopy::from_raw_device9(dev9, frame_w, frame_h) }.ok()?;
-            *copy_guard = Some((dev9, frame_w, frame_h, copy));
-        }
-        let (_, _, _, ref copy) = *copy_guard.as_ref()?;
-        // SAFETY: `surface_ptr` and `owner_ptr` are valid live WinRT interfaces borrowed for this call.
-        Some(unsafe { copy.submit(surface_ptr, owner_ptr) })
     }
 
     fn publish_software_bitmap(
@@ -1033,6 +1048,28 @@ fn normalize_bitmap_for_slot(
         BitmapAlphaMode::Premultiplied,
     )
     .ok()
+}
+
+fn submit_with_bound_copy(
+    copy_guard: &mut Option<(isize, i32, i32, SurfaceCopy)>,
+    dev9: isize,
+    dims: (i32, i32),
+    ptrs: (isize, isize),
+) -> Option<i32> {
+    let (frame_w, frame_h) = dims;
+    let (surface_ptr, owner_ptr) = ptrs;
+    let needs_rebind = match *copy_guard {
+        Some((cached_dev, cw, ch, _)) => cached_dev != dev9 || cw != frame_w || ch != frame_h,
+        None => true,
+    };
+    if needs_rebind {
+        // SAFETY: `dev9` is borrowed from the bound `D3D9Presenter` and verified under `surface_copy` lock.
+        let copy = unsafe { SurfaceCopy::from_raw_device9(dev9, frame_w, frame_h) }.ok()?;
+        *copy_guard = Some((dev9, frame_w, frame_h, copy));
+    }
+    let (_, _, _, ref copy) = *copy_guard.as_ref()?;
+    // SAFETY: `surface_ptr` and `owner_ptr` are valid live WinRT interfaces borrowed for this call.
+    Some(unsafe { copy.submit(surface_ptr, owner_ptr) })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1332,5 +1369,75 @@ mod tests {
             &events[0],
             WebcamSessionEvent::Failed { generation, message } if *generation == gen2 && message == "device missing"
         ));
+    }
+
+    #[test]
+    fn concurrent_bind_presenter_recreate_never_wedges_gpu_pending() {
+        let engine = Arc::new(WebcamCaptureEngine::new(WebcamEventSink::new_local()));
+        let generation = engine.enter_start_state(30).unwrap();
+        let presenter = Arc::new(MockPresenter(AtomicIsize::new(0x1000)));
+        engine.bind_presenter_device9(&*presenter);
+
+        let b1 = Arc::new(std::sync::Barrier::new(2));
+        let b2 = Arc::new(std::sync::Barrier::new(2));
+        let (eng_t, pres_t, b1_t, b2_t) = (
+            Arc::clone(&engine),
+            Arc::clone(&presenter),
+            Arc::clone(&b1),
+            Arc::clone(&b2),
+        );
+        let ui = std::thread::spawn(move || {
+            b1_t.wait();
+            pres_t.0.store(0x2000, Ordering::Release);
+            eng_t.bind_presenter_device9(&*pres_t);
+            b2_t.wait();
+        });
+        let outcome =
+            engine.submit_locked_gpu_frame(0x1000, (generation, 50_000_000), |_, dev9| {
+                assert_eq!(dev9, 0x1000);
+                b1.wait();
+                Some(0)
+            });
+        b2.wait();
+        ui.join().unwrap();
+
+        assert_eq!(outcome, GpuSubmitOutcome::Submitted);
+        assert_eq!(engine.slot.lock().slot_state(), FrameSlotState::Idle);
+        assert!(engine.slot.lock().can_accept_frame(generation, 100_000_000));
+    }
+
+    #[test]
+    fn concurrent_bind_presenter_zero_aborts_stale_expected_dev9_submit() {
+        let engine = Arc::new(WebcamCaptureEngine::new(WebcamEventSink::new_local()));
+        let generation = engine.enter_start_state(30).unwrap();
+        let presenter = Arc::new(MockPresenter(AtomicIsize::new(0x1000)));
+        engine.bind_presenter_device9(&*presenter);
+
+        let b1 = Arc::new(std::sync::Barrier::new(2));
+        let b2 = Arc::new(std::sync::Barrier::new(2));
+        let (eng_t, pres_t, b1_t, b2_t) = (
+            Arc::clone(&engine),
+            Arc::clone(&presenter),
+            Arc::clone(&b1),
+            Arc::clone(&b2),
+        );
+        let ui = std::thread::spawn(move || {
+            b1_t.wait();
+            pres_t.0.store(0, Ordering::Release);
+            eng_t.bind_presenter_device9(&*pres_t);
+            b2_t.wait();
+        });
+        b1.wait();
+        b2.wait();
+        let invoked = AtomicBool::new(false);
+        let outcome = engine.submit_locked_gpu_frame(0x1000, (generation, 50_000_000), |_, _| {
+            invoked.store(true, Ordering::Release);
+            Some(0)
+        });
+        ui.join().unwrap();
+
+        assert!(!invoked.load(Ordering::Acquire));
+        assert_eq!(outcome, GpuSubmitOutcome::FallbackCpu);
+        assert_eq!(engine.slot.lock().slot_state(), FrameSlotState::Idle);
     }
 }
