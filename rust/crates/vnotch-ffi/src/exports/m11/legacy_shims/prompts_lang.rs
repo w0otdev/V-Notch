@@ -47,14 +47,19 @@ pub extern "system" fn vn_translation_glossary_find(
         };
         let src_u16: Vec<u16> = entry.source.encode_utf16().collect();
         let meaning_u16: Vec<u16> = entry.meaning.encode_utf16().collect();
-        write_u16_out(out_src_buf, out_src_cap, out_src_len, &src_u16)?;
-        write_u16_out(
+        write_out_bool(out_found, true)?;
+        let src_res = write_u16_out(out_src_buf, out_src_cap, out_src_len, &src_u16);
+        let meaning_res = write_u16_out(
             out_meaning_buf,
             out_meaning_cap,
             out_meaning_len,
             &meaning_u16,
-        )?;
-        write_out_bool(out_found, true)
+        );
+        if matches!(src_res, Err(VnStatus::InvalidArg)) {
+            return src_res;
+        }
+        meaning_res?;
+        src_res
     })
 }
 

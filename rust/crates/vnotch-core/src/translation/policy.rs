@@ -332,7 +332,7 @@ pub fn is_allowed_model_download_uri(
     if scheme != "https" || user_info_len != 0 || !is_default_port {
         return false;
     }
-    host == "huggingface.co"
+    host.eq_ignore_ascii_case("huggingface.co")
         || ends_with_icase(host, ".huggingface.co")
         || ends_with_icase(host, ".hf.co")
 }
@@ -736,6 +736,9 @@ fn resolve_entry_name<R: Read + Seek>(
     prefixes: &[&str],
     name: &str,
 ) -> Result<String, VnCoreError> {
+    if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
+        return Err(VnCoreError::InvalidArg("invalid nupkg asset name"));
+    }
     for prefix in prefixes {
         let candidate = format!("{prefix}{name}");
         if archive.index_for_name(&candidate).is_some() {
@@ -827,3 +830,56 @@ pub const VULKAN_ASSETS: [NupkgAssetSpec<'static>; 4] = [
         sha256_hex: "7465A5E0B304255A62FB2E5D01C106CC39FC0F4362BFD99FF99ACB1278CACCCC",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    #[test]
+    fn model_uri_accepts_case_insensitive_huggingface_host() {
+        assert!(is_allowed_model_download_uri(
+            "https",
+            0,
+            true,
+            "HUGGINGFACE.CO"
+        ));
+        assert!(is_allowed_model_download_uri("https", 0, true, "cdn.HF.CO"));
+        assert!(!is_allowed_model_download_uri(
+            "http",
+            0,
+            true,
+            "huggingface.co"
+        ));
+    }
+
+    #[test]
+    fn extract_nupkg_assets_rejects_traversal_names() {
+        let mut buf = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut buf));
+            let opts = SimpleFileOptions::default();
+            zw.start_file("runtimes/win-x64/native/vulkan/ok.dll", opts)
+                .ok();
+            let _ = zw.write_all(b"abc");
+            let _ = zw.finish();
+        }
+        for bad in ["", "../ok.dll", "sub/ok.dll", r"sub\ok.dll", ".."] {
+            let specs = [NupkgAssetSpec {
+                name: bad,
+                sha256_hex: &"0".repeat(64),
+            }];
+            let res = extract_nupkg_assets(
+                Cursor::new(buf.as_slice()),
+                &VULKAN_NUPKG_PREFIXES,
+                &specs,
+                1024,
+            );
+            assert!(matches!(res, Err(VnCoreError::InvalidArg(_))), "{bad}");
+        }
+    }
+}

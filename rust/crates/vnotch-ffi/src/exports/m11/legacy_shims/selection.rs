@@ -204,6 +204,51 @@ fn zero_selection_outputs(
     write_out(handle, 0)
 }
 
+struct SelectionOutPtrs {
+    text: *mut u16,
+    capacity: i32,
+    length: *mut i32,
+    rectangle: *mut f64,
+    editable: *mut u8,
+    truncated: *mut u8,
+    handle: *mut i64,
+}
+
+fn commit_legacy_selection(new_id: i64, out: &SelectionOutPtrs) -> Result<(), VnStatus> {
+    let Some(data) = LEGACY_SELECTIONS.acquire(new_id) else {
+        return Err(VnStatus::InvalidArg);
+    };
+    let units: Vec<u16> = data.text.encode_utf16().collect();
+    let res = (|| {
+        write_u16_out(out.text, out.capacity, out.length, &units)?;
+        // SAFETY: `rectangle` points to caller's `Span<double>` of 4 elements.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.bounds.as_ptr(), out.rectangle, 4);
+        }
+        write_out_bool(out.editable, data.editable)?;
+        write_out_bool(out.truncated, data.truncated)?;
+        write_out(out.handle, new_id)
+    })();
+    drop(data);
+    if res.is_err() {
+        let _ = LEGACY_SELECTIONS.remove(new_id);
+    }
+    res
+}
+
+fn read_selection_inner(
+    req: SelectionCaptureReq,
+    out: &SelectionOutPtrs,
+    protected_input: *mut u8,
+) -> Result<(), VnStatus> {
+    let (maybe_id, prot) = capture_selection_handle(req).map_err(to_status)?;
+    write_out_bool(protected_input, prot)?;
+    match maybe_id {
+        Some(new_id) => commit_legacy_selection(new_id, out),
+        None => Ok(()),
+    }
+}
+
 /// Legacy ABI 2.1 `vn_selection_read`.
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_selection_read(
@@ -212,7 +257,7 @@ pub extern "system" fn vn_selection_read(
     event_id_length: i32,
     focus_hwnd: isize,
     previous_handle: i64,
-    _manual: u8,
+    manual: u8,
     allow_self: u8,
     limit: i32,
     text: *mut u16,
@@ -235,30 +280,24 @@ pub extern "system" fn vn_selection_read(
             return Err(VnStatus::InvalidArg);
         }
         zero_selection_outputs(length, protected_input, editable, truncated, handle)?;
-        let lim_u = usize::try_from(limit).map_err(|_| VnStatus::InvalidArg)?;
-        let (maybe_id, prot) = capture_selection_handle(SelectionCaptureReq {
+        let req = SelectionCaptureReq {
             window_hwnd: hwnd,
             focus_hwnd,
             previous_handle,
             allow_self: allow_self != 0,
-            limit: lim_u,
-        })
-        .map_err(to_status)?;
-        write_out_bool(protected_input, prot)?;
-        let Some(entry) = maybe_id.and_then(|id| LEGACY_SELECTIONS.acquire(id).map(|e| (id, e)))
-        else {
-            return Ok(());
+            manual: manual != 0,
+            limit: usize::try_from(limit).map_err(|_| VnStatus::InvalidArg)?,
         };
-        let (new_id, data) = entry;
-        let units: Vec<u16> = data.text.encode_utf16().collect();
-        write_u16_out(text, capacity, length, &units)?;
-        // SAFETY: `rectangle` points to caller's `Span<double>` of 4 elements.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.bounds.as_ptr(), rectangle, 4);
-        }
-        write_out_bool(editable, data.editable)?;
-        write_out_bool(truncated, data.truncated)?;
-        write_out(handle, new_id)
+        let out = SelectionOutPtrs {
+            text,
+            capacity,
+            length,
+            rectangle,
+            editable,
+            truncated,
+            handle,
+        };
+        read_selection_inner(req, &out, protected_input)
     })
 }
 

@@ -122,3 +122,12 @@ pub(crate) unsafe fn resolve_proc<F: Copy>(
     // SAFETY: Caller guarantees `F` matches the C function pointer layout (`size_of::<F>() == size_of::<usize>()`).
     Ok(unsafe { std::mem::transmute_copy::<_, F>(&func) })
 }
+
+/// Resolves an optional exported symbol address from `module`, returning `None` if absent.
+///
+/// # Safety
+/// Caller must ensure `F` matches the exact C ABI signature of `symbol`.
+pub(crate) unsafe fn resolve_proc_opt<F: Copy>(module: HMODULE, symbol: &CStr) -> Option<F> {
+    // SAFETY: Forwarded to `resolve_proc` with identical caller safety preconditions.
+    unsafe { resolve_proc(module, symbol) }.ok()
+}

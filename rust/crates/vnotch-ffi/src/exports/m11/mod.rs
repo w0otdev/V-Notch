@@ -370,6 +370,67 @@ mod tests {
 
     #[cfg_attr(
         miri,
+        ignore = "Spawns background COM/MTA OS worker thread unsupported under Miri"
+    )]
+    #[test]
+    fn selection_reader_abi_22_replace_returns_false_for_unknown_handle() {
+        let mut reader = 0_i64;
+        let cfg = VnSelectionReaderConfigPod {
+            policy_json_utf8: null(),
+            policy_len: 0,
+            flags: 0,
+        };
+        assert_eq!(
+            vn_selection_reader_create(0, &raw const cfg, &raw mut reader),
+            VN_OK
+        );
+        let repl_txt = "replaced";
+        let repl_req = VnSelectionReplaceRequest {
+            selection_id: 999_999,
+            replacement_utf8: repl_txt.as_ptr(),
+            replacement_len: u32_len(repl_txt.len()),
+            reserved: 0,
+        };
+        let mut replaced = 1_u8;
+        assert_eq!(
+            vn_selection_reader_replace(reader, &raw const repl_req, &raw mut replaced),
+            VN_OK
+        );
+        assert_eq!(replaced, 0);
+        assert_eq!(vn_selection_reader_destroy(reader), VN_OK);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_glossary_buffer_too_small_populates_both_lengths_and_found() {
+        let text = to_u16("yêu xa");
+        let src = to_u16("auto");
+        let mut tiny_src = [0_u16; 1];
+        let mut tiny_meaning = [0_u16; 1];
+        let mut src_need = 0_i32;
+        let mut meaning_need = 0_i32;
+        let mut found = 0_u8;
+        let rc = vn_translation_glossary_find(
+            text.as_ptr(),
+            i32_len(text.len()),
+            src.as_ptr(),
+            i32_len(src.len()),
+            tiny_src.as_mut_ptr(),
+            1,
+            &raw mut src_need,
+            tiny_meaning.as_mut_ptr(),
+            1,
+            &raw mut meaning_need,
+            &raw mut found,
+        );
+        assert_eq!(rc, VN_ERR_BUFFER_TOO_SMALL);
+        assert_eq!(found, 1);
+        assert_eq!(src_need, 2);
+        assert!(meaning_need > 100);
+    }
+
+    #[cfg_attr(
+        miri,
         ignore = "Calls GlobalMemoryStatusEx / LoadLibraryExW unsupported under Miri"
     )]
     #[cfg(feature = "legacy-shims")]

@@ -5,16 +5,12 @@
     reason = "Every extern \"system\" export validates raw pointer nullness, length, and alignment inside ffi_guard"
 )]
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use super::pods::{
     VnSelectionReaderConfigPod, VnSelectionReplaceRequest, ensure_out_ptr, ensure_out_u8, read_req,
     read_utf8_opt, to_status, write_out, write_out_bool, write_owned_vec,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::sys::m11::selection::{SELECTION_READERS, SelectionReaderHandle};
-
-static MANUAL_SCAN_VERSION: AtomicU64 = AtomicU64::new(1);
 
 fn acquire_reader(handle: i64) -> Result<std::sync::Arc<SelectionReaderHandle>, VnStatus> {
     SELECTION_READERS
@@ -27,8 +23,11 @@ fn config_pod_to_json(pod: VnSelectionReaderConfigPod) -> Result<String, VnStatu
     if !raw.trim().is_empty() {
         return Ok(raw.to_owned());
     }
+    let auto_watch = (pod.flags & 0b01) != 0;
     let enable_shift = (pod.flags & 0b10) != 0;
-    Ok(format!("{{\"enableShiftHook\":{enable_shift}}}"))
+    Ok(format!(
+        "{{\"automaticWatching\":{auto_watch},\"enableShiftHook\":{enable_shift}}}"
+    ))
 }
 
 /// Creates a UIAutomation/double-Shift selection reader (`vn_selection_reader_create`).
@@ -85,8 +84,7 @@ pub extern "system" fn vn_selection_reader_request_manual(
     ffi_guard(|| {
         ensure_out_ptr(out_version)?;
         let handle = acquire_reader(reader)?;
-        handle.request_manual(0, 0).map_err(to_status)?;
-        let ver = MANUAL_SCAN_VERSION.fetch_add(1, Ordering::Relaxed);
+        let ver = handle.request_manual(0, 0).map_err(to_status)?;
         write_out(out_version, ver)
     })
 }
@@ -104,10 +102,10 @@ pub extern "system" fn vn_selection_reader_replace(
         let pod = read_req(req)?;
         let replacement = read_utf8_opt(pod.replacement_utf8, pod.replacement_len, false)?;
         let sel_id = i64::try_from(pod.selection_id).map_err(|_| VnStatus::InvalidArg)?;
-        handle
+        let replaced = handle
             .request_replace(sel_id, replacement.to_owned())
             .map_err(to_status)?;
-        write_out_bool(out_replaced, true)
+        write_out_bool(out_replaced, replaced)
     })
 }
 

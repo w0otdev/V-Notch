@@ -16,8 +16,8 @@ use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
 use crate::ml::{
-    OwnedModule, current_module_dir, load_library_restricted, resolve_proc, runtime_missing,
-    to_wide_null,
+    OwnedModule, current_module_dir, load_library_restricted, resolve_proc, resolve_proc_opt,
+    runtime_missing, to_wide_null,
 };
 
 /// Opaque llama.cpp model pointer (`struct llama_model*`).
@@ -107,6 +107,14 @@ struct LlamaSamplerChainParams {
     no_perf: u8,
 }
 
+/// ABI mirror of `struct llama_chat_message`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LlamaChatMessage {
+    role: *const c_char,
+    content: *const c_char,
+}
+
 type FnBackendInit = extern "C" fn();
 type FnSupportsGpuOffload = extern "C" fn() -> bool;
 type FnModelDefaultParams = extern "C" fn() -> LlamaModelParams;
@@ -116,7 +124,13 @@ type FnModelLoadFromFile = extern "C" fn(*const c_char, LlamaModelParams) -> Lla
 type FnModelFree = extern "C" fn(LlamaModelPtr);
 type FnInitFromModel = extern "C" fn(LlamaModelPtr, LlamaContextParams) -> LlamaContextPtr;
 type FnContextFree = extern "C" fn(LlamaContextPtr);
+type FnGetMemory = extern "C" fn(LlamaContextPtr) -> *mut c_void;
+type FnMemoryClear = extern "C" fn(*mut c_void, bool);
+type FnKvCacheClear = extern "C" fn(LlamaContextPtr);
 type FnModelGetVocab = extern "C" fn(LlamaModelPtr) -> LlamaVocabPtr;
+type FnModelChatTemplate = extern "C" fn(LlamaModelPtr, *const c_char) -> *const c_char;
+type FnChatApplyTemplate =
+    extern "C" fn(*const c_char, *const LlamaChatMessage, usize, bool, *mut c_char, i32) -> i32;
 type FnVocabIsEog = extern "C" fn(LlamaVocabPtr, LlamaToken) -> bool;
 type FnTokenize =
     extern "C" fn(LlamaVocabPtr, *const c_char, i32, *mut LlamaToken, i32, bool, bool) -> i32;
@@ -125,13 +139,17 @@ type FnBatchGetOne = extern "C" fn(*mut LlamaToken, i32) -> LlamaBatch;
 type FnDecode = extern "C" fn(LlamaContextPtr, LlamaBatch) -> i32;
 type FnSamplerChainInit = extern "C" fn(LlamaSamplerChainParams) -> LlamaSamplerPtr;
 type FnSamplerChainAdd = extern "C" fn(LlamaSamplerPtr, LlamaSamplerPtr);
+type FnSamplerInitGrammar =
+    extern "C" fn(LlamaVocabPtr, *const c_char, *const c_char) -> LlamaSamplerPtr;
+type FnSamplerInitTopK = extern "C" fn(i32) -> LlamaSamplerPtr;
+type FnSamplerInitTopP = extern "C" fn(f32, usize) -> LlamaSamplerPtr;
+type FnSamplerInitTemp = extern "C" fn(f32) -> LlamaSamplerPtr;
+type FnSamplerInitDist = extern "C" fn(u32) -> LlamaSamplerPtr;
 type FnSamplerInitGreedy = extern "C" fn() -> LlamaSamplerPtr;
 type FnSamplerSample = extern "C" fn(LlamaSamplerPtr, LlamaContextPtr, i32) -> LlamaToken;
 type FnSamplerFree = extern "C" fn(LlamaSamplerPtr);
 
-struct LlamaApi {
-    _deps: Vec<OwnedModule>,
-    _llama: OwnedModule,
+struct CoreLlamaProcs {
     backend_init: FnBackendInit,
     supports_gpu_offload: FnSupportsGpuOffload,
     model_default_params: FnModelDefaultParams,
@@ -152,6 +170,63 @@ struct LlamaApi {
     sampler_init_greedy: FnSamplerInitGreedy,
     sampler_sample: FnSamplerSample,
     sampler_free: FnSamplerFree,
+}
+
+impl CoreLlamaProcs {
+    unsafe fn load(m: windows_sys::Win32::Foundation::HMODULE) -> Result<Self, VnCoreError> {
+        // SAFETY: Caller guarantees `m` is a loaded `llama.dll`.
+        unsafe {
+            Ok(Self {
+                backend_init: resolve_proc(m, c"llama_backend_init")?,
+                supports_gpu_offload: resolve_proc(m, c"llama_supports_gpu_offload")?,
+                model_default_params: resolve_proc(m, c"llama_model_default_params")?,
+                context_default_params: resolve_proc(m, c"llama_context_default_params")?,
+                sampler_chain_default_params: resolve_proc(
+                    m,
+                    c"llama_sampler_chain_default_params",
+                )?,
+                model_load_from_file: resolve_proc(m, c"llama_model_load_from_file")?,
+                model_free: resolve_proc(m, c"llama_model_free")?,
+                init_from_model: resolve_proc(m, c"llama_init_from_model")?,
+                context_free: resolve_proc(m, c"llama_free")?,
+                model_get_vocab: resolve_proc(m, c"llama_model_get_vocab")?,
+                vocab_is_eog: resolve_proc(m, c"llama_vocab_is_eog")?,
+                tokenize: resolve_proc(m, c"llama_tokenize")?,
+                token_to_piece: resolve_proc(m, c"llama_token_to_piece")?,
+                batch_get_one: resolve_proc(m, c"llama_batch_get_one")?,
+                decode: resolve_proc(m, c"llama_decode")?,
+                sampler_chain_init: resolve_proc(m, c"llama_sampler_chain_init")?,
+                sampler_chain_add: resolve_proc(m, c"llama_sampler_chain_add")?,
+                sampler_init_greedy: resolve_proc(m, c"llama_sampler_init_greedy")?,
+                sampler_sample: resolve_proc(m, c"llama_sampler_sample")?,
+                sampler_free: resolve_proc(m, c"llama_sampler_free")?,
+            })
+        }
+    }
+}
+
+struct LlamaApi {
+    _deps: Vec<OwnedModule>,
+    _llama: OwnedModule,
+    core: CoreLlamaProcs,
+    get_memory: Option<FnGetMemory>,
+    memory_clear: Option<FnMemoryClear>,
+    kv_cache_clear: Option<FnKvCacheClear>,
+    model_chat_template: Option<FnModelChatTemplate>,
+    chat_apply_template: Option<FnChatApplyTemplate>,
+    sampler_init_grammar: Option<FnSamplerInitGrammar>,
+    sampler_init_top_k: Option<FnSamplerInitTopK>,
+    sampler_init_top_p: Option<FnSamplerInitTopP>,
+    sampler_init_temp: Option<FnSamplerInitTemp>,
+    sampler_init_dist: Option<FnSamplerInitDist>,
+}
+
+impl std::ops::Deref for LlamaApi {
+    type Target = CoreLlamaProcs;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
 }
 
 // SAFETY: Resolved llama.cpp function pointers refer to immutable process code segments while `_llama` is live.
@@ -179,77 +254,202 @@ fn verify_system_vc_runtime(dll_name: &str) -> bool {
     true
 }
 
+struct OptionalLlamaProcs {
+    get_memory: Option<FnGetMemory>,
+    memory_clear: Option<FnMemoryClear>,
+    kv_cache_clear: Option<FnKvCacheClear>,
+    model_chat_template: Option<FnModelChatTemplate>,
+    chat_apply_template: Option<FnChatApplyTemplate>,
+    sampler_init_grammar: Option<FnSamplerInitGrammar>,
+    sampler_init_top_k: Option<FnSamplerInitTopK>,
+    sampler_init_top_p: Option<FnSamplerInitTopP>,
+    sampler_init_temp: Option<FnSamplerInitTemp>,
+    sampler_init_dist: Option<FnSamplerInitDist>,
+}
+
+impl OptionalLlamaProcs {
+    unsafe fn load(mod_h: windows_sys::Win32::Foundation::HMODULE) -> Self {
+        // SAFETY: Caller guarantees `mod_h` is a loaded `llama.dll`.
+        unsafe {
+            Self {
+                get_memory: resolve_proc_opt(mod_h, c"llama_get_memory"),
+                memory_clear: resolve_proc_opt(mod_h, c"llama_memory_clear"),
+                kv_cache_clear: resolve_proc_opt(mod_h, c"llama_kv_cache_clear"),
+                model_chat_template: resolve_proc_opt(mod_h, c"llama_model_chat_template"),
+                chat_apply_template: resolve_proc_opt(mod_h, c"llama_chat_apply_template"),
+                sampler_init_grammar: resolve_proc_opt(mod_h, c"llama_sampler_init_grammar"),
+                sampler_init_top_k: resolve_proc_opt(mod_h, c"llama_sampler_init_top_k"),
+                sampler_init_top_p: resolve_proc_opt(mod_h, c"llama_sampler_init_top_p"),
+                sampler_init_temp: resolve_proc_opt(mod_h, c"llama_sampler_init_temp"),
+                sampler_init_dist: resolve_proc_opt(mod_h, c"llama_sampler_init_dist"),
+            }
+        }
+    }
+}
+
 impl LlamaApi {
     unsafe fn from_modules(
         deps: Vec<OwnedModule>,
         llama: OwnedModule,
     ) -> Result<Self, VnCoreError> {
-        let mod_h = llama.0;
+        let m = llama.0;
         // SAFETY: Caller ensures `llama` is loaded and symbols match llama.cpp C ABI.
         unsafe {
+            let core = CoreLlamaProcs::load(m)?;
+            let opt = OptionalLlamaProcs::load(m);
             Ok(Self {
-                backend_init: resolve_proc(mod_h, c"llama_backend_init")?,
-                supports_gpu_offload: resolve_proc(mod_h, c"llama_supports_gpu_offload")?,
-                model_default_params: resolve_proc(mod_h, c"llama_model_default_params")?,
-                context_default_params: resolve_proc(mod_h, c"llama_context_default_params")?,
-                sampler_chain_default_params: resolve_proc(
-                    mod_h,
-                    c"llama_sampler_chain_default_params",
-                )?,
-                model_load_from_file: resolve_proc(mod_h, c"llama_model_load_from_file")?,
-                model_free: resolve_proc(mod_h, c"llama_model_free")?,
-                init_from_model: resolve_proc(mod_h, c"llama_init_from_model")?,
-                context_free: resolve_proc(mod_h, c"llama_free")?,
-                model_get_vocab: resolve_proc(mod_h, c"llama_model_get_vocab")?,
-                vocab_is_eog: resolve_proc(mod_h, c"llama_vocab_is_eog")?,
-                tokenize: resolve_proc(mod_h, c"llama_tokenize")?,
-                token_to_piece: resolve_proc(mod_h, c"llama_token_to_piece")?,
-                batch_get_one: resolve_proc(mod_h, c"llama_batch_get_one")?,
-                decode: resolve_proc(mod_h, c"llama_decode")?,
-                sampler_chain_init: resolve_proc(mod_h, c"llama_sampler_chain_init")?,
-                sampler_chain_add: resolve_proc(mod_h, c"llama_sampler_chain_add")?,
-                sampler_init_greedy: resolve_proc(mod_h, c"llama_sampler_init_greedy")?,
-                sampler_sample: resolve_proc(mod_h, c"llama_sampler_sample")?,
-                sampler_free: resolve_proc(mod_h, c"llama_sampler_free")?,
+                core,
+                get_memory: opt.get_memory,
+                memory_clear: opt.memory_clear,
+                kv_cache_clear: opt.kv_cache_clear,
+                model_chat_template: opt.model_chat_template,
+                chat_apply_template: opt.chat_apply_template,
+                sampler_init_grammar: opt.sampler_init_grammar,
+                sampler_init_top_k: opt.sampler_init_top_k,
+                sampler_init_top_p: opt.sampler_init_top_p,
+                sampler_init_temp: opt.sampler_init_temp,
+                sampler_init_dist: opt.sampler_init_dist,
                 _deps: deps,
                 _llama: llama,
             })
         }
     }
 
-    fn load_from_dir(runtime_dir: &Path) -> Result<Self, VnCoreError> {
-        if !verify_system_vc_runtime("vcruntime140.dll")
-            || !verify_system_vc_runtime("msvcp140.dll")
+    fn clear_kv_cache(&self, ctx: LlamaContextPtr) {
+        if let (Some(get_mem), Some(mem_clear)) = (self.get_memory, self.memory_clear) {
+            let mem = get_mem(ctx);
+            if !mem.is_null() {
+                mem_clear(mem, true);
+                return;
+            }
+        }
+        if let Some(kv_clear) = self.kv_cache_clear {
+            kv_clear(ctx);
+        }
+    }
+
+    fn try_load_optional_dll(path: &Path, deps: &mut Vec<OwnedModule>) {
+        if path.is_file()
+            && let Ok(m) = load_library_restricted(&to_wide_null(&path.to_string_lossy()))
         {
-            return Err(runtime_missing(
-                "Visual C++ runtime unavailable in System32",
-            ));
+            deps.push(m);
+        }
+    }
+
+    fn try_load_vulkan_dir(vulkan_dir: &Path, cpu_dirs: &[PathBuf]) -> Result<Self, VnCoreError> {
+        let llama_path = vulkan_dir.join("llama.dll");
+        let base_path = vulkan_dir.join("ggml-base.dll");
+        let vk_path = vulkan_dir.join("ggml-vulkan.dll");
+        if !llama_path.is_file() || !base_path.is_file() || !vk_path.is_file() {
+            return Err(runtime_missing("vulkan runtime assets incomplete"));
         }
         let mut deps = Vec::new();
-        for dep in ["ggml-base.dll", "ggml-cpu.dll"] {
-            let dep_path = runtime_dir.join(dep);
-            if !dep_path.is_file() {
-                return Err(runtime_missing(format!("missing runtime DLL {dep}")));
+        // Load Vulkan's ggml-base first so CPU DLLs bind against it (`TranslationNativeRuntime.cs:164`).
+        deps.push(load_library_restricted(&to_wide_null(
+            &base_path.to_string_lossy(),
+        ))?);
+        Self::try_load_optional_dll(&vulkan_dir.join("ggml.dll"), &mut deps);
+        deps.push(load_library_restricted(&to_wide_null(
+            &vk_path.to_string_lossy(),
+        ))?);
+
+        let mut last_err = None;
+        for cpu_dir in cpu_dirs {
+            let cpu_path = cpu_dir.join("ggml-cpu.dll");
+            if !cpu_path.is_file() {
+                continue;
             }
-            deps.push(load_library_restricted(&to_wide_null(
-                &dep_path.to_string_lossy(),
-            ))?);
+            if let Ok(cpu_mod) = load_library_restricted(&to_wide_null(&cpu_path.to_string_lossy()))
+                && let Ok(llama) =
+                    load_library_restricted(&to_wide_null(&llama_path.to_string_lossy()))
+            {
+                deps.push(cpu_mod);
+                // SAFETY: `llama` and all Vulkan/CPU deps are loaded via restricted search.
+                let api = unsafe { Self::from_modules(deps, llama) }?;
+                (api.backend_init)();
+                return Ok(api);
+            }
+            last_err = Some(runtime_missing("failed loading vulkan ggml-cpu/llama"));
         }
-        let llama_path = runtime_dir.join("llama.dll");
+        Err(last_err.unwrap_or_else(|| runtime_missing("missing ggml-cpu.dll for vulkan")))
+    }
+
+    fn try_load_cpu_dir(dir: &Path) -> Result<Self, VnCoreError> {
+        let llama_path = dir.join("llama.dll");
         if !llama_path.is_file() {
             return Err(runtime_missing("llama.dll not found"));
         }
+        let mut deps = Vec::new();
+        for req in ["ggml-base.dll", "ggml-cpu.dll"] {
+            let p = dir.join(req);
+            if !p.is_file() {
+                return Err(runtime_missing(format!("missing runtime DLL {req}")));
+            }
+            deps.push(load_library_restricted(&to_wide_null(
+                &p.to_string_lossy(),
+            ))?);
+        }
+        Self::try_load_optional_dll(&dir.join("ggml.dll"), &mut deps);
         let llama = load_library_restricted(&to_wide_null(&llama_path.to_string_lossy()))?;
         // SAFETY: `llama` was successfully loaded with restricted directory search.
         let api = unsafe { Self::from_modules(deps, llama) }?;
         (api.backend_init)();
         Ok(api)
     }
+
+    fn load_from_dir(runtime_dir: &Path, prefer_gpu: bool) -> Result<Self, VnCoreError> {
+        if !verify_system_vc_runtime("vcruntime140.dll")
+            || !verify_system_vc_runtime("vcruntime140_1.dll")
+            || !verify_system_vc_runtime("msvcp140.dll")
+        {
+            return Err(runtime_missing(
+                "Visual C++ runtime unavailable in System32",
+            ));
+        }
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        let (vulkan_dirs, cpu_dirs) = collect_runtime_candidates(runtime_dir, avx2);
+        if prefer_gpu {
+            for vk_dir in &vulkan_dirs {
+                if let Ok(api) = Self::try_load_vulkan_dir(vk_dir, &cpu_dirs) {
+                    return Ok(api);
+                }
+            }
+        }
+        for cpu_dir in &cpu_dirs {
+            if let Ok(api) = Self::try_load_cpu_dir(cpu_dir) {
+                return Ok(api);
+            }
+        }
+        Err(runtime_missing("llama.dll not found in runtime candidates"))
+    }
 }
 
-static LLAMA_API: Mutex<Option<(PathBuf, Arc<LlamaApi>)>> = Mutex::new(None);
+fn collect_runtime_candidates(runtime_dir: &Path, avx2: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut bases = vec![runtime_dir.to_path_buf()];
+    let nested = runtime_dir.join("runtimes").join("win-x64").join("native");
+    if nested != runtime_dir {
+        bases.push(nested);
+    }
+    let mut vulkan = Vec::new();
+    let mut cpu = Vec::new();
+    for base in &bases {
+        vulkan.push(base.join("vulkan"));
+        vulkan.push(base.clone());
+        if avx2 {
+            cpu.push(base.join("avx2"));
+        }
+        cpu.push(base.join("noavx"));
+        cpu.push(base.clone());
+    }
+    (vulkan, cpu)
+}
 
-fn acquire_llama_api(runtime_dir: Option<&Path>) -> Result<Arc<LlamaApi>, VnCoreError> {
+static LLAMA_API: Mutex<Option<(PathBuf, bool, Arc<LlamaApi>)>> = Mutex::new(None);
+
+fn acquire_llama_api(
+    runtime_dir: Option<&Path>,
+    prefer_gpu: bool,
+) -> Result<Arc<LlamaApi>, VnCoreError> {
     let dir = match runtime_dir {
         Some(p) => p.to_path_buf(),
         None => current_module_dir()
@@ -259,13 +459,14 @@ fn acquire_llama_api(runtime_dir: Option<&Path>) -> Result<Arc<LlamaApi>, VnCore
     let mut guard = LLAMA_API
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((cached_dir, api)) = guard.as_ref()
+    if let Some((cached_dir, cached_gpu, api)) = guard.as_ref()
         && *cached_dir == dir
+        && *cached_gpu == prefer_gpu
     {
         return Ok(Arc::clone(api));
     }
-    let loaded = Arc::new(LlamaApi::load_from_dir(&dir)?);
-    *guard = Some((dir, Arc::clone(&loaded)));
+    let loaded = Arc::new(LlamaApi::load_from_dir(&dir, prefer_gpu)?);
+    *guard = Some((dir, prefer_gpu, Arc::clone(&loaded)));
     Ok(loaded)
 }
 
@@ -341,6 +542,71 @@ pub struct LlamaLoadConfig {
     pub gpu_layers: i32,
 }
 
+const OUTPUT_GRAMMAR: &str = concat!(
+    "root ::= \"{\" ws \"\\\"translation\\\"\" ws \":\" ws string ws \"}\" ws\n",
+    "string ::= \"\\\"\" char* \"\\\"\"\n",
+    "char ::= [^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])\n",
+    "ws ::= [ \\t\\n\\r]*\n"
+);
+
+const SUMMARY_GRAMMAR: &str = concat!(
+    "root ::= \"{\" ws \"\\\"summary\\\"\" ws \":\" ws string ws \"}\" ws\n",
+    "string ::= \"\\\"\" char* \"\\\"\"\n",
+    "char ::= [^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])\n",
+    "ws ::= [ \\t\\n\\r]*\n"
+);
+
+/// GBNF grammar selection matching `QwenTranslationEngine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlamaGrammarKind {
+    /// No GBNF grammar constraint.
+    None,
+    /// Strict `{"translation":"..."}` JSON grammar (`OutputGrammar`).
+    OutputJson,
+    /// Strict `{"translation":"<subject> ..."}` declarative statement grammar (`JsonStatementGrammar`).
+    JsonStatement {
+        /// Required English statement subject prefix (e.g. `"You"`, `"He"`).
+        subject: String,
+    },
+    /// Strict `{"summary":"..."}` JSON grammar (`SummaryGrammar`).
+    SummaryJson,
+    /// Specialist model declarative statement grammar (`<subject> [^?？؟]*`).
+    SpecialistStatement {
+        /// Required English statement subject prefix.
+        subject: String,
+    },
+}
+
+impl LlamaGrammarKind {
+    fn to_gbnf(&self) -> Option<String> {
+        match self {
+            Self::None => Option::None,
+            Self::OutputJson => Some(OUTPUT_GRAMMAR.to_owned()),
+            Self::SummaryJson => Some(SUMMARY_GRAMMAR.to_owned()),
+            Self::JsonStatement { subject } => {
+                let safe: String = subject
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                    .collect();
+                Some(format!(
+                    "root ::= \"{{\" ws \"\\\"translation\\\"\" ws \":\" ws \"\\\"{safe} \" char* \"\\\"\" ws \"}}\" ws\n\
+                     char ::= [^\"\\\\?？؟\\x00-\\x1F] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])\n\
+                     ws ::= [ \\t\\n\\r]*\n"
+                ))
+            }
+            Self::SpecialistStatement { subject } => {
+                let safe: String = subject
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                    .collect();
+                Some(format!(
+                    "root ::= \"{safe} \" body\nbody ::= [^?？؟\\x00-\\x1F]*\n"
+                ))
+            }
+        }
+    }
+}
+
 /// Request parameters for [`LlamaSession::generate_translation`].
 pub struct LlamaGenerateReq<'a> {
     /// Rendered model prompt text.
@@ -349,6 +615,16 @@ pub struct LlamaGenerateReq<'a> {
     pub prompt_kind: PromptKind,
     /// Input token count for output budget computation.
     pub input_tokens: i32,
+    /// Maximum output tokens configured by options.
+    pub max_output_tokens: i32,
+    /// Sampling temperature in `[0, 200]` percent (`<= 0` selects greedy).
+    pub temperature_percent: i32,
+    /// Nucleus top-p in `(0, 100]` percent.
+    pub top_p_percent: i32,
+    /// Top-k cutoff (`<= 0` disabled).
+    pub top_k: i32,
+    /// Optional GBNF grammar constraint.
+    pub grammar: LlamaGrammarKind,
 }
 
 fn create_context(
@@ -415,12 +691,12 @@ impl LlamaSession {
         cancel: &AtomicBool,
     ) -> Result<Self, VnCoreError> {
         verify_gguf_file(model_path)?;
-        let api = acquire_llama_api(runtime_dir)?;
+        let api = acquire_llama_api(runtime_dir, cfg.gpu_layers > 0)?;
         if cancel.load(Ordering::Acquire) {
             return Err(VnCoreError::Translation(TranslationError::Cancelled));
         }
-        let gpu_layers = if (api.supports_gpu_offload)() {
-            cfg.gpu_layers.max(0)
+        let gpu_layers = if cfg.gpu_layers > 0 && (api.supports_gpu_offload)() {
+            cfg.gpu_layers
         } else {
             0
         };
@@ -434,6 +710,80 @@ impl LlamaSession {
             vocab,
             ctx_size: cfg.context_size,
         })
+    }
+
+    fn render_chat_messages(
+        apply: FnChatApplyTemplate,
+        tmpl_ptr: *const c_char,
+        msgs: &[LlamaChatMessage; 2],
+    ) -> Option<String> {
+        let needed = apply(
+            tmpl_ptr,
+            msgs.as_ptr(),
+            msgs.len(),
+            true,
+            std::ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return None;
+        }
+        let mut buf = vec![0_u8; usize::try_from(needed).unwrap_or(0).saturating_add(1)];
+        let cap = i32::try_from(buf.len()).unwrap_or(i32::MAX);
+        let written = apply(
+            tmpl_ptr,
+            msgs.as_ptr(),
+            msgs.len(),
+            true,
+            buf.as_mut_ptr().cast(),
+            cap,
+        );
+        (written > 0).then(|| {
+            let end = usize::try_from(written).unwrap_or(0).min(buf.len());
+            String::from_utf8_lossy(&buf[..end]).into_owned()
+        })
+    }
+
+    fn try_model_chat_template(
+        &self,
+        system: &str,
+        user: &str,
+    ) -> Result<Option<String>, VnCoreError> {
+        let Some(apply) = self.api.chat_apply_template else {
+            return Ok(None);
+        };
+        let tmpl_ptr = self
+            .api
+            .model_chat_template
+            .map_or(std::ptr::null(), |f| f(self.model, std::ptr::null()));
+        if tmpl_ptr.is_null() {
+            return Ok(None);
+        }
+        let sys_c = CString::new(system.as_bytes())
+            .map_err(|_| VnCoreError::InvalidArg("system prompt contains NUL"))?;
+        let usr_c = CString::new(user.as_bytes())
+            .map_err(|_| VnCoreError::InvalidArg("user prompt contains NUL"))?;
+        let msgs = [
+            LlamaChatMessage {
+                role: c"system".as_ptr(),
+                content: sys_c.as_ptr(),
+            },
+            LlamaChatMessage {
+                role: c"user".as_ptr(),
+                content: usr_c.as_ptr(),
+            },
+        ];
+        Ok(Self::render_chat_messages(apply, tmpl_ptr, &msgs))
+    }
+
+    /// Formats `(system, user)` messages using the GGUF chat template (`ChatML` fallback).
+    pub fn format_chat_prompt(&self, system: &str, user: &str) -> Result<String, VnCoreError> {
+        if let Some(rendered) = self.try_model_chat_template(system, user)? {
+            return Ok(rendered);
+        }
+        Ok(format!(
+            "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
+        ))
     }
 
     /// Tokenizes UTF-8 text into `llama` token IDs.
@@ -473,7 +823,57 @@ impl LlamaSession {
         Ok(tokens)
     }
 
-    /// Runs greedy bounded decoding over `req.prompt`, returning the post-processed translation.
+    fn add_sampling_stages(&self, chain: LlamaSamplerPtr, req: &LlamaGenerateReq<'_>) {
+        if req.top_k > 0
+            && let Some(init_top_k) = self.api.sampler_init_top_k
+        {
+            (self.api.sampler_chain_add)(chain, init_top_k(req.top_k));
+        }
+        if (1..100).contains(&req.top_p_percent)
+            && let Some(init_top_p) = self.api.sampler_init_top_p
+        {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "top_p_percent is bounded in 1..100"
+            )]
+            let p = req.top_p_percent as f32 / 100.0;
+            (self.api.sampler_chain_add)(chain, init_top_p(p, 1));
+        }
+        if let Some(init_temp) = self.api.sampler_init_temp {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "temperature_percent is bounded option integer"
+            )]
+            let t = req.temperature_percent as f32 / 100.0;
+            (self.api.sampler_chain_add)(chain, init_temp(t));
+        }
+        let selector = self.api.sampler_init_dist.map_or_else(
+            || (self.api.sampler_init_greedy)(),
+            |init_dist| init_dist(42),
+        );
+        (self.api.sampler_chain_add)(chain, selector);
+    }
+
+    fn build_sampler_chain(&self, req: &LlamaGenerateReq<'_>) -> LlamaSamplerPtr {
+        let chain = (self.api.sampler_chain_init)((self.api.sampler_chain_default_params)());
+        if let (Some(init_grammar), Some(gbnf)) =
+            (self.api.sampler_init_grammar, req.grammar.to_gbnf())
+            && let Ok(g_cstr) = CString::new(gbnf)
+        {
+            let g_sampler = init_grammar(self.vocab, g_cstr.as_ptr(), c"root".as_ptr());
+            if !g_sampler.is_null() {
+                (self.api.sampler_chain_add)(chain, g_sampler);
+            }
+        }
+        if req.temperature_percent <= 0 {
+            (self.api.sampler_chain_add)(chain, (self.api.sampler_init_greedy)());
+        } else {
+            self.add_sampling_stages(chain, req);
+        }
+        chain
+    }
+
+    /// Runs bounded decoding over `req.prompt`, returning the post-processed translation.
     pub fn generate_translation(
         &self,
         req: &LlamaGenerateReq<'_>,
@@ -487,20 +887,21 @@ impl LlamaSession {
             used_tokens: prompt_len,
             reserve_tokens: 128,
             input_tokens: req.input_tokens,
-            max_output_tokens: 1024,
+            max_output_tokens: req.max_output_tokens.max(16),
         })
         .ok_or(VnCoreError::Translation(TranslationError::TextTooLong {
             len: usize::try_from(prompt_len).unwrap_or(0),
             max: usize::try_from(self.ctx_size).unwrap_or(0),
         }))?;
+        // Always reset KV memory before decoding a fresh prompt on a reused context.
+        self.api.clear_kv_cache(self.context);
         let batch = (self.api.batch_get_one)(tokens.as_mut_ptr(), prompt_len);
         if (self.api.decode)(self.context, batch) != 0 {
             return Err(VnCoreError::Failure(
                 "llama_decode prompt failed".to_owned(),
             ));
         }
-        let sampler = (self.api.sampler_chain_init)((self.api.sampler_chain_default_params)());
-        (self.api.sampler_chain_add)(sampler, (self.api.sampler_init_greedy)());
+        let sampler = self.build_sampler_chain(req);
         let ctx = DecodeLoopCtx {
             sampler,
             max_out,
@@ -512,15 +913,26 @@ impl LlamaSession {
         res
     }
 
+    fn decode_single_token(&self, tok: i32) -> Result<(), VnCoreError> {
+        let mut single = [tok];
+        if (self.api.decode)(
+            self.context,
+            (self.api.batch_get_one)(single.as_mut_ptr(), 1),
+        ) != 0
+        {
+            return Err(VnCoreError::Failure("llama_decode step failed".to_owned()));
+        }
+        Ok(())
+    }
+
     fn run_decode_steps(
         &self,
         ctx: &DecodeLoopCtx<'_>,
         on_preview: &mut impl FnMut(&str),
     ) -> Result<String, VnCoreError> {
-        let mut out = DecodeOutputState {
-            raw: String::new(),
-            boundary: JsonBoundaryState::default(),
-        };
+        let mut out = DecodeOutputState::new();
+        let mut completed = false;
+        let mut generated = 0_i32;
         for _ in 0..ctx.max_out {
             if ctx.cancel.load(Ordering::Acquire) {
                 return Err(VnCoreError::Translation(TranslationError::Cancelled));
@@ -529,26 +941,62 @@ impl LlamaSession {
             if (self.api.vocab_is_eog)(self.vocab, next_tok) {
                 break;
             }
+            generated += 1;
             if self.append_piece(next_tok, ctx.prompt_kind, &mut out) {
+                completed = true;
                 break;
             }
             on_preview(&out.raw);
-            let mut single = [next_tok];
-            if (self.api.decode)(
-                self.context,
-                (self.api.batch_get_one)(single.as_mut_ptr(), 1),
-            ) != 0
-            {
-                return Err(VnCoreError::Failure("llama_decode step failed".to_owned()));
-            }
+            self.decode_single_token(next_tok)?;
+        }
+        if out.utf8.flush(&mut out.raw, &mut out.boundary) && ctx.prompt_kind == PromptKind::General
+        {
+            completed = true;
         }
         let trimmed = out.raw[..compute_trim_stop_sequence_end(&out.raw)].trim();
-        if ctx.prompt_kind == PromptKind::General
-            && let Some(parsed) = qwen_try_read_output(trimmed)
-        {
-            return Ok(parsed);
+        self.finalize_decoded_output(
+            ctx,
+            &DecodedFinishInfo {
+                trimmed,
+                completed,
+                generated_tokens: generated,
+            },
+        )
+    }
+
+    fn finalize_decoded_output(
+        &self,
+        ctx: &DecodeLoopCtx<'_>,
+        info: &DecodedFinishInfo<'_>,
+    ) -> Result<String, VnCoreError> {
+        let candidate = if ctx.prompt_kind == PromptKind::General {
+            let Some(parsed) = qwen_try_read_output(info.trimmed) else {
+                if !info.completed && info.generated_tokens >= ctx.max_out - 8 {
+                    return Err(VnCoreError::Translation(TranslationError::TextTooLong {
+                        len: usize::try_from(info.generated_tokens).unwrap_or(0),
+                        max: usize::try_from(ctx.max_out).unwrap_or(0),
+                    }));
+                }
+                return Err(VnCoreError::Failure("translation.failed".to_owned()));
+            };
+            parsed
+        } else if info.trimmed.is_empty() {
+            return Err(VnCoreError::Failure("translation.failed".to_owned()));
+        } else {
+            info.trimmed.to_owned()
+        };
+        let out_tokens = self
+            .tokenize(&candidate, false)
+            .map_or(info.generated_tokens, |t| {
+                i32::try_from(t.len()).unwrap_or(info.generated_tokens)
+            });
+        if candidate.is_empty() || out_tokens >= ctx.max_out - 8 {
+            return Err(VnCoreError::Translation(TranslationError::TextTooLong {
+                len: usize::try_from(out_tokens).unwrap_or(0),
+                max: usize::try_from(ctx.max_out).unwrap_or(0),
+            }));
         }
-        Ok(trimmed.to_owned())
+        Ok(candidate)
     }
 
     fn append_piece(
@@ -557,28 +1005,134 @@ impl LlamaSession {
         kind: PromptKind,
         out: &mut DecodeOutputState,
     ) -> bool {
-        let mut buf = [0_u8; 256];
-        let n_bytes = (self.api.token_to_piece)(
+        let cap = i32::try_from(out.piece_buf.len()).unwrap_or(256);
+        let mut n_bytes = (self.api.token_to_piece)(
             self.vocab,
             token,
-            buf.as_mut_ptr().cast::<c_char>(),
-            256,
+            out.piece_buf.as_mut_ptr().cast::<c_char>(),
+            cap,
             0,
             false,
         );
+        if n_bytes < 0 {
+            let needed = usize::try_from(-n_bytes).unwrap_or(0).min(65_536);
+            if needed == 0 {
+                return false;
+            }
+            out.piece_buf.resize(needed, 0);
+            let new_cap = i32::try_from(out.piece_buf.len()).unwrap_or(i32::MAX);
+            n_bytes = (self.api.token_to_piece)(
+                self.vocab,
+                token,
+                out.piece_buf.as_mut_ptr().cast::<c_char>(),
+                new_cap,
+                0,
+                false,
+            );
+        }
         if n_bytes <= 0 {
             return false;
         }
-        let len = usize::try_from(n_bytes).unwrap_or(0).min(buf.len());
-        let chunk = String::from_utf8_lossy(&buf[..len]);
-        out.raw.push_str(&chunk);
-        kind == PromptKind::General && out.boundary.append(&chunk)
+        let len = usize::try_from(n_bytes)
+            .unwrap_or(0)
+            .min(out.piece_buf.len());
+        let closed = out
+            .utf8
+            .push_bytes(&out.piece_buf[..len], &mut out.raw, &mut out.boundary);
+        kind == PromptKind::General && closed
+    }
+}
+
+struct DecodedFinishInfo<'a> {
+    trimmed: &'a str,
+    completed: bool,
+    generated_tokens: i32,
+}
+
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn emit_valid_prefix(
+        &mut self,
+        valid_up_to: usize,
+        out: &mut String,
+        boundary: &mut JsonBoundaryState,
+    ) -> bool {
+        if valid_up_to > 0
+            && let Ok(prefix) = std::str::from_utf8(&self.pending[..valid_up_to])
+        {
+            out.push_str(prefix);
+            return boundary.append(prefix);
+        }
+        false
+    }
+
+    fn push_bytes(
+        &mut self,
+        bytes: &[u8],
+        out: &mut String,
+        boundary: &mut JsonBoundaryState,
+    ) -> bool {
+        self.pending.extend_from_slice(bytes);
+        let mut closed = false;
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    closed |= boundary.append(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    closed |= self.emit_valid_prefix(valid_up_to, out, boundary);
+                    let Some(err_len) = err.error_len() else {
+                        self.pending.drain(..valid_up_to);
+                        break;
+                    };
+                    out.push('\u{FFFD}');
+                    let _ = boundary.append("\u{FFFD}");
+                    self.pending.drain(..valid_up_to + err_len);
+                    if self.pending.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        closed
+    }
+
+    fn flush(&mut self, out: &mut String, boundary: &mut JsonBoundaryState) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        let tail = String::from_utf8_lossy(&self.pending);
+        out.push_str(&tail);
+        let closed = boundary.append(&tail);
+        self.pending.clear();
+        closed
     }
 }
 
 struct DecodeOutputState {
     raw: String,
+    piece_buf: Vec<u8>,
+    utf8: Utf8StreamDecoder,
     boundary: JsonBoundaryState,
+}
+
+impl DecodeOutputState {
+    fn new() -> Self {
+        Self {
+            raw: String::new(),
+            piece_buf: vec![0_u8; 256],
+            utf8: Utf8StreamDecoder::default(),
+            boundary: JsonBoundaryState::default(),
+        }
+    }
 }
 
 struct DecodeLoopCtx<'a> {
@@ -594,7 +1148,7 @@ mod tests {
 
     #[test]
     fn missing_llama_dll_returns_runtime_missing() {
-        let err = LlamaApi::load_from_dir(Path::new(r"C:\nonexistent\llama_dir"))
+        let err = LlamaApi::load_from_dir(Path::new(r"C:\nonexistent\llama_dir"), false)
             .err()
             .map(|e| {
                 matches!(
@@ -603,6 +1157,43 @@ mod tests {
                 )
             });
         assert_eq!(err, Some(true));
+    }
+
+    #[test]
+    fn split_multibyte_utf8_pieces_decode_without_replacement_char() {
+        // UTF-8 bytes of "Việt" split right across the 3-byte 'ệ' (`E1 BB 87`).
+        let bytes = "Việt".as_bytes();
+        let mut decoder = Utf8StreamDecoder::default();
+        let mut out = String::new();
+        let mut boundary = JsonBoundaryState::default();
+        assert!(!decoder.push_bytes(&bytes[..3], &mut out, &mut boundary));
+        assert_eq!(out, "Vi");
+        assert!(!decoder.push_bytes(&bytes[3..4], &mut out, &mut boundary));
+        assert_eq!(out, "Vi");
+        assert!(!decoder.push_bytes(&bytes[4..], &mut out, &mut boundary));
+        assert!(!decoder.flush(&mut out, &mut boundary));
+        assert_eq!(out, "Việt");
+        assert!(!out.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn grammar_builder_renders_expected_gbnf_rules() {
+        let g = LlamaGrammarKind::JsonStatement {
+            subject: "You".to_owned(),
+        }
+        .to_gbnf()
+        .unwrap_or_default();
+        assert!(g.contains("\\\"You \""));
+        assert!(LlamaGrammarKind::OutputJson.to_gbnf().is_some());
+        assert!(LlamaGrammarKind::SummaryJson.to_gbnf().is_some());
+    }
+
+    #[test]
+    fn runtime_candidates_include_vulkan_avx2_and_noavx() {
+        let (vk, cpu) = collect_runtime_candidates(Path::new(r"C:\app"), true);
+        assert!(vk.iter().any(|p| p.ends_with("vulkan")));
+        assert!(cpu.iter().any(|p| p.ends_with("avx2")));
+        assert!(cpu.iter().any(|p| p.ends_with("noavx")));
     }
 
     #[test]

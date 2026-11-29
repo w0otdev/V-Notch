@@ -248,6 +248,8 @@ impl MarkdownTagCollector {
             Tag::Heading { level, .. } => parts.push(format!("heading:{}", level as u8)),
             Tag::BlockQuote(_) => parts.push("QuoteBlock".to_owned()),
             Tag::Table(_) => parts.push("Table".to_owned()),
+            Tag::TableRow => parts.push("TableRow".to_owned()),
+            Tag::TableCell => parts.push("TableCell".to_owned()),
             _ => {}
         }
     }
@@ -355,5 +357,25 @@ pub fn verify_structured_translation(
         Err(TranslationError::ModelInvalid(
             "translation.literalsChanged".to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_signature_includes_table_row_and_cell_tags() {
+        let md = "| A | B |\n| --- | --- |\n| one | two |";
+        let sig = structured_signature(md);
+        assert!(sig.contains(&"Table".to_owned()));
+        assert!(sig.contains(&"TableRow".to_owned()));
+        assert!(sig.contains(&"TableCell".to_owned()));
+
+        let same_shape = "| X | Y |\n| --- | --- |\n| three | four |";
+        assert!(verify_structured_translation(&sig, same_shape).is_ok());
+
+        let missing_col = "| X |\n| --- |\n| three |";
+        assert!(verify_structured_translation(&sig, missing_col).is_err());
     }
 }
