@@ -893,10 +893,11 @@ async fn try_fetch_caption_track(
 }
 
 fn parse_youtube_caption_bytes(bytes: &[u8]) -> Option<ParsedLyrics> {
-    if !is_json3_caption_bytes(bytes) {
-        return parse_lyrics(bytes, false, LyricFormatKind::YouTubeXml).ok();
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if !is_json3_caption_bytes(trimmed) {
+        return parse_lyrics(trimmed, false, LyricFormatKind::YouTubeXml).ok();
     }
-    let text = std::str::from_utf8(bytes).ok()?;
+    let text = std::str::from_utf8(trimmed).ok()?;
     let payload = parse_youtube_payload(YoutubeParseKind::Json3Cues, text).ok()?;
     let mut out = ParsedLyrics::default();
     for row in payload.rows {
@@ -968,10 +969,8 @@ fn strip_fmt_srv3(url: &str) -> String {
 }
 
 fn is_json3_caption_bytes(bytes: &[u8]) -> bool {
-    let first = bytes
-        .iter()
-        .copied()
-        .find(|b| !b.is_ascii_whitespace() && *b != 0xEF && *b != 0xBB && *b != 0xBF);
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let first = trimmed.iter().copied().find(|b| !b.is_ascii_whitespace());
     matches!(first, Some(b'{' | b'['))
 }
 
@@ -1019,8 +1018,17 @@ mod tests {
         );
         let json3 = br#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Hi"}]}]}"#;
         assert!(is_json3_caption_bytes(json3));
-        let parsed = parse_youtube_caption_bytes(json3);
-        assert_eq!(parsed.as_ref().map(|p| p.lines.len()), Some(1));
+        assert_eq!(
+            parse_youtube_caption_bytes(json3)
+                .as_ref()
+                .map(|p| p.lines.len()),
+            Some(1)
+        );
+        let bom_json3 =
+            b"\xEF\xBB\xBF {\"events\":[{\"tStartMs\":1000,\"dDurationMs\":2000,\"segs\":[{\"utf8\":\"Bom\"}]}]}";
+        assert!(is_json3_caption_bytes(bom_json3));
+        let bom_parsed = parse_youtube_caption_bytes(bom_json3);
+        assert_eq!(bom_parsed.as_ref().map(|p| p.text.as_str()), Some("Bom"));
         assert!(!is_json3_caption_bytes(
             b"<transcript><text start=\"1\">hi</text></transcript>"
         ));

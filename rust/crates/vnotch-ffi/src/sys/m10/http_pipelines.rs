@@ -17,7 +17,7 @@ use vnotch_core::foundation::catalog_match::{is_generic_platform_name, normalize
 use vnotch_core::media::heuristics::is_track_compatible_with_window_title;
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::platform::{
-    MediaPlatform, WindowTitleDetectInput, detect_from_app_id, detect_from_window_title,
+    MediaPlatform, WindowTitleDetectInput, classify_app_id, detect_from_window_title,
     detect_platform_from_metadata, is_browser_app, is_junk_title,
 };
 #[cfg(all(windows, not(miri)))]
@@ -118,12 +118,28 @@ struct ReconcileState {
     current_session_key: String,
     pending_best_key: String,
     pending_started_utc: i64,
+    pending_hold_ticks: i64,
     ad_transition_started_utc: i64,
     gap_started_utc: i64,
     last_stable_track: String,
     last_stable_source: String,
     last_stable_session_key: String,
     startup_sync_until_utc: i64,
+}
+
+#[cfg(all(windows, not(miri)))]
+impl ReconcileState {
+    fn clear_pending_switch(&mut self) {
+        self.pending_best_key.clear();
+        self.pending_started_utc = 0;
+        self.pending_hold_ticks = 0;
+    }
+
+    fn clear_transient_timers(&mut self) {
+        self.gap_started_utc = 0;
+        self.ad_transition_started_utc = 0;
+        self.clear_pending_switch();
+    }
 }
 
 /// Native coordinator owning `ProgressEngine`, WinRT SMTC adapter, and STA UIA worker.
@@ -373,33 +389,7 @@ impl MediaEngineHost {
 
     #[cfg(all(windows, not(miri)))]
     fn next_reconcile_deadline(&self) -> Option<tokio::time::Instant> {
-        let rec = self.reconcile.lock();
-        let mut earliest_utc: Option<i64> = None;
-        let mut consider = |utc: i64| {
-            earliest_utc = Some(earliest_utc.map_or(utc, |cur| cur.min(utc)));
-        };
-        if rec.gap_started_utc > 0 {
-            consider(rec.gap_started_utc.saturating_add(2 * TICKS_PER_SECOND));
-        }
-        if rec.ad_transition_started_utc > 0 {
-            consider(
-                rec.ad_transition_started_utc
-                    .saturating_add(45 * TICKS_PER_SECOND),
-            );
-        }
-        if !rec.pending_best_key.is_empty() && rec.pending_started_utc > 0 {
-            consider(rec.pending_started_utc.saturating_add(3 * TICKS_PER_SECOND));
-        }
-        drop(rec);
-        let due_utc = earliest_utc?;
-        let now_utc = current_utc_dotnet_ticks();
-        let rem_ticks = (due_utc - now_utc).max(0);
-        let rem_ms = u64::try_from(rem_ticks / 10_000).unwrap_or(0);
-        let delay = if rem_ticks == 0 {
-            std::time::Duration::ZERO
-        } else {
-            std::time::Duration::from_millis(rem_ms.saturating_add(25))
-        };
+        let delay = compute_reconcile_delay(&self.reconcile.lock(), current_utc_dotnet_ticks())?;
         Some(tokio::time::Instant::now() + delay)
     }
 
@@ -430,6 +420,7 @@ impl MediaEngineHost {
         if let Some(ref pk) = pinned_key
             && let Some(pinned) = sessions.iter().find(|s| &s.session_key == pk)
         {
+            self.reconcile.lock().clear_transient_timers();
             return Some(pinned);
         }
         let mut rec = self.reconcile.lock();
@@ -450,6 +441,7 @@ impl MediaEngineHost {
         if hold {
             return;
         }
+        rec.clear_transient_timers();
         rec.current_session_key.clear();
         rec.last_stable_track.clear();
         drop(rec);
@@ -473,6 +465,7 @@ impl MediaEngineHost {
         let (plat, clean_title) = refine_winner_platform(winner, windows);
         let clean_artist = winner.artist.trim().to_owned();
         if is_junk_title(&clean_title, &clean_artist) {
+            self.reconcile.lock().clear_transient_timers();
             return;
         }
         let ad_ref = AdWinnerRef {
@@ -548,13 +541,7 @@ impl MediaEngineHost {
         now_ticks: i64,
     ) -> bool {
         let is_browser = matches!(target.plat, MediaPlatform::Browser | MediaPlatform::YouTube);
-        let has_yt_win = windows
-            .iter()
-            .any(|w| w.title.to_ascii_lowercase().contains("youtube"));
-        let matches_yt = windows.iter().any(|w| {
-            w.title.to_ascii_lowercase().contains("youtube")
-                && is_track_compatible_with_window_title(target.clean_title, &w.title)
-        });
+        let (has_yt_win, matches_yt) = detect_yt_windows(windows, target.clean_title);
         let mut rec = self.reconcile.lock();
         rec.gap_started_utc = 0;
         let decision = eval_likely_youtube_ad(&YouTubeAdEvalInputs {
@@ -570,10 +557,11 @@ impl MediaEngineHost {
             transition_started_utc_ticks: rec.ad_transition_started_utc,
             now_utc_ticks: now_ticks,
         });
-        rec.ad_transition_started_utc = decision.transition_started_utc_ticks;
         if decision.should_hold {
+            rec.ad_transition_started_utc = decision.transition_started_utc_ticks;
             return true;
         }
+        rec.ad_transition_started_utc = 0;
         rec.last_stable_track.clear();
         rec.last_stable_track.push_str(target.clean_title);
         rec.last_stable_source.clear();
@@ -600,6 +588,37 @@ impl MediaEngineHost {
 }
 
 #[cfg(all(windows, not(miri)))]
+fn compute_reconcile_delay(rec: &ReconcileState, now_utc: i64) -> Option<std::time::Duration> {
+    const MIN_EXPIRED_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut earliest_utc: Option<i64> = None;
+    let mut consider = |utc: i64| {
+        earliest_utc = Some(earliest_utc.map_or(utc, |cur| cur.min(utc)));
+    };
+    if rec.gap_started_utc > 0 {
+        consider(rec.gap_started_utc.saturating_add(2 * TICKS_PER_SECOND));
+    }
+    if rec.ad_transition_started_utc > 0 {
+        consider(
+            rec.ad_transition_started_utc
+                .saturating_add(45 * TICKS_PER_SECOND),
+        );
+    }
+    if !rec.pending_best_key.is_empty() && rec.pending_started_utc > 0 && rec.pending_hold_ticks > 0
+    {
+        consider(
+            rec.pending_started_utc
+                .saturating_add(rec.pending_hold_ticks),
+        );
+    }
+    let due_utc = earliest_utc?;
+    if due_utc <= now_utc {
+        return Some(MIN_EXPIRED_BACKOFF);
+    }
+    let rem_ms = u64::try_from((due_utc - now_utc) / 10_000).unwrap_or(0);
+    Some(std::time::Duration::from_millis(rem_ms.saturating_add(25)))
+}
+
+#[cfg(all(windows, not(miri)))]
 async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -612,7 +631,7 @@ fn refine_winner_platform(
     winner: &SmtcRawSession,
     windows: &[VisibleWindowInfo],
 ) -> (MediaPlatform, String) {
-    let mut plat = detect_from_app_id(&winner.source_app_id);
+    let mut plat = classify_app_id(&winner.source_app_id).platform;
     let mut title = winner.title.trim().to_owned();
     if !matches!(plat, MediaPlatform::Unknown | MediaPlatform::Browser)
         && !is_browser_app(&winner.source_app_id)
@@ -657,7 +676,7 @@ fn select_winning_idx(
     let dedicated_playing = sessions.iter().any(|s| {
         s.is_playing
             && matches!(
-                detect_from_app_id(&s.source_app_id),
+                classify_app_id(&s.source_app_id).platform,
                 MediaPlatform::Spotify | MediaPlatform::AppleMusic
             )
     });
@@ -729,7 +748,7 @@ fn score_with_state(
     flags: (bool, i64),
 ) -> i32 {
     let (dedicated_playing, now_ticks) = flags;
-    let plat = detect_from_app_id(&s.source_app_id);
+    let plat = classify_app_id(&s.source_app_id).platform;
     let timing = rec.timings.get(&s.session_key).copied().unwrap_or_default();
     let artist_trimmed = s.artist.trim();
     score_session(&SessionScoreInputs {
@@ -766,7 +785,7 @@ fn apply_switch_hysteresis_idx(
     let best = &sessions[best_idx];
     if rec.current_session_key.is_empty() || rec.current_session_key == best.session_key {
         rec.current_session_key.clone_from(&best.session_key);
-        rec.pending_best_key.clear();
+        rec.clear_pending_switch();
         return best_idx;
     }
     let Some((curr_idx, curr)) = sessions
@@ -775,15 +794,27 @@ fn apply_switch_hysteresis_idx(
         .find(|(_, s)| s.session_key == rec.current_session_key)
     else {
         rec.current_session_key.clone_from(&best.session_key);
-        rec.pending_best_key.clear();
+        rec.clear_pending_switch();
         return best_idx;
     };
     if eval_switch_hold(rec, curr, best, now_ticks) {
         return curr_idx;
     }
     rec.current_session_key.clone_from(&best.session_key);
-    rec.pending_best_key.clear();
+    rec.clear_pending_switch();
     best_idx
+}
+
+#[cfg(all(windows, not(miri)))]
+fn detect_yt_windows(windows: &[VisibleWindowInfo], clean_title: &str) -> (bool, bool) {
+    let has_yt = windows
+        .iter()
+        .any(|w| w.title.to_ascii_lowercase().contains("youtube"));
+    let matches_yt = windows.iter().any(|w| {
+        w.title.to_ascii_lowercase().contains("youtube")
+            && is_track_compatible_with_window_title(clean_title, &w.title)
+    });
+    (has_yt, matches_yt)
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -793,17 +824,17 @@ fn eval_switch_hold(
     best: &SmtcRawSession,
     now_ticks: i64,
 ) -> bool {
+    let curr_plat = classify_app_id(&curr.source_app_id).platform;
+    let current_is_premium = matches!(
+        curr_plat,
+        MediaPlatform::Spotify | MediaPlatform::AppleMusic
+    );
     if rec.pending_best_key != best.session_key {
         rec.pending_best_key.clone_from(&best.session_key);
         rec.pending_started_utc = now_ticks;
     }
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "Hysteresis elapsed ticks fit cleanly inside f64 53-bit mantissa"
-    )]
-    let elapsed_secs =
-        ((now_ticks - rec.pending_started_utc).max(0) as f64) / (TICKS_PER_SECOND as f64);
-    let curr_plat = detect_from_app_id(&curr.source_app_id);
+    rec.pending_hold_ticks = if current_is_premium { 40 } else { 15 } * (TICKS_PER_SECOND / 10);
+    let elapsed_secs = ticks_to_secs((now_ticks - rec.pending_started_utc).max(0));
     let best_timing = rec
         .timings
         .get(&best.session_key)
@@ -815,10 +846,7 @@ fn eval_switch_hold(
         rec.store
             .is_recently_advancing(&best.session_key, now_ticks, 4 * TICKS_PER_SECOND);
     should_hold_current_session(&SessionSwitchInputs {
-        current_is_premium: matches!(
-            curr_plat,
-            MediaPlatform::Spotify | MediaPlatform::AppleMusic
-        ),
+        current_is_premium,
         best_is_os_current: best.is_os_current,
         best_is_recent_latest_playback: best_recent_play,
         current_still_playing: curr.is_playing,
@@ -936,5 +964,107 @@ mod tests {
         let adv_score = score_with_state(&rec, &s_adv_1, next_adv[0], (false, t1));
         let stall_score = score_with_state(&rec, &s_stall_1, next_adv[1], (false, t1));
         assert!(adv_score > stall_score);
+    }
+
+    #[test]
+    fn next_reconcile_deadline_handles_4s_premium_45s_ad_and_zero_spin_guard() {
+        let t0 = 638_700_000_000_000_000_i64;
+        let mut rec = ReconcileState {
+            current_session_key: "Spotify.exe|1".into(),
+            ..Default::default()
+        };
+        let curr = mk_raw("Spotify.exe|1", 10, 180, 0);
+        let best = mk_raw("chrome.exe|2", 10, 180, 0);
+        assert!(eval_switch_hold(&mut rec, &curr, &best, t0));
+        assert_eq!(rec.pending_hold_ticks, 4 * TICKS_PER_SECOND);
+        assert_eq!(
+            compute_reconcile_delay(&rec, t0 + 3 * TICKS_PER_SECOND),
+            Some(std::time::Duration::from_millis(1025))
+        );
+        assert_eq!(
+            compute_reconcile_delay(&rec, t0 + 5 * TICKS_PER_SECOND),
+            Some(std::time::Duration::from_millis(100))
+        );
+        rec.clear_pending_switch();
+        rec.ad_transition_started_utc = t0;
+        assert_eq!(
+            compute_reconcile_delay(&rec, t0 + 10 * TICKS_PER_SECOND),
+            Some(std::time::Duration::from_millis(35_025))
+        );
+        rec.clear_transient_timers();
+        assert_eq!(compute_reconcile_delay(&rec, t0), None);
+    }
+
+    #[test]
+    fn early_returns_clear_transient_timers_on_empty_pinned_and_junk() {
+        let host = MediaEngineHost::new(0, &[]);
+        assert!(host.is_ok());
+        let Ok(host) = host else { return };
+        let t0 = 638_700_000_000_000_000_i64;
+        let arm = |rec: &mut ReconcileState| {
+            rec.gap_started_utc = t0;
+            rec.ad_transition_started_utc = t0;
+            rec.pending_best_key = "x".into();
+            rec.pending_started_utc = t0;
+            rec.pending_hold_ticks = 4 * TICKS_PER_SECOND;
+        };
+        arm(&mut host.reconcile.lock());
+        host.handle_empty_sessions(t0);
+        assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t0), None);
+
+        let pinned = mk_raw("Spotify.exe|1", 10, 180, 0);
+        *host.pin.lock() = PinState {
+            pinned_key: Some("Spotify.exe|1".into()),
+            keep_on_change: true,
+        };
+        arm(&mut host.reconcile.lock());
+        assert!(host.select_winning_session(&[pinned], t0).is_some());
+        assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t0), None);
+
+        arm(&mut host.reconcile.lock());
+        let mut junk = mk_raw("chrome.exe|2", 0, 10, 0);
+        junk.title = "Advertisement".into();
+        host.apply_winner_snapshot(&junk, &[], t0);
+        assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t0), None);
+    }
+
+    #[test]
+    fn classify_app_id_handles_generic_browser_audio_and_apple_music() {
+        let mut chrome = mk_raw("chrome.exe|1", 20, 200, 0);
+        chrome.source_app_id = "chrome.exe".into();
+        chrome.title = "Chill Beats".into();
+        chrome.artist = "Indie Band".into();
+        let (plat, _) = refine_winner_platform(&chrome, &[]);
+        assert_eq!(plat, MediaPlatform::Browser);
+
+        let mut apple = mk_raw("AppleMusic.exe|2", 20, 200, 0);
+        apple.source_app_id = "AppleMusic.exe".into();
+        let (ap_plat, _) = refine_winner_platform(&apple, &[]);
+        assert_eq!(ap_plat, MediaPlatform::AppleMusic);
+
+        let mut rec = ReconcileState {
+            current_session_key: apple.session_key.clone(),
+            ..Default::default()
+        };
+        assert!(eval_switch_hold(
+            &mut rec,
+            &apple,
+            &chrome,
+            638_700_000_000_000_000
+        ));
+        assert_eq!(rec.pending_hold_ticks, 4 * TICKS_PER_SECOND);
+        assert!(
+            score_with_state(
+                &rec,
+                &apple,
+                TimelineAdvanceResult::Indeterminate,
+                (true, 638_700_000_000_000_000)
+            ) > score_with_state(
+                &rec,
+                &chrome,
+                TimelineAdvanceResult::Indeterminate,
+                (true, 638_700_000_000_000_000)
+            )
+        );
     }
 }
