@@ -130,6 +130,7 @@ getrandom = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff", "ico", "webp"] }
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+whatlang = "0.18"
 zeroize = { version = "1.9", features = ["derive"] }
 criterion = "0.7"
 proptest = "1.12"
