@@ -37,22 +37,40 @@ use d3d9_consts::{
 };
 
 static WEBCAM_GPU_COPIES: ImmortalRegistry<SurfaceCopy> = ImmortalRegistry::new();
-static REAPER_TX: OnceLock<Sender<FrameLease>> = OnceLock::new();
+static REAPER_TX: OnceLock<Option<Sender<FrameLease>>> = OnceLock::new();
 
-fn reap_sender() -> &'static Sender<FrameLease> {
-    REAPER_TX.get_or_init(|| {
-        let (tx, rx) = unbounded::<FrameLease>();
-        let _ = std::thread::Builder::new()
-            .name("vnotch-webcam-reap".to_owned())
-            .spawn(move || {
-                let _mta = WinRtMtaGuard::enter();
-                while let Ok(mut lease) = rx.recv() {
-                    lease.drain();
-                    drop(lease);
-                }
-            });
-        tx
-    })
+fn reap_sender() -> Option<&'static Sender<FrameLease>> {
+    REAPER_TX
+        .get_or_init(|| {
+            let (tx, rx) = unbounded::<FrameLease>();
+            std::thread::Builder::new()
+                .name("vnotch-webcam-reap".to_owned())
+                .spawn(move || {
+                    let _mta = WinRtMtaGuard::enter();
+                    while let Ok(mut lease) = rx.recv() {
+                        lease.drain();
+                        drop(lease);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn dispatch_reap_or_drain<T>(
+    sender: Option<&Sender<T>>,
+    item: T,
+    drain_inline: impl FnOnce(&mut T),
+) {
+    if let Some(tx) = sender {
+        if let Err(mut err) = tx.send(item) {
+            drain_inline(&mut err.0);
+        }
+    } else {
+        let mut inline = item;
+        drain_inline(&mut inline);
+    }
 }
 
 /// Asynchronous GPU completion lease retaining the WinRT `IClosable` owner until `D3D11_QUERY_EVENT` retires.
@@ -120,7 +138,7 @@ impl Drop for FrameLease {
                     queued: true,
                 };
                 self.queued = false;
-                let _ = reap_sender().send(pending);
+                dispatch_reap_or_drain(reap_sender(), pending, FrameLease::drain);
                 return;
             }
             let _ = owner.Close();
@@ -493,4 +511,59 @@ pub unsafe fn gpu_present(handle: i64, destination_surface9: isize) -> i32 {
 /// Unpublishes `handle` from `WEBCAM_GPU_COPIES` (safe no-op on zero/negative/stale handles).
 pub fn gpu_destroy(handle: i64) -> bool {
     WEBCAM_GPU_COPIES.remove(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct ReentryCheck<'a> {
+        queued: bool,
+        drops: &'a AtomicUsize,
+        drains: &'a AtomicUsize,
+    }
+
+    impl Drop for ReentryCheck<'_> {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                !self.queued,
+                "recursive Drop observed while queued was still true"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_send_or_missing_reaper_drains_inline_without_drop_recursion() {
+        let drops = AtomicUsize::new(0);
+        let drains = AtomicUsize::new(0);
+        let (tx, rx) = unbounded::<ReentryCheck<'_>>();
+        drop(rx);
+        let drain_fn = |pending: &mut ReentryCheck<'_>| {
+            pending.drains.fetch_add(1, Ordering::SeqCst);
+            pending.queued = false;
+        };
+        dispatch_reap_or_drain(
+            Some(&tx),
+            ReentryCheck {
+                queued: true,
+                drops: &drops,
+                drains: &drains,
+            },
+            drain_fn,
+        );
+        dispatch_reap_or_drain(
+            None,
+            ReentryCheck {
+                queued: true,
+                drops: &drops,
+                drains: &drains,
+            },
+            drain_fn,
+        );
+        assert_eq!(drains.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
 }

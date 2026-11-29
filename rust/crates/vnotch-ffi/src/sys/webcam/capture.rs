@@ -464,15 +464,19 @@ impl WebcamCaptureEngine {
         let prev = self.gpu_device9_ptr.swap(dev9, Ordering::AcqRel);
         if dev9 == 0 {
             *self.surface_copy.lock() = None;
+            self.slot.lock().clear_gpu_pending(false);
             return;
         }
         let mut copy_guard = self.surface_copy.lock();
-        if prev != dev9
-            && copy_guard
+        let cleared_or_changed = prev != dev9
+            || copy_guard
                 .as_ref()
-                .is_some_and(|(cached_dev, _, _, _)| *cached_dev != dev9)
-        {
+                .is_some_and(|(cached_dev, _, _, _)| *cached_dev != dev9);
+        if cleared_or_changed {
             *copy_guard = None;
+            drop(copy_guard);
+            self.slot.lock().clear_gpu_pending(false);
+            copy_guard = self.surface_copy.lock();
         }
         if copy_guard.is_none() {
             let (max_w, max_h) = presenter.max_dimensions();
@@ -607,11 +611,16 @@ impl WebcamCaptureEngine {
         };
         match self.open_winrt_capture(params) {
             Ok(Some((capture, reader))) => self.attach_reader(params.generation, &capture, &reader),
-            Ok(None) => self
-                .slot
-                .lock()
-                .finish_start_attempt(params.generation, StartOutcome::AbortedKeepActive),
-            Err(msg) => self.fail_open(params.generation, msg),
+            Ok(None) => self.finish_attempt(params.generation, StartOutcome::AbortedKeepActive),
+            Err(msg) => self.finish_open_error(params.generation, msg),
+        }
+    }
+
+    fn finish_open_error(&self, generation: u64, message: String) {
+        if self.is_current(generation) {
+            self.fail_open(generation, message);
+        } else {
+            self.finish_attempt(generation, StartOutcome::AbortedKeepActive);
         }
     }
 
@@ -639,9 +648,19 @@ impl WebcamCaptureEngine {
             return Ok(None);
         }
         *self.initializing.lock() = Some(InitializingCapture(capture.clone()));
-        let reader = self.init_and_create_reader(&capture, &selected, params)?;
+        let res = self.init_and_create_reader(&capture, &selected, params);
         *self.initializing.lock() = None;
-        Ok(reader.map(|r| (capture, r)))
+        match res {
+            Ok(Some(reader)) => Ok(Some((capture, reader))),
+            Ok(None) => {
+                let _ = capture.Close();
+                Ok(None)
+            }
+            Err(msg) => {
+                let _ = capture.Close();
+                Err(msg)
+            }
+        }
     }
 
     fn init_and_create_reader(
@@ -654,26 +673,16 @@ impl WebcamCaptureEngine {
         let _ = settings.SetSourceGroup(selected);
         let _ = settings.SetMemoryPreference(MediaCaptureMemoryPreference::Auto);
         let _ = settings.SetStreamingCaptureMode(StreamingCaptureMode::Video);
-        if let Err(err) = capture
+        capture
             .InitializeWithSettingsAsync(&settings)
             .and_then(|op| op.join())
-        {
-            *self.initializing.lock() = None;
-            let _ = capture.Close();
-            return Err(err.message());
-        }
+            .map_err(|e| e.message())?;
         if !self.is_current(params.generation) {
-            *self.initializing.lock() = None;
-            let _ = capture.Close();
             return Ok(None);
         }
         let color_source =
             find_color_source(capture).ok_or_else(|| "Cannot detect color source".to_owned())?;
-        let reader = create_preview_reader(capture, &color_source, params.max_w, params.max_h)
-            .inspect_err(|_| {
-                *self.initializing.lock() = None;
-                let _ = capture.Close();
-            })?;
+        let reader = create_preview_reader(capture, &color_source, params.max_w, params.max_h)?;
         Ok(Some(reader))
     }
 
@@ -687,7 +696,7 @@ impl WebcamCaptureEngine {
             self.subscribe_reader_events(generation, capture, reader)
         else {
             cleanup_capture_pair(capture, reader, 0, 0);
-            self.fail_open(
+            self.finish_open_error(
                 generation,
                 "Failed to subscribe to camera events".to_owned(),
             );
@@ -707,7 +716,7 @@ impl WebcamCaptureEngine {
         if let Err(msg) = start_reader_blocking(reader) {
             *self.active.lock() = None;
             cleanup_capture_pair(capture, reader, arrived_token, failed_token);
-            self.fail_open(generation, msg);
+            self.finish_open_error(generation, msg);
             return;
         }
         if !self.is_current(generation) {
@@ -786,10 +795,15 @@ impl WebcamCaptureEngine {
         let Ok(surface) = video.Direct3DSurface() else {
             return;
         };
-        let gpu_enabled = self.slot.lock().snapshot().gpu_enabled;
-        if gpu_enabled && self.try_submit_gpu_frame(&surface, frame, (generation, now_ns)) {
-            self.push_frame_ready(generation);
-            return;
+        if self.slot.lock().snapshot().gpu_enabled {
+            match self.try_submit_gpu_frame(&surface, frame, (generation, now_ns)) {
+                GpuSubmitOutcome::Submitted => {
+                    self.push_frame_ready(generation);
+                    return;
+                }
+                GpuSubmitOutcome::BusyDrop => return,
+                GpuSubmitOutcome::FallbackCpu => {}
+            }
         }
         if let Ok(op) = SoftwareBitmap::CreateCopyFromSurfaceAsync(&surface)
             && let Ok(fallback) = op.join()
@@ -806,27 +820,36 @@ impl WebcamCaptureEngine {
         surface: &IDirect3DSurface,
         frame: &MediaFrameReference,
         stamp: (u64, u64),
-    ) -> bool {
+    ) -> GpuSubmitOutcome {
         let (generation, now_ns) = stamp;
         let dev9 = self.gpu_device9_ptr.load(Ordering::Acquire);
         if dev9 == 0 {
-            return false;
+            return GpuSubmitOutcome::FallbackCpu;
         }
         let surface_ptr = surface.as_raw() as isize;
         let Ok(owner) = frame.cast::<IClosable>() else {
-            return false;
+            return GpuSubmitOutcome::FallbackCpu;
         };
         let owner_ptr = owner.as_raw() as isize;
         let Some(hr) = self.submit_with_bound_copy(dev9, surface_ptr, owner_ptr) else {
-            return false;
+            return GpuSubmitOutcome::FallbackCpu;
         };
-        if hr == 0 {
-            return self.slot.lock().mark_gpu_pending(generation, now_ns);
+        match classify_gpu_submit_hr(hr) {
+            GpuSubmitOutcome::Submitted => {
+                if self.slot.lock().mark_gpu_pending(generation, now_ns) {
+                    GpuSubmitOutcome::Submitted
+                } else {
+                    GpuSubmitOutcome::BusyDrop
+                }
+            }
+            GpuSubmitOutcome::BusyDrop => GpuSubmitOutcome::BusyDrop,
+            GpuSubmitOutcome::FallbackCpu => {
+                if hr < 0 {
+                    self.slot.lock().clear_gpu_pending(true);
+                }
+                GpuSubmitOutcome::FallbackCpu
+            }
         }
-        if hr < 0 {
-            self.slot.lock().clear_gpu_pending(true);
-        }
-        false
     }
 
     fn submit_with_bound_copy(
@@ -1010,6 +1033,23 @@ fn normalize_bitmap_for_slot(
         BitmapAlphaMode::Premultiplied,
     )
     .ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuSubmitOutcome {
+    Submitted,
+    BusyDrop,
+    FallbackCpu,
+}
+
+const fn classify_gpu_submit_hr(hr: i32) -> GpuSubmitOutcome {
+    if hr == 0 {
+        GpuSubmitOutcome::Submitted
+    } else if hr == 1 {
+        GpuSubmitOutcome::BusyDrop
+    } else {
+        GpuSubmitOutcome::FallbackCpu
+    }
 }
 
 fn start_reader_blocking(reader: &MediaFrameReader) -> Result<(), String> {
@@ -1223,6 +1263,74 @@ mod tests {
         assert!(matches!(
             &shell_events[1],
             ShellEvent::WebcamFailed { generation: 10, message } if message == "open fail"
+        ));
+    }
+
+    struct MockPresenter(AtomicIsize);
+
+    impl WebcamPresenterSeam for MockPresenter {
+        fn surface9_ptr(&self) -> isize {
+            0
+        }
+        fn upload_surface9_ptr(&self) -> isize {
+            0
+        }
+        fn device9_ptr(&self) -> isize {
+            self.0.load(Ordering::Acquire)
+        }
+        fn max_dimensions(&self) -> (i32, i32) {
+            (0, 0)
+        }
+        fn upload_cpu_bgra8(&self, _w: i32, _h: i32, _px: &[u8]) -> Result<(), i32> {
+            Ok(())
+        }
+        fn present_upload_to_render_target(&self) -> Result<(), i32> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bind_presenter_device9_clears_orphaned_gpu_pending_on_recreate_or_zero() {
+        let engine = WebcamCaptureEngine::new(WebcamEventSink::new_local());
+        let generation = engine.enter_start_state(30).unwrap();
+        let presenter = MockPresenter(AtomicIsize::new(0x1000));
+        engine.bind_presenter_device9(&presenter);
+        assert!(engine.slot.lock().mark_gpu_pending(generation, 50_000_000));
+        assert_eq!(engine.slot.lock().slot_state(), FrameSlotState::GpuPending);
+
+        presenter.0.store(0x2000, Ordering::Release);
+        engine.bind_presenter_device9(&presenter);
+        assert_eq!(engine.slot.lock().slot_state(), FrameSlotState::Idle);
+        assert!(engine.slot.lock().can_accept_frame(generation, 100_000_000));
+
+        assert!(engine.slot.lock().mark_gpu_pending(generation, 100_000_000));
+        presenter.0.store(0, Ordering::Release);
+        engine.bind_presenter_device9(&presenter);
+        assert_eq!(engine.slot.lock().slot_state(), FrameSlotState::Idle);
+    }
+
+    #[test]
+    fn submit_outcome_and_stop_error_suppression_match_contract() {
+        assert_eq!(classify_gpu_submit_hr(0), GpuSubmitOutcome::Submitted);
+        assert_eq!(classify_gpu_submit_hr(1), GpuSubmitOutcome::BusyDrop);
+        assert_eq!(
+            classify_gpu_submit_hr(E_INVALIDARG.0),
+            GpuSubmitOutcome::FallbackCpu
+        );
+
+        let engine = Arc::new(WebcamCaptureEngine::new(WebcamEventSink::new_local()));
+        let generation = engine.enter_start_state(30).unwrap();
+        let _ = engine.stop(0);
+        engine.finish_open_error(generation, "cancelled".to_owned());
+        assert!(engine.drain_local_events(8).is_empty());
+
+        let gen2 = engine.enter_start_state(30).unwrap();
+        engine.finish_open_error(gen2, "device missing".to_owned());
+        let events = engine.drain_local_events(8);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            WebcamSessionEvent::Failed { generation, message } if *generation == gen2 && message == "device missing"
         ));
     }
 }
