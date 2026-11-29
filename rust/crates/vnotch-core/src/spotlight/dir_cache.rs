@@ -272,8 +272,9 @@ pub fn scan_cached_entries(
     if !explicit && norm_q.is_empty() {
         return true;
     }
+    let finder = (!explicit).then(|| memchr::memmem::Finder::new(norm_q.as_bytes()));
     let mut state = ScanAccum {
-        norm_q: &norm_q,
+        finder: finder.as_ref(),
         explicit,
         subdirs: out_subdirs,
         matches: out_matches,
@@ -288,7 +289,7 @@ pub fn scan_cached_entries(
 }
 
 struct ScanAccum<'a> {
-    norm_q: &'a str,
+    finder: Option<&'a memchr::memmem::Finder<'a>>,
     explicit: bool,
     subdirs: &'a mut Vec<String>,
     matches: &'a mut Vec<SpotlightSearchItem>,
@@ -303,36 +304,50 @@ fn scan_single_cached_entry(
         return;
     }
     let is_folder = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    let matches = !accum.explicit && entry.normalized.contains(accum.norm_q);
+    let matches = accum
+        .finder
+        .is_some_and(|f| f.find(entry.normalized.as_bytes()).is_some());
     if !accum.explicit && !is_folder && !matches {
         return;
     }
-    let full_path = join_dir_child(ctx.directory, &entry.name);
-    let flags = VisibilityFlags {
-        is_folder,
-        is_under_hidden_root: is_under_any_hidden_root(&full_path, ctx.hidden_roots),
-    };
-    if !should_include(&full_path, ctx.query, flags) {
+    let Some(full_path) = visible_entry_path(ctx, &entry.name, is_folder) else {
         return;
-    }
-    if is_folder {
-        accum.subdirs.push(full_path.clone());
-    }
+    };
     let final_match = if accum.explicit {
         starts_with_icase(&full_path, ctx.query)
     } else {
         matches
     };
     if final_match {
+        if is_folder {
+            accum.subdirs.push(full_path.clone());
+        }
         let kind = classify_local_entry_kind(is_folder, &entry.name);
-        let info = LocalMatchInfo {
-            full_path: &full_path,
-            name: &entry.name,
-            query: ctx.query,
-            kind,
-        };
-        push_ranked_local_match(accum.matches, info);
+        push_ranked_local_match(
+            accum.matches,
+            LocalMatchInfo {
+                full_path: &full_path,
+                name: &entry.name,
+                query: ctx.query,
+                kind,
+            },
+        );
+    } else if is_folder {
+        accum.subdirs.push(full_path);
     }
+}
+
+fn visible_entry_path(
+    ctx: &ScanDirContext<'_>,
+    entry_name: &str,
+    is_folder: bool,
+) -> Option<String> {
+    let full_path = join_dir_child(ctx.directory, entry_name);
+    let flags = VisibilityFlags {
+        is_folder,
+        is_under_hidden_root: is_under_any_hidden_root(&full_path, ctx.hidden_roots),
+    };
+    should_include(&full_path, ctx.query, flags).then_some(full_path)
 }
 
 const fn should_skip_entry(entry: &CachedDirectoryEntry, explicit: bool) -> bool {

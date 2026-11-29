@@ -1,5 +1,6 @@
 //! Safe domain logic for Spotlight calculator evaluation and locale-aware formatting.
 
+use std::borrow::Cow;
 use std::num::ParseFloatError;
 
 /// Locale-specific decimal separator and minus sign used by the Spotlight calculator.
@@ -97,23 +98,60 @@ pub fn format_calc_value(value: f64, locale: &LocaleNumberFormat) -> String {
         formatted.clear();
         formatted.push('0');
     }
-    apply_locale_separators(&formatted, locale)
+    if (locale.decimal_separator.is_empty() || locale.decimal_separator == ".")
+        && (locale.negative_sign.is_empty() || locale.negative_sign == "-")
+    {
+        return formatted;
+    }
+    apply_locale_separators(formatted, locale)
 }
 
-fn normalize_query_separators(expression: &str, locale: &LocaleNumberFormat) -> String {
-    let mut out = expression.to_owned();
-    if !locale.decimal_separator.is_empty() && locale.decimal_separator != "." {
-        out = out.replace(&locale.decimal_separator, ".");
+fn normalize_query_separators<'a>(
+    expression: &'a str,
+    locale: &LocaleNumberFormat,
+) -> Cow<'a, str> {
+    let replace_dec = !locale.decimal_separator.is_empty()
+        && locale.decimal_separator != "."
+        && expression.contains(&locale.decimal_separator);
+    let replace_neg = !locale.negative_sign.is_empty()
+        && locale.negative_sign != "-"
+        && expression.contains(&locale.negative_sign);
+    if !replace_dec && !replace_neg {
+        return Cow::Borrowed(expression);
     }
-    if !locale.negative_sign.is_empty() && locale.negative_sign != "-" {
+    let mut out = if replace_dec {
+        expression.replace(&locale.decimal_separator, ".")
+    } else {
+        expression.to_owned()
+    };
+    if replace_neg {
         out = out.replace(&locale.negative_sign, "-");
     }
-    out
+    Cow::Owned(out)
 }
 
-fn apply_locale_separators(canonical: &str, locale: &LocaleNumberFormat) -> String {
+fn apply_locale_separators(mut canonical: String, locale: &LocaleNumberFormat) -> String {
+    let dec_byte = (locale.decimal_separator.len() == 1 && locale.decimal_separator.is_ascii())
+        .then(|| locale.decimal_separator.as_bytes()[0]);
+    let neg_byte = (locale.negative_sign.len() == 1 && locale.negative_sign.is_ascii())
+        .then(|| locale.negative_sign.as_bytes()[0]);
+    if let (Some(db), Some(nb)) = (dec_byte, neg_byte) {
+        // SAFETY invariant not needed: `canonical` is ASCII from `{clean:.10}`, and `db`/`nb` are ASCII bytes.
+        if let Ok(bytes) = std::str::from_utf8(&[db, nb]) {
+            let _ = bytes;
+            let mut raw = canonical.into_bytes();
+            for b in &mut raw {
+                if *b == b'.' {
+                    *b = db;
+                } else if *b == b'-' {
+                    *b = nb;
+                }
+            }
+            return String::from_utf8(raw).unwrap_or_default();
+        }
+    }
     let mut out = String::with_capacity(canonical.len() + 4);
-    for ch in canonical.chars() {
+    for ch in canonical.drain(..) {
         match ch {
             '-' if !locale.negative_sign.is_empty() => out.push_str(&locale.negative_sign),
             '.' if !locale.decimal_separator.is_empty() => out.push_str(&locale.decimal_separator),

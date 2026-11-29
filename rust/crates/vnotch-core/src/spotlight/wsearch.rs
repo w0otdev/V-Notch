@@ -1,5 +1,7 @@
 //! Windows Search SQL query builder, input sanitizer, and `file:` URI path normalizer.
 
+use std::fmt::Write as _;
+
 use crate::error::VnCoreError;
 
 use super::visibility::starts_with_icase;
@@ -217,23 +219,22 @@ pub fn build_wsearch_query_sql(req: WSearchSqlRequest<'_>) -> Result<String, VnC
         return Err(VnCoreError::InvalidArg("fetch count must be positive"));
     }
     let clamped_fetch = req.fetch.min(MAX_FETCH_ROWS);
-    let predicate = if req.is_explicit_path {
-        build_explicit_path_predicate(req.original)?
+    let clean_scope = sanitize_scope_clause(req.scope)?;
+    let mut sql =
+        String::with_capacity(192 + req.original.len() + req.sanitized.len() + clean_scope.len());
+    let _ = write!(
+        sql,
+        "SELECT TOP {clamped_fetch} System.ItemNameDisplay, System.ItemPathDisplay, System.ItemType FROM SystemIndex WHERE SCOPE='file:' AND ("
+    );
+    if req.is_explicit_path {
+        push_explicit_path_predicate(req.original, &mut sql)?;
     } else {
         let clean = sanitize_wsearch_query(req.sanitized);
         if clean.is_empty() {
             return Err(VnCoreError::InvalidArg("sanitized query is empty"));
         }
-        build_name_predicate(&clean)
-    };
-    let clean_scope = sanitize_scope_clause(req.scope)?;
-    let mut sql = String::with_capacity(160 + predicate.len() + clean_scope.len());
-    sql.push_str("SELECT TOP ");
-    sql.push_str(&clamped_fetch.to_string());
-    sql.push_str(
-        " System.ItemNameDisplay, System.ItemPathDisplay, System.ItemType FROM SystemIndex WHERE SCOPE='file:' AND (",
-    );
-    sql.push_str(&predicate);
+        push_name_predicate(&clean, &mut sql);
+    }
     sql.push_str(") ");
     sql.push_str(&clean_scope);
     if !clean_scope.is_empty() {
@@ -243,49 +244,67 @@ pub fn build_wsearch_query_sql(req: WSearchSqlRequest<'_>) -> Result<String, VnC
     Ok(sql)
 }
 
-fn build_explicit_path_predicate(original: &str) -> Result<String, VnCoreError> {
-    if original.chars().any(|c| (c as u32) < 0x20) {
+fn push_explicit_path_predicate(original: &str, out: &mut String) -> Result<(), VnCoreError> {
+    if original.bytes().any(|b| b < 0x20) {
         return Err(VnCoreError::InvalidArg("control character in path query"));
     }
-    let mut orig = original.trim();
-    orig = clamp_utf16_units(orig, MAX_QUERY_UNITS).trim_matches('"');
+    let orig = clamp_utf16_units(original.trim(), MAX_QUERY_UNITS).trim_matches('"');
     if orig.is_empty() {
         return Err(VnCoreError::InvalidArg("explicit path query is empty"));
     }
-    let mut normalized = String::with_capacity(orig.len() + 8);
+    out.push_str("System.ItemPathDisplay LIKE '");
+    let before = out.len();
     for ch in orig.chars() {
         match ch {
             '"' => {}
-            '/' => normalized.push('\\'),
-            '\'' => normalized.push_str("''"),
-            _ => normalized.push(ch),
+            '/' => out.push('\\'),
+            '\'' => out.push_str("''"),
+            '[' | '%' | '_' => {
+                out.push('[');
+                out.push(ch);
+                out.push(']');
+            }
+            _ => out.push(ch),
         }
     }
-    if normalized.is_empty() {
+    if out.len() == before {
         return Err(VnCoreError::InvalidArg("normalized path query is empty"));
     }
-    let escaped = escape_like_pattern(&normalized);
-    Ok(format!("System.ItemPathDisplay LIKE '{escaped}%'"))
+    out.push_str("%'");
+    Ok(())
 }
 
-fn build_name_predicate(sanitized: &str) -> String {
-    let like = escape_like_pattern(sanitized);
-    let mut contains = String::new();
+fn push_name_predicate(sanitized: &str, out: &mut String) {
+    out.push_str("System.FileName LIKE '%");
+    push_like_escaped(sanitized, out);
+    out.push_str("%' OR CONTAINS(System.FileName, '");
     for (idx, word) in sanitized.split(' ').filter(|w| !w.is_empty()).enumerate() {
         if idx > 0 {
-            contains.push_str(" AND ");
+            out.push_str(" AND ");
         }
-        contains.push('"');
-        contains.push_str(word);
-        contains.push_str("*\"");
+        out.push('"');
+        out.push_str(word);
+        out.push_str("*\"");
     }
-    format!("System.FileName LIKE '%{like}%' OR CONTAINS(System.FileName, '{contains}')")
+    out.push_str("')");
+}
+
+fn push_like_escaped(input: &str, out: &mut String) {
+    for ch in input.chars() {
+        if matches!(ch, '[' | '%' | '_') {
+            out.push('[');
+            out.push(ch);
+            out.push(']');
+        } else {
+            out.push(ch);
+        }
+    }
 }
 
 /// Normalizes a Windows Search result path or `file:` URI into a local/UNC Windows path.
 #[must_use]
 pub fn normalize_wsearch_result_path(raw_path: &str) -> String {
-    if raw_path.contains('\0') {
+    if memchr::memchr(b'\0', raw_path.as_bytes()).is_some() {
         return String::new();
     }
     let s = raw_path.trim();
@@ -293,6 +312,9 @@ pub fn normalize_wsearch_result_path(raw_path: &str) -> String {
         return String::new();
     }
     if !starts_with_icase(s, "file:") {
+        if memchr::memchr(b'/', s.as_bytes()).is_none() {
+            return s.to_owned();
+        }
         return s.replace('/', "\\");
     }
     normalize_file_uri(&s[5..])

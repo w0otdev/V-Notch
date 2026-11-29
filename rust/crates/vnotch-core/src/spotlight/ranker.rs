@@ -1,11 +1,14 @@
 //! Spotlight item ranking, contiguous-arena `AppSearchIndex`, and top-K batch merging.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::search::{get_normalized_score, normalize};
+use crate::settings::search::{
+    QueryContext, normalize, prepare_query_words, score_with_query_words,
+};
 
 use super::catalog::SpotlightResultKind;
 use super::presentation::{PresentationFlags, resolve_presentation};
@@ -427,22 +430,35 @@ pub fn prepare_rank_keys(
 /// Scores normalized keys against normalized `query`.
 #[must_use]
 pub fn score_prepared_keys(keys: &PreparedRankKeys, norm_query: &str) -> f64 {
-    score_prepared_slices(
+    let words = prepare_query_words(norm_query);
+    let q_ctx = QueryContext {
+        norm_query,
+        words: &words,
+        allow_fuzzy: true,
+    };
+    let mut scratch = Vec::with_capacity(32);
+    score_prepared_slices_ctx(
         (keys.title.as_str(), keys.subtitle.as_str()),
         (keys.stem.as_str(), keys.filename.as_str()),
-        norm_query,
+        &q_ctx,
+        &mut scratch,
     )
 }
 
-fn score_prepared_slices(primary: (&str, &str), secondary: (&str, &str), norm_query: &str) -> f64 {
+fn score_prepared_slices_ctx<'a>(
+    primary: (&'a str, &'a str),
+    secondary: (&'a str, &'a str),
+    q_ctx: &QueryContext<'_>,
+    scratch: &mut Vec<&'a str>,
+) -> f64 {
     let (title, subtitle) = primary;
     let (stem, filename) = secondary;
-    let mut score = calculate_lexical_score(title, subtitle, norm_query);
+    let mut score = calculate_lexical_score_ctx(title, subtitle, q_ctx, scratch);
     if !filename.is_empty() {
-        score = score.max(calculate_lexical_score(filename, "", norm_query));
+        score = score.max(calculate_lexical_score_ctx(filename, "", q_ctx, scratch));
     }
     if !stem.is_empty() && stem != title {
-        score = score.max(calculate_lexical_score(stem, "", norm_query));
+        score = score.max(calculate_lexical_score_ctx(stem, "", q_ctx, scratch));
     }
     score
 }
@@ -509,7 +525,13 @@ pub fn executable_bonus(raw_title: &str, target: &str) -> i32 {
     }
 }
 
-fn calculate_lexical_score(title: &str, subtitle: &str, norm_query: &str) -> f64 {
+fn calculate_lexical_score_ctx<'a>(
+    title: &'a str,
+    subtitle: &'a str,
+    q_ctx: &QueryContext<'_>,
+    scratch: &mut Vec<&'a str>,
+) -> f64 {
+    let norm_query = q_ctx.norm_query;
     if title.is_empty() {
         return 0.0;
     }
@@ -528,13 +550,16 @@ fn calculate_lexical_score(title: &str, subtitle: &str, norm_query: &str) -> f64
     if title.contains(norm_query) {
         return 700.0;
     }
-    if get_normalized_score(title, norm_query, true) > 0 {
+    if !q_ctx.words.is_empty() && score_with_query_words(title, q_ctx, scratch) > 0 {
         return 500.0;
     }
     if !subtitle.is_empty() && subtitle.contains(norm_query) {
         return 350.0;
     }
-    if !subtitle.is_empty() && get_normalized_score(subtitle, norm_query, true) > 0 {
+    if !subtitle.is_empty()
+        && !q_ctx.words.is_empty()
+        && score_with_query_words(subtitle, q_ctx, scratch) > 0
+    {
         return 250.0;
     }
     0.0
@@ -792,10 +817,30 @@ impl AppSearchIndex {
         if cap == 0 || norm_q.is_empty() {
             return Vec::new();
         }
+        let words = prepare_query_words(&norm_q);
+        let q_ctx = QueryContext {
+            norm_query: &norm_q,
+            words: &words,
+            allow_fuzzy: true,
+        };
+        self.score_arena_rows_top_k(cap, &q_ctx, &cmp)
+    }
+
+    fn score_arena_rows_top_k<F>(
+        &self,
+        cap: usize,
+        q_ctx: &QueryContext<'_>,
+        cmp: &F,
+    ) -> Vec<AppRankMatch>
+    where
+        F: Fn(&str, &str) -> Ordering,
+    {
+        let mut scratch = Vec::with_capacity(32);
         let mut heap: BinaryHeap<HeapMatch<'_, F>> = BinaryHeap::with_capacity(cap + 1);
         for (idx, row) in self.rows.iter().enumerate() {
             let (title, subtitle, stem, filename) = row.fields(&self.arena);
-            let lexical = score_prepared_slices((title, subtitle), (stem, filename), &norm_q);
+            let lexical =
+                score_prepared_slices_ctx((title, subtitle), (stem, filename), q_ctx, &mut scratch);
             if lexical <= 0.0 {
                 continue;
             }
@@ -806,7 +851,7 @@ impl AppSearchIndex {
                     score: lexical + f64::from(row.bonus),
                     raw_title: row.raw_title(&self.arena),
                     index: idx,
-                    cmp: &cmp,
+                    cmp,
                 },
             );
         }
@@ -832,7 +877,7 @@ fn push_top_k<T: Ord>(heap: &mut BinaryHeap<T>, cap: usize, candidate: T) {
 }
 
 struct MergeHeapEntry<'a, F> {
-    item: SpotlightSearchItem,
+    item: &'a SpotlightSearchItem,
     cmp: &'a F,
 }
 
@@ -899,22 +944,53 @@ where
     for (_, item) in best_by_target {
         push_top_k(&mut heap, cap, MergeHeapEntry { item, cmp: &cmp });
     }
-    heap.into_sorted_vec().into_iter().map(|e| e.item).collect()
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|e| e.item.clone())
+        .collect()
+}
+
+#[derive(Eq)]
+struct IcaseTargetKey<'a>(Cow<'a, str>);
+
+impl PartialEq for IcaseTargetKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (self.0.as_ref(), other.0.as_ref());
+        if a.is_ascii() && b.is_ascii() {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    }
+}
+
+impl std::hash::Hash for IcaseTargetKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let s = self.0.as_ref();
+        if s.is_ascii() {
+            for &b in s.as_bytes() {
+                state.write_u8(b.to_ascii_lowercase());
+            }
+            state.write_u8(0xFF);
+        } else {
+            s.hash(state);
+        }
+    }
 }
 
 fn dedup_best_by_target(
     batches: &[Vec<SpotlightSearchItem>],
-) -> HashMap<String, SpotlightSearchItem> {
+) -> HashMap<IcaseTargetKey<'_>, &SpotlightSearchItem> {
     let total_hint: usize = batches.iter().map(Vec::len).sum();
-    let mut best_by_target: HashMap<String, SpotlightSearchItem> =
+    let mut best_by_target: HashMap<IcaseTargetKey<'_>, &SpotlightSearchItem> =
         HashMap::with_capacity(total_hint);
     for group in batches {
         for item in group {
-            let key = ascii_or_unicode_lower(&item.target);
+            let key = target_icase_key(&item.target);
             match best_by_target.get_mut(&key) {
-                Some(existing) if item.score > existing.score => *existing = item.clone(),
+                Some(existing) if item.score > existing.score => *existing = item,
                 None => {
-                    best_by_target.insert(key, item.clone());
+                    best_by_target.insert(key, item);
                 }
                 _ => {}
             }
@@ -923,11 +999,11 @@ fn dedup_best_by_target(
     best_by_target
 }
 
-fn ascii_or_unicode_lower(s: &str) -> String {
+fn target_icase_key(s: &str) -> IcaseTargetKey<'_> {
     if s.is_ascii() {
-        s.to_ascii_lowercase()
+        IcaseTargetKey(Cow::Borrowed(s))
     } else {
-        s.to_lowercase()
+        IcaseTargetKey(Cow::Owned(s.to_lowercase()))
     }
 }
 

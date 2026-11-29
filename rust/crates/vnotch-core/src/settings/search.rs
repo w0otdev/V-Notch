@@ -332,7 +332,7 @@ fn build_prepared_word(word: &str) -> PreparedQueryWord<'_> {
     }
 }
 
-fn prepare_query_words(norm_query: &str) -> Vec<PreparedQueryWord<'_>> {
+pub(crate) fn prepare_query_words(norm_query: &str) -> Vec<PreparedQueryWord<'_>> {
     let mut raw_words = Vec::with_capacity(8);
     split_spaces(norm_query, &mut raw_words, true);
     raw_words.into_iter().map(build_prepared_word).collect()
@@ -408,7 +408,7 @@ fn span_row<'a>(arena: &'a str, span: &SearchRowSpan) -> NormalizedRow<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct PreparedQueryWord<'a> {
+pub(crate) struct PreparedQueryWord<'a> {
     word: &'a str,
     char_len: usize,
     unsegmented: bool,
@@ -419,10 +419,10 @@ struct PreparedQueryWord<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct QueryContext<'a> {
-    norm_query: &'a str,
-    words: &'a [PreparedQueryWord<'a>],
-    allow_fuzzy: bool,
+pub(crate) struct QueryContext<'a> {
+    pub(crate) norm_query: &'a str,
+    pub(crate) words: &'a [PreparedQueryWord<'a>],
+    pub(crate) allow_fuzzy: bool,
 }
 
 fn eval_single_row<'a>(idx: usize, row: NormalizedRow<'a>, st: &mut BatchEvalState<'a, '_>) {
@@ -536,7 +536,7 @@ fn score_row_with_query_words<'a>(
     combine_with_combined(direct, row.combined, &scratch[c_end..m_end], q_ctx)
 }
 
-fn score_with_query_words<'a>(
+pub(crate) fn score_with_query_words<'a>(
     norm_source: &'a str,
     q_ctx: &QueryContext<'_>,
     source_words: &mut Vec<&'a str>,
