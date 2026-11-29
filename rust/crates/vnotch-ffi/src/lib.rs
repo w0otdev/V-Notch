@@ -33,3 +33,5 @@ pub use exports::m05::*;
 pub use exports::m06::*;
 #[cfg(feature = "ffi-exports")]
 pub use exports::m07::*;
+#[cfg(feature = "ffi-exports")]
+pub use exports::m08::*;

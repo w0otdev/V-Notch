@@ -62,6 +62,56 @@ pub trait SecretProtector: Send + Sync {
     /// # Errors
     /// Returns `VnCoreError::Unauthorized` if integrity/auth verification fails.
     fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, VnCoreError>;
+
+    /// Encrypts `plaintext` with optional application entropy (`pOptionalEntropy` in Win32 DPAPI).
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Unauthorized` or `VnCoreError::Failure` if protection fails.
+    fn protect_with_entropy(
+        &self,
+        plaintext: &[u8],
+        entropy: Option<&[u8]>,
+    ) -> Result<Vec<u8>, VnCoreError> {
+        match entropy {
+            None => self.protect(plaintext),
+            Some(ent) => {
+                let mut combined =
+                    Vec::with_capacity(ent.len().saturating_add(plaintext.len()).saturating_add(4));
+                let tag = u32::try_from(ent.len())
+                    .map_err(|_| VnCoreError::LimitExceeded("DPAPI entropy exceeds u32::MAX"))?;
+                combined.extend_from_slice(&tag.to_le_bytes());
+                combined.extend_from_slice(ent);
+                combined.extend_from_slice(plaintext);
+                self.protect(&combined)
+            }
+        }
+    }
+
+    /// Decrypts `ciphertext` sealed by [`SecretProtector::protect_with_entropy`].
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Unauthorized` if integrity/auth verification or entropy check fails.
+    fn unprotect_with_entropy(
+        &self,
+        ciphertext: &[u8],
+        entropy: Option<&[u8]>,
+    ) -> Result<Vec<u8>, VnCoreError> {
+        match entropy {
+            None => self.unprotect(ciphertext),
+            Some(ent) => {
+                let plain = self.unprotect(ciphertext)?;
+                if plain.len() < 4 + ent.len() {
+                    return Err(VnCoreError::Unauthorized("DPAPI entropy mismatch"));
+                }
+                let expected_len =
+                    u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]) as usize;
+                if expected_len != ent.len() || &plain[4..4 + ent.len()] != ent {
+                    return Err(VnCoreError::Unauthorized("DPAPI entropy mismatch"));
+                }
+                Ok(plain[4 + ent.len()..].to_vec())
+            }
+        }
+    }
 }
 
 /// System clipboard I/O seam for safe reading/writing of UTF-8 text snapshots.

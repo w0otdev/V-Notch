@@ -82,14 +82,33 @@ pub struct Win32SecretProtector;
 
 impl SecretProtector for Win32SecretProtector {
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
-        dpapi_transform(plaintext, true)
+        dpapi_transform(plaintext, None, true)
     }
 
     fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
         if ciphertext.is_empty() {
             return Err(VnCoreError::Unauthorized("DPAPI ciphertext is empty"));
         }
-        dpapi_transform(ciphertext, false)
+        dpapi_transform(ciphertext, None, false)
+    }
+
+    fn protect_with_entropy(
+        &self,
+        plaintext: &[u8],
+        entropy: Option<&[u8]>,
+    ) -> Result<Vec<u8>, VnCoreError> {
+        dpapi_transform(plaintext, entropy, true)
+    }
+
+    fn unprotect_with_entropy(
+        &self,
+        ciphertext: &[u8],
+        entropy: Option<&[u8]>,
+    ) -> Result<Vec<u8>, VnCoreError> {
+        if ciphertext.is_empty() {
+            return Err(VnCoreError::Unauthorized("DPAPI ciphertext is empty"));
+        }
+        dpapi_transform(ciphertext, entropy, false)
     }
 }
 
@@ -112,7 +131,11 @@ impl Drop for LocalBlobGuard {
     }
 }
 
-fn dpapi_transform(input: &[u8], encrypt: bool) -> Result<Vec<u8>, VnCoreError> {
+fn dpapi_transform(
+    input: &[u8],
+    entropy: Option<&[u8]>,
+    encrypt: bool,
+) -> Result<Vec<u8>, VnCoreError> {
     let mut dummy = 0u8;
     let in_len = u32::try_from(input.len())
         .map_err(|_| VnCoreError::LimitExceeded("DPAPI input exceeds u32::MAX"))?;
@@ -124,11 +147,20 @@ fn dpapi_transform(input: &[u8], encrypt: bool) -> Result<Vec<u8>, VnCoreError> 
             input.as_ptr().cast_mut()
         },
     };
+    let ent_blob = match entropy {
+        Some(bytes) if !bytes.is_empty() => Some(CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(bytes.len())
+                .map_err(|_| VnCoreError::LimitExceeded("DPAPI entropy exceeds u32::MAX"))?,
+            pbData: bytes.as_ptr().cast_mut(),
+        }),
+        _ => None,
+    };
     let mut out_guard = LocalBlobGuard(CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: null_mut(),
     });
-    if call_crypt_protect_or_unprotect(&in_blob, &mut out_guard.0, encrypt) == 0 {
+    if call_crypt_protect_or_unprotect(&in_blob, ent_blob.as_ref(), &mut out_guard.0, encrypt) == 0
+    {
         return Err(VnCoreError::Unauthorized("Windows DPAPI operation failed"));
     }
     if out_guard.0.cbData == 0 || out_guard.0.pbData.is_null() {
@@ -142,16 +174,18 @@ fn dpapi_transform(input: &[u8], encrypt: bool) -> Result<Vec<u8>, VnCoreError> 
 
 fn call_crypt_protect_or_unprotect(
     in_blob: &CRYPT_INTEGER_BLOB,
+    ent_blob: Option<&CRYPT_INTEGER_BLOB>,
     out_blob: &mut CRYPT_INTEGER_BLOB,
     encrypt: bool,
 ) -> i32 {
-    // SAFETY: `in_blob` points to valid caller bytes and `out_blob` receives LocalAlloc buffer.
+    let ent_ptr = ent_blob.map_or(null(), std::ptr::from_ref);
+    // SAFETY: `in_blob` and optional `ent_blob` point to valid caller bytes and `out_blob` receives LocalAlloc buffer.
     unsafe {
         if encrypt {
             CryptProtectData(
                 in_blob,
                 null(),
-                null(),
+                ent_ptr,
                 null_mut(),
                 null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -161,7 +195,7 @@ fn call_crypt_protect_or_unprotect(
             CryptUnprotectData(
                 in_blob,
                 null_mut(),
-                null(),
+                ent_ptr,
                 null_mut(),
                 null(),
                 CRYPTPROTECT_UI_FORBIDDEN,

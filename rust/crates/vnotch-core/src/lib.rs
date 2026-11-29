@@ -7,6 +7,7 @@
 
 pub mod ai_usage;
 pub mod audio;
+pub mod clipboard;
 pub mod error;
 pub mod foundation;
 pub mod i18n;
