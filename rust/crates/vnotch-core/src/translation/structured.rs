@@ -149,15 +149,34 @@ fn collect_social_icon_replacements(text: &str) -> Vec<(Range<usize>, String)> {
     replacements
 }
 
-/// Replaces Facebook CDN emoji links `[😀](https://...fbcdn.net/images/emoji.php/...)` with `😀`.
-#[must_use]
-pub fn normalize_social_icons(text: &str) -> String {
-    if !text.to_ascii_lowercase().contains("fbcdn.net") {
-        return text.to_owned();
+fn contains_fbcdn_icase(text: &str) -> bool {
+    const NEEDLE: &[u8] = b"fbcdn.net";
+    let bytes = text.as_bytes();
+    if bytes.len() < NEEDLE.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    let limit = bytes.len() - NEEDLE.len();
+    while i <= limit {
+        let Some(rel) = memchr::memchr2(b'f', b'F', &bytes[i..=limit]) else {
+            return false;
+        };
+        let pos = i + rel;
+        if bytes[pos..pos + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+fn normalize_social_icons_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    if !contains_fbcdn_icase(text) {
+        return std::borrow::Cow::Borrowed(text);
     }
     let replacements = collect_social_icon_replacements(text);
     if replacements.is_empty() {
-        return text.to_owned();
+        return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
@@ -169,12 +188,18 @@ pub fn normalize_social_icons(text: &str) -> String {
         }
     }
     out.push_str(&text[cursor..]);
-    out
+    std::borrow::Cow::Owned(out)
 }
 
-fn decode_basic_html_entities(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_owned();
+/// Replaces Facebook CDN emoji links `[😀](https://...fbcdn.net/images/emoji.php/...)` with `😀`.
+#[must_use]
+pub fn normalize_social_icons(text: &str) -> String {
+    normalize_social_icons_cow(text).into_owned()
+}
+
+fn decode_basic_html_entities_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    if memchr::memchr(b'&', text.as_bytes()).is_none() {
+        return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
@@ -196,7 +221,7 @@ fn decode_basic_html_entities(text: &str) -> String {
             break;
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 fn decode_entity(entity: &str) -> Option<char> {
@@ -284,19 +309,33 @@ fn collect_markdown_tags(text: &str, parts: &mut Vec<String>) {
 /// Computes the sorted structural signature of `text` for Markdown/emoji/shortcode parity.
 #[must_use]
 pub fn structured_signature(text: &str) -> Vec<String> {
-    let normalized = normalize_social_icons(text);
+    let normalized = normalize_social_icons_cow(text);
     let mut parts = Vec::new();
     collect_markdown_tags(&normalized, &mut parts);
 
-    let decoded = decode_basic_html_entities(&normalized);
+    let decoded = decode_basic_html_entities_cow(&normalized);
+    if !decoded.is_ascii() {
+        collect_emoji_signature(&decoded, &mut parts);
+    }
+
+    if memchr::memchr(b':', normalized.as_bytes()).is_some() {
+        let mut shortcodes = Vec::new();
+        find_shortcodes(&normalized, &mut shortcodes);
+        for (off, len) in shortcodes {
+            parts.push(format!("shortcode:{}", &normalized[off..off + len]));
+        }
+    }
+    parts.sort();
+    parts
+}
+
+fn collect_emoji_signature(decoded: &str, parts: &mut Vec<String>) {
     let mut iter = decoded.char_indices().peekable();
     while let Some((start_idx, first)) = iter.next() {
         let mut end_idx = start_idx + first.len_utf8();
         while let Some(&(next_idx, next_ch)) = iter.peek() {
             if crate::settings::unicode_tables::is_combining_mark(next_ch)
-                || next_ch == '\u{FE0F}'
-                || next_ch == '\u{20E3}'
-                || next_ch == '\u{200D}'
+                || matches!(next_ch, '\u{FE0F}' | '\u{20E3}' | '\u{200D}')
             {
                 end_idx = next_idx + next_ch.len_utf8();
                 iter.next();
@@ -309,14 +348,6 @@ pub fn structured_signature(text: &str) -> Vec<String> {
             parts.push(format!("emoji:{cluster}"));
         }
     }
-
-    let mut shortcodes = Vec::new();
-    find_shortcodes(&normalized, &mut shortcodes);
-    for (off, len) in shortcodes {
-        parts.push(format!("shortcode:{}", &normalized[off..off + len]));
-    }
-    parts.sort();
-    parts
 }
 
 /// Returns `Some(signature)` if `text` contains translatable prose outside autolinks/shortcodes.

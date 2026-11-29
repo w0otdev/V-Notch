@@ -292,23 +292,92 @@ fn try_match_number(text: &str, pos: usize) -> Option<usize> {
     try_parse_number_core(text, pos).map(|end| end - pos)
 }
 
-fn try_match_fact_at(text: &str, pos: usize) -> Option<(usize, bool)> {
-    if let Some(len) = try_match_entity(text, pos) {
-        return Some((len, true));
+const HINT_AT: u8 = 1 << 0;
+const HINT_DOT: u8 = 1 << 1;
+const HINT_SCHEME: u8 = 1 << 2;
+
+struct FactTextHints(u8);
+
+impl FactTextHints {
+    #[inline]
+    const fn has(&self, flag: u8) -> bool {
+        (self.0 & flag) != 0
     }
-    if let Some(len) = try_match_url(text, pos) {
+
+    fn scan(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut flags = 0u8;
+        if memchr::memchr(b'@', bytes).is_some() {
+            flags |= HINT_AT;
+        }
+        if memchr::memchr(b'.', bytes).is_some() {
+            flags |= HINT_DOT;
+        }
+        if let Some(colon) = memchr::memchr(b':', bytes)
+            && bytes[colon..].windows(3).any(|w| w == b"://")
+        {
+            flags |= HINT_SCHEME;
+        }
+        Self(flags)
+    }
+}
+
+fn try_match_fact_at(text: &str, pos: usize, hints: &FactTextHints) -> Option<(usize, bool)> {
+    let b = text.as_bytes()[pos];
+    if b == b'&' {
+        return try_match_entity(text, pos).map(|l| (l, true));
+    }
+    if b < 0x80 {
+        return try_match_ascii_starter(text, pos, b, hints);
+    }
+    if hints.has(HINT_AT)
+        && let Some(len) = try_match_email(text, pos)
+    {
         return Some((len, false));
     }
-    if let Some(len) = try_match_email(text, pos) {
-        return Some((len, false));
-    }
-    if let Some(len) = try_match_domain(text, pos) {
-        return Some((len, false));
-    }
-    if let Some(len) = try_match_ticket_code(text, pos) {
+    if hints.has(HINT_DOT)
+        && let Some(len) = try_match_domain(text, pos)
+    {
         return Some((len, false));
     }
     try_match_number(text, pos).map(|len| (len, false))
+}
+
+fn try_match_ascii_starter(
+    text: &str,
+    pos: usize,
+    b: u8,
+    hints: &FactTextHints,
+) -> Option<(usize, bool)> {
+    let can_num = b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'$');
+    let can_word = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-');
+    if !can_num && !can_word {
+        return None;
+    }
+    if ((hints.has(HINT_SCHEME) && b == b'h') || (hints.has(HINT_DOT) && b == b'w'))
+        && let Some(len) = try_match_url(text, pos)
+    {
+        return Some((len, false));
+    }
+    if hints.has(HINT_AT)
+        && let Some(len) = try_match_email(text, pos)
+    {
+        return Some((len, false));
+    }
+    if hints.has(HINT_DOT)
+        && b != b'+'
+        && let Some(len) = try_match_domain(text, pos)
+    {
+        return Some((len, false));
+    }
+    if b.is_ascii_uppercase()
+        && let Some(len) = try_match_ticket_code(text, pos)
+    {
+        return Some((len, false));
+    }
+    can_num
+        .then(|| try_match_number(text, pos).map(|len| (len, false)))
+        .flatten()
 }
 
 fn has_numeric_host_suffix(val: &str) -> bool {
@@ -376,10 +445,14 @@ fn is_idiomatic_one_match(text: &str, match_idx: usize, match_val: &str) -> bool
 /// Scans `text` for facts and appends them into `out_spans` (cleared first).
 pub fn extract_facts(text: &str, out_spans: &mut Vec<FactSpan>) {
     out_spans.clear();
+    let hints = FactTextHints::scan(text);
+    let bytes = text.as_bytes();
     let mut pos = 0;
-    while pos < text.len() {
-        let Some((len, is_entity)) = try_match_fact_at(text, pos) else {
-            if let Some(ch) = char_at(text, pos) {
+    while pos < bytes.len() {
+        let Some((len, is_entity)) = try_match_fact_at(text, pos, &hints) else {
+            if bytes[pos] < 0x80 {
+                pos += 1;
+            } else if let Some(ch) = char_at(text, pos) {
                 pos += ch.len_utf8();
             } else {
                 break;

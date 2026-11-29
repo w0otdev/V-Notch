@@ -70,6 +70,11 @@ fn check_word_boundary(text: &str, start: usize, len: usize) -> bool {
 }
 
 fn match_literal_icase(slice: &str, pattern: &str) -> Option<usize> {
+    let sb = slice.as_bytes();
+    let pb = pattern.as_bytes();
+    if pattern.is_ascii() && sb.len() >= pb.len() && sb[..pb.len()].is_ascii() {
+        return sb[..pb.len()].eq_ignore_ascii_case(pb).then_some(pb.len());
+    }
     let mut t_iter = slice.char_indices();
     let mut p_iter = pattern.chars();
     for p_ch in &mut p_iter {
@@ -90,8 +95,16 @@ struct LiteralMatchSpec<'a> {
 }
 
 fn add_literal_matches(text: &str, spec: LiteralMatchSpec<'_>, out: &mut Vec<WeekdaySpan>) {
+    let p_first = spec.pattern.chars().next();
+    let p_ascii = p_first.filter(char::is_ascii).map(|c| c as u8);
+    let bytes = text.as_bytes();
     let mut pos = 0;
-    while pos < text.len() {
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b < 0x80 && p_ascii.is_some_and(|pf| b.to_ascii_lowercase() != pf) {
+            pos += 1;
+            continue;
+        }
         let rest = &text[pos..];
         if let Some(matched_len) = match_literal_icase(rest, spec.pattern)
             && (!spec.require_boundary || check_word_boundary(text, pos, matched_len))
@@ -102,7 +115,69 @@ fn add_literal_matches(text: &str, spec: LiteralMatchSpec<'_>, out: &mut Vec<Wee
                 day: spec.day,
             });
             pos += matched_len;
+        } else if b < 0x80 {
+            pos += 1;
         } else if let Some(ch) = rest.chars().next() {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+}
+
+fn match_any_table_day_at(
+    text: &str,
+    pos: usize,
+    days: [&str; 7],
+    require_boundary: bool,
+) -> Option<(i32, usize)> {
+    let rest = &text[pos..];
+    for (d, pattern) in days.into_iter().enumerate() {
+        if let Some(matched_len) = match_literal_icase(rest, pattern)
+            && (!require_boundary || check_word_boundary(text, pos, matched_len))
+        {
+            return Some((i32::try_from(d).unwrap_or(0), matched_len));
+        }
+    }
+    None
+}
+
+fn extract_table_days_single_pass(
+    text: &str,
+    days: [&str; 7],
+    require_boundary: bool,
+    out: &mut Vec<WeekdaySpan>,
+) {
+    let mut ascii_mask = 0u128;
+    let mut all_ascii_starters = true;
+    for pat in days {
+        if let Some(ch) = pat.chars().next()
+            && ch.is_ascii()
+        {
+            ascii_mask |= 1u128 << (ch as u8);
+        } else {
+            all_ascii_starters = false;
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b < 0x80 && all_ascii_starters && (ascii_mask & (1u128 << b.to_ascii_lowercase())) == 0 {
+            pos += 1;
+            continue;
+        }
+        if let Some((day, matched_len)) = match_any_table_day_at(text, pos, days, require_boundary)
+        {
+            out.push(WeekdaySpan {
+                index: pos,
+                length: matched_len,
+                day,
+            });
+            pos += matched_len;
+        } else if b < 0x80 {
+            pos += 1;
+        } else if let Some(ch) = text[pos..].chars().next() {
             pos += ch.len_utf8();
         } else {
             break;
@@ -369,6 +444,10 @@ pub fn extract_weekdays(text: &str, lang: &str, sort_by_index: bool, out: &mut V
         return;
     }
     if let Some((days, require_boundary)) = table_for_lang(kind) {
+        if sort_by_index {
+            extract_table_days_single_pass(text, days, require_boundary, out);
+            return;
+        }
         extract_table_days(text, days, require_boundary, out);
     } else {
         match kind {

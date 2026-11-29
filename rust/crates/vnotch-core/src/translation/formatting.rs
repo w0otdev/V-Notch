@@ -73,11 +73,19 @@ fn classify_block_line(trimmed: &str) -> u8 {
     }
 }
 
-fn flush_block(paragraphs: &mut Vec<String>, current_block: &mut Vec<&str>) {
+fn push_block(out: &mut String, current_block: &mut Vec<&str>) {
     if current_block.is_empty() {
         return;
     }
-    paragraphs.push(current_block.join("\n"));
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    for (idx, line) in current_block.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
     current_block.clear();
 }
 
@@ -93,10 +101,10 @@ impl<'a> Iterator for LineSplitter<'a> {
         if !self.more {
             return None;
         }
-        if let Some((idx, ch)) = self.rest.char_indices().find(|&(_, c)| is_line_break(c)) {
+        if let Some((idx, ch)) = find_next_line_break(self.rest) {
             let line = &self.rest[..idx];
             let mut skip = idx + ch.len_utf8();
-            if ch == '\r' && self.rest[skip..].starts_with('\n') {
+            if ch == '\r' && self.rest.as_bytes().get(skip) == Some(&b'\n') {
                 skip += 1;
             }
             self.rest = &self.rest[skip..];
@@ -111,8 +119,24 @@ impl<'a> Iterator for LineSplitter<'a> {
     }
 }
 
+fn find_next_line_break(s: &str) -> Option<(usize, char)> {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'\r' | b'\n' | 0x0C) {
+            return Some((idx, char::from(b)));
+        }
+        if b >= 0x80 {
+            return s[idx..]
+                .char_indices()
+                .find(|&(_, c)| is_line_break(c))
+                .map(|(rel, c)| (idx + rel, c));
+        }
+    }
+    None
+}
+
 struct FormatState<'a> {
-    paragraphs: Vec<String>,
+    out: String,
     current_block: Vec<&'a str>,
     active_fence: Option<(char, usize)>,
     last_kind: u8,
@@ -124,34 +148,41 @@ impl<'a> FormatState<'a> {
         if let Some((fence_char, fence_len)) = self.active_fence {
             self.current_block.push(raw_line);
             if is_closing_fence(trimmed, fence_char, fence_len) {
-                flush_block(&mut self.paragraphs, &mut self.current_block);
+                push_block(&mut self.out, &mut self.current_block);
                 self.active_fence = None;
             }
             return;
         }
         if let Some(fence) = try_get_opening_fence(trimmed) {
-            flush_block(&mut self.paragraphs, &mut self.current_block);
+            push_block(&mut self.out, &mut self.current_block);
             self.last_kind = 0;
             self.active_fence = Some(fence);
             self.current_block.push(raw_line);
             return;
         }
         if trimmed.is_empty() {
-            flush_block(&mut self.paragraphs, &mut self.current_block);
+            push_block(&mut self.out, &mut self.current_block);
             self.last_kind = 0;
             return;
         }
+        self.step_block_or_plain(raw_line, trimmed);
+    }
+
+    fn step_block_or_plain(&mut self, raw_line: &'a str, trimmed: &str) {
         let kind = classify_block_line(trimmed);
         if kind != 0 {
             if self.last_kind != 0 && self.last_kind != kind {
-                flush_block(&mut self.paragraphs, &mut self.current_block);
+                push_block(&mut self.out, &mut self.current_block);
             }
             self.last_kind = kind;
             self.current_block.push(raw_line);
         } else {
-            flush_block(&mut self.paragraphs, &mut self.current_block);
+            push_block(&mut self.out, &mut self.current_block);
             self.last_kind = 0;
-            self.paragraphs.push(raw_line.to_owned());
+            if !self.out.is_empty() {
+                self.out.push_str("\n\n");
+            }
+            self.out.push_str(raw_line);
         }
     }
 }
@@ -160,8 +191,8 @@ impl<'a> FormatState<'a> {
 #[must_use]
 pub fn format_text(text: &str) -> String {
     let mut state = FormatState {
-        paragraphs: Vec::new(),
-        current_block: Vec::new(),
+        out: String::with_capacity(text.len() + 16),
+        current_block: Vec::with_capacity(8),
         active_fence: None,
         last_kind: 0,
     };
@@ -172,8 +203,8 @@ pub fn format_text(text: &str) -> String {
     for raw_line in lines {
         state.step(raw_line);
     }
-    flush_block(&mut state.paragraphs, &mut state.current_block);
-    state.paragraphs.join("\n\n")
+    push_block(&mut state.out, &mut state.current_block);
+    state.out
 }
 
 /// Removes NUL (`\0`) and object-replacement (`\u{FFFC}`) characters from `text`.
