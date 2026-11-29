@@ -1,4 +1,5 @@
 using System.Windows;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.AiUsage;
@@ -81,9 +82,9 @@ public partial class SettingsWindow
     private void UpdateAiUsageStatusSummary()
     {
         if (AiUsageSetupStatus == null) return;
-        bool hasCodex = CodexAccountUsageReader.FindExecutable(_settings.CodexUsageExecutable) != null;
+        bool hasCodex = M05Native.HasCodexExecutable(_settings.CodexUsageExecutable);
         PresentAiUsageConnections(AiAccountUsageMonitor.Shared.Codex, AiAccountUsageMonitor.Shared.Claude,
-            new ClaudeUsageBridge().InspectSetupState(), hasCodex);
+            AiAccountUsageMonitor.Shared.InspectClaudeBridge(), hasCodex);
     }
 
     internal void PresentAiUsageConnections(AiAccountUsage codex, AiAccountUsage claude,
@@ -186,7 +187,7 @@ public partial class SettingsWindow
     {
         try
         {
-            var result = new ClaudeUsageBridge().Install();
+            var result = AiAccountUsageMonitor.Shared.InstallClaudeBridge();
             AiAccountUsageMonitor.Shared.RefreshAsync().SafeFireAndForget("AI-USAGE-REFRESH");
             AiUsageSettingsPreview.Present();
             ShowAiUsageFeedback(result == ClaudeBridgeSetup.ExistingStatusLine ? "aiUsage.setupConflict" : "aiUsage.setupDone");
@@ -200,7 +201,7 @@ public partial class SettingsWindow
     {
         try
         {
-            new ClaudeUsageBridge().Remove();
+            AiAccountUsageMonitor.Shared.RemoveClaudeBridge();
             AiAccountUsageMonitor.Shared.RefreshAsync().SafeFireAndForget("AI-USAGE-REFRESH");
             AiUsageSettingsPreview.Present();
             ShowAiUsageFeedback("aiUsage.removed");

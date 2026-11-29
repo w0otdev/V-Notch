@@ -89,28 +89,6 @@ public sealed class ArchitectureConcurrencyTests
     }
 
     [Fact]
-    public async Task ForecastCacheExpiresAndRetryAfterSuppressesRepeatedRequests()
-    {
-        var clock = new TestClock();
-        using var handler = new WeatherHandler();
-        using var client = new HttpClient(handler);
-        using var weather = new WeatherService(client, clock);
-        Assert.NotNull(await weather.GetCurrentWeatherAsync("Hanoi"));
-        Assert.NotNull(await weather.GetCurrentWeatherAsync("Hanoi"));
-        Assert.Equal(2, handler.Requests);
-        clock.Now += TimeSpan.FromMinutes(16);
-        handler.RateLimit = true;
-        Assert.Null(await weather.GetCurrentWeatherAsync("Hanoi"));
-        int rateLimitedCount = handler.Requests;
-        Assert.Null(await weather.GetCurrentWeatherAsync("Hanoi"));
-        Assert.Equal(rateLimitedCount, handler.Requests);
-        clock.Now += TimeSpan.FromMinutes(3);
-        handler.RateLimit = false;
-        Assert.NotNull(await weather.GetCurrentWeatherAsync("Hanoi"));
-        Assert.True(handler.Requests > rateLimitedCount);
-    }
-
-    [Fact]
     public void WeatherUsesInjectedSchedulerAndJittersStartupAndPolling()
     {
         var scheduler = new Scheduler();

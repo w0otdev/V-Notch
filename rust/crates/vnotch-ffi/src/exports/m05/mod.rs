@@ -20,9 +20,12 @@ pub use countdown_abi::*;
 #[cfg(feature = "legacy-shims")]
 pub use m05_legacy_shims::*;
 pub use m05_pods::{
-    VnBatterySnapshotPod, VnBtBatteryQueryRequest, VnBtNotifyCommandRequest, VnCalendarGeometryPod,
-    VnCalendarScrollRequest, VnCalendarScrollResultPod, VnCountdownSnapshotPod,
-    VnNotifyActivateRequest,
+    VnAiCardSummaryPod, VnAiCardSummaryRequest, VnAiWindowEntryPod, VnAiWindowVisualPod,
+    VnAiWindowVisualRequest, VnBatterySnapshotPod, VnBtBatteryQueryRequest,
+    VnBtNotifyCommandRequest, VnCalendarGeometryPod, VnCalendarScrollRequest,
+    VnCalendarScrollResultPod, VnCountdownSnapshotPod, VnNotifyActivateRequest,
+    VnNtBatteryStatePod, VnSystemPowerStatusPod, VnWeatherModuleDecisionPod,
+    VnWeatherModuleRequest,
 };
 pub use notify_abi::*;
 pub use power_abi::*;
@@ -227,6 +230,77 @@ mod tests {
         assert!(h > 0);
         assert_eq!(vn_ai_quota_notifications_destroy(h), VN_OK);
         assert_eq!(vn_ai_quota_notifications_destroy(0), VN_OK);
+    }
+
+    #[test]
+    fn abi22_claude_setup_partial_null_rejects_before_mutation() {
+        let mut action_kind = 0xAAu8;
+        let mut prompt_mode = -99i32;
+        assert_eq!(
+            vn_ai_usage_resolve_claude_setup_v2(7, 0, &raw mut action_kind, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(action_kind, 0xAA);
+        assert_eq!(
+            vn_ai_usage_resolve_claude_setup_v2(7, 0, null_mut(), &raw mut prompt_mode),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(prompt_mode, -99);
+    }
+
+    #[test]
+    fn abi22_account_windows_partial_null_rejects_before_mutation() {
+        let entry = VnAiWindowEntryPod {
+            duration_minutes: 300,
+            is_codex_bucket: 1,
+            matches_first_bucket: 1,
+            has_duration: 1,
+            pad0: 0,
+        };
+        let mut short_idx = -77i32;
+        assert_eq!(
+            vn_ai_usage_resolve_account_windows_v2(
+                &raw const entry,
+                1,
+                &raw mut short_idx,
+                null_mut()
+            ),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(short_idx, -77);
+        assert_eq!(
+            vn_ai_usage_resolve_account_windows_v2(
+                &raw const entry,
+                1,
+                null_mut(),
+                &raw mut short_idx
+            ),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(short_idx, -77);
+    }
+
+    #[test]
+    fn abi22_weather_module_request_provenance_is_miri_safe() {
+        let prev = b"Hanoi";
+        let next = b"Da Nang";
+        let req = VnWeatherModuleRequest {
+            prev_city_utf8: prev.as_ptr(),
+            new_city_utf8: next.as_ptr(),
+            prev_city_len: u32::try_from(prev.len()).unwrap_or(0),
+            new_city_len: u32::try_from(next.len()).unwrap_or(0),
+            prev_flags: 0b101,
+            cur_flags: 0b101,
+            is_running: 1,
+            is_fetching: 0,
+            pad0: 0,
+        };
+        let mut dec = VnWeatherModuleDecisionPod::default();
+        assert_eq!(
+            vn_weather_evaluate_module_v2(&raw const req, &raw mut dec),
+            VN_OK
+        );
+        assert_eq!((dec.action, dec.can_refresh), (3, 1));
     }
 
     #[cfg(not(miri))]
@@ -827,6 +901,7 @@ mod tests {
             city: "Hanoi".to_owned(),
             last_refresh_ms: 0,
             now_ms: 1_000,
+            disable_background_actor: false,
         };
         assert_eq!(host.apply_settings(cfg.clone()), WeatherAction::Start);
         wait_weather_snapshot(&host, &hanoi);

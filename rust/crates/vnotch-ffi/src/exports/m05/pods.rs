@@ -210,6 +210,216 @@ impl From<CalendarScrollStep> for VnCalendarScrollResultPod {
     }
 }
 
+/// Naturally aligned Win32 `SYSTEM_POWER_STATUS` POD (`sizeof == 16`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VnSystemPowerStatusPod {
+    /// AC line status (`0`, `1`, `255`).
+    pub ac_line_status: u8,
+    /// Battery flag bitmask.
+    pub battery_flag: u8,
+    /// Remaining percentage (`0..=100`, `255` = unknown).
+    pub battery_life_percent: u8,
+    /// System status flag (`1` = battery saver).
+    pub system_status_flag: u8,
+    /// Remaining battery life in seconds, or `-1`.
+    pub battery_life_time: i32,
+    /// Full battery life in seconds, or `-1`.
+    pub battery_full_life_time: i32,
+    /// Explicit tail alignment padding.
+    pub pad0: u32,
+}
+
+const _: () = assert!(size_of::<VnSystemPowerStatusPod>() == 16);
+
+/// Naturally aligned NT `SYSTEM_BATTERY_STATE` POD (`sizeof == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VnNtBatteryStatePod {
+    /// Non-zero when AC is online.
+    pub ac_on_line: u8,
+    /// Non-zero when battery is present.
+    pub battery_present: u8,
+    /// Non-zero when charging.
+    pub charging: u8,
+    /// Explicit alignment padding.
+    pub pad0: u8,
+    /// Design/full-charge capacity.
+    pub max_capacity: u32,
+    /// Remaining capacity.
+    pub remaining_capacity: u32,
+    /// Signed rate in mW.
+    pub rate: i32,
+    /// Estimated remaining seconds.
+    pub estimated_time: u32,
+    /// Explicit tail alignment padding.
+    pub pad1: u32,
+}
+
+const _: () = assert!(size_of::<VnNtBatteryStatePod>() == 24);
+
+/// Naturally aligned request POD for `vn_ai_usage_compute_window_visual_v2` (`sizeof == 40`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VnAiWindowVisualRequest {
+    /// Raw used percent (`0..=100`).
+    pub used_percent: f64,
+    /// Reset timestamp in .NET UTC ticks (`0` when absent).
+    pub resets_at_utc_ticks: i64,
+    /// Updated timestamp in .NET UTC ticks (`0` when absent).
+    pub updated_at_utc_ticks: i64,
+    /// Current timestamp in .NET UTC ticks.
+    pub now_utc_ticks: i64,
+    /// Window duration in minutes.
+    pub duration_minutes: i32,
+    /// Bit0 = `has_resets_at`, Bit1 = `has_updated_at`.
+    pub flags: u32,
+}
+
+const _: () = assert!(size_of::<VnAiWindowVisualRequest>() == 40);
+
+/// Naturally aligned output POD for `vn_ai_usage_compute_window_visual_v2` (`sizeof == 40`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VnAiWindowVisualPod {
+    /// Clamped used percent.
+    pub clamped_used_percent: f64,
+    /// Clamped remaining percent.
+    pub clamped_remaining_percent: f64,
+    /// Row opacity (`0.55` or `1.0`).
+    pub row_opacity: f64,
+    /// Reset hours component.
+    pub reset_hours: i32,
+    /// Reset minutes component.
+    pub reset_minutes: i32,
+    /// Expired flag (`0` or `1`).
+    pub is_expired: u8,
+    /// Stale flag (`0` or `1`).
+    pub is_stale: u8,
+    /// Severity tier (`0..=2`).
+    pub severity_tier: u8,
+    /// Reset formatting mode.
+    pub reset_mode: u8,
+    /// Explicit tail alignment padding.
+    pub pad0: u32,
+}
+
+const _: () = assert!(size_of::<VnAiWindowVisualPod>() == 40);
+
+/// Naturally aligned request POD for `vn_ai_usage_compute_card_summary_v2` (`sizeof == 32`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VnAiCardSummaryRequest {
+    /// Updated timestamp in .NET UTC ticks (`0` when absent).
+    pub updated_at_utc_ticks: i64,
+    /// Current timestamp in .NET UTC ticks.
+    pub now_utc_ticks: i64,
+    /// `AiUsageState` ordinal.
+    pub state: i32,
+    /// Number of windows.
+    pub window_count: i32,
+    /// Non-zero when `updated_at_utc_ticks` is valid.
+    pub has_updated_at: u8,
+    /// Explicit tail alignment padding.
+    pub pad0: [u8; 7],
+}
+
+const _: () = assert!(size_of::<VnAiCardSummaryRequest>() == 32);
+
+/// Naturally aligned output POD for `vn_ai_usage_compute_card_summary_v2` (`sizeof == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VnAiCardSummaryPod {
+    /// Visible window count (`0..=2`).
+    pub visible_window_count: i32,
+    /// Non-zero if quota rows should be shown.
+    pub show_quota_rows: u8,
+    /// Stale flag.
+    pub is_stale: u8,
+    /// Action button kind.
+    pub action_kind: u8,
+    /// Explicit tail alignment padding.
+    pub pad0: u8,
+}
+
+const _: () = assert!(size_of::<VnAiCardSummaryPod>() == 8);
+
+/// Naturally aligned window entry POD for `vn_ai_usage_resolve_account_windows_v2` (`sizeof == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VnAiWindowEntryPod {
+    /// Window duration in minutes.
+    pub duration_minutes: i32,
+    /// Non-zero when bucket is `"codex"`.
+    pub is_codex_bucket: u8,
+    /// Non-zero when matching primary bucket.
+    pub matches_first_bucket: u8,
+    /// Non-zero when `duration_minutes` is valid.
+    pub has_duration: u8,
+    /// Explicit tail alignment padding.
+    pub pad0: u8,
+}
+
+const _: () = assert!(size_of::<VnAiWindowEntryPod>() == 8);
+
+/// Naturally aligned request POD for `vn_weather_evaluate_module_v2` (`sizeof == 32`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VnWeatherModuleRequest {
+    /// UTF-8 pointer to previous configured city.
+    pub prev_city_utf8: *const u8,
+    /// UTF-8 pointer to current configured city.
+    pub new_city_utf8: *const u8,
+    /// Byte length of previous city.
+    pub prev_city_len: u32,
+    /// Byte length of current city.
+    pub new_city_len: u32,
+    /// Previous flags (`bit0=enable_weather`, `bit1=local_only`, `bit2=allow_online`).
+    pub prev_flags: u8,
+    /// Current flags (`bit0=enable_weather`, `bit1=local_only`, `bit2=allow_online`).
+    pub cur_flags: u8,
+    /// Non-zero when weather module is running.
+    pub is_running: u8,
+    /// Non-zero when a fetch is currently in flight.
+    pub is_fetching: u8,
+    /// Explicit tail alignment padding.
+    pub pad0: u32,
+}
+
+impl Default for VnWeatherModuleRequest {
+    fn default() -> Self {
+        Self {
+            prev_city_utf8: ptr::null(),
+            new_city_utf8: ptr::null(),
+            prev_city_len: 0,
+            new_city_len: 0,
+            prev_flags: 0,
+            cur_flags: 0,
+            is_running: 0,
+            is_fetching: 0,
+            pad0: 0,
+        }
+    }
+}
+
+const _: () = assert!(size_of::<VnWeatherModuleRequest>() == 32);
+
+/// Naturally aligned output POD for `vn_weather_evaluate_module_v2` (`sizeof == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnWeatherModuleDecisionPod {
+    /// Action (`0=None`, `1=Disable`, `2=Start`, `3=Refresh`).
+    pub action: i32,
+    /// Non-zero when cached UI weather data should be cleared.
+    pub should_clear: u8,
+    /// Non-zero when refreshes are permitted for current flags/fetching state.
+    pub can_refresh: u8,
+    /// Explicit tail alignment padding.
+    pub pad0: u16,
+}
+
+const _: () = assert!(size_of::<VnWeatherModuleDecisionPod>() == 8);
+
 /// Reads and validates an aligned POD struct pointer from the C ABI boundary.
 ///
 /// # Errors

@@ -1,24 +1,26 @@
-using System.Runtime.InteropServices;
+using System.Globalization;
+using VNotch.Interop;
 
 namespace VNotch.Services.AiUsage;
 
 // Local preview transport only; never changes provider samples or threshold history.
-internal static partial class AiQuotaPreview
+internal static class AiQuotaPreview
 {
     internal static int Send(string threshold, string provider)
     {
-        try { return SendNative(threshold.AsSpan(), threshold.Length, provider.AsSpan(), provider.Length); }
-        catch (EntryPointNotFoundException) { return -3; }
-        catch (DllNotFoundException) { return -3; }
+        if (!uint.TryParse(threshold, CultureInfo.InvariantCulture, out uint thresholdPct))
+        {
+            return (int)NativeStatus.InvalidArgument;
+        }
+
+        using var handle = AiUsageMonitorHandle.Create(M05SessionChannel.Shared.SessionId);
+        return handle.SendPreviewRaw(thresholdPct, provider);
     }
 
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_ai_quota_preview_register")]
-    internal static partial int Register(IntPtr window, out uint message);
+    internal static int Register(nint window, out uint message) =>
+        M05Native.TryRegisterAiQuotaPreview(window, out message)
+            ? (int)NativeStatus.Ok
+            : (int)NativeStatus.InvalidArgument;
 
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_ai_quota_preview_unregister")]
-    internal static partial int Unregister(IntPtr window);
-
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_ai_quota_preview_send", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int SendNative(ReadOnlySpan<char> threshold, int thresholdLength,
-        ReadOnlySpan<char> provider, int providerLength);
+    internal static int Unregister(nint window) => M05Native.UnregisterAiQuotaPreview(window);
 }

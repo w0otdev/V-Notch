@@ -47,7 +47,7 @@ const AI_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_CLAUDE_SAMPLE_BYTES: usize = 8 * 1024;
 const MAX_CODEX_TOTAL_BYTES: usize = 1024 * 1024;
 const MAX_CODEX_LINE_BYTES: usize = 256 * 1024;
-const PREVIEW_WINDOW_MSG: &str = "VNotch.AiQuotaPreview";
+const PREVIEW_WINDOW_MSG: &str = "VNotch.QuotaPreview.v1";
 
 static REGISTERED_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -117,9 +117,25 @@ pub struct AiUsageCombinedSnapshot {
     pub alerts: Vec<AiQuotaAlert>,
 }
 
+/// Registers the WPF/Win32 target window handle for AI quota preview notifications and returns the message ID.
+#[must_use]
+pub fn register_ai_preview_hwnd_v2(hwnd: isize) -> Option<u32> {
+    if hwnd == 0 {
+        return None;
+    }
+    let msg_name = to_wide_null(PREVIEW_WINDOW_MSG);
+    // SAFETY: `msg_name` is a NUL-terminated UTF-16 string.
+    let msg_id = unsafe { RegisterWindowMessageW(msg_name.as_ptr()) };
+    if msg_id == 0 {
+        return None;
+    }
+    REGISTERED_PREVIEW_HWND.store(hwnd, Ordering::Release);
+    Some(msg_id)
+}
+
 /// Registers the WPF/Win32 target window handle for AI quota preview notifications.
 pub fn register_ai_preview_hwnd(hwnd: isize) {
-    REGISTERED_PREVIEW_HWND.store(hwnd, Ordering::Release);
+    let _ = register_ai_preview_hwnd_v2(hwnd);
 }
 
 /// Unregisters the AI quota preview window handle if it matches `hwnd` (or unconditionally if `0`).
@@ -153,8 +169,8 @@ pub fn send_ai_quota_preview(provider: i32, threshold_percent: i32) -> bool {
         HWND_BROADCAST
     };
     let mut result = 0usize;
-    let wparam: WPARAM = usize::try_from(provider.max(0)).unwrap_or(0);
-    let lparam: LPARAM = isize::try_from(threshold_percent).unwrap_or(0);
+    let wparam: WPARAM = usize::try_from(threshold_percent.max(0)).unwrap_or(0);
+    let lparam: LPARAM = isize::try_from(provider.max(0)).unwrap_or(0);
     // SAFETY: `SendMessageTimeoutW` uses `SMTO_ABORTIFHUNG | SMTO_BLOCK` with `1000 ms` timeout.
     unsafe {
         SendMessageTimeoutW(
@@ -413,6 +429,12 @@ fn unix_now_sec() -> i64 {
 }
 
 fn claude_settings_path() -> Option<PathBuf> {
+    if let Some(cfg_dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        let s = cfg_dir.to_string_lossy();
+        if !s.trim().is_empty() {
+            return Some(PathBuf::from(cfg_dir).join("settings.json"));
+        }
+    }
     std::env::var_os("USERPROFILE")
         .map(|home| PathBuf::from(home).join(".claude").join("settings.json"))
 }
@@ -494,6 +516,12 @@ pub fn uninstall_claude_bridge() -> Result<(), VnCoreError> {
         patch_claude_settings_remove(existing.as_deref().unwrap_or(""), &expected_cmd)?
     {
         atomic_write_checked(&settings_path, patched.as_bytes())?;
+        if let Some(sample_path) = claude_bridge_sample_path()
+            && !has_reparse_point(&sample_path)
+            && sample_path.is_file()
+        {
+            let _ = std::fs::remove_file(sample_path);
+        }
     }
     Ok(())
 }
@@ -534,24 +562,115 @@ fn unavailable_usage(provider: &str, state: AiUsageState, now_sec: i64) -> AiAcc
     }
 }
 
+/// Resolved Codex CLI executable and optional script argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexLaunchSpec {
+    /// Executable path (`codex.exe` or `node.exe`).
+    pub exe_path: String,
+    /// Optional JS entry script (`codex.js`) when launched via `node.exe`.
+    pub script_arg: Option<String>,
+}
+
+/// Resolves the Codex CLI executable matching C# `CodexAccountUsageReader.FindExecutable`.
+#[must_use]
+pub fn find_codex_executable(configured: &str) -> Option<CodexLaunchSpec> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        let p = PathBuf::from(trimmed);
+        let is_exe = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        return (p.is_absolute() && is_exe && p.is_file()).then(|| CodexLaunchSpec {
+            exe_path: trimmed.to_owned(),
+            script_arg: None,
+        });
+    }
+
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var)
+        .filter(|p| p.is_absolute())
+        .collect();
+
+    for dir in &dirs {
+        let candidate = dir.join("codex.exe");
+        if candidate.is_file() {
+            return Some(CodexLaunchSpec {
+                exe_path: candidate.to_string_lossy().into_owned(),
+                script_arg: None,
+            });
+        }
+    }
+
+    find_store_codex_exe().or_else(|| find_node_codex_spec(&dirs))
+}
+
+fn find_store_codex_exe() -> Option<CodexLaunchSpec> {
+    let pm = windows::Management::Deployment::PackageManager::new().ok()?;
+    let pkgs = pm
+        .FindPackagesByUserSecurityIdPackageFamilyName(
+            &windows::core::HSTRING::new(),
+            &windows::core::HSTRING::from("OpenAI.Codex_2p2nqsd0c76g0"),
+        )
+        .ok()?;
+    for pkg in pkgs {
+        if let Ok(path_h) = pkg.InstalledPath() {
+            let candidate = PathBuf::from(path_h.to_string_lossy())
+                .join("app")
+                .join("resources")
+                .join("codex.exe");
+            if candidate.is_file() {
+                return Some(CodexLaunchSpec {
+                    exe_path: candidate.to_string_lossy().into_owned(),
+                    script_arg: None,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn find_node_codex_spec(dirs: &[PathBuf]) -> Option<CodexLaunchSpec> {
+    let node = dirs
+        .iter()
+        .map(|d| d.join("node.exe"))
+        .find(|p| p.is_file())?;
+    for dir in dirs {
+        let script = dir
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("bin")
+            .join("codex.js");
+        if script.is_file() {
+            return Some(CodexLaunchSpec {
+                exe_path: node.to_string_lossy().into_owned(),
+                script_arg: Some(script.to_string_lossy().into_owned()),
+            });
+        }
+    }
+    None
+}
+
 fn fetch_codex_usage(
     exe_override: Option<&str>,
     now_unix_sec: i64,
     cancel: &Arc<ActorCancel>,
 ) -> AiAccountUsage {
-    let exe = exe_override.unwrap_or("codex");
+    let Some(spec) = find_codex_executable(exe_override.unwrap_or("")) else {
+        return unavailable_usage("Codex", AiUsageState::NotInstalled, now_unix_sec);
+    };
     let Ok(rt) = shared_runtime() else {
         return unavailable_usage("Codex", AiUsageState::Unavailable, now_unix_sec);
     };
     let cancel_clone = Arc::clone(cancel);
-    let exe_owned = exe.to_owned();
     rt.block_on(async move {
         let notifier = cancel_clone.notifier();
         tokio::select! {
             () = notifier.notified() => {
                 unavailable_usage("Codex", AiUsageState::Unavailable, now_unix_sec)
             }
-            res = tokio::time::timeout(CODEX_OVERALL_TIMEOUT, query_codex_rpc(&exe_owned, now_unix_sec)) => {
+            res = tokio::time::timeout(CODEX_OVERALL_TIMEOUT, query_codex_rpc(&spec, now_unix_sec)) => {
                 res.unwrap_or_else(|_| unavailable_usage("Codex", AiUsageState::Unavailable, now_unix_sec))
             }
         }
@@ -566,8 +685,11 @@ struct CodexPipes {
     stderr: ChildStderr,
 }
 
-fn spawn_codex_child(exe: &str) -> Option<CodexPipes> {
-    let mut cmd = Command::new(exe);
+fn spawn_codex_child(spec: &CodexLaunchSpec) -> Option<CodexPipes> {
+    let mut cmd = Command::new(&spec.exe_path);
+    if let Some(ref script) = spec.script_arg {
+        cmd.arg(script);
+    }
     cmd.args(["app-server", "--listen", "stdio://"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -623,8 +745,8 @@ async fn exchange_codex_rpc<R: AsyncBufRead + Unpin>(
     ))
 }
 
-async fn query_codex_rpc(exe: &str, now_unix_sec: i64) -> AiAccountUsage {
-    let Some(mut pipes) = spawn_codex_child(exe) else {
+async fn query_codex_rpc(spec: &CodexLaunchSpec, now_unix_sec: i64) -> AiAccountUsage {
+    let Some(mut pipes) = spawn_codex_child(spec) else {
         return unavailable_usage("Codex", AiUsageState::NotInstalled, now_unix_sec);
     };
     let stderr_task = tokio::spawn(drain_bounded_stderr(pipes.stderr));

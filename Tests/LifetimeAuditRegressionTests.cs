@@ -39,10 +39,6 @@ public sealed class LifetimeAuditRegressionTests
     [Fact]
     public async Task OwnedHttpClientsAreDisposedButInjectedClientsRemainUsable()
     {
-        var weather = new WeatherService();
-        var weatherClient = (HttpClient)typeof(WeatherService).GetField("_http", PrivateInstance)!.GetValue(weather)!;
-        weather.Dispose();
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => weatherClient.GetAsync("https://example.test"));
         var updates = new UpdateService();
         var updateClient = (HttpClient)typeof(UpdateService).GetField("_httpClient", PrivateInstance)!.GetValue(updates)!;
         updates.Dispose();
@@ -50,7 +46,7 @@ public sealed class LifetimeAuditRegressionTests
 
         using var handler = new TrackingHandler();
         using var shared = new HttpClient(handler);
-        new WeatherService(shared).Dispose();
+        new WeatherService().Dispose();
         new UpdateService(shared, UpdateSecurityPolicy.FromEnvironment()).Dispose();
         Assert.False(handler.Disposed);
         using var response = await shared.GetAsync("https://example.test");

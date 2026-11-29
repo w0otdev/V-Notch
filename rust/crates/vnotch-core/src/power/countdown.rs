@@ -200,11 +200,11 @@ impl CountdownEngine {
             self.last_timestamp_ticks = Some(now_ticks);
             return self.tick_pod(false);
         };
-        self.last_timestamp_ticks = Some(now_ticks);
         let elapsed = now_ticks.saturating_sub(prev);
         if elapsed <= 0 {
             return self.tick_pod(false);
         }
+        self.last_timestamp_ticks = Some(now_ticks);
         self.remaining_ticks -= elapsed;
         let completed_now = if self.remaining_ticks <= 0 {
             self.remaining_ticks = 0;

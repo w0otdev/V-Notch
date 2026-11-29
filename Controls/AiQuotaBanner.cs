@@ -3,6 +3,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.AiUsage;
 using static VNotch.Services.AnimationPrimitives;
@@ -93,16 +94,23 @@ public sealed class AiQuotaBanner : UserControl
                 logoScale = new ScaleTransform(1, 1);
                 var logo = new Image
                 {
-                    Source = AiProviderBrand.For(alert.Provider), Width = 28, Height = 28,
+                    Source = AiProviderBrand.For(alert.Provider),
+                    Width = 28,
+                    Height = 28,
                     HorizontalAlignment = HorizontalAlignment.Left,
-                    Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center,
-                    RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = logoScale
+                    Stretch = Stretch.Uniform,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    RenderTransformOrigin = new Point(0.5, 0.5),
+                    RenderTransform = logoScale
                 };
                 header.Children.Add(logo);
                 header.Children.Add(new NumberFlowText
                 {
-                    Text = alert.Provider, FontSize = 14, FontWeight = FontWeights.SemiBold,
-                    Foreground = UiPalette.PrimaryBrush, VerticalAlignment = VerticalAlignment.Center,
+                    Text = alert.Provider,
+                    FontSize = 14,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = UiPalette.PrimaryBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(10, 0, 0, 0)
                 });
                 _rows.Children.Add(header);
@@ -119,26 +127,35 @@ public sealed class AiQuotaBanner : UserControl
                 windowLabel += " · " + alert.Window.Bucket;
             var cycle = new NumberFlowText
             {
-                Text = windowLabel, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = UiPalette.PrimaryBrush,
-                Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center,
+                Text = windowLabel,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiPalette.PrimaryBrush,
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
             row.Children.Add(cycle);
 
             var context = new NumberFlowText
             {
-                Text = Loc.Get("aiUsage.remaining"), FontSize = 11.5, Foreground = UiPalette.SecondaryBrush,
-                Margin = new Thickness(0, 3, 8, 0), TextWrapping = TextWrapping.Wrap
+                Text = Loc.Get("aiUsage.remaining"),
+                FontSize = 11.5,
+                Foreground = UiPalette.SecondaryBrush,
+                Margin = new Thickness(0, 3, 8, 0),
+                TextWrapping = TextWrapping.Wrap
             };
             Grid.SetRow(context, 1);
             row.Children.Add(context);
             var track = new Border
             {
-                Height = 7, CornerRadius = new CornerRadius(3.5),
+                Height = 7,
+                CornerRadius = new CornerRadius(3.5),
                 Background = new SolidColorBrush(Color.FromArgb(64, 255, 255, 255)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(40, 0, 0, 0)),
                 BorderThickness = new Thickness(.5),
-                Margin = new Thickness(0, 10, 0, 0), VerticalAlignment = VerticalAlignment.Center
+                Margin = new Thickness(0, 10, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
             };
             var fill = new RoundedQuotaFill(accent);
             fill.SetValue(RoundedQuotaFill.ProgressProperty, alert.Window.RemainingPercent / 100);
@@ -149,8 +166,11 @@ public sealed class AiQuotaBanner : UserControl
             string percentage = alert.Window.RemainingPercent.ToString("0.#", Loc.GetCulture()) + "%";
             var value = new PercentageText
             {
-                Text = percentage, FontSize = 22, FontWeight = FontWeights.SemiBold,
-                Foreground = accent, VerticalAlignment = VerticalAlignment.Center,
+                Text = percentage,
+                FontSize = 22,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = accent,
+                VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Right
             };
             value.SetValue(PercentageText.PercentageProperty, alert.Window.RemainingPercent);

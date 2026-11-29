@@ -65,12 +65,12 @@ public sealed partial class NativeMigrationContractTests(ITestOutputHelper outpu
     [Trait("Category", "Performance")]
     public void RecorderPollingDoesNotAllocateOnTheManagedHeap()
     {
-        var probe = new ScreenRecordingProbe();
-        for (int i = 0; i < 5; i++) probe.IsRecording();
+        using var monitor = VNotch.Interop.PrivacyMonitorHandle.Create(0, 1000);
+        for (int i = 0; i < 5; i++) monitor.SetEnabled(false);
         long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 10; i++) probe.IsRecording();
+        for (int i = 0; i < 10; i++) monitor.SetEnabled(false);
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        output.WriteLine($"native recorder polling: {allocated} managed bytes / 10 polls");
+        output.WriteLine($"native privacy control: {allocated} managed bytes / 10 calls");
         Assert.Equal(0, allocated);
     }
 

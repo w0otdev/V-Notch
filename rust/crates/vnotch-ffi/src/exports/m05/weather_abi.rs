@@ -1,6 +1,14 @@
 //! ABI 2.2 coarse-grained `WeatherEngineHandle` exports.
 
-use super::pods::{map_core_err, read_utf8_slice, write_aligned_pod, write_owned_json};
+use vnotch_core::power::{
+    WeatherActiveFlags, WeatherSettingsInput, clean_city, decide_weather_settings_change,
+    describe_weather_code, weather_can_refresh, weather_localization_key,
+};
+
+use super::pods::{
+    VnWeatherModuleDecisionPod, VnWeatherModuleRequest, map_core_err, read_aligned_pod,
+    read_utf8_slice, write_aligned_pod, write_owned_json, write_owned_string,
+};
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
 use crate::sys::m05::{WeatherEngineHost, WeatherHostSettings};
@@ -102,5 +110,98 @@ pub extern "system" fn vn_weather_snapshot(handle: i64, out_json: *mut VnOwnedBy
         let snap = host.snapshot();
         // SAFETY: `write_owned_json` validates non-null and natural alignment on `out_json`.
         unsafe { write_owned_json(out_json, &snap) }
+    })
+}
+
+/// Formats a WMO weather code as English description (`kind == 0`) or localization key (`kind == 1`) (`vn_weather_format_code`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates `out_utf8` nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_weather_format_code(
+    code: i32,
+    kind: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        let text = match kind {
+            0 => describe_weather_code(code),
+            1 => weather_localization_key(code),
+            _ => return Err(VnStatus::InvalidArg),
+        };
+        // SAFETY: `write_owned_string` validates non-null and alignment.
+        unsafe { write_owned_string(out_utf8, text.to_owned()) }
+    })
+}
+
+/// Strips control chars and trims surrounding whitespace from a city name (`vn_weather_clean_city_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates UTF-8 input slice and output VnOwnedBytes alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_weather_clean_city_v2(
+    city_utf8: *const u8,
+    city_len: u32,
+    out_city_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_utf8_slice` validates `city_len == 0` or readable UTF-8 slice.
+        let raw = unsafe { read_utf8_slice(city_utf8, city_len) }?;
+        let cleaned = clean_city(raw).unwrap_or_default();
+        // SAFETY: `write_owned_string` validates non-null and alignment.
+        unsafe { write_owned_string(out_city_utf8, cleaned) }
+    })
+}
+
+const WEATHER_FLAG_ENABLE: u8 = 1 << 0;
+const WEATHER_FLAG_LOCAL_ONLY: u8 = 1 << 1;
+const WEATHER_FLAG_ALLOW_ONLINE: u8 = 1 << 2;
+
+const fn decode_weather_flags(bits: u8) -> WeatherActiveFlags {
+    WeatherActiveFlags {
+        enable_weather: (bits & WEATHER_FLAG_ENABLE) != 0,
+        local_only: (bits & WEATHER_FLAG_LOCAL_ONLY) != 0,
+        allow_online: (bits & WEATHER_FLAG_ALLOW_ONLINE) != 0,
+    }
+}
+
+/// Evaluates weather module refresh permission and settings-change action (`vn_weather_evaluate_module_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned request/output POD pointers and UTF-8 city slices inside ffi_guard"
+)]
+pub extern "system" fn vn_weather_evaluate_module_v2(
+    req: *const VnWeatherModuleRequest,
+    out_decision: *mut VnWeatherModuleDecisionPod,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_aligned_pod` validates non-null and natural alignment on `req`.
+        let r = unsafe { read_aligned_pod(req) }?;
+        // SAFETY: `read_utf8_slice` checks length and UTF-8 validity.
+        let prev_city = unsafe { read_utf8_slice(r.prev_city_utf8, r.prev_city_len) }?;
+        // SAFETY: `read_utf8_slice` checks length and UTF-8 validity.
+        let new_city = unsafe { read_utf8_slice(r.new_city_utf8, r.new_city_len) }?;
+
+        let prev = decode_weather_flags(r.prev_flags);
+        let cur = decode_weather_flags(r.cur_flags);
+        let input = WeatherSettingsInput {
+            previous: prev,
+            current: cur,
+            is_running: r.is_running != 0,
+            is_fetching: r.is_fetching != 0,
+        };
+        let (action, should_clear) = decide_weather_settings_change(input, prev_city, new_city);
+        let can_refresh = weather_can_refresh(cur, r.is_fetching != 0);
+        let pod = VnWeatherModuleDecisionPod {
+            action: action as i32,
+            should_clear: u8::from(should_clear),
+            can_refresh: u8::from(can_refresh),
+            pad0: 0,
+        };
+        // SAFETY: `write_aligned_pod` validates non-null and natural alignment on `out_decision`.
+        unsafe { write_aligned_pod(out_decision, pod) }
     })
 }

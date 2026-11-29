@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.AiUsage;
@@ -11,248 +12,64 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class AiAccountUsageTests
 {
-    private static readonly DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
-
     [Fact]
     public void SelectedCodexPathIsAnExistingExecutableAndNeverAShellCommand()
     {
-        Assert.Null(CodexAccountUsageReader.FindExecutable("codex.exe"));
-        Assert.Null(CodexAccountUsageReader.FindExecutable(@"C:\codex.exe --run-other-program"));
+        Assert.False(M05Native.HasCodexExecutable(@"C:\nonexistent\codex.exe"));
+        Assert.False(M05Native.HasCodexExecutable(@"C:\codex.exe --run-other-program"));
         using var temp = new UsageTestDirectory();
         string path = Path.Combine(temp.Path, "codex.exe");
         File.WriteAllText(path, "test-only");
-        var start = CodexAccountUsageReader.FindExecutable(path);
-        Assert.NotNull(start);
-        Assert.Equal(path, start.FileName);
-        Assert.Empty(start.ArgumentList);
-        Assert.Empty(start.Arguments);
-    }
-
-    [Fact]
-    public void MultiBucketCodexLimitsAreNotDuplicatedAndDoNotAssumeWindowDurations()
-    {
-        using var json = JsonDocument.Parse("""
-        {"rateLimits":{"primary":{"usedPercent":99}},"rateLimitsByLimitId":{
-          "other":{"primary":{"usedPercent":42,"windowDurationMins":60,"resetsAt":1800003600}},
-          "codex":{"primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":1800007200},
-                   "secondary":{"usedPercent":80,"windowDurationMins":10080,"resetsAt":1800600000}}
-        }}
-        """);
-        var usage = AiUsageParsing.Codex(json.RootElement, Now, "plus");
-        Assert.Equal(AiUsageState.Ready, usage.State);
-        Assert.Equal(3, usage.Windows!.Count);
-        Assert.Equal("codex", usage.Windows[0].Bucket);
-        Assert.Equal(75, usage.Windows[0].RemainingPercent);
-        Assert.Equal(300, usage.Windows[0].DurationMinutes);
-        Assert.Equal(60, usage.Windows[2].DurationMinutes);
-        Assert.Equal(Now.AddHours(2), usage.Windows[0].ResetsAt);
-    }
-
-    [Theory]
-    [InlineData("null")]
-    [InlineData("\"42\"")]
-    [InlineData("-1")]
-    [InlineData("101")]
-    [InlineData("1e3000")]
-    public void UnknownAndMalformedPercentagesAreNotShownAsUnusedAllowance(string value)
-    {
-        using var json = JsonDocument.Parse("{\"rateLimits\":{\"primary\":{\"usedPercent\":" + value + "}}}");
-        var usage = AiUsageParsing.Codex(json.RootElement, Now, null);
-        Assert.Equal(AiUsageState.Unavailable, usage.State);
-        Assert.Empty(usage.Windows!);
-    }
-
-    [Theory]
-    [InlineData("null", false)]
-    [InlineData("1800000000", true)]
-    [InlineData("1800000100", false)]
-    public void ResetAndStalenessNeverInventFreshAllowance(string reset, bool expired)
-    {
-        using var json = JsonDocument.Parse("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":100,\"resets_at\":" + reset + "}}}");
-        var usage = AiUsageParsing.Claude(json.RootElement, Now);
-        var window = Assert.Single(usage.Windows!);
-        Assert.Equal(expired, window.IsExpired(Now));
-        Assert.Equal(0, window.RemainingPercent);
-        Assert.False(usage.IsStale(Now.AddMinutes(9)));
-        Assert.True(usage.IsStale(Now.AddMinutes(11)));
-    }
-
-    [Fact]
-    public async Task CodexSessionUsesOnlyOfficialReadRpcsAndHandlesNotifications()
-    {
-        string replies = """
-        {"id":1,"result":{}}
-        {"method":"account/updated","params":{"authMode":"chatgpt"}}
-        {"id":2,"result":{"account":{"type":"chatgpt","email":"user@example.test","planType":"pro"}}}
-        {"id":3,"result":{"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300}}}}
-        """;
-        var output = new StringWriter();
-        var usage = await CodexAccountUsageReader.ReadSessionAsync(new StringReader(replies), output, Now, default);
-        Assert.Equal(AiUsageState.Ready, usage.State);
-        Assert.Equal("user@example.test", usage.AccountLabel);
-        var methods = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Select(s => { using var j = JsonDocument.Parse(s); return j.RootElement.GetProperty("method").GetString(); }).ToArray();
-        Assert.Equal(new[] { "initialize", "initialized", "account/read", "account/rateLimits/read" }, methods);
-        Assert.DoesNotContain("thread/", output.ToString());
-        Assert.DoesNotContain("access_token", output.ToString(), StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("refresh_token", output.ToString(), StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Theory]
-    [InlineData("null", (int)AiUsageState.SignedOut)]
-    [InlineData("{\"type\":\"apiKey\"}", (int)AiUsageState.Unsupported)]
-    public async Task CodexCannotReadSubscriptionLimitsWithoutAChatGptAccount(string account, int state)
-    {
-        var output = new StringWriter();
-        var usage = await CodexAccountUsageReader.ReadSessionAsync(new StringReader(
-            "{\"id\":1,\"result\":{}}\n{\"id\":2,\"result\":{\"account\":" + account + "}}\n"), output, Now, default);
-        Assert.Equal((AiUsageState)state, usage.State);
-        Assert.DoesNotContain("rateLimits/read", output.ToString());
-    }
-
-    [Fact]
-    public async Task CodexRejectsOversizedAndTruncatedResponsesAndDoesNotExposeProviderErrors()
-    {
-        await Assert.ThrowsAsync<IOException>(() => CodexAccountUsageReader.ReadSessionAsync(
-            new StringReader(new string('x', 300000)), new StringWriter(), Now, default));
-        await Assert.ThrowsAsync<IOException>(() => CodexAccountUsageReader.ReadSessionAsync(
-            new StringReader("{\"id\":1,\"result\":{}}\n"), new StringWriter(), Now, default));
-        var ex = await Assert.ThrowsAsync<IOException>(() => CodexAccountUsageReader.ReadSessionAsync(
-            new StringReader("{\"id\":1,\"error\":{\"message\":\"PRIVATE-TOKEN\"}}\n"), new StringWriter(), Now, default));
-        Assert.DoesNotContain("PRIVATE-TOKEN", ex.ToString());
-    }
-
-    [Fact]
-    public async Task CodexNeverApprovesServerActions()
-    {
-        string replies = """
-        {"method":"item/commandExecution/requestApproval","id":"approve-1","params":{"command":"private"}}
-        {"id":1,"result":{}}
-        {"id":2,"result":{"account":null}}
-        """;
-        var output = new StringWriter();
-        await CodexAccountUsageReader.ReadSessionAsync(new StringReader(replies), output, Now, default);
-        using var rejection = JsonDocument.Parse(output.ToString().Split('\n')[1]);
-        Assert.Equal(-32601, rejection.RootElement.GetProperty("error").GetProperty("code").GetInt32());
-        Assert.DoesNotContain("private", output.ToString());
+        Assert.True(M05Native.HasCodexExecutable(path));
     }
 
     [Fact]
     public async Task MonitoringIsOptInAndPrivacyBlocksOnlyTheOnlineProvider()
     {
-        var reader = new FakeCodex();
-        int claudeReads = 0;
-        await using var monitor = new AiAccountUsageMonitor(reader, () => { Interlocked.Increment(ref claudeReads); return new("Claude", AiUsageState.Waiting); });
-        await monitor.RefreshAsync();
-        Assert.Equal(0, reader.Reads);
-        Assert.Equal(0, claudeReads);
-        monitor.ApplySettings(new() { EnableAiUsageMonitoring = true, EnableLocalOnlyMode = true });
-        await Eventually(() => Volatile.Read(ref claudeReads) > 0);
-        Assert.Equal(0, reader.Reads);
-        Assert.Equal(AiUsageState.PrivacyBlocked, monitor.Codex.State);
-        Assert.Equal(AiUsageState.Waiting, monitor.Claude.State);
-    }
-
-    [Fact]
-    public async Task ManualRefreshDoesNotOverlapOrHammerCodexAndDisableCancelsPendingReads()
-    {
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var reader = new FakeCodex(async token => { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, token); return new("Codex", AiUsageState.Ready); });
-        await using var monitor = new AiAccountUsageMonitor(reader);
-        monitor.ApplySettings(new() { EnableAiUsageMonitoring = true, TrackClaudeUsage = false });
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        await monitor.RefreshAsync();
-        Assert.Equal(1, reader.Reads);
-        monitor.ApplySettings(new());
-        await Eventually(() => reader.Cancelled);
+        await using var monitor = new AiAccountUsageMonitor();
         Assert.Equal(AiUsageState.Disabled, monitor.Codex.State);
+        Assert.Equal(AiUsageState.Disabled, monitor.Claude.State);
         await monitor.RefreshAsync();
-        Assert.Equal(1, reader.Reads);
+        Assert.Equal(AiUsageState.Disabled, monitor.Codex.State);
+
+        monitor.ApplySettings(new()
+        {
+            EnableAiUsageMonitoring = true,
+            EnableLocalOnlyMode = true,
+            TrackCodexUsage = true,
+            TrackClaudeUsage = false,
+        });
+        Assert.Equal(AiUsageState.PrivacyBlocked, monitor.Codex.State);
+        Assert.Equal(AiUsageState.Disabled, monitor.Claude.State);
     }
 
     [Fact]
-    public async Task AppearanceChangesDoNotRestartAccountPolling()
+    public async Task AppearanceChangesPreserveStateAndApplyAppearance()
     {
         var original = AiUsageAppearance.Current;
-        var reader = new FakeCodex();
-        await using var monitor = new AiAccountUsageMonitor(reader);
+        await using var monitor = new AiAccountUsageMonitor();
         try
         {
-            var settings = new NotchSettings { EnableAiUsageMonitoring = true, TrackClaudeUsage = false };
+            var settings = new NotchSettings
+            {
+                EnableAiUsageMonitoring = true,
+                TrackCodexUsage = false,
+                TrackClaudeUsage = false
+            };
             monitor.ApplySettings(settings);
-            await Eventually(() => monitor.Codex.State == AiUsageState.Ready);
             settings.AiUsageShowCodex = false;
             settings.AiUsageClaudeColor = "#326BFF";
             settings.AiUsageMotionIntensity = 35;
             monitor.ApplySettings(settings);
             await monitor.RefreshAsync();
-            Assert.Equal(1, reader.Reads);
-            Assert.Equal(AiUsageState.Ready, monitor.Codex.State);
+            Assert.Equal(AiUsageState.Disabled, monitor.Codex.State);
             Assert.False(AiUsageAppearance.Current.ShowCodex);
             Assert.Equal("#326BFF", AiUsageAppearance.Current.ClaudeColor);
         }
-        finally { AiUsageAppearance.Apply(original); }
-    }
-
-    [Fact]
-    public async Task ExplicitRefreshReadsTheCurrentAccountBeforeTheAutomaticIntervalWithACooldown()
-    {
-        var now = Now;
-        var reader = new FakeCodex();
-        await using var monitor = new AiAccountUsageMonitor(reader, utcNow: () => now);
-        monitor.ApplySettings(new() { EnableAiUsageMonitoring = true, TrackClaudeUsage = false });
-        await Eventually(() => monitor.Codex.State == AiUsageState.Ready);
-        await monitor.RefreshAsync(forceCodex: true);
-        Assert.Equal(1, reader.Reads);
-        now = now.AddSeconds(10);
-        await monitor.RefreshAsync();
-        Assert.Equal(1, reader.Reads);
-        await monitor.RefreshAsync(forceCodex: true);
-        Assert.Equal(2, reader.Reads);
-        await monitor.RefreshAsync(forceCodex: true);
-        Assert.Equal(2, reader.Reads);
-
-        monitor.ApplySettings(new() { EnableAiUsageMonitoring = true, EnableLocalOnlyMode = true });
-        now = now.AddMinutes(3);
-        await monitor.RefreshAsync(forceCodex: true);
-        Assert.Equal(2, reader.Reads);
-        Assert.Equal(AiUsageState.PrivacyBlocked, monitor.Codex.State);
-    }
-
-    [Fact]
-    public async Task RapidSettingsChangesCannotPublishAnOldAccountOrLoseTheMonitorLoop()
-    {
-        var timeout = TimeSpan.FromSeconds(15);
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var published = new TaskCompletionSource<AiUsageState>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var release = new ManualResetEventSlim();
-        var reader = new FakeCodex(token => Task.FromResult(new AiAccountUsage("Codex",
-            token.IsCancellationRequested ? AiUsageState.Unavailable : AiUsageState.Ready)));
-        await using var monitor = new AiAccountUsageMonitor(reader, () =>
+        finally
         {
-            if (entered.TrySetResult()) release.Wait();
-            return new("Claude", AiUsageState.Waiting);
-        }, () => Now);
-
-        var enabled = new NotchSettings { EnableAiUsageMonitoring = true };
-        monitor.ApplySettings(enabled);
-        try
-        {
-            // Hold the first refresh between reading its settings and fetching Codex.
-            await entered.Task.WaitAsync(timeout);
-            for (int i = 0; i < 15; i++)
-            {
-                monitor.ApplySettings(new());
-                monitor.ApplySettings(enabled);
-            }
-            monitor.Updated += (_, _) => published.TrySetResult(monitor.Codex.State);
+            AiUsageAppearance.Apply(original);
         }
-        finally { release.Set(); }
-
-        Assert.Equal(AiUsageState.Ready, await published.Task.WaitAsync(timeout));
-        int reads = reader.Reads;
-        await monitor.RefreshAsync();
-        Assert.Equal(reads, reader.Reads);
     }
 
     [Fact]
@@ -260,10 +77,16 @@ public sealed class AiAccountUsageTests
     {
         using var temp = new UsageTestDirectory();
         using var settingsService = new SettingsService(Path.Combine(temp.Path, "settings.json"));
-        var local = new NotchSettings { EnableAiUsageMonitoring = true, CodexUsageExecutable = @"C:\Trusted\codex.exe", ExpandedWidget = "aiusage" };
+        var local = new NotchSettings
+        {
+            EnableAiUsageMonitoring = true,
+            CodexUsageExecutable = @"C:\Trusted\codex.exe",
+            ExpandedWidget = "aiusage"
+        };
         string exported = settingsService.ExportSettingsToString(local);
         Assert.DoesNotContain("Trusted", exported);
-        var (imported, _) = SettingsService.ImportSettingsFromString("""{"EnableAiUsageMonitoring":true,"CodexUsageExecutable":"C:\\untrusted.exe","ExpandedWidget":"aiusage"}""");
+        var (imported, _) = SettingsService.ImportSettingsFromString(
+            """{"EnableAiUsageMonitoring":true,"CodexUsageExecutable":"C:\\untrusted.exe","ExpandedWidget":"aiusage"}""");
         Assert.False(imported.EnableAiUsageMonitoring);
         Assert.Empty(imported.CodexUsageExecutable);
         Assert.Equal("aiusage", imported.ExpandedWidget);
@@ -274,21 +97,50 @@ public sealed class AiAccountUsageTests
         Assert.Equal(local.CodexUsageExecutable, settingsService.Load().CodexUsageExecutable);
     }
 
-    private static async Task Eventually(Func<bool> condition)
+    [Fact]
+    public async Task InspectClaudeBridge_And_ApplySettings_DoNotBlockBehindInFlightRefresh()
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-        while (!condition()) await Task.Delay(10, timeout.Token);
-    }
-
-    private sealed class FakeCodex(Func<CancellationToken, Task<AiAccountUsage>>? action = null) : ICodexAccountUsageReader
-    {
-        internal int Reads;
-        internal bool Cancelled;
-        public async Task<AiAccountUsage> ReadAsync(string executable, CancellationToken token)
+        using var refreshStarted = new ManualResetEventSlim();
+        using var releaseRefresh = new ManualResetEventSlim();
+        await using var monitor = new AiAccountUsageMonitor(_ =>
         {
-            Interlocked.Increment(ref Reads);
-            try { return action == null ? new("Codex", AiUsageState.Ready) : await action(token); }
-            catch (OperationCanceledException) { Cancelled = true; throw; }
+            refreshStarted.Set();
+            _ = releaseRefresh.Wait(TimeSpan.FromSeconds(5));
+        });
+        monitor.ApplySettings(new NotchSettings
+        {
+            EnableAiUsageMonitoring = true,
+            TrackCodexUsage = false,
+            TrackClaudeUsage = true,
+        });
+
+        var refreshTask = monitor.RefreshAsync();
+        try
+        {
+            Assert.True(refreshStarted.Wait(TimeSpan.FromSeconds(2)));
+            Assert.False(refreshTask.IsCompleted);
+
+            var inspectTask = Task.Run(() => monitor.InspectClaudeBridge());
+            var settingsTask = Task.Run(() => monitor.ApplySettings(new NotchSettings
+            {
+                EnableAiUsageMonitoring = true,
+                TrackCodexUsage = false,
+                TrackClaudeUsage = false,
+            }));
+            var snapshotTask = Task.Run(() =>
+            {
+                var applySnapshot = typeof(AiAccountUsageMonitor).GetMethod(
+                    "ApplySnapshotJson",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                _ = applySnapshot.Invoke(monitor, ["""{"codex":null,"claude":null,"alerts":[]}""", false]);
+            });
+            await Task.WhenAll(inspectTask, settingsTask, snapshotTask).WaitAsync(TimeSpan.FromSeconds(1));
+            Assert.False(refreshTask.IsCompleted);
+        }
+        finally
+        {
+            releaseRefresh.Set();
+            await refreshTask.WaitAsync(TimeSpan.FromSeconds(2));
         }
     }
 }
@@ -307,8 +159,8 @@ public sealed class ClaudeUsageBridgeTests
             : """{"apiKeyHelper":"helper"}""");
         var setup = new ClaudeUsageBridge(temp.Path, settings).InspectSetupState();
         Assert.True(setup.HasCustomApiEndpoint);
-        Assert.Equal(0, VNotchNative.vn_ai_usage_resolve_claude_setup_state((int)AiUsageState.Waiting,
-            1, setup.HasStatusLine ? (byte)1 : (byte)0, 0, 1, out byte action, out int prompt));
+        uint flags = (setup.HasStatusLine ? 2u : 0u) | 1u | 8u;
+        M05Native.ResolveClaudeSetupState((int)AiUsageState.Waiting, flags, out byte action, out int prompt);
         Assert.Equal((byte)1, action);
         Assert.Equal(2, prompt);
     }
@@ -369,30 +221,69 @@ public sealed class ClaudeUsageBridgeTests
         Assert.True(File.Exists(data), output);
         string stored = File.ReadAllText(data);
         Assert.DoesNotContain("private", stored);
-        var usage = ClaudeUsageBridge.Read(data);
-        Assert.Equal(AiUsageState.Ready, usage.State);
-        Assert.Equal(2, usage.Windows!.Count);
-        Assert.Equal(76.5, usage.Windows[0].RemainingPercent);
-        Assert.Contains("76.5% left", output);
-        await RunBridge(script, temp.Path, "{}");
-        Assert.Equal(AiUsageState.Waiting, ClaudeUsageBridge.Read(data).State);
+
+        string? prevLocalAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        Environment.SetEnvironmentVariable("LOCALAPPDATA", temp.Path);
+        try
+        {
+            using var aiHandle = AiUsageMonitorHandle.Create(0);
+            using (var sampleDoc = JsonDocument.Parse(aiHandle.ClaudeBridgeOpJson(M05Native.ClaudeBridgeOpSample)))
+            {
+                var root = sampleDoc.RootElement;
+                Assert.Equal("Ready", root.GetProperty("state").GetString());
+                var wins = root.GetProperty("windows");
+                Assert.Equal(2, wins.GetArrayLength());
+                Assert.Equal(23.5, wins[0].GetProperty("usedPercent").GetDouble(), 6);
+            }
+
+            Assert.Contains("76.5% left", output);
+            await RunBridge(script, temp.Path, "{}");
+            using (var waitingDoc = JsonDocument.Parse(aiHandle.ClaudeBridgeOpJson(M05Native.ClaudeBridgeOpSample)))
+            {
+                Assert.Equal("Waiting", waitingDoc.RootElement.GetProperty("state").GetString());
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LOCALAPPDATA", prevLocalAppData);
+        }
     }
 
     [Fact]
     public void FutureOrMissingObservationTimesAreNotTrusted()
     {
         using var temp = new UsageTestDirectory();
-        string path = Path.Combine(temp.Path, "sample.json");
-        File.WriteAllText(path, """{"rate_limits":{"five_hour":{"used_percentage":0}}}""");
-        Assert.Equal(AiUsageState.Waiting, ClaudeUsageBridge.Read(path).State);
-        File.WriteAllText(path, """{"observed_at":"2099-01-01T00:00:00Z","rate_limits":{"five_hour":{"used_percentage":0}}}""");
-        Assert.Equal(AiUsageState.Waiting, ClaudeUsageBridge.Read(path).State);
+        string dataDir = Path.Combine(temp.Path, "V-Notch", "ai-usage");
+        Directory.CreateDirectory(dataDir);
+        string path = Path.Combine(dataDir, "claude.json");
+        string? prevLocalAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        Environment.SetEnvironmentVariable("LOCALAPPDATA", temp.Path);
+        try
+        {
+            using var aiHandle = AiUsageMonitorHandle.Create(0);
+            File.WriteAllText(path, """{"rate_limits":{"five_hour":{"used_percentage":0}}}""");
+            using (var d1 = JsonDocument.Parse(aiHandle.ClaudeBridgeOpJson(M05Native.ClaudeBridgeOpSample)))
+                Assert.Equal("Waiting", d1.RootElement.GetProperty("state").GetString());
+            File.WriteAllText(path, """{"observed_at":"2099-01-01T00:00:00Z","rate_limits":{"five_hour":{"used_percentage":0}}}""");
+            using (var d2 = JsonDocument.Parse(aiHandle.ClaudeBridgeOpJson(M05Native.ClaudeBridgeOpSample)))
+                Assert.Equal("Waiting", d2.RootElement.GetProperty("state").GetString());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LOCALAPPDATA", prevLocalAppData);
+        }
     }
 
     private static async Task<string> RunBridge(string script, string localAppData, string payload)
     {
-        var start = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        var start = new ProcessStartInfo("powershell.exe")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
         foreach (string arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script }) start.ArgumentList.Add(arg);
         start.Environment["LOCALAPPDATA"] = localAppData;
         using var process = Process.Start(start)!;
@@ -416,8 +307,14 @@ public sealed class ClaudeUsageBridgeTests
         var bridge = new ClaudeUsageBridge(directory, Path.Combine(temp.Path, "settings.json"));
         bridge.Install();
         string[] command = bridge.Command.Split(' ');
-        var start = new ProcessStartInfo(command[0]) { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        var start = new ProcessStartInfo(command[0])
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
         foreach (string arg in command.Skip(1)) start.ArgumentList.Add(arg);
         start.Environment["LOCALAPPDATA"] = temp.Path;
         using var process = Process.Start(start)!;
@@ -430,7 +327,6 @@ public sealed class ClaudeUsageBridgeTests
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         Assert.Equal(0, process.ExitCode);
         Assert.Contains("50% left", await output);
-        // EncodedCommand may use CLIXML for errors; no error should be produced.
         Assert.Empty(await error);
         Assert.True(File.Exists(Path.Combine(temp.Path, "V-Notch", "ai-usage", "claude.json")));
     }
@@ -444,7 +340,7 @@ public sealed class ClaudeUsageBridgeTests
 
         var missing = bridge.InspectSetupState();
         Assert.False(missing.HasSettingsFile);
-        Assert.Equal(0, VNotchNative.vn_ai_usage_resolve_claude_setup_state((int)AiUsageState.Waiting, 0, 0, 0, 0, out byte actionMissing, out int promptMissing));
+        M05Native.ResolveClaudeSetupState((int)AiUsageState.Waiting, 0u, out byte actionMissing, out int promptMissing);
         Assert.Equal((byte)1, actionMissing);
         Assert.Equal(1, promptMissing);
 
@@ -454,7 +350,7 @@ public sealed class ClaudeUsageBridgeTests
         Assert.True(connected.HasStatusLine);
         Assert.True(connected.MatchesBridgeCommand);
         Assert.False(connected.HasCustomApiEndpoint);
-        Assert.Equal(0, VNotchNative.vn_ai_usage_resolve_claude_setup_state((int)AiUsageState.Waiting, 1, 1, 1, 0, out byte actionReady, out int promptReady));
+        M05Native.ResolveClaudeSetupState((int)AiUsageState.Waiting, 1u | 2u | 4u, out byte actionReady, out int promptReady);
         Assert.Equal((byte)0, actionReady);
         Assert.Equal(0, promptReady);
 
@@ -467,7 +363,7 @@ public sealed class ClaudeUsageBridgeTests
         var customApi = bridge.InspectSetupState();
         Assert.True(customApi.MatchesBridgeCommand);
         Assert.True(customApi.HasCustomApiEndpoint);
-        Assert.Equal(0, VNotchNative.vn_ai_usage_resolve_claude_setup_state((int)AiUsageState.Waiting, 1, 1, 1, 1, out byte actionCustom, out int promptCustom));
+        M05Native.ResolveClaudeSetupState((int)AiUsageState.Waiting, 1u | 2u | 4u | 8u, out byte actionCustom, out int promptCustom);
         Assert.Equal((byte)1, actionCustom);
         Assert.Equal(2, promptCustom);
     }

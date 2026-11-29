@@ -51,36 +51,6 @@ public static partial class VNotchNative
         out int outLen);
 
     [LibraryImport(DllName)]
-    internal static partial int vn_ai_usage_compute_window_visual(
-        double usedPercent,
-        int durationMinutes,
-        byte hasResetsAt,
-        long resetsAtUtcTicks,
-        byte hasUpdatedAt,
-        long updatedAtUtcTicks,
-        long nowUtcTicks,
-        out VnAiQuotaWindowVisualOut outVisual);
-
-    [LibraryImport(DllName)]
-    internal static partial int vn_ai_usage_compute_card_summary(
-        int state,
-        int windowCount,
-        byte hasUpdatedAt,
-        long updatedAtUtcTicks,
-        long nowUtcTicks,
-        out VnAiProviderCardSummaryOut outSummary);
-
-    [LibraryImport(DllName)]
-    internal static partial int vn_ai_usage_resolve_claude_setup_state(
-        int usageState,
-        byte hasSettingsFile,
-        byte hasStatusLine,
-        byte matchesBridgeCommand,
-        byte hasCustomApiEndpoint,
-        out byte outActionKind,
-        out int outPromptMode);
-
-    [LibraryImport(DllName)]
     internal static partial int vn_perf_preset_apply(
         int presetId,
         in VnPerformancePresetState currentState,
@@ -122,27 +92,4 @@ internal struct VnPerformancePresetState
     public int GlassTargetFps;
     public int GpuPreference;
     public int ProcessPriority;
-}
-
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
-internal struct VnAiQuotaWindowVisualOut
-{
-    public double ClampedUsedPercent;
-    public double ClampedRemainingPercent;
-    public double RowOpacity;
-    public byte IsExpired;
-    public byte IsStale;
-    public byte SeverityTier;
-    public byte ResetMode;
-    public int ResetHours;
-    public int ResetMinutes;
-}
-
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
-internal struct VnAiProviderCardSummaryOut
-{
-    public byte ShowQuotaRows;
-    public int VisibleWindowCount;
-    public byte IsStale;
-    public byte ActionKind;
 }

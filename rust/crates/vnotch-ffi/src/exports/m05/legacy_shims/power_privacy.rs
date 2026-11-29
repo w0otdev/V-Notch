@@ -276,9 +276,13 @@ pub extern "system" fn vn_bluetooth_monitor_detect_device_type(
         if out_type.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `read_utf16_arg` validates `name_len` and nullness.
-        let name = unsafe { read_utf16_arg(name_ptr, name_len) }?;
-        let dev_type = detect_bluetooth_device_type(&name) as i32;
+        let dev_type = if name_ptr.is_null() || name_len <= 0 {
+            0
+        } else {
+            // SAFETY: `read_utf16_arg` validates `name_len` and nullness.
+            let name = unsafe { read_utf16_arg(name_ptr, name_len) }?;
+            detect_bluetooth_device_type(&name) as i32
+        };
         // SAFETY: `out_type` is non-null.
         unsafe { write_unaligned_out(out_type, dev_type) }
     })
@@ -299,10 +303,14 @@ pub extern "system" fn vn_bluetooth_monitor_extract_name_start(
         if out_start.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `read_utf16_units` validates length and nullness.
-        let units = unsafe { read_utf16_units(id_ptr, id_len) }?;
-        let start = i32::try_from(extract_bluetooth_name_start_utf16(&units))
-            .map_err(|_| VnStatus::LimitExceeded)?;
+        let start = if id_ptr.is_null() || id_len <= 0 {
+            0
+        } else {
+            // SAFETY: `read_utf16_units` validates length and nullness.
+            let units = unsafe { read_utf16_units(id_ptr, id_len) }?;
+            i32::try_from(extract_bluetooth_name_start_utf16(&units))
+                .map_err(|_| VnStatus::LimitExceeded)?
+        };
         // SAFETY: `out_start` is non-null.
         unsafe { write_unaligned_out(out_start, start) }
     })

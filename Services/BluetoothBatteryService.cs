@@ -1,41 +1,48 @@
+using System.Text.Json;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services;
 
-/// <summary>Reads Windows' battery properties without opening a device connection.</summary>
-internal sealed class BluetoothBatteryService
+/// <summary>Thin facade over Rust <c>PowerBtMonitorHandle</c> for Bluetooth battery enumeration.</summary>
+internal sealed class BluetoothBatteryService : IDisposable
 {
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    private readonly PowerBtMonitorHandle _handle = PowerBtMonitorHandle.Create();
+
     internal static BluetoothBatteryService Instance { get; } = new();
-    private readonly object _gate = new();
-    private Task<IReadOnlyList<BatteryDevice>>? _refresh;
-    private IReadOnlyList<BatteryDevice> _devices = Array.Empty<BatteryDevice>();
-    private DateTime _refreshedUtc;
 
-    internal Task<IReadOnlyList<BatteryDevice>> GetDevicesAsync(bool forceRefresh = false)
+    internal Task<IReadOnlyList<BatteryDevice>> GetDevicesAsync(bool forceRefresh = false) =>
+        Task.Run(() => Refresh(forceRefresh));
+
+    public void Dispose() => _handle.Dispose();
+
+    private IReadOnlyList<BatteryDevice> Refresh(bool forceRefresh)
     {
-        lock (_gate)
+        try
         {
-            if (_refresh is { IsCompleted: false }) return _refresh;
-            if (!forceRefresh && DateTime.UtcNow - _refreshedUtc < TimeSpan.FromSeconds(10))
-                return Task.FromResult(_devices);
-            return _refresh = Task.Run(Refresh);
-        }
-    }
+            if (!_handle.TryRefreshDevices(forceRefresh, out int status))
+            {
+                RuntimeLog.Warn("BLUETOOTH-BATTERY", $"Bluetooth battery refresh returned status {status}");
+            }
 
-    private IReadOnlyList<BatteryDevice> Refresh()
-    {
-        IReadOnlyList<BatteryDevice> devices;
-        try { devices = BluetoothBatteryReader.ReadDevices(); }
+            string json = _handle.SnapshotDevicesJson();
+            if (string.IsNullOrEmpty(json) || json == "[]")
+            {
+                return Array.Empty<BatteryDevice>();
+            }
+
+            return JsonSerializer.Deserialize<BatteryDevice[]>(json, JsonOptions)
+                ?? Array.Empty<BatteryDevice>();
+        }
         catch (Exception ex)
         {
             RuntimeLog.Warn("BLUETOOTH-BATTERY", $"Could not enumerate battery sources: {ex.Message}");
-            lock (_gate) devices = _devices.Select(device => device with { IsConnected = false }).ToArray();
+            return Array.Empty<BatteryDevice>();
         }
-        lock (_gate)
-        {
-            _devices = devices;
-            _refreshedUtc = DateTime.UtcNow;
-        }
-        return devices;
     }
 }

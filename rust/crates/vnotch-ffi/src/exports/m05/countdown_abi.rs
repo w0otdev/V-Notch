@@ -1,13 +1,20 @@
 //! ABI 2.2 coarse-grained `CountdownHandle` and Calendar strip v2 exports.
 
-use vnotch_core::power::{calendar_geometry, calendar_scroll_step, parse_custom_duration_ticks};
+use vnotch_core::foundation::controls::{
+    calendar_center_index_from_strip_x, calendar_clamp_index, calendar_highlight_x_for_index,
+    calendar_strip_x_for_index,
+};
+use vnotch_core::power::{
+    CountdownEngine, calendar_geometry, calendar_scroll_step, compute_adjust_ticks,
+    compute_progress, format_remaining_ticks, parse_custom_duration_ticks,
+};
 
 use super::pods::{
     VnCalendarGeometryPod, VnCalendarScrollRequest, VnCalendarScrollResultPod,
     VnCountdownSnapshotPod, map_core_err, read_aligned_pod, read_utf8_slice, write_aligned_pod,
-    write_u8_flag,
+    write_owned_string, write_u8_flag,
 };
-use crate::abi::{VnStatus, ffi_guard};
+use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
 use crate::sys::m05::{
     COUNTDOWN_OP_ADJUST_DURATION, COUNTDOWN_OP_PAUSE, COUNTDOWN_OP_RESET, COUNTDOWN_OP_RESUME,
@@ -155,5 +162,134 @@ pub extern "system" fn vn_calendar_scroll_step(
         let step = calendar_scroll_step(r.accumulator, r.delta, r.current_center_idx);
         // SAFETY: `write_aligned_pod` validates non-null and natural alignment.
         unsafe { write_aligned_pod(out_res, VnCalendarScrollResultPod::from(step)) }
+    })
+}
+
+/// Formats remaining 100ns countdown ticks as `MM:SS` or `HH:MM:SS` (`vn_countdown_format_remaining`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates `out_utf8` nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_countdown_format_remaining(
+    remaining_ticks: i64,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        let formatted = format_remaining_ticks(remaining_ticks);
+        // SAFETY: `write_owned_string` validates non-null and natural alignment.
+        unsafe { write_owned_string(out_utf8, formatted) }
+    })
+}
+
+/// Computes stepped countdown duration ticks and changed flag (`vn_countdown_adjust_ticks_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_countdown_adjust_ticks_v2(
+    current_duration_ticks: i64,
+    direction: i32,
+    out_next_ticks: *mut i64,
+    out_changed: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_next_ticks.is_null() || !out_next_ticks.is_aligned() || out_changed.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let (next, changed) = compute_adjust_ticks(current_duration_ticks, direction);
+        // SAFETY: `out_next_ticks` verified non-null and aligned above.
+        unsafe { write_aligned_pod(out_next_ticks, next) }?;
+        // SAFETY: `out_changed` verified non-null above.
+        unsafe { write_u8_flag(out_changed, changed) }
+    })
+}
+
+/// Computes normalized elapsed progress in `[0.0, 1.0]` (`vn_countdown_progress_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_countdown_progress_v2(
+    duration_ticks: i64,
+    remaining_ticks: i64,
+    out_progress: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        let progress = compute_progress(duration_ticks, remaining_ticks);
+        // SAFETY: `write_aligned_pod` checks non-null and natural alignment.
+        unsafe { write_aligned_pod(out_progress, progress) }
+    })
+}
+
+/// Clamps custom countdown duration ticks to canonical `[5s, 7d]` bounds (`vn_countdown_clamp_ticks_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_countdown_clamp_ticks_v2(ticks: i64, out_clamped: *mut i64) -> i32 {
+    ffi_guard(|| {
+        let mut engine = CountdownEngine::new();
+        let snap = engine.set_custom_duration(ticks, 0);
+        // SAFETY: `write_aligned_pod` checks non-null and natural alignment.
+        unsafe { write_aligned_pod(out_clamped, snap.duration_ticks) }
+    })
+}
+
+/// Clamps calendar day index to `[0, TOTAL_DAYS - 1]` (`vn_calendar_clamp_index_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_calendar_clamp_index_v2(idx: i32, out_clamped: *mut i32) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `write_aligned_pod` checks non-null and natural alignment.
+        unsafe { write_aligned_pod(out_clamped, calendar_clamp_index(idx)) }
+    })
+}
+
+/// Computes calendar strip center index from strip X offset (`vn_calendar_center_index_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_calendar_center_index_v2(strip_x: f64, out_center_idx: *mut i32) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `write_aligned_pod` checks non-null and natural alignment.
+        unsafe { write_aligned_pod(out_center_idx, calendar_center_index_from_strip_x(strip_x)) }
+    })
+}
+
+/// Computes calendar highlight ring X position for `center_idx` (`vn_calendar_highlight_x_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_calendar_highlight_x_v2(
+    center_idx: i32,
+    out_highlight_x: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `write_aligned_pod` checks non-null and natural alignment.
+        unsafe { write_aligned_pod(out_highlight_x, calendar_highlight_x_for_index(center_idx)) }
+    })
+}
+
+/// Computes calendar strip X offset for `center_idx` (`vn_calendar_strip_x_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_calendar_strip_x_v2(center_idx: i32, out_strip_x: *mut f64) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `write_aligned_pod` checks non-null and natural alignment.
+        unsafe { write_aligned_pod(out_strip_x, calendar_strip_x_for_index(center_idx)) }
     })
 }

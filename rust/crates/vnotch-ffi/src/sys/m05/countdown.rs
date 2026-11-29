@@ -45,7 +45,15 @@ impl CountdownInner {
     }
 
     fn command(&self, op: u32, param: i64) -> CountdownTickPod {
-        let now = if op == COUNTDOWN_OP_TICK && param > 0 {
+        let uses_timestamp = matches!(
+            op,
+            COUNTDOWN_OP_TICK
+                | COUNTDOWN_OP_START
+                | COUNTDOWN_OP_PAUSE
+                | COUNTDOWN_OP_RESUME
+                | COUNTDOWN_OP_RESET
+        );
+        let now = if uses_timestamp && param > 0 {
             param
         } else {
             self.now_ticks()
@@ -182,7 +190,7 @@ impl CountdownHost {
     /// Executes one state-machine operation and returns the resulting [`CountdownTickPod`].
     pub fn command(&self, op: u32, param: i64) -> CountdownTickPod {
         let pod = self.inner.command(op, param);
-        if matches!(op, COUNTDOWN_OP_START | COUNTDOWN_OP_RESUME) {
+        if matches!(op, COUNTDOWN_OP_START | COUNTDOWN_OP_RESUME) && param <= 0 {
             self.try_schedule_restart();
         }
         pod

@@ -1,9 +1,22 @@
 //! ABI 2.2 coarse-grained `AiUsageMonitorHandle` exports.
 
-use super::pods::{map_core_err, read_utf8_slice, write_aligned_pod, write_owned_json};
+use vnotch_core::ai_usage::{
+    AiUsageWindowEntry, CardSummaryInput, ClaudeSetupStateInput, WindowVisualInput,
+    compute_card_summary, compute_window_visual, resolve_account_windows,
+    resolve_claude_setup_state,
+};
+
+use super::pods::{
+    VnAiCardSummaryPod, VnAiCardSummaryRequest, VnAiWindowEntryPod, VnAiWindowVisualPod,
+    VnAiWindowVisualRequest, map_core_err, read_aligned_pod, read_utf8_slice, write_aligned_pod,
+    write_owned_json, write_u8_flag,
+};
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
-use crate::sys::m05::{AiUsageMonitorHost, AiUsageMonitorSettings, send_ai_quota_preview};
+use crate::sys::m05::{
+    AiUsageMonitorHost, AiUsageMonitorSettings, find_codex_executable, register_ai_preview_hwnd_v2,
+    send_ai_quota_preview, unregister_ai_preview_hwnd,
+};
 
 static AI_USAGE_HOSTS: HandleRegistry<AiUsageMonitorHost> = HandleRegistry::new();
 
@@ -146,5 +159,188 @@ pub extern "system" fn vn_ai_usage_preview_send(
         } else {
             Err(VnStatus::Fail)
         }
+    })
+}
+
+/// Computes visual state for one AI quota window (`vn_ai_usage_compute_window_visual_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned input/output POD pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_ai_usage_compute_window_visual_v2(
+    req: *const VnAiWindowVisualRequest,
+    out_visual: *mut VnAiWindowVisualPod,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
+        let r = unsafe { read_aligned_pod(req) }?;
+        let v = compute_window_visual(WindowVisualInput {
+            used_percent: r.used_percent,
+            duration_minutes: r.duration_minutes,
+            has_resets_at: (r.flags & 1) != 0,
+            resets_at_utc_ticks: r.resets_at_utc_ticks,
+            has_updated_at: (r.flags & 2) != 0,
+            updated_at_utc_ticks: r.updated_at_utc_ticks,
+            now_utc_ticks: r.now_utc_ticks,
+        });
+        let pod = VnAiWindowVisualPod {
+            clamped_used_percent: v.clamped_used_percent,
+            clamped_remaining_percent: v.clamped_remaining_percent,
+            row_opacity: v.row_opacity,
+            reset_hours: v.reset_hours,
+            reset_minutes: v.reset_minutes,
+            is_expired: v.is_expired,
+            is_stale: v.is_stale,
+            severity_tier: v.severity_tier,
+            reset_mode: v.reset_mode,
+            pad0: 0,
+        };
+        // SAFETY: `write_aligned_pod` validates non-null and natural alignment.
+        unsafe { write_aligned_pod(out_visual, pod) }
+    })
+}
+
+/// Computes provider card summary layout state (`vn_ai_usage_compute_card_summary_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned input/output POD pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_ai_usage_compute_card_summary_v2(
+    req: *const VnAiCardSummaryRequest,
+    out_summary: *mut VnAiCardSummaryPod,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
+        let r = unsafe { read_aligned_pod(req) }?;
+        let s = compute_card_summary(CardSummaryInput {
+            state: r.state,
+            window_count: r.window_count,
+            has_updated_at: r.has_updated_at != 0,
+            updated_at_utc_ticks: r.updated_at_utc_ticks,
+            now_utc_ticks: r.now_utc_ticks,
+        });
+        let pod = VnAiCardSummaryPod {
+            visible_window_count: s.visible_window_count,
+            show_quota_rows: s.show_quota_rows,
+            is_stale: s.is_stale,
+            action_kind: s.action_kind,
+            pad0: 0,
+        };
+        // SAFETY: `write_aligned_pod` validates non-null and natural alignment.
+        unsafe { write_aligned_pod(out_summary, pod) }
+    })
+}
+
+/// Resolves Claude setup state action kind and prompt mode (`vn_ai_usage_resolve_claude_setup_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates output byte and aligned i32 pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_ai_usage_resolve_claude_setup_v2(
+    usage_state: i32,
+    flags: u32,
+    out_action_kind: *mut u8,
+    out_prompt_mode: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_action_kind.is_null() || out_prompt_mode.is_null() || !out_prompt_mode.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let (action_kind, prompt_mode) =
+            resolve_claude_setup_state(ClaudeSetupStateInput { usage_state, flags });
+        // SAFETY: Both `out_action_kind` and aligned `out_prompt_mode` were verified non-null above.
+        unsafe { std::ptr::write(out_action_kind, action_kind) };
+        // SAFETY: `write_aligned_pod` validates non-null and natural alignment.
+        unsafe { write_aligned_pod(out_prompt_mode, prompt_mode) }
+    })
+}
+
+/// Resolves short and long quota window indices for compact widgets (`vn_ai_usage_resolve_account_windows_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned entry slice and output i32 pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_ai_usage_resolve_account_windows_v2(
+    entries: *const VnAiWindowEntryPod,
+    count: u32,
+    out_short_idx: *mut i32,
+    out_long_idx: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_short_idx.is_null()
+            || !out_short_idx.is_aligned()
+            || out_long_idx.is_null()
+            || !out_long_idx.is_aligned()
+            || (count > 0 && (entries.is_null() || !entries.is_aligned()))
+        {
+            return Err(VnStatus::InvalidArg);
+        }
+        let slice = if count == 0 {
+            &[]
+        } else {
+            // SAFETY: `entries` is non-null, aligned, and valid for `count` items.
+            unsafe { std::slice::from_raw_parts(entries, count as usize) }
+        };
+        let core_entries: Vec<AiUsageWindowEntry> = slice
+            .iter()
+            .map(|e| AiUsageWindowEntry {
+                is_codex_bucket: e.is_codex_bucket != 0,
+                matches_first_bucket: e.matches_first_bucket != 0,
+                has_duration: e.has_duration != 0,
+                duration_minutes: e.duration_minutes,
+            })
+            .collect();
+        let (short_idx, long_idx) = resolve_account_windows(&core_entries);
+        // SAFETY: `write_aligned_pod` validates non-null and alignment.
+        unsafe { write_aligned_pod(out_short_idx, short_idx) }?;
+        // SAFETY: `write_aligned_pod` validates non-null and alignment.
+        unsafe { write_aligned_pod(out_long_idx, long_idx) }
+    })
+}
+
+/// Registers the AI quota preview target window handle (`vn_ai_usage_preview_register`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned `out_message` pointer inside ffi_guard"
+)]
+pub extern "system" fn vn_ai_usage_preview_register(window: isize, out_message: *mut u32) -> i32 {
+    ffi_guard(|| {
+        let msg = register_ai_preview_hwnd_v2(window).ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: `write_aligned_pod` validates non-null and natural alignment.
+        unsafe { write_aligned_pod(out_message, msg) }
+    })
+}
+
+/// Unregisters the AI quota preview target window handle (`vn_ai_usage_preview_unregister`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_ai_usage_preview_unregister(window: isize) -> i32 {
+    ffi_guard(|| {
+        unregister_ai_preview_hwnd(window);
+        Ok(())
+    })
+}
+
+/// Checks whether a valid Codex CLI executable can be resolved (`vn_ai_usage_has_codex`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates UTF-8 path slice and output byte pointer inside ffi_guard"
+)]
+pub extern "system" fn vn_ai_usage_has_codex(
+    configured_utf8: *const u8,
+    configured_len: u32,
+    out_found: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_utf8_slice` validates `configured_len == 0` or readable UTF-8 bytes.
+        let configured = unsafe { read_utf8_slice(configured_utf8, configured_len) }?;
+        let found = find_codex_executable(configured).is_some();
+        // SAFETY: `write_u8_flag` validates non-null `out_found`.
+        unsafe { write_u8_flag(out_found, found) }
     })
 }

@@ -60,6 +60,10 @@ impl WeatherFetchError {
 }
 
 /// Weather configuration passed to [`WeatherEngineHost::apply_settings`].
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Flat JSON host settings DTO matching C# WeatherSettingsDto"
+)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeatherHostSettings {
@@ -75,6 +79,9 @@ pub struct WeatherHostSettings {
     pub last_refresh_ms: i64,
     /// Current wall-clock milliseconds (`0` falls back to `SystemTime`).
     pub now_ms: i64,
+    /// When `true`, suppresses spawning the internal 15m Tokio actor loop.
+    #[serde(default)]
+    pub disable_background_actor: bool,
 }
 
 struct WeatherInner {
@@ -149,13 +156,14 @@ impl WeatherEngineHost {
 
     /// Updates settings and evaluates [`decide_weather_settings_change`] atomically.
     pub fn apply_settings(&self, next: WeatherHostSettings) -> WeatherAction {
+        let spawn_actor = !next.disable_background_actor;
         let action = {
             let mut settings = self.inner.settings.lock();
             let action = self.inner.apply_settings_locked(&settings, &next);
             *settings = next;
             action
         };
-        if matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
+        if spawn_actor && matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
             self.try_schedule_restart();
             self.inner.wake.notify_one();
         }
@@ -167,18 +175,19 @@ impl WeatherEngineHost {
         if city.is_empty() {
             return;
         }
-        let action = {
+        let (action, spawn_actor) = {
             let mut settings = self.inner.settings.lock();
             if settings.city == city {
                 return;
             }
             let mut next = settings.clone();
             city.clone_into(&mut next.city);
+            let spawn = !next.disable_background_actor;
             let action = self.inner.apply_settings_locked(&settings, &next);
             *settings = next;
-            action
+            (action, spawn)
         };
-        if matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
+        if spawn_actor && matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
             self.try_schedule_restart();
             self.inner.wake.notify_one();
         }

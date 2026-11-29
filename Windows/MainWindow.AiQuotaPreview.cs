@@ -1,4 +1,5 @@
 using System.Windows.Interop;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.Services.AiUsage;
 
@@ -8,17 +9,23 @@ public partial class MainWindow
 {
     private HwndSource? _aiQuotaPreviewSource;
     private uint _aiQuotaPreviewMessage;
+    private bool _m05WakeAttached;
 
     private void InitializeAiQuotaPreview()
     {
         if (_aiQuotaPreviewSource != null) return;
         var source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
         if (source == null) return;
+        _aiQuotaPreviewSource = source;
+        source.AddHook(OnAiQuotaPreviewMessage);
+        M05SessionChannel.Shared.AttachWakeHwnd(source.Handle);
+        _m05WakeAttached = true;
         try
         {
-            if (AiQuotaPreview.Register(source.Handle, out _aiQuotaPreviewMessage) != 0) return;
-            _aiQuotaPreviewSource = source;
-            source.AddHook(OnAiQuotaPreviewMessage);
+            if (AiQuotaPreview.Register(source.Handle, out _aiQuotaPreviewMessage) != 0)
+            {
+                _aiQuotaPreviewMessage = 0;
+            }
         }
         catch (EntryPointNotFoundException)
         {
@@ -28,7 +35,15 @@ public partial class MainWindow
 
     private IntPtr OnAiQuotaPreviewMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (_cleanedUp || _aiQuotaPreviewMessage == 0 || (uint)message != _aiQuotaPreviewMessage) return IntPtr.Zero;
+        if (_cleanedUp) return IntPtr.Zero;
+        if (message == M05SessionChannel.WakeMessage)
+        {
+            handled = true;
+            Dispatcher.BeginInvoke(M05SessionChannel.Shared.DrainEvents);
+            return new IntPtr(1);
+        }
+
+        if (_aiQuotaPreviewMessage == 0 || (uint)message != _aiQuotaPreviewMessage) return IntPtr.Zero;
         handled = true;
         long threshold = wParam.ToInt64();
         long provider = lParam.ToInt64();
@@ -39,9 +54,19 @@ public partial class MainWindow
 
     private void DisposeAiQuotaPreview()
     {
+        if (_m05WakeAttached)
+        {
+            M05SessionChannel.Shared.AttachWakeHwnd(0);
+            _m05WakeAttached = false;
+        }
+
         if (_aiQuotaPreviewSource == null) return;
         _aiQuotaPreviewSource.RemoveHook(OnAiQuotaPreviewMessage);
-        _ = AiQuotaPreview.Unregister(_aiQuotaPreviewSource.Handle);
+        if (_aiQuotaPreviewMessage != 0)
+        {
+            _ = AiQuotaPreview.Unregister(_aiQuotaPreviewSource.Handle);
+        }
+
         _aiQuotaPreviewSource = null;
         _aiQuotaPreviewMessage = 0;
     }

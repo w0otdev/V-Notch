@@ -1,9 +1,15 @@
 //! ABI 2.2 coarse-grained `PowerBtMonitorHandle` exports.
 
+use vnotch_core::power::{
+    BatterySnapshot, NtBatteryStateInput, SystemPowerStatusInput, apply_nt_battery_state,
+    apply_system_power_status, detect_bluetooth_device_type, extract_bluetooth_name_start_utf8,
+    parse_bluetooth_battery_percentage,
+};
+
 use super::pods::{
-    VnBatterySnapshotPod, VnBtBatteryQueryRequest, VnBtNotifyCommandRequest, map_core_err,
-    read_aligned_pod, read_utf8_slice, write_aligned_pod, write_owned_json, write_owned_string,
-    write_u8_flag,
+    VnBatterySnapshotPod, VnBtBatteryQueryRequest, VnBtNotifyCommandRequest, VnNtBatteryStatePod,
+    VnSystemPowerStatusPod, map_core_err, read_aligned_pod, read_utf8_slice, write_aligned_pod,
+    write_owned_json, write_owned_string, write_u8_flag,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -136,4 +142,155 @@ pub extern "system" fn vn_power_bt_notification_command(
         // SAFETY: `write_u8_flag` validates non-null `out_shown`.
         unsafe { write_u8_flag(out_shown, shown) }
     })
+}
+
+/// Detects Bluetooth device icon category from a UTF-8 device name (`vn_power_bt_detect_device_type`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates UTF-8 slice and aligned output pointer inside ffi_guard"
+)]
+pub extern "system" fn vn_power_bt_detect_device_type(
+    name_utf8: *const u8,
+    name_len: u32,
+    out_type: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if out_type.is_null() || !out_type.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_utf8_slice` validates `name_len == 0` or readable UTF-8 slice.
+        let name = unsafe { read_utf8_slice(name_utf8, name_len) }?;
+        let dev_type = detect_bluetooth_device_type(name) as i32;
+        // SAFETY: `write_aligned_pod` checks non-null and alignment.
+        unsafe { write_aligned_pod(out_type, dev_type) }
+    })
+}
+
+/// Extracts the friendly device name substring from a WinRT AEP device ID (`vn_power_bt_extract_name_from_id`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates UTF-8 input slice and output VnOwnedBytes alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_power_bt_extract_name_from_id(
+    id_utf8: *const u8,
+    id_len: u32,
+    out_name_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_utf8_slice` validates `id_len == 0` or readable UTF-8 slice.
+        let id = unsafe { read_utf8_slice(id_utf8, id_len) }?;
+        let start = extract_bluetooth_name_start_utf8(id);
+        let slice = id.get(start..).unwrap_or(id);
+        // SAFETY: `write_owned_string` validates non-null and natural alignment on `out_name_utf8`.
+        unsafe { write_owned_string(out_name_utf8, slice.to_owned()) }
+    })
+}
+
+/// Parses a single-byte Bluetooth GATT battery percentage (`vn_power_bt_parse_percentage`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates input byte slice and aligned output pointer inside ffi_guard"
+)]
+pub extern "system" fn vn_power_bt_parse_percentage(
+    buf: *const u8,
+    len: u32,
+    out_percentage: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if (len > 0 && buf.is_null()) || out_percentage.is_null() || !out_percentage.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let slice = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: `buf` is non-null and readable for `len` bytes.
+            unsafe { std::slice::from_raw_parts(buf, len as usize) }
+        };
+        let pct = parse_bluetooth_battery_percentage(slice);
+        // SAFETY: `write_aligned_pod` validates alignment and non-null.
+        unsafe { write_aligned_pod(out_percentage, pct) }
+    })
+}
+
+/// Applies Win32 `SYSTEM_POWER_STATUS` fields onto a `VnBatterySnapshotPod` (`vn_power_apply_system_power_status_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned input/output PODs inside ffi_guard"
+)]
+pub extern "system" fn vn_power_apply_system_power_status_v2(
+    input: *const VnSystemPowerStatusPod,
+    io_snap: *mut VnBatterySnapshotPod,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
+        let pod_in = unsafe { read_aligned_pod(input) }?;
+        // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
+        let cur = unsafe { read_aligned_pod(io_snap) }?;
+        let mut snap = snapshot_from_pod(cur);
+        apply_system_power_status(
+            SystemPowerStatusInput {
+                ac_line_status: pod_in.ac_line_status,
+                battery_flag: pod_in.battery_flag,
+                battery_life_percent: pod_in.battery_life_percent,
+                system_status_flag: pod_in.system_status_flag,
+                battery_life_time: pod_in.battery_life_time,
+                battery_full_life_time: pod_in.battery_full_life_time,
+            },
+            &mut snap,
+        );
+        // SAFETY: `write_aligned_pod` validates non-null and natural alignment.
+        unsafe { write_aligned_pod(io_snap, VnBatterySnapshotPod::from(&snap)) }
+    })
+}
+
+/// Applies NT `SYSTEM_BATTERY_STATE` fields onto a `VnBatterySnapshotPod` (`vn_power_apply_nt_battery_state_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned input/output PODs inside ffi_guard"
+)]
+pub extern "system" fn vn_power_apply_nt_battery_state_v2(
+    input: *const VnNtBatteryStatePod,
+    io_snap: *mut VnBatterySnapshotPod,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
+        let pod_in = unsafe { read_aligned_pod(input) }?;
+        // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
+        let cur = unsafe { read_aligned_pod(io_snap) }?;
+        let mut snap = snapshot_from_pod(cur);
+        apply_nt_battery_state(
+            NtBatteryStateInput {
+                ac_on_line: pod_in.ac_on_line != 0,
+                battery_present: pod_in.battery_present != 0,
+                charging: pod_in.charging != 0,
+                max_capacity: pod_in.max_capacity,
+                remaining_capacity: pod_in.remaining_capacity,
+                rate: pod_in.rate,
+                estimated_time: pod_in.estimated_time,
+            },
+            &mut snap,
+        );
+        // SAFETY: `write_aligned_pod` validates non-null and natural alignment.
+        unsafe { write_aligned_pod(io_snap, VnBatterySnapshotPod::from(&snap)) }
+    })
+}
+
+fn snapshot_from_pod(p: VnBatterySnapshotPod) -> BatterySnapshot {
+    BatterySnapshot {
+        device_id: String::new(),
+        device_name: String::new(),
+        percentage: p.percentage,
+        is_charging: p.is_charging != 0,
+        is_plugged_in: p.is_plugged_in != 0,
+        is_battery_saver: p.is_battery_saver != 0,
+        has_battery: p.has_battery != 0,
+        remaining_minutes: p.remaining_minutes,
+        power_watts: p.power_watts,
+        has_power_rate: p.has_power_rate != 0,
+    }
 }

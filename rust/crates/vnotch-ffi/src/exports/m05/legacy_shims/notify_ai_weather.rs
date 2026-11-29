@@ -23,7 +23,7 @@ use super::{read_utf16_arg, write_unaligned_out, write_utf16_out};
 use crate::abi::{VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
 use crate::sys::m05::{
-    register_ai_preview_hwnd, send_ai_quota_preview, unregister_ai_preview_hwnd,
+    register_ai_preview_hwnd_v2, send_ai_quota_preview, unregister_ai_preview_hwnd,
 };
 
 /// Packed legacy `VnAppNotificationFilterResult` (`sizeof == 21`).
@@ -165,7 +165,13 @@ fn write_u16_truncated(text: &str, dst: *mut u16, cap: i32) -> Result<i32, VnSta
     if cap_usize > 0 && dst.is_null() {
         return Err(VnStatus::InvalidArg);
     }
-    let units: Vec<u16> = text.encode_utf16().take(cap_usize).collect();
+    let mut units: Vec<u16> = text.encode_utf16().take(cap_usize).collect();
+    if units
+        .last()
+        .is_some_and(|&u| (0xD800..=0xDBFF).contains(&u))
+    {
+        units.pop();
+    }
     for (i, u) in units.iter().enumerate() {
         // SAFETY: `i < cap` and `dst` verified non-null when `cap > 0`.
         unsafe { ptr::write_unaligned(dst.add(i), *u) };
@@ -498,9 +504,9 @@ pub extern "system" fn vn_ai_quota_preview_register(window: isize, out_message: 
         if window == 0 || out_message.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        register_ai_preview_hwnd(window);
+        let msg = register_ai_preview_hwnd_v2(window).ok_or(VnStatus::Fail)?;
         // SAFETY: `out_message` verified non-null.
-        unsafe { write_unaligned_out(out_message, 0x8001) }
+        unsafe { write_unaligned_out(out_message, msg) }
     })
 }
 

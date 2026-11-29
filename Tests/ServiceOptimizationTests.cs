@@ -1,6 +1,6 @@
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows.Media;
@@ -150,70 +150,6 @@ public sealed partial class ServiceOptimizationTests
     {
         Assert.False(SafeLauncher.IsSafeUri(null));
         Assert.False(SafeLauncher.TryOpenUrl(new Uri("relative", UriKind.Relative)));
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task JsonReaderHonorsExactByteLimitAndOwnsDocumentStorage(bool knownLength)
-    {
-        byte[] payload = Encoding.UTF8.GetBytes("{\"city\":\"Hà Nội\"}");
-        using var response = Response(payload, knownLength);
-        using var doc = await WeatherService.ReadLimitedJsonAsync(response, payload.Length, default);
-        Assert.Equal("Hà Nội", doc!.RootElement.GetProperty("city").GetString());
-        using var oversized = Response(payload, knownLength);
-        Assert.Null(await WeatherService.ReadLimitedJsonAsync(oversized, payload.Length - 1, default));
-        // Exercise another read before revisiting doc to detect returned pooled storage.
-        using var otherResponse = Response(Encoding.UTF8.GetBytes("{\"city\":\"London\"}"), knownLength);
-        using var other = await WeatherService.ReadLimitedJsonAsync(otherResponse, 100, default);
-        Assert.Equal("Hà Nội", doc.RootElement.GetProperty("city").GetString());
-    }
-
-    [Fact]
-    public async Task JsonReaderHandlesEmptyMalformedAndCancelledBodies()
-    {
-        using var empty = Response([], false);
-        Assert.Null(await WeatherService.ReadLimitedJsonAsync(empty, 100, default));
-        using var malformed = Response(Encoding.UTF8.GetBytes("{invalid"), false);
-        await Assert.ThrowsAnyAsync<JsonException>(() => WeatherService.ReadLimitedJsonAsync(malformed, 100, default));
-        using var cancelled = Response(Encoding.UTF8.GetBytes("{}"), false);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WeatherService.ReadLimitedJsonAsync(cancelled, 100, new CancellationToken(true)));
-    }
-
-    [Fact]
-    public async Task StreamingResponseBodyStillHasRequestTimeout()
-    {
-        using var http = new HttpClient(new SlowHandler()) { Timeout = TimeSpan.FromMilliseconds(100) };
-        var service = new WeatherService(http);
-        Assert.Null(await service.GetCurrentWeatherAsync("Hanoi").WaitAsync(TimeSpan.FromSeconds(60)));
-    }
-
-    private static HttpResponseMessage Response(byte[] bytes, bool knownLength) => new()
-    {
-        Content = knownLength ? new ByteArrayContent(bytes) : new StreamContent(new ChunkedStream(bytes))
-    };
-
-    private sealed class ChunkedStream(byte[] bytes) : MemoryStream(bytes)
-    {
-        public override bool CanSeek => false;
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => base.ReadAsync(buffer[..Math.Min(3, buffer.Length)], cancellationToken);
-    }
-
-    private sealed class SlowStream : MemoryStream
-    {
-        public override bool CanSeek => false;
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-            await using var reg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
-            return await tcs.Task;
-        }
-    }
-
-    private sealed class SlowHandler : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage { Content = new StreamContent(new SlowStream()) });
     }
 
     [LibraryImport("VNotch.Native.dll")]

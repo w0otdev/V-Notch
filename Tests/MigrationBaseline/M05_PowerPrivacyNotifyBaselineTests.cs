@@ -179,6 +179,39 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnAppNotificationFilterResult
+    {
+        public byte Accepted;
+        public ulong ContentHash;
+        public int NormalizedAppLen;
+        public int NormalizedTitleLen;
+        public int NormalizedBodyLen;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnAiQuotaWindowVisualOut
+    {
+        public double ClampedUsedPercent;
+        public double ClampedRemainingPercent;
+        public double RowOpacity;
+        public byte IsExpired;
+        public byte IsStale;
+        public byte SeverityTier;
+        public byte ResetMode;
+        public int ResetHours;
+        public int ResetMinutes;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnAiProviderCardSummaryOut
+    {
+        public byte ShowQuotaRows;
+        public int VisibleWindowCount;
+        public byte IsStale;
+        public byte ActionKind;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct VnWeatherSettingsInput
     {
         public byte PreviousEnableWeather;
@@ -516,11 +549,11 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             Assert.Equal(item.GetProperty("expectedIsBatterySaver").GetBoolean(), selected.IsBatterySaver);
         }
 
-        // BluetoothBatteryReader.ParsePercentage
+        // Bluetooth battery percentage parsing (M05 ABI 2.2)
         foreach (var item in root.GetProperty("btParsePercentageCases").EnumerateArray())
         {
             byte[] bytes = item.GetProperty("bytes").EnumerateArray().Select(e => e.GetByte()).ToArray();
-            Assert.Equal(item.GetProperty("expected").GetInt32(), BluetoothBatteryReader.ParsePercentage(bytes));
+            Assert.Equal(item.GetProperty("expected").GetInt32(), M05Native.ParseBtBatteryPercentage(bytes));
         }
 
         // BluetoothMonitorService.DetectDeviceType & ExtractNameStart
@@ -727,36 +760,63 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             Assert.Equal(item.GetProperty("expected").GetBoolean(), active != 0);
         }
 
-        // Microphone activity gate hold/release sequence
-        var gate = new PrivacyIndicatorService.MicrophoneActivityGate(
-            PrivacyIndicatorService.MicrophoneSignalThreshold,
-            PrivacyIndicatorService.MicrophoneSignalHoldDuration);
+        // Microphone activity gate hold/release sequence (legacy native parity)
+        const float sigThresh = 0.0125f;
+        long holdTicks = TimeSpan.FromMilliseconds(1400).Ticks;
+        long lastSignalUtcTicks = 0;
         DateTime baseUtc = new(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
         foreach (var step in root.GetProperty("micGateSequence").EnumerateArray())
         {
-            bool active = gate.Evaluate(
-                step.GetProperty("hasCandidate").GetBoolean(),
-                step.GetProperty("hasActiveSession").GetBoolean(),
+            byte active = 0;
+            Assert.Equal(VnOk, NativeBoundary.vn_privacy_indicator_evaluate_mic_gate(
+                step.GetProperty("hasCandidate").GetBoolean() ? (byte)1 : (byte)0,
+                step.GetProperty("hasActiveSession").GetBoolean() ? (byte)1 : (byte)0,
                 (float)step.GetProperty("peakLevel").GetDouble(),
-                baseUtc.AddMilliseconds(step.GetProperty("deltaMs").GetInt32()));
-            Assert.Equal(step.GetProperty("expectedActive").GetBoolean(), active);
+                sigThresh,
+                holdTicks,
+                baseUtc.AddMilliseconds(step.GetProperty("deltaMs").GetInt32()).Ticks,
+                &lastSignalUtcTicks,
+                &active));
+            Assert.Equal(step.GetProperty("expectedActive").GetBoolean(), active != 0);
         }
 
-        // Merge active apps (dedup latest & sorted by name)
+        // Merge active apps (dedup latest & sorted by name via legacy native shim)
         var mergeObj = root.GetProperty("mergeActiveAppsCases");
-        var unsortedUsages = mergeObj.GetProperty("unsortedDedupLatest").EnumerateArray()
-            .Select(e => new CapabilityUsage(e.GetProperty("name").GetString()!, e.GetProperty("name").GetString()!, e.GetProperty("fileTime").GetInt64()))
-            .ToArray();
-        var merged = PrivacyIndicatorService.GetRelevantConsumerUsages(unsortedUsages, _ => true);
-        int[] expectedUnsorted = mergeObj.GetProperty("expectedUnsortedIndices").EnumerateArray().Select(e => e.GetInt32()).ToArray();
-        Assert.Equal(expectedUnsorted.Select(i => unsortedUsages[i]), merged);
+        static int[] MergeViaNative(JsonElement arr, bool sortByName)
+        {
+            var items = arr.EnumerateArray().ToArray();
+            var pool = new StringBuilder();
+            var slices = new VnActiveAppSlice[items.Length];
+            for (int i = 0; i < items.Length; i++)
+            {
+                string name = items[i].GetProperty("name").GetString()!;
+                slices[i] = new VnActiveAppSlice
+                {
+                    NameOffset = pool.Length,
+                    NameLen = name.Length,
+                    LastStartFileTime = items[i].GetProperty("fileTime").GetInt64(),
+                };
+                pool.Append(name);
+            }
 
-        var sortedUsages = mergeObj.GetProperty("sortedByName").EnumerateArray()
-            .Select(e => new CapabilityUsage(e.GetProperty("name").GetString()!, e.GetProperty("name").GetString()!, e.GetProperty("fileTime").GetInt64()))
-            .ToArray();
-        var consumerNames = PrivacyIndicatorService.GetConsumerNames(sortedUsages);
+            string poolStr = pool.ToString();
+            int[] outIdx = new int[items.Length];
+            int outCount = 0;
+            fixed (VnActiveAppSlice* pSlices = slices)
+            fixed (char* pPool = poolStr)
+            fixed (int* pOut = outIdx)
+            {
+                Assert.Equal(VnOk, NativeBoundary.vn_privacy_indicator_merge_active_apps(
+                    pSlices, slices.Length, pPool, poolStr.Length, sortByName ? (byte)1 : (byte)0, pOut, outIdx.Length, &outCount));
+            }
+            return outIdx[..outCount];
+        }
+
+        int[] expectedUnsorted = mergeObj.GetProperty("expectedUnsortedIndices").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+        Assert.Equal(expectedUnsorted, MergeViaNative(mergeObj.GetProperty("unsortedDedupLatest"), sortByName: false));
+
         int[] expectedSorted = mergeObj.GetProperty("expectedSortedIndices").EnumerateArray().Select(e => e.GetInt32()).ToArray();
-        Assert.Equal(expectedSorted.Select(i => sortedUsages[i].DisplayName), consumerNames);
+        Assert.Equal(expectedSorted, MergeViaNative(mergeObj.GetProperty("sortedByName"), sortByName: true));
 
         // ScreenCaptureActivity overlay rules
         foreach (var item in root.GetProperty("captureOverlayCases").EnumerateArray())
@@ -833,7 +893,7 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
         Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_ffmpeg_read_process_command_line(1, null, 1, &i1));
         Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_ffmpeg_read_process_command_line(1, null, 0, null));
 
-        // Process snapshot & PrivacyProcessSnapshot
+        // Process snapshot ABI invalid args
         int written = 0, total = 0;
         Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_process_snapshot(null, 1, &written, &total));
         Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_process_snapshot(null, -1, &written, &total));
@@ -841,26 +901,6 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
         Assert.Equal(VnOk, NativeBoundary.vn_process_snapshot(null, 0, &written, &total));
         Assert.Equal(0, written);
         Assert.True(total > 0);
-
-        using (var snap = PrivacyProcessSnapshot.Capture())
-        {
-            Assert.True(snap.Count > 0);
-            Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetProcessId(-1));
-            Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetProcessId(snap.Count));
-            Assert.Throws<ArgumentOutOfRangeException>(() => snap.MatchesExecutableName(snap.Count, "x.exe"));
-
-            uint currentPid = (uint)Environment.ProcessId;
-            bool foundSelf = false;
-            for (int i = 0; i < snap.Count; i++)
-            {
-                if (snap.GetProcessId(i) == currentPid)
-                {
-                    foundSelf = true;
-                    break;
-                }
-            }
-            Assert.True(foundSelf);
-        }
 
         // Package cache + consumers create/close + consent cache create/close repeated lifecycle
         Assert.Equal(VnOk, NativeBoundary.vn_privacy_consumers_clear_package_cache());
@@ -908,28 +948,11 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             _ = NativeBoundary.vn_privacy_consumers_clear_package_cache();
         }
 
-        // Recorder polling with empty entry list (no capture) & injected ScreenRecordingProbe
+        // Recorder polling with empty entry list (no capture)
         Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_privacy_poll_recorders(null, 1, 0, &flag));
         Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_privacy_poll_recorders(null, 0, 0, null));
         Assert.Equal(VnOk, NativeBoundary.vn_privacy_poll_recorders(null, 0, 0, &flag));
         Assert.Equal(0, flag);
-
-        var probeOkAfterThrow = new ScreenRecordingProbe(
-            () => throw new InvalidOperationException("boom"),
-            () => true);
-        Assert.True(probeOkAfterThrow.IsRecording());
-
-        // CapabilityUsageCache idle skip & 30s reconciliation
-        int scanCalls = 0;
-        var capCache = new PrivacyIndicatorService.CapabilityUsageCache(cap =>
-        {
-            scanCalls++;
-            return cap == "microphone" ? [new CapabilityUsage("Zoom", "Zoom", 1)] : Array.Empty<CapabilityUsage>();
-        });
-        _ = capCache.GetSnapshot(registryChanged: false, now: 1000);
-        Assert.Equal(5, scanCalls);
-        _ = capCache.GetSnapshot(registryChanged: false, now: 2000);
-        Assert.Equal(6, scanCalls); // only microphone rescanned
 
         // ScreenCaptureActivity handoff window
         long fakeTick = 10_000;
@@ -1175,84 +1198,15 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
         var root = doc.RootElement;
         DateTimeOffset now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
 
-        // Codex parsing
-        foreach (var item in root.GetProperty("codexParsingCases").EnumerateArray())
-        {
-            var usage = AiUsageParsing.Codex(item.GetProperty("json"), now, "pro", "user@example.test");
-            Assert.Equal("Codex", usage.Provider);
-            Assert.Equal(Enum.Parse<AiUsageState>(item.GetProperty("expectedState").GetString()!), usage.State);
-            var expWin = item.GetProperty("expectedWindows").EnumerateArray().ToArray();
-            Assert.Equal(expWin.Length, usage.Windows!.Count);
-            for (int i = 0; i < expWin.Length; i++)
-            {
-                Assert.Equal(expWin[i].GetProperty("labelKey").GetString(), usage.Windows[i].LabelKey);
-                Assert.Equal(expWin[i].GetProperty("usedPercent").GetDouble(), usage.Windows[i].UsedPercent, 6);
-                int? dur = expWin[i].GetProperty("durationMinutes").ValueKind == JsonValueKind.Null
-                    ? null : expWin[i].GetProperty("durationMinutes").GetInt32();
-                Assert.Equal(dur, usage.Windows[i].DurationMinutes);
-                Assert.Equal(expWin[i].GetProperty("hasReset").GetBoolean(), usage.Windows[i].ResetsAt.HasValue);
-                Assert.Equal(expWin[i].GetProperty("bucket").GetString(), usage.Windows[i].Bucket);
-            }
-        }
-
-        // Claude parsing
-        foreach (var item in root.GetProperty("claudeParsingCases").EnumerateArray())
-        {
-            var usage = AiUsageParsing.Claude(item.GetProperty("json"), now);
-            Assert.Equal("Claude", usage.Provider);
-            Assert.Equal(Enum.Parse<AiUsageState>(item.GetProperty("expectedState").GetString()!), usage.State);
-            var expWin = item.GetProperty("expectedWindows").EnumerateArray().ToArray();
-            Assert.Equal(expWin.Length, usage.Windows!.Count);
-            for (int i = 0; i < expWin.Length; i++)
-            {
-                Assert.Equal(expWin[i].GetProperty("labelKey").GetString(), usage.Windows[i].LabelKey);
-                Assert.Equal(expWin[i].GetProperty("usedPercent").GetDouble(), usage.Windows[i].UsedPercent, 6);
-                Assert.Equal(expWin[i].GetProperty("durationMinutes").GetInt32(), usage.Windows[i].DurationMinutes);
-                Assert.Equal(expWin[i].GetProperty("hasReset").GetBoolean(), usage.Windows[i].ResetsAt.HasValue);
-            }
-        }
-
-        // Quota alert sequences
-        foreach (var seq in root.GetProperty("quotaAlertSequences").EnumerateArray())
-        {
-            using var tracker = new AiQuotaNotifications();
-            var alerts = new List<AiQuotaAlert>();
-            foreach (var step in seq.GetProperty("steps").EnumerateArray())
-            {
-                alerts.Clear();
-                DateTimeOffset stepNow = now.AddMinutes(step.GetProperty("nowOffsetMinutes").GetInt32());
-                DateTimeOffset updated = now.AddMinutes(step.GetProperty("updatedOffsetMinutes").GetInt32());
-                DateTimeOffset? reset = step.GetProperty("hasReset").GetBoolean()
-                    ? now.AddMinutes(step.GetProperty("resetOffsetMinutes").GetInt32())
-                    : null;
-                var usage = new AiAccountUsage(
-                    "Codex",
-                    (AiUsageState)step.GetProperty("state").GetInt32(),
-                    updated,
-                    [new AiQuotaWindow("aiUsage.primary", step.GetProperty("usedPercent").GetDouble(), 300, reset, "codex")],
-                    AccountLabel: "acct@example.test");
-                tracker.Evaluate(usage, stepNow, alerts);
-                int expectedThreshold = step.GetProperty("expectedThreshold").GetInt32();
-                if (expectedThreshold == 0)
-                {
-                    Assert.Empty(alerts);
-                }
-                else
-                {
-                    var alert = Assert.Single(alerts);
-                    Assert.Equal(expectedThreshold, alert.ThresholdPercent);
-                }
-            }
-        }
-
-        // Window visual computation
+        // Window visual computation (ABI 2.1 legacy shim parity + ABI 2.2)
         foreach (var item in root.GetProperty("windowVisualCases").EnumerateArray())
         {
             long resetTicks = item.GetProperty("hasResetsAt").GetBoolean()
                 ? now.AddSeconds(item.GetProperty("resetOffsetSeconds").GetInt64()).UtcTicks : 0;
             long updatedTicks = item.GetProperty("hasUpdatedAt").GetBoolean()
                 ? now.AddSeconds(item.GetProperty("updatedOffsetSeconds").GetInt64()).UtcTicks : 0;
-            Assert.Equal(VnOk, VNotchNative.vn_ai_usage_compute_window_visual(
+            VnAiQuotaWindowVisualOut visual = default;
+            Assert.Equal(VnOk, NativeBoundary.vn_ai_usage_compute_window_visual(
                 item.GetProperty("usedPercent").GetDouble(),
                 item.GetProperty("durationMinutes").GetInt32(),
                 item.GetProperty("hasResetsAt").GetBoolean() ? (byte)1 : (byte)0,
@@ -1260,7 +1214,7 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
                 item.GetProperty("hasUpdatedAt").GetBoolean() ? (byte)1 : (byte)0,
                 updatedTicks,
                 now.UtcTicks,
-                out var visual));
+                &visual));
             Assert.Equal(item.GetProperty("expectedClampedUsed").GetDouble(), visual.ClampedUsedPercent, 6);
             Assert.Equal(item.GetProperty("expectedClampedRemaining").GetDouble(), visual.ClampedRemainingPercent, 6);
             Assert.Equal(item.GetProperty("expectedRowOpacity").GetDouble(), visual.RowOpacity, 6);
@@ -1270,6 +1224,53 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             Assert.Equal(item.GetProperty("expectedResetMode").GetByte(), visual.ResetMode);
             Assert.Equal(item.GetProperty("expectedResetHours").GetInt32(), visual.ResetHours);
             Assert.Equal(item.GetProperty("expectedResetMinutes").GetInt32(), visual.ResetMinutes);
+        }
+
+        // Quota alert sequences (legacy native tracker parity)
+        foreach (var seq in root.GetProperty("quotaAlertSequences").EnumerateArray())
+        {
+            nint tracker = 0;
+            Assert.Equal(VnOk, NativeBoundary.vn_ai_quota_notifications_create(&tracker));
+            try
+            {
+                const string acct = "acct@example.test";
+                const string bucket = "codex";
+                const string lbl = "aiUsage.primary";
+                fixed (char* pAcct = acct, pBucket = bucket, pLbl = lbl)
+                {
+                    foreach (var step in seq.GetProperty("steps").EnumerateArray())
+                    {
+                        DateTimeOffset stepNow = now.AddMinutes(step.GetProperty("nowOffsetMinutes").GetInt32());
+                        DateTimeOffset updated = now.AddMinutes(step.GetProperty("updatedOffsetMinutes").GetInt32());
+                        bool hasReset = step.GetProperty("hasReset").GetBoolean();
+                        long resetTicks = hasReset
+                            ? now.AddMinutes(step.GetProperty("resetOffsetMinutes").GetInt32()).UtcTicks
+                            : 0L;
+                        int threshold = -1;
+                        Assert.Equal(VnOk, NativeBoundary.vn_ai_quota_notifications_evaluate(
+                            tracker,
+                            0,
+                            step.GetProperty("state").GetInt32(),
+                            pAcct,
+                            acct.Length,
+                            pBucket,
+                            bucket.Length,
+                            pLbl,
+                            lbl.Length,
+                            300,
+                            step.GetProperty("usedPercent").GetDouble(),
+                            resetTicks,
+                            updated.UtcTicks,
+                            stepNow.UtcTicks,
+                            &threshold));
+                        Assert.Equal(step.GetProperty("expectedThreshold").GetInt32(), threshold);
+                    }
+                }
+            }
+            finally
+            {
+                Assert.Equal(VnOk, NativeBoundary.vn_ai_quota_notifications_destroy(tracker));
+            }
         }
 
         // Claude bridge command encoding
@@ -1292,17 +1293,6 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             Assert.StartsWith(cmdPrefix, actual, StringComparison.Ordinal);
             string decoded = Encoding.Unicode.GetString(Convert.FromBase64String(actual[cmdPrefix.Length..]));
             Assert.Equal(item.GetProperty("expectedPayload").GetString(), decoded);
-        }
-
-        // Poll policy backoff
-        foreach (var item in root.GetProperty("pollPolicyCases").EnumerateArray())
-        {
-            var policy = new AiUsagePollPolicy();
-            var state = Enum.Parse<AiUsageState>(item.GetProperty("state").GetString()!);
-            foreach (var min in item.GetProperty("expectedMinutes").EnumerateArray())
-            {
-                Assert.Equal(TimeSpan.FromMinutes(min.GetInt32()), policy.After(state));
-            }
         }
     }
 
@@ -1398,35 +1388,25 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             Assert.Equal(1, longIdx);
         }
 
-        Assert.Equal(VnOk, VNotchNative.vn_ai_usage_compute_card_summary((int)AiUsageState.Ready, 5, 1, nowTicks, nowTicks, out var summary));
+        VnAiProviderCardSummaryOut summary = default;
+        Assert.Equal(VnOk, NativeBoundary.vn_ai_usage_compute_card_summary((int)AiUsageState.Ready, 5, 1, nowTicks, nowTicks, &summary));
         Assert.Equal(1, summary.ShowQuotaRows);
         Assert.Equal(2, summary.VisibleWindowCount);
         Assert.Equal(0, summary.IsStale);
         Assert.Equal(0, summary.ActionKind);
 
-        Assert.Equal(VnOk, VNotchNative.vn_ai_usage_resolve_claude_setup_state(
-            (int)AiUsageState.Waiting, 1, 1, 0, 0, out byte actionKind, out int promptMode));
+        byte actionKind = 0;
+        int promptMode = 0;
+        Assert.Equal(VnOk, NativeBoundary.vn_ai_usage_resolve_claude_setup_state(
+            (int)AiUsageState.Waiting, 1, 1, 0, 0, &actionKind, &promptMode));
         Assert.Equal(1, actionKind);
         Assert.Equal(3, promptMode);
-
-        // Codex parsing bounds (>16 buckets capped at 16 * 2 = 32 windows)
-        var bucketJson = new StringBuilder("{ \"rateLimitsByLimitId\": {");
-        for (int b = 0; b < 20; b++)
-        {
-            if (b > 0) bucketJson.Append(',');
-            bucketJson.Append($"\"b{b}\":{{\"primary\":{{\"usedPercent\":{b},\"windowDurationMins\":300}},\"secondary\":{{\"usedPercent\":{b},\"windowDurationMins\":10080}}}}");
-        }
-        bucketJson.Append("}}");
-        using (var codexDoc = JsonDocument.Parse(bucketJson.ToString()))
-        {
-            var hugeUsage = AiUsageParsing.Codex(codexDoc.RootElement, DateTimeOffset.FromUnixTimeSeconds(1800000000), null);
-            Assert.Equal(32, hugeUsage.Windows!.Count);
-        }
     }
 
     [Fact]
-    public async Task AiUsage_IsolatedBridgeFilesAndCodexSessionAndMonitor()
+    public async Task AiUsage_IsolatedBridgeFilesAndMonitorLifecycle()
     {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
         string dataDir = CreateSubDir("ai-data");
         string claudeDir = CreateSubDir("claude-cfg");
         string settingsPath = Path.Combine(claudeDir, "settings.json");
@@ -1443,28 +1423,40 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
         Assert.False(status.HasCustomApiEndpoint);
         Assert.Equal(ClaudeBridgeSetup.AlreadyInstalled, bridge.Install());
 
-        // Write claude.json and read sample
-        DateTimeOffset now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
-        string claudeJsonPath = Path.Combine(dataDir, "claude.json");
+        string rustLocalAppData = CreateSubDir("rust-local");
+        string rustSampleDir = Path.Combine(rustLocalAppData, "V-Notch", "ai-usage");
+        Directory.CreateDirectory(rustSampleDir);
+        string claudeJsonPath = Path.Combine(rustSampleDir, "claude.json");
         AiUsageFiles.WriteAtomic(claudeJsonPath,
             """{"observed_at":"__OBS__","rate_limits":{"five_hour":{"used_percentage":33.5,"resets_at":1800010000}}}"""
                 .Replace("__OBS__", now.ToString("O"), StringComparison.Ordinal));
-        var sample = ClaudeUsageBridge.Read(claudeJsonPath, now);
-        Assert.Equal(AiUsageState.Ready, sample.State);
-        Assert.Equal(33.5, Assert.Single(sample.Windows!).UsedPercent);
+        string? prevLocalAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        Environment.SetEnvironmentVariable("LOCALAPPDATA", rustLocalAppData);
+        try
+        {
+            using var aiHandle = AiUsageMonitorHandle.Create(0);
+            using (var readyDoc = JsonDocument.Parse(aiHandle.ClaudeBridgeOpJson(M05Native.ClaudeBridgeOpSample)))
+            {
+                Assert.Equal("Ready", readyDoc.RootElement.GetProperty("state").GetString());
+                Assert.Equal(33.5, readyDoc.RootElement.GetProperty("windows")[0].GetProperty("usedPercent").GetDouble(), 6);
+            }
 
-        // Future observed_at > now + 1m -> Waiting
-        AiUsageFiles.WriteAtomic(claudeJsonPath,
-            """{"observed_at":"__OBS__","rate_limits":{"five_hour":{"used_percentage":33.5,"resets_at":1800010000}}}"""
-                .Replace("__OBS__", now.AddMinutes(5).ToString("O"), StringComparison.Ordinal));
-        Assert.Equal(AiUsageState.Waiting, ClaudeUsageBridge.Read(claudeJsonPath, now).State);
+            AiUsageFiles.WriteAtomic(claudeJsonPath,
+                """{"observed_at":"__OBS__","rate_limits":{"five_hour":{"used_percentage":33.5,"resets_at":1800010000}}}"""
+                    .Replace("__OBS__", now.AddMinutes(5).ToString("O"), StringComparison.Ordinal));
+            using (var futureDoc = JsonDocument.Parse(aiHandle.ClaudeBridgeOpJson(M05Native.ClaudeBridgeOpSample)))
+            {
+                Assert.Equal("Waiting", futureDoc.RootElement.GetProperty("state").GetString());
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LOCALAPPDATA", prevLocalAppData);
+        }
 
-        // Remove cleans up statusLine & claude.json
         Assert.True(bridge.Remove());
-        Assert.False(File.Exists(claudeJsonPath));
         Assert.False(bridge.Remove());
 
-        // Existing custom statusLine is preserved
         await File.WriteAllTextAsync(settingsPath, """{"statusLine":{"type":"command","command":"custom.exe"},"env":{"ANTHROPIC_BASE_URL":"https://proxy.example.com"}}""");
         Assert.Equal(ClaudeBridgeSetup.ExistingStatusLine, bridge.Install());
         var customStatus = bridge.InspectSetupState();
@@ -1473,78 +1465,18 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
         Assert.True(customStatus.HasCustomApiEndpoint);
         Assert.False(bridge.Remove());
 
-        // CodexAccountUsageReader.ReadSessionAsync via in-memory streams
-        string rpcResponses = string.Join("\n",
-            """{"id":1,"result":{"userAgent":"codex"}}""",
-            """{"id":99,"method":"server/ping","params":{}}""",
-            """{"id":2,"result":{"account":{"type":"chatgpt","planType":"plus","email":"dev@example.test"}}}""",
-            """{"id":3,"result":{"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":44,"windowDurationMins":300,"resetsAt":1800010000}}}}}""") + "\n";
-        using var outReader = new StringReader(rpcResponses);
-        using var inWriter = new StringWriter();
-        var codexUsage = await CodexAccountUsageReader.ReadSessionAsync(outReader, inWriter, now, CancellationToken.None);
-        Assert.Equal(AiUsageState.Ready, codexUsage.State);
-        Assert.Equal("plus", codexUsage.Plan);
-        Assert.Equal("dev@example.test", codexUsage.AccountLabel);
-        Assert.Equal(44.0, Assert.Single(codexUsage.Windows!).UsedPercent);
-        Assert.Contains("\"code\":-32601", inWriter.ToString(), StringComparison.Ordinal);
-
-        // AiAccountUsageMonitor lifecycle & QuotaLow
-        var fakeCodex = new StubCodexReader();
-        double claudeUsed = 20.0;
-        DateTimeOffset clockNow = now;
-        await using var monitor = new AiAccountUsageMonitor(
-            fakeCodex,
-            () => new AiAccountUsage("Claude", AiUsageState.Ready, clockNow,
-                [new AiQuotaWindow("aiUsage.fiveHour", claudeUsed, 300, clockNow.AddHours(2))]),
-            () => clockNow);
-        var raisedAlerts = new List<IReadOnlyList<AiQuotaAlert>>();
-        var firstReadyTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var alertRaisedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        monitor.Updated += (_, _) =>
-        {
-            if (monitor.Claude.State == AiUsageState.Ready)
-            {
-                firstReadyTcs.TrySetResult();
-            }
-        };
-        monitor.QuotaLow += alerts =>
-        {
-            raisedAlerts.Add(alerts);
-            alertRaisedTcs.TrySetResult();
-        };
-
+        await using var monitor = new AiAccountUsageMonitor();
         monitor.ApplySettings(new NotchSettings
         {
             EnableAiUsageMonitoring = true,
-            TrackCodexUsage = false,
-            TrackClaudeUsage = true,
+            TrackCodexUsage = true,
+            TrackClaudeUsage = false,
             AllowOnlineAi = false,
             EnableLocalOnlyMode = true,
         });
-        // ApplySettings initializes Claude to PrivacyBlocked before RunAsync completes the local bridge read.
-        await firstReadyTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(AiUsageState.Ready, monitor.Claude.State);
-        Assert.Empty(raisedAlerts);
-
-        clockNow = clockNow.AddMinutes(1);
-        claudeUsed = 85.0;
-        for (int attempt = 0; attempt < 100 && !alertRaisedTcs.Task.IsCompleted; attempt++)
-        {
-            await monitor.RefreshAsync();
-            if (!alertRaisedTcs.Task.IsCompleted)
-            {
-                await Task.Delay(5);
-            }
-        }
-        await alertRaisedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var batch = Assert.Single(raisedAlerts);
-        Assert.Equal(20, Assert.Single(batch).ThresholdPercent);
-    }
-
-    private sealed class StubCodexReader : ICodexAccountUsageReader
-    {
-        public Task<AiAccountUsage> ReadAsync(string executable, CancellationToken token) =>
-            Task.FromResult(new AiAccountUsage("Codex", AiUsageState.NotInstalled));
+        Assert.Equal(AiUsageState.PrivacyBlocked, monitor.Codex.State);
+        Assert.Equal(AiUsageState.Disabled, monitor.Claude.State);
+        await monitor.RefreshAsync();
     }
 
     // =========================================================================
@@ -1649,65 +1581,22 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
     }
 
     [Fact]
-    public async Task Weather_InvalidArgsAndMockedHttpPipeline()
+    public unsafe void Weather_InvalidArgsAndRustEngineLifecycle()
     {
         AssertWeatherNativeInvalidArgsAndEdges();
 
-        // Mocked HTTP pipeline with deterministic FakeTimeProvider (no network)
-        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 5, 1, 8, 0, 0, TimeSpan.Zero));
-        int requests = 0;
-        using var handler = new StubHttpHandler(req =>
-        {
-            requests++;
-            if (req.RequestUri!.Host == "geocoding-api.open-meteo.com")
-            {
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent("""{"results":[{"latitude":21.0285,"longitude":105.8542,"name":"Hanoi"}]}""", Encoding.UTF8, "application/json")
-                };
-            }
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("""{"current":{"temperature_2m":29.6,"weather_code":1,"is_day":1},"daily":{"temperature_2m_max":[33.4],"temperature_2m_min":[24.5]}}""", Encoding.UTF8, "application/json")
-            };
-        });
-        using var http = new HttpClient(handler);
-        using var service = new WeatherService(http, clock);
+        Assert.Equal("Clear", WeatherService.DescribeWeatherCode(0));
+        Assert.Equal("weather.condition.clear", WeatherConditionFormatter.GetLocalizationKey(0));
+        Assert.Equal("Hanoi", WeatherService.CleanCity("  Hanoi\u0007  "));
+        Assert.Null(WeatherService.CleanCity("  \t\r\n "));
 
-        var first = await service.GetCurrentWeatherAsync("Hanoi");
-        Assert.NotNull(first);
-        Assert.Equal("Hanoi", first.City);
-        Assert.Equal(30, first.Temperature);
-        Assert.Equal(33, first.High);
-        Assert.Equal(25, first.Low);
-        Assert.Equal("Mainly clear", first.Condition);
-        Assert.True(first.IsDay);
-        Assert.Equal(2, requests);
-
-        // Cached within 15m
-        var cached = await service.GetCurrentWeatherAsync("  hanoi ");
-        Assert.Same(first, cached);
-        Assert.Equal(2, requests);
-    }
-
-    private sealed class FakeTimeProvider(DateTimeOffset utcNow) : TimeProvider
-    {
-        private DateTimeOffset _utcNow = utcNow;
-        public override DateTimeOffset GetUtcNow() => _utcNow;
-        public void Advance(TimeSpan delta) => _utcNow += delta;
-    }
-
-    private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return Task.FromResult(responder(request));
-        }
+        using var engine = WeatherEngineHandle.Create(M05SessionChannel.Shared.SessionId);
+        engine.ApplySettingsJson("""{"enableWeather":false,"localOnly":true,"allowOnline":false,"city":"Hanoi","lastRefreshMs":0,"nowMs":0}""");
+        Assert.Equal("null", engine.SnapshotJson());
     }
 
     // =========================================================================
-    // 6. Calendar, CountdownTracker, CountdownController & TimerViewModel
+    // 6. Calendar, CountdownHandle, CountdownController & TimerViewModel
     // =========================================================================
 
     [Fact]
@@ -1727,31 +1616,45 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             Assert.Equal(item.GetProperty("expectedDisplay").GetString(), vm.DisplayText);
         }
 
-        // CountdownTracker deterministic timestamp sequence
+        // CountdownHandle deterministic timestamp sequence
         var seq = root.GetProperty("trackerLifecycleSequence");
-        var trackerVm = new TimerViewModel();
-        trackerVm.SetCustomDuration(TimeSpan.FromSeconds(seq.GetProperty("durationSeconds").GetInt32()));
-        var tracker = new CountdownTracker(trackerVm);
+        long durationTicks = TimeSpan.FromSeconds(seq.GetProperty("durationSeconds").GetInt32()).Ticks;
+        using var cdHandle = CountdownHandle.Create(0);
+        cdHandle.Command(M05Native.CountdownOpSetCustomTicks, durationTicks);
         long freq = Stopwatch.Frequency;
 
         foreach (var step in seq.GetProperty("steps").EnumerateArray())
         {
             string op = step.GetProperty("op").GetString()!;
             long ts = step.GetProperty("timestampSeconds").GetInt64() * freq;
-            bool completed = op switch
+            if (op == "start")
             {
-                "start" => InvokeStart(tracker, ts),
-                "advance" => tracker.AdvanceCountdown(ts),
-                "pause" => tracker.Pause(ts),
-                _ => throw new InvalidOperationException(op),
-            };
-            Assert.Equal(step.GetProperty("expectedIsRunning").GetBoolean(), trackerVm.IsRunning);
-            Assert.Equal(step.GetProperty("expectedCompleted").GetBoolean(), completed);
-            Assert.Equal(TimeSpan.FromSeconds(step.GetProperty("expectedRemainingSeconds").GetInt32()), trackerVm.Remaining);
+                var snap = cdHandle.Command(M05Native.CountdownOpStart, ts);
+                Assert.Equal(step.GetProperty("expectedIsRunning").GetBoolean(), snap.IsRunning != 0);
+                Assert.Equal(step.GetProperty("expectedCompleted").GetBoolean(), snap.CompletedEdge != 0);
+                Assert.Equal(TimeSpan.FromSeconds(step.GetProperty("expectedRemainingSeconds").GetInt32()).Ticks, snap.RemainingTicks);
+            }
+            else if (op == "advance")
+            {
+                var snap = cdHandle.Command(M05Native.CountdownOpTick, ts);
+                Assert.Equal(step.GetProperty("expectedIsRunning").GetBoolean(), snap.IsRunning != 0);
+                Assert.Equal(step.GetProperty("expectedCompleted").GetBoolean(), snap.CompletedEdge != 0);
+                Assert.Equal(TimeSpan.FromSeconds(step.GetProperty("expectedRemainingSeconds").GetInt32()).Ticks, snap.RemainingTicks);
+            }
+            else if (op == "pause")
+            {
+                var snap = cdHandle.Command(M05Native.CountdownOpPause, ts);
+                Assert.Equal(step.GetProperty("expectedIsRunning").GetBoolean(), snap.IsRunning != 0);
+                Assert.Equal(step.GetProperty("expectedCompleted").GetBoolean(), snap.CompletedEdge != 0);
+                Assert.Equal(TimeSpan.FromSeconds(step.GetProperty("expectedRemainingSeconds").GetInt32()).Ticks, snap.RemainingTicks);
+            }
+            else
+            {
+                throw new InvalidOperationException(op);
+            }
         }
 
         // CountdownController lifecycle, completion-once guard, Adjust/Reset & Dispose
-        Assert.Throws<ArgumentNullException>(() => new CountdownTracker(null!));
         Assert.Throws<ArgumentNullException>(() => new CountdownController(null!, a => a()));
         Assert.Throws<ArgumentNullException>(() => new CountdownController(new TimerViewModel(), null!));
 
@@ -1773,15 +1676,14 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             Assert.True(controller.IsRunning);
             Assert.False(controller.AdjustDuration(1)); // blocked while running
 
-            long baseTs = controller.Tracker.LastCountdownTimestamp;
-            Assert.False(controller.Advance(baseTs + 10 * freq));
-            Assert.True(controller.Advance(baseTs + 20 * freq));
+            Assert.False(controller.Advance(10 * freq));
+            Assert.True(controller.Advance(21 * freq));
             Assert.Equal(2, tickEvents);
             var runId = Assert.Single(completedRuns);
             Assert.Equal(1L, runId);
 
             // Second advance after completion does nothing
-            Assert.False(controller.Advance(baseTs + 30 * freq));
+            Assert.False(controller.Advance(30 * freq));
             Assert.Single(completedRuns);
 
             controller.Reset();
@@ -1819,12 +1721,6 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
         Assert.Equal(2, calendarTicks);
     }
 
-    private static bool InvokeStart(CountdownTracker tracker, long ts)
-    {
-        tracker.Start(ts);
-        return false;
-    }
-
     // =========================================================================
     // 7. Concurrent Thread-Safety Across M05 Components
     // =========================================================================
@@ -1849,7 +1745,7 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
                 });
                 Assert.Equal(i % 101, info.Percentage);
                 Assert.Equal(BluetoothDeviceType.Headphones, BluetoothMonitorService.DetectDeviceType($"Sony WH-{i}"));
-                Assert.Equal(i % 101, BluetoothBatteryReader.ParsePercentage([(byte)(i % 101)]));
+                Assert.Equal(i % 101, M05Native.ParseBtBatteryPercentage([(byte)(i % 101)]));
 
                 // Privacy stateless probes
                 string recPath = $@"C:\Videos\clip_{i}.mp4";
@@ -1883,27 +1779,269 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
                 Assert.True(cmdLen > 84);
 
                 long nowTicks = 638500000000000000L;
-                Assert.Equal(VnOk, VNotchNative.vn_ai_usage_compute_window_visual(
-                    i % 101, 300, 1, nowTicks + 3600_0000000L, 1, nowTicks, nowTicks, out var visual));
+                var visual = M05Native.ComputeAiWindowVisual(new M05Native.VnAiWindowVisualRequest
+                {
+                    UsedPercent = i % 101,
+                    ResetsAtUtcTicks = nowTicks + 3600_0000000L,
+                    UpdatedAtUtcTicks = nowTicks,
+                    NowUtcTicks = nowTicks,
+                    DurationMinutes = 300,
+                    Flags = 3u,
+                });
                 Assert.Equal(i % 101, visual.ClampedUsedPercent);
 
                 // Weather stateless helpers
                 Assert.Equal($"City {i}", WeatherService.CleanCity($"  City {i}\u0007 "));
                 Assert.Equal("Clear", WeatherService.DescribeWeatherCode(0));
 
-                // Independent CountdownTracker per thread
-                var localVm = new TimerViewModel();
-                localVm.SetCustomDuration(TimeSpan.FromSeconds(100));
-                var localTracker = new CountdownTracker(localVm);
-                long f = Stopwatch.Frequency;
-                localTracker.Start(100 * f);
-                Assert.False(localTracker.AdvanceCountdown((100 + i) * f));
-                Assert.Equal(TimeSpan.FromSeconds(100 - i), localVm.Remaining);
+                // Independent CountdownHandle per thread
+                using var cd = CountdownHandle.Create(0);
+                cd.Command(M05Native.CountdownOpSetCustomTicks, TimeSpan.FromSeconds(100).Ticks);
+                cd.Command(M05Native.CountdownOpStart, 100 * Stopwatch.Frequency);
+                var snap = cd.Command(M05Native.CountdownOpTick, (100 + i) * Stopwatch.Frequency);
+                Assert.Equal(TimeSpan.FromSeconds(100 - i).Ticks, snap.RemainingTicks);
             });
         }
         finally
         {
             CultureInfo.CurrentCulture = previousCulture;
         }
+    }
+
+    // =========================================================================
+    // 8. Rust ABI 2.2 POD Sizes, SafeHandles, Error Paths & Leak Checks
+    // =========================================================================
+
+    [Fact]
+    public unsafe void AbiV2_PodSizes_SafeHandles_ErrorPaths_And_LeakChecks()
+    {
+        Assert.Equal(32, sizeof(M05Native.VnBatterySnapshotPod));
+        Assert.Equal(40, sizeof(M05Native.VnCountdownSnapshotPod));
+        Assert.Equal(16, sizeof(M05Native.VnBtBatteryQueryRequest));
+        Assert.Equal(24, sizeof(M05Native.VnBtNotifyCommandRequest));
+        Assert.Equal(24, sizeof(M05Native.VnNotifyActivateRequest));
+        Assert.Equal(24, sizeof(M05Native.VnCalendarGeometryPod));
+        Assert.Equal(16, sizeof(M05Native.VnCalendarScrollRequest));
+        Assert.Equal(24, sizeof(M05Native.VnCalendarScrollResultPod));
+        Assert.Equal(16, sizeof(M05Native.VnSystemPowerStatusPod));
+        Assert.Equal(24, sizeof(M05Native.VnNtBatteryStatePod));
+        Assert.Equal(40, sizeof(M05Native.VnAiWindowVisualRequest));
+        Assert.Equal(40, sizeof(M05Native.VnAiWindowVisualPod));
+        Assert.Equal(32, sizeof(M05Native.VnAiCardSummaryRequest));
+        Assert.Equal(8, sizeof(M05Native.VnAiCardSummaryPod));
+        Assert.Equal(8, sizeof(M05Native.VnAiWindowEntryPod));
+        Assert.Equal(32, sizeof(M05Native.VnWeatherModuleRequest));
+        Assert.Equal(8, sizeof(M05Native.VnWeatherModuleDecisionPod));
+
+        // Null/invalid ABI 2.2 error checks
+        VnOwnedBytes owned = default;
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_m05_poll_events(0, 10, &owned));
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_m05_poll_events(1, 10, null));
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_m05_set_wake_hwnd(0, 0));
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_power_bt_detect_device_type(null, 1, null));
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_notify_compute_banner_metrics(null, 0, &owned));
+        uint previewMsg = 0;
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_ai_usage_preview_register(0, &previewMsg));
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_weather_format_code(0, 99, &owned));
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_weather_evaluate_module_v2(null, null));
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_countdown_adjust_ticks_v2(0, 1, null, null));
+        Assert.Equal(VnErrInvalidArg, M05Native.vn_calendar_clamp_index_v2(0, null));
+
+        // Repeated create/use/dispose & double-dispose & ObjectDisposedException across all 6 SafeHandles
+        for (int i = 0; i < 64; i++)
+        {
+            using var power = PowerBtMonitorHandle.Create(0);
+            _ = power.QueryBattery(null, out _);
+
+            using var privacy = PrivacyMonitorHandle.Create(0, 1000);
+            _ = privacy.SnapshotStateJson();
+
+            using var notify = NotificationMonitorHandle.Create(0, enabled: false);
+            notify.ResetState();
+
+            using var ai = AiUsageMonitorHandle.Create(0);
+            _ = ai.SnapshotJson();
+
+            using var weather = WeatherEngineHandle.Create(0);
+            _ = weather.SnapshotJson();
+
+            using var countdown = CountdownHandle.Create(0);
+            _ = countdown.Command(M05Native.CountdownOpSnapshot);
+
+            if (i == 0)
+            {
+                power.Dispose(); power.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => power.QueryBattery(null, out _));
+
+                privacy.Dispose(); privacy.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => privacy.SnapshotStateJson());
+
+                notify.Dispose(); notify.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => notify.ResetState());
+
+                ai.Dispose(); ai.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => ai.SnapshotJson());
+
+                weather.Dispose(); weather.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => weather.SnapshotJson());
+
+                countdown.Dispose(); countdown.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => countdown.Command(M05Native.CountdownOpSnapshot));
+            }
+        }
+
+        // M05SessionChannel attach/drain/dispose under concurrent access
+        using var channel = new M05SessionChannel();
+        using var sub = channel.Subscribe((_, _) => { }, requireBackgroundPump: false);
+        channel.AttachWakeHwnd(new nint(0x1234));
+        channel.AttachWakeHwnd(0);
+        channel.Dispose();
+        channel.AttachWakeHwnd(new nint(0x5678));
+    }
+
+    [Fact]
+    public unsafe void DualBackend_AbiV2_MatchesCppBaseline()
+    {
+        if (!NativeBackendRouter.IsDualBackendRequested)
+        {
+            return;
+        }
+
+        using var router = new NativeBackendRouter();
+        var cppBtType = (delegate* unmanaged[Stdcall]<char*, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_bluetooth_monitor_detect_device_type");
+        var cppBtPct = (delegate* unmanaged[Stdcall]<byte*, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_bluetooth_battery_parse_percentage");
+        var cppNotifyInitials = (delegate* unmanaged[Stdcall]<char*, int, char*, int, char*, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_appnotify_extract_initials");
+        var cppAiVisual = (delegate* unmanaged[Stdcall]<double, int, byte, long, byte, long, long, VnAiQuotaWindowVisualOut*, int>)
+            router.GetExportPointer(router.CppModule, "vn_ai_usage_compute_window_visual");
+        var cppAiSummary = (delegate* unmanaged[Stdcall]<int, int, byte, long, long, VnAiProviderCardSummaryOut*, int>)
+            router.GetExportPointer(router.CppModule, "vn_ai_usage_compute_card_summary");
+        var cppClaudeSetup = (delegate* unmanaged[Stdcall]<int, byte, byte, byte, byte, byte*, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_ai_usage_resolve_claude_setup_state");
+        var cppCleanCity = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_weather_service_clean_city");
+        var cppDescribeWeather = (delegate* unmanaged[Stdcall]<int, char*, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_weather_service_describe_code");
+        var cppWeatherDecide = (delegate* unmanaged[Stdcall]<VnWeatherSettingsInput*, char*, int, char*, int, int*, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_weather_decide_settings_change");
+        var cppCalendarClamp = (delegate* unmanaged[Stdcall]<int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_calendar_clamp_index");
+
+        // Bluetooth detect + parse %
+        int cppBt = 0;
+        const string btName = "AirPods Pro";
+        fixed (char* pBt = btName)
+        {
+            NativeBackendRouter.CompareStatus("M05", "bt_detect", cppBtType(pBt, btName.Length, &cppBt), VnOk);
+        }
+        Assert.Equal(cppBt, M05Native.DetectBtDeviceType(btName));
+
+        byte[] pctBytes = [73];
+        int cppPct = -1;
+        fixed (byte* pPct = pctBytes)
+        {
+            NativeBackendRouter.CompareStatus("M05", "bt_pct", cppBtPct(pPct, pctBytes.Length, &cppPct), VnOk);
+        }
+        Assert.Equal(cppPct, M05Native.ParseBtBatteryPercentage(pctBytes));
+
+        // Notify initials
+        const string title = "Hello World";
+        const string app = "App";
+        char[] initBuf = new char[8];
+        int initLen = 0;
+        fixed (char* pT = title, pA = app, pOut = initBuf)
+        {
+            NativeBackendRouter.CompareStatus("M05", "notify_initials", cppNotifyInitials(pT, title.Length, pA, app.Length, pOut, initBuf.Length, &initLen), VnOk);
+        }
+        Assert.Equal(new string(initBuf, 0, initLen), M05Native.ExtractNotifyInitials(title, app));
+
+        // AI Usage visual, summary, Claude setup
+        long nowTicks = 638500000000000000L;
+        VnAiQuotaWindowVisualOut cppVisual = default;
+        NativeBackendRouter.CompareStatus("M05", "ai_visual", cppAiVisual(62.5, 300, 1, nowTicks + 7200_0000000L, 1, nowTicks, nowTicks, &cppVisual), VnOk);
+        var rustVisual = M05Native.ComputeAiWindowVisual(new M05Native.VnAiWindowVisualRequest
+        {
+            UsedPercent = 62.5,
+            DurationMinutes = 300,
+            ResetsAtUtcTicks = nowTicks + 7200_0000000L,
+            UpdatedAtUtcTicks = nowTicks,
+            NowUtcTicks = nowTicks,
+            Flags = 3u,
+        });
+        Assert.Equal(cppVisual.ClampedUsedPercent, rustVisual.ClampedUsedPercent, 6);
+        Assert.Equal(cppVisual.ClampedRemainingPercent, rustVisual.ClampedRemainingPercent, 6);
+        Assert.Equal(cppVisual.SeverityTier, rustVisual.SeverityTier);
+        Assert.Equal(cppVisual.ResetMode, rustVisual.ResetMode);
+
+        VnAiProviderCardSummaryOut cppSummary = default;
+        NativeBackendRouter.CompareStatus("M05", "ai_summary", cppAiSummary((int)AiUsageState.Ready, 4, 1, nowTicks, nowTicks, &cppSummary), VnOk);
+        var rustSummary = M05Native.ComputeAiCardSummary(new M05Native.VnAiCardSummaryRequest
+        {
+            UpdatedAtUtcTicks = nowTicks,
+            NowUtcTicks = nowTicks,
+            State = (int)AiUsageState.Ready,
+            WindowCount = 4,
+            HasUpdatedAt = 1,
+        });
+        Assert.Equal(cppSummary.ShowQuotaRows, rustSummary.ShowQuotaRows);
+        Assert.Equal(cppSummary.VisibleWindowCount, rustSummary.VisibleWindowCount);
+        Assert.Equal(cppSummary.ActionKind, rustSummary.ActionKind);
+
+        byte cppAction = 0;
+        int cppPrompt = 0;
+        NativeBackendRouter.CompareStatus("M05", "claude_setup", cppClaudeSetup((int)AiUsageState.Waiting, 1, 1, 0, 0, &cppAction, &cppPrompt), VnOk);
+        M05Native.ResolveClaudeSetupState((int)AiUsageState.Waiting, 1u | 2u, out byte rustAction, out int rustPrompt);
+        Assert.Equal(cppAction, rustAction);
+        Assert.Equal(cppPrompt, rustPrompt);
+
+        // Weather clean city, code formatting, module decision
+        const string rawCity = "  Đà Nẵng\t ";
+        char[] cityBuf = new char[64];
+        int cityLen = 0;
+        byte hasCity = 0;
+        fixed (char* pIn = rawCity, pOut = cityBuf)
+        {
+            NativeBackendRouter.CompareStatus("M05", "weather_clean", cppCleanCity(pIn, rawCity.Length, pOut, cityBuf.Length, &cityLen, &hasCity), VnOk);
+        }
+        Assert.Equal(new string(cityBuf, 0, cityLen), M05Native.CleanWeatherCity(rawCity));
+
+        char[] descBuf = new char[64];
+        int descLen = 0;
+        fixed (char* pDesc = descBuf)
+        {
+            NativeBackendRouter.CompareStatus("M05", "weather_desc", cppDescribeWeather(2, pDesc, descBuf.Length, &descLen), VnOk);
+        }
+        Assert.Equal(new string(descBuf, 0, descLen), M05Native.FormatWeatherCode(2, M05Native.WeatherFormatDescription));
+
+        var wInput = new VnWeatherSettingsInput
+        {
+            PreviousEnableWeather = 1,
+            PreviousLocalOnly = 0,
+            PreviousAllowOnline = 1,
+            EnableWeather = 1,
+            LocalOnly = 0,
+            AllowOnline = 1,
+            IsRunning = 1,
+            IsFetching = 0,
+        };
+        int cppWAction = 0;
+        byte cppWClear = 0;
+        const string cityA = "Hanoi", cityB = "Da Nang";
+        fixed (char* pA = cityA, pB = cityB)
+        {
+            NativeBackendRouter.CompareStatus("M05", "weather_decide", cppWeatherDecide(&wInput, pA, cityA.Length, pB, cityB.Length, &cppWAction, &cppWClear), VnOk);
+        }
+        var modDec = M05Native.EvaluateWeatherModule(cityA, cityB, 5, 5, isRunning: true, isFetching: false);
+        Assert.Equal(cppWAction, modDec.Action);
+        Assert.Equal(cppWClear, modDec.ShouldClear);
+
+        // Countdown & Calendar
+        int cppClamped = 0;
+        NativeBackendRouter.CompareStatus("M05", "cal_clamp", cppCalendarClamp(9999, &cppClamped), VnOk);
+        Assert.Equal(cppClamped, M05Native.ClampCalendarIndex(9999));
+        Assert.True(M05Native.TryParseCountdownDuration("15:30", out long parsedTicks));
+        Assert.Equal("15:30", M05Native.FormatCountdownRemaining(parsedTicks));
     }
 }

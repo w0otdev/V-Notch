@@ -1,8 +1,5 @@
-using System;
 using System.IO;
-using System.Runtime.InteropServices;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using VNotch.Interop;
@@ -12,88 +9,18 @@ using Windows.UI.Notifications.Management;
 
 namespace VNotch.Services;
 
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
-internal struct VnAppNotificationBannerMetrics
-{
-    public double TargetWidth;
-    public double TargetHeight;
-    public double TargetCornerRadius;
-    public int MorphDurationMs;
-    public int ContentFadeMs;
-    public int DismissDurationMs;
-    public byte HasBody;
-    public byte IsMultilineBody;
-}
-
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
-internal struct VnAppNotificationFilterResult
-{
-    public byte Accepted;
-    public ulong ContentHash;
-    public int NormalizedAppLen;
-    public int NormalizedTitleLen;
-    public int NormalizedBodyLen;
-}
-
 public sealed partial class AppNotificationService : IDisposable
 {
-    private const string NativeDll = NativeAbi.LibraryName;
     private const string LogTag = "APP-NOTIFY";
 
-    [LibraryImport(NativeDll)]
-    private static partial int vn_appnotify_reset_state();
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        PropertyNameCaseInsensitive = true,
+    };
 
-    [LibraryImport(NativeDll)]
-    private static partial int vn_appnotify_seed_existing_id(uint notificationId, long creationUnixMs);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_appnotify_evaluate_and_format(
-        uint notificationId,
-        long creationUnixMs,
-        long nowUnixMs,
-        ReadOnlySpan<ushort> appIdPtr, int appIdLen,
-        ReadOnlySpan<ushort> appNamePtr, int appNameLen,
-        ReadOnlySpan<ushort> titlePtr, int titleLen,
-        ReadOnlySpan<ushort> bodyPtr, int bodyLen,
-        Span<ushort> outAppBuf, int appCap,
-        Span<ushort> outTitleBuf, int titleCap,
-        Span<ushort> outBodyBuf, int bodyCap,
-        out VnAppNotificationFilterResult outResult);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_appnotify_compute_banner_metrics(
-        double collapsedWidth,
-        double collapsedHeight,
-        double expandedWidth,
-        double cornerRadiusCollapsed,
-        double cornerRadiusExpanded,
-        byte isDynamicIsland,
-        byte reduceMotion,
-        int configuredDurationMs,
-        int titleLen,
-        int bodyLen,
-        byte hasNewlineInBody,
-        out VnAppNotificationBannerMetrics outMetrics);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_appnotify_try_activate_app(
-        ReadOnlySpan<ushort> appIdPtr, int appIdLen,
-        ReadOnlySpan<ushort> appNamePtr, int appNameLen,
-        out byte outActivated);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_appnotify_resolve_app_icon_source(
-        ReadOnlySpan<ushort> appIdPtr, int appIdLen,
-        ReadOnlySpan<ushort> appNamePtr, int appNameLen,
-        Span<ushort> outPathBuf, int pathCap,
-        out int outPathLen);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_appnotify_extract_initials(
-        ReadOnlySpan<ushort> titlePtr, int titleLen,
-        ReadOnlySpan<ushort> appNamePtr, int appNameLen,
-        Span<ushort> outBuf, int bufCap,
-        out int outLen);
+    private static readonly Lazy<NotificationMonitorHandle> _sharedHandle = new(
+        () => NotificationMonitorHandle.Create(session: 0, enabled: false),
+        LazyThreadSafetyMode.ExecutionAndPublication);
 
     private readonly Func<bool> _isEnabledCheck;
     private readonly object _listenerGate = new();
@@ -104,22 +31,17 @@ public sealed partial class AppNotificationService : IDisposable
     private int _pollGate;
     private volatile bool _disposed;
 
-    public event Action<AppNotificationInfo>? NotificationReceived;
-
     public AppNotificationService(Func<bool>? isEnabledCheck = null)
     {
         _isEnabledCheck = isEnabledCheck ?? (() => true);
     }
 
-    public static void ResetNativeState()
-    {
-        _ = vn_appnotify_reset_state();
-    }
+    public event Action<AppNotificationInfo>? NotificationReceived;
 
-    public static void SeedExistingId(uint notificationId, long creationUnixMs)
-    {
-        _ = vn_appnotify_seed_existing_id(notificationId, creationUnixMs);
-    }
+    public static void ResetNativeState() => _sharedHandle.Value.ResetState();
+
+    public static void SeedExistingId(uint notificationId, long creationUnixMs) =>
+        _sharedHandle.Value.SeedExistingId(notificationId, creationUnixMs);
 
     public static bool TryEvaluateAndFormat(
         uint notificationId,
@@ -137,41 +59,25 @@ public sealed partial class AppNotificationService : IDisposable
         normalizedTitle = string.Empty;
         normalizedBody = string.Empty;
 
-        Span<ushort> appBuf = stackalloc ushort[64];
-        Span<ushort> titleBuf = stackalloc ushort[128];
-        Span<ushort> bodyBuf = stackalloc ushort[256];
-
-        int rc = vn_appnotify_evaluate_and_format(
+        string reqJson = JsonSerializer.Serialize(new EvalRequestDto(
             notificationId,
             creationUnixMs,
             nowUnixMs,
-            MemoryMarshal.Cast<char, ushort>(appId), appId.Length,
-            MemoryMarshal.Cast<char, ushort>(appName), appName.Length,
-            MemoryMarshal.Cast<char, ushort>(title), title.Length,
-            MemoryMarshal.Cast<char, ushort>(body), body.Length,
-            appBuf, appBuf.Length,
-            titleBuf, titleBuf.Length,
-            bodyBuf, bodyBuf.Length,
-            out var result);
-
-        if (rc != 0 || result.Accepted == 0)
+            appId.ToString(),
+            appName.ToString(),
+            title.ToString(),
+            body.ToString()),
+            JsonOptions);
+        string resJson = _sharedHandle.Value.EvaluateAndFormatJson(reqJson);
+        EvalResultDto? dto = JsonSerializer.Deserialize<EvalResultDto>(resJson, JsonOptions);
+        if (dto is not { Accepted: true })
         {
             return false;
         }
 
-        if (result.NormalizedAppLen > 0)
-        {
-            normalizedAppName = new string(MemoryMarshal.Cast<ushort, char>(appBuf.Slice(0, result.NormalizedAppLen)));
-        }
-        if (result.NormalizedTitleLen > 0)
-        {
-            normalizedTitle = new string(MemoryMarshal.Cast<ushort, char>(titleBuf.Slice(0, result.NormalizedTitleLen)));
-        }
-        if (result.NormalizedBodyLen > 0)
-        {
-            normalizedBody = new string(MemoryMarshal.Cast<ushort, char>(bodyBuf.Slice(0, result.NormalizedBodyLen)));
-        }
-
+        normalizedAppName = dto.NormalizedApp ?? string.Empty;
+        normalizedTitle = dto.NormalizedTitle ?? string.Empty;
+        normalizedBody = dto.NormalizedBody ?? string.Empty;
         return true;
     }
 
@@ -189,104 +95,99 @@ public sealed partial class AppNotificationService : IDisposable
     {
         string safeTitle = title ?? string.Empty;
         string safeBody = body ?? string.Empty;
-        byte hasNewline = safeBody.IndexOf('\n') >= 0 ? (byte)1 : (byte)0;
+        bool hasNewline = safeBody.IndexOf('\n') >= 0;
 
-        if (vn_appnotify_compute_banner_metrics(
-                collapsedWidth,
-                collapsedHeight,
-                expandedWidth,
-                cornerRadiusCollapsed,
-                cornerRadiusExpanded,
-                isDynamicIsland ? (byte)1 : (byte)0,
-                reduceMotion ? (byte)1 : (byte)0,
-                configuredDurationMs,
-                safeTitle.Length,
-                safeBody.Length,
-                hasNewline,
-                out var metrics) == 0)
-        {
-            return metrics;
-        }
+        string reqJson = JsonSerializer.Serialize(new BannerMetricsRequestDto(
+            collapsedWidth,
+            collapsedHeight,
+            expandedWidth,
+            cornerRadiusCollapsed,
+            cornerRadiusExpanded,
+            isDynamicIsland,
+            reduceMotion,
+            configuredDurationMs,
+            safeTitle.Length,
+            safeBody.Length,
+            hasNewline),
+            JsonOptions);
 
+        string resJson = M05Native.ComputeBannerMetricsJson(reqJson);
+        BannerMetricsDto dto = JsonSerializer.Deserialize<BannerMetricsDto>(resJson, JsonOptions)
+            ?? throw new InvalidOperationException("Failed to deserialize banner metrics from native.");
         return new VnAppNotificationBannerMetrics
         {
-            TargetWidth = 384.0,
-            TargetHeight = safeBody.Length > 0 ? 92.0 : 76.0,
-            TargetCornerRadius = isDynamicIsland ? 22.0 : 18.0,
-            MorphDurationMs = reduceMotion ? 120 : 380,
-            ContentFadeMs = reduceMotion ? 90 : 240,
-            DismissDurationMs = Math.Clamp(configuredDurationMs > 0 ? configuredDurationMs : 5000, 2000, 15000),
-            HasBody = safeBody.Length > 0 ? (byte)1 : (byte)0,
-            IsMultilineBody = hasNewline
+            TargetWidth = dto.TargetWidth,
+            TargetHeight = dto.TargetHeight,
+            TargetCornerRadius = dto.TargetCornerRadius,
+            MorphDurationMs = dto.MorphDurationMs,
+            ContentFadeMs = dto.ContentFadeMs,
+            DismissDurationMs = dto.DismissDurationMs,
+            HasBody = dto.HasBody ? (byte)1 : (byte)0,
+            IsMultilineBody = dto.IsMultilineBody ? (byte)1 : (byte)0,
         };
     }
 
-    public static bool TryActivateApp(string? appId, string? appName)
-    {
-        ReadOnlySpan<char> idSpan = (appId ?? string.Empty).AsSpan();
-        ReadOnlySpan<char> nameSpan = (appName ?? string.Empty).AsSpan();
-        int rc = vn_appnotify_try_activate_app(
-            MemoryMarshal.Cast<char, ushort>(idSpan), idSpan.Length,
-            MemoryMarshal.Cast<char, ushort>(nameSpan), nameSpan.Length,
-            out byte activated);
-        return rc == 0 && activated != 0;
-    }
+    public static bool TryActivateApp(string? appId, string? appName) =>
+        _sharedHandle.Value.ActivateApp(appId, appName);
 
     public static string? TryResolveAppIconSourcePath(string? appId, string? appName)
     {
-        ReadOnlySpan<char> idSpan = (appId ?? string.Empty).AsSpan();
-        ReadOnlySpan<char> nameSpan = (appName ?? string.Empty).AsSpan();
-        Span<ushort> pathBuf = stackalloc ushort[260];
-
-        int rc = vn_appnotify_resolve_app_icon_source(
-            MemoryMarshal.Cast<char, ushort>(idSpan), idSpan.Length,
-            MemoryMarshal.Cast<char, ushort>(nameSpan), nameSpan.Length,
-            pathBuf, pathBuf.Length,
-            out int pathLen);
-
-        if (rc == -2 && pathLen is > 260 and < 32768)
-        {
-            pathBuf = new ushort[pathLen];
-            rc = vn_appnotify_resolve_app_icon_source(MemoryMarshal.Cast<char, ushort>(idSpan), idSpan.Length,
-                MemoryMarshal.Cast<char, ushort>(nameSpan), nameSpan.Length, pathBuf, pathBuf.Length, out pathLen);
-        }
-        if (rc != 0 || pathLen <= 0)
-        {
-            return null;
-        }
-
-        return new string(MemoryMarshal.Cast<ushort, char>(pathBuf.Slice(0, pathLen)));
+        string path = M05Native.ResolveAppIconSource(appId, appName);
+        return string.IsNullOrEmpty(path) ? null : path;
     }
 
     public static ImageSource? TryResolveAppIcon(string? appId, string? appName)
     {
         string? resolvedPath = TryResolveAppIconSourcePath(appId, appName);
-        if (string.IsNullOrEmpty(resolvedPath))
-        {
-            return null;
-        }
-
-        return TryLoadAppIconSource(resolvedPath);
+        return string.IsNullOrEmpty(resolvedPath) ? null : TryLoadAppIconSource(resolvedPath);
     }
 
     public static string ExtractInitials(string? title, string? appName)
     {
-        ReadOnlySpan<char> titleSpan = (title ?? string.Empty).AsSpan();
-        ReadOnlySpan<char> appSpan = (appName ?? string.Empty).AsSpan();
-        Span<ushort> buf = stackalloc ushort[8];
+        string initials = M05Native.ExtractNotifyInitials(title, appName);
+        return string.IsNullOrEmpty(initials) ? "VN" : initials;
+    }
 
-        int rc = vn_appnotify_extract_initials(
-            MemoryMarshal.Cast<char, ushort>(titleSpan), titleSpan.Length,
-            MemoryMarshal.Cast<char, ushort>(appSpan), appSpan.Length,
-            buf, buf.Length,
-            out int len);
+    private sealed record EvalRequestDto(
+        uint NotificationId,
+        long CreationUnixMs,
+        long NowUnixMs,
+        string AppId,
+        string AppName,
+        string Title,
+        string Body);
 
-        if (rc != 0 || len <= 0)
-        {
-            return "VN";
-        }
+    private sealed class EvalResultDto
+    {
+        public bool Accepted { get; set; }
+        public string? NormalizedApp { get; set; }
+        public string? NormalizedTitle { get; set; }
+        public string? NormalizedBody { get; set; }
+    }
 
-        return new string(MemoryMarshal.Cast<ushort, char>(buf.Slice(0, len)));
+    private sealed record BannerMetricsRequestDto(
+        double CollapsedWidth,
+        double CollapsedHeight,
+        double ExpandedWidth,
+        double CornerRadiusCollapsed,
+        double CornerRadiusExpanded,
+        bool IsDynamicIsland,
+        bool ReduceMotion,
+        int ConfiguredDurationMs,
+        int TitleLen,
+        int BodyLen,
+        bool HasNewlineInBody);
+
+    private sealed class BannerMetricsDto
+    {
+        public double TargetWidth { get; set; }
+        public double TargetHeight { get; set; }
+        public double TargetCornerRadius { get; set; }
+        public int MorphDurationMs { get; set; }
+        public int ContentFadeMs { get; set; }
+        public int DismissDurationMs { get; set; }
+        public bool HasBody { get; set; }
+        public bool IsMultilineBody { get; set; }
     }
 
     public void Start()

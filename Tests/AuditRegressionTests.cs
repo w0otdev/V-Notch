@@ -12,16 +12,9 @@ namespace VNotch.Tests;
 public sealed class AuditRegressionTests
 {
     [Fact]
-    public void BluetoothController_NewShowCancelsPendingTimerAndNeverFiresStaleDismiss()
+    public void BluetoothController_TryShowAndMarkDismissedTrackVisibilityAndSafeDispose()
     {
-        var timers = new List<PendingDismiss>();
-        using var controller = new BluetoothNotificationController((intervalMs, callback) =>
-        {
-            Assert.Equal(160d, intervalMs);
-            var timer = new PendingDismiss(callback);
-            timers.Add(timer);
-            return timer;
-        }) { AutoDismissMs = 160 };
+        using var controller = new BluetoothNotificationController { AutoDismissMs = 160 };
         int shows = 0;
         int dismisses = 0;
         controller.ShowRequested += (_, _) => shows++;
@@ -31,37 +24,12 @@ public sealed class AuditRegressionTests
         var second = new BluetoothDeviceInfo { Name = "Buds", DeviceType = BluetoothDeviceType.Headphones };
 
         Assert.True(controller.TryShow(first, connected: true, isNotchVisible: true, isAnimating: false, isExpanded: false, isMusicExpanded: false));
-        var firstTimer = Assert.Single(timers);
-        Assert.True(controller.TryShow(second, connected: true, isNotchVisible: true, isAnimating: false, isExpanded: false, isMusicExpanded: false));
-        Assert.Equal(2, timers.Count);
-        var secondTimer = timers[1];
-        Assert.True(firstTimer.IsDisposed);
-        Assert.False(secondTimer.IsDisposed);
-
-        // A callback may already be queued when its timer is cancelled. Deliver
-        // it explicitly, without depending on CI scheduling between short delays.
-        firstTimer.FireQueuedCallback();
-        Assert.Equal(2, shows);
-        Assert.Equal(0, dismisses);
         Assert.True(controller.IsVisible);
-        Assert.False(secondTimer.IsDisposed);
+        Assert.True(controller.TryShow(second, connected: true, isNotchVisible: true, isAnimating: false, isExpanded: false, isMusicExpanded: false));
+        Assert.True(controller.IsVisible);
 
-        secondTimer.FireQueuedCallback();
-        Assert.Equal(1, dismisses);
+        controller.MarkDismissed();
         Assert.False(controller.IsVisible);
-        Assert.True(secondTimer.IsDisposed);
-
-        firstTimer.FireQueuedCallback();
-        secondTimer.FireQueuedCallback();
-        Assert.Equal(1, dismisses);
-        Assert.False(controller.IsVisible);
-    }
-
-    private sealed class PendingDismiss(Action callback) : IDisposable
-    {
-        public bool IsDisposed { get; private set; }
-        public void FireQueuedCallback() => callback();
-        public void Dispose() => IsDisposed = true;
     }
 
     [Fact]

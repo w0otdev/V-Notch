@@ -2,6 +2,7 @@ using System;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 
@@ -123,10 +124,10 @@ public sealed class CoreSafeConversionsTests
         Assert.False(SpotifyCanvasProtocol.TryCreateCanvasUri("https://evil-scdn.co/upload/artist/video.mp4", out _));
         Assert.False(SpotifyCanvasProtocol.TryCreateCanvasUri("https://canvaz.scdn.co/upload/artist/image.jpg?ext=.mp4", out _));
 
-        Assert.Equal(-1, BluetoothBatteryReader.ParsePercentage(ReadOnlySpan<byte>.Empty));
-        Assert.Equal(0, BluetoothBatteryReader.ParsePercentage([0]));
-        Assert.Equal(100, BluetoothBatteryReader.ParsePercentage([100]));
-        Assert.Equal(-1, BluetoothBatteryReader.ParsePercentage([101]));
-        Assert.Equal(-1, BluetoothBatteryReader.ParsePercentage([50, 0]));
+        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage(ReadOnlySpan<byte>.Empty));
+        Assert.Equal(0, M05Native.ParseBtBatteryPercentage([0]));
+        Assert.Equal(100, M05Native.ParseBtBatteryPercentage([100]));
+        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage([101]));
+        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage([50, 0]));
     }
 }

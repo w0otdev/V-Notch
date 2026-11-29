@@ -1,219 +1,229 @@
-using System;
-using System.Diagnostics;
+using System.Text.Json;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.ViewModels;
 
 namespace VNotch.Controllers;
 
-public sealed class CountdownCompletedEventArgs : EventArgs
+public sealed class CountdownCompletedEventArgs(long runId) : EventArgs
 {
-    public long RunId { get; }
-
-    public CountdownCompletedEventArgs(long runId)
-    {
-        RunId = runId;
-    }
+    public long RunId { get; } = runId;
 }
 
-/// <summary>
-/// Quản lý vòng đời chạy, tạm dừng, đo thời gian thực tế và thông báo hoàn tất của countdown.
-/// Độc lập hoàn toàn với trạng thái hiển thị của WPF view (Workstream C - implement.md).
-/// Commands and Advance run on the UI thread; only the ticker dispatches to it.
-/// </summary>
 public sealed class CountdownController : IDisposable
 {
     private const string LogTag = "COUNTDOWN-CONTROLLER";
-    private static readonly TimeSpan TickInterval = TimeSpan.FromMilliseconds(100);
 
     private readonly TimerViewModel _viewModel;
-    private readonly CountdownTracker _tracker;
     private readonly Action<Action> _runOnUi;
-    private CancellationTokenSource? _tickerCancellation;
+    private readonly M05SessionChannel _channel;
+    private readonly CountdownHandle _handle;
+    private readonly IDisposable _subscription;
 
-    private long _activeRunId;
+    private long _runSeq;
+    private int _tickPending;
     private bool _hasFiredCompletedForRun;
     private bool _disposed;
 
+    public CountdownController(TimerViewModel viewModel, Action<Action> runOnUi)
+    {
+        ArgumentNullException.ThrowIfNull(viewModel);
+        ArgumentNullException.ThrowIfNull(runOnUi);
+        _viewModel = viewModel;
+        _runOnUi = runOnUi;
+        _channel = new M05SessionChannel();
+        _handle = CountdownHandle.Create(_channel.SessionId);
+        if (_viewModel.Duration != TimeSpan.FromMinutes(25))
+        {
+            M05Native.VnCountdownSnapshotPod snap = _handle.Command(
+                M05Native.CountdownOpSetCustomTicks,
+                _viewModel.Duration.Ticks);
+            SyncSnapshot(snap);
+        }
+
+        _subscription = _channel.Subscribe(OnSessionEvent);
+    }
+
     public event EventHandler<CountdownCompletedEventArgs>? Completed;
+
     public event EventHandler? Tick;
 
     public bool IsRunning => _viewModel.IsRunning;
+
     public TimeSpan Duration => _viewModel.Duration;
+
     public TimeSpan Remaining => _viewModel.Remaining;
+
     public TimerViewModel ViewModel => _viewModel;
-    public CountdownTracker Tracker => _tracker;
-
-    public CountdownController(TimerViewModel viewModel, Action<Action> runOnUi)
-    {
-        _viewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
-        _tracker = new CountdownTracker(_viewModel);
-        _runOnUi = runOnUi ?? throw new ArgumentNullException(nameof(runOnUi));
-
-    }
 
     public void Start()
     {
-        if (_disposed) return;
+        if (_disposed)
+        {
+            return;
+        }
 
-        long runId = ++_activeRunId;
+        Interlocked.Increment(ref _runSeq);
+        Volatile.Write(ref _tickPending, 0);
         _hasFiredCompletedForRun = false;
-        _tracker.Start();
-        StartTicker();
-
-        RuntimeLog.Log(LogTag, $"Countdown run #{runId} started ({_viewModel.Duration})");
+        M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpStart);
+        SyncSnapshot(snap);
+        RuntimeLog.Log(LogTag, $"Countdown run #{snap.ActiveRunId} started ({_viewModel.Duration})");
     }
 
     public void Pause()
     {
-        if (_disposed) return;
-        if (!_viewModel.IsRunning) return;
+        if (_disposed || !_viewModel.IsRunning)
+        {
+            return;
+        }
 
-        StopTicker();
-        bool completed = _tracker.Pause();
-
-        long runId = _activeRunId;
-        RuntimeLog.Log(LogTag, $"Countdown run #{runId} paused (Remaining: {_viewModel.Remaining})");
-
-        if (completed && !_hasFiredCompletedForRun)
+        Interlocked.Increment(ref _runSeq);
+        M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpPause);
+        SyncSnapshot(snap);
+        RuntimeLog.Log(LogTag, $"Countdown run #{snap.ActiveRunId} paused (Remaining: {_viewModel.Remaining})");
+        if (snap.CompletedEdge != 0 && !_hasFiredCompletedForRun)
         {
             _hasFiredCompletedForRun = true;
-            TriggerCompleted(runId);
+            TriggerCompleted(snap.ActiveRunId);
         }
     }
 
     public void Resume()
     {
-        if (_disposed) return;
-        if (_viewModel.IsRunning || _viewModel.Remaining <= TimeSpan.Zero) return;
+        if (_disposed || _viewModel.IsRunning || _viewModel.Remaining <= TimeSpan.Zero)
+        {
+            return;
+        }
 
-        _tracker.Start();
-        StartTicker();
-
-        RuntimeLog.Log(LogTag, $"Countdown run #{_activeRunId} resumed");
+        Interlocked.Increment(ref _runSeq);
+        Volatile.Write(ref _tickPending, 0);
+        M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpResume);
+        SyncSnapshot(snap);
+        RuntimeLog.Log(LogTag, $"Countdown run #{snap.ActiveRunId} resumed");
     }
 
     public void Reset()
     {
-        if (_disposed) return;
+        if (_disposed)
+        {
+            return;
+        }
 
-        StopTicker();
-        ++_activeRunId;
+        Interlocked.Increment(ref _runSeq);
+        Volatile.Write(ref _tickPending, 0);
         _hasFiredCompletedForRun = false;
-        _viewModel.Reset();
-        _tracker.ResetCountdownTimestamp();
-
+        M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpReset);
+        SyncSnapshot(snap);
         RuntimeLog.Log(LogTag, $"Countdown reset (Duration: {_viewModel.Duration})");
     }
 
     public bool AdjustDuration(int direction)
     {
-        if (_disposed || _viewModel.IsRunning) return false;
-
-        bool adjusted = _viewModel.Adjust(direction);
-        if (adjusted)
+        if (_disposed || _viewModel.IsRunning)
         {
-            _tracker.ResetCountdownTimestamp();
+            return false;
         }
-        return adjusted;
+
+        long previousTicks = _viewModel.Duration.Ticks;
+        M05Native.VnCountdownSnapshotPod snap = _handle.Command(
+            M05Native.CountdownOpAdjustDuration,
+            direction);
+        SyncSnapshot(snap);
+        return snap.DurationTicks != previousTicks;
     }
 
     public bool SetCustomDuration(TimeSpan duration)
     {
-        if (_disposed) return false;
-
-        if (_viewModel.IsRunning)
+        if (_disposed)
         {
-            StopTicker();
+            return false;
         }
 
-        bool result = _viewModel.SetCustomDuration(duration);
-        _tracker.ResetCountdownTimestamp();
-        return result;
+        Interlocked.Increment(ref _runSeq);
+        Volatile.Write(ref _tickPending, 0);
+        _hasFiredCompletedForRun = false;
+        M05Native.VnCountdownSnapshotPod snap = _handle.Command(
+            M05Native.CountdownOpSetCustomTicks,
+            duration.Ticks);
+        SyncSnapshot(snap);
+        return true;
     }
 
-    public bool Advance(long? nowTimestamp = null)
+    public bool Advance(long? nowTicks = null)
     {
-        if (_disposed || !_viewModel.IsRunning) return false;
+        if (_disposed || !_viewModel.IsRunning)
+        {
+            return false;
+        }
 
-        bool completed = nowTimestamp.HasValue
-            ? _tracker.AdvanceCountdown(nowTimestamp.Value)
-            : _tracker.AdvanceCountdown();
-
+        M05Native.VnCountdownSnapshotPod snap = _handle.Command(
+            M05Native.CountdownOpTick,
+            nowTicks ?? 0);
+        SyncSnapshot(snap);
         Tick?.Invoke(this, EventArgs.Empty);
-
-        if (completed)
+        if (snap.CompletedEdge != 0 && !_hasFiredCompletedForRun)
         {
-            StopTicker();
-            long runId = _activeRunId;
-
-            if (!_hasFiredCompletedForRun)
-            {
-                _hasFiredCompletedForRun = true;
-                TriggerCompleted(runId);
-            }
+            _hasFiredCompletedForRun = true;
+            TriggerCompleted(snap.ActiveRunId);
+            return true;
         }
 
-        return completed;
+        return false;
     }
 
-    private void StartTicker()
+    public void Dispose()
     {
-        StopTicker();
-        var cancellation = new CancellationTokenSource();
-        _tickerCancellation = cancellation;
-        RunTickerAsync(cancellation.Token).SafeFireAndForget("COUNTDOWN-TICKER");
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        Interlocked.Increment(ref _runSeq);
+        _subscription.Dispose();
+        _channel.Dispose();
+        _handle.Dispose();
     }
 
-    private void StopTicker()
+    private void OnSessionEvent(string kind, JsonElement _)
     {
-        var cancellation = Interlocked.Exchange(ref _tickerCancellation, null);
-        cancellation?.Cancel();
-        cancellation?.Dispose();
-    }
+        if (kind != "countdownTick" || _disposed || !_viewModel.IsRunning)
+        {
+            return;
+        }
 
-    private async Task RunTickerAsync(CancellationToken cancellationToken)
-    {
-        // Reuse one callback for this run, and coalesce ticks while the UI is busy.
-        // The token belongs to this run so queued work cannot advance a restarted countdown.
-        int tickPending = 0;
-        Action advance = () =>
+        long scheduledSeq = Volatile.Read(ref _runSeq);
+        if (Interlocked.CompareExchange(ref _tickPending, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _runOnUi(() =>
         {
             try
             {
-                if (!cancellationToken.IsCancellationRequested) Advance();
+                if (!_disposed && Volatile.Read(ref _runSeq) == scheduledSeq)
+                {
+                    Advance();
+                }
             }
             finally
             {
-                Volatile.Write(ref tickPending, 0);
+                Volatile.Write(ref _tickPending, 0);
             }
-        };
-
-        try
-        {
-            using var timer = new PeriodicTimer(TickInterval);
-            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
-            {
-                if (Interlocked.CompareExchange(ref tickPending, 1, 0) == 0)
-                    _runOnUi(advance);
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // Expected when countdown ticker stops.
-        }
+        });
     }
+
+    private void SyncSnapshot(in M05Native.VnCountdownSnapshotPod snap) =>
+        _viewModel.ApplySnapshot(
+            TimeSpan.FromTicks(snap.DurationTicks),
+            TimeSpan.FromTicks(snap.RemainingTicks),
+            snap.IsRunning != 0);
 
     private void TriggerCompleted(long runId)
     {
         RuntimeLog.Log(LogTag, $"Countdown run #{runId} completed!");
         Completed?.Invoke(this, new CountdownCompletedEventArgs(runId));
-    }
-
-    public void Dispose()
-    {
-        if (_disposed) return;
-        _disposed = true;
-
-        StopTicker();
     }
 }

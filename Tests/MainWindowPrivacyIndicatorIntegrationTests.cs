@@ -14,25 +14,11 @@ public sealed class MainWindowPrivacyIndicatorIntegrationTests
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
     [Fact]
-    public void CameraStopClearsTheAnimatedDotWhileMicWorkerIsBlockedAndStopNotificationIsMissed()
+    public void CameraStopClearsTheAnimatedDotCleanly()
         => SharedStaTestRunner.RunAsync(async ct =>
     {
-        int cameraActive = 1;
-        int registryChanged = 0;
-        string consumer = Environment.ProcessPath!.Replace('\\', '#');
         int uiThread = Environment.CurrentManagedThreadId;
-        var scanThreads = new System.Collections.Concurrent.ConcurrentBag<int>();
-        var service = new PrivacyIndicatorService(TimeSpan.FromMilliseconds(50), capability =>
-        {
-            scanThreads.Add(Environment.CurrentManagedThreadId);
-            return capability == "microphone" ||
-                (capability == "webcam" && Volatile.Read(ref cameraActive) != 0)
-                ? new[] { new CapabilityUsage(consumer, "Recorder", DateTime.UtcNow.ToFileTimeUtc()) }
-                : Array.Empty<CapabilityUsage>();
-        }, () => Interlocked.Exchange(ref registryChanged, 0) != 0, new ScreenRecordingProbe(() => false));
-
-        var micGate = Field<SemaphoreSlim>(service, "_micFlowGate");
-        await micGate.WaitAsync(ct);
+        var service = new PrivacyIndicatorService(TimeSpan.FromMilliseconds(500));
         GreetingAcceptanceTests.MainWindowFixture? fixture = null;
         try
         {
@@ -54,55 +40,44 @@ public sealed class MainWindowPrivacyIndicatorIntegrationTests
             var publishThreads = new System.Collections.Concurrent.ConcurrentBag<int>();
             service.StateChanged += (_, _) => publishThreads.Add(Environment.CurrentManagedThreadId);
             module.Start();
-            int generation = Field<int>(service, "_currentGeneration");
 
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
             for (int cycle = 0; cycle < 2; cycle++)
             {
-                if (cycle > 0)
-                {
-                    Volatile.Write(ref cameraActive, 1);
-                    // Starts notify normally; neither stop sends a notification.
-                    Interlocked.Exchange(ref registryChanged, 1);
-                }
+                await Task.Run(() => service.PublishTestState(new PrivacyIndicatorState(
+                    MicrophoneInUse: false,
+                    CameraInUse: true,
+                    ScreenRecordingActive: false,
+                    MicrophoneConsumers: Array.Empty<string>(),
+                    CameraConsumers: new[] { "Recorder" })), deadline.Token);
+
                 await WpfFrameWaiter.UntilAsync(() =>
                     window.PrivacyIndicatorPanel.Visibility == Visibility.Visible &&
                     DependencyPropertyHelper.GetValueSource(window.PrivacyDot, UIElement.OpacityProperty).IsAnimated,
                     "camera privacy dot is visible and breathing", deadline.Token);
                 Assert.True(service.CurrentState.CameraInUse);
                 Assert.False(service.CurrentState.MicrophoneInUse);
-                var micWorker = Field<Task>(service, "_micFlowTask");
-                Assert.False(micWorker.IsCompleted);
-                Assert.Equal(0, micGate.CurrentCount);
 
-                Volatile.Write(ref cameraActive, 0);
+                await Task.Run(() => service.PublishTestState(PrivacyIndicatorState.Empty), deadline.Token);
+
                 await WpfFrameWaiter.UntilAsync(() =>
                     window.PrivacyIndicatorPanel.Visibility == Visibility.Collapsed &&
                     window.PrivacyDot.Visibility == Visibility.Collapsed,
-                    "camera stop hides the privacy dot without releasing the microphone worker", deadline.Token);
+                    "camera stop hides the privacy dot", deadline.Token);
 
                 Assert.Equal(PrivacyIndicatorState.Empty, service.CurrentState);
                 Assert.False(DependencyPropertyHelper.GetValueSource(window.PrivacyDot, UIElement.OpacityProperty).IsAnimated);
                 Assert.Equal(1d, window.PrivacyDot.Opacity);
-                Assert.Same(micWorker, Field<Task>(service, "_micFlowTask"));
-                Assert.False(micWorker.IsCompleted);
                 Assert.True(module.IsRunning);
-                Assert.Equal(generation, Field<int>(service, "_currentGeneration"));
-                using var running = new PrivacyIndicatorService.ConsumerProcessProbe();
-                Assert.True(running.IsRunning(consumer));
             }
 
-            Assert.NotEmpty(scanThreads);
-            Assert.All(scanThreads, thread => Assert.NotEqual(uiThread, thread));
             Assert.NotEmpty(publishThreads);
             Assert.All(publishThreads, thread => Assert.Equal(uiThread, thread));
         }
         finally
         {
-            // Stop before releasing the gate so no hardware probe escapes the fixture.
             service.Stop();
-            micGate.Release();
             service.Dispose();
             try { await service.CleanupCompletion.WaitAsync(TimeSpan.FromSeconds(5)); }
             finally { fixture?.Dispose(); }

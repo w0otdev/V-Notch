@@ -1,9 +1,10 @@
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services;
 
-public partial class BatteryServiceImpl : IBatteryService
+public sealed partial class BatteryServiceImpl : IBatteryService, IDisposable
 {
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     internal struct SystemPowerStatus
@@ -39,135 +40,108 @@ public partial class BatteryServiceImpl : IBatteryService
         public uint DefaultAlert2;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSystemPowerStatus
-    {
-        public byte ACLineStatus;
-        public byte BatteryFlag;
-        public byte BatteryLifePercent;
-        public byte SystemStatusFlag;
-        public int BatteryLifeTime;
-        public int BatteryFullLifeTime;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSystemBatteryState
-    {
-        public byte AcOnLine;
-        public byte BatteryPresent;
-        public byte Charging;
-        public byte Discharging;
-        public byte Spare1_0;
-        public byte Spare1_1;
-        public byte Spare1_2;
-        public byte Spare1_3;
-        public uint MaxCapacity;
-        public uint RemainingCapacity;
-        public int Rate;
-        public uint EstimatedTime;
-        public uint DefaultAlert1;
-        public uint DefaultAlert2;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnBatteryStateOut
-    {
-        public int Percentage;
-        public byte IsCharging;
-        public byte IsPluggedIn;
-        public byte IsBatterySaver;
-        public byte HasBattery;
-        public int RemainingMinutes;
-        public double PowerWatts;
-        public byte HasPowerRate;
-    }
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_battery_query_all(out VnBatteryStateOut outState);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_battery_apply_system_power_status(in VnSystemPowerStatus status, ref VnBatteryStateOut ioState);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_battery_apply_nt_battery_state(in VnSystemBatteryState state, ref VnBatteryStateOut ioState);
+    private readonly PowerBtMonitorHandle _handle = PowerBtMonitorHandle.Create();
 
     public BatteryInfo GetBatteryInfo()
     {
-        var info = new BatteryInfo { Percentage = -1, HasBattery = false };
-        _ = vn_battery_query_all(out VnBatteryStateOut state);
-        CopyToBatteryInfo(in state, info);
+        M05Native.VnBatterySnapshotPod pod = _handle.QueryBattery(string.Empty, out _);
+        var info = new BatteryInfo { DeviceId = NotchSettings.SystemBatteryDeviceId };
+        CopyToBatteryInfo(in pod, info);
         return info;
     }
 
     public async Task<BatteryInfo> GetBatteryInfoAsync(string deviceId)
     {
-        var system = GetBatteryInfo();
-        if (string.IsNullOrEmpty(deviceId)) return system;
-        var devices = await BluetoothBatteryService.Instance.GetDevicesAsync();
-        return SelectSource(system, deviceId, devices);
+        if (string.IsNullOrEmpty(deviceId))
+        {
+            return GetBatteryInfo();
+        }
+
+        if (deviceId == NotchSettings.AutoBluetoothBatteryDeviceId)
+        {
+            IReadOnlyList<BatteryDevice> devices = await BluetoothBatteryService.Instance.GetDevicesAsync().ConfigureAwait(false);
+            return SelectSource(GetBatteryInfo(), deviceId, devices);
+        }
+
+        return await Task.Run(() =>
+        {
+            _ = _handle.TryRefreshDevices(forceRefresh: false, out _);
+            M05Native.VnBatterySnapshotPod pod = _handle.QueryBattery(deviceId, out string deviceName);
+            var info = new BatteryInfo
+            {
+                DeviceId = deviceId,
+                DeviceName = deviceName,
+            };
+            CopyToBatteryInfo(in pod, info);
+            return info;
+        }).ConfigureAwait(false);
     }
 
-    internal static BatteryInfo SelectSource(BatteryInfo system, string deviceId, IReadOnlyList<BatteryDevice> devices)
+    internal static BatteryInfo SelectSource(
+        BatteryInfo system,
+        string deviceId,
+        IReadOnlyList<BatteryDevice> devices)
     {
-        if (string.IsNullOrEmpty(deviceId)) return system;
+        if (string.IsNullOrEmpty(deviceId))
+        {
+            return system;
+        }
+
         bool automatic = deviceId == NotchSettings.AutoBluetoothBatteryDeviceId;
-        var device = automatic
+        BatteryDevice? device = automatic
             ? devices.FirstOrDefault(candidate => candidate.HasReading)
             : devices.FirstOrDefault(candidate => string.Equals(candidate.Id, deviceId, StringComparison.OrdinalIgnoreCase));
-        if (automatic && device == null) return system;
+        if (automatic && device == null)
+        {
+            return system;
+        }
+
         return new BatteryInfo
         {
             DeviceId = device?.Id ?? deviceId,
             DeviceName = device?.Name ?? deviceId,
             Percentage = device?.HasReading == true ? device.Percentage : -1,
             HasBattery = device?.HasReading == true,
-            // Power saver belongs to the computer, regardless of the displayed battery.
-            IsBatterySaver = system.IsBatterySaver
+            IsBatterySaver = system.IsBatterySaver,
         };
     }
 
     internal static void ApplySystemPowerStatus(BatteryInfo info, SystemPowerStatus status)
     {
-        var nativeStatus = new VnSystemPowerStatus
+        var podIn = new M05Native.VnSystemPowerStatusPod
         {
-            ACLineStatus = status.ACLineStatus,
+            AcLineStatus = status.ACLineStatus,
             BatteryFlag = status.BatteryFlag,
             BatteryLifePercent = status.BatteryLifePercent,
             SystemStatusFlag = status.SystemStatusFlag,
             BatteryLifeTime = status.BatteryLifeTime,
             BatteryFullLifeTime = status.BatteryFullLifeTime,
         };
-        var state = CopyFromBatteryInfo(info);
-        _ = vn_battery_apply_system_power_status(in nativeStatus, ref state);
-        CopyToBatteryInfo(in state, info);
+        M05Native.VnBatterySnapshotPod snap = CopyFromBatteryInfo(info);
+        M05Native.ApplySystemPowerStatus(in podIn, ref snap);
+        CopyToBatteryInfo(in snap, info);
     }
 
     internal static void ApplyNtBatteryState(BatteryInfo info, SystemBatteryState state)
     {
-        // NT power information can recover a battery whose Win32 status was unknown.
-        var nativeState = new VnSystemBatteryState
+        var podIn = new M05Native.VnNtBatteryStatePod
         {
             AcOnLine = state.AcOnLine ? (byte)1 : (byte)0,
             BatteryPresent = state.BatteryPresent ? (byte)1 : (byte)0,
             Charging = state.Charging ? (byte)1 : (byte)0,
-            Discharging = state.Discharging ? (byte)1 : (byte)0,
-            Spare1_0 = state.Spare1_0,
-            Spare1_1 = state.Spare1_1,
-            Spare1_2 = state.Spare1_2,
-            Spare1_3 = state.Spare1_3,
             MaxCapacity = state.MaxCapacity,
             RemainingCapacity = state.RemainingCapacity,
             Rate = state.Rate,
             EstimatedTime = state.EstimatedTime,
-            DefaultAlert1 = state.DefaultAlert1,
-            DefaultAlert2 = state.DefaultAlert2,
         };
-        var ioState = CopyFromBatteryInfo(info);
-        _ = vn_battery_apply_nt_battery_state(in nativeState, ref ioState);
-        CopyToBatteryInfo(in ioState, info);
+        M05Native.VnBatterySnapshotPod snap = CopyFromBatteryInfo(info);
+        M05Native.ApplyNtBatteryState(in podIn, ref snap);
+        CopyToBatteryInfo(in snap, info);
     }
 
-    private static VnBatteryStateOut CopyFromBatteryInfo(BatteryInfo info) =>
+    public void Dispose() => _handle.Dispose();
+
+    private static M05Native.VnBatterySnapshotPod CopyFromBatteryInfo(BatteryInfo info) =>
         new()
         {
             Percentage = info.Percentage,
@@ -180,7 +154,7 @@ public partial class BatteryServiceImpl : IBatteryService
             HasPowerRate = info.HasPowerRate ? (byte)1 : (byte)0,
         };
 
-    private static void CopyToBatteryInfo(in VnBatteryStateOut state, BatteryInfo info)
+    private static void CopyToBatteryInfo(in M05Native.VnBatterySnapshotPod state, BatteryInfo info)
     {
         info.Percentage = state.Percentage;
         info.IsCharging = state.IsCharging != 0;

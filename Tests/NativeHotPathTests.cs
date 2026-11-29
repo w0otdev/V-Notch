@@ -1,4 +1,3 @@
-using VNotch.Models;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -6,6 +5,7 @@ using System.Security;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
 using Xunit;
@@ -100,19 +100,6 @@ public sealed class NativeHotPathTests(ITestOutputHelper output)
         Assert.Equal("Tiếng Việt 😺", Assert.Single(YouTubeMetadataParsing.ParseUtf8(body.Span, 3, "video").Items).Second);
         using var oversized = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new ShortReads(bytes)) };
         await Assert.ThrowsAsync<InvalidDataException>(() => PooledUtf8Response.ReadAsync(oversized, bytes.Length - 1, default));
-    }
-
-    [Fact]
-    public void NativeConsumerProbeMatchesFullPathsAndSpecificProcesses()
-    {
-        using var probe = new PrivacyIndicatorService.ConsumerProcessProbe();
-        string raw = Environment.ProcessPath!.Replace('\\', '#');
-        Assert.True(probe.IsRunning(raw));
-        Assert.True(probe.MatchesProcess(raw.ToUpperInvariant(), (uint)Environment.ProcessId));
-        Assert.False(probe.MatchesProcess(raw, uint.MaxValue));
-        string wrong = Path.Combine(Path.GetTempPath(), "different-location", Path.GetFileName(Environment.ProcessPath!)).Replace('\\', '#');
-        Assert.False(probe.IsRunning(wrong));
-        Assert.False(probe.IsRunning(raw + "\0ignored"));
     }
 
     [Theory]

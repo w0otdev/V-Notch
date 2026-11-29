@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Threading;
@@ -10,22 +9,8 @@ using Windows.Devices.Enumeration;
 
 namespace VNotch.Services;
 
-public sealed partial class BluetoothMonitorService : IDisposable
+public sealed class BluetoothMonitorService : IDisposable
 {
-    private const string NativeDll = NativeAbi.LibraryName;
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_bluetooth_monitor_detect_device_type(
-        ReadOnlySpan<char> namePtr,
-        int nameLen,
-        out int outType);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_bluetooth_monitor_extract_name_start(
-        ReadOnlySpan<char> idPtr,
-        int idLen,
-        out int outStart);
-
     private const string LogTag = "BLUETOOTH";
     internal const int MaxConsecutiveRestarts = 5;
     private const int BaseRestartDelayMs = 500;
@@ -381,19 +366,16 @@ public sealed partial class BluetoothMonitorService : IDisposable
 
     public static BluetoothDeviceType DetectDeviceType(string name)
     {
-        if (string.IsNullOrEmpty(name)) return BluetoothDeviceType.Unknown;
-        ReadOnlySpan<char> span = name.AsSpan();
-        vn_bluetooth_monitor_detect_device_type(span, span.Length, out int type);
-        return (BluetoothDeviceType)type;
+        if (string.IsNullOrEmpty(name))
+        {
+            return BluetoothDeviceType.Unknown;
+        }
+
+        return (BluetoothDeviceType)M05Native.DetectBtDeviceType(name);
     }
 
-    private static string ExtractNameFromId(string id)
-    {
-        if (string.IsNullOrEmpty(id)) return string.Empty;
-        ReadOnlySpan<char> span = id.AsSpan();
-        vn_bluetooth_monitor_extract_name_start(span, span.Length, out int start);
-        return start > 0 && start <= id.Length ? id[start..] : id;
-    }
+    private static string ExtractNameFromId(string id) =>
+        string.IsNullOrEmpty(id) ? string.Empty : M05Native.ExtractBtNameFromId(id);
 
     public void Dispose()
     {
