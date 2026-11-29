@@ -55,5 +55,9 @@ harness = false
 name = "m09_spotlight"
 harness = false
 
+[[bench]]
+name = "m10_media_lyrics"
+harness = false
+
 [lints]
 workspace = true

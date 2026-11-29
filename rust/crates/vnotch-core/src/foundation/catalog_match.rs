@@ -843,14 +843,18 @@ fn match_netease_artist(target_artist: &str, cand_artists: &str) -> (bool, bool)
     (matched, exact)
 }
 
-fn is_generic_platform_name(artist: &str) -> bool {
+/// Returns `true` when `artist` is a generic browser/platform placeholder name.
+#[must_use]
+pub fn is_generic_platform_name(artist: &str) -> bool {
     artist.eq_ignore_ascii_case("YouTube")
         || artist.eq_ignore_ascii_case("Browser")
         || artist.eq_ignore_ascii_case("Google Chrome")
         || artist.eq_ignore_ascii_case("Microsoft Edge")
 }
 
-fn clean_artist_span(artist: &str) -> &str {
+/// Extracts the primary artist slice before featuring/collaboration separators (`vn_lyrics_clean_artist_span`).
+#[must_use]
+pub fn clean_artist_span(artist: &str) -> &str {
     const SEPARATORS: [&str; 8] = [
         " feat.",
         " ft.",

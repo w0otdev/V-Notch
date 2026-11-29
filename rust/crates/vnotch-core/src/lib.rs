@@ -13,6 +13,8 @@ pub mod foundation;
 pub mod i18n;
 pub mod imaging;
 pub mod log;
+pub mod lyrics;
+pub mod media;
 pub mod notify;
 pub mod perf;
 pub mod platform;

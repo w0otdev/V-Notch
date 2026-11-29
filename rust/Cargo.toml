@@ -76,9 +76,11 @@ windows-sys = { version = "0.61", features = [
 windows = { version = "0.62", features = [
     "ApplicationModel",
     "Devices_Enumeration",
+    "Foundation",
     "Foundation_Collections",
     "Graphics_Imaging",
     "Management_Deployment",
+    "Media_Control",
     "Storage_Streams",
     "UI_Notifications",
     "UI_Notifications_Management",
@@ -93,11 +95,15 @@ windows = { version = "0.62", features = [
     "Win32_Media_Multimedia",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62"
 tokio = { version = "1.50", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util"] }
@@ -114,6 +120,7 @@ crossbeam-channel = "0.5"
 parking_lot = "0.13"
 quick-xml = "0.41"
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+sha1 = "0.11"
 sha2 = "0.11"
 hmac = "0.13"
 pbkdf2 = "0.13"
