@@ -381,6 +381,122 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_hash_finish_resets_reusable_handle() {
+        use sha2::{Digest, Sha256};
+        let mut h = 0i64;
+        assert_eq!(vn_clipboard_hash_create(&raw mut h), 0);
+        let msg1 = b"abc";
+        assert_eq!(vn_clipboard_hash_append(h, msg1.as_ptr(), 3), 0);
+        let mut d1 = [0u8; 32];
+        assert_eq!(vn_clipboard_hash_finish(h, d1.as_mut_ptr(), 32), 0);
+        assert_eq!(d1.as_slice(), Sha256::digest(msg1).as_slice());
+
+        let msg2 = b"def";
+        assert_eq!(vn_clipboard_hash_append(h, msg2.as_ptr(), 3), 0);
+        let mut d2 = [0u8; 32];
+        assert_eq!(vn_clipboard_hash_finish(h, d2.as_mut_ptr(), 32), 0);
+        assert_eq!(d2.as_slice(), Sha256::digest(msg2).as_slice());
+        assert_eq!(vn_clipboard_hash_close(h), 0);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_directory_scan_rejects_null_out_pointers_without_leak() {
+        let root: Vec<u16> = r"C:\".encode_utf16().collect();
+        let mut h = 0i64;
+        let mut rows = null();
+        let mut count = 0i32;
+        let mut text = null();
+        let rc = vn_clipboard_directory_scan(
+            root.as_ptr(),
+            i32::try_from(root.len()).unwrap(),
+            null(),
+            0,
+            10,
+            &raw mut h,
+            &raw mut rows,
+            &raw mut count,
+            &raw mut text,
+            null_mut(),
+        );
+        assert_eq!(rc, VnStatus::InvalidArg as i32);
+        assert_eq!(h, 0);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_export_dir_release_and_personal_lock_cleanup() {
+        use crate::sys::m08::store_host::ClipboardStoreHost;
+        use vnotch_core::clipboard::model::{ClipboardCapture, ClipboardPolicy, EntryId};
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_dir_exp_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let src_dir = root.join("src_folder");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("hello.txt"), b"dir payload").unwrap();
+        let host =
+            ClipboardStoreHost::open(root.clone(), ClipboardPolicy::default(), false, 0).unwrap();
+        let cap = ClipboardCapture {
+            file_paths: vec![src_dir.to_string_lossy().into_owned()],
+            ..ClipboardCapture::default()
+        };
+        let pub_e = host.capture(cap.clone(), true).unwrap().entry.unwrap();
+        let pub_out = host.export_batch(0, &[pub_e.id], &[]).unwrap();
+        assert!(std::path::Path::new(&pub_out[0]).is_dir() && host.active_lease_count() == 1);
+        let _ = host.export_batch(1, &[], &pub_out).unwrap();
+        assert!(!std::path::Path::new(&pub_out[0]).exists() && host.active_lease_count() == 0);
+
+        assert!(host.unlock("123456", true).unwrap().succeeded());
+        let p_cap = ClipboardCapture {
+            target_category: Some("Personal".to_owned()),
+            ..cap
+        };
+        let p_entry = host.capture(p_cap, true).unwrap().entry.unwrap();
+        let p_out = host.export_batch(0, &[p_entry.id], &[]).unwrap();
+        assert!(std::path::Path::new(&p_out[0]).is_dir() && host.active_lease_count() == 1);
+        host.lock(false).unwrap();
+        assert!(!std::path::Path::new(&p_out[0]).exists() && host.active_lease_count() == 0);
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_drop_file_short_circuits_and_text_gates_html_img() {
+        use crate::sys::m08::store_host::{ClipboardStoreHost, DropResolveInput};
+        use vnotch_core::clipboard::model::{ClipboardPolicy, EntryId};
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_drop_gate_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let host =
+            ClipboardStoreHost::open(root.clone(), ClipboardPolicy::default(), true, 0).unwrap();
+        let file_drop = DropResolveInput {
+            file_paths: vec![r"C:\local\sample.txt".to_owned()],
+            image_url: Some("https://127.0.0.1/blocked.png"),
+            allow_network: true,
+            ..empty_drop_input()
+        };
+        let file_cap = host.drop_resolve_capture(&file_drop).unwrap();
+        assert!(file_cap.file_paths.len() == 1 && file_cap.image_png.is_none());
+
+        let text_html = DropResolveInput {
+            text: Some("plain non-url caption"),
+            html: Some("SourceURL:https://example.com/\r\n<img src=\"http://127.0.0.1/bad.png\">"),
+            allow_network: false,
+            ..empty_drop_input()
+        };
+        let text_cap = host.drop_resolve_capture(&text_html).unwrap();
+        assert!(text_cap.image_png.is_none() && text_cap.text == "plain non-url caption");
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn empty_drop_input<'a>() -> crate::sys::m08::store_host::DropResolveInput<'a> {
         crate::sys::m08::store_host::DropResolveInput {
             text: None,

@@ -274,7 +274,7 @@ pub extern "system" fn vn_clipboard_hash_finish(
             return Err(VnStatus::InvalidArg);
         }
         let hasher = HASH_HANDLES.acquire(handle).ok_or(VnStatus::InvalidArg)?;
-        let out = hasher.lock().clone().finalize();
+        let out = Sha256::finalize_reset(&mut *hasher.lock());
         // SAFETY: `digest` has capacity `>= 32` bytes.
         unsafe { ptr::copy_nonoverlapping(out.as_ptr(), digest, 32) };
         Ok(())
@@ -600,18 +600,41 @@ pub extern "system" fn vn_clipboard_directory_scan(
     out_text: *mut *const u16,
     out_error: *mut i32,
 ) -> i32 {
-    let rc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> i32 {
-        let _ = write_val(out_handle, 0);
-        let _ = write_val(out_rows, ptr::null());
-        let _ = write_val(out_count, 0);
-        let _ = write_val(out_text, ptr::null());
-        let _ = write_val(out_error, 0);
-        run_directory_scan_ffi(
-            (root, length, excluded, excluded_length, limit),
-            (out_handle, out_rows, out_count, out_text, out_error),
-        )
-    }));
-    rc.unwrap_or(VnStatus::Panic as i32)
+    ffi_guard(|| {
+        let outs = (out_handle, out_rows, out_count, out_text, out_error);
+        init_dir_scan_outs(outs)?;
+        let status = run_directory_scan_ffi((root, length, excluded, excluded_length, limit), outs);
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(status_from_code(status))
+        }
+    })
+}
+
+fn init_dir_scan_outs(
+    outs: (
+        *mut i64,
+        *mut *const DirectoryScanRow,
+        *mut i32,
+        *mut *const u16,
+        *mut i32,
+    ),
+) -> Result<(), VnStatus> {
+    let (out_handle, out_rows, out_count, out_text, out_error) = outs;
+    write_val(out_handle, 0)?;
+    write_val(out_rows, ptr::null())?;
+    write_val(out_count, 0)?;
+    write_val(out_text, ptr::null())?;
+    write_val(out_error, 0)
+}
+
+fn status_from_code(code: i32) -> VnStatus {
+    match code {
+        x if x == VnStatus::InvalidArg as i32 => VnStatus::InvalidArg,
+        x if x == VnStatus::LimitExceeded as i32 => VnStatus::LimitExceeded,
+        _ => VnStatus::Fail,
+    }
 }
 
 fn run_directory_scan_ffi(

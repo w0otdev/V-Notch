@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, TrySendError, bounded};
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::watch;
 use vnotch_core::VnCoreError;
 use vnotch_core::clipboard::model::{
@@ -73,20 +73,6 @@ pub struct ClipboardUpdateCommand {
     pub name: Option<String>,
     /// Optional explicit category order list.
     pub category_order: Option<Vec<String>>,
-}
-
-/// Output payload for `vn_clipboard_store_drop_resolve` (JSON-serialized).
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DropResolveOutput {
-    /// Resolved local image bytes when fetched or decoded from a `data:` URI.
-    pub image_png: Option<Vec<u8>>,
-    /// Best resolved image source URL, if any.
-    pub image_url: Option<String>,
-    /// Resolved `SourceURL` metadata from `CF_HTML` fragments, if any.
-    pub source_url: Option<String>,
-    /// Sanitized plain text extracted from HTML fragment, if provided.
-    pub stripped_text: Option<String>,
 }
 
 type WriteTask = Box<dyn FnOnce(&mut ClipboardStore) + Send>;
@@ -293,7 +279,11 @@ impl ClipboardStoreHost {
     /// # Errors
     /// Returns [`VnCoreError`] if resetting fails or the store is closing.
     pub fn lock(&self, reset_vault: bool) -> Result<(), VnCoreError> {
-        let personal_exports = { self.store.read().root().join("exports").join("personal") };
+        let personal_exports = {
+            normalize_export_path(self.store.read().root())
+                .join("exports")
+                .join("personal")
+        };
         self.release_personal_export_leases(&personal_exports);
         self.run_write(move |store| {
             if reset_vault {
@@ -307,11 +297,17 @@ impl ClipboardStoreHost {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_lease_count(&self) -> usize {
+        self.active_export_leases.lock().len()
+    }
+
     fn release_personal_export_leases(&self, personal_exports_root: &Path) {
+        let norm_root = normalize_export_path(personal_exports_root);
         let mut leases = self.active_export_leases.lock();
         let personal_dirs: Vec<PathBuf> = leases
             .keys()
-            .filter(|dir| dir.starts_with(personal_exports_root))
+            .filter(|dir| dir.starts_with(&norm_root))
             .cloned()
             .collect();
         for dir in personal_dirs {
@@ -387,7 +383,7 @@ impl ClipboardStoreHost {
     ) -> Result<Vec<String>, VnCoreError> {
         let exports_root = {
             let guard = self.store.read();
-            guard.root().join("exports")
+            normalize_export_path(guard.root()).join("exports")
         };
         match op {
             0 => self.materialize_export_entries(&exports_root, ids),
@@ -405,21 +401,13 @@ impl ClipboardStoreHost {
     }
 
     fn keep_export_paths(&self, exports_root: &Path, paths: &[String]) -> Result<(), VnCoreError> {
-        let Ok(canon_root) = exports_root.canonicalize() else {
-            return Ok(());
-        };
+        let canon_root = normalize_export_path(exports_root);
         let mut leases = self.active_export_leases.lock();
         for p in paths {
-            if let Ok(canon) = Path::new(p).canonicalize()
-                && canon.starts_with(&canon_root)
-                && let Some(dir) = canon.parent()
-                && dir != canon_root
-                && !leases.contains_key(dir)
+            if let Some(dir) = resolve_export_lease_dir(&canon_root, Path::new(p))
+                && !leases.contains_key(&dir)
             {
-                leases.insert(
-                    dir.to_path_buf(),
-                    ExportLeaseGuard::acquire(&self.export_lease_dir)?,
-                );
+                leases.insert(dir, ExportLeaseGuard::acquire(&self.export_lease_dir)?);
             }
         }
         Ok(())
@@ -444,6 +432,7 @@ impl ClipboardStoreHost {
                 .join(EntryId::new_random()?.to_n_string());
             fs::create_dir_all(&export_dir)
                 .map_err(|e| VnCoreError::Failure(format!("create export dir: {e}")))?;
+            let export_dir = normalize_export_path(&export_dir);
             if available_disk_bytes(&export_dir)? < MIN_FREE_DISK_MARGIN {
                 let _ = fs::remove_dir_all(&export_dir);
                 return Err(VnCoreError::LimitExceeded(
@@ -476,7 +465,7 @@ impl ClipboardStoreHost {
     ) -> Result<i32, VnCoreError> {
         let exports_root = {
             let guard = self.store.read();
-            guard.root().join("exports")
+            normalize_export_path(guard.root()).join("exports")
         };
         sweep_stale_export_leases(&self.export_lease_dir);
         sweep_stale_export_leases(&exports_root);
@@ -517,6 +506,9 @@ impl ClipboardStoreHost {
     ) -> Result<ClipboardCapture, VnCoreError> {
         let mut capture = resolve_drop_text_and_paths(req, self.policy_max_items())?;
         capture.copied_utc = UtcTicks(vnotch_core::seam::Clock::utc_ticks(&Win32Clock));
+        if !capture.file_paths.is_empty() {
+            return Ok(capture);
+        }
         if !req.raw_image_bytes.is_empty() {
             capture.image_png = Some(encode_or_validate_drop_image(req)?);
             return Ok(capture);
@@ -567,32 +559,6 @@ impl ClipboardStoreHost {
         let out = self.run_write(move |store| apply_update_command(store, cmd))?;
         self.emit_event(2, false, None);
         Ok(out)
-    }
-
-    /// Resolves dropped URLs, `data:` URIs, and `CF_HTML` fragments into sanitized metadata and optional image bytes.
-    ///
-    /// # Errors
-    /// Returns [`VnCoreError`] when SSRF validation blocks the URL or download exceeds limits.
-    pub fn drop_resolve(
-        &self,
-        text: Option<&str>,
-        html: Option<&str>,
-        max_bytes: usize,
-    ) -> Result<DropResolveOutput, VnCoreError> {
-        let stripped_text = html.map(|h| decode_html_entities(&strip_html_fragment_tags(h)));
-        let source_url =
-            html.and_then(|h| extract_source_url(h).map(|(off, len)| h[off..off + len].to_owned()));
-        let candidate_url = resolve_drop_image_candidate(text, html);
-        let image_png = match candidate_url.as_deref() {
-            Some(url) => Some(self.fetch_or_decode_drop_url(url, true, max_bytes)?),
-            None => None,
-        };
-        Ok(DropResolveOutput {
-            image_png,
-            image_url: candidate_url,
-            source_url,
-            stripped_text,
-        })
     }
 
     /// Shuts down cancellation watchers and drains the bounded writer queue up to 3 seconds.
@@ -744,7 +710,12 @@ pub struct AbiUpdateRequest {
 }
 
 fn resolve_drop_image_candidate(text: Option<&str>, html: Option<&str>) -> Option<String> {
-    if let Some(h) = html
+    let allow_html_img = text.is_none_or(|t| {
+        let trimmed = t.trim();
+        trimmed.is_empty() || reqwest::Url::parse(trimmed).is_ok()
+    });
+    if allow_html_img
+        && let Some(h) = html
         && let Some((off, len)) = extract_html_img_src(h)
     {
         let decoded = decode_html_entities(&h[off..off + len]);
@@ -901,27 +872,57 @@ struct AbiLabelUpdate {
     name: String,
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\")
+        .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
+
+fn normalize_export_path(path: &Path) -> PathBuf {
+    path.canonicalize().map_or_else(
+        |_| strip_verbatim_prefix(path),
+        |p| strip_verbatim_prefix(&p),
+    )
+}
+
+fn resolve_export_lease_dir(canon_root: &Path, raw_path: &Path) -> Option<PathBuf> {
+    let candidate = if raw_path.exists() {
+        normalize_export_path(raw_path)
+    } else {
+        let parent = raw_path.parent()?;
+        normalize_export_path(parent).join(raw_path.file_name()?)
+    };
+    let rel = candidate.strip_prefix(canon_root).ok()?;
+    let mut comps = rel.components();
+    let scope = comps.next()?;
+    let scope_str = scope.as_os_str().to_str()?;
+    if scope_str != "public" && scope_str != "personal" {
+        return None;
+    }
+    let uuid_dir = comps.next()?;
+    Some(canon_root.join(scope).join(uuid_dir))
+}
+
 fn release_export_paths(
     exports_root: &Path,
     paths: &[String],
     active_leases: &Mutex<HashMap<PathBuf, ExportLeaseGuard>>,
 ) {
-    let Ok(canon_root) = exports_root.canonicalize() else {
-        return;
-    };
+    let canon_root = normalize_export_path(exports_root);
     let mut leases = active_leases.lock();
     for p in paths {
-        let candidate = Path::new(p);
-        if let Ok(canon) = candidate.canonicalize()
-            && canon.starts_with(&canon_root)
-        {
-            let _ = fs::remove_file(&canon);
-            if let Some(parent) = canon.parent()
-                && parent != canon_root
-            {
-                let _ = fs::remove_dir(parent);
-                leases.remove(parent);
+        let raw = Path::new(p);
+        let norm = normalize_export_path(raw);
+        if norm.starts_with(&canon_root) && norm != canon_root {
+            if norm.is_dir() {
+                let _ = fs::remove_dir_all(&norm);
+            } else if norm.is_file() {
+                let _ = fs::remove_file(&norm);
             }
+        }
+        if let Some(lease_dir) = resolve_export_lease_dir(&canon_root, raw) {
+            leases.remove(&lease_dir);
+            let _ = fs::remove_dir_all(&lease_dir);
         }
     }
 }

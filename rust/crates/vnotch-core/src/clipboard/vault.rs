@@ -247,6 +247,17 @@ impl ClipboardVault {
             };
         }
         if self.epoch() != prepared.expected_epoch {
+            if matches!(self.state, VaultState::Unlocked { .. }) {
+                let status = if prepared.outcome.is_ok() {
+                    ClipboardUnlockStatus::Success
+                } else {
+                    ClipboardUnlockStatus::InvalidPin
+                };
+                return ClipboardUnlockResult {
+                    status,
+                    retry_after_utc: UtcTicks(0),
+                };
+            }
             return self.record_failed_attempt(now_ticks);
         }
         match prepared.outcome {
@@ -783,12 +794,8 @@ where
         .open(spool_path)
         .map_err(|e| VnCoreError::Failure(format!("create spool: {e}")))?;
     let mut buf = Zeroizing::new(Vec::new());
-    let written = write_fn(&mut *buf)?;
-    let expected_len = if written > 0 {
-        written
-    } else {
-        buf.len() as u64
-    };
+    let _ = write_fn(&mut *buf)?;
+    let expected_len = buf.len() as u64;
     write_vnc1_stream(
         spool_cipher,
         &mut io::Cursor::new(&*buf),
@@ -908,6 +915,34 @@ mod tests {
         assert!(vault.unlock("246810", false).succeeded());
         vault.reset();
         assert!(!vault.is_configured());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn concurrent_stale_epoch_unlock_keeps_vault_unlocked() {
+        let mut nonce = [0u8; 8];
+        fill_random(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "vnotch-vault-conc-{}",
+            super::super::blob::hex_8(nonce)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000_000_000)));
+        let mut vault = ClipboardVault::with_iterations(&root, clock, Arc::new(FakeProtector), 100);
+        assert!(vault.unlock("246810", true).succeeded());
+        vault.lock();
+        let snap1 = vault.snapshot_unlock_inputs();
+        let snap2 = vault.snapshot_unlock_inputs();
+        let snap_bad = vault.snapshot_unlock_inputs();
+        let p1 = ClipboardVault::derive_unlock_off_lock(&snap1, "246810", false).unwrap();
+        let p2 = ClipboardVault::derive_unlock_off_lock(&snap2, "246810", false).unwrap();
+        let p_bad = ClipboardVault::derive_unlock_off_lock(&snap_bad, "111111", false).unwrap();
+        assert!(vault.commit_prepared_unlock(p1).succeeded());
+        assert!(vault.commit_prepared_unlock(p2).succeeded() && vault.is_unlocked());
+        let wrong = vault.commit_prepared_unlock(p_bad);
+        assert_eq!(wrong.status, ClipboardUnlockStatus::InvalidPin);
+        assert!(vault.is_unlocked());
         let _ = fs::remove_dir_all(&root);
     }
 }

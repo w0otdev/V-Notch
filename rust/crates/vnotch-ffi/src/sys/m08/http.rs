@@ -67,7 +67,7 @@ fn has_user_info(url: &reqwest::Url) -> bool {
 }
 
 fn validate_redirect_target(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
-    if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+    if attempt.previous().len() > MAX_REDIRECT_HOPS {
         return attempt.error("too many redirects");
     }
     let url = attempt.url();

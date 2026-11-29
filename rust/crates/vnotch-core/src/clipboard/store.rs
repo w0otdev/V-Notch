@@ -49,6 +49,8 @@ const SCREENSHOT_DEDUP_TICKS: i64 = 2 * TICKS_PER_SECOND;
 const DEFAULT_PREVIEW_CACHE_ITEMS: usize = 24;
 const DEFAULT_PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const FILE_ATTR_REPARSE_POINT: u32 = 0x400;
+const DEHYDRATED_ATTR_MASK: u32 = 0x0044_1000;
+const MAX_SCREENSHOT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Dependencies injected into [`ClipboardStore`].
 #[derive(Clone)]
@@ -115,6 +117,7 @@ struct DedupQuery<'a> {
     capture: &'a ClipboardCapture,
     kind: ClipboardKind,
     fingerprint: &'a str,
+    paths: &'a [&'a str],
     to_personal: bool,
     now_ticks: i64,
 }
@@ -694,6 +697,7 @@ impl ClipboardStore {
             capture: req.capture,
             kind,
             fingerprint: &fingerprint,
+            paths: req.paths,
             to_personal: req.to_personal,
             now_ticks,
         };
@@ -755,18 +759,32 @@ impl ClipboardStore {
         pending: &PendingEntry<'_>,
     ) -> Result<(ClipboardEntry, i32, i32), VnCoreError> {
         let (files, imported_count, failed_count, files_bytes) =
-            self.store_attachments(entry_dir, pending.paths, pending.to_personal);
+            self.store_attachments(entry_dir, pending.paths, pending.to_personal)?;
         let preview_png =
             self.resolve_preview_png(pending.capture, &files, &(entry_dir, pending.to_personal))?;
         if let Some(png) = preview_png.as_deref() {
             self.write_preview_image(entry_dir, png, pending.to_personal)?;
         }
+        let mut effective_kind = pending.kind;
+        if effective_kind == ClipboardKind::Image && !files.is_empty() && preview_png.is_none() {
+            effective_kind = ClipboardKind::File;
+        }
+        let effective_pending = PendingEntry {
+            id: pending.id,
+            capture: pending.capture,
+            kind: effective_kind,
+            paths: pending.paths,
+            byte_size: pending.byte_size,
+            fingerprint: pending.fingerprint,
+            to_personal: pending.to_personal,
+            now_ticks: pending.now_ticks,
+        };
         let total_bytes = if files_bytes > 0 {
             files_bytes
         } else {
             pending.byte_size
         };
-        let entry = build_entry_metadata(pending, &files, total_bytes);
+        let entry = build_entry_metadata(&effective_pending, &files, total_bytes);
         self.write_entry_records(entry_dir, &entry, pending.capture, &files)?;
         if let Some(png) = preview_png {
             self.preview_cache
@@ -803,7 +821,7 @@ impl ClipboardStore {
                 return Err(VnCoreError::InvalidArg("disallowed import path"));
             }
             let p = Path::new(raw);
-            self.ensure_not_cloud_placeholder(p)?;
+            validate_reparse_entry(p, self.reparse.as_deref())?;
             if let Ok(meta) = fs::metadata(p) {
                 if meta.is_file() {
                     total = total.saturating_add(i64::try_from(meta.len()).unwrap_or(i64::MAX));
@@ -820,25 +838,14 @@ impl ClipboardStore {
         Ok(total)
     }
 
-    fn ensure_not_cloud_placeholder(&self, path: &Path) -> Result<(), VnCoreError> {
-        if let Some(reparse) = &self.reparse
-            && let Some(meta) = reparse.inspect_entry(path)?
-            && (meta.attributes & FILE_ATTR_REPARSE_POINT) != 0
-            && is_cloud_placeholder_tag(meta.reparse_tag)
-        {
-            return Err(VnCoreError::InvalidArg("cloud placeholder file rejected"));
-        }
-        Ok(())
-    }
-
     fn store_attachments(
         &self,
         entry_dir: &Path,
         paths: &[&str],
         to_personal: bool,
-    ) -> (Vec<ClipboardFile>, i32, i32, i64) {
+    ) -> Result<(Vec<ClipboardFile>, i32, i32, i64), VnCoreError> {
         if paths.is_empty() {
-            return (Vec::new(), 0, 0, 0);
+            return Ok((Vec::new(), 0, 0, 0));
         }
         let mut files = Vec::new();
         let mut imported = 0i32;
@@ -857,10 +864,13 @@ impl ClipboardStore {
                     imported += 1;
                     total_bytes = total_bytes.saturating_add(bytes);
                 }
+                Err(err @ (VnCoreError::LimitExceeded(_) | VnCoreError::Unauthorized(_))) => {
+                    return Err(err);
+                }
                 Err(_) => failed += 1,
             }
         }
-        (files, imported, failed, total_bytes)
+        Ok((files, imported, failed, total_bytes))
     }
 
     fn store_single_attachment(
@@ -1044,16 +1054,37 @@ impl ClipboardStore {
         if !(screenshot_file || recent.title == "Screenshot" || screenshot_app) {
             return None;
         }
-        if self
-            .read_content(recent.id)
-            .is_ok_and(|c| c.files.len() > 1)
-        {
+        let content = self.read_content(recent.id).ok()?;
+        if content.files.len() > 1 {
             return None;
         }
-        (q.fingerprint.starts_with("image-v2:")
-            && recent.fingerprint.starts_with("image-v2:")
-            && constant_time_str_eq(&recent.fingerprint, q.fingerprint))
-        .then_some(recent)
+        let incoming = resolve_incoming_image_fingerprint(q)?;
+        let existing = self.resolve_existing_image_fingerprint(&recent, &content.files)?;
+        constant_time_str_eq(&existing, &incoming).then_some(recent)
+    }
+
+    fn resolve_existing_image_fingerprint(
+        &self,
+        recent: &ClipboardEntry,
+        files: &[ClipboardFile],
+    ) -> Option<String> {
+        if recent.fingerprint.starts_with("image-v2:") {
+            return Some(recent.fingerprint.clone());
+        }
+        let entry_dir = self.entry_dir(recent.id, recent.is_personal);
+        let key = self.optional_public_blob_key().ok()?;
+        if let Some(file) = files
+            .first()
+            .filter(|f| !f.is_directory && is_image_path(&f.name))
+            && let Ok(raw) =
+                read_public_blob_to_vec(&entry_dir.join(&file.stored_name), key.as_deref())
+            && let Ok(hash) = hash_encoded_image_sha256(&raw)
+        {
+            return Some(format!("image-v2:{}", hex_lower(&hash)));
+        }
+        let preview = read_public_blob_to_vec(&entry_dir.join("image.png"), key.as_deref()).ok()?;
+        let hash = hash_encoded_image_sha256(&preview).ok()?;
+        Some(format!("image-v2:{}", hex_lower(&hash)))
     }
 
     fn commit_duplicate_import(
@@ -1064,12 +1095,23 @@ impl ClipboardStore {
         if entry.is_personal && !self.is_vault_unlocked() {
             return Err(VnCoreError::Unauthorized("Personal vault is locked"));
         }
+        let incoming_sensitive = q.paths.iter().any(|p| is_sensitive_file_name(p))
+            || is_capture_sensitive(q.capture, &[]);
+        let duplicate_sensitive = entry.is_sensitive || incoming_sensitive;
         entry.copied_utc = UtcTicks(q.now_ticks);
-        if q.kind == ClipboardKind::Color
-            && let Some(hex) = try_extract_hex_color(&q.capture.text)
-        {
-            entry.kind = q.kind;
-            if !entry.is_sensitive {
+        entry.is_sensitive = duplicate_sensitive;
+        if duplicate_sensitive {
+            let mask = super::sensitive::MASK.to_owned();
+            entry.title.clone_from(&mask);
+            entry.preview.clone_from(&mask);
+            entry.masked_preview = mask;
+            self.search_cache.remove(entry.id);
+        } else {
+            entry.masked_preview.clear();
+            if q.kind == ClipboardKind::Color
+                && let Some(hex) = try_extract_hex_color(&q.capture.text)
+            {
+                entry.kind = q.kind;
                 entry.preview = hex;
             }
         }
@@ -1879,22 +1921,54 @@ impl ClipboardStore {
             return Ok(Some(png.clone()));
         }
         let &(entry_dir, to_personal) = dir_and_scope;
-        if files.len() == 1 && !files[0].is_directory && is_image_path(&files[0].name) {
-            let raw = if to_personal {
-                let stored = entry_dir.join(format!("{}.enc", files[0].stored_name));
-                let cipher = self.vault.clone_cipher()?;
-                super::vault::read_vnc1_to_vec(&cipher, &stored)?
-            } else {
-                let stored = entry_dir.join(&files[0].stored_name);
-                let key = self.optional_public_blob_key()?;
-                read_public_blob_to_vec(&stored, key.as_deref())?
-            };
+        for file in files {
+            if file.is_directory || !is_image_path(&file.name) {
+                continue;
+            }
+            let raw =
+                self.read_stored_attachment_bytes(entry_dir, &file.stored_name, to_personal)?;
             if let Ok(preview) = create_attachment_preview_png(&raw, super::preview::PREVIEW_EDGE) {
                 return Ok(Some(preview));
             }
         }
         Ok(None)
     }
+
+    fn read_stored_attachment_bytes(
+        &self,
+        entry_dir: &Path,
+        stored_name: &str,
+        to_personal: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, VnCoreError> {
+        if to_personal {
+            let stored = entry_dir.join(format!("{stored_name}.enc"));
+            let cipher = self.vault.clone_cipher()?;
+            super::vault::read_vnc1_to_vec(&cipher, &stored)
+        } else {
+            let stored = entry_dir.join(stored_name);
+            let key = self.optional_public_blob_key()?;
+            read_public_blob_to_vec(&stored, key.as_deref())
+        }
+    }
+}
+
+fn resolve_incoming_image_fingerprint(q: &DedupQuery<'_>) -> Option<String> {
+    if q.fingerprint.starts_with("image-v2:") {
+        return Some(q.fingerprint.to_owned());
+    }
+    let &[path] = q.paths else {
+        return None;
+    };
+    if !is_image_path(path) {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > MAX_SCREENSHOT_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let hash = hash_encoded_image_sha256(&bytes).ok()?;
+    Some(format!("image-v2:{}", hex_lower(&hash)))
 }
 
 fn attachment_names(target: &AttachTarget<'_>, is_dir: bool) -> (String, String, String) {
@@ -2155,27 +2229,40 @@ fn walk_recursive(
                 "directory import exceeds max contents",
             ));
         }
-        if is_reparse_or_symlink(&path, ctx.reparse)? {
-            continue;
-        }
+        validate_reparse_entry(&path, ctx.reparse)?;
         push_walked_path(ctx, &path, out)?;
     }
     Ok(())
 }
 
-fn is_reparse_or_symlink(
+fn validate_reparse_entry(
     path: &Path,
     reparse: Option<&dyn FileReparseInspector>,
-) -> Result<bool, VnCoreError> {
+) -> Result<(), VnCoreError> {
     if let Some(insp) = reparse
         && let Some(meta) = insp.inspect_entry(path)?
         && (meta.attributes & FILE_ATTR_REPARSE_POINT) != 0
     {
-        return Ok(true);
+        if !is_cloud_placeholder_tag(meta.reparse_tag) {
+            return Err(VnCoreError::InvalidArg(
+                "symbolic links and junctions cannot be archived",
+            ));
+        }
+        if (meta.attributes & DEHYDRATED_ATTR_MASK) != 0 {
+            return Err(VnCoreError::InvalidArg(
+                "dehydrated cloud placeholder rejected",
+            ));
+        }
+        return Ok(());
     }
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| VnCoreError::Failure(format!("stat {}: {e}", path.display())))?;
-    Ok(meta.file_type().is_symlink())
+    if let Ok(sym) = fs::symlink_metadata(path)
+        && sym.file_type().is_symlink()
+    {
+        return Err(VnCoreError::InvalidArg(
+            "symbolic links and junctions cannot be archived",
+        ));
+    }
+    Ok(())
 }
 
 fn push_walked_path(
@@ -2419,6 +2506,230 @@ mod tests {
             .join("0.bin.enc");
         assert!(fs::read(&enc_blob).unwrap().starts_with(b"VNC1"));
         assert!(!store.move_to_public(f_entry.id).unwrap().is_personal && pub_blob.is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn make_solid_png_2x2() -> Vec<u8> {
+        use super::super::preview::{BgraImageDims, encode_bgra32_to_png};
+        let bgra = [
+            10, 20, 200, 255, 30, 40, 210, 255, 50, 60, 220, 255, 70, 80, 230, 255,
+        ];
+        encode_bgra32_to_png(
+            &bgra,
+            BgraImageDims {
+                width: 2,
+                height: 2,
+                stride: 8,
+            },
+            1024 * 1024,
+        )
+        .unwrap()
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn screenshot_dedup_bitmap_then_png() {
+        let png = make_solid_png_2x2();
+        let root = temp_store_root("ss_order1");
+        let (mut store, clock) = make_test_store(root.clone(), ClipboardPolicy::default());
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("{11111111-2222-3333-4444-555555555555}.png");
+        fs::write(&file, &png).unwrap();
+        let e1 = store
+            .import(
+                &ClipboardCapture {
+                    image_png: Some(png),
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap();
+        clock.0.fetch_add(TICKS_PER_SECOND / 2, Ordering::SeqCst);
+        let d1 = store
+            .import(
+                &ClipboardCapture {
+                    file_paths: vec![file.to_string_lossy().into_owned()],
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(e1.id, d1.id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn screenshot_dedup_png_then_bitmap() {
+        let png = make_solid_png_2x2();
+        let root = temp_store_root("ss_order2");
+        let (mut store, clock) = make_test_store(root.clone(), ClipboardPolicy::default());
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("{11111111-2222-3333-4444-555555555555}.png");
+        fs::write(&file, &png).unwrap();
+        let e2 = store
+            .import(
+                &ClipboardCapture {
+                    file_paths: vec![file.to_string_lossy().into_owned()],
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap();
+        clock.0.fetch_add(TICKS_PER_SECOND / 2, Ordering::SeqCst);
+        let d2 = store
+            .import(
+                &ClipboardCapture {
+                    image_png: Some(png),
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(e2.id, d2.id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn duplicate_sensitivity_upgrades_entry() {
+        let root = temp_store_root("dup_sens");
+        let (mut store, clock) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let first = store
+            .import(
+                &ClipboardCapture {
+                    text: "dup_note".to_owned(),
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap();
+        assert!(!first.is_sensitive);
+        clock.0.fetch_add(TICKS_PER_SECOND, Ordering::SeqCst);
+        let dup = store
+            .import(
+                &ClipboardCapture {
+                    text: "dup_note".to_owned(),
+                    source_app: "KeePass".to_owned(),
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(dup.id, first.id);
+        assert!(dup.is_sensitive && dup.title == super::super::sensitive::MASK);
+        assert_eq!(dup.masked_preview, super::super::sensitive::MASK);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn corrupt_image_attachment_falls_back_to_file() {
+        let root = temp_store_root("corrupt_fb");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let corrupt_png = root.join("broken.png");
+        fs::write(&corrupt_png, b"not-a-valid-png").unwrap();
+        let fb = store
+            .import(
+                &ClipboardCapture {
+                    file_paths: vec![corrupt_png.to_string_lossy().into_owned()],
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(fb.kind, ClipboardKind::File);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct MapReparse(HashMap<PathBuf, crate::seam::FileEntryMeta>);
+    impl FileReparseInspector for MapReparse {
+        fn inspect_entry(
+            &self,
+            path: &Path,
+        ) -> Result<Option<crate::seam::FileEntryMeta>, VnCoreError> {
+            Ok(self.0.get(path).copied())
+        }
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn reparse_hydrated_cloud_kept_and_disallowed_rejected() {
+        use crate::seam::FileEntryMeta;
+        let root = temp_store_root("reparse");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let (hydrated, dehydrated, symlink) = (
+            src.join("cloud_ok.txt"),
+            src.join("cloud_off.txt"),
+            src.join("link.txt"),
+        );
+        fs::write(&hydrated, b"ok").unwrap();
+        fs::write(&dehydrated, b"off").unwrap();
+        fs::write(&symlink, b"sym").unwrap();
+        let map = HashMap::from([
+            (
+                hydrated.clone(),
+                FileEntryMeta {
+                    attributes: FILE_ATTR_REPARSE_POINT,
+                    reparse_tag: 0x9000_001A,
+                },
+            ),
+            (
+                dehydrated.clone(),
+                FileEntryMeta {
+                    attributes: FILE_ATTR_REPARSE_POINT | DEHYDRATED_ATTR_MASK,
+                    reparse_tag: 0x9000_001A,
+                },
+            ),
+            (
+                symlink.clone(),
+                FileEntryMeta {
+                    attributes: FILE_ATTR_REPARSE_POINT,
+                    reparse_tag: 0xA000_000C,
+                },
+            ),
+        ]);
+        let mut store = ClipboardStore::new(
+            root.clone(),
+            ClipboardPolicy::default(),
+            ClipboardStoreDeps {
+                clock: Arc::new(TestClock(AtomicI64::new(639_000_000_000_000_000))),
+                protector: Arc::new(EchoProtector),
+                replacer: None,
+                reparse: Some(Arc::new(MapReparse(map))),
+            },
+        );
+        store.initialize().unwrap();
+        let cap_ok = ClipboardCapture {
+            file_paths: vec![hydrated.to_string_lossy().into_owned()],
+            ..ClipboardCapture::default()
+        };
+        assert!(store.import(&cap_ok, true).is_ok());
+        for bad in [&dehydrated, &symlink] {
+            let cap_bad = ClipboardCapture {
+                file_paths: vec![bad.to_string_lossy().into_owned()],
+                ..ClipboardCapture::default()
+            };
+            assert!(matches!(
+                store.import(&cap_bad, true),
+                Err(VnCoreError::InvalidArg(_))
+            ));
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

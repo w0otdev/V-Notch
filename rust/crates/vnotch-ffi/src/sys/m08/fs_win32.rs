@@ -363,10 +363,7 @@ fn record_find_entry(
     let attrs = data.dwFileAttributes;
     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
     validate_reparse_gate(&full, attrs)?;
-    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && !is_dir {
-        return Ok(());
-    }
-    if is_dir && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+    if is_dir {
         state.stack.push(full.clone());
     }
     push_dir_scan_row(state, &full, attrs, data)
@@ -499,31 +496,56 @@ impl ExportLeaseGuard {
 
 /// Sweeps stale orphaned export staging directories or lease files older than 1 hour.
 pub fn sweep_stale_export_leases(dir: &Path) {
+    let now = SystemTime::now();
+    sweep_prefixed_entries(dir, now);
+    for scope in ["public", "personal"] {
+        sweep_uuid_export_dirs(&dir.join(scope), now);
+    }
+}
+
+fn sweep_prefixed_entries(dir: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if !name_str.starts_with(EXPORT_LEASE_PREFIX) && !name_str.starts_with("vnotch-export-") {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let Ok(modified) = meta.modified() else {
-            continue;
-        };
-        if now
-            .duration_since(modified)
-            .is_ok_and(|age| age > EXPORT_LEASE_MAX_AGE)
-        {
-            if meta.is_dir() {
-                let _ = fs::remove_dir_all(entry.path());
-            } else {
-                let _ = fs::remove_file(entry.path());
-            }
+        remove_if_stale(&entry, now);
+    }
+}
+
+fn sweep_uuid_export_dirs(scope_dir: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(scope_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_uuid = name_str.len() == 32 && name_str.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_uuid {
+            remove_if_stale(&entry, now);
+        }
+    }
+}
+
+fn remove_if_stale(entry: &fs::DirEntry, now: SystemTime) {
+    let Ok(meta) = entry.metadata() else {
+        return;
+    };
+    let Ok(modified) = meta.modified() else {
+        return;
+    };
+    if now
+        .duration_since(modified)
+        .is_ok_and(|age| age > EXPORT_LEASE_MAX_AGE)
+    {
+        if meta.is_dir() {
+            let _ = fs::remove_dir_all(entry.path());
+        } else {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }

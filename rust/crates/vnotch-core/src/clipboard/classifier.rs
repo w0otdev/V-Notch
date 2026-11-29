@@ -502,7 +502,8 @@ pub fn classify_groups(text: &str) -> u32 {
 /// Returns `true` if `name` matches Windows temporary screenshot filename `{...}.png`.
 #[must_use]
 pub fn is_screenshot_file_name(name: &str) -> bool {
-    name.starts_with('{') && name.len() >= 6 && name[name.len() - 6..].eq_ignore_ascii_case("}.png")
+    let bytes = name.as_bytes();
+    bytes.len() > 5 && bytes[0] == b'{' && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"}.png")
 }
 
 /// Returns `true` if `source_app` is a known Windows screenshot capture host.
