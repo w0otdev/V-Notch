@@ -252,7 +252,11 @@ fn convert_row_slice(
     }
 }
 
-fn validate_nv12_bounds(
+/// Validates `NV12` planar geometry and returns `(width, height, start_index, stride, dst_pitch)`.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on odd/invalid dimensions, stride, or undersized slices.
+pub fn validate_nv12_bounds(
     src: &[u8],
     params: &PlaneCopyParams,
     dst_len: usize,

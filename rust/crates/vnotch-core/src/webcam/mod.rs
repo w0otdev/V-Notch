@@ -16,7 +16,7 @@ pub use pixels::{
 };
 pub use plane::{
     PlaneCopyParams, PlaneDesc, ValidatedPlane, copy_validated_plane, validate_gpu_dimensions,
-    validate_packed_plane, validate_surface_write_args,
+    validate_nv12_bounds, validate_packed_plane, validate_surface_write_args,
 };
 pub use slot::{
     CapturePhase, CpuFrameMeta, CpuPublishRequest, FrameSlotState, StartOutcome, WebcamFrameSlot,

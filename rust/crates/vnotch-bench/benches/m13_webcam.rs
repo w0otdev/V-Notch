@@ -11,14 +11,12 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use vnotch_core::webcam::{
-    CpuPublishRequest, PlaneCopyParams, PlaneDesc, WebcamFrameSlot, WebcamPixelFormat,
-    convert_rgb24_to_bgra8, copy_validated_plane,
-};
+use vnotch_core::webcam::{CpuPublishRequest, WebcamFrameSlot};
 use vnotch_rust::{
     VnWebcamPlaneCopyRequest, VnWebcamPlaneDesc, vn_webcam_convert_gray8_to_bgra8,
     vn_webcam_convert_nv12_to_bgra8, vn_webcam_convert_rgb_in_place,
-    vn_webcam_convert_yuy2_to_bgra8, vn_webcam_validate_and_copy_plane,
+    vn_webcam_convert_rgb24_to_bgra8, vn_webcam_convert_yuy2_to_bgra8,
+    vn_webcam_validate_and_copy_plane,
 };
 
 fn low_u8(v: usize) -> u8 {
@@ -126,10 +124,16 @@ fn bench_rgb_and_gray_1080p(c: &mut Criterion) {
     });
 
     let rgb24: Vec<u8> = (0..PIXELS_1080P * 3).map(|i| low_u8(i * 7)).collect();
+    let rgb24_px_i32 = i32::try_from(PIXELS_1080P).unwrap_or(0);
     c.bench_function("m13_rgb24_to_bgra8_1080p", |b| {
         b.iter(|| {
-            let _ = convert_rgb24_to_bgra8(black_box(&rgb24), PIXELS_1080P, false, &mut dst);
-            black_box(dst[0]);
+            let rc = vn_webcam_convert_rgb24_to_bgra8(
+                black_box(rgb24.as_ptr()),
+                rgb24_px_i32,
+                0,
+                dst.as_mut_ptr(),
+            );
+            black_box((rc, dst[0]));
         });
     });
 
@@ -175,23 +179,28 @@ fn bench_plane_copy_strided(c: &mut Criterion) {
 
 fn bench_plane_copy_nv12(c: &mut Criterion) {
     let nv12_src = seeded_nv12(640, 480);
-    let nv12_params = PlaneCopyParams {
-        desc: PlaneDesc {
-            width: 640,
-            height: 480,
-            start_index: 0,
-            stride: 640,
-            buffer_capacity: u32::try_from(nv12_src.len()).unwrap_or(0),
-        },
-        format: WebcamPixelFormat::Nv12,
-        alpha_mode: 0,
-        dst_pitch: 640 * 4,
-    };
     let mut nv12_dst = vec![0u8; 640 * 480 * 4];
+    let desc = VnWebcamPlaneDesc {
+        width: 640,
+        height: 480,
+        start_index: 0,
+        stride: 640,
+        buffer_capacity: u32::try_from(nv12_src.len()).unwrap_or(0),
+    };
+    let ffi_req = VnWebcamPlaneCopyRequest {
+        src: nv12_src.as_ptr(),
+        desc,
+        src_cap: u32::try_from(nv12_src.len()).unwrap_or(0),
+        format: 5,
+        alpha_mode: 0,
+        dst: nv12_dst.as_mut_ptr(),
+        dst_pitch: 640 * 4,
+        reserved: 0,
+    };
     c.bench_function("m13_validate_and_copy_plane_nv12_640x480", |b| {
         b.iter(|| {
-            let _ = copy_validated_plane(black_box(&nv12_src), &nv12_params, &mut nv12_dst);
-            black_box(nv12_dst[0]);
+            let rc = vn_webcam_validate_and_copy_plane(black_box(&raw const ffi_req));
+            black_box((rc, nv12_dst[0]));
         });
     });
 }

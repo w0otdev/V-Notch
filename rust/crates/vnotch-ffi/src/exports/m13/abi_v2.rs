@@ -9,8 +9,7 @@ use std::slice;
 
 use vnotch_core::VnCoreError;
 use vnotch_core::webcam::{
-    MAX_PIXELS, PlaneCopyParams, PlaneDesc, WebcamPixelFormat, convert_rgb24_to_bgra8,
-    copy_validated_plane, validate_surface_write_args,
+    MAX_PIXELS, PlaneCopyParams, PlaneDesc, WebcamPixelFormat, validate_surface_write_args,
 };
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
@@ -18,7 +17,7 @@ use crate::events::acquire_shell_event_session;
 use crate::exports::m04::{read_req, to_status, write_out};
 use crate::simd::webcam::{
     convert_gray8_to_bgra8_fast, convert_nv12_to_bgra8_fast, convert_rgb_in_place_fast,
-    convert_yuy2_to_bgra8_fast,
+    convert_rgb24_to_bgra8_fast, convert_yuy2_to_bgra8_fast, copy_validated_plane_fast,
 };
 use crate::sys::webcam::{
     CaptureStartConfig, WebcamEventSink, capture_acquire, capture_create, capture_destroy,
@@ -363,7 +362,7 @@ pub extern "system" fn vn_webcam_validate_and_copy_plane(
                 slice::from_raw_parts_mut(r.dst, dst_len),
             )
         };
-        copy_validated_plane(src, &params, dst).map_err(to_status)
+        copy_validated_plane_fast(src, &params, dst).map_err(to_status)
     })
 }
 
@@ -483,7 +482,7 @@ pub extern "system" fn vn_webcam_convert_rgb24_to_bgra8(
                 slice::from_raw_parts_mut(dst, count * 4),
             )
         };
-        convert_rgb24_to_bgra8(src_slice, count, is_bgr != 0, dst_slice).map_err(to_status)
+        convert_rgb24_to_bgra8_fast(src_slice, count, is_bgr != 0, dst_slice).map_err(to_status)
     })
 }
 
