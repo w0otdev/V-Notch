@@ -333,18 +333,20 @@ mod tests {
         assert_eq!(vn_backdrop_shutdown(), VnStatus::Ok as i32);
     }
 
+    #[repr(C, align(16))]
+    struct AlignedTestBuf([u8; 64]);
+
     #[allow(
         clippy::cast_ptr_alignment,
         reason = "test intentionally produces misaligned pointers to verify FFI alignment checks"
     )]
-    fn unaligned_ptr<T>(raw: &mut [u8; 64]) -> *mut T {
-        // SAFETY: `raw.as_mut_ptr().add(1)` stays within `raw` and intentionally misaligns by 1 byte.
-        unsafe { raw.as_mut_ptr().add(1) }.cast::<T>()
+    fn unaligned_ptr<T>(raw: &mut AlignedTestBuf) -> *mut T {
+        raw.0.as_mut_ptr().wrapping_add(1).cast::<T>()
     }
 
     #[test]
     fn alignment_guards_reject_misaligned_pointers() {
-        let mut raw = [0u8; 64];
+        let mut raw = AlignedTestBuf([0u8; 64]);
         let mut out_res = VnGlassPresenterOpenResult::default();
         let mut out_ok = 0i32;
         assert_eq!(
@@ -360,7 +362,7 @@ mod tests {
     }
 
     #[cfg(feature = "legacy-shims")]
-    fn assert_legacy_alignment_guards(raw: &mut [u8; 64]) {
+    fn assert_legacy_alignment_guards(raw: &mut AlignedTestBuf) {
         let mut out_u8 = 1u8;
         let mut out_hi = 0u64;
         assert_eq!(

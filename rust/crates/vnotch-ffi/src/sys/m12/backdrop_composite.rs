@@ -897,7 +897,7 @@ fn draw_wallpaper_base(scratch: &mut Scratch, screen: HDC, area: RECT) -> bool {
     let width = usize::try_from(area.right - area.left).unwrap_or(0);
     let height = usize::try_from(area.bottom - area.top).unwrap_or(0);
     let src_w = usize::try_from(scratch.wallpaper.width).unwrap_or(0);
-    let src = scratch.wallpaper.as_slice().to_vec();
+    let src = scratch.wallpaper.as_slice();
     let dst = scratch.target.as_mut_slice();
     for row in 0..height {
         let s0 = (oy + row) * src_w + ox;
@@ -1063,8 +1063,8 @@ fn composite_printed_fallback(
     {
         return false;
     }
-    let src = scratch.window.as_slice().to_vec();
-    let summary = inspect_layer_hit(&src, hw, hw, hh);
+    let src = scratch.window.as_slice();
+    let summary = inspect_layer_hit(src, hw, hw, hh);
     if !summary.any_pixel {
         return false;
     }
@@ -1075,7 +1075,7 @@ fn composite_printed_fallback(
     let dx = usize::try_from(hit.left - area.left).unwrap_or(0);
     let dy = usize::try_from(hit.top - area.top).unwrap_or(0);
     blit_or_blend_region(
-        (&src, hw),
+        (src, hw),
         (scratch.target.as_mut_slice(), dst_w),
         (dx, dy, hw, hh),
         summary.needs_blend,
@@ -1416,33 +1416,21 @@ fn copy_printed_dib_hit(
     let (Ok(hw), Ok(hh)) = (usize::try_from(hit_wh.0), usize::try_from(hit_wh.1)) else {
         return false;
     };
-    let dib = if full {
-        &scratch.full_window
-    } else {
-        &scratch.window
-    };
-    let sx = if full {
-        usize::try_from(offset.0).unwrap_or(0)
-    } else {
-        0
-    };
-    let sy = if full {
-        usize::try_from(offset.1).unwrap_or(0)
-    } else {
-        0
-    };
-    let stride = usize::try_from(dib.width).unwrap_or(0);
-    let slice = dib.as_slice();
+    if !full {
+        let stride = usize::try_from(scratch.window.width).unwrap_or(0);
+        return inspect_layer_hit(scratch.window.as_slice(), stride, hw, hh).any_pixel;
+    }
+    let sx = usize::try_from(offset.0).unwrap_or(0);
+    let sy = usize::try_from(offset.1).unwrap_or(0);
+    let stride = usize::try_from(scratch.full_window.width).unwrap_or(0);
+    let slice = scratch.full_window.as_slice();
     if !inspect_layer_hit(&slice[sy * stride + sx..], stride, hw, hh).any_pixel {
         return false;
     }
-    if full {
-        let copied = slice.to_vec();
-        let dst = scratch.window.as_mut_slice();
-        for row in 0..hh {
-            let s0 = (sy + row) * stride + sx;
-            dst[row * hw..(row + 1) * hw].copy_from_slice(&copied[s0..s0 + hw]);
-        }
+    let dst = scratch.window.as_mut_slice();
+    for row in 0..hh {
+        let s0 = (sy + row) * stride + sx;
+        dst[row * hw..(row + 1) * hw].copy_from_slice(&slice[s0..s0 + hw]);
     }
     true
 }
@@ -1538,8 +1526,8 @@ fn check_layer_samples(
     scratch: &mut Scratch,
 ) -> Option<isize> {
     let target_w = area.right - area.left;
-    let tpx = scratch.target.as_slice().to_vec();
-    let spx = scratch.screen_samples.as_slice().to_vec();
+    let tpx = scratch.target.as_slice();
+    let spx = scratch.screen_samples.as_slice();
     let sw = scratch.screen_samples.width;
     for (idx, layer) in state.layers.iter().enumerate() {
         // SAFETY: `GetWindowLongPtrW` reads `GWL_EXSTYLE` on enumerated `layer.hwnd`.
@@ -1553,29 +1541,37 @@ fn check_layer_samples(
             continue;
         };
         let (count, mismatches) = compare_hit_points(
-            (&tpx, target_w, area),
-            (&spx, sw, sampled_area),
+            (tpx, target_w, area),
+            (spx, sw, sampled_area),
             (state, idx, hit),
         );
         if (count > 0 && mismatches * 2 >= count) || (live_overlay && count == 0) {
             return Some(layer.hwnd);
         }
         if count > 0 {
-            record_verified_layer(scratch, layer.hwnd, live_overlay);
+            record_verified_layer(
+                (&mut scratch.verified, &mut scratch.overlay_checks),
+                layer.hwnd,
+                live_overlay,
+            );
         }
     }
     None
 }
 
-fn record_verified_layer(scratch: &mut Scratch, hwnd: isize, live_overlay: bool) {
+fn record_verified_layer(
+    (verified, overlay_checks): (&mut Vec<isize>, &mut Vec<OverlayCheck>),
+    hwnd: isize,
+    live_overlay: bool,
+) {
     if live_overlay {
-        scratch.overlay_checks.push(OverlayCheck {
+        overlay_checks.push(OverlayCheck {
             hwnd,
             until_ms: now_u64() + OVERLAY_CACHE_TTL_MS,
             bad: false,
         });
     } else {
-        scratch.verified.push(hwnd);
+        verified.push(hwnd);
     }
 }
 
