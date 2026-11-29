@@ -86,12 +86,6 @@ pub fn validate_surface_write_args(width: i32, height: i32, pitch: i32) -> Resul
             "destination pitch smaller than row bytes",
         ));
     }
-    let total_pixels = i64::from(width) * i64::from(height);
-    if total_pixels > i64::from(MAX_PIXELS) {
-        return Err(VnCoreError::InvalidArg(
-            "surface pixel count exceeds MAX_PIXELS",
-        ));
-    }
     Ok(())
 }
 
@@ -201,9 +195,13 @@ fn copy_packed_rows(
     params: &PlaneCopyParams,
     dst: &mut [u8],
 ) -> Result<(), VnCoreError> {
+    let dst_total_i32 = plane
+        .dst_row_bytes
+        .checked_mul(plane.height)
+        .and_then(|bytes| i32::try_from(bytes).ok());
     let is_contiguous = plane.stride == i64::try_from(plane.row_bytes).unwrap_or(i64::MAX)
         && plane.dst_pitch == plane.dst_row_bytes
-        && i32::try_from(plane.dst_row_bytes.saturating_mul(plane.height)).is_ok();
+        && dst_total_i32.is_some();
     if is_contiguous {
         let start = usize::try_from(plane.start_index)
             .map_err(|_| VnCoreError::InvalidArg("invalid start index"))?;
@@ -298,7 +296,9 @@ fn copy_nv12_plane(
     dst: &mut [u8],
 ) -> Result<(), VnCoreError> {
     let (w, h, start_u, stride_u, dst_pitch) = validate_nv12_bounds(src, params, dst.len())?;
-    if stride_u == w && dst_pitch == w * 4 {
+    let within_max_pixels =
+        i64::from(params.desc.width) * i64::from(params.desc.height) <= i64::from(MAX_PIXELS);
+    if stride_u == w && dst_pitch == w * 4 && within_max_pixels {
         return convert_nv12_to_bgra8(&src[start_u..], params.desc.width, params.desc.height, dst);
     }
     let uv_base = start_u + h * stride_u;
@@ -320,6 +320,13 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn surface_write_args_allow_tall_planes_exceeding_max_pixels() {
+        assert!(validate_surface_write_args(16_384, 65_536, 16_384 * 4).is_ok());
+        assert!(validate_surface_write_args(MAX_PIXELS, 2, MAX_PIXELS * 4).is_ok());
+        assert!(validate_surface_write_args(MAX_PIXELS + 1, 1, i32::MAX).is_err());
+    }
 
     #[test]
     fn gpu_dimension_validation_matches_golden_bounds() {

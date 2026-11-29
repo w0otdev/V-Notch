@@ -157,7 +157,12 @@ fn round_positive_even(scaled: f64, cap: u32) -> u32 {
         reason = "clamped to [1.0, cap as f64] finite non-negative integer range"
     )]
     let int_val = clamped as u32;
-    int_val.max(1).saturating_add(1) & !1u32
+    let rounded = int_val.max(1).saturating_add(1) & !1u32;
+    if cap >= 2 {
+        rounded.min(cap & !1u32)
+    } else {
+        rounded
+    }
 }
 
 #[cfg(test)]
@@ -201,6 +206,18 @@ mod tests {
         assert_eq!(
             compute_preview_dimensions(1001, 1001, 640, 480).unwrap(),
             Some((480, 480))
+        );
+        assert_eq!(
+            compute_preview_dimensions(1000, 500, 641, 481).unwrap(),
+            Some((640, 320))
+        );
+        assert_eq!(
+            compute_preview_dimensions(1000, 1000, 5, 3).unwrap(),
+            Some((4, 2))
+        );
+        assert_eq!(
+            compute_preview_dimensions(1000, 500, 5, 3).unwrap(),
+            Some((4, 2))
         );
         assert!(compute_preview_dimensions(0, 480, 640, 480).is_err());
         assert!(compute_preview_dimensions(640, 0, 640, 480).is_err());

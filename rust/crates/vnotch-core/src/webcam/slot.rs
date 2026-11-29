@@ -378,6 +378,13 @@ impl WebcamFrameSlot {
         Ok(true)
     }
 
+    /// Returns metadata and pixels for the front CPU frame without consuming it or starting a lease.
+    #[must_use]
+    pub fn peek_cpu_front(&self) -> Option<(CpuFrameMeta, &[u8])> {
+        let meta = self.front_meta?;
+        Some((meta, &self.cpu_front[..meta.byte_len]))
+    }
+
     /// Acquires the ready front CPU frame for UI presentation, holding the 1-deep CPU lease until released.
     pub fn take_cpu_front(&mut self) -> Option<(CpuFrameMeta, &[u8])> {
         let meta = self.front_meta.take()?;
@@ -520,6 +527,30 @@ mod tests {
         slot.clear_gpu_pending(true);
         assert_eq!(slot.slot_state(), FrameSlotState::Idle);
         assert!(!slot.snapshot().gpu_enabled);
+    }
+
+    #[test]
+    fn peek_cpu_front_preserves_frame_until_take_cpu_front() {
+        let mut slot = WebcamFrameSlot::new(30, false);
+        let gen1 = slot.try_begin_start().unwrap();
+        assert!(
+            slot.publish_cpu_frame(req(gen1, 2, 1, 50_000_000), |buf| {
+                buf.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                Ok(())
+            })
+            .unwrap()
+        );
+        let (peek_meta, peek_bytes) = slot.peek_cpu_front().unwrap();
+        assert_eq!(peek_meta.byte_len, 8);
+        assert_eq!(peek_bytes, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(slot.slot_state(), FrameSlotState::CpuReady);
+
+        let (take_meta, take_bytes) = slot.take_cpu_front().unwrap();
+        assert_eq!(take_meta, peek_meta);
+        assert_eq!(take_bytes, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(slot.peek_cpu_front().is_none());
+        slot.release_cpu_lease();
+        assert_eq!(slot.slot_state(), FrameSlotState::Idle);
     }
 
     proptest! {
