@@ -250,7 +250,7 @@ pub struct DynamicFresnelStep {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "value is checked in (0.0, 255.0) before rounding"
+    reason = "value is checked in (0.0, 255.0) before inline round-ties-to-even"
 )]
 fn round_to_byte(value: f64) -> u8 {
     if !value.is_finite() || value <= 0.0 {
@@ -259,7 +259,14 @@ fn round_to_byte(value: f64) -> u8 {
     if value >= 255.0 {
         return 255;
     }
-    (value.round_ties_even() as i32).clamp(0, 255) as u8
+    let trunc = value as i32;
+    let frac = value - f64::from(trunc);
+    let rounded = if frac > 0.5 || (frac.to_bits() == 0.5_f64.to_bits() && (trunc & 1) != 0) {
+        trunc + 1
+    } else {
+        trunc
+    };
+    rounded.clamp(0, 255) as u8
 }
 
 fn build_fresnel_tint(rgb: [u8; 3]) -> [u8; 3] {
@@ -358,6 +365,26 @@ mod tests {
         assert!(!s.advance(1.0 / 60.0));
         s.snap_to_targets();
         assert!(s.advance(1.0 / 60.0));
+    }
+
+    #[test]
+    fn round_to_byte_matches_round_ties_even_on_half_boundaries() {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "test helper clamps rounded value to [0, 255]"
+        )]
+        let ref_byte = |v: f64| -> u8 {
+            u8::try_from((v.round_ties_even() as i32).clamp(0, 255)).unwrap_or(0)
+        };
+        for i in 0..=255 {
+            let v = f64::from(i) + 0.5;
+            assert_eq!(round_to_byte(v), ref_byte(v));
+            assert_eq!(round_to_byte(v - 1e-12), ref_byte(v - 1e-12));
+            assert_eq!(round_to_byte(v + 1e-12), ref_byte(v + 1e-12));
+        }
+        assert_eq!(round_to_byte(f64::NAN), 0);
+        assert_eq!(round_to_byte(-0.5), 0);
+        assert_eq!(round_to_byte(255.5), 255);
     }
 
     proptest! {

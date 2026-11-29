@@ -11,10 +11,11 @@ use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use vnotch_core::glass::{
     BackdropSampleRect, DynamicFresnelInput, GlassInteractionState, GlassMapParams,
     HorizontalBlurRegion, RefractGatherConfig, RefractionLutParams, UploadDeltaRequest,
-    VerticalBlurRegion, box_blur_horizontal, box_blur_vertical, build_refraction_lut,
-    build_refraction_rows, compute_cpu_rim_opacities, copy_changed_rows, frame_fingerprint_fnv1a,
-    frame_hash_128, refract_gather, sample_backdrop_optics, step_dynamic_fresnel,
+    VerticalBlurRegion, box_blur_horizontal, build_refraction_lut, build_refraction_rows,
+    compute_cpu_rim_opacities, copy_changed_rows, frame_fingerprint_fnv1a, sample_backdrop_optics,
+    step_dynamic_fresnel,
 };
+use vnotch_rust::simd::glass::{box_blur_vertical_fast, frame_hash_128_fast, refract_gather_fast};
 
 const W: i32 = 512;
 const H: i32 = 128;
@@ -63,7 +64,7 @@ fn default_map_params() -> GlassMapParams {
 fn bench_hashing(group: &mut BenchmarkGroup<'_, WallTime>) {
     let bgra = seed_bgra(19);
     group.bench_function("m12_frame_hash_128_256k", |b| {
-        b.iter(|| black_box(frame_hash_128(black_box(&bgra))));
+        b.iter(|| black_box(frame_hash_128_fast(black_box(&bgra))));
     });
     group.bench_function("m12_frame_fingerprint_512x128", |b| {
         b.iter(|| black_box(frame_fingerprint_fnv1a(black_box(&bgra), W, H)));
@@ -93,7 +94,7 @@ fn bench_box_blur(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
     let _ = box_blur_horizontal(&src, &mut tmp, h_reg);
     group.bench_function("m12_box_blur_vert_512x128_r12", |b| {
-        b.iter(|| black_box(box_blur_vertical(black_box(&tmp), &mut dst, v_reg)));
+        b.iter(|| black_box(box_blur_vertical_fast(black_box(&tmp), &mut dst, v_reg)));
     });
 }
 
@@ -144,7 +145,7 @@ fn bench_refract_gather(
     };
     group.bench_function("m12_refract_gather_512x128", |b| {
         b.iter(|| {
-            black_box(refract_gather(
+            black_box(refract_gather_fast(
                 black_box(&src),
                 &mut dst,
                 black_box(map),

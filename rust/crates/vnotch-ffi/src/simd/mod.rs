@@ -1,6 +1,9 @@
 //! Runtime-dispatched `x86_64` AVX2+FMA SIMD kernels for M06 imaging, M07 audio DSP, and M13 webcam paths.
 
 pub mod fft_avx2;
+pub mod glass;
+#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
+pub mod glass_avx2;
 #[cfg(all(target_arch = "x86_64", feature = "ffi-exports"))]
 pub mod oklab_avx2;
 pub mod webcam;

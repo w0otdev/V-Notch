@@ -56,6 +56,12 @@ pub struct ExactByteAverage {
 }
 
 impl ExactByteAverage {
+    /// Returns `(divisor, reciprocal)` for SIMD reciprocal multiplication kernels.
+    #[must_use]
+    pub const fn raw_parts(&self) -> (u32, u64) {
+        (self.divisor, self.reciprocal)
+    }
+
     /// Creates an exact byte divider for window width `d >= 1`.
     #[must_use]
     pub const fn new(d: i32) -> Self {
@@ -314,22 +320,31 @@ pub fn box_blur_vertical(
     region: VerticalBlurRegion,
 ) -> Result<(), VnCoreError> {
     let b = validate_vert_args(src.len(), dst.len(), region)?;
-    if b.col_start == b.col_end {
+    let col_len = b.col_end - b.col_start;
+    if col_len == 0 {
         return Ok(());
     }
     let h_i32 = i32::try_from(b.height).unwrap_or(MAX_DIMENSION);
     let rad = usize::try_from(b.radius).unwrap_or(0);
-    for col in b.col_start..b.col_end {
-        let mut sum = 0i32;
-        for dy in -b.radius..=b.radius {
-            let sy = usize::try_from(dy.clamp(0, h_i32 - 1)).unwrap_or(0);
-            sum += i32::from(src[sy * b.stride + col]);
+    let mut col_sums = vec![0i32; col_len];
+    for dy in -b.radius..=b.radius {
+        let sy = usize::try_from(dy.clamp(0, h_i32 - 1)).unwrap_or(0);
+        let row = &src[sy * b.stride + b.col_start..sy * b.stride + b.col_end];
+        for (sum, &px) in col_sums.iter_mut().zip(row.iter()) {
+            *sum += i32::from(px);
         }
-        for y in 0..b.height {
-            dst[y * b.stride + col] = b.divisor.divide(sum);
-            let in_y = (b.height - 1).min(y + rad + 1);
-            let out_y = y.saturating_sub(rad);
-            sum += i32::from(src[in_y * b.stride + col]) - i32::from(src[out_y * b.stride + col]);
+    }
+    for y in 0..b.height {
+        let dst_row = &mut dst[y * b.stride + b.col_start..y * b.stride + b.col_end];
+        for (d, &sum) in dst_row.iter_mut().zip(col_sums.iter()) {
+            *d = b.divisor.divide(sum);
+        }
+        let in_y = (b.height - 1).min(y + rad + 1);
+        let out_y = y.saturating_sub(rad);
+        let in_row = &src[in_y * b.stride + b.col_start..in_y * b.stride + b.col_end];
+        let out_row = &src[out_y * b.stride + b.col_start..out_y * b.stride + b.col_end];
+        for ((sum, &inp), &outp) in col_sums.iter_mut().zip(in_row).zip(out_row) {
+            *sum += i32::from(inp) - i32::from(outp);
         }
     }
     Ok(())

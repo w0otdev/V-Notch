@@ -108,6 +108,16 @@ impl Hash64State {
     }
 }
 
+/// Finalizes a 128-bit digest from `(lo, hi)` accumulator fold at byte `offset`.
+#[must_use]
+pub fn frame_hash_128_finish_tail(data: &[u8], offset: usize, lo: u64, hi: u64) -> (u64, u64) {
+    let (tail_lo, tail_hi) = hash_tail_words_and_bytes(data, offset, lo, hi);
+    (
+        avalanche64(tail_lo ^ tail_hi),
+        avalanche64(tail_hi ^ tail_lo.wrapping_mul(K_PRIME_LO)),
+    )
+}
+
 /// Computes the exact 128-bit `(lo, hi)` digest matching `vn_glass_frame_hash_128` AVX2 lane reduction.
 #[must_use]
 pub fn frame_hash_128(data: &[u8]) -> (u64, u64) {
@@ -130,11 +140,7 @@ pub fn frame_hash_128(data: &[u8]) -> (u64, u64) {
         (lo, hi) = state.fold();
     }
 
-    (lo, hi) = hash_tail_words_and_bytes(data, offset, lo, hi);
-    (
-        avalanche64(lo ^ hi),
-        avalanche64(hi ^ lo.wrapping_mul(K_PRIME_LO)),
-    )
+    frame_hash_128_finish_tail(data, offset, lo, hi)
 }
 
 fn hash_tail_words_and_bytes(

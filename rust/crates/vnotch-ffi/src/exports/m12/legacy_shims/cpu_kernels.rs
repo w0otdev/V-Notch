@@ -6,14 +6,15 @@
     reason = "Every extern \"system\" FFI export validates pointer nullness, lengths, and alignment inside ffi_guard"
 )]
 
+use crate::simd::glass::{box_blur_vertical_fast, frame_hash_128_fast, refract_gather_fast};
 use vnotch_core::glass::{
     BackdropOptics, BackdropSampleRect, DynamicFresnelInput, DynamicFresnelStep, FrameSubmitQuery,
     GlassInteractionState, GlassMapParams, HorizontalBlurRegion, RefractGatherConfig,
     RefractionLutParams, UploadDeltaRequest, VerticalBlurRegion, analyze_backdrop_samples,
-    box_blur_horizontal, box_blur_vertical, build_refraction_lut, build_refraction_rows,
-    compute_capture_interval_ms, compute_cpu_rim_opacities, compute_squircle_lut,
-    copy_changed_rows, frame_fingerprint_fnv1a, frame_hash_128, gaussian_box_radii, refract_gather,
-    sample_backdrop_optics, score_d3d9_adapter_u16, should_submit_frame, step_dynamic_fresnel,
+    box_blur_horizontal, build_refraction_lut, build_refraction_rows, compute_capture_interval_ms,
+    compute_cpu_rim_opacities, compute_squircle_lut, copy_changed_rows, frame_fingerprint_fnv1a,
+    gaussian_box_radii, sample_backdrop_optics, score_d3d9_adapter_u16, should_submit_frame,
+    step_dynamic_fresnel,
 };
 
 use super::super::pods::{
@@ -266,7 +267,7 @@ unsafe fn run_refract_gather_shim(
             .ok_or(VnStatus::InvalidArg)?;
     // SAFETY: all cell indices in `map_slice[start..end]` fall within `src_bytes_needed`.
     let src_slice = unsafe { core::slice::from_raw_parts(src, src_bytes_needed) };
-    refract_gather(src_slice, dst_slice, map_slice, cfg).map_err(|ref e| map_core_err(e))
+    refract_gather_fast(src_slice, dst_slice, map_slice, cfg).map_err(|ref e| map_core_err(e))
 }
 
 fn max_refract_src_bytes(cells: &[i32], stride: i32) -> Option<usize> {
@@ -388,7 +389,7 @@ unsafe fn run_box_blur_vertical_shim(
             core::slice::from_raw_parts_mut(dst, bytes),
         )
     };
-    box_blur_vertical(src_s, dst_s, reg).map_err(|ref e| map_core_err(e))
+    box_blur_vertical_fast(src_s, dst_s, reg).map_err(|ref e| map_core_err(e))
 }
 
 /// Legacy ABI 2.1 shim for `vn_glass_frame_hash_128`.
@@ -412,7 +413,7 @@ pub extern "system" fn vn_glass_frame_hash_128(
             // SAFETY: caller guarantees `data` has `length` readable bytes.
             unsafe { core::slice::from_raw_parts(data, len_u) }
         };
-        let (lo, hi) = frame_hash_128(slice);
+        let (lo, hi) = frame_hash_128_fast(slice);
         // SAFETY: `out_lo` and `out_hi` are non-null and writable.
         unsafe {
             *out_lo = lo;

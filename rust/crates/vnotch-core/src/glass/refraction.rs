@@ -196,24 +196,43 @@ fn glass_hash(ix: i32, iy: i32) -> f64 {
     f64::from((h ^ (h >> 16)) & 0x00FF_FFFF) * (1.0 / 16_777_216.0)
 }
 
-/// Deterministic 2D value noise in `[0.0, 1.0]` used by refraction distortion.
-#[must_use]
+#[inline]
 #[allow(
     clippy::cast_possible_truncation,
-    reason = "clamped coordinates are bounded in [-1e8, 1e8], safely within i32"
+    reason = "caller clamps v within [-1e8, 1e8] before calling floor_i32"
 )]
+fn floor_i32(v: f64) -> i32 {
+    let t = v as i32;
+    if f64::from(t) > v { t - 1 } else { t }
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "caller checks 0.0 <= v <= 256.0 before calling round_ties_even_nonneg"
+)]
+fn round_ties_even_nonneg(v: f64) -> i32 {
+    let t = v as i32;
+    let frac = v - f64::from(t);
+    if frac > 0.5 || (frac.to_bits() == 0.5_f64.to_bits() && (t & 1) != 0) {
+        t + 1
+    } else {
+        t
+    }
+}
+
+/// Deterministic 2D value noise in `[0.0, 1.0]` used by refraction distortion.
+#[must_use]
 pub fn value_noise(px: f64, py: f64) -> f64 {
     if !px.is_finite() || !py.is_finite() {
         return 0.5;
     }
     let cx = px.clamp(-1e8, 1e8);
     let cy = py.clamp(-1e8, 1e8);
-    let floor_x = cx.floor();
-    let floor_y = cy.floor();
-    let ix = floor_x as i32;
-    let iy = floor_y as i32;
-    let fx = smoother01(cx - floor_x);
-    let fy = smoother01(cy - floor_y);
+    let ix = floor_i32(cx);
+    let iy = floor_i32(cy);
+    let fx = smoother01(cx - f64::from(ix));
+    let fy = smoother01(cy - f64::from(iy));
     let h00 = glass_hash(ix, iy);
     let h10 = glass_hash(ix + 1, iy);
     let h01 = glass_hash(ix, iy + 1);
@@ -235,19 +254,14 @@ fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
 }
 
 #[inline]
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "coord is clamped to [-1.0, max + 1.0] and weight to [0, 256]"
-)]
 fn quantize_axis_coord(coord: f64, max_bound: i32) -> (i32, i32) {
     let safe = if coord.is_finite() {
         coord.clamp(-1.0, f64::from(max_bound.max(0)) + 1.0)
     } else {
         0.0
     };
-    let floor_val = safe.floor();
-    let idx = floor_val as i32;
-    let frac = safe - floor_val;
+    let idx = floor_i32(safe);
+    let frac = safe - f64::from(idx);
     if idx < 0 {
         (0, 0)
     } else if idx >= max_bound {
@@ -257,7 +271,10 @@ fn quantize_axis_coord(coord: f64, max_bound: i32) -> (i32, i32) {
             (0, 0)
         }
     } else {
-        (idx, ((frac * 256.0).round_ties_even() as i32).clamp(0, 256))
+        (
+            idx,
+            round_ties_even_nonneg((frac * 256.0).clamp(0.0, 256.0)).clamp(0, 256),
+        )
     }
 }
 
@@ -589,7 +606,7 @@ impl RowBuildCtx {
             (cell[0], cell[1]) = self.pack(sample.0 - dx, sample.1 - dy);
             (cell[2], cell[3]) = self.pack(sample.0 + dx, sample.1 + dy);
             cell[4] = FILTERED_FOOTPRINT;
-            cell[5] = (256.0 * (ca_s / spread).min(1.0)).round_ties_even() as i32;
+            cell[5] = round_ties_even_nonneg((256.0 * (ca_s / spread).min(1.0)).max(0.0));
         } else if ca_s <= 0.01 {
             let (s_idx, s_aux) = self.pack(sample.0, sample.1);
             *cell = [s_idx, s_aux, s_idx, s_aux, s_idx, s_aux];
@@ -684,6 +701,19 @@ fn sample_mono_pixel(
         out[ch] = ((p00 * inv_w.0 + p10 * wx) * inv_w.1 + (p01 * inv_w.0 + p11 * wx) * wy) >> 16;
     }
     Ok(out)
+}
+
+/// Samples and bounds-checks one BGR pixel (mono, footprint, or per-channel chromatic aberration).
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on negative or out-of-bounds map offsets.
+#[inline]
+pub fn sample_pixel_bgr_checked(
+    src: &[u8],
+    m: &[i32; 6],
+    stride: usize,
+) -> Result<[i32; 3], VnCoreError> {
+    sample_pixel_bgr(src, m, stride)
 }
 
 #[inline]
