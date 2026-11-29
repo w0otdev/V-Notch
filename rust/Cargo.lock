@@ -2506,6 +2506,7 @@ dependencies = [
  "proptest",
  "pulldown-cmark",
  "quick-xml",
+ "rayon",
  "serde",
  "serde_json",
  "sha2",

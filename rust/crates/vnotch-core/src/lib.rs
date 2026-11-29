@@ -10,6 +10,7 @@ pub mod audio;
 pub mod clipboard;
 pub mod error;
 pub mod foundation;
+pub mod glass;
 pub mod i18n;
 pub mod imaging;
 pub mod log;

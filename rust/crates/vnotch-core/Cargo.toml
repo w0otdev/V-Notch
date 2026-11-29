@@ -17,8 +17,6 @@ postcard.workspace = true
 pulldown-cmark.workspace = true
 unicode-normalization.workspace = true
 quick-xml.workspace = true
-flate2.workspace = true
-hmac.workspace = true
 p256.workspace = true
 sha1.workspace = true
 sha2.workspace = true
@@ -34,8 +32,7 @@ zeroize.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
 whatlang.workspace = true
-zip.workspace = true
-flate2.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

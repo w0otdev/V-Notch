@@ -65,5 +65,9 @@ harness = false
 name = "m11_translation"
 harness = false
 
+[[bench]]
+name = "m12_glass"
+harness = false
+
 [lints]
 workspace = true

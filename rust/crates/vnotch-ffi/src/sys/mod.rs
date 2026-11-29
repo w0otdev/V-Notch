@@ -19,4 +19,6 @@ pub mod m10;
 #[cfg(feature = "ffi-exports")]
 pub mod m11;
 #[cfg(feature = "ffi-exports")]
+pub mod m12;
+#[cfg(feature = "ffi-exports")]
 pub mod memory;
