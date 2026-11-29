@@ -247,18 +247,7 @@ impl ClipboardVault {
             };
         }
         if self.epoch() != prepared.expected_epoch {
-            if matches!(self.state, VaultState::Unlocked { .. }) {
-                let status = if prepared.outcome.is_ok() {
-                    ClipboardUnlockStatus::Success
-                } else {
-                    ClipboardUnlockStatus::InvalidPin
-                };
-                return ClipboardUnlockResult {
-                    status,
-                    retry_after_utc: UtcTicks(0),
-                };
-            }
-            return self.record_failed_attempt(now_ticks);
+            return self.handle_stale_epoch_unlock(prepared.outcome.is_ok(), now_ticks);
         }
         match prepared.outcome {
             Ok(key) => {
@@ -306,6 +295,25 @@ impl ClipboardVault {
             Ok(key) => self.publish_unlocked(key),
             Err(()) => self.record_failed_attempt(now_ticks),
         }
+    }
+
+    fn handle_stale_epoch_unlock(
+        &mut self,
+        outcome_ok: bool,
+        now_ticks: i64,
+    ) -> ClipboardUnlockResult {
+        if matches!(self.state, VaultState::Unlocked { .. }) {
+            let status = if outcome_ok {
+                ClipboardUnlockStatus::Success
+            } else {
+                ClipboardUnlockStatus::InvalidPin
+            };
+            return ClipboardUnlockResult {
+                status,
+                retry_after_utc: UtcTicks(0),
+            };
+        }
+        self.record_failed_attempt(now_ticks)
     }
 
     fn publish_unlocked(&mut self, key: Zeroizing<[u8; 32]>) -> ClipboardUnlockResult {

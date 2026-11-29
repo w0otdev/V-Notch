@@ -2666,46 +2666,28 @@ mod tests {
         }
     }
 
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn reparse_hydrated_cloud_kept_and_disallowed_rejected() {
+    fn setup_reparse_fixture(root: &Path) -> (ClipboardStore, PathBuf, PathBuf, PathBuf) {
         use crate::seam::FileEntryMeta;
-        let root = temp_store_root("reparse");
         let src = root.join("src");
         fs::create_dir_all(&src).unwrap();
-        let (hydrated, dehydrated, symlink) = (
-            src.join("cloud_ok.txt"),
-            src.join("cloud_off.txt"),
-            src.join("link.txt"),
-        );
-        fs::write(&hydrated, b"ok").unwrap();
-        fs::write(&dehydrated, b"off").unwrap();
-        fs::write(&symlink, b"sym").unwrap();
+        let (ok_p, off_p, sym_p) = (src.join("ok.txt"), src.join("off.txt"), src.join("sym.txt"));
+        for p in [&ok_p, &off_p, &sym_p] {
+            fs::write(p, b"data").unwrap();
+        }
+        let meta = |attributes, reparse_tag| FileEntryMeta {
+            attributes,
+            reparse_tag,
+        };
         let map = HashMap::from([
+            (ok_p.clone(), meta(FILE_ATTR_REPARSE_POINT, 0x9000_001A)),
             (
-                hydrated.clone(),
-                FileEntryMeta {
-                    attributes: FILE_ATTR_REPARSE_POINT,
-                    reparse_tag: 0x9000_001A,
-                },
+                off_p.clone(),
+                meta(FILE_ATTR_REPARSE_POINT | DEHYDRATED_ATTR_MASK, 0x9000_001A),
             ),
-            (
-                dehydrated.clone(),
-                FileEntryMeta {
-                    attributes: FILE_ATTR_REPARSE_POINT | DEHYDRATED_ATTR_MASK,
-                    reparse_tag: 0x9000_001A,
-                },
-            ),
-            (
-                symlink.clone(),
-                FileEntryMeta {
-                    attributes: FILE_ATTR_REPARSE_POINT,
-                    reparse_tag: 0xA000_000C,
-                },
-            ),
+            (sym_p.clone(), meta(FILE_ATTR_REPARSE_POINT, 0xA000_000C)),
         ]);
         let mut store = ClipboardStore::new(
-            root.clone(),
+            root.to_path_buf(),
             ClipboardPolicy::default(),
             ClipboardStoreDeps {
                 clock: Arc::new(TestClock(AtomicI64::new(639_000_000_000_000_000))),
@@ -2715,21 +2697,27 @@ mod tests {
             },
         );
         store.initialize().unwrap();
-        let cap_ok = ClipboardCapture {
-            file_paths: vec![hydrated.to_string_lossy().into_owned()],
+        (store, ok_p, off_p, sym_p)
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn reparse_hydrated_cloud_kept_and_disallowed_rejected() {
+        let root = temp_store_root("reparse");
+        let (mut store, hydrated, dehydrated, symlink) = setup_reparse_fixture(&root);
+        let cap = |p: &Path| ClipboardCapture {
+            file_paths: vec![p.to_string_lossy().into_owned()],
             ..ClipboardCapture::default()
         };
-        assert!(store.import(&cap_ok, true).is_ok());
-        for bad in [&dehydrated, &symlink] {
-            let cap_bad = ClipboardCapture {
-                file_paths: vec![bad.to_string_lossy().into_owned()],
-                ..ClipboardCapture::default()
-            };
-            assert!(matches!(
-                store.import(&cap_bad, true),
-                Err(VnCoreError::InvalidArg(_))
-            ));
-        }
+        assert!(store.import(&cap(&hydrated), true).is_ok());
+        assert!(matches!(
+            store.import(&cap(&dehydrated), true),
+            Err(VnCoreError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            store.import(&cap(&symlink), true),
+            Err(VnCoreError::InvalidArg(_))
+        ));
         let _ = fs::remove_dir_all(&root);
     }
 }
