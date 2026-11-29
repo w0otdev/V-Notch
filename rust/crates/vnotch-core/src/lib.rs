@@ -5,13 +5,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai_usage;
 pub mod error;
 pub mod foundation;
 pub mod i18n;
 pub mod imaging;
 pub mod log;
+pub mod notify;
 pub mod perf;
 pub mod platform;
+pub mod power;
+pub mod privacy;
 pub mod seam;
 pub mod security;
 pub mod settings;

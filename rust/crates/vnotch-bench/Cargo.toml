@@ -35,6 +35,10 @@ name = "m04_platform_shell"
 harness = false
 
 [[bench]]
+name = "m05_power_privacy_notify"
+harness = false
+
+[[bench]]
 name = "m06_imaging_color"
 harness = false
 

@@ -88,6 +88,12 @@ impl<E> EventQueue<E> {
         self.target_hwnd.store(hwnd, Ordering::Release);
     }
 
+    /// Returns the currently configured Win32 wakeup target `HWND` (`0` = disabled).
+    #[must_use]
+    pub fn target_hwnd(&self) -> isize {
+        self.target_hwnd.load(Ordering::Acquire)
+    }
+
     /// Pushes an event without blocking and posts a coalesced wakeup if one is not already pending.
     ///
     /// # Errors

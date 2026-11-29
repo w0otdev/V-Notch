@@ -108,7 +108,7 @@ pub fn read_unaligned_req<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `ptr` is null.
-pub fn write_unaligned_out<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
+pub(super) fn write_unaligned_out<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
     if ptr.is_null() {
         return Err(VnStatus::InvalidArg);
     }

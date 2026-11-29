@@ -928,10 +928,10 @@ pub extern "system" fn vn_process_snapshot(
     out_total: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if capacity < 0 || buffer.is_null() || !buffer.is_aligned() {
+        let cap = usize::try_from(capacity).map_err(|_| VnStatus::InvalidArg)?;
+        if cap > 0 && (buffer.is_null() || !buffer.is_aligned()) {
             return Err(VnStatus::InvalidArg);
         }
-        let cap = usize::try_from(capacity).map_err(|_| VnStatus::InvalidArg)?;
         if out_written.is_null()
             || !out_written.is_aligned()
             || out_total.is_null()
@@ -939,8 +939,12 @@ pub extern "system" fn vn_process_snapshot(
         {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `buffer` is non-null, 4-byte aligned, and writable for `cap` `VnProcessEntry` items.
-        let slice = unsafe { std::slice::from_raw_parts_mut(buffer, cap) };
+        let slice = if cap == 0 {
+            &mut []
+        } else {
+            // SAFETY: `buffer` is non-null, aligned, and writable for `cap` `VnProcessEntry` items.
+            unsafe { std::slice::from_raw_parts_mut(buffer, cap) }
+        };
         let (written, total) = capture_process_snapshot(slice).map_err(to_status)?;
         write_out(out_written, written)?;
         write_out(out_total, total)?;
