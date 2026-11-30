@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using LanguageDetection;
+using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
@@ -81,7 +82,7 @@ internal static partial class TranslationLanguages
     {
         ct.ThrowIfCancellationRequested();
         string normalized = text.Normalize(NormalizationForm.FormC);
-        string? scriptHint = TranslationPhraseGlossary.Find(normalized)?.Source ?? DetectUnambiguousScript(normalized);
+        string? scriptHint = FindGlossarySource(normalized) ?? DetectUnambiguousScript(normalized);
         // Short sentences can be identified confidently too. Requiring 40 letters
         // sent already-translated selections through model loading and inference.
         if (!HasAtLeastLetters(normalized, 12))
@@ -93,7 +94,7 @@ internal static partial class TranslationLanguages
             {
                 ct.ThrowIfCancellationRequested();
                 string? hint = scriptHint;
-                var best = Detector.Value.DetectAll(normalized).MaxBy(value => value.Probability);
+                var best = DetectBestLocked(normalized);
                 string? detected = FromDetectorCode(best?.Language);
                 hint ??= detected;
                 double? confidence = hint == detected ? best?.Probability : null;
@@ -110,11 +111,15 @@ internal static partial class TranslationLanguages
     internal static string? Detect(string text)
     {
         text = text.Normalize(NormalizationForm.FormC);
-        if (TranslationPhraseGlossary.Find(text) is { } phrase) return phrase.Source;
+        if (FindGlossarySource(text) is { } glossarySource) return glossarySource;
         string? script = DetectUnambiguousScript(text);
         if (script != null) return script;
         if (!HasAtLeastLetters(text, 12)) return null;
-        string? code = Detector.Value.Detect(text);
+        string? code;
+        lock (Detector)
+        {
+            code = Detector.Value.Detect(text);
+        }
         return FromDetectorCode(code);
     }
 
@@ -181,10 +186,19 @@ internal static partial class TranslationLanguages
         }
     }
 
+    private static (string? Language, double Probability)? DetectBestLocked(string text)
+    {
+        lock (Detector)
+        {
+            var best = Detector.Value.DetectAll(text).MaxBy(x => x.Probability);
+            return best is null ? null : (best.Language, best.Probability);
+        }
+    }
+
     private static string? ConfidentLanguage(string text)
     {
-        var best = Detector.Value.DetectAll(text).MaxBy(x => x.Probability);
-        return best?.Probability >= 0.995 ? FromDetectorCode(best.Language) : null;
+        var best = DetectBestLocked(text);
+        return best?.Probability >= 0.995 ? FromDetectorCode(best.Value.Language) : null;
     }
 
     private static string? FromDetectorCode(string? code) =>
@@ -202,16 +216,47 @@ internal static partial class TranslationLanguages
         }
     }
 
-    [LibraryImport("VNotch.Native.dll")]
+    private static unsafe string? FindGlossarySource(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        const string AutoSource = "auto";
+        Span<char> srcBuf = stackalloc char[16];
+        Span<char> meaningBuf = stackalloc char[512];
+        fixed (char* pText = text)
+        fixed (char* pSrc = AutoSource)
+        fixed (char* pOutSrc = srcBuf)
+        fixed (char* pOutMeaning = meaningBuf)
+        {
+            int rc = vn_translation_glossary_find(
+                pText, text.Length,
+                pSrc, AutoSource.Length,
+                pOutSrc, srcBuf.Length, out int outSrcLen,
+                pOutMeaning, meaningBuf.Length, out int outMeaningLen,
+                out byte found);
+            return rc == 0 && found != 0 && outSrcLen > 0 && outMeaningLen > 0
+                ? new string(srcBuf[..outSrcLen])
+                : null;
+        }
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_translation_glossary_find(
+        char* text_ptr, int text_len,
+        char* src_ptr, int src_len,
+        char* out_src_buf, int out_src_cap, out int out_src_len,
+        char* out_meaning_buf, int out_meaning_cap, out int out_meaning_len,
+        out byte out_found);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_translation_lang_has_at_least_letters(
         char* text_ptr, int text_len, int minimum, out byte out_has);
 
-    [LibraryImport("VNotch.Native.dll")]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_translation_lang_detect_unambiguous_script(
         char* text_ptr, int text_len,
         char* out_buf, int out_cap, out int out_len);
 
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_translation_lang_split_passthrough_sentences(
         ReadOnlySpan<char> textPtr,
         int textLen,

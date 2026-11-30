@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services.Translation;
@@ -24,7 +25,7 @@ internal sealed partial record TranslationOptions
         public byte EnableHumanizer;
     }
 
-    [LibraryImport("VNotch.Native.dll")]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_transoptions_can_reuse_cached(
         in VnTranslationOptions current,
         in VnTranslationOptions previous,

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services.Translation;
@@ -97,11 +98,11 @@ internal sealed partial class TranslationAppPolicy
         return ShouldBlock(rules.IgnoreFullscreen, fullscreen, rules.ExcludedApps, name);
     }
 
-    [LibraryImport("VNotch.Native.dll")]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_translation_app_normalize_name(
         char* name_ptr, int name_len, out int out_trimmed_len);
 
-    [LibraryImport("VNotch.Native.dll")]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_translation_app_parse_joined(
         char* apps_ptr, int apps_len,
         char* out_buf, int out_cap, out int out_len);

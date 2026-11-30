@@ -17,7 +17,6 @@ internal sealed partial class LiveTranslationController : IDisposable
     private readonly bool _injected;
     private readonly UiScheduledTimer _idle;
     private TranslationSelectionService? _selectionService;
-    private TranslationShiftShortcut? _shiftShortcut;
     private TranslationSelection? _selection;
     private IntPtr _manualPresentationWindow;
     private TranslationWindow? _window;
@@ -38,7 +37,7 @@ internal sealed partial class LiveTranslationController : IDisposable
     internal string InputText { get => _text; set => _text = value; }
     internal bool HasActivePreparation => _preparation != null;
     internal bool HasSelectionWatcher => _selectionService != null;
-    internal bool HasShiftShortcut => _shiftShortcut != null;
+    internal bool HasShiftShortcut => _selectionService?.HasShiftShortcut == true;
 
     internal void AttachSelectionServiceForTest(TranslationSelectionService service, bool enableLiveTranslation = true)
     {
@@ -119,13 +118,13 @@ internal sealed partial class LiveTranslationController : IDisposable
             _idle.Start();
             if (_selectionService == null)
             {
-                _selectionService = new(_appPolicy.IsBlocked, _settings.AutoLiveTranslation);
+                _selectionService = new(_appPolicy.IsBlocked, _settings.AutoLiveTranslation, enableShiftHook: true);
                 _selectionService.SelectionChanged += SelectionChanged;
                 _selectionService.ManualTranslationRequested += ManualTranslationRequested;
                 _selectionService.ManualSelectionUnavailable += ManualSelectionUnavailable;
             }
             _selectionService.SetAutomaticWatching(_settings.AutoLiveTranslation);
-            _shiftShortcut ??= new TranslationShiftShortcut(_selectionService.RequestManualTranslation, _appPolicy.IsBlocked);
+            _selectionService.SetShiftHookEnabled(true);
         }
         else
         {
@@ -191,7 +190,6 @@ internal sealed partial class LiveTranslationController : IDisposable
 
     private void StopWatcher()
     {
-        _shiftShortcut?.Dispose(); _shiftShortcut = null;
         if (_selectionService == null) return;
         _selectionService.SelectionChanged -= SelectionChanged;
         _selectionService.ManualTranslationRequested -= ManualTranslationRequested;
@@ -380,7 +378,9 @@ internal sealed partial class LiveTranslationController : IDisposable
                 convertingCurrency = true;
                 try
                 {
-                    var converted = await Task.Run(() => _currencyRates.ConvertAsync(price, currency, token), token).WaitAsync(token);
+                    var converted = ReferenceEquals(_currencyRates, CurrencyRateService.Shared) && service.RustEngine is { } rustEngine
+                        ? await rustEngine.ConvertCurrencyAsync(price, currency, source, _sourceCurrencyOverride, token).WaitAsync(token)
+                        : await Task.Run(() => _currencyRates.ConvertAsync(price, currency, token), token).WaitAsync(token);
                     string amount = converted.Amount.ToString("N" + TranslationCurrencies.DecimalPlaces(currency), Loc.GetCulture());
                     result = new TranslationResult((converted.Rate == null ? "" : "≈ ") + amount + " " + currency, source, target, false) { Currency = converted };
                 }
@@ -426,7 +426,7 @@ internal sealed partial class LiveTranslationController : IDisposable
                 return;
             }
             RuntimeLog.Error("TRANSLATION", "Translation failed; exception payload omitted for privacy.");
-            if (TranslationNativeRuntime.IsLoadFailure(ex))
+            if (ex is DllNotFoundException or EntryPointNotFoundException)
             {
                 if (!_disposed && version == _requestVersion) window.SetStatus("translation.runtimeMissing");
                 return;
@@ -460,7 +460,7 @@ internal sealed partial class LiveTranslationController : IDisposable
     }
 
     private static ILocalTranslationEngine CreateEngine(TranslationModelStore store, Task? previousDisposal = null) =>
-        store.Profile.IsLite ? new LiteTranslationEngine(store, previousDisposal) : new QwenTranslationEngine(store, previousDisposal: previousDisposal);
+        new RustTranslationEngine(store, previousDisposal);
 
     public void Dispose()
     {

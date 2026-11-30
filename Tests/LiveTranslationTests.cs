@@ -98,15 +98,6 @@ public sealed class LiveTranslationTests
     }
 
     [Fact]
-    public void CompleteOutputIsRecognizedBeforeTheModelEndToken()
-    {
-        Assert.False(QwenTranslationEngine.TryReadOutput("{\"translation\":\"a } bracket", out _));
-        Assert.True(QwenTranslationEngine.TryReadOutput("{\"translation\":\"a } bracket\"}   ", out string text));
-        Assert.Equal("a } bracket", text);
-        Assert.False(QwenTranslationEngine.TryReadOutput("{\"translation\":\"ok\",\"extra\":1}", out _));
-    }
-
-    [Fact]
     public void AutoSourceHeaderAndCancellationDoNotKeepAStaleLanguagePair() => SharedStaTestRunner.Run(() =>
     {
         var window = new TranslationWindow("auto", "vi");
@@ -137,48 +128,6 @@ public sealed class LiveTranslationTests
     {
         Assert.Null(TranslationLanguages.Detect("商品発送"));
         Assert.Equal("zh", TranslationLanguages.Detect("您好！这批货总价为2380元，明天下午三点发货。"));
-    }
-
-    [Fact]
-    public void ProtectedWeekdaysRestoreTheirMeaningInTheTargetLanguage()
-    {
-        var days = TranslationDateIntegrity.Protect("预计周五寄出，周日送达。", "zh", "vi");
-        string friday = days.Values.Single(p => p.Value.Equals("Thứ Sáu", StringComparison.OrdinalIgnoreCase)).Key;
-        string sunday = days.Values.Single(p => p.Value.Equals("Chủ Nhật", StringComparison.OrdinalIgnoreCase)).Key;
-        string rendered = days.Restore($"Gửi vào {friday}, đến vào {sunday}.");
-        Assert.Contains("Thứ Sáu", rendered, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Chủ Nhật", rendered, StringComparison.OrdinalIgnoreCase);
-        Assert.True(TranslationDateIntegrity.PreservesWeekdays("预计周五寄出，周日送达。", "zh", rendered, "vi"));
-        Assert.Throws<TranslationException>(() => days.Restore("Gửi vào thứ Năm, đến vào chủ nhật."));
-    }
-
-    [Theory]
-    [InlineData("预计周五寄出，周日送达。", "zh", "Gửi vào thứ Sáu, đến vào Chủ Nhật.", "vi", true)]
-    [InlineData("预计周五寄出，周日送达。", "zh", "Gửi vào thứ Năm, đến vào Chủ Nhật.", "vi", false)]
-    [InlineData("発送は金曜日、到着は日曜日です。", "ja", "Gửi vào thứ Sáu, đến vào Chủ Nhật.", "vi", true)]
-    [InlineData("Ship on Friday.", "en", "Gửi hàng ngày mai.", "vi", false)]
-    public void ChangedWeekdaysDisableReplacement(string source, string sourceLanguage, string result, string targetLanguage, bool preserved)
-        => Assert.Equal(preserved, TranslationDateIntegrity.PreservesWeekdays(source, sourceLanguage, result, targetLanguage));
-
-    [Fact]
-    public void ProtectedLiteralsRoundTripWithoutInventingCurrency()
-    {
-        const string original = "__VNT_LITERAL0__: AB-42, 2380元, ¥2,380. https://example.com/item?id=42";
-        var protectedText = TranslationTextIntegrity.Protect(original);
-        Assert.Equal(original, protectedText.Restore(protectedText.Text));
-        Assert.DoesNotContain("2380元", protectedText.Text);
-        Assert.True(TranslationTextIntegrity.Verify(original, protectedText.Restore(protectedText.Text)));
-        Assert.False(TranslationTextIntegrity.Verify("2380元", "2380 VND"));
-        Assert.Throws<TranslationException>(() => protectedText.Restore("Missing literals"));
-        Assert.Equal("Lúc 3 giờ", TranslationTextIntegrity.Protect("At 3 hours").Restore("Lúc 3 giờ"));
-    }
-
-    [Fact]
-    public void TranslationOutputUnwrapsOnlyTheKnownModelEnvelope()
-    {
-        Assert.Equal("Bản dịch", QwenTranslationEngine.ReadOutput("{\"translation\":\"Bản dịch\"}"));
-        Assert.Throws<TranslationException>(() => QwenTranslationEngine.ReadOutput("{\"translation\":\"data\",\"extra\":\"unexpected\"}"));
-        Assert.Throws<TranslationException>(() => QwenTranslationEngine.ReadOutput("{\"translation\":\"incomplete"));
     }
 
     [Fact]
@@ -220,19 +169,6 @@ public sealed class LiveTranslationTests
         Assert.True(copy.AutoLiveTranslation);
         Assert.Equal("ja", copy.TranslationSourceLanguage);
         Assert.Equal("en", copy.TranslationTargetLanguage);
-    }
-
-    [Fact]
-    public async Task CacheIncludesBothLanguagesAndReusesOnlyCompletedResults()
-    {
-        using var engine = new FakeEngine((text, _, _, _) => Task.FromResult(text));
-        using var service = new LocalTranslationService(engine);
-        await service.TranslateAsync("Invoice 42", "en", "vi", default);
-        await service.TranslateAsync("Invoice 42", "en", "vi", default);
-        Assert.Equal(1, engine.Calls);
-        await service.TranslateAsync("Invoice 42", "en", "ja", default);
-        await service.TranslateAsync("Invoice 42", "fr", "vi", default);
-        Assert.Equal(3, engine.Calls);
     }
 
     [Fact]
@@ -280,19 +216,6 @@ public sealed class LiveTranslationTests
         Assert.True(result.LiteralsPreserved);
         Assert.Equal(0, engine.Calls);
     }
-
-    [Theory]
-    [InlineData("Total ¥2,380. https://example.com/42", "Tổng ¥2,380. https://example.com/42", true)]
-    [InlineData("Total ¥2,380", "Tổng $2,380", false)]
-    [InlineData("Order AB-42", "Đơn AB-43", false)]
-    [InlineData("https://example.com/42", "https://example.com/43", false)]
-    [InlineData("Call 15:00", "Gọi 15:30", false)]
-    [InlineData("Balance -$42", "Số dư $42", false)]
-    [InlineData("Delta −5%", "Độ lệch 5%", false)]
-    [InlineData("Cost 1000", "Giá 1.000", false)]
-    [InlineData("Cost 1000", "Giá 1,000", false)]
-    public void LiteralChangesAreReported(string source, string result, bool safe)
-        => Assert.Equal(safe, TranslationTextIntegrity.Verify(source, result));
 
     [Fact]
     public async Task HashValidationRejectsSameSizeTampering()

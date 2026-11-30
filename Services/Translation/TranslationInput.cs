@@ -3,12 +3,13 @@ using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
 internal static partial class TranslationInput
 {
-    private const string NativeDll = "VNotch.Native.dll";
+    private const string NativeDll = NativeAbi.RustLibraryName;
     internal const int MaxCharacters = 2000;
 
     [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]

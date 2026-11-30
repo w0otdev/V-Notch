@@ -1,17 +1,18 @@
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
 internal sealed partial record TranslationHardware(double RamGiB, double VramGiB, int LogicalProcessors, string GpuName)
 {
-    [LibraryImport("VNotch.Native.dll")]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_transhardware_detect_ram_gib(out double outRamGiB);
 
-    [LibraryImport("VNotch.Native.dll")]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_transhardware_fits(
         double ramGiB, int minRamGiB, out byte outFits);
 
-    [LibraryImport("VNotch.Native.dll")]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_transhardware_recommended_id(
         double ramGiB, double vramGiB, int logicalProcessors,
         Span<ushort> outBuf, int outCap, out int outLen);

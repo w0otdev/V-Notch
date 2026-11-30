@@ -3,6 +3,7 @@ using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
@@ -11,7 +12,7 @@ internal sealed record CurrencyConversion(SelectedPrice Price, string Target, de
 
 internal sealed partial class CurrencyRateService
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_currency_rate_validate(
         ReadOnlySpan<char> basePtr, int baseLen,
         ReadOnlySpan<char> quotePtr, int quoteLen,

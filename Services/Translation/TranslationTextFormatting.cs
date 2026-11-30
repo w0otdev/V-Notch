@@ -1,11 +1,12 @@
 using System;
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
 internal static partial class TranslationTextFormatting
 {
-    private const string NativeDll = "VNotch.Native.dll";
+    private const string NativeDll = NativeAbi.RustLibraryName;
     private const int VN_ERR_BUFFER_TOO_SMALL = -2;
 
     [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]

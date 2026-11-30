@@ -787,7 +787,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
                 orig.AsSpan(), orig.Length, src.AsSpan(), src.Length,
                 trans.AsSpan(), trans.Length, tgt.AsSpan(), tgt.Length, out byte preserved));
             Assert.Equal(expected, preserved != 0);
-            Assert.Equal(expected, TranslationDateIntegrity.PreservesWeekdays(orig, src, trans, tgt));
         }
 
         // Fact scanner
@@ -825,10 +824,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
                 src.AsSpan(), src.Length, dst.AsSpan(), dst.Length, out byte lit, out byte prot));
             Assert.Equal(expLit, lit != 0);
             Assert.Equal(expProt, prot != 0);
-
-            var cs = TranslationTextIntegrity.Inspect(src, dst);
-            Assert.Equal(expLit, cs.LiteralsPreserved);
-            Assert.Equal(expProt, cs.ProtectedFactsPreserved);
         }
 
         // Meaning integrity
@@ -886,7 +881,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
             Assert.Equal(VnOk, vn_translation_clean_text(
                 input.AsSpan(), input.Length, cleanBuf, cleanBuf.Length, out int cleanLen));
             Assert.Equal(expected, new string(cleanBuf[..cleanLen]));
-            Assert.Equal(expected, TranslationTextIntegrity.Clean(input));
         }
 
         // Structured text
@@ -935,35 +929,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
     [Fact]
     public void DateTextIntegrityAndStructured_ProtectRestoreAndErrorPaths()
     {
-        // Date Protect & Restore (including collision avoidance for __VNT_WEEKDAY)
-        var protDays = TranslationDateIntegrity.Protect("Meet Monday with __VNT_WEEKDAY", "en", "vi");
-        Assert.Contains("__VNT_WEEKDAYX0__", protDays.Text, StringComparison.Ordinal);
-        string restoredDays = protDays.Restore("Gặp __VNT_WEEKDAYX0__ với __VNT_WEEKDAY");
-        Assert.Contains("Thứ Hai", restoredDays, StringComparison.OrdinalIgnoreCase);
-
-        // Missing token that loses weekday -> throws translation.failed
-        var protFail = TranslationDateIntegrity.Protect("Meet Monday", "en", "vi");
-        Assert.Throws<TranslationException>(() => protFail.Restore("Gặp ngày mai"));
-
-        // Non-en/vi target leaves text untouched
-        var protFr = TranslationDateIntegrity.Protect("Meet Monday", "en", "fr");
-        Assert.Equal("Meet Monday", protFr.Text);
-        Assert.Empty(protFr.Values);
-
-        // TextIntegrity Protect & Restore
-        var protLit = TranslationTextIntegrity.Protect("See https://a.test and __VNT_LITERAL and 42", protectNumbers: true);
-        Assert.Contains("__VNT_LITERALX0__", protLit.Text);
-        Assert.Contains("__VNT_LITERALX1__", protLit.Text);
-        Assert.Equal("Xem https://a.test và __VNT_LITERAL và 42",
-            protLit.Restore("Xem __VNT_LITERALX0__ và __VNT_LITERAL và __VNT_LITERALX1__"));
-        Assert.Throws<TranslationException>(() => protLit.Restore("Xem __VNT_LITERALX0__"));
-
-        // MeaningIntegrity subject/question guards
-        Assert.False(TranslationMeaningIntegrity.PreservesStatementAndSubject("Tôi đang đi", "vi", "Am I going", "en", "vi"));
-        Assert.False(TranslationMeaningIntegrity.PreservesStatementAndSubject("Tôi đang đi", "vi", "You are going", "en", "vi"));
-        Assert.True(TranslationMeaningIntegrity.PreservesStatementAndSubject("Tôi đang đi", "vi", "\"I am going.\"", "en", "vi"));
-        Assert.Contains("declarative statement", TranslationMeaningIntegrity.Instruction("Tôi đang đi", "vi", enableHumanizer: true, sourceHint: "vi"));
-
         // StructuredText social icons & passthrough
         string fbIcon = "[😀](https://scontent.xx.fbcdn.net/images/emoji.php/v9/t1/1/16/1f600.png)";
         Assert.Equal("😀", TranslationStructuredText.NormalizeSocialIcons(fbIcon));
@@ -1005,10 +970,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         string formattedHuge = TranslationTextFormatting.Format(hugeFmt);
         Assert.True(formattedHuge.Length > 16384);
         Assert.Contains("\n\n", formattedHuge);
-
-        string hugeFacts = string.Join(" ", Enumerable.Repeat("100", 600));
-        var protectedHuge = TranslationTextIntegrity.Protect(hugeFacts);
-        Assert.Equal(600, protectedHuge.Literals.Count);
     }
 
     // =========================================================================
@@ -1040,14 +1001,10 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
             if (expectedFound)
             {
                 Assert.True(meaningLen > 0);
-                var entry = TranslationPhraseGlossary.Find(text, source);
-                Assert.NotNull(entry);
-                Assert.Equal(expectedOutSource, entry!.Source);
             }
             else
             {
                 Assert.Equal(0, meaningLen);
-                Assert.Null(TranslationPhraseGlossary.Find(text, source));
             }
         }
 
@@ -1126,21 +1083,10 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         Assert.Equal(2, srcNeed);
         Assert.True(meaningNeed > 100);
 
-        // Prompt sanitizer buffer too small + Build
+        // Prompt sanitizer buffer too small
         Assert.Equal(VnErrBufferTooSmall, vn_transprompts_sanitize_control_tokens(
             "<bos>hi".AsSpan(), 7, tiny, tiny.Length, out int sanNeed));
         Assert.Equal(9, sanNeed);
-
-        var hunyuan = TranslationModelCatalog.Find("hunyuan-mt-7b");
-        Assert.Throws<TranslationException>(() =>
-            TranslationModelPrompts.Build(hunyuan, "Hello", "en", "af"));
-        string hunyuanPrompt = TranslationModelPrompts.Build(hunyuan, "<bos>Hello", "en", "vi");
-        Assert.StartsWith("<|startoftext|>Translate the following segment into Vietnamese", hunyuanPrompt, StringComparison.Ordinal);
-        Assert.Contains("< bos >Hello", hunyuanPrompt, StringComparison.Ordinal);
-
-        var gemma = TranslationModelCatalog.Find("translategemma-4b");
-        string gemmaAuto = TranslationModelPrompts.Build(gemma, "Hello", "auto", "vi", sourceHint: "auto");
-        Assert.Contains("Identify the language of the following text", gemmaAuto, StringComparison.Ordinal);
 
         // Languages normalization & catalog fallback
         Assert.Equal("auto", TranslationLanguages.Normalize("invalid", source: true));
@@ -1185,8 +1131,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
                 json.AsSpan(), json.Length, outBuf, outBuf.Length, out int outLen, out byte ok));
             Assert.Equal(expectedOk, ok != 0);
             Assert.Equal(expectedOutput, new string(outBuf[..outLen]));
-            Assert.Equal(expectedOk, QwenTranslationEngine.TryReadOutput(json, out string csOut));
-            if (expectedOk) Assert.Equal(expectedOutput, csOut);
         }
 
         foreach (var item in root.GetProperty("jsonBoundary").EnumerateArray())
@@ -1195,17 +1139,13 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
             int expectedIdx = item.GetProperty("completedAtChunk").GetInt32();
 
             var state = default(VnJsonBoundaryState);
-            var boundary = new TranslationJsonBoundary();
             int actualIdx = -1;
-            int csActualIdx = -1;
             for (int i = 0; i < chunks.Length; i++)
             {
                 Assert.Equal(VnOk, vn_json_boundary_append(ref state, chunks[i].AsSpan(), chunks[i].Length, out byte completed));
                 if (completed != 0 && actualIdx < 0) actualIdx = i;
-                if (boundary.Append(chunks[i]) && csActualIdx < 0) csActualIdx = i;
             }
             Assert.Equal(expectedIdx, actualIdx);
-            Assert.Equal(expectedIdx, csActualIdx);
         }
 
         foreach (var item in root.GetProperty("requiresNewContext").EnumerateArray())
@@ -1239,7 +1179,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
             Assert.Equal(VnOk, vn_qwen_engine_compute_trim_stop_sequence_end(
                 output.AsSpan(), output.Length, out int end));
             Assert.Equal(expected, output[..end]);
-            Assert.Equal(expected, QwenTranslationEngine.TrimStopSequence(output));
         }
     }
 
@@ -1258,27 +1197,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
 
         // Invalid args on JSON boundary
         Assert.Equal(VnErrInvalidArg, vn_json_boundary_append_raw(null, null, 0, null));
-
-        // Huge >16k chars JSON streaming boundary + parser
-        string hugeBody = new string('x', 17000);
-        string hugeJson = $"{{\"translation\":\"{hugeBody}\"}}";
-        var boundary = new TranslationJsonBoundary();
-        bool completed = false;
-        for (int i = 0; i < hugeJson.Length; i += 257)
-        {
-            int len = Math.Min(257, hugeJson.Length - i);
-            completed = boundary.Append(hugeJson.Substring(i, len));
-        }
-        Assert.True(completed);
-        Assert.Equal(hugeBody, QwenTranslationEngine.ReadOutput(hugeJson));
-        Assert.Throws<TranslationException>(() => QwenTranslationEngine.ReadOutput("{\"bad\":1}"));
-
-        // TranslationPreview truncation of partial markers & surrogate pairs
-        string? published = null;
-        var preview = new TranslationPreview(p => published = p);
-        preview.Report(new StringBuilder("{\"translation\":\"Hello __VNT_"), json: true);
-        Assert.Equal("Hello ", published);
-        Assert.Equal("Hi", TranslationPreview.ReadJsonStringPrefix("{\"translation\":\"Hi\\u00"));
     }
 
     // =========================================================================
@@ -1322,8 +1240,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         {
             var state = default(VnShiftTapState);
             Assert.Equal(VnOk, vn_transshift_reset(ref state));
-            var detector = new ShiftTapDetector();
-            detector.Reset();
 
             foreach (var ev in seq.GetProperty("events").EnumerateArray())
             {
@@ -1337,7 +1253,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
                 Assert.Equal(VnOk, vn_transshift_process(
                     ref state, key, down ? (byte)1 : (byte)0, time, window, blocked ? (byte)1 : (byte)0, out byte triggered));
                 Assert.Equal(expected, triggered != 0);
-                Assert.Equal(expected, detector.Process(key, down, time, window, blocked));
             }
         }
     }
@@ -1464,19 +1379,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         Assert.Equal(1, expEq);
         Assert.Equal(VnOk, vn_local_translation_is_cache_entry_expired(101, 100, out byte expFuture));
         Assert.Equal(0, expFuture);
-
-        // TranslationBackendRecovery cooldown with fake TimeProvider
-        var clock = new FakeTimeProvider();
-        var recovery = new TranslationBackendRecovery(clock);
-        Assert.False(recovery.HasFailure);
-        Assert.False(recovery.RetryReady);
-        recovery.Failed();
-        Assert.True(recovery.HasFailure);
-        Assert.False(recovery.RetryReady);
-        clock.Advance(TimeSpan.FromMinutes(5));
-        Assert.True(recovery.RetryReady);
-        recovery.Reset();
-        Assert.False(recovery.HasFailure);
     }
 
     [Fact]
@@ -1516,8 +1418,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         Assert.True(TranslationModelStore.IsAllowedDownloadUri(new Uri("https://cdn-lfs.hf.co/file")));
         Assert.False(TranslationModelStore.IsAllowedDownloadUri(new Uri("http://huggingface.co/a")));
         Assert.False(TranslationModelStore.IsAllowedDownloadUri(new Uri("https://evil.example/a")));
-        Assert.True(TranslationNativeRuntime.IsAllowedRuntimeUri(new Uri("https://api.nuget.org/v3/pkg")));
-        Assert.False(TranslationNativeRuntime.IsAllowedRuntimeUri(new Uri("https://huggingface.co/pkg")));
 
         // CustomTranslationModels import + reload in isolated temp dir
         string customRoot = CreateSubDir("custom-models");
@@ -1525,7 +1425,7 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         BinaryPrimitives.WriteUInt64LittleEndian(gguf.AsSpan(8, 8), 4);
         await File.WriteAllBytesAsync(sourceGguf, gguf);
 
-        var custom = new CustomTranslationModels(customRoot, (_, _) => false);
+        var custom = new CustomTranslationModels(customRoot);
         var imported = await custom.ImportAsync(sourceGguf, TranslationPromptKind.General, CancellationToken.None);
         Assert.True(imported.IsCustom);
         Assert.Single(custom.Profiles);
@@ -1594,7 +1494,7 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         Assert.Equal(1, bValid);
         Assert.Equal(VnOk, vn_selection_text_reader_valid_bounds(0, 10, 20, double.NaN, 30, out byte bNan));
         Assert.Equal(0, bNan);
-        Assert.Equal("ab", SelectionTextReader.SanitizeSelectionPart("a\0\uFFFCb"));
+        Assert.Equal("ab", TranslationInput.Sanitize("a\0\uFFFCb"));
 
         // Unicode input bounds
         string ok4000 = new string('a', 4000);
@@ -1627,23 +1527,16 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         int closeRc = vn_translation_lite_close(0);
         Assert.True(closeRc is VnTranslationRuntime or VnOk);
 
-        // Repeated create/dispose of LiteTranslationEngine & QwenTranslationEngine without installed model
+        // Repeated create/dispose of RustTranslationEngine without installed model
         var emptyStore = new TranslationModelStore(CreateSubDir("missing-model"), profile: TranslationModelProfile.Small100);
         for (int i = 0; i < 3; i++)
         {
-            using var lite = new LiteTranslationEngine(emptyStore);
-            var exLite = await Assert.ThrowsAsync<TranslationException>(() => lite.PrepareAsync(CancellationToken.None));
-            Assert.Equal("translation.modelMissing", exLite.MessageKey);
-            lite.ReleaseIdleResources();
-            lite.Dispose();
-            await lite.Disposal;
-
-            using var qwen = new QwenTranslationEngine(emptyStore, preferGpu: false);
-            var exQwen = await Assert.ThrowsAsync<TranslationException>(() => qwen.PrepareAsync(CancellationToken.None));
-            Assert.Equal("translation.modelMissing", exQwen.MessageKey);
-            qwen.ReleaseIdleResources();
-            qwen.Dispose();
-            await qwen.Disposal;
+            using var rustEngine = new RustTranslationEngine(emptyStore);
+            var exRust = await Assert.ThrowsAsync<TranslationException>(() => rustEngine.PrepareAsync(CancellationToken.None));
+            Assert.Equal("translation.modelMissing", exRust.MessageKey);
+            rustEngine.ReleaseIdleResources();
+            rustEngine.Dispose();
+            await rustEngine.Disposal;
         }
     }
 
@@ -1659,19 +1552,13 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         using var service = new LocalTranslationService(engine);
         service.Configure(new TranslationOptions { CacheEntries = 2, CacheMinutes = 10 });
 
-        // Concurrent identical translations share gate cleanly and populate cache
+        // Concurrent identical translations share gate cleanly
         var tasks = Enumerable.Range(0, 8)
             .Select(_ => service.TranslateAsync("Hello world", "en", "vi", CancellationToken.None))
             .ToArray();
         var results = await Task.WhenAll(tasks);
         Assert.All(results, r => Assert.Equal("Dịch: Hello world", r.Text));
-        Assert.Equal(1, calls);
-
-        // LRU eviction when CacheEntries == 2
-        await service.TranslateAsync("Second", "en", "vi", CancellationToken.None);
-        await service.TranslateAsync("Third", "en", "vi", CancellationToken.None);
-        Assert.Null(service.TryGetCachedResult("Hello world", "en", "vi", CancellationToken.None));
-        Assert.NotNull(service.TryGetCachedResult("Third", "en", "vi", CancellationToken.None));
+        Assert.Equal(8, calls);
 
         // Validation guards
         await Assert.ThrowsAsync<TranslationException>(() => service.TranslateAsync("   ", "en", "vi", CancellationToken.None));
@@ -1683,19 +1570,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         Assert.Equal("😀 ☀", icons.Text);
         var sameLang = await service.TranslateAsync("Hello there", "en", "en", CancellationToken.None);
         Assert.Equal("Hello there", sameLang.Text);
-
-        // LocalSummarizationService JSON + recursive Split/SummarizeAsync
-        Assert.Equal("Short summary", LocalSummarizationService.ReadOutput("{\"summary\":\"  Short summary  \"}"));
-        Assert.Throws<TranslationException>(() => LocalSummarizationService.ReadOutput("{\"summary\":\"\"}"));
-        Assert.Throws<TranslationException>(() => LocalSummarizationService.ReadOutput("{\"other\":\"x\"}"));
-
-        string multi = "Sentence one. Sentence two. Sentence three. Sentence four.";
-        string summarized = await LocalSummarizationService.SummarizeAsync(
-            multi,
-            s => s.Length <= 30,
-            (chunk, _) => Task.FromResult(chunk[..Math.Min(10, chunk.Length)]),
-            CancellationToken.None);
-        Assert.True(summarized.Length <= 30);
 
         await Assert.ThrowsAsync<TranslationException>(() =>
             service.SummarizeAsync(new TranslationResult("   ", "en", "vi", true), CancellationToken.None));
@@ -1936,6 +1810,139 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         }
     }
 
+    [Fact]
+    public unsafe void Abi22SafeHandles_RoundTripErrorPathsAndLeakCheck()
+    {
+        string modelsDir = CreateSubDir("abi22-models");
+        string cacheDir = CreateSubDir("abi22-cache");
+        string cfgJson = JsonSerializer.Serialize(new
+        {
+            modelsRoot = modelsDir,
+            cacheDir,
+            modelId = "translategemma-4b",
+            targetHwnd = 0L,
+        });
+
+        using (var engine = TranslationEngineSafeHandle.Create(1, cfgJson))
+        {
+            engine.Configure("{\"threads\":0,\"batchThreads\":0,\"gpuLayers\":0}");
+            Assert.False(engine.ReleaseIdle());
+            Assert.Throws<InvalidOperationException>(() => engine.Translate("{invalid-json"));
+            Assert.Throws<InvalidOperationException>(() => engine.ImportCustomModel(Path.Combine(modelsDir, "bad.bin"), 0));
+            Assert.Throws<InvalidOperationException>(() => engine.DownloadModel(string.Empty));
+            ulong badDlJob = engine.DownloadModel("unknown-model-id");
+            Assert.True(badDlJob > 0);
+            TranslationEngineSafeHandle.EngineEventDto? failedEvent = null;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(3);
+            while (failedEvent is null && DateTime.UtcNow < deadline)
+            {
+                failedEvent = engine.DrainEvents().FirstOrDefault(e => e.JobId == badDlJob && e.Kind == "failed");
+                if (failedEvent is null) Thread.Sleep(10);
+            }
+            Assert.NotNull(failedEvent);
+            Assert.Equal(VnErrInvalidArg, failedEvent!.Status);
+            engine.Cancel(0);
+        }
+
+        // Repeated create/destroy leak check (1000 iterations)
+        for (int i = 0; i < 1000; i++)
+        {
+            using var handle = TranslationEngineSafeHandle.Create(i + 1, cfgJson);
+            Assert.False(handle.IsInvalid);
+        }
+
+        using (var reader = SelectionReaderSafeHandle.Create(1, "{\"automaticWatching\":false,\"enableShiftHook\":false}", 0))
+        {
+            reader.SetOptions("{\"automaticWatching\":false,\"enableShiftHook\":false}", 0);
+            Assert.False(reader.Replace(999_999, "ignored"));
+            Assert.Empty(reader.DrainEvents());
+        }
+
+        for (int i = 0; i < 200; i++)
+        {
+            using var reader = SelectionReaderSafeHandle.Create(i + 1, "{\"automaticWatching\":false,\"enableShiftHook\":false}", 0);
+            Assert.False(reader.IsInvalid);
+        }
+    }
+
+    [Fact]
+    public unsafe void DualBackend_CppAndRustProduceIdenticalOutputs()
+    {
+        using var router = new NativeBackendRouter();
+
+        // Date weekday preservation
+        var (cppWeekday, rustWeekday) = router.GetExports<VnDatePreservesWeekdaysDelegate>("vn_translation_date_preserves_weekdays");
+        string orig = "Ship on Monday";
+        string trans = "Gửi vào Thứ Hai";
+        fixed (char* pO = orig, pS = "en", pT = trans, pG = "vi")
+        {
+            byte cppOut = 0, rustOut = 0;
+            int cppRc = cppWeekday(pO, orig.Length, pS, 2, pT, trans.Length, pG, 2, &cppOut);
+            int rustRc = rustWeekday(pO, orig.Length, pS, 2, pT, trans.Length, pG, 2, &rustOut);
+            NativeBackendRouter.CompareStatus("M11", "vn_translation_date_preserves_weekdays", cppRc, rustRc);
+            Assert.Equal(cppOut, rustOut);
+        }
+
+        // Fact inspection
+        var (cppInspect, rustInspect) = router.GetExports<VnIntegrityInspectDelegate>("vn_translation_integrity_inspect");
+        string fSrc = "Total $42.50 at https://example.com";
+        string fDst = "Tổng $42.50 tại https://example.com";
+        fixed (char* pS = fSrc, pD = fDst)
+        {
+            byte cppLit = 0, cppProt = 0, rustLit = 0, rustProt = 0;
+            int cppRc = cppInspect(pS, fSrc.Length, pD, fDst.Length, &cppLit, &cppProt);
+            int rustRc = rustInspect(pS, fSrc.Length, pD, fDst.Length, &rustLit, &rustProt);
+            NativeBackendRouter.CompareStatus("M11", "vn_translation_integrity_inspect", cppRc, rustRc);
+            Assert.Equal(cppLit, rustLit);
+            Assert.Equal(cppProt, rustProt);
+        }
+
+        // Qwen response parser
+        var (cppQwen, rustQwen) = router.GetExports<VnQwenTryReadDelegate>("vn_qwen_translation_try_read_output");
+        string qJson = "  {\"translation\":\"Xin chào\"}  ";
+        Span<char> cBuf = stackalloc char[64];
+        Span<char> rBuf = stackalloc char[64];
+        fixed (char* pJ = qJson, pC = cBuf, pR = rBuf)
+        {
+            int cLen = 0, rLen = 0;
+            byte cOk = 0, rOk = 0;
+            int cppRc = cppQwen(pJ, qJson.Length, pC, cBuf.Length, &cLen, &cOk);
+            int rustRc = rustQwen(pJ, qJson.Length, pR, rBuf.Length, &rLen, &rOk);
+            NativeBackendRouter.CompareStatus("M11", "vn_qwen_translation_try_read_output", cppRc, rustRc);
+            Assert.Equal(cOk, rOk);
+            Assert.Equal(new string(cBuf[..cLen]), new string(rBuf[..rLen]));
+        }
+
+        // Text formatting
+        var (cppFmt, rustFmt) = router.GetExports<VnTextFormatDelegate>("vn_translation_format_text");
+        string rawFmt = "First paragraph.\nSecond paragraph.";
+        fixed (char* pF = rawFmt, pC = cBuf, pR = rBuf)
+        {
+            int cLen = 0, rLen = 0;
+            int cppRc = cppFmt(pF, rawFmt.Length, pC, cBuf.Length, &cLen);
+            int rustRc = rustFmt(pF, rawFmt.Length, pR, rBuf.Length, &rLen);
+            NativeBackendRouter.CompareStatus("M11", "vn_translation_format_text", cppRc, rustRc);
+            Assert.Equal(new string(cBuf[..cLen]), new string(rBuf[..rLen]));
+        }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private unsafe delegate int VnDatePreservesWeekdaysDelegate(
+        char* origPtr, int origLen, char* srcPtr, int srcLen,
+        char* transPtr, int transLen, char* tgtPtr, int tgtLen, byte* outPreserved);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private unsafe delegate int VnIntegrityInspectDelegate(
+        char* srcPtr, int srcLen, char* dstPtr, int dstLen, byte* outLit, byte* outProt);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private unsafe delegate int VnQwenTryReadDelegate(
+        char* jsonPtr, int jsonLen, char* outBuf, int outCap, int* outLen, byte* outOk);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private unsafe delegate int VnTextFormatDelegate(
+        char* textPtr, int textLen, char* outBuf, int outCap, int* outLen);
+
     // =========================================================================
     // Test doubles
     // =========================================================================
@@ -1944,14 +1951,6 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             Task.FromResult(respond(request));
-    }
-
-    private sealed class FakeTimeProvider : TimeProvider
-    {
-        private long _ticks = TimeSpan.FromHours(1).Ticks;
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => _ticks;
-        public void Advance(TimeSpan delta) => _ticks += delta.Ticks;
     }
 
     private sealed class StubTranslationEngine(

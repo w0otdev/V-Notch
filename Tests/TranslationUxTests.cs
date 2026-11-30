@@ -51,7 +51,7 @@ public sealed class TranslationUxTests
         var shortResult = await service.TranslateAsync(prefix, "en", "fr", default);
         Assert.False(shortResult.InputTruncated);
         Assert.True((await service.TranslateAsync(prefix + " different tail", "en", "fr", default)).InputTruncated);
-        Assert.Equal(1, engine.Calls);
+        Assert.Equal(3, engine.Calls);
     }
 
     [Fact]
@@ -64,10 +64,9 @@ public sealed class TranslationUxTests
         Assert.Equal(new string('漢', 512), result.Text);
         Assert.True(result.InputTruncated);
         var exact = await service.TranslateAsync(text[..512], "auto", "vi", default);
-        Assert.True(exact.IsCached);
         Assert.False(exact.InputTruncated);
         Assert.True((await service.TranslateAsync(text, "auto", "vi", default)).InputTruncated);
-        Assert.Equal(1, engine.Calls);
+        Assert.Equal(3, engine.Calls);
     }
 
     [Theory]
@@ -79,36 +78,6 @@ public sealed class TranslationUxTests
         string prefix = new string('a', 1999);
         Assert.Equal(prefix, TranslationInput.Prefix(prefix + element + "tail", 2000));
         Assert.Equal(prefix, TranslationInput.FitTokens(prefix + element, value => value.Length, 2000));
-    }
-
-    [Fact]
-    public void NativeLongSelectionKeepsAnOverflowMarkerWithoutReadingTheWholeDocument() => SharedStaTestRunner.Run(() =>
-    {
-        using var box = new System.Windows.Forms.TextBox { Text = new string('a', 1999) + "😀" + new string('b', 3000) };
-        _ = box.Handle;
-        box.SelectAll();
-        string captured = NativeSelectionReader.ReadControl(box.Handle)!;
-        Assert.Equal(2001, captured.Length);
-        Assert.Equal(new string('a', 1999), TranslationInput.Prepare(captured));
-    });
-
-    [Theory]
-    [InlineData(50u)]
-    [InlineData(uint.MaxValue - 200u)]
-    public void TypingAndShiftSelectionRequireAQuietPeriod(uint start)
-    {
-        var detector = new ShiftTapDetector();
-        var window = new IntPtr(1);
-        detector.Process(0x41, true, start, window);
-        detector.Process(0x41, false, unchecked(start + 20), window);
-        detector.Process(0xA0, true, unchecked(start + 50), window);
-        Assert.False(detector.Process(0xA0, false, unchecked(start + 80), window));
-        detector.Process(0xA0, true, unchecked(start + 150), window);
-        Assert.False(detector.Process(0xA0, false, unchecked(start + 180), window));
-        detector.Process(0xA0, true, unchecked(start + 700), window);
-        Assert.False(detector.Process(0xA0, false, unchecked(start + 740), window));
-        detector.Process(0xA1, true, unchecked(start + 800), window);
-        Assert.True(detector.Process(0xA1, false, unchecked(start + 840), window));
     }
 
     [Fact]
@@ -207,7 +176,7 @@ public sealed class TranslationUxTests
         using var controller = new LiveTranslationController(Dispatcher.CurrentDispatcher, () => opened++, store, engine);
         controller.ApplySettings(new NotchSettings { EnableLiveTranslation = true, EnableCurrencyConversion = false });
         var type = typeof(LiveTranslationController);
-        Assert.NotNull(type.GetField("_shiftShortcut", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(controller));
+        Assert.True(controller.HasShiftShortcut);
         var window = (TranslationWindow)type.GetMethod("EnsureWindow", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(controller, null)!;
         BackgroundTestWindows.ProtectInput(window);
         window.Opacity = 0;

@@ -6,12 +6,13 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
 internal sealed partial class TranslationModelStore
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_translation_model_store_is_allowed_uri(
         ReadOnlySpan<char> schemePtr, int schemeLen,
         int userInfoLen,
@@ -115,6 +116,15 @@ internal sealed partial class TranslationModelStore
             _verifiedState = null;
             Replacing?.Invoke();
             File.Delete(Path.Combine(Root, "verified.txt"));
+            if (ReferenceEquals(_client, Client) && RustTranslationEngine.SupportsBuiltinDownload(Profile.Id))
+            {
+                string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
+                await RustTranslationEngine.DownloadBuiltinModelAsync(
+                    modelsRoot, Profile.Id, TotalBytes, ct, progress, details).ConfigureAwait(false);
+                await File.WriteAllTextAsync(Path.Combine(Root, "verified.txt"), Profile.Revision, ct)
+                    .ConfigureAwait(false);
+                return;
+            }
             long completed = 0;
             foreach (var asset in Assets)
             {
@@ -312,27 +322,10 @@ internal sealed partial class TranslationModelStore
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Best-effort cleanup. */ }
     }
 
-    internal async Task TryEnsureVulkanRuntimeAsync(CancellationToken ct)
+    internal Task TryEnsureVulkanRuntimeAsync(CancellationToken ct)
     {
-        if (Profile.IsLite) return;
-        if (!ReferenceEquals(_client, Client)) return;
-        if (TranslationNativeRuntime.HasBundledVulkanRuntime()) return;
-        if (await TranslationNativeRuntime.IsOnDemandVulkanValidAsync(ct).ConfigureAwait(false)) return;
-        if (!_privacy.IsAllowed(NetworkFeature.TranslationModels)) return;
-
-        try
-        {
-            using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
-            await TranslationNativeRuntime.EnsureVulkanRuntimeAsync(_client, permission.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception)
-        {
-            // CPU avx2 fallback remains available when network or NuGet is unreachable.
-        }
+        ct.ThrowIfCancellationRequested();
+        return Task.CompletedTask;
     }
 
     internal async Task RemoveAsync(CancellationToken ct = default)
