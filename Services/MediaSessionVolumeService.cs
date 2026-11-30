@@ -1,12 +1,8 @@
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
-using System.Runtime.InteropServices;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
-public sealed partial class MediaSessionVolumeService : IDisposable
+public sealed class MediaSessionVolumeService : IDisposable
 {
 
     private readonly Func<MediaAudioSessions> _getAudioSessions;
@@ -239,14 +235,17 @@ public sealed partial class MediaSessionVolumeService : IDisposable
 
         bool sourceMatchesLast = string.Equals(sourceAppId, lastMatchedSourceAppId, StringComparison.OrdinalIgnoreCase);
         bool sessionIdMatchesLast = string.Equals(session.GetSessionIdentifier, lastMatchedSessionId, StringComparison.OrdinalIgnoreCase);
-        double score = ComputeVolumeSessionScore(
-            matchedByProcess,
-            matchedByMetadata,
-            sourceMatchesLast,
-            processId,
-            lastMatchedProcessId,
-            sessionIdMatchesLast,
-            session.State);
+        var req = new M10Native.VnVolumeSessionScoreReq
+        {
+            Pid = processId,
+            LastPid = lastMatchedProcessId,
+            State = session.State,
+            ProcessMatch = matchedByProcess ? (byte)1 : (byte)0,
+            MetadataMatch = matchedByMetadata ? (byte)1 : (byte)0,
+            SameSource = sourceMatchesLast ? (byte)1 : (byte)0,
+            SameSession = sessionIdMatchesLast ? (byte)1 : (byte)0,
+        };
+        double score = M10Native.ComputeVolumeSessionScore(in req);
 
         try
         {
@@ -260,114 +259,8 @@ public sealed partial class MediaSessionVolumeService : IDisposable
         return score;
     }
 
-    private static readonly (string Token, string ProcessName)[] ProcessAliases =
-    [
-        ("spotify", "Spotify"),
-        ("msedge", "msedge"),
-        ("edge", "msedge"),
-        ("chrome", "chrome"),
-        ("chromium", "chromium"),
-        ("firefox", "firefox"),
-        ("opera", "opera"),
-        ("brave", "brave"),
-        ("vivaldi", "vivaldi"),
-        ("coccoc", "browser"),
-        ("arc", "arc"),
-        ("sidekick", "sidekick"),
-        ("zen", "zen"),
-        ("floorp", "floorp"),
-        ("librewolf", "librewolf"),
-        ("waterfox", "waterfox"),
-        ("mullvad", "mullvadbrowser"),
-        ("thorium", "thorium"),
-        ("applemusic", "AppleMusic"),
-        ("apple music", "AppleMusic"),
-    ];
-
-    private static double ComputeVolumeSessionScore(
-        bool processMatch,
-        bool metadataMatch,
-        bool sameSource,
-        uint pid,
-        uint lastPid,
-        bool sameSession,
-        int state)
-    {
-        if (state == 2 || (!processMatch && !metadataMatch))
-        {
-            return -1e300;
-        }
-
-        double score = 0;
-        if (processMatch) score += 1000.0;
-        if (metadataMatch) score += 200.0;
-        if (sameSource)
-        {
-            if (pid != 0 && pid == lastPid) score += 300.0;
-            if (sameSession) score += 400.0;
-        }
-
-        if (state == 1) score += 10_000.0;
-        return score;
-    }
-
-    internal static HashSet<string> GetProcessNameCandidates(string sourceAppId)
-    {
-        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(sourceAppId))
-        {
-            return candidates;
-        }
-
-        ExtractExeStemCandidates(sourceAppId, candidates);
-        foreach ((string token, string procName) in ProcessAliases)
-        {
-            if (sourceAppId.Contains(token, StringComparison.OrdinalIgnoreCase))
-            {
-                candidates.Add(procName);
-            }
-        }
-
-        if (candidates.Count == 0 && sourceAppId.All(IsExeNameChar))
-        {
-            candidates.Add(sourceAppId);
-        }
-
-        return candidates;
-    }
-
-    private static void ExtractExeStemCandidates(string sourceAppId, HashSet<string> candidates)
-    {
-        int searchFrom = 0;
-        while (searchFrom < sourceAppId.Length)
-        {
-            int idx = sourceAppId.IndexOf(".exe", searchFrom, StringComparison.OrdinalIgnoreCase);
-            if (idx < 0)
-            {
-                break;
-            }
-
-            int start = idx;
-            while (start > 0 && IsExeNameChar(sourceAppId[start - 1]))
-            {
-                start--;
-            }
-
-            if (start < idx)
-            {
-                string stem = sourceAppId[start..idx].Trim();
-                if (stem.Length > 0)
-                {
-                    candidates.Add(stem);
-                }
-            }
-
-            searchFrom = idx + 4;
-        }
-    }
-
-    private static bool IsExeNameChar(char c) =>
-        char.IsAsciiLetterOrDigit(c) || c == '_' || c == '-';
+    internal static HashSet<string> GetProcessNameCandidates(string sourceAppId) =>
+        M10Native.GetVolumeProcessNameCandidates(sourceAppId);
 
     internal HashSet<uint> GetCachedProcessIdsForSourceApp(string sourceAppId)
     {
@@ -398,247 +291,13 @@ public sealed partial class MediaSessionVolumeService : IDisposable
         }
     }
 
-    private const ushort VtLpwstr = 31;
-    private const uint AppUserModelIdPropertyId = 5;
-    private static readonly Guid AppUserModelPropertyFormat = new("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
-    private static readonly Guid PropertyStoreInterfaceGuid = new("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+    internal static HashSet<uint> GetProcessIds(string sourceAppId) =>
+        M10Native.GetVolumeProcessIds(sourceAppId);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    private struct PropertyKey
-    {
-        public Guid Format;
-        public uint Id;
-    }
-
-    [StructLayout(LayoutKind.Explicit, Size = 24)]
-    private struct PropVariant
-    {
-        [FieldOffset(0)] public ushort Type;
-        [FieldOffset(8)] public nint Pointer;
-    }
-
-    [LibraryImport("shell32.dll")]
-    private static unsafe partial int SHGetPropertyStoreForWindow(nint hwnd, Guid* riid, nint* ppv);
-
-    [LibraryImport("ole32.dll")]
-    private static unsafe partial int PropVariantClear(PropVariant* pvar);
-
-    internal static HashSet<uint> GetProcessIds(string sourceAppId)
-    {
-        var pids = new HashSet<uint>();
-        if (string.IsNullOrWhiteSpace(sourceAppId))
-        {
-            return pids;
-        }
-
-        AddNamedCandidateProcessIds(sourceAppId, pids);
-        AddWindowAumidProcessIds(sourceAppId.Trim(), pids);
-        return pids;
-    }
-
-    private static void AddNamedCandidateProcessIds(string sourceAppId, HashSet<uint> pids)
-    {
-        foreach (string name in GetProcessNameCandidates(sourceAppId))
-        {
-            Process[] procs = [];
-            try
-            {
-                procs = Process.GetProcessesByName(name);
-                foreach (Process p in procs)
-                {
-                    if (p.Id > 0)
-                    {
-                        pids.Add((uint)p.Id);
-                    }
-                }
-            }
-            catch
-            {
-            }
-            finally
-            {
-                foreach (Process p in procs)
-                {
-                    p.Dispose();
-                }
-            }
-        }
-    }
-
-    private static void AddWindowAumidProcessIds(string appId, HashSet<uint> pids)
-    {
-        var ownerImages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        Win32Interop.EnumWindows((hwnd, _) =>
-        {
-            if (!WindowMatchesAumid(hwnd, appId))
-            {
-                return true;
-            }
-
-            Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
-            if (pid == 0)
-            {
-                return true;
-            }
-
-            pids.Add(pid);
-            string? path = TryGetProcessPath(pid);
-            if (!string.IsNullOrEmpty(path))
-            {
-                ownerImages.Add(path);
-            }
-
-            return true;
-        }, IntPtr.Zero);
-
-        AddSiblingImageProcessIds(ownerImages, pids);
-    }
-
-    private static unsafe bool WindowMatchesAumid(nint hwnd, string expectedAppId)
-    {
-        Guid iid = PropertyStoreInterfaceGuid;
-        nint storePtr = 0;
-        if (SHGetPropertyStoreForWindow(hwnd, &iid, &storePtr) != 0 || storePtr == 0)
-        {
-            return false;
-        }
-
-        PropVariant value = default;
-        try
-        {
-            void** vtable = *(void***)storePtr;
-            var getValue = (delegate* unmanaged[Stdcall]<nint, PropertyKey*, PropVariant*, int>)vtable[5];
-            var key = new PropertyKey { Format = AppUserModelPropertyFormat, Id = AppUserModelIdPropertyId };
-            if (getValue(storePtr, &key, &value) != 0 || value.Type != VtLpwstr || value.Pointer == 0)
-            {
-                return false;
-            }
-
-            string? actual = Marshal.PtrToStringUni(value.Pointer);
-            return string.Equals(actual, expectedAppId, StringComparison.OrdinalIgnoreCase);
-        }
-        finally
-        {
-            _ = PropVariantClear(&value);
-            void** vtable = *(void***)storePtr;
-            var release = (delegate* unmanaged[Stdcall]<nint, uint>)vtable[2];
-            _ = release(storePtr);
-        }
-    }
-
-    private static string? TryGetProcessPath(uint pid)
-    {
-        try
-        {
-            using Process p = Process.GetProcessById(checked((int)pid));
-            return p.MainModule?.FileName;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static void AddSiblingImageProcessIds(HashSet<string> ownerImages, HashSet<uint> pids)
-    {
-        foreach (string imagePath in ownerImages)
-        {
-            string exeName = Path.GetFileNameWithoutExtension(imagePath);
-            if (string.IsNullOrEmpty(exeName))
-            {
-                continue;
-            }
-
-            Process[] procs = [];
-            try
-            {
-                procs = Process.GetProcessesByName(exeName);
-                foreach (Process p in procs)
-                {
-                    if (p.Id > 0 && string.Equals(p.MainModule?.FileName, imagePath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        pids.Add((uint)p.Id);
-                    }
-                }
-            }
-            catch
-            {
-            }
-            finally
-            {
-                foreach (Process p in procs)
-                {
-                    p.Dispose();
-                }
-            }
-        }
-    }
-
-    private static bool SessionMatchesSourceAppId(MediaAudioSessionSnapshot session, string sourceAppId)
-    {
-        if (string.IsNullOrWhiteSpace(sourceAppId))
-        {
-            return false;
-        }
-
-        HashSet<string> candidates = GetProcessNameCandidates(sourceAppId);
-        string disp = session.DisplayName ?? string.Empty;
-        string sid = session.GetSessionIdentifier ?? string.Empty;
-        string iid = session.GetSessionInstanceIdentifier ?? string.Empty;
-
-        return ContainsSourceToken(disp, sourceAppId) ||
-               candidates.Any(c => ContainsSourceToken(disp, c)) ||
-               ContainsSourceToken(sid, sourceAppId) ||
-               ContainsSourceToken(iid, sourceAppId) ||
-               MatchesExecutable(sid, candidates) ||
-               MatchesExecutable(iid, candidates);
-    }
-
-    private static bool ContainsSourceToken(string left, string right)
-    {
-        string l = left.Trim();
-        string r = right.Trim();
-        if (l.Length == 0 || r.Length == 0 || l.Length < r.Length)
-        {
-            return false;
-        }
-
-        for (int pos = 0; pos <= l.Length - r.Length; pos++)
-        {
-            if (pos > 0 && IsExeNameChar(l[pos - 1])) continue;
-            int after = pos + r.Length;
-            if (after < l.Length && (IsExeNameChar(l[after]) || l[after] == '.')) continue;
-            if (string.Compare(l, pos, r, 0, r.Length, StringComparison.OrdinalIgnoreCase) == 0)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool MatchesExecutable(string metadata, HashSet<string> candidates)
-    {
-        foreach (string name in candidates)
-        {
-            if (name.Length == 0 || metadata.Length < name.Length + 4)
-            {
-                continue;
-            }
-
-            string target = name + ".exe";
-            for (int pos = 0; pos <= metadata.Length - target.Length; pos++)
-            {
-                if (pos > 0 && IsExeNameChar(metadata[pos - 1])) continue;
-                int after = pos + target.Length;
-                if (after < metadata.Length && IsExeNameChar(metadata[after])) continue;
-                if (string.Compare(metadata, pos, target, 0, target.Length, StringComparison.OrdinalIgnoreCase) == 0)
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
+    private static bool SessionMatchesSourceAppId(MediaAudioSessionSnapshot session, string sourceAppId) =>
+        M10Native.VolumeSessionMatchesSource(
+            session.DisplayName,
+            session.GetSessionIdentifier,
+            session.GetSessionInstanceIdentifier,
+            sourceAppId);
 }

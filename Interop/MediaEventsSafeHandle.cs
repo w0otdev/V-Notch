@@ -31,6 +31,11 @@ internal sealed unsafe partial class MediaEventsSafeHandle : VNotchSafeHandle
         uint maxEvents,
         VnOwnedBytes* outJson);
 
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_events_set_wake_hwnd(
+        long session,
+        nint hwnd);
+
     internal static int DestroyRaw(long session) => vn_media_events_destroy(session);
 
     internal static MediaEventsSafeHandle Create(nint targetHwnd = 0)
@@ -56,6 +61,29 @@ internal sealed unsafe partial class MediaEventsSafeHandle : VNotchSafeHandle
         finally
         {
             owned.Free();
+            if (addedRef)
+            {
+                DangerousRelease();
+            }
+        }
+    }
+
+    internal void SetWakeHwnd(nint hwnd)
+    {
+        if (IsClosed || IsInvalid)
+        {
+            return;
+        }
+
+        bool addedRef = false;
+        try
+        {
+            DangerousAddRef(ref addedRef);
+            int rc = vn_media_events_set_wake_hwnd((long)DangerousGetHandle(), hwnd);
+            NativeResult.RequireSuccess(rc, nameof(vn_media_events_set_wake_hwnd));
+        }
+        finally
+        {
             if (addedRef)
             {
                 DangerousRelease();

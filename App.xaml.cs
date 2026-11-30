@@ -138,6 +138,8 @@ public partial class App : Application
             var mainSettings = mainSettingsService.Load();
             AccentTheme.Apply(mainSettings.AccentColor);
             NetworkPrivacy.Current.Apply(mainSettings);
+            Services.GetRequiredService<IMediaDetectionService>().EnableBrowserUrlInspection =
+                mainSettings.EnableBrowserUrlInspection;
             WindowAnimationPolicy.SetInvisibleMode(mainSettings.InvisibleMode);
             WindowAnimationPolicy.SetShadowEnabled(mainSettings.EnableShadow);
             LocalizedPresentation.Initialize();

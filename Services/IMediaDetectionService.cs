@@ -8,6 +8,12 @@ public interface IMediaDetectionService : IDisposable
 
     bool KeepPinnedOnTrackChange { get; set; }
 
+    bool EnableBrowserUrlInspection
+    {
+        get => true;
+        set { }
+    }
+
     bool IsSessionPinned(string? sessionKey);
 
     bool ToggleSessionPin(MediaInfo info);

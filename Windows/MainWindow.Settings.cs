@@ -230,6 +230,10 @@ public partial class MainWindow
         if (oldSettings == null || oldSettings.EnablePrivacyIndicators != _settings.EnablePrivacyIndicators)
             ApplyPrivacyIndicatorSettings();
         _mediaService.KeepPinnedOnTrackChange = _settings.KeepMediaPinnedOnTrackChange;
+        if (oldSettings == null || oldSettings.EnableBrowserUrlInspection != _settings.EnableBrowserUrlInspection)
+        {
+            _mediaService.EnableBrowserUrlInspection = _settings.EnableBrowserUrlInspection;
+        }
 
         if (oldSettings == null || oldSettings.AnimationFps != _settings.AnimationFps ||
             oldSettings.AutoAnimationFps != _settings.AutoAnimationFps)

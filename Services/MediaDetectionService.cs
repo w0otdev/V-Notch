@@ -21,6 +21,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     private MediaInfo _currentInfo = new();
     private string _pinnedSessionKey = string.Empty;
     private bool _keepPinnedOnTrackChange;
+    private bool _enableBrowserUrlInspection = true;
     private string _artworkTrackKey = string.Empty;
     private BitmapSource? _artworkBitmap;
     private CancellationTokenSource? _artworkCts;
@@ -39,6 +40,27 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     {
         get => Volatile.Read(ref _keepPinnedOnTrackChange);
         set => Volatile.Write(ref _keepPinnedOnTrackChange, value);
+    }
+
+    public bool EnableBrowserUrlInspection
+    {
+        get => Volatile.Read(ref _enableBrowserUrlInspection);
+        set
+        {
+            lock (_stateLock)
+            {
+                if (_enableBrowserUrlInspection == value)
+                {
+                    return;
+                }
+
+                _enableBrowserUrlInspection = value;
+                if (_engine is { IsClosed: false, IsInvalid: false } active)
+                {
+                    active.SetBrowserUrlInspection(value);
+                }
+            }
+        }
     }
 
     public event EventHandler<MediaInfo>? MediaChanged;
@@ -79,8 +101,38 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         return pinned;
     }
 
-    public Task<YouTubeLookupResult?> TryGetYouTubeVideoIdWithInfoAsync(string title, CancellationToken ct = default) =>
-        Task.FromResult<YouTubeLookupResult?>(null);
+    public Task<YouTubeLookupResult?> TryGetYouTubeVideoIdWithInfoAsync(string title, CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested || string.IsNullOrWhiteSpace(title))
+        {
+            return Task.FromResult<YouTubeLookupResult?>(null);
+        }
+
+        string? id = M10Native.ExtractYouTubeVideoId(title);
+        if (!string.IsNullOrEmpty(id))
+        {
+            return Task.FromResult<YouTubeLookupResult?>(new YouTubeLookupResult
+            {
+                Id = id,
+                Title = title,
+            });
+        }
+
+        lock (_stateLock)
+        {
+            if (string.Equals(_currentInfo.CurrentTrack, title, StringComparison.Ordinal) &&
+                !string.IsNullOrEmpty(_currentInfo.YouTubeVideoId))
+            {
+                return Task.FromResult<YouTubeLookupResult?>(new YouTubeLookupResult
+                {
+                    Id = _currentInfo.YouTubeVideoId,
+                    Title = title,
+                });
+            }
+        }
+
+        return Task.FromResult<YouTubeLookupResult?>(null);
+    }
 
     public bool AcceptsMediaUpdate(MediaInfo info) => !Volatile.Read(ref _disposed);
 
@@ -99,7 +151,8 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             _receivedLiveEvent = false;
             createdEngine = MediaEngineSafeHandle.Create(
                 M10SessionChannel.Shared.SessionHandle,
-                M10SessionChannel.Shared.WakeHwnd);
+                M10SessionChannel.Shared.WakeHwnd,
+                _enableBrowserUrlInspection);
             _engine = createdEngine;
             _subscription = M10SessionChannel.Shared.Subscribe(OnSessionEvent);
         }
@@ -490,6 +543,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     {
         string track = ReadString(snap, "track");
         string source = ReadString(snap, "mediaSource");
+        string ytId = ReadString(snap, "youtubeVideoId");
         bool isPlaying = ReadBool(snap, "isPlaying");
 
         var info = new MediaInfo
@@ -500,9 +554,14 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             CurrentTrack = track,
             CurrentArtist = ReadString(snap, "artist"),
             CurrentAlbum = ReadString(snap, "album"),
+            YouTubeVideoId = string.IsNullOrEmpty(ytId) ? null : ytId,
+            PlaybackRate = ReadDouble(snap, "playbackRate", fallback: 1.0),
             IsPlaying = isPlaying,
             IsAnyMediaPlaying = isPlaying || track.Length > 0,
             IsSeekEnabled = ReadBool(snap, "isSeekEnabled"),
+            IsPictureInPicture = ReadBool(snap, "isPictureInPicture"),
+            IsIndeterminate = ReadBool(snap, "isIndeterminate"),
+            IsMetadataPending = ReadBool(snap, "isMetadataPending"),
             Duration = TimeSpan.FromTicks(ReadInt64(snap, "durationTicks")),
             Position = TimeSpan.FromTicks(ReadInt64(snap, "positionTicks")),
             LastUpdated = DateTimeOffset.UtcNow,
@@ -546,4 +605,12 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
 
     private static long ReadInt64(JsonElement obj, string name) =>
         obj.TryGetProperty(name, out JsonElement prop) && prop.TryGetInt64(out long val) ? val : 0;
+
+    private static double ReadDouble(JsonElement obj, string name, double fallback) =>
+        obj.TryGetProperty(name, out JsonElement prop) &&
+        prop.TryGetDouble(out double val) &&
+        double.IsFinite(val) &&
+        val > 0
+            ? val
+            : fallback;
 }

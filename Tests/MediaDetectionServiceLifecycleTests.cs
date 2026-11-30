@@ -16,8 +16,19 @@ public sealed class MediaDetectionServiceLifecycleTests
         service.KeepPinnedOnTrackChange = true;
         Assert.True(service.KeepPinnedOnTrackChange);
 
+        service.EnableBrowserUrlInspection = false;
+        Assert.False(service.EnableBrowserUrlInspection);
+
         service.Start();
         service.Start();
+
+        service.EnableBrowserUrlInspection = true;
+        Assert.True(service.EnableBrowserUrlInspection);
+
+        YouTubeLookupResult? yt = await service.TryGetYouTubeVideoIdWithInfoAsync("https://youtu.be/dQw4w9WgXcQ");
+        Assert.NotNull(yt);
+        Assert.Equal("dQw4w9WgXcQ", yt!.Id);
+        Assert.Null(await service.TryGetYouTubeVideoIdWithInfoAsync("plain song title"));
 
         Assert.True(service.TryGetProgressTick(DateTime.UtcNow, out _));
         service.NotifySeek(TimeSpan.FromSeconds(12), DateTime.UtcNow);

@@ -67,13 +67,23 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
         long targetTicks,
         long nowUtcTicks);
 
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_engine_set_browser_url_inspection(
+        long engine,
+        byte enabled);
+
     internal static int DestroyRaw(long engine) => vn_media_engine_destroy(engine);
 
-    internal static MediaEngineSafeHandle Create(long sessionHandle, nint targetHwnd = 0)
+    internal static MediaEngineSafeHandle Create(
+        long sessionHandle,
+        nint targetHwnd = 0,
+        bool enableBrowserUrlInspection = true)
     {
-        byte[] configBytes = targetHwnd != 0
-            ? JsonSerializer.SerializeToUtf8Bytes(new { targetHwnd = (long)targetHwnd })
-            : [];
+        byte[] configBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            targetHwnd = (long)targetHwnd,
+            enableBrowserUrlInspection,
+        });
 
         fixed (byte* pConfig = configBytes)
         {
@@ -81,6 +91,26 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
                 vn_media_engine_create(sessionHandle, pConfig, (uint)configBytes.Length, out long rawHandle),
                 nameof(vn_media_engine_create));
             return new MediaEngineSafeHandle(checked((nint)rawHandle));
+        }
+    }
+
+    internal void SetBrowserUrlInspection(bool enabled)
+    {
+        ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
+        bool addedRef = false;
+        try
+        {
+            DangerousAddRef(ref addedRef);
+            NativeResult.RequireSuccess(
+                vn_media_engine_set_browser_url_inspection((long)DangerousGetHandle(), enabled ? (byte)1 : (byte)0),
+                nameof(vn_media_engine_set_browser_url_inspection));
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                DangerousRelease();
+            }
         }
     }
 

@@ -1444,11 +1444,13 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
             using var events = MediaEventsSafeHandle.Create();
             long sessionId = (long)events.DangerousGetHandle();
             Assert.True(sessionId > 0);
+            events.SetWakeHwnd(0);
             Assert.Empty(events.DrainEvents());
 
             if (i < 6)
             {
-                using var engine = MediaEngineSafeHandle.Create(sessionId);
+                using var engine = MediaEngineSafeHandle.Create(sessionId, enableBrowserUrlInspection: false);
+                engine.SetBrowserUrlInspection(true);
                 Assert.NotEqual(string.Empty, engine.GetSnapshotJson());
                 _ = engine.ProgressTick(DateTime.UtcNow.Ticks);
                 engine.SeekNotify(TimeSpan.FromSeconds(15).Ticks, DateTime.UtcNow.Ticks);
@@ -1494,6 +1496,18 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         Assert.Equal(new[] { 0, 3 }, parsedEmoji[0].Words!.Select(w => w.Offset));
         Assert.Equal(new[] { 2, 3 }, parsedEmoji[0].Words!.Select(w => w.Length));
         Assert.Equal("1:05:09", M10Native.FormatProgressTime(new TimeSpan(1, 5, 9)));
+
+        // ABI 2.2 YouTube ID extraction and volume session interop
+        Assert.Equal("dQw4w9WgXcQ", M10Native.ExtractYouTubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        Assert.Null(M10Native.ExtractYouTubeVideoId("not a youtube id"));
+
+        var aliases = M10Native.GetVolumeProcessAliases();
+        Assert.Contains(aliases, a => string.Equals(a.Token, "spotify", StringComparison.OrdinalIgnoreCase));
+        Assert.True(M10Native.VolumeContainsSourceToken("Spotify Free", "spotify"));
+        Assert.True(M10Native.VolumeMatchesExecutable(@"C:\App\msedge.exe", "msedge;chrome"));
+        Assert.True(M10Native.VolumeSessionMatchesSource("Spotify", "", "", "Spotify.exe"));
+        var scoreReq = new M10Native.VnVolumeSessionScoreReq { Pid = 10, LastPid = 10, State = 1, ProcessMatch = 1, SameSource = 1 };
+        Assert.True(M10Native.ComputeVolumeSessionScore(in scoreReq) > 10_000.0);
     }
 
     [Fact]

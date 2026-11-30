@@ -51,12 +51,41 @@ internal sealed class M10SessionChannel : IDisposable
 
     internal void AttachWakeHwnd(nint hwnd)
     {
+        PeriodicTimer? stopTimer = null;
+        CancellationTokenSource? stopCts = null;
+        bool shouldDrain = false;
+
         lock (_sync)
         {
-            if (!_disposed)
+            if (_disposed)
             {
-                _wakeHwnd = hwnd;
+                return;
             }
+
+            _wakeHwnd = hwnd;
+            _session.SetWakeHwnd(hwnd);
+
+            if (hwnd != 0)
+            {
+                stopTimer = _pollTimer;
+                stopCts = _pollCts;
+                _pollTimer = null;
+                _pollCts = null;
+                shouldDrain = _subscribers.Count > 0;
+            }
+            else if (_subscribers.Count > 0)
+            {
+                EnsurePumpStartedLocked();
+            }
+        }
+
+        stopCts?.Cancel();
+        stopTimer?.Dispose();
+        stopCts?.Dispose();
+
+        if (shouldDrain)
+        {
+            DrainEvents();
         }
     }
 
@@ -67,7 +96,10 @@ internal sealed class M10SessionChannel : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _subscribers.Add(handler);
-            EnsurePumpStartedLocked();
+            if (_wakeHwnd == 0)
+            {
+                EnsurePumpStartedLocked();
+            }
         }
 
         return new Subscription(this, handler);
@@ -144,6 +176,11 @@ internal sealed class M10SessionChannel : IDisposable
             cts = _pollCts;
             _pollTimer = null;
             _pollCts = null;
+            if (_wakeHwnd != 0)
+            {
+                _session.SetWakeHwnd(0);
+                _wakeHwnd = 0;
+            }
         }
 
         cts?.Cancel();

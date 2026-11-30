@@ -131,6 +131,40 @@ internal static unsafe partial class M10Native
         public uint Reserved;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnVolumeSessionScoreReq
+    {
+        public uint Pid;
+        public uint LastPid;
+        public int State;
+        public byte ProcessMatch;
+        public byte MetadataMatch;
+        public byte SameSource;
+        public byte SameSession;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnVolumeSessionMatchReq
+    {
+        public byte* DisplayNameUtf8;
+        public byte* SessionIdUtf8;
+        public byte* InstanceIdUtf8;
+        public byte* SourceAppIdUtf8;
+        public uint DisplayLen;
+        public uint SessionLen;
+        public uint InstanceLen;
+        public uint SourceLen;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnVolumeUtf8PairReq
+    {
+        public byte* FirstUtf8;
+        public byte* SecondUtf8;
+        public uint FirstLen;
+        public uint SecondLen;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_media_artwork_detect_bounds(
         VnArtworkBoundsRequest* req,
@@ -160,6 +194,49 @@ internal static unsafe partial class M10Native
         byte* outUtf8,
         uint cap,
         uint* outLen);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_try_get_youtube_video_id_v2(
+        byte* inputUtf8,
+        uint inputLen,
+        int mode,
+        VnOwnedBytes* outUtf8);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_session_volume_process_aliases_v2(
+        VnOwnedBytes* outJsonUtf8);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_session_volume_compute_score_v2(
+        VnVolumeSessionScoreReq* req,
+        double* outScore);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_session_volume_get_process_name_candidates_v2(
+        byte* sourceAppIdUtf8,
+        uint len,
+        VnOwnedBytes* outUtf8);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_session_volume_matches_source_v2(
+        VnVolumeSessionMatchReq* req,
+        byte* outMatches);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_session_volume_contains_source_token_v2(
+        VnVolumeUtf8PairReq* req,
+        byte* outContains);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_session_volume_matches_executable_v2(
+        VnVolumeUtf8PairReq* req,
+        byte* outMatches);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_session_volume_get_process_ids_v2(
+        byte* sourceAppIdUtf8,
+        uint len,
+        VnOwnedBytes* outJsonUtf8);
 
     internal delegate T Utf8Func<out T>(ReadOnlySpan<byte> utf8);
 
@@ -547,5 +624,244 @@ internal static unsafe partial class M10Native
     {
         uint raw = unchecked((uint)ReadVarUInt64(data, ref pos));
         return (int)(raw >> 1) ^ -(int)(raw & 1U);
+    }
+
+    internal static string? ExtractYouTubeVideoId(string? input, int mode = 2)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return null;
+        }
+
+        string id = WithUtf8(input, utf8 =>
+        {
+            VnOwnedBytes owned = default;
+            fixed (byte* pIn = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_media_try_get_youtube_video_id_v2(pIn, (uint)utf8.Length, mode, &owned),
+                    nameof(vn_media_try_get_youtube_video_id_v2));
+            }
+
+            return CopyOwnedUtf8AndFree(ref owned);
+        });
+        return string.IsNullOrEmpty(id) ? null : id;
+    }
+
+    internal static List<(string Token, string ProcessName)> GetVolumeProcessAliases()
+    {
+        VnOwnedBytes owned = default;
+        try
+        {
+            NativeResult.RequireSuccess(
+                vn_media_session_volume_process_aliases_v2(&owned),
+                nameof(vn_media_session_volume_process_aliases_v2));
+            ReadOnlySpan<byte> span = owned.AsSpan();
+            if (span.IsEmpty)
+            {
+                return [];
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(span.ToArray());
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return [];
+            }
+
+            var result = new List<(string Token, string ProcessName)>(doc.RootElement.GetArrayLength());
+            foreach (JsonElement item in doc.RootElement.EnumerateArray())
+            {
+                string token = item.TryGetProperty("token", out JsonElement tok) ? tok.GetString() ?? string.Empty : string.Empty;
+                string proc = item.TryGetProperty("processName", out JsonElement prc) ? prc.GetString() ?? string.Empty : string.Empty;
+                result.Add((token, proc));
+            }
+
+            return result;
+        }
+        finally
+        {
+            owned.Free();
+        }
+    }
+
+    internal static double ComputeVolumeSessionScore(in VnVolumeSessionScoreReq req)
+    {
+        double score = 0;
+        fixed (VnVolumeSessionScoreReq* pReq = &req)
+        {
+            NativeResult.RequireSuccess(
+                vn_media_session_volume_compute_score_v2(pReq, &score),
+                nameof(vn_media_session_volume_compute_score_v2));
+        }
+
+        return score;
+    }
+
+    internal static HashSet<string> GetVolumeProcessNameCandidates(string? sourceAppId)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(sourceAppId))
+        {
+            return result;
+        }
+
+        string joined = WithUtf8(sourceAppId, utf8 =>
+        {
+            VnOwnedBytes owned = default;
+            fixed (byte* pSrc = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_media_session_volume_get_process_name_candidates_v2(pSrc, (uint)utf8.Length, &owned),
+                    nameof(vn_media_session_volume_get_process_name_candidates_v2));
+            }
+
+            return CopyOwnedUtf8AndFree(ref owned);
+        });
+
+        foreach (string item in joined.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            result.Add(item);
+        }
+
+        return result;
+    }
+
+    internal static bool VolumeSessionMatchesSource(
+        string? displayName,
+        string? sessionId,
+        string? instanceId,
+        string? sourceAppId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceAppId))
+        {
+            return false;
+        }
+
+        byte[]? rDisp = null, rSid = null, rIid = null, rSrc = null;
+        try
+        {
+            Span<byte> disp = AllocateUtf8Buf(displayName, ref rDisp, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> sid = AllocateUtf8Buf(sessionId, ref rSid, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> iid = AllocateUtf8Buf(instanceId, ref rIid, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> src = AllocateUtf8Buf(sourceAppId, ref rSrc, stackalloc byte[Utf8StackThreshold]);
+            return MatchVolumeSourceNative(disp, sid, iid, src);
+        }
+        finally
+        {
+            ReturnRented(rDisp);
+            ReturnRented(rSid);
+            ReturnRented(rIid);
+            ReturnRented(rSrc);
+        }
+    }
+
+    private static bool MatchVolumeSourceNative(
+        ReadOnlySpan<byte> disp,
+        ReadOnlySpan<byte> sid,
+        ReadOnlySpan<byte> iid,
+        ReadOnlySpan<byte> src)
+    {
+        byte matches = 0;
+        fixed (byte* pDisp = disp, pSid = sid, pIid = iid, pSrc = src)
+        {
+            var req = new VnVolumeSessionMatchReq
+            {
+                DisplayNameUtf8 = pDisp,
+                SessionIdUtf8 = pSid,
+                InstanceIdUtf8 = pIid,
+                SourceAppIdUtf8 = pSrc,
+                DisplayLen = (uint)disp.Length,
+                SessionLen = (uint)sid.Length,
+                InstanceLen = (uint)iid.Length,
+                SourceLen = (uint)src.Length,
+            };
+            NativeResult.RequireSuccess(
+                vn_media_session_volume_matches_source_v2(&req, &matches),
+                nameof(vn_media_session_volume_matches_source_v2));
+        }
+
+        return matches != 0;
+    }
+
+    internal static bool VolumeContainsSourceToken(string? first, string? second) =>
+        EvalVolumePair(first, second, &vn_media_session_volume_contains_source_token_v2, nameof(vn_media_session_volume_contains_source_token_v2));
+
+    internal static bool VolumeMatchesExecutable(string? metadata, string? candidates) =>
+        EvalVolumePair(metadata, candidates, &vn_media_session_volume_matches_executable_v2, nameof(vn_media_session_volume_matches_executable_v2));
+
+    private static bool EvalVolumePair(
+        string? first,
+        string? second,
+        delegate* managed<VnVolumeUtf8PairReq*, byte*, int> fn,
+        string opName)
+    {
+        byte[]? r1 = null, r2 = null;
+        try
+        {
+            Span<byte> u1 = AllocateUtf8Buf(first, ref r1, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> u2 = AllocateUtf8Buf(second, ref r2, stackalloc byte[Utf8StackThreshold]);
+            byte outBool = 0;
+            fixed (byte* p1 = u1, p2 = u2)
+            {
+                var req = new VnVolumeUtf8PairReq
+                {
+                    FirstUtf8 = p1,
+                    SecondUtf8 = p2,
+                    FirstLen = (uint)u1.Length,
+                    SecondLen = (uint)u2.Length,
+                };
+                NativeResult.RequireSuccess(fn(&req, &outBool), opName);
+            }
+
+            return outBool != 0;
+        }
+        finally
+        {
+            ReturnRented(r1);
+            ReturnRented(r2);
+        }
+    }
+
+    private static void ReturnRented(byte[]? rented)
+    {
+        if (rented is not null)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    internal static HashSet<uint> GetVolumeProcessIds(string? sourceAppId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceAppId))
+        {
+            return [];
+        }
+
+        return WithUtf8<HashSet<uint>>(sourceAppId, utf8 =>
+        {
+            VnOwnedBytes owned = default;
+            try
+            {
+                fixed (byte* pSrc = utf8)
+                {
+                    NativeResult.RequireSuccess(
+                        vn_media_session_volume_get_process_ids_v2(pSrc, (uint)utf8.Length, &owned),
+                        nameof(vn_media_session_volume_get_process_ids_v2));
+                }
+
+                ReadOnlySpan<byte> span = owned.AsSpan();
+                if (span.IsEmpty)
+                {
+                    return [];
+                }
+
+                uint[]? pids = JsonSerializer.Deserialize<uint[]>(span);
+                return pids is { Length: > 0 } ? [.. pids] : [];
+            }
+            finally
+            {
+                owned.Free();
+            }
+        });
     }
 }
