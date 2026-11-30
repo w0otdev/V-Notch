@@ -56,11 +56,8 @@ public partial class AudioMixerViewModel : ObservableObject
         UpdateIcon(CurrentVolume, IsMuted);
     }
 
-    private void UpdateIcon(float volume, bool muted)
-    {
-        int codepoint = M07Native.SelectMixerIconGlyph(volume, muted);
-        IconText = ((char)codepoint).ToString();
-    }
+    private void UpdateIcon(float volume, bool muted) =>
+        IconText = M07Native.SelectMixerIconGlyph(volume, muted);
 
     public void CacheSessionVolume(uint processId, float volume)
     {

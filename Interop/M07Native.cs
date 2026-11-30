@@ -34,10 +34,8 @@ internal static unsafe partial class M07Native
     internal const uint NoiseOpGetState = 7;
 
     private const int InteractionCueCount = 10;
-
-    private static readonly Lazy<AudioMixerHandle> SharedCommandMixer = new(
-        static () => AudioMixerHandle.Create(0),
-        LazyThreadSafetyMode.ExecutionAndPublication);
+    private const int VisualizerBarCount = 5;
+    private const int MinWaveHeaderBytes = 44;
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct VnAudioLevelsPod
@@ -134,14 +132,103 @@ internal static unsafe partial class M07Native
         internal fixed byte Reserved[2];
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    internal struct VnInteractionGateState
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnInteractionGateStateV2
     {
         internal long LastPlayed;
-        internal byte HasLast;
         internal fixed long LastCuePlayed[InteractionCueCount];
         internal fixed int LastVariants[InteractionCueCount];
         internal int RapidBurstCount;
+        internal byte HasLast;
+        internal fixed byte Reserved[3];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnInteractionGateEvalReq
+    {
+        internal long NowMs;
+        internal int Cue;
+        internal uint Random;
+        internal byte HasOverride;
+        internal fixed byte Reserved[7];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnInteractionGateEvalResult
+    {
+        internal int Variant;
+        internal int BurstCount;
+        internal byte Allow;
+        internal fixed byte Reserved[3];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnCreateWaveReq
+    {
+        internal int Cue;
+        internal int Variant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnVisualizerHashesPod
+    {
+        internal fixed uint NoAudioHash[VisualizerBarCount];
+        internal fixed uint FloorHash[VisualizerBarCount];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnVisualizerSpringReq
+    {
+        internal double Value;
+        internal double Velocity;
+        internal double Target;
+        internal double Dt;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnVisualizerSpringState
+    {
+        internal double Value;
+        internal double Velocity;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnVisualizerBarFrameReq
+    {
+        internal double Dt;
+        internal double TotalSec;
+        internal double BeatAccent;
+        internal fixed uint NoAudioHash[VisualizerBarCount];
+        internal fixed uint FloorHash[VisualizerBarCount];
+        internal int State;
+        internal uint LevelsLen;
+        internal byte HasFreshAudio;
+        internal fixed byte Reserved[7];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnVisualizerBarsPod
+    {
+        internal fixed double CurrentHeights[VisualizerBarCount];
+        internal fixed double SmoothedHeights[VisualizerBarCount];
+        internal fixed double SortedHeights[VisualizerBarCount];
+        internal fixed double DrawHeights[VisualizerBarCount];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnVisualizerFrameMetaPod
+    {
+        internal double CurrentOpacity;
+        internal byte IsSettled;
+        internal fixed byte Reserved[7];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnMixerIconGlyphReq
+    {
+        internal float Scalar;
+        internal byte Muted;
+        internal fixed byte Reserved[3];
     }
 
     internal readonly record struct DecodedSessionEntry(
@@ -156,93 +243,107 @@ internal static unsafe partial class M07Native
         float Master,
         float Capture);
 
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_visualizer_compute_hashes(
-        ReadOnlySpan<char> sid,
-        int sidLen,
-        uint* outNoAudioHash,
-        uint* outFloorHash);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_audio_select_mixer_icon_glyph_v2(
+        VnMixerIconGlyphReq* req,
+        uint* outCodepoint);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_visualizer_step_spring(
-        ref double value,
-        ref double velocity,
-        double target,
-        double dt);
+    private static partial int vn_visualizer_compute_hashes_v2(
+        byte* sidUtf8,
+        uint sidLen,
+        VnVisualizerHashesPod* outHashes);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_visualizer_bar_frame(
-        int state,
-        double dt,
-        double totalSec,
-        byte hasFreshAudio,
-        double beatAccent,
+    private static partial int vn_visualizer_step_spring_v2(
+        VnVisualizerSpringReq* req,
+        VnVisualizerSpringState* outState);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_visualizer_bar_frame_v2(
+        VnVisualizerBarFrameReq* req,
         float* levels,
-        uint* noAudioHash,
-        uint* floorHash,
-        ref double currentOpacity,
-        double* currentHeights,
-        double* smoothed,
-        double* sorted,
-        double* draw,
-        out byte isSettled);
+        VnVisualizerBarsPod* outBars,
+        VnVisualizerFrameMetaPod* outMeta);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_interaction_sounds_create_wave(
-        int cue,
-        int variant,
-        Span<byte> outBuf,
-        int outCap,
-        out int outLen);
+    private static partial int vn_interaction_sounds_create_wave_v2(
+        VnCreateWaveReq* req,
+        VnOwnedBytes* outBytes);
 
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_interaction_sounds_classify_action(
-        ReadOnlySpan<char> namePtr,
-        int nameLen,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_interaction_sounds_classify_action_v2(
+        byte* actionUtf8,
+        uint actionLen,
         byte isTabItem,
-        out int outCue);
+        int* outKind);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_interaction_gate_reset(ref VnInteractionGateState state);
+    private static partial int vn_interaction_gate_reset_v2(VnInteractionGateStateV2* state);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_interaction_gate_evaluate(
-        ref VnInteractionGateState state,
-        int cue,
-        long nowMs,
-        byte hasOverride,
-        uint random,
-        out byte allow,
-        out int variant,
-        out int burstCount);
+    private static partial int vn_interaction_gate_evaluate_v2(
+        VnInteractionGateStateV2* state,
+        VnInteractionGateEvalReq* req,
+        VnInteractionGateEvalResult* outResult);
 
-    internal static int SelectMixerIconGlyph(float volume, bool muted)
+    internal static string SelectMixerIconGlyph(float volume, bool muted)
     {
-        VnAudioMixerCommandResultPod res = SharedCommandMixer.Value.ExecuteCommand(new VnAudioMixerCommandPod
+        var req = new VnMixerIconGlyphReq
         {
-            Op = MixerOpSelectIconGlyph,
             Scalar = volume,
             Muted = muted ? (byte)1 : (byte)0,
-        });
-        return unchecked((int)res.GlyphCodepoint);
+        };
+        uint codepoint = 0;
+        NativeResult.RequireSuccess(
+            vn_audio_select_mixer_icon_glyph_v2(&req, &codepoint),
+            nameof(vn_audio_select_mixer_icon_glyph_v2));
+        return char.ConvertFromUtf32(checked((int)codepoint));
     }
 
     internal static void ComputeVisualizerHashes(string? sid, Span<uint> noAudioHash, Span<uint> floorHash)
     {
-        if (noAudioHash.Length < 5 || floorHash.Length < 5)
+        if (noAudioHash.Length < VisualizerBarCount || floorHash.Length < VisualizerBarCount)
         {
             return;
         }
 
-        ReadOnlySpan<char> span = (sid ?? string.Empty).AsSpan();
-        fixed (uint* pNoAudio = noAudioHash, pFloor = floorHash)
+        VnVisualizerHashesPod hashes = M05Native.WithUtf8(sid, static utf8 =>
         {
-            _ = vn_visualizer_compute_hashes(span, span.Length, pNoAudio, pFloor);
+            VnVisualizerHashesPod local = default;
+            fixed (byte* p = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_visualizer_compute_hashes_v2(p, (uint)utf8.Length, &local),
+                    nameof(vn_visualizer_compute_hashes_v2));
+            }
+
+            return local;
+        });
+
+        for (int i = 0; i < VisualizerBarCount; i++)
+        {
+            noAudioHash[i] = hashes.NoAudioHash[i];
+            floorHash[i] = hashes.FloorHash[i];
         }
     }
 
-    internal static void StepVisualizerSpring(ref double value, ref double velocity, double target, double dt) =>
-        _ = vn_visualizer_step_spring(ref value, ref velocity, target, dt);
+    internal static void StepVisualizerSpring(ref double value, ref double velocity, double target, double dt)
+    {
+        var req = new VnVisualizerSpringReq
+        {
+            Value = value,
+            Velocity = velocity,
+            Target = target,
+            Dt = dt,
+        };
+        VnVisualizerSpringState state = default;
+        if (vn_visualizer_step_spring_v2(&req, &state) == (int)NativeStatus.Ok)
+        {
+            value = state.Value;
+            velocity = state.Velocity;
+        }
+    }
 
     internal static bool StepVisualizerBarFrame(
         int state,
@@ -259,58 +360,107 @@ internal static unsafe partial class M07Native
         Span<double> sorted,
         Span<double> draw)
     {
-        if (levels.Length < 5 || noAudioHash.Length < 5 || floorHash.Length < 5 ||
-            currentHeights.Length < 5 || smoothed.Length < 5 || sorted.Length < 5 || draw.Length < 5)
+        if (levels.Length < VisualizerBarCount ||
+            noAudioHash.Length < VisualizerBarCount ||
+            floorHash.Length < VisualizerBarCount ||
+            currentHeights.Length < VisualizerBarCount ||
+            smoothed.Length < VisualizerBarCount ||
+            sorted.Length < VisualizerBarCount ||
+            draw.Length < VisualizerBarCount)
         {
             return true;
         }
 
-        fixed (float* pLevels = levels)
-        fixed (uint* pNoAudio = noAudioHash, pFloor = floorHash)
-        fixed (double* pHeights = currentHeights, pSmoothed = smoothed, pSorted = sorted, pDraw = draw)
+        var req = new VnVisualizerBarFrameReq
         {
-            _ = vn_visualizer_bar_frame(
-                state,
-                dt,
-                totalSec,
-                hasFreshAudio ? (byte)1 : (byte)0,
-                beatAccent,
-                pLevels,
-                pNoAudio,
-                pFloor,
-                ref currentOpacity,
-                pHeights,
-                pSmoothed,
-                pSorted,
-                pDraw,
-                out byte isSettled);
-            return isSettled != 0;
+            Dt = dt,
+            TotalSec = totalSec,
+            BeatAccent = beatAccent,
+            State = state,
+            LevelsLen = VisualizerBarCount,
+            HasFreshAudio = hasFreshAudio ? (byte)1 : (byte)0,
+        };
+        var bars = default(VnVisualizerBarsPod);
+        for (int i = 0; i < VisualizerBarCount; i++)
+        {
+            req.NoAudioHash[i] = noAudioHash[i];
+            req.FloorHash[i] = floorHash[i];
+            bars.CurrentHeights[i] = currentHeights[i];
+            bars.SmoothedHeights[i] = smoothed[i];
+            bars.SortedHeights[i] = sorted[i];
+            bars.DrawHeights[i] = draw[i];
         }
+
+        var meta = new VnVisualizerFrameMetaPod { CurrentOpacity = currentOpacity };
+        fixed (float* pLevels = levels)
+        {
+            if (vn_visualizer_bar_frame_v2(&req, pLevels, &bars, &meta) != (int)NativeStatus.Ok)
+            {
+                return true;
+            }
+        }
+
+        currentOpacity = meta.CurrentOpacity;
+        for (int i = 0; i < VisualizerBarCount; i++)
+        {
+            currentHeights[i] = bars.CurrentHeights[i];
+            smoothed[i] = bars.SmoothedHeights[i];
+            sorted[i] = bars.SortedHeights[i];
+            draw[i] = bars.DrawHeights[i];
+        }
+
+        return meta.IsSettled != 0;
     }
 
     internal static byte[] CreateInteractionWave(int cue, int variant)
     {
-        Span<byte> buf = stackalloc byte[16384];
-        if (vn_interaction_sounds_create_wave(cue, variant, buf, buf.Length, out int len) != 0 || len <= 44)
+        var req = new VnCreateWaveReq { Cue = cue, Variant = variant };
+        VnOwnedBytes owned = default;
+        try
         {
-            throw new InvalidOperationException("Failed to synthesize interaction wave.");
+            NativeResult.RequireSuccess(
+                vn_interaction_sounds_create_wave_v2(&req, &owned),
+                nameof(vn_interaction_sounds_create_wave_v2));
+            ReadOnlySpan<byte> bytes = owned.AsSpan();
+            if (bytes.Length <= MinWaveHeaderBytes)
+            {
+                throw new InvalidOperationException("Failed to synthesize interaction wave.");
+            }
+
+            return bytes.ToArray();
         }
-
-        return buf[..len].ToArray();
+        finally
+        {
+            owned.Free();
+        }
     }
 
-    internal static int ClassifyInteractionAction(string? name, bool isTabItem)
+    internal static int ClassifyInteractionAction(string? name, bool isTabItem) =>
+        M05Native.WithUtf8(name, utf8 =>
+        {
+            int kind = 0;
+            fixed (byte* p = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_interaction_sounds_classify_action_v2(p, (uint)utf8.Length, isTabItem ? (byte)1 : (byte)0, &kind),
+                    nameof(vn_interaction_sounds_classify_action_v2));
+            }
+
+            return kind;
+        });
+
+    internal static void ResetInteractionGate(ref VnInteractionGateStateV2 state)
     {
-        ReadOnlySpan<char> span = (name ?? string.Empty).AsSpan();
-        _ = vn_interaction_sounds_classify_action(span, span.Length, isTabItem ? (byte)1 : (byte)0, out int cue);
-        return cue;
+        fixed (VnInteractionGateStateV2* pState = &state)
+        {
+            NativeResult.RequireSuccess(
+                vn_interaction_gate_reset_v2(pState),
+                nameof(vn_interaction_gate_reset_v2));
+        }
     }
-
-    internal static void ResetInteractionGate(ref VnInteractionGateState state) =>
-        _ = vn_interaction_gate_reset(ref state);
 
     internal static bool EvaluateInteractionGate(
-        ref VnInteractionGateState state,
+        ref VnInteractionGateStateV2 state,
         int cue,
         long nowMs,
         bool hasOverride,
@@ -318,16 +468,23 @@ internal static unsafe partial class M07Native
         out int variant,
         out int burstCount)
     {
-        int status = vn_interaction_gate_evaluate(
-            ref state,
-            cue,
-            nowMs,
-            hasOverride ? (byte)1 : (byte)0,
-            random,
-            out byte allow,
-            out variant,
-            out burstCount);
-        return status == (int)NativeStatus.Ok && allow != 0;
+        var req = new VnInteractionGateEvalReq
+        {
+            NowMs = nowMs,
+            Cue = cue,
+            Random = random,
+            HasOverride = hasOverride ? (byte)1 : (byte)0,
+        };
+        VnInteractionGateEvalResult result = default;
+        int status;
+        fixed (VnInteractionGateStateV2* pState = &state)
+        {
+            status = vn_interaction_gate_evaluate_v2(pState, &req, &result);
+        }
+
+        variant = result.Variant;
+        burstCount = result.BurstCount;
+        return status == (int)NativeStatus.Ok && result.Allow != 0;
     }
 
     internal static List<AudioDeviceInfo> DecodeDevicesPostcard(ReadOnlySpan<byte> data)

@@ -1996,7 +1996,7 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
                 int cppCode = 0;
                 NativeBackendRouter.CompareStatus("M07", "vn_audio_mixer_select_icon_glyph",
                     cppGlyph(vol, muted, &cppCode), VnOk);
-                Assert.Equal(cppCode, M07Native.SelectMixerIconGlyph(vol, muted != 0));
+                Assert.Equal(char.ConvertFromUtf32(cppCode), M07Native.SelectMixerIconGlyph(vol, muted != 0));
             }
         }
     }

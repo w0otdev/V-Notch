@@ -21,7 +21,7 @@ internal sealed class InteractionSoundPlayer : IDisposable
     private readonly Func<long> _clock;
     private readonly object _sync = new();
     private SfxEngineHandle? _sfx;
-    private M07Native.VnInteractionGateState _gate;
+    private M07Native.VnInteractionGateStateV2 _gate;
     private float _volume = DefaultVolume;
     private bool _reportedPlaybackFailure;
 

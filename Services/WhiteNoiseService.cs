@@ -257,9 +257,9 @@ internal static class WhiteNoiseService
         {
             RuntimeLog.Log("WhiteNoise", $"Playback of kind {kind} stopped (native error {errorCode}).");
             _state.FailedKind = kind;
-            if (_testPlayingKind == kind)
+            if (Volatile.Read(ref _testPlayingKind) == kind)
             {
-                _testPlayingKind = int.MinValue;
+                Volatile.Write(ref _testPlayingKind, int.MinValue);
                 _state.PlayingKind = NoneKind;
                 shouldNotify = true;
             }
@@ -284,8 +284,9 @@ internal static class WhiteNoiseService
     {
         lock (Sync)
         {
-            int previous = _testPlayingKind != int.MinValue ? _testPlayingKind : _state.PlayingKind;
-            _testPlayingKind = int.MinValue;
+            int testKind = Volatile.Read(ref _testPlayingKind);
+            int previous = testKind != int.MinValue ? testKind : _state.PlayingKind;
+            Volatile.Write(ref _testPlayingKind, int.MinValue);
             _state.PlayingKind = NoneKind;
             if (previous >= 0)
             {
