@@ -1,48 +1,59 @@
 using System.IO;
-using System.Runtime.InteropServices;
 using VNotch.Interop;
 
 namespace VNotch.Services.Spotlight;
 
-internal sealed partial class SpotlightSfxPlayer
+internal sealed class SpotlightSfxPlayer
 {
     private const int MinClickIntervalMs = 220;
     private const double VolumeBoost = 1.35;
 
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_sfx_load(string path, int pathLength, out int hresult);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_spotlight_sfx_play(float volume);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_spotlight_sfx_stop();
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_spotlight_sfx_is_loaded(out byte loaded);
+    private static readonly object Sync = new();
+    private static SfxEngineHandle? _sharedEngine;
+    private static bool _loaded;
 
     private string? _clickAudioPath;
     private long _lastPlayTick;
 
     public void PlayClick(double interactionSoundVolume)
     {
-        if (interactionSoundVolume <= 0) return;
+        if (interactionSoundVolume <= 0)
+        {
+            return;
+        }
 
         long now = Environment.TickCount64;
-        if (now - _lastPlayTick < MinClickIntervalMs) return;
+        if (now - _lastPlayTick < MinClickIntervalMs)
+        {
+            return;
+        }
+
         _lastPlayTick = now;
 
         try
         {
-            if (vn_spotlight_sfx_is_loaded(out byte loaded) != 0 || loaded == 0)
+            lock (Sync)
             {
-                _clickAudioPath ??= ResolveClickAudioPath();
-                if (_clickAudioPath == null) return;
-                if (vn_spotlight_sfx_load(_clickAudioPath, _clickAudioPath.Length, out _) != 0) return;
-            }
+                SfxEngineHandle engine = EnsureEngineLocked();
+                if (!_loaded)
+                {
+                    _clickAudioPath ??= ResolveClickAudioPath();
+                    if (_clickAudioPath == null)
+                    {
+                        return;
+                    }
 
-            float scaledVolume = (float)Math.Clamp(interactionSoundVolume * VolumeBoost, 0.0, 1.0);
-            _ = vn_spotlight_sfx_play(scaledVolume);
+                    if (engine.LoadSpotlight(_clickAudioPath, out _) != (int)NativeStatus.Ok)
+                    {
+                        return;
+                    }
+
+                    _loaded = true;
+                }
+
+                float scaledVolume = (float)Math.Clamp(interactionSoundVolume * VolumeBoost, 0.0, 1.0);
+                _ = engine.PlaySpotlight(scaledVolume);
+            }
         }
         catch (Exception ex)
         {
@@ -50,7 +61,36 @@ internal sealed partial class SpotlightSfxPlayer
         }
     }
 
-    public static void Stop() => _ = vn_spotlight_sfx_stop();
+    public static void Stop()
+    {
+        lock (Sync)
+        {
+            _ = _sharedEngine?.StopSpotlight();
+        }
+    }
+
+    public static void Shutdown()
+    {
+        lock (Sync)
+        {
+            _sharedEngine?.Dispose();
+            _sharedEngine = null;
+            _loaded = false;
+        }
+    }
+
+    private static SfxEngineHandle EnsureEngineLocked()
+    {
+        if (_sharedEngine is { IsClosed: false, IsInvalid: false })
+        {
+            return _sharedEngine;
+        }
+
+        _sharedEngine?.Dispose();
+        _sharedEngine = SfxEngineHandle.Create();
+        _loaded = false;
+        return _sharedEngine;
+    }
 
     private static string? ResolveClickAudioPath()
     {
@@ -58,13 +98,20 @@ internal sealed partial class SpotlightSfxPlayer
         for (int depth = 0; depth < 6 && !string.IsNullOrEmpty(directory); depth++)
         {
             string m4a = Path.Combine(directory, "Assets", "SPL_CLICK_SFX.m4a");
-            if (File.Exists(m4a)) return m4a;
+            if (File.Exists(m4a))
+            {
+                return m4a;
+            }
 
             string mp3 = Path.Combine(directory, "Assets", "SPL_CLICK_SFX.mp3");
-            if (File.Exists(mp3)) return mp3;
+            if (File.Exists(mp3))
+            {
+                return mp3;
+            }
 
             directory = Directory.GetParent(directory)?.FullName;
         }
+
         return null;
     }
 }
