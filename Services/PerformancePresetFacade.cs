@@ -14,22 +14,29 @@ internal readonly record struct PerformancePresetDescriptor(
 internal static class PerformancePresetCatalog
 {
     public const string BackupFileName = "performance-user-backup.vns";
+    internal const int SelectionBackup = -2;
+    internal const int SelectionCustom = -1;
+    internal const int PresetEco = 0;
+    internal const int PresetEveryday = 1;
+    internal const int PresetBalanced = 2;
+    internal const int PresetHighEnd = 3;
+    internal const int PresetCount = 4;
 
     public static readonly IReadOnlyList<PerformancePresetDescriptor> All =
     [
-        new(VNotchNative.VN_PERF_PRESET_ECO, "settings.performance.preset.eco", "settings.performance.preset.eco.desc"),
-        new(VNotchNative.VN_PERF_PRESET_EVERYDAY, "settings.performance.preset.everyday", "settings.performance.preset.everyday.desc"),
-        new(VNotchNative.VN_PERF_PRESET_BALANCED, "settings.performance.preset.balanced", "settings.performance.preset.balanced.desc"),
-        new(VNotchNative.VN_PERF_PRESET_HIGH_END, "settings.performance.preset.high", "settings.performance.preset.high.desc"),
+        new(PresetEco, "settings.performance.preset.eco", "settings.performance.preset.eco.desc"),
+        new(PresetEveryday, "settings.performance.preset.everyday", "settings.performance.preset.everyday.desc"),
+        new(PresetBalanced, "settings.performance.preset.balanced", "settings.performance.preset.balanced.desc"),
+        new(PresetHighEnd, "settings.performance.preset.high", "settings.performance.preset.high.desc"),
     ];
 
     public static bool IsValidPresetId(int presetId) =>
-        presetId >= 0 && presetId < VNotchNative.VN_PERF_PRESET_COUNT;
+        presetId >= 0 && presetId < PresetCount;
 
     public static int QueryRecommendedHardwareTier() =>
         PerfMonitorSafeHandle.RecommendHardwareTier(out int tier) == (int)NativeStatus.Ok && IsValidPresetId(tier)
             ? tier
-            : VNotchNative.VN_PERF_SELECTION_CUSTOM;
+            : SelectionCustom;
 }
 
 internal sealed class PerformancePresetSession : IDisposable
@@ -73,7 +80,7 @@ internal sealed class PerformancePresetSession : IDisposable
 
     public DateTimeOffset BackupSavedAt { get; private set; }
 
-    public int RecommendedPresetId { get; set; } = VNotchNative.VN_PERF_SELECTION_CUSTOM;
+    public int RecommendedPresetId { get; set; } = PerformancePresetCatalog.SelectionCustom;
 
     public void EnsureDiskBackupLoaded(ISettingsApplicationService appService, NotchSettings currentSettings)
     {
@@ -112,7 +119,7 @@ internal sealed class PerformancePresetSession : IDisposable
         ArgumentNullException.ThrowIfNull(snapshot);
         if (IsDisposed)
         {
-            return VNotchNative.VN_PERF_SELECTION_CUSTOM;
+            return PerformancePresetCatalog.SelectionCustom;
         }
 
         SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(snapshot);

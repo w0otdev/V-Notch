@@ -211,7 +211,7 @@ internal static class BenchmarkProbe
         {
             wake.Stop(); resize.Stop(); glass.Stop(); window.Close();
             Directory.CreateDirectory(Path.GetDirectoryName(output)!);
-            string native = Path.Combine(AppContext.BaseDirectory, "VNotch.Native.dll");
+            string native = Path.Combine(AppContext.BaseDirectory, "vnotch_rust.dll");
             File.WriteAllText(output, JsonSerializer.Serialize(new { TimestampUtc = DateTimeOffset.UtcNow,
                 Framework = RuntimeInformation.FrameworkDescription, Os = RuntimeInformation.OSDescription,
                 LogicalProcessors = Environment.ProcessorCount, DpiScale = dpi, NativeSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(native))),

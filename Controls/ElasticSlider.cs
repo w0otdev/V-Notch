@@ -17,7 +17,7 @@ public partial class ElasticSlider : Slider
 {
     private const double TrackEdgePad = 10.0;
 
-    [LibraryImport(NativeAbi.LibraryName, EntryPoint = "vn_animation_compute_elastic_slider_overscroll")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_compute_elastic_slider_overscroll")]
     private static unsafe partial int NativeComputeElasticSliderOverscroll(
         double overflowPx,
         double usableWidth,
@@ -25,7 +25,7 @@ public partial class ElasticSlider : Slider
         double* outScaleX,
         double* outScaleY);
 
-    [LibraryImport(NativeAbi.LibraryName, EntryPoint = "vn_elastic_slider_compute_metrics")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_elastic_slider_compute_metrics")]
     private static unsafe partial int NativeComputeElasticSliderMetrics(
         double value,
         double minVal,
@@ -36,7 +36,7 @@ public partial class ElasticSlider : Slider
         int* outTickCount,
         double* outSnappedValue);
 
-    [LibraryImport(NativeAbi.LibraryName, EntryPoint = "vn_elastic_slider_compute_indicator_layout")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_elastic_slider_compute_indicator_layout")]
     private static unsafe partial int NativeComputeElasticSliderIndicatorLayout(
         double value,
         double minVal,

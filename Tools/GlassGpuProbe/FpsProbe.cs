@@ -57,7 +57,7 @@ internal static class FpsProbe
             Console.WriteLine(presenter.GetType().GetProperty("CaptureStatus", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(presenter));
             Console.WriteLine($"Worker GPU timeouts={presenter.GetType().GetProperty("GpuWorkerTimeouts", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(presenter)}");
             foreach (ProcessModule module in Process.GetCurrentProcess().Modules)
-                if (module.ModuleName == "VNotch.Native.dll") Console.WriteLine($"Native module: {module.FileName}");
+                if (string.Equals(module.ModuleName, "vnotch_rust.dll", StringComparison.OrdinalIgnoreCase)) Console.WriteLine($"Native module: {module.FileName}");
             if (high <= low * 1.15) throw new InvalidOperationException("Changing the target did not increase the submission rate");
             Console.WriteLine("PASS: live target changes affect frame submission and wake-ups respect the cap.");
             return 0;

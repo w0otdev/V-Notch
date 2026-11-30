@@ -29,6 +29,11 @@ internal sealed class M11WakeListener : IDisposable
     internal static M11WakeListener? TryCreate(Action onWake)
     {
         ArgumentNullException.ThrowIfNull(onWake);
+        if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+        {
+            return null;
+        }
+
         Dispatcher? dispatcher = Dispatcher.FromThread(Thread.CurrentThread);
         if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
         {

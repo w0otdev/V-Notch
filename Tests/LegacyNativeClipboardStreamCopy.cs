@@ -126,7 +126,6 @@ internal static unsafe partial class NativeClipboardStreamCopy
         }
         finally
         {
-            // Keep managed FileStream positions aligned with OS file handles even on partial/aborted copies.
             if (sourceRef)
             {
                 sourceHandle!.DangerousRelease();

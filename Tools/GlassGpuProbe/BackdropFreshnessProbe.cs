@@ -21,7 +21,7 @@ internal static class BackdropFreshnessProbe
     private static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint key, out byte alpha, out uint flags);
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
-    [DllImport("VNotch.Native.dll")]
+    [DllImport("vnotch_rust.dll")]
     private static extern int vn_backdrop_freshness_debug(IntPtr hwnd, [Out] int[] values);
 
     internal static int RunSource()

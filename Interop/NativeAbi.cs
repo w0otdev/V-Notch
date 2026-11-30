@@ -28,7 +28,7 @@ internal static class NativeAbi
     private static readonly Lazy<nint> _module = new(LoadCompatibleModule,
         LazyThreadSafetyMode.ExecutionAndPublication);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     internal struct Info
     {
         internal uint Size, Major, Minor, PointerSize, RegistryHandleVersion, StatusVersion;

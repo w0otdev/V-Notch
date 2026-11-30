@@ -10,6 +10,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
@@ -805,7 +806,16 @@ public partial class SpotlightWindow : Window
 
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSpotlightQuickActionsRequest
+    {
+        public double ViewportWidth;
+        public byte Entering;
+        public byte ReducedMotion;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct VnQuickActionsSlideMotionOut
     {
         public double ResultsFromX;
@@ -816,13 +826,12 @@ public partial class SpotlightWindow : Window
         public int ExitDurationMs;
         public int EnterDurationMs;
         public int StaggerStepMs;
+        private int _pad0;
     }
 
-    [LibraryImport("VNotch.Native", EntryPoint = "vn_animation_compute_spotlight_quick_actions_motion")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_compute_spotlight_quick_actions_motion_v2")]
     private static unsafe partial int NativeComputeSpotlightQuickActionsMotion(
-        byte entering,
-        double viewportWidth,
-        byte reducedMotion,
+        VnSpotlightQuickActionsRequest* req,
         VnQuickActionsSlideMotionOut* outMotion);
 
     private ContextMenu? _activeResultMenu;
@@ -1133,7 +1142,13 @@ public partial class SpotlightWindow : Window
         }
 
         VnQuickActionsSlideMotionOut motion;
-        NativeComputeSpotlightQuickActionsMotion(0, Shell.ActualWidth, 0, &motion);
+        var req = new VnSpotlightQuickActionsRequest
+        {
+            ViewportWidth = Shell.ActualWidth,
+            Entering = 0,
+            ReducedMotion = 0
+        };
+        NativeComputeSpotlightQuickActionsMotion(&req, &motion);
 
         double lockedHeight = ContentRegion.ActualHeight;
         if (lockedHeight > 0)
@@ -1208,7 +1223,13 @@ public partial class SpotlightWindow : Window
         BindQuickActionsHeader(item);
 
         VnQuickActionsSlideMotionOut motion;
-        NativeComputeSpotlightQuickActionsMotion(1, Shell.ActualWidth, AnimationConfig.ReduceMotion ? (byte)1 : (byte)0, &motion);
+        var req = new VnSpotlightQuickActionsRequest
+        {
+            ViewportWidth = Shell.ActualWidth,
+            Entering = 1,
+            ReducedMotion = AnimationConfig.ReduceMotion ? (byte)1 : (byte)0
+        };
+        NativeComputeSpotlightQuickActionsMotion(&req, &motion);
 
         var sfPro = (FontFamily)FindResource("SFProDisplay");
         var primaryBrush = (Brush)FindResource("TitleTextBrush");

@@ -2,8 +2,9 @@ using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Media;
 using System.Windows.Controls;
+using System.Windows.Media;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
@@ -11,21 +12,31 @@ namespace VNotch.Controls;
 internal sealed partial class SettingsSelectionMotion(Border indicator, FrameworkElement track,
     ScaleTransform scale, TranslateTransform offset)
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct NavPillSpringState
     {
         public double Top, Bottom, TopVelocity, BottomVelocity, WidthScale, WidthVelocity;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct NavPillVisual
     {
         public double TranslateY, ScaleX, ScaleY;
     }
 
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_animation_step_nav_pill")]
-    private static partial int NativeStepNavPill(ref NavPillSpringState state, double targetY,
-        double height, double seconds, byte reducedMotion, out NavPillVisual visual, out byte settled);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NavPillStepRequest
+    {
+        public double TargetY, ItemHeight, ElapsedSeconds;
+        public byte ReducedMotion, Pad0, Pad1, Pad2, Pad3, Pad4, Pad5, Pad6;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_nav_pill_v2")]
+    private static partial int NativeStepNavPill(
+        ref NavPillSpringState state,
+        in NavPillStepRequest req,
+        out NavPillVisual visual,
+        out byte settled);
 
     private NavPillSpringState _state;
     internal (double TopVelocity, double BottomVelocity) Velocity => (_state.TopVelocity, _state.BottomVelocity);
@@ -89,8 +100,13 @@ internal sealed partial class SettingsSelectionMotion(Border indicator, Framewor
         if (!IsMoving) return;
         try
         {
-            if (NativeStepNavPill(ref _state, _targetY, _height, seconds, 0,
-                    out var visual, out byte settled) != 0)
+            var req = new NavPillStepRequest
+            {
+                TargetY = _targetY,
+                ItemHeight = _height,
+                ElapsedSeconds = seconds
+            };
+            if (NativeStepNavPill(ref _state, in req, out var visual, out byte settled) != 0)
             {
                 Settle();
                 return;
@@ -110,7 +126,9 @@ internal sealed partial class SettingsSelectionMotion(Border indicator, Framewor
         IsMoving = false;
         _state = new NavPillSpringState
         {
-            Top = _targetY, Bottom = _targetY + _height, WidthScale = 1
+            Top = _targetY,
+            Bottom = _targetY + _height,
+            WidthScale = 1
         };
         offset.Y = _targetY;
         scale.ScaleX = scale.ScaleY = 1;

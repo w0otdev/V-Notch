@@ -26,7 +26,17 @@ public partial class SettingsWindow
 {
     #region Entrance Animation
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnProgressiveBlurCascadeRequest
+    {
+        public int ItemCount;
+        public int BaseDelayMs;
+        public int Direction;
+        public byte IsMenuList;
+        private byte _pad0, _pad1, _pad2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VnProgressiveBlurStep
     {
         public int DelayMs;
@@ -38,12 +48,9 @@ public partial class SettingsWindow
         public double StartTranslateY;
     }
 
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static unsafe partial int vn_ui_compute_progressive_blur_cascade(
-        int itemCount,
-        int baseDelayMs,
-        int direction,
-        byte isMenuList,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_ui_compute_progressive_blur_cascade_v2(
+        in VnProgressiveBlurCascadeRequest req,
         VnProgressiveBlurStep* outSteps,
         int outCap,
         out int outWritten);
@@ -355,11 +362,15 @@ public partial class SettingsWindow
         const int MaxCascadeItems = 32;
         int count = Math.Min(stepsPerColumn, MaxCascadeItems);
         VnProgressiveBlurStep* steps = stackalloc VnProgressiveBlurStep[MaxCascadeItems];
-        if (vn_ui_compute_progressive_blur_cascade(
-                count,
-                baseDelayMs,
-                direction,
-                isMenuList ? (byte)1 : (byte)0,
+        var req = new VnProgressiveBlurCascadeRequest
+        {
+            ItemCount = count,
+            BaseDelayMs = baseDelayMs,
+            Direction = direction,
+            IsMenuList = isMenuList ? (byte)1 : (byte)0
+        };
+        if (vn_ui_compute_progressive_blur_cascade_v2(
+                in req,
                 steps,
                 MaxCascadeItems,
                 out int written) != 0 || written <= 0)

@@ -170,7 +170,7 @@ public partial class ProgressViewModel : ObservableObject
 
     private static string FormatTime(TimeSpan time) => M10Native.FormatProgressTime(time);
 
-    [LibraryImport(NativeAbi.LibraryName)]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_progress_interpolate_ticks(
         long last_position_ticks,
         long duration_ticks,

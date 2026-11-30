@@ -160,7 +160,7 @@ public partial class MainWindow
 
         anim.Completed += (_, _) =>
         {
-            if (version != _compactWidthAnimationVersion) return;
+            if (version != _compactWidthAnimationVersion || _compactPillArbiter.IsDisposed) return;
             if (token == 0 && !_compactPillArbiter.CanRestoreMedia(revision)) return;
 
             // Allow dismiss animations to finish post token release, but prevent

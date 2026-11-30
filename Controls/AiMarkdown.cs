@@ -13,14 +13,14 @@ internal static partial class AiMarkdown
     private const uint StreamCloseSpansFlag = 4;
     private const uint LinkImagesFlag = 8;
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VnMarkdownWordSlice
     {
         public int Start;
         public int Length;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VnMarkdownBoundarySummary
     {
         public byte HasUnclosedFence;
@@ -35,7 +35,24 @@ internal static partial class AiMarkdown
         public byte BoldOuter;
     }
 
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnMarkdownBoundarySummaryV2
+    {
+        public byte HasUnclosedFence;
+        public byte FenceChar;
+        public byte FenceCount;
+        public byte HasUnclosedInlineCode;
+        public byte InlineCodeTicks;
+        public byte HasUnclosedBold;
+        public byte BoldChar;
+        public byte HasUnclosedItalic;
+        public byte ItalicChar;
+        public byte BoldOuter;
+        private byte _pad0;
+        private byte _pad1;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_markdown_scan_word_spans(
         ReadOnlySpan<char> textPtr,
         int textLen,
@@ -43,11 +60,11 @@ internal static partial class AiMarkdown
         int spanCap,
         out int outWritten);
 
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_markdown_scan_span_boundaries(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        out VnMarkdownBoundarySummary outSummary);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_markdown_scan_span_boundaries_utf8_v2(
+        ReadOnlySpan<byte> md,
+        uint mdLen,
+        out VnMarkdownBoundarySummaryV2 outSummary);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_markdown_plain_preview_utf8(
@@ -75,8 +92,31 @@ internal static partial class AiMarkdown
 
     internal static VnMarkdownBoundarySummary ScanSpanBoundaries(ReadOnlySpan<char> markdown)
     {
-        vn_markdown_scan_span_boundaries(markdown, markdown.Length, out var summary);
-        return summary;
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(markdown.Length);
+        byte[]? rented = maxBytes > 2048 ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
+        Span<byte> utf8 = rented is null ? stackalloc byte[2048] : rented;
+        try
+        {
+            int len = Encoding.UTF8.GetBytes(markdown, utf8);
+            vn_markdown_scan_span_boundaries_utf8_v2(utf8[..len], (uint)len, out var summary);
+            return new VnMarkdownBoundarySummary
+            {
+                HasUnclosedFence = summary.HasUnclosedFence,
+                FenceChar = summary.FenceChar,
+                FenceCount = summary.FenceCount,
+                HasUnclosedInlineCode = summary.HasUnclosedInlineCode,
+                InlineCodeTicks = summary.InlineCodeTicks,
+                HasUnclosedBold = summary.HasUnclosedBold,
+                BoldChar = summary.BoldChar,
+                HasUnclosedItalic = summary.HasUnclosedItalic,
+                ItalicChar = summary.ItalicChar,
+                BoldOuter = summary.BoldOuter
+            };
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     internal static List<MarkdownIrOp> ParseIr(

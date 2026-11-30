@@ -29,10 +29,10 @@ internal static partial class AiMarkdown
         internal VnOwnedBytes PostcardIr;
     }
 
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_markdown_reveal_prefix(ReadOnlySpan<char> text, int length, int words, out int end);
 
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_ai_markdown_close_stream_spans(
         ReadOnlySpan<char> md,
         int len,

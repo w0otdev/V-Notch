@@ -1,5 +1,7 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
@@ -24,50 +26,48 @@ internal sealed class MediaAudioSessions(IReadOnlyList<MediaAudioSessionSnapshot
     public void Dispose() => dispose?.Invoke();
 }
 
-// Session enumeration, peak meters and per-session volume live in Native/Services/AudioSessions.cpp.
+// Session enumeration, peak meters and per-session volume live in Rust vnotch-ffi (m07/abi_v2.rs).
 internal static unsafe partial class WindowsMediaAudioSessions
 {
-    private const string NativeDll = "VNotch.Native.dll";
     private const int EFail = unchecked((int)0x80004005);
-    private const int NativeBufferTooSmall = -2;
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_sessions_open")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_sessions_open")]
     internal static partial int NativeOpen(out long snapshot, out int count, out int hresult);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_sessions_open_all")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_sessions_open_all")]
     private static partial int NativeOpenAll(out long snapshot, out int count, out int hresult);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_session_get_state")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_session_get_state")]
     private static partial int NativeGetState(long snapshot, int index, out int state);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_sessions_close")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_sessions_close")]
     internal static partial int NativeClose(long snapshot);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_session_get_info")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_session_get_info")]
     internal static partial int NativeGetInfo(long snapshot, int index, out uint processId, out byte isSystemSounds);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_session_get_string")]
-    private static partial int NativeGetString(long snapshot, int index, int kind, char* buffer, int capacity, out int length);
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_session_get_string_v2")]
+    private static partial int NativeGetStringV2(long snapshot, int index, int kind, out VnOwnedBytes outUtf8);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_session_read_peak")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_session_read_peak")]
     private static partial int NativeReadPeak(SnapshotOwner snapshot, int index, out float peak);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_session_open_volume")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_session_open_volume")]
     private static partial int NativeOpenOwnedVolume(SnapshotOwner snapshot, int index, out long volume);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_volume_get")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_volume_get")]
     internal static partial int NativeVolumeGet(long volume, out float scalar, out byte muted, out int hresult);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_volume_set_volume")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_volume_set_volume")]
     private static partial int NativeVolumeSet(long volume, float scalar, out int hresult);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_volume_set_mute")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_volume_set_mute")]
     private static partial int NativeVolumeSetMute(long volume, byte muted, out int hresult);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_volume_close")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_volume_close")]
     internal static partial int NativeVolumeClose(long volume);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_audio_volume_get_state")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_audio_volume_get_state")]
     private static partial int NativeVolumeGetState(long volume, out int state);
 
     private sealed class SnapshotOwner() : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid(true)
@@ -119,13 +119,17 @@ internal static unsafe partial class WindowsMediaAudioSessions
 
     internal static string ReadString(long snapshot, int index, int kind)
     {
-        char* stack = stackalloc char[512];
-        int status = NativeGetString(snapshot, index, kind, stack, 512, out int length);
-        if (status == 0) return new string(stack, 0, length);
-        if (status != NativeBufferTooSmall || length <= 0 || length > 1 << 16) return string.Empty;
-        char[] heap = new char[length];
-        fixed (char* pinned = heap)
-            return NativeGetString(snapshot, index, kind, pinned, length, out int written) == 0 ? new string(pinned, 0, written) : string.Empty;
+        VnOwnedBytes owned = default;
+        try
+        {
+            return NativeGetStringV2(snapshot, index, kind, out owned) == 0
+                ? Encoding.UTF8.GetString(owned.AsSpan())
+                : string.Empty;
+        }
+        finally
+        {
+            owned.Free();
+        }
     }
 
     private static IMediaAudioVolume OpenVolume(SnapshotOwner snapshot, int index)

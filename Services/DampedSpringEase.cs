@@ -2,14 +2,23 @@ using System;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
 /// <summary>
-/// WPF interpolation over an immutable native damped-spring curve (Native/Services/AnimationMath.cpp).
+/// WPF interpolation over an immutable native damped-spring curve (Rust vnotch-core).
 /// </summary>
 internal sealed partial class DampedSpringEase : EasingFunctionBase
 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnDampedSpringRequest
+    {
+        public double DampingRatio;
+        public int CoefficientCount;
+        public int Pad0;
+    }
+
     private const int SampleIntervals = 256;
     // Four native-prepared polynomial coefficients per interval keep frame
     // evaluation cheap without retaining thousands of dense sample values.
@@ -19,8 +28,10 @@ internal sealed partial class DampedSpringEase : EasingFunctionBase
     private static readonly Lazy<double[]> MoveSamples = new(() => SampleCurve(1));
     private readonly double[] _samples;
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_damped_spring_build_segments(double dampingRatio, Span<double> coefficients, int coefficientCount);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_damped_spring_build_segments_v2(
+        in VnDampedSpringRequest req,
+        Span<double> outCoefficients);
 
     // A zero-velocity step with zeta=.82 has about 1.1% overshoot. This is
     // relative to travel distance, not a fixed pixel bounce or a live solver.
@@ -40,7 +51,12 @@ internal sealed partial class DampedSpringEase : EasingFunctionBase
     private static double[] SampleCurve(double dampingRatio)
     {
         var samples = new double[SampleIntervals * 4];
-        if (vn_damped_spring_build_segments(dampingRatio, samples, samples.Length) != 0)
+        var req = new VnDampedSpringRequest
+        {
+            DampingRatio = dampingRatio,
+            CoefficientCount = samples.Length
+        };
+        if (vn_damped_spring_build_segments_v2(in req, samples) != 0)
             throw new InvalidOperationException("Could not sample the native spring curve.");
         return samples;
     }

@@ -30,11 +30,11 @@ public partial class AnalogClock : FrameworkElement
         private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
     }
 
-    [LibraryImport(NativeAbi.LibraryName)]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_analog_clock_calculate_face_radius(
         double width, double height, double facePadding, out double outRadius);
 
-    [LibraryImport(NativeAbi.LibraryName)]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_analog_clock_compute_hand_angles(
         int hour, int minute, int second, int millisecond,
         out double outHourAngle, out double outMinuteAngle, out double outSecondAngle);

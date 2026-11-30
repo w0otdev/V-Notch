@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.ViewModels;
 
@@ -11,7 +12,18 @@ namespace VNotch.Controls;
 
 public sealed partial class ClipboardTray
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnCategoryPillMotionRequest
+    {
+        public double CurrentX;
+        public double CurrentWidth;
+        public double TargetX;
+        public double TargetWidth;
+        public byte ReducedMotion;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VnCategoryPillMotionNative
     {
         public double StartScaleX;
@@ -24,16 +36,32 @@ public sealed partial class ClipboardTray
         public int PeakTimeMs;
         public int SettleOvershootTimeMs;
         public int DurationMs;
+        private int _pad0;
     }
 
-    [LibraryImport("VNotch.Native")]
-    internal static partial int vn_animation_compute_category_pill_motion(
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_animation_compute_category_pill_motion_v2(
+        in VnCategoryPillMotionRequest req,
+        out VnCategoryPillMotionNative outMotion);
+
+    internal static int ComputeCategoryPillMotion(
         double currentX,
         double currentWidth,
         double targetX,
         double targetWidth,
         byte reducedMotion,
-        out VnCategoryPillMotionNative outMotion);
+        out VnCategoryPillMotionNative outMotion)
+    {
+        var req = new VnCategoryPillMotionRequest
+        {
+            CurrentX = currentX,
+            CurrentWidth = currentWidth,
+            TargetX = targetX,
+            TargetWidth = targetWidth,
+            ReducedMotion = reducedMotion
+        };
+        return vn_animation_compute_category_pill_motion_v2(in req, out outMotion);
+    }
 
     private Rect _categorySelectionBounds = Rect.Empty;
     private string? _animatedCategoryName;
@@ -70,7 +98,7 @@ public sealed partial class ClipboardTray
         CategorySelectionScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
         CategorySelectionScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
 
-        if (vn_animation_compute_category_pill_motion(
+        if (ComputeCategoryPillMotion(
                 currentX,
                 renderedWidth,
                 bounds.X,

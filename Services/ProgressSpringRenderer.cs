@@ -3,30 +3,37 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
 /// <summary>
 /// Frame scheduling for the progress bar spring. The integration step and its tuning live in
-/// Native/Services/AnimationMath.cpp; this class owns the Rendering hook and applies the ratio.
+/// Rust vnotch-core; this class owns the Rendering hook and applies the ratio.
 /// </summary>
 internal sealed partial class ProgressSpringRenderer
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnProgressSpringState
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnProgressSpringStateV2
     {
         public double DisplayRatio;
         public double TargetRatio;
         public double SpringTargetRatio;
         public double Velocity;
+        public double PlaybackRate;
+        public double ElapsedMs;
         public int SettleFrames;
+        public int Pad0;
     }
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_progress_spring_step(
-        ref VnProgressSpringState state, double frameSeconds, double playbackRate, double elapsedMs, out byte finished);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_progress_spring_step_v2(
+        ref VnProgressSpringStateV2 state,
+        double targetRatio,
+        double dt,
+        out byte active);
 
-    private VnProgressSpringState _state;
+    private VnProgressSpringStateV2 _state;
 
     #region Collaborators & state
 
@@ -131,11 +138,12 @@ internal sealed partial class ProgressSpringRenderer
 
     private void RenderFrame(double frameSeconds)
     {
-        double elapsedMs = _stopwatch.Elapsed.TotalMilliseconds;
-        if (vn_progress_spring_step(ref _state, frameSeconds, _getPlaybackRate(), elapsedMs, out byte finished) != 0)
+        _state.PlaybackRate = _getPlaybackRate();
+        _state.ElapsedMs = _stopwatch.Elapsed.TotalMilliseconds;
+        if (vn_progress_spring_step_v2(ref _state, _state.TargetRatio, frameSeconds, out byte active) != 0)
             return;
 
-        if (finished != 0)
+        if (active == 0)
         {
             _active = false;
             Unhook();

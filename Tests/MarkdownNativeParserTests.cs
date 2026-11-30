@@ -9,6 +9,7 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using VNotch;
 using VNotch.Controls;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.Windows;
 using Xunit;
@@ -292,12 +293,12 @@ public class MarkdownNativeParserTests
         const string sample = "  Hello\u00A0world\nThird  ";
         Span<AiMarkdown.VnMarkdownWordSlice> tinyBuf = stackalloc AiMarkdown.VnMarkdownWordSlice[1];
         int rcSmall = AiMarkdown.ScanWordSpans(sample, tinyBuf, out int needed);
-        Assert.Equal(VNotchNative.VN_ERR_BUFFER_TOO_SMALL, rcSmall);
+        Assert.Equal((int)NativeStatus.BufferTooSmall, rcSmall);
         Assert.Equal(3, needed);
 
         Span<AiMarkdown.VnMarkdownWordSlice> fullBuf = stackalloc AiMarkdown.VnMarkdownWordSlice[4];
         int rcOk = AiMarkdown.ScanWordSpans(sample, fullBuf, out int written);
-        Assert.Equal(VNotchNative.VN_OK, rcOk);
+        Assert.Equal((int)NativeStatus.Ok, rcOk);
         Assert.Equal(3, written);
         Assert.Equal("Hello\u00A0", sample.Substring(fullBuf[0].Start, fullBuf[0].Length));
         Assert.Equal("world\n", sample.Substring(fullBuf[1].Start, fullBuf[1].Length));

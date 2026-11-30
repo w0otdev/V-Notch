@@ -28,9 +28,35 @@ internal sealed partial class KaraokeLyricsPresenter
         }
     }
 
-    [System.Runtime.InteropServices.LibraryImport(NativeAbi.LibraryName)]
-    private static partial void vn_karaoke_progress(double position, ReadOnlySpan<double> starts,
-        ReadOnlySpan<double> ends, Span<double> progress, int count);
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private unsafe struct VnKaraokeProgressRequest
+    {
+        public double Pos;
+        public double* Starts;
+        public double* Ends;
+        public int Count;
+        public int Pad0;
+    }
+
+    [System.Runtime.InteropServices.LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_foundation_karaoke_progress(
+        in VnKaraokeProgressRequest req,
+        double* outProgress);
+
+    private unsafe void ComputeKaraokeProgress(double positionTicks)
+    {
+        fixed (double* pStarts = _starts, pEnds = _ends, pProgress = _progress)
+        {
+            var req = new VnKaraokeProgressRequest
+            {
+                Pos = positionTicks,
+                Starts = pStarts,
+                Ends = pEnds,
+                Count = _progress.Length
+            };
+            _ = vn_foundation_karaoke_progress(in req, pProgress);
+        }
+    }
 
     private double[] _starts = [], _ends = [], _progress = [];
     private LyricWord[]? _words;
@@ -103,7 +129,7 @@ internal sealed partial class KaraokeLyricsPresenter
         _scheduled = true;
         _scheduledTick = tick;
         _scheduledPosition = position;
-        vn_karaoke_progress(position.Ticks, _starts, _ends, _progress, _progress.Length);
+        ComputeKaraokeProgress(position.Ticks);
         for (int i = 0; i < _visuals.Length; i++)
         {
             var visual = _visuals[i];

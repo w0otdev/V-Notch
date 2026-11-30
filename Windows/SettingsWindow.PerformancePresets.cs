@@ -162,7 +162,7 @@ public partial class SettingsWindow
 
         if (!forceRebuild && _perfPresetRows.Count > 0 && !_perfPresetHasBackupRow && hasBackup)
         {
-            var backupHandle = BuildUserBackupRowHandle(activeSelection == VNotchNative.VN_PERF_SELECTION_BACKUP);
+            var backupHandle = BuildUserBackupRowHandle(activeSelection == PerformancePresetCatalog.SelectionBackup);
             var divider = new Border
             {
                 Height = 1,
@@ -197,7 +197,7 @@ public partial class SettingsWindow
 
         if (hasBackup)
         {
-            var backupHandle = BuildUserBackupRowHandle(activeSelection == VNotchNative.VN_PERF_SELECTION_BACKUP);
+            var backupHandle = BuildUserBackupRowHandle(activeSelection == PerformancePresetCatalog.SelectionBackup);
             PerformancePresetListPanel.Children.Add(backupHandle.Button);
             PerformancePresetListPanel.Children.Add(new Border
             {
@@ -236,7 +236,7 @@ public partial class SettingsWindow
                     row,
                     Loc.Get("settings.performance.preset.backup"),
                     Loc.Get("settings.performance.preset.backup.desc", timeText),
-                    activeSelection == VNotchNative.VN_PERF_SELECTION_BACKUP,
+                    activeSelection == PerformancePresetCatalog.SelectionBackup,
                     animate);
                 continue;
             }
@@ -281,7 +281,7 @@ public partial class SettingsWindow
 
     private PerfPresetRowHandle BuildUserBackupRowHandle(bool isActive) =>
         CreatePerformancePresetRowHandle(
-            selectionId: VNotchNative.VN_PERF_SELECTION_BACKUP,
+            selectionId: PerformancePresetCatalog.SelectionBackup,
             isBackupRow: true,
             title: Loc.Get("settings.performance.preset.backup"),
             description: Loc.Get("settings.performance.preset.backup.desc", ResolveBackupTimeText()),
@@ -575,7 +575,7 @@ public partial class SettingsWindow
 
     internal Task<bool> SelectPerformancePresetItemAsync(int selectionId, CancellationToken ct = default)
     {
-        if (selectionId == VNotchNative.VN_PERF_SELECTION_BACKUP)
+        if (selectionId == PerformancePresetCatalog.SelectionBackup)
             return RollbackPerformanceUserBackupAsync(ct);
 
         return ApplyHardwarePerformancePresetAsync(selectionId, ct);

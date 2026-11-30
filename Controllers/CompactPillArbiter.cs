@@ -14,6 +14,17 @@ public sealed class CompactPillArbiter : IDisposable
     private CompactPillSlot _lastWinningSlot = CompactPillSlot.None;
     private bool _disposed;
 
+    internal bool IsDisposed
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed;
+            }
+        }
+    }
+
     public long Revision
     {
         get

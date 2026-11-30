@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 
@@ -7,55 +8,58 @@ namespace VNotch.Modules;
 
 /// <summary>
 /// Tick scheduler for the system monitor. CPU, RAM and network sampling (including the smoothing
-/// and delta state) run in VNotch.Native; this class only forwards the sampled numbers.
+/// and delta state) run in vnotch_rust; this class only forwards the sampled numbers.
 /// </summary>
 public sealed partial class SystemMonitorModule : NotchModuleBase
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSystemMonitorState
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSystemMonitorStateV2
     {
         public ulong LastIdle;
         public ulong LastKernel;
         public ulong LastUser;
         public long LastCpuQpc;
         public double SmoothedCpu;
-        public byte HasCpuMeasurement;
         public ulong LastRecvBytes;
         public ulong LastSentBytes;
         public long LastNetQpc;
         public double DownBytesPerSec;
         public double UpBytesPerSec;
+        public byte HasCpuMeasurement;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSystemMemory
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSystemMemoryV2
     {
         public ulong TotalPhysical;
         public ulong AvailablePhysical;
-        public uint MemoryLoadPercent;
         public ulong InstalledPhysical;
+        public uint MemoryLoadPercent;
+        private uint _pad0;
     }
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_sysmon_reset")]
-    private static partial int NativeReset(ref VnSystemMonitorState state);
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_sysmon_reset_v2")]
+    private static partial int NativeReset(ref VnSystemMonitorStateV2 state);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_sysmon_sample_cpu")]
-    private static partial int NativeSampleCpu(ref VnSystemMonitorState state, out double cpuPercent);
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_sysmon_sample_cpu_v2")]
+    private static partial int NativeSampleCpu(ref VnSystemMonitorStateV2 state, out double cpuPercent);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_sysmon_sample_network")]
-    private static partial int NativeSampleNetwork(ref VnSystemMonitorState state, out double downBytesPerSec, out double upBytesPerSec);
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_sysmon_sample_network_v2")]
+    private static partial int NativeSampleNetwork(
+        ref VnSystemMonitorStateV2 state,
+        out double downBytesPerSec,
+        out double upBytesPerSec);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_sysmon_read_memory")]
-    private static partial int NativeReadMemory(int includeInstalled, out VnSystemMemory memory);
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_sysmon_read_memory_v2")]
+    private static partial int NativeReadMemory(byte includeInstalled, out VnSystemMemoryV2 memory);
 
     public override string ModuleName => "SystemMonitor";
 
     public override TimeSpan? TickInterval => TimeSpan.FromSeconds(1);
 
-    private VnSystemMonitorState _cpuState;
-    private VnSystemMonitorState _netState;
+    private VnSystemMonitorStateV2 _cpuState;
+    private VnSystemMonitorStateV2 _netState;
 
     private int _isNetworkSampling = 0;
     private double _latestDownBytesPerSec = 0;

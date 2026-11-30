@@ -2,9 +2,9 @@ using System.Diagnostics.Tracing;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
-internal static class BenchmarkChecks
+internal static partial class BenchmarkChecks
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct MemoryCounters
     {
         public uint Size, PageFaultCount;
@@ -12,7 +12,7 @@ internal static class BenchmarkChecks
         public ulong PageFile, PeakPageFile, PrivateUsage;
     }
 
-    [DllImport("VNotch.Native.dll", EntryPoint = "vn_win32_get_process_memory_info", CallingConvention = CallingConvention.StdCall)]
+    [DllImport("vnotch_rust.dll", EntryPoint = "vn_win32_get_process_memory_info", CallingConvention = CallingConvention.StdCall)]
     private static extern int ReadMemoryCounters(long process, out MemoryCounters counters);
 
     internal static (long PrivateBytes, long WorkingSet) ReadMemory()

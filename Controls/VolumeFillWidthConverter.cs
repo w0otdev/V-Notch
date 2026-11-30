@@ -4,13 +4,14 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Data;
 using System.Windows.Media;
+using VNotch.Interop;
 
 namespace VNotch.Controls;
 
 public sealed partial class VolumeFillWidthConverter : IMultiValueConverter
 {
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_animation_compute_volume_fill_width(
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_animation_compute_volume_fill_width_v2(
         double width, double level, out double outFillWidth);
 
     public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
@@ -51,7 +52,7 @@ public sealed partial class VolumeFillWidthConverter : IMultiValueConverter
         if (!double.IsFinite(width) || !double.IsFinite(level))
             return 0d;
 
-        return vn_animation_compute_volume_fill_width(width, level, out double fillWidth) == 0 ? fillWidth : 0d;
+        return vn_animation_compute_volume_fill_width_v2(width, level, out double fillWidth) == 0 ? fillWidth : 0d;
     }
 
     public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)

@@ -6,7 +6,7 @@ namespace VNotch.Services;
 
 public sealed partial class BatteryServiceImpl : IBatteryService, IDisposable
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     internal struct SystemPowerStatus
     {
         public byte ACLineStatus;
@@ -17,7 +17,7 @@ public sealed partial class BatteryServiceImpl : IBatteryService, IDisposable
         public int BatteryFullLifeTime;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     internal struct SystemBatteryState
     {
         [MarshalAs(UnmanagedType.U1)]

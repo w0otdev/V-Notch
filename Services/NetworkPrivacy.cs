@@ -2,6 +2,7 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services;
@@ -12,19 +13,27 @@ internal enum NetworkFeature { Updates, Artwork, Lyrics, Subtitles, Canvas, Weat
 // Deny until startup has loaded the user's persisted settings.
 internal sealed partial class NetworkPrivacy
 {
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_netprivacy_allows(
-        byte enableLocalOnlyMode,
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnNetPrivacyFlagsV2
+    {
+        public byte EnableLocalOnlyMode;
+        public byte EnableOnlineArtworkLookup;
+        public byte EnableOnlineLyrics;
+        public byte AllowOnlineSubtitles;
+        public byte AllowOnlineCanvas;
+        public byte EnableSpotifyCanvas;
+        public byte CanvasConsentAccepted;
+        public byte AllowOnlineWeather;
+        public byte AllowOnlineAi;
+        public byte EnableCurrencyConversion;
+        private byte _pad0;
+        private byte _pad1;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_netprivacy_allows_v2(
         int feature,
-        byte enableOnlineArtworkLookup,
-        byte enableOnlineLyrics,
-        byte allowOnlineSubtitles,
-        byte allowOnlineCanvas,
-        byte enableSpotifyCanvas,
-        byte canvasConsentAccepted,
-        byte allowOnlineWeather,
-        byte allowOnlineAi,
-        byte enableCurrencyConversion,
+        in VnNetPrivacyFlagsV2 flags,
         out byte outAllowed);
 
     internal static NetworkPrivacy Current { get; } = new();
@@ -33,20 +42,23 @@ internal sealed partial class NetworkPrivacy
     private readonly Dictionary<NetworkFeature, CancellationTokenSource> _lifetimes =
         Enum.GetValues<NetworkFeature>().ToDictionary(f => f, _ => new CancellationTokenSource());
 
-    internal static bool Allows(NotchSettings s, NetworkFeature feature) =>
-        vn_netprivacy_allows(
-            s.EnableLocalOnlyMode ? (byte)1 : (byte)0,
-            (int)feature,
-            s.EnableOnlineArtworkLookup ? (byte)1 : (byte)0,
-            s.EnableOnlineLyrics ? (byte)1 : (byte)0,
-            s.AllowOnlineSubtitles ? (byte)1 : (byte)0,
-            s.AllowOnlineCanvas ? (byte)1 : (byte)0,
-            s.EnableSpotifyCanvas ? (byte)1 : (byte)0,
-            SpotifyCanvasConsent.HasAccepted(s) ? (byte)1 : (byte)0,
-            s.AllowOnlineWeather ? (byte)1 : (byte)0,
-            s.AllowOnlineAi ? (byte)1 : (byte)0,
-            s.EnableCurrencyConversion ? (byte)1 : (byte)0,
-            out byte allowed) == 0 && allowed != 0;
+    internal static bool Allows(NotchSettings s, NetworkFeature feature)
+    {
+        var flags = new VnNetPrivacyFlagsV2
+        {
+            EnableLocalOnlyMode = s.EnableLocalOnlyMode ? (byte)1 : (byte)0,
+            EnableOnlineArtworkLookup = s.EnableOnlineArtworkLookup ? (byte)1 : (byte)0,
+            EnableOnlineLyrics = s.EnableOnlineLyrics ? (byte)1 : (byte)0,
+            AllowOnlineSubtitles = s.AllowOnlineSubtitles ? (byte)1 : (byte)0,
+            AllowOnlineCanvas = s.AllowOnlineCanvas ? (byte)1 : (byte)0,
+            EnableSpotifyCanvas = s.EnableSpotifyCanvas ? (byte)1 : (byte)0,
+            CanvasConsentAccepted = SpotifyCanvasConsent.HasAccepted(s) ? (byte)1 : (byte)0,
+            AllowOnlineWeather = s.AllowOnlineWeather ? (byte)1 : (byte)0,
+            AllowOnlineAi = s.AllowOnlineAi ? (byte)1 : (byte)0,
+            EnableCurrencyConversion = s.EnableCurrencyConversion ? (byte)1 : (byte)0,
+        };
+        return vn_netprivacy_allows_v2((int)feature, in flags, out byte allowed) == 0 && allowed != 0;
+    }
 
     internal bool IsAllowed(NetworkFeature feature) { lock (_gate) return Allows(_settings, feature); }
 

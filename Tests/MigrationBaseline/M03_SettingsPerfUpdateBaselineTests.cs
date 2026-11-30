@@ -30,6 +30,31 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     private const int VnErrBufferTooSmall = -2;
     private const int VnErrFail = -3;
 
+    private const int VnPerfSelectionBackup = -2;
+    private const int VnPerfSelectionCustom = -1;
+    private const int VnPerfPresetEco = 0;
+    private const int VnPerfPresetEveryday = 1;
+    private const int VnPerfPresetBalanced = 2;
+    private const int VnPerfPresetCount = 4;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnPerformancePresetState
+    {
+        public byte AutoAnimationFps;
+        public int AnimationFps;
+        public byte EnableBlurEffects;
+        public byte EnableSubjectBlur;
+        public byte EnableSmartCrop;
+        public byte ShowMediaArtBackground;
+        public byte EnableShadow;
+        public byte IsLiquidGlass;
+        public byte UseGpuRefraction;
+        public byte UseUltimateGpu;
+        public int GlassTargetFps;
+        public int GpuPreference;
+        public int ProcessPriority;
+    }
+
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct VnSettingsSearchRowSpan
     {
@@ -1202,7 +1227,7 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
             AnimationFps = 144
         };
 
-        for (int presetId = 0; presetId < VNotchNative.VN_PERF_PRESET_COUNT; presetId++)
+        for (int presetId = 0; presetId < VnPerfPresetCount; presetId++)
         {
             VnPerformancePresetState applied;
             Assert.Equal(VnOk, NativeBoundary.vn_perf_preset_apply(presetId, &glassStart, &applied));
@@ -1211,7 +1236,7 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
             Assert.Equal(VnOk, NativeBoundary.vn_perf_preset_match(&applied, &matched));
             Assert.Equal(presetId, matched);
 
-            if (presetId is VNotchNative.VN_PERF_PRESET_ECO or VNotchNative.VN_PERF_PRESET_EVERYDAY)
+            if (presetId is VnPerfPresetEco or VnPerfPresetEveryday)
             {
                 Assert.Equal((byte)0, applied.IsLiquidGlass);
                 Assert.Equal((byte)0, applied.UseGpuRefraction);
@@ -1229,7 +1254,7 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         custom.AnimationFps = 165;
         int customMatch;
         Assert.Equal(VnOk, NativeBoundary.vn_perf_preset_match(&custom, &customMatch));
-        Assert.Equal(VNotchNative.VN_PERF_SELECTION_CUSTOM, customMatch);
+        Assert.Equal(VnPerfSelectionCustom, customMatch);
     }
 
     [Fact]
@@ -1266,7 +1291,7 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         };
 
         Assert.True(session.TryPreparePresetSelection(
-            VNotchNative.VN_PERF_PRESET_ECO, appService, initial,
+            VnPerfPresetEco, appService, initial,
             out NotchSettings ecoSnapshot, out bool capturedBackup));
         Assert.True(capturedBackup);
         Assert.True(session.HasUserBackup);
@@ -1274,7 +1299,7 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         Assert.Equal("default", ecoSnapshot.NotchStyle);
         Assert.Equal(60, ecoSnapshot.AnimationFps);
         session.CommitPresetApplied(ecoSnapshot);
-        Assert.Equal(VNotchNative.VN_PERF_PRESET_ECO, session.ResolveActiveSelection(ecoSnapshot));
+        Assert.Equal(VnPerfPresetEco, session.ResolveActiveSelection(ecoSnapshot));
 
         // Rollback preserves live secrets and restores original performance fields
         Assert.True(session.TryPrepareRollback(appService, ecoSnapshot, out NotchSettings restored));
@@ -1283,7 +1308,7 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         Assert.Equal("liquid-glass", restored.NotchStyle);
         Assert.Equal("secret-during-session", restored.YouTubeApiKey);
         session.CommitRollbackApplied(restored);
-        Assert.Equal(VNotchNative.VN_PERF_SELECTION_BACKUP, session.ResolveActiveSelection(restored));
+        Assert.Equal(VnPerfSelectionBackup, session.ResolveActiveSelection(restored));
 
         // Fresh session loads backup from disk .vns envelope and merges live secrets/consent
         var reloadedSession = new PerformancePresetSession
@@ -1855,8 +1880,8 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         VnPerformancePresetState nextC = default, nextR = default;
         int matchC = 0, matchR = 0;
         NativeBackendRouter.CompareStatus("m03", "vn_perf_preset_apply",
-            cppPresetApply(VNotchNative.VN_PERF_PRESET_BALANCED, &curPreset, &nextC),
-            rustPresetApply(VNotchNative.VN_PERF_PRESET_BALANCED, &curPreset, &nextR));
+            cppPresetApply(VnPerfPresetBalanced, &curPreset, &nextC),
+            rustPresetApply(VnPerfPresetBalanced, &curPreset, &nextR));
         NativeBackendRouter.CompareStruct("m03", "vn_perf_preset_apply", in nextC, in nextR);
         NativeBackendRouter.CompareStatus("m03", "vn_perf_preset_match",
             cppPresetMatch(&nextC, &matchC),

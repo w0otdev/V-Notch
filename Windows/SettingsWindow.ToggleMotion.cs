@@ -5,13 +5,26 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch;
 
 public partial class SettingsWindow
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSettingsSwitchRequest
+    {
+        public double TrackWidth;
+        public double ThumbWidth;
+        public double MarginX;
+        public byte IsChecked;
+        public byte IsPressed;
+        public byte ReducedMotion;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct VnSettingsSwitchMotionOut
     {
         public double TargetX;
@@ -25,16 +38,12 @@ public partial class SettingsWindow
         public int PeakTimeMs;
         public int ReboundTimeMs;
         public int DurationMs;
+        private int _pad0;
     }
 
-    [LibraryImport("VNotch.Native", EntryPoint = "vn_animation_compute_settings_switch_motion")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_compute_settings_switch_motion_v2")]
     private static unsafe partial int NativeComputeSettingsSwitchMotion(
-        double trackWidth,
-        double thumbWidth,
-        double marginX,
-        byte isChecked,
-        byte isPressed,
-        byte reducedMotion,
+        VnSettingsSwitchRequest* req,
         VnSettingsSwitchMotionOut* outMotion);
 
     private void SettingsSwitch_Loaded(object sender, RoutedEventArgs e)
@@ -75,16 +84,18 @@ public partial class SettingsWindow
         bool animate)
     {
         VnSettingsSwitchMotionOut motion = default;
+        var req = new VnSettingsSwitchRequest
+        {
+            TrackWidth = trackWidth,
+            ThumbWidth = thumbWidth,
+            MarginX = marginX,
+            IsChecked = isChecked ? (byte)1 : (byte)0,
+            IsPressed = isPressed ? (byte)1 : (byte)0,
+            ReducedMotion = animate ? (byte)0 : (byte)1
+        };
         try
         {
-            if (NativeComputeSettingsSwitchMotion(
-                    trackWidth,
-                    thumbWidth,
-                    marginX,
-                    isChecked ? (byte)1 : (byte)0,
-                    isPressed ? (byte)1 : (byte)0,
-                    animate ? (byte)0 : (byte)1,
-                    &motion) == 0)
+            if (NativeComputeSettingsSwitchMotion(&req, &motion) == 0)
             {
                 return motion;
             }

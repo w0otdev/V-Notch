@@ -22,7 +22,7 @@ public partial class MainWindow
     private UiScheduledTimer? _updatePulseTimer;
     private DateTime _updatePulseStartedAtUtc;
 
-    [System.Runtime.InteropServices.LibraryImport(NativeAbi.LibraryName)]
+    [System.Runtime.InteropServices.LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_animation_compute_update_pulse_rgb(double elapsedMs, out byte outR, out byte outG, out byte outB);
 
     private void UpdateCheckTimer_Tick(object? sender, EventArgs e)
