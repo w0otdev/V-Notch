@@ -116,37 +116,78 @@ pub fn has_markdown(text: &str) -> bool {
     false
 }
 
-fn collect_social_icon_replacements(text: &str) -> Vec<(Range<usize>, String)> {
-    let mut replacements = Vec::new();
-    let mut active_link: Option<(usize, String, String, bool)> = None;
-    for (event, range) in Parser::new_ext(text, MARKDOWN_OPTIONS).into_offset_iter() {
+struct SocialLinkFrame {
+    start: usize,
+    is_image: bool,
+    url: String,
+    label: String,
+    pure: bool,
+}
+
+#[derive(Default)]
+struct SocialIconCollector {
+    stack: Vec<SocialLinkFrame>,
+    replacements: Vec<(Range<usize>, String)>,
+}
+
+impl SocialIconCollector {
+    fn push_frame(&mut self, start: usize, is_image: bool, url: &str) {
+        if let Some(parent) = self.stack.last_mut() {
+            parent.pure = false;
+        }
+        self.stack.push(SocialLinkFrame {
+            start,
+            is_image,
+            url: url.to_owned(),
+            label: String::new(),
+            pure: true,
+        });
+    }
+
+    fn step(&mut self, event: Event<'_>, range: Range<usize>) {
         match event {
             Event::Start(Tag::Link { dest_url, .. }) => {
-                active_link = Some((range.start, dest_url.to_string(), String::new(), true));
+                self.push_frame(range.start, false, &dest_url);
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                self.push_frame(range.start, true, &dest_url);
             }
             Event::Text(t) => {
-                if let Some((_, _, label, pure)) = &mut active_link
-                    && *pure
+                if let Some(frame) = self.stack.last_mut()
+                    && frame.pure
                 {
-                    label.push_str(&t);
+                    frame.label.push_str(&t);
                 }
             }
-            Event::End(TagEnd::Link) => {
-                if let Some((start, url, label, pure)) = active_link.take()
-                    && pure
-                    && is_social_icon(Some(&url), &label)
+            Event::End(end @ (TagEnd::Link | TagEnd::Image)) => {
+                let expect_image = matches!(end, TagEnd::Image);
+                if self
+                    .stack
+                    .last()
+                    .is_some_and(|f| f.is_image == expect_image)
+                    && let Some(frame) = self.stack.pop()
+                    && frame.pure
+                    && is_social_icon(Some(&frame.url), &frame.label)
                 {
-                    replacements.push((start..range.end, label));
+                    self.replacements
+                        .push((frame.start..range.end, frame.label));
                 }
             }
             _ => {
-                if let Some((_, _, _, pure)) = &mut active_link {
-                    *pure = false;
+                if let Some(frame) = self.stack.last_mut() {
+                    frame.pure = false;
                 }
             }
         }
     }
-    replacements
+}
+
+fn collect_social_icon_replacements(text: &str) -> Vec<(Range<usize>, String)> {
+    let mut collector = SocialIconCollector::default();
+    for (event, range) in Parser::new_ext(text, MARKDOWN_OPTIONS).into_offset_iter() {
+        collector.step(event, range);
+    }
+    collector.replacements
 }
 
 fn contains_fbcdn_icase(text: &str) -> bool {
@@ -408,5 +449,42 @@ mod tests {
 
         let missing_col = "| X |\n| --- |\n| three |";
         assert!(verify_structured_translation(&sig, missing_col).is_err());
+    }
+
+    #[test]
+    fn normalize_social_icons_handles_links_images_and_non_emoji_guards() {
+        const ASSET: &str = "https://static.xx.fbcdn.net/images/emoji.php/v9/t40/1/16/1f62d.png";
+        assert_eq!(
+            normalize_social_icons(&format!("[😭]({ASSET}) ![😭]({ASSET})")),
+            "😭 😭"
+        );
+        assert_eq!(
+            normalize_social_icons(&format!("Hello [😭]({ASSET})")),
+            "Hello 😭"
+        );
+        assert_eq!(
+            normalize_social_icons(&format!("Hello ![😭]({ASSET})")),
+            "Hello 😭"
+        );
+        assert_eq!(
+            normalize_social_icons(&format!("[![😭]({ASSET})](https://example.com)")),
+            "[😭](https://example.com)"
+        );
+
+        let unchanged = [
+            format!("[Open]({ASSET})"),
+            format!("![Open]({ASSET})"),
+            "[😭](https://example.com/form)".to_owned(),
+            "![😭](https://example.com/form)".to_owned(),
+            format!("`[😭]({ASSET})`"),
+            format!("`![😭]({ASSET})`"),
+            format!("```\n![😭]({ASSET})\n```"),
+        ];
+        for source in unchanged {
+            assert_eq!(normalize_social_icons(&source), source);
+        }
+
+        let image_sig = structured_signature(&format!("Hello ![😭]({ASSET})"));
+        assert!(verify_structured_translation(&image_sig, "Xin chào 😭").is_ok());
     }
 }
