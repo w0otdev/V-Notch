@@ -448,7 +448,7 @@ mod tests {
         let pub_out = host.export_batch(0, &[pub_e.id], &[]).unwrap();
         assert!(std::path::Path::new(&pub_out[0]).is_dir() && host.active_lease_count() == 1);
         let _ = host.export_batch(1, &[], &pub_out).unwrap();
-        assert!(!std::path::Path::new(&pub_out[0]).exists() && host.active_lease_count() == 0);
+        assert!(std::path::Path::new(&pub_out[0]).is_dir() && host.active_lease_count() == 1);
 
         assert!(host.unlock("123456", true).unwrap().succeeded());
         let p_cap = ClipboardCapture {
@@ -457,10 +457,113 @@ mod tests {
         };
         let p_entry = host.capture(p_cap, true).unwrap().entry.unwrap();
         let p_out = host.export_batch(0, &[p_entry.id], &[]).unwrap();
-        assert!(std::path::Path::new(&p_out[0]).is_dir() && host.active_lease_count() == 1);
+        assert!(std::path::Path::new(&p_out[0]).is_dir() && host.active_lease_count() == 2);
         host.lock(false).unwrap();
-        assert!(!std::path::Path::new(&p_out[0]).exists() && host.active_lease_count() == 0);
+        assert!(!std::path::Path::new(&p_out[0]).exists());
+        assert!(!root.join("exports").join("personal").exists());
+        assert!(std::path::Path::new(&pub_out[0]).is_dir() && host.active_lease_count() == 1);
         host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn setup_colliding_personal_export(
+        root: &std::path::Path,
+    ) -> (crate::sys::m08::store_host::ClipboardStoreHost, Vec<String>) {
+        use vnotch_core::clipboard::model::{ClipboardCapture, ClipboardPolicy};
+
+        let (s1, s2, s3) = (root.join("s1"), root.join("s2"), root.join("s3"));
+        for (idx, d) in [&s1, &s2, &s3].into_iter().enumerate() {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("doc.txt"), format!("p{idx}")).unwrap();
+        }
+        let host = crate::sys::m08::store_host::ClipboardStoreHost::open(
+            root.to_path_buf(),
+            ClipboardPolicy::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(host.unlock("123456", true).unwrap().succeeded());
+        let cap = ClipboardCapture {
+            file_paths: vec![
+                s1.join("doc.txt").to_string_lossy().into_owned(),
+                s2.join("doc.txt").to_string_lossy().into_owned(),
+                s3.join("doc.txt").to_string_lossy().into_owned(),
+            ],
+            target_category: Some("Personal".to_owned()),
+            ..ClipboardCapture::default()
+        };
+        let entry = host.capture(cap, true).unwrap().entry.unwrap();
+        let out = host.export_batch(0, &[entry.id], &[]).unwrap();
+        (host, out)
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_collisions_and_private_delete_on_close() {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        use vnotch_core::clipboard::model::EntryId;
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_priv_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let (host, out) = setup_colliding_personal_export(&root);
+        assert_eq!(out.len(), 3);
+        assert!(out[1].ends_with("doc (2).txt") && out[2].ends_with("doc (3).txt"));
+
+        let mut ext = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4)
+            .open(&out[0])
+            .unwrap();
+        assert!(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&out[0])
+                .is_err()
+        );
+        let _ = host.export_batch(1, &[], &out).unwrap();
+        let mut body = String::new();
+        ext.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "p0");
+        drop(ext);
+        assert!(!std::path::Path::new(&out[0]).exists());
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn abi_v2_set_policy_toggles_network_artwork() {
+        use vnotch_core::clipboard::model::EntryId;
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_pol_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let r_str = root.to_string_lossy().into_owned();
+        let open_req = VnClipboardOpenReq {
+            root_utf8: r_str.as_ptr(),
+            root_len: u32::try_from(r_str.len()).unwrap_or(0),
+            _pad: 0,
+            policy: VnClipboardPolicyPod::default(),
+        };
+        let mut handle = 0i64;
+        assert_eq!(
+            vn_clipboard_store_open(0, &raw const open_req, &raw mut handle),
+            0
+        );
+        let next_pol = VnClipboardPolicyPod {
+            allow_network_artwork: 1,
+            ..VnClipboardPolicyPod::default()
+        };
+        assert_eq!(
+            vn_clipboard_store_set_policy(handle, &raw const next_pol),
+            0
+        );
+        assert_eq!(vn_clipboard_store_close(handle), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

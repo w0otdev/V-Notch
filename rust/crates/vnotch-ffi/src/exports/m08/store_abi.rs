@@ -25,10 +25,10 @@ use vnotch_core::clipboard::tray_ui::{
 
 use super::pods::{
     VnClipboardCategoryReorderReq, VnClipboardCategoryReorderResp, VnClipboardContentReq,
-    VnClipboardDropResolveReq, VnClipboardExportReq, VnClipboardOpenReq, VnClipboardScrollReq,
-    VnClipboardScrollResp, VnClipboardSearchReq, VnClipboardSelectionReq, VnClipboardSelectionResp,
-    VnClipboardTrayReq, VnClipboardTrayResp, VnClipboardUnlockReq, VnClipboardUnlockResp,
-    VnClipboardUpdateReq,
+    VnClipboardDropResolveReq, VnClipboardExportReq, VnClipboardOpenReq, VnClipboardPolicyPod,
+    VnClipboardScrollReq, VnClipboardScrollResp, VnClipboardSearchReq, VnClipboardSelectionReq,
+    VnClipboardSelectionResp, VnClipboardTrayReq, VnClipboardTrayResp, VnClipboardUnlockReq,
+    VnClipboardUnlockResp, VnClipboardUpdateReq,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -138,6 +138,26 @@ pub extern "system" fn vn_clipboard_store_close(store_handle: i64) -> i32 {
             return Err(VnStatus::InvalidArg);
         }
         Ok(())
+    })
+}
+
+/// Updates runtime clipboard policy knobs (`vn_clipboard_store_set_policy`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_clipboard_store_set_policy(
+    store_handle: i64,
+    policy: *const VnClipboardPolicyPod,
+) -> i32 {
+    ffi_guard(|| {
+        let host = STORE_HANDLES
+            .acquire(store_handle)
+            .ok_or(VnStatus::InvalidArg)?;
+        let pod = read_aligned_pod(policy)?;
+        host.set_policy(ClipboardPolicy::from(pod))
+            .map_err(|e| VnStatus::from(&e))
     })
 }
 

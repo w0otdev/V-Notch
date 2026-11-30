@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -32,7 +32,10 @@ use vnotch_core::clipboard::store::{
 use vnotch_core::clipboard::vault::ClipboardVault;
 use zeroize::Zeroize;
 
-use super::fs_win32::{ExportLeaseGuard, available_disk_bytes, sweep_stale_export_leases};
+use super::fs_win32::{
+    ExportLeaseGuard, available_disk_bytes, sweep_stale_export_leases,
+    sweep_stale_export_leases_excluding,
+};
 use super::http::M08HttpFetcher;
 use crate::events::{EventQueue, WM_VNOTCH_WAKE};
 use crate::sys::dpapi::Win32DpapiProtector;
@@ -91,7 +94,7 @@ pub struct ClipboardStoreHost {
     events: EventQueue<VnClipboardEventPod>,
     http: Option<M08HttpFetcher>,
     cancel_tx: watch::Sender<bool>,
-    allow_network_artwork: bool,
+    allow_network_artwork: AtomicBool,
     export_lease_dir: PathBuf,
     active_export_leases: Mutex<HashMap<PathBuf, ExportLeaseGuard>>,
 }
@@ -126,9 +129,22 @@ impl ClipboardStoreHost {
             events: EventQueue::new(EVENT_QUEUE_CAP, target_hwnd, WM_VNOTCH_WAKE),
             http: M08HttpFetcher::new().ok(),
             cancel_tx,
-            allow_network_artwork,
+            allow_network_artwork: AtomicBool::new(allow_network_artwork),
             export_lease_dir,
             active_export_leases: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Updates runtime clipboard policy knobs including `allow_network_artwork`.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] if the writer worker is closed.
+    pub fn set_policy(&self, policy: ClipboardPolicy) -> Result<(), VnCoreError> {
+        self.allow_network_artwork
+            .store(policy.allow_network_artwork, Ordering::Release);
+        self.run_write(move |store| {
+            store.set_policy(policy);
+            Ok(())
         })
     }
 
@@ -302,6 +318,10 @@ impl ClipboardStoreHost {
         self.active_export_leases.lock().len()
     }
 
+    fn active_export_lease_dirs(&self) -> Vec<PathBuf> {
+        self.active_export_leases.lock().keys().cloned().collect()
+    }
+
     fn release_personal_export_leases(&self, personal_exports_root: &Path) {
         let norm_root = normalize_export_path(personal_exports_root);
         let mut leases = self.active_export_leases.lock();
@@ -314,6 +334,7 @@ impl ClipboardStoreHost {
             leases.remove(&dir);
             let _ = fs::remove_dir_all(&dir);
         }
+        let _ = fs::remove_dir_all(&norm_root);
     }
 
     /// Exports an attachment to `dest_path` after verifying disk space and acquiring an export lease.
@@ -393,7 +414,10 @@ impl ClipboardStoreHost {
             }
             2 => {
                 self.keep_export_paths(&exports_root, paths)?;
-                sweep_stale_export_leases(&exports_root);
+                sweep_stale_export_leases_excluding(
+                    &exports_root,
+                    &self.active_export_lease_dirs(),
+                );
                 Ok(paths.to_vec())
             }
             _ => Err(VnCoreError::InvalidArg("invalid export op")),
@@ -402,12 +426,18 @@ impl ClipboardStoreHost {
 
     fn keep_export_paths(&self, exports_root: &Path, paths: &[String]) -> Result<(), VnCoreError> {
         let canon_root = normalize_export_path(exports_root);
+        let personal_root = canon_root.join("personal");
         let mut leases = self.active_export_leases.lock();
         for p in paths {
             if let Some(dir) = resolve_export_lease_dir(&canon_root, Path::new(p))
                 && !leases.contains_key(&dir)
             {
-                leases.insert(dir, ExportLeaseGuard::acquire(&self.export_lease_dir)?);
+                let guard = if dir.starts_with(&personal_root) {
+                    ExportLeaseGuard::acquire_protected_files(&dir)?
+                } else {
+                    ExportLeaseGuard::acquire(&self.export_lease_dir)?
+                };
+                leases.insert(dir, guard);
             }
         }
         Ok(())
@@ -422,25 +452,20 @@ impl ClipboardStoreHost {
         for &id in ids {
             let guard = self.store.read();
             let content = guard.read_content(id)?;
-            let scope = if content.entry.is_personal {
-                "personal"
-            } else {
-                "public"
-            };
-            let export_dir = exports_root
-                .join(scope)
-                .join(EntryId::new_random()?.to_n_string());
-            fs::create_dir_all(&export_dir)
-                .map_err(|e| VnCoreError::Failure(format!("create export dir: {e}")))?;
-            let export_dir = normalize_export_path(&export_dir);
-            if available_disk_bytes(&export_dir)? < MIN_FREE_DISK_MARGIN {
-                let _ = fs::remove_dir_all(&export_dir);
-                return Err(VnCoreError::LimitExceeded(
-                    "insufficient disk space for export",
-                ));
-            }
+            let is_personal = content.entry.is_personal;
+            let scope = if is_personal { "personal" } else { "public" };
+            let export_dir = normalize_export_path(
+                &exports_root
+                    .join(scope)
+                    .join(EntryId::new_random()?.to_n_string()),
+            );
+            prepare_export_dir(&export_dir)?;
             materialize_single_export(&guard, (id, &content), &export_dir, &mut out_paths)?;
-            let lease = ExportLeaseGuard::acquire(&self.export_lease_dir)?;
+            let lease = if is_personal {
+                ExportLeaseGuard::acquire_protected_files(&export_dir)?
+            } else {
+                ExportLeaseGuard::acquire(&self.export_lease_dir)?
+            };
             self.active_export_leases.lock().insert(export_dir, lease);
         }
         Ok(out_paths)
@@ -468,7 +493,7 @@ impl ClipboardStoreHost {
             normalize_export_path(guard.root()).join("exports")
         };
         sweep_stale_export_leases(&self.export_lease_dir);
-        sweep_stale_export_leases(&exports_root);
+        sweep_stale_export_leases_excluding(&exports_root, &self.active_export_lease_dirs());
         let count = self.run_write(move |store| {
             if clear_public_unpinned {
                 store.clear_unpinned_public()
@@ -490,6 +515,13 @@ impl ClipboardStoreHost {
     /// Returns [`VnCoreError`] on invalid op, malformed postcard payload, or store persistence failure.
     pub fn update_abi(&self, cmd: AbiUpdateRequest) -> Result<Vec<u8>, VnCoreError> {
         let id = cmd.id;
+        if cmd.op == 7 {
+            let policy: ClipboardPolicy = postcard::from_bytes(&cmd.payload)
+                .map_err(|_| VnCoreError::InvalidArg("invalid policy payload"))?;
+            self.set_policy(policy)?;
+            self.emit_event(2, false, Some(id));
+            return Ok(Vec::new());
+        }
         let out = self.run_write(move |store| apply_abi_update(store, &cmd))?;
         self.emit_event(2, false, Some(id));
         Ok(out)
@@ -532,7 +564,7 @@ impl ClipboardStoreHost {
             let decoded = decode_data_uri_image(url, max_i32)?;
             return reencode_to_png(&decoded, MAX_DROP_PIXELS, max_bytes);
         }
-        if !(allow_network && self.allow_network_artwork) {
+        if !(allow_network && self.allow_network_artwork.load(Ordering::Acquire)) {
             return Err(VnCoreError::Unauthorized(
                 "Network artwork download is disabled",
             ));
@@ -617,6 +649,47 @@ fn spawn_writer_worker(
     ))
 }
 
+fn prepare_export_dir(export_dir: &Path) -> Result<(), VnCoreError> {
+    fs::create_dir_all(export_dir)
+        .map_err(|e| VnCoreError::Failure(format!("create export dir: {e}")))?;
+    if available_disk_bytes(export_dir)? < MIN_FREE_DISK_MARGIN {
+        let _ = fs::remove_dir_all(export_dir);
+        return Err(VnCoreError::LimitExceeded(
+            "insufficient disk space for export",
+        ));
+    }
+    Ok(())
+}
+
+fn unique_export_path(export_dir: &Path, raw_name: &str, is_dir: bool) -> PathBuf {
+    let safe = Path::new(raw_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("attachment");
+    let first = export_dir.join(safe);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = if is_dir {
+        (safe, "")
+    } else if let Some((s, _)) = safe.rsplit_once('.')
+        && !s.is_empty()
+    {
+        (s, &safe[s.len()..])
+    } else {
+        (safe, "")
+    };
+    let mut n = 2u32;
+    loop {
+        let cand = export_dir.join(format!("{stem} ({n}){ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
 fn materialize_single_export(
     guard: &ClipboardStore,
     id_and_content: (EntryId, &ClipboardContent),
@@ -625,11 +698,7 @@ fn materialize_single_export(
 ) -> Result<(), VnCoreError> {
     let (id, content) = id_and_content;
     for file in &content.files {
-        let safe_name = Path::new(&file.name)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("attachment");
-        let dest = export_dir.join(safe_name);
+        let dest = unique_export_path(export_dir, &file.name, file.is_directory);
         guard.materialize_attachment_to(
             &AttachmentLookup {
                 id,
@@ -641,7 +710,7 @@ fn materialize_single_export(
         out_paths.push(dest.to_string_lossy().into_owned());
     }
     if content.entry.kind == ClipboardKind::Image && content.files.is_empty() {
-        let dest = export_dir.join("Image.png");
+        let dest = unique_export_path(export_dir, "Image.png", false);
         if guard.materialize_preview_png_to(id, &dest)? {
             out_paths.push(dest.to_string_lossy().into_owned());
         }
@@ -909,21 +978,26 @@ fn release_export_paths(
     active_leases: &Mutex<HashMap<PathBuf, ExportLeaseGuard>>,
 ) {
     let canon_root = normalize_export_path(exports_root);
+    let personal_root = canon_root.join("personal");
     let mut leases = active_leases.lock();
     for p in paths {
         let raw = Path::new(p);
         let norm = normalize_export_path(raw);
-        if norm.starts_with(&canon_root) && norm != canon_root {
+        let Some(lease_dir) = resolve_export_lease_dir(&canon_root, raw) else {
+            continue;
+        };
+        if !lease_dir.starts_with(&personal_root) {
+            continue;
+        }
+        leases.remove(&lease_dir);
+        if norm.starts_with(&personal_root) && norm != personal_root {
             if norm.is_dir() {
                 let _ = fs::remove_dir_all(&norm);
             } else if norm.is_file() {
                 let _ = fs::remove_file(&norm);
             }
         }
-        if let Some(lease_dir) = resolve_export_lease_dir(&canon_root, raw) {
-            leases.remove(&lease_dir);
-            let _ = fs::remove_dir_all(&lease_dir);
-        }
+        let _ = fs::remove_dir_all(&lease_dir);
     }
 }
 

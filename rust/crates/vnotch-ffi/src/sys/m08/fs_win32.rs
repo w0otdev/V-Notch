@@ -1,11 +1,12 @@
 //! Win32 filesystem seams for M08 clipboard import validation, directory scan, disk space, and export leases.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -18,8 +19,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_DELETE_ON_CLOSE, FindClose, FindFirstFileW, FindNextFileW, GetDiskFreeSpaceExW,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FindClose, FindFirstFileW, FindNextFileW, GetDiskFreeSpaceExW,
     GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
 };
@@ -468,9 +470,9 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64, VnCoreError> {
     Ok(free_to_caller)
 }
 
-/// RAII export lease file opened with `CREATE_NEW | FILE_FLAG_DELETE_ON_CLOSE`.
+/// RAII export lease holding `FILE_FLAG_DELETE_ON_CLOSE` handle(s) for staging or private exports.
 pub struct ExportLeaseGuard {
-    _file: File,
+    _files: Vec<File>,
 }
 
 impl ExportLeaseGuard {
@@ -490,17 +492,66 @@ impl ExportLeaseGuard {
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
             .open(&path)
             .map_err(|e| VnCoreError::Failure(format!("create export lease: {e}")))?;
-        Ok(Self { _file: file })
+        Ok(Self { _files: vec![file] })
     }
+
+    /// Protects all materialized files under `export_dir` with `FILE_FLAG_DELETE_ON_CLOSE`
+    /// and `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
+    ///
+    /// # Errors
+    /// Returns `VnCoreError::Failure` if enumerating or opening an exported file fails.
+    pub fn acquire_protected_files(export_dir: &Path) -> Result<Self, VnCoreError> {
+        let mut paths = Vec::new();
+        collect_export_files(export_dir, &mut paths)?;
+        let mut files = Vec::with_capacity(paths.len());
+        for p in paths {
+            let f = OpenOptions::new()
+                .read(true)
+                .access_mode(FILE_GENERIC_READ | DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&p)
+                .map_err(|e| VnCoreError::Failure(format!("protect exported file: {e}")))?;
+            files.push(f);
+        }
+        Ok(Self { _files: files })
+    }
+}
+
+fn collect_export_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), VnCoreError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| VnCoreError::Failure(format!("read export dir {}: {e}", dir.display())))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_export_files(&p, out)?;
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+    Ok(())
 }
 
 /// Sweeps stale orphaned export staging directories or lease files older than 1 hour.
 pub fn sweep_stale_export_leases(dir: &Path) {
+    sweep_stale_export_leases_excluding(dir, &[]);
+}
+
+/// Sweeps stale orphaned export staging directories older than 1 hour, preserving `active_dirs`.
+pub fn sweep_stale_export_leases_excluding(dir: &Path, active_dirs: &[PathBuf]) {
     let now = SystemTime::now();
+    let active_norm: HashSet<String> = active_dirs.iter().map(|p| normalize_lease_key(p)).collect();
     sweep_prefixed_entries(dir, now);
     for scope in ["public", "personal"] {
-        sweep_uuid_export_dirs(&dir.join(scope), now);
+        sweep_uuid_export_dirs(&dir.join(scope), now, &active_norm);
     }
+}
+
+fn normalize_lease_key(path: &Path) -> String {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let lossy = canon.to_string_lossy();
+    let trimmed = lossy.strip_prefix(r"\\?\").unwrap_or(&lossy);
+    trimmed.replace('\\', "/").to_lowercase()
 }
 
 fn sweep_prefixed_entries(dir: &Path, now: SystemTime) {
@@ -517,7 +568,7 @@ fn sweep_prefixed_entries(dir: &Path, now: SystemTime) {
     }
 }
 
-fn sweep_uuid_export_dirs(scope_dir: &Path, now: SystemTime) {
+fn sweep_uuid_export_dirs(scope_dir: &Path, now: SystemTime, active_norm: &HashSet<String>) {
     let Ok(entries) = fs::read_dir(scope_dir) else {
         return;
     };
@@ -525,7 +576,7 @@ fn sweep_uuid_export_dirs(scope_dir: &Path, now: SystemTime) {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         let is_uuid = name_str.len() == 32 && name_str.bytes().all(|b| b.is_ascii_hexdigit());
-        if is_uuid {
+        if is_uuid && !active_norm.contains(&normalize_lease_key(&entry.path())) {
             remove_if_stale(&entry, now);
         }
     }

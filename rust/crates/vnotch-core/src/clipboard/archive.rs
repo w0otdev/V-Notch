@@ -287,12 +287,18 @@ fn extract_archive_entry<R: Read + Seek>(
         .map_err(|_| VnCoreError::InvalidArg("archive contains invalid UTF-8 entry name"))?
         .into_owned();
     let resolved = resolve_and_validate_entry(ctx, idx, &raw_name, (entry.size(), total_bytes))?;
+    let mtime = entry.last_modified().and_then(zip_datetime_to_system_time);
     if entry.is_dir() || raw_name.ends_with(['/', '\\']) {
         fs::create_dir_all(&resolved)
             .map_err(|e| VnCoreError::Failure(format!("mkdir extract: {e}")))?;
         return Ok(total_bytes);
     }
-    copy_archive_file_entry(&mut entry, &resolved, ctx.max_total_bytes, total_bytes)
+    copy_archive_file_entry(
+        &mut entry,
+        &resolved,
+        mtime,
+        (ctx.max_total_bytes, total_bytes),
+    )
 }
 
 #[allow(
@@ -336,9 +342,10 @@ fn resolve_and_validate_entry(
 fn copy_archive_file_entry<R: Read>(
     entry: &mut R,
     resolved: &Path,
-    max_total_bytes: i64,
-    total_bytes: i64,
+    mtime: Option<std::time::SystemTime>,
+    bounds: (i64, i64),
 ) -> Result<i64, VnCoreError> {
+    let (max_total_bytes, total_bytes) = bounds;
     if let Some(parent) = resolved.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| VnCoreError::Failure(format!("mkdir extract parent: {e}")))?;
@@ -347,7 +354,28 @@ fn copy_archive_file_entry<R: Read>(
         .map_err(|e| VnCoreError::Failure(format!("create extract file: {e}")))?;
     let remaining = u64::try_from((max_total_bytes - total_bytes).max(0)).unwrap_or(0);
     let written = copy_stream_bounded(entry, &mut out, remaining)?;
+    let _ = out.flush();
+    if let Some(ts) = mtime {
+        let _ = out.set_modified(ts);
+    }
     Ok(total_bytes + i64::try_from(written).unwrap_or(i64::MAX))
+}
+
+fn zip_datetime_to_system_time(dt: ZipDateTime) -> Option<std::time::SystemTime> {
+    let y = i64::from(dt.year()) - i64::from(dt.month() <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(dt.month());
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(dt.day()) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400
+        + i64::from(dt.hour()) * 3600
+        + i64::from(dt.minute()) * 60
+        + i64::from(dt.second());
+    u64::try_from(secs)
+        .ok()
+        .map(|s| UNIX_EPOCH + std::time::Duration::from_secs(s))
 }
 
 /// Default extraction limits wrapper.
@@ -452,15 +480,19 @@ mod tests {
         assert!(!step(r"C:\other\evil.txt"));
     }
 
+    fn temp_zip_test_root() -> PathBuf {
+        let mut nonce = [0u8; 8];
+        super::super::blob::fill_random(&mut nonce).unwrap();
+        std::env::temp_dir().join(format!(
+            "vnotch-zip-test-{}",
+            super::super::blob::hex_8(nonce)
+        ))
+    }
+
     #[cfg_attr(miri, ignore)]
     #[test]
     fn archive_pack_unpack_roundtrip() {
-        let mut nonce = [0u8; 8];
-        super::super::blob::fill_random(&mut nonce).unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "vnotch-zip-test-{}",
-            super::super::blob::hex_8(nonce)
-        ));
+        let root = temp_zip_test_root();
         let (src, dst) = (root.join("src"), root.join("dst"));
         fs::create_dir_all(&src).unwrap();
         let f1 = src.join("hello.txt");
@@ -484,6 +516,14 @@ mod tests {
             12
         );
         assert_eq!(fs::read(dst.join("hello.txt")).unwrap(), b"archive body");
+        let mtime = fs::metadata(dst.join("hello.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            mtime.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            1_780_000_000
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

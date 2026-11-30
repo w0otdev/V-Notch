@@ -137,8 +137,28 @@ struct MoveDirPair<'a> {
 
 struct WalkCtx<'a> {
     base: &'a Path,
+    exclude_norm: Option<String>,
     max_entries: usize,
     reparse: Option<&'a dyn FileReparseInspector>,
+}
+
+struct StoredAttachments<'a> {
+    files: Vec<ClipboardFile>,
+    imported_paths: Vec<&'a str>,
+    imported_count: i32,
+    failed_count: i32,
+    total_bytes: i64,
+}
+
+struct PersistedEntryOutcome {
+    entry: ClipboardEntry,
+    imported_count: i32,
+    failed_count: i32,
+}
+
+enum WrittenEntryOutcome {
+    Persisted(Box<PersistedEntryOutcome>),
+    AllAttachmentsFailed { failed_count: i32 },
 }
 
 /// Metadata for materializing an attachment via [`ClipboardStore::materialize_attachment_to`].
@@ -312,7 +332,7 @@ impl ClipboardStore {
             .map_err(|e| VnCoreError::Failure(format!("create personal dir: {e}")))?;
         self.record_log.warm_cipher_if_present();
         self.load_labels_from_disk()?;
-        self.load_category_order_from_disk()?;
+        self.load_category_order_from_disk();
         self.reconcile_interrupted_moves();
         self.load_entries_dir(&self.public_dir(), false);
         let _ = self.purge_expired()?;
@@ -730,14 +750,32 @@ impl ClipboardStore {
         let entry_dir = self.entry_dir(pending.id, pending.to_personal);
         fs::create_dir_all(&entry_dir)
             .map_err(|e| VnCoreError::Failure(format!("create entry dir: {e}")))?;
-        let res = self.write_new_entry_files(&entry_dir, pending);
-        let (entry, imported_count, failed_count) = match res {
+        let outcome = match self.write_new_entry_files(&entry_dir, pending) {
             Ok(ok) => ok,
             Err(err) => {
                 let _ = fs::remove_dir_all(&entry_dir);
                 return Err(err);
             }
         };
+        let persisted = match outcome {
+            WrittenEntryOutcome::Persisted(p) => *p,
+            WrittenEntryOutcome::AllAttachmentsFailed { failed_count } => {
+                let _ = fs::remove_dir_all(&entry_dir);
+                return Ok(ClipboardImportResult {
+                    failed_count,
+                    ..ClipboardImportResult::default()
+                });
+            }
+        };
+        self.record_persisted_entry(pending, persisted)
+    }
+
+    fn record_persisted_entry(
+        &mut self,
+        pending: &PendingEntry<'_>,
+        persisted: PersistedEntryOutcome,
+    ) -> Result<ClipboardImportResult, VnCoreError> {
+        let entry = persisted.entry;
         if !entry.is_sensitive {
             self.search_cache.set(pending.id, &pending.capture.text);
         }
@@ -746,8 +784,8 @@ impl ClipboardStore {
         Ok(ClipboardImportResult {
             entry: Some(entry.clone()),
             byte_size: entry.byte_size,
-            imported_count,
-            failed_count,
+            imported_count: persisted.imported_count,
+            failed_count: persisted.failed_count,
             entries: vec![entry],
             ..ClipboardImportResult::default()
         })
@@ -757,40 +795,69 @@ impl ClipboardStore {
         &mut self,
         entry_dir: &Path,
         pending: &PendingEntry<'_>,
-    ) -> Result<(ClipboardEntry, i32, i32), VnCoreError> {
-        let (files, imported_count, failed_count, files_bytes) =
-            self.store_attachments(entry_dir, pending.paths, pending.to_personal)?;
-        let preview_png =
-            self.resolve_preview_png(pending.capture, &files, &(entry_dir, pending.to_personal))?;
+    ) -> Result<WrittenEntryOutcome, VnCoreError> {
+        let att = self.store_attachments(entry_dir, pending.paths, pending.to_personal)?;
+        if !pending.paths.is_empty() && att.imported_count == 0 && att.failed_count > 0 {
+            return Ok(WrittenEntryOutcome::AllAttachmentsFailed {
+                failed_count: att.failed_count,
+            });
+        }
+        let preview_png = self.resolve_preview_png(
+            pending.capture,
+            &att.files,
+            &(entry_dir, pending.to_personal),
+        )?;
         if let Some(png) = preview_png.as_deref() {
             self.write_preview_image(entry_dir, png, pending.to_personal)?;
         }
-        let mut effective_kind = pending.kind;
-        if effective_kind == ClipboardKind::Image && !files.is_empty() && preview_png.is_none() {
-            effective_kind = ClipboardKind::File;
+        let entry = self.finalize_entry_write(entry_dir, pending, (&att, preview_png))?;
+        Ok(WrittenEntryOutcome::Persisted(Box::new(
+            PersistedEntryOutcome {
+                entry,
+                imported_count: att.imported_count,
+                failed_count: att.failed_count,
+            },
+        )))
+    }
+
+    fn finalize_entry_write(
+        &mut self,
+        entry_dir: &Path,
+        pending: &PendingEntry<'_>,
+        att_and_preview: (&StoredAttachments<'_>, Option<Vec<u8>>),
+    ) -> Result<ClipboardEntry, VnCoreError> {
+        let (att, preview_png) = att_and_preview;
+        let mut kind = pending.kind;
+        if kind == ClipboardKind::Image && !att.files.is_empty() && preview_png.is_none() {
+            kind = ClipboardKind::File;
         }
-        let effective_pending = PendingEntry {
-            id: pending.id,
-            capture: pending.capture,
-            kind: effective_kind,
-            paths: pending.paths,
-            byte_size: pending.byte_size,
-            fingerprint: pending.fingerprint,
-            to_personal: pending.to_personal,
-            now_ticks: pending.now_ticks,
-        };
-        let total_bytes = if files_bytes > 0 {
-            files_bytes
+        let total_bytes = if att.total_bytes > 0 {
+            att.total_bytes
         } else {
             pending.byte_size
         };
-        let entry = build_entry_metadata(&effective_pending, &files, total_bytes);
-        self.write_entry_records(entry_dir, &entry, pending.capture, &files)?;
+        let fp = if att.failed_count > 0 {
+            compute_fingerprint(pending.capture, kind, &att.imported_paths, total_bytes)
+        } else {
+            pending.fingerprint.to_owned()
+        };
+        let effective_pending = PendingEntry {
+            id: pending.id,
+            capture: pending.capture,
+            kind,
+            paths: pending.paths,
+            byte_size: pending.byte_size,
+            fingerprint: &fp,
+            to_personal: pending.to_personal,
+            now_ticks: pending.now_ticks,
+        };
+        let entry = build_entry_metadata(&effective_pending, &att.files, total_bytes);
+        self.write_entry_records(entry_dir, &entry, pending.capture, &att.files)?;
         if let Some(png) = preview_png {
             self.preview_cache
                 .insert(pending.id, pending.to_personal, png);
         }
-        Ok((entry, imported_count, failed_count))
+        Ok(entry)
     }
 
     fn effective_ticks(&self, capture_ticks: i64) -> i64 {
@@ -828,7 +895,12 @@ impl ClipboardStore {
                 } else if meta.is_dir() {
                     let max_entries =
                         usize::try_from(self.policy.max_import_contents.max(1)).unwrap_or(100_000);
-                    let walked = walk_directory_entries(p, max_entries, self.reparse.as_deref())?;
+                    let walked = walk_directory_entries(
+                        p,
+                        max_entries,
+                        self.reparse.as_deref(),
+                        Some(&self.root),
+                    )?;
                     for item in walked {
                         total = total.saturating_add(i64::try_from(item.size).unwrap_or(0));
                     }
@@ -838,19 +910,19 @@ impl ClipboardStore {
         Ok(total)
     }
 
-    fn store_attachments(
+    fn store_attachments<'a>(
         &self,
         entry_dir: &Path,
-        paths: &[&str],
+        paths: &[&'a str],
         to_personal: bool,
-    ) -> Result<(Vec<ClipboardFile>, i32, i32, i64), VnCoreError> {
-        if paths.is_empty() {
-            return Ok((Vec::new(), 0, 0, 0));
-        }
-        let mut files = Vec::new();
-        let mut imported = 0i32;
-        let mut failed = 0i32;
-        let mut total_bytes = 0i64;
+    ) -> Result<StoredAttachments<'a>, VnCoreError> {
+        let mut out = StoredAttachments {
+            files: Vec::new(),
+            imported_paths: Vec::new(),
+            imported_count: 0,
+            failed_count: 0,
+            total_bytes: 0,
+        };
         for (idx, &raw) in paths.iter().enumerate() {
             let target = AttachTarget {
                 entry_dir,
@@ -860,17 +932,18 @@ impl ClipboardStore {
             };
             match self.store_single_attachment(&target) {
                 Ok((desc, bytes)) => {
-                    files.push(desc);
-                    imported += 1;
-                    total_bytes = total_bytes.saturating_add(bytes);
+                    out.files.push(desc);
+                    out.imported_paths.push(raw);
+                    out.imported_count += 1;
+                    out.total_bytes = out.total_bytes.saturating_add(bytes);
                 }
                 Err(err @ (VnCoreError::LimitExceeded(_) | VnCoreError::Unauthorized(_))) => {
                     return Err(err);
                 }
-                Err(_) => failed += 1,
+                Err(_) => out.failed_count += 1,
             }
         }
-        Ok((files, imported, failed, total_bytes))
+        Ok(out)
     }
 
     fn store_single_attachment(
@@ -911,7 +984,8 @@ impl ClipboardStore {
         let max_items = usize::try_from(self.policy.max_import_contents.max(1)).unwrap_or(100_000);
         let max_bytes =
             u64::try_from(self.policy.max_archive_extract_bytes.max(0)).unwrap_or(u64::MAX);
-        let scanned = walk_directory_entries(src, max_items, self.reparse.as_deref())?;
+        let scanned =
+            walk_directory_entries(src, max_items, self.reparse.as_deref(), Some(&self.root))?;
         if to_personal {
             let mut written = 0u64;
             self.vault.write_encrypted_file(dest, |w| {
@@ -1815,16 +1889,17 @@ impl ClipboardStore {
         atomic_write_bytes(&self.root.join("labels.json"), &bytes)
     }
 
-    fn load_category_order_from_disk(&mut self) -> Result<(), VnCoreError> {
+    fn load_category_order_from_disk(&mut self) {
         let path = self.root.join("category-order.json");
-        if !path.exists() {
-            return Ok(());
+        if !path.is_file() {
+            return;
         }
-        let raw = fs::read(&path)
-            .map_err(|e| VnCoreError::Failure(format!("read category-order.json: {e}")))?;
-        self.category_order = serde_json::from_slice(&raw)
-            .map_err(|e| VnCoreError::Failure(format!("parse category-order.json: {e}")))?;
-        Ok(())
+        let Ok(raw) = fs::read(&path) else {
+            return;
+        };
+        if let Ok(Some(items)) = serde_json::from_slice::<Option<Vec<Option<String>>>>(&raw) {
+            self.category_order = items.into_iter().flatten().collect();
+        }
     }
 
     fn reconcile_interrupted_moves(&self) {
@@ -2032,10 +2107,12 @@ fn compute_fingerprint(
         if let Some(fp) = &capture.image_pixel_fingerprint {
             return fp.clone();
         }
-        if let Some(png) = &capture.image_png
-            && let Ok(hash) = hash_encoded_image_sha256(png)
-        {
-            return format!("image-v2:{}", hex_lower(&hash));
+        if let Some(png) = &capture.image_png {
+            if let Ok(hash) = hash_encoded_image_sha256(png) {
+                return format!("image-v2:{}", hex_lower(&hash));
+            }
+            let raw_hash: [u8; 32] = Sha256::digest(png).into();
+            return format!("image-raw:{}", hex_lower(&raw_hash));
         }
     }
     let mut h = Sha256::new();
@@ -2196,18 +2273,44 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn normalize_walk_path(path: &Path) -> String {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let lossy = canon.to_string_lossy();
+    let trimmed = lossy.strip_prefix(r"\\?\").unwrap_or(&lossy);
+    trimmed
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
+fn should_skip_walk_path(ctx: &WalkCtx<'_>, candidate: &Path) -> bool {
+    let Some(excl) = ctx.exclude_norm.as_deref() else {
+        return false;
+    };
+    let cand = normalize_walk_path(candidate);
+    cand == excl
+        || cand
+            .strip_prefix(excl)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Deterministic recursive directory walker bounded by `max_entries` and rejecting reparse links.
 fn walk_directory_entries(
     root: &Path,
     max_entries: usize,
     reparse: Option<&dyn FileReparseInspector>,
+    exclude_root: Option<&Path>,
 ) -> Result<Vec<ScannedEntry>, VnCoreError> {
     let mut out = Vec::new();
     let ctx = WalkCtx {
         base: root,
+        exclude_norm: exclude_root.map(normalize_walk_path),
         max_entries,
         reparse,
     };
+    if should_skip_walk_path(&ctx, root) {
+        return Ok(out);
+    }
     walk_recursive(&ctx, root, &mut out)?;
     Ok(out)
 }
@@ -2224,6 +2327,9 @@ fn walk_recursive(
         .collect();
     children.sort();
     for path in children {
+        if should_skip_walk_path(ctx, &path) {
+            continue;
+        }
         if out.len() >= ctx.max_entries {
             return Err(VnCoreError::LimitExceeded(
                 "directory import exceeds max contents",
@@ -2719,5 +2825,107 @@ mod tests {
             Err(VnCoreError::InvalidArg(_))
         ));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn failed_attachment_returns_none_without_phantom_entry() {
+        let root = temp_store_root("only_bad_att");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let only_bad = ClipboardCapture {
+            file_paths: vec![root.join("missing.bin").to_string_lossy().into_owned()],
+            ..ClipboardCapture::default()
+        };
+        let bad_res = store.import(&only_bad, true).unwrap();
+        assert!(bad_res.entry.is_none() && bad_res.failed_count == 1);
+        assert_eq!(store.index.snapshot(false), []);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn partial_attachment_deduplicates_cleanly() {
+        let root = temp_store_root("partial_att");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let (f1, missing, f2) = (
+            src.join("a.txt"),
+            src.join("missing.bin"),
+            src.join("b.txt"),
+        );
+        fs::write(&f1, b"alpha").unwrap();
+        fs::write(&f2, b"beta").unwrap();
+        let partial = ClipboardCapture {
+            file_paths: vec![
+                f1.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+                f2.to_string_lossy().into_owned(),
+            ],
+            ..ClipboardCapture::default()
+        };
+        let p_res = store.import(&partial, true).unwrap();
+        assert_eq!((p_res.imported_count, p_res.failed_count), (2, 1));
+        let repeat = store
+            .import(
+                &ClipboardCapture {
+                    file_paths: vec![
+                        f1.to_string_lossy().into_owned(),
+                        f2.to_string_lossy().into_owned(),
+                    ],
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(repeat.entry.unwrap().id, p_res.entry.unwrap().id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_image_png_produces_distinct_raw_fingerprints() {
+        let c1 = ClipboardCapture {
+            image_png: Some(b"bad-png-one".to_vec()),
+            ..ClipboardCapture::default()
+        };
+        let c2 = ClipboardCapture {
+            image_png: Some(b"bad-png-two".to_vec()),
+            ..ClipboardCapture::default()
+        };
+        let fp1 = compute_fingerprint(&c1, ClipboardKind::Image, &[], 11);
+        let fp2 = compute_fingerprint(&c2, ClipboardKind::Image, &[], 11);
+        assert!(fp1.starts_with("image-raw:") && fp2.starts_with("image-raw:") && fp1 != fp2);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn parent_folder_import_excludes_store_root_and_bad_category_order_falls_back() {
+        let parent = temp_store_root("parent_excl");
+        let hist = parent.join("history");
+        fs::create_dir_all(&hist).unwrap();
+        fs::write(hist.join("category-order.json"), b"{ malformed").unwrap();
+        fs::write(parent.join("keep.txt"), b"ok").unwrap();
+        let (mut store, _) = make_test_store(hist.clone(), ClipboardPolicy::default());
+        assert_eq!(store.category_order(), &[] as &[String]);
+        assert_eq!(
+            fs::read(hist.join("category-order.json")).unwrap(),
+            b"{ malformed"
+        );
+
+        let cap = ClipboardCapture {
+            file_paths: vec![parent.to_string_lossy().into_owned()],
+            ..ClipboardCapture::default()
+        };
+        let entry = store.import(&cap, true).unwrap().entry.unwrap();
+        let out_dir = parent.join("exported");
+        let content = store.read_content(entry.id).unwrap();
+        let lookup = AttachmentLookup {
+            id: entry.id,
+            stored_name: &content.files[0].stored_name,
+            is_directory: true,
+        };
+        store.materialize_attachment_to(&lookup, &out_dir).unwrap();
+        assert!(out_dir.join("keep.txt").is_file() && !out_dir.join("history").exists());
+        let _ = fs::remove_dir_all(&parent);
     }
 }
