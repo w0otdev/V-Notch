@@ -844,6 +844,147 @@ pub(crate) fn is_word_boundary(s: &str, byte_pos: usize) -> bool {
     left != right
 }
 
+/// Browser/drag-drop payload flags and text/URL fields evaluated by [`eval_drop_category_payload`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DropPayloadEvalInput<'a> {
+    /// Optional plain text payload.
+    pub text: Option<&'a str>,
+    /// Optional HTML fragment payload.
+    pub html: Option<&'a str>,
+    /// Optional `text/uri-list` payload.
+    pub uri_list: Option<&'a str>,
+    /// Optional pre-resolved image URL.
+    pub image_url: Option<&'a str>,
+    /// Optional `DownloadURL` payload.
+    pub download_url: Option<&'a str>,
+    /// Optional local file paths carried by the payload.
+    pub file_paths: &'a [String],
+    /// Whether raw bitmap/encoded image bytes are attached.
+    pub has_raw_image: bool,
+}
+
+/// Returns `true` if `id` is a custom clipboard label identifier (`label:<32-hex>`).
+#[must_use]
+pub fn is_custom_label_id(id: &str) -> bool {
+    id.strip_prefix("label:")
+        .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Returns `true` if `path` is safe and local for clipboard drag-drop (rejects UNC, `\\.\`, `\??\`, `file://`, and DOS devices).
+#[must_use]
+pub fn is_local_drop_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    strip_ascii_prefix_icase(trimmed, "file://").is_none()
+        && super::ssrf::is_local_import_path(path)
+}
+
+fn is_accept_all_drop_category(category: &str) -> bool {
+    matches!(category, "All" | "Pin" | "Personal" | "Archive")
+        || GROUP_NAMES.contains(&category)
+        || is_custom_label_id(category)
+}
+
+fn kind_matches_drop_category(kind: ClipboardKind, category: &str) -> bool {
+    match category {
+        "Text" => kind == ClipboardKind::Text,
+        "Code" => kind == ClipboardKind::Code,
+        "Links" => kind == ClipboardKind::Link,
+        "Colors" => kind == ClipboardKind::Color,
+        "Images" => kind == ClipboardKind::Image,
+        "Files" => kind == ClipboardKind::File,
+        _ => false,
+    }
+}
+
+fn file_matches_drop_category(path: &str, category: &str) -> bool {
+    let is_img = is_image_path(path);
+    match category {
+        "Images" => is_img,
+        "Files" => !is_img,
+        _ => false,
+    }
+}
+
+fn is_absolute_uri_like(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(colon) = trimmed.find(':') else {
+        return false;
+    };
+    if colon < 2 {
+        return false;
+    }
+    let scheme = trimmed.as_bytes();
+    if !scheme[0].is_ascii_alphabetic()
+        || !scheme[1..colon]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let rest = &trimmed[colon + 1..];
+    !rest.is_empty() && !trimmed.chars().any(char::is_whitespace)
+}
+
+fn html_has_img_tag(html: &str) -> bool {
+    super::index::contains_icase(html, "<img")
+}
+
+/// Evaluates `ClipboardTray.CanDropCategory(category, entries, files)` rules.
+#[must_use]
+pub fn eval_drop_category_entries(
+    category: &str,
+    entry_kinds: &[ClipboardKind],
+    file_paths: &[String],
+) -> bool {
+    if entry_kinds.is_empty() && file_paths.is_empty() {
+        return false;
+    }
+    if file_paths.iter().any(|p| !is_local_drop_path(p)) {
+        return false;
+    }
+    if is_accept_all_drop_category(category) {
+        return true;
+    }
+    if !matches!(
+        category,
+        "Images" | "Files" | "Text" | "Code" | "Links" | "Colors"
+    ) {
+        return false;
+    }
+    if entry_kinds.is_empty() {
+        file_paths
+            .iter()
+            .all(|path| file_matches_drop_category(path, category))
+    } else {
+        entry_kinds
+            .iter()
+            .all(|&kind| kind_matches_drop_category(kind, category))
+    }
+}
+
+/// Evaluates `ClipboardTray.CanDropPayloadCategory(category, payload)` rules.
+#[must_use]
+pub fn eval_drop_category_payload(category: &str, payload: &DropPayloadEvalInput<'_>) -> bool {
+    if !payload.file_paths.is_empty() {
+        return eval_drop_category_entries(category, &[], payload.file_paths);
+    }
+    if is_accept_all_drop_category(category) {
+        return true;
+    }
+    let non_ws = |opt: Option<&str>| opt.is_some_and(|s| !s.trim().is_empty());
+    match category {
+        "Images" => {
+            payload.has_raw_image
+                || non_ws(payload.image_url)
+                || non_ws(payload.download_url)
+                || payload.html.is_some_and(html_has_img_tag)
+        }
+        "Links" => non_ws(payload.uri_list) || payload.text.is_some_and(is_absolute_uri_like),
+        "Text" | "Code" | "Colors" => non_ws(payload.text) || non_ws(payload.html),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,5 +1019,74 @@ mod tests {
             classify_group_names("Kính gửi anh, hóa đơn dự án khẩn cấp"),
             vec!["Work", "Email", "Receipts", "Important"]
         );
+    }
+
+    #[test]
+    fn drop_local_paths_reject_unc_device_and_file_uri() {
+        assert!(is_local_drop_path(r"C:\Temp\photo.png"));
+        for bad in [
+            r"\\server\share\file.txt",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\Windows\win.ini",
+            "file:///C:/Temp/file.txt",
+            r"C:\Temp\CON.txt",
+            r"C:\Temp\NUL",
+        ] {
+            assert!(!is_local_drop_path(bad), "expected rejected {bad}");
+        }
+    }
+
+    #[test]
+    fn drop_entries_match_category_and_custom_labels() {
+        let files = vec![r"C:\Temp\photo.png".to_owned()];
+        assert!(eval_drop_category_entries("Images", &[], &files));
+        assert!(!eval_drop_category_entries("Files", &[], &files));
+        assert!(eval_drop_category_entries("All", &[], &files));
+        assert!(eval_drop_category_entries(
+            "label:0123456789abcdef0123456789abcdef",
+            &[],
+            &files
+        ));
+        assert!(!eval_drop_category_entries("UnknownTab", &[], &files));
+        assert!(!eval_drop_category_entries(
+            "All",
+            &[],
+            &[r"\\server\share\a.png".to_owned()]
+        ));
+        assert!(eval_drop_category_entries(
+            "Links",
+            &[ClipboardKind::Link],
+            &[]
+        ));
+        assert!(!eval_drop_category_entries(
+            "Links",
+            &[ClipboardKind::Text],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn drop_payload_rules_match_html_images_links_and_text() {
+        let img_payload = DropPayloadEvalInput {
+            html: Some("<p><IMG src=\"https://example.com/a.png\"></p>"),
+            ..DropPayloadEvalInput::default()
+        };
+        assert!(eval_drop_category_payload("Images", &img_payload));
+        assert!(!eval_drop_category_payload("Links", &img_payload));
+        assert!(eval_drop_category_payload("Text", &img_payload));
+
+        let link_payload = DropPayloadEvalInput {
+            text: Some("https://example.com/path"),
+            ..DropPayloadEvalInput::default()
+        };
+        assert!(eval_drop_category_payload("Links", &link_payload));
+        assert!(!eval_drop_category_payload("Images", &link_payload));
+        assert!(!eval_drop_category_payload(
+            "Links",
+            &DropPayloadEvalInput {
+                text: Some("hello world"),
+                ..DropPayloadEvalInput::default()
+            }
+        ));
     }
 }

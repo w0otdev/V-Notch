@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn store_host_export_dir_release_and_personal_lock_cleanup() {
         use crate::sys::m08::store_host::ClipboardStoreHost;
-        use vnotch_core::clipboard::model::{ClipboardCapture, ClipboardPolicy, EntryId};
+        use vnotch_core::clipboard::model::{ClipboardPolicy, EntryId};
 
         let root = std::env::temp_dir().join(format!(
             "vnotch_m08_dir_exp_{}",
@@ -440,28 +440,22 @@ mod tests {
         std::fs::write(src_dir.join("hello.txt"), b"dir payload").unwrap();
         let host =
             ClipboardStoreHost::open(root.clone(), ClipboardPolicy::default(), false, 0).unwrap();
-        let cap = ClipboardCapture {
-            file_paths: vec![src_dir.to_string_lossy().into_owned()],
-            ..ClipboardCapture::default()
-        };
-        let pub_e = host.capture(cap.clone(), true).unwrap().entry.unwrap();
-        let pub_out = host.export_batch(0, &[pub_e.id], &[]).unwrap();
+        let pub_id = capture_file_entry(&host, &src_dir, None);
+        let pub_out = host.export_batch(0, &[pub_id], &[]).unwrap();
         assert!(std::path::Path::new(&pub_out[0]).is_dir() && host.active_lease_count() == 1);
         let _ = host.export_batch(1, &[], &pub_out).unwrap();
-        assert!(std::path::Path::new(&pub_out[0]).is_dir() && host.active_lease_count() == 1);
+        assert!(std::path::Path::new(&pub_out[0]).is_dir() && host.active_lease_count() == 0);
+        let pub_out2 = host.export_batch(0, &[pub_id], &[]).unwrap();
+        assert!(std::path::Path::new(&pub_out2[0]).is_dir() && host.active_lease_count() == 1);
 
         assert!(host.unlock("123456", true).unwrap().succeeded());
-        let p_cap = ClipboardCapture {
-            target_category: Some("Personal".to_owned()),
-            ..cap
-        };
-        let p_entry = host.capture(p_cap, true).unwrap().entry.unwrap();
-        let p_out = host.export_batch(0, &[p_entry.id], &[]).unwrap();
+        let p_id = capture_file_entry(&host, &src_dir, Some("Personal"));
+        let p_out = host.export_batch(0, &[p_id], &[]).unwrap();
         assert!(std::path::Path::new(&p_out[0]).is_dir() && host.active_lease_count() == 2);
         host.lock(false).unwrap();
         assert!(!std::path::Path::new(&p_out[0]).exists());
         assert!(!root.join("exports").join("personal").exists());
-        assert!(std::path::Path::new(&pub_out[0]).is_dir() && host.active_lease_count() == 1);
+        assert!(std::path::Path::new(&pub_out2[0]).is_dir() && host.active_lease_count() == 1);
         host.close();
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -770,5 +764,347 @@ mod tests {
             file_paths: Vec::new(),
             allow_network: false,
         }
+    }
+
+    fn capture_file_entry(
+        host: &crate::sys::m08::store_host::ClipboardStoreHost,
+        path: &std::path::Path,
+        target: Option<&str>,
+    ) -> vnotch_core::clipboard::model::EntryId {
+        use vnotch_core::clipboard::model::ClipboardCapture;
+        host.capture(
+            ClipboardCapture {
+                file_paths: vec![path.to_string_lossy().into_owned()],
+                target_category: target.map(str::to_owned),
+                ..ClipboardCapture::default()
+            },
+            true,
+        )
+        .unwrap()
+        .entry
+        .unwrap()
+        .id
+    }
+
+    fn setup_pub_and_personal_exports(
+        root: &std::path::Path,
+    ) -> (
+        crate::sys::m08::store_host::ClipboardStoreHost,
+        vnotch_core::clipboard::model::EntryId,
+        vnotch_core::clipboard::model::EntryId,
+    ) {
+        use vnotch_core::clipboard::model::ClipboardPolicy;
+
+        std::fs::create_dir_all(root).unwrap();
+        let (pub_src, priv_src) = (root.join("pub.txt"), root.join("priv.txt"));
+        std::fs::write(&pub_src, b"public").unwrap();
+        std::fs::write(&priv_src, b"private").unwrap();
+        let host = crate::sys::m08::store_host::ClipboardStoreHost::open(
+            root.to_path_buf(),
+            ClipboardPolicy::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(host.unlock("123456", true).unwrap().succeeded());
+        let pub_id = capture_file_entry(&host, &pub_src, None);
+        let priv_id = capture_file_entry(&host, &priv_src, Some("Personal"));
+        (host, pub_id, priv_id)
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_release_export_paths_handles_public_personal_and_empty() {
+        use std::path::Path;
+        use vnotch_core::clipboard::model::EntryId;
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_rel_exp_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let (host, pub_id, priv_id) = setup_pub_and_personal_exports(&root);
+        let pub_paths = host.export_batch(0, &[pub_id], &[]).unwrap();
+        let priv_paths = host.export_batch(0, &[priv_id], &[]).unwrap();
+        assert_eq!(host.active_lease_count(), 2);
+
+        let _ = host.export_batch(1, &[], &pub_paths).unwrap();
+        assert_eq!(host.active_lease_count(), 1);
+        assert!(Path::new(&pub_paths[0]).is_file());
+
+        let pub_paths_2 = host.export_batch(0, &[pub_id], &[]).unwrap();
+        assert_eq!(host.active_lease_count(), 2);
+        let _ = host.export_batch(1, &[], &priv_paths).unwrap();
+        assert_eq!(host.active_lease_count(), 1);
+        assert!(!Path::new(&priv_paths[0]).exists() && Path::new(&pub_paths_2[0]).is_file());
+
+        let priv_paths_2 = host.export_batch(0, &[priv_id], &[]).unwrap();
+        assert_eq!(host.active_lease_count(), 2);
+        let _ = host.export_batch(1, &[], &[]).unwrap();
+        assert_eq!(host.active_lease_count(), 1);
+        assert!(!Path::new(&priv_paths_2[0]).exists());
+        assert!(!root.join("exports").join("personal").exists());
+        assert!(Path::new(&pub_paths_2[0]).is_file());
+
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn setup_three_public_exports(
+        root: &std::path::Path,
+    ) -> (
+        crate::sys::m08::store_host::ClipboardStoreHost,
+        [vnotch_core::clipboard::model::EntryId; 3],
+        [String; 3],
+    ) {
+        use vnotch_core::clipboard::model::ClipboardPolicy;
+        std::fs::create_dir_all(root).unwrap();
+        let files = [root.join("a.txt"), root.join("b.txt"), root.join("c.txt")];
+        for f in &files {
+            std::fs::write(f, b"data").unwrap();
+        }
+        let host = crate::sys::m08::store_host::ClipboardStoreHost::open(
+            root.to_path_buf(),
+            ClipboardPolicy::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        let ids = files.each_ref().map(|f| capture_file_entry(&host, f, None));
+        let _ = host
+            .update_abi(crate::sys::m08::store_host::AbiUpdateRequest {
+                op: 0,
+                id: ids[2],
+                flag: true,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        let paths = ids.map(|id| host.export_batch(0, &[id], &[]).unwrap().remove(0));
+        (host, ids, paths)
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_delete_entry_and_clear_unpinned_clean_exports_only_for_deleted() {
+        use std::path::Path;
+        use vnotch_core::clipboard::model::EntryId;
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_del_exp_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let (host, ids, paths) = setup_three_public_exports(&root);
+        assert_eq!(host.active_lease_count(), 3);
+        assert!(host.delete_entry(ids[0]).unwrap());
+        assert_eq!(host.active_lease_count(), 2);
+        assert!(!Path::new(&paths[0]).parent().unwrap().exists());
+        assert!(Path::new(&paths[1]).is_file() && Path::new(&paths[2]).is_file());
+        host.delete_batch(1, Vec::new()).unwrap();
+        assert_eq!(host.active_lease_count(), 1);
+        assert!(!Path::new(&paths[1]).parent().unwrap().exists());
+        assert!(Path::new(&paths[2]).is_file());
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn seed_store_for_metadata_test(
+        root: &std::path::Path,
+    ) -> (
+        crate::sys::m08::store_host::ClipboardStoreHost,
+        vnotch_core::clipboard::model::EntryId,
+        vnotch_core::clipboard::model::ClipboardLabel,
+        Vec<String>,
+    ) {
+        use crate::sys::m08::store_host::AbiUpdateRequest;
+        use vnotch_core::clipboard::model::{
+            ClipboardCapture, ClipboardLabel, ClipboardPolicy, EntryId,
+        };
+        let host = crate::sys::m08::store_host::ClipboardStoreHost::open(
+            root.to_path_buf(),
+            ClipboardPolicy::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        let cap = ClipboardCapture {
+            text: "hello metadata".to_owned(),
+            ..ClipboardCapture::default()
+        };
+        let entry_id = host.capture(cap, true).unwrap().entry.unwrap().id;
+        let lbl_req = AbiUpdateRequest {
+            op: 4,
+            id: EntryId::default(),
+            flag: false,
+            payload: postcard::to_allocvec(&(0u8, "", "CustomTag")).unwrap(),
+        };
+        let lbl: ClipboardLabel = postcard::from_bytes(&host.update_abi(lbl_req).unwrap()).unwrap();
+        let order = vec!["All".to_owned(), "Pin".to_owned(), lbl.id.clone()];
+        let ord_req = AbiUpdateRequest {
+            op: 5,
+            id: EntryId::default(),
+            flag: false,
+            payload: postcard::to_allocvec(&order).unwrap(),
+        };
+        let _ = host.update_abi(ord_req).unwrap();
+        let _ = host.drain_events();
+        (host, entry_id, lbl, order)
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_update_op8_get_entry_and_op9_get_metadata_are_read_only() {
+        use crate::sys::m08::store_host::{AbiUpdateRequest, VnClipboardEventPod};
+        use vnotch_core::clipboard::model::{ClipboardEntry, ClipboardLabel, EntryId};
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_meta_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let (host, entry_id, created_lbl, order) = seed_store_for_metadata_test(&root);
+        let run_read = |op, id| {
+            host.update_abi(AbiUpdateRequest {
+                op,
+                id,
+                flag: false,
+                payload: Vec::new(),
+            })
+            .unwrap()
+        };
+        let got: Option<ClipboardEntry> = postcard::from_bytes(&run_read(8, entry_id)).unwrap();
+        assert_eq!(got.map(|e| e.id), Some(entry_id));
+        let missing: Option<ClipboardEntry> =
+            postcard::from_bytes(&run_read(8, EntryId::new_random().unwrap())).unwrap();
+        assert!(missing.is_none());
+        let (labels, got_order): (Vec<ClipboardLabel>, Vec<String>) =
+            postcard::from_bytes(&run_read(9, EntryId::default())).unwrap();
+        assert_eq!(labels, vec![created_lbl]);
+        assert_eq!(got_order, order);
+        assert_eq!(host.drain_events(), [] as [VnClipboardEventPod; 0]);
+
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn zero_drop_eval_req(category: &str) -> VnClipboardDropEvalReq {
+        VnClipboardDropEvalReq {
+            category_utf8: category.as_ptr(),
+            entry_kinds_ptr: null(),
+            file_paths_postcard: null(),
+            text_utf8: null(),
+            html_utf8: null(),
+            uri_list_utf8: null(),
+            image_url_utf8: null(),
+            download_url_utf8: null(),
+            category_len: u32::try_from(category.len()).unwrap_or(0),
+            entry_count: 0,
+            file_paths_len: 0,
+            text_len: 0,
+            html_len: 0,
+            uri_list_len: 0,
+            image_url_len: 0,
+            download_url_len: 0,
+            mode: 0,
+            has_raw_image: 0,
+            _reserved: [0; 6],
+        }
+    }
+
+    #[test]
+    fn abi_v2_try_parse_color_and_guards_under_miri() {
+        let mut argb = 0xDEAD_BEEFu32;
+        let mut ok = 9u8;
+        assert_eq!(
+            vn_clipboard_try_parse_color_v2(null(), 0, null_mut(), &raw mut ok),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(
+            vn_clipboard_try_parse_color_v2(null(), 3, &raw mut argb, &raw mut ok),
+            VnStatus::InvalidArg as i32
+        );
+
+        let cases: &[(&str, bool, u32)] = &[
+            ("#1F4E79", true, 0xFF1F_4E79),
+            ("#abc", true, 0xFFAA_BBCC),
+            ("rgb(10, 20, 30)", true, 0xFF0A_141E),
+            ("rgba(255 0 0 / 50%)", true, 0x80FF_0000),
+            ("hsl(120, 100%, 50%)", true, 0xFF00_FF00),
+            ("hsla(240deg 100% 50% / 1)", true, 0xFF00_00FF),
+            ("not-a-color", false, 0),
+            ("", false, 0),
+        ];
+        for &(input, expect_ok, expect_argb) in cases {
+            assert_eq!(
+                vn_clipboard_try_parse_color_v2(
+                    input.as_ptr(),
+                    u32::try_from(input.len()).unwrap_or(0),
+                    &raw mut argb,
+                    &raw mut ok
+                ),
+                0
+            );
+            assert_eq!((ok, argb), (u8::from(expect_ok), expect_argb), "{input}");
+        }
+    }
+
+    #[test]
+    fn abi_v2_eval_drop_paths_under_miri() {
+        let mut matched = 9u8;
+        assert_eq!(
+            vn_clipboard_eval_drop_category_v2(null(), &raw mut matched),
+            VnStatus::InvalidArg as i32
+        );
+        let local_files = postcard::to_allocvec(&vec![r"C:\Temp\shot.png".to_owned()]).unwrap();
+        let mut req = zero_drop_eval_req("Images");
+        req.file_paths_postcard = local_files.as_ptr();
+        req.file_paths_len = u32::try_from(local_files.len()).unwrap_or(0);
+        assert_eq!(
+            vn_clipboard_eval_drop_category_v2(&raw const req, &raw mut matched),
+            0
+        );
+        assert_eq!(matched, 1);
+
+        for bad in [
+            r"\\server\share\shot.png",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\shot.png",
+            "file:///C:/Temp/shot.png",
+            r"C:\Temp\CON.png",
+        ] {
+            let bad_paths = postcard::to_allocvec(&vec![bad.to_owned()]).unwrap();
+            let mut bad_req = zero_drop_eval_req("All");
+            bad_req.file_paths_postcard = bad_paths.as_ptr();
+            bad_req.file_paths_len = u32::try_from(bad_paths.len()).unwrap_or(0);
+            assert_eq!(
+                vn_clipboard_eval_drop_category_v2(&raw const bad_req, &raw mut matched),
+                0
+            );
+            assert_eq!(matched, 0, "expected rejected drop path {bad}");
+        }
+    }
+
+    #[test]
+    fn abi_v2_eval_drop_entries_and_payload_under_miri() {
+        use vnotch_core::clipboard::model::ClipboardKind;
+
+        let mut matched = 9u8;
+        let kinds = [ClipboardKind::Code as i32];
+        let mut req = zero_drop_eval_req("Code");
+        req.entry_kinds_ptr = kinds.as_ptr();
+        req.entry_count = 1;
+        assert_eq!(
+            vn_clipboard_eval_drop_category_v2(&raw const req, &raw mut matched),
+            0
+        );
+        assert_eq!(matched, 1);
+
+        let url_txt = "https://example.com";
+        let mut payload_req = zero_drop_eval_req("Links");
+        payload_req.mode = 1;
+        payload_req.text_utf8 = url_txt.as_ptr();
+        payload_req.text_len = u32::try_from(url_txt.len()).unwrap_or(0);
+        assert_eq!(
+            vn_clipboard_eval_drop_category_v2(&raw const payload_req, &raw mut matched),
+            0
+        );
+        assert_eq!(matched, 1);
     }
 }

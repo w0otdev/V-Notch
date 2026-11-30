@@ -1,6 +1,6 @@
 //! Stateful M08 clipboard store host: bounded writer worker, preemptible search, HTTP drop resolve, and Win32 seams.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -86,6 +86,12 @@ struct WriterRuntime {
     done_rx: Option<mpsc::Receiver<()>>,
 }
 
+#[derive(Default)]
+struct ExportRegistry {
+    active_leases: HashMap<PathBuf, ExportLeaseGuard>,
+    by_entry: HashMap<EntryId, HashSet<PathBuf>>,
+}
+
 /// Thread-safe host owning a [`ClipboardStore`], bounded writer worker, HTTP fetcher, and Win32 seams.
 pub struct ClipboardStoreHost {
     store: Arc<RwLock<ClipboardStore>>,
@@ -96,7 +102,7 @@ pub struct ClipboardStoreHost {
     cancel_tx: watch::Sender<bool>,
     allow_network_artwork: AtomicBool,
     export_lease_dir: PathBuf,
-    active_export_leases: Mutex<HashMap<PathBuf, ExportLeaseGuard>>,
+    export_state: Mutex<ExportRegistry>,
 }
 
 impl ClipboardStoreHost {
@@ -131,7 +137,7 @@ impl ClipboardStoreHost {
             cancel_tx,
             allow_network_artwork: AtomicBool::new(allow_network_artwork),
             export_lease_dir,
-            active_export_leases: Mutex::new(HashMap::new()),
+            export_state: Mutex::new(ExportRegistry::default()),
         })
     }
 
@@ -315,26 +321,50 @@ impl ClipboardStoreHost {
 
     #[cfg(test)]
     pub(crate) fn active_lease_count(&self) -> usize {
-        self.active_export_leases.lock().len()
+        self.export_state.lock().active_leases.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_events(&self) -> Vec<VnClipboardEventPod> {
+        let mut out = Vec::new();
+        let _ = self.events.drain_into(&mut out, 256);
+        out
     }
 
     fn active_export_lease_dirs(&self) -> Vec<PathBuf> {
-        self.active_export_leases.lock().keys().cloned().collect()
+        self.export_state
+            .lock()
+            .active_leases
+            .keys()
+            .cloned()
+            .collect()
     }
 
     fn release_personal_export_leases(&self, personal_exports_root: &Path) {
         let norm_root = normalize_export_path(personal_exports_root);
-        let mut leases = self.active_export_leases.lock();
-        let personal_dirs: Vec<PathBuf> = leases
-            .keys()
-            .filter(|dir| dir.starts_with(&norm_root))
-            .cloned()
-            .collect();
-        for dir in personal_dirs {
-            leases.remove(&dir);
+        let mut reg = self.export_state.lock();
+        clear_personal_exports_locked(&norm_root, &mut reg);
+    }
+
+    fn release_entry_exports(&self, ids: &[EntryId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut dirs_to_remove = Vec::new();
+        {
+            let mut reg = self.export_state.lock();
+            for id in ids {
+                if let Some(dirs) = reg.by_entry.remove(id) {
+                    for dir in dirs {
+                        reg.active_leases.remove(&dir);
+                        dirs_to_remove.push(dir);
+                    }
+                }
+            }
+        }
+        for dir in dirs_to_remove {
             let _ = fs::remove_dir_all(&dir);
         }
-        let _ = fs::remove_dir_all(&norm_root);
     }
 
     /// Exports an attachment to `dest_path` after verifying disk space and acquiring an export lease.
@@ -363,13 +393,14 @@ impl ClipboardStoreHost {
             .materialize_attachment_to(lookup, dest_path)
     }
 
-    /// Deletes a single entry by ID.
+    /// Deletes a single entry by ID and cleans up any per-entry export dirs/leases.
     ///
     /// # Errors
     /// Returns [`VnCoreError`] on disk/vault failure.
     pub fn delete_entry(&self, id: EntryId) -> Result<bool, VnCoreError> {
         let deleted = self.run_write(move |store| store.delete_entry(id))?;
         if deleted {
+            self.release_entry_exports(&[id]);
             self.emit_event(3, false, Some(id));
         }
         Ok(deleted)
@@ -409,7 +440,7 @@ impl ClipboardStoreHost {
         match op {
             0 => self.materialize_export_entries(&exports_root, ids),
             1 => {
-                release_export_paths(&exports_root, paths, &self.active_export_leases);
+                release_export_paths(&exports_root, paths, &self.export_state);
                 Ok(Vec::new())
             }
             2 => {
@@ -418,23 +449,32 @@ impl ClipboardStoreHost {
                     &exports_root,
                     &self.active_export_lease_dirs(),
                 );
+                self.prune_missing_tracked_exports();
                 Ok(paths.to_vec())
             }
             _ => Err(VnCoreError::InvalidArg("invalid export op")),
         }
     }
 
+    fn prune_missing_tracked_exports(&self) {
+        let mut reg = self.export_state.lock();
+        reg.by_entry.retain(|_, dirs| {
+            dirs.retain(|d| d.exists());
+            !dirs.is_empty()
+        });
+    }
+
     fn keep_export_paths(&self, exports_root: &Path, paths: &[String]) -> Result<(), VnCoreError> {
         let canon_root = normalize_export_path(exports_root);
         let personal_root = canon_root.join("personal");
-        let mut leases = self.active_export_leases.lock();
+        let mut reg = self.export_state.lock();
         let mut target_dirs = Vec::with_capacity(paths.len());
         let mut acquired = HashMap::new();
         for p in paths {
             let Some(dir) = resolve_export_lease_dir(&canon_root, Path::new(p)) else {
                 continue;
             };
-            if !leases.contains_key(&dir)
+            if !reg.active_leases.contains_key(&dir)
                 && let std::collections::hash_map::Entry::Vacant(slot) = acquired.entry(dir.clone())
             {
                 let guard = if dir.starts_with(&personal_root) {
@@ -448,11 +488,15 @@ impl ClipboardStoreHost {
         }
         let mut retained = HashMap::with_capacity(target_dirs.len());
         for dir in target_dirs {
-            if let Some(guard) = leases.remove(&dir).or_else(|| acquired.remove(&dir)) {
+            if let Some(guard) = reg
+                .active_leases
+                .remove(&dir)
+                .or_else(|| acquired.remove(&dir))
+            {
                 retained.insert(dir, guard);
             }
         }
-        *leases = retained;
+        reg.active_leases = retained;
         Ok(())
     }
 
@@ -466,9 +510,10 @@ impl ClipboardStoreHost {
         for &id in ids {
             let mut state = (&mut out_paths, &mut created_dirs);
             if let Err(err) = self.materialize_one_entry_dir(exports_root, id, &mut state) {
-                let mut leases = self.active_export_leases.lock();
-                for dir in created_dirs {
-                    leases.remove(&dir);
+                let mut reg = self.export_state.lock();
+                for (eid, dir) in created_dirs {
+                    reg.active_leases.remove(&dir);
+                    remove_tracked_dir(&mut reg.by_entry, eid, &dir);
                     let _ = fs::remove_dir_all(&dir);
                 }
                 return Err(err);
@@ -481,7 +526,7 @@ impl ClipboardStoreHost {
         &self,
         exports_root: &Path,
         id: EntryId,
-        out: &mut (&mut Vec<String>, &mut Vec<PathBuf>),
+        out: &mut (&mut Vec<String>, &mut Vec<(EntryId, PathBuf)>),
     ) -> Result<(), VnCoreError> {
         let guard = self.store.read();
         let content = guard.read_content(id)?;
@@ -493,14 +538,16 @@ impl ClipboardStoreHost {
                 .join(EntryId::new_random()?.to_n_string()),
         );
         prepare_export_dir(&export_dir)?;
-        out.1.push(export_dir.clone());
+        out.1.push((id, export_dir.clone()));
         materialize_single_export(&guard, (id, &content), &export_dir, out.0)?;
         let lease = if is_personal {
             ExportLeaseGuard::acquire_protected_files(&export_dir)?
         } else {
             ExportLeaseGuard::acquire(&self.export_lease_dir)?
         };
-        self.active_export_leases.lock().insert(export_dir, lease);
+        let mut reg = self.export_state.lock();
+        reg.active_leases.insert(export_dir.clone(), lease);
+        reg.by_entry.entry(id).or_default().insert(export_dir);
         Ok(())
     }
 
@@ -525,17 +572,18 @@ impl ClipboardStoreHost {
             let guard = self.store.read();
             normalize_export_path(guard.root()).join("exports")
         };
-        sweep_stale_export_leases(&self.export_lease_dir);
-        sweep_stale_export_leases_excluding(&exports_root, &self.active_export_lease_dirs());
-        let count = self.run_write(move |store| {
+        let deleted_ids = self.run_write(move |store| {
             if clear_public_unpinned {
-                store.clear_unpinned_public()
+                store.clear_unpinned_public_ids()
             } else {
-                store
-                    .purge_expired_at(now_utc_ticks)
-                    .map(|ids| i32::try_from(ids.len()).unwrap_or(i32::MAX))
+                store.purge_expired_at(now_utc_ticks)
             }
         })?;
+        self.release_entry_exports(&deleted_ids);
+        sweep_stale_export_leases(&self.export_lease_dir);
+        sweep_stale_export_leases_excluding(&exports_root, &self.active_export_lease_dirs());
+        self.prune_missing_tracked_exports();
+        let count = i32::try_from(deleted_ids.len()).unwrap_or(i32::MAX);
         if count > 0 {
             self.emit_event(4, false, None);
         }
@@ -548,6 +596,15 @@ impl ClipboardStoreHost {
     /// Returns [`VnCoreError`] on invalid op, malformed postcard payload, or store persistence failure.
     pub fn update_abi(&self, cmd: AbiUpdateRequest) -> Result<Vec<u8>, VnCoreError> {
         let id = cmd.id;
+        if cmd.op == 8 {
+            let guard = self.store.read();
+            return encode_entry_opt(Ok(guard.get_entry(id)));
+        }
+        if cmd.op == 9 {
+            let guard = self.store.read();
+            return postcard::to_allocvec(&(guard.labels(), guard.category_order()))
+                .map_err(|e| VnCoreError::Failure(e.to_string()));
+        }
         if cmd.op == 7 {
             let policy: ClipboardPolicy = postcard::from_bytes(&cmd.payload)
                 .map_err(|_| VnCoreError::InvalidArg("invalid policy payload"))?;
@@ -629,7 +686,11 @@ impl ClipboardStoreHost {
     /// Shuts down cancellation watchers and drains the bounded writer queue up to 3 seconds.
     pub fn close(&self) {
         let _ = self.cancel_tx.send(true);
-        self.active_export_leases.lock().clear();
+        {
+            let mut reg = self.export_state.lock();
+            reg.active_leases.clear();
+            reg.by_entry.clear();
+        }
         let (handle, done_rx) = {
             let mut guard = self.writer.lock();
             drop(guard.tx.take());
@@ -801,7 +862,7 @@ fn pick_drop_image_url(req: &DropResolveInput<'_>) -> Option<String> {
 
 /// Request payload passed to [`ClipboardStoreHost::update_abi`].
 pub struct AbiUpdateRequest {
-    /// Update opcode (`0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`).
+    /// Update opcode (`0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`, `8=GetEntry`, `9=GetMetadata`).
     pub op: u32,
     /// Target `EntryId`.
     pub id: EntryId,
@@ -1005,32 +1066,76 @@ fn resolve_export_lease_dir(canon_root: &Path, raw_path: &Path) -> Option<PathBu
     Some(canon_root.join(scope).join(uuid_dir))
 }
 
+fn remove_tracked_dir(by_entry: &mut HashMap<EntryId, HashSet<PathBuf>>, id: EntryId, dir: &Path) {
+    if let Some(dirs) = by_entry.get_mut(&id) {
+        dirs.remove(dir);
+        if dirs.is_empty() {
+            by_entry.remove(&id);
+        }
+    }
+}
+
+fn remove_tracked_dir_anywhere(by_entry: &mut HashMap<EntryId, HashSet<PathBuf>>, dir: &Path) {
+    by_entry.retain(|_, dirs| {
+        dirs.remove(dir);
+        !dirs.is_empty()
+    });
+}
+
+fn clear_personal_exports_locked(personal_root: &Path, reg: &mut ExportRegistry) {
+    let personal_dirs: Vec<PathBuf> = reg
+        .active_leases
+        .keys()
+        .filter(|dir| dir.starts_with(personal_root))
+        .cloned()
+        .collect();
+    for dir in personal_dirs {
+        reg.active_leases.remove(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    reg.by_entry.retain(|_, dirs| {
+        dirs.retain(|d| !d.starts_with(personal_root));
+        !dirs.is_empty()
+    });
+    let _ = fs::remove_dir_all(personal_root);
+}
+
+fn delete_personal_export_target(personal_root: &Path, raw: &Path, lease_dir: &Path) {
+    let norm = normalize_export_path(raw);
+    if norm.starts_with(personal_root) && norm != personal_root {
+        if norm.is_dir() {
+            let _ = fs::remove_dir_all(&norm);
+        } else if norm.is_file() {
+            let _ = fs::remove_file(&norm);
+        }
+    }
+    if lease_dir != personal_root {
+        let _ = fs::remove_dir_all(lease_dir);
+    }
+}
+
 fn release_export_paths(
     exports_root: &Path,
     paths: &[String],
-    active_leases: &Mutex<HashMap<PathBuf, ExportLeaseGuard>>,
+    export_state: &Mutex<ExportRegistry>,
 ) {
     let canon_root = normalize_export_path(exports_root);
     let personal_root = canon_root.join("personal");
-    let mut leases = active_leases.lock();
+    let mut reg = export_state.lock();
+    if paths.is_empty() {
+        clear_personal_exports_locked(&personal_root, &mut reg);
+        return;
+    }
     for p in paths {
         let raw = Path::new(p);
-        let norm = normalize_export_path(raw);
         let Some(lease_dir) = resolve_export_lease_dir(&canon_root, raw) else {
             continue;
         };
-        if !lease_dir.starts_with(&personal_root) {
-            continue;
+        reg.active_leases.remove(&lease_dir);
+        if lease_dir.starts_with(&personal_root) {
+            remove_tracked_dir_anywhere(&mut reg.by_entry, &lease_dir);
+            delete_personal_export_target(&personal_root, raw, &lease_dir);
         }
-        leases.remove(&lease_dir);
-        if norm.starts_with(&personal_root) && norm != personal_root {
-            if norm.is_dir() {
-                let _ = fs::remove_dir_all(&norm);
-            } else if norm.is_file() {
-                let _ = fs::remove_file(&norm);
-            }
-        }
-        let _ = fs::remove_dir_all(&lease_dir);
     }
 }
 

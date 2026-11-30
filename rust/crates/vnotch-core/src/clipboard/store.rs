@@ -1281,6 +1281,15 @@ impl ClipboardStore {
         Ok(())
     }
 
+    /// Looks up a single entry by ID (hiding Personal entries while locked).
+    #[must_use]
+    pub fn get_entry(&self, id: EntryId) -> Option<ClipboardEntry> {
+        self.index
+            .get(id)
+            .filter(|e| !e.is_personal || self.is_vault_unlocked())
+            .cloned()
+    }
+
     /// Deletes an entry from index, caches, and disk.
     ///
     /// # Errors
@@ -1299,6 +1308,27 @@ impl ClipboardStore {
         Ok(true)
     }
 
+    /// Deletes all unpinned, non-archived public entries and returns deleted IDs.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] on deletion failure.
+    pub fn clear_unpinned_public_ids(&mut self) -> Result<Vec<EntryId>, VnCoreError> {
+        let ids: Vec<EntryId> = self
+            .index
+            .snapshot(false)
+            .into_iter()
+            .filter(|e| !e.is_pinned && !e.is_archived)
+            .map(|e| e.id)
+            .collect();
+        let mut deleted = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.delete_entry(id)? {
+                deleted.push(id);
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Deletes all unpinned, non-archived public entries and returns deleted count.
     ///
     /// # Errors
@@ -1309,20 +1339,7 @@ impl ClipboardStore {
         reason = "entry count fits in i32"
     )]
     pub fn clear_unpinned_public(&mut self) -> Result<i32, VnCoreError> {
-        let ids: Vec<EntryId> = self
-            .index
-            .snapshot(false)
-            .into_iter()
-            .filter(|e| !e.is_pinned && !e.is_archived)
-            .map(|e| e.id)
-            .collect();
-        let mut count = 0i32;
-        for id in ids {
-            if self.delete_entry(id)? {
-                count += 1;
-            }
-        }
-        Ok(count)
+        Ok(self.clear_unpinned_public_ids()?.len() as i32)
     }
 
     /// Moves a public entry into the unlocked Personal encrypted vault (`VNC1` + `image.png.enc`).
@@ -3160,6 +3177,51 @@ mod tests {
             "survives crash"
         );
         assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn import_text_entry(
+        store: &mut ClipboardStore,
+        text: &str,
+        target: Option<&str>,
+    ) -> ClipboardEntry {
+        store
+            .import(
+                &ClipboardCapture {
+                    text: text.to_owned(),
+                    target_category: target.map(str::to_owned),
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap()
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn get_entry_and_clear_unpinned_public_ids_respect_lock_and_pin() {
+        let root = temp_store_root("get_and_clear_ids");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        assert!(store.unlock_personal("123456", true).unwrap().succeeded());
+        let pub_unpinned = import_text_entry(&mut store, "pub_unpinned", None);
+        let pub_pinned = import_text_entry(&mut store, "pub_pinned", None);
+        let _ = store.set_pinned(pub_pinned.id, true).unwrap();
+        let personal = import_text_entry(&mut store, "secret_item", Some("Personal"));
+        assert_eq!(
+            store.get_entry(pub_unpinned.id).unwrap().id,
+            pub_unpinned.id
+        );
+        assert_eq!(store.get_entry(personal.id).unwrap().id, personal.id);
+        assert!(store.get_entry(EntryId::new_random().unwrap()).is_none());
+
+        store.lock_personal();
+        assert!(store.get_entry(personal.id).is_none());
+        let cleared = store.clear_unpinned_public_ids().unwrap();
+        assert_eq!(cleared, vec![pub_unpinned.id]);
+        assert!(store.get_entry(pub_unpinned.id).is_none());
+        assert!(store.get_entry(pub_pinned.id).is_some());
         let _ = fs::remove_dir_all(&root);
     }
 }

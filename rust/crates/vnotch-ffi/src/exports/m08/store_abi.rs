@@ -5,6 +5,9 @@ use std::ptr;
 use std::slice;
 
 use serde::Deserialize;
+use vnotch_core::clipboard::classifier::{
+    DropPayloadEvalInput, eval_drop_category_entries, eval_drop_category_payload, try_parse_color,
+};
 use vnotch_core::clipboard::model::{
     ClipboardCapture, ClipboardKind, ClipboardPolicy, ClipboardUnlockStatus, EntryId,
 };
@@ -25,10 +28,10 @@ use vnotch_core::clipboard::tray_ui::{
 
 use super::pods::{
     VnClipboardCategoryReorderReq, VnClipboardCategoryReorderResp, VnClipboardContentReq,
-    VnClipboardDropResolveReq, VnClipboardExportReq, VnClipboardOpenReq, VnClipboardPolicyPod,
-    VnClipboardScrollReq, VnClipboardScrollResp, VnClipboardSearchReq, VnClipboardSelectionReq,
-    VnClipboardSelectionResp, VnClipboardTrayReq, VnClipboardTrayResp, VnClipboardUnlockReq,
-    VnClipboardUnlockResp, VnClipboardUpdateReq,
+    VnClipboardDropEvalReq, VnClipboardDropResolveReq, VnClipboardExportReq, VnClipboardOpenReq,
+    VnClipboardPolicyPod, VnClipboardScrollReq, VnClipboardScrollResp, VnClipboardSearchReq,
+    VnClipboardSelectionReq, VnClipboardSelectionResp, VnClipboardTrayReq, VnClipboardTrayResp,
+    VnClipboardUnlockReq, VnClipboardUnlockResp, VnClipboardUpdateReq,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -784,4 +787,89 @@ fn eval_scroll_pod(pod: &VnClipboardScrollReq) -> Result<VnClipboardScrollResp, 
         _ => return Err(VnStatus::InvalidArg),
     }
     Ok(resp)
+}
+
+/// Parses CSS color strings (`#hex`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)`) into packed ARGB.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates UTF-8 pointer, byte length, and aligned output pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_clipboard_try_parse_color_v2(
+    text_utf8: *const u8,
+    text_len: u32,
+    out_argb: *mut u32,
+    out_ok: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        write_aligned_pod(out_argb, 0)?;
+        write_aligned_pod(out_ok, 0)?;
+        let text = borrow_utf8(text_utf8, text_len)?;
+        if let Some(argb) = try_parse_color(text) {
+            write_aligned_pod(out_argb, argb)?;
+            write_aligned_pod(out_ok, 1)?;
+        }
+        Ok(())
+    })
+}
+
+fn borrow_entry_kinds(ptr: *const i32, count: u32) -> Result<Vec<ClipboardKind>, VnStatus> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Caller passed a non-null, aligned pointer valid for `count` `i32` discriminants.
+    let raw = unsafe { slice::from_raw_parts(ptr, count as usize) };
+    raw.iter()
+        .map(|&v| ClipboardKind::try_from(v).map_err(|_| VnStatus::InvalidArg))
+        .collect()
+}
+
+fn eval_drop_category_pod(pod: &VnClipboardDropEvalReq) -> Result<bool, VnStatus> {
+    let category = borrow_utf8(pod.category_utf8, pod.category_len)?;
+    let raw_paths = borrow_bytes(pod.file_paths_postcard, pod.file_paths_len)?;
+    let file_paths: Vec<String> = if raw_paths.is_empty() {
+        Vec::new()
+    } else {
+        postcard::from_bytes(raw_paths).map_err(|_| VnStatus::InvalidArg)?
+    };
+    match pod.mode {
+        0 => {
+            let kinds = borrow_entry_kinds(pod.entry_kinds_ptr, pod.entry_count)?;
+            Ok(eval_drop_category_entries(category, &kinds, &file_paths))
+        }
+        1 => {
+            let input = DropPayloadEvalInput {
+                text: borrow_opt_utf8(pod.text_utf8, pod.text_len)?,
+                html: borrow_opt_utf8(pod.html_utf8, pod.html_len)?,
+                uri_list: borrow_opt_utf8(pod.uri_list_utf8, pod.uri_list_len)?,
+                image_url: borrow_opt_utf8(pod.image_url_utf8, pod.image_url_len)?,
+                download_url: borrow_opt_utf8(pod.download_url_utf8, pod.download_url_len)?,
+                file_paths: &file_paths,
+                has_raw_image: pod.has_raw_image != 0,
+            };
+            Ok(eval_drop_category_payload(category, &input))
+        }
+        _ => Err(VnStatus::InvalidArg),
+    }
+}
+
+/// Evaluates drag-drop target category & local-path validity (`vn_clipboard_eval_drop_category_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates request pointer, UTF-8/postcard buffers, and output pointer inside ffi_guard"
+)]
+pub extern "system" fn vn_clipboard_eval_drop_category_v2(
+    req: *const VnClipboardDropEvalReq,
+    out_matches: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        write_aligned_pod(out_matches, 0)?;
+        let pod = read_aligned_pod(req)?;
+        let matched = eval_drop_category_pod(&pod)?;
+        write_aligned_pod(out_matches, u8::from(matched))
+    })
 }

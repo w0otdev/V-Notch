@@ -230,7 +230,7 @@ const _: () = assert!(size_of::<VnClipboardExportReq>() == 32);
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct VnClipboardUpdateReq {
-    /// Op: `0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`.
+    /// Op: `0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`, `8=GetEntry`, `9=GetMetadata`.
     pub op: u32,
     /// Explicit alignment padding.
     #[allow(
@@ -633,3 +633,54 @@ pub struct VnClipboardScrollResp {
 }
 
 const _: () = assert!(size_of::<VnClipboardScrollResp>() == 32);
+
+/// Request payload for `vn_clipboard_eval_drop_category_v2` (104 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnClipboardDropEvalReq {
+    /// UTF-8 target category name pointer.
+    pub category_utf8: *const u8,
+    /// Optional array of `ClipboardKind` (`i32`) values for dragged entries (`mode == 0`).
+    pub entry_kinds_ptr: *const i32,
+    /// Optional postcard-encoded `Vec<String>` of local/drop file paths.
+    pub file_paths_postcard: *const u8,
+    /// Optional UTF-8 plain text (`mode == 1`).
+    pub text_utf8: *const u8,
+    /// Optional UTF-8 `CF_HTML` fragment (`mode == 1`).
+    pub html_utf8: *const u8,
+    /// Optional UTF-8 `text/uri-list` (`mode == 1`).
+    pub uri_list_utf8: *const u8,
+    /// Optional UTF-8 pre-resolved image URL (`mode == 1`).
+    pub image_url_utf8: *const u8,
+    /// Optional UTF-8 `DownloadURL` string (`mode == 1`).
+    pub download_url_utf8: *const u8,
+    /// Byte length of `category_utf8`.
+    pub category_len: u32,
+    /// Number of elements in `entry_kinds_ptr`.
+    pub entry_count: u32,
+    /// Byte length of `file_paths_postcard`.
+    pub file_paths_len: u32,
+    /// Byte length of `text_utf8`.
+    pub text_len: u32,
+    /// Byte length of `html_utf8`.
+    pub html_len: u32,
+    /// Byte length of `uri_list_utf8`.
+    pub uri_list_len: u32,
+    /// Byte length of `image_url_utf8`.
+    pub image_url_len: u32,
+    /// Byte length of `download_url_utf8`.
+    pub download_url_len: u32,
+    /// `0 = CanDropCategory` (entries/files), `1 = CanDropPayloadCategory` (payload).
+    pub mode: u8,
+    /// Non-zero when raw bitmap/image bytes are present (`mode == 1`).
+    pub has_raw_image: u8,
+    /// Explicit tail padding for 8-byte alignment.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C ABI POD layout"
+    )]
+    pub _reserved: [u8; 6],
+}
+
+const _: () = assert!(size_of::<VnClipboardDropEvalReq>() == 104);
+const _: () = assert!(std::mem::align_of::<VnClipboardDropEvalReq>() == 8);
