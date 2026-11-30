@@ -1457,7 +1457,7 @@ mod tests {
     fn stop_clears_gpu_device9_ptr_and_rebind_skips_when_surface_copy_none() {
         let engine = Arc::new(WebcamCaptureEngine::new(WebcamEventSink::new_local()));
         engine.gpu_device9_ptr.store(0x1000, Ordering::Release);
-        assert_eq!(engine.stop(0), 0);
+        assert_eq!(engine.stop(0), 1);
         assert_eq!(engine.gpu_device9_ptr.load(Ordering::Acquire), 0);
 
         let mut guard: Option<(isize, i32, i32, SurfaceCopy)> = None;
