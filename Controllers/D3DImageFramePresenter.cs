@@ -7,7 +7,6 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using VNotch.Interop;
 using VNotch.Services;
-using Vortice.Direct3D9;
 
 namespace VNotch.Controllers;
 
@@ -18,14 +17,6 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
     private readonly object _surfaceSync = new();
     private readonly ID3DFrameTarget _image;
 
-    private IDirect3D9Ex? _direct3D;
-    private IDirect3DDevice9Ex? _device;
-    private IDirect3DSurface9? _uploadSurface;
-    private IDirect3DSurface9? _renderSurface;
-    // Keep D3DImage surface separate from _renderSurface during resize uploads
-    // so WPF draws the last complete frame until replacement is ready.
-    private IDirect3DSurface9? _attachedSurface;
-    private bool _hasWebcamBackBuffer;
     private readonly int _surfaceWidth;
     private readonly int _surfaceHeight;
     private int _frameWidth;
@@ -129,8 +120,6 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
         {
             _retryTimer.Stop();
             _retryTimer.Tick -= OnRetryTick;
-            _direct3D?.Dispose();
-            _direct3D = null;
             throw;
         }
 
@@ -141,59 +130,9 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
 
     private void CreateDevice()
     {
-        if (!_webcam)
+        lock (_surfaceSync)
         {
-            CreateDesktopPresenterLocked();
-            return;
-        }
-
-        // WPF D3DImage accepts IDirect3DSurface9 back buffers, even on current Windows.
-        _direct3D = D3D9.Direct3DCreate9Ex();
-        var present = new PresentParameters
-        {
-            BackBufferWidth = 1,
-            BackBufferHeight = 1,
-            BackBufferFormat = Format.Unknown,
-            BackBufferCount = 1,
-            MultiSampleType = MultisampleType.None,
-            SwapEffect = SwapEffect.Discard,
-            DeviceWindowHandle = _hwnd,
-            Windowed = true,
-            EnableAutoDepthStencil = false,
-            PresentationInterval = PresentInterval.Immediate
-        };
-
-        uint preferredAdapter = _ultimateGpuMode ? SelectBestHardwareAdapter(_direct3D) : 0u;
-        const CreateFlags deviceFlags =
-            CreateFlags.Multithreaded |
-            CreateFlags.FpuPreserve |
-            CreateFlags.HardwareVertexProcessing;
-
-        if (preferredAdapter != 0u)
-        {
-            try
-            {
-                _device = _direct3D.CreateDeviceEx(
-                    preferredAdapter,
-                    DeviceType.Hardware,
-                    _hwnd,
-                    deviceFlags,
-                    present);
-            }
-            catch
-            {
-                _device = null;
-            }
-        }
-
-        if (_device == null)
-        {
-            _device = _direct3D.CreateDeviceEx(
-                0,
-                DeviceType.Hardware,
-                _hwnd,
-                deviceFlags,
-                present);
+            CreatePresenterLocked();
         }
     }
 
@@ -238,47 +177,9 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
             RequestRenderingHook();
     }
 
-    internal static uint SelectBestHardwareAdapter(IDirect3D9Ex direct3D)
-    {
-        try
-        {
-            uint count = (uint)direct3D.AdapterCount;
-            if (count <= 1) return 0u;
-
-            uint bestAdapter = 0u;
-            long bestScore = long.MinValue;
-            for (uint i = 0; i < count; i++)
-            {
-                try
-                {
-                    AdapterIdentifier id = direct3D.GetAdapterIdentifier(i);
-                    string desc = id.Description ?? string.Empty;
-                    uint vendorId = (uint)id.VendorId;
-                    if (M12Native.TryScoreD3D9Adapter(desc, vendorId, out long score) &&
-                        score > bestScore)
-                    {
-                        bestScore = score;
-                        bestAdapter = i;
-                    }
-                }
-                catch
-                {
-                    // Ignore adapters whose identifiers cannot be queried.
-                }
-            }
-            return bestAdapter;
-        }
-        catch
-        {
-            return 0u;
-        }
-    }
-
     private void EnsureResources()
     {
-        if (!_webcam && Volatile.Read(ref _presenterHandle) is { IsInvalid: false, IsClosed: false } && _surface9Ptr != 0)
-            return;
-        if (_webcam && Volatile.Read(ref _uploadSurface) != null && Volatile.Read(ref _renderSurface) != null)
+        if (Volatile.Read(ref _presenterHandle) is { IsInvalid: false, IsClosed: false } && _surface9Ptr != 0)
             return;
 
         if (_dispatcher.CheckAccess())
@@ -294,49 +195,10 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
 
     private void CreateResources()
     {
-        if (_disposed || (_webcam && _device == null))
+        if (_disposed)
             throw new ObjectDisposedException(nameof(D3DImageFramePresenter));
 
-        if (!_webcam) { CreateGpuResources(); return; }
-
-        if (Volatile.Read(ref _uploadSurface) != null && Volatile.Read(ref _renderSurface) != null)
-            return;
-
-        IDirect3DSurface9? nextUpload = null;
-        IDirect3DSurface9? nextRender = null;
-        try
-        {
-            // Swap the detached webcam target under the WPF image lock.
-            nextUpload = CreateWebcamTarget();
-            nextRender = CreateWebcamTarget();
-        }
-        catch
-        {
-            nextUpload?.Dispose();
-            nextRender?.Dispose();
-            throw;
-        }
-
-        lock (_surfaceSync)
-        {
-            _uploadSurface?.Dispose();
-            if (_renderSurface != null && !ReferenceEquals(_renderSurface, _attachedSurface))
-                _renderSurface.Dispose();
-            _uploadSurface = nextUpload;
-            _renderSurface = nextRender;
-
-            _frameWidth = 0;
-            _frameHeight = 0;
-            // The initialized target still needs one full transfer into WPF's
-            // copy on first attach, regardless of the capture region's size.
-            _lastDirtyWidth = _surfaceWidth;
-            _lastDirtyHeight = _surfaceHeight;
-            _pendingFrame = false;
-            _presentQueued = false;
-
-            // Attach target only after initial population; it remains the D3DImage
-            // back buffer across all subsequent resizes throughout presenter lifetime.
-        }
+        CreateGpuResources();
     }
 
     private void SchedulePresent()
@@ -403,9 +265,7 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
             return false;
         if (frameWidth <= 0 || frameHeight <= 0)
             return false;
-        return _webcam
-            ? _device != null && _renderSurface != null && _uploadSurface != null
-            : _presenterHandle is { IsInvalid: false, IsClosed: false } && _surface9Ptr != 0;
+        return _presenterHandle is { IsInvalid: false, IsClosed: false } && _surface9Ptr != 0;
     }
 
     private bool TryLockAndPresentSurface(int frameWidth, int frameHeight)
@@ -424,22 +284,10 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
             }
             if (!_webcam && !TakeReadyGpuSurface())
                 return false;
+            if (_webcam && !TakeReadyWebcamSurface())
+                return false;
 
-            if (_webcam)
-            {
-                if (!TakeReadyWebcamSurface()) return false;
-                (_renderSurface, _uploadSurface) = (_uploadSurface, _renderSurface);
-                _hasWebcamBackBuffer = true;
-                if (!ReferenceEquals(_attachedSurface, _renderSurface))
-                {
-                    _image.SetBackBuffer(
-                        D3DResourceType.IDirect3DSurface9,
-                        _renderSurface!.NativePointer,
-                        enableSoftwareFallback: true);
-                    _attachedSurface = _renderSurface;
-                }
-            }
-            else if (_attachedSurfacePtr != _surface9Ptr && _surface9Ptr != 0)
+            if (_attachedSurfacePtr != _surface9Ptr && _surface9Ptr != 0)
             {
                 _image.SetBackBuffer(
                     D3DResourceType.IDirect3DSurface9,
@@ -521,7 +369,7 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
             PresentedGpuFrame = null;
             if (_presenterHandle is { IsInvalid: false, IsClosed: false } presenter)
                 presenter.Reset();
-            DisposeWebcamGpu();
+            ResetWebcamPendingState();
             _pendingFrame = false;
             _pendingForcePresent = false;
             _presentQueued = false;
@@ -539,7 +387,7 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
         if (_disposed || _failed) return;
         lock (_surfaceSync)
         {
-            if (_webcam ? _attachedSurface == null : _attachedSurfacePtr == 0) AttachBackBuffer();
+            if (_attachedSurfacePtr == 0) AttachBackBuffer();
         }
         if (_pendingFrame) PresentPendingFrame();
     }
@@ -584,14 +432,7 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
             bool shouldSchedule = false;
             lock (_surfaceSync)
             {
-                if (_webcam)
-                {
-                    if (_device != null && !IsDeviceHealthy(_device))
-                    {
-                        RecreateDeviceAndResourcesLocked();
-                    }
-                }
-                else if (_presenterHandle is { IsInvalid: false, IsClosed: false } presenter && !presenter.CheckDevice(_hwnd))
+                if (_presenterHandle is { IsInvalid: false, IsClosed: false } presenter && !presenter.CheckDevice(_hwnd))
                 {
                     RecreateDesktopPresenterLocked(presenter);
                 }
@@ -643,55 +484,8 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
         _lastDirtyHeight = _surfaceHeight;
     }
 
-    private bool IsDeviceHealthy(IDirect3DDevice9Ex device)
-    {
-        try
-        {
-            device.CheckDeviceState(_hwnd);
-            return true;
-        }
-        catch (SharpGen.Runtime.SharpGenException)
-        {
-            return false;
-        }
-    }
-
-    private void RecreateDeviceAndResourcesLocked()
-    {
-        bool hadResources = _uploadSurface != null || _renderSurface != null;
-
-        TryDetachBackBufferLocked();
-
-        _uploadSurface?.Dispose();
-        if (_renderSurface != null && !ReferenceEquals(_renderSurface, _attachedSurface))
-            _renderSurface.Dispose();
-        _attachedSurface?.Dispose();
-        DisposeWebcamGpu();
-        _uploadSurface = null;
-        _renderSurface = null;
-        _attachedSurface = null;
-        _hasWebcamBackBuffer = false;
-        _frameWidth = 0;
-        _frameHeight = 0;
-        _pendingFrame = false;
-        _pendingForcePresent = false;
-        _presentQueued = false;
-
-        _device?.Dispose();
-        _device = null;
-        _direct3D?.Dispose();
-        _direct3D = null;
-
-        CreateDevice();
-        if (hadResources)
-        {
-            CreateResources();
-        }
-    }
-
     private void TryDetachBackBufferLocked()
     {
-        _attachedSurface = null;
         _attachedSurfacePtr = 0;
         bool locked = false;
         try
@@ -721,9 +515,7 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
     {
         // A retry can run before D3D11 completes the first frame. Do not attach
         // the freshly allocated D3D9 target until its GPU copy has initialized it.
-        if (_webcam ? !_hasWebcamBackBuffer : !_hasGpuBackBuffer) return;
-        nint surfacePtr = _webcam ? (_attachedSurface ?? _renderSurface)?.NativePointer ?? 0 : _surface9Ptr;
-        if (surfacePtr == 0 || !_image.IsFrontBufferAvailable)
+        if (!_hasGpuBackBuffer || _surface9Ptr == 0 || !_image.IsFrontBufferAvailable)
             return;
 
         // Balance the WPF lock count on timeout here as well as during presentation.
@@ -732,18 +524,16 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
         {
             if (!imageWritable)
             {
-                _attachedSurface = null;
                 _attachedSurfacePtr = 0;
                 ScheduleRetry();
                 return;
             }
             _image.SetBackBuffer(
                 D3DResourceType.IDirect3DSurface9,
-                surfacePtr,
+                _surface9Ptr,
                 enableSoftwareFallback: true);
             // WPF discards its copy of the surface across a front-buffer loss,
-            if (_webcam) _attachedSurface = _attachedSurface ?? _renderSurface;
-            else _attachedSurfacePtr = surfacePtr;
+            _attachedSurfacePtr = _surface9Ptr;
             _lastDirtyWidth = _surfaceWidth;
             _lastDirtyHeight = _surfaceHeight;
         }
@@ -823,26 +613,14 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
             {
                 // Surface detachment errors during shutdown/device disposal are harmless and ignored.
             }
-            _uploadSurface?.Dispose();
-            if (_renderSurface != null && !ReferenceEquals(_renderSurface, _attachedSurface))
-                _renderSurface.Dispose();
-            _attachedSurface?.Dispose();
-            DisposeWebcamGpu();
+            ResetWebcamPendingState();
             _presenterHandle?.Dispose();
             _presenterHandle = null;
             _surface9Ptr = 0;
             _attachedSurfacePtr = 0;
-            _device?.Dispose();
-            _direct3D?.Dispose();
-            _uploadSurface = null;
-            _renderSurface = null;
-            _attachedSurface = null;
             _hasGpuBackBuffer = false;
-            _hasWebcamBackBuffer = false;
             _frameWidth = 0;
             _frameHeight = 0;
-            _device = null;
-            _direct3D = null;
             _pendingFrame = false;
             _presentQueued = false;
         }

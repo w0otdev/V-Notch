@@ -39,7 +39,7 @@ public sealed class MainWindowCameraPresentationTests
         Set(window, "_isCameraView", true);
         var camera = Field<WebcamCaptureController>(window, "_camera");
         // Simulate the presentation state after capture starts; no device is opened.
-        typeof(WebcamCaptureController).GetField("_isActive", Private)!.SetValue(camera, true);
+        camera.SetTestActiveOverride(true);
         Invoke(window, "PrimeCameraPreviewMorphIn");
         byte[] firstPixels = Pixels(4, 3, 70);
         Invoke(window, "OnCameraFrameAvailable", firstPixels, 4, 3, camera.FadeToken);
@@ -92,7 +92,7 @@ public sealed class MainWindowCameraPresentationTests
         Set(window, "_isCameraView", true);
         var camera = Field<WebcamCaptureController>(window, "_camera");
 
-        typeof(WebcamCaptureController).GetField("_isActive", Private)!.SetValue(camera, true);
+        camera.SetTestActiveOverride(true);
         Invoke(window, "PrimeCameraPreviewMorphIn");
         Invoke(window, "OnCameraFrameAvailable", Pixels(4, 3, 55), 4, 3, camera.FadeToken);
         await WpfFrameWaiter.UntilAsync(() => Field<int>(window, "_cameraFrameDispatchPending") == 0, "camera frame received", ct);
@@ -122,7 +122,7 @@ public sealed class MainWindowCameraPresentationTests
         await using var fixture = CreateFixture(blur);
         var window = fixture.Window;
         var camera = Field<WebcamCaptureController>(window, "_camera");
-        typeof(WebcamCaptureController).GetField("_isActive", Private)!.SetValue(camera, true);
+        camera.SetTestActiveOverride(true);
         var frame = new WriteableBitmap(2, 2, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null);
         window.CameraPreviewImage.Source = frame;
         window.CameraPreviewImage.Opacity = 0.73;
@@ -160,12 +160,12 @@ public sealed class MainWindowCameraPresentationTests
         await using var fixture = CreateFixture(false);
         var window = fixture.Window;
         var camera = Field<WebcamCaptureController>(window, "_camera");
-        typeof(WebcamCaptureController).GetField("_isActive", Private)!.SetValue(camera, true);
+        camera.SetTestActiveOverride(true);
         window.CameraPreviewImage.Source = new WriteableBitmap(2, 2, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null);
         await (Task)Invoke(window, "StopCameraPreview")!;
         Assert.NotNull(Field<Storyboard?>(window, "_cameraPreviewExitStoryboard"));
 
-        typeof(WebcamCaptureController).GetField("_isActive", Private)!.SetValue(camera, true);
+        camera.SetTestActiveOverride(true);
         Invoke(window, "PrimeCameraPreviewMorphIn");
         Assert.Null(Field<Storyboard?>(window, "_cameraPreviewExitStoryboard"));
         Invoke(window, "OnCameraFrameAvailable", Pixels(4, 3, 42), 4, 3, camera.FadeToken);
@@ -214,7 +214,7 @@ public sealed class MainWindowCameraPresentationTests
 
         Set(window, "_isCameraView", true);
         var camera = Field<WebcamCaptureController>(window, "_camera");
-        typeof(WebcamCaptureController).GetField("_isActive", Private)!.SetValue(camera, true);
+        camera.SetTestActiveOverride(true);
         window.CameraContent.Visibility = Visibility.Visible;
         window.CameraContent.Opacity = 1;
         Invoke(window, "PrimeCameraPreviewMorphIn");

@@ -1,6 +1,6 @@
-using System.Reflection;
 using System.Runtime.InteropServices.WindowsRuntime;
 using VNotch.Controllers;
+using VNotch.Interop;
 using Windows.Graphics.Imaging;
 using Xunit;
 
@@ -8,234 +8,203 @@ namespace VNotch.Tests;
 
 public sealed class WebcamFramePipelineTests
 {
-    private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void StopDropsPinnedArraysWhileAnAlreadyQueuedFrameRemainsValid(bool graceful)
-    {
-        using var controller = new WebcamCaptureController();
-        int token = Activate(controller);
-        using var frame = new SoftwareBitmap(BitmapPixelFormat.Gray8, 16, 16, BitmapAlphaMode.Ignore);
-        byte[]? queued = null;
-        controller.FrameAvailable += (pixels, _, _, _) => queued = pixels;
-        controller.ProcessFrame(frame, token);
-        Assert.NotNull(queued);
-        Assert.NotEmpty(Get<byte[]>(controller, "_conversionBuffer"));
-        if (graceful) controller.TryBeginGracefulStop(out _, out _, out _);
-        else controller.DetachForSafeStop();
-        Assert.Empty(Get<byte[]>(controller, "_frameBuffer"));
-        Assert.Empty(Get<byte[]>(controller, "_conversionBuffer"));
-        Assert.Equal(0, Get<int>(controller, "_frameBufferCapacity"));
-        Assert.Equal(255, queued[3]);
-        controller.ReleaseFrameBuffer();
-        int nextToken = Activate(controller);
-        Set(controller, "_lastFrameTimestamp", 0L);
-        controller.ProcessFrame(frame, nextToken);
-        Assert.NotEmpty(Get<byte[]>(controller, "_frameBuffer"));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void SyntheticFramesAreCopiedAndConvertedBeforeBeingHandedToTheUi(bool gray)
-    {
-        using var controller = new WebcamCaptureController();
-        int token = Activate(controller);
-        byte[] input = gray ? Enumerable.Repeat((byte)128, 8 * 4).ToArray() : Enumerable.Range(0, 8 * 4).SelectMany(_ => new byte[] { 10, 20, 30, 255 }).ToArray();
-        using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(input.AsBuffer(), gray ? BitmapPixelFormat.Gray8 : BitmapPixelFormat.Bgra8, 8, 4, gray ? BitmapAlphaMode.Ignore : BitmapAlphaMode.Premultiplied);
-        byte[]? output = null;
-        int calls = 0;
-        controller.FrameAvailable += (pixels, width, height, observedToken) =>
-        {
-            calls++;
-            Assert.Equal(8, width);
-            Assert.Equal(4, height);
-            Assert.Equal(token, observedToken);
-            output = pixels;
-        };
-        controller.ProcessFrame(bitmap, token);
-        Assert.Equal(1, calls);
-        Assert.NotNull(output);
-        Assert.True(output.Length >= 8 * 4 * 4);
-        if (gray) Assert.Equal(new byte[] { 128, 128, 128, 255 }, output.Take(4));
-        else Assert.Equal(input, output.Take(input.Length));
-        Assert.Equal(1, Get<int>(controller, "_frameBufferInUse"));
-        Set(controller, "_lastFrameTimestamp", 0L);
-        controller.ProcessFrame(bitmap, token);
-        Assert.Equal(1, calls);
-        controller.ReleaseFrameBuffer();
-        Set(controller, "_lastFrameTimestamp", 0L);
-        controller.ProcessFrame(bitmap, token);
-        Assert.Equal(2, calls);
-        Assert.Same(output, Get<byte[]>(controller, "_frameBuffer"));
-        controller.ReleaseFrameBuffer();
-        controller.DetachForSafeStop();
-        controller.ProcessFrame(bitmap, token);
-        Assert.Equal(2, calls);
-        Assert.False(controller.IsActive);
-    }
-
     [Fact]
-    public void NativeUploadConvertsIntoPitchedRowsDuringCaptureWithoutLeasingAnArray()
+    public unsafe void ValidateAndCopyPlaneConvertsIntoPitchedRowsAndPreservesPadding()
     {
-        using var controller = new WebcamCaptureController();
-        int token = Activate(controller);
         byte[] pixels = Enumerable.Range(0, 24).Select(i => (byte)i).ToArray();
-        using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(pixels.AsBuffer(), BitmapPixelFormat.Gray8, 8, 3, BitmapAlphaMode.Ignore);
+        const int width = 8;
+        const int height = 3;
         const int pitch = 40;
-        byte[] output = Enumerable.Repeat((byte)0xcd, pitch * 3).ToArray();
-        controller.PresentNativeFrame = (frame, generation) =>
+        byte[] output = Enumerable.Repeat((byte)0xCD, pitch * height).ToArray();
+
+        fixed (byte* pSrc = pixels)
+        fixed (byte* pDst = output)
         {
-            Assert.Equal(token, generation);
-            unsafe
+            var req = new M13Native.VnWebcamPlaneCopyRequest
             {
-                fixed (byte* dst = output)
+                Src = pSrc,
+                Desc = new M13Native.VnWebcamPlaneDesc
                 {
-                    int hr = D3DImageFramePresenter.vn_webcam_write_surface(((WinRT.IWinRTObject)frame).NativeObject.ThisPtr,
-                        (nint)dst, pitch, 8, 3);
-                    System.Runtime.InteropServices.Marshal.ThrowExceptionForHR(hr);
-                }
-            }
-            return true;
-        };
-        controller.ProcessFrame(bitmap, token);
-        for (int row = 0; row < 3; row++)
+                    Width = width,
+                    Height = height,
+                    StartIndex = 0,
+                    Stride = width,
+                    BufferCapacity = (uint)pixels.Length,
+                },
+                SrcCap = (uint)pixels.Length,
+                Format = M13Native.PixelFormatGray8,
+                AlphaMode = 2,
+                Dst = pDst,
+                DstPitch = pitch,
+                Reserved = 0,
+            };
+            Assert.Equal((int)NativeStatus.Ok, M13Native.ValidateAndCopyPlane(in req));
+        }
+
+        for (int row = 0; row < height; row++)
         {
-            for (int x = 0; x < 8; x++)
+            for (int x = 0; x < width; x++)
             {
-                byte value = pixels[row * 8 + x];
+                byte value = pixels[row * width + x];
                 Assert.Equal(new byte[] { value, value, value, 255 }, output.AsSpan(row * pitch + x * 4, 4).ToArray());
             }
-            Assert.All(output.Skip(row * pitch + 32).Take(8), x => Assert.Equal(0xcd, x));
+
+            Assert.All(output.Skip(row * pitch + 32).Take(8), b => Assert.Equal(0xCD, b));
         }
-        Assert.Empty(Get<byte[]>(controller, "_frameBuffer"));
-        Assert.Equal(0, Get<int>(controller, "_frameBufferInUse"));
     }
 
     [Fact]
-    public void ANewResolutionGrowsTheBufferAndSmallerFramesReuseIt()
+    public unsafe void ValidateAndCopyPlaneSupportsNegativeBottomUpStride()
     {
-        using var controller = new WebcamCaptureController();
-        int token = Activate(controller);
-        controller.FrameAvailable += (_, _, _, _) => controller.ReleaseFrameBuffer();
-        using var first = new SoftwareBitmap(BitmapPixelFormat.Bgra8, 8, 4, BitmapAlphaMode.Premultiplied);
-        controller.ProcessFrame(first, token);
-        byte[] initial = Get<byte[]>(controller, "_frameBuffer");
-        Set(controller, "_lastFrameTimestamp", 0L);
-        using var larger = new SoftwareBitmap(BitmapPixelFormat.Bgra8, 16, 16, BitmapAlphaMode.Premultiplied);
-        controller.ProcessFrame(larger, token);
-        byte[] grown = Get<byte[]>(controller, "_frameBuffer");
-        Assert.NotSame(initial, grown);
-        Assert.True(grown.Length >= 16 * 16 * 4);
-        Set(controller, "_lastFrameTimestamp", 0L);
-        controller.ProcessFrame(first, token);
-        Assert.Same(grown, Get<byte[]>(controller, "_frameBuffer"));
-    }
+        byte[] src = { 10, 20, 30, 40 };
+        byte[] dst = Enumerable.Repeat((byte)0xA5, 24).ToArray();
+        fixed (byte* pSrc = src)
+        fixed (byte* pDst = dst)
+        {
+            var req = new M13Native.VnWebcamPlaneCopyRequest
+            {
+                Src = pSrc,
+                Desc = new M13Native.VnWebcamPlaneDesc
+                {
+                    Width = 2,
+                    Height = 2,
+                    StartIndex = 2,
+                    Stride = -2,
+                    BufferCapacity = (uint)src.Length,
+                },
+                SrcCap = (uint)src.Length,
+                Format = M13Native.PixelFormatGray8,
+                AlphaMode = 2,
+                Dst = pDst,
+                DstPitch = 12,
+                Reserved = 0,
+            };
+            Assert.Equal((int)NativeStatus.Ok, M13Native.ValidateAndCopyPlane(in req));
+        }
 
-    [Fact]
-    public void MissingOrFailingSubscribersReleaseTheFrameLeaseAndExpiredTokensAreDiscarded()
-    {
-        using var controller = new WebcamCaptureController();
-        int token = Activate(controller);
-        using var frame = new SoftwareBitmap(BitmapPixelFormat.Bgra8, 8, 4, BitmapAlphaMode.Premultiplied);
-        controller.ProcessFrame(frame, token);
-        Assert.Equal(0, Get<int>(controller, "_frameBufferInUse"));
-        int calls = 0;
-        controller.FrameAvailable += (_, _, _, _) => { calls++; throw new InvalidOperationException("Fixture presentation failure"); };
-        Set(controller, "_lastFrameTimestamp", 0L);
-        Assert.Throws<InvalidOperationException>(() => controller.ProcessFrame(frame, token));
-        Assert.Equal(1, calls);
-        Assert.Equal(0, Get<int>(controller, "_frameBufferInUse"));
-        controller.NextFadeToken();
-        controller.ProcessFrame(frame, token);
-        Assert.Equal(1, calls);
+        Assert.Equal(new byte[] { 30, 30, 30, 255, 40, 40, 40, 255 }, dst.AsSpan(0, 8).ToArray());
+        Assert.All(dst.AsSpan(8, 4).ToArray(), b => Assert.Equal(0xA5, b));
+        Assert.Equal(new byte[] { 10, 10, 10, 255, 20, 20, 20, 255 }, dst.AsSpan(12, 8).ToArray());
     }
 
     [Theory]
-    [InlineData(BitmapPixelFormat.Nv12, 8, 4)]
-    [InlineData(BitmapPixelFormat.Nv12, 10, 6)]
-    [InlineData(BitmapPixelFormat.Yuy2, 8, 4)]
-    [InlineData(BitmapPixelFormat.Yuy2, 10, 6)]
-    [InlineData(BitmapPixelFormat.Gray8, 8, 4)]
-    [InlineData(BitmapPixelFormat.Bgra8, 8, 4)]
-    [InlineData(BitmapPixelFormat.Rgba8, 8, 4)]
-    public void ReusableConversionMatchesThePlatformAndLeavesBufferHeadroomUntouched(BitmapPixelFormat format, int width, int height)
+    [InlineData(BitmapPixelFormat.Nv12, 8, 4, M13Native.PixelFormatNv12)]
+    [InlineData(BitmapPixelFormat.Nv12, 10, 6, M13Native.PixelFormatNv12)]
+    [InlineData(BitmapPixelFormat.Yuy2, 8, 4, M13Native.PixelFormatYuy2)]
+    [InlineData(BitmapPixelFormat.Yuy2, 10, 6, M13Native.PixelFormatYuy2)]
+    [InlineData(BitmapPixelFormat.Gray8, 8, 4, M13Native.PixelFormatGray8)]
+    [InlineData(BitmapPixelFormat.Bgra8, 8, 4, M13Native.PixelFormatBgra8)]
+    [InlineData(BitmapPixelFormat.Rgba8, 8, 4, M13Native.PixelFormatRgba8)]
+    public unsafe void PlaneCopyMatchesPlatformConversionAndLeavesHeadroomUntouched(
+        BitmapPixelFormat format,
+        int width,
+        int height,
+        uint nativeFormat)
     {
         int size = width * height * 4;
         byte[] input = format switch
         {
-            BitmapPixelFormat.Nv12 => Enumerable.Range(0, width * height).Select(i => (byte)(16 + i * 7)).Concat(Enumerable.Range(0, width * height / 4).SelectMany(_ => new byte[] { 90, 240 })).ToArray(),
-            BitmapPixelFormat.Yuy2 => Enumerable.Range(0, width * height / 2).SelectMany(i => new byte[] { (byte)(16 + i * 14), 90, (byte)(23 + i * 14), 240 }).ToArray(),
+            BitmapPixelFormat.Nv12 => Enumerable.Range(0, width * height).Select(i => (byte)(16 + i * 7))
+                .Concat(Enumerable.Range(0, width * height / 4).SelectMany(_ => new byte[] { 90, 240 })).ToArray(),
+            BitmapPixelFormat.Yuy2 => Enumerable.Range(0, width * height / 2)
+                .SelectMany(i => new byte[] { (byte)(16 + i * 14), 90, (byte)(23 + i * 14), 240 }).ToArray(),
             BitmapPixelFormat.Gray8 => Enumerable.Range(0, width * height).Select(i => (byte)(i * 8)).ToArray(),
-            _ => Enumerable.Range(0, width * height).SelectMany(_ => new byte[] { 50, 100, 200, 128 }).ToArray()
+            _ => Enumerable.Range(0, width * height).SelectMany(_ => new byte[] { 50, 100, 200, 128 }).ToArray(),
         };
-        BitmapAlphaMode alpha = format is BitmapPixelFormat.Bgra8 or BitmapPixelFormat.Rgba8 ? BitmapAlphaMode.Straight : BitmapAlphaMode.Ignore;
+        BitmapAlphaMode alpha = format is BitmapPixelFormat.Bgra8 or BitmapPixelFormat.Rgba8
+            ? BitmapAlphaMode.Straight
+            : BitmapAlphaMode.Ignore;
         using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(input.AsBuffer(), format, width, height, alpha);
         using var converted = SoftwareBitmap.Convert(bitmap, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
         byte[] expected = new byte[size];
         converted.CopyToBuffer(expected.AsBuffer());
+
+        int srcStride = format switch
+        {
+            BitmapPixelFormat.Nv12 => width,
+            BitmapPixelFormat.Gray8 => width,
+            BitmapPixelFormat.Yuy2 => width * 2,
+            _ => width * 4,
+        };
         byte[] output = Enumerable.Repeat((byte)0xCD, size + 64).ToArray();
-        byte[] scratch = Array.Empty<byte>();
-        WebcamPixelConverter.CopyToBgra8(bitmap, output, size, ref scratch);
-        for (int i = 0; i < size; i++) Assert.InRange(Math.Abs(output[i] - expected[i]), 0, 2);
+        fixed (byte* pSrc = input)
+        fixed (byte* pDst = output)
+        {
+            var req = new M13Native.VnWebcamPlaneCopyRequest
+            {
+                Src = pSrc,
+                Desc = new M13Native.VnWebcamPlaneDesc
+                {
+                    Width = width,
+                    Height = height,
+                    StartIndex = 0,
+                    Stride = srcStride,
+                    BufferCapacity = (uint)input.Length,
+                },
+                SrcCap = (uint)input.Length,
+                Format = nativeFormat,
+                AlphaMode = (int)alpha,
+                Dst = pDst,
+                DstPitch = width * 4,
+                Reserved = 0,
+            };
+            Assert.Equal((int)NativeStatus.Ok, M13Native.ValidateAndCopyPlane(in req));
+        }
+
+        for (int i = 0; i < size; i++)
+        {
+            Assert.InRange(Math.Abs(output[i] - expected[i]), 0, 2);
+        }
+
         Assert.All(output.Skip(size), value => Assert.Equal(0xCD, value));
-        byte[] allocated = scratch;
-        WebcamPixelConverter.CopyToBgra8(bitmap, output, size, ref scratch);
-        Assert.Same(allocated, scratch);
-        int smallerWidth = Math.Max(2, (width / 2) & ~1);
-        int smallerHeight = Math.Max(2, (height / 2) & ~1);
-        using var smaller = new SoftwareBitmap(format, smallerWidth, smallerHeight, alpha);
-        WebcamPixelConverter.CopyToBgra8(smaller, output, smallerWidth * smallerHeight * 4, ref scratch);
-        Assert.Same(allocated, scratch);
     }
 
     [Fact]
-    public async Task RepeatedStopAndRestartCyclesKeepSingleTokenAndAwaitPendingTeardown()
+    public async Task RepeatedStopAndRestartCyclesKeepSingleGenerationAndCompleteCleanly()
     {
-        Assert.Null(typeof(WebcamCaptureController).GetField("_startToken", Private));
         using var controller = new WebcamCaptureController();
-        for (int cycle = 0; cycle < 3; cycle++)
+        Assert.False(controller.IsLifecycleActive);
+        int expectedGeneration = 0;
+
+        for (int cycle = 0; cycle < 4; cycle++)
         {
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            typeof(WebcamCaptureController).GetField("_teardownLock", BindingFlags.Static | BindingFlags.NonPublic)!
-                .GetValue(null);
-            typeof(WebcamCaptureController).GetField("_teardownTask", BindingFlags.Static | BindingFlags.NonPublic)!
-                .SetValue(null, tcs.Task);
+            int nextTok = controller.NextFadeToken();
+            Assert.Equal(++expectedGeneration, nextTok);
 
-            bool contextCheckedAfterTeardown = false;
-            Task<string?> startTask = controller.StartAsync(null, () =>
-            {
-                contextCheckedAfterTeardown = tcs.Task.IsCompleted;
-                return false;
-            });
-
-            tcs.SetResult();
-            Assert.Null(await startTask);
-            Assert.True(contextCheckedAfterTeardown);
+            string? startResult = await controller.StartAsync(null, () => false);
+            Assert.Null(startResult);
             Assert.False(controller.IsStarting);
 
             if (cycle % 2 == 0)
             {
-                Assert.True(controller.TryBeginGracefulStop(out int fadeToken, out var r, out var c));
-                await WebcamCaptureController.DisposeResourcesAsync(r, c);
-                controller.EndGracefulStop(fadeToken);
+                Assert.True(controller.TryBeginGracefulStop(out int stopToken));
+                Assert.Equal(++expectedGeneration, stopToken);
+                await controller.WaitGracefulStopAsync(stopToken);
             }
             else
             {
                 controller.DetachForSafeStop();
+                expectedGeneration++;
             }
+
             Assert.False(controller.IsStopping);
+            Assert.False(controller.IsActive);
+            Assert.Equal(expectedGeneration, controller.FadeToken);
         }
+
+        byte[] cpuBuf = Array.Empty<byte>();
+        Assert.False(controller.TryAcquireCpuFrame(ref cpuBuf, out var idleFrame));
+        Assert.Equal(M13Native.FrameKindNone, idleFrame.Kind);
     }
 
-    private static int Activate(WebcamCaptureController controller)
+    [Fact]
+    public void EnumerateColorDevicesReturnsValidList()
     {
-        int token = controller.NextFadeToken();
-        Set(controller, "_isActive", true);
-        return token;
+        var devices = M13Native.EnumerateColorDevices();
+        Assert.NotNull(devices);
+        foreach (var device in devices)
+        {
+            Assert.False(string.IsNullOrEmpty(device.Id));
+        }
     }
-    private static T Get<T>(WebcamCaptureController controller, string name) => (T)typeof(WebcamCaptureController).GetField(name, Private)!.GetValue(controller)!;
-    private static void Set(WebcamCaptureController controller, string name, object value) => typeof(WebcamCaptureController).GetField(name, Private)!.SetValue(controller, value);
 }

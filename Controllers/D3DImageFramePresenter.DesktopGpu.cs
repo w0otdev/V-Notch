@@ -143,18 +143,18 @@ internal sealed partial class D3DImageFramePresenter
                 return;
             }
 
-            CreateDesktopPresenterLocked();
+            CreatePresenterLocked();
         }
     }
 
-    private void CreateDesktopPresenterLocked()
+    private void CreatePresenterLocked()
     {
         var handle = GlassPresenterSafeHandle.Create(
             _hwnd,
             _surfaceWidth,
             _surfaceHeight,
             _ultimateGpuMode,
-            isWebcam: false,
+            isWebcam: _webcam,
             out nint surface9Ptr,
             out string adapterName);
         _presenterHandle = handle;
