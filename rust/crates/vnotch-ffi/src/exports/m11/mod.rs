@@ -1,24 +1,32 @@
 //! M11 C ABI 2.2 exports (`TranslationEngine`, `SelectionReader`) and frozen ABI 2.1 shims.
 
+mod currency_abi;
 mod engine_abi;
 #[cfg(feature = "legacy-shims")]
 mod legacy_shims;
 mod pods;
+mod policy_abi;
 mod selection_abi;
+mod text_abi;
 
+pub use currency_abi::*;
 pub use engine_abi::*;
 #[cfg(feature = "legacy-shims")]
 pub use legacy_shims::*;
 pub use pods::{
-    VnCustomModelImportRequest, VnSelectionReaderConfigPod, VnSelectionReplaceRequest,
-    VnTranslationSubmitResult,
+    VnCurrencyRateValidateReq, VnCustomModelImportRequest, VnHardwareRecommendReq,
+    VnIntegrityInspectOut, VnSelectedPriceParseOut, VnSelectionReaderConfigPod,
+    VnSelectionReplaceRequest, VnTranslationOptionsV2, VnTranslationSubmitResult,
+    VnTranslationUriCheckReq, VnUtf8PairReq, VnUtf8QuadReq,
 };
 #[cfg(feature = "legacy-shims")]
 pub use pods::{
     VnJsonBoundaryStateLegacy, VnShiftTapStateLegacy, VnSubTextSliceLegacy, VnTextFactSpanLegacy,
     VnTranslationOptionsLegacy, VnWeekdaySpanLegacy,
 };
+pub use policy_abi::*;
 pub use selection_abi::*;
+pub use text_abi::*;
 
 #[cfg(test)]
 mod tests {
@@ -471,5 +479,126 @@ mod tests {
             VN_TRANSLATION_RUNTIME
         );
         assert_eq!(lite, 0);
+    }
+
+    #[test]
+    fn miri_safe_abi_v2_currency_and_price_roundtrip() {
+        let mut sup = 0u8;
+        assert_eq!(
+            vn_currency_supported_v2(b"USD".as_ptr(), 3, &raw mut sup),
+            VN_OK
+        );
+        assert_eq!(sup, 1);
+        let (text, src, loc, ovr) = (b"$12.50", b"en", b"USD", b"");
+        let q = VnUtf8QuadReq {
+            s0_utf8: text.as_ptr(),
+            s1_utf8: src.as_ptr(),
+            s2_utf8: loc.as_ptr(),
+            s3_utf8: ovr.as_ptr(),
+            s0_len: 6,
+            s1_len: 2,
+            s2_len: 3,
+            s3_len: 0,
+        };
+        let mut parsed = VnSelectedPriceParseOut {
+            amount_utf8: VnOwnedBytes::empty(),
+            currency_utf8: VnOwnedBytes::empty(),
+            assumed_currency: 0,
+            ok: 0,
+            reserved: [0; 6],
+        };
+        assert_eq!(
+            vn_selected_price_try_parse_v2(&raw const q, &raw mut parsed),
+            VN_OK
+        );
+        assert_eq!(parsed.ok, 1);
+        assert_eq!(take_owned_str(&mut parsed.amount_utf8), "12.50");
+        assert_eq!(take_owned_str(&mut parsed.currency_utf8), "USD");
+    }
+
+    #[test]
+    fn miri_safe_abi_v2_policy_options_roundtrip() {
+        let opts = VnTranslationOptionsV2 {
+            cache_entries: 64,
+            ..Default::default()
+        };
+        let mut reuse = 0u8;
+        assert_eq!(
+            vn_transoptions_can_reuse_cached_v2(&raw const opts, &raw const opts, &raw mut reuse),
+            VN_OK
+        );
+        assert_eq!(reuse, 1);
+
+        let (src, dst) = (b"Pay $5 today", b"Tra $5 hom nay");
+        let pair = VnUtf8PairReq {
+            first_utf8: src.as_ptr(),
+            second_utf8: dst.as_ptr(),
+            first_len: 12,
+            second_len: 14,
+        };
+        let mut inspect = VnIntegrityInspectOut::default();
+        assert_eq!(
+            vn_translation_integrity_inspect_v2(&raw const pair, &raw mut inspect),
+            VN_OK
+        );
+        assert_eq!(
+            (inspect.literals_preserved, inspect.protected_preserved),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn miri_safe_abi_v2_glossary_find_roundtrip() {
+        let (g_text, g_src) = ("yêu xa".as_bytes(), b"auto");
+        let g_pair = VnUtf8PairReq {
+            first_utf8: g_text.as_ptr(),
+            second_utf8: g_src.as_ptr(),
+            first_len: u32_len(g_text.len()),
+            second_len: 4,
+        };
+        let (mut found, mut json) = (0u8, VnOwnedBytes::empty());
+        assert_eq!(
+            vn_translation_glossary_find_v2(&raw const g_pair, &raw mut found, &raw mut json),
+            VN_OK
+        );
+        assert_eq!(found, 1);
+        assert!(take_owned_str(&mut json).contains("meaning"));
+    }
+
+    #[cfg_attr(miri, ignore = "Creates worker threads unsupported under Miri")]
+    #[test]
+    fn engine_cache_lookup_and_ensure_vulkan_abi_roundtrip() {
+        let mut eng = 0i64;
+        assert_eq!(
+            vn_translation_engine_create(0, null(), 0, &raw mut eng),
+            VN_OK
+        );
+        let req = br#"{"text":"Hello $5","sourceLang":"en","targetLang":"vi"}"#;
+        let mut cached = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_translation_cache_lookup(eng, req.as_ptr(), u32_len(req.len()), &raw mut cached),
+            VN_OK
+        );
+        assert!(cached.ptr.is_null() && cached.len == 0);
+        if let Some(actor) = TRANSLATION_ENGINES.acquire(eng) {
+            actor.insert_cache_for_test(
+                &TranslateRequestDto {
+                    text: "Hello $5".to_owned(),
+                    source_lang: "en".to_owned(),
+                    target_lang: "vi".to_owned(),
+                    model_id: None,
+                    source_hint: None,
+                    bypass_cache: false,
+                },
+                "Xin chao $5",
+            );
+        }
+        assert_eq!(
+            vn_translation_cache_lookup(eng, req.as_ptr(), u32_len(req.len()), &raw mut cached),
+            VN_OK
+        );
+        let hit = take_owned_str(&mut cached);
+        assert!(hit.contains(r#""fromCache":true"#) && hit.contains(r#""literalsPreserved":true"#));
+        assert_eq!(vn_translation_engine_destroy(eng), VN_OK);
     }
 }

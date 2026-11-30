@@ -11,13 +11,13 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use serde::{Deserialize, Serialize};
 use vnotch_core::translation::{
     BUILTIN_GGUF_CATALOG, CacheEligibilityInput, CacheInsertValue, ContextShape, PromptBuildParams,
-    PromptKind, TranslationCacheKey, TranslationLruCache, TranslationOptions,
-    build_meaning_instruction, build_specialist_prompt, build_summary_input_json,
+    PromptKind, TranslationCacheKey, TranslationLruCache, TranslationOptions, VULKAN_ASSETS,
+    VULKAN_NUPKG_URL, build_meaning_instruction, build_specialist_prompt, build_summary_input_json,
     build_summary_instruction, clean_text, describe_weekdays, detect_language, english_name,
     english_statement_subject, escape_json_html, format_translation_preview, glossary_hint,
     inspect_integrity, prepare_input, preserves_statement_and_subject, preserves_weekdays,
     protect_literals, protect_weekdays, requires_new_context, should_cache_result,
-    summarize_with_loops,
+    source_structured_signature, summarize_with_loops, verify_structured_translation,
 };
 use vnotch_core::{TranslationError, VnCoreError};
 
@@ -28,7 +28,8 @@ use crate::ml::ct2_lite::LiteSession;
 use crate::ml::llama_qwen::{LlamaGenerateReq, LlamaGrammarKind, LlamaLoadConfig, LlamaSession};
 use crate::sys::m11::runtime_dl::{
     BuiltinModelDownloadReq, CustomModelProfile, PriceConvertInput, build_m11_http_client,
-    convert_selected_price_with_backoff, download_builtin_model_with_progress, import_custom_gguf,
+    convert_selected_price_with_backoff, download_and_extract_runtime_async,
+    download_builtin_model_with_progress, import_custom_gguf,
 };
 
 const EVENT_QUEUE_CAP: usize = 256;
@@ -296,6 +297,10 @@ enum IoCommand {
         model_id: String,
         cancel: Arc<AtomicBool>,
     },
+    EnsureVulkanRuntime {
+        job_id: u64,
+        cancel: Arc<AtomicBool>,
+    },
     Shutdown,
 }
 
@@ -401,6 +406,7 @@ impl EngineShared {
 struct CachedOut<'a> {
     translated_text: &'a str,
     from_cache: bool,
+    literals_preserved: bool,
 }
 
 type MlWorkers = (Sender<MlCommand>, Sender<IoCommand>);
@@ -591,6 +597,20 @@ impl TranslationEngine {
         Ok(job_id)
     }
 
+    /// Synchronously inspects the LRU cache without starting workers or loading weights.
+    ///
+    /// # Errors
+    /// Returns `InvalidArg` on invalid request JSON or empty/too-long input.
+    pub fn cache_lookup(&self, req_json: &str) -> Result<Option<String>, VnCoreError> {
+        let req: TranslateRequestDto = serde_json::from_str(req_json)
+            .map_err(|_| VnCoreError::InvalidArg("invalid translate JSON"))?;
+        let prepared = prepare_input(&req.text).map_err(VnCoreError::Translation)?;
+        if req.bypass_cache {
+            return Ok(None);
+        }
+        Ok(self.try_cache_lookup(&req, &prepared))
+    }
+
     /// Evaluates LRU cache synchronously and queues background inference on cache miss.
     ///
     /// # Errors
@@ -678,6 +698,16 @@ impl TranslationEngine {
                 cancel,
             },
         )?;
+        Ok(job_id)
+    }
+
+    /// Enqueues async verification/download of the pinned Vulkan runtime (`vn_translation_ensure_vulkan_runtime_v2`).
+    ///
+    /// # Errors
+    /// Returns `LimitExceeded` or `Failure` if the IO worker queue is full or stopped.
+    pub fn ensure_vulkan_runtime(&self) -> Result<u64, VnCoreError> {
+        let (job_id, cancel) = self.alloc_job();
+        self.enqueue_io(job_id, IoCommand::EnsureVulkanRuntime { job_id, cancel })?;
         Ok(job_id)
     }
 
@@ -821,9 +851,12 @@ impl TranslationEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = cache.get(&key, now_utc_ticks())?;
+        let literals_preserved =
+            inspect_integrity(prepared, &entry.translated_text).literals_preserved;
         serde_json::to_string(&CachedOut {
             translated_text: &entry.translated_text,
             from_cache: true,
+            literals_preserved,
         })
         .ok()
     }
@@ -1256,6 +1289,9 @@ fn postprocess_model_output(
             "translation.literalsChanged".to_owned(),
         )));
     }
+    if let Some(sig) = source_structured_signature(prepared) {
+        verify_structured_translation(&sig, &cleaned).map_err(VnCoreError::Translation)?;
+    }
     let weekdays_preserved = preserves_weekdays(prepared, &call.hint_source, &cleaned, target_lang);
     Ok((cleaned, inspection.literals_preserved, weekdays_preserved))
 }
@@ -1264,6 +1300,7 @@ struct TranslateSuccess {
     text: String,
     literals_preserved: bool,
     weekdays_preserved: bool,
+    used_cpu_fallback: bool,
 }
 
 const PREVIEW_THROTTLE: Duration = Duration::from_millis(50);
@@ -1352,6 +1389,7 @@ impl MlWorkerState {
             text,
             literals_preserved,
             weekdays_preserved,
+            used_cpu_fallback: false,
         })
     }
 
@@ -1394,16 +1432,25 @@ impl MlWorkerState {
         args: &TranslateExecArgs<'_>,
     ) -> Result<TranslateSuccess, VnCoreError> {
         let _ = self.ensure_llama(cfg, model_id, args.cancel)?;
+        let load_fallback = self
+            .llama
+            .as_ref()
+            .is_some_and(|l| l.requested_gpu_layers > 0 && l.effective_gpu_layers == 0);
         let prompt_kind = BUILTIN_GGUF_CATALOG
             .iter()
             .find(|p| p.id == model_id)
             .map_or(PromptKind::General, |p| p.prompt_kind);
         match self.run_llama_attempt(cfg, prompt_kind, args) {
-            Ok(res) => Ok(res),
+            Ok(mut res) => {
+                res.used_cpu_fallback = load_fallback;
+                Ok(res)
+            }
             Err(err) if self.should_fallback_to_cpu(&err, args.cancel) => {
                 self.reload_llama_cpu(cfg, model_id, args.cancel)?;
                 args.shared.publish_preview(args.job_id, String::new());
-                self.run_llama_attempt(cfg, prompt_kind, args)
+                let mut res = self.run_llama_attempt(cfg, prompt_kind, args)?;
+                res.used_cpu_fallback = true;
+                Ok(res)
             }
             Err(err) => Err(err),
         }
@@ -1519,26 +1566,39 @@ impl MlWorkerState {
             .unwrap_or(&cfg.model_id)
             .to_owned();
         if model_id == "ct2-lite" {
-            let text = self.ensure_lite(&cfg, &model_id)?.translate(
-                args.prepared,
-                &args.req.target_lang,
-                args.cancel,
-            )?;
-            let inspection = inspect_integrity(args.prepared, &text);
-            let hint = args
-                .req
-                .source_hint
-                .as_deref()
-                .unwrap_or(&args.req.source_lang);
-            let weekdays_preserved =
-                preserves_weekdays(args.prepared, hint, &text, &args.req.target_lang);
-            return Ok(TranslateSuccess {
-                text,
-                literals_preserved: inspection.literals_preserved,
-                weekdays_preserved,
-            });
+            return self.execute_ct2_lite(&cfg, &model_id, args);
         }
         self.execute_llama_with_recovery(&cfg, &model_id, args)
+    }
+
+    fn execute_ct2_lite(
+        &mut self,
+        cfg: &SharedRuntimeConfig,
+        model_id: &str,
+        args: &TranslateExecArgs<'_>,
+    ) -> Result<TranslateSuccess, VnCoreError> {
+        let text = self.ensure_lite(cfg, model_id)?.translate(
+            args.prepared,
+            &args.req.target_lang,
+            args.cancel,
+        )?;
+        let inspection = inspect_integrity(args.prepared, &text);
+        if let Some(sig) = source_structured_signature(args.prepared) {
+            verify_structured_translation(&sig, &text).map_err(VnCoreError::Translation)?;
+        }
+        let hint = args
+            .req
+            .source_hint
+            .as_deref()
+            .unwrap_or(&args.req.source_lang);
+        let weekdays_preserved =
+            preserves_weekdays(args.prepared, hint, &text, &args.req.target_lang);
+        Ok(TranslateSuccess {
+            text,
+            literals_preserved: inspection.literals_preserved,
+            weekdays_preserved,
+            used_cpu_fallback: false,
+        })
     }
 
     fn should_release_idle(&self, idle_minutes: i32, now: Instant) -> bool {
@@ -1720,8 +1780,14 @@ fn handle_ml_translate(state: &mut MlWorkerState, args: &TranslateExecArgs<'_>) 
             cache_completed_translation(args, &res);
             args.shared.publish(TranslationEvent::Completed {
                 job_id: args.job_id,
-                output_json: serde_json::json!({ "translatedText": res.text, "fromCache": false })
-                    .to_string(),
+                output_json: serde_json::json!({
+                    "translatedText": res.text,
+                    "fromCache": false,
+                    "literalsPreserved": res.literals_preserved,
+                    "weekdaysPreserved": res.weekdays_preserved,
+                    "usedCpuFallback": res.used_cpu_fallback,
+                })
+                .to_string(),
             });
         }
         Err(err) => args.shared.fail_job(args.job_id, &err),
@@ -1752,6 +1818,9 @@ fn dispatch_io_cmd(io_rt: &mut IoRuntime<'_>, cmd: IoCommand) -> bool {
             cancel,
         } => {
             handle_download_cmd(io_rt, job_id, &model_id, &cancel);
+        }
+        IoCommand::EnsureVulkanRuntime { job_id, cancel } => {
+            handle_ensure_vulkan_cmd(io_rt, job_id, &cancel);
         }
     }
     true
@@ -1856,6 +1925,62 @@ fn handle_download_cmd(io_rt: &IoRuntime<'_>, job_id: u64, model_id: &str, cance
         Err(err) => io_rt.shared.fail_job(job_id, &err),
     }
     io_rt.shared.finish_job(job_id);
+}
+
+fn handle_ensure_vulkan_cmd(io_rt: &IoRuntime<'_>, job_id: u64, cancel: &AtomicBool) {
+    io_rt.shared.publish(TranslationEvent::Started { job_id });
+    if cancel.load(Ordering::Acquire) {
+        io_rt.shared.publish(TranslationEvent::Cancelled { job_id });
+        io_rt.shared.finish_job(job_id);
+        return;
+    }
+    let cfg = io_rt
+        .shared
+        .config
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let runtime_dir = cfg.runtime_dir.unwrap_or_else(|| {
+        cfg.models_root
+            .parent()
+            .unwrap_or(&cfg.models_root)
+            .join("runtime")
+    });
+    match run_ensure_vulkan_io(io_rt, &runtime_dir, cancel) {
+        Ok(payload) => io_rt.shared.publish(TranslationEvent::Completed {
+            job_id,
+            output_json: payload.to_string(),
+        }),
+        Err(err) => io_rt.shared.fail_job(job_id, &err),
+    }
+    io_rt.shared.finish_job(job_id);
+}
+
+fn run_ensure_vulkan_io(
+    io_rt: &IoRuntime<'_>,
+    runtime_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<serde_json::Value, VnCoreError> {
+    if VULKAN_ASSETS
+        .iter()
+        .all(|a| runtime_dir.join(a.name).is_file())
+    {
+        return Ok(serde_json::json!({
+            "runtimeDir": runtime_dir.to_string_lossy(),
+            "alreadyPresent": true,
+        }));
+    }
+    let files = io_rt.rt.block_on(download_and_extract_runtime_async(
+        io_rt.client,
+        VULKAN_NUPKG_URL,
+        runtime_dir,
+        cancel,
+    ))?;
+    Ok(serde_json::json!({
+        "runtimeDir": runtime_dir.to_string_lossy(),
+        "alreadyPresent": false,
+        "files": files,
+    }))
 }
 
 #[cfg(test)]
@@ -2019,5 +2144,49 @@ mod tests {
             }
             drop(engine);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn cache_lookup_is_non_loading_and_reports_literals_preserved() {
+        let engine = TranslationEngine::create(r#"{"modelId":"translategemma-4b"}"#).unwrap();
+        let miss = engine
+            .cache_lookup(r#"{"text":"Pay $42 today","sourceLang":"en","targetLang":"vi"}"#)
+            .unwrap();
+        assert!(miss.is_none());
+        let req = TranslateRequestDto {
+            text: "Pay $42 today".to_owned(),
+            source_lang: "en".to_owned(),
+            target_lang: "vi".to_owned(),
+            model_id: None,
+            source_hint: None,
+            bypass_cache: false,
+        };
+        engine.insert_cache_for_test(&req, "Tra $42 hom nay");
+        let hit = engine
+            .cache_lookup(r#"{"text":"Pay $42 today","sourceLang":"en","targetLang":"vi"}"#)
+            .unwrap()
+            .unwrap();
+        assert!(hit.contains(r#""fromCache":true"#));
+        assert!(hit.contains(r#""literalsPreserved":true"#));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn ensure_vulkan_runtime_completes_when_assets_already_exist() {
+        let dir = std::env::temp_dir().join("vnotch-m11-vulkan-present");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for asset in VULKAN_ASSETS {
+            std::fs::write(dir.join(asset.name), b"stub").unwrap();
+        }
+        let cfg = serde_json::json!({ "runtimeDir": dir.to_string_lossy() }).to_string();
+        let engine = TranslationEngine::create(&cfg).unwrap();
+        assert!(engine.ensure_vulkan_runtime().is_ok());
+        assert!(wait_for_event_substring(
+            &engine,
+            r#"alreadyPresent\":true"#
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

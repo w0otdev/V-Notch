@@ -956,3 +956,190 @@ fn poll_events_until(session: i64, needle: &str) -> String {
     }
     events
 }
+
+#[test]
+fn miri_safe_m09_abi_v2_pods_layout_check() {
+    assert_eq!(std::mem::size_of::<VnSpotlightEntranceSizeReq>(), 56);
+    assert_eq!(std::mem::align_of::<VnSpotlightEntranceSizeReq>(), 8);
+    assert_eq!(std::mem::size_of::<VnSpotlightEntranceSizeOut>(), 16);
+    assert_eq!(std::mem::align_of::<VnSpotlightEntranceSizeOut>(), 8);
+    assert_eq!(std::mem::size_of::<VnSpotlightFallbackReq>(), 32);
+    assert_eq!(std::mem::align_of::<VnSpotlightFallbackReq>(), 8);
+}
+
+#[test]
+fn miri_safe_m09_abi_v2_layout_helpers_roundtrip() {
+    let inv = VnStatus::InvalidArg as i32;
+    assert_eq!(
+        vn_spotlight_layout_resolve_measure_width_v2(600.0, 0.0, null_mut()),
+        inv
+    );
+    let mut width = 0.0f64;
+    assert_eq!(
+        vn_spotlight_layout_resolve_measure_width_v2(600.0, 720.0, &raw mut width),
+        0
+    );
+    assert!((width - 600.0).abs() < 1e-9);
+    assert_eq!(
+        vn_spotlight_layout_resolve_measure_width_v2(0.0, 720.0, &raw mut width),
+        0
+    );
+    assert!((width - 720.0).abs() < 1e-9);
+    let size_req = VnSpotlightEntranceSizeReq {
+        measure_width: 600.0,
+        desired_height: 100.0,
+        actual_height: 80.0,
+        margin_left: 4.0,
+        margin_top: 0.0,
+        margin_right: 4.0,
+        margin_bottom: 0.0,
+    };
+    let mut size_out = VnSpotlightEntranceSizeOut::default();
+    assert_eq!(
+        vn_spotlight_layout_calculate_entrance_size_v2(null(), &raw mut size_out),
+        inv
+    );
+    assert_eq!(
+        vn_spotlight_layout_calculate_entrance_size_v2(&raw const size_req, &raw mut size_out),
+        0
+    );
+    assert!((size_out.width - 592.0).abs() < 1e-9 && (size_out.height - 100.0).abs() < 1e-9);
+}
+
+#[test]
+fn miri_safe_m09_abi_v2_catalog_and_launcher_helpers() {
+    let mut fb_len = 0u32;
+    assert_eq!(
+        vn_spotlight_system_catalog_extract_fallback_len_v2(null(), 2, &raw mut fb_len),
+        VnStatus::InvalidArg as i32
+    );
+    let kw = "Settings;fallback";
+    assert_eq!(
+        vn_spotlight_system_catalog_extract_fallback_len_v2(
+            kw.as_ptr(),
+            u32_len(kw.len()),
+            &raw mut fb_len
+        ),
+        0
+    );
+    assert_eq!(fb_len, 8);
+
+    let (text, key) = ("spotlight.sys.lock", "spotlight.sys.lock");
+    let fb_req = VnSpotlightFallbackReq {
+        text_utf8: text.as_ptr(),
+        text_len: u32_len(text.len()),
+        _pad0: 0,
+        key_utf8: key.as_ptr(),
+        key_len: u32_len(key.len()),
+        _pad1: 0,
+    };
+    let mut use_fb = 0u8;
+    assert_eq!(
+        vn_spotlight_system_catalog_should_use_fallback_v2(&raw const fb_req, &raw mut use_fb),
+        0
+    );
+    assert_eq!(use_fb, 1);
+}
+
+#[test]
+fn miri_safe_m09_abi_v2_launcher_safety_roundtrip() {
+    let (safe_t, apps_t) = ("C:\\Windows\\notepad.exe", "shell:AppsFolder\\App!Id");
+    let (mut is_safe, mut is_apps) = (0u8, 0u8);
+    assert_eq!(
+        vn_spotlight_launcher_is_target_string_safe_v2(
+            safe_t.as_ptr(),
+            u32_len(safe_t.len()),
+            &raw mut is_safe
+        ),
+        0
+    );
+    assert_eq!(is_safe, 1);
+    assert_eq!(
+        vn_spotlight_launcher_is_apps_folder_target_v2(
+            apps_t.as_ptr(),
+            u32_len(apps_t.len()),
+            &raw mut is_apps
+        ),
+        0
+    );
+    assert_eq!(is_apps, 1);
+}
+
+#[cfg(feature = "legacy-shims")]
+#[test]
+fn miri_safe_m09_abi_v2_width_matches_legacy_shims() {
+    let (mut leg_w, mut v2_w) = (0.0f64, 0.0f64);
+    assert_eq!(
+        vn_spotlight_layout_resolve_measure_width(500.0, 0.0, &raw mut leg_w),
+        0
+    );
+    assert_eq!(
+        vn_spotlight_layout_resolve_measure_width_v2(500.0, 0.0, &raw mut v2_w),
+        0
+    );
+    assert_eq!(v2_w.to_bits(), leg_w.to_bits());
+}
+
+#[cfg(feature = "legacy-shims")]
+#[test]
+fn miri_safe_m09_abi_v2_entrance_matches_legacy_shims() {
+    let (mut lw, mut lh) = (0.0f64, 0.0f64);
+    assert_eq!(
+        vn_spotlight_layout_calculate_entrance_size(
+            640.0,
+            120.0,
+            100.0,
+            8.0,
+            4.0,
+            8.0,
+            4.0,
+            &raw mut lw,
+            &raw mut lh
+        ),
+        0
+    );
+    let sreq = VnSpotlightEntranceSizeReq {
+        measure_width: 640.0,
+        desired_height: 120.0,
+        actual_height: 100.0,
+        margin_left: 8.0,
+        margin_top: 4.0,
+        margin_right: 8.0,
+        margin_bottom: 4.0,
+    };
+    let mut sout = VnSpotlightEntranceSizeOut::default();
+    assert_eq!(
+        vn_spotlight_layout_calculate_entrance_size_v2(&raw const sreq, &raw mut sout),
+        0
+    );
+    assert_eq!(
+        (sout.width.to_bits(), sout.height.to_bits()),
+        (lw.to_bits(), lh.to_bits())
+    );
+}
+
+#[cfg(feature = "legacy-shims")]
+#[test]
+fn miri_safe_m09_abi_v2_catalog_matches_legacy_shims() {
+    let kw = "Alpha|Beta";
+    let kw16 = to_u16(kw);
+    let mut leg_len = 0i32;
+    let mut v2_len = 0u32;
+    assert_eq!(
+        vn_spotlight_system_catalog_extract_fallback_len(
+            kw16.as_ptr(),
+            i32_len(kw16.len()),
+            &raw mut leg_len
+        ),
+        0
+    );
+    assert_eq!(
+        vn_spotlight_system_catalog_extract_fallback_len_v2(
+            kw.as_ptr(),
+            u32_len(kw.len()),
+            &raw mut v2_len
+        ),
+        0
+    );
+    assert_eq!(v2_len, u32_len(usize::try_from(leg_len).unwrap()));
+}

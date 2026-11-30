@@ -544,7 +544,9 @@ fn flush_decoded_events(
                 let _ = queue.push(SpotlightEvent::AiStreamDelta { request_id, delta });
             }
             SseDecodedEvent::Usage(u) => state.latest_usage = u,
-            SseDecodedEvent::GeminiParts(_) => {}
+            SseDecodedEvent::GeminiParts(parts) => {
+                let _ = queue.push(SpotlightEvent::AiStreamGeminiParts { request_id, parts });
+            }
             SseDecodedEvent::Completed => {
                 state.completed_emitted = true;
                 let _ = queue.push(SpotlightEvent::AiStreamCompleted {
@@ -671,5 +673,32 @@ mod tests {
             parse_http_date_unix_secs("Wed, 31 Dec 1969 23:59:59 GMT"),
             None
         );
+    }
+
+    #[test]
+    fn flush_decoded_events_emits_gemini_parts_event() {
+        let queue = EventQueue::new(16, 0, 0);
+        let mut decoder = SseStreamDecoder::new(AiProvider::Gemini, AiUsageSnapshot::default());
+        let chunk = br#"data: {"candidates":[{"content":{"parts":[{"text":"hi","thoughtSignature":"sig-1"}]}}]}
+
+"#;
+        let mut events = Vec::new();
+        decoder.feed_bytes(chunk, &mut events).unwrap();
+        let mut state = StreamDecodeState {
+            decoder,
+            events,
+            latest_usage: AiUsageSnapshot::default(),
+            completed_emitted: false,
+        };
+        flush_decoded_events(&queue, 42, &mut state);
+        let mut drained = Vec::new();
+        let _ = queue.drain_into(&mut drained, 8);
+        assert!(drained.iter().any(|e| matches!(
+            e,
+            SpotlightEvent::AiStreamGeminiParts { request_id: 42, parts } if !parts.is_empty()
+        )));
+        let json = serde_json::to_string(&drained).unwrap();
+        assert!(json.contains("\"kind\":\"aiStreamGeminiParts\""));
+        assert!(json.contains("\"parts\":["));
     }
 }

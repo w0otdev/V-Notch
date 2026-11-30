@@ -14,6 +14,8 @@ use crate::error::VnCoreError;
 const FILTERED_FOOTPRINT: i32 = -1;
 const GATHER_PAR_THRESHOLD_PIXELS: usize = 40_000;
 const GATHER_PAR_CHUNK_PIXELS: usize = 4_096;
+const MAP_PAR_THRESHOLD_ROWS: i32 = 64;
+const MAP_PAR_STRIPE_ROWS: usize = 16;
 
 /// Signed distance and inward unit normal from a rounded rectangle boundary.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -646,6 +648,45 @@ pub fn build_refraction_rows(
         }
     }
     Ok(())
+}
+
+/// Computes all refraction map rows (`0..params.out_h`), parallelized across `rayon` stripes.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on invalid dimensions, non-finite floats, or short slices.
+pub fn build_refraction_rows_parallel(
+    params: &GlassMapParams,
+    lut: &[f64],
+    out_map: &mut [i32],
+) -> Result<(), VnCoreError> {
+    validate_map_params(params, lut.len(), out_map.len())?;
+    #[cfg(not(miri))]
+    if params.out_h >= MAP_PAR_THRESHOLD_ROWS {
+        let ctx = RowBuildCtx::from_params(params, lut.len());
+        let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
+        let total_ints = usize::try_from(params.out_h).unwrap_or(0) * row_ints;
+        out_map[..total_ints]
+            .par_chunks_mut(MAP_PAR_STRIPE_ROWS * row_ints)
+            .enumerate()
+            .for_each(|(stripe_idx, stripe)| {
+                let y_base = stripe_idx * MAP_PAR_STRIPE_ROWS;
+                for (dy, dst_row) in stripe.chunks_exact_mut(row_ints).enumerate() {
+                    let y = i32::try_from(y_base + dy).unwrap_or(0);
+                    let ly = f64::from(y) - ctx.cy;
+                    let row_base_y = f64::from(y) + ctx.margin - ctx.shift_y;
+                    for (x_u, cell) in dst_row.as_chunks_mut::<6>().0.iter_mut().enumerate() {
+                        ctx.build_cell(
+                            lut,
+                            (i32::try_from(x_u).unwrap_or(0), ly, row_base_y),
+                            cell,
+                        );
+                    }
+                }
+            });
+        return Ok(());
+    }
+    let _ = (MAP_PAR_THRESHOLD_ROWS, MAP_PAR_STRIPE_ROWS);
+    build_refraction_rows(params, lut, (0, params.out_h), out_map)
 }
 
 #[inline]

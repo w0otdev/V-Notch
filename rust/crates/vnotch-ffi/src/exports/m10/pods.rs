@@ -5,7 +5,7 @@
     reason = "Pointer validation helpers enforce non-null, alignment, and length invariants before raw deref"
 )]
 
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::slice;
 
 use serde::{Deserialize, Serialize};
@@ -247,7 +247,7 @@ pub fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
     core::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
 }
 
-/// Converts a `Vec<u8>` into [`VnOwnedBytes`] and writes it to `out_ptr`.
+/// Converts an owned `Vec<u8>` into [`VnOwnedBytes`] and writes it to `out_ptr`.
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] on bad output pointer or [`VnStatus::LimitExceeded`] if `> u32::MAX`.
@@ -260,3 +260,65 @@ pub fn write_owned_bytes(out_ptr: *mut VnOwnedBytes, bytes: Vec<u8>) -> Result<(
     }
     Ok(())
 }
+
+/// Naturally aligned volume session scoring input POD (`16` bytes, `align = 4`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnVolumeSessionScoreReq {
+    /// Candidate audio session PID.
+    pub pid: u32,
+    /// Previously matched audio session PID.
+    pub last_pid: u32,
+    /// WASAPI `AudioSessionState` (`1` = Active, `2` = Expired).
+    pub state: i32,
+    /// Non-zero when executable name matches the active media source.
+    pub process_match: u8,
+    /// Non-zero when session display metadata matches the active media source.
+    pub metadata_match: u8,
+    /// Non-zero when source app matches previous cycle.
+    pub same_source: u8,
+    /// Non-zero when WASAPI session ID matches previous session.
+    pub same_session: u8,
+}
+const _: () = assert!(size_of::<VnVolumeSessionScoreReq>() == 16);
+const _: () = assert!(align_of::<VnVolumeSessionScoreReq>() == 4);
+
+/// Naturally aligned volume session source match request POD (`48` bytes, `align = 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnVolumeSessionMatchReq {
+    /// Session display name UTF-8 pointer.
+    pub display_name_utf8: *const u8,
+    /// WASAPI session identifier UTF-8 pointer.
+    pub session_id_utf8: *const u8,
+    /// WASAPI session instance identifier UTF-8 pointer.
+    pub instance_id_utf8: *const u8,
+    /// SMTC `source_app_id` UTF-8 pointer.
+    pub source_app_id_utf8: *const u8,
+    /// Byte length of `display_name_utf8`.
+    pub display_len: u32,
+    /// Byte length of `session_id_utf8`.
+    pub session_len: u32,
+    /// Byte length of `instance_id_utf8`.
+    pub instance_len: u32,
+    /// Byte length of `source_app_id_utf8`.
+    pub source_len: u32,
+}
+const _: () = assert!(size_of::<VnVolumeSessionMatchReq>() == 48);
+const _: () = assert!(align_of::<VnVolumeSessionMatchReq>() == 8);
+
+/// Naturally aligned two-string UTF-8 request POD for M10 helpers (`24` bytes, `align = 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnVolumeUtf8PairReq {
+    /// First UTF-8 string pointer.
+    pub first_utf8: *const u8,
+    /// Second UTF-8 string pointer.
+    pub second_utf8: *const u8,
+    /// Byte length of `first_utf8`.
+    pub first_len: u32,
+    /// Byte length of `second_utf8`.
+    pub second_len: u32,
+}
+const _: () = assert!(size_of::<VnVolumeUtf8PairReq>() == 24);
+const _: () = assert!(align_of::<VnVolumeUtf8PairReq>() == 8);

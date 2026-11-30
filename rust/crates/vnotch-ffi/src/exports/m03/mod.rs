@@ -1480,4 +1480,33 @@ mod tests {
         assert_eq!(vn_settings_store_destroy(store), VN_OK);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn liquid_glass_config_equals_v2_validates_and_compares() {
+        let mut a = VnLiquidGlassScalarsV2::default();
+        let mut b = VnLiquidGlassScalarsV2::default();
+        let mut eq = 0u8;
+        assert_eq!(
+            vn_liquid_glass_config_equals_v2(null(), &raw const b, &raw mut eq),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_liquid_glass_config_equals_v2(&raw const a, &raw const b, &raw mut eq),
+            VN_OK
+        );
+        assert_eq!(eq, 1);
+        a.blur_amount = 0.5;
+        b.blur_amount = 0.50005;
+        assert_eq!(
+            vn_liquid_glass_config_equals_v2(&raw const a, &raw const b, &raw mut eq),
+            VN_OK
+        );
+        assert_eq!(eq, 1);
+        b.blur_amount = 0.6;
+        assert_eq!(
+            vn_liquid_glass_config_equals_v2(&raw const a, &raw const b, &raw mut eq),
+            VN_OK
+        );
+        assert_eq!(eq, 0);
+    }
 }

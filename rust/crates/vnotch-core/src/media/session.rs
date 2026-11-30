@@ -334,6 +334,12 @@ const PROCESS_ALIASES: [(&str, &str); 20] = [
     ("apple music", "AppleMusic"),
 ];
 
+/// Returns static `(token, process_name)` alias pairs used for WASAPI volume session matching.
+#[must_use]
+pub const fn process_aliases() -> &'static [(&'static str, &'static str)] {
+    &PROCESS_ALIASES
+}
+
 /// Extracts semicolon-separated executable name candidates from an SMTC `source_app_id`.
 #[must_use]
 pub fn extract_process_name_candidates(source_app_id: &str) -> String {
@@ -400,7 +406,9 @@ fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
-fn contains_source_token(left: &str, right: &str) -> bool {
+/// Checks token-boundary case-insensitive substring containment (`ContainsSourceToken`).
+#[must_use]
+pub fn contains_source_token(left: &str, right: &str) -> bool {
     let l = left.trim();
     let r = right.trim();
     if l.is_empty() || r.is_empty() {

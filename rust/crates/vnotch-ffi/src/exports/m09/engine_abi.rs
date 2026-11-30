@@ -8,6 +8,10 @@
 use std::sync::Arc;
 
 use vnotch_core::VnCoreError;
+use vnotch_core::spotlight::{
+    LayoutMargins, calculate_entrance_size, extract_fallback_len, is_apps_folder_target,
+    is_target_string_safe, resolve_measure_width, should_use_fallback,
+};
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::ImmortalRegistry;
@@ -18,7 +22,8 @@ use crate::sys::m09::events::{
 };
 
 use super::pods::{
-    VnSpotlightExecuteReq, VnSpotlightPrefsCmdReq, VnSpotlightQueryReq, VnSpotlightUsageCmdReq,
+    VnSpotlightEntranceSizeOut, VnSpotlightEntranceSizeReq, VnSpotlightExecuteReq,
+    VnSpotlightFallbackReq, VnSpotlightPrefsCmdReq, VnSpotlightQueryReq, VnSpotlightUsageCmdReq,
     ensure_out_ptr, read_req, read_utf8_slice, to_status, write_out, write_out_bool,
 };
 
@@ -266,5 +271,105 @@ pub extern "system" fn vn_spotlight_engine_status(
         let (ws, ev) = engine.availability_status();
         write_out_bool(out_wsearch_available, ws)?;
         write_out_bool(out_everything_available, ev)
+    })
+}
+
+/// Resolves Spotlight panel measure width (`vn_spotlight_layout_resolve_measure_width_v2`).
+#[cfg(feature = "ffi-exports")]
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_spotlight_layout_resolve_measure_width_v2(
+    actual_width: f64,
+    configured_width: f64,
+    out_width: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        write_out(
+            out_width,
+            resolve_measure_width(actual_width, configured_width),
+        )
+    })
+}
+
+/// Calculates Spotlight entrance size (`vn_spotlight_layout_calculate_entrance_size_v2`).
+#[cfg(feature = "ffi-exports")]
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_spotlight_layout_calculate_entrance_size_v2(
+    req: *const VnSpotlightEntranceSizeReq,
+    out_size: *mut VnSpotlightEntranceSizeOut,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_size)?;
+        let r = read_req(req)?;
+        let margins = LayoutMargins {
+            left: r.margin_left,
+            top: r.margin_top,
+            right: r.margin_right,
+            bottom: r.margin_bottom,
+        };
+        let (width, height) =
+            calculate_entrance_size(r.measure_width, r.desired_height, r.actual_height, margins);
+        write_out(out_size, VnSpotlightEntranceSizeOut { width, height })
+    })
+}
+
+/// Extracts fallback label UTF-8 byte prefix length (`vn_spotlight_system_catalog_extract_fallback_len_v2`).
+#[cfg(feature = "ffi-exports")]
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_spotlight_system_catalog_extract_fallback_len_v2(
+    keywords_utf8: *const u8,
+    keywords_len: u32,
+    out_len: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_len)?;
+        let kw = read_utf8_slice(keywords_utf8, keywords_len, true)?;
+        let len = u32::try_from(extract_fallback_len(kw)).map_err(|_| VnStatus::LimitExceeded)?;
+        write_out(out_len, len)
+    })
+}
+
+/// Determines whether localized string matches its fallback key (`vn_spotlight_system_catalog_should_use_fallback_v2`).
+#[cfg(feature = "ffi-exports")]
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_spotlight_system_catalog_should_use_fallback_v2(
+    req: *const VnSpotlightFallbackReq,
+    out_use_fallback: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_use_fallback)?;
+        let r = read_req(req)?;
+        let text = read_utf8_slice(r.text_utf8, r.text_len, true)?;
+        let key = read_utf8_slice(r.key_utf8, r.key_len, true)?;
+        write_out_bool(out_use_fallback, should_use_fallback(text, key))
+    })
+}
+
+/// Validates Spotlight target string safety (`vn_spotlight_launcher_is_target_string_safe_v2`).
+#[cfg(feature = "ffi-exports")]
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_spotlight_launcher_is_target_string_safe_v2(
+    target_utf8: *const u8,
+    target_len: u32,
+    out_safe: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_safe)?;
+        let target = read_utf8_slice(target_utf8, target_len, true)?;
+        write_out_bool(out_safe, is_target_string_safe(target))
+    })
+}
+
+/// Checks for `shell:AppsFolder\` prefix (`vn_spotlight_launcher_is_apps_folder_target_v2`).
+#[cfg(feature = "ffi-exports")]
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_spotlight_launcher_is_apps_folder_target_v2(
+    target_utf8: *const u8,
+    target_len: u32,
+    out_is_apps_folder: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_is_apps_folder)?;
+        let target = read_utf8_slice(target_utf8, target_len, true)?;
+        write_out_bool(out_is_apps_folder, is_apps_folder_target(target))
     })
 }

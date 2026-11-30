@@ -787,3 +787,80 @@ pub const fn to_core_deterministic_sample(
     };
     (input, to_core_deterministic_snap_base(p), ts)
 }
+
+/// Naturally aligned ABI 2.2 Liquid Glass scalar config (`sizeof == 224`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnLiquidGlassScalarsV2 {
+    /// Blur amount `[0.0, 1.0]`.
+    pub blur_amount: f64,
+    /// Refraction index `[0.0, 1.5]`.
+    pub refraction: f64,
+    /// Edge bend `[0.0, 10.0]`.
+    pub edge_bend: f64,
+    /// Chromatic aberration `[0.0, 1.0]`.
+    pub chromatic_aberration: f64,
+    /// Edge highlight `[0.0, 1.0]`.
+    pub edge_highlight: f64,
+    /// Touch light intensity `[0.0, 3.0]`.
+    pub touch_light: f64,
+    /// Specular intensity `[0.0, 1.0]`.
+    pub specular: f64,
+    /// Fresnel intensity `[0.0, 1.0]`.
+    pub fresnel: f64,
+    /// Distortion amount `[0.0, 1.0]`.
+    pub distortion: f64,
+    /// Virtual Z radius `[0.05, 0.60]`.
+    pub z_radius: f64,
+    /// Glass opacity `[0.0, 1.0]`.
+    pub opacity: f64,
+    /// Saturation `[-1.0, 1.0]`.
+    pub saturation: f64,
+    /// Brightness `[-0.5, 0.5]`.
+    pub brightness: f64,
+    /// Shadow opacity `[0.0, 1.0]`.
+    pub shadow_opacity: f64,
+    /// Squircle power factor `[0.5, 10.0]`.
+    pub power_factor: f64,
+    /// Refraction zone A `[0.0, 20.0]`.
+    pub refraction_a: f64,
+    /// Refraction zone B `[0.0, 20.0]`.
+    pub refraction_b: f64,
+    /// Refraction zone C `[0.0, 20.0]`.
+    pub refraction_c: f64,
+    /// Refraction zone D `[0.0, 20.0]`.
+    pub refraction_d: f64,
+    /// Falloff power `[0.1, 10.0]`.
+    pub f_power: f64,
+    /// Grain noise `[0.0, 1.0]`.
+    pub noise: f64,
+    /// Edge glow weight `[-2.0, 2.0]`.
+    pub glow_weight: f64,
+    /// Edge glow bias `[-2.0, 2.0]`.
+    pub glow_bias: f64,
+    /// Edge glow inner threshold `[-2.0, 2.0]`.
+    pub glow_edge0: f64,
+    /// Edge glow outer threshold `[-2.0, 2.0]`.
+    pub glow_edge1: f64,
+    /// Corner radius `[0, 50]`.
+    pub corner_radius: i32,
+    /// Shadow spread `[0, 40]`.
+    pub shadow_spread: i32,
+    /// Bevel mode (`0..=1`).
+    pub bevel_mode: i32,
+    /// Target FPS `[0, 240]`.
+    pub target_fps: i32,
+    /// Variant selector (`0..=1`).
+    pub variant: i32,
+    /// Hide notch from screen capture (`0`/`1`).
+    pub hide_from_screen_capture: u8,
+    /// Enable GPU refraction (`0`/`1`).
+    pub use_gpu_refraction: u8,
+    /// Enable ultimate GPU pacing (`0`/`1`).
+    pub use_ultimate_gpu: u8,
+    /// Explicit trailing padding (`0`).
+    pub reserved: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<VnLiquidGlassScalarsV2>() == 224);
+const _: () = assert!(std::mem::align_of::<VnLiquidGlassScalarsV2>() == 8);

@@ -9,7 +9,8 @@ pub use legacy_shims::*;
 pub use pods::{
     VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLyricLinePod, VnLyricWordPod,
     VnLyricsParseRequest, VnParsedLyricsWire, VnProgressTickPod, VnSubtitleFetchRequest,
-    VnTogglePinRequest, VnTotpRequest,
+    VnTogglePinRequest, VnTotpRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq,
+    VnVolumeUtf8PairReq,
 };
 
 #[cfg(test)]
@@ -460,5 +461,151 @@ mod tests {
             ("ja".into(), "a.ja".into(), String::new(), 1)
         );
         assert_eq!(vn_youtube_parsed_close(h), VnStatus::Ok as i32);
+    }
+
+    #[test]
+    fn miri_safe_m10_abi_v2_wake_and_browser_inspection() {
+        let mut sess = 0i64;
+        assert_eq!(vn_media_events_create(0, &raw mut sess), 0);
+        assert_eq!(vn_media_events_set_wake_hwnd(sess, 0x1234), 0);
+        assert_eq!(
+            vn_media_events_set_wake_hwnd(999_999, 0x1234),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(vn_media_events_destroy(sess), 0);
+
+        let (mut eng, cfg) = (0i64, br#"{"enableBrowserUrlInspection":true}"#);
+        assert_eq!(
+            vn_media_engine_create(
+                0,
+                cfg.as_ptr(),
+                u32::try_from(cfg.len()).unwrap_or(0),
+                &raw mut eng
+            ),
+            0
+        );
+        assert_eq!(vn_media_engine_set_browser_url_inspection(eng, 0), 0);
+        let mut snap = VnOwnedBytes::empty();
+        assert_eq!(vn_media_engine_snapshot(eng, &raw mut snap), 0);
+        // SAFETY: valid owned bytes from FFI export.
+        let s = String::from_utf8_lossy(unsafe {
+            std::slice::from_raw_parts(snap.ptr, snap.len as usize)
+        })
+        .into_owned();
+        assert_eq!(vn_free_bytes(snap.ptr, snap.len), 0);
+        assert!(
+            s.contains("youtubeVideoId")
+                && s.contains("playbackRate")
+                && s.contains("isPictureInPicture")
+        );
+        assert!(s.contains("isIndeterminate") && s.contains("isMetadataPending"));
+        assert_eq!(vn_media_engine_destroy(eng), 0);
+    }
+
+    #[test]
+    fn miri_safe_m10_abi_v2_youtube_id_and_aliases() {
+        let url = b"https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let mut vid = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_media_try_get_youtube_video_id_v2(
+                url.as_ptr(),
+                u32::try_from(url.len()).unwrap_or(0),
+                2,
+                &raw mut vid
+            ),
+            0
+        );
+        // SAFETY: valid owned bytes from FFI export.
+        let id = String::from_utf8_lossy(unsafe {
+            std::slice::from_raw_parts(vid.ptr, vid.len as usize)
+        })
+        .into_owned();
+        assert_eq!(id, "dQw4w9WgXcQ");
+        assert_eq!(vn_free_bytes(vid.ptr, vid.len), 0);
+
+        let mut aliases = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_media_session_volume_process_aliases_v2(&raw mut aliases),
+            0
+        );
+        assert!(aliases.len > 10 && vn_free_bytes(aliases.ptr, aliases.len) == 0);
+    }
+
+    #[test]
+    fn miri_safe_m10_abi_v2_volume_score_and_candidates() {
+        let req = VnVolumeSessionScoreReq {
+            pid: 42,
+            last_pid: 42,
+            state: 1,
+            process_match: 1,
+            metadata_match: 1,
+            same_source: 1,
+            same_session: 1,
+        };
+        let mut score = 0.0f64;
+        assert_eq!(
+            vn_media_session_volume_compute_score_v2(&raw const req, &raw mut score),
+            0
+        );
+        assert!((score - 11_900.0).abs() < 1e-6);
+
+        let src = b"Spotify.exe";
+        let mut cands = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_media_session_volume_get_process_name_candidates_v2(
+                src.as_ptr(),
+                11,
+                &raw mut cands
+            ),
+            0
+        );
+        assert!(cands.len > 0 && vn_free_bytes(cands.ptr, cands.len) == 0);
+    }
+
+    #[test]
+    fn miri_safe_m10_abi_v2_volume_matching_helpers() {
+        let m_req = VnVolumeSessionMatchReq {
+            display_name_utf8: b"Spotify".as_ptr(),
+            session_id_utf8: b"Spotify.exe|1".as_ptr(),
+            instance_id_utf8: b"inst".as_ptr(),
+            source_app_id_utf8: b"Spotify.exe".as_ptr(),
+            display_len: 7,
+            session_len: 13,
+            instance_len: 4,
+            source_len: 11,
+        };
+        let mut matched = 0u8;
+        assert_eq!(
+            vn_media_session_volume_matches_source_v2(&raw const m_req, &raw mut matched),
+            0
+        );
+        assert_eq!(matched, 1);
+    }
+
+    #[test]
+    fn miri_safe_m10_abi_v2_volume_exe_and_token_helpers() {
+        let mut matched = 0u8;
+        let pair = VnVolumeUtf8PairReq {
+            first_utf8: b"path\\Spotify.exe|0".as_ptr(),
+            second_utf8: b"Spotify".as_ptr(),
+            first_len: 18,
+            second_len: 7,
+        };
+        assert_eq!(
+            vn_media_session_volume_matches_executable_v2(&raw const pair, &raw mut matched),
+            0
+        );
+        assert_eq!(matched, 1);
+        let tok_pair = VnVolumeUtf8PairReq {
+            first_utf8: b"Spotify Music".as_ptr(),
+            second_utf8: b"Spotify".as_ptr(),
+            first_len: 13,
+            second_len: 7,
+        };
+        assert_eq!(
+            vn_media_session_volume_contains_source_token_v2(&raw const tok_pair, &raw mut matched),
+            0
+        );
+        assert_eq!(matched, 1);
     }
 }

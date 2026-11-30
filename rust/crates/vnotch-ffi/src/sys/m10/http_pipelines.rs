@@ -18,7 +18,7 @@ use vnotch_core::media::heuristics::is_track_compatible_with_window_title;
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::platform::{
     MediaPlatform, WindowTitleDetectInput, classify_app_id, detect_from_window_title,
-    detect_platform_from_metadata, is_browser_app, is_junk_title,
+    detect_platform_from_metadata, is_browser_app, is_junk_title, is_pip_title,
 };
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::policy::{
@@ -26,13 +26,17 @@ use vnotch_core::media::policy::{
     eval_transient_session_gap, evaluate_should_publish,
 };
 #[cfg(all(windows, not(miri)))]
-use vnotch_core::media::progress::{MediaTimelineClassifier, ProgressSnapshot, TICKS_PER_SECOND};
+use vnotch_core::media::progress::{
+    MediaTimelineClassifier, ProgressSnapshot, TICKS_PER_SECOND, normalize_playback_rate,
+};
 use vnotch_core::media::progress::{ProgressEngine, UiProgressFrame};
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::session::{
     MediaSessionStateStore, SessionScoreInputs, SessionSwitchInputs, TimelineAdvanceResult,
     score_session, should_hold_current_session,
 };
+#[cfg(all(windows, not(miri)))]
+use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
 
 pub use super::http_shared::{
     MediaEvent, acquire_media_event_session, create_media_event_session,
@@ -56,9 +60,15 @@ use crate::events::EventQueue;
 pub struct MediaEngineConfig {
     /// Target HWND for Win32 wakeups when creating an inline queue.
     pub target_hwnd: isize,
+    /// Enables UIA browser address bar / tab URL inspection (`enableBrowserUrlInspection`).
+    pub enable_browser_url_inspection: bool,
 }
 
 /// Current media snapshot serialized by `vn_media_engine_snapshot`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Snapshot mirrors independent playback, seek, pin, PiP, indeterminate, and pending flags"
+)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaSnapshot {
@@ -74,6 +84,10 @@ pub struct MediaSnapshot {
     pub artist: String,
     /// Album title.
     pub album: String,
+    /// Extracted `YouTube` video ID when available.
+    pub youtube_video_id: String,
+    /// Normalized playback speed multiplier (`1.0` default).
+    pub playback_rate: f64,
     /// Whether media is currently playing.
     pub is_playing: bool,
     /// Whether seek control is supported.
@@ -84,6 +98,12 @@ pub struct MediaSnapshot {
     pub position_ticks: i64,
     /// Whether active session is pinned.
     pub is_pinned: bool,
+    /// Whether active media is displayed in a Picture-in-Picture window.
+    pub is_picture_in_picture: bool,
+    /// Whether track duration is live/indeterminate.
+    pub is_indeterminate: bool,
+    /// Whether track metadata is still settling/pending.
+    pub is_metadata_pending: bool,
 }
 
 #[derive(Debug, Default)]
@@ -125,6 +145,9 @@ struct ReconcileState {
     last_stable_source: String,
     last_stable_session_key: String,
     startup_sync_until_utc: i64,
+    last_url_key: String,
+    last_url_title: String,
+    last_youtube_id: String,
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -153,6 +176,7 @@ pub struct MediaEngineHost {
     uia: Arc<StaUiaWorker>,
     #[cfg(all(windows, not(miri)))]
     queue: Arc<EventQueue<MediaEvent>>,
+    enable_browser_url_inspection: AtomicBool,
     running: AtomicBool,
     shutdown: Mutex<Option<watch::Sender<bool>>>,
     smtc_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -186,6 +210,7 @@ impl MediaEngineHost {
             uia: Arc::new(StaUiaWorker::new()),
             #[cfg(all(windows, not(miri)))]
             queue,
+            enable_browser_url_inspection: AtomicBool::new(config.enable_browser_url_inspection),
             running: AtomicBool::new(false),
             shutdown: Mutex::new(None),
             smtc_thread: Mutex::new(None),
@@ -244,6 +269,18 @@ impl MediaEngineHost {
             let _ = jh.join();
         }
         self.uia.stop();
+    }
+
+    /// Enables or disables UIA browser URL inspection at runtime (`vn_media_engine_set_browser_url_inspection`).
+    pub fn set_browser_url_inspection(&self, enabled: bool) {
+        self.enable_browser_url_inspection
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether UIA browser URL inspection is currently enabled.
+    #[must_use]
+    pub fn browser_url_inspection_enabled(&self) -> bool {
+        self.enable_browser_url_inspection.load(Ordering::Acquire)
     }
 
     /// Serializes the latest published [`MediaSnapshot`] into JSON bytes.
@@ -481,8 +518,43 @@ impl MediaEngineHost {
             .lock()
             .on_media_snapshot(build_progress_snapshot(winner, plat, is_live), now_ticks);
         let is_pinned = self.update_pin_on_winner(winner, &clean_title);
-        let snap = build_winner_snapshot(winner, plat, (clean_title, clean_artist), is_pinned);
+        let yt_id = self.resolve_youtube_video_id(winner, (plat, &clean_title), windows);
+        let is_pip = windows.iter().any(|w| is_pip_title(&w.title));
+        let snap = build_winner_snapshot(
+            winner,
+            plat,
+            (clean_title, clean_artist, yt_id),
+            (is_pinned, is_pip, winner.duration_ticks <= 0 || is_live),
+        );
         self.publish_snapshot_if_changed(snap, now_ticks);
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    fn resolve_youtube_video_id(
+        &self,
+        winner: &SmtcRawSession,
+        (plat, clean_title): (MediaPlatform, &str),
+        windows: &[VisibleWindowInfo],
+    ) -> String {
+        if let Some(id) = extract_youtube_video_id_with_mode(&winner.album, 2)
+            .or_else(|| extract_youtube_video_id_with_mode(&winner.title, 2))
+        {
+            return id;
+        }
+        if !matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser)
+            || !self.browser_url_inspection_enabled()
+        {
+            return String::new();
+        }
+        let mut rec = self.reconcile.lock();
+        if rec.last_url_key == winner.session_key && rec.last_url_title == clean_title {
+            return rec.last_youtube_id.clone();
+        }
+        let found = inspect_browser_youtube_id(windows);
+        rec.last_url_key.clone_from(&winner.session_key);
+        clean_title.clone_into(&mut rec.last_url_title);
+        rec.last_youtube_id.clone_from(&found);
+        found
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -508,13 +580,17 @@ impl MediaEngineHost {
             metadata_changed: prev.track != snap.track
                 || prev.artist != snap.artist
                 || prev.album != snap.album
-                || prev.session_key != snap.session_key,
+                || prev.session_key != snap.session_key
+                || prev.youtube_video_id != snap.youtube_video_id
+                || prev.is_indeterminate != snap.is_indeterminate
+                || prev.is_metadata_pending != snap.is_metadata_pending
+                || (prev.playback_rate - snap.playback_rate).abs() > 1e-6,
             thumbnail_changed: false,
             playback_changed: prev.is_playing != snap.is_playing,
             timeline_changed: prev.duration_ticks != snap.duration_ticks,
             source_changed: prev.media_source != snap.media_source,
             seek_capability_changed: prev.is_seek_enabled != snap.is_seek_enabled,
-            pip_changed: false,
+            pip_changed: prev.is_picture_in_picture != snap.is_picture_in_picture,
             throttle_changed: false,
             is_throttled: false,
             is_playing: snap.is_playing,
@@ -875,24 +951,52 @@ fn build_progress_snapshot(
 }
 
 #[cfg(all(windows, not(miri)))]
+fn inspect_browser_youtube_id(windows: &[VisibleWindowInfo]) -> String {
+    for w in windows {
+        let firefox = w.process_name.eq_ignore_ascii_case("firefox");
+        if let Some(res) = super::window_scan::scan_browser_chrome(w.hwnd, firefox) {
+            if let Some(id) = extract_youtube_video_id_with_mode(&res.url, 2)
+                .or_else(|| extract_youtube_video_id_with_mode(&res.address, 2))
+            {
+                return id;
+            }
+            for tab in &res.tabs {
+                if let Some(id) = extract_youtube_video_id_with_mode(&tab.url, 2) {
+                    return id;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(all(windows, not(miri)))]
 fn build_winner_snapshot(
     winner: &SmtcRawSession,
     plat: MediaPlatform,
-    clean_meta: (String, String),
-    is_pinned: bool,
+    (track, artist, youtube_video_id): (String, String, String),
+    (is_pinned, is_picture_in_picture, is_indeterminate): (bool, bool, bool),
 ) -> MediaSnapshot {
+    let is_yt_or_browser = matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser);
+    let playback_rate = normalize_playback_rate(winner.playback_rate, is_yt_or_browser);
+    let is_metadata_pending = track.trim().is_empty() && artist.trim().is_empty();
     MediaSnapshot {
         session_key: winner.session_key.clone(),
         source_app_id: winner.source_app_id.clone(),
         media_source: plat.to_display_string().to_owned(),
-        track: clean_meta.0,
-        artist: clean_meta.1,
+        track,
+        artist,
         album: winner.album.clone(),
+        youtube_video_id,
+        playback_rate,
         is_playing: winner.is_playing,
         is_seek_enabled: winner.is_seek_enabled,
         duration_ticks: winner.duration_ticks,
         position_ticks: winner.position_ticks,
         is_pinned,
+        is_picture_in_picture,
+        is_indeterminate,
+        is_metadata_pending,
     }
 }
 

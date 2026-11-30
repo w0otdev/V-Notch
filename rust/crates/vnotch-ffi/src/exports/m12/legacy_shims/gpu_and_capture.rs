@@ -9,7 +9,7 @@ use core::ffi::c_void;
 use core::mem::{ManuallyDrop, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use vnotch_core::glass::{CaptureRect, ReceivedFrameMetrics, is_complete_frame};
+use vnotch_core::glass::CaptureRect;
 use windows::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, E_FAIL, E_HANDLE, E_INVALIDARG, E_POINTER,
     HANDLE, HWND, LUID, WAIT_FAILED,
@@ -18,21 +18,22 @@ use windows::Win32::Graphics::Direct3D9::{IDirect3D9Ex, IDirect3DDevice9Ex, IDir
 use windows::Win32::System::Threading::{GetCurrentProcess, WaitForMultipleObjects};
 use windows::core::Interface;
 
-use super::super::pods::VnGpuFrame;
+use super::super::magcap_abi::{
+    backdrop_composite_frame_inner, magcap_capture_into_inner, magcap_has_usable_frame_inner,
+    magcap_test_install_frame_inner, valid_mut_ptr, vn_magcap_add_exclude_v2, vn_magcap_create_v2,
+    vn_magcap_destroy_v2, vn_magcap_get_state_v2, vn_magcap_initialize_v2,
+    vn_magcap_is_complete_frame_v2, vn_magcap_remove_exclude_v2, vn_magcap_set_capture_enabled_v2,
+    vn_magcap_stop_v2,
+};
+use super::super::pods::{VnGpuFrame, VnMagcapCompleteFrameReq};
 use crate::abi::{VnStatus, ffi_guard};
 use crate::sys::m12::backdrop_composite;
 use crate::sys::m12::gpu_glass::{
     GpuFrame, GpuGlass, PIPELINES, find_d3d9_adapter, find_preferred_d3d9_adapter,
 };
-use crate::sys::m12::magcap::{MagnifierSource, SOURCES};
-
-const MAX_DIM: i32 = 16_384;
+use crate::sys::m12::magcap::SOURCES;
 
 fn valid_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && ptr.is_aligned()
-}
-
-fn valid_mut_ptr<T>(ptr: *mut T) -> bool {
     !ptr.is_null() && ptr.is_aligned()
 }
 
@@ -77,79 +78,10 @@ fn dup_wait_handle(raw_wake: isize) -> Option<OwnedWaitHandle> {
     ok.is_ok().then_some(OwnedWaitHandle(dup))
 }
 
-fn rect_from_xywh(x: i32, y: i32, w: i32, h: i32) -> Option<CaptureRect> {
-    if w <= 0 || h <= 0 || w > MAX_DIM || h > MAX_DIM {
-        return None;
-    }
-    Some(CaptureRect {
-        left: x,
-        top: y,
-        right: x.checked_add(w)?,
-        bottom: y.checked_add(h)?,
-    })
-}
-
-fn gpu_frame_from_pod(pod: &VnGpuFrame) -> GpuFrame {
-    GpuFrame {
-        x: pod.x,
-        y: pod.y,
-        width: pod.width,
-        height: pod.height,
-        blur: pod.blur,
-        refract: pod.refract,
-        lens: pod.lens,
-    }
-}
-
-fn borrow_com<I: Interface>(raw: isize) -> Option<ManuallyDrop<I>> {
-    if raw == 0 {
-        return None;
-    }
-    // SAFETY: caller owns an active COM reference for the synchronous FFI call;
-    // wrapping `I::from_raw` in `ManuallyDrop` borrows without altering refcount.
-    Some(ManuallyDrop::new(unsafe {
-        I::from_raw(raw as *mut c_void)
-    }))
-}
-
-fn write_utf16_z(text: &str, buf: *mut u16, cap: usize) -> usize {
-    if buf.is_null() || cap == 0 {
-        return 0;
-    }
-    let mut written = 0usize;
-    for unit in text.encode_utf16() {
-        if written + 1 >= cap {
-            break;
-        }
-        // SAFETY: `buf` has room for `cap` `u16` elements validated by callers.
-        unsafe {
-            *buf.add(written) = unit;
-        }
-        written += 1;
-    }
-    // SAFETY: `written < cap`, so writing trailing null terminator stays in bounds.
-    unsafe {
-        *buf.add(written) = 0;
-    }
-    written
-}
-
 /// Creates an opaque `MagnifierSource` handle (`vn_magcap_create`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_magcap_create(out_handle: *mut i64) -> i32 {
-    ffi_guard(|| {
-        if !valid_mut_ptr(out_handle) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let Ok(handle) = SOURCES.insert(MagnifierSource::new()) else {
-            return Err(VnStatus::Fail);
-        };
-        // SAFETY: `out_handle` is non-null, aligned, and writable.
-        unsafe {
-            *out_handle = handle;
-        }
-        Ok(())
-    })
+    vn_magcap_create_v2(out_handle)
 }
 
 /// Starts the magnifier capture STA pump thread (`vn_magcap_initialize`).
@@ -160,78 +92,25 @@ pub extern "system" fn vn_magcap_initialize(
     out_ready: *mut u8,
     out_stage: *mut i32,
 ) -> i32 {
-    ffi_guard(|| {
-        if out_ready.is_null() || !valid_mut_ptr(out_stage) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let Some(src) = SOURCES.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        let Ok(hwnd) = isize::try_from(exclude_hwnd) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        let (ready, stage) = src.start(hwnd);
-        // SAFETY: both output pointers are non-null and writable.
-        unsafe {
-            *out_ready = u8::from(ready);
-            *out_stage = stage;
-        }
-        Ok(())
-    })
+    vn_magcap_initialize_v2(handle, exclude_hwnd, out_ready, out_stage)
 }
 
 /// Stops the magnifier STA pump thread (`vn_magcap_stop`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_magcap_stop(handle: i64, out_exited: *mut u8) -> i32 {
-    ffi_guard(|| {
-        if out_exited.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let Some(src) = SOURCES.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        let exited = src.stop();
-        // SAFETY: `out_exited` is non-null and writable.
-        unsafe {
-            *out_exited = u8::from(exited);
-        }
-        Ok(())
-    })
+    vn_magcap_stop_v2(handle, out_exited)
 }
 
 /// Destroys a magnifier capture source handle (`vn_magcap_destroy`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_magcap_destroy(handle: i64, out_released: *mut u8) -> i32 {
-    ffi_guard(|| {
-        if out_released.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let Some(src) = SOURCES.acquire(handle) else {
-            // SAFETY: unknown/already-freed handles report released = 1 per ABI 2.1 contract.
-            unsafe {
-                *out_released = 1;
-            }
-            return Ok(());
-        };
-        let released = src.retire_or_stop(handle);
-        // SAFETY: `out_released` is non-null and writable.
-        unsafe {
-            *out_released = u8::from(released);
-        }
-        Ok(())
-    })
+    vn_magcap_destroy_v2(handle, out_released)
 }
 
 /// Enables or pauses magnifier frame delivery (`vn_magcap_set_capture_enabled`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_magcap_set_capture_enabled(handle: i64, enabled: u8) -> i32 {
-    ffi_guard(|| {
-        let Some(src) = SOURCES.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        src.set_capture_enabled(enabled != 0);
-        Ok(())
-    })
+    vn_magcap_set_capture_enabled_v2(handle, enabled)
 }
 
 /// Reads `(ready, running)` state flags (`vn_magcap_get_state`).
@@ -241,51 +120,19 @@ pub extern "system" fn vn_magcap_get_state(
     out_ready: *mut u8,
     out_running: *mut u8,
 ) -> i32 {
-    ffi_guard(|| {
-        if out_ready.is_null() || out_running.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let Some(src) = SOURCES.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        let (ready, running) = src.state();
-        // SAFETY: both output pointers are non-null and writable.
-        unsafe {
-            *out_ready = u8::from(ready);
-            *out_running = u8::from(running);
-        }
-        Ok(())
-    })
+    vn_magcap_get_state_v2(handle, out_ready, out_running)
 }
 
 /// Adds a window handle to the magnifier exclusion list (`vn_magcap_add_exclude`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_magcap_add_exclude(handle: i64, hwnd: i64) -> i32 {
-    ffi_guard(|| {
-        let Some(src) = SOURCES.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        let Ok(hwnd_isize) = isize::try_from(hwnd) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        src.add_exclude(hwnd_isize);
-        Ok(())
-    })
+    vn_magcap_add_exclude_v2(handle, hwnd)
 }
 
 /// Removes a window handle from the magnifier exclusion list (`vn_magcap_remove_exclude`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_magcap_remove_exclude(handle: i64, hwnd: i64) -> i32 {
-    ffi_guard(|| {
-        let Some(src) = SOURCES.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        let Ok(hwnd_isize) = isize::try_from(hwnd) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        src.remove_exclude(hwnd_isize);
-        Ok(())
-    })
+    vn_magcap_remove_exclude_v2(handle, hwnd)
 }
 
 /// Copies a captured BGRA region from magnifier into caller memory (`vn_magcap_capture_into`).
@@ -304,37 +151,7 @@ pub extern "system" fn vn_magcap_capture_into(
     out_ok: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if out_ok.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `out_ok` is non-null and writable; zero upfront for parity with C++.
-        unsafe {
-            *out_ok = 0;
-        }
-        let Some(src) = SOURCES.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        if destination.is_null() {
-            return Ok(());
-        }
-        let Some(req) = rect_from_xywh(x, y, width, height) else {
-            return Ok(());
-        };
-        let Some(byte_len) = usize::try_from(width)
-            .ok()
-            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-            .and_then(|px| px.checked_mul(4))
-        else {
-            return Ok(());
-        };
-        // SAFETY: `destination` points to caller-allocated `width * height * 4` writable BGRA bytes.
-        let dst_slice = unsafe { core::slice::from_raw_parts_mut(destination, byte_len) };
-        let ok = src.capture_into(req, dst_slice);
-        // SAFETY: `out_ok` is non-null and writable.
-        unsafe {
-            *out_ok = u8::from(ok);
-        }
-        Ok(())
+        magcap_capture_into_inner(handle, (x, y, width, height), (destination, None), out_ok)
     })
 }
 
@@ -352,27 +169,7 @@ pub extern "system" fn vn_magcap_has_usable_frame(
     height: i32,
     out_usable: *mut u8,
 ) -> i32 {
-    ffi_guard(|| {
-        if out_usable.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `out_usable` is non-null and writable; zero upfront for parity with C++.
-        unsafe {
-            *out_usable = 0;
-        }
-        let Some(src) = SOURCES.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        let Some(req) = rect_from_xywh(x, y, width, height) else {
-            return Ok(());
-        };
-        let usable = src.has_usable_frame_for(req);
-        // SAFETY: `out_usable` is non-null and writable.
-        unsafe {
-            *out_usable = u8::from(usable);
-        }
-        Ok(())
-    })
+    ffi_guard(|| magcap_has_usable_frame_inner(handle, (x, y, width, height), out_usable))
 }
 
 /// Writes UTF-16 diagnostic status string for `MagnifierSource` (`vn_magcap_debug_status`).
@@ -409,9 +206,7 @@ pub extern "system" fn vn_magcap_debug_status(
         };
         let written = write_utf16_z(&src.format_debug_status(req), buffer, cap_u);
         // SAFETY: `out_length` is non-null and writable.
-        unsafe {
-            *out_length = i32::try_from(written).unwrap_or(i32::MAX);
-        }
+        unsafe { *out_length = i32::try_from(written).unwrap_or(i32::MAX) };
         Ok(())
     })
 }
@@ -431,24 +226,15 @@ pub extern "system" fn vn_magcap_is_complete_frame(
     buffer_length: i32,
     out_complete: *mut u8,
 ) -> i32 {
-    ffi_guard(|| {
-        if out_complete.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let ok = is_complete_frame(ReceivedFrameMetrics {
-            requested_width,
-            requested_height,
-            received_width,
-            received_height,
-            received_stride,
-            buffer_length,
-        });
-        // SAFETY: `out_complete` is non-null and writable.
-        unsafe {
-            *out_complete = u8::from(ok);
-        }
-        Ok(())
-    })
+    let req = VnMagcapCompleteFrameReq {
+        requested_width,
+        requested_height,
+        received_width,
+        received_height,
+        received_stride,
+        buffer_length,
+    };
+    vn_magcap_is_complete_frame_v2(&raw const req, out_complete)
 }
 
 /// Installs a synthetic frame on `MagnifierSource` for unit testing (`vn_magcap_test_install_frame`).
@@ -468,31 +254,12 @@ pub extern "system" fn vn_magcap_test_install_frame(
     frame_age_ms: i64,
 ) -> i32 {
     ffi_guard(|| {
-        let Some(src) = SOURCES.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        if !(0..=MAX_DIM).contains(&width) || !(0..=MAX_DIM).contains(&height) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let required = i64::from(width) * i64::from(height) * 4;
-        let slice = if width > 0 && height > 0 {
-            let Ok(bytes_u) = usize::try_from(pixel_bytes) else {
-                return Err(VnStatus::InvalidArg);
-            };
-            if pixels.is_null() || i64::from(pixel_bytes) < required {
-                return Err(VnStatus::InvalidArg);
-            }
-            // SAFETY: caller passes valid `pixels` covering at least `bytes_u` readable bytes.
-            unsafe { core::slice::from_raw_parts(pixels, bytes_u) }
-        } else {
-            &[]
-        };
-        src.install_test_frame(
+        magcap_test_install_frame_inner(
+            handle,
             (width, height),
             (ready != 0, running != 0, frame_age_ms),
-            slice,
-        );
-        Ok(())
+            (pixels, pixel_bytes),
+        )
     })
 }
 
@@ -513,6 +280,47 @@ pub extern "system" fn vn_backdrop_freshness_debug(hwnd: isize, values: *mut i32
     })
 }
 
+fn gpu_frame_from_pod(pod: &VnGpuFrame) -> GpuFrame {
+    GpuFrame {
+        x: pod.x,
+        y: pod.y,
+        width: pod.width,
+        height: pod.height,
+        blur: pod.blur,
+        refract: pod.refract,
+        lens: pod.lens,
+    }
+}
+
+fn borrow_com<I: Interface>(raw: isize) -> Option<ManuallyDrop<I>> {
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: caller owns an active COM reference for the synchronous FFI call;
+    // wrapping `I::from_raw` in `ManuallyDrop` borrows without altering refcount.
+    Some(ManuallyDrop::new(unsafe {
+        I::from_raw(raw as *mut c_void)
+    }))
+}
+
+fn write_utf16_z(text: &str, buf: *mut u16, cap: usize) -> usize {
+    if buf.is_null() || cap == 0 {
+        return 0;
+    }
+    let mut written = 0usize;
+    for unit in text.encode_utf16() {
+        if written + 1 >= cap {
+            break;
+        }
+        // SAFETY: `buf` has room for `cap` `u16` elements validated by callers.
+        unsafe { *buf.add(written) = unit };
+        written += 1;
+    }
+    // SAFETY: `written < cap`, so writing trailing null terminator stays in bounds.
+    unsafe { *buf.add(written) = 0 };
+    written
+}
+
 /// Composes occluded desktop + window strip into BGRA `u32` buffer (`vn_backdrop_composite_frame`).
 #[allow(
     clippy::too_many_arguments,
@@ -530,40 +338,12 @@ pub extern "system" fn vn_backdrop_composite_frame(
     out_ok: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if out_ok.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `out_ok` is non-null and writable.
-        unsafe {
-            *out_ok = 0;
-        }
-        if !valid_mut_ptr(destination) || (!publication.is_null() && !publication.is_aligned()) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let Some(px_count) = usize::try_from(width)
-            .ok()
-            .filter(|_| (1..=MAX_DIM).contains(&width) && (1..=MAX_DIM).contains(&height))
-            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        else {
-            return Err(VnStatus::InvalidArg);
-        };
-        // SAFETY: caller provides `width * height` aligned writable `u32` pixels at `destination`.
-        let dest_slice = unsafe { core::slice::from_raw_parts_mut(destination, px_count) };
-        // SAFETY: optional aligned publication counter pointer is writable when non-null.
-        let pub_opt = unsafe { publication.as_mut() };
-        let Some(ok) = backdrop_composite::composite_frame(
+        backdrop_composite_frame_inner(
             (x, y, width, height),
-            dest_slice,
-            pub_opt,
+            (destination, publication),
             wait_ms,
-        ) else {
-            return Err(VnStatus::Fail);
-        };
-        // SAFETY: `out_ok` is non-null and writable.
-        unsafe {
-            *out_ok = u8::from(ok);
-        }
-        Ok(())
+            out_ok,
+        )
     })
 }
 

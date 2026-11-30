@@ -13,7 +13,8 @@ use vnotch_core::settings::{
 
 use super::{decode_utf16_lossy, write_utf16_out};
 use crate::abi::{VnStatus, ffi_guard};
-use crate::exports::m03::pods::read_utf16_slice;
+use crate::exports::m03::pods::{VnLiquidGlassScalarsV2, read_utf16_slice};
+use crate::exports::m03::settings_abi::scalars_v2_equal;
 use crate::sys::m03::Win32UnicodeNormalizer;
 
 const EXTENDED_NORMALIZATION_MAGIC: u64 = 0x564E_5F4E_4F52_4D32;
@@ -398,53 +399,54 @@ fn normalize_packed_glass(
     packed
 }
 
-fn double_equals(a: f64, b: f64) -> bool {
-    if a.is_finite() && b.is_finite() {
-        return (a - b).abs() <= 0.0001;
-    }
-    if a.is_nan() && b.is_nan() {
-        return true;
-    }
-    if a.is_infinite() && b.is_infinite() {
-        return a.is_sign_positive() == b.is_sign_positive();
-    }
-    false
+fn copy_scalar_head(s: &VnLiquidGlassScalars, dst: &mut VnLiquidGlassScalarsV2) {
+    dst.blur_amount = s.blur_amount;
+    dst.refraction = s.refraction;
+    dst.edge_bend = s.edge_bend;
+    dst.chromatic_aberration = s.chromatic_aberration;
+    dst.edge_highlight = s.edge_highlight;
+    dst.touch_light = s.touch_light;
+    dst.specular = s.specular;
+    dst.fresnel = s.fresnel;
+    dst.distortion = s.distortion;
+    dst.z_radius = s.z_radius;
+    dst.opacity = s.opacity;
+    dst.saturation = s.saturation;
+    dst.brightness = s.brightness;
+    dst.shadow_opacity = s.shadow_opacity;
+    dst.power_factor = s.power_factor;
+}
+
+fn copy_scalar_tail(s: &VnLiquidGlassScalars, dst: &mut VnLiquidGlassScalarsV2) {
+    dst.refraction_a = s.refraction_a;
+    dst.refraction_b = s.refraction_b;
+    dst.refraction_c = s.refraction_c;
+    dst.refraction_d = s.refraction_d;
+    dst.f_power = s.f_power;
+    dst.noise = s.noise;
+    dst.glow_weight = s.glow_weight;
+    dst.glow_bias = s.glow_bias;
+    dst.glow_edge0 = s.glow_edge0;
+    dst.glow_edge1 = s.glow_edge1;
+    dst.corner_radius = s.corner_radius;
+    dst.shadow_spread = s.shadow_spread;
+    dst.bevel_mode = s.bevel_mode;
+    dst.target_fps = s.target_fps;
+    dst.variant = s.variant;
+    dst.hide_from_screen_capture = s.hide_from_screen_capture;
+    dst.use_gpu_refraction = s.use_gpu_refraction;
+    dst.use_ultimate_gpu = s.use_ultimate_gpu;
+}
+
+fn to_scalars_v2(s: &VnLiquidGlassScalars) -> VnLiquidGlassScalarsV2 {
+    let mut out = VnLiquidGlassScalarsV2::default();
+    copy_scalar_head(s, &mut out);
+    copy_scalar_tail(s, &mut out);
+    out
 }
 
 fn scalars_equal(a: &VnLiquidGlassScalars, b: &VnLiquidGlassScalars) -> bool {
-    double_equals(a.blur_amount, b.blur_amount)
-        && double_equals(a.refraction, b.refraction)
-        && double_equals(a.edge_bend, b.edge_bend)
-        && double_equals(a.chromatic_aberration, b.chromatic_aberration)
-        && double_equals(a.edge_highlight, b.edge_highlight)
-        && double_equals(a.touch_light, b.touch_light)
-        && double_equals(a.specular, b.specular)
-        && double_equals(a.fresnel, b.fresnel)
-        && double_equals(a.distortion, b.distortion)
-        && a.corner_radius == b.corner_radius
-        && double_equals(a.z_radius, b.z_radius)
-        && double_equals(a.opacity, b.opacity)
-        && double_equals(a.saturation, b.saturation)
-        && double_equals(a.brightness, b.brightness)
-        && double_equals(a.shadow_opacity, b.shadow_opacity)
-        && a.shadow_spread == b.shadow_spread
-        && a.bevel_mode == b.bevel_mode
-        && a.target_fps == b.target_fps
-        && a.variant == b.variant
-        && double_equals(a.power_factor, b.power_factor)
-        && double_equals(a.refraction_a, b.refraction_a)
-        && double_equals(a.refraction_b, b.refraction_b)
-        && double_equals(a.refraction_c, b.refraction_c)
-        && double_equals(a.refraction_d, b.refraction_d)
-        && double_equals(a.f_power, b.f_power)
-        && double_equals(a.noise, b.noise)
-        && double_equals(a.glow_weight, b.glow_weight)
-        && double_equals(a.glow_bias, b.glow_bias)
-        && double_equals(a.glow_edge0, b.glow_edge0)
-        && double_equals(a.glow_edge1, b.glow_edge1)
-        && (a.hide_from_screen_capture != 0) == (b.hide_from_screen_capture != 0)
-        && (a.use_gpu_refraction != 0) == (b.use_gpu_refraction != 0)
-        && (a.use_ultimate_gpu != 0) == (b.use_ultimate_gpu != 0)
+    scalars_v2_equal(&to_scalars_v2(a), &to_scalars_v2(b))
 }
 
 /// Legacy ABI 2.1 numeric settings normalizer (`vn_settings_service_normalize_numeric`).

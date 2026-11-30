@@ -217,3 +217,37 @@ pub extern "system" fn vn_translation_events_drain(
         write_owned_vec(out_json_utf8, bytes)
     })
 }
+
+/// Checks LRU cache without launching inference or loading model weights (`vn_translation_cache_lookup`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_translation_cache_lookup(
+    engine: i64,
+    req_json_utf8: *const u8,
+    req_len: u32,
+    out_cached_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_cached_json)?;
+        let handle = acquire_engine(engine)?;
+        let req_json = read_utf8_opt(req_json_utf8, req_len, false)?;
+        let owned = match handle.cache_lookup(req_json).map_err(to_status)? {
+            Some(json) => VnOwnedBytes::from_string(json).map_err(to_status)?,
+            None => VnOwnedBytes::empty(),
+        };
+        write_out(out_cached_json, owned)
+    })
+}
+
+/// Enqueues async verification/download of pinned Vulkan runtime DLLs (`vn_translation_ensure_vulkan_runtime_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_translation_ensure_vulkan_runtime_v2(
+    engine: i64,
+    out_job_id: *mut u64,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_job_id)?;
+        let handle = acquire_engine(engine)?;
+        let job_id = handle.ensure_vulkan_runtime().map_err(to_status)?;
+        write_out(out_job_id, job_id)
+    })
+}

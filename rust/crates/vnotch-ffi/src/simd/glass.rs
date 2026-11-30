@@ -1,13 +1,27 @@
 //! Runtime CPUID-dispatched Liquid Glass kernels (`AVX2` on `x86_64`, safe scalar fallback otherwise).
 
+#[cfg(not(miri))]
+use core::marker::PhantomData;
+
+#[cfg(not(miri))]
+use rayon::prelude::*;
 use vnotch_core::VnCoreError;
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
+#[cfg(not(miri))]
 use vnotch_core::glass::ExactByteAverage;
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
+#[cfg(not(miri))]
 use vnotch_core::glass::blur::{MAX_DIMENSION, MAX_RADIUS};
 use vnotch_core::glass::{
     RefractGatherConfig, VerticalBlurRegion, box_blur_vertical, frame_hash_128, refract_gather,
 };
+
+#[cfg(not(miri))]
+const VERT_PAR_THRESHOLD_COLS: i32 = 64;
+#[cfg(not(miri))]
+const VERT_PAR_BAND_COLS: i32 = 64;
+#[cfg(not(miri))]
+const GATHER_PAR_THRESHOLD_PIXELS: usize = 40_000;
+#[cfg(not(miri))]
+const GATHER_PAR_CHUNK_PIXELS: usize = 4_096;
 
 /// Computes the 128-bit frame hash, dispatching to AVX2 when supported.
 #[must_use]
@@ -36,7 +50,130 @@ pub fn box_blur_vertical_fast(
     box_blur_vertical(src, dst, region)
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
+/// Applies vertical sliding-window box blur, parallelizing 64-column bands via `rayon` with AVX2 when supported.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` when dimensions, radius, or slice bounds are invalid.
+pub fn box_blur_vertical_parallel_fast(
+    src: &[u8],
+    dst: &mut [u8],
+    region: VerticalBlurRegion,
+) -> Result<(), VnCoreError> {
+    #[cfg(not(miri))]
+    if region.x1 - region.x0 >= VERT_PAR_THRESHOLD_COLS && region.h >= 16 {
+        let b = validate_vert_blur_bounds(src.len(), dst.len(), region)?;
+        let band_count =
+            usize::try_from((region.x1 - region.x0 + VERT_PAR_BAND_COLS - 1) / VERT_PAR_BAND_COLS)
+                .unwrap_or(0);
+        let dst_sync = SyncMutSlice(dst.as_mut_ptr(), PhantomData);
+        (0..band_count).into_par_iter().for_each(|band_idx| {
+            let bx0 = region.x0 + i32::try_from(band_idx).unwrap_or(0) * VERT_PAR_BAND_COLS;
+            let bx1 = (bx0 + VERT_PAR_BAND_COLS).min(region.x1);
+            let col_start = usize::try_from(bx0).unwrap_or(0) * 4;
+            let col_end = usize::try_from(bx1).unwrap_or(0) * 4;
+            box_blur_vertical_band(src, &dst_sync, &b, (col_start, col_end, region.radius));
+        });
+        return Ok(());
+    }
+    box_blur_vertical_fast(src, dst, region)
+}
+
+#[cfg(not(miri))]
+struct SyncMutSlice<'a>(*mut u8, PhantomData<&'a mut [u8]>);
+
+// SAFETY: `box_blur_vertical_parallel_fast` exclusively borrows `dst` for `'a` and assigns each
+// rayon task strictly disjoint `[col_start..col_end)` byte ranges per row inside `0..height * stride`.
+#[cfg(not(miri))]
+unsafe impl Sync for SyncMutSlice<'_> {}
+
+#[cfg(not(miri))]
+fn box_blur_vertical_band(
+    src: &[u8],
+    dst_sync: &SyncMutSlice<'_>,
+    b: &VertBlurBounds,
+    (col_start, col_end, radius): (usize, usize, i32),
+) {
+    let col_len = col_end - col_start;
+    if col_len == 0 {
+        return;
+    }
+    let rad = usize::try_from(radius).unwrap_or(0);
+    let divisor = ExactByteAverage::new(2 * radius + 1);
+    let mut col_sums = init_band_sums(src, b, (col_start, col_end), radius);
+    for y in 0..b.height {
+        let in_row = &src[(b.height - 1).min(y + rad + 1) * b.stride + col_start
+            ..(b.height - 1).min(y + rad + 1) * b.stride + col_end];
+        let out_row = &src[y.saturating_sub(rad) * b.stride + col_start
+            ..y.saturating_sub(rad) * b.stride + col_end];
+        let offset = y * b.stride + col_start;
+        // SAFETY: `offset..offset + col_len` belongs exclusively to this `[col_start..col_end)` band
+        // within the uniquely borrowed `dst` slice, and `dst_sync.0` is never used to construct a full-slice `&mut`.
+        let dst_row = unsafe { core::slice::from_raw_parts_mut(dst_sync.0.add(offset), col_len) };
+        divide_and_slide_vert_row_dispatch(dst_row, &mut col_sums, (in_row, out_row), divisor);
+    }
+}
+
+#[cfg(not(miri))]
+fn init_band_sums(
+    src: &[u8],
+    b: &VertBlurBounds,
+    (col_start, col_end): (usize, usize),
+    radius: i32,
+) -> Vec<i32> {
+    let h_i32 = i32::try_from(b.height).unwrap_or(MAX_DIMENSION);
+    let mut col_sums = vec![0i32; col_end - col_start];
+    for dy in -radius..=radius {
+        let sy = usize::try_from(dy.clamp(0, h_i32 - 1)).unwrap_or(0);
+        accum_vert_init_row_dispatch(
+            &mut col_sums,
+            &src[sy * b.stride + col_start..sy * b.stride + col_end],
+        );
+    }
+    col_sums
+}
+
+#[cfg(not(miri))]
+fn accum_vert_init_row_dispatch(col_sums: &mut [i32], row: &[u8]) {
+    #[cfg(all(target_arch = "x86_64", feature = "ffi-exports"))]
+    if row.len() >= 16 && is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime CPUID verified AVX2; `col_sums.len() == row.len()`.
+        unsafe { super::glass_avx2::accum_vert_init_row_avx2(col_sums, row) };
+        return;
+    }
+    for (sum, &px) in col_sums.iter_mut().zip(row.iter()) {
+        *sum += i32::from(px);
+    }
+}
+
+#[cfg(not(miri))]
+fn divide_and_slide_vert_row_dispatch(
+    dst_row: &mut [u8],
+    col_sums: &mut [i32],
+    (in_row, out_row): (&[u8], &[u8]),
+    divisor: ExactByteAverage,
+) {
+    #[cfg(all(target_arch = "x86_64", feature = "ffi-exports"))]
+    if dst_row.len() >= 16 && is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime CPUID verified AVX2; all slice lengths match.
+        unsafe {
+            super::glass_avx2::divide_and_slide_vert_row_avx2(
+                dst_row,
+                col_sums,
+                (in_row, out_row),
+                divisor,
+            );
+        }
+        return;
+    }
+    for (d, &sum) in dst_row.iter_mut().zip(col_sums.iter()) {
+        *d = divisor.divide(sum);
+    }
+    for ((sum, &inp), &outp) in col_sums.iter_mut().zip(in_row).zip(out_row) {
+        *sum += i32::from(inp) - i32::from(outp);
+    }
+}
+
+#[cfg(not(miri))]
 struct VertBlurBounds {
     height: usize,
     stride: usize,
@@ -44,7 +181,7 @@ struct VertBlurBounds {
     col_end: usize,
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
+#[cfg(not(miri))]
 fn validate_vert_blur_bounds(
     src_len: usize,
     dst_len: usize,
@@ -139,7 +276,43 @@ pub fn refract_gather_fast(
     refract_gather(src, dst, refract_map, cfg)
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
+/// Gathers refracted BGRA8 pixels in parallel via `rayon` chunks + AVX2 color adjustment.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on invalid ranges, strides, or out-of-bounds map entries.
+pub fn refract_gather_parallel_fast(
+    src: &[u8],
+    dst: &mut [u8],
+    refract_map: &[i32],
+    cfg: RefractGatherConfig,
+) -> Result<(), VnCoreError> {
+    #[cfg(not(miri))]
+    {
+        let (start, end) =
+            validate_refract_gather_bounds(src.len(), dst.len(), refract_map.len(), cfg)?;
+        if end - start >= GATHER_PAR_THRESHOLD_PIXELS {
+            let dst_slice = &mut dst[start * 4..end * 4];
+            let map_slice = &refract_map[start * 6..end * 6];
+            return dst_slice
+                .par_chunks_mut(GATHER_PAR_CHUNK_PIXELS * 4)
+                .enumerate()
+                .try_for_each(|(chunk_idx, dst_chunk)| {
+                    let px_offset = chunk_idx * GATHER_PAR_CHUNK_PIXELS;
+                    let px_count = dst_chunk.len() / 4;
+                    let map_chunk = &map_slice[px_offset * 6..(px_offset + px_count) * 6];
+                    let chunk_cfg = RefractGatherConfig {
+                        start_pixel: 0,
+                        end_pixel: i32::try_from(px_count).unwrap_or(i32::MAX),
+                        ..cfg
+                    };
+                    refract_gather_fast(src, dst_chunk, map_chunk, chunk_cfg)
+                });
+        }
+    }
+    refract_gather_fast(src, dst, refract_map, cfg)
+}
+
+#[cfg(not(miri))]
 fn validate_refract_gather_bounds(
     src_len: usize,
     dst_len: usize,
@@ -340,5 +513,71 @@ mod tests {
         refract_gather_fast(&rsrc, &mut r_fast, &map, cfg).unwrap();
         refract_gather(&rsrc, &mut r_scalar, &map, cfg).unwrap();
         assert_eq!(r_fast, r_scalar);
+    }
+
+    #[test]
+    fn box_blur_vertical_parallel_matches_scalar() {
+        let (w, h) = (139i32, 32i32);
+        let bytes = usize::try_from(w * h * 4).unwrap_or(0);
+        let src: Vec<u8> = (0..bytes)
+            .map(|i| u8::try_from((i.wrapping_mul(53) ^ 0xA5) & 0xFF).unwrap_or(0))
+            .collect();
+        let (mut dst_par, mut dst_scalar) = (vec![0u8; bytes], vec![0u8; bytes]);
+        let reg = VerticalBlurRegion {
+            w,
+            h,
+            radius: 5,
+            x0: 0,
+            x1: w,
+        };
+        box_blur_vertical_parallel_fast(&src, &mut dst_par, reg).unwrap();
+        box_blur_vertical(&src, &mut dst_scalar, reg).unwrap();
+        assert_eq!(dst_par, dst_scalar);
+    }
+
+    fn build_large_refract_map() -> Vec<i32> {
+        let mut lut = vec![0.0; 128];
+        let p = test_map_params();
+        build_refraction_lut(
+            RefractionLutParams {
+                f_power: p.f_power,
+                refraction_a: p.refraction_a,
+                refraction_b: p.refraction_b,
+                refraction_c: p.refraction_c,
+                refraction_d: p.refraction_d,
+            },
+            &mut lut,
+        )
+        .unwrap();
+        let params = GlassMapParams {
+            out_w: 256,
+            out_h: 168,
+            src_w: 288,
+            src_h: 200,
+            ..p
+        };
+        let mut map = vec![0i32; 256 * 168 * 6];
+        vnotch_core::glass::build_refraction_rows_parallel(&params, &lut, &mut map).unwrap();
+        map
+    }
+
+    #[test]
+    fn refract_gather_parallel_matches_scalar() {
+        let map = build_large_refract_map();
+        let rsrc: Vec<u8> = (0usize..(288 * 200 * 4))
+            .map(|i| u8::try_from((i.wrapping_mul(17) ^ 0x55) & 0xFF).unwrap_or(0))
+            .collect();
+        let (mut r_par, mut r_scalar) = (vec![0u8; 256 * 168 * 4], vec![0u8; 256 * 168 * 4]);
+        let cfg = RefractGatherConfig {
+            src_stride: 288 * 4,
+            start_pixel: 0,
+            end_pixel: 256 * 168,
+            adjust_color: true,
+            sat_factor: 1.2,
+            bright_add: -3.0,
+        };
+        refract_gather_parallel_fast(&rsrc, &mut r_par, &map, cfg).unwrap();
+        refract_gather(&rsrc, &mut r_scalar, &map, cfg).unwrap();
+        assert_eq!(r_par, r_scalar);
     }
 }

@@ -5,7 +5,7 @@
     reason = "Pointer validation helpers enforce non-null, alignment, capacity, and disjointness before raw reads/writes"
 )]
 
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::slice;
 
 use crate::abi::VnStatus;
@@ -387,6 +387,7 @@ pub struct VnVisualizerHashesPod {
     pub floor_hash: [u32; 5],
 }
 const _: () = assert!(size_of::<VnVisualizerHashesPod>() == 40);
+const _: () = assert!(align_of::<VnVisualizerHashesPod>() == 4);
 
 /// Input request POD for `vn_visualizer_step_spring_v2` (32 bytes, naturally aligned).
 #[repr(C)]
@@ -402,6 +403,7 @@ pub struct VnVisualizerSpringReq {
     pub dt: f64,
 }
 const _: () = assert!(size_of::<VnVisualizerSpringReq>() == 32);
+const _: () = assert!(align_of::<VnVisualizerSpringReq>() == 8);
 
 /// Output state POD for `vn_visualizer_step_spring_v2` (16 bytes, naturally aligned).
 #[repr(C)]
@@ -413,6 +415,7 @@ pub struct VnVisualizerSpringState {
     pub velocity: f64,
 }
 const _: () = assert!(size_of::<VnVisualizerSpringState>() == 16);
+const _: () = assert!(align_of::<VnVisualizerSpringState>() == 8);
 
 /// Input request POD for `vn_visualizer_bar_frame_v2` (80 bytes, naturally aligned).
 #[repr(C)]
@@ -442,6 +445,7 @@ pub struct VnVisualizerBarFrameReq {
     pub _reserved: [u8; 7],
 }
 const _: () = assert!(size_of::<VnVisualizerBarFrameReq>() == 80);
+const _: () = assert!(align_of::<VnVisualizerBarFrameReq>() == 8);
 
 /// In/out 5-bar height buffers for `vn_visualizer_bar_frame_v2` (160 bytes, naturally aligned).
 #[repr(C)]
@@ -457,6 +461,7 @@ pub struct VnVisualizerBarsPod {
     pub draw_heights: [f64; 5],
 }
 const _: () = assert!(size_of::<VnVisualizerBarsPod>() == 160);
+const _: () = assert!(align_of::<VnVisualizerBarsPod>() == 8);
 
 /// In/out scalar opacity and settled metadata for `vn_visualizer_bar_frame_v2` (16 bytes, naturally aligned).
 #[repr(C)]
@@ -474,6 +479,7 @@ pub struct VnVisualizerFrameMetaPod {
     pub _reserved: [u8; 7],
 }
 const _: () = assert!(size_of::<VnVisualizerFrameMetaPod>() == 16);
+const _: () = assert!(align_of::<VnVisualizerFrameMetaPod>() == 8);
 
 /// Input request POD for `vn_interaction_sounds_create_wave_v2` (8 bytes, naturally aligned).
 #[repr(C)]
@@ -485,6 +491,7 @@ pub struct VnCreateWaveReq {
     pub variant: i32,
 }
 const _: () = assert!(size_of::<VnCreateWaveReq>() == 8);
+const _: () = assert!(align_of::<VnCreateWaveReq>() == 4);
 
 /// Naturally aligned ABI 2.2 interaction cooldown/burst gate state (`136` bytes, no `Pack = 1`).
 #[repr(C)]
@@ -508,6 +515,7 @@ pub struct VnInteractionGateStateV2 {
     pub _reserved: [u8; 3],
 }
 const _: () = assert!(size_of::<VnInteractionGateStateV2>() == 136);
+const _: () = assert!(align_of::<VnInteractionGateStateV2>() == 8);
 
 /// Input request POD for `vn_interaction_gate_evaluate_v2` (24 bytes, naturally aligned).
 #[repr(C)]
@@ -529,6 +537,7 @@ pub struct VnInteractionGateEvalReq {
     pub _reserved: [u8; 7],
 }
 const _: () = assert!(size_of::<VnInteractionGateEvalReq>() == 24);
+const _: () = assert!(align_of::<VnInteractionGateEvalReq>() == 8);
 
 /// Output decision POD for `vn_interaction_gate_evaluate_v2` (12 bytes, naturally aligned).
 #[repr(C)]
@@ -548,6 +557,7 @@ pub struct VnInteractionGateEvalResult {
     pub _reserved: [u8; 3],
 }
 const _: () = assert!(size_of::<VnInteractionGateEvalResult>() == 12);
+const _: () = assert!(align_of::<VnInteractionGateEvalResult>() == 4);
 
 /// Stateless input request POD for `vn_audio_select_mixer_icon_glyph_v2` (8 bytes, naturally aligned).
 #[repr(C)]
@@ -565,6 +575,7 @@ pub struct VnMixerIconGlyphReq {
     pub _reserved: [u8; 3],
 }
 const _: () = assert!(size_of::<VnMixerIconGlyphReq>() == 8);
+const _: () = assert!(align_of::<VnMixerIconGlyphReq>() == 4);
 
 // ---------------------------------------------------------------------------
 // Frozen Legacy ABI 2.1 Packed Structs (legacy-shims only)

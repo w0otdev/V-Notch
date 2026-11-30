@@ -20,11 +20,11 @@ use vnotch_core::settings::{
 };
 
 use super::pods::{
-    VnCsvAppendRequest, VnPresetSessionRequest, VnRestartCheckRequest, VnSettingsCommandRequest,
-    VnSettingsFreeFn, VnSettingsProtectFn, VnSettingsProtectHook, VnSettingsSearchMatchRequest,
-    VnSettingsSearchMatchResult, VnSettingsSearchOutput, VnSettingsSearchRequest,
-    VnSettingsSearchRowSpan, read_utf8_slice, to_core_row_span, write_owned_bytes,
-    write_owned_json,
+    VnCsvAppendRequest, VnLiquidGlassScalarsV2, VnPresetSessionRequest, VnRestartCheckRequest,
+    VnSettingsCommandRequest, VnSettingsFreeFn, VnSettingsProtectFn, VnSettingsProtectHook,
+    VnSettingsSearchMatchRequest, VnSettingsSearchMatchResult, VnSettingsSearchOutput,
+    VnSettingsSearchRequest, VnSettingsSearchRowSpan, read_utf8_slice, to_core_row_span,
+    write_owned_bytes, write_owned_json,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -1209,4 +1209,81 @@ fn store_ctx(protector: &dyn SecretProtector) -> StoreContext<'_> {
         clock: &CLOCK,
         inspector: &INSPECTOR,
     }
+}
+
+fn double_equals(a: f64, b: f64) -> bool {
+    if a.is_finite() && b.is_finite() {
+        return (a - b).abs() <= 0.0001;
+    }
+    if a.is_nan() && b.is_nan() {
+        return true;
+    }
+    a.is_infinite() && b.is_infinite() && a.is_sign_positive() == b.is_sign_positive()
+}
+
+fn scalar_floats_equal(a: &VnLiquidGlassScalarsV2, b: &VnLiquidGlassScalarsV2) -> bool {
+    let pairs = [
+        (a.blur_amount, b.blur_amount),
+        (a.refraction, b.refraction),
+        (a.edge_bend, b.edge_bend),
+        (a.chromatic_aberration, b.chromatic_aberration),
+        (a.edge_highlight, b.edge_highlight),
+        (a.touch_light, b.touch_light),
+        (a.specular, b.specular),
+        (a.fresnel, b.fresnel),
+        (a.distortion, b.distortion),
+        (a.z_radius, b.z_radius),
+        (a.opacity, b.opacity),
+        (a.saturation, b.saturation),
+        (a.brightness, b.brightness),
+        (a.shadow_opacity, b.shadow_opacity),
+        (a.power_factor, b.power_factor),
+        (a.refraction_a, b.refraction_a),
+        (a.refraction_b, b.refraction_b),
+        (a.refraction_c, b.refraction_c),
+        (a.refraction_d, b.refraction_d),
+        (a.f_power, b.f_power),
+        (a.noise, b.noise),
+        (a.glow_weight, b.glow_weight),
+        (a.glow_bias, b.glow_bias),
+        (a.glow_edge0, b.glow_edge0),
+        (a.glow_edge1, b.glow_edge1),
+    ];
+    pairs.into_iter().all(|(x, y)| double_equals(x, y))
+}
+
+pub(crate) fn scalars_v2_equal(a: &VnLiquidGlassScalarsV2, b: &VnLiquidGlassScalarsV2) -> bool {
+    scalar_floats_equal(a, b)
+        && a.corner_radius == b.corner_radius
+        && a.shadow_spread == b.shadow_spread
+        && a.bevel_mode == b.bevel_mode
+        && a.target_fps == b.target_fps
+        && a.variant == b.variant
+        && (a.hide_from_screen_capture != 0) == (b.hide_from_screen_capture != 0)
+        && (a.use_gpu_refraction != 0) == (b.use_gpu_refraction != 0)
+        && (a.use_ultimate_gpu != 0) == (b.use_ultimate_gpu != 0)
+}
+
+/// Naturally aligned ABI 2.2 Liquid Glass scalar equality (`vn_liquid_glass_config_equals_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI export validates nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_liquid_glass_config_equals_v2(
+    a: *const VnLiquidGlassScalarsV2,
+    b: *const VnLiquidGlassScalarsV2,
+    out_equal: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if a.is_null() || !a.is_aligned() || b.is_null() || !b.is_aligned() || out_equal.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `a` and `b` verified non-null and aligned for `VnLiquidGlassScalarsV2`.
+        let (left, right) = unsafe { (ptr::read(a), ptr::read(b)) };
+        let eq = scalars_v2_equal(&left, &right);
+        // SAFETY: `out_equal` verified non-null.
+        unsafe { ptr::write(out_equal, u8::from(eq)) };
+        Ok(())
+    })
 }

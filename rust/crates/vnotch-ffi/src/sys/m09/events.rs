@@ -32,6 +32,13 @@ pub enum SpotlightEvent {
         /// Decoded UTF-8 text delta.
         delta: String,
     },
+    /// Streamed Gemini raw `parts` array (e.g. thought signatures) for `request_id`.
+    AiStreamGeminiParts {
+        /// Monotonic AI stream request ID.
+        request_id: u64,
+        /// Raw Gemini `parts` JSON objects matching `SpotlightAiMessage.gemini_parts`.
+        parts: Vec<serde_json::Value>,
+    },
     /// Streamed AI response completed cleanly with token usage metadata.
     AiStreamCompleted {
         /// Monotonic AI stream request ID.

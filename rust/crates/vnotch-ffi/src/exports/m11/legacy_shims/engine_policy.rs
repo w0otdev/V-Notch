@@ -18,10 +18,11 @@ use vnotch_core::translation::{
 };
 
 use super::super::pods::{
-    VnJsonBoundaryStateLegacy, VnTranslationOptionsLegacy, decode_u16_opt, ensure_out_ptr,
-    ensure_out_u8, read_u16_opt, read_unaligned_req, utf8_byte_to_u16_offset, write_out,
-    write_out_bool, write_str_as_u16_out, write_unaligned_out,
+    VnJsonBoundaryStateLegacy, VnTranslationOptionsLegacy, VnTranslationOptionsV2, decode_u16_opt,
+    ensure_out_ptr, ensure_out_u8, read_u16_opt, read_unaligned_req, utf8_byte_to_u16_offset,
+    write_out, write_out_bool, write_str_as_u16_out, write_unaligned_out,
 };
+use super::super::policy_abi::options_to_core_v2;
 use crate::abi::{VnStatus, ffi_guard};
 use crate::ml::ct2_lite::{
     LiteCancelCallback, raw_close, raw_open, raw_release_idle, raw_set_natural, raw_translate,
@@ -43,7 +44,7 @@ fn status_from_raw(code: i32) -> Result<(), VnStatus> {
 }
 
 fn to_core_options(legacy: VnTranslationOptionsLegacy) -> TranslationOptions {
-    TranslationOptions {
+    options_to_core_v2(VnTranslationOptionsV2 {
         model_idle_minutes: legacy.model_idle_minutes,
         cache_minutes: legacy.cache_minutes,
         cache_entries: legacy.cache_entries,
@@ -57,8 +58,9 @@ fn to_core_options(legacy: VnTranslationOptionsLegacy) -> TranslationOptions {
         top_p_percent: legacy.top_p_percent,
         top_k: legacy.top_k,
         timeout_seconds: legacy.timeout_seconds,
-        enable_humanizer: legacy.enable_humanizer != 0,
-    }
+        enable_humanizer: legacy.enable_humanizer,
+        reserved: [0; 3],
+    })
 }
 
 /// Legacy ABI 2.1 `vn_qwen_translation_try_read_output`.

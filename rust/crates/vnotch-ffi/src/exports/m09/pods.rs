@@ -5,7 +5,7 @@
     reason = "Pointer validation helpers enforce non-null, alignment, and capacity invariants before raw reads/writes"
 )]
 
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::slice;
 
 use vnotch_core::VnCoreError;
@@ -175,6 +175,68 @@ pub struct VnSpotlightModelFormatReq {
     pub _pad1: u32,
 }
 const _: () = assert!(size_of::<VnSpotlightModelFormatReq>() == 32);
+
+/// Request payload for `vn_spotlight_layout_calculate_entrance_size_v2` (`56` bytes, naturally aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VnSpotlightEntranceSizeReq {
+    /// Measured panel width.
+    pub measure_width: f64,
+    /// Desired content height.
+    pub desired_height: f64,
+    /// Current actual height.
+    pub actual_height: f64,
+    /// Left layout margin.
+    pub margin_left: f64,
+    /// Top layout margin.
+    pub margin_top: f64,
+    /// Right layout margin.
+    pub margin_right: f64,
+    /// Bottom layout margin.
+    pub margin_bottom: f64,
+}
+const _: () = assert!(size_of::<VnSpotlightEntranceSizeReq>() == 56);
+const _: () = assert!(align_of::<VnSpotlightEntranceSizeReq>() == 8);
+
+/// Output size POD for `vn_spotlight_layout_calculate_entrance_size_v2` (`16` bytes, naturally aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VnSpotlightEntranceSizeOut {
+    /// Computed entrance width.
+    pub width: f64,
+    /// Computed entrance height.
+    pub height: f64,
+}
+const _: () = assert!(size_of::<VnSpotlightEntranceSizeOut>() == 16);
+const _: () = assert!(align_of::<VnSpotlightEntranceSizeOut>() == 8);
+
+/// Request payload for `vn_spotlight_system_catalog_should_use_fallback_v2` (`32` bytes, naturally aligned).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VnSpotlightFallbackReq {
+    /// Localized text UTF-8 pointer.
+    pub text_utf8: *const u8,
+    /// Byte length of `text_utf8`.
+    pub text_len: u32,
+    /// Explicit alignment padding.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _pad0: u32,
+    /// Fallback resource key UTF-8 pointer.
+    pub key_utf8: *const u8,
+    /// Byte length of `key_utf8`.
+    pub key_len: u32,
+    /// Explicit tail padding.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _pad1: u32,
+}
+const _: () = assert!(size_of::<VnSpotlightFallbackReq>() == 32);
+const _: () = assert!(align_of::<VnSpotlightFallbackReq>() == 8);
 
 /// Converts [`VnCoreError`] into [`VnStatus`].
 #[must_use]

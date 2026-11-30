@@ -5,21 +5,30 @@
     reason = "Every ABI 2.2 export validates nullness, lengths, alignment, and UTF-8 inside ffi_guard"
 )]
 
+use serde::Serialize;
 use vnotch_core::lyrics::{LyricFormatKind, decode_krc_to_utf8, parse_lyrics};
 use vnotch_core::media::artwork::{ArtworkBoundsInput, detect_content_bounds_checked};
+use vnotch_core::media::session::{
+    VolumeSessionScoreInput, compute_volume_session_score, contains_source_token,
+    extract_process_name_candidates, matches_executable, process_aliases,
+    volume_session_matches_source,
+};
 use vnotch_core::media::spotify::{DEFAULT_TOTP_DIGITS, DEFAULT_TOTP_PERIOD_SECS, generate_totp};
+use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
 
 use super::pods::{
     VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLyricLinePod, VnLyricWordPod,
     VnLyricsParseRequest, VnParsedLyricsWire, VnProgressTickPod, VnSubtitleFetchRequest,
-    VnTogglePinRequest, VnTotpRequest, ensure_out_ptr, read_bytes, read_req, read_utf8, to_status,
-    write_out, write_owned_bytes,
+    VnTogglePinRequest, VnTotpRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq,
+    VnVolumeUtf8PairReq, ensure_out_ptr, read_bytes, read_req, read_utf8, to_status, write_out,
+    write_owned_bytes,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::{HandleRegistry, ImmortalRegistry};
 use crate::sys::m10::{
     BrowserTabAction, LyricsSessionHost, MediaEngineHost, SpotifyCanvasHost, TransportAction,
     acquire_media_event_session, create_media_event_session, destroy_media_event_session,
+    resolve_source_process_ids,
 };
 
 static MEDIA_ENGINES: ImmortalRegistry<MediaEngineHost> = ImmortalRegistry::new();
@@ -511,5 +520,183 @@ pub extern "system" fn vn_spotify_totp_generate(
             core::ptr::copy_nonoverlapping(code.as_ptr(), out_digits6, code.len());
         }
         Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Wake Attachment, Browser URL Inspection, YouTube ID & Volume Session ABI 2.2
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessAliasDto<'a> {
+    token: &'a str,
+    process_name: &'a str,
+}
+
+/// Attaches or clears the `WM_VNOTCH_WAKE` (`0x8101`) target HWND on an existing M10 event queue (`vn_media_events_set_wake_hwnd`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_events_set_wake_hwnd(events_handle: i64, hwnd: isize) -> i32 {
+    ffi_guard(|| {
+        let queue = acquire_media_event_session(events_handle).ok_or(VnStatus::InvalidArg)?;
+        queue.set_target_hwnd(hwnd);
+        Ok(())
+    })
+}
+
+/// Toggles runtime browser URL inspection on a `MediaEngine` handle (`vn_media_engine_set_browser_url_inspection`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_engine_set_browser_url_inspection(engine: i64, enabled: u8) -> i32 {
+    ffi_guard(|| {
+        let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
+        host.set_browser_url_inspection(enabled != 0);
+        Ok(())
+    })
+}
+
+/// Extracts a normalized 11-char `YouTube` video ID from UTF-8 URL or title text (`vn_media_try_get_youtube_video_id_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_try_get_youtube_video_id_v2(
+    input_utf8: *const u8,
+    input_len: u32,
+    mode: i32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_utf8)?;
+        let text = read_utf8(input_utf8, input_len)?;
+        match extract_youtube_video_id_with_mode(text, mode) {
+            Some(id) if !id.is_empty() => write_owned_bytes(out_utf8, id.into_bytes()),
+            _ => write_out(out_utf8, VnOwnedBytes::empty()),
+        }
+    })
+}
+
+/// Returns JSON array of built-in `(token, processName)` audio session aliases (`vn_media_session_volume_process_aliases_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_session_volume_process_aliases_v2(
+    out_json_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_json_utf8)?;
+        let dtos: Vec<ProcessAliasDto<'_>> = process_aliases()
+            .iter()
+            .map(|&(token, process_name)| ProcessAliasDto {
+                token,
+                process_name,
+            })
+            .collect();
+        let json = serde_json::to_vec(&dtos).map_err(|_| VnStatus::Fail)?;
+        write_owned_bytes(out_json_utf8, json)
+    })
+}
+
+/// Computes WASAPI audio session candidate score (`vn_media_session_volume_compute_score_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_session_volume_compute_score_v2(
+    req: *const VnVolumeSessionScoreReq,
+    out_score: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_score)?;
+        let r = read_req(req)?;
+        let score = compute_volume_session_score(&VolumeSessionScoreInput {
+            process_match: r.process_match != 0,
+            metadata_match: r.metadata_match != 0,
+            same_source: r.same_source != 0,
+            pid: r.pid,
+            last_pid: r.last_pid,
+            same_session: r.same_session != 0,
+            state: r.state,
+        });
+        write_out(out_score, score)
+    })
+}
+
+/// Extracts semicolon-separated executable name candidates from `source_app_id` (`vn_media_session_volume_get_process_name_candidates_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_session_volume_get_process_name_candidates_v2(
+    source_app_id_utf8: *const u8,
+    len: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_utf8)?;
+        let src = read_utf8(source_app_id_utf8, len)?;
+        let cands = extract_process_name_candidates(src);
+        if cands.is_empty() {
+            write_out(out_utf8, VnOwnedBytes::empty())
+        } else {
+            write_owned_bytes(out_utf8, cands.into_bytes())
+        }
+    })
+}
+
+/// Checks whether a WASAPI session matches `source_app_id` (`vn_media_session_volume_matches_source_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_session_volume_matches_source_v2(
+    req: *const VnVolumeSessionMatchReq,
+    out_matches: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_matches)?;
+        let r = read_req(req)?;
+        let disp = read_utf8(r.display_name_utf8, r.display_len)?;
+        let sid = read_utf8(r.session_id_utf8, r.session_len)?;
+        let iid = read_utf8(r.instance_id_utf8, r.instance_len)?;
+        let src = read_utf8(r.source_app_id_utf8, r.source_len)?;
+        write_out(
+            out_matches,
+            u8::from(volume_session_matches_source(disp, sid, iid, src)),
+        )
+    })
+}
+
+/// Checks token-boundary case-insensitive substring containment (`vn_media_session_volume_contains_source_token_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_session_volume_contains_source_token_v2(
+    req: *const VnVolumeUtf8PairReq,
+    out_contains: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_contains)?;
+        let r = read_req(req)?;
+        let left = read_utf8(r.first_utf8, r.first_len)?;
+        let right = read_utf8(r.second_utf8, r.second_len)?;
+        write_out(out_contains, u8::from(contains_source_token(left, right)))
+    })
+}
+
+/// Checks whether `metadata` (`first`) matches any semicolon-delimited `candidates` (`second`) `.exe` (`vn_media_session_volume_matches_executable_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_session_volume_matches_executable_v2(
+    req: *const VnVolumeUtf8PairReq,
+    out_matches: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_matches)?;
+        let r = read_req(req)?;
+        let metadata = read_utf8(r.first_utf8, r.first_len)?;
+        let candidates = read_utf8(r.second_utf8, r.second_len)?;
+        write_out(
+            out_matches,
+            u8::from(matches_executable(metadata, candidates)),
+        )
+    })
+}
+
+/// Resolves matching OS process IDs for `source_app_id` as a JSON `u32` array (`vn_media_session_volume_get_process_ids_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_session_volume_get_process_ids_v2(
+    source_app_id_utf8: *const u8,
+    len: u32,
+    out_json_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_json_utf8)?;
+        let src = read_utf8(source_app_id_utf8, len)?;
+        let pids = resolve_source_process_ids(src);
+        let json = serde_json::to_vec(&pids).map_err(|_| VnStatus::Fail)?;
+        write_owned_bytes(out_json_utf8, json)
     })
 }
