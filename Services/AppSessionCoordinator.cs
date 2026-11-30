@@ -83,9 +83,17 @@ internal sealed class AppSessionCoordinator : IDisposable, IAsyncDisposable
         ulong jobId = _handle.StartInstallJob(optionsJson);
         using var cancelReg = cancellationToken.Register(() =>
         {
-            if (Volatile.Read(ref _disposed) == 0)
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            try
             {
                 _handle.CancelInstallJob(jobId);
+            }
+            catch (ObjectDisposedException)
+            {
             }
         });
 

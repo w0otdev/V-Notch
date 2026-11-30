@@ -303,8 +303,7 @@ internal static class SetupOperations
                 return false;
             }
 
-            InstallDirectoryCleanup.Schedule(installDirectory);
-            return true;
+            return RunBestEffortStep(() => InstallDirectoryCleanup.Schedule(installDirectory));
         }
 
         if (!RunBestEffortStep(validateCleanupStartInfo))

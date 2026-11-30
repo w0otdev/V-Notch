@@ -81,9 +81,13 @@ public partial class SetupWindow : Window
     internal InstallProgressPage InstallProgressStepPage => _installProgressPage;
     public int ResultExitCode { get; private set; } = 1;
 
-    private static void SetForegroundWindow(IntPtr hWnd) => _ = Win32Interop.SetForegroundWindow(hWnd);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetForegroundWindow(IntPtr hWnd);
 
-    private static void ShowWindow(IntPtr hWnd, int nCmdShow) => _ = Win32Interop.ShowWindow(hWnd, nCmdShow);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     public SetupWindow(string? sourceDirectory = null, string? initialLanguage = "en", bool isAutoUpdate = false)
         : this(sourceDirectory, initialLanguage ?? "en", SetupOperations.InstallAsync, installDirectory: null, isAutoUpdate: isAutoUpdate)
@@ -1121,8 +1125,8 @@ public partial class SetupWindow : Window
         var windowHandle = new WindowInteropHelper(this).Handle;
         if (windowHandle != IntPtr.Zero)
         {
-            ShowWindow(windowHandle, SwShow);
-            SetForegroundWindow(windowHandle);
+            _ = ShowWindow(windowHandle, SwShow);
+            _ = SetForegroundWindow(windowHandle);
         }
     }
 
