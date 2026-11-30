@@ -737,6 +737,21 @@ mod tests {
     }
 
     #[cfg(feature = "legacy-shims")]
+    fn assert_f64_parity(lhs: f64, rhs: f64) {
+        #[cfg(not(miri))]
+        assert_eq!(lhs.to_bits(), rhs.to_bits());
+        #[cfg(miri)]
+        assert!((lhs - rhs).abs() < 1e-12, "Miri ULP drift: {lhs} vs {rhs}");
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    fn assert_f64x5_parity(lhs: &[f64; 5], rhs: &[f64; 5]) {
+        for (&a, &b) in lhs.iter().zip(rhs) {
+            assert_f64_parity(a, b);
+        }
+    }
+
+    #[cfg(feature = "legacy-shims")]
     #[test]
     fn abi_v2_spring_matches_legacy_shim() {
         let ok = VnStatus::Ok as i32;
@@ -756,8 +771,8 @@ mod tests {
             vn_visualizer_step_spring_v2(&raw const req, &raw mut out),
             ok
         );
-        assert_eq!(out.value.to_bits(), pos.to_bits());
-        assert_eq!(out.velocity.to_bits(), vel.to_bits());
+        assert_f64_parity(out.value, pos);
+        assert_f64_parity(out.velocity, vel);
     }
 
     #[cfg(feature = "legacy-shims")]
@@ -797,15 +812,12 @@ mod tests {
             call_bar_frame_v2(&req, levels.as_ptr(), &mut bars, &mut meta),
             VnStatus::Ok as i32
         );
-        assert_eq!(
-            meta.current_opacity.to_bits(),
-            leg_meta.current_opacity.to_bits()
-        );
+        assert_f64_parity(meta.current_opacity, leg_meta.current_opacity);
         assert_eq!(meta.is_settled, leg_meta.is_settled);
-        assert_eq!(bars.current_heights, leg_bars.current_heights);
-        assert_eq!(bars.smoothed_heights, leg_bars.smoothed_heights);
-        assert_eq!(bars.sorted_heights, leg_bars.sorted_heights);
-        assert_eq!(bars.draw_heights, leg_bars.draw_heights);
+        assert_f64x5_parity(&bars.current_heights, &leg_bars.current_heights);
+        assert_f64x5_parity(&bars.smoothed_heights, &leg_bars.smoothed_heights);
+        assert_f64x5_parity(&bars.sorted_heights, &leg_bars.sorted_heights);
+        assert_f64x5_parity(&bars.draw_heights, &leg_bars.draw_heights);
     }
 
     #[cfg(feature = "legacy-shims")]
