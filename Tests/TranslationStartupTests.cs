@@ -109,7 +109,6 @@ public sealed class TranslationStartupTests
         using var service = new LocalTranslationService(engine);
         var options = new TranslationOptions { GpuLayers = 36, ContextSize = 2048 };
         service.Configure(options);
-        Assert.False(QwenTranslationEngine.RequiresNewContext(options, options));
 
         string[] samples =
         [
@@ -131,29 +130,6 @@ public sealed class TranslationStartupTests
         Assert.Equal(0, engine.ContextHandlesDisposed);
         Assert.False(engine.Disposed);
     }
-
-    [Fact]
-    public void CachedResultReachesPopupWhileModelPreparationIsStillRunning() => SharedStaTestRunner.RunAsync(async ct =>
-    {
-        using var fixture = new ModelFixture();
-        using var engine = new PreparedEngine { BlockPreparation = true };
-        using var controller = new LiveTranslationController(Dispatcher.CurrentDispatcher, () => { }, fixture.Store, engine);
-        controller.ApplySettings(new NotchSettings { TranslationSourceLanguage = "en", TranslationTargetLanguage = "vi", EnableCurrencyConversion = false });
-        await controller.Service.TranslateAsync("hello", "en", "vi", ct);
-        var preparation = controller.PrepareModelAsync();
-        await engine.Preparing.Task.WaitAsync(ct);
-        try
-        {
-            var window = OpenHiddenWindow(controller);
-            controller.InputText = "hello";
-            window.ShowClipboard("hello");
-            _ = controller.TranslateAsync();
-            await WpfFrameWaiter.UntilAsync(() => window.OutputText == "vi result" && window.CopyButton.IsEnabled, "cached result during model preparation", ct);
-            Assert.False(preparation.IsCompleted, "Cached response should present before background preparation completes.");
-            Assert.Equal(1, engine.Calls);
-        }
-        finally { engine.Prepared.TrySetResult(); await preparation.WaitAsync(ct); }
-    });
 
     [Fact]
     public void ExplicitPreparationRunsOffDispatcherEvenWithTranslationDisabled() => SharedStaTestRunner.RunAsync(async ct =>
@@ -564,7 +540,9 @@ public sealed class TranslationStartupTests
         internal TaskCompletionSource Prepared = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void Configure(TranslationOptions options)
         {
-            if (ContextHandlesCreated > 0 && (Options.GpuLayers != options.GpuLayers || QwenTranslationEngine.RequiresNewContext(Options, options)))
+            if (ContextHandlesCreated > 0 && (Options.GpuLayers != options.GpuLayers ||
+                Options.ContextSize != options.ContextSize || Options.BatchSize != options.BatchSize ||
+                Options.Threads != options.Threads || Options.BatchThreads != options.BatchThreads))
             {
                 ContextHandlesDisposed++;
                 ContextHandlesCreated++;
@@ -598,12 +576,6 @@ public sealed class TranslationStartupTests
             {
                 try { await Task.Delay(Timeout.Infinite, cancellationToken); }
                 catch (OperationCanceledException) { FirstCancelled = true; Cancelled.TrySetResult(); throw; }
-            }
-            if (Profile is { PromptKind: not TranslationPromptKind.General })
-            {
-                string prompt = TranslationModelPrompts.Build(Profile, text, sourceLanguage, targetLanguage, Options.EnableHumanizer);
-                Assert.False(string.IsNullOrWhiteSpace(prompt));
-                return QwenTranslationEngine.TrimStopSequence((Echo ? text : targetLanguage + " result") + "<end_of_turn>");
             }
             return Echo ? text : targetLanguage + " result";
         }

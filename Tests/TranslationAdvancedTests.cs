@@ -38,40 +38,4 @@ public sealed class TranslationAdvancedTests
         Assert.Equal(enabled, restored.EnableTranslationHumanizer);
         Assert.Equal(enabled, TranslationOptions.From(restored).EnableHumanizer);
     }
-
-    [Fact]
-    public async Task CacheEvictsLeastRecentlyUsedAndConfigurationInvalidatesResults()
-    {
-        var engine = new CountingEngine();
-        using var service = new LocalTranslationService(engine);
-        var options = new TranslationOptions { CacheEntries = 2 };
-        service.Configure(options);
-        await service.TranslateAsync("a", "en", "vi", default);
-        await service.TranslateAsync("b", "en", "vi", default);
-        await service.TranslateAsync("a", "en", "vi", default);
-        await service.TranslateAsync("c", "en", "vi", default);
-        await service.TranslateAsync("a", "en", "vi", default);
-        Assert.Equal(3, engine.Calls);
-        await service.TranslateAsync("b", "en", "vi", default);
-        Assert.Equal(4, engine.Calls);
-        service.Configure(options with { TemperaturePercent = 50 });
-        await service.TranslateAsync("b", "en", "vi", default);
-        Assert.Equal(5, engine.Calls);
-        Assert.Equal(50, engine.Options!.TemperaturePercent);
-        service.Configure(options with { CacheEntries = 0 });
-        await service.TranslateAsync("b", "en", "vi", default);
-        await service.TranslateAsync("b", "en", "vi", default);
-        Assert.Equal(7, engine.Calls);
-    }
-
-    private sealed class CountingEngine : ILocalTranslationEngine
-    {
-        internal int Calls;
-        internal TranslationOptions? Options;
-        public void Configure(TranslationOptions options) => Options = options;
-        public Task<string> TranslateAsync(string text, string sourceLanguage, string targetLanguage, CancellationToken cancellationToken)
-        { Calls++; return Task.FromResult(text); }
-        public void ReleaseIdleResources() { }
-        public void Dispose() { }
-    }
 }

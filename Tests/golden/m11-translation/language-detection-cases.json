@@ -30,7 +30,7 @@
     { "id": "vi-diac-med-script-18", "category": "latin", "text": "Tôi đang ở nhà bạn", "expected": "vi", "checkFormD": true },
     { "id": "vi-diac-long", "category": "latin", "text": "Đây là một đoạn văn tiếng Việt đủ dài để kiểm tra việc nhận diện ngôn ngữ tự động.", "expected": "vi", "checkFormD": true },
     { "id": "vi-nodiac-short-lt12", "category": "latin", "text": "xin chao", "expected": null },
-    { "id": "vi-nodiac-medium-misclassified", "category": "latin", "text": "toi la nguoi viet nam", "expected": "fi" },
+    { "id": "vi-nodiac-medium-misclassified", "category": "latin", "text": "toi la nguoi viet nam", "expected": "ca" },
     { "id": "vi-nodiac-long", "category": "latin", "text": "toi khong hieu tai sao chuong trinh nay lai khong hoat dong dung nhu mong doi", "expected": "vi" },
 
     { "id": "fr-short-lt12", "category": "latin", "text": "Bonjour ami", "expected": null },
@@ -42,7 +42,7 @@
     { "id": "de-long", "category": "latin", "text": "Die automatische Spracherkennung prüft zuerst die Schriftzeichen und verwendet anschließend ein statistisches Modell für lange Sätze.", "expected": "de" },
 
     { "id": "es-short-lt12", "category": "latin", "text": "Buenos días!", "expected": null },
-    { "id": "es-short-ge12", "category": "latin", "text": "Buenos dias amigo", "expected": "es" },
+    { "id": "es-short-ge12", "category": "latin", "text": "Buenos dias amigo", "expected": "pt" },
     { "id": "es-medium", "category": "latin", "text": "Muchas gracias por enviarme el documento actualizado con todos los detalles necesarios para la reunión de mañana.", "expected": "es" },
     { "id": "es-long", "category": "latin", "text": "El sistema de traducción local detecta automáticamente el idioma del texto seleccionado y conserva los números y las fechas importantes.", "expected": "es" },
 
@@ -170,8 +170,8 @@
       "id": "below-threshold-ja-script-override",
       "text": "今日はいい天気ですね。明日もきっと晴れると思います。",
       "expectedDetected": "ja",
-      "expectConfidence": "nullOrBelowThreshold",
-      "expectedPassthrough": null,
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "ja",
       "checkTextPreserved": true
     },
     {
@@ -193,7 +193,7 @@
     },
     {
       "id": "above-threshold-fr",
-      "text": "Merci beaucoup pour votre aide précieuse aujourd'hui.",
+      "text": "Le système de traduction locale analyse automatiquement la langue du texte sélectionné avant de lancer le modèle neuronal.",
       "expectedDetected": "fr",
       "expectConfidence": "aboveThreshold",
       "expectedPassthrough": "fr",

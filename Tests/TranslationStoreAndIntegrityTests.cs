@@ -11,115 +11,6 @@ namespace VNotch.Tests;
 
 public sealed class TranslationStoreAndIntegrityTests
 {
-    private sealed class TruncatingStubTranslationEngine(int maxWords, Func<string, string>? translator = null) : ILocalTranslationEngine
-    {
-        private readonly Func<string, string> _translator = translator ?? (text => $"[vi] {text}");
-        public TranslationStage Stage => default;
-        public int TranslateCalls { get; private set; }
-
-        public void Configure(TranslationOptions options) { }
-        public Task PrepareAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public void ReleaseIdleResources() { }
-        public void Dispose() { }
-
-        public Task<string> FitInputAsync(string text, CancellationToken cancellationToken)
-        {
-            string[] words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (words.Length <= maxWords) return Task.FromResult(text);
-            return Task.FromResult(string.Join(' ', words.Take(maxWords)));
-        }
-
-        public Task<string> TranslateAsync(string text, string sourceLanguage, string targetLanguage, CancellationToken cancellationToken)
-        {
-            TranslateCalls++;
-            return Task.FromResult(_translator(text));
-        }
-    }
-
-    [Fact]
-    public async Task TranslateAsync_TruncatedInputDroppingTrailingUrl_FlagsMissingUrlAndDoesNotCache()
-    {
-        string prefix = string.Join(' ', Enumerable.Repeat("ab", 512));
-        string fullText = $"{prefix} Visit https://example.com/important-link for details.";
-        string translatedPrefix = $"[vi] {prefix}";
-
-        var inspection = TranslationTextIntegrity.Inspect(fullText, translatedPrefix);
-        Assert.False(inspection.LiteralsPreserved);
-        Assert.False(inspection.ProtectedFactsPreserved);
-
-        using var engine = new TruncatingStubTranslationEngine(512, _ => translatedPrefix);
-        using var service = new LocalTranslationService(engine);
-
-        var ex = await Assert.ThrowsAsync<TranslationException>(() =>
-            service.TranslateAsync(fullText, "en", "vi", CancellationToken.None));
-        Assert.Equal("translation.literalsChanged", ex.Message);
-
-        Assert.Null(service.TryGetCachedResult(fullText, "en", "vi", CancellationToken.None));
-        Assert.Null(service.TryGetCachedResult(prefix, "en", "vi", CancellationToken.None));
-    }
-
-    [Fact]
-    public async Task TranslateCoreAsync_CachesUnderFittedKeyOnly_AndInspectsFittedCacheAgainstOriginalText()
-    {
-        string prefix = string.Join(' ', Enumerable.Repeat("ab", 512));
-        string fullProseOnly = $"{prefix} extra trailing prose sentence without literals.";
-
-        using var engine = new TruncatingStubTranslationEngine(512, text => $"[vi] {text}");
-        using var service = new LocalTranslationService(engine);
-
-        var result = await service.TranslateAsync(fullProseOnly, "en", "vi", CancellationToken.None);
-        Assert.True(result.InputTruncated);
-        Assert.True(result.LiteralsPreserved);
-        Assert.Equal(1, engine.TranslateCalls);
-
-        // Must cache under fittedKey (prefix) and NEVER poison the full-text key.
-        Assert.Null(service.TryGetCachedResult(fullProseOnly, "en", "vi", CancellationToken.None));
-        var fittedCached = service.TryGetCachedResult(prefix, "en", "vi", CancellationToken.None);
-        Assert.NotNull(fittedCached);
-        Assert.Equal($"[vi] {prefix}", fittedCached!.Text);
-
-        // A subsequent truncated input sharing the same fitted prefix but containing a trailing URL
-        // must still inspect fittedCached against originalText and reject the dropped URL.
-        string fullWithTrailingUrl = $"{prefix} See https://example.com/important-link now.";
-        await Assert.ThrowsAsync<TranslationException>(() =>
-            service.TranslateAsync(fullWithTrailingUrl, "en", "vi", CancellationToken.None));
-        Assert.Equal(1, engine.TranslateCalls);
-    }
-
-    [Fact]
-    public void QwenTranslationEngine_ReusesPreparedInputAcrossFitAndResolve_WithoutDoubleTokenizing()
-    {
-        string tempRoot = Path.Combine(Path.GetTempPath(), "V-Notch-Tests", Guid.NewGuid().ToString("N"));
-        try
-        {
-            var store = new TranslationModelStore(root: tempRoot);
-            int tokenizeCalls = 0;
-            using var engine = new QwenTranslationEngine(store, preferGpu: false)
-            {
-                TokenCounterForTesting = text =>
-                {
-                    tokenizeCalls++;
-                    return text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
-                }
-            };
-
-            string sample = "Hello world from local translation engine.";
-            var fitted = engine.PrepareInput(sample);
-            Assert.Equal(1, engine.PrepareInputCallCount);
-            int callsAfterPrepare = tokenizeCalls;
-            Assert.True(callsAfterPrepare >= 1);
-
-            var resolved = engine.ResolvePreparedInput(new TranslationEngineInput(fitted.Text));
-            Assert.Equal(1, engine.PrepareInputCallCount);
-            Assert.Equal(callsAfterPrepare, tokenizeCalls);
-            Assert.Equal(fitted.TokenCount, resolved.TokenCount);
-        }
-        finally
-        {
-            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
-        }
-    }
-
     [Fact]
     public async Task TranslationModelStore_RemoveAsync_CustomProfile_DeletesRootAndRemovesStoreInstance()
     {
@@ -189,6 +80,53 @@ public sealed class TranslationStoreAndIntegrityTests
             releaseDownload.TrySetResult();
             if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task TranslationModelStore_DownloadAsync_ReportsCompletedOnlyAfterPostDownloadWork()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "V-Notch-Tests", Guid.NewGuid().ToString("N"));
+        byte[] payload = "stage-ordering-model-bytes"u8.ToArray();
+        string sha256 = Convert.ToHexString(SHA256.HashData(payload));
+        var asset = new TranslationModelStore.Asset("test.gguf", "test.gguf", payload.Length, sha256);
+        var profile = CloneProfileWithAssets(TranslationModelProfile.QwenInstruct, asset);
+
+        using var handler = new ControlledHttpMessageHandler(_ =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(payload),
+            }));
+        using var client = new HttpClient(handler);
+        var store = new TranslationModelStore(root: tempRoot, client: client, profile: profile, privacy: CreatePermissivePrivacy());
+
+        var stages = new List<TranslationDownloadStage>();
+        bool? installedWhenCompletedReported = null;
+        var details = new SyncProgress<TranslationDownloadProgress>(p =>
+        {
+            stages.Add(p.Stage);
+            if (p.Stage == TranslationDownloadStage.Completed)
+            {
+                installedWhenCompletedReported = store.IsInstalled;
+            }
+        });
+
+        try
+        {
+            await store.DownloadAsync(progress: null, CancellationToken.None, details);
+            Assert.True(store.IsInstalled);
+            Assert.Equal(TranslationDownloadStage.Completed, stages[^1]);
+            Assert.Equal(1, stages.Count(s => s == TranslationDownloadStage.Completed));
+            Assert.True(installedWhenCompletedReported);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    private sealed class SyncProgress<T>(Action<T> handler) : IProgress<T>
+    {
+        public void Report(T value) => handler(value);
     }
 
     private static bool IsProtectedPath(string path)

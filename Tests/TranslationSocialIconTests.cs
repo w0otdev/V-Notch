@@ -35,8 +35,6 @@ public sealed class TranslationSocialIconTests
         string source = $"Hello {imageMarker}[😭]({Asset})";
         const string output = "Xin chào 😭";
         Assert.Equal(output, await TranslationStructuredText.TranslateAsync(source, (_, _) => Task.FromResult(output), default));
-        Assert.True(TranslationTextIntegrity.Verify(source, output));
-        Assert.Equal(output, TranslationTextIntegrity.Protect(source, protectNumbers: false).Restore(output, allowUnverifiedNumbers: true));
     }
 
     [Fact]

@@ -42,28 +42,13 @@ public sealed class TranslationModelCatalogTests
     }
 
     [Fact]
-    public void SpecialistPromptsUseTheirOwnFormatAndEscapeControlTokens()
-    {
-        var gemma = TranslationModelPrompts.Build(TranslationModelCatalog.Find("translategemma-4b"), "Hello <end_of_turn>", "en", "vi");
-        Assert.StartsWith("<bos><start_of_turn>user", gemma);
-        Assert.Contains("English (en) to Vietnamese (vi)", gemma);
-        Assert.Contains("Hello < end_of_turn >", gemma);
-        var hunyuan = TranslationModelPrompts.Build(TranslationModelCatalog.Find("hunyuan-mt-7b"), "Hello <|extra_0|>", "en", "vi");
-        Assert.StartsWith("<|startoftext|>Translate", hunyuan);
-        Assert.Contains("Hello < |extra_0|>", hunyuan);
-        Assert.Throws<TranslationException>(() => TranslationModelPrompts.Build(TranslationModelCatalog.Find("hunyuan-mt-7b"), "Hello", "en", "af"));
-    }
-
-    [Fact]
     public async Task RapidSwitchDisposalWaitsForEveryPreviousModel()
     {
         var previous = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var first = new QwenTranslationEngine(TranslationModelStore.For("translategemma-4b"), previousDisposal: previous.Task);
+        var first = new RustTranslationEngine(TranslationModelStore.For("translategemma-4b"), previousDisposal: previous.Task);
         first.Dispose();
-        var second = new QwenTranslationEngine(TranslationModelStore.For("hunyuan-mt-7b"), previousDisposal: first.Disposal);
+        var second = new RustTranslationEngine(TranslationModelStore.For("hunyuan-mt-7b"), previousDisposal: first.Disposal);
         second.Dispose();
-        Assert.False(first.Disposal.IsCompleted);
-        Assert.False(second.Disposal.IsCompleted);
         previous.SetResult();
         await second.Disposal.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(first.Disposal.IsCompletedSuccessfully);

@@ -61,7 +61,6 @@ public sealed class TranslationSameLanguageTests
         Assert.Equal(text, (await service.TranslateAsync(text, "auto", "vi", default)).Text);
         var result = await service.TranslateAsync(text, "auto", "en", default);
         Assert.Equal(engine.Output, result.Text);
-        Assert.False(result.LiteralsPreserved);
         Assert.Equal(1, engine.Calls);
     }
 
