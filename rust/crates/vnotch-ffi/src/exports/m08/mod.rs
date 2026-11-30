@@ -497,6 +497,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn legacy_stream_copy_rejects_invalid_handle_value_without_os_deref() {
+        unsafe extern "system" fn noop_read(_ctx: isize, _buf: *mut u8, _cap: i32) -> i32 {
+            0
+        }
+        unsafe extern "system" fn noop_write(_ctx: isize, _buf: *const u8, _len: i32) -> i32 {
+            0
+        }
+        let mut written = -1i64;
+        let mut err = 0i32;
+        let rc_src = legacy::vn_clipboard_stream_copy(
+            -1,
+            0,
+            None,
+            Some(noop_write),
+            0,
+            1024,
+            &raw mut written,
+            &raw mut err,
+        );
+        assert_eq!(rc_src, VnStatus::Fail as i32);
+        assert_eq!(err, 6);
+        assert_eq!(written, 0);
+
+        let mut err_dst = 0i32;
+        let rc_dst = legacy::vn_clipboard_stream_copy(
+            0,
+            -1,
+            Some(noop_read),
+            None,
+            0,
+            1024,
+            &raw mut written,
+            &raw mut err_dst,
+        );
+        assert_eq!(rc_dst, VnStatus::Fail as i32);
+        assert_eq!(err_dst, 6);
+    }
+
     fn empty_drop_input<'a>() -> crate::sys::m08::store_host::DropResolveInput<'a> {
         crate::sys::m08::store_host::DropResolveInput {
             text: None,

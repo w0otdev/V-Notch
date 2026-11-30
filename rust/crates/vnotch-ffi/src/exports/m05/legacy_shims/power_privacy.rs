@@ -208,7 +208,7 @@ pub extern "system" fn vn_battery_apply_system_power_status(
             &mut snap,
         );
         // SAFETY: `io_state` is non-null.
-        unsafe { write_unaligned_out(io_state, legacy_from_snapshot(&snap)) }
+        write_unaligned_out(io_state, legacy_from_snapshot(&snap))
     })
 }
 
@@ -243,7 +243,7 @@ pub extern "system" fn vn_battery_apply_nt_battery_state(
             &mut snap,
         );
         // SAFETY: `io_state` is non-null.
-        unsafe { write_unaligned_out(io_state, legacy_from_snapshot(&snap)) }
+        write_unaligned_out(io_state, legacy_from_snapshot(&snap))
     })
 }
 
@@ -257,7 +257,7 @@ pub extern "system" fn vn_battery_query_all(out_state: *mut VnBatteryStateOut) -
     ffi_guard(|| {
         let snap = sample_system_battery();
         // SAFETY: `write_unaligned_out` validates non-null `out_state`.
-        unsafe { write_unaligned_out(out_state, legacy_from_snapshot(&snap)) }
+        write_unaligned_out(out_state, legacy_from_snapshot(&snap))
     })
 }
 
@@ -284,7 +284,7 @@ pub extern "system" fn vn_bluetooth_monitor_detect_device_type(
             detect_bluetooth_device_type(&name) as i32
         };
         // SAFETY: `out_type` is non-null.
-        unsafe { write_unaligned_out(out_type, dev_type) }
+        write_unaligned_out(out_type, dev_type)
     })
 }
 
@@ -312,7 +312,7 @@ pub extern "system" fn vn_bluetooth_monitor_extract_name_start(
                 .map_err(|_| VnStatus::LimitExceeded)?
         };
         // SAFETY: `out_start` is non-null.
-        unsafe { write_unaligned_out(out_start, start) }
+        write_unaligned_out(out_start, start)
     })
 }
 
@@ -340,7 +340,7 @@ pub extern "system" fn vn_bluetooth_battery_parse_percentage(
         };
         let pct = parse_bluetooth_battery_percentage(slice);
         // SAFETY: `out_percentage` is non-null.
-        unsafe { write_unaligned_out(out_percentage, pct) }
+        write_unaligned_out(out_percentage, pct)
     })
 }
 
@@ -366,7 +366,7 @@ pub extern "system" fn vn_bluetooth_battery_read_devices(
             .map_err(|e| VnStatus::from(&e))?;
         let total = i32::try_from(devices.len()).unwrap_or(i32::MAX);
         // SAFETY: `out_total_count` is non-null.
-        unsafe { write_unaligned_out(out_total_count, total) }?;
+        write_unaligned_out(out_total_count, total)?;
         let write_count = cap_usize.min(devices.len());
         for (idx, dev) in devices.iter().take(write_count).enumerate() {
             let mut id_buf = [0u16; 260];
@@ -407,7 +407,7 @@ pub extern "system" fn vn_privacy_indicator_has_min_active_duration(
     ffi_guard(|| {
         let active = has_min_active_duration(start_file_time, utc_now_ticks, minimum_ticks);
         // SAFETY: `write_unaligned_out` validates non-null `out_active`.
-        unsafe { write_unaligned_out(out_active, u8::from(active)) }
+        write_unaligned_out(out_active, u8::from(active))
     })
 }
 
@@ -430,7 +430,7 @@ pub extern "system" fn vn_privacy_indicator_is_ignored_mic_process(
         let name = unsafe { read_utf16_arg(process_name, process_name_len) }?;
         let ignored = is_ignored_mic_process(&name);
         // SAFETY: `out_ignored` is non-null.
-        unsafe { write_unaligned_out(out_ignored, u8::from(ignored)) }
+        write_unaligned_out(out_ignored, u8::from(ignored))
     })
 }
 
@@ -456,10 +456,8 @@ pub extern "system" fn vn_privacy_indicator_normalize_app_name_slice(
         let start_i32 = i32::try_from(start).map_err(|_| VnStatus::LimitExceeded)?;
         let len_i32 = i32::try_from(len).map_err(|_| VnStatus::LimitExceeded)?;
         // SAFETY: Output pointers verified non-null.
-        unsafe {
-            write_unaligned_out(out_start, start_i32)?;
-            write_unaligned_out(out_len, len_i32)
-        }
+        write_unaligned_out(out_start, start_i32)?;
+        write_unaligned_out(out_len, len_i32)
     })
 }
 
@@ -498,10 +496,8 @@ pub extern "system" fn vn_privacy_indicator_evaluate_mic_gate(
             &mut last_ticks,
         );
         // SAFETY: Both output pointers are verified non-null.
-        unsafe {
-            write_unaligned_out(inout_last_signal_utc_ticks, last_ticks)?;
-            write_unaligned_out(out_active, u8::from(active))
-        }
+        write_unaligned_out(inout_last_signal_utc_ticks, last_ticks)?;
+        write_unaligned_out(out_active, u8::from(active))
     })
 }
 
@@ -547,7 +543,7 @@ pub extern "system" fn vn_privacy_indicator_merge_active_apps(
         let kept = merge_active_apps(&active, sort_by_name != 0);
         let kept_len = i32::try_from(kept.len()).map_err(|_| VnStatus::LimitExceeded)?;
         // SAFETY: `out_count` verified non-null.
-        unsafe { write_unaligned_out(out_count, kept_len) }?;
+        write_unaligned_out(out_count, kept_len)?;
         if out_cap < kept_len {
             return Err(VnStatus::BufferTooSmall);
         }
@@ -610,7 +606,7 @@ pub extern "system" fn vn_privacy_consumers_create(
             .insert(LegacyConsumers { procs })
             .map_err(|e| VnStatus::from(&e))?;
         // SAFETY: `out_handle` verified non-null.
-        unsafe { write_unaligned_out(out_handle, handle) }
+        write_unaligned_out(out_handle, handle)
     })
 }
 
@@ -653,7 +649,7 @@ pub extern "system" fn vn_privacy_consumers_match(
                 || (!raw_str.is_empty() && contains_consumer_icase(exe, &raw_str))
         });
         // SAFETY: `out_match` verified non-null.
-        unsafe { write_unaligned_out(out_match, u8::from(matched)) }
+        write_unaligned_out(out_match, u8::from(matched))
     })
 }
 
@@ -672,7 +668,7 @@ pub extern "system" fn vn_privacy_consent_cache_create(out_handle: *mut i64) -> 
             .insert(PrivacyConsentCacheHost::new())
             .map_err(|e| VnStatus::from(&e))?;
         // SAFETY: `out_handle` verified non-null.
-        unsafe { write_unaligned_out(out_handle, handle) }
+        write_unaligned_out(out_handle, handle)
     })
 }
 
@@ -754,10 +750,8 @@ pub extern "system" fn vn_privacy_consumers_query_package_cache(
             )
         });
         // SAFETY: Both output pointers verified non-null.
-        unsafe {
-            write_unaligned_out(out_count, count)?;
-            write_unaligned_out(out_contains, u8::from(contains))
-        }
+        write_unaligned_out(out_count, count)?;
+        write_unaligned_out(out_contains, u8::from(contains))
     })
 }
 
@@ -795,7 +789,7 @@ pub extern "system" fn vn_privproc_matches_exe_name(
         let expected = unsafe { read_utf16_arg(exe_name, exe_name_len) }?;
         let matches = !expected.is_empty() && entry_str.eq_ignore_ascii_case(&expected);
         // SAFETY: `out_matches` verified non-null.
-        unsafe { write_unaligned_out(out_matches, u8::from(matches)) }
+        write_unaligned_out(out_matches, u8::from(matches))
     })
 }
 
@@ -833,7 +827,7 @@ pub extern "system" fn vn_privproc_contains_consumer(
             }
         }
         // SAFETY: `out_running` verified non-null.
-        unsafe { write_unaligned_out(out_running, u8::from(running)) }
+        write_unaligned_out(out_running, u8::from(running))
     })
 }
 
@@ -856,7 +850,7 @@ pub extern "system" fn vn_bandicam_is_supported_output_path(
         let path = unsafe { read_utf16_arg(path_ptr, path_len) }?;
         let ok = bandicam_is_supported_output_path(&path);
         // SAFETY: `out_supported` verified non-null.
-        unsafe { write_unaligned_out(out_supported, u8::from(ok)) }
+        write_unaligned_out(out_supported, u8::from(ok))
     })
 }
 
@@ -879,7 +873,7 @@ pub extern "system" fn vn_ffmpeg_is_screen_capture_command(
         let cmd = unsafe { read_utf16_arg(cmd_ptr, cmd_len) }?;
         let ok = ffmpeg_is_screen_capture_command(&cmd);
         // SAFETY: `out_is_capture` verified non-null.
-        unsafe { write_unaligned_out(out_is_capture, u8::from(ok)) }
+        write_unaligned_out(out_is_capture, u8::from(ok))
     })
 }
 
@@ -943,7 +937,7 @@ pub extern "system" fn vn_privacy_poll_recorders(
             }
         }
         // SAFETY: `out_active` verified non-null.
-        unsafe { write_unaligned_out(out_active, u8::from(active)) }
+        write_unaligned_out(out_active, u8::from(active))
     })
 }
 
@@ -970,10 +964,8 @@ pub extern "system" fn vn_mic_probe_create(
             })
             .map_err(|e| VnStatus::from(&e))?;
         // SAFETY: Both output pointers verified non-null.
-        unsafe {
-            write_unaligned_out(out_hresult, 0)?;
-            write_unaligned_out(out_handle, handle)
-        }
+        write_unaligned_out(out_hresult, 0)?;
+        write_unaligned_out(out_handle, handle)
     })
 }
 
@@ -1024,10 +1016,8 @@ pub extern "system" fn vn_mic_probe_rebuild(
         let matched = probe.host.rebuild(&pids);
         let count = i32::from(matched != 0);
         // SAFETY: Output pointers verified non-null.
-        unsafe {
-            write_unaligned_out(out_hresult, 0)?;
-            write_unaligned_out(out_count, count)
-        }
+        write_unaligned_out(out_hresult, 0)?;
+        write_unaligned_out(out_count, count)
     })
 }
 
@@ -1052,7 +1042,7 @@ pub extern "system" fn vn_mic_probe_get_process_id(
         }
         let pid = *probe.pids.lock().get(idx_u).ok_or(VnStatus::InvalidArg)?;
         // SAFETY: `out_process_id` verified non-null.
-        unsafe { write_unaligned_out(out_process_id, pid) }
+        write_unaligned_out(out_process_id, pid)
     })
 }
 
@@ -1084,7 +1074,7 @@ pub extern "system" fn vn_mic_probe_keep(
         let len = i32::try_from(next.len()).unwrap_or(i32::MAX);
         *probe.pids.lock() = next;
         // SAFETY: `out_count` verified non-null.
-        unsafe { write_unaligned_out(out_count, len) }
+        write_unaligned_out(out_count, len)
     })
 }
 
@@ -1111,10 +1101,8 @@ pub extern "system" fn vn_mic_probe_sample(
         let now_ticks = crate::sys::m05::utc_now_dotnet_ticks();
         let (active, peak) = probe.host.sample(now_ticks, has_cand);
         // SAFETY: Output pointers verified non-null.
-        unsafe {
-            write_unaligned_out(out_has_active, u8::from(active))?;
-            write_unaligned_out(out_peak, peak)?;
-            write_unaligned_out(out_any_invalid, 0)
-        }
+        write_unaligned_out(out_has_active, u8::from(active))?;
+        write_unaligned_out(out_peak, peak)?;
+        write_unaligned_out(out_any_invalid, 0)
     })
 }

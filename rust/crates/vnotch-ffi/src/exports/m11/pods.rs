@@ -63,16 +63,7 @@ pub(super) fn read_unaligned_req<T: Copy>(ptr: *const T) -> Result<T, VnStatus> 
 }
 
 #[cfg(feature = "legacy-shims")]
-pub(super) fn write_unaligned_out<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
-    if ptr.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: Checked non-null; `write_unaligned` supports packed ABI 2.1 caller structs.
-    unsafe {
-        ptr.write_unaligned(value);
-    }
-    Ok(())
-}
+pub(super) use crate::write_unaligned_out;
 
 #[cfg(feature = "legacy-shims")]
 pub(super) fn write_u16_out(

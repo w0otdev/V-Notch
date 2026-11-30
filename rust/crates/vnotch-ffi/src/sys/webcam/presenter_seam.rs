@@ -37,6 +37,16 @@ pub trait WebcamPresenterSeam: Send + Sync {
     /// # Errors
     /// Returns the failing Win32/D3D9 `HRESULT` on `StretchRect` failure.
     fn present_upload_to_render_target(&self) -> Result<(), i32>;
+
+    /// Invokes `f(device9_ptr, max_dimensions)` while holding the presenter lock across `from_raw_device9`.
+    fn with_locked_device9(&self, f: &mut dyn FnMut(isize, (i32, i32)));
+
+    /// Executes `copy_fn(upload_surface9_ptr)` and, on `hr == 0`, blits `webcam_upload9` to
+    /// `render_target9` while holding one presenter lock, returning `(hr, width, height, surface9_ptr)`.
+    fn present_gpu_upload(
+        &self,
+        copy_fn: &mut dyn FnMut(isize) -> (i32, i32, i32),
+    ) -> (i32, i32, i32, isize);
 }
 
 /// Borrowed D3D9 COM interface bundle used by [`upload_cpu_bgra8_to_d3d9`].

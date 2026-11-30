@@ -426,6 +426,36 @@ impl crate::sys::webcam::WebcamPresenterSeam for Mutex<D3D9Presenter> {
         // SAFETY: `guard` holds `Mutex<D3D9Presenter>`, keeping all three D3D9 COM interfaces alive.
         unsafe { crate::sys::webcam::stretch_upload_to_render_target(target) }
     }
+
+    fn with_locked_device9(&self, f: &mut dyn FnMut(isize, (i32, i32))) {
+        let guard = self.lock();
+        f(guard.device9_ptr(), guard.max_dimensions());
+    }
+
+    fn present_gpu_upload(
+        &self,
+        copy_fn: &mut dyn FnMut(isize) -> (i32, i32, i32),
+    ) -> (i32, i32, i32, isize) {
+        let guard = self.lock();
+        let target = crate::sys::webcam::D3D9UploadTarget {
+            device9_ptr: guard.device9_ptr(),
+            upload_ptr: guard.webcam_upload9_ptr(),
+            render_target_ptr: guard.surface9_ptr(),
+        };
+        let (hr, w, h) = copy_fn(target.upload_ptr);
+        if hr != 0 {
+            return (hr, w, h, 0);
+        }
+        if target.device9_ptr == 0 || target.upload_ptr == 0 || target.render_target_ptr == 0 {
+            return (E_INVALIDARG.0, w, h, 0);
+        }
+        // SAFETY: `guard` holds `Mutex<D3D9Presenter>`, keeping `device9`, `webcam_upload9`, and
+        // `render_target9` alive across `SurfaceCopy::present` and `StretchRect`.
+        match unsafe { crate::sys::webcam::stretch_upload_to_render_target(target) } {
+            Ok(()) => (0, w, h, target.render_target_ptr),
+            Err(blit_hr) => (blit_hr, w, h, 0),
+        }
+    }
 }
 
 /// Resolves an active [`D3D9Presenter`] handle as a [`WebcamPresenterSeam`] trait object.

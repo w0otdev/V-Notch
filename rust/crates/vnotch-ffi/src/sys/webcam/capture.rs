@@ -460,31 +460,29 @@ impl WebcamCaptureEngine {
     }
 
     fn bind_presenter_device9(&self, presenter: &dyn WebcamPresenterSeam) {
-        let dev9 = presenter.device9_ptr();
-        let mut copy_guard = self.surface_copy.lock();
-        let prev = self.gpu_device9_ptr.swap(dev9, Ordering::AcqRel);
-        if dev9 == 0 {
-            *copy_guard = None;
-            self.slot.lock().clear_gpu_pending(false);
-            return;
-        }
-        let cleared_or_changed = prev != dev9
-            || copy_guard
-                .as_ref()
-                .is_some_and(|(cached_dev, _, _, _)| *cached_dev != dev9);
-        if cleared_or_changed {
-            *copy_guard = None;
-            self.slot.lock().clear_gpu_pending(false);
-        }
-        if copy_guard.is_none() {
-            let (max_w, max_h) = presenter.max_dimensions();
-            if max_w > 0 && max_h > 0 {
-                // SAFETY: `dev9` is borrowed from live `D3D9Presenter`.
+        presenter.with_locked_device9(&mut |dev9, (max_w, max_h)| {
+            let mut copy_guard = self.surface_copy.lock();
+            let prev = self.gpu_device9_ptr.swap(dev9, Ordering::AcqRel);
+            if dev9 == 0 {
+                *copy_guard = None;
+                self.slot.lock().clear_gpu_pending(false);
+                return;
+            }
+            let cleared_or_changed = prev != dev9
+                || copy_guard
+                    .as_ref()
+                    .is_some_and(|(cached_dev, _, _, _)| *cached_dev != dev9);
+            if cleared_or_changed {
+                *copy_guard = None;
+                self.slot.lock().clear_gpu_pending(false);
+            }
+            if copy_guard.is_none() && max_w > 0 && max_h > 0 {
+                // SAFETY: `dev9` is borrowed while `Mutex<D3D9Presenter>` is locked by caller.
                 if let Ok(copy) = unsafe { SurfaceCopy::from_raw_device9(dev9, max_w, max_h) } {
                     *copy_guard = Some((dev9, max_w, max_h, copy));
                 }
             }
-        }
+        });
     }
 
     fn acquire_gpu_frame(
@@ -495,20 +493,18 @@ impl WebcamCaptureEngine {
         let Some(p) = presenter else {
             return self.gpu_fallback(generation, (0, 0), E_INVALIDARG.0);
         };
-        let (hr, w, h) = self.poll_surface_copy(p.upload_surface9_ptr());
+        let (hr, w, h, surface9_ptr) =
+            p.present_gpu_upload(&mut |upload_ptr| self.poll_surface_copy(upload_ptr));
         if hr == 1 {
             return frame_status(generation, (w, h), WebcamFrameKind::Pending, hr);
         }
         if hr < 0 {
             return self.gpu_fallback(generation, (w, h), hr);
         }
-        if let Err(blit_hr) = p.present_upload_to_render_target() {
-            return self.gpu_fallback(generation, (w, h), blit_hr);
-        }
         self.slot.lock().clear_gpu_pending(false);
         AcquiredFrame {
             generation,
-            surface9_ptr: p.surface9_ptr(),
+            surface9_ptr,
             width: w,
             height: h,
             stride: w * 4,
@@ -522,7 +518,7 @@ impl WebcamCaptureEngine {
         let Some((_, w, h, ref copy)) = *copy_guard else {
             return (E_INVALIDARG.0, 0, 0);
         };
-        // SAFETY: `upload_ptr` is borrowed from live `D3D9Presenter`.
+        // SAFETY: `upload_ptr` is borrowed under `Mutex<D3D9Presenter>` lock from `present_gpu_upload`.
         let hr = unsafe { copy.present(upload_ptr) };
         (hr, w, h)
     }
@@ -1300,6 +1296,16 @@ mod tests {
         }
         fn present_upload_to_render_target(&self) -> Result<(), i32> {
             Ok(())
+        }
+        fn with_locked_device9(&self, f: &mut dyn FnMut(isize, (i32, i32))) {
+            f(self.0.load(Ordering::Acquire), (0, 0));
+        }
+        fn present_gpu_upload(
+            &self,
+            copy_fn: &mut dyn FnMut(isize) -> (i32, i32, i32),
+        ) -> (i32, i32, i32, isize) {
+            let (hr, w, h) = copy_fn(0);
+            (hr, w, h, 0)
         }
     }
 

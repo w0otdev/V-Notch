@@ -98,18 +98,4 @@ pub fn fill_fixed_u16<const N: usize>(src: &str, dst: &mut [u16; N]) -> usize {
     written
 }
 
-/// Writes a primitive/packed output value using `ptr::write_unaligned` after null check.
-///
-/// # Errors
-/// Returns [`VnStatus::InvalidArg`] if `out` is null.
-///
-/// # Safety
-/// `out` must point to valid writable storage for `T` when non-null.
-pub(super) unsafe fn write_unaligned_out<T>(out: *mut T, value: T) -> Result<(), VnStatus> {
-    if out.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: Caller verified `out` is valid and non-null.
-    unsafe { ptr::write_unaligned(out, value) };
-    Ok(())
-}
+pub(super) use crate::write_unaligned_out;

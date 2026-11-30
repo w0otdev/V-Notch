@@ -292,7 +292,7 @@ pub extern "system" fn vn_appnotify_evaluate_and_format(
             }
         };
         // SAFETY: `out_result` verified non-null.
-        unsafe { write_unaligned_out(out_result, result) }
+        write_unaligned_out(out_result, result)
     })
 }
 
@@ -345,7 +345,7 @@ pub extern "system" fn vn_appnotify_compute_banner_metrics(
             is_multiline_body: u8::from(m.is_multiline_body),
         };
         // SAFETY: `out_metrics` verified non-null.
-        unsafe { write_unaligned_out(out_metrics, pod) }
+        write_unaligned_out(out_metrics, pod)
     })
 }
 
@@ -418,7 +418,7 @@ pub extern "system" fn vn_ai_quota_notifications_create(out_tracker: *mut isize)
             .map_err(|e| VnStatus::from(&e))?;
         let native_h = isize::try_from(h).map_err(|_| VnStatus::LimitExceeded)?;
         // SAFETY: `out_tracker` verified non-null.
-        unsafe { write_unaligned_out(out_tracker, native_h) }
+        write_unaligned_out(out_tracker, native_h)
     })
 }
 
@@ -489,7 +489,7 @@ pub extern "system" fn vn_ai_quota_notifications_evaluate(
             .evaluate_sample(&sample)
             .map_err(|e| VnStatus::from(&e))?;
         // SAFETY: `out_threshold` verified non-null.
-        unsafe { write_unaligned_out(out_threshold, threshold) }
+        write_unaligned_out(out_threshold, threshold)
     })
 }
 
@@ -506,7 +506,7 @@ pub extern "system" fn vn_ai_quota_preview_register(window: isize, out_message: 
         }
         let msg = register_ai_preview_hwnd_v2(window).ok_or(VnStatus::Fail)?;
         // SAFETY: `out_message` verified non-null.
-        unsafe { write_unaligned_out(out_message, msg) }
+        write_unaligned_out(out_message, msg)
     })
 }
 
@@ -599,7 +599,7 @@ pub extern "system" fn vn_ai_usage_compute_window_visual(
             reset_minutes: v.reset_minutes,
         };
         // SAFETY: `out_visual` verified non-null.
-        unsafe { write_unaligned_out(out_visual, pod) }
+        write_unaligned_out(out_visual, pod)
     })
 }
 
@@ -636,7 +636,7 @@ pub extern "system" fn vn_ai_usage_compute_card_summary(
             action_kind: s.action_kind,
         };
         // SAFETY: `out_summary` verified non-null.
-        unsafe { write_unaligned_out(out_summary, pod) }
+        write_unaligned_out(out_summary, pod)
     })
 }
 
@@ -676,10 +676,8 @@ pub extern "system" fn vn_ai_usage_resolve_claude_setup_state(
         let (action_kind, prompt_mode) =
             resolve_claude_setup_state(ClaudeSetupStateInput { usage_state, flags });
         // SAFETY: Both output pointers verified non-null.
-        unsafe {
-            write_unaligned_out(out_action_kind, action_kind)?;
-            write_unaligned_out(out_prompt_mode, prompt_mode)
-        }
+        write_unaligned_out(out_action_kind, action_kind)?;
+        write_unaligned_out(out_prompt_mode, prompt_mode)
     })
 }
 
@@ -716,10 +714,8 @@ pub extern "system" fn vn_ai_usage_resolve_account_windows(
         }
         let (short_idx, long_idx) = resolve_account_windows(&vec);
         // SAFETY: Both output pointers verified non-null.
-        unsafe {
-            write_unaligned_out(out_short_idx, short_idx)?;
-            write_unaligned_out(out_long_idx, long_idx)
-        }
+        write_unaligned_out(out_short_idx, short_idx)?;
+        write_unaligned_out(out_long_idx, long_idx)
     })
 }
 
@@ -750,7 +746,7 @@ pub extern "system" fn vn_weather_service_clean_city(
         let city = unsafe { read_utf16_arg(city_ptr, city_len) }?;
         let cleaned = clean_city(&city);
         // SAFETY: `out_has_value` verified non-null.
-        unsafe { write_unaligned_out(out_has_value, u8::from(cleaned.is_some())) }?;
+        write_unaligned_out(out_has_value, u8::from(cleaned.is_some()))?;
         let text = cleaned.as_deref().unwrap_or("");
         // SAFETY: `write_utf16_out` checks `out_len`/`out_cap`/`out_buf`.
         unsafe { write_utf16_out(text, out_buf, out_cap, out_len) }
@@ -789,7 +785,7 @@ pub extern "system" fn vn_weather_service_round_temperature(
     ffi_guard(|| {
         let rounded = round_temperature(value);
         // SAFETY: `write_unaligned_out` validates non-null `out_rounded`.
-        unsafe { write_unaligned_out(out_rounded, rounded) }
+        write_unaligned_out(out_rounded, rounded)
     })
 }
 
@@ -836,7 +832,7 @@ pub extern "system" fn vn_weather_can_refresh(
             is_fetching != 0,
         );
         // SAFETY: `write_unaligned_out` validates non-null `out_can_refresh`.
-        unsafe { write_unaligned_out(out_can_refresh, u8::from(ok)) }
+        write_unaligned_out(out_can_refresh, u8::from(ok))
     })
 }
 
@@ -885,9 +881,7 @@ pub extern "system" fn vn_weather_decide_settings_change(
             &next,
         );
         // SAFETY: Output pointers verified non-null.
-        unsafe {
-            write_unaligned_out(out_action, action as i32)?;
-            write_unaligned_out(out_should_clear, u8::from(clear))
-        }
+        write_unaligned_out(out_action, action as i32)?;
+        write_unaligned_out(out_should_clear, u8::from(clear))
     })
 }

@@ -24,7 +24,7 @@ use vnotch_core::clipboard::preview::{
     PreviewDecodeOptions, decode_preview_bgra, hash_encoded_image_sha256, hash_pixels_sha256,
 };
 use vnotch_core::clipboard::record_log::{RecordLog, RecordReadStatus};
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, HANDLE};
 use zeroize::Zeroizing;
 
 use super::{borrow_u16_slice, borrow_utf16_as_string, write_val};
@@ -776,8 +776,12 @@ fn stream_read_chunk(
     buf: &mut [u8],
     error: *mut i32,
 ) -> Result<usize, i32> {
+    if source == -1 {
+        let _ = write_val(error, ERROR_INVALID_HANDLE.cast_signed());
+        return Err(VnStatus::Fail as i32);
+    }
     if source != 0 {
-        // SAFETY: Caller owns valid open Win32 file handle `source` for this call; `ManuallyDrop` avoids closing it.
+        // SAFETY: Caller owns valid open Win32 file handle `source` (not `-1`) for this call; `ManuallyDrop` avoids closing it.
         let mut src = ManuallyDrop::new(unsafe { File::from_raw_handle(source as HANDLE) });
         return src.read(buf).map_err(|e| {
             let _ = write_val(error, e.raw_os_error().unwrap_or(-1));
@@ -806,8 +810,12 @@ fn stream_write_chunk(
     data: &[u8],
     error: *mut i32,
 ) -> Result<(), i32> {
+    if destination == -1 {
+        let _ = write_val(error, ERROR_INVALID_HANDLE.cast_signed());
+        return Err(VnStatus::Fail as i32);
+    }
     if destination != 0 {
-        // SAFETY: Caller owns valid open Win32 file handle `destination` for this call; `ManuallyDrop` avoids closing it.
+        // SAFETY: Caller owns valid open Win32 file handle `destination` (not `-1`) for this call; `ManuallyDrop` avoids closing it.
         let mut dst = ManuallyDrop::new(unsafe { File::from_raw_handle(destination as HANDLE) });
         return dst.write_all(data).map_err(|e| {
             let _ = write_val(error, e.raw_os_error().unwrap_or(-1));
@@ -824,6 +832,38 @@ fn stream_write_chunk(
         return Err(VnStatus::Fail as i32);
     }
     Ok(())
+}
+
+fn stream_copy_loop(
+    source: isize,
+    destination: isize,
+    read_fn: Option<StreamReadFn>,
+    write_fn: Option<StreamWriteFn>,
+    context: isize,
+    maximum: i64,
+    written: *mut i64,
+    error: *mut i32,
+) -> i32 {
+    let mut buf = Zeroizing::new(vec![0u8; 65_536]);
+    let mut total = 0i64;
+    loop {
+        let n = match stream_read_chunk(source, read_fn, context, &mut buf, error) {
+            Ok(0) => return VnStatus::Ok as i32,
+            Ok(n) => n,
+            Err(code) => return code,
+        };
+        let n_i64 = i64::try_from(n).unwrap_or(i64::MAX);
+        if n_i64 > maximum - total {
+            return STREAM_QUOTA_EXCEEDED;
+        }
+        if let Err(code) = stream_write_chunk(destination, write_fn, context, &buf[..n], error) {
+            return code;
+        }
+        total += n_i64;
+        if write_val(written, total).is_err() {
+            return VnStatus::InvalidArg as i32;
+        }
+    }
 }
 
 /// Copies up to `maximum` bytes using Win32 handles or stdcall callbacks (`vn_clipboard_stream_copy`).
@@ -847,27 +887,20 @@ pub extern "system" fn vn_clipboard_stream_copy(
         {
             return VnStatus::InvalidArg as i32;
         }
-        let mut buf = Zeroizing::new(vec![0u8; 65_536]);
-        let mut total = 0i64;
-        loop {
-            let n = match stream_read_chunk(source, read_fn, context, &mut buf, error) {
-                Ok(0) => return VnStatus::Ok as i32,
-                Ok(n) => n,
-                Err(code) => return code,
-            };
-            let n_i64 = i64::try_from(n).unwrap_or(i64::MAX);
-            if n_i64 > maximum - total {
-                return STREAM_QUOTA_EXCEEDED;
-            }
-            if let Err(code) = stream_write_chunk(destination, write_fn, context, &buf[..n], error)
-            {
-                return code;
-            }
-            total += n_i64;
-            if write_val(written, total).is_err() {
-                return VnStatus::InvalidArg as i32;
-            }
+        if source == -1 || destination == -1 {
+            let _ = write_val(error, ERROR_INVALID_HANDLE.cast_signed());
+            return VnStatus::Fail as i32;
         }
+        stream_copy_loop(
+            source,
+            destination,
+            read_fn,
+            write_fn,
+            context,
+            maximum,
+            written,
+            error,
+        )
     }))
     .unwrap_or(VnStatus::Panic as i32)
 }
