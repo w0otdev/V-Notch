@@ -129,7 +129,41 @@ internal sealed class SpotlightAiService : IDisposable
         ulong requestId = Volatile.Read(ref pendingId.Value);
         using CancellationTokenRegistration cancelReg = token.Register(() => TryCancelStream(requestId));
 
-        await foreach (StreamChunk chunk in events.Reader.ReadAllAsync(token).ConfigureAwait(false))
+        await foreach (string delta in ReadStreamChunksAsync(events.Reader, onGeminiParts, onUsage, token).ConfigureAwait(false))
+        {
+            yield return delta;
+        }
+    }
+
+    internal static async IAsyncEnumerable<string> StreamFromSerializedEventsAsync(
+        SpotlightSessionChannel channel,
+        ulong requestId,
+        string eventsJson,
+        (Action<JsonElement[]>? OnGeminiParts, Action<AiUsageSnapshot>? OnUsage) callbacks = default)
+    {
+        var events = Channel.CreateUnbounded<StreamChunk>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        using IDisposable sub = channel.Subscribe((kind, ev) =>
+            HandleStreamEvent(kind, ev, requestId, events.Writer));
+        channel.DispatchSerializedEvents(eventsJson);
+
+        await foreach (string delta in ReadStreamChunksAsync(
+            events.Reader,
+            callbacks.OnGeminiParts,
+            callbacks.OnUsage,
+            CancellationToken.None).ConfigureAwait(false))
+        {
+            yield return delta;
+        }
+    }
+
+    private static async IAsyncEnumerable<string> ReadStreamChunksAsync(
+        ChannelReader<StreamChunk> reader,
+        Action<JsonElement[]>? onGeminiParts,
+        Action<AiUsageSnapshot>? onUsage,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        await foreach (StreamChunk chunk in reader.ReadAllAsync(token).ConfigureAwait(false))
         {
             if (chunk.Error != null)
             {

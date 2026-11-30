@@ -89,6 +89,25 @@ internal sealed class SpotlightSessionChannel : IDisposable
         }
     }
 
+    internal void DispatchSerializedEvents(string json)
+    {
+        lock (_dispatchGate)
+        {
+            Action<string, JsonElement>[] snapshot;
+            lock (_gate)
+            {
+                if (_disposed || _handlers.Count == 0)
+                {
+                    return;
+                }
+
+                snapshot = [.. _handlers];
+            }
+
+            DispatchEvents(json, snapshot);
+        }
+    }
+
     public void Dispose()
     {
         CancellationTokenSource? cts;

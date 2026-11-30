@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using VNotch.Services.Spotlight;
 
@@ -97,6 +98,36 @@ internal static unsafe partial class M09Native
         internal uint Pad1;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnSpotlightEntranceSizeReq
+    {
+        internal double MeasureWidth;
+        internal double DesiredHeight;
+        internal double ActualHeight;
+        internal double MarginLeft;
+        internal double MarginTop;
+        internal double MarginRight;
+        internal double MarginBottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnSpotlightEntranceSizeOut
+    {
+        internal double Width;
+        internal double Height;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnSpotlightFallbackReq
+    {
+        internal byte* TextUtf8;
+        internal uint TextLen;
+        internal uint Pad0;
+        internal byte* KeyUtf8;
+        internal uint KeyLen;
+        internal uint Pad1;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_spotlight_ai_prune_context(
         byte* messagesJsonUtf8,
@@ -109,48 +140,38 @@ internal static unsafe partial class M09Native
         VnOwnedBytes* outNameUtf8);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_spotlight_layout_resolve_measure_width(
+    private static partial int vn_spotlight_layout_resolve_measure_width_v2(
         double actualWidth,
         double configuredWidth,
-        out double outWidth);
+        double* outWidth);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_spotlight_layout_calculate_entrance_size(
-        double measureWidth,
-        double desiredHeight,
-        double actualHeight,
-        double marginLeft,
-        double marginTop,
-        double marginRight,
-        double marginBottom,
-        out double outWidth,
-        out double outHeight);
+    private static partial int vn_spotlight_layout_calculate_entrance_size_v2(
+        VnSpotlightEntranceSizeReq* req,
+        VnSpotlightEntranceSizeOut* outSize);
 
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_system_catalog_extract_fallback_len(
-        ReadOnlySpan<char> keywordsPtr,
-        int keywordsLen,
-        out int outLen);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_spotlight_system_catalog_extract_fallback_len_v2(
+        byte* keywordsUtf8,
+        uint keywordsLen,
+        uint* outLen);
 
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_system_catalog_should_use_fallback(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        ReadOnlySpan<char> keyPtr,
-        int keyLen,
-        out byte outUseFallback);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_spotlight_system_catalog_should_use_fallback_v2(
+        VnSpotlightFallbackReq* req,
+        byte* outUseFallback);
 
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_launcher_is_target_string_safe(
-        ReadOnlySpan<char> target,
-        int targetLen,
-        out byte outSafe);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_spotlight_launcher_is_target_string_safe_v2(
+        byte* targetUtf8,
+        uint targetLen,
+        byte* outSafe);
 
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_launcher_is_apps_folder_target(
-        ReadOnlySpan<char> target,
-        int targetLen,
-        out byte outIsAppsFolder);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_spotlight_launcher_is_apps_folder_target_v2(
+        byte* targetUtf8,
+        uint targetLen,
+        byte* outIsAppsFolder);
 
     internal static string FormatModelName(string? model, string? provider) =>
         M05Native.WithUtf8Pair(model, provider, static (m, p) =>
@@ -198,9 +219,10 @@ internal static unsafe partial class M09Native
 
     internal static double ResolveMeasureWidth(double actualWidth, double configuredWidth)
     {
+        double width = 0;
         NativeResult.RequireSuccess(
-            vn_spotlight_layout_resolve_measure_width(actualWidth, configuredWidth, out double width),
-            nameof(vn_spotlight_layout_resolve_measure_width));
+            vn_spotlight_layout_resolve_measure_width_v2(actualWidth, configuredWidth, &width),
+            nameof(vn_spotlight_layout_resolve_measure_width_v2));
         return width;
     }
 
@@ -213,54 +235,78 @@ internal static unsafe partial class M09Native
         double marginRight,
         double marginBottom)
     {
+        var req = new VnSpotlightEntranceSizeReq
+        {
+            MeasureWidth = measureWidth,
+            DesiredHeight = desiredHeight,
+            ActualHeight = actualHeight,
+            MarginLeft = marginLeft,
+            MarginTop = marginTop,
+            MarginRight = marginRight,
+            MarginBottom = marginBottom,
+        };
+        VnSpotlightEntranceSizeOut size = default;
         NativeResult.RequireSuccess(
-            vn_spotlight_layout_calculate_entrance_size(
-                measureWidth,
-                desiredHeight,
-                actualHeight,
-                marginLeft,
-                marginTop,
-                marginRight,
-                marginBottom,
-                out double width,
-                out double height),
-            nameof(vn_spotlight_layout_calculate_entrance_size));
-        return (width, height);
+            vn_spotlight_layout_calculate_entrance_size_v2(&req, &size),
+            nameof(vn_spotlight_layout_calculate_entrance_size_v2));
+        return (size.Width, size.Height);
     }
 
-    internal static int ExtractCatalogFallbackLength(string keywords)
-    {
-        ReadOnlySpan<char> span = keywords.AsSpan();
-        NativeResult.RequireSuccess(
-            vn_spotlight_system_catalog_extract_fallback_len(span, span.Length, out int len),
-            nameof(vn_spotlight_system_catalog_extract_fallback_len));
-        return len;
-    }
+    internal static int ExtractCatalogFallbackLength(string keywords) =>
+        M05Native.WithUtf8(keywords, static utf8 =>
+        {
+            uint utf8ByteLen = 0;
+            fixed (byte* p = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_spotlight_system_catalog_extract_fallback_len_v2(p, (uint)utf8.Length, &utf8ByteLen),
+                    nameof(vn_spotlight_system_catalog_extract_fallback_len_v2));
+            }
 
-    internal static bool ShouldUseCatalogFallback(string text, string key)
-    {
-        ReadOnlySpan<char> textSpan = text.AsSpan();
-        ReadOnlySpan<char> keySpan = key.AsSpan();
-        NativeResult.RequireSuccess(
-            vn_spotlight_system_catalog_should_use_fallback(
-                textSpan,
-                textSpan.Length,
-                keySpan,
-                keySpan.Length,
-                out byte useFallback),
-            nameof(vn_spotlight_system_catalog_should_use_fallback));
-        return useFallback != 0;
-    }
+            int clamped = Math.Min((int)utf8ByteLen, utf8.Length);
+            return Encoding.UTF8.GetCharCount(utf8[..clamped]);
+        });
 
-    internal static bool IsTargetStringSafe(string target)
-    {
-        ReadOnlySpan<char> span = target.AsSpan();
-        return vn_spotlight_launcher_is_target_string_safe(span, span.Length, out byte safe) == 0 && safe != 0;
-    }
+    internal static bool ShouldUseCatalogFallback(string text, string key) =>
+        M05Native.WithUtf8Pair(text, key, static (t, k) =>
+        {
+            byte useFallback = 0;
+            fixed (byte* pText = t, pKey = k)
+            {
+                var req = new VnSpotlightFallbackReq
+                {
+                    TextUtf8 = pText,
+                    TextLen = (uint)t.Length,
+                    KeyUtf8 = pKey,
+                    KeyLen = (uint)k.Length,
+                };
+                NativeResult.RequireSuccess(
+                    vn_spotlight_system_catalog_should_use_fallback_v2(&req, &useFallback),
+                    nameof(vn_spotlight_system_catalog_should_use_fallback_v2));
+            }
 
-    internal static bool IsAppsFolderTarget(string target)
-    {
-        ReadOnlySpan<char> span = target.AsSpan();
-        return vn_spotlight_launcher_is_apps_folder_target(span, span.Length, out byte isApps) == 0 && isApps != 0;
-    }
+            return useFallback != 0;
+        });
+
+    internal static bool IsTargetStringSafe(string target) =>
+        M05Native.WithUtf8(target, static utf8 =>
+        {
+            byte safe = 0;
+            fixed (byte* p = utf8)
+            {
+                return vn_spotlight_launcher_is_target_string_safe_v2(p, (uint)utf8.Length, &safe) ==
+                       (int)NativeStatus.Ok && safe != 0;
+            }
+        });
+
+    internal static bool IsAppsFolderTarget(string target) =>
+        M05Native.WithUtf8(target, static utf8 =>
+        {
+            byte isApps = 0;
+            fixed (byte* p = utf8)
+            {
+                return vn_spotlight_launcher_is_apps_folder_target_v2(p, (uint)utf8.Length, &isApps) ==
+                       (int)NativeStatus.Ok && isApps != 0;
+            }
+        });
 }

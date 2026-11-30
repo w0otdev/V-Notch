@@ -96,7 +96,16 @@ public sealed class SpotlightSafeHandleTests : IDisposable
         Assert.Equal(string.Empty, M09Native.FormatModelName(string.Empty, string.Empty));
         Assert.Empty(M09Native.PruneAiContext([]));
         Assert.False(M09Native.IsTargetStringSafe("  \t "));
+        Assert.True(M09Native.IsTargetStringSafe(@"C:\Windows\notepad.exe"));
         Assert.True(M09Native.IsAppsFolderTarget(@"SHELL:APPSFOLDER\App"));
+        Assert.False(M09Native.IsAppsFolderTarget(@"C:\Windows\notepad.exe"));
+        Assert.Equal(3, M09Native.ExtractCatalogFallbackLength("ÄÖÜ;abc"));
+        Assert.True(M09Native.ShouldUseCatalogFallback("  ", "spotlight.system.key"));
+        Assert.False(M09Native.ShouldUseCatalogFallback("Display Label", "spotlight.system.key"));
+        Assert.Equal(680, M09Native.ResolveMeasureWidth(double.NaN, 680));
+        (double w, double h) = M09Native.CalculateEntranceSize(680, 120, 80, 10, 8, 10, 8);
+        Assert.Equal(660, w);
+        Assert.Equal(104, h);
     }
 
     public void Dispose()
