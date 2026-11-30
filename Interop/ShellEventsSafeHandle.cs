@@ -25,7 +25,9 @@ internal sealed partial class ShellEventsSafeHandle : VNotchSafeHandle
         [property: JsonPropertyName("invisible_mode")] bool? InvisibleMode,
         [property: JsonPropertyName("device_id")] string? DeviceId = null,
         [property: JsonPropertyName("flow")] int? Flow = null,
-        [property: JsonPropertyName("reason")] string? Reason = null);
+        [property: JsonPropertyName("reason")] string? Reason = null,
+        [property: JsonPropertyName("generation")] ulong? Generation = null,
+        [property: JsonPropertyName("message")] string? Message = null);
 
     private ShellEventsSafeHandle()
     {

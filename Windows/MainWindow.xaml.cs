@@ -776,9 +776,7 @@ public partial class MainWindow : Window
         DetachDesktopTransparentFrameHandler();
         DisposeIdleAutoHide();
         _fullscreenController?.Dispose();
-        if (_camera != null) _camera.FrameAvailable -= OnCameraFrameAvailable;
-        DisposeCameraPresenter();
-        _camera?.Dispose();
+        DisposeCameraController();
         DisposeGestureController();
         CancelDragDropTimers();
         CountdownWidget.Dispose();

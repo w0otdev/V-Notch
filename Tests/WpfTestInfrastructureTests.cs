@@ -1,11 +1,9 @@
-using System.Runtime.InteropServices.WindowsRuntime;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using VNotch.Controllers;
-using Windows.Graphics.Imaging;
 using Xunit;
 
 namespace VNotch.Tests;
@@ -55,8 +53,7 @@ public sealed class WpfTestInfrastructureTests
         for (int frame = 1; frame <= 3; frame++)
         {
             byte[] pixels = Enumerable.Range(0, 4).SelectMany(_ => new byte[] { (byte)(frame * 20), 30, 40, 255 }).ToArray();
-            using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(pixels.AsBuffer(), BitmapPixelFormat.Bgra8, 2, 2, BitmapAlphaMode.Ignore);
-            Assert.True(await Task.Run(() => presenter.UploadWebcam(bitmap, 7), cancellationToken));
+            Assert.True(await Task.Run(() => WebcamTestSurfaceHelper.UploadBgra8(presenter, pixels, 2, 2, 7), cancellationToken));
             await WpfFrameWaiter.UntilAsync(() => presented == frame, "webcam surface swap", cancellationToken);
             var snapshot = ImageSourceSnapshot.Capture(presenter.ImageSource, 2, 2);
             byte[] output = new byte[16];
@@ -94,8 +91,7 @@ public sealed class WpfTestInfrastructureTests
         var presented = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         presenter.FramePresented += _ => presented.TrySetResult();
         byte[] pixels = [128, 192, 32, 255];
-        using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(pixels.AsBuffer(), BitmapPixelFormat.Bgra8, 1, 1, BitmapAlphaMode.Ignore);
-        Assert.True(presenter.UploadWebcam(bitmap, 1));
+        Assert.True(WebcamTestSurfaceHelper.UploadBgra8(presenter, pixels, 1, 1, 1));
         await presented.Task.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
         var d3d = Assert.IsType<D3DImage>(presenter.ImageSource);
         var snapshot = ImageSourceSnapshot.Capture(d3d, d3d.PixelWidth, d3d.PixelHeight);

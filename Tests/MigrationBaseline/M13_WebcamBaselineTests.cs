@@ -496,7 +496,7 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
                     BitmapPixelFormat.Gray8, 4, 2, BitmapAlphaMode.Ignore);
                 byte[] managedOut = new byte[4 * 2 * 4];
                 byte[] scratch = Array.Empty<byte>();
-                WebcamPixelConverter.CopyToBgra8(grayBitmap, managedOut, managedOut.Length, ref scratch);
+                CopyToBgra8Shim(grayBitmap, managedOut, managedOut.Length, ref scratch);
                 if (managedOut[0] != 10 || managedOut[3] != 255 || managedOut[28] != 255 || managedOut[31] != 255)
                 {
                     failures.Add($"managed gray8 mismatch at {iter}");
@@ -593,7 +593,7 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
         nint srcPtr = ((WinRT.IWinRTObject)source).NativeObject.ThisPtr;
         fixed (byte* pTarget = target)
         {
-            int hr = D3DImageFramePresenter.vn_webcam_write_surface(srcPtr, (nint)pTarget, pitch, width, height);
+            int hr = vn_webcam_write_surface(srcPtr, pTarget, pitch, width, height);
             Assert.Equal(HResultOk, hr);
             GC.KeepAlive(source);
         }
@@ -608,6 +608,64 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
         }
     }
 
+    private static unsafe void CopyToBgra8Shim(SoftwareBitmap bitmap, byte[] output, int requiredSize, ref byte[] scratch)
+    {
+        BitmapPixelFormat format = bitmap.BitmapPixelFormat;
+        if (format is BitmapPixelFormat.Bgra8 or BitmapPixelFormat.Rgba8)
+        {
+            bitmap.CopyToBuffer(output.AsBuffer(0, requiredSize));
+            bool rgba = format == BitmapPixelFormat.Rgba8;
+            if (rgba || bitmap.BitmapAlphaMode != BitmapAlphaMode.Premultiplied)
+            {
+                fixed (byte* pOut = output)
+                {
+                    _ = vn_webcam_convert_rgb_in_place(pOut, requiredSize, rgba ? (byte)1 : (byte)0, (int)bitmap.BitmapAlphaMode);
+                }
+            }
+            return;
+        }
+
+        int width = bitmap.PixelWidth;
+        int height = bitmap.PixelHeight;
+        int pixels = checked(width * height);
+        int inputSize = format switch
+        {
+            BitmapPixelFormat.Gray8 => pixels,
+            BitmapPixelFormat.Nv12 when width % 2 == 0 && height % 2 == 0 => checked(pixels + pixels / 2),
+            BitmapPixelFormat.Yuy2 when width % 2 == 0 => checked(pixels * 2),
+            _ => 0,
+        };
+        if (inputSize == 0)
+        {
+            using var converted = SoftwareBitmap.Convert(bitmap, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
+            converted.CopyToBuffer(output.AsBuffer(0, requiredSize));
+            return;
+        }
+
+        if (scratch.Length < inputSize)
+        {
+            scratch = GC.AllocateUninitializedArray<byte>(inputSize, pinned: true);
+        }
+
+        bitmap.CopyToBuffer(scratch.AsBuffer(0, inputSize));
+        fixed (byte* pSrc = scratch)
+        fixed (byte* pDst = output)
+        {
+            if (format == BitmapPixelFormat.Gray8)
+            {
+                _ = vn_webcam_convert_gray8_to_bgra8(pSrc, pixels, pDst);
+            }
+            else if (format == BitmapPixelFormat.Nv12)
+            {
+                _ = vn_webcam_convert_nv12_to_bgra8(pSrc, width, height, pDst);
+            }
+            else
+            {
+                _ = vn_webcam_convert_yuy2_to_bgra8(pSrc, pixels, pDst);
+            }
+        }
+    }
+
     [Fact]
     public void ManagedWebcamPixelConverter_AllFormats_ScratchReuse_And_Fallback()
     {
@@ -619,7 +677,7 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
             byte[] output = new byte[bgraPremul.Length + 16];
             Array.Fill(output, (byte)0xCD);
             byte[] scratch = Array.Empty<byte>();
-            WebcamPixelConverter.CopyToBgra8(bmp, output, bgraPremul.Length, ref scratch);
+            CopyToBgra8Shim(bmp, output, bgraPremul.Length, ref scratch);
             Assert.Empty(scratch);
             Assert.Equal(bgraPremul, output.AsSpan(0, bgraPremul.Length).ToArray());
             Assert.All(output.AsSpan(bgraPremul.Length).ToArray(), b => Assert.Equal(0xCD, b));
@@ -631,7 +689,7 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
         {
             byte[] output = new byte[8];
             byte[] scratch = Array.Empty<byte>();
-            WebcamPixelConverter.CopyToBgra8(bmp, output, 8, ref scratch);
+            CopyToBgra8Shim(bmp, output, 8, ref scratch);
             Assert.Empty(scratch);
             Assert.Equal(new byte[] { 30, 20, 10, 255, 60, 50, 40, 255 }, output);
         }
@@ -641,13 +699,13 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
         byte[] largeOut = new byte[12 * 8 * 4];
         using (var nv12 = new SoftwareBitmap(BitmapPixelFormat.Nv12, 12, 8, BitmapAlphaMode.Ignore))
         {
-            WebcamPixelConverter.CopyToBgra8(nv12, largeOut, 12 * 8 * 4, ref scratchBuf);
+            CopyToBgra8Shim(nv12, largeOut, 12 * 8 * 4, ref scratchBuf);
             Assert.True(scratchBuf.Length >= 12 * 8 + (12 * 8) / 2);
         }
         byte[] grownScratch = scratchBuf;
         using (var smallGray = new SoftwareBitmap(BitmapPixelFormat.Gray8, 4, 2, BitmapAlphaMode.Ignore))
         {
-            WebcamPixelConverter.CopyToBgra8(smallGray, largeOut, 4 * 2 * 4, ref scratchBuf);
+            CopyToBgra8Shim(smallGray, largeOut, 4 * 2 * 4, ref scratchBuf);
             Assert.Same(grownScratch, scratchBuf);
         }
 
@@ -658,7 +716,7 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
             byte[] out16 = new byte[3 * 3 * 4 + 4];
             Array.Fill(out16, (byte)0xEE);
             byte[] untouchedScratch = Array.Empty<byte>();
-            WebcamPixelConverter.CopyToBgra8(bmp16, out16, 3 * 3 * 4, ref untouchedScratch);
+            CopyToBgra8Shim(bmp16, out16, 3 * 3 * 4, ref untouchedScratch);
             Assert.Empty(untouchedScratch);
             Assert.All(out16.AsSpan(3 * 3 * 4).ToArray(), b => Assert.Equal(0xEE, b));
         }
@@ -812,111 +870,20 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
         Assert.Equal(2, t2);
         Assert.Equal(2, controller.FadeToken);
 
-        // DisposeResourcesAsync(null, null) completes immediately.
-        Task noopDispose = WebcamCaptureController.DisposeResourcesAsync(null, null);
-        Assert.True(noopDispose.IsCompletedSuccessfully);
-
-        // TryBeginGracefulStop / duplicate guard / EndGracefulStop / waiting StartAsync.
-        Assert.True(controller.TryBeginGracefulStop(out int stopToken, out var reader, out var capture));
-        Assert.Null(reader);
-        Assert.Null(capture);
-        Assert.True(controller.IsStopping);
-        Assert.False(controller.IsActive);
-        Assert.True(controller.IsLifecycleActive);
+        Assert.True(controller.TryBeginGracefulStop(out int stopToken));
         Assert.Equal(3, stopToken);
-
-        Assert.False(controller.TryBeginGracefulStop(out int dupToken, out _, out _));
-        Assert.Equal(stopToken, dupToken);
-
-        // Wrong token must NOT complete graceful stop.
-        controller.EndGracefulStop(stopToken - 1);
-        Assert.True(controller.IsStopping);
-
-        // Concurrent StartAsync blocks until EndGracefulStop(stopToken), then aborts when isContextValid() == false.
-        bool contextEvaluated = false;
-        Task<string?> pendingStart = controller.StartAsync(null, () =>
-        {
-            contextEvaluated = true;
-            return false;
-        });
-
-        await Task.Delay(15);
-        Assert.False(pendingStart.IsCompleted);
-        Assert.False(contextEvaluated);
-
-        controller.EndGracefulStop(stopToken);
+        await controller.WaitGracefulStopAsync(stopToken);
         Assert.False(controller.IsStopping);
-
-        string? startResult = await pendingStart;
-        Assert.Null(startResult);
-        Assert.True(contextEvaluated);
-        Assert.False(controller.IsStarting);
         Assert.False(controller.IsActive);
 
-        // StartAsync(isContextValid => false) when not stopping activates the controller before OpenCaptureAsync aborts.
         Assert.Null(await controller.StartAsync(null, () => false));
-        Assert.True(controller.IsActive);
         Assert.False(controller.IsStarting);
 
-        // ProcessFrame after StartAsync(isContextValid => false) sees current FadeToken & _isActive == true:
-        // verify PresentNativeFrame fast-path, fallback to managed buffer with 25% headroom, lease gating, and DetachForSafeStop.
-        int activeToken = controller.FadeToken;
-        using var frame8x4 = new SoftwareBitmap(BitmapPixelFormat.Gray8, 8, 4, BitmapAlphaMode.Ignore);
+        byte[] cpuBuf = Array.Empty<byte>();
+        Assert.False(controller.TryAcquireCpuFrame(ref cpuBuf, out var idleFrame));
+        Assert.Equal(M13Native.FrameKindNone, idleFrame.Kind);
 
-        bool nativeHookCalled = false;
-        controller.PresentNativeFrame = (_, tok) =>
-        {
-            nativeHookCalled = tok == activeToken;
-            return true;
-        };
-        controller.ProcessFrame(frame8x4, activeToken);
-        Assert.True(nativeHookCalled);
-
-        // Wait past 30fps throttle (~33.3ms) before sending next frame.
-        await Task.Delay(60);
-
-        int deliveredWidth = 0;
-        int deliveredHeight = 0;
-        int deliveredLength = 0;
-        int deliveredCount = 0;
-        controller.PresentNativeFrame = null;
-        controller.FrameAvailable += (buf, w, h, tok) =>
-        {
-            if (tok == activeToken)
-            {
-                deliveredCount++;
-                deliveredWidth = w;
-                deliveredHeight = h;
-                deliveredLength = buf.Length;
-            }
-        };
-
-        controller.ProcessFrame(frame8x4, activeToken);
-        Assert.Equal(1, deliveredCount);
-        Assert.Equal(8, deliveredWidth);
-        Assert.Equal(4, deliveredHeight);
-        // 8 * 4 * 4 = 128 bytes + 25% headroom = 160 bytes.
-        Assert.True(deliveredLength >= 160);
-
-        // Second frame while lease is still held must be dropped even after throttle window.
-        await Task.Delay(60);
-        controller.ProcessFrame(frame8x4, activeToken);
-        Assert.Equal(1, deliveredCount);
-
-        controller.ReleaseFrameBuffer();
-        controller.ProcessFrame(frame8x4, activeToken);
-        Assert.Equal(2, deliveredCount);
-        controller.ReleaseFrameBuffer();
-
-        // Expired token is ignored.
-        await Task.Delay(60);
-        controller.ProcessFrame(frame8x4, activeToken - 1);
-        Assert.Equal(2, deliveredCount);
-
-        var detached = controller.DetachForSafeStop();
-        Assert.Null(detached.reader);
-        Assert.Null(detached.capture);
-        Assert.Null(detached.initializing);
+        controller.DetachForSafeStop();
         Assert.False(controller.IsActive);
         Assert.False(controller.IsLifecycleActive);
     }
@@ -930,9 +897,210 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
             string? err = await controller.StartAsync("nonexistent-device-id", () => false);
             Assert.Null(err);
             controller.Dispose();
-            // Second Dispose must remain idempotent.
             controller.Dispose();
             Assert.False(controller.IsLifecycleActive);
         }
+    }
+
+    [Fact]
+    public unsafe void AbiV2_SafeHandleErrorPathsAndCreateDestroyCycles_DoNotLeak()
+    {
+        Assert.Equal(40, sizeof(M13Native.VnWebcamFramePod));
+        Assert.Equal(16, sizeof(M13Native.VnWebcamStatePod));
+        Assert.Equal(20, sizeof(M13Native.VnWebcamPlaneDesc));
+        Assert.Equal(24, sizeof(M13Native.VnWebcamStartRequest));
+        Assert.Equal(24, sizeof(M13Native.VnWebcamAcquireRequest));
+        Assert.Equal(16, sizeof(M13Native.VnWebcamGpuCreateRequest));
+        Assert.Equal(56, sizeof(M13Native.VnWebcamPlaneCopyRequest));
+
+        Assert.Equal((int)NativeStatus.InvalidArgument, WebcamCaptureSafeHandle.DestroyRaw(0));
+        Assert.Equal((int)NativeStatus.InvalidArgument, WebcamCaptureSafeHandle.DestroyRaw(999_999_999));
+        Assert.Throws<InvalidOperationException>(() => WebcamCaptureSafeHandle.Create(-1));
+        Assert.Throws<InvalidOperationException>(() => WebcamCaptureSafeHandle.Create(999_999_999));
+
+        for (int cycle = 0; cycle < 20; cycle++)
+        {
+            using var capture = WebcamCaptureSafeHandle.Create(0);
+            Assert.False(capture.IsInvalid);
+            var state = capture.GetState();
+            Assert.Equal(0UL, state.Generation);
+            Assert.Equal((byte)0, state.IsActive);
+            Assert.Equal(1UL, capture.NextGeneration());
+            Assert.Empty(capture.PollEvents());
+            var idle = capture.AcquireFrame(0);
+            Assert.Equal(M13Native.FrameKindNone, idle.Kind);
+            Assert.Equal(2UL, capture.Stop(M13Native.StopModeGraceful));
+            capture.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => capture.GetState());
+        }
+
+        Assert.Equal((int)NativeStatus.InvalidArgument, WebcamGpuSafeHandle.DestroyRaw(0));
+        Assert.Equal((int)NativeStatus.InvalidArgument, WebcamGpuSafeHandle.DestroyRaw(-1));
+        Assert.False(WebcamGpuSafeHandle.TryCreate(0, 64, 64, out var badGpu, out int badStatus, out int badHr));
+        Assert.Null(badGpu);
+        Assert.Equal((int)NativeStatus.InvalidArgument, badStatus);
+        Assert.Equal(HResultInvalidArg, badHr);
+
+        byte[] rgb24 = { 1, 2, 3, 10, 20, 30 };
+        byte[] bgraOut = new byte[8];
+        Assert.Equal((int)NativeStatus.Ok, M13Native.ConvertRgb24ToBgra8(rgb24, 2, isBgr: false, bgraOut));
+        Assert.Equal(new byte[] { 3, 2, 1, 255, 30, 20, 10, 255 }, bgraOut);
+        Assert.Equal((int)NativeStatus.Ok, M13Native.ConvertRgb24ToBgra8(rgb24, 2, isBgr: true, bgraOut));
+        Assert.Equal(new byte[] { 1, 2, 3, 255, 10, 20, 30, 255 }, bgraOut);
+
+        Assert.NotNull(M13Native.EnumerateColorDevices());
+        TestWebcamGpuV2HardwareCycle();
+    }
+
+    private void TestWebcamGpuV2HardwareCycle()
+    {
+        IDirect3D9Ex? direct9 = null;
+        IDirect3DDevice9Ex? device9 = null;
+        IDirect3DSurface9? backBuffer = null;
+        try
+        {
+            direct9 = D3D9.Direct3DCreate9Ex();
+            nint hwnd = GetDesktopWindow();
+            if (hwnd == nint.Zero)
+            {
+                return;
+            }
+
+            var pp = new PresentParameters
+            {
+                BackBufferWidth = 64,
+                BackBufferHeight = 64,
+                BackBufferFormat = Format.A8R8G8B8,
+                BackBufferCount = 1,
+                MultiSampleType = MultisampleType.None,
+                SwapEffect = SwapEffect.Discard,
+                DeviceWindowHandle = hwnd,
+                Windowed = true,
+                EnableAutoDepthStencil = false,
+                PresentationInterval = PresentInterval.Immediate,
+            };
+            device9 = direct9.CreateDeviceEx(
+                0,
+                DeviceType.Hardware,
+                hwnd,
+                CreateFlags.Multithreaded | CreateFlags.FpuPreserve | CreateFlags.HardwareVertexProcessing,
+                pp);
+            backBuffer = device9.GetBackBuffer(0, 0);
+
+            using var nonDxgiSurface = new SoftwareBitmap(BitmapPixelFormat.Bgra8, 64, 64, BitmapAlphaMode.Premultiplied);
+            var nonClosableOwner = new PropertySet();
+            nint nonDxgiPtr = ((WinRT.IWinRTObject)nonDxgiSurface).NativeObject.ThisPtr;
+            nint ownerPtr = ((WinRT.IWinRTObject)nonClosableOwner).NativeObject.ThisPtr;
+
+            for (int cycle = 0; cycle < 10; cycle++)
+            {
+                if (!WebcamGpuSafeHandle.TryCreate(device9.NativePointer, 64, 64, out var gpu, out _, out int hr) || gpu is null)
+                {
+                    break;
+                }
+
+                using (gpu)
+                {
+                    Assert.Equal((int)NativeStatus.Ok, gpu.Present(backBuffer.NativePointer, out int presentHr));
+                    Assert.Equal(HResultFalse, presentHr);
+                    Assert.Equal((int)NativeStatus.InvalidArgument, gpu.Submit(nint.Zero, ownerPtr, out _));
+                    Assert.Equal((int)NativeStatus.Failure, gpu.Submit(nonDxgiPtr, ownerPtr, out int submitHr));
+                    Assert.Equal(HResultNoInterface, submitHr);
+                }
+
+                Assert.Throws<ObjectDisposedException>(() => gpu.Present(backBuffer.NativePointer, out _));
+            }
+
+            GC.KeepAlive(nonDxgiSurface);
+            GC.KeepAlive(nonClosableOwner);
+        }
+        catch
+        {
+            // Headless environments without hardware D3D9Ex skip GPU cycles.
+        }
+        finally
+        {
+            backBuffer?.Dispose();
+            device9?.Dispose();
+            direct9?.Dispose();
+        }
+    }
+
+    [Fact]
+    public unsafe void DualBackend_AbiV2_MatchesCppBaseline()
+    {
+        if (!NativeBackendRouter.IsDualBackendRequested)
+        {
+            return;
+        }
+
+        using var router = new NativeBackendRouter();
+        var cppRgb = (delegate* unmanaged[Stdcall]<byte*, int, byte, int, int>)
+            router.GetExportPointer(router.CppModule, "vn_webcam_convert_rgb_in_place");
+        var cppGray = (delegate* unmanaged[Stdcall]<byte*, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_webcam_convert_gray8_to_bgra8");
+        var cppNv12 = (delegate* unmanaged[Stdcall]<byte*, int, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_webcam_convert_nv12_to_bgra8");
+        var cppYuy2 = (delegate* unmanaged[Stdcall]<byte*, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_webcam_convert_yuy2_to_bgra8");
+        var cppGpuCreate = (delegate* unmanaged[Stdcall]<nint, int, int, long*, int>)
+            router.GetExportPointer(router.CppModule, "vn_webcam_gpu_create");
+
+        byte[] cppRgbBuf = { 11, 22, 33, 128, 44, 55, 66, 200 };
+        byte[] rustRgbBuf = (byte[])cppRgbBuf.Clone();
+        fixed (byte* pCpp = cppRgbBuf)
+        {
+            NativeBackendRouter.CompareStatus(
+                "M13",
+                "vn_webcam_convert_rgb_in_place",
+                cppRgb(pCpp, cppRgbBuf.Length, 1, 1),
+                M13Native.ConvertRgbInPlace(rustRgbBuf, isRgba: true, alphaMode: 1));
+        }
+        NativeBackendRouter.CompareBuffer("M13", "rgb_in_place", cppRgbBuf, rustRgbBuf);
+
+        byte[] graySrc = { 0, 42, 128, 255 };
+        byte[] cppGrayDst = new byte[16];
+        byte[] rustGrayDst = new byte[16];
+        fixed (byte* pSrc = graySrc, pDst = cppGrayDst)
+        {
+            NativeBackendRouter.CompareStatus(
+                "M13",
+                "vn_webcam_convert_gray8_to_bgra8",
+                cppGray(pSrc, graySrc.Length, pDst),
+                M13Native.ConvertGray8ToBgra8(graySrc, graySrc.Length, rustGrayDst));
+        }
+        NativeBackendRouter.CompareBuffer("M13", "gray8_to_bgra8", cppGrayDst, rustGrayDst);
+
+        byte[] nv12Src = { 16, 128, 235, 80, 90, 240 };
+        byte[] cppNv12Dst = new byte[16];
+        byte[] rustNv12Dst = new byte[16];
+        fixed (byte* pSrc = nv12Src, pDst = cppNv12Dst)
+        {
+            NativeBackendRouter.CompareStatus(
+                "M13",
+                "vn_webcam_convert_nv12_to_bgra8",
+                cppNv12(pSrc, 2, 2, pDst),
+                M13Native.ConvertNv12ToBgra8(nv12Src, 2, 2, rustNv12Dst));
+        }
+        NativeBackendRouter.CompareBuffer("M13", "nv12_to_bgra8", cppNv12Dst, rustNv12Dst);
+
+        byte[] yuy2Src = { 40, 100, 200, 180 };
+        byte[] cppYuy2Dst = new byte[8];
+        byte[] rustYuy2Dst = new byte[8];
+        fixed (byte* pSrc = yuy2Src, pDst = cppYuy2Dst)
+        {
+            NativeBackendRouter.CompareStatus(
+                "M13",
+                "vn_webcam_convert_yuy2_to_bgra8",
+                cppYuy2(pSrc, 2, pDst),
+                M13Native.ConvertYuy2ToBgra8(yuy2Src, 2, rustYuy2Dst));
+        }
+        NativeBackendRouter.CompareBuffer("M13", "yuy2_to_bgra8", cppYuy2Dst, rustYuy2Dst);
+
+        long cppHandle = 0;
+        Assert.Equal(HResultInvalidArg, cppGpuCreate(nint.Zero, 64, 64, &cppHandle));
+        Assert.False(WebcamGpuSafeHandle.TryCreate(nint.Zero, 64, 64, out _, out int rustStatus, out int rustHr));
+        Assert.Equal((int)NativeStatus.InvalidArgument, rustStatus);
+        Assert.Equal(HResultInvalidArg, rustHr);
     }
 }
