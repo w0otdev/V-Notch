@@ -569,6 +569,107 @@ mod tests {
 
     #[cfg_attr(miri, ignore)]
     #[test]
+    fn store_host_keep_export_paths_replaces_retained_set_and_prune_clears() {
+        use vnotch_core::clipboard::model::{ClipboardCapture, ClipboardPolicy, EntryId};
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_keep_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let src = root.join("source.txt");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&src, b"keep clipboard data").unwrap();
+        let host = crate::sys::m08::store_host::ClipboardStoreHost::open(
+            root.clone(),
+            ClipboardPolicy::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        let entry = host
+            .capture(
+                ClipboardCapture {
+                    file_paths: vec![src.to_string_lossy().into_owned()],
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap();
+        let exported = host.export_batch(0, &[entry.id], &[]).unwrap();
+        assert_eq!(host.active_lease_count(), 1);
+        let _ = host.export_batch(2, &[], &exported).unwrap();
+        assert_eq!(host.active_lease_count(), 1);
+        let _ = host.export_batch(2, &[], &[]).unwrap();
+        assert_eq!(host.active_lease_count(), 0);
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_traversal_zip_file(src_file: &std::path::Path, dest: &std::path::Path) {
+        use vnotch_core::clipboard::archive::{ScannedEntry, pack_directory_entries};
+        let entries = vec![
+            ScannedEntry {
+                path: src_file.to_path_buf(),
+                relative_name: "valid.txt".to_owned(),
+                is_dir: false,
+                size: 2,
+                modified_unix_secs: 1_780_000_000,
+            },
+            ScannedEntry {
+                path: src_file.to_path_buf(),
+                relative_name: "../escaped.txt".to_owned(),
+                is_dir: false,
+                size: 2,
+                modified_unix_secs: 1_780_000_000,
+            },
+        ];
+        let mut raw_zip = Vec::new();
+        pack_directory_entries(&entries, &mut raw_zip, 4096).unwrap();
+        std::fs::write(dest, &raw_zip).unwrap();
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_zip_traversal_cleans_partial_export_dir() {
+        use vnotch_core::clipboard::model::{ClipboardCapture, ClipboardPolicy, EntryId};
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_zipt_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let src_dir = root.join("folder");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("orig.txt");
+        std::fs::write(&src_file, b"ok").unwrap();
+        let host = crate::sys::m08::store_host::ClipboardStoreHost::open(
+            root.clone(),
+            ClipboardPolicy::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        let cap = ClipboardCapture {
+            file_paths: vec![src_dir.to_string_lossy().into_owned()],
+            ..ClipboardCapture::default()
+        };
+        let e = host.capture(cap, true).unwrap().entry.unwrap();
+        let att = root.join("items").join(e.id.to_n_string()).join("0.zip");
+        write_traversal_zip_file(&src_file, &att);
+        assert!(host.export_batch(0, &[e.id], &[]).is_err());
+        assert_eq!(
+            std::fs::read_dir(root.join("exports").join("public"))
+                .unwrap()
+                .count(),
+            0
+        );
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
     fn store_host_drop_file_short_circuits_and_text_gates_html_img() {
         use crate::sys::m08::store_host::{ClipboardStoreHost, DropResolveInput};
         use vnotch_core::clipboard::model::{ClipboardPolicy, EntryId};

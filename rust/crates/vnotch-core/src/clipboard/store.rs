@@ -1358,26 +1358,35 @@ impl ClipboardStore {
         let src_dir = self.entry_dir(id, entry.is_personal);
         let dst_dir = self.entry_dir(id, to_personal);
         let content = self.read_content_from_dir(&src_dir, entry.is_personal)?;
-        let journal_bytes = serde_json::to_vec(&MovingJournal { to_personal })
-            .map_err(|e| VnCoreError::Failure(format!("serialize moving journal: {e}")))?;
-        let _ = fs::remove_dir_all(&dst_dir);
-        fs::create_dir_all(&dst_dir)
-            .map_err(|e| VnCoreError::Failure(format!("create dest move dir: {e}")))?;
-        atomic_write_bytes(&dst_dir.join(".moving"), &journal_bytes)?;
+        let stage_dir = self.prepare_move_stage(id, to_personal)?;
         let dirs = MoveDirPair {
             src_dir: &src_dir,
-            dst_dir: &dst_dir,
+            dst_dir: &stage_dir,
             to_personal,
         };
         if let Err(err) = self.write_moved_entry_files(&dirs, &mut entry, content) {
-            let _ = fs::remove_dir_all(&dst_dir);
+            let _ = fs::remove_dir_all(&stage_dir);
             return Err(err);
         }
-        let _ = fs::remove_file(dst_dir.join(".moving"));
-        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_file(stage_dir.join(".moving"));
+        commit_staged_move(&src_dir, &dst_dir, &stage_dir, &self.root.join("staging"))?;
         self.preview_cache.remove(id, !to_personal);
         self.index.put(entry.clone());
         Ok(entry)
+    }
+
+    fn prepare_move_stage(&self, id: EntryId, to_personal: bool) -> Result<PathBuf, VnCoreError> {
+        let stage_dir = self
+            .root
+            .join("staging")
+            .join(format!("move-{}", id.to_n_string()));
+        let _ = fs::remove_dir_all(&stage_dir);
+        fs::create_dir_all(&stage_dir)
+            .map_err(|e| VnCoreError::Failure(format!("create dest move dir: {e}")))?;
+        let journal_bytes = serde_json::to_vec(&MovingJournal { to_personal })
+            .map_err(|e| VnCoreError::Failure(format!("serialize moving journal: {e}")))?;
+        atomic_write_bytes(&stage_dir.join(".moving"), &journal_bytes)?;
+        Ok(stage_dir)
     }
 
     fn write_moved_entry_files(
@@ -2112,7 +2121,7 @@ fn compute_fingerprint(
                 return format!("image-v2:{}", hex_lower(&hash));
             }
             let raw_hash: [u8; 32] = Sha256::digest(png).into();
-            return format!("image-raw:{}", hex_lower(&raw_hash));
+            return format!("image-raw:{}", hex_upper(&raw_hash));
         }
     }
     let mut h = Sha256::new();
@@ -2263,14 +2272,73 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+fn hex_with_alphabet(bytes: &[u8], hex: &[u8; 16]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
+        out.push(hex[(b >> 4) as usize] as char);
+        out.push(hex[(b & 0x0F) as usize] as char);
     }
     out
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    hex_with_alphabet(bytes, b"0123456789abcdef")
+}
+
+fn hex_upper(bytes: &[u8]) -> String {
+    hex_with_alphabet(bytes, b"0123456789ABCDEF")
+}
+
+fn commit_staged_move(
+    src_dir: &Path,
+    dst_dir: &Path,
+    stage_dir: &Path,
+    staging_root: &Path,
+) -> Result<(), VnCoreError> {
+    let suffix = stage_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("m");
+    let src_trash = staging_root.join(format!("src-trash-{suffix}"));
+    let dst_trash = staging_root.join(format!("dst-trash-{suffix}"));
+    let _ = fs::remove_dir_all(&src_trash);
+    let _ = fs::remove_dir_all(&dst_trash);
+    if let Err(err) = fs::rename(src_dir, &src_trash) {
+        let _ = fs::remove_dir_all(stage_dir);
+        return Err(VnCoreError::Failure(format!(
+            "remove source move dir: {err}"
+        )));
+    }
+    let had_dst = dst_dir.exists() && fs::rename(dst_dir, &dst_trash).is_ok();
+    swap_stage_into_dest(
+        stage_dir,
+        dst_dir,
+        had_dst.then_some(&dst_trash),
+        (&src_trash, src_dir),
+    )?;
+    let _ = fs::remove_dir_all(&src_trash);
+    let _ = fs::remove_dir_all(&dst_trash);
+    Ok(())
+}
+
+fn swap_stage_into_dest(
+    stage_dir: &Path,
+    dst_dir: &Path,
+    dst_trash: Option<&PathBuf>,
+    src_pair: (&Path, &Path),
+) -> Result<(), VnCoreError> {
+    if let Some(parent) = dst_dir.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(err) = fs::rename(stage_dir, dst_dir) {
+        if let Some(dt) = dst_trash {
+            let _ = fs::rename(dt, dst_dir);
+        }
+        let _ = fs::rename(src_pair.0, src_pair.1);
+        let _ = fs::remove_dir_all(stage_dir);
+        return Err(VnCoreError::Failure(format!("commit dest move dir: {err}")));
+    }
+    Ok(())
 }
 
 fn normalize_walk_path(path: &Path) -> String {
@@ -2894,7 +2962,53 @@ mod tests {
         };
         let fp1 = compute_fingerprint(&c1, ClipboardKind::Image, &[], 11);
         let fp2 = compute_fingerprint(&c2, ClipboardKind::Image, &[], 11);
-        assert!(fp1.starts_with("image-raw:") && fp2.starts_with("image-raw:") && fp1 != fp2);
+        let suffix = fp1.strip_prefix("image-raw:").unwrap();
+        assert_eq!(suffix.len(), 64);
+        assert!(
+            suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F'))
+        );
+        assert!(fp2.starts_with("image-raw:") && fp1 != fp2);
+    }
+
+    #[cfg(windows)]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn move_to_personal_locked_source_rolls_back_without_duplicating() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = temp_store_root("move_rollback");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        assert!(store.unlock_personal("123456", true).unwrap().succeeded());
+        let cap = ClipboardCapture {
+            text: "locked source rollback".to_owned(),
+            ..ClipboardCapture::default()
+        };
+        let entry = store.import(&cap, true).unwrap().entry.unwrap();
+        let (pub_dir, pers_dir) = (
+            store.entry_dir(entry.id, false),
+            store.entry_dir(entry.id, true),
+        );
+        fs::create_dir_all(&pers_dir).unwrap();
+        let remnant = pers_dir.join("stale.bin");
+        fs::write(&remnant, b"previous incomplete move").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(pub_dir.join("entry.json"))
+            .unwrap();
+        assert!(matches!(
+            store.move_to_personal(entry.id),
+            Err(VnCoreError::Failure(_))
+        ));
+        assert!(pub_dir.is_dir() && fs::read(&remnant).unwrap() == b"previous incomplete move");
+        assert!(!store.index.get(entry.id).unwrap().is_personal);
+        drop(lock);
+        assert!(store.move_to_personal(entry.id).unwrap().is_personal);
+        assert!(!pub_dir.exists() && !remnant.exists());
+        assert_eq!(fs::read_dir(root.join("staging")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg_attr(miri, ignore)]

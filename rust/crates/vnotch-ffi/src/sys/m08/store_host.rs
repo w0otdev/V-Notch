@@ -428,18 +428,23 @@ impl ClipboardStoreHost {
         let canon_root = normalize_export_path(exports_root);
         let personal_root = canon_root.join("personal");
         let mut leases = self.active_export_leases.lock();
+        let mut retained = HashMap::new();
         for p in paths {
-            if let Some(dir) = resolve_export_lease_dir(&canon_root, Path::new(p))
-                && !leases.contains_key(&dir)
-            {
-                let guard = if dir.starts_with(&personal_root) {
-                    ExportLeaseGuard::acquire_protected_files(&dir)?
+            let Some(dir) = resolve_export_lease_dir(&canon_root, Path::new(p)) else {
+                continue;
+            };
+            if let Some(existing) = leases.remove(&dir) {
+                retained.insert(dir, existing);
+            } else if let std::collections::hash_map::Entry::Vacant(slot) = retained.entry(dir) {
+                let guard = if slot.key().starts_with(&personal_root) {
+                    ExportLeaseGuard::acquire_protected_files(slot.key())?
                 } else {
                     ExportLeaseGuard::acquire(&self.export_lease_dir)?
                 };
-                leases.insert(dir, guard);
+                slot.insert(guard);
             }
         }
+        *leases = retained;
         Ok(())
     }
 
@@ -449,26 +454,46 @@ impl ClipboardStoreHost {
         ids: &[EntryId],
     ) -> Result<Vec<String>, VnCoreError> {
         let mut out_paths = Vec::new();
+        let mut created_dirs = Vec::new();
         for &id in ids {
-            let guard = self.store.read();
-            let content = guard.read_content(id)?;
-            let is_personal = content.entry.is_personal;
-            let scope = if is_personal { "personal" } else { "public" };
-            let export_dir = normalize_export_path(
-                &exports_root
-                    .join(scope)
-                    .join(EntryId::new_random()?.to_n_string()),
-            );
-            prepare_export_dir(&export_dir)?;
-            materialize_single_export(&guard, (id, &content), &export_dir, &mut out_paths)?;
-            let lease = if is_personal {
-                ExportLeaseGuard::acquire_protected_files(&export_dir)?
-            } else {
-                ExportLeaseGuard::acquire(&self.export_lease_dir)?
-            };
-            self.active_export_leases.lock().insert(export_dir, lease);
+            let mut state = (&mut out_paths, &mut created_dirs);
+            if let Err(err) = self.materialize_one_entry_dir(exports_root, id, &mut state) {
+                let mut leases = self.active_export_leases.lock();
+                for dir in created_dirs {
+                    leases.remove(&dir);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                return Err(err);
+            }
         }
         Ok(out_paths)
+    }
+
+    fn materialize_one_entry_dir(
+        &self,
+        exports_root: &Path,
+        id: EntryId,
+        out: &mut (&mut Vec<String>, &mut Vec<PathBuf>),
+    ) -> Result<(), VnCoreError> {
+        let guard = self.store.read();
+        let content = guard.read_content(id)?;
+        let is_personal = content.entry.is_personal;
+        let scope = if is_personal { "personal" } else { "public" };
+        let export_dir = normalize_export_path(
+            &exports_root
+                .join(scope)
+                .join(EntryId::new_random()?.to_n_string()),
+        );
+        prepare_export_dir(&export_dir)?;
+        out.1.push(export_dir.clone());
+        materialize_single_export(&guard, (id, &content), &export_dir, out.0)?;
+        let lease = if is_personal {
+            ExportLeaseGuard::acquire_protected_files(&export_dir)?
+        } else {
+            ExportLeaseGuard::acquire(&self.export_lease_dir)?
+        };
+        self.active_export_leases.lock().insert(export_dir, lease);
+        Ok(())
     }
 
     /// Runs retention/sensitive pruning and cleans up stale export staging artifacts.
