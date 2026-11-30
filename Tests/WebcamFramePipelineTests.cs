@@ -207,4 +207,67 @@ public sealed class WebcamFramePipelineTests
             Assert.False(string.IsNullOrEmpty(device.Id));
         }
     }
+
+    [Fact]
+    public async Task ConcurrentStatePollingStopAndDisposeNeverThrowsObjectDisposedException()
+    {
+        for (int iteration = 0; iteration < 25; iteration++)
+        {
+            var controller = new WebcamCaptureController();
+            using var gate = new ManualResetEventSlim(false);
+            var errors = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+
+            Task[] workers = Enumerable.Range(0, 4).Select(workerIndex => Task.Run(async () =>
+            {
+                gate.Wait();
+                try
+                {
+                    for (int step = 0; step < 30; step++)
+                    {
+                        _ = controller.IsActive;
+                        _ = controller.IsStarting;
+                        _ = controller.IsStopping;
+                        _ = controller.HasReader;
+                        _ = controller.FadeToken;
+                        _ = controller.IsLifecycleActive;
+                        controller.PollEventsForLocalSession();
+                        byte[] cpuBuf = Array.Empty<byte>();
+                        _ = controller.TryAcquireCpuFrame(ref cpuBuf, out _);
+                        _ = controller.TryBeginGracefulStop(out _);
+                        controller.DetachForSafeStop();
+                    }
+
+                    await Task.Yield();
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(ex);
+                }
+            })).ToArray();
+
+            Task closer = Task.Run(() =>
+            {
+                gate.Wait();
+                Thread.SpinWait(50);
+                controller.Dispose();
+            });
+
+            Task<string?> opener = Task.Run(async () =>
+            {
+                gate.Wait();
+                try
+                {
+                    return await controller.StartAsync("__nonexistent_webcam_stress_id__", () => true);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return null;
+                }
+            });
+
+            gate.Set();
+            await Task.WhenAll(workers.Append(closer).Append(opener));
+            Assert.Empty(errors);
+        }
+    }
 }

@@ -469,6 +469,7 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
 
         _attachedSurfacePtr = 0;
         _hasGpuBackBuffer = false;
+        ResetWebcamPendingState();
         _appliedCaptureIntervalMs = 0;
         _frameWidth = 0;
         _frameHeight = 0;

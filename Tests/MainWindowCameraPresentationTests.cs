@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
@@ -42,9 +43,7 @@ public sealed class MainWindowCameraPresentationTests
         camera.SetTestActiveOverride(true);
         Invoke(window, "PrimeCameraPreviewMorphIn");
         byte[] firstPixels = Pixels(4, 3, 70);
-        Invoke(window, "OnCameraFrameAvailable", firstPixels, 4, 3, camera.FadeToken);
-        Invoke(window, "OnCameraFrameAvailable", Pixels(2, 2, 99), 2, 2, camera.FadeToken);
-        await WpfFrameWaiter.UntilAsync(() => Field<int>(window, "_cameraFrameDispatchPending") == 0, "first camera frame", ct);
+        Invoke(window, "UpdateWriteableBitmapPreview", firstPixels, 4, 3, camera.FadeToken);
         var first = Assert.IsType<WriteableBitmap>(window.CameraPreviewImage.Source);
         Assert.Equal(4, first.PixelWidth);
         Assert.Equal(firstPixels, CopyPixels(first));
@@ -52,26 +51,21 @@ public sealed class MainWindowCameraPresentationTests
         await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.CameraPreviewImage.Opacity - 1) < 1e-6, "camera preview morph settled", ct);
         Assert.Equal(1, window.CameraPreviewImage.Opacity, 5);
         Assert.Equal(0, window.CameraPreviewBlur.Radius);
-        Invoke(window, "OnCameraFrameAvailable", Pixels(2, 2, 42), 2, 2, camera.FadeToken);
-        await WpfFrameWaiter.UntilAsync(() => Field<int>(window, "_cameraFrameDispatchPending") == 0, "smaller camera frame", ct);
+        Invoke(window, "UpdateWriteableBitmapPreview", Pixels(2, 2, 42), 2, 2, camera.FadeToken);
         var smaller = Assert.IsType<WriteableBitmap>(window.CameraPreviewImage.Source);
         Assert.Equal((2, 2), (smaller.PixelWidth, smaller.PixelHeight));
         Assert.Equal(Pixels(2, 2, 42), CopyPixels(smaller));
-        Invoke(window, "OnCameraFrameAvailable", Pixels(2, 2, 44), 2, 2, camera.FadeToken);
-        await WpfFrameWaiter.UntilAsync(() => Field<int>(window, "_cameraFrameDispatchPending") == 0, "same size frame", ct);
+        Invoke(window, "UpdateWriteableBitmapPreview", Pixels(2, 2, 44), 2, 2, camera.FadeToken);
         Assert.Same(smaller, window.CameraPreviewImage.Source);
         Assert.Equal(Pixels(2, 2, 44), CopyPixels(smaller));
-        Invoke(window, "OnCameraFrameAvailable", Pixels(5, 2, 13), 5, 2, camera.FadeToken);
-        await WpfFrameWaiter.UntilAsync(() => Field<int>(window, "_cameraFrameDispatchPending") == 0, "larger camera frame", ct);
+        Invoke(window, "UpdateWriteableBitmapPreview", Pixels(5, 2, 13), 5, 2, camera.FadeToken);
         var grown = Assert.IsType<WriteableBitmap>(window.CameraPreviewImage.Source);
         Assert.NotSame(first, grown);
         Assert.Equal(5, grown.PixelWidth);
         Assert.Equal(2, grown.PixelHeight);
-        Invoke(window, "OnCameraFrameAvailable", Pixels(5, 3, 88), 5, 3, camera.FadeToken - 1);
-        await WpfFrameWaiter.UntilAsync(() => Field<int>(window, "_cameraFrameDispatchPending") == 0, "stale camera frame discarded", ct);
+        Invoke(window, "UpdateWriteableBitmapPreview", Pixels(5, 3, 88), 5, 3, camera.FadeToken - 1);
         Assert.Equal(13, CopyPixels(grown)[0]);
-        Invoke(window, "OnCameraFrameAvailable", Array.Empty<byte>(), 1, 1, camera.FadeToken);
-        await WpfFrameWaiter.UntilAsync(() => Field<int>(window, "_cameraFrameDispatchPending") == 0, "invalid camera frame released", ct);
+        Invoke(window, "UpdateWriteableBitmapPreview", Array.Empty<byte>(), 1, 1, camera.FadeToken);
         Assert.Same(grown, window.CameraPreviewImage.Source);
         await (Task)Invoke(window, "StopCameraPreview")!;
         await WpfFrameWaiter.UntilAsync(() => window.CameraPreviewImage.Source == null, "preview stopped", ct);
@@ -94,8 +88,7 @@ public sealed class MainWindowCameraPresentationTests
 
         camera.SetTestActiveOverride(true);
         Invoke(window, "PrimeCameraPreviewMorphIn");
-        Invoke(window, "OnCameraFrameAvailable", Pixels(4, 3, 55), 4, 3, camera.FadeToken);
-        await WpfFrameWaiter.UntilAsync(() => Field<int>(window, "_cameraFrameDispatchPending") == 0, "camera frame received", ct);
+        Invoke(window, "UpdateWriteableBitmapPreview", Pixels(4, 3, 55), 4, 3, camera.FadeToken);
         Assert.NotNull(window.CameraPreviewImage.Source);
         Assert.True(camera.IsLifecycleActive);
 
@@ -168,7 +161,7 @@ public sealed class MainWindowCameraPresentationTests
         camera.SetTestActiveOverride(true);
         Invoke(window, "PrimeCameraPreviewMorphIn");
         Assert.Null(Field<Storyboard?>(window, "_cameraPreviewExitStoryboard"));
-        Invoke(window, "OnCameraFrameAvailable", Pixels(4, 3, 42), 4, 3, camera.FadeToken);
+        Invoke(window, "UpdateWriteableBitmapPreview", Pixels(4, 3, 42), 4, 3, camera.FadeToken);
         await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.CameraPreviewImage.Opacity - 1) < 1e-6, "restarted preview appeared", ct);
         await Task.Delay(100, ct);
         Assert.NotNull(window.CameraPreviewImage.Source);
@@ -218,7 +211,7 @@ public sealed class MainWindowCameraPresentationTests
         window.CameraContent.Visibility = Visibility.Visible;
         window.CameraContent.Opacity = 1;
         Invoke(window, "PrimeCameraPreviewMorphIn");
-        Invoke(window, "OnCameraFrameAvailable", Pixels(4, 3, 255), 4, 3, camera.FadeToken);
+        Invoke(window, "UpdateWriteableBitmapPreview", Pixels(4, 3, 255), 4, 3, camera.FadeToken);
         await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.CameraPreviewImage.Opacity - 1) < 1e-6, "opaque camera preview", ct);
         Assert.Equal(1d, window.ReadLocalValue(UIElement.OpacityProperty));
         Assert.Equal(opacity, Assert.IsAssignableFrom<Brush>(window.NotchBackground.OpacityMask).Opacity);
@@ -248,6 +241,59 @@ public sealed class MainWindowCameraPresentationTests
         Assert.Null(window.NotchBackground.OpacityMask);
         Assert.Null(window.SecondaryContent.OpacityMask);
         Assert.Null(window.NotchShadowWrapper.OpacityMask);
+    });
+
+    [Fact]
+    public void HandlePresenterFallbackResizesLargerFramesWithoutCpuFallback() => SharedStaTestRunner.RunAsync(async () =>
+    {
+        using var source = new HwndSource(new HwndSourceParameters("CameraFallbackResizeTest")
+        {
+            Width = 2,
+            Height = 2,
+            WindowStyle = 0
+        });
+        await using var fixture = CreateFixture(false);
+        var window = fixture.Window;
+        window.SetCameraWindowHandleForTest(source.Handle);
+        var camera = Field<WebcamCaptureController>(window, "_camera");
+        camera.SetTestActiveOverride(true);
+        int token = camera.FadeToken;
+
+        Invoke(window, "CreateCameraPresenterForToken", 640, 480, token);
+        var initial = Field<D3DImageFramePresenter?>(window, "_cameraPresenter");
+        Assert.NotNull(initial);
+        Assert.Equal((640, 480), (initial!.SurfaceWidth, initial.SurfaceHeight));
+
+        Invoke(window, "HandlePresenterFallback", 1280, 720, unchecked((int)0x80070057), token);
+        var resized = Field<D3DImageFramePresenter?>(window, "_cameraPresenter");
+        Assert.NotNull(resized);
+        Assert.NotSame(initial, resized);
+        Assert.Equal((1280, 720), (resized!.SurfaceWidth, resized.SurfaceHeight));
+        Assert.Equal(-1, Field<int>(window, "_cameraFallbackToken"));
+    });
+
+    [Fact]
+    public void HandlePresenterFallbackAtMatchingSizeTriggersCpuFallback() => SharedStaTestRunner.RunAsync(async () =>
+    {
+        using var source = new HwndSource(new HwndSourceParameters("CameraFallbackCpuTest")
+        {
+            Width = 2,
+            Height = 2,
+            WindowStyle = 0
+        });
+        await using var fixture = CreateFixture(false);
+        var window = fixture.Window;
+        window.SetCameraWindowHandleForTest(source.Handle);
+        var camera = Field<WebcamCaptureController>(window, "_camera");
+        camera.SetTestActiveOverride(true);
+        int token = camera.FadeToken;
+
+        Invoke(window, "CreateCameraPresenterForToken", 640, 480, token);
+        Assert.NotNull(Field<D3DImageFramePresenter?>(window, "_cameraPresenter"));
+
+        Invoke(window, "HandlePresenterFallback", 640, 480, unchecked((int)0x80070057), token);
+        Assert.Null(Field<D3DImageFramePresenter?>(window, "_cameraPresenter"));
+        Assert.Equal(token, Field<int>(window, "_cameraFallbackToken"));
     });
 
     private static byte[] Pixels(int width, int height, byte value) => Enumerable.Repeat(value, width * height * 4).ToArray();

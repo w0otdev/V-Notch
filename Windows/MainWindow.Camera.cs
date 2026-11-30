@@ -33,10 +33,12 @@ public partial class MainWindow
     private Storyboard? _cameraPreviewExitStoryboard;
     private WriteableBitmap? _cameraWriteableBitmap;
     private byte[] _cpuCameraFrameBuffer = Array.Empty<byte>();
-    private int _cameraFrameDispatchPending;
     private bool _pendingCameraPreviewVisualTeardown;
     private volatile D3DImageFramePresenter? _cameraPresenter;
     private volatile int _cameraFallbackToken = -1;
+    private nint _cameraWindowHandleForTest;
+
+    internal void SetCameraWindowHandleForTest(nint hwnd) => _cameraWindowHandleForTest = hwnd;
 
     private bool _isCameraActive => _camera.IsActive;
     private bool IsCameraPreviewLifecycleActive => _camera.IsLifecycleActive;
@@ -66,7 +68,7 @@ public partial class MainWindow
 
         if (_cameraFallbackToken == generation)
         {
-            PresentCpuWebcamFrame(generation, out _, out _);
+            PresentCpuWebcamFrame(generation);
             return;
         }
 
@@ -86,7 +88,7 @@ public partial class MainWindow
             return;
         }
 
-        PresentCpuWebcamFrame(generation, out _, out _);
+        PresentCpuWebcamFrame(generation);
     }
 
     private void OnCameraCaptureFailed(int generation, string message)
@@ -114,31 +116,16 @@ public partial class MainWindow
                 return;
             }
 
-            nint hwnd = new WindowInteropHelper(this).Handle;
+            nint hwnd = _cameraWindowHandleForTest != 0
+                ? _cameraWindowHandleForTest
+                : new WindowInteropHelper(this).Handle;
             if (hwnd == 0)
             {
                 _cameraFallbackToken = token;
                 return;
             }
 
-            DisposeCameraPresenter();
-            var next = new D3DImageFramePresenter(Dispatcher, hwnd, width, height, webcam: true);
-            try
-            {
-                next.PrepareResources();
-                next.BeginSession(token);
-                WireCameraPresenterEvents(next, token);
-                _cameraPresenter = next;
-                if (next.PresenterHandle is { IsInvalid: false, IsClosed: false } handle)
-                {
-                    _camera.BindPresenter(handle);
-                }
-            }
-            catch
-            {
-                next.Dispose();
-                throw;
-            }
+            CreateAndBindCameraPresenter(hwnd, width, height, token);
         }
         catch (Exception ex)
         {
@@ -147,84 +134,113 @@ public partial class MainWindow
         }
     }
 
+    private void CreateAndBindCameraPresenter(nint hwnd, int width, int height, int token)
+    {
+        DisposeCameraPresenter();
+        var next = new D3DImageFramePresenter(Dispatcher, hwnd, width, height, webcam: true);
+        try
+        {
+            next.PrepareResources();
+            next.BeginSession(token);
+            WireCameraPresenterEvents(next, token);
+            _cameraPresenter = next;
+            if (next.PresenterHandle is { IsInvalid: false, IsClosed: false } handle)
+            {
+                _camera.BindPresenter(handle);
+            }
+        }
+        catch
+        {
+            next.Dispose();
+            throw;
+        }
+    }
+
     private void WireCameraPresenterEvents(D3DImageFramePresenter presenter, int token)
     {
-        presenter.Failed += ex =>
-        {
-            if (_cameraPresenter != presenter)
-            {
-                return;
-            }
-
-            _cameraFallbackToken = token;
-            DisposeCameraPresenter();
-            RuntimeLog.Error(CameraLogTag, ex, "Camera surface failed");
-        };
+        presenter.Failed += ex => HandleCameraPresenterFailed(presenter, token, ex);
         presenter.WebcamResizeRequested += (w, h) =>
         {
-            if (_cleanedUp || _cameraPresenter != presenter || !_camera.IsActive || _camera.FadeToken != token)
+            if (IsCurrentCameraPresenter(presenter, token))
             {
-                return;
+                CreateCameraPresenterForToken(w, h, token);
             }
-
-            CreateCameraPresenterForToken(w, h, token);
         };
         presenter.WebcamFallbackRequested += (w, h, hr) =>
         {
-            if (_cleanedUp || _cameraPresenter != presenter || !_camera.IsActive || _camera.FadeToken != token)
+            if (IsCurrentCameraPresenter(presenter, token))
             {
-                return;
+                HandlePresenterFallback(w, h, hr, token);
             }
-
-            HandlePresenterFallback(w, h, hr, token);
         };
-        presenter.FramePresented += _ =>
+        presenter.FramePresented += _ => HandleCameraFramePresented(presenter, token);
+    }
+
+    private bool IsCurrentCameraPresenter(D3DImageFramePresenter presenter, int token) =>
+        !_cleanedUp && _cameraPresenter == presenter && _camera.IsActive && _camera.FadeToken == token;
+
+    private void HandleCameraPresenterFailed(D3DImageFramePresenter presenter, int token, Exception ex)
+    {
+        if (_cameraPresenter != presenter)
         {
-            if (!_camera.IsActive || token != _camera.FadeToken || _cameraPresenter != presenter)
-            {
-                return;
-            }
+            return;
+        }
 
-            if (!ReferenceEquals(CameraPreviewImage.Source, presenter.ImageSource))
-            {
-                CameraPreviewImage.Source = presenter.ImageSource;
-                ApplyAppearanceOpacity();
-            }
+        _cameraFallbackToken = token;
+        DisposeCameraPresenter();
+        RuntimeLog.Error(CameraLogTag, ex, "Camera surface failed");
+    }
 
-            if (_cameraPreviewMorphPending)
-            {
-                AnimateCameraPreviewMorphIn();
-            }
-        };
+    private void HandleCameraFramePresented(D3DImageFramePresenter presenter, int token)
+    {
+        if (!_camera.IsActive || token != _camera.FadeToken || _cameraPresenter != presenter)
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(CameraPreviewImage.Source, presenter.ImageSource))
+        {
+            CameraPreviewImage.Source = presenter.ImageSource;
+            ApplyAppearanceOpacity();
+        }
+
+        if (_cameraPreviewMorphPending)
+        {
+            AnimateCameraPreviewMorphIn();
+        }
     }
 
     private void HandlePresenterFallback(int width, int height, int hresult, int token)
     {
-        bool isSizeMismatch = hresult == HResultInvalidArg && width > 0 && height > 0;
-        if (!isSizeMismatch)
+        bool isSizeMismatch = hresult == HResultInvalidArg
+            && width > 0
+            && height > 0
+            && _cameraPresenter is { } presenter
+            && (width != presenter.SurfaceWidth || height != presenter.SurfaceHeight);
+        if (isSizeMismatch)
+        {
+            CreateCameraPresenterForToken(width, height, token);
+            if (_cameraPresenter is not null && _cameraFallbackToken != token)
+            {
+                return;
+            }
+        }
+        else
         {
             _cameraFallbackToken = token;
             DisposeCameraPresenter();
         }
 
-        PresentCpuWebcamFrame(token, out int acquiredW, out int acquiredH);
-        if (isSizeMismatch && acquiredW > 0 && acquiredH > 0)
-        {
-            CreateCameraPresenterForToken(acquiredW, acquiredH, token);
-        }
+        PresentCpuWebcamFrame(token);
     }
 
-    private void PresentCpuWebcamFrame(int token, out int width, out int height)
+    private void PresentCpuWebcamFrame(int token)
     {
-        width = 0;
-        height = 0;
         if (!_camera.TryAcquireCpuFrame(ref _cpuCameraFrameBuffer, out M13Native.VnWebcamFramePod frame))
         {
             return;
         }
 
-        width = frame.Width;
-        height = frame.Height;
         UpdateWriteableBitmapPreview(_cpuCameraFrameBuffer, frame.Width, frame.Height, token);
     }
 
@@ -524,52 +540,6 @@ public partial class MainWindow
         CameraOverlay.Opacity = overlayOpacity;
         CameraOverlay.Visibility = overlayVisibility;
         CameraErrorOverlay.Visibility = Visibility.Collapsed;
-    }
-
-    private void OnCameraFrameAvailable(byte[] buffer, int w, int h, int frameToken)
-    {
-        if (Interlocked.CompareExchange(ref _cameraFrameDispatchPending, 1, 0) != 0)
-        {
-            return;
-        }
-
-        int released = 0;
-        void ReleaseFrame()
-        {
-            if (Interlocked.Exchange(ref released, 1) == 0)
-            {
-                Volatile.Write(ref _cameraFrameDispatchPending, 0);
-            }
-        }
-
-        try
-        {
-            var dispatch = Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
-            {
-                try
-                {
-                    UpdateWriteableBitmapPreview(buffer, w, h, frameToken);
-                }
-                catch (Exception ex)
-                {
-                    RuntimeLog.Error(CameraLogTag, ex, "Frame update failed");
-                }
-                finally
-                {
-                    ReleaseFrame();
-                }
-            });
-            dispatch.Aborted += (_, _) => ReleaseFrame();
-            if (dispatch.Status == DispatcherOperationStatus.Aborted)
-            {
-                ReleaseFrame();
-            }
-        }
-        catch (Exception ex)
-        {
-            ReleaseFrame();
-            RuntimeLog.Error(CameraLogTag, ex, "Frame dispatch failed");
-        }
     }
 
     private void UpdateWriteableBitmapPreview(byte[] buffer, int w, int h, int frameToken)

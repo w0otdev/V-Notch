@@ -1,6 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.WindowsRuntime;
-using Windows.Graphics.Imaging;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -95,8 +93,7 @@ public sealed class D3DImageFramePresenterLockTests
                 pixels[i + 2] = (byte)version;
                 pixels[i + 3] = 255;
             }
-            using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(pixels.AsBuffer(), BitmapPixelFormat.Bgra8, 8, 8, BitmapAlphaMode.Ignore);
-            Assert.True(presenter.UploadWebcam(bitmap, 1));
+            Assert.True(WebcamTestSurfaceHelper.UploadBgra8(presenter, pixels, 8, 8, 1));
         }
         try
         {
