@@ -182,21 +182,19 @@ public sealed class ClipboardTrayRegressionTests
         var window = new BackgroundWindow { Content = tray, Width = 780, Height = 300 };
         var slots = tray.ThumbnailSlots;
         await slots.WaitAsync(); // Leave one slot for the real thumbnail request.
-        Task? blocker = null;
         Task? completion = null;
         void BlockQueue() { entered.Set(); if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException(); }
         try
         {
             await store.InitializeAsync();
             var entry = (await store.ImportAsync(new ClipboardCapture { ImagePng = TestImage() })).Entry!;
-            store.Changed += BlockQueue;
-            blocker = store.ImportAsync(new ClipboardCapture { Text = "block image read" });
-            Assert.True(await Task.Run(() => entered.Wait(TimeSpan.FromSeconds(5))));
+            store.PreviewReadHook = BlockQueue;
             tray.Attach(controller);
             tray.CancelPendingQuery();
             tray.ResultCards.Add(new ClipboardCardViewModel(entry));
             window.Show();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.True(await Task.Run(() => entered.Wait(TimeSpan.FromSeconds(5))));
             var loads = tray.ThumbnailLoads;
             var load = Assert.Single(loads.Values);
             var token = load.Cancellation.Token;
@@ -208,8 +206,7 @@ public sealed class ClipboardTrayRegressionTests
             Assert.False(completion.IsCompleted);
             Assert.Equal(0, slots.CurrentCount);
             release.Set();
-            await blocker;
-            store.Changed -= BlockQueue;
+            store.PreviewReadHook = null;
             await completion.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(1, slots.CurrentCount);
             Assert.Empty(loads.Keys.Cast<object>());
@@ -217,8 +214,7 @@ public sealed class ClipboardTrayRegressionTests
         finally
         {
             release.Set(); window.Close(); tray.Dispose();
-            if (blocker != null) await blocker;
-            store.Changed -= BlockQueue;
+            store.PreviewReadHook = null;
             if (completion != null) await completion.WaitAsync(TimeSpan.FromSeconds(5));
             slots.Release();
             controller.Dispose();

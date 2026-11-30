@@ -2,17 +2,25 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
 using Xunit;
 
 namespace VNotch.Tests;
 
 public sealed partial class ClipboardNativePreviewTests
 {
+    private const int VnErrInvalidArg = -1;
+    private const int VnErrBufferTooSmall = -2;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct PreviewInfo { public int Width, Height; public double DpiX, DpiY; }
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_clipboard_image_preview")]
-    private static unsafe partial int Decode(char* path, int pathLength, byte* encoded, int encodedLength,
-        byte* output, int capacity, out PreviewInfo info);
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_clipboard_image_preview_sized")]
+    private static unsafe partial int DecodeRaw(char* path, int pathLength, byte* encoded, int encodedLength,
+        byte* output, int capacity, int targetWidth, int targetHeight, out PreviewInfo info);
+
+    private static unsafe int Decode(char* path, int pathLength, byte* encoded, int encodedLength,
+        byte* output, int capacity, out PreviewInfo info) =>
+        DecodeRaw(path, pathLength, encoded, encodedLength, output, capacity, 0, 0, out info);
 
     [Fact]
     public unsafe void InvalidNativePreviewArgumentsCannotWriteOutput()
@@ -20,12 +28,12 @@ public sealed partial class ClipboardNativePreviewTests
         byte[] buffer = Enumerable.Repeat((byte)0xcc, 16).ToArray();
         fixed (byte* output = buffer)
         {
-            Assert.Equal(unchecked((int)0x80070057), Decode(null, 0, null, 0, output, buffer.Length, out var info));
+            Assert.Equal(VnErrInvalidArg, Decode(null, 0, null, 0, output, buffer.Length, out var info));
             Assert.Equal(default, info);
             byte[] encoded = [1];
             fixed (byte* input = encoded)
             {
-                Assert.Equal(unchecked((int)0x80070057), Decode(null, 0, input, -1, output, buffer.Length, out info));
+                Assert.Equal(VnErrInvalidArg, Decode(null, 0, input, -1, output, buffer.Length, out info));
                 Assert.Equal(default, info);
             }
         }
@@ -42,7 +50,7 @@ public sealed partial class ClipboardNativePreviewTests
         fixed (byte* input = png)
         fixed (byte* output = buffer)
         {
-            Assert.Equal(unchecked((int)0x8007007a), Decode(null, 0, input, png.Length, output, 3, out var info));
+            Assert.Equal(VnErrBufferTooSmall, Decode(null, 0, input, png.Length, output, 3, out var info));
             Assert.Equal(default, info);
         }
         Assert.All(buffer, value => Assert.Equal(0xcc, value));

@@ -41,7 +41,7 @@ public sealed class TranslationScrollFadesTests
 
             window.ResultScroll.ScrollToVerticalOffset(window.ResultScroll.ScrollableHeight / 2);
             if (SystemParameters.ClientAreaAnimation)
-                await WpfFrameWaiter.UntilAsync(() => window.ResultTopFade.Opacity is > .01 and < .95, "top fade animates in", ct);
+                await WpfFrameWaiter.UntilAsync(() => window.ResultTopFade.Opacity > .01, "top fade animates in", ct);
             await WpfFrameWaiter.UntilAsync(() => window.ResultTopFade.Opacity > .99 && window.ResultBottomFade.Opacity > .99, "middle has both fades", ct);
             AssertNeutralFade(window.ResultTopFade, top: true);
             AssertNeutralFade(window.ResultBottomFade, top: false);

@@ -40,9 +40,11 @@ public sealed class LifetimeAuditRegressionTests
     public async Task OwnedHttpClientsAreDisposedButInjectedClientsRemainUsable()
     {
         var updates = new UpdateService();
-        var updateClient = (HttpClient)typeof(UpdateService).GetField("_httpClient", PrivateInstance)!.GetValue(updates)!;
+        var updaterHandle = (System.Runtime.InteropServices.SafeHandle)typeof(UpdateService).GetField("_updater", PrivateInstance)!.GetValue(updates)!;
+        Assert.False(updaterHandle.IsClosed);
         updates.Dispose();
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => updateClient.GetAsync("https://example.test"));
+        Assert.True(updaterHandle.IsClosed);
+        updates.Dispose();
 
         using var handler = new TrackingHandler();
         using var shared = new HttpClient(handler);
@@ -57,16 +59,18 @@ public sealed class LifetimeAuditRegressionTests
     public async Task GpuStopStartReusesWorkerAndShutdownClosesHandle()
     {
         var service = new GpuMonitorService();
-        var handle = (AutoResetEvent)typeof(GpuMonitorService).GetField("_wakeSamplerEvent", PrivateInstance)!.GetValue(service)!;
+        var handle = (VNotch.Interop.PerfMonitorSafeHandle)typeof(GpuMonitorService).GetField("_perfMonitor", PrivateInstance)!.GetValue(service)!;
         try
         {
+            Assert.False(handle.IsClosed);
             service.Start();
-            var worker = typeof(GpuMonitorService).GetField("_gpuSamplerThread", PrivateInstance)!.GetValue(service);
             for (int i = 0; i < 20; i++) { service.Stop(); service.Start(); }
-            Assert.Same(worker, typeof(GpuMonitorService).GetField("_gpuSamplerThread", PrivateInstance)!.GetValue(service));
+            Assert.Same(handle, typeof(GpuMonitorService).GetField("_perfMonitor", PrivateInstance)!.GetValue(service));
+            Assert.True(service.IsRunning);
         }
         finally { await service.DisposeAsync(); }
-        Assert.Throws<ObjectDisposedException>(() => handle.Set());
+        Assert.True(handle.IsClosed);
+        Assert.Throws<ObjectDisposedException>(() => handle.SetGpuSampling(true));
         Assert.Throws<ObjectDisposedException>(service.Start);
         await service.DisposeAsync();
     }

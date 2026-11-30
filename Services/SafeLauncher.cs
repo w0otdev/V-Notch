@@ -48,6 +48,11 @@ public static class SafeLauncher
             return false;
         }
 
+        if (!string.Equals(uri.OriginalString, uri.OriginalString.Trim(), StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         return SecurityNative.ValidateLauncherUrl(uri.AbsoluteUri, out _);
     }
 

@@ -181,5 +181,6 @@ public partial class MainWindow
         BeginGlassHoverMotion(anim);
     }
 
-    private bool IsCompactSlotStale(int token) => !_compactPillArbiter.IsTokenCurrent(token);
+    private bool IsCompactSlotStale(int token) =>
+        _cleanedUp || _compactPillArbiter.IsDisposed || !_compactPillArbiter.IsTokenCurrent(token);
 }

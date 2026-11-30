@@ -247,6 +247,8 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     public Task<byte[]?> GetImageAsync(Guid id, CancellationToken cancellation = default)
         => Task.Run(() => EnsureOpen().TryGetPreviewBytes(id), cancellation);
 
+    internal Action? PreviewReadHook { get; set; }
+
     internal Task<BitmapSource?> GetImagePreviewAsync(
         Guid id,
         CancellationToken cancellation = default,
@@ -254,6 +256,8 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     {
         return Task.Run(() =>
         {
+            cancellation.ThrowIfCancellationRequested();
+            PreviewReadHook?.Invoke();
             cancellation.ThrowIfCancellationRequested();
             byte[]? png = EnsureOpen().TryGetPreviewBytes(id);
             return DecodePreviewBitmap(png, target, cancellation);

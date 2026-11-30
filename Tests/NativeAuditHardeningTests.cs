@@ -395,20 +395,25 @@ public sealed partial class NativeAuditHardeningTests
         int length,
         float factor);
 
-    // 19. vn_ui_smooth_scroll_step & vn_ui_scheduled_timer_compute_due_timestamp
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_ui_smooth_scroll_step(
-        double currentOffset,
-        double targetOffset,
-        double velocity,
-        double maxScroll,
-        double friction,
-        double minVelocity,
-        double dtSeconds,
-        out double outNextOffset,
-        out double outNextVelocity,
-        out byte outSettled);
+    // 19. vn_ui_smooth_scroll_step_v2 & vn_ui_scheduled_timer_compute_due_timestamp
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSmoothScrollStepRequest
+    {
+        public double CurrentOffset, TargetOffset, Velocity, MaxScroll, Friction, MinVelocity, DtSeconds;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSmoothScrollStepOut
+    {
+        public double NextOffset, NextVelocity;
+        public byte Settled;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
+    }
+
+    [LibraryImport(VNotch.Interop.NativeAbi.RustLibraryName)]
+    private static partial int vn_ui_smooth_scroll_step_v2(
+        in VnSmoothScrollStepRequest req,
+        out VnSmoothScrollStepOut outStep);
 
     [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_ui_scheduled_timer_compute_due_timestamp(
@@ -1039,17 +1044,20 @@ public sealed partial class NativeAuditHardeningTests
     [Fact]
     public void Finding19_UiSmoothScrollStepAndComputeDueTimestamp_NonFiniteInputs_SettlesAndAvoidsOverflow()
     {
-        int scrollStatus = vn_ui_smooth_scroll_step(
-            currentOffset: double.NaN,
-            targetOffset: 100.0,
-            velocity: 5.0,
-            maxScroll: 400.0,
-            friction: 0.85,
-            minVelocity: 0.5,
-            dtSeconds: 0.016,
-            out double nextOffset,
-            out double nextVelocity,
-            out byte settled);
+        var scrollReq = new VnSmoothScrollStepRequest
+        {
+            CurrentOffset = double.NaN,
+            TargetOffset = 100.0,
+            Velocity = 5.0,
+            MaxScroll = 400.0,
+            Friction = 0.85,
+            MinVelocity = 0.5,
+            DtSeconds = 0.016
+        };
+        int scrollStatus = vn_ui_smooth_scroll_step_v2(in scrollReq, out VnSmoothScrollStepOut scrollOut);
+        double nextOffset = scrollOut.NextOffset;
+        double nextVelocity = scrollOut.NextVelocity;
+        byte settled = scrollOut.Settled;
 
         Assert.Equal(VN_OK, scrollStatus);
         Assert.Equal(1, settled);

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Xml;
 using VNotch.Interop;
 
 namespace VNotch.Services;
@@ -180,6 +181,11 @@ internal static class FileIconProvider
         }
 
         string xml = File.ReadAllText(mscPath);
+        if (!IsSafeMscXml(xml))
+        {
+            return false;
+        }
+
         if (!PlatformShellNative.TryParseMscIconXml(xml, out int parsedIdx, out string rawFile))
         {
             return true;
@@ -205,6 +211,27 @@ internal static class FileIconProvider
 
         file = sysPath;
         return true;
+    }
+
+    private static bool IsSafeMscXml(string xml)
+    {
+        try
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = MaxMscFileBytes,
+            };
+            using var stringReader = new StringReader(xml);
+            using var xmlReader = XmlReader.Create(stringReader, settings);
+            while (xmlReader.Read()) { }
+            return true;
+        }
+        catch (XmlException)
+        {
+            return false;
+        }
     }
 
     private static ImageSource? ResolveFileIcon(string filePath, PlatformShellNative.VnFileIconExtensionFlagsV2 flags)

@@ -1,19 +1,40 @@
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 using Xunit;
 
 namespace VNotch.Tests;
 
 public sealed partial class SettingsNavHoverMotionTests
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct State
     {
         public double Y, YVelocity, Opacity, OpacityVelocity, SelectedOpacity, SelectedVelocity;
     }
 
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_animation_step_nav_hover")]
-    private static partial int Step(ref State state, double target, byte visible, byte selected,
-        double seconds, byte reduced, out byte settled);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NavHoverStepRequest
+    {
+        public double TargetY, ElapsedSeconds;
+        public byte Visible, Selected, ReducedMotion, Pad0, Pad1, Pad2, Pad3, Pad4;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_nav_hover_v2")]
+    private static partial int StepRaw(ref State state, in NavHoverStepRequest req, out byte settled);
+
+    private static int Step(ref State state, double target, byte visible, byte selected,
+        double seconds, byte reduced, out byte settled)
+    {
+        var req = new NavHoverStepRequest
+        {
+            TargetY = target,
+            ElapsedSeconds = seconds,
+            Visible = visible,
+            Selected = selected,
+            ReducedMotion = reduced
+        };
+        return StepRaw(ref state, in req, out settled);
+    }
 
     [Theory]
     [InlineData(30)]
