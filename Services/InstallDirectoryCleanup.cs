@@ -2,16 +2,19 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
-internal static partial class InstallDirectoryCleanup
+internal static class InstallDirectoryCleanup
 {
+    private const int MaxManifestBytes = 16 * 1024 * 1024;
+    private const int MaxManifestEntries = 100_000;
+
     internal const string ManifestFileName = "installed-files.json";
+
     internal static readonly string[] RuntimeLogFileNames =
     [
         "vnotch-debug.log",
@@ -19,11 +22,13 @@ internal static partial class InstallDirectoryCleanup
         "vnotch-crash.log",
         "vnotch-crash.log.old"
     ];
+
     internal static readonly string[] RuntimeLogPatterns =
     [
         "vnotch-debug.log*",
         "vnotch-crash.log*"
     ];
+
     internal static readonly string[] TempInstallerArtifactNames =
     [
         "V-Notch-Setup.exe",
@@ -33,85 +38,10 @@ internal static partial class InstallDirectoryCleanup
         "V-Notch-Setup-SelfContained.exe.manifest.json",
         "V-Notch-Setup-SelfContained.exe.sig"
     ];
+
     internal sealed record InstalledFile(string Path, string Sha256);
+
     internal sealed record InstallManifest(int Version, InstalledFile[] Files);
-
-    internal static string HashFile(string path)
-    {
-        SafeFileDeletion.ValidatePath(path);
-        using var file = File.OpenRead(path);
-        return Convert.ToHexString(SHA256.HashData(file));
-    }
-
-    internal static InstalledFile[] ReadManifest(string directory)
-    {
-        string manifest = Path.Combine(directory, ManifestFileName);
-        SafeFileDeletion.ValidatePath(manifest);
-        if (!File.Exists(manifest)) return [];
-        if (new FileInfo(manifest).Length > 16 * 1024 * 1024) throw new IOException("Installation manifest is too large.");
-        using var document = JsonDocument.Parse(File.ReadAllText(manifest));
-        var root = document.RootElement;
-        // shortcut: paths-only manifests cannot prove ownership, retain legacy files until a verified upgrade.
-        if (root.ValueKind == JsonValueKind.Array) return [];
-        if (root.ValueKind != JsonValueKind.Object ||
-            !root.TryGetProperty("Version", out var versionElement) ||
-            versionElement.ValueKind != JsonValueKind.Number ||
-            !versionElement.TryGetInt32(out int version) ||
-            version != 2 ||
-            !root.TryGetProperty("Files", out var filesElement) ||
-            filesElement.ValueKind != JsonValueKind.Array)
-            throw new IOException("Invalid installation manifest.");
-
-        int count = filesElement.GetArrayLength();
-        if (count > 100_000)
-            throw new IOException("Invalid installation manifest.");
-
-        var files = new InstalledFile[count];
-        int index = 0;
-        foreach (var item in filesElement.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.Object)
-                throw new IOException("Invalid installation manifest entry.");
-            string? itemPath = item.TryGetProperty("Path", out var pathProp) && pathProp.ValueKind == JsonValueKind.String
-                ? pathProp.GetString()
-                : null;
-            string? itemSha = item.TryGetProperty("Sha256", out var shaProp) && shaProp.ValueKind == JsonValueKind.String
-                ? shaProp.GetString()
-                : null;
-            if (itemPath == null || itemSha == null ||
-                vn_install_cleanup_validate_manifest_entry(
-                    itemPath, itemPath.Length,
-                    itemSha, itemSha.Length,
-                    out byte entryValid) != 0 ||
-                entryValid == 0)
-                throw new IOException("Invalid installation manifest entry.");
-            SafeFileDeletion.ValidatePath(Path.Combine(directory, itemPath));
-            files[index++] = new InstalledFile(itemPath, itemSha);
-        }
-        return files;
-    }
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_install_cleanup_validate_manifest_entry(
-        ReadOnlySpan<char> relPath,
-        int pathLen,
-        ReadOnlySpan<char> sha256,
-        int shaLen,
-        out byte outValid);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_install_cleanup_has_valid_input_syntax(
-        ReadOnlySpan<char> dirPtr,
-        int dirLen,
-        out byte outValid);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_install_cleanup_has_valid_full_path_segments(
-        ReadOnlySpan<char> fullPtr,
-        int fullLen,
-        ReadOnlySpan<char> rootPtr,
-        int rootLen,
-        out byte outValid);
 
     // Paths are passed as environment data, never inserted into executable script text.
     private const string CleanupCommand = """
@@ -230,47 +160,89 @@ internal static partial class InstallDirectoryCleanup
         exit 1
         """;
 
-    internal static string ValidateDirectory(string directory)
+    internal static string HashFile(string path)
     {
-        if (directory == null ||
-            vn_install_cleanup_has_valid_input_syntax(directory.AsSpan(), directory.Length, out byte inputOk) != 0 ||
-            inputOk == 0 ||
-            !Path.IsPathFullyQualified(directory))
-            throw new ArgumentException("Cleanup requires a fully qualified local installation directory.", nameof(directory));
-
-        var fullPath = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var root = Path.GetPathRoot(fullPath);
-        if (root == null ||
-            vn_install_cleanup_has_valid_full_path_segments(fullPath.AsSpan(), fullPath.Length, root.AsSpan(), root.Length, out byte segOk) != 0 ||
-            segOk == 0 ||
-            new DriveInfo(root).DriveType == DriveType.Network)
-            throw new ArgumentException("Invalid installation directory for cleanup.", nameof(directory));
-
-        for (var ancestor = new DirectoryInfo(fullPath); ancestor != null; ancestor = ancestor.Parent)
+        SafeFileDeletion.ValidatePath(path);
+        if (!File.Exists(path))
         {
-            if (ancestor.Exists && (ancestor.Attributes & FileAttributes.ReparsePoint) != 0 &&
-                SafeFileDeletion.HasBlockedReparsePoint(ancestor.FullName))
-                throw new ArgumentException("Cleanup cannot traverse directory links.", nameof(directory));
+            throw new FileNotFoundException(null, path);
         }
-        return fullPath;
+
+        return SecurityNative.ComputeFileSha256(path).ToUpperInvariant();
     }
 
-    internal static string ValidateInstallDirectory(string directory)
+    internal static InstalledFile[] ReadManifest(string directory)
     {
-        var path = ValidateDirectory(directory);
-        if (Directory.Exists(path) && Directory.EnumerateFileSystemEntries(path).Any() &&
-            !File.Exists(Path.Combine(path, "V-Notch.exe")))
-            throw new ArgumentException("Choose an empty folder or an existing V-Notch installation.", nameof(directory));
-        return path;
+        string manifest = Path.Combine(directory, ManifestFileName);
+        SafeFileDeletion.ValidatePath(manifest);
+        if (!File.Exists(manifest))
+        {
+            return [];
+        }
+
+        if (new FileInfo(manifest).Length > MaxManifestBytes)
+        {
+            throw new IOException("Installation manifest is too large.");
+        }
+
+        using var document = JsonDocument.Parse(File.ReadAllText(manifest));
+        JsonElement root = document.RootElement;
+        // Paths-only manifests cannot prove ownership; retain legacy files until a verified upgrade.
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("Version", out JsonElement versionElement) ||
+            versionElement.ValueKind != JsonValueKind.Number ||
+            !versionElement.TryGetInt32(out int version) ||
+            version != 2 ||
+            !root.TryGetProperty("Files", out JsonElement filesElement) ||
+            filesElement.ValueKind != JsonValueKind.Array)
+        {
+            throw new IOException("Invalid installation manifest.");
+        }
+
+        int count = filesElement.GetArrayLength();
+        if (count > MaxManifestEntries)
+        {
+            throw new IOException("Invalid installation manifest.");
+        }
+
+        var files = new InstalledFile[count];
+        int index = 0;
+        foreach (JsonElement item in filesElement.EnumerateArray())
+        {
+            files[index++] = ValidateAndReadManifestEntry(directory, item);
+        }
+
+        return files;
     }
+
+    internal static string ValidateDirectory(string directory) =>
+        M14Native.ValidateInstallDir(directory, requireEmptyOrExe: false);
+
+    internal static string ValidateInstallDirectory(string directory) =>
+        M14Native.ValidateInstallDir(directory, requireEmptyOrExe: true);
+
+    internal static M14Native.CleanupPlanDto PlanCleanup(string directory) =>
+        M14Native.PlanCleanup(directory);
 
     internal static ProcessStartInfo CreateStartInfo(string directory, int ownerProcessId)
     {
-        var fullPath = ValidateDirectory(directory);
-        if (ownerProcessId <= 0) throw new ArgumentOutOfRangeException(nameof(ownerProcessId));
+        string fullPath = ValidateDirectory(directory);
+        if (ownerProcessId <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(ownerProcessId));
+        }
+
         if (!File.Exists(Path.Combine(fullPath, "V-Notch.exe")))
+        {
             throw new InvalidOperationException("The installation directory does not contain V-Notch.exe.");
-        ReadManifest(fullPath);
+        }
+
+        _ = ReadManifest(fullPath);
 
         var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
         {
@@ -290,23 +262,31 @@ internal static partial class InstallDirectoryCleanup
 
     internal static void RemoveRuntimeLogs(string directory, Action<string>? deleteFile = null)
     {
-        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return;
-        var fullPath = ValidateDirectory(directory);
-        var deleter = deleteFile ?? SafeFileDeletion.DeleteFile;
-
-        foreach (var logName in RuntimeLogFileNames)
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
         {
-            var logPath = Path.Combine(fullPath, logName);
+            return;
+        }
+
+        string fullPath = ValidateDirectory(directory);
+        Action<string> deleter = deleteFile ?? SafeFileDeletion.DeleteFile;
+
+        foreach (string logName in RuntimeLogFileNames)
+        {
+            string logPath = Path.Combine(fullPath, logName);
             if (File.Exists(logPath))
             {
                 deleter(logPath);
             }
         }
 
-        if (!Directory.Exists(fullPath)) return;
-        foreach (var pattern in RuntimeLogPatterns)
+        if (!Directory.Exists(fullPath))
         {
-            foreach (var logPath in Directory.GetFiles(fullPath, pattern, SearchOption.TopDirectoryOnly))
+            return;
+        }
+
+        foreach (string pattern in RuntimeLogPatterns)
+        {
+            foreach (string logPath in Directory.GetFiles(fullPath, pattern, SearchOption.TopDirectoryOnly))
             {
                 if (File.Exists(logPath))
                 {
@@ -318,31 +298,117 @@ internal static partial class InstallDirectoryCleanup
 
     internal static void RemoveTempInstallerArtifacts(string? tempDirectory = null, Action<string>? deleteFile = null)
     {
-        var root = string.IsNullOrWhiteSpace(tempDirectory) ? Path.GetTempPath() : Path.GetFullPath(tempDirectory);
-        if (!Directory.Exists(root)) return;
-        var deleter = deleteFile ?? SafeFileDeletion.DeleteFile;
-
-        foreach (var fileName in TempInstallerArtifactNames)
+        string root = string.IsNullOrWhiteSpace(tempDirectory) ? Path.GetTempPath() : Path.GetFullPath(tempDirectory);
+        if (!Directory.Exists(root))
         {
-            var path = Path.Combine(root, fileName);
+            return;
+        }
+
+        Action<string> deleter = deleteFile ?? SafeFileDeletion.DeleteFile;
+        foreach (string fileName in TempInstallerArtifactNames)
+        {
+            string path = Path.Combine(root, fileName);
             if (File.Exists(path))
             {
                 deleter(path);
             }
         }
 
-        var vnotchTempRoot = Path.Combine(root, "V-Notch");
-        if (!Directory.Exists(vnotchTempRoot)) return;
+        string vnotchTempRoot = Path.Combine(root, "V-Notch");
+        if (!Directory.Exists(vnotchTempRoot))
+        {
+            return;
+        }
 
+        DeleteStaleTempSubdirectories(vnotchTempRoot);
+    }
+
+    internal static void RemoveInstalledAppFiles(string directory, Action<string>? deleteFile = null)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+        {
+            return;
+        }
+
+        string fullPath = ValidateDirectory(directory);
+        Action<string> deleter = deleteFile ?? SafeFileDeletion.DeleteFile;
+        RemoveRuntimeLogs(fullPath, deleter);
+
+        string manifestPath = Path.Combine(fullPath, ManifestFileName);
+        InstalledFile[] targets = ReadManifest(fullPath);
+        bool preserved = false;
+        foreach (InstalledFile entry in targets)
+        {
+            string targetPath = Path.GetFullPath(Path.Combine(fullPath, entry.Path));
+            if (!File.Exists(targetPath))
+            {
+                continue;
+            }
+
+            if (!HashFile(targetPath).Equals(entry.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                preserved = true;
+                continue;
+            }
+
+            deleter(targetPath);
+        }
+
+        if (!preserved && File.Exists(manifestPath))
+        {
+            deleter(manifestPath);
+        }
+
+        PruneEmptyAppDirectories(fullPath, targets, preserved);
+    }
+
+    internal static void Schedule(string directory)
+    {
+        using Process? process = Process.Start(CreateStartInfo(directory, Environment.ProcessId));
+        if (process == null)
+        {
+            throw new InvalidOperationException("Could not start installation cleanup.");
+        }
+    }
+
+    private static InstalledFile ValidateAndReadManifestEntry(string directory, JsonElement item)
+    {
+        if (item.ValueKind != JsonValueKind.Object)
+        {
+            throw new IOException("Invalid installation manifest entry.");
+        }
+
+        string? itemPath = item.TryGetProperty("Path", out JsonElement pathProp) && pathProp.ValueKind == JsonValueKind.String
+            ? pathProp.GetString()
+            : null;
+        string? itemSha = item.TryGetProperty("Sha256", out JsonElement shaProp) && shaProp.ValueKind == JsonValueKind.String
+            ? shaProp.GetString()
+            : null;
+
+        if (!M14Native.ValidateManifestEntry(itemPath, itemSha))
+        {
+            throw new IOException("Invalid installation manifest entry.");
+        }
+
+        SafeFileDeletion.ValidatePath(Path.Combine(directory, itemPath!));
+        return new InstalledFile(itemPath!, itemSha!);
+    }
+
+    private static void DeleteStaleTempSubdirectories(string vnotchTempRoot)
+    {
         try
         {
             if ((new DirectoryInfo(vnotchTempRoot).Attributes & FileAttributes.ReparsePoint) != 0)
+            {
                 return;
+            }
 
-            foreach (var subDir in Directory.GetDirectories(vnotchTempRoot))
+            foreach (string subDir in Directory.GetDirectories(vnotchTempRoot))
             {
                 if (Path.GetFileName(subDir).EndsWith(".recovery", StringComparison.OrdinalIgnoreCase))
+                {
                     continue;
+                }
 
                 try
                 {
@@ -360,56 +426,41 @@ internal static partial class InstallDirectoryCleanup
         }
     }
 
-    internal static void RemoveInstalledAppFiles(string directory, Action<string>? deleteFile = null)
+    private static void PruneEmptyAppDirectories(string fullPath, InstalledFile[] targets, bool preserved)
     {
-        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return;
-        var fullPath = ValidateDirectory(directory);
-        var deleter = deleteFile ?? SafeFileDeletion.DeleteFile;
-
-        RemoveRuntimeLogs(fullPath, deleter);
-
-        var manifestPath = Path.Combine(fullPath, ManifestFileName);
-        var targets = ReadManifest(fullPath);
-        bool preserved = false;
-        foreach (var entry in targets)
+        foreach (InstalledFile entry in targets)
         {
-            var targetPath = Path.GetFullPath(Path.Combine(fullPath, entry.Path));
-            if (!File.Exists(targetPath)) continue;
-            if (!HashFile(targetPath).Equals(entry.Sha256, StringComparison.OrdinalIgnoreCase))
-            {
-                preserved = true;
-                continue;
-            }
-            deleter(targetPath);
-        }
-
-        if (!preserved && File.Exists(manifestPath))
-        {
-            deleter(manifestPath);
-        }
-
-        foreach (var entry in targets)
-        {
-            var parent = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(fullPath, entry.Path)));
+            string? parent = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(fullPath, entry.Path)));
             while (!string.IsNullOrEmpty(parent) && parent.StartsWith(fullPath, StringComparison.OrdinalIgnoreCase))
             {
-                try { Directory.Delete(parent, recursive: false); }
-                catch (IOException) { break; }
-                if (string.Equals(parent, fullPath, StringComparison.OrdinalIgnoreCase)) break;
+                try
+                {
+                    Directory.Delete(parent, recursive: false);
+                }
+                catch (IOException)
+                {
+                    break;
+                }
+
+                if (string.Equals(parent, fullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
                 parent = Path.GetDirectoryName(parent);
             }
         }
 
         if (!preserved && Directory.Exists(fullPath))
         {
-            try { Directory.Delete(fullPath, recursive: false); }
-            catch (IOException) { }
+            try
+            {
+                Directory.Delete(fullPath, recursive: false);
+            }
+            catch (IOException)
+            {
+                // Preserve directory if user files remain.
+            }
         }
-    }
-
-    internal static void Schedule(string directory)
-    {
-        using var process = Process.Start(CreateStartInfo(directory, Environment.ProcessId));
-        if (process == null) throw new InvalidOperationException("Could not start installation cleanup.");
     }
 }

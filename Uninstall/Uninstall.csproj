@@ -38,6 +38,7 @@
     <Compile Include="..\Interop\VNotchSafeHandle.cs" Link="Interop\VNotchSafeHandle.cs" />
     <Compile Include="..\Interop\VnOwnedBytes.cs" Link="Interop\VnOwnedBytes.cs" />
     <Compile Include="..\Interop\SecurityNative.cs" Link="Interop\SecurityNative.cs" />
+    <Compile Include="..\Interop\M14Native.cs" Link="Interop\M14Native.cs" />
     <Compile Include="..\Interop\LocaleSafeHandle.cs" Link="Interop\LocaleSafeHandle.cs" />
     <Compile Include="..\Services\LocalizationService.cs" Link="Services\LocalizationService.cs" />
     <Compile Include="..\Services\InstallDirectoryCleanup.cs" Link="Services\InstallDirectoryCleanup.cs" />
