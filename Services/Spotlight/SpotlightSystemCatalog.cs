@@ -1,33 +1,23 @@
 using System.IO;
-using System.Runtime.InteropServices;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services.Spotlight;
 
 // Launch targets are fixed here; search text and saved history never become commands.
-internal static partial class SpotlightSystemCatalog
+internal static class SpotlightSystemCatalog
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_system_catalog_extract_fallback_len(
-        ReadOnlySpan<char> keywordsPtr,
-        int keywordsLen,
-        out int outLen);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_system_catalog_should_use_fallback(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        ReadOnlySpan<char> keyPtr,
-        int keyLen,
-        out byte outUseFallback);
-
-    internal sealed record Entry(string Key, SpotlightResultKind Kind, string Target,
-        string Glyph, string Keywords, bool Confirm = false)
+    internal sealed record Entry(
+        string Key,
+        SpotlightResultKind Kind,
+        string Target,
+        string Glyph,
+        string Keywords,
+        bool Confirm = false)
     {
         public SpotlightSearchItem CreateItem()
         {
-            ReadOnlySpan<char> kwSpan = Keywords.AsSpan();
-            vn_spotlight_system_catalog_extract_fallback_len(kwSpan, kwSpan.Length, out int len);
+            int len = M09Native.ExtractCatalogFallbackLength(Keywords);
             string fallback = len < Keywords.Length ? Keywords[..len] : Keywords;
             return new($"system:{Key}", Kind,
                 GetLabel($"spotlight.system.{Key}", fallback), Kind switch
@@ -89,19 +79,16 @@ internal static partial class SpotlightSystemCatalog
 
     internal static Entry? Find(string target) => ByTarget.GetValueOrDefault(target);
 
-    private static string GetLabel(string key, string fallback)
-    {
-        string text = Loc.Get(key);
-        ReadOnlySpan<char> tSpan = text.AsSpan();
-        ReadOnlySpan<char> kSpan = key.AsSpan();
-        vn_spotlight_system_catalog_should_use_fallback(tSpan, tSpan.Length, kSpan, kSpan.Length, out byte useFallback);
-        return useFallback != 0 ? fallback : text;
-    }
-
     internal static bool IsKnownTarget(SpotlightSearchItem item) => Find(item.Target)?.Kind == item.Kind;
 
     internal static bool RequiresConfirmation(SpotlightSearchItem item) =>
         Find(item.Target) is { } entry && entry.Kind == item.Kind && entry.Confirm;
+
+    private static string GetLabel(string key, string fallback)
+    {
+        string text = Loc.Get(key);
+        return M09Native.ShouldUseCatalogFallback(text, key) ? fallback : text;
+    }
 
     private static Entry Tool(string key, string file, string keywords, bool windowsRoot = false) =>
         new(key, SpotlightResultKind.Application, Path.Combine(windowsRoot

@@ -71,7 +71,7 @@ public sealed class UpdatePresenterAndUsageStoreTests : IDisposable
         });
 
     [Fact]
-    public async Task SaveLoop_WritesEmptySnapshotOverExistingFileWhenEntriesBecomeEmpty()
+    public async Task ClearHistory_PersistsEmptyStateAcrossInstances()
     {
         var item = new SpotlightSearchItem(
             "app:one",
@@ -80,46 +80,24 @@ public sealed class UpdatePresenterAndUsageStoreTests : IDisposable
             "Application",
             "shell:AppsFolder\\One!App");
 
-        await using var store = new SpotlightUsageStore(_usagePath, () => _now);
-        store.RecordLaunch(item);
-        await store.WaitForPendingSavesAsync();
-
-        Assert.True(File.Exists(_usagePath));
-        var initialOnDisk = JsonSerializer.Deserialize<Dictionary<string, SpotlightUsageStore.UsageEntry>>(
-            await File.ReadAllTextAsync(_usagePath));
-        Assert.NotNull(initialOnDisk);
-        Assert.Single(initialOnDisk);
-
-        // Simulate entries becoming empty while the stale file remains on disk
-        // (e.g. transient lock during ClearHistory or in-memory eviction) with _changeVersion incremented.
-        var gateField = typeof(SpotlightUsageStore).GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var entriesField = typeof(SpotlightUsageStore).GetField("_entries", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var versionField = typeof(SpotlightUsageStore).GetField("_changeVersion", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var workerRunningField = typeof(SpotlightUsageStore).GetField("_saveWorkerRunning", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var workerField = typeof(SpotlightUsageStore).GetField("_saveWorker", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var saveLoopMethod = typeof(SpotlightUsageStore).GetMethod("SaveLoop", BindingFlags.Instance | BindingFlags.NonPublic)!;
-
-        object gate = gateField.GetValue(store)!;
-        lock (gate)
+        await using (var store = new SpotlightUsageStore(_usagePath))
         {
-            var entries = (Dictionary<string, SpotlightUsageStore.UsageEntry>)entriesField.GetValue(store)!;
-            entries.Clear();
-            long nextVersion = (long)versionField.GetValue(store)! + 1;
-            versionField.SetValue(store, nextVersion);
-            workerRunningField.SetValue(store, true);
-            workerField.SetValue(store, Task.Run(() => saveLoopMethod.Invoke(store, null)));
+            store.RecordLaunch(item);
+            await store.WaitForPendingSavesAsync();
+            Assert.True(File.Exists(_usagePath));
+            using (var doc = JsonDocument.Parse(await File.ReadAllTextAsync(_usagePath)))
+                Assert.True(doc.RootElement.TryGetProperty("app:one", out _));
+
+            store.ClearHistory();
+            await store.WaitForPendingSavesAsync();
+            Assert.False(File.Exists(_usagePath));
         }
 
-        await store.WaitForPendingSavesAsync();
-
-        Assert.True(File.Exists(_usagePath));
-        var afterEmptyOnDisk = JsonSerializer.Deserialize<Dictionary<string, SpotlightUsageStore.UsageEntry>>(
-            await File.ReadAllTextAsync(_usagePath));
-        Assert.NotNull(afterEmptyOnDisk);
-        Assert.Empty(afterEmptyOnDisk);
-
-        await using var reloaded = new SpotlightUsageStore(_usagePath, () => _now);
-        Assert.Equal(0, reloaded.GetBoostNormalized("app:one", string.Empty));
+        await using var reloaded = new SpotlightUsageStore(_usagePath);
+        reloaded.RecordLaunch(item);
+        await reloaded.WaitForPendingSavesAsync();
+        using var reloadedDoc = JsonDocument.Parse(await File.ReadAllTextAsync(_usagePath));
+        Assert.Equal(1, reloadedDoc.RootElement.GetProperty("app:one").GetProperty("Count").GetInt32());
     }
 
     private sealed class FakeUpdateService(UpdateInfo? nextUpdate) : IUpdateService

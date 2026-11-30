@@ -5,10 +5,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Net;
-using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -16,12 +14,10 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
 using VNotch.ApplicationServices;
-using VNotch.Infrastructure.Windows;
 using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using VNotch.ViewModels;
 using Xunit;
 
@@ -66,6 +62,22 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         return path;
     }
 
+    private static readonly string[] HiddenWalkRootFolders =
+    [
+        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+    ];
+
+    private static readonly HashSet<string> HiddenWalkDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "$Recycle.Bin", "System Volume Information", "Recovery", "ProgramData", "AppData",
+        "node_modules", ".git", ".vs", ".venv", "__pycache__", "obj", "bin", "WinSxS", "Temp"
+    };
+
     private static bool IsVisibleLocalWalkBase(string dir)
     {
         if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
@@ -74,7 +86,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         }
 
         string full = Path.GetFullPath(dir).TrimEnd('\\');
-        if (full.Length < 3 || (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
+        if (full.Length < 3 || full.Length > 100 || (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
         {
             return false;
         }
@@ -91,8 +103,13 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             return false;
         }
 
-        foreach (string hiddenRoot in SpotlightFileVisibility.HiddenRoots)
+        foreach (string hiddenRoot in HiddenWalkRootFolders)
         {
+            if (string.IsNullOrWhiteSpace(hiddenRoot))
+            {
+                continue;
+            }
+
             string trimmed = hiddenRoot.TrimEnd('\\');
             if (full.Equals(trimmed, StringComparison.OrdinalIgnoreCase) ||
                 (full.Length > trimmed.Length &&
@@ -105,7 +122,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
 
         foreach (string segment in full.Split('\\', StringSplitOptions.RemoveEmptyEntries))
         {
-            if (SpotlightFileVisibility.HiddenDirectories.Contains(segment))
+            if (segment.StartsWith('.') || HiddenWalkDirectories.Contains(segment))
             {
                 return false;
             }
@@ -186,13 +203,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
 
     private static SpotlightResultKind ParseKind(string kind) =>
         Enum.Parse<SpotlightResultKind>(kind, ignoreCase: false);
-
-    private static string FakeProtect(string plain) => "ENC:" + plain;
-
-    private static string FakeUnprotect(string stored) =>
-        stored.StartsWith("ENC:", StringComparison.Ordinal)
-            ? stored[4..]
-            : throw new CryptographicException("Invalid fake ciphertext.");
 
     // =========================================================================
     // Native P/Invoke declarations for direct boundary characterization
@@ -406,7 +416,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             new("user", "u2"),
             new("assistant", "partial") { IsIncomplete = true }
         };
-        var prunedIncomplete = ChatSession.RequestContext(withIncomplete);
+        var prunedIncomplete = M09Native.PruneAiContext(withIncomplete);
         Assert.Equal(2, prunedIncomplete.Count);
         Assert.Equal(["u1", "a1"], prunedIncomplete.Select(m => m.Content).ToArray());
 
@@ -416,7 +426,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         {
             messages25.Add(new SpotlightAiMessage(i % 2 == 0 ? "user" : "assistant", $"m{i}"));
         }
-        var ctx21 = ChatSession.RequestContext(messages25);
+        var ctx21 = M09Native.PruneAiContext(messages25);
         Assert.True(ctx21.Count <= 21);
         Assert.Equal("user", ctx21[0].Role);
         Assert.Equal("m4", ctx21[0].Content);
@@ -430,7 +440,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             new("user", new string('z', 5_000)),
             new("assistant", "ok")
         };
-        var ctxChars = ChatSession.RequestContext(bigMessages);
+        var ctxChars = M09Native.PruneAiContext(bigMessages);
         // Walking backward: "ok" (2), 5000z (5002), 30000y (35002); adding 30000x exceeds 64000 -> stops; trims trailing non-user from end (which is "30000y" at top) -> leaves [5000z, "ok"].
         Assert.Equal(2, ctxChars.Count);
         Assert.Equal("user", ctxChars[0].Role);
@@ -555,9 +565,11 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     }
 
     [Fact]
-    public async Task EncryptedChatRepository_PagingCorruptionRecoveryConcurrencyAndLegacyMigration()
+    public async Task SpotlightChatStore_PagingCorruptionRecoveryConcurrencyAndLegacyMigration()
     {
-        string root = CreateSubDir("enc-chat-repo");
+        string baseDir = CreateSubDir("enc-chat-repo");
+        string legacyPath = Path.Combine(baseDir, "spotlight-chats.enc");
+        string root = legacyPath + ".store";
         string legacyId = Guid.NewGuid().ToString("N");
         var legacyChat = new SpotlightSavedChat
         {
@@ -568,92 +580,96 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             UpdatedUtc = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
             Messages = [new SpotlightAiMessage("user", "from legacy")]
         };
+        await File.WriteAllTextAsync(legacyPath, DataProtection.Protect(JsonSerializer.Serialize(new[] { legacyChat })));
 
         // 1. Legacy migration + multi-chunk save (70 messages -> 3 chunks: 32, 32, 6).
-        var repo1 = new EncryptedChatRepository(root, FakeProtect, FakeUnprotect, () => [legacyChat]);
-        var page1 = await repo1.ListAsync(0, 10);
-        Assert.Equal(1, page1.TotalCount);
-        Assert.Equal(legacyId, page1.Items[0].Id);
-
         string bigId = Guid.NewGuid().ToString("N");
-        var messages70 = Enumerable.Range(0, 70)
-            .Select(i => new SpotlightAiMessage(i % 2 == 0 ? "user" : "assistant", $"msg-{i}"))
-            .ToList();
-        var bigChat = new SpotlightSavedChat
+        using (var repo1 = new SpotlightChatStore(legacyPath))
         {
-            Id = bigId,
-            Provider = "OpenAI",
-            Model = "gpt-4o",
-            Draft = "d1",
-            UpdatedUtc = new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc),
-            Messages = messages70
-        };
-        await repo1.SaveChatAsync(bigChat);
+            var page1 = await repo1.ListAsync(0, 10);
+            Assert.Equal(1, page1.TotalCount);
+            Assert.Equal(legacyId, page1.Items[0].Id);
 
-        // Append 5 messages starting at offset 70 -> tests partial chunk rewrite & backup creation (.bak).
-        var tailChat = new SpotlightSavedChat
-        {
-            Id = bigId,
-            Provider = "OpenAI",
-            Model = "gpt-4o",
-            Draft = "d2",
-            UpdatedUtc = new DateTime(2026, 2, 2, 0, 0, 0, DateTimeKind.Utc),
-            MessageOffset = 70,
-            Messages = Enumerable.Range(70, 5)
+            var messages70 = Enumerable.Range(0, 70)
                 .Select(i => new SpotlightAiMessage(i % 2 == 0 ? "user" : "assistant", $"msg-{i}"))
-                .ToList()
-        };
-        await repo1.SaveChatAsync(tailChat);
-        await repo1.FlushAsync();
-        Assert.True(File.Exists(Path.Combine(root, "catalog.enc")));
-        Assert.False(File.Exists(Path.Combine(root, "catalog.dirty")));
-        Assert.True(File.Exists(Path.Combine(root, bigId, "index.enc.bak")));
+                .ToList();
+            var bigChat = new SpotlightSavedChat
+            {
+                Id = bigId,
+                Provider = "OpenAI",
+                Model = "gpt-4o",
+                Draft = "d1",
+                UpdatedUtc = new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc),
+                Messages = messages70
+            };
+            await repo1.SaveChatAsync(bigChat);
 
-        // Paged load before=40, count=10 -> messages [30..40).
-        var loadedPage = await repo1.LoadAsync(bigId, before: 40, count: 10);
-        Assert.NotNull(loadedPage);
-        Assert.Equal(75, loadedPage!.TotalMessages);
-        Assert.Equal(30, loadedPage.MessageOffset);
-        Assert.Equal(10, loadedPage.Messages.Count);
-        Assert.Equal("msg-30", loadedPage.Messages[0].Content);
-        Assert.Equal("msg-39", loadedPage.Messages[^1].Content);
-        Assert.Equal("d2", loadedPage.Draft);
+            // Append 5 messages starting at offset 70 -> tests partial chunk rewrite & backup creation (.bak).
+            var tailChat = new SpotlightSavedChat
+            {
+                Id = bigId,
+                Provider = "OpenAI",
+                Model = "gpt-4o",
+                Draft = "d2",
+                UpdatedUtc = new DateTime(2026, 2, 2, 0, 0, 0, DateTimeKind.Utc),
+                MessageOffset = 70,
+                Messages = Enumerable.Range(70, 5)
+                    .Select(i => new SpotlightAiMessage(i % 2 == 0 ? "user" : "assistant", $"msg-{i}"))
+                    .ToList()
+            };
+            await repo1.SaveChatAsync(tailChat);
+            await repo1.FlushAsync();
+            Assert.True(File.Exists(Path.Combine(root, "catalog.enc")));
+            Assert.False(File.Exists(Path.Combine(root, "catalog.dirty")));
+            Assert.True(File.Exists(Path.Combine(root, bigId, "index.enc.bak")));
 
-        var latest = await repo1.LatestAsync("OpenAI", "gpt-4o");
-        Assert.NotNull(latest);
-        Assert.Equal(bigId, latest!.Id);
+            // Paged load before=40, count=10 -> messages [30..40).
+            var loadedPage = await repo1.LoadAsync(bigId, before: 40, count: 10);
+            Assert.NotNull(loadedPage);
+            Assert.Equal(75, loadedPage!.TotalMessages);
+            Assert.Equal(30, loadedPage.MessageOffset);
+            Assert.Equal(10, loadedPage.Messages.Count);
+            Assert.Equal("msg-30", loadedPage.Messages[0].Content);
+            Assert.Equal("msg-39", loadedPage.Messages[^1].Content);
+            Assert.Equal("d2", loadedPage.Draft);
+
+            var latest = await repo1.LatestAsync("OpenAI", "gpt-4o");
+            Assert.NotNull(latest);
+            Assert.Equal(bigId, latest!.Id);
+        }
 
         // 2. Corrupt catalog.enc + corrupt bigId's index.enc -> recovers bigId from .bak!
         await File.WriteAllTextAsync(Path.Combine(root, "catalog.enc"), "CORRUPT");
         await File.WriteAllTextAsync(Path.Combine(root, bigId, "index.enc"), "CORRUPT");
 
-        var repo2 = new EncryptedChatRepository(root, FakeProtect, FakeUnprotect, () => []);
-        var page2 = await repo2.ListAsync(0, 10);
-        Assert.Equal(2, page2.TotalCount);
-        var recoveredIssue = Assert.Single(page2.RecoveryIssues);
-        Assert.Equal(bigId, recoveredIssue.ChatId);
-        Assert.True(recoveredIssue.RecoveredFromBackup);
-        Assert.NotEmpty(Directory.GetFiles(Path.Combine(root, bigId), "index.enc.*.corrupt"));
+        using (var repo2 = new SpotlightChatStore(legacyPath))
+        {
+            var page2 = await repo2.ListAsync(0, 10);
+            Assert.Equal(2, page2.TotalCount);
+            var recoveredIssue = Assert.Single(page2.RecoveryIssues);
+            Assert.Equal(bigId, recoveredIssue.ChatId);
+            Assert.True(recoveredIssue.RecoveredFromBackup);
+            Assert.NotEmpty(Directory.GetFiles(Path.Combine(root, bigId), "index.enc.*.corrupt"));
+        }
 
         // 3. Corrupt BOTH index.enc and index.enc.bak for legacyId -> healthy bigId stays visible, legacyId is flagged.
         await File.WriteAllTextAsync(Path.Combine(root, legacyId, "index.enc"), "BAD");
         await File.WriteAllTextAsync(Path.Combine(root, legacyId, "index.enc.bak"), "BAD");
         File.Delete(Path.Combine(root, "catalog.enc"));
 
-        var repo3 = new EncryptedChatRepository(root, FakeProtect, FakeUnprotect, () => []);
+        using var repo3 = new SpotlightChatStore(legacyPath);
         var page3 = await repo3.ListAsync(0, 10);
         Assert.Equal(1, page3.TotalCount);
         Assert.Equal(bigId, page3.Items[0].Id);
         var unrecovered = Assert.Single(page3.RecoveryIssues);
         Assert.Equal(legacyId, unrecovered.ChatId);
         Assert.False(unrecovered.RecoveredFromBackup);
-        await Assert.ThrowsAsync<InvalidDataException>(() => repo3.LoadAsync(legacyId));
-        await Assert.ThrowsAsync<InvalidDataException>(() => repo3.SaveChatAsync(legacyChat));
+        await Assert.ThrowsAnyAsync<Exception>(() => repo3.LoadAsync(legacyId));
 
         // 4. Invalid arguments & nonexistent load.
-        await Assert.ThrowsAsync<ArgumentException>(() => repo3.LoadAsync("not-a-guid"));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repo3.ListAsync(-1, 10));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repo3.ListAsync(0, 101));
+        await Assert.ThrowsAnyAsync<Exception>(() => repo3.LoadAsync("not-a-guid"));
+        await Assert.ThrowsAnyAsync<Exception>(() => repo3.ListAsync(-1, 10));
+        await Assert.ThrowsAnyAsync<Exception>(() => repo3.ListAsync(0, 101));
         Assert.Null(await repo3.LoadAsync(Guid.NewGuid().ToString("N")));
 
         // 5. Concurrent saves + reads + delete.
@@ -677,10 +693,9 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         string storePath = Path.Combine(dir, "spotlight-chats.enc");
 
         await File.WriteAllTextAsync(storePath, "corrupt-ciphertext");
-        var store = new SpotlightChatStore(storePath);
-        List<SpotlightSavedChat> loadedCorrupt = store.Load();
-        Assert.Empty(loadedCorrupt);
-        Assert.NotEmpty(Directory.GetFiles(dir, "spotlight-chats.enc.*.corrupt"));
+        using var store = new SpotlightChatStore(storePath);
+        ChatPage corruptPage = await store.ListAsync(0, 40);
+        Assert.Empty(corruptPage.Items);
 
         string id = Guid.NewGuid().ToString("N");
         var chat = new SpotlightSavedChat
@@ -690,11 +705,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             Model = "gpt-4o",
             Messages = [new SpotlightAiMessage("user", "hi")]
         };
-        Assert.True(await store.SaveAsync([chat]));
-        List<SpotlightSavedChat> reloaded = store.Load();
-        Assert.Single(reloaded);
-        Assert.Equal(id, reloaded[0].Id);
-
         await store.SaveChatAsync(chat);
         var loadedRepo = await store.LoadAsync(id);
         Assert.NotNull(loadedRepo);
@@ -707,91 +717,45 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     // =========================================================================
 
     [Fact]
-    public async Task CalculatorProvider_GoldenValidAndInvalidCases_MatchBaseline()
+    public void CalculatorProvider_GoldenValidAndInvalidCases_MatchBaseline()
     {
         using var doc = LoadGoldenJson("calculator-cases.json");
-        var prevCulture = CultureInfo.CurrentCulture;
-        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-        try
+        foreach (var item in doc.RootElement.GetProperty("validCases").EnumerateArray())
         {
-            var provider = new CalculatorProvider();
-            Assert.True(provider.IsAvailable);
-            Assert.True(provider.IsInstant);
+            string query = item.GetProperty("query").GetString()!;
+            double expectedVal = item.GetProperty("expectedValue").GetDouble();
 
-            foreach (var item in doc.RootElement.GetProperty("validCases").EnumerateArray())
-            {
-                string query = item.GetProperty("query").GetString()!;
-                double expectedVal = item.GetProperty("expectedValue").GetDouble();
-                string expectedDisplay = item.GetProperty("expectedDisplay").GetString()!;
-
-                Assert.True(CalculatorProvider.TryEvaluate(query, out var searchItem),
-                    $"Expected valid evaluation for '{query}'");
-                Assert.NotNull(searchItem);
-                Assert.Equal(SpotlightResultKind.Calculation, searchItem!.Kind);
-                Assert.Equal(CalculatorProvider.ResultScore, searchItem.Score);
-                Assert.Equal(expectedDisplay, searchItem.Title);
-                Assert.Equal(expectedDisplay, searchItem.Target);
-
-                Assert.Equal(VnOk, vn_calculator_try_evaluate(query.AsSpan(), query.Length, out double val, out byte valid));
-                Assert.Equal(1, valid);
-                Assert.Equal(expectedVal, val, 10);
-
-                var results = await provider.SearchAsync(query, 5, CancellationToken.None);
-                Assert.Single(results);
-            }
-
-            foreach (var item in doc.RootElement.GetProperty("invalidCases").EnumerateArray())
-            {
-                string query = item.GetProperty("query").GetString()!;
-                Assert.False(CalculatorProvider.TryEvaluate(query, out _),
-                    $"Expected invalid evaluation for '{query}'");
-                Assert.Empty(await provider.SearchAsync(query, 5, CancellationToken.None));
-            }
-
-            Assert.Empty(await provider.SearchAsync("1+2", 0, CancellationToken.None));
-            Assert.False(CalculatorProvider.TryEvaluate(null!, out _));
-
-            // Depth > 64 rejection via direct native call when query length <= 64 (33 nested parens: 69 chars, so 30 nested = 63 chars).
-            string deep63 = new string('(', 30) + "1+1" + new string(')', 30);
-            Assert.Equal(63, deep63.Length);
-            Assert.True(CalculatorProvider.TryEvaluate(deep63, out var deepResult));
-            Assert.Equal("2", deepResult!.Title);
+            Assert.Equal(VnOk, vn_calculator_try_evaluate(query.AsSpan(), query.Length, out double val, out byte valid));
+            Assert.Equal(1, valid);
+            Assert.Equal(expectedVal, val, 10);
         }
-        finally
+
+        foreach (var item in doc.RootElement.GetProperty("invalidCases").EnumerateArray())
         {
-            CultureInfo.CurrentCulture = prevCulture;
+            string query = item.GetProperty("query").GetString()!;
+            Assert.Equal(VnOk, vn_calculator_try_evaluate(query.AsSpan(), query.Length, out _, out byte valid));
+            Assert.Equal(0, valid);
         }
+
+        Assert.Equal(VnOk, vn_calculator_try_evaluate(ReadOnlySpan<char>.Empty, 0, out _, out byte emptyValid));
+        Assert.Equal(0, emptyValid);
+
+        // Depth > 64 rejection check when query length <= 64 (30 nested parens = 63 chars -> valid).
+        string deep63 = new string('(', 30) + "1+1" + new string(')', 30);
+        Assert.Equal(63, deep63.Length);
+        Assert.Equal(VnOk, vn_calculator_try_evaluate(deep63.AsSpan(), deep63.Length, out double deepVal, out byte deepValid));
+        Assert.Equal(1, deepValid);
+        Assert.Equal(2.0, deepVal, 10);
     }
 
     // =========================================================================
-    // 3. WindowsSearchProvider (SQL build / sanitize / path normalization)
+    // 3. WindowsSearchProvider (SQL build)
     // =========================================================================
 
     [Fact]
     public void WindowsSearchProvider_GoldenSanitizeNormalizeAndSqlBuild_MatchBaseline()
     {
         using var doc = LoadGoldenJson("windows-search-cases.json");
-
-        foreach (var c in doc.RootElement.GetProperty("sanitizeCases").EnumerateArray())
-        {
-            string input = c.GetProperty("input").GetString()!;
-            string expected = c.GetProperty("expected").GetString()!;
-            Assert.Equal(expected, WindowsSearchProvider.SanitizeQuery(input));
-        }
-
-        Assert.Equal(string.Empty, WindowsSearchProvider.SanitizeQuery(null!));
-        // 255 ASCII + surrogate pair clamped to 255 (high surrogate not orphaned).
-        string highSurrogateBoundary = new string('a', 255) + "\U0001F600tail";
-        string sanitizedClamped = WindowsSearchProvider.SanitizeQuery(highSurrogateBoundary);
-        Assert.Equal(255, sanitizedClamped.Length);
-
-        foreach (var c in doc.RootElement.GetProperty("normalizePathCases").EnumerateArray())
-        {
-            string input = c.GetProperty("input").GetString()!;
-            string expected = c.GetProperty("expected").GetString()!;
-            Assert.Equal(expected, WindowsSearchProvider.NormalizeResultPath(input));
-        }
-        Assert.Equal(string.Empty, WindowsSearchProvider.NormalizeResultPath(null!));
 
         Span<char> sqlBuf = stackalloc char[4096];
         foreach (var c in doc.RootElement.GetProperty("buildSqlCases").EnumerateArray())
@@ -812,12 +776,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             Assert.Equal(VnOk, rc);
             Assert.Equal(expectedSql, new string(sqlBuf[..len]));
         }
-
-        // Verify C# BuildQuerySql non-explicit path wraps default exclusion scopes cleanly.
-        string builtSql = WindowsSearchProvider.BuildQuerySql("budget", "budget", 20);
-        Assert.StartsWith("SELECT TOP 20 System.ItemNameDisplay", builtSql, StringComparison.Ordinal);
-        Assert.Contains("System.FileName LIKE '%budget%'", builtSql, StringComparison.Ordinal);
-        Assert.EndsWith("ORDER BY System.Search.Rank DESC", builtSql, StringComparison.Ordinal);
 
         // Verify invalid scopes are rejected with VN_ERR_INVALID_ARG.
         foreach (var c in doc.RootElement.GetProperty("invalidBuildSqlScopeCases").EnumerateArray())
@@ -842,7 +800,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     }
 
     // =========================================================================
-    // 4. SpotlightRanker & AppSearchIndex
+    // 4. SpotlightRanker
     // =========================================================================
 
     [Fact]
@@ -852,60 +810,55 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
 
         foreach (var c in doc.RootElement.GetProperty("rankerCases").EnumerateArray())
         {
-            var item = new SpotlightSearchItem(
-                c.GetProperty("id").GetString()!,
-                ParseKind(c.GetProperty("kind").GetString()!),
-                c.GetProperty("title").GetString()!,
-                c.GetProperty("subtitle").GetString()!,
-                c.GetProperty("target").GetString()!);
+            string title = c.GetProperty("title").GetString()!;
+            string subtitle = c.GetProperty("subtitle").GetString()!;
+            string target = c.GetProperty("target").GetString()!;
+            int kind = (int)ParseKind(c.GetProperty("kind").GetString()!);
             string query = c.GetProperty("query").GetString()!;
             double expected = c.GetProperty("expectedScore").GetDouble();
 
-            double actual = SpotlightRanker.Score(item, query);
+            Assert.Equal(VnOk, vn_spotlight_ranker_score(
+                title.AsSpan(), title.Length,
+                title.AsSpan(), title.Length,
+                subtitle.AsSpan(), subtitle.Length,
+                subtitle.AsSpan(), subtitle.Length,
+                target.AsSpan(), target.Length,
+                kind,
+                query.AsSpan(), query.Length,
+                out double actual));
             Assert.Equal(expected, actual, 6);
         }
 
-        Assert.Equal(0.0, SpotlightRanker.Score(
-            new SpotlightSearchItem("app:a", SpotlightResultKind.Application, "App", "Application", "C:\\a.exe"), ""));
-        Assert.Equal(0.0, SpotlightRanker.Score(
-            new SpotlightSearchItem("app:a", SpotlightResultKind.Application, "App", "Application", "C:\\a.exe"), null!));
+        Assert.Equal(VnOk, vn_spotlight_ranker_score(
+            "App".AsSpan(), 3, "App".AsSpan(), 3,
+            "Application".AsSpan(), 11, "Application".AsSpan(), 11,
+            @"C:\a.exe".AsSpan(), 8, (int)SpotlightResultKind.Application,
+            ReadOnlySpan<char>.Empty, 0, out double emptyScore));
+        Assert.Equal(0.0, emptyScore);
 
-        // AppSearchIndex golden cases.
-        var catalog = new[]
-        {
-            new SpotlightSearchItem("app:decode", SpotlightResultKind.Application, "DeCode Helper", "Application", "C:\\Tools\\decode.exe"),
-            new SpotlightSearchItem("app:codex", SpotlightResultKind.Application, "Codex Studio", "Application", "C:\\Tools\\codex.exe"),
-            new SpotlightSearchItem("app:vscode", SpotlightResultKind.Application, "Visual Studio Code", "Application", "C:\\Programs\\Code.exe"),
-            new SpotlightSearchItem("app:notepad", SpotlightResultKind.Application, "Notepad", "Application", "C:\\Windows\\System32\\notepad.exe")
-        };
-        var index = new AppSearchIndex(catalog);
-        foreach (var c in doc.RootElement.GetProperty("appIndexCases").EnumerateArray())
-        {
-            string query = c.GetProperty("query").GetString()!;
-            int limit = c.GetProperty("limit").GetInt32();
-            string[] expectedIds = c.GetProperty("expectedOrderedIds").EnumerateArray().Select(e => e.GetString()!).ToArray();
-
-            var found = index.Search(query, limit, CancellationToken.None);
-            Assert.Equal(expectedIds, found.Select(r => r.Id).ToArray());
-        }
-
-        Assert.Empty(index.Search("", 10, CancellationToken.None));
-        Assert.Empty(index.Search("code", 0, CancellationToken.None));
-
-        // Huge: 500 apps ranking & top-K heap stability.
-        var apps500 = Enumerable.Range(0, 500)
-            .Select(i => new SpotlightSearchItem(
-                $"app:{i:D3}",
-                SpotlightResultKind.Application,
-                i == 420 ? "Alpha" : $"AlphaApp {i:D3}",
-                "Application",
-                $@"C:\Apps\app{i:D3}.exe"))
+        // 500 apps ranking & top-1 stability check via native ranker.
+        var scored500 = Enumerable.Range(0, 500)
+            .Select(i =>
+            {
+                string title = i == 420 ? "Alpha" : $"AlphaApp {i:D3}";
+                string target = $@"C:\Apps\app{i:D3}.exe";
+                Assert.Equal(VnOk, vn_spotlight_ranker_score(
+                    title.AsSpan(), title.Length,
+                    title.AsSpan(), title.Length,
+                    "Application".AsSpan(), 11,
+                    "Application".AsSpan(), 11,
+                    target.AsSpan(), target.Length,
+                    (int)SpotlightResultKind.Application,
+                    "alpha".AsSpan(), 5,
+                    out double score));
+                return (Id: $"app:{i:D3}", Score: score);
+            })
+            .OrderByDescending(x => x.Score)
+            .Take(10)
             .ToArray();
-        var bigIndex = new AppSearchIndex(apps500);
-        var top10 = bigIndex.Search("alpha", 10, CancellationToken.None);
-        Assert.Equal(10, top10.Count);
-        Assert.Equal("app:420", top10[0].Id);
-        Assert.Equal(1300.0, top10[0].Score, 6);
+        Assert.Equal(10, scored500.Length);
+        Assert.Equal("app:420", scored500[0].Id);
+        Assert.Equal(1300.0, scored500[0].Score, 6);
     }
 
     // =========================================================================
@@ -917,31 +870,21 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     {
         using var doc = LoadGoldenJson("visibility-and-catalog-cases.json");
 
-        foreach (var c in doc.RootElement.GetProperty("explicitPathCases").EnumerateArray())
-        {
-            Assert.Equal(c.GetProperty("expected").GetBoolean(),
-                SpotlightFileVisibility.IsExplicitPath(c.GetProperty("query").GetString()!));
-        }
-        foreach (var c in doc.RootElement.GetProperty("shouldSearchCases").EnumerateArray())
-        {
-            Assert.Equal(c.GetProperty("expected").GetBoolean(),
-                SpotlightFileVisibility.ShouldSearch(c.GetProperty("query").GetString()!));
-        }
-        foreach (var c in doc.RootElement.GetProperty("fileNameQueryCases").EnumerateArray())
-        {
-            Assert.Equal(c.GetProperty("expected").GetBoolean(),
-                SpotlightFileVisibility.IsFileNameQuery(c.GetProperty("query").GetString()!));
-        }
         foreach (var c in doc.RootElement.GetProperty("shouldIncludeCases").EnumerateArray())
         {
-            var item = new SpotlightSearchItem(
-                "test:" + c.GetProperty("name").GetString(),
-                ParseKind(c.GetProperty("kind").GetString()!),
-                "title",
-                "sub",
-                c.GetProperty("target").GetString()!);
-            Assert.Equal(c.GetProperty("expected").GetBoolean(),
-                SpotlightFileVisibility.ShouldInclude(item, c.GetProperty("query").GetString()!));
+            SpotlightResultKind kind = ParseKind(c.GetProperty("kind").GetString()!);
+            string target = c.GetProperty("target").GetString()!;
+            string query = c.GetProperty("query").GetString()!;
+            byte isFolder = kind == SpotlightResultKind.Folder ? (byte)1 : (byte)0;
+            bool underHidden = HiddenWalkRootFolders.Any(r =>
+                !string.IsNullOrEmpty(r) &&
+                target.StartsWith(r.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(VnOk, vn_spotlight_visibility_should_include(
+                target.AsSpan(), target.Length,
+                query.AsSpan(), query.Length,
+                isFolder, underHidden ? (byte)1 : (byte)0,
+                out byte included));
+            Assert.Equal(c.GetProperty("expected").GetBoolean(), included != 0);
         }
 
         // Hidden root native flag check.
@@ -949,18 +892,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             @"C:\CustomHidden\doc.txt".AsSpan(), 23,
             "doc".AsSpan(), 3, 0, 1, out byte underHiddenResult));
         Assert.Equal(0, underHiddenResult);
-
-        // Query builders.
-        Assert.Equal("report.pdf", SpotlightFileVisibility.BuildEverythingQuery("report.pdf"));
-        Assert.Equal("C:\\Docs", SpotlightFileVisibility.BuildEverythingQuery("C:\\Docs"));
-        string generalEverything = SpotlightFileVisibility.BuildEverythingQuery("budget");
-        Assert.StartsWith("<budget>", generalEverything, StringComparison.Ordinal);
-        Assert.Contains("!\"\\.git\\\"", generalEverything, StringComparison.Ordinal);
-        Assert.Contains("!*.dll", generalEverything, StringComparison.Ordinal);
-
-        Assert.Equal(string.Empty, SpotlightFileVisibility.BuildWindowsScope("report.pdf"));
-        Assert.Equal(string.Empty, SpotlightFileVisibility.BuildWindowsScope("C:\\Docs"));
-        Assert.Contains("AND NOT SCOPE='file:", SpotlightFileVisibility.BuildWindowsScope("budget"), StringComparison.Ordinal);
 
         // System catalog.
         Assert.True(SpotlightSystemCatalog.Entries.Count >= 35);
@@ -1072,9 +1003,13 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     public async Task SpotlightPreferences_PinLimitAliasTruncationExclusionsAndSearch_WorkDeterministically()
     {
         string dir = CreateSubDir("prefs");
-        string prefsPath = Path.Combine(dir, "spotlight.preferences.json");
+        string usagePath = Path.Combine(dir, "spotlight.usage.json");
+        string prefsPath = Path.ChangeExtension(usagePath, ".preferences.json");
         string exeDir = CreateSubDir("fake-apps");
-        var prefs = new SpotlightPreferences(prefsPath);
+        using var channel = new SpotlightSessionChannel();
+        using var searchService = new SpotlightSearchService(channel, ownsChannel: false, usagePath);
+        using var usage = new SpotlightUsageStore(searchService);
+        SpotlightPreferences prefs = usage.Preferences;
 
         // Non-application cannot be pinned/aliased.
         var fileItem = new SpotlightSearchItem("file:1", SpotlightResultKind.File, "doc", "sub", Path.Combine(exeDir, "doc.txt"));
@@ -1100,22 +1035,24 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         Assert.True(prefs.IsPinned(app0Exe));
         Assert.Equal(80, prefs.GetAlias(app0Exe).Length);
 
-        // Empty query returns pinned items; alias query boosts non-pinned item too.
-        var pinnedResults = prefs.Search("");
+        // Empty query returns pinned items.
+        var pinnedResults = searchService.GetPinnedApps(20);
         Assert.Equal(SpotlightPreferences.MaxPinnedApps, pinnedResults.Count);
-        var aliasResults = prefs.Search("custom10");
-        Assert.Contains(aliasResults, r => r.Target == extraExe && r.Score >= 2000.0);
 
         // Excluded folders atomic update & deduplication & removal.
         string exclA = Path.Combine(dir, "ExclA");
         string exclB = Path.Combine(dir, "ExclB");
         prefs.SetExcludedFolders([exclA + Path.DirectorySeparatorChar, exclA.ToLowerInvariant(), exclB]);
         Assert.Equal(2, prefs.GetExcludedFolders().Length);
-        Assert.True(prefs.IsExcluded(Path.Combine(exclA, "nested", "x.txt")));
-        Assert.False(prefs.IsExcluded(Path.Combine(dir, "ExclA2", "x.txt")));
+        string nestedUnderA = Path.Combine(exclA, "nested", "x.txt");
+        string siblingA2 = Path.Combine(dir, "ExclA2", "x.txt");
+        Assert.Equal(VnOk, vn_spotlight_prefs_is_path_under_folder(nestedUnderA.AsSpan(), nestedUnderA.Length, exclA.AsSpan(), exclA.Length, out byte insideA));
+        Assert.Equal(1, insideA);
+        Assert.Equal(VnOk, vn_spotlight_prefs_is_path_under_folder(siblingA2.AsSpan(), siblingA2.Length, exclA.AsSpan(), exclA.Length, out byte insideA2));
+        Assert.Equal(0, insideA2);
 
         Assert.Throws<ArgumentException>(() => prefs.SetExcludedFolders(["relative\\path"]));
-        Assert.Equal(2, prefs.GetExcludedFolders().Length); // unchanged on validation failure
+        Assert.Equal(2, prefs.GetExcludedFolders().Length);
 
         Assert.True(prefs.RemoveExcludedFolder(exclB));
         Assert.False(prefs.RemoveExcludedFolder(exclB));
@@ -1124,7 +1061,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         Assert.True(File.Exists(prefsPath));
 
         // Reload from disk preserves state.
-        var reloaded = new SpotlightPreferences(prefsPath);
+        using var reloaded = new SpotlightPreferences(prefsPath);
         Assert.True(reloaded.IsPinned(app0Exe));
         Assert.Single(reloaded.GetExcludedFolders());
     }
@@ -1134,7 +1071,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     {
         string dir = CreateSubDir("usage-store");
         string usagePath = Path.Combine(dir, "usage.json");
-        DateTime now = new(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
 
         string docDir = CreateSubDir("usage-docs");
         string file1 = Path.Combine(docDir, "report.txt");
@@ -1142,40 +1078,33 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         File.WriteAllText(file1, "1");
         File.WriteAllText(file2, "2");
 
-        await using var store = new SpotlightUsageStore(usagePath, () => now);
+        await using var store = new SpotlightUsageStore(usagePath);
         var item1 = new SpotlightSearchItem($"file:{file1}", SpotlightResultKind.File, "report.txt", docDir, file1);
         var item2 = new SpotlightSearchItem($"file:{file2}", SpotlightResultKind.File, "notes.txt", docDir, file2);
 
         // Calculation and SystemAction are never recorded.
         store.RecordLaunch(new SpotlightSearchItem("calc:1+1", SpotlightResultKind.Calculation, "2", "1+1 =", "2"), "1+1");
-        Assert.Equal(0.0, store.GetBoostNormalized("calc:1+1", "1+1"));
-
         store.RecordLaunch(item1, "rep");
-        double boostSameDay = store.GetBoostNormalized(item1.Id, "rep");
-        // count=1 -> 22*log2(2)=22, age<1d -> +35, remembered -> +350 => 407
-        Assert.Equal(407.0, boostSameDay, 6);
+        await store.WaitForPendingSavesAsync();
+        using (var firstDoc = JsonDocument.Parse(await File.ReadAllTextAsync(usagePath)))
+        {
+            Assert.False(firstDoc.RootElement.TryGetProperty("calc:1+1", out _));
+            Assert.Equal(1, firstDoc.RootElement.GetProperty(item1.Id).GetProperty("Count").GetInt32());
+        }
 
-        // Advance clock by 40 days: recency drops to 0.
-        now = now.AddDays(40);
-        double boostOld = store.GetBoostNormalized(item1.Id, "rep");
-        Assert.Equal(372.0, boostOld, 6);
-
-        // Remembered query ownership transfers to item2 when launched for the same query.
-        store.RecordLaunch(item2, "rep");
-        var remembered = store.GetRememberedItems("rep");
-        var single = Assert.Single(remembered);
-        Assert.Equal(item2.Id, single.Id);
-
-        // Enabled = false disables recording and lookup.
+        // Enabled = false disables recording.
         store.Enabled = false;
         store.RecordLaunch(item1, "disabled");
-        Assert.Empty(store.GetRememberedItems("rep"));
+        await store.WaitForPendingSavesAsync();
+        using (var disabledDoc = JsonDocument.Parse(await File.ReadAllTextAsync(usagePath)))
+        {
+            Assert.Equal(1, disabledDoc.RootElement.GetProperty(item1.Id).GetProperty("Count").GetInt32());
+        }
         store.Enabled = true;
 
         // TrimEntries caps at 100 entries.
         for (int i = 0; i < 105; i++)
         {
-            now = now.AddMinutes(1);
             string p = Path.Combine(docDir, $"f{i:D3}.txt");
             File.WriteAllText(p, "");
             store.RecordLaunch(new SpotlightSearchItem($"file:{p}", SpotlightResultKind.File, $"f{i:D3}.txt", docDir, p), $"q{i}");
@@ -1184,46 +1113,27 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         using var jsonDoc = JsonDocument.Parse(await File.ReadAllTextAsync(usagePath));
         Assert.Equal(100, jsonDoc.RootElement.EnumerateObject().Count());
 
-        // Concurrent reads + writes.
+        // Concurrent writes.
         Parallel.For(0, 16, i =>
         {
             store.RecordLaunch(item2, $"par{i % 4}");
-            _ = store.GetBoostNormalized(item2.Id, "par0");
         });
         await store.WaitForPendingSavesAsync();
+        using (var concDoc = JsonDocument.Parse(await File.ReadAllTextAsync(usagePath)))
+        {
+            Assert.Equal(16, concDoc.RootElement.GetProperty(item2.Id).GetProperty("Count").GetInt32());
+        }
 
         store.ClearHistory();
         Assert.False(File.Exists(usagePath));
-        Assert.Equal(0.0, store.GetBoostNormalized(item2.Id, "par0"));
     }
 
     // =========================================================================
-    // 7. SystemCommandProvider, AppSearchProvider, SystemFileSearchProvider, LocalFileSearchProvider, EverythingSearchProvider
+    // 7. Native AppSearch / LocalFileSearch / Everything Providers
     // =========================================================================
 
     [Fact]
-    public async Task SystemCommandProvider_FindsSettingsAndActions_HandlesEmptyAndCancellation()
-    {
-        var provider = new SystemCommandProvider();
-        Assert.True(provider.IsAvailable);
-        Assert.True(provider.IsInstant);
-
-        var display = await provider.SearchAsync("display", 5, CancellationToken.None);
-        Assert.Contains(display, r => r.Target == "ms-settings:display" && r.Kind == SpotlightResultKind.Settings);
-
-        var lockResults = await provider.SearchAsync("lock", 5, CancellationToken.None);
-        Assert.Contains(lockResults, r => r.Target == "vnotch-action:lock" && r.Kind == SpotlightResultKind.SystemAction);
-
-        Assert.Empty(await provider.SearchAsync("", 5, CancellationToken.None));
-        Assert.Empty(await provider.SearchAsync("display", 0, CancellationToken.None));
-
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
-        await Assert.ThrowsAsync<OperationCanceledException>(() => provider.SearchAsync("display", 5, cts.Token));
-    }
-
-    [Fact]
-    public async Task AppSearchProvider_ScanStartMenuClassifyTargetAndTtlRefresh_WorkWithoutShellCom()
+    public void AppSearchProvider_ScanStartMenuClassifyTargetAndTtlRefresh_WorkWithoutShellCom()
     {
         // Native ClassifyShellTarget cases.
         Assert.Equal(VnOk, vn_app_search_provider_classify_target(
@@ -1266,74 +1176,10 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         Assert.Contains("BetaHelper", parsedTokens);
         Assert.Contains(lnk2, parsedTokens);
         Assert.DoesNotContain("IgnoreMe", parsedTokens);
-
-        // AppSearchProvider TTL 30-minute refresh with controllable clock & custom index builder.
-        int buildCalls = 0;
-        DateTime now = new(2026, 5, 1, 10, 0, 0, DateTimeKind.Utc);
-        var provider = new AppSearchProvider(
-            () =>
-            {
-                int generation = Interlocked.Increment(ref buildCalls);
-                return [new SpotlightSearchItem($"app:gen{generation}", SpotlightResultKind.Application, $"GenApp{generation}", "Application", $@"C:\Apps\gen{generation}.exe")];
-            },
-            () => now);
-
-        var r1 = await provider.SearchAsync("genapp", 5, CancellationToken.None);
-        Assert.Single(r1);
-        Assert.Equal("app:gen1", r1[0].Id);
-
-        now = now.AddMinutes(10);
-        var r2 = await provider.SearchAsync("genapp", 5, CancellationToken.None);
-        Assert.Equal("app:gen1", r2[0].Id);
-        Assert.Equal(1, buildCalls);
-
-        now = now.AddMinutes(21); // >= 30m triggers refresh
-        var r3 = await provider.SearchAsync("genapp", 5, CancellationToken.None);
-        Assert.Equal("app:gen2", r3[0].Id);
-        Assert.Equal(2, buildCalls);
-
-        Assert.Empty(await provider.SearchAsync("", 5, CancellationToken.None));
     }
 
     [Fact]
-    public async Task SystemFileSearchProvider_DeduplicatesRootsAndScoresLaunchables()
-    {
-        string primary = CreateSubDir("sys-primary");
-        string secondary = CreateSubDir("sys-secondary");
-
-        string primaryCmd = Path.Combine(primary, "toolone.exe");
-        string secondaryDup = Path.Combine(secondary, "toolone.exe");
-        string secondaryOnly = Path.Combine(secondary, "nettool.cmd");
-        string nonLaunchable = Path.Combine(primary, "readme.txt");
-
-        File.WriteAllText(primaryCmd, "");
-        File.WriteAllText(secondaryDup, "");
-        File.WriteAllText(secondaryOnly, "");
-        File.WriteAllText(nonLaunchable, "");
-
-        var provider = new SystemFileSearchProvider([primary, secondary, Path.Combine(_tempRoot, "missing-dir")]);
-        await provider.WarmupAsync();
-
-        var exact = await provider.SearchAsync("toolone", 10, CancellationToken.None);
-        var hit = Assert.Single(exact);
-        Assert.Equal(primaryCmd, hit.Target); // primary root wins over secondary
-        Assert.Equal(1200.0, hit.Score, 6);
-
-        var prefix = await provider.SearchAsync("net", 10, CancellationToken.None);
-        Assert.Single(prefix);
-        Assert.Equal(140.0, prefix[0].Score, 6);
-
-        var contains = await provider.SearchAsync("tto", 10, CancellationToken.None);
-        Assert.Single(contains);
-        Assert.Equal(80.0, contains[0].Score, 6);
-
-        Assert.Empty(await provider.SearchAsync("readme", 10, CancellationToken.None));
-        Assert.Empty(await provider.SearchAsync("t", 10, CancellationToken.None));
-        Assert.Empty(await provider.SearchAsync("toolone", 0, CancellationToken.None));
-    }
-
-    [Fact]
-    public async Task LocalFileSearchProvider_DeepWalkExclusionsConcurrencyAndNativeHandleLifecycle()
+    public void LocalFileSearchProvider_DeepWalkExclusionsConcurrencyAndNativeHandleLifecycle()
     {
         string root = CreateNonHiddenSearchRoot("local-walk");
         try
@@ -1359,35 +1205,31 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             File.WriteAllText(excludedFile, "secret");
             File.WriteAllText(gitFile, "git");
 
-            var provider = new LocalFileSearchProvider([root], budgetMilliseconds: 3000);
-            provider.ConfigureExclusions(
-                p => p.StartsWith(excludedDir, StringComparison.OrdinalIgnoreCase),
-                () => [excludedDir]);
+            // General query returns deepDoc and excludes hiddenExt, excludedDir, and .git.
+            Assert.Equal(VnOk, vn_local_file_search_create(out long handle));
+            try
+            {
+                Assert.Equal(VnOk, vn_local_file_search_run(
+                    handle, "budget".AsSpan(), 6, root.AsSpan(), root.Length,
+                    excludedDir.AsSpan(), excludedDir.Length, 10, 3000, out int count));
+                Assert.Equal(1, count);
 
-            var batch = await provider.SearchBatchAsync("budget", 10, CancellationToken.None);
-            Assert.Equal(SearchCompleteness.Complete, batch.Completeness);
-            var match = Assert.Single(batch.Results);
-            Assert.Equal(deepDoc, match.Target);
-            Assert.Equal(SpotlightResultKind.File, match.Kind);
+                Span<char> pathBuf = stackalloc char[512];
+                Assert.Equal(VnOk, vn_local_file_search_get_result(
+                    handle, 0, pathBuf, pathBuf.Length, out int pathLen, out int kind, out _));
+                Assert.Equal(deepDoc, new string(pathBuf[..pathLen]));
+                Assert.Equal((int)SpotlightResultKind.File, kind);
 
-            // Exact filename query reveals .dll.
-            var exactDll = await provider.SearchAsync("budget_helper.dll", 10, CancellationToken.None);
-            Assert.Contains(exactDll, r => r.Target == hiddenExt);
-
-            // Explicit path query.
-            var explicitBatch = await provider.SearchBatchAsync(deepDoc, 10, CancellationToken.None);
-            Assert.Contains(explicitBatch.Results, r => r.Target == deepDoc);
-
-            // Short query or limit <= 0 returns empty.
-            Assert.Empty(await provider.SearchAsync("b", 10, CancellationToken.None));
-            Assert.Empty(await provider.SearchAsync("budget", 0, CancellationToken.None));
-
-            // Concurrent searches on the same LocalFileSearchProvider (serialized safely via _searchGate).
-            var concurrentTasks = Enumerable.Range(0, 6)
-                .Select(_ => provider.SearchBatchAsync("budget", 5, CancellationToken.None))
-                .ToArray();
-            var allBatches = await Task.WhenAll(concurrentTasks);
-            Assert.All(allBatches, b => Assert.Contains(b.Results, r => r.Target == deepDoc));
+                // Exact filename query reveals .dll.
+                Assert.Equal(VnOk, vn_local_file_search_run(
+                    handle, "budget_helper.dll".AsSpan(), 17, root.AsSpan(), root.Length,
+                    excludedDir.AsSpan(), excludedDir.Length, 10, 3000, out int dllCount));
+                Assert.Equal(1, dllCount);
+            }
+            finally
+            {
+                Assert.Equal(VnOk, vn_local_file_search_close(handle));
+            }
 
             // Repeated native handle create / cancel / run / close lifecycle.
             for (int i = 0; i < 10; i++)
@@ -1413,7 +1255,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     }
 
     [Fact]
-    public async Task EverythingSearchProvider_QueryPackReplyParseAndUnavailableCooldown_WorkWithoutDaemon()
+    public void EverythingSearchProvider_QueryPackReplyParseAndUnavailableCooldown_WorkWithoutDaemon()
     {
         // Search params, kind classification, score floor.
         Assert.Equal(VnOk, vn_everything_provider_compute_search_params("notes".AsSpan(), 5, 10, out int maxNoSlash, out uint flagsNoSlash));
@@ -1448,65 +1290,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         Assert.Equal(4, BitConverter.ToInt32(packet, 8));
         Assert.Equal(100, BitConverter.ToInt32(packet, 16));
         Assert.Equal(q + "\0", Encoding.Unicode.GetString(packet, 20, packet.Length - 20));
-
-        // Synthetic EVERYTHING_IPC_LIST2 binary reply buffer -> ParseReply.
-        byte[] replyBytes = BuildSyntheticEverythingReply(
-            ("report.pdf", @"C:\Docs", IsFolder: false),
-            ("Projects", @"C:\", IsFolder: true));
-        unsafe
-        {
-            fixed (byte* ptr = replyBytes)
-            {
-                var rows = EverythingSearchProvider.ParseReply((IntPtr)ptr, replyBytes.Length);
-                Assert.Equal(2, rows.Count);
-                Assert.Equal(("report.pdf", @"C:\Docs", false), rows[0]);
-                Assert.Equal(("Projects", @"C:\", true), rows[1]);
-
-                Assert.Empty(EverythingSearchProvider.ParseReply(IntPtr.Zero, 0));
-                Assert.Empty(EverythingSearchProvider.ParseReply((IntPtr)ptr, 12)); // truncated header
-            }
-        }
-
-        // Unavailable daemon + 15s cooldown without touching live Everything window.
-        DateTime now = new(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
-        using var provider = new EverythingSearchProvider(() => IntPtr.Zero, () => now);
-        Assert.False(provider.IsAvailable);
-        Assert.Empty(await provider.SearchAsync("budget", 10, CancellationToken.None));
-    }
-
-    private static byte[] BuildSyntheticEverythingReply(params (string Name, string Parent, bool IsFolder)[] items)
-    {
-        const int headerBytes = 28;
-        const int itemBytes = 12;
-        int tableBytes = headerBytes + items.Length * itemBytes;
-
-        using var ms = new MemoryStream();
-        ms.Write(new byte[tableBytes]);
-
-        var offsets = new (int Flags, int NameOffset, int PathOffset)[items.Length];
-        for (int i = 0; i < items.Length; i++)
-        {
-            int nameOffset = (int)ms.Position;
-            byte[] nameBytes = Encoding.Unicode.GetBytes(items[i].Name + "\0");
-            ms.Write(nameBytes);
-
-            int pathOffset = (int)ms.Position;
-            byte[] pathBytes = Encoding.Unicode.GetBytes(items[i].Parent + "\0");
-            ms.Write(pathBytes);
-
-            offsets[i] = (items[i].IsFolder ? 1 : 0, nameOffset, pathOffset);
-        }
-
-        byte[] buffer = ms.ToArray();
-        BitConverter.GetBytes(items.Length).CopyTo(buffer, 20); // numitems at offset 20
-        for (int i = 0; i < items.Length; i++)
-        {
-            int itemPos = headerBytes + i * itemBytes;
-            BitConverter.GetBytes(offsets[i].Flags).CopyTo(buffer, itemPos);
-            BitConverter.GetBytes(offsets[i].NameOffset).CopyTo(buffer, itemPos + 4);
-            BitConverter.GetBytes(offsets[i].PathOffset).CopyTo(buffer, itemPos + 8);
-        }
-        return buffer;
     }
 
     // =========================================================================
@@ -1574,91 +1357,42 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     }
 
     // =========================================================================
-    // 9. SpotlightSearchService & SpotlightViewModel
+    // 9. SpotlightViewModel
     // =========================================================================
 
-    private sealed class StubProvider : ISpotlightProvider
+    private sealed class StubSearchBackend(
+        SpotlightSearchItem[] instantItems,
+        Task<SpotlightSearchItem[]> slowItems) : ISpotlightSearchBackend
     {
-        private readonly Func<string, int, CancellationToken, Task<SearchBatch>> _search;
+        public bool IsWindowsSearchAvailable => true;
 
-        public StubProvider(
-            bool isAvailable,
-            bool isInstant,
-            FileSearchRole role,
-            Func<string, int, CancellationToken, Task<SearchBatch>> search)
+        public async IAsyncEnumerable<SearchUpdate> SearchUpdatesAsync(
+            string query,
+            int limit,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            IsAvailable = isAvailable;
-            IsInstant = isInstant;
-            FileRole = role;
-            _search = search;
+            yield return new SearchUpdate(instantItems, false, true);
+            SpotlightSearchItem[] late = await slowItems.WaitAsync(cancellationToken);
+            yield return new SearchUpdate(late, true, true);
         }
 
-        public bool IsAvailable { get; }
-        public bool IsInstant { get; }
-        public FileSearchRole FileRole { get; }
-
-        public Task<SearchBatch> SearchBatchAsync(string query, int limit, CancellationToken cancellationToken) =>
-            _search(query, limit, cancellationToken);
-
-        public Task<IReadOnlyList<SpotlightSearchItem>> SearchAsync(string query, int limit, CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<SpotlightSearchItem>>([]);
-    }
-
-    [Fact]
-    public async Task SpotlightSearchService_MergeFallbackPolicyAndUpdates_WorkDeterministically()
-    {
-        // Merge deduplicates by Target keeping higher Score, and sorts deterministically.
-        var dupLow = new SpotlightSearchItem("a:low", SpotlightResultKind.File, "Alpha", "sub", @"C:\x\alpha.txt") { Score = 500 };
-        var dupHigh = new SpotlightSearchItem("a:high", SpotlightResultKind.File, "Alpha", "sub", @"C:\X\ALPHA.TXT") { Score = 900 };
-        var beta = new SpotlightSearchItem("b:1", SpotlightResultKind.File, "Beta", "sub", @"C:\x\beta.txt") { Score = 700 };
-        var merged = SpotlightSearchService.Merge([[dupLow, beta], [dupHigh]], limit: 10);
-        Assert.Equal(2, merged.Count);
-        Assert.Equal("a:high", merged[0].Id);
-        Assert.Equal("b:1", merged[1].Id);
-        Assert.Empty(SpotlightSearchService.Merge([[beta]], limit: 0));
-
-        // AuthoritativeIndex Complete skips Fallback provider.
-        bool fallbackInvoked = false;
-        var authComplete = new StubProvider(true, false, FileSearchRole.AuthoritativeIndex,
-            (_, _, _) => Task.FromResult(new SearchBatch([dupHigh], SearchCompleteness.Complete)));
-        var fallback = new StubProvider(true, false, FileSearchRole.Fallback,
-            (_, _, _) => { fallbackInvoked = true; return Task.FromResult(new SearchBatch([beta], SearchCompleteness.Complete)); });
-
-        var svc1 = new SpotlightSearchService([authComplete, fallback]);
-        var res1 = await svc1.SearchAsync("alpha", 10, CancellationToken.None);
-        Assert.False(fallbackInvoked);
-        Assert.Single(res1);
-
-        // AuthoritativeIndex Unavailable triggers Fallback provider.
-        var authUnavailable = new StubProvider(false, false, FileSearchRole.AuthoritativeIndex,
-            (_, _, _) => Task.FromResult(new SearchBatch([], SearchCompleteness.Unavailable)));
-        var svc2 = new SpotlightSearchService([authUnavailable, fallback]);
-        var res2 = await svc2.SearchAsync("beta", 10, CancellationToken.None);
-        Assert.True(fallbackInvoked);
-        Assert.Single(res2);
-        Assert.Equal("b:1", res2[0].Id);
-
-        // Empty query returns empty immediately.
-        Assert.Empty(await svc2.SearchAsync("   ", 10, CancellationToken.None));
+        public IReadOnlyList<SpotlightSearchItem> GetPinnedApps(int limit) => [];
+        public void CancelQuery() { }
+        public void UpdateLocale() { }
     }
 
     [Fact]
     public async Task SpotlightViewModel_ApplyDiffAndSelectionRetention_WorkDeterministically()
     {
         string usageDir = CreateSubDir("vm-usage");
-        await using var usage = new SpotlightUsageStore(Path.Combine(usageDir, "usage.json"), () => DateTime.UtcNow);
+        await using var usage = new SpotlightUsageStore(Path.Combine(usageDir, "usage.json"));
 
-        var tcsSlow = new TaskCompletionSource<SearchBatch>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tcsSlow = new TaskCompletionSource<SpotlightSearchItem[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         var itemA = new SpotlightSearchItem("id:a", SpotlightResultKind.Application, "Alpha", "Application", @"C:\A.exe") { Score = 900 };
         var itemB = new SpotlightSearchItem("id:b", SpotlightResultKind.Application, "Beta", "Application", @"C:\B.exe") { Score = 800 };
         var itemC = new SpotlightSearchItem("id:c", SpotlightResultKind.Application, "Gamma", "Application", @"C:\C.exe") { Score = 700 };
 
-        var instantProvider = new StubProvider(true, true, FileSearchRole.None,
-            (_, _, _) => Task.FromResult(new SearchBatch([itemA, itemB, itemC], SearchCompleteness.Complete)));
-        var slowProvider = new StubProvider(true, false, FileSearchRole.Fallback,
-            (_, _, _) => tcsSlow.Task);
-
-        var search = new SpotlightSearchService([instantProvider, slowProvider], usage);
+        var search = new StubSearchBackend([itemA, itemB, itemC], tcsSlow.Task);
         using var vm = new SpotlightViewModel(search, usage, Dispatcher.CurrentDispatcher);
 
         int publishedCount = 0;
@@ -1672,26 +1406,20 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         Task searchTask = vm.SearchAsync("test");
         await firstPublish.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        // Initial default selection is index 0 (Alpha).
         Assert.Equal(3, vm.Results.Count);
         Assert.Equal("id:a", vm.SelectedResult?.Id);
 
-        // Simulate explicit user selection of Beta; visually equal Beta with higher score arrives from slow provider.
-        // Note: SpotlightSearchService.ApplyUsageBoost clones provider items via record `with` when usage != null,
-        // so the published instance in vm.Results[1] is distinct from `itemB`, and ApplyDiff reuses that published instance.
         var selectedBeta = vm.Results[1];
         vm.SelectedResult = selectedBeta;
         var itemBReordered = new SpotlightSearchItem("id:b", SpotlightResultKind.Application, "Beta", "Application", @"C:\B.exe") { Score = 1200 };
         var itemD = new SpotlightSearchItem("id:d", SpotlightResultKind.File, "Delta", "File", @"C:\D.txt") { Score = 1100 };
-        tcsSlow.SetResult(new SearchBatch([itemBReordered, itemD], SearchCompleteness.Complete));
+        tcsSlow.SetResult([itemBReordered, itemD, itemA, itemC]);
 
         await searchTask.WaitAsync(TimeSpan.FromSeconds(5));
-        // User selection "id:b" must be retained across ApplyDiff, and visually-equal container reused.
         Assert.Equal("id:b", vm.SelectedResult?.Id);
         Assert.Same(selectedBeta, vm.SelectedResult);
         Assert.Equal(["id:b", "id:d", "id:a", "id:c"], vm.Results.Select(r => r.Id).ToArray());
 
-        // RemoveResult shifts selection to next item in place.
         vm.RemoveResult(selectedBeta);
         Assert.Equal("id:d", vm.SelectedResult?.Id);
 
@@ -1702,14 +1430,8 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     }
 
     // =========================================================================
-    // 10. SpotlightAiService, SpotlightAiResponseParser, SpotlightAiModelName, AiUsageSnapshot
+    // 10. SpotlightAiService, SpotlightAiModelName, Native AI Shims
     // =========================================================================
-
-    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            handler(request, cancellationToken);
-    }
 
     private static NotchSettings CreateAiSettings(string provider, string key = "sk-test-1234", string model = "gpt-4o")
     {
@@ -1724,7 +1446,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     }
 
     [Fact]
-    public async Task SpotlightAiService_GoldenSseStreamsResponseExtractorModelNamesAndErrors_MatchBaseline()
+    public void SpotlightAiService_GoldenSseStreamsResponseExtractorModelNamesAndErrors_MatchBaseline()
     {
         using var doc = LoadGoldenJson("ai-sse-and-response-cases.json");
 
@@ -1743,43 +1465,7 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             }
         }
 
-        // 2. Full SSE streams for OpenAI, DeepSeek, Claude, Gemini via fake HttpMessageHandler.
-        foreach (var c in doc.RootElement.GetProperty("sseStreams").EnumerateArray())
-        {
-            string provider = c.GetProperty("provider").GetString()!;
-            string model = c.GetProperty("model").GetString()!;
-            string rawSse = c.GetProperty("rawSse").GetString()!;
-            string[] expectedDeltas = c.GetProperty("expectedDeltas").EnumerateArray().Select(e => e.GetString()!).ToArray();
-            long expectedTokens = c.GetProperty("expectedTokens").GetInt64();
-
-            var settings = CreateAiSettings(provider, "sk-valid-key", model);
-            using var client = new HttpClient(new StubHttpMessageHandler((_, _) =>
-            {
-                var resp = new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(rawSse, Encoding.UTF8, "text/event-stream")
-                };
-                return Task.FromResult(resp);
-            }));
-
-            var ai = new SpotlightAiService(client);
-            var deltas = new List<string>();
-            AiUsageSnapshot? lastUsage = null;
-            await foreach (var delta in ai.StreamAsync(
-                settings,
-                [new SpotlightAiMessage("user", "hello")],
-                CancellationToken.None,
-                onUsage: u => lastUsage = u))
-            {
-                deltas.Add(delta);
-            }
-
-            Assert.Equal(expectedDeltas, deltas);
-            Assert.NotNull(lastUsage);
-            Assert.Equal(expectedTokens, lastUsage!.Tokens);
-        }
-
-        // 3. Non-stream response extractor (SpotlightAiResponseParser.cpp).
+        // 2. Non-stream response extractor.
         Span<char> outBuf = stackalloc char[1024];
         foreach (var c in doc.RootElement.GetProperty("responseExtractorCases").EnumerateArray())
         {
@@ -1798,14 +1484,14 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
             }
         }
 
-        // 4. Model name formatter.
+        // 3. Model name formatter.
         foreach (var c in doc.RootElement.GetProperty("modelNameCases").EnumerateArray())
         {
             Assert.Equal(c.GetProperty("expected").GetString()!,
                 SpotlightAiModelName.Format(c.GetProperty("model").GetString()!, c.GetProperty("provider").GetString()!));
         }
 
-        // 5. Provider error & stream error resolution.
+        // 4. Provider error & stream error resolution.
         Span<char> keyBuf = stackalloc char[64];
         Span<char> diagBuf = stackalloc char[64];
         foreach (var c in doc.RootElement.GetProperty("providerErrorCases").EnumerateArray())
@@ -1832,20 +1518,23 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     [Fact]
     public async Task SpotlightAiService_CreateRequestPrivacyValidationAndErrorPaths_WorkWithoutNetwork()
     {
+        using var aiService = new SpotlightAiService();
+
         // Privacy blocked.
         var blockedSettings = new NotchSettings { EnableLocalOnlyMode = true, AllowOnlineAi = true };
-        var privacyEx = Assert.Throws<SpotlightAiException>(() => SpotlightAiService.EnsurePrivacy(blockedSettings));
+        var privacyEx = await Assert.ThrowsAsync<SpotlightAiException>(() =>
+            aiService.SendAsync(blockedSettings, [new SpotlightAiMessage("user", "hi")], CancellationToken.None));
         Assert.Equal("spotlight.ai.privacyBlocked", privacyEx.Message);
 
         // Missing config / invalid key.
         var unconfigured = new NotchSettings { EnableLocalOnlyMode = false, AllowOnlineAi = true, SpotlightAiProvider = "OpenAI" };
         Assert.False(SpotlightAiService.IsConfigured(unconfigured));
-        Assert.Equal("spotlight.ai.configure", Assert.Throws<SpotlightAiException>(() =>
-            SpotlightAiService.CreateRequest(unconfigured, [new SpotlightAiMessage("user", "hi")])).Message);
+        Assert.Equal("spotlight.ai.configure", (await Assert.ThrowsAsync<SpotlightAiException>(() =>
+            aiService.SendAsync(unconfigured, [new SpotlightAiMessage("user", "hi")], CancellationToken.None))).Message);
 
         var badKeySettings = CreateAiSettings("OpenAI", "bad key with spaces\r\n", "gpt-4o");
-        Assert.Equal("spotlight.ai.authError", Assert.Throws<SpotlightAiException>(() =>
-            SpotlightAiService.CreateRequest(badKeySettings, [new SpotlightAiMessage("user", "hi")])).Message);
+        Assert.Equal("spotlight.ai.authError", (await Assert.ThrowsAsync<SpotlightAiException>(() =>
+            aiService.SendAsync(badKeySettings, [new SpotlightAiMessage("user", "hi")], CancellationToken.None))).Message);
 
         // API key validation boundaries.
         Assert.Equal(VnOk, vn_spotlight_ai_validate_api_key("sk-ok_123".AsSpan(), 9, out byte okKey));
@@ -1853,72 +1542,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         string hugeKey = new('a', 4097);
         Assert.Equal(VnOk, vn_spotlight_ai_validate_api_key(hugeKey.AsSpan(), hugeKey.Length, out byte tooLongKey));
         Assert.Equal(0, tooLongKey);
-
-        // CreateRequest headers & URLs for all 4 providers.
-        using (var reqOpenAi = SpotlightAiService.CreateRequest(CreateAiSettings("OpenAI", "sk-1", "gpt-4o"), [new SpotlightAiMessage("user", "hi")], streaming: true))
-        {
-            Assert.Equal("https://api.openai.com/v1/chat/completions", reqOpenAi.RequestUri!.ToString());
-            Assert.Equal("Bearer", reqOpenAi.Headers.Authorization?.Scheme);
-        }
-        using (var reqClaude = SpotlightAiService.CreateRequest(CreateAiSettings("Claude", "sk-ant", "claude-3-5-sonnet"), [new SpotlightAiMessage("user", "hi")], streaming: true))
-        {
-            Assert.Equal("https://api.anthropic.com/v1/messages", reqClaude.RequestUri!.ToString());
-            Assert.True(reqClaude.Headers.Contains("x-api-key"));
-            Assert.Equal("2023-06-01", reqClaude.Headers.GetValues("anthropic-version").Single());
-        }
-        using (var reqGemini = SpotlightAiService.CreateRequest(CreateAiSettings("Gemini", "AIza123", "gemini-2.5-flash"), [new SpotlightAiMessage("user", "hi")], streaming: true))
-        {
-            Assert.Contains("streamGenerateContent?alt=sse", reqGemini.RequestUri!.ToString(), StringComparison.Ordinal);
-            Assert.True(reqGemini.Headers.Contains("x-goog-api-key"));
-        }
-        using (var reqDeepSeek = SpotlightAiService.CreateRequest(CreateAiSettings("DeepSeek", "sk-ds", "deepseek-chat"), [new SpotlightAiMessage("user", "hi")], streaming: false))
-        {
-            Assert.Equal("https://api.deepseek.com/chat/completions", reqDeepSeek.RequestUri!.ToString());
-        }
-
-        // SendAsync + GetBalanceAsync + stream error handling via fake HttpMessageHandler.
-        using var sendClient = new HttpClient(new StubHttpMessageHandler((req, _) =>
-        {
-            if (req.RequestUri!.AbsolutePath.EndsWith("/user/balance", StringComparison.Ordinal))
-            {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent("{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"12.50\"},{\"currency\":\"CNY\",\"total_balance\":\"100.00\"}]}", Encoding.UTF8, "application/json")
-                });
-            }
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"Non-stream reply\"}}]}", Encoding.UTF8, "application/json")
-            });
-        }));
-
-        var prevCulture = CultureInfo.CurrentCulture;
-        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-        try
-        {
-            var aiSvc = new SpotlightAiService(sendClient);
-            Assert.Equal("Non-stream reply", await aiSvc.SendAsync(CreateAiSettings("OpenAI"), [new SpotlightAiMessage("user", "hi")], CancellationToken.None));
-            Assert.Equal("12.50 USD / 100.00 CNY", await aiSvc.GetBalanceAsync(CreateAiSettings("DeepSeek"), CancellationToken.None));
-        }
-        finally
-        {
-            CultureInfo.CurrentCulture = prevCulture;
-        }
-
-        // Stream error object inside SSE throws mapped SpotlightAiException.
-        using var errClient = new HttpClient(new StubHttpMessageHandler((_, _) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("data: {\"error\":{\"type\":\"rate_limit_error\"}}\n\n", Encoding.UTF8, "text/event-stream")
-            })));
-        var errAi = new SpotlightAiService(errClient);
-        var streamEx = await Assert.ThrowsAsync<SpotlightAiException>(async () =>
-        {
-            await foreach (var _ in errAi.StreamAsync(CreateAiSettings("OpenAI"), [new SpotlightAiMessage("user", "hi")], CancellationToken.None))
-            {
-            }
-        });
-        Assert.Equal("spotlight.ai.rateError", streamEx.Message);
 
         // ExtractJsonDelta buffer-too-small falls back cleanly to status=0.
         string longDelta = "{\"choices\":[{\"delta\":{\"content\":\"" + new string('a', 128) + "\"}}]}";

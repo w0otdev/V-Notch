@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -7,7 +8,6 @@ using System.Windows.Threading;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using VNotch.ViewModels;
 using Xunit;
 
@@ -21,7 +21,7 @@ public sealed class SpotlightSearchPresentationTests
     [Fact]
     public void InputStartsTheReplacementQueryBeforeReturningToTheDispatcher() => SharedStaTestRunner.RunAsync(async ct =>
     {
-        using var fixture = new SpotlightWindowFixture(Settings(), searchProvider: new ResultsProvider());
+        using var fixture = new SpotlightWindowFixture(Settings(), searchBackend: new ResultsBackend());
         var window = fixture.Window;
         window.ShowSpotlight();
         await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_entranceActive"), "search entrance", ct);
@@ -46,7 +46,7 @@ public sealed class SpotlightSearchPresentationTests
         {
             var settings = Settings();
             settings.SpotlightDefaultAi = true;
-            using var fixture = new SpotlightWindowFixture(settings, searchProvider: new ResultsProvider());
+            using var fixture = new SpotlightWindowFixture(settings, searchBackend: new ResultsBackend());
             var window = fixture.Window;
             window.ShowSpotlight();
             Invoke(window, "ToggleAiMode");
@@ -81,7 +81,7 @@ public sealed class SpotlightSearchPresentationTests
         AnimationConfig.SetReduceMotion(reducedMotion);
         try
         {
-            using var fixture = new SpotlightWindowFixture(Settings(), searchProvider: new ResultsProvider());
+            using var fixture = new SpotlightWindowFixture(Settings(), searchBackend: new ResultsBackend());
             var window = fixture.Window;
             window.ShowSpotlight();
             await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_entranceActive"), "search entrance", ct);
@@ -146,8 +146,8 @@ public sealed class SpotlightSearchPresentationTests
         AnimationConfig.SetReduceMotion(reducedMotion);
         try
         {
-            var provider = new PendingProvider();
-            using var fixture = new SpotlightWindowFixture(Settings(), searchProvider: provider);
+            var provider = new PendingBackend();
+            using var fixture = new SpotlightWindowFixture(Settings(), searchBackend: provider);
             var window = fixture.Window;
             window.ShowSpotlight();
             await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_entranceActive"), "pending search entrance", ct);
@@ -202,9 +202,9 @@ public sealed class SpotlightSearchPresentationTests
         AnimationConfig.SetReduceMotion(reducedMotion);
         try
         {
-            var deferred = new PendingProvider();
-            using var fixture = new SpotlightWindowFixture(Settings(), searchProvider: new InstantResultsProvider(initialCount, count),
-                deferredSearchProvider: deferred);
+            var deferred = new PendingBackend();
+            using var fixture = new SpotlightWindowFixture(Settings(),
+                searchBackend: new InstantThenDeferredBackend(initialCount, count, deferred));
             var window = fixture.Window;
             var vm = Field<SpotlightViewModel>(window, "_viewModel");
             window.ShowSpotlight();
@@ -243,8 +243,8 @@ public sealed class SpotlightSearchPresentationTests
         AnimationConfig.SetReduceMotion(reducedMotion);
         try
         {
-            var provider = new PendingProvider();
-            using var fixture = new SpotlightWindowFixture(Settings(), searchProvider: provider);
+            var provider = new PendingBackend();
+            using var fixture = new SpotlightWindowFixture(Settings(), searchBackend: provider);
             var window = fixture.Window;
             var vm = Field<SpotlightViewModel>(window, "_viewModel");
             window.ShowSpotlight();
@@ -300,8 +300,8 @@ public sealed class SpotlightSearchPresentationTests
         AnimationConfig.SetReduceMotion(false);
         try
         {
-            var provider = new PendingProvider();
-            using var fixture = new SpotlightWindowFixture(Settings(), searchProvider: provider);
+            var provider = new PendingBackend();
+            using var fixture = new SpotlightWindowFixture(Settings(), searchBackend: provider);
             var window = fixture.Window;
             window.ShowSpotlight();
             await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_entranceActive"), "search entrance", ct);
@@ -370,7 +370,7 @@ public sealed class SpotlightSearchPresentationTests
     [Fact]
     public void StaleResultFailureSelectsNextRowAndMessageExpires() => SharedStaTestRunner.RunAsync(async ct =>
     {
-        using var fixture = new SpotlightWindowFixture(Settings(), searchProvider: new ResultsProvider());
+        using var fixture = new SpotlightWindowFixture(Settings(), searchBackend: new ResultsBackend());
         var window = fixture.Window;
         window.ShowSpotlight();
         window.SearchBox.Text = "fixture";
@@ -426,33 +426,77 @@ public sealed class SpotlightSearchPresentationTests
         }
     });
 
-    private sealed class ResultsProvider : ISpotlightProvider
+    private sealed class ResultsBackend : ISpotlightSearchBackend
     {
-        public bool IsAvailable => true;
-        public Task<IReadOnlyList<SpotlightSearchItem>> SearchAsync(string query, int limit, CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<SpotlightSearchItem>>(Enumerable.Range(0, 8)
-                .Select(i => new SpotlightSearchItem($"{query}-{i}", SpotlightResultKind.File, $"{query} result {i}", "fixture", $"C:\\missing-{query}-{i}.txt") { Score = 100 - i }).ToArray());
-    }
-    private sealed class InstantResultsProvider(int initialCount, int count) : ISpotlightProvider
-    {
-        public bool IsAvailable => true;
-        public bool IsInstant => true;
-        public Task<IReadOnlyList<SpotlightSearchItem>> SearchAsync(string query, int limit, CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<SpotlightSearchItem>>(Enumerable.Range(0, query == "ba" ? initialCount : count)
-                .Select(i => new SpotlightSearchItem($"{query}-{i}", SpotlightResultKind.Application,
-                    $"{query} result {i}", "fixture", $"C:\\missing-{i}.exe")
-                { Score = 100 - i }).ToArray());
+        public bool IsWindowsSearchAvailable => true;
+
+        public async IAsyncEnumerable<SearchUpdate> SearchUpdatesAsync(
+            string query,
+            int limit,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            IReadOnlyList<SpotlightSearchItem> items = Enumerable.Range(0, 8)
+                .Select(i => new SpotlightSearchItem($"{query}-{i}", SpotlightResultKind.File, $"{query} result {i}", "fixture", $"C:\\missing-{query}-{i}.txt") { Score = 100 - i })
+                .ToArray();
+            yield return new SearchUpdate(items, true, true);
+        }
+
+        public IReadOnlyList<SpotlightSearchItem> GetPinnedApps(int limit) => [];
+        public void CancelQuery() { }
+        public void UpdateLocale() { }
     }
 
-    private sealed class PendingProvider : ISpotlightProvider
+    private sealed class InstantThenDeferredBackend(int initialCount, int count, PendingBackend deferred) : ISpotlightSearchBackend
     {
-        public bool IsAvailable => true;
-        public TaskCompletionSource<IReadOnlyList<SpotlightSearchItem>>? Request { get; private set; }
-        public Task<IReadOnlyList<SpotlightSearchItem>> SearchAsync(string query, int limit, CancellationToken cancellationToken)
+        public bool IsWindowsSearchAvailable => true;
+
+        public async IAsyncEnumerable<SearchUpdate> SearchUpdatesAsync(
+            string query,
+            int limit,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            Request = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            return Request.Task.WaitAsync(cancellationToken);
+            IReadOnlyList<SpotlightSearchItem> instant = Enumerable.Range(0, query == "ba" ? initialCount : count)
+                .Select(i => new SpotlightSearchItem($"{query}-{i}", SpotlightResultKind.Application,
+                    $"{query} result {i}", "fixture", $"C:\\missing-{i}.exe")
+                { Score = 100 - i })
+                .ToArray();
+            yield return new SearchUpdate(instant, false, true);
+
+            var tcs = new TaskCompletionSource<IReadOnlyList<SpotlightSearchItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            deferred.SetRequest(tcs);
+            IReadOnlyList<SpotlightSearchItem> extra = await tcs.Task.WaitAsync(cancellationToken);
+            IReadOnlyList<SpotlightSearchItem> merged = instant.Concat(extra).OrderByDescending(i => i.Score).ToArray();
+            yield return new SearchUpdate(merged, true, true);
         }
+
+        public IReadOnlyList<SpotlightSearchItem> GetPinnedApps(int limit) => [];
+        public void CancelQuery() { }
+        public void UpdateLocale() { }
+    }
+
+    private sealed class PendingBackend : ISpotlightSearchBackend
+    {
+        public bool IsWindowsSearchAvailable => false;
+        public TaskCompletionSource<IReadOnlyList<SpotlightSearchItem>>? Request { get; private set; }
+        internal void SetRequest(TaskCompletionSource<IReadOnlyList<SpotlightSearchItem>> tcs) => Request = tcs;
+
+        public async IAsyncEnumerable<SearchUpdate> SearchUpdatesAsync(
+            string query,
+            int limit,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var tcs = new TaskCompletionSource<IReadOnlyList<SpotlightSearchItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Request = tcs;
+            yield return new SearchUpdate([], false, true);
+            IReadOnlyList<SpotlightSearchItem> items = await tcs.Task.WaitAsync(cancellationToken);
+            yield return new SearchUpdate(items, true, true);
+        }
+
+        public IReadOnlyList<SpotlightSearchItem> GetPinnedApps(int limit) => [];
+        public void CancelQuery() { }
+        public void UpdateLocale() { }
     }
     private sealed class TestPresentationSource : PresentationSource
     {

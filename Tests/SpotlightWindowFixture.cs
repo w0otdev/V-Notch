@@ -1,13 +1,16 @@
 using System.IO;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using VNotch.ViewModels;
 
 namespace VNotch.Tests;
 
 internal sealed class SpotlightWindowFixture : IDisposable
 {
+    private readonly SpotlightSearchService? _ownedSearchService;
+    private readonly SpotlightViewModel _viewModel;
+    private readonly bool _ownsChatStore;
     private bool _disposed;
     internal string DirectoryPath { get; }
     internal string UsagePath { get; }
@@ -16,23 +19,31 @@ internal sealed class SpotlightWindowFixture : IDisposable
     internal IChatRepository ChatStore { get; }
 
     internal SpotlightWindowFixture(NotchSettings settings, SpotlightAiService? aiService = null, bool saveChatHistory = false,
-        ISpotlightProvider? searchProvider = null, ISpotlightProvider? deferredSearchProvider = null, IChatRepository? chatStore = null,
+        ISpotlightSearchBackend? searchBackend = null, IChatRepository? chatStore = null,
         Func<bool>? systemTransparencyOverride = null)
     {
         LiquidGlassSpotlightTests.CreateApplicationResources();
         DirectoryPath = Directory.CreateTempSubdirectory("vnotch-test-lg-").FullName;
         UsagePath = Path.Combine(DirectoryPath, "usage.json");
-        Usage = new SpotlightUsageStore(UsagePath, () => DateTime.UtcNow);
-        ISpotlightProvider[] providers = deferredSearchProvider == null
-            ? [searchProvider ?? new EmptyProvider()]
-            : [searchProvider ?? new EmptyProvider(), deferredSearchProvider];
-        var viewModel = new SpotlightViewModel(new SpotlightSearchService(providers), Usage);
+        if (searchBackend is null)
+        {
+            _ownedSearchService = new SpotlightSearchService(new SpotlightSessionChannel(), ownsChannel: true, usagePath: UsagePath);
+            Usage = new SpotlightUsageStore(_ownedSearchService);
+            searchBackend = _ownedSearchService;
+        }
+        else
+        {
+            Usage = new SpotlightUsageStore(UsagePath);
+        }
+
+        _viewModel = new SpotlightViewModel(searchBackend, Usage);
         try
         {
             var isolatedSettings = settings.Clone();
             isolatedSettings.SaveAiChatHistory = saveChatHistory;
+            _ownsChatStore = chatStore is null;
             ChatStore = chatStore ?? new SpotlightChatStore(Path.Combine(DirectoryPath, "chats.enc"));
-            Window = new SpotlightWindow(viewModel, new SpotlightLauncher(), isolatedSettings, aiService,
+            Window = new SpotlightWindow(_viewModel, new SpotlightLauncher(), isolatedSettings, aiService,
                 ChatStore, systemTransparencyOverride ?? (static () => true))
             {
                 Opacity = 0,
@@ -42,7 +53,9 @@ internal sealed class SpotlightWindowFixture : IDisposable
         }
         catch
         {
-            viewModel.Dispose();
+            _viewModel.Dispose();
+            _ownedSearchService?.Dispose();
+            Usage.Dispose();
             DeleteDirectory();
             throw;
         }
@@ -55,10 +68,13 @@ internal sealed class SpotlightWindowFixture : IDisposable
         try { Window.Shutdown(); }
         finally
         {
-            // The usage worker has no dispatcher dependency. Drain it before
-            // removing its files so a late save cannot recreate the directory.
+            // Drain persistence before removing temp files so a late save cannot recreate the directory.
             Window.FlushPersistenceAsync().GetAwaiter().GetResult();
+            _viewModel.Dispose();
             Usage.Dispose();
+            _ownedSearchService?.Dispose();
+            if (_ownsChatStore && ChatStore is IDisposable disposableStore)
+                disposableStore.Dispose();
             DeleteDirectory();
         }
     }
@@ -71,12 +87,5 @@ internal sealed class SpotlightWindowFixture : IDisposable
                 StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Fixture directory is outside the temporary root.");
         if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
-    }
-
-    private sealed class EmptyProvider : ISpotlightProvider
-    {
-        public bool IsAvailable => true;
-        public Task<IReadOnlyList<SpotlightSearchItem>> SearchAsync(string query, int limit, CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<SpotlightSearchItem>>(Array.Empty<SpotlightSearchItem>());
     }
 }

@@ -14,8 +14,6 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VNotch.Core", "Projects\Cor
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VNotch.Application", "Projects\Application\VNotch.Application.csproj", "{C102B78B-8FCC-44AB-9D10-71A12C8482ED}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VNotch.Infrastructure.Windows", "Projects\Infrastructure.Windows\VNotch.Infrastructure.Windows.csproj", "{2993E93B-976E-43A2-92B2-6D8505E87D1D}"
-EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -42,10 +40,6 @@ Global
 		{C102B78B-8FCC-44AB-9D10-71A12C8482ED}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{C102B78B-8FCC-44AB-9D10-71A12C8482ED}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{C102B78B-8FCC-44AB-9D10-71A12C8482ED}.Release|Any CPU.Build.0 = Release|Any CPU
-		{2993E93B-976E-43A2-92B2-6D8505E87D1D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
-		{2993E93B-976E-43A2-92B2-6D8505E87D1D}.Debug|Any CPU.Build.0 = Debug|Any CPU
-		{2993E93B-976E-43A2-92B2-6D8505E87D1D}.Release|Any CPU.ActiveCfg = Release|Any CPU
-		{2993E93B-976E-43A2-92B2-6D8505E87D1D}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -56,6 +50,5 @@ Global
 	GlobalSection(NestedProjects) = preSolution
 		{20300DF9-F849-46E9-A186-637D2EC160B7} = {34562FEA-7F49-4642-8105-78FB0E6EFAF3}
 		{C102B78B-8FCC-44AB-9D10-71A12C8482ED} = {34562FEA-7F49-4642-8105-78FB0E6EFAF3}
-		{2993E93B-976E-43A2-92B2-6D8505E87D1D} = {34562FEA-7F49-4642-8105-78FB0E6EFAF3}
 	EndGlobalSection
 EndGlobal

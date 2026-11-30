@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -71,7 +71,8 @@ public sealed class SpotlightPersonalizationAndMorphTests
         Assert.True(vm.Preferences.IsPinned(item.Target));
         await Task.Delay(300, ct);
         Assert.True(item.IsPinned);
-        Assert.Equal(10, vm.Preferences.Search("").Count);
+        await vm.SearchAsync("");
+        Assert.Equal(10, vm.Results.Count);
     });
 
     [Theory]
@@ -88,9 +89,7 @@ public sealed class SpotlightPersonalizationAndMorphTests
         Assert.Equal(2, menu.Items.Count);
         ((MenuItem)menu.Items[0]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         var preferences = ((SpotlightViewModel)fixture.Window.DataContext).Preferences;
-        Assert.True(preferences.IsExcluded(target));
-        Assert.True(preferences.IsExcluded(Path.Combine(folder, "nested", "file.txt")));
-        Assert.False(preferences.IsExcluded(folder + "-other"));
+        Assert.Contains(folder, preferences.GetExcludedFolders(), StringComparer.OrdinalIgnoreCase);
         menu.RaiseEvent(new RoutedEventArgs(ContextMenu.OpenedEvent));
         Assert.True(Field<bool>(fixture.Window, "_resultMenuOpen"));
         menu.RaiseEvent(new RoutedEventArgs(ContextMenu.ClosedEvent));
@@ -276,7 +275,9 @@ public sealed class SpotlightPersonalizationAndMorphTests
         AnimationConfig.SetReduceMotion(false);
         try
         {
-            using var fixture = new SpotlightWindowFixture(new NotchSettings { EnableSpotlightHistory = false, AutoCheckUpdates = false });
+            using var fixture = new SpotlightWindowFixture(
+                new NotchSettings { EnableSpotlightHistory = false, AutoCheckUpdates = false },
+                searchBackend: new EmptySearchBackend());
             var window = fixture.Window;
             var host = new MorphHost(snapshot);
             if (notch) window.MorphHostOverride = host;
@@ -361,7 +362,9 @@ public sealed class SpotlightPersonalizationAndMorphTests
         AnimationConfig.SetReduceMotion(false);
         try
         {
-            using var fixture = new SpotlightWindowFixture(new NotchSettings { EnableSpotlightHistory = false, AutoCheckUpdates = false });
+            using var fixture = new SpotlightWindowFixture(
+                new NotchSettings { EnableSpotlightHistory = false, AutoCheckUpdates = false },
+                searchBackend: new EmptySearchBackend());
             var window = fixture.Window;
             window.MorphHostOverride = new MorphHost(true, 920, 268);
             window.ShowSpotlight();
@@ -399,17 +402,7 @@ public sealed class SpotlightPersonalizationAndMorphTests
         try { await action(fixture, ct); }
         finally
         {
-            var preferences = ((SpotlightViewModel)fixture.Window.DataContext).Preferences;
-            object gate = typeof(SpotlightPreferences).GetField("_gate", Private)!.GetValue(preferences)!;
-            var watch = Stopwatch.StartNew();
-            while (true)
-            {
-                bool saving;
-                lock (gate) saving = (bool)typeof(SpotlightPreferences).GetField("_saving", Private)!.GetValue(preferences)!;
-                if (!saving) break;
-                if (watch.Elapsed > TimeSpan.FromSeconds(5)) throw new TimeoutException("Spotlight preference saves did not drain.");
-                await Task.Delay(10);
-            }
+            await ((SpotlightViewModel)fixture.Window.DataContext).Preferences.FlushAsync();
         }
     });
 
@@ -418,6 +411,25 @@ public sealed class SpotlightPersonalizationAndMorphTests
         string path = Path.Combine(fixture.DirectoryPath, name + ".exe");
         File.WriteAllBytes(path, []);
         return new SpotlightSearchItem(name, SpotlightResultKind.Application, name + ".exe", "", path);
+    }
+
+    private sealed class EmptySearchBackend : ISpotlightSearchBackend
+    {
+        public bool IsWindowsSearchAvailable => true;
+
+        public async IAsyncEnumerable<SearchUpdate> SearchUpdatesAsync(
+            string query,
+            int limit,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return new SearchUpdate([], true, true);
+        }
+
+        public IReadOnlyList<SpotlightSearchItem> GetPinnedApps(int limit) => [];
+        public void CancelQuery() { }
+        public void UpdateLocale() { }
     }
 
     private sealed class MorphHost(bool snapshot, double width = 230, double height = 34) : ISpotlightMorphHost

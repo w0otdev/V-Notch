@@ -1,10 +1,10 @@
 using System.Windows;
 using Microsoft.Extensions.DependencyInjection;
-using VNotch.Modules;
+using VNotch.Interop;
 using VNotch.Models;
+using VNotch.Modules;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using VNotch.ViewModels;
 using VNotch.Windows;
 
@@ -35,21 +35,24 @@ public static class ServiceConfigurator
         services.AddSingleton<IUpdateService, UpdateService>();
         services.AddSingleton<AppFileCleanupService>();
         services.AddSingleton<IWeatherService, WeatherService>();
-        services.AddSingleton<ISpotlightProvider, AppSearchProvider>();
-        services.AddSingleton<ISpotlightProvider, SystemCommandProvider>();
-        services.AddSingleton<ISpotlightProvider, SystemFileSearchProvider>();
-        services.AddSingleton<ISpotlightProvider, LocalFileSearchProvider>();
-        services.AddSingleton<ISpotlightProvider, EverythingSearchProvider>();
-        services.AddSingleton<ISpotlightProvider, WindowsSearchProvider>();
-        services.AddSingleton<ISpotlightProvider, CalculatorProvider>();
-        services.AddSingleton<SpotlightUsageStore>();
-        services.AddSingleton<SpotlightSearchService>();
-        services.AddSingleton<SpotlightLauncher>();
+        services.AddSingleton<SpotlightSessionChannel>();
+        services.AddSingleton<SpotlightSearchService>(sp =>
+            new SpotlightSearchService(sp.GetRequiredService<SpotlightSessionChannel>()));
+        services.AddSingleton<ISpotlightSearchBackend>(sp => sp.GetRequiredService<SpotlightSearchService>());
+        services.AddSingleton<SpotlightUsageStore>(sp =>
+            new SpotlightUsageStore(sp.GetRequiredService<SpotlightSearchService>()));
+        services.AddSingleton<SpotlightLauncher>(sp =>
+            new SpotlightLauncher(sp.GetRequiredService<SpotlightSearchService>()));
         services.AddSingleton<SpotlightViewModel>();
-        services.AddSingleton<IChatRepository>(_ => new SpotlightChatStore());
+        services.AddSingleton<SpotlightAiService>(sp =>
+            new SpotlightAiService(sp.GetRequiredService<SpotlightSessionChannel>()));
+        services.AddSingleton<IChatRepository>(sp =>
+            new SpotlightChatStore(sp.GetRequiredService<SpotlightSessionChannel>()));
         services.AddSingleton(sp => new SpotlightWindow(
             sp.GetRequiredService<SpotlightViewModel>(),
-            sp.GetRequiredService<SpotlightLauncher>(), chatStore: sp.GetRequiredService<IChatRepository>()));
+            sp.GetRequiredService<SpotlightLauncher>(),
+            aiService: sp.GetRequiredService<SpotlightAiService>(),
+            chatStore: sp.GetRequiredService<IChatRepository>()));
         services.AddSingleton<Controllers.ISpotlightController>(sp =>
             new Controllers.SpotlightController(() => sp.GetRequiredService<SpotlightWindow>()));
         services.AddSingleton<Controllers.NotchTransitionCoordinator>();

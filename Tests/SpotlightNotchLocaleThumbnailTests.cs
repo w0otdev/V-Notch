@@ -13,74 +13,23 @@ namespace VNotch.Tests;
 public sealed class SpotlightNotchLocaleThumbnailTests
 {
     [Fact]
-    public void GetRememberedItems_SkipsExcludedFolder()
-    {
-        string tempRoot = Path.Combine(Path.GetTempPath(), "vnotch-usage-test-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tempRoot);
-        try
-        {
-            string storePath = Path.Combine(tempRoot, "usage.json");
-            string realSecretDir = Path.Combine(tempRoot, "Secret");
-            Directory.CreateDirectory(realSecretDir);
-            string realSecretDoc = Path.Combine(realSecretDir, "doc.txt");
-            File.WriteAllText(realSecretDoc, "secret");
-
-            using var store = new SpotlightUsageStore(storePath, () => DateTime.UtcNow, _ => { });
-            store.Preferences.AddExcludedFolder(@"C:\Secret");
-            store.Preferences.AddExcludedFolder(realSecretDir);
-
-            var virtualSecretItem = new SpotlightSearchItem(
-                @"file:C:\Secret\doc.txt",
-                SpotlightResultKind.File,
-                "doc.txt",
-                @"C:\Secret\doc.txt",
-                @"C:\Secret\doc.txt",
-                @"C:\Secret\doc.txt");
-            var realSecretItem = new SpotlightSearchItem(
-                $"file:{realSecretDoc}",
-                SpotlightResultKind.File,
-                "doc.txt",
-                realSecretDoc,
-                realSecretDoc,
-                realSecretDoc);
-
-            store.RecordLaunch(virtualSecretItem, "doc");
-            store.RecordLaunch(realSecretItem, "doc");
-
-            var remembered = store.GetRememberedItems("doc");
-            Assert.Empty(remembered);
-        }
-        finally
-        {
-            try { Directory.Delete(tempRoot, recursive: true); } catch { }
-        }
-    }
-
-    [Fact]
-    public async Task GetExcludedFoldersSnapshot_CachesSnapshotAndInvalidatesOnChange()
+    public async Task ExcludedFolders_AddsRemovesAndPersistsOnRustPreferences()
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), "vnotch-prefs-test-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
         try
         {
             string prefsPath = Path.Combine(tempRoot, "prefs.json");
-            var prefs = new SpotlightPreferences(prefsPath);
+            using var prefs = new SpotlightPreferences(prefsPath);
 
-            var empty = prefs.GetExcludedFoldersSnapshot();
-            Assert.Empty(empty);
-            Assert.Same(empty, prefs.GetExcludedFoldersSnapshot());
+            Assert.Empty(prefs.GetExcludedFolders());
 
             string folder = Path.Combine(tempRoot, "offline");
             prefs.AddExcludedFolder(folder);
-            var added = prefs.GetExcludedFoldersSnapshot();
-            Assert.Equal(folder, Assert.Single(added));
-            Assert.Same(added, prefs.GetExcludedFoldersSnapshot());
+            Assert.Equal(folder, Assert.Single(prefs.GetExcludedFolders()));
 
             Assert.True(prefs.RemoveExcludedFolder(folder));
-            var removed = prefs.GetExcludedFoldersSnapshot();
-            Assert.Empty(removed);
-            Assert.Same(removed, prefs.GetExcludedFoldersSnapshot());
-            Assert.Equal(folder, Assert.Single(added));
+            Assert.Empty(prefs.GetExcludedFolders());
             await prefs.FlushAsync();
         }
         finally

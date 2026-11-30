@@ -8,8 +8,6 @@ using VNotch.Models;
 using VNotch.Modules;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
-using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using VNotch.Tests.Fakes;
 using Xunit;
 
@@ -103,23 +101,6 @@ public sealed class ArchitectureConcurrencyTests
     }
 
     [Fact]
-    public async Task ProviderCapabilitiesDriveFallbackAndSurfacePartialResults()
-    {
-        var index = new Provider(FileSearchRole.AuthoritativeIndex, SearchCompleteness.Unavailable);
-        var fallback = new Provider(FileSearchRole.Fallback, SearchCompleteness.Partial);
-        var service = new SpotlightSearchService([index, fallback]);
-        SpotlightSearchService.SearchUpdate last = default;
-        await foreach (var update in service.SearchUpdatesAsync("needle", 10, default)) last = update;
-        Assert.True(last.IsComplete);
-        Assert.Equal(SearchCompleteness.Partial, last.FileCompleteness);
-        Assert.Equal(1, fallback.Calls);
-        index.State = SearchCompleteness.Complete;
-        await foreach (var update in service.SearchUpdatesAsync("needle", 10, default)) last = update;
-        Assert.Equal(SearchCompleteness.Complete, last.FileCompleteness);
-        Assert.Equal(1, fallback.Calls);
-    }
-
-    [Fact]
     public void CoreAndApplicationCannotReferenceWpfOrDesktopAssembly()
     {
         foreach (var assembly in new[] { typeof(INotchModule).Assembly, typeof(ChatSession).Assembly })
@@ -128,18 +109,6 @@ public sealed class ArchitectureConcurrencyTests
                 name.Name is "PresentationFramework" or "PresentationCore" or "WindowsBase" or "V-Notch" or "VNotch.Infrastructure.Windows");
             Assert.DoesNotContain(assembly.GetTypes(), type => type.Name == "App");
         }
-    }
-
-    private sealed class Provider(FileSearchRole role, SearchCompleteness state) : ISpotlightProvider
-    {
-        public int Calls { get; private set; }
-        public SearchCompleteness State { get; set; } = state;
-        public bool IsAvailable => State != SearchCompleteness.Unavailable;
-        public FileSearchRole FileRole => role;
-        public Task<SearchBatch> SearchBatchAsync(string query, int limit, CancellationToken cancellationToken)
-        { Calls++; return Task.FromResult(new SearchBatch([], State)); }
-        public Task<IReadOnlyList<SpotlightSearchItem>> SearchAsync(string query, int limit, CancellationToken cancellationToken) =>
-            throw new InvalidOperationException("The orchestrator must use the completeness contract.");
     }
 
     private sealed class TestClock : TimeProvider

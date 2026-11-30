@@ -1,348 +1,392 @@
+using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Threading.Channels;
 using VNotch.Interop;
 using VNotch.Models;
-using VNotch.Services.Spotlight.Providers;
 
 namespace VNotch.Services.Spotlight;
 
-internal sealed partial class SpotlightSearchService
+internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposable
 {
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_search_try_normalize_input(
-        ReadOnlySpan<char> queryPtr,
-        int queryLen,
-        int limit,
-        out byte outValid,
-        out int outStart,
-        out int outLen,
-        out int outLimit);
+    private const string LogTag = "SPOTLIGHT-SEARCH";
 
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    internal static partial int vn_spotlight_search_compare_keys(
-        double scoreA,
-        ReadOnlySpan<char> titleAPtr,
-        int titleALen,
-        ReadOnlySpan<char> idAPtr,
-        int idALen,
-        double scoreB,
-        ReadOnlySpan<char> titleBPtr,
-        int titleBLen,
-        ReadOnlySpan<char> idBPtr,
-        int idBLen,
-        out int outCmp);
+    private readonly object _gate = new();
+    private readonly SpotlightSessionChannel _channel;
+    private readonly bool _ownsChannel;
+    private readonly string _prefsPath;
+    private readonly string _usagePath;
+    private SpotlightEngineHandle? _engine;
+    private Task? _warmupTask;
+    private bool _disposed;
 
-    private const int MaxResults = 50;
-    private const int ProviderSearchDebounceMs = 75;
-
-    internal readonly record struct SearchUpdate(
-        IReadOnlyList<SpotlightSearchItem> Results, bool IsComplete, bool IsImmediateComplete, SearchCompleteness FileCompleteness = SearchCompleteness.Complete);
-    private static readonly Comparison<SpotlightSearchItem> s_mergeComparison = CompareMergedItems;
-    internal static readonly Comparison<SpotlightSearchItem> s_scoreAndTitleComparison = CompareScoreAndTitle;
-
-    private readonly ISpotlightProvider[] _providers;
-    private readonly SpotlightUsageStore? _usage;
-
-    public bool IsWindowsSearchAvailable => _providers.Any(p => p.FileRole != FileSearchRole.None && p.IsAvailable);
-
-    public SpotlightSearchService(IEnumerable<ISpotlightProvider> providers, SpotlightUsageStore? usage = null)
+    public SpotlightSearchService()
+        : this(new SpotlightSessionChannel(), ownsChannel: true, usagePath: null)
     {
-        _providers = providers.ToArray();
-        _usage = usage;
-        foreach (var provider in _providers)
-            provider.ConfigureExclusions(usage == null ? null : path => usage.Preferences.IsExcluded(path),
-                usage == null ? null : () => usage.Preferences.GetExcludedFolders());
     }
 
-    public Task<IReadOnlyList<SpotlightSearchItem>> SearchAsync(
-        string query,
-        int limit,
-        CancellationToken cancellationToken) =>
-        SearchProvidersCoreAsync(_providers, query, limit, cancellationToken);
-
-    internal IAsyncEnumerable<SearchUpdate> SearchUpdatesAsync(
-        string query, int limit, CancellationToken cancellationToken) =>
-        SearchUpdatesCoreAsync(_providers, query, limit, ProviderSearchDebounceMs, cancellationToken);
-
-    private async Task<IReadOnlyList<SpotlightSearchItem>> SearchProvidersCoreAsync(
-        ISpotlightProvider[] selectedProviders,
-        string query,
-        int limit,
-        CancellationToken cancellationToken)
+    internal SpotlightSearchService(SpotlightSessionChannel channel)
+        : this(channel, ownsChannel: false, usagePath: null)
     {
-        IReadOnlyList<SpotlightSearchItem> results = Array.Empty<SpotlightSearchItem>();
-        await foreach (var update in SearchUpdatesCoreAsync(selectedProviders, query, limit, 0, cancellationToken)
-            .ConfigureAwait(false))
-            results = update.Results;
-        return results;
     }
 
-    private async IAsyncEnumerable<SearchUpdate> SearchUpdatesCoreAsync(
-        ISpotlightProvider[] selectedProviders, string query, int limit, int debounceMilliseconds,
+    internal SpotlightSearchService(
+        SpotlightSessionChannel channel,
+        bool ownsChannel,
+        string? usagePath)
+    {
+        _channel = channel ?? throw new ArgumentNullException(nameof(channel));
+        _ownsChannel = ownsChannel;
+        _usagePath = usagePath ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "V-Notch",
+            "spotlight-usage.json");
+        _prefsPath = Path.ChangeExtension(_usagePath, ".preferences.json");
+    }
+
+    public bool IsWindowsSearchAvailable
+    {
+        get
+        {
+            (bool wsearch, bool everything) = EnsureEngine().GetStatus();
+            return wsearch || everything;
+        }
+    }
+
+    internal bool IsDisposed => _disposed;
+
+    internal SpotlightEngineHandle Engine => EnsureEngine();
+
+    public async IAsyncEnumerable<SearchUpdate> SearchUpdatesAsync(
+        string query,
+        int limit,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!TryNormalizeInput(query, limit, out query, out limit))
-        {
-            yield return new(Array.Empty<SpotlightSearchItem>(), IsComplete: true, IsImmediateComplete: true);
-            yield break;
-        }
+        await EnsureWarmedUpAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
 
-        using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        CancellationToken queryToken = queryCts.Token;
-        string normalizedForUsage = _usage != null ? SettingsSearchMatcher.Normalize(query) : string.Empty;
+        SpotlightEngineHandle engine = EnsureEngine();
+        var updates = Channel.CreateUnbounded<SearchUpdate>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
-        var tasks = new Task<SearchBatch>[selectedProviders.Length];
-        var immediateProviders = new bool[selectedProviders.Length];
-        int immediateRemaining = 1; // Preference/history results are part of the immediate phase.
-        int everythingIndex = -1;
-        for (int i = 0; i < selectedProviders.Length; i++)
-        {
-            if (selectedProviders[i].FileRole == FileSearchRole.AuthoritativeIndex && everythingIndex < 0)
-                everythingIndex = i;
-            if (selectedProviders[i].FileRole == FileSearchRole.Fallback) continue;
-            immediateProviders[i] = !selectedProviders[i].DeferSearch;
-            if (immediateProviders[i]) immediateRemaining++;
-            tasks[i] = SearchDelayedProviderAsync(selectedProviders[i], query,
-                immediateProviders[i] ? 0 : debounceMilliseconds, queryToken);
-        }
-        for (int i = 0; i < selectedProviders.Length; i++)
-        {
-            if (selectedProviders[i].FileRole == FileSearchRole.Fallback)
-                tasks[i] = SearchLocalFallbackAsync(selectedProviders[i],
-                    everythingIndex >= 0 ? tasks[everythingIndex] : null, query, queryToken,
-                    debounceMilliseconds);
-        }
+        ulong expectedGen = 0;
+        using IDisposable activity = _channel.BeginActivity();
+        using IDisposable sub = _channel.Subscribe((kind, ev) =>
+            HandleSpotlightEvent(kind, ev, expectedGen, updates.Writer));
 
-        // Preference/history lookup can probe local paths. Treat it as another
-        // independent source so it cannot hold up completed in-memory providers.
-        var personalization = Task.Run(() => new IReadOnlyList<SpotlightSearchItem>[]
-        {
-            _usage?.Preferences.Search(query) ?? Array.Empty<SpotlightSearchItem>(),
-            ApplyUsageBoost(_usage?.GetRememberedItems(query) ?? Array.Empty<SpotlightSearchItem>(), normalizedForUsage)
-        }, queryToken);
-
-        var allTasks = new Task[tasks.Length + 1];
-        Array.Copy(tasks, allTasks, tasks.Length);
-        allTasks[tasks.Length] = personalization;
+        expectedGen = engine.SubmitQuery(query ?? string.Empty, limit);
+        _channel.DrainEvents();
 
         try
         {
-            var groups = new IReadOnlyList<SpotlightSearchItem>[tasks.Length + 2];
-            Array.Fill(groups, Array.Empty<SpotlightSearchItem>());
-            var pending = new List<Task>(allTasks);
-            var fileStates = new Dictionary<int, SearchCompleteness>();
-
-            while (pending.Count > 0)
+            await foreach (SearchUpdate update in updates.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                await Task.WhenAny(pending).WaitAsync(queryToken).ConfigureAwait(false);
-                queryToken.ThrowIfCancellationRequested();
-                // Collect providers that finished together into one UI update.
-                for (int index = 0; index < tasks.Length; index++)
+                yield return update;
+                if (update.IsComplete)
                 {
-                    if (!tasks[index].IsCompleted || !pending.Remove(tasks[index])) continue;
-                    var batch = await tasks[index].ConfigureAwait(false);
-                    groups[index] = ApplyUsageBoost(batch.Results, normalizedForUsage);
-                    if (selectedProviders[index].FileRole != FileSearchRole.None) fileStates[index] = batch.Completeness;
-                    if (immediateProviders[index]) immediateRemaining--;
+                    yield break;
                 }
-                if (personalization.IsCompleted && pending.Remove(personalization))
-                {
-                    var personalized = await personalization.ConfigureAwait(false);
-                    groups[tasks.Length] = personalized[0];
-                    groups[tasks.Length + 1] = personalized[1];
-                    immediateRemaining--;
-                }
-                queryToken.ThrowIfCancellationRequested();
-                yield return new(Merge(groups, limit), IsComplete: pending.Count == 0,
-                    IsImmediateComplete: immediateRemaining == 0, FileCompleteness:
-                        fileStates.Any(p => selectedProviders[p.Key].FileRole == FileSearchRole.AuthoritativeIndex && p.Value == SearchCompleteness.Complete)
-                            ? SearchCompleteness.Complete
-                            : fileStates.Values.Contains(SearchCompleteness.Partial) ? SearchCompleteness.Partial
-                            : fileStates.Count > 0 && fileStates.Values.All(v => v == SearchCompleteness.Unavailable)
-                                ? SearchCompleteness.Unavailable : SearchCompleteness.Complete);
             }
         }
         finally
         {
-            queryCts.Cancel();
-            // A superseded provider may still be inside native IPC. Observe its
-            // eventual completion without keeping the replacement query waiting.
-            _ = Task.WhenAll(allTasks).ContinueWith(completed => { _ = completed.Exception; },
-                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
+            if (cancellationToken.IsCancellationRequested && !_disposed)
+            {
+                try
+                {
+                    engine.CancelQuery();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
         }
     }
 
-    private static async Task<SearchBatch> SearchDelayedProviderAsync(
-        ISpotlightProvider provider, string query, int debounceMilliseconds, CancellationToken cancellationToken)
+    public IReadOnlyList<SpotlightSearchItem> GetPinnedApps(int limit)
     {
-        if (debounceMilliseconds > 0)
-            await Task.Delay(debounceMilliseconds, cancellationToken).ConfigureAwait(false);
-        return await SearchProviderAsync(provider, query, MaxResults, cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async Task<SearchBatch> SearchLocalFallbackAsync(
-        ISpotlightProvider local, Task<SearchBatch>? indexedQuery,
-        string query, CancellationToken cancellationToken, int debounceMilliseconds = 0)
-    {
-        // Delay independently from in-memory results, rather than waiting for
-        // the entire instant phase before this provider can start.
-        if (debounceMilliseconds > 0)
-            await Task.Delay(debounceMilliseconds, cancellationToken).ConfigureAwait(false);
-        // A successful indexed query with zero matches is still authoritative.
-        // Await this query's IPC result so an unavailable / timed-out index keeps
-        // the disk fallback, including on the first search after startup.
-        var indexed = indexedQuery == null ? null : await indexedQuery.ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (indexed?.Completeness == SearchCompleteness.Complete)
-            return new([], SearchCompleteness.Complete);
-        return await SearchProviderAsync(local, query, MaxResults, cancellationToken).ConfigureAwait(false);
-    }
-
-    private IReadOnlyList<SpotlightSearchItem> ApplyUsageBoost(
-        IReadOnlyList<SpotlightSearchItem> results, string normalizedQuery)
-    {
-        if (_usage == null || results.Count == 0) return results;
-
-        var prefs = _usage.Preferences;
-        var output = new List<SpotlightSearchItem>(results.Count);
-        for (int i = 0; i < results.Count; i++)
+        if (limit <= 0)
         {
-            var item = results[i];
-            if (prefs.IsExcluded(item.Target))
-                continue;
+            return [];
+        }
 
-            bool pinned = prefs.IsPinned(item.Target);
-            double usageBoost = _usage.GetBoostNormalized(item.Id, normalizedQuery);
-            output.Add(item with
+        int status = EnsureEngine().TryPrefsCommand(M09Native.PrefsOpGetSnapshot, null, out string json);
+        if (status != (int)NativeStatus.Ok || string.IsNullOrEmpty(json))
+        {
+            return [];
+        }
+
+        return ParsePinnedApps(json, limit);
+    }
+
+    public void CancelQuery()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        SpotlightEngineHandle? engine;
+        lock (_gate)
+        {
+            engine = _engine;
+        }
+
+        engine?.CancelQuery();
+    }
+
+    public void UpdateLocale()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        SpotlightEngineHandle? engine;
+        lock (_gate)
+        {
+            engine = _engine;
+        }
+
+        engine?.UpdatePrefs(BuildLocaleJson());
+    }
+
+    internal Task WarmupAsync() => EnsureWarmedUpAsync(CancellationToken.None);
+
+    public void Dispose()
+    {
+        SpotlightEngineHandle? engine;
+        lock (_gate)
+        {
+            if (_disposed)
             {
-                IsPinned = pinned,
-                Score = item.Score + usageBoost + (pinned ? 150 : 0)
+                return;
+            }
+
+            _disposed = true;
+            engine = _engine;
+            _engine = null;
+        }
+
+        engine?.Dispose();
+        if (_ownsChannel)
+        {
+            _channel.Dispose();
+        }
+    }
+
+    private SpotlightEngineHandle EnsureEngine()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_engine != null)
+            {
+                return _engine;
+            }
+
+            try
+            {
+                _engine = SpotlightEngineHandle.Create(_channel.SessionId, BuildInitialConfigJson(includeFiles: true));
+            }
+            catch (InvalidOperationException ex)
+            {
+                RuntimeLog.Warn(LogTag, $"Initial Spotlight state rejected ({ex.Message}); starting with empty state.");
+                _engine = SpotlightEngineHandle.Create(_channel.SessionId, BuildInitialConfigJson(includeFiles: false));
+            }
+
+            return _engine;
+        }
+    }
+
+    private Task EnsureWarmedUpAsync(CancellationToken cancellationToken)
+    {
+        Task warmup;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            warmup = _warmupTask ??= Task.Run(() => EnsureEngine().Warmup());
+        }
+
+        return warmup.WaitAsync(cancellationToken);
+    }
+
+    private void HandleSpotlightEvent(
+        string kind,
+        JsonElement ev,
+        ulong expectedGen,
+        ChannelWriter<SearchUpdate> writer)
+    {
+        if (!string.Equals(kind, "spotlightUpdate", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (expectedGen == 0 || !ev.TryGetProperty("generation", out JsonElement genProp) ||
+            genProp.GetUInt64() != expectedGen)
+        {
+            return;
+        }
+
+        bool isFinal = ev.TryGetProperty("is_final", out JsonElement finalProp) && finalProp.GetBoolean();
+        IReadOnlyList<SpotlightSearchItem> items = ev.TryGetProperty("items", out JsonElement itemsProp)
+            ? ParseItems(itemsProp)
+            : [];
+
+        SearchCompleteness completeness = isFinal && !IsWindowsSearchAvailable
+            ? SearchCompleteness.Unavailable
+            : SearchCompleteness.Complete;
+
+        _ = writer.TryWrite(new SearchUpdate(items, isFinal, IsImmediateComplete: true, completeness));
+        if (isFinal)
+        {
+            writer.TryComplete();
+        }
+    }
+
+    private static IReadOnlyList<SpotlightSearchItem> ParseItems(JsonElement array)
+    {
+        if (array.ValueKind != JsonValueKind.Array || array.GetArrayLength() == 0)
+        {
+            return [];
+        }
+
+        var list = new List<SpotlightSearchItem>(array.GetArrayLength());
+        foreach (JsonElement el in array.EnumerateArray())
+        {
+            string id = el.GetProperty("id").GetString() ?? string.Empty;
+            string kindStr = el.GetProperty("kind").GetString() ?? "File";
+            SpotlightResultKind itemKind = Enum.TryParse(kindStr, out SpotlightResultKind parsed)
+                ? parsed
+                : SpotlightResultKind.File;
+            string title = el.GetProperty("title").GetString() ?? string.Empty;
+            string subtitle = el.GetProperty("subtitle").GetString() ?? string.Empty;
+            string target = el.GetProperty("target").GetString() ?? string.Empty;
+            string? iconPath = el.TryGetProperty("icon_path", out JsonElement iconProp) &&
+                iconProp.ValueKind == JsonValueKind.String
+                ? iconProp.GetString()
+                : null;
+            double score = el.TryGetProperty("score", out JsonElement scoreProp) ? scoreProp.GetDouble() : 0;
+            bool isRecent = el.TryGetProperty("is_recent", out JsonElement recProp) && recProp.GetBoolean();
+            bool isPinned = el.TryGetProperty("is_pinned", out JsonElement pinProp) && pinProp.GetBoolean();
+            list.Add(new SpotlightSearchItem(id, itemKind, title, subtitle, target, iconPath)
+            {
+                Score = score,
+                IsRecent = isRecent,
+                IsPinned = isPinned,
             });
         }
 
-        return output;
+        return list;
     }
 
-    internal static IReadOnlyList<SpotlightSearchItem> Merge(
-        IEnumerable<IReadOnlyList<SpotlightSearchItem>> providerResults,
-        int limit)
+    private static IReadOnlyList<SpotlightSearchItem> ParsePinnedApps(string json, int limit)
     {
-        if (limit <= 0) return Array.Empty<SpotlightSearchItem>();
-
-        var bestByTarget = new Dictionary<string, SpotlightSearchItem>(StringComparer.OrdinalIgnoreCase);
-        foreach (var group in providerResults)
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("Apps", out JsonElement apps) ||
+            apps.ValueKind != JsonValueKind.Array)
         {
-            int count = group.Count;
-            for (int i = 0; i < count; i++)
+            return [];
+        }
+
+        string appSubtitle = Loc.Get("spotlight.kind.application");
+        var list = new List<SpotlightSearchItem>();
+        foreach (JsonElement app in apps.EnumerateArray())
+        {
+            if (list.Count >= limit)
             {
-                var item = group[i];
-                if (!bestByTarget.TryGetValue(item.Target, out var best) || item.Score > best.Score)
-                    bestByTarget[item.Target] = item;
+                break;
             }
+
+            if (!app.TryGetProperty("Pinned", out JsonElement pinProp) || !pinProp.GetBoolean())
+            {
+                continue;
+            }
+
+            string target = app.GetProperty("Target").GetString() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                continue;
+            }
+
+            string id = app.GetProperty("Id").GetString() ?? $"app:{target}";
+            string title = app.GetProperty("Title").GetString() ?? string.Empty;
+            string? iconPath = app.TryGetProperty("IconPath", out JsonElement iconProp) &&
+                iconProp.ValueKind == JsonValueKind.String
+                ? iconProp.GetString()
+                : null;
+            list.Add(new SpotlightSearchItem(id, SpotlightResultKind.Application, title, appSubtitle, target, iconPath)
+            {
+                IsPinned = true,
+            });
         }
 
-        if (bestByTarget.Count == 0)
-            return Array.Empty<SpotlightSearchItem>();
-
-        var buffer = new SpotlightSearchItem[bestByTarget.Count];
-        bestByTarget.Values.CopyTo(buffer, 0);
-        Array.Sort(buffer, s_mergeComparison);
-
-        if (buffer.Length <= limit)
-            return buffer;
-
-        var trimmed = new SpotlightSearchItem[limit];
-        Array.Copy(buffer, 0, trimmed, 0, limit);
-        return trimmed;
+        return list;
     }
 
-    private static int CompareMergedItems(SpotlightSearchItem a, SpotlightSearchItem b)
+    private string BuildInitialConfigJson(bool includeFiles)
     {
-        string titleA = a.Title ?? string.Empty;
-        string titleB = b.Title ?? string.Empty;
-        string idA = a.Id ?? string.Empty;
-        string idB = b.Id ?? string.Empty;
-        _ = vn_spotlight_search_compare_keys(
-            a.Score,
-            titleA.AsSpan(), titleA.Length,
-            idA.AsSpan(), idA.Length,
-            b.Score,
-            titleB.AsSpan(), titleB.Length,
-            idB.AsSpan(), idB.Length,
-            out int cmp);
-        return cmp;
-    }
-
-    internal static int CompareScoreAndTitle(SpotlightSearchItem a, SpotlightSearchItem b)
-    {
-        string titleA = a.Title ?? string.Empty;
-        string titleB = b.Title ?? string.Empty;
-        _ = vn_spotlight_search_compare_keys(
-            a.Score,
-            titleA.AsSpan(), titleA.Length,
-            ReadOnlySpan<char>.Empty, 0,
-            b.Score,
-            titleB.AsSpan(), titleB.Length,
-            ReadOnlySpan<char>.Empty, 0,
-            out int cmp);
-        return cmp;
-    }
-
-    private static bool TryNormalizeInput(
-        string query,
-        int limit,
-        out string normalizedQuery,
-        out int normalizedLimit)
-    {
-        if (query == null)
+        NumberFormatInfo nf = CultureInfo.CurrentCulture.NumberFormat;
+        JsonElement? prefsJson = includeFiles ? TryReadJsonRoot(_prefsPath) : null;
+        JsonElement? usageJson = includeFiles ? TryReadJsonRoot(_usagePath) : null;
+        return JsonSerializer.Serialize(new
         {
-            normalizedQuery = string.Empty;
-            normalizedLimit = Math.Clamp(limit, 0, MaxResults);
-            return false;
-        }
-        _ = vn_spotlight_search_try_normalize_input(
-            query.AsSpan(), query.Length, limit,
-            out byte valid, out int start, out int len, out normalizedLimit);
-        if (len <= 0) normalizedQuery = string.Empty;
-        else normalizedQuery = start == 0 && len == query.Length ? query : query.Substring(start, len);
-
-        return valid != 0;
+            decimalSeparator = nf.NumberDecimalSeparator,
+            negativeSign = nf.NegativeSign,
+            prefsPath = _prefsPath,
+            usagePath = _usagePath,
+            hiddenRoots = CollectHiddenRoots(),
+            preferences = prefsJson,
+            usage = usageJson,
+        });
     }
 
-    private static async Task<SearchBatch> SearchProviderAsync(
-        ISpotlightProvider provider,
-        string query,
-        int limit,
-        CancellationToken cancellationToken)
+    private static string BuildLocaleJson()
+    {
+        NumberFormatInfo nf = CultureInfo.CurrentCulture.NumberFormat;
+        return JsonSerializer.Serialize(new
+        {
+            decimalSeparator = nf.NumberDecimalSeparator,
+            negativeSign = nf.NegativeSign,
+            hiddenRoots = CollectHiddenRoots(),
+        });
+    }
+
+    private static JsonElement? TryReadJsonRoot(string path)
     {
         try
         {
-            // An async provider may run synchronously until its first incomplete
-            // await (warm indexes and native IPC in particular). Never run that
-            // prefix on the caller's UI thread.
-            return await Task.Run(() => provider.SearchBatchAsync(query, limit, cancellationToken),
-                cancellationToken).ConfigureAwait(false);
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            return doc.RootElement.Clone();
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Error("SPOTLIGHT-SEARCH", ex, $"{provider.GetType().Name} failed");
-            return new([], SearchCompleteness.Unavailable);
+            return null;
         }
     }
 
-    internal static SpotlightSearchItem LoadIcon(SpotlightSearchItem item)
+    private static string[] CollectHiddenRoots()
     {
-        string? path = item.IconPath;
-        if (item.Icon != null) return item;
-        if (string.IsNullOrEmpty(path) || LocalPathPolicy.IsUncPath(path) ||
-            (!File.Exists(path) && !Directory.Exists(path))) return item;
-        return item with { Icon = FileIconProvider.GetFileIcon(path) };
+        string[] candidates =
+        [
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        ];
+        return candidates
+            .Where(static p => !string.IsNullOrWhiteSpace(p))
+            .Select(static p => Path.TrimEndingDirectorySeparator(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
     }
 }
