@@ -649,4 +649,50 @@ mod tests {
         assert_eq!(vn_glass_prepare_gpu_frame_v2(&raw mut frame), 0);
         assert!((frame.lens[0][1] - 0.01).abs() < 1e-6);
     }
+
+    #[test]
+    fn abi_v2_refract_overlap_rejects_aliasing() {
+        let mut buf = [0u8; 64 * 4];
+        let map = [0i32; 4 * 6];
+        let r_req = VnGlassRefractRenderReq {
+            src_stride: 16,
+            pixel_count: 4,
+            sat_factor: 1.0,
+            bright_add: 0.0,
+            adjust_color: 0,
+            reserved: [0; 3],
+        };
+        assert_eq!(
+            vn_glass_refract_render_v2(
+                &raw const r_req,
+                buf.as_ptr(),
+                buf.as_mut_ptr(),
+                map.as_ptr()
+            ),
+            crate::abi::VnStatus::InvalidArg as i32
+        );
+    }
+
+    #[test]
+    fn abi_v2_blur_overlap_rejects_aliasing() {
+        let mut buf = [0u8; 64 * 4];
+        let h_req = VnGlassBoxBlurReq {
+            width: 4,
+            height: 4,
+            radius: 1,
+            direction: 0,
+        };
+        assert_eq!(
+            vn_glass_box_blur_v2(&raw const h_req, buf.as_ptr(), buf.as_mut_ptr()),
+            crate::abi::VnStatus::InvalidArg as i32
+        );
+        let v_req = VnGlassBoxBlurReq {
+            direction: 1,
+            ..h_req
+        };
+        assert_eq!(
+            vn_glass_box_blur_v2(&raw const v_req, buf.as_ptr(), buf.as_mut_ptr()),
+            crate::abi::VnStatus::InvalidArg as i32
+        );
+    }
 }

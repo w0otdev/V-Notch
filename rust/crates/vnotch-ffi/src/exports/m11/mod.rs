@@ -601,4 +601,71 @@ mod tests {
         assert!(hit.contains(r#""fromCache":true"#) && hit.contains(r#""literalsPreserved":true"#));
         assert_eq!(vn_translation_engine_destroy(eng), VN_OK);
     }
+
+    #[test]
+    fn miri_safe_abi_v2_whatlang_detection_and_passthrough() {
+        let en = b"This is a completely clear English sentence for reliable detection.";
+        let (mut det, mut pt, mut json) = (
+            VnOwnedBytes::empty(),
+            VnOwnedBytes::empty(),
+            VnOwnedBytes::empty(),
+        );
+        assert_eq!(
+            vn_translation_lang_detect_v2(en.as_ptr(), u32_len(en.len()), &raw mut det),
+            VN_OK
+        );
+        assert_eq!(take_owned_str(&mut det), "en");
+        assert_eq!(
+            vn_translation_lang_detect_for_passthrough_v2(
+                en.as_ptr(),
+                u32_len(en.len()),
+                &raw mut pt
+            ),
+            VN_OK
+        );
+        assert_eq!(take_owned_str(&mut pt), "en");
+        assert_eq!(
+            vn_translation_lang_analyze_v2(en.as_ptr(), u32_len(en.len()), &raw mut json),
+            VN_OK
+        );
+        let analyzed = take_owned_str(&mut json);
+        assert!(analyzed.contains(r#""detectedLanguage":"en""#));
+        assert!(analyzed.contains(r#""passthroughLanguage":"en""#));
+        assert!(analyzed.contains(r#""confidence":0."#) || analyzed.contains(r#""confidence":1"#));
+    }
+
+    #[test]
+    fn miri_safe_abi_v2_whatlang_short_mixed_and_error_guards() {
+        let short = b"hi";
+        let mut out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_translation_lang_detect_v2(short.as_ptr(), u32_len(short.len()), &raw mut out),
+            VN_OK
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+        let bad_utf8 = [0xFFu8, 0xFEu8];
+        assert_eq!(
+            vn_translation_lang_detect_v2(bad_utf8.as_ptr(), 2, &raw mut out),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_translation_lang_detect_for_passthrough_v2(null(), 4, &raw mut out),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_translation_lang_analyze_v2(short.as_ptr(), 2, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+        let mut valid = 0u8;
+        let pair = VnUtf8PairReq {
+            first_utf8: b"$10".as_ptr(),
+            second_utf8: b"USD".as_ptr(),
+            first_len: 3,
+            second_len: 3,
+        };
+        assert_eq!(
+            vn_currency_normalize_amount_v2(&raw const pair, &raw mut valid, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+    }
 }

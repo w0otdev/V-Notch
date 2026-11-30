@@ -85,6 +85,7 @@ pub extern "system" fn vn_currency_normalize_amount_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_u8(out_valid)?;
+        ensure_out_ptr(out_utf8)?;
         let r = read_req(req)?;
         let value = read_utf8_opt(r.first_utf8, r.first_len, true)?;
         let currency = read_utf8_opt(r.second_utf8, r.second_len, true)?;

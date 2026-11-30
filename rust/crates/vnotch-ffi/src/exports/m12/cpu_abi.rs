@@ -25,6 +25,7 @@ use super::pods::{
     VnGlassSamplingMarginReq, VnGlassSubmitFrameReq, VnGpuFrame,
 };
 use crate::abi::{VnStatus, ffi_guard};
+use crate::exports::m07::ensure_disjoint_slices;
 use crate::simd::glass::{
     box_blur_vertical_fast, box_blur_vertical_parallel_fast, frame_hash_128_fast,
     refract_gather_fast, refract_gather_parallel_fast,
@@ -251,7 +252,8 @@ fn max_refract_src_bytes(cells: &[i32], stride: i32) -> Option<usize> {
             let base = usize::try_from(idx).ok()?;
             let sx = if (aux & 1) != 0 { 4 } else { 0 };
             let sy = if (aux & 2) != 0 { stride_u } else { 0 };
-            max_end = max_end.max(base + sx + sy + 4);
+            let end = base.checked_add(sx)?.checked_add(sy)?.checked_add(4)?;
+            max_end = max_end.max(end);
             Some(())
         };
         touch(chunk[0], chunk[1])?;
@@ -285,17 +287,36 @@ pub(crate) fn refract_gather_inner(
     if start_u == end_u {
         return Ok(());
     }
-    // SAFETY: `refract_map` holds `end_u * 6` `i32`s and `dst` holds `end_u * 4` bytes.
-    let (map_s, dst_s) = unsafe {
+    let map_len = end_u.checked_mul(6).ok_or(VnStatus::InvalidArg)?;
+    let map_bytes = map_len.checked_mul(4).ok_or(VnStatus::InvalidArg)?;
+    let dst_bytes = end_u.checked_mul(4).ok_or(VnStatus::InvalidArg)?;
+    ensure_disjoint_slices(refract_map.addr(), map_bytes, dst.addr(), dst_bytes)?;
+    // SAFETY: `refract_map` is aligned/disjoint from `dst` and holds `map_len` `i32`s.
+    let map_s = unsafe { core::slice::from_raw_parts(refract_map, map_len) };
+    dispatch_refract_gather(
+        (src, dst, dst_bytes),
+        (map_s, start_u, map_len),
+        cfg,
+        parallel,
+    )
+}
+
+fn dispatch_refract_gather(
+    (src, dst, dst_bytes): (*const u8, *mut u8, usize),
+    (map_s, start_u, map_len): (&[i32], usize, usize),
+    cfg: RefractGatherConfig,
+    parallel: bool,
+) -> Result<(), VnStatus> {
+    let src_bytes = max_refract_src_bytes(&map_s[start_u * 6..map_len], cfg.src_stride)
+        .ok_or(VnStatus::InvalidArg)?;
+    ensure_disjoint_slices(src.addr(), src_bytes, dst.addr(), dst_bytes)?;
+    // SAFETY: `src` (`src_bytes`) and `dst` (`dst_bytes`) are verified disjoint and readable/writable.
+    let (src_s, dst_s) = unsafe {
         (
-            core::slice::from_raw_parts(refract_map, end_u * 6),
-            core::slice::from_raw_parts_mut(dst, end_u * 4),
+            core::slice::from_raw_parts(src, src_bytes),
+            core::slice::from_raw_parts_mut(dst, dst_bytes),
         )
     };
-    let src_bytes = max_refract_src_bytes(&map_s[start_u * 6..end_u * 6], cfg.src_stride)
-        .ok_or(VnStatus::InvalidArg)?;
-    // SAFETY: every offset in `map_s[start_u..end_u]` falls within `src_bytes`.
-    let src_s = unsafe { core::slice::from_raw_parts(src, src_bytes) };
     if parallel {
         refract_gather_parallel_fast(src_s, dst_s, map_s, cfg)
     } else {
@@ -329,7 +350,8 @@ pub(crate) fn box_blur_horizontal_inner(
         .checked_mul(wu)
         .and_then(|n| n.checked_mul(4))
         .ok_or(VnStatus::InvalidArg)?;
-    // SAFETY: `y1 * w * 4` bytes are readable in `src` and writable in `dst`.
+    ensure_disjoint_slices(src.addr(), bytes, dst.addr(), bytes)?;
+    // SAFETY: `y1 * w * 4` bytes are disjoint and readable in `src` / writable in `dst`.
     let (src_s, dst_s) = unsafe {
         (
             core::slice::from_raw_parts(src, bytes),
@@ -371,7 +393,8 @@ pub(crate) fn box_blur_vertical_inner(
         .checked_mul(hu)
         .and_then(|n| n.checked_mul(4))
         .ok_or(VnStatus::InvalidArg)?;
-    // SAFETY: `w * h * 4` bytes are readable in `src` and writable in `dst`.
+    ensure_disjoint_slices(src.addr(), bytes, dst.addr(), bytes)?;
+    // SAFETY: `w * h * 4` bytes are disjoint and readable in `src` / writable in `dst`.
     let (src_s, dst_s) = unsafe {
         (
             core::slice::from_raw_parts(src, bytes),
