@@ -99,15 +99,6 @@ public sealed partial class LiquidGlassController : IDisposable
     internal static double ComputeRimWidth(double normalizedRadius, double outputScale, double minHalf) =>
         Math.Clamp(Math.Clamp(normalizedRadius, 0.02, 0.95) * 100.0 * outputScale, 3.0, minHalf);
 
-    internal static double LensProfile(double normalizedDistance, bool broad = false)
-    {
-        double s = Smoother01(normalizedDistance);
-        // Apple-like edge lens: the optical slope peaks in the outer portion of
-        double oneMinusS = 1.0 - s;
-        double profile = (256.0 / 27.0) * s * oneMinusS * oneMinusS * oneMinusS;
-        return broad ? Math.Sqrt(profile) : profile;
-    }
-
     internal static double RefractionAmplitude(
         double rimWidth, double refraction, int bevelMode = 0, double edgeBend = 1.0)
     {
@@ -126,19 +117,6 @@ public sealed partial class LiquidGlassController : IDisposable
         double bend = double.IsFinite(edgeBend) ? Math.Max(edgeBend, 0.0) : 0.0;
         return 0.58 * Math.Pow(bend, 1.5);
     }
-
-    internal static double DirectionalLensWidth(
-        double rimWidth, double inwardNormalX, double edgeBend)
-    {
-        double bend = double.IsFinite(edgeBend) ? Math.Max(edgeBend, 0.0) : 0.0;
-        // A capsule's side caps need a longer optical run than its flat top and
-        double sideAxis = Math.Pow(Math.Clamp(Math.Abs(inwardNormalX), 0.0, 1.0), 2.6);
-        return rimWidth * (1.0 + 0.5 * bend * sideAxis);
-    }
-
-    internal static bool IsGpuGeometryValid(double srcW, double srcH, double notchW, double notchH) =>
-        srcW >= 1.0 && srcH >= 1.0 && notchW >= 1.0 && notchH >= 1.0 &&
-        srcW + 1.5 >= notchW && srcH + 1.5 >= notchH;
 
     internal static int ComputeSamplingMargin(double rimWidth, double refraction, double chroma,
         double distortion, int bevelMode, double edgeBend = 1.0)

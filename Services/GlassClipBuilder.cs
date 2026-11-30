@@ -1,20 +1,11 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
-internal static partial class GlassClipBuilder
+internal static class GlassClipBuilder
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_glass_compute_squircle_lut")]
-    private static unsafe partial int NativeComputeSquircleLut(
-        double power,
-        int segments,
-        double* outPowCos,
-        double* outPowSin);
-
     // The shell, hover glow and material host request the same silhouette in
     // one layout pass. Share the frozen resource without retaining old frames.
     [ThreadStatic] private static StreamGeometry? _lastClip;
@@ -37,7 +28,7 @@ internal static partial class GlassClipBuilder
 
             fixed (double* cosPtr = _cachedPowCos, sinPtr = _cachedPowSin)
             {
-                NativeComputeSquircleLut(power, CornerSegments, cosPtr, sinPtr);
+                M12Native.ComputeSquircleLut(power, CornerSegments, cosPtr, sinPtr);
             }
             _cachedPower = power;
             return (_cachedPowCos, _cachedPowSin);

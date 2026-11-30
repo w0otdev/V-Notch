@@ -1,4 +1,3 @@
-using System.Numerics;
 using System.Runtime.InteropServices;
 using VNotch.Benchmarks;
 using VNotch.Controllers;
@@ -15,33 +14,6 @@ public sealed partial class GlassBoxBlurTests
         int width,
         int height,
         out ulong outHash);
-    [Theory]
-    [InlineData(1)]
-    [InlineData(3)]
-    [InlineData(15)]
-    [InlineData(17)]
-    [InlineData(39)]
-    [InlineData(41)]
-    [InlineData(255)]
-    [InlineData(601)]
-    [InlineData(4097)]
-    public void AverageIsExactForEveryPossibleChannelSum(int window)
-    {
-        var average = new GlassBoxBlur.ExactByteAverage(window);
-        for (int sum = 0; sum <= 255 * window; sum++)
-            Assert.Equal((byte)(sum / window), average.Divide(sum));
-
-        var divisor = new Vector<float>(window);
-        int[] lanes = new int[Vector<int>.Count];
-        for (int sum = 0; sum <= 255 * window; sum += lanes.Length)
-        {
-            for (int lane = 0; lane < lanes.Length; lane++)
-                lanes[lane] = Math.Min(sum + lane, 255 * window);
-            var result = GlassBoxBlur.Average(new Vector<int>(lanes), divisor);
-            for (int lane = 0; lane < lanes.Length; lane++)
-                Assert.Equal(lanes[lane] / window, result[lane]);
-        }
-    }
 
     [Theory]
     [InlineData(1, 1, 1)]

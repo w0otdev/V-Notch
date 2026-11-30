@@ -13,6 +13,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32.SafeHandles;
+using VNotch.Interop;
 using VNotch.Services;
 using static VNotch.Services.Win32Interop;
 
@@ -20,123 +21,6 @@ namespace VNotch.Controllers;
 
 public sealed partial class LiquidGlassController : IDisposable
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnGlassMapParams
-    {
-        public int OutW;
-        public int OutH;
-        public int SrcW;
-        public int SrcH;
-        public int Margin;
-        public int NotchW;
-        public int NotchH;
-        public int NotchOffX;
-        public int NotchOffY;
-        public int CaptureShiftX;
-        public int CaptureShiftY;
-        public double OutScale;
-        public double TopCornerRadius;
-        public double BottomCornerRadius;
-        public double EdgeBend;
-        public double ChromaticAberration;
-        public double Distortion;
-        public double FPower;
-        public double RefractionA;
-        public double RefractionB;
-        public double RefractionC;
-        public double RefractionD;
-        public double Refraction;
-        public double ZRadius;
-        public int BevelMode;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnGlassBackdropOpticsOut
-    {
-        public byte Red;
-        public byte Green;
-        public byte Blue;
-        public byte Reserved;
-        public double LightX;
-        public double LightY;
-        public double Contrast;
-        public int OutsideRgb;
-    }
-
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_glass_build_refraction_lut")]
-    private static unsafe partial int NativeBuildRefractionLut(
-        double fPower,
-        double refractionA,
-        double refractionB,
-        double refractionC,
-        double refractionD,
-        double* outLut,
-        int lutLen);
-
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_glass_build_refraction_rows")]
-    private static unsafe partial int NativeBuildRefractionRows(
-        in VnGlassMapParams mapParams,
-        double* lut,
-        int lutLen,
-        int yStart,
-        int yEnd,
-        int* outMap);
-
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_glass_refract_gather")]
-    private static unsafe partial int NativeRefractGather(
-        byte* src,
-        byte* dst,
-        int* refractMap,
-        int srcStride,
-        int startPixel,
-        int endPixel,
-        byte adjustColor,
-        float satFactor,
-        float brightAdd);
-
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_glass_analyze_backdrop_samples")]
-    private static unsafe partial int NativeAnalyzeBackdropSamples(
-        int* rgbSamples,
-        int sampleLen,
-        int columns,
-        int rows,
-        out VnGlassBackdropOpticsOut outOptics);
-
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_glass_sample_backdrop_optics")]
-    private static unsafe partial int NativeSampleBackdropOptics(
-        byte* dibBits,
-        int srcW,
-        int srcH,
-        int sampleX,
-        int sampleY,
-        int sampleW,
-        int sampleH,
-        out VnGlassBackdropOpticsOut outOptics);
-
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_glass_gaussian_box_radii")]
-    private static unsafe partial int NativeGaussianBoxRadii(
-        double sigma,
-        int passes,
-        int* outRadii,
-        int radiiCap,
-        out int outWritten);
-
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_glass_compute_capture_interval_ms")]
-    private static partial int NativeComputeCaptureIntervalMs(
-        int configuredFps,
-        int displayRefreshHz,
-        byte ultimateGpu,
-        out double outIntervalMs);
-
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_glass_should_submit_frame")]
-    private static partial int NativeShouldSubmitFrame(
-        long nowTicks,
-        long lastSubmitTicks,
-        long stopwatchFreq,
-        double activeIntervalMs,
-        byte forcePresent,
-        out byte outShouldSubmit);
-
     public const int MaxTargetFps = 1000;
 
     public readonly record struct CaptureRegion(int X, int Y, int Width, int Height,
@@ -325,9 +209,7 @@ public sealed partial class LiquidGlassController : IDisposable
     {
         long now = Stopwatch.GetTimestamp();
         double intervalMs = Volatile.Read(ref _activeIntervalMs);
-        byte forceFlag = force ? (byte)1 : (byte)0;
-        if (NativeShouldSubmitFrame(now, lastTick, Stopwatch.Frequency, intervalMs, forceFlag, out byte shouldSubmit) == 0 &&
-            shouldSubmit == 0)
+        if (!M12Native.ShouldSubmitFrame(now, lastTick, Stopwatch.Frequency, intervalMs, force))
         {
             return true;
         }
@@ -440,7 +322,7 @@ public sealed partial class LiquidGlassController : IDisposable
     }
 
     internal static double ComputeCaptureIntervalMs(int configuredFps, int displayRefreshHz, bool ultimateGpu = false) =>
-        NativeComputeCaptureIntervalMs(configuredFps, displayRefreshHz, ultimateGpu ? (byte)1 : (byte)0, out double intervalMs) == 0 && intervalMs > 0.0
+        M12Native.TryComputeCaptureIntervalMs(configuredFps, displayRefreshHz, ultimateGpu, out double intervalMs)
             ? intervalMs
             : 1000.0 / (displayRefreshHz > 0 && !ultimateGpu ? Math.Min(configuredFps, displayRefreshHz) : Math.Max(1, configuredFps));
 

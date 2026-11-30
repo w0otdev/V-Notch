@@ -44,6 +44,7 @@ public partial class App : Application
             else if (Services is IDisposable disposable)
                 disposable.Dispose();
             _servicesDisposed = true;
+            VNotch.Interop.M12Native.ShutdownBackdrop();
             await GpuMonitorService.DisposeSharedAsync();
         }
         catch (Exception ex) { RuntimeLog.Error("APP-SHUTDOWN", ex, "Cleanup failed"); }
@@ -420,6 +421,7 @@ public partial class App : Application
 
             _guard?.Dispose();
             VNotch.Controllers.MagnifierCaptureSource.ShutdownShared();
+            VNotch.Interop.M12Native.ShutdownBackdrop();
             if (!_servicesDisposed) RuntimeLog.Log("SYSTEM", "Application exit");
             base.OnExit(e);
         }

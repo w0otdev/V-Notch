@@ -13,6 +13,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32.SafeHandles;
+using VNotch.Interop;
 using VNotch.Services;
 using static VNotch.Services.Win32Interop;
 
@@ -29,8 +30,8 @@ public sealed partial class LiquidGlassController : IDisposable
         if (_dibBits == IntPtr.Zero || srcW <= 0 || srcH <= 0 || sampleW <= 0 || sampleH <= 0)
             return;
 
-        if (NativeSampleBackdropOptics(
-            (byte*)_dibBits, srcW, srcH, sampleX, sampleY, sampleW, sampleH, out var optics) != 0)
+        if (!M12Native.TrySampleBackdropOptics(
+            (byte*)_dibBits, srcW, srcH, sampleX, sampleY, sampleW, sampleH, out var optics))
             return;
 
         Volatile.Write(ref _averageBackgroundColorRgb,
@@ -50,7 +51,7 @@ public sealed partial class LiquidGlassController : IDisposable
 
         fixed (int* samplePtr = rgbSamples)
         {
-            if (NativeAnalyzeBackdropSamples(samplePtr, rgbSamples.Length, columns, rows, out var optics) != 0)
+            if (!M12Native.TryAnalyzeBackdropSamples(samplePtr, rgbSamples.Length, columns, rows, out var optics))
                 return new BackdropOptics(128, 128, 128, 0, 0, 0);
             return new BackdropOptics(
                 optics.Red, optics.Green, optics.Blue, optics.LightX, optics.LightY, optics.Contrast);
@@ -139,7 +140,7 @@ public sealed partial class LiquidGlassController : IDisposable
                     int end = Math.Min(count, start + chunkPixels);
                     if (start < end)
                     {
-                        NativeRefractGather(
+                        M12Native.RefractGather(
                             (byte*)srcP, (byte*)dstP, (int*)mapP, st, start, end,
                             adjust, satFactor, brightAdd);
                     }
@@ -147,7 +148,7 @@ public sealed partial class LiquidGlassController : IDisposable
             }
             else
             {
-                NativeRefractGather(
+                M12Native.RefractGather(
                     src, dst, mapPtr, stride, 0, count,
                     adjust, satFactor, brightAdd);
             }
@@ -160,7 +161,7 @@ public sealed partial class LiquidGlassController : IDisposable
         var radii = new int[count];
         fixed (int* radiiPtr = radii)
         {
-            NativeGaussianBoxRadii(sigma, count, radiiPtr, count, out _);
+            M12Native.ComputeGaussianBoxRadii(sigma, radiiPtr, count);
         }
         return radii;
     }
@@ -246,7 +247,7 @@ public sealed partial class LiquidGlassController : IDisposable
         UpdateMapCacheState(p, d);
         EnsureMapBuffers(d.OutW, d.OutH);
 
-        var nativeParams = new VnGlassMapParams
+        var nativeParams = new M12Native.VnGlassMapParams
         {
             OutW = d.OutW,
             OutH = d.OutH,
@@ -278,7 +279,7 @@ public sealed partial class LiquidGlassController : IDisposable
         fixed (double* lutPtr = _refractLut)
         fixed (int* mapPtr = _refractMap)
         {
-            NativeBuildRefractionLut(
+            M12Native.BuildRefractionLut(
                 p.FPower, p.RefractionA, p.RefractionB, p.RefractionC, p.RefractionD,
                 lutPtr, RefractionLutSize);
 
@@ -293,13 +294,13 @@ public sealed partial class LiquidGlassController : IDisposable
                 {
                     int y0 = stripe * stripeRows;
                     int y1 = Math.Min(outH, y0 + stripeRows);
-                    NativeBuildRefractionRows(
+                    M12Native.BuildRefractionRows(
                         in nativeParams, (double*)lutAddr, RefractionLutSize, y0, y1, (int*)mapAddr);
                 });
             }
             else
             {
-                NativeBuildRefractionRows(
+                M12Native.BuildRefractionRows(
                     in nativeParams, lutPtr, RefractionLutSize, 0, d.OutH, mapPtr);
             }
         }
@@ -356,12 +357,4 @@ public sealed partial class LiquidGlassController : IDisposable
         int slack = Math.Clamp(current / 4, 4096, 65536);
         return Math.Max(required, checked(current + slack));
     }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static double Smoother01(double x)
-    {
-        double t = Math.Clamp(x, 0.0, 1.0);
-        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-    }
-
 }

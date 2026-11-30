@@ -1,9 +1,9 @@
 using System.Collections.Generic;
 using System.Linq.Expressions;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using VNotch.Interop;
 
 namespace VNotch.Models;
 
@@ -371,54 +371,8 @@ public partial class NotchSettings : IJsonOnDeserialized
     }
 }
 
-public partial class LiquidGlassConfig
+public class LiquidGlassConfig
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnLiquidGlassScalars
-    {
-        public double BlurAmount;
-        public double Refraction;
-        public double EdgeBend;
-        public double ChromaticAberration;
-        public double EdgeHighlight;
-        public double TouchLight;
-        public double Specular;
-        public double Fresnel;
-        public double Distortion;
-        public int CornerRadius;
-        public double ZRadius;
-        public double Opacity;
-        public double Saturation;
-        public double Brightness;
-        public double ShadowOpacity;
-        public int ShadowSpread;
-        public int BevelMode;
-        public int TargetFps;
-        public int Variant;
-        public double PowerFactor;
-        public double RefractionA;
-        public double RefractionB;
-        public double RefractionC;
-        public double RefractionD;
-        public double FPower;
-        public double Noise;
-        public double GlowWeight;
-        public double GlowBias;
-        public double GlowEdge0;
-        public double GlowEdge1;
-        public byte HideFromScreenCapture;
-        public byte UseGpuRefraction;
-        public byte UseUltimateGpu;
-    }
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_liquid_glass_config_equals(
-        ref VnLiquidGlassScalars a,
-        ref VnLiquidGlassScalars b,
-        out byte outEqual);
-
     // Defaults are tuned from OverShifted/LiquidGlass Apple squircle shader architecture.
     public double BlurAmount { get; set; } = 0.3;
     public double Refraction { get; set; } = 1.0;
@@ -477,7 +431,7 @@ public partial class LiquidGlassConfig
         return clone;
     }
 
-    private VnLiquidGlassScalars ToNative() => new()
+    private M12Native.VnLiquidGlassScalars ToNative() => new()
     {
         BlurAmount = BlurAmount,
         Refraction = Refraction,
@@ -521,7 +475,7 @@ public partial class LiquidGlassConfig
 
         var left = ToNative();
         var right = other.ToNative();
-        return vn_liquid_glass_config_equals(ref left, ref right, out byte equal) == 0 && equal != 0 &&
+        return M12Native.LiquidGlassConfigEquals(in left, in right) &&
             NotchSettings.ExtensionDataEquals(ExtensionData, other.ExtensionData);
     }
 }
