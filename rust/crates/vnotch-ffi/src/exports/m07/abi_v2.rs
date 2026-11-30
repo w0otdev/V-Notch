@@ -8,13 +8,22 @@
 use std::mem::size_of;
 use std::path::PathBuf;
 
-use vnotch_core::audio::GateEvalInput;
+use vnotch_core::VnCoreError;
+use vnotch_core::audio::sfx::WAVE_FLOAT_SCRATCH_LEN;
+use vnotch_core::audio::{
+    BAR_COUNT, BarFrameBuffers, BarFrameInput, GateEvalInput, InteractionGate, bar_frame,
+    classify_action_name, compute_hashes_str, create_wave, select_icon_glyph, step_spring,
+};
 
 use super::pods::{
-    VnAudioLevelsPod, VnAudioMixerCommandPod, VnAudioMixerCommandResultPod, VnEndpointRolesHr,
-    VnLoopbackCreateReq, VnLoopbackCreateResp, VnLoopbackFormatPod, VnNoiseCommandPod,
-    VnNoiseStatePod, VnSfxInteractionPlayReq, ensure_all_disjoint, ensure_out_ptr, ensure_out_u8,
-    read_opt_utf8, read_req, read_utf8, to_status, write_out, write_out_bool,
+    VnAudioLevelsPod, VnAudioMixerCommandPod, VnAudioMixerCommandResultPod, VnCreateWaveReq,
+    VnEndpointRolesHr, VnInteractionGateEvalReq, VnInteractionGateEvalResult,
+    VnInteractionGateStateV2, VnLoopbackCreateReq, VnLoopbackCreateResp, VnLoopbackFormatPod,
+    VnMixerIconGlyphReq, VnNoiseCommandPod, VnNoiseStatePod, VnSfxInteractionPlayReq,
+    VnVisualizerBarFrameReq, VnVisualizerBarsPod, VnVisualizerFrameMetaPod, VnVisualizerHashesPod,
+    VnVisualizerSpringReq, VnVisualizerSpringState, check_slice_ro, ensure_all_disjoint,
+    ensure_out_ptr, ensure_out_u8, read_mut, read_opt_utf8, read_req, read_slice_strict, read_utf8,
+    to_status, write_out, write_out_bool,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::events::acquire_shell_event_session;
@@ -625,6 +634,274 @@ pub extern "system" fn vn_audio_mixer_command(
                 _reserved: [0; 3],
             },
         )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Stateless Visualizer, Interaction Wave/Gate & Icon Glyph ABI 2.2 Exports
+// ---------------------------------------------------------------------------
+
+/// Computes deterministic 5-bar `no_audio_hash` and `floor_hash` seeds from UTF-8 `sid_utf8`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_visualizer_compute_hashes_v2(
+    sid_utf8: *const u8,
+    sid_len: u32,
+    out_hashes: *mut VnVisualizerHashesPod,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_hashes)?;
+        let sid_bytes = usize::try_from(sid_len).unwrap_or(usize::MAX);
+        ensure_all_disjoint(&[
+            (sid_utf8.addr(), sid_bytes),
+            (out_hashes.addr(), size_of::<VnVisualizerHashesPod>()),
+        ])?;
+        let sid = read_opt_utf8(sid_utf8, sid_len)?.unwrap_or("");
+        let mut hashes = VnVisualizerHashesPod::default();
+        compute_hashes_str(sid, &mut hashes.no_audio_hash, &mut hashes.floor_hash);
+        write_out(out_hashes, hashes)
+    })
+}
+
+/// Advances a critically damped scalar spring (`kFrequency = 24.0`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_visualizer_step_spring_v2(
+    req: *const VnVisualizerSpringReq,
+    out_state: *mut VnVisualizerSpringState,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_state)?;
+        ensure_all_disjoint(&[
+            (req.addr(), size_of::<VnVisualizerSpringReq>()),
+            (out_state.addr(), size_of::<VnVisualizerSpringState>()),
+        ])?;
+        let r = read_req(req)?;
+        if !r.value.is_finite()
+            || !r.velocity.is_finite()
+            || !r.target.is_finite()
+            || !r.dt.is_finite()
+            || r.dt < 0.0
+        {
+            return Err(VnStatus::InvalidArg);
+        }
+        let (mut value, mut velocity) = (r.value, r.velocity);
+        step_spring(&mut value, &mut velocity, r.target, r.dt);
+        write_out(out_state, VnVisualizerSpringState { value, velocity })
+    })
+}
+
+fn step_bar_frame_v2(
+    r: &VnVisualizerBarFrameReq,
+    levels_slice: &[f32],
+    out_bars: *mut VnVisualizerBarsPod,
+    out_meta: *mut VnVisualizerFrameMetaPod,
+) -> Result<(), VnStatus> {
+    let levels_arr: &[f32; BAR_COUNT] =
+        levels_slice.try_into().map_err(|_| VnStatus::InvalidArg)?;
+    let mut bars = read_mut(out_bars)?;
+    let mut meta = read_mut(out_meta)?;
+    let input = BarFrameInput {
+        state: r.state,
+        dt: r.dt,
+        total_sec: r.total_sec,
+        has_fresh_audio: r.has_fresh_audio != 0,
+        beat_accent: r.beat_accent,
+        levels: levels_arr,
+        no_audio_hash: &r.no_audio_hash,
+        floor_hash: &r.floor_hash,
+    };
+    let settled = {
+        let mut buffers = BarFrameBuffers {
+            current_opacity: &mut meta.current_opacity,
+            current_heights: &mut bars.current_heights,
+            smoothed_heights: &mut bars.smoothed_heights,
+            sorted_heights: &mut bars.sorted_heights,
+            draw_heights: &mut bars.draw_heights,
+        };
+        bar_frame(&input, &mut buffers)
+    };
+    write_out(out_bars, bars)?;
+    write_out(
+        out_meta,
+        VnVisualizerFrameMetaPod {
+            current_opacity: meta.current_opacity,
+            is_settled: u8::from(settled),
+            _reserved: [0; 7],
+        },
+    )
+}
+
+/// Executes one visualizer bar physics, opacity, and smoothing frame step.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_visualizer_bar_frame_v2(
+    req: *const VnVisualizerBarFrameReq,
+    levels: *const f32,
+    out_bars: *mut VnVisualizerBarsPod,
+    out_meta: *mut VnVisualizerFrameMetaPod,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_bars)?;
+        ensure_out_ptr(out_meta)?;
+        let r = read_req(req)?;
+        let bar_cnt = i32::try_from(BAR_COUNT).map_err(|_| VnStatus::Fail)?;
+        if usize::try_from(r.levels_len) != Ok(BAR_COUNT)
+            || !r.dt.is_finite()
+            || !r.total_sec.is_finite()
+            || !r.beat_accent.is_finite()
+        {
+            return Err(VnStatus::InvalidArg);
+        }
+        let levels_bytes = check_slice_ro(levels, bar_cnt)?;
+        ensure_all_disjoint(&[
+            (req.addr(), size_of::<VnVisualizerBarFrameReq>()),
+            (levels.addr(), levels_bytes),
+            (out_bars.addr(), size_of::<VnVisualizerBarsPod>()),
+            (out_meta.addr(), size_of::<VnVisualizerFrameMetaPod>()),
+        ])?;
+        let levels_slice = read_slice_strict(levels, bar_cnt)?;
+        step_bar_frame_v2(&r, levels_slice, out_bars, out_meta)
+    })
+}
+
+fn synthesize_wave_vec(cue: i32, variant: i32) -> Result<Vec<u8>, VnStatus> {
+    let mut scratch = vec![0.0_f64; WAVE_FLOAT_SCRATCH_LEN];
+    let scratch_arr: &mut [f64; WAVE_FLOAT_SCRATCH_LEN] = scratch
+        .as_mut_slice()
+        .try_into()
+        .map_err(|_| VnStatus::Fail)?;
+    let mut buf = vec![0_u8; 16_384];
+    let written = match create_wave(cue, variant, &mut buf, scratch_arr) {
+        Ok(n) => n,
+        Err(VnCoreError::BufferTooSmall { required }) => {
+            let needed = usize::try_from(required).map_err(|_| VnStatus::Fail)?;
+            buf.resize(needed, 0);
+            create_wave(cue, variant, &mut buf, scratch_arr).map_err(to_status)?
+        }
+        Err(e) => return Err(to_status(e)),
+    };
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Synthesizes a 44-byte-header RIFF/PCM WAV buffer into [`VnOwnedBytes`] (free with `vn_free_bytes`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_interaction_sounds_create_wave_v2(
+    req: *const VnCreateWaveReq,
+    out_bytes: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_bytes)?;
+        ensure_all_disjoint(&[
+            (req.addr(), size_of::<VnCreateWaveReq>()),
+            (out_bytes.addr(), size_of::<VnOwnedBytes>()),
+        ])?;
+        write_out(out_bytes, VnOwnedBytes::empty())?;
+        let r = read_req(req)?;
+        let wav = synthesize_wave_vec(r.cue, r.variant)?;
+        let owned = VnOwnedBytes::from_vec(wav).map_err(to_status)?;
+        write_out(out_bytes, owned)
+    })
+}
+
+/// Classifies a UTF-8 WPF element name and tab-item flag into an `InteractionCue` discriminant.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_interaction_sounds_classify_action_v2(
+    action_utf8: *const u8,
+    action_len: u32,
+    is_tab_item: u8,
+    out_kind: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_kind)?;
+        let action_bytes = usize::try_from(action_len).unwrap_or(usize::MAX);
+        ensure_all_disjoint(&[
+            (action_utf8.addr(), action_bytes),
+            (out_kind.addr(), size_of::<i32>()),
+        ])?;
+        let action = read_opt_utf8(action_utf8, action_len)?.unwrap_or("");
+        let cue = classify_action_name(action, is_tab_item != 0);
+        write_out(out_kind, cue as i32)
+    })
+}
+
+fn core_gate_from_v2(pod: VnInteractionGateStateV2) -> InteractionGate {
+    InteractionGate {
+        last_played: pod.last_played,
+        has_last: pod.has_last != 0,
+        last_cue_played: pod.last_cue_played,
+        last_variants: pod.last_variants,
+        rapid_burst_count: pod.rapid_burst_count,
+    }
+}
+
+fn gate_v2_from_core(gate: &InteractionGate) -> VnInteractionGateStateV2 {
+    VnInteractionGateStateV2 {
+        last_played: gate.last_played,
+        last_cue_played: gate.last_cue_played,
+        last_variants: gate.last_variants,
+        rapid_burst_count: gate.rapid_burst_count,
+        has_last: u8::from(gate.has_last),
+        _reserved: [0; 3],
+    }
+}
+
+/// Resets an ABI 2.2 naturally aligned `VnInteractionGateStateV2` struct.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_interaction_gate_reset_v2(state: *mut VnInteractionGateStateV2) -> i32 {
+    ffi_guard(|| write_out(state, gate_v2_from_core(&InteractionGate::default())))
+}
+
+/// Evaluates interaction cooldown/burst rules and updates `state`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_interaction_gate_evaluate_v2(
+    state: *mut VnInteractionGateStateV2,
+    req: *const VnInteractionGateEvalReq,
+    out_result: *mut VnInteractionGateEvalResult,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(state)?;
+        ensure_out_ptr(out_result)?;
+        ensure_all_disjoint(&[
+            (state.addr(), size_of::<VnInteractionGateStateV2>()),
+            (req.addr(), size_of::<VnInteractionGateEvalReq>()),
+            (out_result.addr(), size_of::<VnInteractionGateEvalResult>()),
+        ])?;
+        let r = read_req(req)?;
+        let mut gate = core_gate_from_v2(read_mut(state)?);
+        let dec = gate
+            .evaluate(GateEvalInput {
+                cue: r.cue,
+                now_ms: r.now_ms,
+                has_override: r.has_override != 0,
+                random: r.random,
+            })
+            .map_err(to_status)?;
+        write_out(state, gate_v2_from_core(&gate))?;
+        write_out(
+            out_result,
+            VnInteractionGateEvalResult {
+                variant: dec.variant,
+                burst_count: dec.burst_count,
+                allow: u8::from(dec.allow),
+                _reserved: [0; 3],
+            },
+        )
+    })
+}
+
+/// Statelessly selects the Segoe Fluent volume icon codepoint for `(scalar, muted)`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_select_mixer_icon_glyph_v2(
+    req: *const VnMixerIconGlyphReq,
+    out_codepoint: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_codepoint)?;
+        ensure_all_disjoint(&[
+            (req.addr(), size_of::<VnMixerIconGlyphReq>()),
+            (out_codepoint.addr(), size_of::<u32>()),
+        ])?;
+        let r = read_req(req)?;
+        write_out(out_codepoint, select_icon_glyph(r.scalar, r.muted != 0))
     })
 }
 

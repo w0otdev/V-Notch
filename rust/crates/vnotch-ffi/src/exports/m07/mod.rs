@@ -40,6 +40,76 @@ mod tests {
     }
 
     #[test]
+    fn abi_v2_visualizer_pod_layouts_match_spec() {
+        assert_eq!(std::mem::size_of::<VnVisualizerHashesPod>(), 40);
+        assert_eq!(
+            std::mem::offset_of!(VnVisualizerHashesPod, no_audio_hash),
+            0
+        );
+        assert_eq!(std::mem::offset_of!(VnVisualizerHashesPod, floor_hash), 20);
+        assert_eq!(std::mem::size_of::<VnVisualizerSpringReq>(), 32);
+        assert_eq!(std::mem::offset_of!(VnVisualizerSpringReq, target), 16);
+        assert_eq!(std::mem::offset_of!(VnVisualizerSpringReq, dt), 24);
+        assert_eq!(std::mem::size_of::<VnVisualizerSpringState>(), 16);
+        assert_eq!(std::mem::offset_of!(VnVisualizerSpringState, velocity), 8);
+        assert_eq!(std::mem::size_of::<VnVisualizerBarFrameReq>(), 80);
+        assert_eq!(std::mem::offset_of!(VnVisualizerBarFrameReq, state), 64);
+        assert_eq!(
+            std::mem::offset_of!(VnVisualizerBarFrameReq, levels_len),
+            68
+        );
+        assert_eq!(
+            std::mem::offset_of!(VnVisualizerBarFrameReq, has_fresh_audio),
+            72
+        );
+        assert_eq!(std::mem::size_of::<VnVisualizerBarsPod>(), 160);
+        assert_eq!(
+            std::mem::offset_of!(VnVisualizerBarsPod, smoothed_heights),
+            40
+        );
+        assert_eq!(std::mem::offset_of!(VnVisualizerBarsPod, draw_heights), 120);
+        assert_eq!(std::mem::size_of::<VnVisualizerFrameMetaPod>(), 16);
+        assert_eq!(
+            std::mem::offset_of!(VnVisualizerFrameMetaPod, is_settled),
+            8
+        );
+    }
+
+    #[test]
+    fn abi_v2_interaction_and_glyph_pod_layouts_match_spec() {
+        assert_eq!(std::mem::size_of::<VnCreateWaveReq>(), 8);
+        assert_eq!(std::mem::offset_of!(VnCreateWaveReq, variant), 4);
+        assert_eq!(std::mem::size_of::<VnInteractionGateStateV2>(), 136);
+        assert_eq!(
+            std::mem::offset_of!(VnInteractionGateStateV2, last_variants),
+            88
+        );
+        assert_eq!(
+            std::mem::offset_of!(VnInteractionGateStateV2, rapid_burst_count),
+            128
+        );
+        assert_eq!(
+            std::mem::offset_of!(VnInteractionGateStateV2, has_last),
+            132
+        );
+        assert_eq!(std::mem::size_of::<VnInteractionGateEvalReq>(), 24);
+        assert_eq!(std::mem::offset_of!(VnInteractionGateEvalReq, cue), 8);
+        assert_eq!(std::mem::offset_of!(VnInteractionGateEvalReq, random), 12);
+        assert_eq!(
+            std::mem::offset_of!(VnInteractionGateEvalReq, has_override),
+            16
+        );
+        assert_eq!(std::mem::size_of::<VnInteractionGateEvalResult>(), 12);
+        assert_eq!(
+            std::mem::offset_of!(VnInteractionGateEvalResult, burst_count),
+            4
+        );
+        assert_eq!(std::mem::offset_of!(VnInteractionGateEvalResult, allow), 8);
+        assert_eq!(std::mem::size_of::<VnMixerIconGlyphReq>(), 8);
+        assert_eq!(std::mem::offset_of!(VnMixerIconGlyphReq, muted), 4);
+    }
+
+    #[test]
     fn ensure_disjoint_slices_detects_overlap_and_overflow() {
         assert!(ensure_disjoint_slices(0x1000, 16, 0x1010, 16).is_ok());
         assert!(ensure_disjoint_slices(0x1000, 0, 0x1000, 16).is_ok());
@@ -411,5 +481,495 @@ mod tests {
             ),
             invalid
         );
+    }
+
+    #[test]
+    fn abi_v2_visualizer_hashes_validate_and_roundtrip() {
+        let (ok, invalid) = (VnStatus::Ok as i32, VnStatus::InvalidArg as i32);
+        let mut hashes = VnVisualizerHashesPod::default();
+        assert_eq!(
+            vn_visualizer_compute_hashes_v2(ptr::null(), 0, ptr::null_mut()),
+            invalid
+        );
+        assert_eq!(
+            vn_visualizer_compute_hashes_v2(ptr::null(), 3, &raw mut hashes),
+            invalid
+        );
+        assert_eq!(
+            vn_visualizer_compute_hashes_v2([0xFFu8, 0xFEu8].as_ptr(), 2, &raw mut hashes),
+            invalid
+        );
+        assert_eq!(
+            vn_visualizer_compute_hashes_v2(ptr::null(), 0, &raw mut hashes),
+            ok
+        );
+        let sid = "track:V-Notch♪";
+        let sid_len = u32::try_from(sid.len()).unwrap();
+        assert_eq!(
+            vn_visualizer_compute_hashes_v2(sid.as_ptr(), sid_len, &raw mut hashes),
+            ok
+        );
+        assert_ne!(hashes.no_audio_hash, [0; 5]);
+    }
+
+    #[test]
+    fn abi_v2_visualizer_spring_validates_and_steps() {
+        let (ok, invalid) = (VnStatus::Ok as i32, VnStatus::InvalidArg as i32);
+        let mut out = VnVisualizerSpringState::default();
+        assert_eq!(
+            vn_visualizer_step_spring_v2(ptr::null(), &raw mut out),
+            invalid
+        );
+        let bad = VnVisualizerSpringReq {
+            value: 0.0,
+            velocity: 0.0,
+            target: 1.0,
+            dt: -0.01,
+        };
+        assert_eq!(
+            vn_visualizer_step_spring_v2(&raw const bad, &raw mut out),
+            invalid
+        );
+        let req = VnVisualizerSpringReq {
+            value: 0.0,
+            velocity: 0.0,
+            target: 1.0,
+            dt: 0.016,
+        };
+        assert_eq!(
+            vn_visualizer_step_spring_v2(&raw const req, ptr::null_mut()),
+            invalid
+        );
+        assert_eq!(
+            vn_visualizer_step_spring_v2(&raw const req, &raw mut out),
+            ok
+        );
+        assert!(out.value > 0.0 && out.value < 1.0);
+    }
+
+    fn sample_bar_frame_req(levels_len: u32) -> VnVisualizerBarFrameReq {
+        VnVisualizerBarFrameReq {
+            dt: 0.016,
+            total_sec: 2.5,
+            beat_accent: 0.55,
+            no_audio_hash: [101u32; 5],
+            floor_hash: [202u32; 5],
+            state: 1,
+            levels_len,
+            has_fresh_audio: 1,
+            _reserved: [0; 7],
+        }
+    }
+
+    fn sample_bars_and_meta() -> (VnVisualizerBarsPod, VnVisualizerFrameMetaPod) {
+        (
+            VnVisualizerBarsPod {
+                current_heights: [0.08; 5],
+                smoothed_heights: [0.08; 5],
+                ..Default::default()
+            },
+            VnVisualizerFrameMetaPod {
+                current_opacity: 0.2,
+                is_settled: 0,
+                _reserved: [0; 7],
+            },
+        )
+    }
+
+    fn call_bar_frame_v2(
+        req: &VnVisualizerBarFrameReq,
+        levels: *const f32,
+        bars: &mut VnVisualizerBarsPod,
+        meta: &mut VnVisualizerFrameMetaPod,
+    ) -> i32 {
+        vn_visualizer_bar_frame_v2(req, levels, &raw mut *bars, &raw mut *meta)
+    }
+
+    #[test]
+    fn abi_v2_bar_frame_validates_and_steps() {
+        let (ok, invalid) = (VnStatus::Ok as i32, VnStatus::InvalidArg as i32);
+        let levels = [0.2f32, 0.5, 0.9, 0.4, 0.1];
+        let (mut bars, mut meta) = sample_bars_and_meta();
+        let bad_req = sample_bar_frame_req(4);
+        assert_eq!(
+            call_bar_frame_v2(&bad_req, levels.as_ptr(), &mut bars, &mut meta),
+            invalid
+        );
+        let ok_req = sample_bar_frame_req(5);
+        assert_eq!(
+            call_bar_frame_v2(&ok_req, ptr::null(), &mut bars, &mut meta),
+            invalid
+        );
+        assert_eq!(
+            call_bar_frame_v2(&ok_req, levels.as_ptr(), &mut bars, &mut meta),
+            ok
+        );
+        assert!(meta.current_opacity > 0.2);
+        assert!(
+            bars.draw_heights
+                .iter()
+                .all(|&h| h.is_finite() && h >= 0.08)
+        );
+    }
+
+    #[test]
+    fn abi_v2_create_wave_and_classify_validate_and_roundtrip() {
+        let (ok, invalid) = (VnStatus::Ok as i32, VnStatus::InvalidArg as i32);
+        let mut wave_bytes = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_interaction_sounds_create_wave_v2(ptr::null(), &raw mut wave_bytes),
+            invalid
+        );
+        let bad_wave = VnCreateWaveReq { cue: 0, variant: 6 };
+        assert_eq!(
+            vn_interaction_sounds_create_wave_v2(&raw const bad_wave, &raw mut wave_bytes),
+            invalid
+        );
+        assert!(wave_bytes.ptr.is_null());
+        let wave_req = VnCreateWaveReq { cue: 7, variant: 2 };
+        assert_eq!(
+            vn_interaction_sounds_create_wave_v2(&raw const wave_req, &raw mut wave_bytes),
+            ok
+        );
+        assert!(!wave_bytes.ptr.is_null() && wave_bytes.len > 44);
+        // SAFETY: `wave_bytes.ptr` is allocated by `vn_interaction_sounds_create_wave_v2` for `wave_bytes.len` bytes.
+        let hdr = unsafe { std::slice::from_raw_parts(wave_bytes.ptr, 4) };
+        assert_eq!(hdr, b"RIFF");
+        assert_eq!(vn_free_bytes(wave_bytes.ptr, wave_bytes.len), ok);
+    }
+
+    #[test]
+    fn abi_v2_classify_action_validates_and_roundtrips() {
+        let (ok, invalid) = (VnStatus::Ok as i32, VnStatus::InvalidArg as i32);
+        let mut kind = -1i32;
+        assert_eq!(
+            vn_interaction_sounds_classify_action_v2(ptr::null(), 1, 0, &raw mut kind),
+            invalid
+        );
+        assert_eq!(
+            vn_interaction_sounds_classify_action_v2([0x80u8].as_ptr(), 1, 0, &raw mut kind),
+            invalid
+        );
+        let save_btn = "SaveChangesButton";
+        let len = u32::try_from(save_btn.len()).unwrap();
+        assert_eq!(
+            vn_interaction_sounds_classify_action_v2(save_btn.as_ptr(), len, 0, &raw mut kind),
+            ok
+        );
+        assert_eq!(kind, 7);
+        assert_eq!(
+            vn_interaction_sounds_classify_action_v2(ptr::null(), 0, 1, &raw mut kind),
+            ok
+        );
+        assert_eq!(kind, 3);
+    }
+
+    #[test]
+    fn abi_v2_gate_and_glyph_validate_and_roundtrip() {
+        let (ok, invalid) = (VnStatus::Ok as i32, VnStatus::InvalidArg as i32);
+        assert_eq!(vn_interaction_gate_reset_v2(ptr::null_mut()), invalid);
+        let mut gate = VnInteractionGateStateV2::default();
+        assert_eq!(vn_interaction_gate_reset_v2(&raw mut gate), ok);
+        let mut gate_res = VnInteractionGateEvalResult::default();
+        let req = VnInteractionGateEvalReq {
+            now_ms: 1_000,
+            cue: 0,
+            random: 9,
+            has_override: 0,
+            _reserved: [0; 7],
+        };
+        assert_eq!(
+            vn_interaction_gate_evaluate_v2(&raw mut gate, ptr::null(), &raw mut gate_res),
+            invalid
+        );
+        assert_eq!(
+            vn_interaction_gate_evaluate_v2(&raw mut gate, &raw const req, &raw mut gate_res),
+            ok
+        );
+        assert_eq!(gate_res.allow, 1);
+    }
+
+    #[test]
+    fn abi_v2_glyph_validates_and_roundtrips() {
+        let (ok, invalid) = (VnStatus::Ok as i32, VnStatus::InvalidArg as i32);
+        let mut glyph = 0u32;
+        assert_eq!(
+            vn_audio_select_mixer_icon_glyph_v2(ptr::null(), &raw mut glyph),
+            invalid
+        );
+        let greq = VnMixerIconGlyphReq {
+            scalar: 0.5,
+            muted: 0,
+            _reserved: [0; 3],
+        };
+        assert_eq!(
+            vn_audio_select_mixer_icon_glyph_v2(&raw const greq, &raw mut glyph),
+            ok
+        );
+        assert_eq!(glyph, 0xE994);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn abi_v2_hashes_match_legacy_shim() {
+        let ok = VnStatus::Ok as i32;
+        let sid = "session:spotify-♫-42";
+        let sid_u16: Vec<u16> = sid.encode_utf16().collect();
+        let (mut leg_na, mut leg_fl) = ([0u32; 5], [0u32; 5]);
+        let u16_len = i32::try_from(sid_u16.len()).unwrap();
+        assert_eq!(
+            vn_visualizer_compute_hashes(
+                sid_u16.as_ptr(),
+                u16_len,
+                leg_na.as_mut_ptr(),
+                leg_fl.as_mut_ptr()
+            ),
+            ok
+        );
+        let mut hashes = VnVisualizerHashesPod::default();
+        let u8_len = u32::try_from(sid.len()).unwrap();
+        assert_eq!(
+            vn_visualizer_compute_hashes_v2(sid.as_ptr(), u8_len, &raw mut hashes),
+            ok
+        );
+        assert_eq!(hashes.no_audio_hash, leg_na);
+        assert_eq!(hashes.floor_hash, leg_fl);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn abi_v2_spring_matches_legacy_shim() {
+        let ok = VnStatus::Ok as i32;
+        let (mut pos, mut vel) = (0.15f64, 0.35f64);
+        assert_eq!(
+            vn_visualizer_step_spring(&raw mut pos, &raw mut vel, 0.9, 0.016),
+            ok
+        );
+        let req = VnVisualizerSpringReq {
+            value: 0.15,
+            velocity: 0.35,
+            target: 0.9,
+            dt: 0.016,
+        };
+        let mut out = VnVisualizerSpringState::default();
+        assert_eq!(
+            vn_visualizer_step_spring_v2(&raw const req, &raw mut out),
+            ok
+        );
+        assert_eq!(out.value.to_bits(), pos.to_bits());
+        assert_eq!(out.velocity.to_bits(), vel.to_bits());
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    fn run_legacy_bar_frame(
+        req: &VnVisualizerBarFrameReq,
+        levels: &[f32; 5],
+    ) -> (VnVisualizerBarsPod, VnVisualizerFrameMetaPod) {
+        let (mut bars, mut meta) = sample_bars_and_meta();
+        let rc = vn_visualizer_bar_frame(
+            req.state,
+            req.dt,
+            req.total_sec,
+            req.has_fresh_audio,
+            req.beat_accent,
+            levels.as_ptr(),
+            req.no_audio_hash.as_ptr(),
+            req.floor_hash.as_ptr(),
+            &raw mut meta.current_opacity,
+            bars.current_heights.as_mut_ptr(),
+            bars.smoothed_heights.as_mut_ptr(),
+            bars.sorted_heights.as_mut_ptr(),
+            bars.draw_heights.as_mut_ptr(),
+            &raw mut meta.is_settled,
+        );
+        assert_eq!(rc, VnStatus::Ok as i32);
+        (bars, meta)
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn abi_v2_bar_frame_matches_legacy_shim() {
+        let req = sample_bar_frame_req(5);
+        let levels = [0.1f32, 0.45, 0.85, 0.6, 0.25];
+        let (leg_bars, leg_meta) = run_legacy_bar_frame(&req, &levels);
+        let (mut bars, mut meta) = sample_bars_and_meta();
+        assert_eq!(
+            call_bar_frame_v2(&req, levels.as_ptr(), &mut bars, &mut meta),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(
+            meta.current_opacity.to_bits(),
+            leg_meta.current_opacity.to_bits()
+        );
+        assert_eq!(meta.is_settled, leg_meta.is_settled);
+        assert_eq!(bars.current_heights, leg_bars.current_heights);
+        assert_eq!(bars.smoothed_heights, leg_bars.smoothed_heights);
+        assert_eq!(bars.sorted_heights, leg_bars.sorted_heights);
+        assert_eq!(bars.draw_heights, leg_bars.draw_heights);
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn abi_v2_create_wave_matches_legacy_shim() {
+        let ok = VnStatus::Ok as i32;
+        for (cue, variant) in [(0, 0), (1, 3), (6, 5), (9, 2)] {
+            let mut leg_len = 0i32;
+            let _ = vn_interaction_sounds_create_wave(
+                cue,
+                variant,
+                ptr::null_mut(),
+                0,
+                &raw mut leg_len,
+            );
+            let mut leg_buf = vec![0u8; usize::try_from(leg_len).unwrap()];
+            assert_eq!(
+                vn_interaction_sounds_create_wave(
+                    cue,
+                    variant,
+                    leg_buf.as_mut_ptr(),
+                    leg_len,
+                    &raw mut leg_len
+                ),
+                ok
+            );
+            let req = VnCreateWaveReq { cue, variant };
+            let mut wave = VnOwnedBytes::empty();
+            assert_eq!(
+                vn_interaction_sounds_create_wave_v2(&raw const req, &raw mut wave),
+                ok
+            );
+            let n = usize::try_from(wave.len).unwrap();
+            // SAFETY: `wave.ptr` is allocated by `vn_interaction_sounds_create_wave_v2` for `n` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(wave.ptr, n) };
+            assert_eq!(slice, leg_buf.as_slice());
+            assert_eq!(vn_free_bytes(wave.ptr, wave.len), ok);
+        }
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn abi_v2_classify_action_matches_legacy_shim() {
+        let ok = VnStatus::Ok as i32;
+        for (name, is_tab) in [
+            ("DeleteSelectedButton", 0u8),
+            ("SaveProfile", 0),
+            ("CustomItem", 1),
+            ("", 0),
+        ] {
+            let u16s: Vec<u16> = name.encode_utf16().collect();
+            let (mut leg_cue, mut v2_cue) = (-1i32, -1i32);
+            let u16_len = i32::try_from(u16s.len()).unwrap();
+            let u8_len = u32::try_from(name.len()).unwrap();
+            assert_eq!(
+                vn_interaction_sounds_classify_action(
+                    u16s.as_ptr(),
+                    u16_len,
+                    is_tab,
+                    &raw mut leg_cue
+                ),
+                ok
+            );
+            assert_eq!(
+                vn_interaction_sounds_classify_action_v2(
+                    name.as_ptr(),
+                    u8_len,
+                    is_tab,
+                    &raw mut v2_cue
+                ),
+                ok
+            );
+            assert_eq!(v2_cue, leg_cue);
+        }
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    fn assert_gate_step_parity(
+        leg_gate: &mut VnInteractionGateState,
+        v2_gate: &mut VnInteractionGateStateV2,
+        step: (i32, i64, u8, u32),
+    ) {
+        let ok = VnStatus::Ok as i32;
+        let (cue, now_ms, has_ovr, rnd) = step;
+        let (mut allow, mut variant, mut burst) = (0u8, 0i32, 0i32);
+        assert_eq!(
+            vn_interaction_gate_evaluate(
+                leg_gate,
+                cue,
+                now_ms,
+                has_ovr,
+                rnd,
+                &raw mut allow,
+                &raw mut variant,
+                &raw mut burst
+            ),
+            ok
+        );
+        let req = VnInteractionGateEvalReq {
+            now_ms,
+            cue,
+            random: rnd,
+            has_override: has_ovr,
+            _reserved: [0; 7],
+        };
+        let mut res = VnInteractionGateEvalResult::default();
+        assert_eq!(
+            vn_interaction_gate_evaluate_v2(v2_gate, &raw const req, &raw mut res),
+            ok
+        );
+        assert_eq!(
+            (res.allow, res.variant, res.burst_count),
+            (allow, variant, burst)
+        );
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn abi_v2_gate_matches_legacy_shim() {
+        let ok = VnStatus::Ok as i32;
+        let (mut leg_gate, mut v2_gate) = (
+            VnInteractionGateState::default(),
+            VnInteractionGateStateV2::default(),
+        );
+        assert_eq!(vn_interaction_gate_reset(&raw mut leg_gate), ok);
+        assert_eq!(vn_interaction_gate_reset_v2(&raw mut v2_gate), ok);
+        for step in [
+            (0, 1000i64, 0u8, 11u32),
+            (0, 1020, 0, 12),
+            (4, 1100, 0, 13),
+            (4, 1200, 1, 14),
+        ] {
+            assert_gate_step_parity(&mut leg_gate, &mut v2_gate, step);
+        }
+    }
+
+    #[cfg(feature = "legacy-shims")]
+    #[test]
+    fn abi_v2_glyph_matches_legacy_shim() {
+        let ok = VnStatus::Ok as i32;
+        for (scalar, muted) in [
+            (0.0f32, 0u8),
+            (0.01, 0),
+            (0.02, 0),
+            (0.5, 0),
+            (0.9, 0),
+            (0.9, 1),
+            (f32::NAN, 0),
+        ] {
+            let (mut leg_cp, mut v2_cp) = (0i32, 0u32);
+            assert_eq!(
+                vn_audio_mixer_select_icon_glyph(scalar, muted, &raw mut leg_cp),
+                ok
+            );
+            let req = VnMixerIconGlyphReq {
+                scalar,
+                muted,
+                _reserved: [0; 3],
+            };
+            assert_eq!(
+                vn_audio_select_mixer_icon_glyph_v2(&raw const req, &raw mut v2_cp),
+                ok
+            );
+            assert_eq!(v2_cp, leg_cp.cast_unsigned());
+        }
     }
 }

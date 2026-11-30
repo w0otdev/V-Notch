@@ -377,6 +377,195 @@ pub struct VnNoiseStatePod {
 }
 const _: () = assert!(size_of::<VnNoiseStatePod>() == 16);
 
+/// Deterministic 5-band idle/rhythm and audio-reactive floor hashes (`vn_visualizer_compute_hashes_v2`, 40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnVisualizerHashesPod {
+    /// Per-bar idle/rhythm hash seeds.
+    pub no_audio_hash: [u32; 5],
+    /// Per-bar audio-reactive floor hash seeds.
+    pub floor_hash: [u32; 5],
+}
+const _: () = assert!(size_of::<VnVisualizerHashesPod>() == 40);
+
+/// Input request POD for `vn_visualizer_step_spring_v2` (32 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnVisualizerSpringReq {
+    /// Current spring position.
+    pub value: f64,
+    /// Current spring velocity.
+    pub velocity: f64,
+    /// Target position.
+    pub target: f64,
+    /// Time step in seconds (`>= 0.0`).
+    pub dt: f64,
+}
+const _: () = assert!(size_of::<VnVisualizerSpringReq>() == 32);
+
+/// Output state POD for `vn_visualizer_step_spring_v2` (16 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnVisualizerSpringState {
+    /// Updated spring position.
+    pub value: f64,
+    /// Updated spring velocity.
+    pub velocity: f64,
+}
+const _: () = assert!(size_of::<VnVisualizerSpringState>() == 16);
+
+/// Input request POD for `vn_visualizer_bar_frame_v2` (80 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnVisualizerBarFrameReq {
+    /// Frame delta time in seconds.
+    pub dt: f64,
+    /// Elapsed animation time in seconds.
+    pub total_sec: f64,
+    /// Current beat accent in `[0.0, 1.0]`.
+    pub beat_accent: f64,
+    /// Per-bar idle/rhythm seed hashes.
+    pub no_audio_hash: [u32; 5],
+    /// Per-bar audio-reactive floor seed hashes.
+    pub floor_hash: [u32; 5],
+    /// Playback state (`0 = idle`, `1 = playing`, `2 = paused`, `3 = standby`).
+    pub state: i32,
+    /// Element count of caller `levels` pointer (must equal `5`).
+    pub levels_len: u32,
+    /// Nonzero when fresh audio samples arrived within timeout.
+    pub has_fresh_audio: u8,
+    /// Explicit tail padding for 8-byte natural alignment.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 7],
+}
+const _: () = assert!(size_of::<VnVisualizerBarFrameReq>() == 80);
+
+/// In/out 5-bar height buffers for `vn_visualizer_bar_frame_v2` (160 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnVisualizerBarsPod {
+    /// In/out target-tracked bar heights `[5]`.
+    pub current_heights: [f64; 5],
+    /// In/out exponentially smoothed bar heights `[5]`.
+    pub smoothed_heights: [f64; 5],
+    /// Output descending-sorted smoothed heights `[5]`.
+    pub sorted_heights: [f64; 5],
+    /// Output final right-biased draw heights `[5]`.
+    pub draw_heights: [f64; 5],
+}
+const _: () = assert!(size_of::<VnVisualizerBarsPod>() == 160);
+
+/// In/out scalar opacity and settled metadata for `vn_visualizer_bar_frame_v2` (16 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnVisualizerFrameMetaPod {
+    /// In/out smoothed overall visualizer opacity.
+    pub current_opacity: f64,
+    /// Output settled flag (`1` if heights settled within `0.001`, `0` otherwise).
+    pub is_settled: u8,
+    /// Explicit tail padding for 8-byte natural alignment.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 7],
+}
+const _: () = assert!(size_of::<VnVisualizerFrameMetaPod>() == 16);
+
+/// Input request POD for `vn_interaction_sounds_create_wave_v2` (8 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnCreateWaveReq {
+    /// Interaction cue index (`0..=9`).
+    pub cue: i32,
+    /// Sound variant index (`0..6`).
+    pub variant: i32,
+}
+const _: () = assert!(size_of::<VnCreateWaveReq>() == 8);
+
+/// Naturally aligned ABI 2.2 interaction cooldown/burst gate state (`136` bytes, no `Pack = 1`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnInteractionGateStateV2 {
+    /// Timestamp (ms) of most recently allowed sound.
+    pub last_played: i64,
+    /// Per-cue last play timestamps (ms).
+    pub last_cue_played: [i64; 10],
+    /// Per-cue most recently selected variant index (`-1` if none).
+    pub last_variants: [i32; 10],
+    /// Consecutive rapid cue counter within `120 ms`.
+    pub rapid_burst_count: i32,
+    /// Nonzero if any cue has played previously.
+    pub has_last: u8,
+    /// Explicit tail padding for 8-byte natural alignment.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 3],
+}
+const _: () = assert!(size_of::<VnInteractionGateStateV2>() == 136);
+
+/// Input request POD for `vn_interaction_gate_evaluate_v2` (24 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnInteractionGateEvalReq {
+    /// Monotonic timestamp in milliseconds.
+    pub now_ms: i64,
+    /// Interaction cue index (`0..=9`).
+    pub cue: i32,
+    /// Caller RNG draw for non-repeating variant selection.
+    pub random: u32,
+    /// Nonzero to bypass burst suppression and use global `65 ms` cooldown.
+    pub has_override: u8,
+    /// Explicit tail padding for 8-byte natural alignment.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 7],
+}
+const _: () = assert!(size_of::<VnInteractionGateEvalReq>() == 24);
+
+/// Output decision POD for `vn_interaction_gate_evaluate_v2` (12 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnInteractionGateEvalResult {
+    /// Selected variant index (`0..=5`) when `allow != 0`, otherwise `0`.
+    pub variant: i32,
+    /// Current rapid-burst counter.
+    pub burst_count: i32,
+    /// `1` if playback is allowed, `0` if gated.
+    pub allow: u8,
+    /// Explicit tail padding for 4-byte natural alignment.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 3],
+}
+const _: () = assert!(size_of::<VnInteractionGateEvalResult>() == 12);
+
+/// Stateless input request POD for `vn_audio_select_mixer_icon_glyph_v2` (8 bytes, naturally aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnMixerIconGlyphReq {
+    /// Scalar volume (`0.0..=1.0`, `NaN`/`<= 0.01` selects muted glyph).
+    pub scalar: f32,
+    /// Mute flag (`0`/`1`).
+    pub muted: u8,
+    /// Explicit tail padding for 4-byte natural alignment.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "Explicit natural-alignment padding field matching C# StructLayout"
+    )]
+    pub _reserved: [u8; 3],
+}
+const _: () = assert!(size_of::<VnMixerIconGlyphReq>() == 8);
+
 // ---------------------------------------------------------------------------
 // Frozen Legacy ABI 2.1 Packed Structs (legacy-shims only)
 // ---------------------------------------------------------------------------
