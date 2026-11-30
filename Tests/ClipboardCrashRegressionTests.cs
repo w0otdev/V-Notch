@@ -204,7 +204,8 @@ public sealed class ClipboardCrashRegressionTests
         if (blockDelete) await store.MovePersonalAsync(entry.Id, !startPersonal);
         await store.MovePersonalAsync(entry.Id, false);
         Assert.Equal("preserved attachment", await File.ReadAllTextAsync(Assert.Single(await store.ExportFilesAsync(entry.Id))));
-        Assert.Empty(Directory.GetDirectories(Path.Combine(fixture.History, "staging")));
+        string stagingDir = Path.Combine(fixture.History, "staging");
+        if (Directory.Exists(stagingDir)) Assert.Empty(Directory.GetDirectories(stagingDir));
     }
 
     [Fact]

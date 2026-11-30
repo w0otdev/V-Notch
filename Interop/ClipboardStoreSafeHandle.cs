@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Security.Cryptography;
 using System.Text;
 using VNotch.Models;
 using VNotch.Services.Clipboard;
@@ -45,6 +46,11 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
                     if (status == (int)NativeStatus.LimitExceeded)
                     {
                         throw new ClipboardImportLimitException();
+                    }
+
+                    if (status == (int)NativeStatus.Unauthorized)
+                    {
+                        throw new InvalidOperationException("Personal vault is locked.");
                     }
 
                     ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_capture));
@@ -142,30 +148,56 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
             int charCount = pin.Length;
             ReadOnlySpan<char> chars = bstr == 0 ? ReadOnlySpan<char>.Empty : new ReadOnlySpan<char>((void*)bstr, charCount);
             int maxBytes = Encoding.UTF8.GetMaxByteCount(charCount);
-            utf8 = new byte[Math.Max(1, maxBytes)];
-            int byteLen = chars.IsEmpty ? 0 : Encoding.UTF8.GetBytes(chars, utf8);
-            return Unlock(utf8.AsSpan(0, byteLen), createIfMissing);
+            Span<byte> stackBuf = stackalloc byte[64];
+            if (maxBytes <= stackBuf.Length)
+            {
+                int byteLen = chars.IsEmpty ? 0 : Encoding.UTF8.GetBytes(chars, stackBuf);
+                try
+                {
+                    return Unlock(stackBuf[..byteLen], createIfMissing);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(stackBuf[..byteLen]);
+                }
+            }
+
+            utf8 = GC.AllocateArray<byte>(maxBytes, pinned: true);
+            int heapLen = chars.IsEmpty ? 0 : Encoding.UTF8.GetBytes(chars, utf8);
+            return Unlock(utf8.AsSpan(0, heapLen), createIfMissing);
         }
         finally
         {
             if (bstr != 0) Marshal.ZeroFreeBSTR(bstr);
-            if (utf8 != null) Array.Clear(utf8);
+            if (utf8 != null) CryptographicOperations.ZeroMemory(utf8);
         }
     }
 
     internal ClipboardUnlockResult Unlock(ReadOnlySpan<byte> pinUtf8, bool createIfMissing)
     {
-        byte[] pinnedCopy = pinUtf8.IsEmpty ? [0] : pinUtf8.ToArray();
         int byteLen = pinUtf8.Length;
+        Span<byte> stackBuf = stackalloc byte[64];
+        byte[]? heapPinned = byteLen <= stackBuf.Length ? null : GC.AllocateArray<byte>(byteLen, pinned: true);
+        Span<byte> target = heapPinned != null ? heapPinned : stackBuf[..Math.Max(1, byteLen)];
+        if (byteLen == 0)
+        {
+            target[0] = 0;
+        }
+        else
+        {
+            pinUtf8.CopyTo(target);
+        }
+
         try
         {
-            return UseHandle(rawHandle =>
+            fixed (byte* pinPtr = target)
             {
-                fixed (byte* pinPtr = pinnedCopy)
+                nint pinAddr = (nint)pinPtr;
+                return UseHandle(rawHandle =>
                 {
                     var req = new M08Native.VnClipboardUnlockReq
                     {
-                        PinUtf8 = pinPtr,
+                        PinUtf8 = (byte*)pinAddr,
                         PinLen = (uint)byteLen,
                         CreateIfMissing = createIfMissing ? (byte)1 : (byte)0,
                     };
@@ -179,12 +211,12 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
                     };
                     var retry = resp.RetryAfterUtcTicks > 0 ? new DateTime(resp.RetryAfterUtcTicks, DateTimeKind.Utc) : default;
                     return new ClipboardUnlockResult(unlockStatus, retry);
-                }
-            });
+                });
+            }
         }
         finally
         {
-            Array.Clear(pinnedCopy);
+            CryptographicOperations.ZeroMemory(target);
         }
     }
 
@@ -219,6 +251,11 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
                 int status = M08Native.vn_clipboard_store_export(rawHandle, &req, out var owned);
                 try
                 {
+                    if (status == (int)NativeStatus.InvalidArgument)
+                    {
+                        throw new IOException("Clipboard export rejected an invalid export path or archive entry.");
+                    }
+
                     ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_export));
                     return M08Postcard.DecodeStringList(owned.AsSpan());
                 }
@@ -272,6 +309,39 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
                 {
                     ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_update));
                     return owned.AsSpan().ToArray();
+                }
+                finally
+                {
+                    owned.Free();
+                }
+            }
+        });
+    }
+
+    internal void ValidateImportPaths(string[] filePaths)
+    {
+        if (filePaths.Length == 0) return;
+        byte[] pathsPayload = M08Postcard.EncodeStringList(filePaths);
+        UseHandle(rawHandle =>
+        {
+            fixed (byte* pathsPtr = pathsPayload)
+            {
+                var req = new M08Native.VnClipboardDropResolveReq
+                {
+                    FilePathsPostcard = pathsPtr,
+                    FilePathsLen = (uint)pathsPayload.Length,
+                };
+                int status = M08Native.vn_clipboard_store_drop_resolve(rawHandle, &req, out var owned);
+                try
+                {
+                    if (status == (int)NativeStatus.LimitExceeded) throw new ClipboardImportLimitException();
+                    if (status == (int)NativeStatus.InvalidArgument)
+                    {
+                        throw new IOException("Only local file paths can be imported into clipboard history.");
+                    }
+
+                    ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_drop_resolve));
+                    return 0;
                 }
                 finally
                 {

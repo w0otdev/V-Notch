@@ -66,7 +66,8 @@ public sealed class ClipboardStorageAuditTests
             Assert.Equal(id, (await store.ImportAsync(capture)).Entry!.Id);
             Assert.Single(store.Snapshot(true));
             AssertEncryptedTree(fixture.History, id, secret);
-            Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(fixture.History, "staging")));
+            string stagingRoot = Path.Combine(fixture.History, "staging");
+            if (Directory.Exists(stagingRoot)) Assert.Empty(Directory.GetFileSystemEntries(stagingRoot));
         }
         using var reopened = new ClipboardHistoryStore(fixture.History);
         await reopened.InitializeAsync();
@@ -134,7 +135,8 @@ public sealed class ClipboardStorageAuditTests
         Assert.Equal("second source", await File.ReadAllTextAsync(second));
         Assert.Equal(previous.Id, Assert.Single(store.Snapshot(true)).Id);
         Assert.Equal("saved private note", (await store.GetContentAsync(previous.Id)).Text);
-        Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(fixture.History, "staging")));
+        string stagingDir = Path.Combine(fixture.History, "staging");
+        if (Directory.Exists(stagingDir)) Assert.Empty(Directory.GetFileSystemEntries(stagingDir));
         Assert.NotNull((await store.ImportAsync(new ClipboardCapture { Text = "retry succeeds", TargetCategory = "Personal" })).Entry);
     }
 

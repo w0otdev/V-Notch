@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -47,6 +48,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     private int _retentionDays = M08Native.DefaultRetentionDays;
     private int _sensitiveTtlSeconds = M08Native.DefaultSensitiveTtlSeconds;
     private bool _autoDeleteSensitive = true;
+    private bool _lastAllowNetworkArtwork;
 
     public ClipboardHistoryStore(string? root = null)
         : this(root ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "V-Notch", "clipboard"), null)
@@ -163,6 +165,18 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(capture);
         if (cancellation.IsCancellationRequested) return Task.FromCanceled<ClipboardImportResult>(cancellation);
+        if (capture.FilePaths is { Length: > 0 })
+        {
+            try
+            {
+                EnsureOpen().ValidateImportPaths(capture.FilePaths);
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException<ClipboardImportResult>(ex);
+            }
+        }
+
         return _writes.Enqueue(() =>
         {
             cancellation.ThrowIfCancellationRequested();
@@ -171,6 +185,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
                 throw new IOException("Insufficient disk space for clipboard import.");
             }
 
+            EnsurePolicyCurrent();
             progress?.Report(0.25);
             var result = EnsureOpen().Capture(capture, approved);
             progress?.Report(1.0);
@@ -185,6 +200,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         return Task.Run(() =>
         {
             cancellation.ThrowIfCancellationRequested();
+            EnsurePolicyCurrent();
             return EnsureOpen().ResolveDrop(
                 payload.Text,
                 payload.Html,
@@ -417,13 +433,13 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
                 }
                 finally
                 {
-                    Array.Clear(pinUtf8);
+                    CryptographicOperations.ZeroMemory(pinUtf8);
                 }
             });
         }
         catch
         {
-            Array.Clear(pinUtf8);
+            CryptographicOperations.ZeroMemory(pinUtf8);
             throw;
         }
     }
@@ -436,7 +452,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
             bstr = Marshal.SecureStringToBSTR(pin);
             int charCount = pin.Length;
             ReadOnlySpan<char> chars = bstr == 0 ? ReadOnlySpan<char>.Empty : new ReadOnlySpan<char>((void*)bstr, charCount);
-            byte[] utf8 = new byte[Math.Max(1, Encoding.UTF8.GetMaxByteCount(charCount))];
+            byte[] utf8 = GC.AllocateArray<byte>(Math.Max(1, Encoding.UTF8.GetMaxByteCount(charCount)), pinned: true);
             byteLen = chars.IsEmpty ? 0 : Encoding.UTF8.GetBytes(chars, utf8);
             return utf8;
         }
@@ -507,21 +523,53 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
     public Task ReleasePersonalExportsAsync(IEnumerable<string>? paths = null)
     {
+        string personalRoot = Path.GetFullPath(Path.Combine(_root, "exports", "personal"));
+        string personalRootPrefix = personalRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+
         string[]? pathArray;
         lock (_stateGate)
         {
             if (paths == null)
             {
-                pathArray = [.. _personalExportPaths];
+                pathArray = _personalExportPaths
+                    .Where(p => IsPersonalExportPath(p, personalRoot, personalRootPrefix))
+                    .ToArray();
                 _personalExportPaths.Clear();
             }
             else
             {
-                pathArray = paths.ToArray();
-                foreach (string path in pathArray) _personalExportPaths.Remove(path);
+                List<string> filtered = [];
+                foreach (string path in paths)
+                {
+                    if (!IsPersonalExportPath(path, personalRoot, personalRootPrefix)) continue;
+                    string fullPath = Path.GetFullPath(path);
+                    filtered.Add(fullPath);
+                    _personalExportPaths.Remove(path);
+                    _personalExportPaths.Remove(fullPath);
+                }
+
+                pathArray = filtered.ToArray();
             }
         }
+
+        if (pathArray.Length == 0) return Task.CompletedTask;
         return Task.Run(() => EnsureOpen().Export(1, ReadOnlySpan<Guid>.Empty, pathArray));
+    }
+
+    private static bool IsPersonalExportPath(string? candidate, string personalRoot, string personalRootPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(candidate)) return false;
+        try
+        {
+            string full = Path.GetFullPath(candidate);
+            return full.StartsWith(personalRootPrefix, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(full, personalRoot, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     public Task DeleteAsync(Guid id) => DeleteManyAsync([id]);
@@ -666,6 +714,12 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         }
     }
 
+    private void EnsurePolicyCurrent()
+    {
+        bool currentAllowNetwork = NetworkPrivacy.Current.IsAllowed(NetworkFeature.Artwork);
+        if (currentAllowNetwork != _lastAllowNetworkArtwork) SyncPolicyIfOpen();
+    }
+
     private void SyncPolicyIfOpen()
     {
         ClipboardStoreSafeHandle? existing;
@@ -680,20 +734,25 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         existing.Update(7, Guid.Empty, false, payload);
     }
 
-    private M08Native.VnClipboardPolicyPod BuildPolicy() => new()
+    private M08Native.VnClipboardPolicyPod BuildPolicy()
     {
-        MaxUnpinnedEntries = _maxUnpinnedEntries,
-        RetentionDays = _retentionDays,
-        SensitiveTtlSeconds = _sensitiveTtlSeconds,
-        MaxImportItems = M08Native.DefaultMaxImportItems,
-        MaxImportContents = M08Native.DefaultMaxImportContents,
-        AutoDeleteSensitive = _autoDeleteSensitive ? (byte)1 : (byte)0,
-        AllowNetworkArtwork = NetworkPrivacy.Current.IsAllowed(NetworkFeature.Artwork) ? (byte)1 : (byte)0,
-        MaxUnpinnedBytes = M08Native.DefaultMaxUnpinnedBytes,
-        ApprovalThresholdBytes = M08Native.DefaultApprovalThresholdBytes,
-        MaxArchiveExtractBytes = M08Native.DefaultMaxArchiveExtractBytes,
-        MaxDropImageBytes = M08Native.DefaultMaxDropImageBytes,
-    };
+        bool allowNetwork = NetworkPrivacy.Current.IsAllowed(NetworkFeature.Artwork);
+        _lastAllowNetworkArtwork = allowNetwork;
+        return new()
+        {
+            MaxUnpinnedEntries = _maxUnpinnedEntries,
+            RetentionDays = _retentionDays,
+            SensitiveTtlSeconds = _sensitiveTtlSeconds,
+            MaxImportItems = M08Native.DefaultMaxImportItems,
+            MaxImportContents = M08Native.DefaultMaxImportContents,
+            AutoDeleteSensitive = _autoDeleteSensitive ? (byte)1 : (byte)0,
+            AllowNetworkArtwork = allowNetwork ? (byte)1 : (byte)0,
+            MaxUnpinnedBytes = _maxUnpinnedBytes,
+            ApprovalThresholdBytes = M08Native.DefaultApprovalThresholdBytes,
+            MaxArchiveExtractBytes = M08Native.DefaultMaxArchiveExtractBytes,
+            MaxDropImageBytes = M08Native.DefaultMaxDropImageBytes,
+        };
+    }
 
     private static M08Postcard.SearchPageResult SearchSnapshotWithRetry(ClipboardStoreSafeHandle handle, string category, int count = 100_000)
     {

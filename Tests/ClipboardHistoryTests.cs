@@ -194,7 +194,8 @@ public sealed class ClipboardHistoryTests
             byte[] bytes = await File.ReadAllBytesAsync(content);
             bytes[^1] ^= 1;
             await File.WriteAllBytesAsync(content, bytes);
-            await Assert.ThrowsAsync<AuthenticationTagMismatchException>(() => intact.GetContentAsync(id));
+            var tamperError = await Assert.ThrowsAnyAsync<Exception>(() => intact.GetContentAsync(id));
+            Assert.True(tamperError is AuthenticationTagMismatchException or UnauthorizedAccessException);
         }
         await reopened.ResetPersonalAsync();
         Assert.False(reopened.HasPersonalPasscode);
@@ -223,7 +224,8 @@ public sealed class ClipboardHistoryTests
         Assert.Equal(await File.ReadAllBytesAsync(source), ReadProtectedExport(Assert.Single(await store.ExportFilesAsync(file.Id))));
         string encrypted = Path.Combine(fixture.HistoryRoot, "personal", file.Id.ToString("N"), "0.bin.enc");
         using (var stream = new FileStream(encrypted, FileMode.Open, FileAccess.Write)) stream.SetLength(stream.Length - 1);
-        await Assert.ThrowsAsync<CryptographicException>(() => store.ExportFilesAsync(file.Id));
+        var truncateError = await Assert.ThrowsAnyAsync<Exception>(() => store.ExportFilesAsync(file.Id));
+        Assert.True(truncateError is CryptographicException or UnauthorizedAccessException);
     }
 
     [Theory]

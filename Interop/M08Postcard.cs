@@ -363,7 +363,7 @@ internal static class M08Postcard
 
         public ReadOnlySpan<byte> ReadFixedBytes(int count)
         {
-            if (_pos + count > _data.Length) throw new InvalidDataException("Truncated postcard frame.");
+            if ((uint)count > (uint)(_data.Length - _pos)) throw new InvalidDataException("Truncated postcard frame.");
             var slice = _data.Slice(_pos, count);
             _pos += count;
             return slice;

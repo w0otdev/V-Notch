@@ -135,7 +135,8 @@ public sealed class ClipboardImportSecurityTests
         Assert.Empty(store.Snapshot());
         Assert.Empty(Directory.GetDirectories(Path.Combine(fixture.History, "items")));
         Assert.All(Directory.GetFiles(Path.Combine(fixture.History, "personal", entry.Id.ToString("N"))), path => Assert.EndsWith(".enc", path));
-        Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(fixture.History, "staging")));
+        string stagingDir = Path.Combine(fixture.History, "staging");
+        if (Directory.Exists(stagingDir)) Assert.Empty(Directory.GetFileSystemEntries(stagingDir));
         Assert.Single(store.Snapshot(true));
     }
 

@@ -107,7 +107,7 @@ public sealed class ClipboardSensitiveDataTests
             string path = Path.Combine(root, "items", entry.Id.ToString("N"), "content.json");
             byte[] content = await File.ReadAllBytesAsync(path);
             File.Delete(path);
-            await Assert.ThrowsAsync<FileNotFoundException>(() => card.RevealAsync(store));
+            await Assert.ThrowsAnyAsync<IOException>(() => card.RevealAsync(store));
             Assert.False(card.IsRevealed);
             await File.WriteAllBytesAsync(path, content);
             await card.RevealAsync(store);

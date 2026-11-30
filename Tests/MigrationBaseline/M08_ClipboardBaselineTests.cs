@@ -1452,8 +1452,8 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
 
         await using var store = new ClipboardHistoryStore(CreateSubDir("path-store"));
         await store.InitializeAsync();
-        await Assert.ThrowsAsync<ArgumentException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\\server\share\file.txt"] }));
-        await Assert.ThrowsAsync<ArgumentException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\??\C:\file.txt"] }));
+        await Assert.ThrowsAsync<IOException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\\server\share\file.txt"] }));
+        await Assert.ThrowsAsync<IOException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\??\C:\file.txt"] }));
         var okImport = await store.ImportAsync(new ClipboardCapture { FilePaths = [f1] });
         Assert.NotNull(okImport.Entry);
     }
@@ -1716,7 +1716,7 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             Assert.Null((await store.ImportAsync(new ClipboardCapture { Text = "" })).Entry);
 
             // UNC path rejected before queue.
-            await Assert.ThrowsAsync<ArgumentException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\\server\share\x.txt"] }));
+            await Assert.ThrowsAsync<IOException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\\server\share\x.txt"] }));
 
             // Import public file, directory zip, text, sensitive text, and image.
             var textRes = await store.ImportAsync(new ClipboardCapture
