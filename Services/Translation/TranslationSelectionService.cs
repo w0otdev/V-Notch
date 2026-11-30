@@ -26,6 +26,7 @@ internal sealed class TranslationSelectionService : IDisposable
 
     private readonly Func<IntPtr, bool>? _isBlocked;
     private readonly object _gate = new();
+    private readonly M11WakeListener? _wakeListener;
     private SelectionReaderSafeHandle? _handle;
     private CancellationTokenSource? _drainCts;
     private Task? _drainTask;
@@ -43,6 +44,7 @@ internal sealed class TranslationSelectionService : IDisposable
         _isBlocked = isBlocked;
         _automaticWatching = automaticWatching;
         _enableShiftHook = enableShiftHook;
+        _wakeListener = M11WakeListener.TryCreate(DrainAvailableEvents);
         if (_automaticWatching || _enableShiftHook)
         {
             EnsureReaderCreated();
@@ -157,6 +159,7 @@ internal sealed class TranslationSelectionService : IDisposable
 
         handle?.Dispose();
         drainCts?.Dispose();
+        _wakeListener?.Dispose();
     }
 
     private void ApplyPolicy()
@@ -212,6 +215,12 @@ internal sealed class TranslationSelectionService : IDisposable
 
     private void EnsureDrainLoopLocked(SelectionReaderSafeHandle handle)
     {
+        if (_wakeListener is not null)
+        {
+            DrainHandleEvents(handle);
+            return;
+        }
+
         if (_disposed || _drainTask is { IsCompleted: false })
         {
             return;
@@ -223,25 +232,43 @@ internal sealed class TranslationSelectionService : IDisposable
         _drainTask = Task.Run(() => DrainLoopAsync(handle, ct), CancellationToken.None);
     }
 
+    private void DrainAvailableEvents()
+    {
+        SelectionReaderSafeHandle? handle;
+        lock (_gate)
+        {
+            handle = _handle;
+        }
+
+        if (!_disposed && handle is { IsClosed: false, IsInvalid: false })
+        {
+            DrainHandleEvents(handle);
+        }
+    }
+
+    private void DrainHandleEvents(SelectionReaderSafeHandle handle)
+    {
+        IReadOnlyList<SelectionReaderSafeHandle.SelectionEventDto> events;
+        try
+        {
+            events = handle.DrainEvents();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        foreach (SelectionReaderSafeHandle.SelectionEventDto ev in events)
+        {
+            DispatchEvent(ev);
+        }
+    }
+
     private async Task DrainLoopAsync(SelectionReaderSafeHandle handle, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested && !_disposed && !handle.IsClosed && !handle.IsInvalid)
         {
-            IReadOnlyList<SelectionReaderSafeHandle.SelectionEventDto> events;
-            try
-            {
-                events = handle.DrainEvents();
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-
-            foreach (SelectionReaderSafeHandle.SelectionEventDto ev in events)
-            {
-                DispatchEvent(ev);
-            }
-
+            DrainHandleEvents(handle);
             await Task.Delay(DrainPollIntervalMs, ct).ConfigureAwait(false);
         }
     }
@@ -260,13 +287,6 @@ internal sealed class TranslationSelectionService : IDisposable
                 break;
             case "manualSelectionUnavailable":
                 HandleManualUnavailable(ev);
-                break;
-            case "shortcutTriggered":
-                IntPtr shortcutHwnd = checked((IntPtr)(ev.WindowHwnd ?? 0));
-                if (_isBlocked?.Invoke(shortcutHwnd) != true)
-                {
-                    RequestManualTranslation();
-                }
                 break;
         }
     }
@@ -337,7 +357,7 @@ internal sealed class TranslationSelectionService : IDisposable
 
     private string SerializePolicy() => JsonSerializer.Serialize(new SelectionPolicyDto(
         DefaultSelectionLimit,
-        0,
+        _wakeListener?.Hwnd ?? 0,
         _automaticWatching,
         _enableShiftHook,
         false), JsonOptions);

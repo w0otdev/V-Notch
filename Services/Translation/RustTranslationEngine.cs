@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
@@ -15,11 +17,11 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 {
     private const string LiteModelId = "ct2-lite";
     private const int EventDrainIntervalMs = 15;
-    private const int CacheHitLookupTimeoutMs = 5000;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        NumberHandling = JsonNumberHandling.AllowReadingFromString,
     };
 
     private sealed record PendingJob(
@@ -72,7 +74,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 
     private sealed record TranslateOutputDto(string TranslatedText, bool FromCache);
     private sealed record SummarizeOutputDto(string Summary);
-    private sealed record CurrencyOutputDto(decimal SourceAmount, string SourceCurrency, decimal TargetAmount, string TargetCurrency, decimal? Rate);
+    private sealed record CurrencyOutputDto(string SourceAmount, string SourceCurrency, string TargetAmount, string TargetCurrency, decimal? Rate);
     private sealed record CustomProfileDto(string ModelId, string PromptKind, string FileName, string Sha256, long SizeBytes);
 
     private readonly TranslationModelStore _store;
@@ -83,6 +85,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
     private readonly object _gate = new();
     private readonly ConcurrentDictionary<ulong, PendingJob> _pendingJobs = new();
     private readonly TaskCompletionSource _disposeTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly M11WakeListener? _wakeListener;
 
     private TranslationEngineSafeHandle? _handle;
     private TranslationOptions _options = new();
@@ -102,6 +105,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             ?? Path.Combine(AppPaths.LocalAppDataRoot, "translation-models");
         _runtimeDir = Path.GetFullPath(AppContext.BaseDirectory);
         _cacheDir = cacheDir ?? Path.Combine(AppPaths.LocalAppDataRoot, "currency-rates");
+        _wakeListener = M11WakeListener.TryCreate(DrainAvailableEvents);
     }
 
     public Task Disposal => _disposeTcs.Task;
@@ -238,7 +242,8 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         ulong jobId = SubmitJob(handle, static (h, j) => h.ConvertCurrency(j), reqJson);
         string outputJson = await AwaitJobAsync(handle, jobId, ct).ConfigureAwait(false);
         var parsed = JsonSerializer.Deserialize<CurrencyOutputDto>(outputJson, JsonOptions);
-        if (parsed == null)
+        if (parsed == null ||
+            !decimal.TryParse(parsed.TargetAmount, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal targetAmount))
         {
             throw new TranslationException("translation.currencyUnavailable");
         }
@@ -247,7 +252,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         CurrencyRate? rate = parsed.Rate.HasValue
             ? new CurrencyRate(parsed.SourceCurrency, parsed.TargetCurrency, parsed.Rate.Value, today, today)
             : null;
-        return new CurrencyConversion(price, parsed.TargetCurrency, parsed.TargetAmount, rate, Cached: false);
+        return new CurrencyConversion(price, parsed.TargetCurrency, targetAmount, rate, Cached: false);
     }
 
     internal static async Task DownloadBuiltinModelAsync(
@@ -390,6 +395,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 
         handle?.Dispose();
         drainCts?.Dispose();
+        _wakeListener?.Dispose();
         _disposeTcs.TrySetResult();
     }
 
@@ -441,7 +447,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             _runtimeDir,
             _cacheDir,
             ResolveRustModelId(_store.Profile),
-            0), JsonOptions);
+            _wakeListener?.Hwnd ?? 0), JsonOptions);
         var created = TranslationEngineSafeHandle.Create(M05SessionChannel.Shared.SessionId, cfgJson);
         ApplyOptions(created, _options);
         _handle = created;
@@ -543,8 +549,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 
         try
         {
-            return await pending.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(CacheHitLookupTimeoutMs * 60), ct)
-                .ConfigureAwait(false);
+            return await pending.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
         }
         finally
         {
@@ -554,6 +559,12 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 
     private void EnsureDrainRunning(TranslationEngineSafeHandle handle)
     {
+        if (_wakeListener is not null)
+        {
+            DrainHandleEvents(handle);
+            return;
+        }
+
         lock (_gate)
         {
             if (_disposed || _drainTask is { IsCompleted: false })
@@ -568,24 +579,43 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         }
     }
 
+    private void DrainAvailableEvents()
+    {
+        TranslationEngineSafeHandle? handle;
+        lock (_gate)
+        {
+            handle = _handle;
+        }
+
+        if (!_disposed && handle is { IsClosed: false, IsInvalid: false })
+        {
+            DrainHandleEvents(handle);
+        }
+    }
+
+    private void DrainHandleEvents(TranslationEngineSafeHandle handle)
+    {
+        IReadOnlyList<TranslationEngineSafeHandle.EngineEventDto> events;
+        try
+        {
+            events = handle.DrainEvents();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        foreach (TranslationEngineSafeHandle.EngineEventDto ev in events)
+        {
+            DispatchEvent(ev);
+        }
+    }
+
     private async Task DrainLoopAsync(TranslationEngineSafeHandle handle, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested && !_disposed && !handle.IsClosed && !handle.IsInvalid)
         {
-            IReadOnlyList<TranslationEngineSafeHandle.EngineEventDto> events;
-            try
-            {
-                events = handle.DrainEvents();
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-
-            foreach (TranslationEngineSafeHandle.EngineEventDto ev in events)
-            {
-                DispatchEvent(ev);
-            }
+            DrainHandleEvents(handle);
 
             if (_pendingJobs.IsEmpty)
             {

@@ -1926,6 +1926,45 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task RustTranslationEngine_ConvertCurrencyAsync_ParsesRustStringAmounts_HeadlessAndTargetHwnd()
+    {
+        string modelsDir = CreateSubDir("currency-models");
+        string cacheDir = CreateSubDir("currency-cache");
+        int unixToday = DateOnly.FromDateTime(DateTime.UtcNow).DayNumber - new DateOnly(1970, 1, 1).DayNumber;
+        string rateJson = JsonSerializer.Serialize(new
+        {
+            @base = "USD",
+            quote = "VND",
+            rate = 25000.0,
+            dateDay = unixToday,
+            checkedDay = unixToday,
+        });
+        await File.WriteAllTextAsync(Path.Combine(cacheDir, "USD-VND.json"), rateJson);
+
+        var store = new TranslationModelStore(Path.Combine(modelsDir, "translategemma-4b"));
+        using (var headless = new RustTranslationEngine(store, cacheDir: cacheDir))
+        {
+            CurrencyConversion res = await headless.ConvertCurrencyAsync(
+                new SelectedPrice(10.25m, "USD"), "VND", "en", null, CancellationToken.None);
+            Assert.Equal("VND", res.Target);
+            Assert.Equal(256250m, res.Amount);
+            Assert.NotNull(res.Rate);
+            Assert.Equal(25000m, res.Rate!.Rate);
+        }
+
+        SharedStaTestRunner.RunAsync(async ct =>
+        {
+            using var wakeEngine = new RustTranslationEngine(store, cacheDir: cacheDir);
+            CurrencyConversion res = await wakeEngine.ConvertCurrencyAsync(
+                new SelectedPrice(2.5m, "USD"), "VND", "en", null, ct);
+            Assert.Equal("VND", res.Target);
+            Assert.Equal(62500m, res.Amount);
+            Assert.NotNull(res.Rate);
+            Assert.Equal(25000m, res.Rate!.Rate);
+        });
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private unsafe delegate int VnDatePreservesWeekdaysDelegate(
         char* origPtr, int origLen, char* srcPtr, int srcLen,
