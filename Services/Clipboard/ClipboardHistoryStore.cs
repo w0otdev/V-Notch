@@ -730,8 +730,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
         if (existing == null || existing.IsInvalid || existing.IsClosed) return;
         var policy = BuildPolicy();
-        byte[] payload = M08Postcard.EncodePolicy(policy);
-        existing.Update(7, Guid.Empty, false, payload);
+        existing.SetPolicy(policy);
     }
 
     private M08Native.VnClipboardPolicyPod BuildPolicy()

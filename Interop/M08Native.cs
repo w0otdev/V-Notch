@@ -340,6 +340,9 @@ internal static unsafe partial class M08Native
     internal static partial int vn_clipboard_store_open(long sessionHandle, VnClipboardOpenReq* req, out long outStoreHandle);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_clipboard_store_set_policy(long storeHandle, VnClipboardPolicyPod* policy);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_clipboard_store_close(long storeHandle);
 
     [LibraryImport(NativeAbi.RustLibraryName)]

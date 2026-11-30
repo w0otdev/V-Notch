@@ -33,6 +33,18 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         });
     }
 
+    internal void SetPolicy(in M08Native.VnClipboardPolicyPod policy)
+    {
+        var pod = policy;
+        UseHandle(rawHandle =>
+        {
+            var localPod = pod;
+            int status = M08Native.vn_clipboard_store_set_policy(rawHandle, &localPod);
+            ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_set_policy));
+            return 0;
+        });
+    }
+
     internal ClipboardImportResult Capture(ClipboardCapture capture, bool approved)
     {
         byte[] payload = M08Postcard.EncodeCaptureRequest(capture, approved);

@@ -125,15 +125,18 @@ public sealed class ClipboardDropPrivacyTests : IDisposable
         await using var store = new ClipboardHistoryStore(_root);
         await store.InitializeAsync();
 
+        var loopbackUrl = new ClipboardDropReader.Payload { ImageUrl = "http://127.0.0.1/pic.png" };
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => store.ResolveDropAsync(loopbackUrl, allowNetwork: true));
+
         NetworkPrivacy.Current.Apply(new NotchSettings
         {
             EnableLocalOnlyMode = false,
             EnableOnlineArtworkLookup = true
         });
+        Exception ssrfError = await Assert.ThrowsAnyAsync<Exception>(() => store.ResolveDropAsync(loopbackUrl, allowNetwork: true));
+        Assert.False(ssrfError is UnauthorizedAccessException);
 
-        var payload = new ClipboardDropReader.Payload { ImageUrl = $"data:image/png;base64,{TinyPngBase64}" };
-        ClipboardCapture resolved = await store.ResolveDropAsync(payload, allowNetwork: true);
-        Assert.NotNull(resolved.ImagePng);
-        Assert.NotEmpty(resolved.ImagePng);
+        NetworkPrivacy.Current.Apply(new NotchSettings { EnableLocalOnlyMode = true });
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => store.ResolveDropAsync(loopbackUrl, allowNetwork: true));
     }
 }

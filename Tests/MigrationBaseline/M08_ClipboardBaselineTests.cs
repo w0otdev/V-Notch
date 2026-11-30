@@ -732,7 +732,19 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             Assert.NotNull(fileRes.Entry);
             string[] exported = await store.ExportFilesAsync(fileRes.Entry!.Id);
             Assert.Single(exported);
-            Assert.Equal(largeData, File.ReadAllBytes(exported[0]));
+            byte[] exportedBytes;
+            using (var exportedStream = new FileStream(
+                exported[0],
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read | FileShare.Delete))
+            using (var copy = new MemoryStream())
+            {
+                exportedStream.CopyTo(copy);
+                exportedBytes = copy.ToArray();
+            }
+
+            Assert.Equal(largeData, exportedBytes);
             await store.ReleasePersonalExportsAsync(exported);
 
             // Sealed personal image round-trip.
