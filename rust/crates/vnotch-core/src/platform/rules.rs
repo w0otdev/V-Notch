@@ -591,6 +591,37 @@ const fn rect_matches_area(rect: ScreenRect, area: ScreenRect, tolerance_px: i32
         && (rect.bottom - area.bottom).abs() <= tolerance_px
 }
 
+/// Input flags for [`evaluate_coalescing_post`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Two independent coalescing queue state flags"
+)]
+pub struct CoalescingPostInput {
+    /// Whether the posted action key is already queued.
+    pub key_already_pending: bool,
+    /// Whether the coalescing worker is already running.
+    pub is_running: bool,
+}
+
+/// Decision returned by [`evaluate_coalescing_post`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoalescingPostDecision {
+    /// True when the action key is not already queued and should be enqueued.
+    pub should_enqueue_key: bool,
+    /// True when the background worker is idle and should be started.
+    pub should_start_worker: bool,
+}
+
+/// Evaluates whether posting `key_already_pending` should enqueue and/or start the worker.
+#[must_use]
+pub const fn evaluate_coalescing_post(input: CoalescingPostInput) -> CoalescingPostDecision {
+    CoalescingPostDecision {
+        should_enqueue_key: !input.key_already_pending,
+        should_start_worker: !input.is_running,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -651,5 +682,43 @@ mod tests {
             let with_nul = format!("{prefix}\0{suffix}");
             prop_assert!(!can_probe_local_filesystem_path(&with_nul));
         }
+    }
+
+    #[test]
+    fn coalescing_post_decision_matches_all_four_states() {
+        let eval = |key_already_pending, is_running| {
+            evaluate_coalescing_post(CoalescingPostInput {
+                key_already_pending,
+                is_running,
+            })
+        };
+        assert_eq!(
+            eval(false, false),
+            CoalescingPostDecision {
+                should_enqueue_key: true,
+                should_start_worker: true
+            }
+        );
+        assert_eq!(
+            eval(true, false),
+            CoalescingPostDecision {
+                should_enqueue_key: false,
+                should_start_worker: true
+            }
+        );
+        assert_eq!(
+            eval(false, true),
+            CoalescingPostDecision {
+                should_enqueue_key: true,
+                should_start_worker: false
+            }
+        );
+        assert_eq!(
+            eval(true, true),
+            CoalescingPostDecision {
+                should_enqueue_key: false,
+                should_start_worker: false
+            }
+        );
     }
 }

@@ -3,6 +3,7 @@
 pub mod monitor;
 pub mod presets;
 pub mod sampling;
+pub mod sysmon;
 
 pub use monitor::{
     AnomalyDetector, AnomalyMetrics, DIAG_LOG_CAPACITY, DiagnosticLogCapturePolicy,
@@ -19,4 +20,8 @@ pub use presets::{
 pub use sampling::{
     AllocRateSample, GlobalCpuSample, PerfSampleInput, PerfSnapshot, ProcessCpuSample,
     compute_global_cpu, compute_process_cpu, compute_smoothed_alloc_rate,
+};
+pub use sysmon::{
+    NetworkInterfaceTotals, SystemMemoryInfo, SystemMonitorState, normalize_memory_info,
+    step_cpu_sample, step_network_sample,
 };

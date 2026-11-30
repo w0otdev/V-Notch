@@ -1,5 +1,205 @@
 //! Tray reconcile diff, category pill drag-reorder math, and smooth scroll/overscroll stepping.
 
+use core::f64::consts::TAU;
+
+use crate::VnCoreError;
+
+const TRAY_ICON_NOTES: i32 = 0;
+const TRAY_ICON_FINDER: i32 = 1;
+const TRAY_ICON_SAFARI: i32 = 2;
+const TRAY_ICON_CHROME: i32 = 3;
+const TRAY_ICON_PHOTOS: i32 = 4;
+const TRAY_ICON_COLORS: i32 = 5;
+const TRAY_ICON_FIGMA: i32 = 6;
+const TRAY_ICON_TERMINAL: i32 = 7;
+const TRAY_ICON_DOCUMENT: i32 = 8;
+const TRAY_ICON_PDF: i32 = 9;
+const TRAY_ICON_ARCHIVE: i32 = 10;
+const TRAY_ICON_AUDIO: i32 = 11;
+const TRAY_ICON_VIDEO: i32 = 12;
+
+const SOURCE_ICON_MAPPINGS: [(&str, i32); 21] = [
+    ("notes", TRAY_ICON_NOTES),
+    ("notepad", TRAY_ICON_NOTES),
+    ("windows notepad", TRAY_ICON_NOTES),
+    ("finder", TRAY_ICON_FINDER),
+    ("explorer", TRAY_ICON_FINDER),
+    ("file explorer", TRAY_ICON_FINDER),
+    ("windows explorer", TRAY_ICON_FINDER),
+    ("safari", TRAY_ICON_SAFARI),
+    ("chrome", TRAY_ICON_CHROME),
+    ("google chrome", TRAY_ICON_CHROME),
+    ("photos", TRAY_ICON_PHOTOS),
+    ("microsoft photos", TRAY_ICON_PHOTOS),
+    ("microsoft.photos", TRAY_ICON_PHOTOS),
+    ("figma", TRAY_ICON_FIGMA),
+    ("terminal", TRAY_ICON_TERMINAL),
+    ("windows terminal", TRAY_ICON_TERMINAL),
+    ("windowsterminal", TRAY_ICON_TERMINAL),
+    ("powershell", TRAY_ICON_TERMINAL),
+    ("pwsh", TRAY_ICON_TERMINAL),
+    ("cmd", TRAY_ICON_TERMINAL),
+    ("command prompt", TRAY_ICON_TERMINAL),
+];
+
+const EXTENSION_ICON_MAPPINGS: [(&str, i32); 52] = [
+    (".pdf", TRAY_ICON_PDF),
+    (".zip", TRAY_ICON_ARCHIVE),
+    (".rar", TRAY_ICON_ARCHIVE),
+    (".7z", TRAY_ICON_ARCHIVE),
+    (".tar", TRAY_ICON_ARCHIVE),
+    (".gz", TRAY_ICON_ARCHIVE),
+    (".bz2", TRAY_ICON_ARCHIVE),
+    (".mp3", TRAY_ICON_AUDIO),
+    (".wav", TRAY_ICON_AUDIO),
+    (".flac", TRAY_ICON_AUDIO),
+    (".m4a", TRAY_ICON_AUDIO),
+    (".aac", TRAY_ICON_AUDIO),
+    (".ogg", TRAY_ICON_AUDIO),
+    (".mp4", TRAY_ICON_VIDEO),
+    (".mkv", TRAY_ICON_VIDEO),
+    (".mov", TRAY_ICON_VIDEO),
+    (".avi", TRAY_ICON_VIDEO),
+    (".wmv", TRAY_ICON_VIDEO),
+    (".webm", TRAY_ICON_VIDEO),
+    (".png", TRAY_ICON_PHOTOS),
+    (".jpg", TRAY_ICON_PHOTOS),
+    (".jpeg", TRAY_ICON_PHOTOS),
+    (".gif", TRAY_ICON_PHOTOS),
+    (".webp", TRAY_ICON_PHOTOS),
+    (".heic", TRAY_ICON_PHOTOS),
+    (".bmp", TRAY_ICON_PHOTOS),
+    (".tiff", TRAY_ICON_PHOTOS),
+    (".cs", TRAY_ICON_TERMINAL),
+    (".js", TRAY_ICON_TERMINAL),
+    (".ts", TRAY_ICON_TERMINAL),
+    (".tsx", TRAY_ICON_TERMINAL),
+    (".jsx", TRAY_ICON_TERMINAL),
+    (".py", TRAY_ICON_TERMINAL),
+    (".cpp", TRAY_ICON_TERMINAL),
+    (".c", TRAY_ICON_TERMINAL),
+    (".h", TRAY_ICON_TERMINAL),
+    (".json", TRAY_ICON_TERMINAL),
+    (".xml", TRAY_ICON_TERMINAL),
+    (".html", TRAY_ICON_TERMINAL),
+    (".css", TRAY_ICON_TERMINAL),
+    (".sql", TRAY_ICON_TERMINAL),
+    (".doc", TRAY_ICON_DOCUMENT),
+    (".docx", TRAY_ICON_DOCUMENT),
+    (".rtf", TRAY_ICON_DOCUMENT),
+    (".odt", TRAY_ICON_DOCUMENT),
+    (".txt", TRAY_ICON_DOCUMENT),
+    (".md", TRAY_ICON_DOCUMENT),
+    (".xls", TRAY_ICON_DOCUMENT),
+    (".xlsx", TRAY_ICON_DOCUMENT),
+    (".csv", TRAY_ICON_DOCUMENT),
+    (".ppt", TRAY_ICON_DOCUMENT),
+    (".pptx", TRAY_ICON_DOCUMENT),
+];
+
+/// Endpoint coordinates of a circular color sector arc (`vn_tray_icons_compute_color_sector`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorSectorPoints {
+    /// Sector arc start X coordinate.
+    pub x1: f64,
+    /// Sector arc start Y coordinate.
+    pub y1: f64,
+    /// Sector arc end X coordinate.
+    pub x2: f64,
+    /// Sector arc end Y coordinate.
+    pub y2: f64,
+}
+
+fn match_source_name(name: &str) -> Option<i32> {
+    SOURCE_ICON_MAPPINGS
+        .iter()
+        .find(|(key, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, kind)| *kind)
+}
+
+fn extract_executable_stem(path: &str) -> &str {
+    let base = match path.rfind(['/', '\\']) {
+        Some(idx) => &path[idx + 1..],
+        None => path,
+    };
+    if base.len() >= 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
+}
+
+/// Matches an app source name or executable path to a tray app icon kind (`vn_tray_icons_match_source`).
+#[must_use]
+pub fn match_tray_icon_source(app: &str, exe: &str) -> Option<i32> {
+    match_source_name(app.trim()).or_else(|| match_source_name(extract_executable_stem(exe)))
+}
+
+/// Matches a file extension (with leading dot) to a tray app icon kind (`vn_tray_icons_match_extension`).
+#[must_use]
+pub fn match_tray_icon_extension(ext: &str) -> Option<i32> {
+    EXTENSION_ICON_MAPPINGS
+        .iter()
+        .find(|(key, _)| ext.eq_ignore_ascii_case(key))
+        .map(|(_, kind)| *kind)
+}
+
+/// Maps a `ClipboardKind` discriminator to its default tray app icon kind (`vn_tray_icons_for_clipboard_kind`).
+#[must_use]
+pub const fn tray_icon_for_clipboard_kind(clipboard_kind: i32) -> i32 {
+    match clipboard_kind {
+        1 => TRAY_ICON_TERMINAL, // Code
+        2 => TRAY_ICON_SAFARI,   // Link
+        3 => TRAY_ICON_PHOTOS,   // Image
+        4 => TRAY_ICON_COLORS,   // Color
+        5 => TRAY_ICON_FINDER,   // File
+        _ => TRAY_ICON_NOTES,    // Text / fallback
+    }
+}
+
+/// Input parameters for [`compute_color_sector`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorSectorInput {
+    /// Zero-based sector index.
+    pub index: i32,
+    /// Total sector count (`> 0`).
+    pub count: i32,
+    /// Circle center X coordinate.
+    pub cx: f64,
+    /// Circle center Y coordinate.
+    pub cy: f64,
+    /// Circle radius (`>= 0.0`).
+    pub radius: f64,
+}
+
+/// Computes the start and end arc coordinates for sector `index` of `count` (`vn_tray_icons_compute_color_sector`).
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if `count <= 0`, `index` is out of range, or `radius` is negative/NaN.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Sector index and count fit within f64 53-bit mantissa"
+)]
+pub fn compute_color_sector(input: ColorSectorInput) -> Result<ColorSectorPoints, VnCoreError> {
+    if input.count <= 0
+        || input.index < 0
+        || input.index >= input.count
+        || input.radius.is_nan()
+        || input.radius < 0.0
+    {
+        return Err(VnCoreError::InvalidArg("invalid color sector parameters"));
+    }
+    let step = TAU / f64::from(input.count);
+    let start = f64::from(input.index) * step;
+    let end = f64::from(input.index + 1) * step;
+    Ok(ColorSectorPoints {
+        x1: input.cx + input.radius * start.cos(),
+        y1: input.cy + input.radius * start.sin(),
+        x2: input.cx + input.radius * end.cos(),
+        y2: input.cy + input.radius * end.sin(),
+    })
+}
+
 /// Output of [`eval_category_ghost`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CategoryGhostEval {
@@ -303,5 +503,56 @@ mod tests {
         assert_eq!(resolve_category_move(5, 1, 1), (1, false));
         assert!((category_overscroll(120.0, true)).abs() < f64::EPSILON);
         assert!(category_overscroll(120.0, false) < 0.0);
+    }
+
+    #[test]
+    fn tray_icon_matchers_match_cpp() {
+        assert_eq!(match_tray_icon_source("  Windows Explorer ", ""), Some(1));
+        assert_eq!(
+            match_tray_icon_source("Unknown", r"C:\Windows\System32\pwsh.EXE"),
+            Some(7)
+        );
+        assert_eq!(match_tray_icon_source("Foo", "bar.exe"), None);
+        assert_eq!(match_tray_icon_extension(".PDF"), Some(9));
+        assert_eq!(match_tray_icon_extension(".tsx"), Some(7));
+        assert_eq!(match_tray_icon_extension(".unknown"), None);
+        assert_eq!(tray_icon_for_clipboard_kind(0), 0);
+        assert_eq!(tray_icon_for_clipboard_kind(1), 7);
+        assert_eq!(tray_icon_for_clipboard_kind(4), 5);
+        assert_eq!(tray_icon_for_clipboard_kind(5), 1);
+    }
+
+    #[test]
+    fn tray_color_sector_computes_arc_and_validates() {
+        let pts = compute_color_sector(ColorSectorInput {
+            index: 0,
+            count: 4,
+            cx: 10.0,
+            cy: 20.0,
+            radius: 5.0,
+        })
+        .unwrap();
+        assert!((pts.x1 - 15.0).abs() < 1e-12 && (pts.y1 - 20.0).abs() < 1e-12);
+        assert!((pts.x2 - 10.0).abs() < 1e-12 && (pts.y2 - 25.0).abs() < 1e-12);
+        assert!(
+            compute_color_sector(ColorSectorInput {
+                index: 4,
+                count: 4,
+                cx: 0.0,
+                cy: 0.0,
+                radius: 1.0
+            })
+            .is_err()
+        );
+        assert!(
+            compute_color_sector(ColorSectorInput {
+                index: 0,
+                count: 4,
+                cx: 0.0,
+                cy: 0.0,
+                radius: f64::NAN
+            })
+            .is_err()
+        );
     }
 }

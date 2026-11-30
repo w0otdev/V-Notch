@@ -379,6 +379,39 @@ fn word_end_u16(text: &[u16], mut start: usize) -> usize {
     skip_ws_u16(text, start)
 }
 
+/// Scans UTF-8 byte word spans (`start`, `len` including trailing whitespace).
+#[must_use]
+pub fn markdown_scan_word_spans_utf8(
+    text: &str,
+    mut out_spans: Option<&mut [MarkdownWordSlice]>,
+) -> usize {
+    let mut count = 0usize;
+    let mut i = skip_ws_utf8(text, 0);
+    while i < text.len() {
+        let start = i;
+        while i < text.len() {
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        i = skip_ws_utf8(text, i);
+        if let Some(ref mut slice) = out_spans
+            && count < slice.len()
+        {
+            slice[count] = MarkdownWordSlice {
+                start: i32::try_from(start).unwrap_or(i32::MAX),
+                len: i32::try_from(i - start).unwrap_or(i32::MAX),
+            };
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Scans UTF-16 word spans (`start`, `len` including trailing whitespace) matching `vn_markdown_scan_word_spans`.
 #[must_use]
 pub fn markdown_scan_word_spans_utf16(
@@ -520,6 +553,12 @@ impl BoundaryTracker {
             ..MarkdownBoundarySummary::default()
         }
     }
+}
+
+/// Scans UTF-8 Markdown lines for unclosed fences, inline code, and bold/italic emphasis spans.
+#[must_use]
+pub fn markdown_scan_span_boundaries_utf8(text: &str) -> MarkdownBoundarySummary {
+    scan_span_boundaries_slice(text.as_bytes())
 }
 
 /// Scans UTF-16 Markdown lines for unclosed fences, inline code, and bold/italic emphasis spans.
@@ -1597,6 +1636,15 @@ mod tests {
                 MarkdownWordSlice { start: 10, len: 6 },
                 MarkdownWordSlice { start: 16, len: 2 },
             ]
+        );
+
+        let mut u8_spans = [MarkdownWordSlice::default(); 4];
+        let u8_count = markdown_scan_word_spans_utf8("  hello   world\t! ", Some(&mut u8_spans));
+        assert_eq!(u8_count, 3);
+        assert_eq!(u8_spans[..3], spans[..3]);
+        assert_eq!(
+            markdown_scan_span_boundaries_utf8("**open"),
+            markdown_scan_span_boundaries_utf16(&"**open".encode_utf16().collect::<Vec<u16>>())
         );
 
         assert_eq!(

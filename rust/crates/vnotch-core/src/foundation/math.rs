@@ -1437,6 +1437,496 @@ fn point_or_center(coords: Option<&[f64]>, idx: usize, cx: f64, cy: f64) -> (f64
     }
 }
 
+/// Critically damped spring state for menu highlight and settings navigation pills.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavPillSpringState {
+    /// Pill top edge in DIPs.
+    pub top: f64,
+    /// Pill bottom edge in DIPs.
+    pub bottom: f64,
+    /// Top edge velocity in DIPs/s.
+    pub top_velocity: f64,
+    /// Bottom edge velocity in DIPs/s.
+    pub bottom_velocity: f64,
+    /// Horizontal squash/stretch scale.
+    pub width_scale: f64,
+    /// Width scale velocity.
+    pub width_velocity: f64,
+}
+
+/// Visual transform derived from [`NavPillSpringState`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavPillVisual {
+    /// Vertical center translation offset in DIPs.
+    pub translate_y: f64,
+    /// Horizontal scale factor.
+    pub scale_x: f64,
+    /// Vertical scale factor.
+    pub scale_y: f64,
+}
+
+/// Critically damped motion state for popup menu surfaces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuSurfaceMotionState {
+    /// Horizontal scale factor.
+    pub scale_x: f64,
+    /// Vertical scale factor.
+    pub scale_y: f64,
+    /// Horizontal translation in DIPs.
+    pub x: f64,
+    /// Vertical translation in DIPs.
+    pub y: f64,
+    /// Surface opacity `[0.0, 1.0]`.
+    pub opacity: f64,
+    /// Horizontal scale velocity.
+    pub scale_x_velocity: f64,
+    /// Vertical scale velocity.
+    pub scale_y_velocity: f64,
+    /// Horizontal translation velocity.
+    pub x_velocity: f64,
+    /// Vertical translation velocity.
+    pub y_velocity: f64,
+    /// Opacity velocity.
+    pub opacity_velocity: f64,
+}
+
+/// Critically damped spring state for settings navigation hover highlight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavHoverSpringState {
+    /// Current vertical position in DIPs.
+    pub y: f64,
+    /// Vertical velocity in DIPs/s.
+    pub y_velocity: f64,
+    /// Hover pill opacity `[0.0, 1.0]`.
+    pub opacity: f64,
+    /// Hover opacity velocity.
+    pub opacity_velocity: f64,
+    /// Selected-state accent opacity `[0.0, 1.0]`.
+    pub selected_opacity: f64,
+    /// Selected-state opacity velocity.
+    pub selected_velocity: f64,
+}
+
+/// Input parameters for [`step_menu_highlight`] and [`step_nav_pill`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuNavStepInput {
+    /// Target top coordinate in DIPs.
+    pub target_y: f64,
+    /// Item height in DIPs.
+    pub item_height: f64,
+    /// Frame elapsed time in seconds.
+    pub elapsed_seconds: f64,
+    /// Whether reduced-motion accessibility mode is active.
+    pub reduced_motion: bool,
+}
+
+/// Input parameters for [`step_nav_hover`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Three independent UI state flags matching C# caller"
+)]
+pub struct NavHoverStepInput {
+    /// Target vertical position in DIPs.
+    pub target_y: f64,
+    /// Whether hover pill is visible.
+    pub visible: bool,
+    /// Whether hovered item is selected.
+    pub selected: bool,
+    /// Frame elapsed time in seconds.
+    pub elapsed_seconds: f64,
+    /// Whether reduced-motion accessibility mode is active.
+    pub reduced_motion: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpringStepSpec {
+    target: f64,
+    frequency: f64,
+    seconds: f64,
+}
+
+#[inline]
+fn advance_critically_damped_spring(position: &mut f64, velocity: &mut f64, spec: SpringStepSpec) {
+    let offset = *position - spec.target;
+    let impulse = *velocity + spec.frequency * offset;
+    let decay = (-spec.frequency * spec.seconds).exp();
+    *position = spec.target + (offset + impulse * spec.seconds) * decay;
+    *velocity = (*velocity - spec.frequency * impulse * spec.seconds) * decay;
+}
+
+#[inline]
+fn spring_at_rest(position: f64, velocity: f64, target: f64, eps: (f64, f64)) -> bool {
+    (position - target).abs() < eps.0 && velocity.abs() < eps.1
+}
+
+#[inline]
+fn sanitize_f64_clamped(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn snap_nav_pill(target: f64, height: f64) -> NavPillSpringState {
+    NavPillSpringState {
+        top: target,
+        bottom: target + height,
+        top_velocity: 0.0,
+        bottom_velocity: 0.0,
+        width_scale: 1.0,
+        width_velocity: 0.0,
+    }
+}
+
+fn nav_pill_state_valid(state: &NavPillSpringState, require_ordered: bool) -> bool {
+    let ordered = !require_ordered || state.bottom > state.top;
+    state.top.is_finite()
+        && state.bottom.is_finite()
+        && state.top_velocity.is_finite()
+        && state.bottom_velocity.is_finite()
+        && state.width_scale.is_finite()
+        && state.width_velocity.is_finite()
+        && state.top.abs() < 1e8
+        && state.bottom.abs() < 1e8
+        && ordered
+        && state.top_velocity.abs() < 1e9
+        && state.bottom_velocity.abs() < 1e9
+        && state.width_scale > 0.1
+        && state.width_scale < 4.0
+}
+
+/// Advances the fluid menu highlight spring (`vn_animation_step_menu_highlight`).
+#[must_use]
+pub fn step_menu_highlight(
+    state: &mut NavPillSpringState,
+    input: MenuNavStepInput,
+) -> (NavPillVisual, bool) {
+    let target = sanitize_f64_clamped(input.target_y, 0.0, 1e6, 0.0);
+    let height = sanitize_f64_clamped(input.item_height, 16.0, 1e6, 32.0);
+    let seconds = sanitize_f64_clamped(input.elapsed_seconds, 0.0, 0.1, 0.0);
+    let mut settled = false;
+
+    if input.reduced_motion || !nav_pill_state_valid(state, true) {
+        *state = snap_nav_pill(target, height);
+        settled = true;
+    } else if seconds > 0.0 {
+        settled = integrate_menu_highlight(state, target, height, seconds);
+    }
+
+    let visual = NavPillVisual {
+        translate_y: (state.top + state.bottom - height) * 0.5,
+        scale_y: (state.bottom - state.top) / height,
+        scale_x: state.width_scale,
+    };
+    (visual, settled)
+}
+
+fn menu_highlight_settled(
+    state: &NavPillSpringState,
+    center_pv: (f64, f64),
+    extent_pv: (f64, f64),
+    target_height: (f64, f64),
+) -> bool {
+    let (target, height) = target_height;
+    spring_at_rest(center_pv.0, center_pv.1, target + height * 0.5, (0.02, 0.2))
+        && spring_at_rest(extent_pv.0, extent_pv.1, height, (0.02, 0.2))
+        && spring_at_rest(
+            state.width_scale,
+            state.width_velocity,
+            1.0,
+            (0.0004, 0.008),
+        )
+}
+
+fn step_spring_pair((p, v): (&mut f64, &mut f64), target: f64, frequency: f64, seconds: f64) {
+    let spec = SpringStepSpec {
+        target,
+        frequency,
+        seconds,
+    };
+    advance_critically_damped_spring(p, v, spec);
+}
+
+fn integrate_menu_highlight(
+    state: &mut NavPillSpringState,
+    target: f64,
+    height: f64,
+    seconds: f64,
+) -> bool {
+    let mut c = (
+        f64::midpoint(state.top, state.bottom),
+        f64::midpoint(state.top_velocity, state.bottom_velocity),
+    );
+    let mut e = (
+        state.bottom - state.top,
+        state.bottom_velocity - state.top_velocity,
+    );
+    step_spring_pair((&mut c.0, &mut c.1), target + height * 0.5, 30.0, seconds);
+    let speed = c.1.hypot(40.0) - 40.0;
+    let travel = speed / (speed + 600.0);
+    step_spring_pair(
+        (&mut e.0, &mut e.1),
+        height * (1.0 + 0.24 * travel),
+        32.0,
+        seconds,
+    );
+    step_spring_pair(
+        (&mut state.width_scale, &mut state.width_velocity),
+        1.0 - 0.035 * travel,
+        30.0,
+        seconds,
+    );
+    state.top = c.0 - e.0 * 0.5;
+    state.bottom = c.0 + e.0 * 0.5;
+    state.top_velocity = c.1 - e.1 * 0.5;
+    state.bottom_velocity = c.1 + e.1 * 0.5;
+    if menu_highlight_settled(state, c, e, (target, height)) {
+        *state = snap_nav_pill(target, height);
+        return true;
+    }
+    false
+}
+
+fn menu_surface_valid(state: &MenuSurfaceMotionState) -> bool {
+    state.scale_x.is_finite()
+        && state.scale_y.is_finite()
+        && state.x.is_finite()
+        && state.y.is_finite()
+        && state.opacity.is_finite()
+        && state.scale_x_velocity.is_finite()
+        && state.scale_y_velocity.is_finite()
+        && state.x_velocity.is_finite()
+        && state.y_velocity.is_finite()
+        && state.opacity_velocity.is_finite()
+        && state.scale_x > 0.1
+        && state.scale_x < 4.0
+        && state.scale_y > 0.1
+        && state.scale_y < 4.0
+        && state.x.abs() < 1e6
+        && state.y.abs() < 1e6
+}
+
+fn menu_surface_settled(state: &MenuSurfaceMotionState) -> bool {
+    spring_at_rest(state.scale_x, state.scale_x_velocity, 1.0, (0.0001, 0.002))
+        && spring_at_rest(state.scale_y, state.scale_y_velocity, 1.0, (0.0001, 0.002))
+        && spring_at_rest(state.x, state.x_velocity, 0.0, (0.015, 0.15))
+        && spring_at_rest(state.y, state.y_velocity, 0.0, (0.015, 0.15))
+        && spring_at_rest(state.opacity, state.opacity_velocity, 1.0, (0.001, 0.01))
+}
+
+const MENU_SURFACE_SNAP: MenuSurfaceMotionState = MenuSurfaceMotionState {
+    scale_x: 1.0,
+    scale_y: 1.0,
+    x: 0.0,
+    y: 0.0,
+    opacity: 1.0,
+    scale_x_velocity: 0.0,
+    scale_y_velocity: 0.0,
+    x_velocity: 0.0,
+    y_velocity: 0.0,
+    opacity_velocity: 0.0,
+};
+
+/// Advances the popup menu surface motion spring (`vn_animation_step_menu_surface`).
+#[must_use]
+pub fn step_menu_surface(
+    state: &mut MenuSurfaceMotionState,
+    elapsed_seconds: f64,
+    reduced_motion: bool,
+) -> bool {
+    let seconds = sanitize_f64_clamped(elapsed_seconds, 0.0, 0.1, 0.0);
+    if reduced_motion || !menu_surface_valid(state) {
+        *state = MENU_SURFACE_SNAP;
+        return true;
+    }
+    if seconds > 0.0 {
+        for (pos, vel, target, frequency) in [
+            (&mut state.scale_x, &mut state.scale_x_velocity, 1.0, 30.0),
+            (&mut state.scale_y, &mut state.scale_y_velocity, 1.0, 34.0),
+            (&mut state.x, &mut state.x_velocity, 0.0, 30.0),
+            (&mut state.y, &mut state.y_velocity, 0.0, 32.0),
+            (&mut state.opacity, &mut state.opacity_velocity, 1.0, 42.0),
+        ] {
+            let spec = SpringStepSpec {
+                target,
+                frequency,
+                seconds,
+            };
+            advance_critically_damped_spring(pos, vel, spec);
+        }
+    }
+    if menu_surface_settled(state) {
+        *state = MENU_SURFACE_SNAP;
+        return true;
+    }
+    false
+}
+
+/// Advances the settings navigation selection pill spring (`vn_animation_step_nav_pill`).
+#[must_use]
+pub fn step_nav_pill(
+    state: &mut NavPillSpringState,
+    input: MenuNavStepInput,
+) -> (NavPillVisual, bool) {
+    let height = sanitize_f64_clamped(input.item_height, 24.0, 1e6, 30.0);
+    let target = sanitize_f64_clamped(input.target_y, 0.0, 1e6, 0.0);
+    let seconds = sanitize_f64_clamped(input.elapsed_seconds, 0.0, 0.1, 0.0);
+    let mut settled = false;
+
+    if input.reduced_motion || !nav_pill_state_valid(state, false) {
+        *state = snap_nav_pill(target, height);
+        settled = true;
+    } else if seconds > 0.0 {
+        settled = integrate_nav_pill(state, target, height, seconds);
+    }
+
+    let visual = NavPillVisual {
+        translate_y: (state.top + state.bottom - height) * 0.5,
+        scale_y: ((state.bottom - state.top) / height).clamp(0.72, 2.1),
+        scale_x: state.width_scale.clamp(0.90, 1.035),
+    };
+    (visual, settled)
+}
+
+fn nav_pill_settled(state: &NavPillSpringState, target: f64, height: f64) -> bool {
+    (state.top - target).abs() < 0.025
+        && (state.bottom - target - height).abs() < 0.025
+        && state.top_velocity.abs() < 0.25
+        && state.bottom_velocity.abs() < 0.25
+        && (state.width_scale - 1.0).abs() < 0.0005
+        && state.width_velocity.abs() < 0.01
+}
+
+fn integrate_nav_pill(
+    state: &mut NavPillSpringState,
+    target: f64,
+    height: f64,
+    seconds: f64,
+) -> bool {
+    let center = f64::midpoint(state.top, state.bottom);
+    let distance = target + height * 0.5 - center;
+    let leading = 36.0;
+    let trailing = leading - 15.0 / (1.0 + (distance.abs() / height) * 0.25);
+    let (top_freq, bot_freq) = if distance >= 0.0 {
+        (trailing, leading)
+    } else {
+        (leading, trailing)
+    };
+    step_spring_pair(
+        (&mut state.top, &mut state.top_velocity),
+        target,
+        top_freq,
+        seconds,
+    );
+    step_spring_pair(
+        (&mut state.bottom, &mut state.bottom_velocity),
+        target + height,
+        bot_freq,
+        seconds,
+    );
+    let stretch = ((state.bottom - state.top) / height).clamp(0.72, 2.1);
+    let width = (1.0 / stretch.sqrt()).clamp(0.90, 1.035);
+    step_spring_pair(
+        (&mut state.width_scale, &mut state.width_velocity),
+        width,
+        32.0,
+        seconds,
+    );
+    if nav_pill_settled(state, target, height) {
+        *state = snap_nav_pill(target, height);
+        return true;
+    }
+    false
+}
+
+fn nav_hover_valid(state: &NavHoverSpringState) -> bool {
+    state.y.is_finite()
+        && state.y_velocity.is_finite()
+        && state.opacity.is_finite()
+        && state.opacity_velocity.is_finite()
+        && state.selected_opacity.is_finite()
+        && state.selected_velocity.is_finite()
+        && state.y.abs() < 1e8
+        && state.y_velocity.abs() < 1e9
+}
+
+fn nav_hover_settled(
+    state: &NavHoverSpringState,
+    target: f64,
+    opacity: f64,
+    selected_opacity: f64,
+) -> bool {
+    spring_at_rest(state.y, state.y_velocity, target, (0.01, 0.1))
+        && spring_at_rest(
+            state.opacity,
+            state.opacity_velocity,
+            opacity,
+            (0.001, 0.01),
+        )
+        && spring_at_rest(
+            state.selected_opacity,
+            state.selected_velocity,
+            selected_opacity,
+            (0.001, 0.01),
+        )
+}
+
+fn integrate_nav_hover(state: &mut NavHoverSpringState, targets: (f64, f64, f64), seconds: f64) {
+    let (target, opacity, selected_opacity) = targets;
+    for (pos, vel, tgt, frequency) in [
+        (&mut state.y, &mut state.y_velocity, target, 34.0),
+        (
+            &mut state.opacity,
+            &mut state.opacity_velocity,
+            opacity,
+            32.0,
+        ),
+        (
+            &mut state.selected_opacity,
+            &mut state.selected_velocity,
+            selected_opacity,
+            32.0,
+        ),
+    ] {
+        let spec = SpringStepSpec {
+            target: tgt,
+            frequency,
+            seconds,
+        };
+        advance_critically_damped_spring(pos, vel, spec);
+    }
+}
+
+/// Advances the settings navigation hover spring (`vn_animation_step_nav_hover`).
+#[must_use]
+pub fn step_nav_hover(state: &mut NavHoverSpringState, input: NavHoverStepInput) -> bool {
+    let target = sanitize_f64_clamped(input.target_y, 0.0, 1e6, 0.0);
+    let opacity = if input.visible { 1.0 } else { 0.0 };
+    let selected_opacity = if input.selected { 1.0 } else { 0.0 };
+    let seconds = sanitize_f64_clamped(input.elapsed_seconds, 0.0, 0.1, 0.0);
+    let snap = NavHoverSpringState {
+        y: target,
+        y_velocity: 0.0,
+        opacity,
+        opacity_velocity: 0.0,
+        selected_opacity,
+        selected_velocity: 0.0,
+    };
+    if input.reduced_motion || !nav_hover_valid(state) {
+        *state = snap;
+        return true;
+    }
+    integrate_nav_hover(state, (target, opacity, selected_opacity), seconds);
+    if nav_hover_settled(state, target, opacity, selected_opacity) {
+        *state = snap;
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -1586,5 +2076,168 @@ mod tests {
             let end = coeffs[n - 4] + coeffs[n - 3] + coeffs[n - 2] + coeffs[n - 1];
             prop_assert!((end - 1.0).abs() <= 1e-10);
         }
+
+        #[test]
+        fn nav_and_menu_springs_always_stay_finite_and_converge_under_reduced_motion(
+            top in -1e4f64..1e4f64,
+            height in 16.0f64..200.0,
+            target in -100.0f64..1e4f64,
+            dt in -0.1f64..0.2,
+            reduced in any::<bool>(),
+        ) {
+            let mut pill = NavPillSpringState {
+                top,
+                bottom: top + height,
+                top_velocity: 0.0,
+                bottom_velocity: 0.0,
+                width_scale: 1.0,
+                width_velocity: 0.0,
+            };
+            let step_in = MenuNavStepInput {
+                target_y: target,
+                item_height: height,
+                elapsed_seconds: dt,
+                reduced_motion: reduced,
+            };
+            let (vis_menu, settled_menu) = step_menu_highlight(&mut pill, step_in);
+            prop_assert!(vis_menu.translate_y.is_finite() && vis_menu.scale_x.is_finite() && vis_menu.scale_y.is_finite());
+            if reduced {
+                prop_assert!(settled_menu);
+            }
+
+            let mut nav = NavPillSpringState {
+                top,
+                bottom: top + height,
+                top_velocity: 0.0,
+                bottom_velocity: 0.0,
+                width_scale: 1.0,
+                width_velocity: 0.0,
+            };
+            let (vis_nav, settled_nav) = step_nav_pill(&mut nav, step_in);
+            prop_assert!(vis_nav.translate_y.is_finite() && vis_nav.scale_x.is_finite() && vis_nav.scale_y.is_finite());
+            if reduced {
+                prop_assert!(settled_nav);
+            }
+
+            let mut hover = NavHoverSpringState {
+                y: top,
+                y_velocity: 0.0,
+                opacity: 0.5,
+                opacity_velocity: 0.0,
+                selected_opacity: 0.5,
+                selected_velocity: 0.0,
+            };
+            let settled_hover = step_nav_hover(
+                &mut hover,
+                NavHoverStepInput {
+                    target_y: target,
+                    visible: true,
+                    selected: false,
+                    elapsed_seconds: dt,
+                    reduced_motion: reduced,
+                },
+            );
+            prop_assert!(hover.y.is_finite() && hover.opacity.is_finite());
+            if reduced {
+                prop_assert!(settled_hover);
+            }
+
+            let mut surface = MenuSurfaceMotionState {
+                scale_x: 0.9,
+                scale_y: 0.9,
+                x: 4.0,
+                y: -8.0,
+                opacity: 0.0,
+                scale_x_velocity: 0.0,
+                scale_y_velocity: 0.0,
+                x_velocity: 0.0,
+                y_velocity: 0.0,
+                opacity_velocity: 0.0,
+            };
+            let settled_surf = step_menu_surface(&mut surface, dt, reduced);
+            prop_assert!(surface.scale_x.is_finite() && surface.opacity.is_finite());
+            if reduced {
+                prop_assert!(settled_surf);
+            }
+        }
+    }
+
+    #[test]
+    fn menu_and_nav_pill_springs_settle() {
+        let mut pill = snap_nav_pill(0.0, 36.0);
+        let mut nav = snap_nav_pill(0.0, 40.0);
+        let (mut settled, mut nav_settled) = (false, false);
+        for _ in 0..180 {
+            settled = settled
+                || step_menu_highlight(
+                    &mut pill,
+                    MenuNavStepInput {
+                        target_y: 108.0,
+                        item_height: 36.0,
+                        elapsed_seconds: 0.016,
+                        reduced_motion: false,
+                    },
+                )
+                .1;
+            nav_settled = nav_settled
+                || step_nav_pill(
+                    &mut nav,
+                    MenuNavStepInput {
+                        target_y: 160.0,
+                        item_height: 40.0,
+                        elapsed_seconds: 0.016,
+                        reduced_motion: false,
+                    },
+                )
+                .1;
+        }
+        assert!(settled && nav_settled);
+        assert!((pill.top - 108.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn menu_surface_spring_settles() {
+        let mut surf = MenuSurfaceMotionState {
+            scale_x: 0.85,
+            scale_y: 0.85,
+            x: 0.0,
+            y: -12.0,
+            opacity: 0.0,
+            scale_x_velocity: 0.0,
+            scale_y_velocity: 0.0,
+            x_velocity: 0.0,
+            y_velocity: 0.0,
+            opacity_velocity: 0.0,
+        };
+        let mut settled = false;
+        for _ in 0..180 {
+            settled = settled || step_menu_surface(&mut surf, 0.016, false);
+        }
+        assert!(settled);
+    }
+
+    #[test]
+    fn nav_hover_spring_settles() {
+        let mut hover = NavHoverSpringState {
+            y: 0.0,
+            y_velocity: 0.0,
+            opacity: 0.0,
+            opacity_velocity: 0.0,
+            selected_opacity: 0.0,
+            selected_velocity: 0.0,
+        };
+        let input = NavHoverStepInput {
+            target_y: 80.0,
+            visible: true,
+            selected: true,
+            elapsed_seconds: 0.016,
+            reduced_motion: false,
+        };
+        let mut settled = false;
+        for _ in 0..180 {
+            settled = settled || step_nav_hover(&mut hover, input);
+        }
+        assert!(settled);
+        assert!((hover.opacity - 1.0).abs() < 1e-9);
     }
 }

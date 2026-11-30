@@ -41,13 +41,15 @@ pub use nav_tabs::{
     resolve_full_nav_tab_order,
 };
 pub use rules::{
-    FileIconExtensionFlags, FullscreenHidePolicy, FullscreenType, MscIconParseResult, ScreenRect,
-    WindowStyleFlags, can_probe_local_filesystem_path, can_probe_local_filesystem_path_u16,
+    CoalescingPostDecision, CoalescingPostInput, FileIconExtensionFlags, FullscreenHidePolicy,
+    FullscreenType, MscIconParseResult, ScreenRect, WindowStyleFlags,
+    can_probe_local_filesystem_path, can_probe_local_filesystem_path_u16,
     classify_file_icon_extension, classify_file_icon_extension_u16, classify_fullscreen_rect,
-    compute_file_icon_evict_count, greeting_uses_english_handwriting, greeting_uses_vietnamese,
-    greeting_uses_vietnamese_u16, is_blocked_window_class, is_blocked_window_class_u16,
-    is_high_process_priority, is_high_process_priority_u16, normalize_process_priority,
-    parse_msc_icon_xml, parse_msc_icon_xml_u16, should_hide_for_fullscreen_type,
+    compute_file_icon_evict_count, evaluate_coalescing_post, greeting_uses_english_handwriting,
+    greeting_uses_vietnamese, greeting_uses_vietnamese_u16, is_blocked_window_class,
+    is_blocked_window_class_u16, is_high_process_priority, is_high_process_priority_u16,
+    normalize_process_priority, parse_msc_icon_xml, parse_msc_icon_xml_u16,
+    should_hide_for_fullscreen_type,
 };
 pub use shell_state::{
     DisplayOwnership, FullscreenAutoHideState, FullscreenEvalOutput, FullscreenEvalParams,
@@ -56,7 +58,11 @@ pub use shell_state::{
     ShellCoordinator, TransitionDispatchOutcome, TransitionPlan, compute_zorder_burst_delays,
     should_process_foreground_event, should_throttle_topmost_assert,
 };
-pub use timer::{compute_due_timestamp, compute_wakeup_delay_ms};
+pub use timer::{
+    ProgressiveBlurCascadeInput, ProgressiveBlurStep, SmoothScrollInput, SmoothScrollOutput,
+    compute_due_timestamp, compute_progressive_blur_cascade, compute_wakeup_delay_ms,
+    smooth_scroll_step,
+};
 
 #[cfg(test)]
 pub(super) fn miri_safe_proptest_config() -> proptest::test_runner::Config {

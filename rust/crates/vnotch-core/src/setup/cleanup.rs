@@ -284,6 +284,79 @@ fn prune_empty_dirs(root: &Path, targets: &[super::manifest::InstalledFile], pre
     }
 }
 
+/// Returns `true` when `name` is exactly 32 ASCII hexadecimal characters (`vn_app_file_cleanup_is_guid_name`).
+#[must_use]
+pub fn is_guid_name(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` when `name` matches `<destination>.<32-hex-guid>.tmp` (`vn_app_file_cleanup_is_atomic_temporary`).
+#[must_use]
+pub fn is_atomic_temporary(name: &str, destination: &str) -> bool {
+    let expected_len = destination.len().saturating_add(37);
+    if name.len() != expected_len || !name.is_char_boundary(destination.len()) {
+        return false;
+    }
+    let (prefix, rest) = name.split_at(destination.len());
+    if !prefix.eq_ignore_ascii_case(destination) {
+        return false;
+    }
+    let Some(after_dot) = rest.strip_prefix('.') else {
+        return false;
+    };
+    if after_dot.len() != 36 || !after_dot.is_char_boundary(32) {
+        return false;
+    }
+    let (guid, ext) = after_dot.split_at(32);
+    ext.eq_ignore_ascii_case(".tmp") && is_guid_name(guid)
+}
+
+/// Metrics describing a cleanup candidate file (`vn_app_file_cleanup_should_delete_candidate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupCandidateMetrics {
+    /// File age in 100ns ticks.
+    pub age_ticks: i64,
+    /// Minimum protected age in 100ns ticks.
+    pub min_age_ticks: i64,
+    /// Retention horizon in 100ns ticks.
+    pub retention_ticks: i64,
+    /// Current total directory size in bytes.
+    pub total_bytes: i64,
+    /// Configured byte budget cap.
+    pub max_bytes: i64,
+}
+
+/// Evaluates whether a cleanup candidate file should be deleted (`vn_app_file_cleanup_should_delete_candidate`).
+#[must_use]
+pub const fn should_delete_candidate(metrics: CleanupCandidateMetrics) -> bool {
+    if metrics.age_ticks < metrics.min_age_ticks {
+        return false;
+    }
+    !(metrics.age_ticks < metrics.retention_ticks && metrics.total_bytes <= metrics.max_bytes)
+}
+
+fn chars_eq_icase(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// Returns `true` when `path` equals `active` or either is a direct/nested child of the other (`vn_app_file_cleanup_is_path_relation_protected`).
+#[must_use]
+pub fn is_path_relation_protected(path: &str, active: &str) -> bool {
+    let mut ia = path.chars();
+    let mut ib = active.chars();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                if !chars_eq_icase(ca, cb) {
+                    return false;
+                }
+            }
+            (None | Some('\\'), None) | (None, Some('\\')) => return true,
+            _ => return false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +466,43 @@ mod tests {
         assert!(edited.exists());
         assert!(partial.join(MANIFEST_FILE_NAME).exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn app_file_cleanup_predicates_match_policy() {
+        let guid = "0123456789abcdefABCDEF0123456789";
+        assert!(is_guid_name(guid));
+        assert!(!is_guid_name("0123456789abcdef"));
+        assert!(!is_guid_name("0123456789abcdefABCDEF012345678g"));
+
+        let temp = format!("Settings.JSON.{guid}.TMP");
+        assert!(is_atomic_temporary(&temp, "settings.json"));
+        assert!(!is_atomic_temporary(&temp, "other.json"));
+        assert!(!is_atomic_temporary(
+            "settings.json.1234.tmp",
+            "settings.json"
+        ));
+
+        let should_del = |age_ticks, min_age_ticks, retention_ticks, total_bytes, max_bytes| {
+            should_delete_candidate(CleanupCandidateMetrics {
+                age_ticks,
+                min_age_ticks,
+                retention_ticks,
+                total_bytes,
+                max_bytes,
+            })
+        };
+        assert!(!should_del(10, 20, 100, 1000, 500));
+        assert!(!should_del(50, 20, 100, 400, 500));
+        assert!(should_del(50, 20, 100, 600, 500));
+        assert!(should_del(100, 20, 100, 400, 500));
+
+        assert!(is_path_relation_protected(r"C:\App\Data", r"c:\app\data"));
+        assert!(is_path_relation_protected(
+            r"C:\App\Data\sub",
+            r"c:\app\data"
+        ));
+        assert!(is_path_relation_protected(r"C:\App", r"c:\app\data"));
+        assert!(!is_path_relation_protected(r"C:\App2", r"c:\app"));
     }
 }

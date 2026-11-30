@@ -10,6 +10,7 @@ pub mod math;
 pub mod numberflow;
 pub mod orb;
 pub mod particles;
+pub mod text_policy;
 pub mod trie;
 pub mod visualizer;
 
