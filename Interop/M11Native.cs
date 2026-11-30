@@ -364,6 +364,12 @@ internal static unsafe partial class M11Native
         byte* outHasLetter);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_translation_structured_normalize_social_icons_v2(
+        byte* textUtf8,
+        uint textLen,
+        VnOwnedBytes* outUtf8);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_translation_lang_detect_v2(
         byte* textUtf8,
         uint textLen,

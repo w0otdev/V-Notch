@@ -42,21 +42,27 @@ internal static class TranslationStructuredText
 
     internal static bool IsOnlyIcons(string text) => ContainsOnlyIcons(text, allowWhitespace: true);
 
-    internal static string NormalizeSocialIcons(string text)
+    internal static unsafe string NormalizeSocialIcons(string text)
     {
-        if (string.IsNullOrEmpty(text) || !text.Contains("fbcdn.net", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(text))
         {
             return text;
         }
 
-        List<MarkdownIrOp> ops = AiMarkdown.ParseIr(text, linkImages: true);
-        List<(string Label, string Url)> icons = CollectSocialIconLinks(ops);
-        if (icons.Count == 0)
+        return M11Native.WithUtf8(text, utf8 =>
         {
-            return text;
-        }
+            VnOwnedBytes owned = default;
+            fixed (byte* p = utf8)
+            {
+                if (M11Native.vn_translation_structured_normalize_social_icons_v2(p, (uint)utf8.Length, &owned) != 0)
+                {
+                    owned.Free();
+                    return text;
+                }
+            }
 
-        return ReplaceSocialIconTokens(text, icons);
+            return M11Native.CopyOwnedUtf8AndFree(ref owned);
+        });
     }
 
     internal static bool IsSocialIcon(string? url, string label)
@@ -152,27 +158,6 @@ internal static class TranslationStructuredText
         return any;
     }
 
-    private static List<(string Label, string Url)> CollectSocialIconLinks(List<MarkdownIrOp> ops)
-    {
-        var result = new List<(string Label, string Url)>();
-        bool inCodeBlock = false;
-        for (int i = 0; i < ops.Count; i++)
-        {
-            MarkdownIrOp op = ops[i];
-            if (op.Kind == MarkdownIrOpKind.StartCodeBlock) { inCodeBlock = true; continue; }
-            if (op.Kind == MarkdownIrOpKind.EndCodeBlock) { inCodeBlock = false; continue; }
-            if (inCodeBlock || op.Kind != MarkdownIrOpKind.StartLink) continue;
-
-            string? label = ReadTextOnlyLinkLabel(ops, ref i);
-            if (label != null && IsSocialIcon(op.Text, label))
-            {
-                result.Add((label, op.Text!));
-            }
-        }
-
-        return result;
-    }
-
     private static string? ReadTextOnlyLinkLabel(List<MarkdownIrOp> ops, ref int index)
     {
         var sb = new StringBuilder();
@@ -196,47 +181,6 @@ internal static class TranslationStructuredText
         }
 
         return null;
-    }
-
-    private static string ReplaceSocialIconTokens(string text, List<(string Label, string Url)> icons)
-    {
-        string updated = text;
-        foreach ((string label, string url) in icons)
-        {
-            updated = ReplaceOutsideBackticks(updated, $"![{label}]({url})", label);
-            updated = ReplaceOutsideBackticks(updated, $"[{label}]({url})", label);
-        }
-
-        return updated;
-    }
-
-    private static string ReplaceOutsideBackticks(string text, string pattern, string replacement)
-    {
-        var sb = new StringBuilder(text.Length);
-        int i = 0;
-        while (i < text.Length)
-        {
-            if (text[i] == '`')
-            {
-                int close = text.IndexOf('`', i + 1);
-                int spanEnd = close >= 0 ? close + 1 : text.Length;
-                sb.Append(text, i, spanEnd - i);
-                i = spanEnd;
-                continue;
-            }
-
-            if (text.AsSpan(i).StartsWith(pattern, StringComparison.Ordinal))
-            {
-                sb.Append(replacement);
-                i += pattern.Length;
-                continue;
-            }
-
-            sb.Append(text[i]);
-            i++;
-        }
-
-        return sb.ToString();
     }
 
     private static string[]? SourceSignature(string text)
