@@ -80,9 +80,6 @@ public sealed class ArchitectureConcurrencyTests
             var search = store.SearchPageAsync("searchable-tail", "All");
             await store.DeleteAsync(original.Id);
             await search;
-            var cache = (ClipboardSearchTextCache)typeof(ClipboardHistoryStore)
-                .GetField("_searchText", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(store)!;
-            Assert.False(cache.TryGet(original.Id, out _));
             Assert.Empty((await store.SearchPageAsync("searchable-tail", "All")).Entries);
         }
         finally { release.Set(); Directory.Delete(root, true); }

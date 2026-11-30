@@ -1,0 +1,395 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Text;
+using VNotch.Models;
+using VNotch.Services.Clipboard;
+
+namespace VNotch.Interop;
+
+internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
+{
+    public ClipboardStoreSafeHandle() { }
+
+    private ClipboardStoreSafeHandle(nint handle) : base(handle) { }
+
+    internal static ClipboardStoreSafeHandle Open(string rootDirectory, in M08Native.VnClipboardPolicyPod policy, nint sessionHandle = 0)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(rootDirectory);
+        var podPolicy = policy;
+        return M08Native.WithUtf8(rootDirectory, (rootPtr, rootLen) =>
+        {
+            var req = new M08Native.VnClipboardOpenReq
+            {
+                RootUtf8 = rootPtr,
+                RootLen = rootLen,
+                Policy = podPolicy,
+            };
+            int status = M08Native.vn_clipboard_store_open(sessionHandle, &req, out long rawHandle);
+            ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_open));
+            return new ClipboardStoreSafeHandle((nint)rawHandle);
+        });
+    }
+
+    internal ClipboardImportResult Capture(ClipboardCapture capture, bool approved)
+    {
+        byte[] payload = M08Postcard.EncodeCaptureRequest(capture, approved);
+        return UseHandle(rawHandle =>
+        {
+            fixed (byte* reqPtr = payload)
+            {
+                int status = M08Native.vn_clipboard_store_capture(rawHandle, reqPtr, (uint)payload.Length, out var owned);
+                try
+                {
+                    if (status == (int)NativeStatus.LimitExceeded)
+                    {
+                        throw new ClipboardImportLimitException();
+                    }
+
+                    ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_capture));
+                    return M08Postcard.DecodeImportResult(owned.AsSpan());
+                }
+                finally
+                {
+                    owned.Free();
+                }
+            }
+        });
+    }
+
+    internal (ulong QueryId, M08Postcard.SearchPageResult Page) Search(string query, string category, int offset, int count, long nowUtcTicks)
+    {
+        return UseHandle(rawHandle => M08Native.WithUtf8Pair(query, category, (qPtr, qLen, cPtr, cLen) =>
+        {
+            var req = new M08Native.VnClipboardSearchReq
+            {
+                QueryUtf8 = qPtr,
+                QueryLen = qLen,
+                CategoryUtf8 = cPtr,
+                CategoryLen = cLen,
+                Offset = offset,
+                Count = count,
+                NowUtcTicks = nowUtcTicks,
+            };
+            int status = M08Native.vn_clipboard_store_search(rawHandle, &req, out ulong queryId, out var owned);
+            try
+            {
+                ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_search));
+                return (queryId, M08Postcard.DecodeSearchPage(owned.AsSpan()));
+            }
+            finally
+            {
+                owned.Free();
+            }
+        }));
+    }
+
+    internal ClipboardContent? TryGetContent(Guid id, uint flags = 0, int targetWidth = 0, int targetHeight = 0)
+    {
+        return UseHandle(rawHandle =>
+        {
+            var req = CreateContentReq(id, flags & ~2u, targetWidth, targetHeight);
+            int status = M08Native.vn_clipboard_store_get_content(rawHandle, &req, out var owned);
+            try
+            {
+                if (status == (int)NativeStatus.InvalidArgument)
+                {
+                    return null;
+                }
+
+                ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_get_content));
+                return M08Postcard.DecodeContent(owned.AsSpan());
+            }
+            finally
+            {
+                owned.Free();
+            }
+        });
+    }
+
+    internal byte[]? TryGetPreviewBytes(Guid id)
+    {
+        return UseHandle(rawHandle =>
+        {
+            var req = CreateContentReq(id, 2u, 0, 0);
+            int status = M08Native.vn_clipboard_store_get_content(rawHandle, &req, out var owned);
+            try
+            {
+                if (status == (int)NativeStatus.InvalidArgument || status == (int)NativeStatus.Unauthorized)
+                {
+                    return null;
+                }
+
+                ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_get_content));
+                return owned.Len == 0 ? null : owned.AsSpan().ToArray();
+            }
+            finally
+            {
+                owned.Free();
+            }
+        });
+    }
+
+    internal ClipboardUnlockResult Unlock(SecureString pin, bool createIfMissing)
+    {
+        ArgumentNullException.ThrowIfNull(pin);
+        byte[]? utf8 = null;
+        nint bstr = 0;
+        try
+        {
+            bstr = Marshal.SecureStringToBSTR(pin);
+            int charCount = pin.Length;
+            ReadOnlySpan<char> chars = bstr == 0 ? ReadOnlySpan<char>.Empty : new ReadOnlySpan<char>((void*)bstr, charCount);
+            int maxBytes = Encoding.UTF8.GetMaxByteCount(charCount);
+            utf8 = new byte[Math.Max(1, maxBytes)];
+            int byteLen = chars.IsEmpty ? 0 : Encoding.UTF8.GetBytes(chars, utf8);
+            return Unlock(utf8.AsSpan(0, byteLen), createIfMissing);
+        }
+        finally
+        {
+            if (bstr != 0) Marshal.ZeroFreeBSTR(bstr);
+            if (utf8 != null) Array.Clear(utf8);
+        }
+    }
+
+    internal ClipboardUnlockResult Unlock(ReadOnlySpan<byte> pinUtf8, bool createIfMissing)
+    {
+        byte[] pinnedCopy = pinUtf8.IsEmpty ? [0] : pinUtf8.ToArray();
+        int byteLen = pinUtf8.Length;
+        try
+        {
+            return UseHandle(rawHandle =>
+            {
+                fixed (byte* pinPtr = pinnedCopy)
+                {
+                    var req = new M08Native.VnClipboardUnlockReq
+                    {
+                        PinUtf8 = pinPtr,
+                        PinLen = (uint)byteLen,
+                        CreateIfMissing = createIfMissing ? (byte)1 : (byte)0,
+                    };
+                    int status = M08Native.vn_clipboard_store_unlock(rawHandle, &req, out var resp);
+                    ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_unlock));
+                    var unlockStatus = resp.UnlockStatus switch
+                    {
+                        1 => ClipboardUnlockStatus.Success,
+                        2 => ClipboardUnlockStatus.RateLimited,
+                        _ => ClipboardUnlockStatus.InvalidPin,
+                    };
+                    var retry = resp.RetryAfterUtcTicks > 0 ? new DateTime(resp.RetryAfterUtcTicks, DateTimeKind.Utc) : default;
+                    return new ClipboardUnlockResult(unlockStatus, retry);
+                }
+            });
+        }
+        finally
+        {
+            Array.Clear(pinnedCopy);
+        }
+    }
+
+    internal void Lock(bool resetVault)
+    {
+        UseHandle(rawHandle =>
+        {
+            int status = M08Native.vn_clipboard_store_lock(rawHandle, resetVault ? (byte)1 : (byte)0);
+            ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_lock));
+            return 0;
+        });
+    }
+
+    internal string[] Export(byte op, ReadOnlySpan<Guid> ids, string[]? paths = null)
+    {
+        byte[] idBytes = PackIds(ids);
+        uint idCount = (uint)ids.Length;
+        byte[] pathsPayload = paths is { Length: > 0 } ? M08Postcard.EncodeStringList(paths) : [];
+        return UseHandle(rawHandle =>
+        {
+            fixed (byte* idsPtr = idBytes)
+            fixed (byte* pathsPtr = pathsPayload)
+            {
+                var req = new M08Native.VnClipboardExportReq
+                {
+                    IdsUuid16Ptr = idBytes.Length == 0 ? null : idsPtr,
+                    IdCount = idCount,
+                    Op = op,
+                    PathsPostcard = pathsPayload.Length == 0 ? null : pathsPtr,
+                    PathsLen = (uint)pathsPayload.Length,
+                };
+                int status = M08Native.vn_clipboard_store_export(rawHandle, &req, out var owned);
+                try
+                {
+                    ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_export));
+                    return M08Postcard.DecodeStringList(owned.AsSpan());
+                }
+                finally
+                {
+                    owned.Free();
+                }
+            }
+        });
+    }
+
+    internal void Delete(byte mode, ReadOnlySpan<Guid> ids)
+    {
+        byte[] idBytes = PackIds(ids);
+        uint idCount = (uint)ids.Length;
+        UseHandle(rawHandle =>
+        {
+            fixed (byte* idsPtr = idBytes)
+            {
+                int status = M08Native.vn_clipboard_store_delete(
+                    rawHandle, mode, idBytes.Length == 0 ? null : idsPtr, idCount);
+                ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_delete));
+                return 0;
+            }
+        });
+    }
+
+    internal void Prune(long nowUtcTicks, bool clearPublicUnpinned)
+    {
+        UseHandle(rawHandle =>
+        {
+            int status = M08Native.vn_clipboard_store_prune(rawHandle, nowUtcTicks, clearPublicUnpinned ? (byte)1 : (byte)0);
+            ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_prune));
+            return 0;
+        });
+    }
+
+    internal byte[] Update(uint op, Guid id, bool flag, ReadOnlySpan<byte> payload)
+    {
+        byte[] payloadArr = payload.IsEmpty ? [] : payload.ToArray();
+        return UseHandle(rawHandle =>
+        {
+            var req = new M08Native.VnClipboardUpdateReq { Op = op, Flag = flag ? (byte)1 : (byte)0 };
+            id.TryWriteBytes(new Span<byte>(req.IdUuid16, 16));
+            fixed (byte* payPtr = payloadArr)
+            {
+                req.PayloadPostcard = payloadArr.Length == 0 ? null : payPtr;
+                req.PayloadLen = (uint)payloadArr.Length;
+                int status = M08Native.vn_clipboard_store_update(rawHandle, &req, out var owned);
+                try
+                {
+                    ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_update));
+                    return owned.AsSpan().ToArray();
+                }
+                finally
+                {
+                    owned.Free();
+                }
+            }
+        });
+    }
+
+    internal ClipboardCapture ResolveDrop(
+        string? text,
+        string? html,
+        string? downloadUrl,
+        string? uriList,
+        string? imageUrl,
+        ReadOnlySpan<byte> rawImageBytes,
+        int rawWidth,
+        int rawHeight,
+        int rawStride,
+        string[]? filePaths,
+        bool allowNetwork)
+    {
+        byte[] pathsPayload = filePaths is { Length: > 0 } ? M08Postcard.EncodeStringList(filePaths) : [];
+        byte[] imageArr = rawImageBytes.IsEmpty ? [] : rawImageBytes.ToArray();
+        return UseHandle(rawHandle =>
+            M08Native.WithUtf8Pair(text, html, (tPtr, tLen, hPtr, hLen) =>
+            M08Native.WithUtf8Pair(downloadUrl, uriList, (dPtr, dLen, uPtr, uLen) =>
+            M08Native.WithUtf8(imageUrl, (iPtr, iLen) =>
+            {
+                fixed (byte* imgPtr = imageArr)
+                fixed (byte* pathsPtr = pathsPayload)
+                {
+                    var req = new M08Native.VnClipboardDropResolveReq
+                    {
+                        TextUtf8 = string.IsNullOrEmpty(text) ? null : tPtr,
+                        TextLen = string.IsNullOrEmpty(text) ? 0u : tLen,
+                        HtmlUtf8 = string.IsNullOrEmpty(html) ? null : hPtr,
+                        HtmlLen = string.IsNullOrEmpty(html) ? 0u : hLen,
+                        DownloadUrlUtf8 = string.IsNullOrEmpty(downloadUrl) ? null : dPtr,
+                        DownloadUrlLen = string.IsNullOrEmpty(downloadUrl) ? 0u : dLen,
+                        UriListUtf8 = string.IsNullOrEmpty(uriList) ? null : uPtr,
+                        UriListLen = string.IsNullOrEmpty(uriList) ? 0u : uLen,
+                        ImageUrlUtf8 = string.IsNullOrEmpty(imageUrl) ? null : iPtr,
+                        ImageUrlLen = string.IsNullOrEmpty(imageUrl) ? 0u : iLen,
+                        RawImageBytes = imageArr.Length == 0 ? null : imgPtr,
+                        RawImageLen = (uint)imageArr.Length,
+                        RawWidth = rawWidth,
+                        RawHeight = rawHeight,
+                        RawStride = rawStride,
+                        FilePathsPostcard = pathsPayload.Length == 0 ? null : pathsPtr,
+                        FilePathsLen = (uint)pathsPayload.Length,
+                        AllowNetwork = allowNetwork ? (byte)1 : (byte)0,
+                    };
+                    int status = M08Native.vn_clipboard_store_drop_resolve(rawHandle, &req, out var owned);
+                    try
+                    {
+                        ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_drop_resolve));
+                        return M08Postcard.DecodeCapture(owned.AsSpan());
+                    }
+                    finally
+                    {
+                        owned.Free();
+                    }
+                }
+            }))));
+    }
+
+    protected override bool ReleaseHandle()
+        => handle == 0 || M08Native.vn_clipboard_store_close((long)handle) == 0;
+
+    private T UseHandle<T>(Func<long, T> action)
+    {
+        bool added = false;
+        try
+        {
+            DangerousAddRef(ref added);
+            if (IsInvalid || IsClosed) throw new ObjectDisposedException(nameof(ClipboardStoreSafeHandle));
+            return action((long)DangerousGetHandle());
+        }
+        finally
+        {
+            if (added) DangerousRelease();
+        }
+    }
+
+    private static M08Native.VnClipboardContentReq CreateContentReq(Guid id, uint flags, int width, int height)
+    {
+        var req = new M08Native.VnClipboardContentReq
+        {
+            Flags = flags,
+            TargetWidth = width,
+            TargetHeight = height,
+        };
+        id.TryWriteBytes(new Span<byte>(req.IdUuid16, 16));
+        return req;
+    }
+
+    private static byte[] PackIds(ReadOnlySpan<Guid> ids)
+    {
+        if (ids.IsEmpty) return [];
+        var bytes = new byte[ids.Length * 16];
+        for (int i = 0; i < ids.Length; i++)
+        {
+            ids[i].TryWriteBytes(bytes.AsSpan(i * 16, 16));
+        }
+        return bytes;
+    }
+
+    private static void ThrowIfFailed(int status, string operation)
+    {
+        if (status == (int)NativeStatus.Ok) return;
+        throw (NativeStatus)status switch
+        {
+            NativeStatus.Cancelled => new OperationCanceledException($"{operation} was cancelled."),
+            NativeStatus.Unauthorized => new UnauthorizedAccessException($"{operation} failed: Unauthorized."),
+            NativeStatus.InvalidArgument => new ArgumentException($"{operation} failed: InvalidArgument."),
+            NativeStatus.LimitExceeded => new IOException($"{operation} failed: LimitExceeded."),
+            _ => new IOException($"{operation} failed: {(NativeStatus)status} ({status})."),
+        };
+    }
+}

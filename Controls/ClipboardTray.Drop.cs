@@ -15,15 +15,46 @@ public sealed partial class ClipboardTray
     private int _personalDropVersion;
     private readonly List<ClipboardDropReader.Payload> _pendingBrowserDrops = [];
 
-    private static long DropPayloadBytes(ClipboardDropReader.Payload payload)
+    private static readonly string[] BuiltInGroupNames = ["Work", "Ideas", "Email", "Shopping", "Receipts", "Important"];
+
+    private static readonly string[] ImageDropExtensions = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico"];
+
+    private static long DropPayloadBytes(ClipboardDropReader.Payload payload) => payload.EstimatedBytes;
+
+    private static bool IsLocalDropPath(string? path)
     {
-        long bytes = CapturePayloadBytes(payload.Capture) + (long)(payload.ImageUrl?.OriginalString.Length ?? 0) * sizeof(char);
-        if (payload.Bitmap is { } image)
+        if (string.IsNullOrWhiteSpace(path) || path.Contains('\0')) return false;
+        string trimmed = path.Trim();
+        return !trimmed.StartsWith(@"\\", StringComparison.Ordinal)
+            && !trimmed.StartsWith("//", StringComparison.Ordinal)
+            && !trimmed.StartsWith(@"\??\", StringComparison.Ordinal)
+            && !trimmed.StartsWith("file://", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool MatchesDropCategory(ClipboardEntry entry, string category) => category switch
+    {
+        "All" => !entry.IsArchived,
+        "Pin" => entry.IsPinned,
+        "Personal" => entry.IsPersonal,
+        "Archive" => entry.IsArchived,
+        "Text" => entry.Kind == ClipboardKind.Text,
+        "Code" => entry.Kind == ClipboardKind.Code,
+        "Links" => entry.Kind == ClipboardKind.Link,
+        "Colors" => entry.Kind == ClipboardKind.Color,
+        "Images" => entry.Kind == ClipboardKind.Image,
+        "Files" => entry.Kind == ClipboardKind.File,
+        _ => entry.Groups.Contains(category, StringComparer.OrdinalIgnoreCase),
+    };
+
+    private static bool MatchesDropFileCategory(string path, string category)
+    {
+        bool isImage = ImageDropExtensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
+        return category switch
         {
-            long rowBytes = ((long)image.PixelWidth * Math.Max(32, image.Format.BitsPerPixel) + 7) / 8;
-            bytes += rowBytes * image.PixelHeight;
-        }
-        return bytes;
+            "Images" => isImage,
+            "Files" => !isImage,
+            _ => false,
+        };
     }
 
     private bool TryQueueBrowserDrop(ClipboardDropReader.Payload payload)
@@ -100,15 +131,14 @@ public sealed partial class ClipboardTray
     internal static bool CanDropCategory(string category, ClipboardEntry[] entries, string[] files)
     {
         if (entries.Length == 0 && files.Length == 0) return false;
-        if (files.Any(path => !ClipboardImportPaths.IsLocal(path))) return false;
-        if (category is "All" or "Pin" or "Personal" or "Archive" || ClipboardClassifier.GroupNames.Contains(category) || ClipboardLabel.IsCustomId(category))
+        if (files.Any(path => !IsLocalDropPath(path))) return false;
+        if (category is "All" or "Pin" or "Personal" or "Archive" || BuiltInGroupNames.Contains(category) || ClipboardLabel.IsCustomId(category))
             return true;
         if (category is not ("Images" or "Files" or "Text" or "Code" or "Links" or "Colors")) return false;
         // Type tabs filter content; dropping must never relabel an incompatible item.
         return entries.Length > 0
-            ? entries.All(entry => ClipboardHistoryStore.MatchesCategory(entry, category))
-            : files.All(path => ClipboardHistoryStore.MatchesCategory(
-                new ClipboardEntry { Kind = ClipboardClassifier.Detect(new ClipboardCapture { FilePaths = [path] }) }, category));
+            ? entries.All(entry => MatchesDropCategory(entry, category))
+            : files.All(path => MatchesDropFileCategory(path, category));
     }
 
     private (ClipboardEntry[] Entries, string[] Files) DropPayload(IDataObject data)
@@ -148,7 +178,7 @@ public sealed partial class ClipboardTray
             catch (Exception ex) when (IsContentError(ex) || ex is System.Runtime.InteropServices.ExternalException)
             { StatusChanged(Loc.Get("clipboard.error")); }
 
-            if (controller != _controller || payload == null || !CanDropCategory(category, [new ClipboardEntry { Kind = payload.Kind }], [])) return;
+            if (controller != _controller || payload == null || !CanDropPayloadCategory(category, payload)) return;
             e.Effects = DragDropEffects.Copy;
             if (category == "Personal" && !controller.Store.IsPersonalUnlocked)
             {
@@ -213,6 +243,24 @@ public sealed partial class ClipboardTray
         if (completed && !_disposed && _controller == controller) SelectCategory(category);
     }
 
+    private static bool CanDropPayloadCategory(string category, ClipboardDropReader.Payload payload)
+    {
+        if (category is "All" or "Pin" or "Personal" or "Archive" || BuiltInGroupNames.Contains(category) || ClipboardLabel.IsCustomId(category))
+            return true;
+        if (payload.FilePaths is { Length: > 0 } files)
+            return CanDropCategory(category, [], files);
+        return category switch
+        {
+            "Images" => payload.RawImageBytes.Length > 0 || !string.IsNullOrWhiteSpace(payload.ImageUrl)
+                || !string.IsNullOrWhiteSpace(payload.DownloadUrl)
+                || (!string.IsNullOrWhiteSpace(payload.Html) && payload.Html.Contains("<img", StringComparison.OrdinalIgnoreCase)),
+            "Links" => !string.IsNullOrWhiteSpace(payload.UriList)
+                || Uri.TryCreate((payload.Text ?? string.Empty).Trim(), UriKind.Absolute, out _),
+            "Text" or "Code" or "Colors" => !string.IsNullOrWhiteSpace(payload.Text) || !string.IsNullOrWhiteSpace(payload.Html),
+            _ => false,
+        };
+    }
+
     internal async Task ImportCurrentCategoryDropAsync(IDataObject data)
     {
         if (_controller == null) return;
@@ -221,7 +269,7 @@ public sealed partial class ClipboardTray
         {
             var payload = ClipboardDropReader.Read(data);
             if (payload == null) return;
-            if (!CanDropCategory(category, [new ClipboardEntry { Kind = payload.Kind }], []))
+            if (!CanDropPayloadCategory(category, payload))
             {
                 StatusChanged(GetCategoryRejectReason(category));
                 return;

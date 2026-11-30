@@ -23,8 +23,8 @@ public sealed class ClipboardTrayOpeningPerformanceTests(ITestOutputHelper outpu
     public void PreparedMaskingProtectsNewAndRecycledCardsAndReusesUnchangedResults() => SharedStaTestRunner.RunAsync(async ct =>
     {
         using var tray = new ClipboardTray();
-        var ordinary = new ClipboardEntry { Title = "Project document", Preview = "Project document" };
-        var secret = new ClipboardEntry { Title = "password: synthetic-value", Preview = "password: synthetic-value" };
+        var ordinary = new ClipboardEntry { Title = "Project document", Preview = "Project document", IsSensitive = false };
+        var secret = new ClipboardEntry { Title = "password: synthetic-value", Preview = "password: synthetic-value", IsSensitive = true };
         var cards = tray.ResultCards;
         async Task Publish(ClipboardEntry[] entries)
         {
@@ -37,20 +37,20 @@ public sealed class ClipboardTrayOpeningPerformanceTests(ITestOutputHelper outpu
         Assert.Equal(false, ordinaryCard.GetCachedMasking(ordinary));
         Assert.Equal(true, secretCard.GetCachedMasking(secret));
         Assert.Equal(ordinary.Preview, ordinaryCard.DisplayPreview);
-        Assert.Equal(VNotch.Services.Clipboard.ClipboardSensitiveData.Mask, secretCard.Preview);
-        Assert.Equal(VNotch.Services.Clipboard.ClipboardSensitiveData.CreateLayoutMask(secret.Preview), secretCard.DisplayPreview);
-        Assert.Equal(VNotch.Services.Clipboard.ClipboardSensitiveData.Mask, secretCard.Title);
+        Assert.Equal(VNotch.Interop.M08Native.SensitiveMask, secretCard.Preview);
+        Assert.Equal(VNotch.Interop.M08Native.SensitiveMask, secretCard.DisplayPreview);
+        Assert.Equal(VNotch.Interop.M08Native.SensitiveMask, secretCard.Title);
         // Pinning has no effect on classification and needs no new worker scan.
         var pinned = ordinary with { IsPinned = true };
         var cached = tray.PrepareCardMaskingAsync(new[] { pinned, secret }, ct);
         Assert.True(cached.IsCompletedSuccessfully);
         Assert.False((await cached)[ordinary.Id]);
-        await Publish([pinned with { SourceApp = "Bitwarden" }, secret with { Title = ordinary.Title, Preview = ordinary.Preview }]);
+        await Publish([pinned with { IsSensitive = true, SourceApp = "Bitwarden" }, secret with { IsSensitive = false, Title = ordinary.Title, Preview = ordinary.Preview }]);
         Assert.Same(ordinaryCard, cards[0]);
         Assert.Same(secretCard, cards[1]);
         Assert.True(ordinaryCard.IsMasked);
-        Assert.Equal(VNotch.Services.Clipboard.ClipboardSensitiveData.Mask, ordinaryCard.Preview);
-        Assert.Equal(VNotch.Services.Clipboard.ClipboardSensitiveData.CreateLayoutMask(ordinary.Preview), ordinaryCard.DisplayPreview);
+        Assert.Equal(VNotch.Interop.M08Native.SensitiveMask, ordinaryCard.Preview);
+        Assert.Equal(VNotch.Interop.M08Native.SensitiveMask, ordinaryCard.DisplayPreview);
         Assert.False(secretCard.IsMasked);
         Assert.Equal(ordinary.Preview, secretCard.DisplayPreview);
         // Non-query callers also invalidate the cached flag when content changes.

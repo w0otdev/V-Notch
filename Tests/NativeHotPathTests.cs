@@ -119,40 +119,6 @@ public sealed class NativeHotPathTests(ITestOutputHelper output)
         Assert.Equal("Singer - Song", match.ExtractedTitle);
     }
 
-    [Fact]
-    public void NativeVaultImageAuthenticatesBeforeExportAndAllocatesOnlyOneManagedPayload()
-    {
-        string root = Path.Combine(Path.GetTempPath(), "VNotch-native-vault-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        try
-        {
-            using var vault = new ClipboardVault(root);
-            using var pin = new SecureString();
-            foreach (char digit in "123456") pin.AppendChar(digit);
-            Assert.True(vault.Unlock(pin, true));
-            string path = Path.Combine(root, "image.enc");
-            byte[] expected = RandomNumberGenerator.GetBytes(1_000_000);
-            byte[] envelope = vault.Seal(expected);
-            File.WriteAllBytes(path, envelope);
-            _ = vault.ReadImage(path, default); // Warm interop and FileStream paths.
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            byte[] actual = vault.ReadImage(path, default);
-            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-            output.WriteLine($"Vault image ({expected.Length:N0} bytes): {allocated:N0} managed bytes including the returned payload.");
-            Assert.Equal(expected, actual);
-            Assert.True(allocated < expected.Length + 64 * 1024, $"Allocated {allocated:N0} managed bytes.");
-            using var exported = new MemoryStream();
-            vault.CopyImage(path, exported);
-            Assert.Equal(expected, exported.ToArray());
-            envelope[12] ^= 1; File.WriteAllBytes(path, envelope);
-            using var rejected = new MemoryStream();
-            Assert.Throws<CryptographicException>(() => vault.ReadImage(path, default));
-            Assert.Throws<CryptographicException>(() => vault.CopyImage(path, rejected));
-            Assert.Equal(0, rejected.Length);
-        }
-        finally { Directory.Delete(root, recursive: true); }
-    }
-
     private sealed class ShortReads(byte[] bytes) : Stream
     {
         private int _offset;

@@ -1,326 +1,216 @@
-using System.Buffers;
+using System;
 using System.IO;
-using System.Net;
-using System.Net.Http;
-using System.Net.Sockets;
-using System.Runtime.InteropServices;
+using System.Linq;
+using System.Text;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using VNotch.Models;
 
 namespace VNotch.Services.Clipboard;
 
-internal static partial class ClipboardDropReader
+internal static class ClipboardDropReader
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_drop_extract_download_url_image(
-        ReadOnlySpan<char> downloadPtr,
-        int downloadLen,
-        out byte outFound,
-        out int outStartIndex);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_drop_validate_data_uri_image(
-        ReadOnlySpan<char> uriPtr,
-        int uriLen,
-        int maxImageBytes,
-        out byte outValid,
-        out int outCommaIndex);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_drop_strip_html_fragment_tags(
-        ReadOnlySpan<char> htmlPtr,
-        int htmlLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_clipboard_is_public_ip_bytes(
-        ReadOnlySpan<byte> addrPtr,
-        int addrLen,
-        out byte outIsPublic);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_drop_is_blocked_device_path(
-        ReadOnlySpan<char> pathPtr,
-        int pathLen,
-        out byte outBlocked);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_drop_extract_html_img_src(
-        ReadOnlySpan<char> htmlPtr,
-        int htmlLen,
-        out int outOffset,
-        out int outLength,
-        out byte outFound);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_drop_extract_source_url(
-        ReadOnlySpan<char> htmlPtr,
-        int htmlLen,
-        out int outOffset,
-        out int outLength,
-        out byte outFound);
-
-    internal sealed record Payload(ClipboardCapture Capture, Uri? ImageUrl = null, BitmapSource? Bitmap = null)
+    internal sealed class Payload
     {
-        internal ClipboardKind Kind => ImageUrl != null || Bitmap != null ? ClipboardKind.Image : ClipboardClassifier.Detect(Capture);
-    }
-    private const int MaxImageBytes = 20 * 1024 * 1024;
-    private static readonly HttpClient Client = CreateClient();
+        public Payload() { }
 
-    internal static HttpClient CreateClient(HttpMessageHandler? transport = null, NetworkPrivacy? privacy = null) =>
-        new(new NetworkPrivacy.PrivacyHandler(privacy ?? NetworkPrivacy.Current, NetworkFeature.Artwork,
-            transport ?? CreateImageTransport()))
-        { Timeout = TimeSpan.FromSeconds(20) };
-
-    private static SocketsHttpHandler CreateImageTransport() => new()
-    {
-        AllowAutoRedirect = false,
-        UseCookies = false,
-        // A proxy would resolve the destination again, bypassing the checked address.
-        UseProxy = false,
-        ConnectCallback = async (context, token) =>
+        public Payload(ClipboardCapture capture)
         {
-            var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, token).ConfigureAwait(false);
-            if (addresses.Length == 0 || addresses.Any(address => !IsPublicAddress(address)))
-                throw new HttpRequestException("Image downloads require a public Internet address.");
-            SocketException? failure = null;
-            foreach (var address in addresses)
-            {
-                var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-                try
-                {
-                    await socket.ConnectAsync(new IPEndPoint(address, context.DnsEndPoint.Port), token).ConfigureAwait(false);
-                    return new NetworkStream(socket, ownsSocket: true);
-                }
-                catch (SocketException ex) { socket.Dispose(); failure = ex; }
-                catch { socket.Dispose(); throw; }
-            }
-            throw new HttpRequestException("Could not connect to the image host.", failure);
+            Text = capture.Text;
+            Html = capture.Html;
+            FilePaths = capture.FilePaths;
+            RawImageBytes = capture.ImagePng ?? [];
         }
-    };
 
-    internal static bool IsPublicAddress(IPAddress address)
-    {
-        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-        Span<byte> b = stackalloc byte[16];
-        if (!address.TryWriteBytes(b, out int len)) return false;
-        return vn_clipboard_is_public_ip_bytes(b[..len], len, out byte isPublic) == 0 && isPublic != 0;
+        public string[]? FilePaths { get; init; }
+        public string? Text { get; init; }
+        public string? Html { get; init; }
+        public string? DownloadUrl { get; init; }
+        public string? UriList { get; init; }
+        public string? ImageUrl { get; init; }
+        public byte[] RawImageBytes { get; init; } = [];
+        public int RawWidth { get; init; }
+        public int RawHeight { get; init; }
+        public int RawStride { get; init; }
+
+        public bool HasContent =>
+            (FilePaths is { Length: > 0 })
+            || !string.IsNullOrWhiteSpace(Text)
+            || !string.IsNullOrWhiteSpace(Html)
+            || !string.IsNullOrWhiteSpace(DownloadUrl)
+            || !string.IsNullOrWhiteSpace(UriList)
+            || !string.IsNullOrWhiteSpace(ImageUrl)
+            || RawImageBytes.Length > 0;
+
+        public long EstimatedBytes =>
+            RawImageBytes.Length
+            + (Text?.Length ?? 0) * 2L
+            + (Html?.Length ?? 0) * 2L
+            + (DownloadUrl?.Length ?? 0) * 2L
+            + (UriList?.Length ?? 0) * 2L
+            + (ImageUrl?.Length ?? 0) * 2L;
     }
 
-    private static async Task<HttpResponseMessage> DownloadAsync(Uri uri, HttpClient client, CancellationToken token)
-    {
-        for (int hop = 0; hop <= 5; hop++)
-        {
-            if (uri.Scheme is not ("http" or "https") || uri.UserInfo.Length != 0)
-                throw new InvalidDataException("Unsupported image URL.");
-            var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-            if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308)) return response;
-            Uri? location = response.Headers.Location;
-            response.Dispose();
-            if (location == null) throw new InvalidDataException("Invalid image redirect.");
-            uri = location.IsAbsoluteUri ? location : new Uri(uri, location);
-        }
-        throw new InvalidDataException("Too many image redirects.");
-    }
-
-    private static readonly string[] SupportedDropFormats =
+    private static readonly string[] SupportedFormats =
     [
         DataFormats.FileDrop,
+        "DownloadURL",
+        "text/uri-list",
+        "UniformResourceLocatorW",
+        "UniformResourceLocator",
+        "text/x-moz-url",
+        DataFormats.Html,
+        "text/html",
+        "image/png",
+        "PNG",
         DataFormats.Bitmap,
         DataFormats.UnicodeText,
         DataFormats.Text,
-        DataFormats.Html,
-        "PNG",
-        "DownloadURL",
-        "text/uri-list",
     ];
 
-    internal static bool Supports(IDataObject data)
+    internal static bool Supports(IDataObject? data)
     {
+        if (data == null) return false;
+        foreach (string format in SupportedFormats)
+        {
+            if (SafeHasFormat(data, format)) return true;
+        }
+        return false;
+    }
+
+    internal static Payload? Read(IDataObject? data)
+    {
+        if (data == null) return null;
+
+        string[]? files = ReadFileDrop(data);
+        string? downloadUrl = ReadStringFormat(data, "DownloadURL");
+        string? uriList = ReadStringFormat(data, "text/uri-list")
+            ?? ReadStringFormat(data, "UniformResourceLocatorW")
+            ?? ReadStringFormat(data, "UniformResourceLocator")
+            ?? ReadMozUrlFirstLine(data);
+        string? html = ReadStringFormat(data, DataFormats.Html) ?? ReadStringFormat(data, "text/html");
+        string? text = ReadStringFormat(data, DataFormats.UnicodeText) ?? ReadStringFormat(data, DataFormats.Text);
+        var (rawBytes, rawW, rawH, rawStride) = ReadImage(data);
+
+        var payload = new Payload
+        {
+            FilePaths = files,
+            DownloadUrl = downloadUrl,
+            UriList = uriList,
+            Html = html,
+            Text = text,
+            RawImageBytes = rawBytes,
+            RawWidth = rawW,
+            RawHeight = rawH,
+            RawStride = rawStride,
+        };
+        return payload.HasContent ? payload : null;
+    }
+
+    private static bool SafeHasFormat(IDataObject data, string format)
+    {
+        try { return data.GetDataPresent(format); }
+        catch (Exception) { return false; }
+    }
+
+    private static string[]? ReadFileDrop(IDataObject data)
+    {
+        if (!SafeHasFormat(data, DataFormats.FileDrop)) return null;
         try
         {
-            for (int i = 0; i < SupportedDropFormats.Length; i++)
+            if (data.GetData(DataFormats.FileDrop) is string[] raw)
             {
-                if (data.GetDataPresent(SupportedDropFormats[i]))
-                    return true;
+                var filtered = raw.Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
+                return filtered.Length > 0 ? filtered : null;
             }
-            return false;
         }
-        catch (System.Runtime.InteropServices.COMException) { return false; }
+        catch (Exception)
+        {
+            // Ignore unreadable drag format.
+        }
+        return null;
     }
 
-    internal static bool IsBlockedDevicePath(string? path)
+    private static string? ReadMozUrlFirstLine(IDataObject data)
     {
-        if (string.IsNullOrEmpty(path)) return false;
-        ReadOnlySpan<char> span = path.AsSpan();
-        return vn_clipboard_drop_is_blocked_device_path(span, span.Length, out byte blocked) == 0 && blocked != 0;
+        string? raw = ReadStringFormat(data, "text/x-moz-url");
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        int nl = raw.IndexOfAny(['\r', '\n']);
+        return nl >= 0 ? raw[..nl] : raw;
     }
 
-    private static bool AreAllPathsLocal(string[] paths)
+    private static string? ReadStringFormat(IDataObject data, string format)
     {
-        for (int i = 0; i < paths.Length; i++)
-        {
-            if (IsBlockedDevicePath(paths[i]) || !ClipboardImportPaths.IsLocal(paths[i]))
-                return false;
-        }
-        return true;
-    }
-
-    // Read the OLE object before leaving the Drop event; it may expire after the first await.
-    internal static Payload? Read(IDataObject data)
-    {
-        if (data.GetDataPresent(DataFormats.FileDrop))
-        {
-            if (data.GetData(DataFormats.FileDrop) is not string[] { Length: > 0 } paths ||
-                paths.Length > ClipboardHistoryStore.MaxImportItems || !AreAllPathsLocal(paths)) return null;
-            return new(new ClipboardCapture { FilePaths = paths });
-        }
-        string text = ReadText(data, DataFormats.UnicodeText) ?? ReadText(data, DataFormats.Text) ?? "";
-        string html = ReadText(data, DataFormats.Html) ?? "";
-        var capture = new ClipboardCapture { Text = text, Html = html };
-        if (data.GetData(DataFormats.Bitmap) is BitmapSource bitmap)
-        {
-            if ((long)bitmap.PixelWidth * bitmap.PixelHeight > 32_000_000) throw new InvalidDataException("Image is too large.");
-            var snapshot = bitmap.Clone();
-            snapshot.Freeze();
-            return new(capture, Bitmap: snapshot);
-        }
-        if (data.GetData("PNG") is Stream png)
-        {
-            using var bytes = new MemoryStream();
-            CopyBounded(png, bytes);
-            return new(capture with { ImagePng = bytes.ToArray() });
-        }
-        string? image = null;
-        if (ReadText(data, "DownloadURL") is string download && vn_clipboard_drop_extract_download_url_image(download.AsSpan(), download.Length, out byte found, out int startIdx) == 0 && found != 0)
-        {
-            image = download[startIdx..];
-        }
-        if (image == null && (string.IsNullOrWhiteSpace(text) || Uri.TryCreate(text.Trim(), UriKind.Absolute, out _)))
-        {
-            ReadOnlySpan<char> htmlSpan = html.AsSpan();
-            if (vn_clipboard_drop_extract_html_img_src(htmlSpan, htmlSpan.Length, out int imgOff, out int imgLen, out byte imgFound) == 0 &&
-                imgFound != 0)
-            {
-                image = WebUtility.HtmlDecode(html.Substring(imgOff, imgLen));
-            }
-        }
-        if (image != null)
-        {
-            if (!Uri.TryCreate(image, UriKind.Absolute, out var uri))
-            {
-                ReadOnlySpan<char> htmlSpan = html.AsSpan();
-                if (vn_clipboard_drop_extract_source_url(htmlSpan, htmlSpan.Length, out int srcOff, out int srcLen, out byte srcFound) == 0 &&
-                    srcFound != 0 &&
-                    Uri.TryCreate(htmlSpan.Slice(srcOff, srcLen).Trim().ToString(), UriKind.Absolute, out var page))
-                {
-                    Uri.TryCreate(page, image, out uri);
-                }
-            }
-            if (uri?.Scheme is "http" or "https" or "data") return new(capture, uri);
-        }
-        if (string.IsNullOrWhiteSpace(text)) text = ReadText(data, "text/uri-list") ?? "";
-        if (string.IsNullOrWhiteSpace(text) && html.Length > 0)
-        {
-            char[]? rented = html.Length > 1024 ? ArrayPool<char>.Shared.Rent(html.Length) : null;
-            Span<char> buf = rented != null ? rented.AsSpan(0, html.Length) : stackalloc char[html.Length];
-            try
-            {
-                if (vn_clipboard_drop_strip_html_fragment_tags(html.AsSpan(), html.Length, buf, buf.Length, out int strippedLen) == 0)
-                    text = WebUtility.HtmlDecode(new string(buf[..strippedLen])).Trim();
-            }
-            finally
-            {
-                if (rented != null)
-                    ArrayPool<char>.Shared.Return(rented);
-            }
-        }
-        return string.IsNullOrWhiteSpace(text) ? null : new(capture with { Text = text });
-    }
-
-    internal static async Task<ClipboardCapture> ResolveAsync(Payload payload, CancellationToken cancellation = default,
-        HttpClient? client = null)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        cancellation = timeout.Token;
-        if (payload.Bitmap is { } bitmap)
-            return payload.Capture with { ImagePng = await Task.Run(() => Encode(bitmap), cancellation).ConfigureAwait(false) };
-        if (payload.ImageUrl is not { } uri)
-            return payload.Capture.ImagePng is { } png
-                ? payload.Capture with { ImagePng = await Task.Run(() => Decode(png), cancellation).ConfigureAwait(false) }
-                : payload.Capture;
-        byte[] bytes;
-        if (uri.Scheme == "data")
-        {
-            string value = uri.OriginalString;
-            if (vn_clipboard_drop_validate_data_uri_image(value.AsSpan(), value.Length, MaxImageBytes, out byte valid, out int comma) != 0 || valid == 0)
-                throw new InvalidDataException("Unsupported image data.");
-            bytes = Convert.FromBase64String(value[(comma + 1)..]);
-        }
-        else
-        {
-            using var response = await DownloadAsync(uri, client ?? Client, cancellation).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-            if (response.Content.Headers.ContentLength > MaxImageBytes) throw new InvalidDataException("Image is too large.");
-            await using var input = await response.Content.ReadAsStreamAsync(cancellation);
-            using var output = new MemoryStream();
-            var buffer = new byte[81920];
-            int read;
-            while ((read = await input.ReadAsync(buffer, cancellation)) > 0)
-            {
-                if (output.Length + read > MaxImageBytes) throw new InvalidDataException("Image is too large.");
-                await output.WriteAsync(buffer.AsMemory(0, read), cancellation);
-            }
-            bytes = output.ToArray();
-        }
-        return payload.Capture with { ImagePng = await Task.Run(() => Decode(bytes), cancellation) };
-    }
-
-    private static byte[] Decode(byte[] bytes)
-    {
-        using var stream = new MemoryStream(bytes);
-        var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
-        return Encode(decoder.Frames[0]);
-    }
-    private static string? ReadText(IDataObject data, string format)
-    {
-        if (!data.GetDataPresent(format)) return null;
-        object? value = data.GetData(format);
-        if (value is string text) return text.TrimEnd('\0');
-        if (value is not Stream stream) return null;
-        long position = stream.CanSeek ? stream.Position : 0;
+        if (!SafeHasFormat(data, format)) return null;
         try
         {
-            using var output = new MemoryStream();
-            CopyBounded(stream, output);
-            ReadOnlySpan<byte> bytes = output.GetBuffer().AsSpan(0, checked((int)output.Length));
-            bool unicode = format == DataFormats.UnicodeText || bytes.Length > 1 && bytes[1] == 0;
-            return (unicode ? System.Text.Encoding.Unicode : System.Text.Encoding.UTF8).GetString(bytes).Trim('\0', '\uFEFF');
+            object? value = data.GetData(format);
+            return value switch
+            {
+                string s => s.TrimEnd('\0'),
+                MemoryStream ms => DecodeStreamString(ms.ToArray(), format),
+                byte[] bytes => DecodeStreamString(bytes, format),
+                _ => null,
+            };
         }
-        finally { if (stream.CanSeek) stream.Position = position; }
-    }
-    private static byte[] Encode(BitmapSource bitmap)
-    {
-        if ((long)bitmap.PixelWidth * bitmap.PixelHeight > 32_000_000) throw new InvalidDataException("Image is too large.");
-        using var output = new NativeBufferStream();
-        var encoder = new PngBitmapEncoder();
-        encoder.Frames.Add(BitmapFrame.Create(bitmap));
-        encoder.Save(output);
-        if (output.Length > MaxImageBytes) throw new InvalidDataException("Image is too large.");
-        return output.ReadBuffered(static bytes => bytes.ToArray());
-    }
-    private static void CopyBounded(Stream input, Stream output)
-    {
-        var buffer = new byte[81920];
-        int read;
-        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+        catch (Exception)
         {
-            if (output.Length + read > MaxImageBytes) throw new InvalidDataException("Image is too large.");
-            output.Write(buffer, 0, read);
+            return null;
+        }
+    }
+
+    private static string DecodeStreamString(byte[] bytes, string format)
+    {
+        if (bytes.Length == 0) return string.Empty;
+        Encoding enc = format is "UniformResourceLocatorW" or "text/x-moz-url"
+            ? Encoding.Unicode
+            : Encoding.UTF8;
+        return enc.GetString(bytes).TrimEnd('\0');
+    }
+
+    private static (byte[] Bytes, int Width, int Height, int Stride) ReadImage(IDataObject data)
+    {
+        byte[]? png = ReadBinaryFormat(data, "image/png") ?? ReadBinaryFormat(data, "PNG");
+        if (png is { Length: > 0 }) return (png, 0, 0, 0);
+        if (!SafeHasFormat(data, DataFormats.Bitmap)) return ([], 0, 0, 0);
+
+        try
+        {
+            if (data.GetData(DataFormats.Bitmap) is not BitmapSource src || src.PixelWidth <= 0 || src.PixelHeight <= 0)
+            {
+                return ([], 0, 0, 0);
+            }
+
+            var bgra = src.Format == PixelFormats.Bgra32 ? src : new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+            int width = bgra.PixelWidth;
+            int height = bgra.PixelHeight;
+            int stride = checked(width * 4);
+            var pixels = new byte[checked(stride * height)];
+            bgra.CopyPixels(pixels, stride, 0);
+            return (pixels, width, height, stride);
+        }
+        catch (Exception)
+        {
+            return ([], 0, 0, 0);
+        }
+    }
+
+    private static byte[]? ReadBinaryFormat(IDataObject data, string format)
+    {
+        if (!SafeHasFormat(data, format)) return null;
+        try
+        {
+            return data.GetData(format) switch
+            {
+                MemoryStream ms => ms.ToArray(),
+                byte[] bytes => bytes,
+                _ => null,
+            };
+        }
+        catch (Exception)
+        {
+            return null;
         }
     }
 }

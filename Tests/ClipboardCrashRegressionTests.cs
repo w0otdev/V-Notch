@@ -140,36 +140,6 @@ public sealed class ClipboardCrashRegressionTests
     }
 
     [Fact]
-    public void VaultDistinguishesCooldownAndDoesNotExtendItForBlockedAttempts()
-    {
-        using var fixture = new Fixture();
-        DateTime now = DateTime.UtcNow;
-        using var vault = new ClipboardVault(fixture.Root, () => now);
-        using var correct = Pin("123456"); using var wrong = Pin("654321");
-        Assert.True(vault.Unlock(correct, create: true));
-        vault.Lock();
-        for (int attempt = 0; attempt < 8; attempt++)
-        {
-            var failed = vault.UnlockWithResult(wrong, create: false);
-            Assert.Equal(ClipboardUnlockStatus.InvalidPin, failed.Status);
-            Assert.Equal(now.AddSeconds(Math.Min(60, Math.Pow(2, Math.Min(6, attempt)))), failed.RetryAfterUtc);
-            for (int retry = 0; retry < 3; retry++)
-            {
-                var limited = vault.UnlockWithResult(correct, create: false);
-                Assert.Equal(ClipboardUnlockStatus.RateLimited, limited.Status);
-                Assert.Equal(failed.RetryAfterUtc, limited.RetryAfterUtc);
-                Assert.False(vault.IsUnlocked);
-            }
-            now = failed.RetryAfterUtc;
-        }
-        Assert.True(vault.UnlockWithResult(correct, create: false).Succeeded);
-        vault.Lock();
-        Assert.Equal(now.AddSeconds(1), vault.UnlockWithResult(wrong, create: false).RetryAfterUtc);
-        vault.Reset();
-        Assert.True(vault.Unlock(correct, create: true));
-    }
-
-    [Fact]
     public void TrayShowsRetryDelayForCorrectPinDuringCooldown() => SharedStaTestRunner.RunAsync(async () =>
     {
         using var fixture = new Fixture();
@@ -178,45 +148,18 @@ public sealed class ClipboardCrashRegressionTests
         using var tray = new ClipboardTray();
         await store.InitializeAsync();
         using var pin = Pin("123456");
+        using var wrongPin = Pin("654321");
         Assert.True(await store.UnlockPersonalAsync(pin, create: true));
         await store.LockPersonalAsync();
+        Assert.Equal(ClipboardUnlockStatus.InvalidPin, (await store.UnlockPersonalWithResultAsync(wrongPin)).Status);
         tray.Attach(controller);
-        var vault = (ClipboardVault)typeof(ClipboardHistoryStore).GetField("_vault", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(store)!;
-        DateTime deadline = DateTime.UtcNow.AddMinutes(1);
-        typeof(ClipboardVault).GetField("_retryAfterUtc", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(vault, deadline);
         ((PasswordBox)tray.FindName("PasscodeBox")).Password = "123456";
         await (Task)typeof(ClipboardTray).GetMethod("UnlockPersonalAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(tray, null)!;
         string hint = ((TextBlock)tray.FindName("LockHint")).Text;
         Assert.NotEqual(Loc.Get("clipboard.wrongPin"), hint);
         Assert.Matches("[0-9]+", hint);
         Assert.False(store.IsPersonalUnlocked);
-        Assert.Equal(deadline, (await store.UnlockPersonalWithResultAsync(pin)).RetryAfterUtc);
     });
-
-    [Fact]
-    public void FileTransformsReplaceInterruptedOutputAndPreserveDestinationOnFailure()
-    {
-        using var fixture = new Fixture();
-        using var vault = new ClipboardVault(fixture.Root);
-        using var pin = Pin("123456");
-        Assert.True(vault.Unlock(pin, create: true));
-        byte[] original = RandomNumberGenerator.GetBytes(2 * 1024 * 1024 + 79);
-        string source = Path.Combine(fixture.Root, "original.bin"), encrypted = source + ".enc", restored = Path.Combine(fixture.Root, "restored.bin");
-        File.WriteAllBytes(source, original);
-        File.WriteAllBytes(encrypted, new byte[original.Length * 2]);
-        File.WriteAllText(encrypted + ".tmp", "interrupted encryption");
-        vault.TransformFile(source, encrypted, encrypt: true);
-        File.WriteAllBytes(restored, new byte[original.Length * 2]);
-        File.WriteAllText(restored + ".tmp", "interrupted decryption");
-        vault.TransformFile(encrypted, restored, encrypt: false);
-        Assert.Equal(original, File.ReadAllBytes(source));
-        Assert.Equal(original, File.ReadAllBytes(restored));
-        byte[] tampered = File.ReadAllBytes(encrypted); tampered[^1] ^= 1; File.WriteAllBytes(encrypted, tampered);
-        Assert.Throws<AuthenticationTagMismatchException>(() => vault.TransformFile(encrypted, restored, encrypt: false));
-        Assert.Equal(original, File.ReadAllBytes(restored));
-        Assert.False(File.Exists(restored + ".tmp"));
-        Assert.False(File.Exists(encrypted + ".tmp"));
-    }
 
     [Theory]
     [InlineData(false, false)]

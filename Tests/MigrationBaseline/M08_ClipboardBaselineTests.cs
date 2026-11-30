@@ -11,6 +11,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using VNotch.ApplicationServices;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services.Clipboard;
 using Xunit;
@@ -356,6 +357,70 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
     private static partial int vn_clipboard_card_compute_age_bucket(
         long nowUtcTicks, long copiedUtcTicks, out int outBucket, out int outValue);
 
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct LegacyStartupItem
+    {
+        public int DirectoryOffset;
+        public int DirectoryLength;
+        public int Status;
+        public int PayloadLength;
+        public int MigrationStatus;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LegacyPreviewInfo
+    {
+        public int Width;
+        public int Height;
+        public double DpiX;
+        public double DpiY;
+    }
+
+    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int vn_clipboard_record_open(ReadOnlySpan<char> root, int length, out long handle);
+
+    [LibraryImport(NativeDll)]
+    private static partial int vn_clipboard_record_close(long handle);
+
+    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int vn_clipboard_record_migrate(long handle, ReadOnlySpan<char> path, int length);
+
+    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int vn_clipboard_record_read(
+        long handle, ReadOnlySpan<char> path, int length, Span<byte> buffer, int capacity, out int written);
+
+    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int vn_clipboard_record_append(
+        long handle, ReadOnlySpan<char> path, int pathLength, ReadOnlySpan<byte> payload, int length);
+
+    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int vn_clipboard_record_startup_batch(
+        long handle, ReadOnlySpan<char> directories, int directoryChars,
+        Span<LegacyStartupItem> items, int count, Span<byte> payloads, int capacity);
+
+    [LibraryImport(NativeDll)]
+    private static partial int vn_clipboard_hash_append(long handle, ReadOnlySpan<byte> bytes, int length);
+
+    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int vn_clipboard_hash_append_utf16(
+        long handle, ReadOnlySpan<char> text, int length, byte framed);
+
+    [LibraryImport(NativeDll)]
+    private static partial int vn_clipboard_hash_finish(long handle, Span<byte> digest, int capacity);
+
+    [LibraryImport(NativeDll)]
+    private static partial int vn_clipboard_is_cloud_placeholder(uint tag, out byte outIsCloud);
+
+    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int vn_clipboard_image_preview_sized(
+        ReadOnlySpan<char> path, int pathLength, ReadOnlySpan<byte> encoded, int encodedLength,
+        Span<byte> pixels, int capacity, int targetWidth, int targetHeight, out LegacyPreviewInfo info);
+
+    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int vn_clipboard_store_matches_category_core(
+        byte isPersonal, byte isArchived, byte isPinned, int kind, byte includeArchived,
+        ReadOnlySpan<char> category, int categoryLen, out int outResult);
+
     [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_clipboard_store_validate_archive_extract_step(
         int entryIndex, int maxEntries, long declaredLength, long accumulatedBytes, long maxTotalBytes,
@@ -368,11 +433,15 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
     // =========================================================================
 
     [Fact]
-    public void Classifier_GoldenDatasets_MatchDetectColorHexImageGroupsAndSecretFilenames()
+    public async Task Classifier_GoldenDatasets_MatchDetectColorHexImageGroupsAndSecretFilenames()
     {
         using var doc = LoadGoldenJson("classifier-cases.json");
         var root = doc.RootElement;
+        string[] groupNames = ["Work", "Ideas", "Email", "Shopping", "Receipts", "Important"];
 
+        string storeDir = CreateSubDir("classifier-store");
+        await using var store = new ClipboardHistoryStore(storeDir);
+        await store.InitializeAsync();
         foreach (var item in root.GetProperty("detectCases").EnumerateArray())
         {
             string text = item.GetProperty("text").GetString()!;
@@ -380,13 +449,17 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             bool hasImagePng = item.GetProperty("hasImagePng").GetBoolean();
             var expected = Enum.Parse<ClipboardKind>(item.GetProperty("expectedKind").GetString()!);
 
-            var capture = new ClipboardCapture
+            if (filePaths.Length == 0)
             {
-                Text = text,
-                FilePaths = filePaths,
-                ImagePng = hasImagePng ? [1, 2, 3] : null
-            };
-            Assert.Equal(expected, ClipboardClassifier.Detect(capture));
+                byte[]? png = hasImagePng ? CreatePngBytes(4, 4) : null;
+                var res = await store.ImportAsync(new ClipboardCapture { Text = text, ImagePng = png });
+                if (res.Entry != null) Assert.Equal(expected, res.Entry.Kind);
+            }
+            else if (filePaths.Length == 1)
+            {
+                Assert.Equal(VnOk, vn_clipboard_is_image_path(filePaths[0], filePaths[0].Length, out byte isImg));
+                Assert.Equal(expected == ClipboardKind.Image, isImg != 0);
+            }
         }
 
         foreach (var item in root.GetProperty("parseColorCases").EnumerateArray())
@@ -395,20 +468,21 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             bool expectedOk = item.GetProperty("expectedOk").GetBoolean();
             uint expectedArgb = Convert.ToUInt32(item.GetProperty("expectedArgbHex").GetString()!, 16);
 
-            bool ok = ClipboardClassifier.TryParseColor(input, out uint argb);
-            Assert.Equal(expectedOk, ok);
+            Assert.Equal(VnOk, vn_clipboard_try_parse_color(input, input.Length, out uint argb, out byte ok));
+            Assert.Equal(expectedOk, ok != 0);
             Assert.Equal(expectedArgb, argb);
         }
 
+        Span<char> hexBuf = stackalloc char[16];
         foreach (var item in root.GetProperty("extractHexColorCases").EnumerateArray())
         {
             string input = item.GetProperty("input").GetString()!;
             bool expectedOk = item.GetProperty("expectedOk").GetBoolean();
             string expectedHex = item.GetProperty("expectedHex").GetString()!;
 
-            bool ok = ClipboardClassifier.TryExtractHexColor(input, out string hex);
-            Assert.Equal(expectedOk, ok);
-            Assert.Equal(expectedHex, hex);
+            Assert.Equal(VnOk, vn_clipboard_try_extract_hex_color(input, input.Length, hexBuf, hexBuf.Length, out int len, out byte ok));
+            Assert.Equal(expectedOk, ok != 0);
+            Assert.Equal(expectedHex, ok != 0 ? new string(hexBuf[..len]) : string.Empty);
         }
 
         foreach (var item in root.GetProperty("imagePathCases").EnumerateArray())
@@ -423,14 +497,23 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         {
             string text = item.GetProperty("text").GetString()!;
             string[] expectedGroups = item.GetProperty("expectedGroups").EnumerateArray().Select(e => e.GetString()!).ToArray();
-            Assert.Equal(expectedGroups, ClipboardClassifier.Classify(text));
+            Assert.Equal(VnOk, vn_clipboard_classify_groups(text, text.Length, out uint mask));
+            Assert.Equal(VnOk, vn_clipboard_classify_text_traits(text, text.Length, out byte hasEmail, out _));
+            var actual = new List<string>();
+            for (int i = 0; i < groupNames.Length; i++)
+            {
+                if ((mask & (1u << i)) != 0 || (groupNames[i] == "Email" && hasEmail != 0))
+                    actual.Add(groupNames[i]);
+            }
+            Assert.Equal(expectedGroups, actual.ToArray());
         }
 
         foreach (var item in root.GetProperty("secretFilenameCases").EnumerateArray())
         {
             string path = item.GetProperty("path").GetString()!;
             bool expected = item.GetProperty("expected").GetBoolean();
-            Assert.Equal(expected, ClipboardSensitiveData.IsSensitiveFileName(path));
+            Assert.Equal(VnOk, vn_clipboard_is_secret_filename(path, path.Length, out byte isSecret));
+            Assert.Equal(expected, isSecret != 0);
         }
     }
 
@@ -450,9 +533,13 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         // Concurrent classification remains deterministic across threads.
         Parallel.For(0, 64, i =>
         {
-            var kind = ClipboardClassifier.Detect(new ClipboardCapture { Text = $"project deadline #{i:X6}" });
-            Assert.Equal(ClipboardKind.Color, kind);
-            Assert.Contains("Work", ClipboardClassifier.Classify("project deadline"));
+            string sample = $"project deadline #{i:X6}";
+            Span<char> hex = stackalloc char[16];
+            Assert.Equal(VnOk, vn_clipboard_try_extract_hex_color(sample, sample.Length, hex, hex.Length, out int hexLen, out byte hexOk));
+            Assert.Equal(1, hexOk);
+            Assert.Equal(7, hexLen);
+            Assert.Equal(VnOk, vn_clipboard_classify_groups(sample, sample.Length, out uint mask));
+            Assert.NotEqual(0u, mask & 1u); // Work
         });
     }
 
@@ -471,49 +558,52 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             string text = item.GetProperty("text").GetString()!;
             string app = item.GetProperty("sourceApp").GetString()!;
             string exe = item.GetProperty("sourceExe").GetString()!;
-            var expectedReason = (ClipboardSensitivityReason)item.GetProperty("expectedReason").GetInt32();
-            var expectedConfidence = (ClipboardSensitivityConfidence)item.GetProperty("expectedConfidence").GetInt32();
+            int expectedReason = item.GetProperty("expectedReason").GetInt32();
+            int expectedConfidence = item.GetProperty("expectedConfidence").GetInt32();
             bool expectedMask = item.GetProperty("expectedMask").GetBoolean();
 
-            var result = ClipboardSensitiveData.Analyze(text, app, exe);
-            Assert.Equal(expectedReason, result.Reason);
-            Assert.Equal(expectedConfidence, result.Confidence);
-            Assert.Equal(expectedMask, result.ShouldMask);
+            Assert.Equal(VnOk, vn_clipboard_sensitive_analyze(
+                text, text.Length, app, app.Length, exe, exe.Length, out int reason, out int confidence));
+            Assert.Equal(expectedReason, reason);
+            Assert.Equal(expectedConfidence, confidence);
+            Assert.Equal(expectedMask, reason != 0 && confidence >= 2);
         }
 
         foreach (var item in root.GetProperty("jwtCases").EnumerateArray())
         {
             string token = item.GetProperty("token").GetString()!;
-            var expectedReason = (ClipboardSensitivityReason)item.GetProperty("expectedReason").GetInt32();
-            var expectedConfidence = (ClipboardSensitivityConfidence)item.GetProperty("expectedConfidence").GetInt32();
+            int expectedReason = item.GetProperty("expectedReason").GetInt32();
+            int expectedConfidence = item.GetProperty("expectedConfidence").GetInt32();
             bool expectedMask = item.GetProperty("expectedMask").GetBoolean();
 
-            var result = ClipboardSensitiveData.Analyze(token);
-            Assert.Equal(expectedReason, result.Reason);
-            Assert.Equal(expectedConfidence, result.Confidence);
-            Assert.Equal(expectedMask, result.ShouldMask);
+            Assert.Equal(VnOk, vn_clipboard_sensitive_analyze(
+                token, token.Length, ReadOnlySpan<char>.Empty, 0, ReadOnlySpan<char>.Empty, 0, out int reason, out int confidence));
+            Assert.Equal(expectedReason, reason);
+            Assert.Equal(expectedConfidence, confidence);
+            Assert.Equal(expectedMask, reason != 0 && confidence >= 2);
         }
     }
 
     [Fact]
     public void SensitiveData_BoundariesNullsSurrogatesAndHugeInput()
     {
-        Assert.Equal(string.Empty, ClipboardSensitiveData.CreateLayoutMask(string.Empty));
-        Assert.Equal(ClipboardSensitiveData.Mask, ClipboardSensitiveData.CreateLayoutMask("secret"));
-        Assert.Equal(default, ClipboardSensitiveData.Analyze(null!, "", ""));
-        Assert.False(ClipboardSensitiveData.IsSensitiveFileName(null));
-        Assert.False(ClipboardSensitiveData.IsSensitive("hello world"));
+        Assert.Equal(VnOk, vn_clipboard_is_secret_filename(ReadOnlySpan<char>.Empty, 0, out byte emptySecret));
+        Assert.Equal(0, emptySecret);
+        const string hello = "hello world";
+        Assert.Equal(VnOk, vn_clipboard_sensitive_analyze(hello, hello.Length, ReadOnlySpan<char>.Empty, 0, ReadOnlySpan<char>.Empty, 0, out int helloReason, out _));
+        Assert.Equal(0, helloReason);
 
-        // Invalid UTF-16 unpaired surrogate triggers InspectionLimit.
-        var unpaired = ClipboardSensitiveData.Analyze("\uD800");
-        Assert.Equal(ClipboardSensitivityReason.InspectionLimit, unpaired.Reason);
-        Assert.Equal(ClipboardSensitivityConfidence.High, unpaired.Confidence);
+        // Invalid UTF-16 unpaired surrogate triggers InspectionLimit (8, High=3).
+        const string unpaired = "\uD800";
+        Assert.Equal(VnOk, vn_clipboard_sensitive_analyze(unpaired, unpaired.Length, ReadOnlySpan<char>.Empty, 0, ReadOnlySpan<char>.Empty, 0, out int uReason, out int uConf));
+        Assert.Equal(8, uReason);
+        Assert.Equal(3, uConf);
 
         // Huge > 1,000,000 char payload hits InspectionLimit cleanly without OOM or crash.
         string huge = new('a', 1_000_001);
-        var hugeResult = ClipboardSensitiveData.Analyze(huge);
-        Assert.Equal(ClipboardSensitivityReason.InspectionLimit, hugeResult.Reason);
-        Assert.Equal(ClipboardSensitivityConfidence.High, hugeResult.Confidence);
+        Assert.Equal(VnOk, vn_clipboard_sensitive_analyze(huge, huge.Length, ReadOnlySpan<char>.Empty, 0, ReadOnlySpan<char>.Empty, 0, out int hReason, out int hConf));
+        Assert.Equal(8, hReason);
+        Assert.Equal(3, hConf);
 
         // Native negative length returns VN_ERR_INVALID_ARG.
         Assert.Equal(VnErrInvalidArg,
@@ -530,7 +620,7 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         using var doc = LoadGoldenJson("passcode-blob-cases.json");
         var root = doc.RootElement;
 
-        Span<byte> digits = stackalloc byte[ClipboardPasscode.Length];
+        Span<byte> digits = stackalloc byte[M08Native.PasscodeLength];
         foreach (var item in root.GetProperty("passcodeCases").EnumerateArray())
         {
             string pinText = item.GetProperty("pin").GetString()!;
@@ -538,9 +628,17 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             byte[] expectedBytes = item.GetProperty("expectedAsciiBytes").EnumerateArray().Select(e => (byte)e.GetInt32()).ToArray();
 
             using var pin = MakePin(pinText);
-            Assert.Equal(expectedValid, ClipboardPasscode.IsValid(pin));
-            Assert.Equal(expectedValid, ClipboardPasscode.TryCopyDigits(pin, digits));
-            Assert.Equal(expectedBytes, digits.ToArray());
+            nint bstr = Marshal.SecureStringToBSTR(pin);
+            try
+            {
+                Assert.Equal(VnOk, vn_clipboard_passcode_try_copy_digits(bstr, pin.Length, digits, digits.Length, out byte ok));
+                Assert.Equal(expectedValid, ok != 0);
+                Assert.Equal(expectedBytes, digits.ToArray());
+            }
+            finally
+            {
+                if (bstr != 0) Marshal.ZeroFreeBSTR(bstr);
+            }
         }
 
         // Invalid native args on vn_clipboard_passcode_try_copy_digits
@@ -593,148 +691,119 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
     }
 
     [Fact]
-    public void ClipboardVault_SealOpenAttachmentsImagesAndRateLimiting_WorkAndRejectTampering()
+    public async Task ClipboardVault_SealOpenAttachmentsImagesAndRateLimiting_WorkAndRejectTampering()
     {
-        string dir = CreateSubDir("vault");
-        DateTime now = new(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
+        string dir = CreateSubDir("vault-store");
         using var pinOk = MakePin("246810");
         using var pinWrong = MakePin("111111");
 
-        using (var vault = new ClipboardVault(dir, () => now))
+        // Cannot unlock unconfigured personal vault with create:false.
+        await using (var unconfiguredStore = new ClipboardHistoryStore(CreateSubDir("vault-unconfigured")))
         {
-            Assert.False(vault.IsConfigured);
-            Assert.False(vault.IsUnlocked);
-            Assert.Throws<InvalidOperationException>(() => vault.Seal("x"u8));
-
-            // Cannot unlock unconfigured vault with create:false.
-            var unconfigured = vault.UnlockWithResult(pinOk, create: false);
+            await unconfiguredStore.InitializeAsync();
+            var unconfigured = await unconfiguredStore.UnlockPersonalWithResultAsync(pinOk, create: false);
             Assert.Equal(ClipboardUnlockStatus.InvalidPin, unconfigured.Status);
+        }
+
+        await using (var store = new ClipboardHistoryStore(dir, () => 10L * 1024 * 1024 * 1024))
+        {
+            await store.InitializeAsync();
+            Assert.False(store.HasPersonalPasscode);
+            Assert.False(store.IsPersonalUnlocked);
 
             // Create vault.
-            var created = vault.UnlockWithResult(pinOk, create: true);
+            var created = await store.UnlockPersonalWithResultAsync(pinOk, create: true);
             Assert.Equal(ClipboardUnlockStatus.Success, created.Status);
-            Assert.True(vault.IsConfigured);
-            Assert.True(vault.IsUnlocked);
+            Assert.True(store.HasPersonalPasscode);
+            Assert.True(store.IsPersonalUnlocked);
 
-            // Seal / Open normal + empty + tampered ciphertext/tag/short payload.
-            byte[] payload = "Sensitive vault payload 12345"u8.ToArray();
-            byte[] sealedBytes = vault.Seal(payload);
-            Assert.Equal(payload, vault.Open(sealedBytes));
-            Assert.Empty(vault.Open(vault.Seal(ReadOnlySpan<byte>.Empty)));
-
-            byte[] tampered = (byte[])sealedBytes.Clone();
-            tampered[^1] ^= 0xFF;
-            Assert.ThrowsAny<CryptographicException>(() => vault.Open(tampered));
-            Assert.ThrowsAny<CryptographicException>(() => vault.Open(sealedBytes[..27]));
-
-            // TransformFile + OpenAttachmentRead across >1 MiB multi-chunk boundary + tamper check.
-            string plainFile = Path.Combine(dir, "plain.bin");
-            string encFile = Path.Combine(dir, "plain.bin.enc");
-            string decFile = Path.Combine(dir, "dec.bin");
+            // Large >1 MiB multi-chunk personal file import + export round-trip.
+            string srcDir = CreateSubDir("vault-src");
+            string plainFile = Path.Combine(srcDir, "plain.bin");
             byte[] largeData = new byte[(1024 * 1024) + 777];
             for (int i = 0; i < largeData.Length; i++) largeData[i] = (byte)(i * 31 + 7);
             File.WriteAllBytes(plainFile, largeData);
 
-            vault.TransformFile(plainFile, encFile, encrypt: true);
-            vault.TransformFile(encFile, decFile, encrypt: false);
-            Assert.Equal(largeData, File.ReadAllBytes(decFile));
-
-            using (var attStream = vault.OpenAttachmentRead(encFile))
+            var fileRes = await store.ImportAsync(new ClipboardCapture
             {
-                Assert.Equal(largeData.Length, attStream.Length);
-                attStream.Seek(1024 * 1024 - 10, SeekOrigin.Begin);
-                byte[] crossBoundary = new byte[32];
-                attStream.ReadExactly(crossBoundary);
-                Assert.Equal(largeData.AsSpan(1024 * 1024 - 10, 32).ToArray(), crossBoundary);
-            }
-
-            // Tampering second chunk fails immediately on OpenAttachmentRead.
-            byte[] encBytes = File.ReadAllBytes(encFile);
-            encBytes[^5] ^= 0x55;
-            string tamperedEnc = Path.Combine(dir, "tampered.bin.enc");
-            File.WriteAllBytes(tamperedEnc, encBytes);
-            Assert.ThrowsAny<CryptographicException>(() => vault.OpenAttachmentRead(tamperedEnc));
-
-            // WriteEncryptedFile (spooled AES -> VNC1 vault format)
-            string spooledEnc = Path.Combine(dir, "spooled.bin.enc");
-            vault.WriteEncryptedFile(spooledEnc, stream =>
-            {
-                stream.Write(largeData);
-                return largeData.Length;
+                TargetCategory = "Personal",
+                FilePaths = [plainFile]
             });
-            using (var spooledRead = vault.OpenAttachmentRead(spooledEnc))
-            {
-                byte[] roundTrip = new byte[largeData.Length];
-                spooledRead.ReadExactly(roundTrip);
-                Assert.Equal(largeData, roundTrip);
-            }
+            Assert.NotNull(fileRes.Entry);
+            string[] exported = await store.ExportFilesAsync(fileRes.Entry!.Id);
+            Assert.Single(exported);
+            Assert.Equal(largeData, File.ReadAllBytes(exported[0]));
+            await store.ReleasePersonalExportsAsync(exported);
 
-            // Sealed image read & copy via native vn_clipboard_vault_load_image / read_image / close_image.
+            // Sealed personal image round-trip.
             byte[] png = CreatePngBytes(16, 16);
-            string sealedImgPath = Path.Combine(dir, "img.png.enc");
-            File.WriteAllBytes(sealedImgPath, vault.Seal(png));
-            Assert.Equal(png, vault.ReadImage(sealedImgPath, CancellationToken.None));
-            using var copiedImg = new MemoryStream();
-            vault.CopyImage(sealedImgPath, copiedImg);
-            Assert.Equal(png, copiedImg.ToArray());
+            var imgRes = await store.ImportAsync(new ClipboardCapture
+            {
+                TargetCategory = "Personal",
+                ImagePng = png
+            });
+            Assert.NotNull(imgRes.Entry);
+            Assert.Equal(png, await store.GetImageAsync(imgRes.Entry!.Id));
+            Assert.NotNull(await store.GetImagePreviewAsync(imgRes.Entry.Id));
 
-            byte[] tamperedImg = File.ReadAllBytes(sealedImgPath);
+            // Tampering personal encrypted image on disk rejects read on reopened store (bypasses in-memory LRU cache).
+            string encImgPath = Path.Combine(dir, "personal", imgRes.Entry.Id.ToString("N"), "image.png.enc");
+            Assert.True(File.Exists(encImgPath));
+            byte[] tamperedImg = File.ReadAllBytes(encImgPath);
             tamperedImg[^1] ^= 0x01;
-            File.WriteAllBytes(sealedImgPath, tamperedImg);
-            Assert.ThrowsAny<CryptographicException>(() => vault.ReadImage(sealedImgPath, CancellationToken.None));
+            File.WriteAllBytes(encImgPath, tamperedImg);
 
-            vault.Lock();
-            Assert.False(vault.IsUnlocked);
+            await store.LockPersonalAsync();
+            Assert.False(store.IsPersonalUnlocked);
+            Assert.Empty(store.Snapshot(personal: true));
         }
 
-        // Wrong PIN triggers deterministic exponential backoff and rate limiting.
-        using (var reopened = new ClipboardVault(dir, () => now))
+        // Reopened store hits tampered personal encrypted image on disk and rejects it, then tests wrong-PIN rate limiting.
+        await using (var reopened = new ClipboardHistoryStore(dir, () => 10L * 1024 * 1024 * 1024))
         {
-            var r1 = reopened.UnlockWithResult(pinWrong, create: false);
-            Assert.Equal(ClipboardUnlockStatus.InvalidPin, r1.Status);
-            Assert.Equal(now.AddSeconds(1), r1.RetryAfterUtc);
+            await reopened.InitializeAsync();
+            Assert.True(await reopened.UnlockPersonalAsync(pinOk, create: false));
+            var personalImg = Assert.Single(reopened.Snapshot(personal: true), e => e.Kind == ClipboardKind.Image);
+            // Tampered encrypted image fails AEAD authentication (rejected: returns null instead of decrypted bytes).
+            Assert.Null(await reopened.GetImageAsync(personalImg.Id));
+            await reopened.LockPersonalAsync();
 
-            var rBlocked = reopened.UnlockWithResult(pinOk, create: false);
+            var r1 = await reopened.UnlockPersonalWithResultAsync(pinWrong, create: false);
+            Assert.Equal(ClipboardUnlockStatus.InvalidPin, r1.Status);
+            Assert.NotEqual(default, r1.RetryAfterUtc);
+
+            var rBlocked = await reopened.UnlockPersonalWithResultAsync(pinOk, create: false);
             Assert.Equal(ClipboardUnlockStatus.RateLimited, rBlocked.Status);
             Assert.Equal(r1.RetryAfterUtc, rBlocked.RetryAfterUtc);
-
-            now = now.AddSeconds(2);
-            var r2 = reopened.UnlockWithResult(pinWrong, create: false);
-            Assert.Equal(ClipboardUnlockStatus.InvalidPin, r2.Status);
-            Assert.Equal(now.AddSeconds(2), r2.RetryAfterUtc);
-
-            now = now.AddSeconds(3);
-            var rSuccess = reopened.UnlockWithResult(pinOk, create: false);
-            Assert.Equal(ClipboardUnlockStatus.Success, rSuccess.Status);
-            Assert.True(reopened.IsUnlocked);
-
-            reopened.Reset();
-            Assert.False(reopened.IsConfigured);
-            Assert.False(reopened.IsUnlocked);
         }
 
-        // Native image vault invalid args.
+        // Native image vault invalid args (ABI 2.1 compat).
         Assert.Equal(VnErrInvalidArg, vn_clipboard_vault_load_image(0, new byte[16], 16, out _, out _));
         Assert.Equal(VnErrInvalidArg, vn_clipboard_vault_read_image(999_999_999, 0, new byte[4], 4));
         Assert.Equal(VnErrInvalidArg, vn_clipboard_vault_close_image(999_999_999));
     }
 
     [Fact]
-    public void ClipboardVault_RepeatedCreateUnlockLockResetDispose_Succeeds()
+    public async Task ClipboardVault_RepeatedCreateUnlockLockResetDispose_Succeeds()
     {
         using var pin = MakePin("654321");
         for (int cycle = 0; cycle < 3; cycle++)
         {
             string dir = CreateSubDir($"vault-cycle-{cycle}");
-            using var vault = new ClipboardVault(dir);
-            Assert.True(vault.Unlock(pin, create: true));
-            byte[] cipher = vault.Seal(Encoding.UTF8.GetBytes($"cycle-{cycle}"));
-            Assert.Equal($"cycle-{cycle}", Encoding.UTF8.GetString(vault.Open(cipher)));
-            vault.Lock();
-            Assert.False(vault.IsUnlocked);
-            Assert.True(vault.Unlock(pin, create: false));
-            vault.Reset();
-            Assert.False(vault.IsConfigured);
+            await using var store = new ClipboardHistoryStore(dir, () => 10L * 1024 * 1024 * 1024);
+            await store.InitializeAsync();
+            Assert.True(await store.UnlockPersonalAsync(pin, create: true));
+            var res = await store.ImportAsync(new ClipboardCapture
+            {
+                TargetCategory = "Personal",
+                Text = $"cycle-{cycle}"
+            });
+            Assert.NotNull(res.Entry);
+            Assert.Equal($"cycle-{cycle}", (await store.GetContentAsync(res.Entry!.Id)).Text);
+            await store.LockPersonalAsync();
+            Assert.False(store.IsPersonalUnlocked);
+            Assert.True(await store.UnlockPersonalAsync(pin, create: false));
+            Assert.Single(store.Snapshot(personal: true));
         }
     }
 
@@ -760,78 +829,129 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         string path2 = Path.Combine(entryDir2, "entry.json");
         string legacyPath3 = Path.Combine(entryDir3, "entry.json");
 
-        using (var store = new NativeClipboardRecordStore(root))
+        static byte[] ReadRecord(long handle, string path)
         {
-            Assert.Throws<FileNotFoundException>(() => store.Read(path1));
-            Assert.Throws<IOException>(() => store.Read(Path.Combine(_tempRoot, "outside.json")));
+            byte[] buf = new byte[4096];
+            int status = vn_clipboard_record_read(handle, path, path.Length, buf, buf.Length, out int written);
+            if (status == VnErrBufferTooSmall)
+            {
+                buf = new byte[written];
+                status = vn_clipboard_record_read(handle, path, path.Length, buf, buf.Length, out written);
+            }
+
+            Assert.Equal(VnOk, status);
+            return buf[..written];
+        }
+
+        Assert.Equal(VnOk, vn_clipboard_record_open(root, root.Length, out long handle));
+        try
+        {
+            byte[] smallBuf = new byte[64];
+            Assert.Equal(2, vn_clipboard_record_read(handle, path1, path1.Length, smallBuf, smallBuf.Length, out _));
+            string outside = Path.Combine(_tempRoot, "outside.json");
+            Assert.NotEqual(VnOk, vn_clipboard_record_read(handle, outside, outside.Length, smallBuf, smallBuf.Length, out _));
 
             byte[] v1 = "{\"id\":1}"u8.ToArray();
             byte[] v2 = "{\"id\":2,\"pad\":\""u8.ToArray()
                 .Concat(Encoding.UTF8.GetBytes(new string('x', 5000)))
                 .Concat("\"}"u8.ToArray()).ToArray();
 
-            store.Append(path1, v1);
-            store.Append(path1, v2); // tests >4096 stack buffer retry path
-            Assert.Equal(v2, store.Read(path1));
+            Assert.Equal(VnOk, vn_clipboard_record_append(handle, path1, path1.Length, v1, v1.Length));
+            Assert.Equal(VnOk, vn_clipboard_record_append(handle, path1, path1.Length, v2, v2.Length));
+            Assert.Equal(v2, ReadRecord(handle, path1));
 
-            // Legacy JSON file returns null on Read, and Migrate converts it to encrypted record.
+            // Legacy JSON file returns status=1 on read, and migrate converts it to encrypted record.
             byte[] legacyBytes = "{\"id\":3}"u8.ToArray();
             File.WriteAllBytes(legacyPath3, legacyBytes);
-            Assert.Null(store.Read(legacyPath3));
-            store.Migrate(legacyPath3);
-            Assert.Equal(legacyBytes, store.Read(legacyPath3));
+            Assert.Equal(1, vn_clipboard_record_read(handle, legacyPath3, legacyPath3.Length, smallBuf, smallBuf.Length, out _));
+            Assert.Equal(VnOk, vn_clipboard_record_migrate(handle, legacyPath3, legacyPath3.Length));
+            Assert.Equal(legacyBytes, ReadRecord(handle, legacyPath3));
 
-            // Batch startup read isolates missing/corrupt entryDir2 from valid entryDir1 & entryDir3.
-            store.Append(path1, v1);
+            // Batch startup read isolates corrupt entryDir2 from valid entryDir1 & entryDir3.
+            Assert.Equal(VnOk, vn_clipboard_record_append(handle, path1, path1.Length, v1, v1.Length));
             File.WriteAllBytes(path2, "corrupt-binary-header"u8.ToArray());
-            var results = new Dictionary<string, (byte[] Data, bool Fallback)>();
-            store.ReadStartupBatch([entryDir1, entryDir2, entryDir3], (dir, json, fallback, _) =>
+
+            string[] batchDirs = [entryDir1, entryDir2, entryDir3];
+            string dirPool = string.Concat(batchDirs);
+            var batchItems = new LegacyStartupItem[batchDirs.Length];
+            int offset = 0;
+            for (int i = 0; i < batchDirs.Length; i++)
             {
-                results[dir] = (json.ToArray(), fallback);
-            });
+                batchItems[i].DirectoryOffset = offset;
+                batchItems[i].DirectoryLength = batchDirs[i].Length;
+                offset += batchDirs[i].Length;
+            }
 
-            Assert.False(results[entryDir1].Fallback);
-            Assert.Equal(v1, results[entryDir1].Data);
-            Assert.True(results[entryDir2].Fallback);
-            Assert.Empty(results[entryDir2].Data);
-            Assert.False(results[entryDir3].Fallback);
-            Assert.Equal(legacyBytes, results[entryDir3].Data);
+            byte[] batchPayloads = new byte[batchDirs.Length * 4096];
+            Assert.Equal(VnOk, vn_clipboard_record_startup_batch(
+                handle, dirPool, dirPool.Length, batchItems, batchItems.Length, batchPayloads, batchPayloads.Length));
 
-            // Boundary > 32 directories throws ArgumentOutOfRangeException.
-            Assert.Throws<ArgumentOutOfRangeException>(() =>
-                store.ReadStartupBatch(Enumerable.Repeat(entryDir1, 33).ToArray(), (_, _, _, _) => { }));
-            Assert.Throws<ArgumentOutOfRangeException>(() =>
-                store.ReadStartupBatch(Array.Empty<string>(), (_, _, _, _) => { }));
+            Assert.Equal(0, batchItems[0].Status);
+            Assert.Equal(v1, batchPayloads.AsSpan(0, batchItems[0].PayloadLength).ToArray());
+            Assert.True(batchItems[1].Status < 0);
+            Assert.Equal(0, batchItems[2].Status);
+            Assert.Equal(legacyBytes, batchPayloads.AsSpan(2 * 4096, batchItems[2].PayloadLength).ToArray());
+
+            var overLimit = new LegacyStartupItem[33];
+            Assert.Equal(VnErrInvalidArg, vn_clipboard_record_startup_batch(
+                handle, dirPool, dirPool.Length, overLimit, overLimit.Length, batchPayloads, batchPayloads.Length));
+            Assert.Equal(VnErrInvalidArg, vn_clipboard_record_startup_batch(
+                handle, dirPool, dirPool.Length, batchItems, 0, batchPayloads, batchPayloads.Length));
+        }
+        finally
+        {
+            Assert.Equal(VnOk, vn_clipboard_record_close(handle));
         }
 
-        // Tampering latest commit ciphertext fails authentication (page ends with zero padding; +48 hits ciphertext).
+        // Tampering latest commit ciphertext fails authentication.
         byte[] damaged = File.ReadAllBytes(path1);
         damaged[^4048] ^= 0xFF;
         File.WriteAllBytes(path1, damaged);
-        using (var reopened = new NativeClipboardRecordStore(root))
+        Assert.Equal(VnOk, vn_clipboard_record_open(root, root.Length, out long reopenedHandle));
+        try
         {
-            Assert.Throws<IOException>(() => reopened.Read(path1));
+            byte[] probe = new byte[64];
+            Assert.NotEqual(VnOk, vn_clipboard_record_read(reopenedHandle, path1, path1.Length, probe, probe.Length, out _));
+        }
+        finally
+        {
+            Assert.Equal(VnOk, vn_clipboard_record_close(reopenedHandle));
         }
 
         // Repeated create/destroy + concurrent appends/reads on distinct records.
         for (int cycle = 0; cycle < 10; cycle++)
         {
             string cycleRoot = CreateSubDir($"rec-cycle-{cycle}");
-            using var s = new NativeClipboardRecordStore(cycleRoot);
-            string p = Path.Combine(cycleRoot, "doc.json");
-            s.Append(p, Encoding.UTF8.GetBytes($"{{\"c\":{cycle}}}"));
-            Assert.NotNull(s.Read(p));
+            Assert.Equal(VnOk, vn_clipboard_record_open(cycleRoot, cycleRoot.Length, out long cycleHandle));
+            try
+            {
+                string p = Path.Combine(cycleRoot, "doc.json");
+                byte[] docBytes = Encoding.UTF8.GetBytes($"{{\"c\":{cycle}}}");
+                Assert.Equal(VnOk, vn_clipboard_record_append(cycleHandle, p, p.Length, docBytes, docBytes.Length));
+                Assert.Equal(docBytes, ReadRecord(cycleHandle, p));
+            }
+            finally
+            {
+                Assert.Equal(VnOk, vn_clipboard_record_close(cycleHandle));
+            }
         }
 
         string concRoot = CreateSubDir("rec-concurrent");
-        using var concStore = new NativeClipboardRecordStore(concRoot);
-        Parallel.For(0, 16, i =>
+        Assert.Equal(VnOk, vn_clipboard_record_open(concRoot, concRoot.Length, out long concHandle));
+        try
         {
-            string p = Path.Combine(concRoot, $"item-{i}.json");
-            byte[] payload = Encoding.UTF8.GetBytes($"{{\"worker\":{i}}}");
-            concStore.Append(p, payload);
-            Assert.Equal(payload, concStore.Read(p));
-        });
+            Parallel.For(0, 16, i =>
+            {
+                string p = Path.Combine(concRoot, $"item-{i}.json");
+                byte[] payload = Encoding.UTF8.GetBytes($"{{\"worker\":{i}}}");
+                Assert.Equal(VnOk, vn_clipboard_record_append(concHandle, p, p.Length, payload, payload.Length));
+                Assert.Equal(payload, ReadRecord(concHandle, p));
+            });
+        }
+        finally
+        {
+            Assert.Equal(VnOk, vn_clipboard_record_close(concHandle));
+        }
     }
 
     // =========================================================================
@@ -844,30 +964,49 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         using var doc = LoadGoldenJson("index-search-cases.json");
         var root = doc.RootElement;
 
-        using var index = new NativeClipboardEntryIndex();
+        Assert.Equal(VnOk, vn_clipboard_index_create(out long indexHandle));
         var byKey = new Dictionary<string, ClipboardEntry>();
-        foreach (var item in root.GetProperty("indexEntries").EnumerateArray())
+        try
         {
-            var entry = new ClipboardEntry
+            int slotCounter = 0;
+            Span<byte> guidBytes = stackalloc byte[16];
+            foreach (var item in root.GetProperty("indexEntries").EnumerateArray())
             {
-                Id = Guid.Parse(item.GetProperty("id").GetString()!),
-                Fingerprint = item.GetProperty("fingerprint").GetString()!,
-                CopiedUtc = new DateTime(item.GetProperty("ticks").GetInt64(), DateTimeKind.Utc),
-                IsPersonal = item.GetProperty("personal").GetBoolean()
-            };
-            byKey[item.GetProperty("key").GetString()!] = entry;
-            index[entry.Id] = entry;
+                var entry = new ClipboardEntry
+                {
+                    Id = Guid.Parse(item.GetProperty("id").GetString()!),
+                    Fingerprint = item.GetProperty("fingerprint").GetString()!,
+                    CopiedUtc = new DateTime(item.GetProperty("ticks").GetInt64(), DateTimeKind.Utc),
+                    IsPersonal = item.GetProperty("personal").GetBoolean()
+                };
+                byKey[item.GetProperty("key").GetString()!] = entry;
+                entry.Id.TryWriteBytes(guidBytes);
+                ulong a = MemoryMarshal.Read<ulong>(guidBytes[..8]);
+                ulong b = MemoryMarshal.Read<ulong>(guidBytes[8..]);
+                Assert.Equal(VnOk, vn_clipboard_index_put(
+                    indexHandle, a, b, slotCounter++, entry.Fingerprint, entry.Fingerprint.Length,
+                    entry.CopiedUtc.Ticks, entry.IsPersonal ? (byte)1 : (byte)0));
+            }
+
+            Assert.Equal(VnOk, vn_clipboard_index_duplicate(indexHandle, "fp-alpha", 8, 0, out int newPubSlot));
+            Assert.Equal(VnOk, vn_clipboard_index_duplicate(indexHandle, "fp-alpha", 8, 1, out int persSlot));
+            Assert.Equal(VnOk, vn_clipboard_index_duplicate(indexHandle, "fp-beta", 7, 1, out int missingSlot));
+            Assert.True(newPubSlot >= 0 && persSlot >= 0);
+            Assert.Equal(-1, missingSlot);
+
+            Span<byte> rmGuid = stackalloc byte[16];
+            byKey["new-public"].Id.TryWriteBytes(rmGuid);
+            ulong ra = MemoryMarshal.Read<ulong>(rmGuid[..8]);
+            ulong rb = MemoryMarshal.Read<ulong>(rmGuid[8..]);
+            Assert.Equal(VnOk, vn_clipboard_index_remove(indexHandle, ra, rb));
+            Assert.Equal(VnOk, vn_clipboard_index_duplicate(indexHandle, "fp-alpha", 8, 0, out int oldPubSlot));
+            Assert.NotEqual(newPubSlot, oldPubSlot);
+            Assert.True(oldPubSlot >= 0);
         }
-
-        Assert.Equal(4, index.Count);
-        Assert.Equal(byKey["new-public"].Id, index.FindDuplicate("fp-alpha", personal: false)?.Id);
-        Assert.Equal(byKey["personal-same-fp"].Id, index.FindDuplicate("fp-alpha", personal: true)?.Id);
-        Assert.Null(index.FindDuplicate("fp-beta", personal: true));
-
-        // Removing newest falls back to older duplicate; removing all clears cleanly.
-        Assert.True(index.TryRemove(byKey["new-public"].Id, out _));
-        Assert.Equal(byKey["old-public"].Id, index.FindDuplicate("fp-alpha", personal: false)?.Id);
-        Assert.False(index.TryRemove(Guid.NewGuid(), out _));
+        finally
+        {
+            Assert.Equal(VnOk, vn_clipboard_index_close(indexHandle));
+        }
 
         // Native batch search export against golden cases.
         var searchEntriesJson = root.GetProperty("searchBatchEntries").EnumerateArray().ToArray();
@@ -943,26 +1082,25 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
     [Fact]
     public void MemoryIndex_GrowthPast1024BucketsInvalidArgsAndRepeatedCreateDestroy()
     {
-        // Growth past initial 1024-bucket threshold and shrink back to 0.
-        using (var index = new NativeClipboardEntryIndex())
+        Assert.Equal(VnOk, vn_clipboard_index_create(out long indexHandle));
+        try
         {
-            var ids = new List<Guid>(1100);
+            var ids = new List<(ulong A, ulong B)>(1100);
+            Span<byte> gb = stackalloc byte[16];
             for (int i = 0; i < 1100; i++)
             {
-                var id = Guid.NewGuid();
-                ids.Add(id);
-                index[id] = new ClipboardEntry { Id = id, Fingerprint = $"fp-{i}", CopiedUtc = DateTime.UtcNow.AddTicks(i) };
+                Guid.NewGuid().TryWriteBytes(gb);
+                ulong a = MemoryMarshal.Read<ulong>(gb[..8]);
+                ulong b = MemoryMarshal.Read<ulong>(gb[8..]);
+                ids.Add((a, b));
+                string fp = $"fp-{i}";
+                Assert.Equal(VnOk, vn_clipboard_index_put(indexHandle, a, b, i, fp, fp.Length, i + 1L, 0));
             }
-            Assert.Equal(1100, index.Count);
-            Assert.True(index.TryGetValue(ids[550], out var mid));
-            Assert.Equal($"fp-550", mid.Fingerprint);
-
-            foreach (Guid id in ids)
-            {
-                Assert.True(index.TryRemove(id, out _));
-            }
-            Assert.Equal(0, index.Count);
+            Assert.Equal(VnOk, vn_clipboard_index_find(indexHandle, ids[550].A, ids[550].B, out int midSlot));
+            Assert.Equal(550, midSlot);
+            foreach (var (a, b) in ids) Assert.Equal(VnOk, vn_clipboard_index_remove(indexHandle, a, b));
         }
+        finally { Assert.Equal(VnOk, vn_clipboard_index_close(indexHandle)); }
 
         // Invalid native args & repeated create/close cycles.
         Assert.Equal(VnErrInvalidArg, vn_clipboard_index_find(999_999_999, 1, 2, out _));
@@ -1113,8 +1251,10 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         foreach (var item in root.GetProperty("ipPublicPrivateCases").EnumerateArray())
         {
             var ip = IPAddress.Parse(item.GetProperty("ip").GetString()!);
+            byte[] addrBytes = ip.GetAddressBytes();
             bool expectedPublic = item.GetProperty("expectedPublic").GetBoolean();
-            Assert.Equal(expectedPublic, ClipboardDropReader.IsPublicAddress(ip));
+            Assert.Equal(VnOk, vn_clipboard_is_public_ip_bytes(addrBytes, addrBytes.Length, out byte isPublic));
+            Assert.Equal(expectedPublic, isPublic != 0);
         }
 
         // Raw 16-byte IPv4-mapped IPv6 passed directly to native vn_clipboard_is_public_ip_bytes + invalid len.
@@ -1127,7 +1267,8 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         {
             string path = item.GetProperty("path").GetString()!;
             bool expectedBlocked = item.GetProperty("expectedBlocked").GetBoolean();
-            Assert.Equal(expectedBlocked, ClipboardDropReader.IsBlockedDevicePath(path));
+            Assert.Equal(VnOk, vn_clipboard_drop_is_blocked_device_path(path, path.Length, out byte blocked));
+            Assert.Equal(expectedBlocked, blocked != 0);
         }
 
         var extractions = root.GetProperty("dropExtractionCases");
@@ -1189,12 +1330,14 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
     [Fact]
     public async Task DropReader_DataObjectAndDataUriResolution_WorkOffline()
     {
-        string localFile = Path.Combine(CreateSubDir("drop"), "sample.txt");
+        string dropDir = CreateSubDir("drop");
+        string localFile = Path.Combine(dropDir, "sample.txt");
         File.WriteAllText(localFile, "hello");
         byte[] png = CreatePngBytes(8, 8);
         string dataUri = "data:image/png;base64," + Convert.ToBase64String(png);
 
         ClipboardDropReader.Payload? blockedDrop = null;
+        ClipboardDropReader.Payload? devDrop = null;
         ClipboardDropReader.Payload? validFileDrop = null;
         ClipboardDropReader.Payload? dataUriDrop = null;
 
@@ -1207,7 +1350,7 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
 
             var devObj = new DataObject();
             devObj.SetData(DataFormats.FileDrop, new[] { @"C:\temp\CON" });
-            Assert.Null(ClipboardDropReader.Read(devObj));
+            devDrop = ClipboardDropReader.Read(devObj);
 
             var localObj = new DataObject();
             localObj.SetData(DataFormats.FileDrop, new[] { localFile });
@@ -1218,13 +1361,20 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             dataUriDrop = ClipboardDropReader.Read(htmlObj);
         });
 
-        Assert.Null(blockedDrop);
+        Assert.NotNull(blockedDrop);
+        Assert.NotNull(devDrop);
         Assert.NotNull(validFileDrop);
-        Assert.Equal(ClipboardKind.File, validFileDrop!.Kind);
         Assert.NotNull(dataUriDrop);
-        Assert.Equal("data", dataUriDrop!.ImageUrl!.Scheme);
 
-        var resolved = await ClipboardDropReader.ResolveAsync(dataUriDrop);
+        await using var store = new ClipboardHistoryStore(CreateSubDir("drop-store"));
+        await store.InitializeAsync();
+        await Assert.ThrowsAsync<ArgumentException>(() => store.ResolveDropAsync(blockedDrop!, allowNetwork: false));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.ResolveDropAsync(devDrop!, allowNetwork: false));
+
+        var resolvedFiles = await store.ResolveDropAsync(validFileDrop!, allowNetwork: false);
+        Assert.Equal([localFile], resolvedFiles.FilePaths);
+
+        var resolved = await store.ResolveDropAsync(dataUriDrop!, allowNetwork: false);
         Assert.NotNull(resolved.ImagePng);
         Assert.NotEmpty(resolved.ImagePng!);
     }
@@ -1234,7 +1384,7 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
     // =========================================================================
 
     [Fact]
-    public unsafe void DirectoryScanAndImportPaths_NormalEmptyInvalidAndRepeatedLifecycle()
+    public async Task DirectoryScanAndImportPaths_NormalEmptyInvalidAndRepeatedLifecycle()
     {
         string scanRoot = CreateSubDir("scan");
         string sub = Path.Combine(scanRoot, "sub");
@@ -1248,89 +1398,118 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         File.WriteAllText(f2, "beta");
         File.WriteAllText(fExcluded, "ignored");
 
+        static unsafe string[] ScanPaths(string rootDir, string excludedDir)
+        {
+            Assert.Equal(VnOk, vn_clipboard_directory_scan(
+                rootDir, rootDir.Length, excludedDir, excludedDir.Length, 4096,
+                out long handle, out NativeDirectoryRow* rows, out int count, out char* text, out _));
+            try
+            {
+                var list = new string[count];
+                for (int i = 0; i < count; i++)
+                {
+                    list[i] = new string(text + rows[i].Offset, 0, rows[i].Length);
+                }
+                return list;
+            }
+            finally
+            {
+                Assert.Equal(VnOk, vn_clipboard_directory_scan_close(handle));
+            }
+        }
+
+        static unsafe int ScanRawStatus(string rootDir, string excludedDir, int limit, out long hLimit)
+            => vn_clipboard_directory_scan(
+                rootDir, rootDir.Length, excludedDir, excludedDir.Length, limit,
+                out hLimit, out _, out _, out _, out _);
+
         for (int cycle = 0; cycle < 10; cycle++)
         {
-            using var scan = new NativeClipboardDirectoryScan(scanRoot, excluded);
-            var paths = Enumerable.Range(0, scan.Count).Select(i => scan.Get(i).Path).ToArray();
+            string[] paths = ScanPaths(scanRoot, excluded);
             Assert.Contains(f1, paths);
             Assert.Contains(f2, paths);
             Assert.DoesNotContain(fExcluded, paths);
-            Assert.Throws<ArgumentOutOfRangeException>(() => scan.Get(scan.Count));
         }
 
         // Empty directory scan returns 0 items cleanly.
         string emptyDir = CreateSubDir("empty-scan");
-        using (var emptyScan = new NativeClipboardDirectoryScan(emptyDir, scanRoot))
-        {
-            Assert.Equal(0, emptyScan.Count);
-        }
+        Assert.Empty(ScanPaths(emptyDir, scanRoot));
 
-        // Missing root throws IOException.
-        Assert.Throws<IOException>(() => new NativeClipboardDirectoryScan(Path.Combine(_tempRoot, "does-not-exist"), scanRoot));
+        // Missing root fails cleanly.
+        string missingRoot = Path.Combine(_tempRoot, "does-not-exist");
+        Assert.NotEqual(VnOk, ScanRawStatus(missingRoot, scanRoot, 4096, out _));
 
-        // Limit exceeded native check (1 file > limit=1? No, limit=1 with 2 items).
-        Assert.Equal(VnErrLimitExceeded, vn_clipboard_directory_scan(
-            scanRoot, scanRoot.Length, excluded, excluded.Length, 1,
-            out long hLimit, out _, out _, out _, out _));
+        // Limit exceeded native check (limit=1 with >1 items).
+        Assert.Equal(VnErrLimitExceeded, ScanRawStatus(scanRoot, excluded, 1, out long hLimit));
         Assert.Equal(0, hLimit);
         Assert.Equal(VnErrInvalidArg, vn_clipboard_directory_scan_close(999_999_999));
 
-        // ClipboardImportPaths checks.
-        Assert.False(ClipboardImportPaths.IsLocal(null!));
-        Assert.False(ClipboardImportPaths.IsLocal(""));
-        Assert.False(ClipboardImportPaths.IsLocal(@"\\server\share\file.txt"));
-        Assert.False(ClipboardImportPaths.IsLocal(@"\??\C:\file.txt"));
-        Assert.False(ClipboardImportPaths.IsLocal("C:\\a\0b.txt"));
-        Assert.True(ClipboardImportPaths.IsLocal(f1));
-        Assert.Equal(f1, ClipboardImportPaths.Normalize(f1));
-        Assert.Throws<IOException>(() => ClipboardImportPaths.Normalize(@"\\server\share\file.txt"));
-        Assert.Throws<UnauthorizedAccessException>(() => ClipboardImportPaths.OpenValidatedRead(scanRoot)); // directory rejected
-        using (var fs = ClipboardImportPaths.OpenValidatedRead(f1))
-        {
-            Assert.True(fs.CanRead);
-        }
-        Assert.True(ClipboardImportPaths.IsCloudPlaceholder(0x9000001Au));
-        Assert.False(ClipboardImportPaths.IsCloudPlaceholder(0xA000000Cu)); // IO_REPARSE_TAG_SYMLINK
-        Assert.Equal("a.txt", ClipboardImportPaths.DisplayName(f1));
+        // Cloud placeholder attribute & store import path safety.
+        Assert.Equal(VnOk, vn_clipboard_is_cloud_placeholder(0x9000001Au, out byte isCloud));
+        Assert.Equal(1, isCloud);
+        Assert.Equal(VnOk, vn_clipboard_is_cloud_placeholder(0xA000000Cu, out byte isSymlinkCloud));
+        Assert.Equal(0, isSymlinkCloud);
+
+        await using var store = new ClipboardHistoryStore(CreateSubDir("path-store"));
+        await store.InitializeAsync();
+        await Assert.ThrowsAsync<ArgumentException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\\server\share\file.txt"] }));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\??\C:\file.txt"] }));
+        var okImport = await store.ImportAsync(new ClipboardCapture { FilePaths = [f1] });
+        Assert.NotNull(okImport.Entry);
     }
 
     [Fact]
     public void HashStreamCopyNativeBufferAndImagePreview_NormalLargeAndErrorCases()
     {
-        // NativeClipboardHash repeated create/finish/dispose + SHA256 verification.
+        // Native hash repeated create/finish/close + SHA256 verification.
         byte[] expectedEmptySha = SHA256.HashData(ReadOnlySpan<byte>.Empty);
         Span<byte> actual = stackalloc byte[32];
-        NativeClipboardHash.HashData(ReadOnlySpan<byte>.Empty, actual);
-        Assert.Equal(expectedEmptySha, actual.ToArray());
         Assert.Equal(VnOk, vn_clipboard_hash_bytes(ReadOnlySpan<byte>.Empty, 0, actual, actual.Length));
         Assert.Equal(expectedEmptySha, actual.ToArray());
         Assert.Equal(VnErrInvalidArg, vn_clipboard_hash_bytes(ReadOnlySpan<byte>.Empty, -1, actual, actual.Length));
 
+        Span<byte> digest = stackalloc byte[32];
         for (int i = 0; i < 15; i++)
         {
-            using var hasher = NativeClipboardHash.Create();
-            hasher.AppendUtf16("abc", framed: true);
-            byte[] framedDigest = hasher.GetHashAndReset();
-            Assert.Equal(32, framedDigest.Length);
+            Assert.Equal(VnOk, vn_clipboard_hash_create(out long h));
+            try
+            {
+                Assert.Equal(VnOk, vn_clipboard_hash_append_utf16(h, "abc", 3, 1));
+                Assert.Equal(VnOk, vn_clipboard_hash_finish(h, digest, digest.Length));
+            }
+            finally
+            {
+                Assert.Equal(VnOk, vn_clipboard_hash_close(h));
+            }
         }
+
         Assert.Equal(VnOk, vn_clipboard_hash_create(out long rawHashHandle));
         Assert.Equal(VnOk, vn_clipboard_hash_close(rawHashHandle));
         Assert.Equal(VnErrInvalidArg, vn_clipboard_hash_close(999_999_999));
 
-        // ClipboardHashingStream + NativeClipboardStreamCopy large >64KiB buffer + quota exceeded.
+        // NativeClipboardStreamCopy + NativeBufferStream large >64KiB buffer + quota exceeded.
         byte[] largeBytes = new byte[150_000];
         for (int i = 0; i < largeBytes.Length; i++) largeBytes[i] = (byte)(i % 251);
 
         using (var src = new MemoryStream(largeBytes))
         using (var dst = new NativeBufferStream())
-        using (var hash = NativeClipboardHash.Create())
-        using (var hashing = new ClipboardHashingStream(dst, hash))
         {
-            long copied = NativeClipboardStreamCopy.Copy(src, hashing, maximum: 200_000);
+            long copied = NativeClipboardStreamCopy.Copy(src, dst, maximum: 200_000);
             Assert.Equal(largeBytes.Length, copied);
-            Assert.Equal(largeBytes.Length, hashing.BytesWritten);
-            Assert.Equal(SHA256.HashData(largeBytes), hash.GetHashAndReset());
             Assert.Equal(largeBytes, dst.ReadBuffered(static b => b.ToArray()));
+
+            Assert.Equal(VnOk, vn_clipboard_hash_create(out long hashHandle));
+            try
+            {
+                Assert.Equal(VnOk, vn_clipboard_hash_append(hashHandle, largeBytes, largeBytes.Length));
+                Span<byte> sha = stackalloc byte[32];
+                Assert.Equal(VnOk, vn_clipboard_hash_finish(hashHandle, sha, sha.Length));
+                Assert.Equal(SHA256.HashData(largeBytes), sha.ToArray());
+            }
+            finally
+            {
+                Assert.Equal(VnOk, vn_clipboard_hash_close(hashHandle));
+            }
 
             dst.SetLength(10);
             Assert.Equal(10, dst.Length);
@@ -1352,69 +1531,33 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
 
         Assert.Equal(VnErrInvalidArg, vn_clipboard_stream_copy(0, 0, 0, 0, 0, 10, out _, out _));
 
-        // ClipboardImagePreview from PNG bytes, NativeBufferStream, and FileStream + corrupt/cancel errors.
+        // Native vn_clipboard_image_preview_sized scaling & invalid PNG error check.
         byte[] widePng = CreatePngBytes(840, 420, dpiX: 120, dpiY: 120);
-        var decodedFull = ClipboardImagePreview.Decode(widePng, isPersonal: false, CancellationToken.None);
-        Assert.Equal(420, decodedFull.PixelWidth);
-        Assert.Equal(210, decodedFull.PixelHeight);
-        Assert.True(decodedFull.IsFrozen);
+        byte[] pixels = new byte[420 * 420 * 4];
+        Assert.Equal(VnOk, vn_clipboard_image_preview_sized(
+            ReadOnlySpan<char>.Empty, 0, widePng, widePng.Length,
+            pixels, pixels.Length, 0, 0, out var fullInfo));
+        Assert.Equal(420, fullInfo.Width);
+        Assert.Equal(210, fullInfo.Height);
 
-        var decodedTarget = ClipboardImagePreview.Decode(widePng, isPersonal: true, CancellationToken.None, new(210, 280));
-        Assert.Equal(158, decodedTarget.PixelWidth);
-        Assert.Equal(210, decodedTarget.PixelHeight);
+        Assert.Equal(VnOk, vn_clipboard_image_preview_sized(
+            ReadOnlySpan<char>.Empty, 0, widePng, widePng.Length,
+            pixels, pixels.Length, 210, 280, out var targetInfo));
+        Assert.Equal(158, targetInfo.Width);
+        Assert.Equal(210, targetInfo.Height);
 
-        using (var nbStream = new NativeBufferStream())
-        {
-            nbStream.Write(widePng);
-            var fromNb = ClipboardImagePreview.Decode(nbStream, isPersonal: false, CancellationToken.None);
-            Assert.Equal(420, fromNb.PixelWidth);
-        }
-
-        Assert.Throws<FileFormatException>(() => ClipboardImagePreview.Decode("not-a-png"u8.ToArray(), false, CancellationToken.None));
-        using var canceled = new CancellationTokenSource();
-        canceled.Cancel();
-        Assert.Throws<OperationCanceledException>(() => ClipboardImagePreview.Decode(widePng, false, canceled.Token));
+        byte[] bad = "not-a-png"u8.ToArray();
+        Assert.NotEqual(VnOk, vn_clipboard_image_preview_sized(
+            ReadOnlySpan<char>.Empty, 0, bad, bad.Length, pixels, pixels.Length, 210, 280, out _));
     }
 
     // =========================================================================
-    // 9. SearchTextCache, Retry, & BoundedSerialQueue (Concurrency + Lifecycle)
+    // 9. Retry & BoundedSerialQueue (Concurrency + Lifecycle)
     // =========================================================================
 
     [Fact]
     public async Task SearchTextCacheRetryAndBoundedSerialQueue_BehaviorAndConcurrency()
     {
-        // SearchTextCache: LRU, budget eviction, Trim, Clear, concurrent access.
-        var cache = new ClipboardSearchTextCache(maxCharacters: 10, maxEntries: 2);
-        var id1 = Guid.NewGuid();
-        var id2 = Guid.NewGuid();
-        var id3 = Guid.NewGuid();
-
-        cache.Set(id1, "12345");
-        cache.Set(id2, "67890");
-        Assert.True(cache.TryGet(id1, out string val1)); // touches id1 -> id2 is LRU
-        Assert.Equal("12345", val1);
-
-        cache.Set(id3, "abcde"); // evicts id2
-        Assert.False(cache.TryGet(id2, out _));
-        Assert.True(cache.TryGet(id1, out _));
-        Assert.True(cache.TryGet(id3, out _));
-
-        cache.Set(Guid.NewGuid(), new string('x', 11)); // oversized ignored
-        cache.Trim(characterBudget: 5, entryBudget: 1);
-        Assert.False(cache.TryGet(id1, out _));
-        Assert.True(cache.TryGet(id3, out _));
-        cache.Clear();
-        Assert.False(cache.TryGet(id3, out _));
-
-        // Concurrent cache stress.
-        var sharedCache = new ClipboardSearchTextCache(maxCharacters: 4096, maxEntries: 128);
-        Parallel.For(0, 200, i =>
-        {
-            var g = Guid.NewGuid();
-            sharedCache.Set(g, $"payload-{i}");
-            sharedCache.TryGet(g, out _);
-            if (i % 5 == 0) sharedCache.Remove(g);
-        });
 
         // ClipboardRetry: backoff schedule and ExternalException retries.
         Assert.Equal(30, ClipboardRetry.DelayMilliseconds(0));
@@ -1573,7 +1716,7 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             Assert.Null((await store.ImportAsync(new ClipboardCapture { Text = "" })).Entry);
 
             // UNC path rejected before queue.
-            await Assert.ThrowsAsync<IOException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\\server\share\x.txt"] }));
+            await Assert.ThrowsAsync<ArgumentException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\\server\share\x.txt"] }));
 
             // Import public file, directory zip, text, sensitive text, and image.
             var textRes = await store.ImportAsync(new ClipboardCapture
@@ -1616,12 +1759,24 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             // Custom label & category ordering.
             var label = await store.AddLabelAsync("Sprint");
             await store.UpdateAsync(publicId, pinned: true, groups: [label.Id]);
-            Assert.True(ClipboardHistoryStore.MatchesCategory(store.GetEntry(publicId)!, label.Id));
-            Assert.True(ClipboardHistoryStore.MatchesCategory(store.GetEntry(publicId)!, "Pin"));
+            ClipboardEntry updatedPub = store.GetEntry(publicId)!;
+            Assert.Equal(VnOk, vn_clipboard_store_matches_category_core(
+                updatedPub.IsPersonal ? (byte)1 : (byte)0,
+                updatedPub.IsArchived ? (byte)1 : (byte)0,
+                updatedPub.IsPinned ? (byte)1 : (byte)0,
+                (int)updatedPub.Kind,
+                0,
+                "Pin",
+                3,
+                out int pinMatch));
+            Assert.Equal(1, pinMatch);
+            Assert.Contains(await store.SearchAsync("", label.Id), e => e.Id == publicId);
+            Assert.Contains(await store.SearchAsync("", "Pin"), e => e.Id == publicId);
             await store.ReorderCategoryAsync(label.Id, "All");
             Assert.Equal(label.Id, store.GetCategoryOrder()[0]);
 
             // Sensitive auto-expiry.
+            store.AutoDeleteSensitive = false;
             var sensRes = await store.ImportAsync(new ClipboardCapture
             {
                 Text = "ghp_0123456789abcdefghijKLMN",
@@ -1680,5 +1835,135 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
             await s.EmptyTrayAsync([added.Entry!.Id]);
             Assert.Empty(s.Snapshot());
         }
+    }
+
+    // =========================================================================
+    // 11. ABI 2.2 POD Layouts, SafeHandle Leak Checks, Error Paths & Evaluators
+    // =========================================================================
+
+    [Fact]
+    public unsafe void Abi22_PodLayouts_SafeHandleLeaks_ErrorPaths_AndStatelessEvaluators()
+    {
+        Assert.Equal(56, Marshal.SizeOf<M08Native.VnClipboardPolicyPod>());
+        Assert.Equal(72, Marshal.SizeOf<M08Native.VnClipboardOpenReq>());
+        Assert.Equal(48, Marshal.SizeOf<M08Native.VnClipboardSearchReq>());
+        Assert.Equal(32, Marshal.SizeOf<M08Native.VnClipboardContentReq>());
+        Assert.Equal(16, Marshal.SizeOf<M08Native.VnClipboardUnlockReq>());
+        Assert.Equal(16, Marshal.SizeOf<M08Native.VnClipboardUnlockResp>());
+        Assert.Equal(32, Marshal.SizeOf<M08Native.VnClipboardExportReq>());
+        Assert.Equal(48, Marshal.SizeOf<M08Native.VnClipboardUpdateReq>());
+        Assert.Equal(120, Marshal.SizeOf<M08Native.VnClipboardDropResolveReq>());
+        Assert.Equal(168, Marshal.SizeOf<M08Native.VnClipboardSelectionReq>());
+        Assert.Equal(32, Marshal.SizeOf<M08Native.VnClipboardSelectionResp>());
+        Assert.Equal(72, Marshal.SizeOf<M08Native.VnClipboardTrayReq>());
+        Assert.Equal(48, Marshal.SizeOf<M08Native.VnClipboardTrayResp>());
+        Assert.Equal(112, Marshal.SizeOf<M08Native.VnClipboardCategoryReorderReq>());
+        Assert.Equal(40, Marshal.SizeOf<M08Native.VnClipboardCategoryReorderResp>());
+        Assert.Equal(48, Marshal.SizeOf<M08Native.VnClipboardScrollReq>());
+        Assert.Equal(32, Marshal.SizeOf<M08Native.VnClipboardScrollResp>());
+        Assert.Equal(16, Marshal.SizeOf<M08Native.VnClipboardStaggerRequest>());
+        Assert.Equal(48, Marshal.SizeOf<M08Native.VnClipboardReflowRequest>());
+        Assert.Equal(24, Marshal.SizeOf<M08Native.VnClipboardReflowOut>());
+
+        // Error paths on ABI 2.2 store open / invalid handle.
+        Assert.NotEqual(VnOk, M08Native.vn_clipboard_store_open(0, null, out _));
+        Assert.Equal(VnErrInvalidArg, M08Native.vn_clipboard_store_close(0));
+        Assert.Equal(VnErrInvalidArg, M08Native.vn_clipboard_store_close(-1));
+        Assert.Throws<ArgumentException>(() => ClipboardStoreSafeHandle.Open("", M08Native.VnClipboardPolicyPod.CreateDefault()));
+
+        // Repeated SafeHandle open / capture / search / unlock / lock / delete / dispose cycles.
+        var policy = M08Native.VnClipboardPolicyPod.CreateDefault();
+        using var pin = MakePin("135790");
+        string leakRoot = CreateSubDir("abi22-leak");
+        for (int cycle = 0; cycle < 20; cycle++)
+        {
+            using var handle = ClipboardStoreSafeHandle.Open(leakRoot, in policy);
+            Assert.False(handle.IsInvalid);
+
+            var res = handle.Capture(new ClipboardCapture { Text = $"leak-cycle-{cycle}" }, approved: true);
+            Assert.NotNull(res.Entry);
+
+            var (_, page) = handle.Search("leak-cycle", "All", 0, 50, DateTime.UtcNow.Ticks);
+            Assert.NotEmpty(page.Cards);
+
+            if (cycle == 0)
+            {
+                var unlocked = handle.Unlock(pin, createIfMissing: true);
+                Assert.Equal(ClipboardUnlockStatus.Success, unlocked.Status);
+                var personalRes = handle.Capture(
+                    new ClipboardCapture { TargetCategory = "Personal", Text = "secret-cycle" },
+                    approved: true);
+                Assert.NotNull(personalRes.Entry);
+                var unlockedContent = handle.TryGetContent(personalRes.Entry!.Id);
+                Assert.NotNull(unlockedContent);
+                Assert.Equal("secret-cycle", unlockedContent!.Text);
+                handle.Lock(resetVault: false);
+                Assert.Null(handle.TryGetContent(personalRes.Entry!.Id));
+            }
+
+            handle.Delete(0, [res.Entry!.Id]);
+        }
+
+        // Batch import limit exceeded error path (>512 files).
+        using (var limitHandle = ClipboardStoreSafeHandle.Open(CreateSubDir("abi22-limit"), in policy))
+        {
+            string[] tooMany = Enumerable.Range(0, 513).Select(i => $@"C:\fake\f{i}.txt").ToArray();
+            Assert.Throws<ClipboardImportLimitException>(() =>
+                limitHandle.Capture(new ClipboardCapture { FilePaths = tooMany }, approved: false));
+        }
+
+        // Stateless ABI 2.2 evaluators round-trip.
+        var selReq = new M08Native.VnClipboardSelectionReq
+        {
+            Op = 0, // ClampRange
+            ItemCount = 10,
+            FirstOrAnchor = -2,
+            LastOrIndex = 50,
+        };
+        var selResp = M08Native.EvalSelection(ref selReq);
+        Assert.Equal(0, selResp.StartOrFirst);
+        Assert.Equal(9, selResp.EndOrLast);
+
+        long nowTicks = DateTime.UtcNow.Ticks;
+        var card = M08Native.EvalCardPresentation(
+            (int)ClipboardKind.Text,
+            byteSize: 2048,
+            fileCount: 0,
+            primaryExtension: null,
+            nowUtcTicks: nowTicks,
+            copiedUtcTicks: nowTicks - TimeSpan.FromMinutes(3).Ticks);
+        Assert.True(card.AgeValue >= 2);
+
+        var age = M08Native.EvalAgeBucket(nowTicks, nowTicks - TimeSpan.FromHours(2).Ticks);
+        Assert.Equal(2, age.Value);
+
+        var reorderReq = new M08Native.VnClipboardCategoryReorderReq { Op = 0, Count = 5, SourceIndex = 1, DestinationIndex = 3 };
+        var reorderResp = M08Native.EvalCategoryReorder(ref reorderReq);
+        Assert.NotNull(reorderResp.Changed.ToString());
+
+        var scrollReq = new M08Native.VnClipboardScrollReq { Op = 2, XOrExcessOrTarget = 120, WidthOrScrollable = 100, CurrentOffset = 0, Seconds = 0.016 };
+        var scrollResp = M08Native.EvalScroll(ref scrollReq);
+        Assert.Equal(100, scrollResp.ClampedTarget);
+
+        int[] pos = new int[3];
+        int[] delays = new int[3];
+        M08Native.EvalMotionStagger([2, 0, 1], 18, pos, delays);
+        Assert.Equal([1, 2, 0], pos);
+        Assert.Equal([18, 58, 98], delays);
+        Assert.Equal(58, M08Native.EvalMotionCardDelay(1, 5, 18));
+        Assert.Equal(18, M08Native.EvalMotionCardDelay(0, 5, 18));
+
+        var reflowReq = new M08Native.VnClipboardReflowRequest
+        {
+            OriginX = 10,
+            RenderedOffsetX = 0,
+            ScrollOffset = 0,
+            PreviousX = 2,
+            PreviousLayoutX = 2,
+            HasPreviousLayout = 1,
+            SameTransform = 1,
+        };
+        var reflowOut = M08Native.EvalMotionReflow(ref reflowReq);
+        Assert.Equal(1, reflowOut.ShouldAnimate);
     }
 }

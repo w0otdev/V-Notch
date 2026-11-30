@@ -23,7 +23,8 @@ public partial class MainWindow
         _clipboardDragCanDrop = ClipboardDropReader.Supports(e.Data);
         if (e.Data.GetDataPresent(DataFormats.FileDrop))
             _clipboardDragCanDrop = e.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } files
-                && files.All(ClipboardImportPaths.IsLocal) && files.Length <= ClipboardHistoryStore.MaxImportItems;
+                && files.Length <= ClipboardHistoryStore.MaxImportItems
+                && files.All(p => !string.IsNullOrWhiteSpace(p) && !p.StartsWith(@"\\", StringComparison.Ordinal));
         e.Effects = _clipboardDragCanDrop ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true;
         if (!_clipboardDragCanDrop) return;
         SetClipboardDropHover(true);

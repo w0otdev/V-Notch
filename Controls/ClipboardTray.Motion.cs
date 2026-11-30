@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -8,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
@@ -26,34 +26,6 @@ public sealed partial class ClipboardTray
         ease.Freeze();
         return ease;
     }
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_motion_compute_stagger(
-        ReadOnlySpan<int> candidateIndices,
-        int count,
-        int baseDelayMs,
-        Span<int> outSortedPositions,
-        Span<int> outDelaysMs);
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_motion_card_delay(
-        int itemIndex,
-        int animatedCount,
-        int baseDelayMs,
-        out int outDelayMs);
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_motion_compute_reflow_offset(
-        double originX,
-        double renderedOffsetX,
-        double scrollOffset,
-        double previousX,
-        byte hasPreviousLayout,
-        double previousLayoutX,
-        byte sameTransform,
-        out double outLayoutX,
-        out double outOffsetX,
-        out byte outShouldAnimate);
 
     internal bool AnimateResults { get => _animateResults; set => _animateResults = value; }
     private bool _animateResults = true;
@@ -460,24 +432,24 @@ public sealed partial class ClipboardTray
             bool hasPrevLayout = layouts != null && layouts.TryGetValue(card.Entry.Id, out previousLayout);
             byte sameTransform = hasPrevLayout && ReferenceEquals(item.RenderTransform, previousLayout.Motion) ? (byte)1 : (byte)0;
 
-            vn_clipboard_motion_compute_reflow_offset(
-                origin.X,
-                rendered.OffsetX,
-                scrollOffset,
-                previous,
-                hasPrevLayout ? (byte)1 : (byte)0,
-                hasPrevLayout ? previousLayout.X : 0.0,
-                sameTransform,
-                out _,
-                out double offset,
-                out byte shouldAnimate);
+            var reflowReq = new M08Native.VnClipboardReflowRequest
+            {
+                OriginX = origin.X,
+                RenderedOffsetX = rendered.OffsetX,
+                ScrollOffset = scrollOffset,
+                PreviousX = previous,
+                PreviousLayoutX = hasPrevLayout ? previousLayout.X : 0.0,
+                HasPreviousLayout = hasPrevLayout ? (byte)1 : (byte)0,
+                SameTransform = sameTransform,
+            };
+            var reflowOut = M08Native.EvalMotionReflow(ref reflowReq);
 
             // Metadata-only refreshes must not restart an in-flight slide.
-            if (shouldAnimate == 0) continue;
+            if (reflowOut.ShouldAnimate == 0) continue;
 
-            var translate = new TranslateTransform(offset, rendered.OffsetY);
+            var translate = new TranslateTransform(reflowOut.OffsetX, rendered.OffsetY);
             item.RenderTransform = translate;
-            AnimateCardValue(translate, TranslateTransform.XProperty, offset, 0, MotionReflow);
+            AnimateCardValue(translate, TranslateTransform.XProperty, reflowOut.OffsetX, 0, MotionReflow);
             AnimateCardValue(translate, TranslateTransform.YProperty, rendered.OffsetY, 0, MotionReflow);
         }
     }
@@ -663,7 +635,7 @@ public sealed partial class ClipboardTray
             candidateIndices[i] = idx;
         }
 
-        vn_clipboard_motion_compute_stagger(candidateIndices, candidateCount, baseDelay, sortedPositions, delaysMs);
+        M08Native.EvalMotionStagger(candidateIndices, baseDelay, sortedPositions, delaysMs);
 
         for (int i = 0; i < candidateCount; i++)
         {
@@ -690,7 +662,7 @@ public sealed partial class ClipboardTray
                 int itemIndex = Cards.ItemContainerGenerator.IndexFromContainer(item);
                 if (itemIndex < 0 && item.DataContext is VNotch.ViewModels.ClipboardCardViewModel card)
                     itemIndex = _cards.IndexOf(card);
-                vn_clipboard_motion_card_delay(itemIndex, _entranceAnimatedContainers.Count, _entranceBaseDelay, out int delay);
+                int delay = M08Native.EvalMotionCardDelay(itemIndex, _entranceAnimatedContainers.Count, _entranceBaseDelay);
                 AnimateCardJumpEntrance(item, delay);
             }
         }

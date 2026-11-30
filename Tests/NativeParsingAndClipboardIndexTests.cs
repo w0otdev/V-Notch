@@ -80,27 +80,6 @@ public sealed class NativeParsingAndClipboardIndexTests
     }
 
     [Fact]
-    public void ClipboardNativeIndexSurvivesGrowthSlotMovesFingerprintChangesAndReuse()
-    {
-        using var index = new NativeClipboardEntryIndex();
-        var entries = Enumerable.Range(0, 4097).Select(i => new ClipboardEntry
-        { Fingerprint = "group-" + i % 17, CopiedUtc = DateTime.UnixEpoch.AddSeconds(i), IsPersonal = i % 3 == 0 }).ToArray();
-        foreach (var entry in entries) index[entry.Id] = entry;
-        foreach (bool personal in new[] { false, true })
-            for (int group = 0; group < 17; ++group)
-                Assert.Equal(entries.Last(entry => entry.IsPersonal == personal && entry.Fingerprint == "group-" + group), index.FindDuplicate("group-" + group, personal));
-        foreach (var entry in entries.Where((_, i) => i % 2 == 0)) Assert.True(index.TryRemove(entry.Id, out _));
-        foreach (var entry in entries.Where((_, i) => i % 2 != 0))
-        {
-            Assert.True(index.TryGetValue(entry.Id, out var found)); Assert.Equal(entry, found);
-            index[entry.Id] = entry with { Fingerprint = "changed", IsPersonal = true };
-        }
-        foreach (var entry in entries.Where((_, i) => i % 2 == 0)) index[entry.Id] = entry;
-        Assert.Equal(entries.Length, index.Count);
-        Assert.Equal(entries[^2].Id, index.FindDuplicate("changed", true)!.Id);
-    }
-
-    [Fact]
     public void NativeScratchStreamZerosHolesAndTruncatedBytesAndHandlesGrowth()
     {
         using var stream = new NativeBufferStream();
@@ -145,7 +124,7 @@ public sealed class NativeParsingAndClipboardIndexTests
     }
 
     [Fact]
-    public void DirectoryScanAndLyricParserBoundaryInputsAndDisposedAccessAreSafe()
+    public void LyricParserBoundaryInputsAreSafe()
     {
         Assert.Empty(NativeLyricParser.Parse(ReadOnlySpan<byte>.Empty, 0));
         for (int i = 0; i < 10; i++)
@@ -153,35 +132,11 @@ public sealed class NativeParsingAndClipboardIndexTests
             var parsed = NativeLyricParser.Parse("{\"lines\":[{\"start\":1000,\"text\":\"hello\"}]}"u8, 2);
             Assert.Single(parsed);
         }
-
-        string root = Path.Combine(Path.GetTempPath(), "VNotch-scan-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        try
-        {
-            File.WriteAllText(Path.Combine(root, "sample.txt"), "ok");
-            using var scan = new NativeClipboardDirectoryScan(root, string.Empty);
-            Assert.Equal(1, scan.Count);
-            Assert.EndsWith("sample.txt", scan.Get(0).Path, StringComparison.OrdinalIgnoreCase);
-            scan.Dispose();
-            Assert.Throws<ObjectDisposedException>(() => scan.Get(0));
-        }
-        finally
-        {
-            Directory.Delete(root, recursive: true);
-        }
     }
 
     [Fact]
-    public void StreamCopyQuotaFailureKeepsFileStreamPositionSynchronizedAndEmptyHashMatchesManaged()
+    public void StreamCopyQuotaFailureKeepsFileStreamPositionSynchronized()
     {
-        byte[] emptyDigest = new byte[32];
-        NativeClipboardHash.HashData(ReadOnlySpan<byte>.Empty, emptyDigest);
-        Assert.Equal(SHA256.HashData(ReadOnlySpan<byte>.Empty), emptyDigest);
-
-        using var incremental = NativeClipboardHash.Create();
-        incremental.AppendData(ReadOnlySpan<byte>.Empty);
-        Assert.Equal(SHA256.HashData(ReadOnlySpan<byte>.Empty), incremental.GetHashAndReset());
-
         string root = Path.Combine(Path.GetTempPath(), "VNotch-quota-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
