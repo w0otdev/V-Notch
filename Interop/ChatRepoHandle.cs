@@ -228,24 +228,6 @@ internal sealed unsafe partial class ChatRepoHandle : VNotchSafeHandle
     protected override bool ReleaseHandle() =>
         vn_chat_repo_destroy((long)handle) == (int)NativeStatus.Ok;
 
-    private T WithHandle<T>(Func<long, T> action)
-    {
-        ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
-        bool addedRef = false;
-        try
-        {
-            DangerousAddRef(ref addedRef);
-            return action((long)DangerousGetHandle());
-        }
-        finally
-        {
-            if (addedRef)
-            {
-                DangerousRelease();
-            }
-        }
-    }
-
     private static ChatPage DecodeChatPage(ReadOnlySpan<byte> data)
     {
         var reader = new PostcardReader(data);

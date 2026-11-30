@@ -257,31 +257,4 @@ internal sealed unsafe partial class SpotlightEngineHandle : VNotchSafeHandle
 
     protected override bool ReleaseHandle() =>
         vn_spotlight_engine_destroy((long)handle) == (int)NativeStatus.Ok;
-
-    private T WithHandle<T>(Func<long, T> action)
-    {
-        ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
-        bool addedRef = false;
-        try
-        {
-            DangerousAddRef(ref addedRef);
-            return action((long)DangerousGetHandle());
-        }
-        finally
-        {
-            if (addedRef)
-            {
-                DangerousRelease();
-            }
-        }
-    }
-
-    private void WithHandle(Action<long> action)
-    {
-        _ = WithHandle(rawHandle =>
-        {
-            action(rawHandle);
-            return 0;
-        });
-    }
 }
