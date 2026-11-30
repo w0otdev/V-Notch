@@ -1962,7 +1962,9 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         using (var headless = new RustTranslationEngine(store, cacheDir: cacheDir))
         {
             CurrencyConversion res = await headless.ConvertCurrencyAsync(
-                new SelectedPrice(10.25m, "USD"), "VND", "en", null, CancellationToken.None);
+                new SelectedPrice(10.25m, "USD"),
+                new RustTranslationEngine.CurrencyConversionRequest("VND", "en"),
+                CancellationToken.None);
             Assert.Equal("VND", res.Target);
             Assert.Equal(256250m, res.Amount);
             Assert.NotNull(res.Rate);
@@ -1973,12 +1975,61 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
         {
             using var wakeEngine = new RustTranslationEngine(store, cacheDir: cacheDir);
             CurrencyConversion res = await wakeEngine.ConvertCurrencyAsync(
-                new SelectedPrice(2.5m, "USD"), "VND", "en", null, ct);
+                new SelectedPrice(2.5m, "USD"),
+                new RustTranslationEngine.CurrencyConversionRequest("VND", "en"),
+                ct);
             Assert.Equal("VND", res.Target);
             Assert.Equal(62500m, res.Amount);
             Assert.NotNull(res.Rate);
             Assert.Equal(25000m, res.Rate!.Rate);
         });
+    }
+
+    [Fact]
+    public async Task SelectionReader_ConcurrentReplaceAndDispose_NeverThrowsInvalidOperationException()
+    {
+        for (int i = 0; i < 64; i++)
+        {
+            var reader = SelectionReaderSafeHandle.Create(i + 1, "{\"automaticWatching\":false,\"enableShiftHook\":false}", 0);
+            using var barrier = new Barrier(2);
+            Task replaceTask = Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                try
+                {
+                    _ = reader.Replace(999_999, "concurrent");
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Expected when Dispose wins the race before DangerousAddRef.
+                }
+            });
+            Task disposeTask = Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                reader.Dispose();
+            });
+            await Task.WhenAll(replaceTask, disposeTask);
+        }
+
+        for (int i = 0; i < 32; i++)
+        {
+            var service = new TranslationSelectionService(isBlocked: null, automaticWatching: true, enableShiftHook: false);
+            var selection = new TranslationSelection(i + 1, "hello", new System.Windows.Rect(0, 0, 10, 10), IntPtr.Zero, CanReplace: true);
+            using var barrier = new Barrier(2);
+            Task<bool> replaceTask = Task.Run(async () =>
+            {
+                barrier.SignalAndWait();
+                return await service.ReplaceAsync(selection, "world", CancellationToken.None);
+            });
+            Task disposeTask = Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                service.Dispose();
+            });
+            await Task.WhenAll(replaceTask, disposeTask);
+            Assert.False(await replaceTask);
+        }
     }
 
     [Fact]

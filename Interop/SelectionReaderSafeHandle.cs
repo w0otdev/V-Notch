@@ -54,10 +54,8 @@ internal sealed unsafe class SelectionReaderSafeHandle : VNotchSafeHandle
             return new SelectionReaderSafeHandle(checked((nint)rawHandle));
         });
 
-    internal void SetOptions(string? policyJson, uint flags = 0)
-    {
-        EnsureOpen();
-        M11Native.WithUtf8(policyJson, utf8 =>
+    internal void SetOptions(string? policyJson, uint flags = 0) =>
+        WithHandle(raw => M11Native.WithUtf8(policyJson, utf8 =>
         {
             fixed (byte* p = utf8)
             {
@@ -68,28 +66,25 @@ internal sealed unsafe class SelectionReaderSafeHandle : VNotchSafeHandle
                     Flags = flags,
                 };
                 NativeResult.RequireSuccess(
-                    M11Native.vn_selection_reader_set_options((long)handle, &cfg),
+                    M11Native.vn_selection_reader_set_options(raw, &cfg),
                     nameof(M11Native.vn_selection_reader_set_options));
             }
 
             return true;
+        }));
+
+    internal ulong RequestManual() =>
+        WithHandle(raw =>
+        {
+            ulong version = 0;
+            NativeResult.RequireSuccess(
+                M11Native.vn_selection_reader_request_manual(raw, &version),
+                nameof(M11Native.vn_selection_reader_request_manual));
+            return version;
         });
-    }
 
-    internal ulong RequestManual()
-    {
-        EnsureOpen();
-        ulong version = 0;
-        NativeResult.RequireSuccess(
-            M11Native.vn_selection_reader_request_manual((long)handle, &version),
-            nameof(M11Native.vn_selection_reader_request_manual));
-        return version;
-    }
-
-    internal bool Replace(long selectionId, string replacement)
-    {
-        EnsureOpen();
-        return M11Native.WithUtf8(replacement, utf8 =>
+    internal bool Replace(long selectionId, string replacement) =>
+        WithHandle(raw => M11Native.WithUtf8(replacement, utf8 =>
         {
             byte replaced = 0;
             fixed (byte* p = utf8)
@@ -102,31 +97,25 @@ internal sealed unsafe class SelectionReaderSafeHandle : VNotchSafeHandle
                     Reserved = 0,
                 };
                 NativeResult.RequireSuccess(
-                    M11Native.vn_selection_reader_replace((long)handle, &req, &replaced),
+                    M11Native.vn_selection_reader_replace(raw, &req, &replaced),
                     nameof(M11Native.vn_selection_reader_replace));
             }
 
             return replaced != 0;
-        });
-    }
+        }));
 
-    internal IReadOnlyList<SelectionEventDto> DrainEvents(uint maxEvents = DefaultMaxEvents)
-    {
-        EnsureOpen();
-        VnOwnedBytes owned = default;
-        NativeResult.RequireSuccess(
-            M11Native.vn_selection_reader_events_drain((long)handle, maxEvents, &owned),
-            nameof(M11Native.vn_selection_reader_events_drain));
-        string json = M11Native.CopyOwnedUtf8AndFree(ref owned);
-        if (string.IsNullOrEmpty(json) || json == "[]")
+    internal IReadOnlyList<SelectionEventDto> DrainEvents(uint maxEvents = DefaultMaxEvents) =>
+        WithHandle(raw =>
         {
-            return [];
-        }
-
-        return JsonSerializer.Deserialize<SelectionEventDto[]>(json) ?? [];
-    }
-
-    private void EnsureOpen() => ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
+            VnOwnedBytes owned = default;
+            NativeResult.RequireSuccess(
+                M11Native.vn_selection_reader_events_drain(raw, maxEvents, &owned),
+                nameof(M11Native.vn_selection_reader_events_drain));
+            string json = M11Native.CopyOwnedUtf8AndFree(ref owned);
+            return string.IsNullOrEmpty(json) || json == "[]"
+                ? []
+                : JsonSerializer.Deserialize<SelectionEventDto[]>(json) ?? [];
+        });
 
     protected override bool ReleaseHandle()
     {

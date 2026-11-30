@@ -91,7 +91,8 @@ internal sealed class CurrencyRateService
         int dateDay = rate.Date.DayNumber;
         int checkedDay = rate.Checked.DayNumber;
         int todayDay = today.DayNumber;
-        return M11Native.WithUtf8Quad(rate.Base, rate.Quote, source, target, (b, q, s, t) =>
+        var quad = new M11Native.Utf8Quad(rate.Base, rate.Quote, source, target);
+        return M11Native.WithUtf8Quad(in quad, (b, q, s, t) =>
         {
             byte valid = 0;
             fixed (byte* pB = b, pQ = q, pS = s, pT = t)

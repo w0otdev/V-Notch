@@ -80,25 +80,25 @@ internal static unsafe class TranslationCurrencies
         }
 
         string? localDollar = text.Contains('$') ? LocalDollar() : null;
-        return M11Native.WithUtf8Quad(text, sourceLanguage ?? string.Empty, localDollar ?? string.Empty, string.Empty,
-            static (t, s, ld, _) =>
+        var quad = new M11Native.Utf8Quad(text, sourceLanguage ?? string.Empty, localDollar ?? string.Empty);
+        return M11Native.WithUtf8Quad(in quad, static (t, s, ld, _) =>
+        {
+            byte conflicting = 0;
+            fixed (byte* pT = t, pS = s, pLd = ld)
             {
-                byte conflicting = 0;
-                fixed (byte* pT = t, pS = s, pLd = ld)
+                var req = new M11Native.VnUtf8QuadReq
                 {
-                    var req = new M11Native.VnUtf8QuadReq
-                    {
-                        S0Utf8 = (nint)pT,
-                        S1Utf8 = (nint)pS,
-                        S2Utf8 = (nint)pLd,
-                        S0Len = (uint)t.Length,
-                        S1Len = (uint)s.Length,
-                        S2Len = (uint)ld.Length,
-                    };
-                    return M11Native.vn_selected_price_has_conflicting_currency_v2(&req, &conflicting) == 0 &&
-                           conflicting != 0;
-                }
-            });
+                    S0Utf8 = (nint)pT,
+                    S1Utf8 = (nint)pS,
+                    S2Utf8 = (nint)pLd,
+                    S0Len = (uint)t.Length,
+                    S1Len = (uint)s.Length,
+                    S2Len = (uint)ld.Length,
+                };
+                return M11Native.vn_selected_price_has_conflicting_currency_v2(&req, &conflicting) == 0 &&
+                       conflicting != 0;
+            }
+        });
     }
 
     internal static bool TryParse(
@@ -114,50 +114,8 @@ internal static unsafe class TranslationCurrencies
         }
 
         string? localDollar = text.Contains('$') ? LocalDollar() : null;
-        (bool ok, string amountText, string currency, bool assumed) parsed = M11Native.WithUtf8Quad(
-            text,
-            sourceLanguage ?? string.Empty,
-            localDollar ?? string.Empty,
-            currencyOverride ?? string.Empty,
-            static (t, s, ld, ov) =>
-            {
-                M11Native.VnSelectedPriceParseOut output = default;
-                try
-                {
-                    fixed (byte* pT = t, pS = s, pLd = ld, pOv = ov)
-                    {
-                        var req = new M11Native.VnUtf8QuadReq
-                        {
-                            S0Utf8 = (nint)pT,
-                            S1Utf8 = (nint)pS,
-                            S2Utf8 = (nint)pLd,
-                            S3Utf8 = (nint)pOv,
-                            S0Len = (uint)t.Length,
-                            S1Len = (uint)s.Length,
-                            S2Len = (uint)ld.Length,
-                            S3Len = (uint)ov.Length,
-                        };
-                        if (M11Native.vn_selected_price_try_parse_v2(&req, &output) != 0 || output.Ok == 0)
-                        {
-                            return (false, string.Empty, string.Empty, false);
-                        }
-                    }
-
-                    string amountStr = M11Native.CopyOwnedUtf8AndFree(ref output.AmountUtf8);
-                    string currencyStr = M11Native.CopyOwnedUtf8AndFree(ref output.CurrencyUtf8);
-                    return (
-                        amountStr.Length > 0 && currencyStr.Length > 0,
-                        amountStr,
-                        currencyStr,
-                        output.AssumedCurrency != 0);
-                }
-                finally
-                {
-                    output.AmountUtf8.Free();
-                    output.CurrencyUtf8.Free();
-                }
-            });
-
+        var quad = new M11Native.Utf8Quad(text, sourceLanguage ?? string.Empty, localDollar, currencyOverride);
+        (bool ok, string amountText, string currency, bool assumed) parsed = TryParseNative(in quad);
         if (!parsed.ok ||
             !decimal.TryParse(
                 parsed.amountText,
@@ -172,6 +130,47 @@ internal static unsafe class TranslationCurrencies
         price = new SelectedPrice(amount, parsed.currency, parsed.assumed);
         return true;
     }
+
+    private static (bool Ok, string AmountText, string Currency, bool Assumed) TryParseNative(
+        in M11Native.Utf8Quad inputs) =>
+        M11Native.WithUtf8Quad(in inputs, static (t, s, ld, ov) =>
+        {
+            M11Native.VnSelectedPriceParseOut output = default;
+            try
+            {
+                fixed (byte* pT = t, pS = s, pLd = ld, pOv = ov)
+                {
+                    var req = new M11Native.VnUtf8QuadReq
+                    {
+                        S0Utf8 = (nint)pT,
+                        S1Utf8 = (nint)pS,
+                        S2Utf8 = (nint)pLd,
+                        S3Utf8 = (nint)pOv,
+                        S0Len = (uint)t.Length,
+                        S1Len = (uint)s.Length,
+                        S2Len = (uint)ld.Length,
+                        S3Len = (uint)ov.Length,
+                    };
+                    if (M11Native.vn_selected_price_try_parse_v2(&req, &output) != 0 || output.Ok == 0)
+                    {
+                        return (false, string.Empty, string.Empty, false);
+                    }
+                }
+
+                string amountStr = M11Native.CopyOwnedUtf8AndFree(ref output.AmountUtf8);
+                string currencyStr = M11Native.CopyOwnedUtf8AndFree(ref output.CurrencyUtf8);
+                return (
+                    amountStr.Length > 0 && currencyStr.Length > 0,
+                    amountStr,
+                    currencyStr,
+                    output.AssumedCurrency != 0);
+            }
+            finally
+            {
+                output.AmountUtf8.Free();
+                output.CurrencyUtf8.Free();
+            }
+        });
 
     internal static bool HasUnresolvedSymbol(string text, string sourceLanguage) =>
         !TryParse(text, sourceLanguage, out _) && TryParse(text, sourceLanguage, out _, "USD");

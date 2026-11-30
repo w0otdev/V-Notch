@@ -118,13 +118,20 @@ internal sealed class TranslationSelectionService : IDisposable
                 return false;
             }
 
-            bool replaced = handle.Replace(selection.Id, text);
-            if (replaced)
+            try
             {
-                _snapshot = null;
-            }
+                bool replaced = handle.Replace(selection.Id, text);
+                if (replaced)
+                {
+                    _snapshot = null;
+                }
 
-            return replaced;
+                return replaced;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
         }, ct);
     }
 

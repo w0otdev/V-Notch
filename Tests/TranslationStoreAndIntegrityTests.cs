@@ -82,6 +82,53 @@ public sealed class TranslationStoreAndIntegrityTests
         }
     }
 
+    [Fact]
+    public async Task TranslationModelStore_DownloadAsync_ReportsCompletedOnlyAfterPostDownloadWork()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "V-Notch-Tests", Guid.NewGuid().ToString("N"));
+        byte[] payload = "stage-ordering-model-bytes"u8.ToArray();
+        string sha256 = Convert.ToHexString(SHA256.HashData(payload));
+        var asset = new TranslationModelStore.Asset("test.gguf", "test.gguf", payload.Length, sha256);
+        var profile = CloneProfileWithAssets(TranslationModelProfile.QwenInstruct, asset);
+
+        using var handler = new ControlledHttpMessageHandler(_ =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(payload),
+            }));
+        using var client = new HttpClient(handler);
+        var store = new TranslationModelStore(root: tempRoot, client: client, profile: profile, privacy: CreatePermissivePrivacy());
+
+        var stages = new List<TranslationDownloadStage>();
+        bool? installedWhenCompletedReported = null;
+        var details = new SyncProgress<TranslationDownloadProgress>(p =>
+        {
+            stages.Add(p.Stage);
+            if (p.Stage == TranslationDownloadStage.Completed)
+            {
+                installedWhenCompletedReported = store.IsInstalled;
+            }
+        });
+
+        try
+        {
+            await store.DownloadAsync(progress: null, CancellationToken.None, details);
+            Assert.True(store.IsInstalled);
+            Assert.Equal(TranslationDownloadStage.Completed, stages[^1]);
+            Assert.Equal(1, stages.Count(s => s == TranslationDownloadStage.Completed));
+            Assert.True(installedWhenCompletedReported);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    private sealed class SyncProgress<T>(Action<T> handler) : IProgress<T>
+    {
+        public void Report(T value) => handler(value);
+    }
+
     private static bool IsProtectedPath(string path)
     {
         var method = typeof(AppFileCleanupService).GetMethod("IsProtected", BindingFlags.NonPublic | BindingFlags.Static);

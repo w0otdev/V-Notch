@@ -24,6 +24,30 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         NumberHandling = JsonNumberHandling.AllowReadingFromString,
     };
 
+    internal readonly record struct TranslateCallOptions(
+        string SourceLanguage,
+        string TargetLanguage,
+        bool BypassCache = false,
+        Action<string>? Preview = null,
+        TranslationLanguageAnalysis? Language = null);
+
+    internal readonly record struct CurrencyConversionRequest(
+        string TargetCurrency,
+        string SourceLanguage,
+        string? OverrideCurrency = null);
+
+    internal readonly record struct BuiltinDownloadRequest(
+        string ModelsRoot,
+        string ModelId,
+        long TotalBytes,
+        IProgress<double>? Progress = null,
+        IProgress<TranslationDownloadProgress>? Details = null);
+
+    private readonly record struct JobAwaitOptions(
+        Action<string>? Preview = null,
+        IProgress<TranslationDownloadProgress>? DownloadProgress = null,
+        long TotalBytes = 0);
+
     private sealed record PendingJob(
         TaskCompletionSource<string> Completion,
         Action<string>? Preview,
@@ -145,7 +169,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         TranslationEngineSafeHandle handle = await EnsureHandleAsync(ct).ConfigureAwait(false);
         _stage = TranslationStage.LoadingModel;
         ulong jobId = handle.Prepare(ResolveRustModelId(_store.Profile));
-        _ = await AwaitJobAsync(handle, jobId, ct).ConfigureAwait(false);
+        _ = await AwaitJobAsync(handle, jobId, default, ct).ConfigureAwait(false);
     }
 
     public Task<string> FitInputAsync(string text, CancellationToken ct) =>
@@ -162,54 +186,28 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         CancellationToken ct,
         TranslationLanguageAnalysis? language = null)
     {
-        TranslationResult res = await TranslateResultAsync(
-            text, sourceLanguage, targetLanguage, false, preview, ct, language).ConfigureAwait(false);
+        var call = new TranslateCallOptions(sourceLanguage, targetLanguage, Preview: preview, Language: language);
+        TranslationResult res = await TranslateResultAsync(text, call, ct).ConfigureAwait(false);
         return res.Text;
     }
 
     internal async Task<TranslationResult> TranslateResultAsync(
         string text,
-        string sourceLanguage,
-        string targetLanguage,
-        bool bypassCache,
-        Action<string>? preview,
-        CancellationToken ct,
-        TranslationLanguageAnalysis? language = null)
+        TranslateCallOptions options,
+        CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         TranslationEngineSafeHandle handle = await EnsureHandleAsync(ct).ConfigureAwait(false);
         _stage = TranslationStage.Translating;
 
-        string reqJson = JsonSerializer.Serialize(new TranslateRequestDto(
-            text,
-            sourceLanguage,
-            targetLanguage,
-            ResolveRustModelId(_store.Profile),
-            language?.DetectedLanguage,
-            bypassCache), JsonOptions);
-
+        string reqJson = BuildTranslateRequestJson(
+            text, options.SourceLanguage, options.TargetLanguage, options.Language?.DetectedLanguage, options.BypassCache);
         TranslationEngineSafeHandle.SubmitOutcome outcome = SubmitTranslate(handle, reqJson);
         string outputJson = outcome.JobId == 0 && outcome.CachedJson != null
             ? outcome.CachedJson
-            : await AwaitJobAsync(handle, outcome.JobId, ct, preview).ConfigureAwait(false);
+            : await AwaitJobAsync(handle, outcome.JobId, new JobAwaitOptions(options.Preview), ct).ConfigureAwait(false);
 
-        var parsed = JsonSerializer.Deserialize<TranslateOutputDto>(outputJson, JsonOptions);
-        if (parsed == null || string.IsNullOrWhiteSpace(parsed.TranslatedText))
-        {
-            throw new TranslationException("translation.failed");
-        }
-
-        _usedCpuFallback = parsed.UsedCpuFallback;
-        return new TranslationResult(
-            parsed.TranslatedText,
-            sourceLanguage,
-            targetLanguage,
-            parsed.LiteralsPreserved ?? true,
-            parsed.WeekdaysPreserved ?? true)
-        {
-            IsCached = parsed.FromCache,
-            UsedCpuFallback = parsed.UsedCpuFallback,
-        };
+        return ParseTranslationResult(outputJson, options.SourceLanguage, options.TargetLanguage, updateCpuFallback: true);
     }
 
     internal TranslationResult? TryLookupCache(
@@ -218,30 +216,13 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         string targetLanguage,
         string? sourceHint = null)
     {
-        if (_disposed || _previousDisposal is { IsCompleted: false })
+        TranslationEngineSafeHandle? handle = TryGetOpenHandleForCache();
+        if (handle is null)
         {
             return null;
         }
 
-        TranslationEngineSafeHandle handle;
-        lock (_gate)
-        {
-            if (_disposed)
-            {
-                return null;
-            }
-
-            handle = CreateHandleLocked();
-        }
-
-        string reqJson = JsonSerializer.Serialize(new TranslateRequestDto(
-            text,
-            sourceLanguage,
-            targetLanguage,
-            ResolveRustModelId(_store.Profile),
-            sourceHint,
-            BypassCache: false), JsonOptions);
-
+        string reqJson = BuildTranslateRequestJson(text, sourceLanguage, targetLanguage, sourceHint, bypassCache: false);
         string? outputJson = handle.LookupCache(reqJson);
         if (string.IsNullOrEmpty(outputJson))
         {
@@ -249,21 +230,9 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         }
 
         var parsed = JsonSerializer.Deserialize<TranslateOutputDto>(outputJson, JsonOptions);
-        if (parsed == null || string.IsNullOrWhiteSpace(parsed.TranslatedText))
-        {
-            return null;
-        }
-
-        return new TranslationResult(
-            parsed.TranslatedText,
-            sourceLanguage,
-            targetLanguage,
-            parsed.LiteralsPreserved ?? true,
-            parsed.WeekdaysPreserved ?? true)
-        {
-            IsCached = true,
-            UsedCpuFallback = parsed.UsedCpuFallback,
-        };
+        return parsed == null || string.IsNullOrWhiteSpace(parsed.TranslatedText)
+            ? null
+            : BuildTranslationResult(parsed, sourceLanguage, targetLanguage, isCachedOverride: true);
     }
 
     public async Task<string> SummarizeAsync(string text, string language, CancellationToken ct)
@@ -279,7 +248,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             false), JsonOptions);
 
         ulong jobId = SubmitJob(handle, static (h, j) => h.Summarize(j), reqJson);
-        string outputJson = await AwaitJobAsync(handle, jobId, ct).ConfigureAwait(false);
+        string outputJson = await AwaitJobAsync(handle, jobId, default, ct).ConfigureAwait(false);
         var parsed = JsonSerializer.Deserialize<SummarizeOutputDto>(outputJson, JsonOptions);
         if (parsed == null || string.IsNullOrWhiteSpace(parsed.Summary))
         {
@@ -291,24 +260,22 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 
     internal async Task<CurrencyConversion> ConvertCurrencyAsync(
         SelectedPrice price,
-        string targetCurrency,
-        string sourceLanguage,
-        string? overrideCurrency,
+        CurrencyConversionRequest request,
         CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         TranslationEngineSafeHandle handle = await EnsureHandleAsync(ct).ConfigureAwait(false);
         _stage = TranslationStage.FetchingRates;
 
-        string amountText = price.Amount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string amountText = price.Amount.ToString(CultureInfo.InvariantCulture);
         string reqJson = JsonSerializer.Serialize(new CurrencyConvertRequestDto(
             $"{price.Currency} {amountText}",
-            sourceLanguage,
-            targetCurrency,
-            overrideCurrency ?? price.Currency), JsonOptions);
+            request.SourceLanguage,
+            request.TargetCurrency,
+            request.OverrideCurrency ?? price.Currency), JsonOptions);
 
         ulong jobId = SubmitJob(handle, static (h, j) => h.ConvertCurrency(j), reqJson);
-        string outputJson = await AwaitJobAsync(handle, jobId, ct).ConfigureAwait(false);
+        string outputJson = await AwaitJobAsync(handle, jobId, default, ct).ConfigureAwait(false);
         var parsed = JsonSerializer.Deserialize<CurrencyOutputDto>(outputJson, JsonOptions);
         if (parsed == null ||
             !decimal.TryParse(parsed.TargetAmount, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal targetAmount))
@@ -324,30 +291,25 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
     }
 
     internal static async Task DownloadBuiltinModelAsync(
-        string modelsRoot,
-        string modelId,
-        long totalBytes,
-        CancellationToken ct,
-        IProgress<double>? progress = null,
-        IProgress<TranslationDownloadProgress>? details = null)
+        BuiltinDownloadRequest request,
+        CancellationToken ct)
     {
-        using var engine = CreateStandalone(modelsRoot, modelId);
+        using var engine = CreateStandalone(request.ModelsRoot, request.ModelId);
         TranslationEngineSafeHandle handle = await engine.EnsureHandleAsync(ct).ConfigureAwait(false);
-        details?.Report(new TranslationDownloadProgress(TranslationDownloadStage.Connecting, 0, totalBytes));
-        ulong jobId = SubmitJob(handle, static (h, id) => h.DownloadModel(id), modelId);
+        request.Details?.Report(new TranslationDownloadProgress(TranslationDownloadStage.Connecting, 0, request.TotalBytes));
+        ulong jobId = SubmitJob(handle, static (h, id) => h.DownloadModel(id), request.ModelId);
 
         var combinedProgress = new Progress<TranslationDownloadProgress>(state =>
         {
-            details?.Report(state);
-            if (totalBytes > 0)
+            request.Details?.Report(state);
+            if (request.TotalBytes > 0)
             {
-                progress?.Report(state.DownloadedBytes / (double)totalBytes);
+                request.Progress?.Report(state.DownloadedBytes / (double)request.TotalBytes);
             }
         });
 
-        _ = await engine.AwaitJobAsync(handle, jobId, ct, null, combinedProgress, totalBytes).ConfigureAwait(false);
-        details?.Report(new TranslationDownloadProgress(TranslationDownloadStage.Completed, totalBytes, totalBytes));
-        progress?.Report(1d);
+        var options = new JobAwaitOptions(DownloadProgress: combinedProgress, TotalBytes: request.TotalBytes);
+        _ = await engine.AwaitJobAsync(handle, jobId, options, ct).ConfigureAwait(false);
     }
 
     internal static async Task EnsureVulkanRuntimeAsync(
@@ -360,10 +322,10 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             runtimeDir: runtimeDir);
         TranslationEngineSafeHandle handle = await engine.EnsureHandleAsync(ct).ConfigureAwait(false);
         ulong jobId = SubmitJob(handle, static (h, _) => h.EnsureVulkanRuntime(), string.Empty);
-        _ = await engine.AwaitJobAsync(handle, jobId, ct).ConfigureAwait(false);
+        _ = await engine.AwaitJobAsync(handle, jobId, default, ct).ConfigureAwait(false);
     }
 
-    internal static async Task<TranslationModelProfile> ImportCustomModelAsync(
+    internal static Task<TranslationModelProfile> ImportCustomModelAsync(
         string modelsRoot,
         string sourcePath,
         TranslationPromptKind kind,
@@ -378,39 +340,109 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             _ => throw new TranslationException("translation.customInvalid"),
         };
 
-        return await Task.Run(() =>
-        {
-            ct.ThrowIfCancellationRequested();
-            using var engine = CreateStandalone(modelsRoot, "custom-import");
-            TranslationEngineSafeHandle handle = engine.CreateHandleLocked();
-            try
-            {
-                string profileJson = handle.ImportCustomModel(sourcePath, promptKind);
-                var dto = JsonSerializer.Deserialize<CustomProfileDto>(profileJson, JsonOptions)
-                    ?? throw new TranslationException("translation.customInvalid");
-                string displayName = Path.GetFileNameWithoutExtension(sourcePath);
-                if (displayName.Length > 128)
-                {
-                    displayName = displayName[..128];
-                }
-
-                return new TranslationModelProfile(
-                    dto.ModelId,
-                    string.Empty,
-                    dto.Sha256,
-                    [new TranslationModelStore.Asset(dto.FileName, string.Empty, dto.SizeBytes, dto.Sha256)])
-                {
-                    DisplayName = displayName,
-                    IsCustom = true,
-                    PromptKind = kind,
-                };
-            }
-            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or DirectoryNotFoundException or UnauthorizedAccessException or FileNotFoundException)
-            {
-                throw new TranslationException("translation.customInvalid");
-            }
-        }, ct).ConfigureAwait(false);
+        return Task.Run(() => RunCustomImport(modelsRoot, sourcePath, kind, promptKind, ct), ct);
     }
+
+    private static TranslationModelProfile RunCustomImport(
+        string modelsRoot,
+        string sourcePath,
+        TranslationPromptKind kind,
+        uint promptKind,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var engine = CreateStandalone(modelsRoot, "custom-import");
+        TranslationEngineSafeHandle handle = engine.CreateHandleLocked();
+        try
+        {
+            string profileJson = handle.ImportCustomModel(sourcePath, promptKind);
+            var dto = JsonSerializer.Deserialize<CustomProfileDto>(profileJson, JsonOptions)
+                ?? throw new TranslationException("translation.customInvalid");
+            string displayName = Path.GetFileNameWithoutExtension(sourcePath);
+            if (displayName.Length > 128)
+            {
+                displayName = displayName[..128];
+            }
+
+            return new TranslationModelProfile(
+                dto.ModelId,
+                string.Empty,
+                dto.Sha256,
+                [new TranslationModelStore.Asset(dto.FileName, string.Empty, dto.SizeBytes, dto.Sha256)])
+            {
+                DisplayName = displayName,
+                IsCustom = true,
+                PromptKind = kind,
+            };
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or DirectoryNotFoundException or UnauthorizedAccessException or FileNotFoundException)
+        {
+            throw new TranslationException("translation.customInvalid");
+        }
+    }
+
+    private TranslationEngineSafeHandle? TryGetOpenHandleForCache()
+    {
+        if (_disposed || _previousDisposal is { IsCompleted: false })
+        {
+            return null;
+        }
+
+        lock (_gate)
+        {
+            return _disposed ? null : CreateHandleLocked();
+        }
+    }
+
+    private string BuildTranslateRequestJson(
+        string text,
+        string sourceLanguage,
+        string targetLanguage,
+        string? sourceHint,
+        bool bypassCache) =>
+        JsonSerializer.Serialize(new TranslateRequestDto(
+            text,
+            sourceLanguage,
+            targetLanguage,
+            ResolveRustModelId(_store.Profile),
+            sourceHint,
+            bypassCache), JsonOptions);
+
+    private TranslationResult ParseTranslationResult(
+        string outputJson,
+        string sourceLanguage,
+        string targetLanguage,
+        bool updateCpuFallback)
+    {
+        var parsed = JsonSerializer.Deserialize<TranslateOutputDto>(outputJson, JsonOptions);
+        if (parsed == null || string.IsNullOrWhiteSpace(parsed.TranslatedText))
+        {
+            throw new TranslationException("translation.failed");
+        }
+
+        if (updateCpuFallback)
+        {
+            _usedCpuFallback = parsed.UsedCpuFallback;
+        }
+
+        return BuildTranslationResult(parsed, sourceLanguage, targetLanguage, parsed.FromCache);
+    }
+
+    private static TranslationResult BuildTranslationResult(
+        TranslateOutputDto parsed,
+        string sourceLanguage,
+        string targetLanguage,
+        bool isCachedOverride) =>
+        new(
+            parsed.TranslatedText,
+            sourceLanguage,
+            targetLanguage,
+            parsed.LiteralsPreserved ?? true,
+            parsed.WeekdaysPreserved ?? true)
+        {
+            IsCached = isCachedOverride,
+            UsedCpuFallback = parsed.UsedCpuFallback,
+        };
 
     public void ReleaseIdleResources()
     {
@@ -453,6 +485,15 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             _drainCts = null;
         }
 
+        CancelPendingOnDispose(handle, drainCts);
+        handle?.Dispose();
+        drainCts?.Dispose();
+        _wakeListener?.Dispose();
+        _disposeTcs.TrySetResult();
+    }
+
+    private void CancelPendingOnDispose(TranslationEngineSafeHandle? handle, CancellationTokenSource? drainCts)
+    {
         try
         {
             drainCts?.Cancel();
@@ -473,11 +514,6 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
                 pending.Completion.TrySetCanceled();
             }
         }
-
-        handle?.Dispose();
-        drainCts?.Dispose();
-        _wakeListener?.Dispose();
-        _disposeTcs.TrySetResult();
     }
 
     internal static bool SupportsBuiltinDownload(string modelId) => modelId is
@@ -593,22 +629,37 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
     private async Task<string> AwaitJobAsync(
         TranslationEngineSafeHandle handle,
         ulong jobId,
-        CancellationToken ct,
-        Action<string>? preview = null,
-        IProgress<TranslationDownloadProgress>? downloadProgress = null,
-        long totalBytes = 0)
+        JobAwaitOptions options,
+        CancellationToken ct)
     {
-        Action<TranslationDownloadProgress>? progressHandler = downloadProgress is null ? null : downloadProgress.Report;
+        Action<TranslationDownloadProgress>? progressHandler = options.DownloadProgress is null
+            ? null
+            : options.DownloadProgress.Report;
         var pending = new PendingJob(
             new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously),
-            preview,
+            options.Preview,
             progressHandler,
-            totalBytes,
+            options.TotalBytes,
             Stopwatch.StartNew());
         _pendingJobs[jobId] = pending;
         EnsureDrainRunning(handle);
 
-        using CancellationTokenRegistration reg = ct.Register(() =>
+        using CancellationTokenRegistration reg = RegisterJobCancellation(handle, jobId, ct);
+        try
+        {
+            return await pending.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _pendingJobs.TryRemove(jobId, out _);
+        }
+    }
+
+    private CancellationTokenRegistration RegisterJobCancellation(
+        TranslationEngineSafeHandle handle,
+        ulong jobId,
+        CancellationToken ct) =>
+        ct.Register(() =>
         {
             try
             {
@@ -627,16 +678,6 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
                 removed.Completion.TrySetCanceled(ct);
             }
         });
-
-        try
-        {
-            return await pending.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _pendingJobs.TryRemove(jobId, out _);
-        }
-    }
 
     private void EnsureDrainRunning(TranslationEngineSafeHandle handle)
     {

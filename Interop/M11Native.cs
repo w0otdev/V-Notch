@@ -138,12 +138,11 @@ internal static unsafe partial class M11Native
         internal int Reserved;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct VnIntegrityInspectOut
-    {
-        internal byte LiteralsPreserved;
-        internal byte ProtectedPreserved;
-    }
+    internal readonly record struct Utf8Quad(
+        string? S0,
+        string? S1 = null,
+        string? S2 = null,
+        string? S3 = null);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_translation_engine_create(
@@ -437,7 +436,7 @@ internal static unsafe partial class M11Native
         }
     }
 
-    internal static T WithUtf8Quad<T>(string? s0, string? s1, string? s2, string? s3, Utf8QuadFunc<T> callback)
+    internal static T WithUtf8Quad<T>(in Utf8Quad inputs, Utf8QuadFunc<T> callback)
     {
         byte[]? r0 = null;
         byte[]? r1 = null;
@@ -445,10 +444,10 @@ internal static unsafe partial class M11Native
         byte[]? r3 = null;
         try
         {
-            Span<byte> b0 = EncodeUtf8(s0, ref r0, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> b1 = EncodeUtf8(s1, ref r1, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> b2 = EncodeUtf8(s2, ref r2, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> b3 = EncodeUtf8(s3, ref r3, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> b0 = EncodeUtf8(inputs.S0, ref r0, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> b1 = EncodeUtf8(inputs.S1, ref r1, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> b2 = EncodeUtf8(inputs.S2, ref r2, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> b3 = EncodeUtf8(inputs.S3, ref r3, stackalloc byte[Utf8StackThreshold]);
             return callback(b0, b1, b2, b3);
         }
         finally

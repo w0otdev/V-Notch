@@ -110,11 +110,7 @@ internal sealed class TranslationModelStore
             File.Delete(Path.Combine(Root, "verified.txt"));
             if (ReferenceEquals(_client, Client) && RustTranslationEngine.SupportsBuiltinDownload(Profile.Id))
             {
-                string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
-                await RustTranslationEngine.DownloadBuiltinModelAsync(
-                    modelsRoot, Profile.Id, TotalBytes, ct, progress, details).ConfigureAwait(false);
-                await File.WriteAllTextAsync(Path.Combine(Root, "verified.txt"), Profile.Revision, ct)
-                    .ConfigureAwait(false);
+                await DownloadBuiltinWithRustAsync(progress, details, ct).ConfigureAwait(false);
                 return;
             }
             long completed = 0;
@@ -188,8 +184,24 @@ internal sealed class TranslationModelStore
             await File.WriteAllTextAsync(Path.Combine(Root, "verified.txt"), Profile.Revision, ct).ConfigureAwait(false);
             await TryEnsureVulkanRuntimeAsync(ct).ConfigureAwait(false);
             details?.Report(new(TranslationDownloadStage.Completed, TotalBytes, TotalBytes));
+            progress?.Report(1d);
         }
         finally { Gate.Release(); Changed?.Invoke(); }
+    }
+
+    private async Task DownloadBuiltinWithRustAsync(
+        IProgress<double>? progress,
+        IProgress<TranslationDownloadProgress>? details,
+        CancellationToken ct)
+    {
+        string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
+        var request = new RustTranslationEngine.BuiltinDownloadRequest(
+            modelsRoot, Profile.Id, TotalBytes, progress, details);
+        await RustTranslationEngine.DownloadBuiltinModelAsync(request, ct).ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(Root, "verified.txt"), Profile.Revision, ct).ConfigureAwait(false);
+        await TryEnsureVulkanRuntimeAsync(ct).ConfigureAwait(false);
+        details?.Report(new(TranslationDownloadStage.Completed, TotalBytes, TotalBytes));
+        progress?.Report(1d);
     }
 
     private async Task<HttpResponseMessage> OpenDownloadAsync(Asset asset, long offset, string partialPath, CancellationToken ct)

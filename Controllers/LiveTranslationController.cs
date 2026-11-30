@@ -378,8 +378,9 @@ internal sealed partial class LiveTranslationController : IDisposable
                 convertingCurrency = true;
                 try
                 {
+                    var currencyReq = new RustTranslationEngine.CurrencyConversionRequest(currency, source, _sourceCurrencyOverride);
                     var converted = ReferenceEquals(_currencyRates, CurrencyRateService.Shared) && service.RustEngine is { } rustEngine
-                        ? await rustEngine.ConvertCurrencyAsync(price, currency, source, _sourceCurrencyOverride, token).WaitAsync(token)
+                        ? await rustEngine.ConvertCurrencyAsync(price, currencyReq, token).WaitAsync(token)
                         : await Task.Run(() => _currencyRates.ConvertAsync(price, currency, token), token).WaitAsync(token);
                     string amount = converted.Amount.ToString("N" + TranslationCurrencies.DecimalPlaces(currency), Loc.GetCulture());
                     result = new TranslationResult((converted.Rate == null ? "" : "≈ ") + amount + " " + currency, source, target, false) { Currency = converted };
@@ -407,8 +408,8 @@ internal sealed partial class LiveTranslationController : IDisposable
                     // Present the validated answer once. Revealing provisional token
                     // batches creates a separate fade every few words and cannot form
                     // one uninterrupted beginning-to-end reveal.
-                    return await service.TranslateAfterLanguageCheckAsync(text, source, target, token,
-                        preview: null, language: language).ConfigureAwait(false);
+                    return await service.TranslateAfterLanguageCheckAsync(
+                        new LocalTranslationService.TranslationRequest(text, source, target, language), token).ConfigureAwait(false);
                 }, token).WaitAsync(token);
             }
             result = result with { InputTruncated = result.InputTruncated || inputTruncated, InstantPresentation = service.InstantPresentation };

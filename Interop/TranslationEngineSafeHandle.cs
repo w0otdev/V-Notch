@@ -47,125 +47,99 @@ internal sealed unsafe class TranslationEngineSafeHandle : VNotchSafeHandle
             return new TranslationEngineSafeHandle(checked((nint)rawHandle));
         });
 
-    internal void Configure(string optionsJson)
-    {
-        EnsureOpen();
-        M11Native.WithUtf8(optionsJson, utf8 =>
+    internal void Configure(string optionsJson) =>
+        WithHandle(raw => M11Native.WithUtf8(optionsJson, utf8 =>
         {
             fixed (byte* p = utf8)
             {
                 NativeResult.RequireSuccess(
-                    M11Native.vn_translation_configure((long)handle, p, (uint)utf8.Length),
+                    M11Native.vn_translation_configure(raw, p, (uint)utf8.Length),
                     nameof(M11Native.vn_translation_configure));
             }
 
             return true;
-        });
-    }
+        }));
 
-    internal ulong Prepare(string? modelId)
-    {
-        EnsureOpen();
-        return M11Native.WithUtf8(modelId, utf8 =>
+    internal ulong Prepare(string? modelId) =>
+        WithHandle(raw => M11Native.WithUtf8(modelId, utf8 =>
         {
             ulong jobId = 0;
             fixed (byte* p = utf8)
             {
                 NativeResult.RequireSuccess(
-                    M11Native.vn_translation_prepare((long)handle, p, (uint)utf8.Length, &jobId),
+                    M11Native.vn_translation_prepare(raw, p, (uint)utf8.Length, &jobId),
                     nameof(M11Native.vn_translation_prepare));
             }
 
             return jobId;
-        });
-    }
+        }));
 
-    internal SubmitOutcome Translate(string requestJson)
-    {
-        EnsureOpen();
-        return M11Native.WithUtf8(requestJson, utf8 =>
+    internal SubmitOutcome Translate(string requestJson) =>
+        WithHandle(raw => M11Native.WithUtf8(requestJson, utf8 =>
         {
             M11Native.VnTranslationSubmitResult result = default;
             fixed (byte* p = utf8)
             {
                 NativeResult.RequireSuccess(
-                    M11Native.vn_translation_translate((long)handle, p, (uint)utf8.Length, &result),
+                    M11Native.vn_translation_translate(raw, p, (uint)utf8.Length, &result),
                     nameof(M11Native.vn_translation_translate));
             }
 
             string cached = M11Native.CopyOwnedUtf8AndFree(ref result.CachedJson);
             return new SubmitOutcome(result.JobId, string.IsNullOrEmpty(cached) ? null : cached);
-        });
-    }
+        }));
 
-    internal string? LookupCache(string requestJson)
-    {
-        EnsureOpen();
-        return M11Native.WithUtf8(requestJson, utf8 =>
+    internal string? LookupCache(string requestJson) =>
+        WithHandle(raw => M11Native.WithUtf8(requestJson, utf8 =>
         {
             VnOwnedBytes owned = default;
             fixed (byte* p = utf8)
             {
                 NativeResult.RequireSuccess(
-                    M11Native.vn_translation_cache_lookup((long)handle, p, (uint)utf8.Length, &owned),
+                    M11Native.vn_translation_cache_lookup(raw, p, (uint)utf8.Length, &owned),
                     nameof(M11Native.vn_translation_cache_lookup));
             }
 
             string cached = M11Native.CopyOwnedUtf8AndFree(ref owned);
             return string.IsNullOrEmpty(cached) ? null : cached;
+        }));
+
+    internal ulong EnsureVulkanRuntime() =>
+        WithHandle(raw =>
+        {
+            ulong jobId = 0;
+            NativeResult.RequireSuccess(
+                M11Native.vn_translation_ensure_vulkan_runtime_v2(raw, &jobId),
+                nameof(M11Native.vn_translation_ensure_vulkan_runtime_v2));
+            return jobId;
         });
-    }
 
-    internal ulong EnsureVulkanRuntime()
-    {
-        EnsureOpen();
-        ulong jobId = 0;
-        NativeResult.RequireSuccess(
-            M11Native.vn_translation_ensure_vulkan_runtime_v2((long)handle, &jobId),
-            nameof(M11Native.vn_translation_ensure_vulkan_runtime_v2));
-        return jobId;
-    }
+    internal ulong Summarize(string requestJson) =>
+        SubmitJsonJob(requestJson, M11Native.vn_translation_summarize, nameof(M11Native.vn_translation_summarize));
 
-    internal ulong Summarize(string requestJson)
-    {
-        EnsureOpen();
-        return SubmitJsonJob(requestJson, M11Native.vn_translation_summarize, nameof(M11Native.vn_translation_summarize));
-    }
+    internal ulong ConvertCurrency(string requestJson) =>
+        SubmitJsonJob(requestJson, M11Native.vn_translation_convert_currency, nameof(M11Native.vn_translation_convert_currency));
 
-    internal ulong ConvertCurrency(string requestJson)
-    {
-        EnsureOpen();
-        return SubmitJsonJob(requestJson, M11Native.vn_translation_convert_currency, nameof(M11Native.vn_translation_convert_currency));
-    }
+    internal ulong DownloadModel(string modelId) =>
+        SubmitJsonJob(modelId, M11Native.vn_translation_model_download, nameof(M11Native.vn_translation_model_download));
 
-    internal ulong DownloadModel(string modelId)
-    {
-        EnsureOpen();
-        return SubmitJsonJob(modelId, M11Native.vn_translation_model_download, nameof(M11Native.vn_translation_model_download));
-    }
+    internal void Cancel(ulong jobId) =>
+        WithHandle(raw => NativeResult.RequireSuccess(
+            M11Native.vn_translation_cancel(raw, jobId),
+            nameof(M11Native.vn_translation_cancel)));
 
-    internal void Cancel(ulong jobId)
-    {
-        EnsureOpen();
-        NativeResult.RequireSuccess(
-            M11Native.vn_translation_cancel((long)handle, jobId),
-            nameof(M11Native.vn_translation_cancel));
-    }
+    internal bool ReleaseIdle() =>
+        WithHandle(raw =>
+        {
+            byte released = 0;
+            NativeResult.RequireSuccess(
+                M11Native.vn_translation_release_idle(raw, &released),
+                nameof(M11Native.vn_translation_release_idle));
+            return released != 0;
+        });
 
-    internal bool ReleaseIdle()
-    {
-        EnsureOpen();
-        byte released = 0;
-        NativeResult.RequireSuccess(
-            M11Native.vn_translation_release_idle((long)handle, &released),
-            nameof(M11Native.vn_translation_release_idle));
-        return released != 0;
-    }
-
-    internal string ImportCustomModel(string sourcePath, uint promptKind)
-    {
-        EnsureOpen();
-        return M11Native.WithUtf8(sourcePath, utf8 =>
+    internal string ImportCustomModel(string sourcePath, uint promptKind) =>
+        WithHandle(raw => M11Native.WithUtf8(sourcePath, utf8 =>
         {
             VnOwnedBytes owned = default;
             fixed (byte* p = utf8)
@@ -177,29 +151,25 @@ internal sealed unsafe class TranslationEngineSafeHandle : VNotchSafeHandle
                     PromptKind = promptKind,
                 };
                 NativeResult.RequireSuccess(
-                    M11Native.vn_translation_model_import_custom((long)handle, &req, &owned),
+                    M11Native.vn_translation_model_import_custom(raw, &req, &owned),
                     nameof(M11Native.vn_translation_model_import_custom));
             }
 
             return M11Native.CopyOwnedUtf8AndFree(ref owned);
-        });
-    }
+        }));
 
-    internal IReadOnlyList<EngineEventDto> DrainEvents(uint maxEvents = DefaultMaxEvents)
-    {
-        EnsureOpen();
-        VnOwnedBytes owned = default;
-        NativeResult.RequireSuccess(
-            M11Native.vn_translation_events_drain((long)handle, maxEvents, &owned),
-            nameof(M11Native.vn_translation_events_drain));
-        string json = M11Native.CopyOwnedUtf8AndFree(ref owned);
-        if (string.IsNullOrEmpty(json) || json == "[]")
+    internal IReadOnlyList<EngineEventDto> DrainEvents(uint maxEvents = DefaultMaxEvents) =>
+        WithHandle(raw =>
         {
-            return [];
-        }
-
-        return JsonSerializer.Deserialize<EngineEventDto[]>(json) ?? [];
-    }
+            VnOwnedBytes owned = default;
+            NativeResult.RequireSuccess(
+                M11Native.vn_translation_events_drain(raw, maxEvents, &owned),
+                nameof(M11Native.vn_translation_events_drain));
+            string json = M11Native.CopyOwnedUtf8AndFree(ref owned);
+            return string.IsNullOrEmpty(json) || json == "[]"
+                ? []
+                : JsonSerializer.Deserialize<EngineEventDto[]>(json) ?? [];
+        });
 
     private delegate int SubmitJobFn(long engine, byte* payload, uint len, ulong* outJobId);
 
@@ -207,20 +177,18 @@ internal sealed unsafe class TranslationEngineSafeHandle : VNotchSafeHandle
         string payload,
         SubmitJobFn submitFn,
         string entryPoint) =>
-        M11Native.WithUtf8(payload, utf8 =>
+        WithHandle(raw => M11Native.WithUtf8(payload, utf8 =>
         {
             ulong jobId = 0;
             fixed (byte* p = utf8)
             {
                 NativeResult.RequireSuccess(
-                    submitFn((long)handle, p, (uint)utf8.Length, &jobId),
+                    submitFn(raw, p, (uint)utf8.Length, &jobId),
                     entryPoint);
             }
 
             return jobId;
-        });
-
-    private void EnsureOpen() => ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
+        }));
 
     protected override bool ReleaseHandle()
     {

@@ -28,17 +28,19 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
         }
     }
 
+    internal readonly record struct TranslationRequest(
+        string Text,
+        string Source,
+        string Target,
+        TranslationLanguageAnalysis? Language = null);
+
     internal Task<TranslationResult> TranslateAsync(string text, string source, string target, CancellationToken ct) =>
-        TranslateCoreAsync(text, source, target, ct, sameLanguageChecked: false);
+        TranslateCoreAsync(new TranslationRequest(text, source, target), sameLanguageChecked: false, ct);
 
     internal Task<TranslationResult> TranslateAfterLanguageCheckAsync(
-        string text,
-        string source,
-        string target,
-        CancellationToken ct,
-        Action<string>? preview = null,
-        TranslationLanguageAnalysis? language = null) =>
-        TranslateCoreAsync(text, source, target, ct, sameLanguageChecked: true, preview, language);
+        in TranslationRequest request,
+        CancellationToken ct) =>
+        TranslateCoreAsync(request, sameLanguageChecked: true, ct);
 
     internal TranslationResult? TryGetCachedResult(
         string text,
@@ -144,52 +146,59 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
     }
 
     private async Task<TranslationResult> TranslateCoreAsync(
-        string text,
-        string source,
-        string target,
-        CancellationToken ct,
+        TranslationRequest request,
         bool sameLanguageChecked,
-        Action<string>? preview = null,
-        TranslationLanguageAnalysis? language = null)
+        CancellationToken ct)
     {
-        string prepared = PrepareRequest(text, source, target, ct);
-        bool truncated = prepared.Length < text.Length;
-        text = prepared;
-        if (TranslationStructuredText.IsOnlyIcons(text))
+        string prepared = PrepareRequest(request.Text, request.Source, request.Target, ct);
+        bool truncated = prepared.Length < request.Text.Length;
+        if (TranslationStructuredText.IsOnlyIcons(prepared))
         {
-            return new TranslationResult(text, source, target, true) { InputTruncated = truncated };
+            return new TranslationResult(prepared, request.Source, request.Target, true) { InputTruncated = truncated };
         }
 
-        if (source == "auto" && language?.Text != text)
+        TranslationLanguageAnalysis? language = request.Language;
+        if (request.Source == "auto" && language?.Text != prepared)
         {
-            language = await TranslationLanguages.AnalyzeAsync(text, ct).ConfigureAwait(false);
+            language = await TranslationLanguages.AnalyzeAsync(prepared, ct).ConfigureAwait(false);
         }
 
-        if (!sameLanguageChecked && TrySameLanguage(text, source, target, language) is { } unchanged)
+        if (!sameLanguageChecked && TrySameLanguage(prepared, request.Source, request.Target, language) is { } unchanged)
         {
             ct.ThrowIfCancellationRequested();
             return unchanged with { InputTruncated = truncated };
         }
 
+        var effective = new TranslationRequest(prepared, request.Source, request.Target, language);
+        return await ExecuteTranslationAsync(effective, truncated, ct).ConfigureAwait(false);
+    }
+
+    private async Task<TranslationResult> ExecuteTranslationAsync(
+        TranslationRequest request,
+        bool truncated,
+        CancellationToken ct)
+    {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (engine is RustTranslationEngine rustEngine)
             {
+                var rustOptions = new RustTranslationEngine.TranslateCallOptions(
+                    request.Source, request.Target, Language: request.Language);
                 TranslationResult rustResult = await rustEngine.TranslateResultAsync(
-                    text, source, target, false, preview, ct, language).ConfigureAwait(false);
+                    request.Text, rustOptions, ct).ConfigureAwait(false);
                 return rustResult with { InputTruncated = truncated };
             }
 
-            string fitted = await engine.FitInputAsync(text, ct).ConfigureAwait(false);
-            bool tokenTruncated = fitted.Length < text.Length;
+            string fitted = await engine.FitInputAsync(request.Text, ct).ConfigureAwait(false);
+            bool tokenTruncated = fitted.Length < request.Text.Length;
             string translated = await TranslationStructuredText.TranslateAsync(
                 fitted,
-                (prose, token) => engine.TranslateWithPreviewAsync(prose, source, target, preview, token, language),
+                (prose, token) => engine.TranslateWithPreviewAsync(prose, request.Source, request.Target, null, token, request.Language),
                 ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            return new TranslationResult(translated.Trim(), source, target, true)
+            return new TranslationResult(translated.Trim(), request.Source, request.Target, true)
             {
                 UsedCpuFallback = engine.IsCpuFallback,
                 InstantPresentation = engine.InstantPresentation,
