@@ -254,6 +254,21 @@ pub fn session_get_state(handle: i64, index: usize) -> Result<i32, VnCoreError> 
         .ok_or(VnCoreError::InvalidArg("session index out of range"))
 }
 
+/// Reads `(process_id, is_system_sounds)` directly from snapshot metadata without volume COM calls.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] on bad handle or out-of-range index.
+pub fn session_get_basic_info(handle: i64, index: usize) -> Result<(u32, bool), VnCoreError> {
+    let lease = SESSION_SNAPSHOTS
+        .acquire(handle)
+        .ok_or(VnCoreError::InvalidArg("invalid session snapshot handle"))?;
+    let sess = lease
+        .sessions
+        .get(index)
+        .ok_or(VnCoreError::InvalidArg("session index out of range"))?;
+    Ok((sess.process_id, sess.is_system_sounds))
+}
+
 /// Reads `(process_id, volume, muted, is_system_sounds)` for session `index`.
 ///
 /// # Errors
@@ -438,13 +453,8 @@ pub fn audio_volume_set_volume(handle: i64, scalar: f32) -> Result<(), (VnCoreEr
         -2_147_024_809_i32,
     ))?;
     let _com = ComMtaGuard::enter();
-    // SAFETY: Valid COM call on `ISimpleAudioVolume`.
-    unsafe {
-        lease
-            .volume
-            .SetMasterVolume(scalar.clamp(0.0, 1.0), std::ptr::null())
-    }
-    .map_err(|e| {
+    // SAFETY: Valid COM call on `ISimpleAudioVolume` (out-of-range `scalar` fails with E_INVALIDARG).
+    unsafe { lease.volume.SetMasterVolume(scalar, std::ptr::null()) }.map_err(|e| {
         (
             VnCoreError::Failure("SetMasterVolume failed".to_owned()),
             e.code().0,

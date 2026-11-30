@@ -119,16 +119,19 @@ pub fn write_unaligned_out<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
     Ok(())
 }
 
-/// Validates and borrows a UTF-8 slice from raw FFI parts (always rejects null pointers).
+/// Validates and borrows a UTF-8 slice from raw FFI parts (`(null, 0)` yields `Ok("")`).
 ///
 /// # Errors
-/// Returns [`VnStatus::InvalidArg`] on null pointer, excessive length, or invalid UTF-8.
+/// Returns [`VnStatus::InvalidArg`] on null pointer with non-zero length, excessive length, or invalid UTF-8.
 pub fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
+    if len == 0 {
+        return Ok("");
+    }
     if ptr.is_null() {
         return Err(VnStatus::InvalidArg);
     }
     let byte_len = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
-    // SAFETY: Caller promises `[ptr..ptr + byte_len]` is valid for read when `ptr` is non-null.
+    // SAFETY: Caller promises `[ptr..ptr + byte_len]` is valid for read when `len > 0` and `ptr` is non-null.
     let bytes = unsafe { slice::from_raw_parts(ptr, byte_len) };
     std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
 }
@@ -1418,7 +1421,7 @@ pub struct VnWin32FileTime {
     pub high_date_time: u32,
 }
 
-/// Legacy `PROCESS_MEMORY_COUNTERS_EX` (`88` bytes on 64-bit).
+/// Legacy `PROCESS_MEMORY_COUNTERS_EX` (`80` bytes on 64-bit).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VnProcessMemoryCountersEx {
@@ -1483,3 +1486,25 @@ pub struct VnWin32MonitorInfo {
     pub flags: u32,
 }
 const _: () = assert!(size_of::<VnWin32MonitorInfo>() == 40);
+
+/// ABI 2.2 low-level keyboard hook event payload (`32` bytes, natural 8-byte alignment).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnKeyboardHookEventV2 {
+    /// Virtual-key code.
+    pub vk_code: u32,
+    /// Hardware scan code.
+    pub scan_code: u32,
+    /// Hook flags (`LLKHF_*`).
+    pub flags: u32,
+    /// Event timestamp in milliseconds.
+    pub time: u32,
+    /// Extra message info (`KBDLLHOOKSTRUCT.dwExtraInfo`).
+    pub extra_info: i64,
+    /// Window message (`WM_KEYDOWN`, `WM_KEYUP`, `WM_SYSKEYDOWN`, `WM_SYSKEYUP`).
+    pub message: i32,
+    /// Natural trailing alignment padding.
+    pub reserved: i32,
+}
+const _: () =
+    assert!(size_of::<VnKeyboardHookEventV2>() == 32 && align_of::<VnKeyboardHookEventV2>() == 8);

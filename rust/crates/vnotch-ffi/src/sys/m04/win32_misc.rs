@@ -1,19 +1,21 @@
 //! Miscellaneous Win32 OS wrappers for M04 (`Win32Interop` & legacy parity).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
+use parking_lot::{Condvar, Mutex, RwLock};
 use vnotch_core::VnCoreError;
 use windows_sys::Win32::Foundation::{
-    ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
-    SetLastError, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    ERROR_OUT_OF_STRUCTURES, FILETIME, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
+    SetLastError, TRUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     CreateRoundRectRgn, DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS,
-    EnumDisplaySettingsW, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
-    MONITORINFO, MonitorFromPoint, RGBQUAD, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn,
+    EnumDisplaySettingsW, GdiFlush, GetDC, GetMonitorInfoW, HALFTONE, HBITMAP, HDC, HGDIOBJ,
+    HMONITOR, MONITORINFO, MonitorFromPoint, RGBQUAD, ReleaseDC, SRCCOPY, SelectObject,
+    SetStretchBltMode, SetWindowRgn,
 };
 use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -24,13 +26,14 @@ use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, GetClipboardOwner, GetClipboardSequenceNumber,
     RemoveClipboardFormatListener,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET,
-    CancelWaitableTimer, CreateWaitableTimerExW, CreateWaitableTimerW, GetCurrentProcess,
-    GetCurrentThread, GetCurrentThreadId, GetProcessTimes, GetSystemTimes, GetThreadTimes,
-    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+    AttachThreadInput, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer,
+    CreateWaitableTimerExW, CreateWaitableTimerW, GetCurrentProcess, GetCurrentThread,
+    GetCurrentThreadId, GetProcessTimes, GetSystemTimes, GetThreadTimes, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MONITOR_DPI_TYPE};
@@ -43,10 +46,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetGUIThreadInfo, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK, HICON, IsChild,
-    IsIconic, IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WindowFromPoint,
+    IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WindowFromPoint,
 };
+
+use crate::VnKeyboardHookEventV2;
 
 /// Result of creating a 32bpp top-down GDI DIB surface.
 #[derive(Debug, Clone, Copy, Default)]
@@ -90,10 +95,10 @@ fn unicode_key_input(scan: u16, key_up: bool) -> INPUT {
 /// Sends a sequence of UTF-16 code units as `KEYEVENTF_UNICODE` key down/up pairs via `SendInput`.
 ///
 /// # Errors
-/// Returns [`VnCoreError::Failure`] when `SendInput` injects zero events for a non-empty slice.
-pub fn send_unicode_text_u16(units: &[u16]) -> Result<(i32, i32), VnCoreError> {
-    if units.is_empty() {
-        return Ok((0, 0));
+/// Returns `Err((VnCoreError, sent, expected))` on invalid length (`0` or `> 65536`) or partial/failed injection.
+pub fn send_unicode_text_u16(units: &[u16]) -> Result<(i32, i32), (VnCoreError, i32, i32)> {
+    if units.is_empty() || units.len() > 65_536 {
+        return Err((VnCoreError::InvalidArg("invalid unicode text length"), 0, 0));
     }
     let mut inputs = Vec::with_capacity(units.len().saturating_mul(2));
     for &unit in units {
@@ -101,13 +106,17 @@ pub fn send_unicode_text_u16(units: &[u16]) -> Result<(i32, i32), VnCoreError> {
         inputs.push(unicode_key_input(unit, true));
     }
     let expected_u32 = u32::try_from(inputs.len())
-        .map_err(|_| VnCoreError::InvalidArg("input sequence too long"))?;
+        .map_err(|_| (VnCoreError::InvalidArg("input sequence too long"), 0, 0))?;
     let expected = expected_u32.cast_signed();
     let cb_size = i32::try_from(std::mem::size_of::<INPUT>()).unwrap_or(40);
     // SAFETY: `inputs` is a contiguous initialized array of `INPUT` structs.
     let sent = unsafe { SendInput(expected_u32, inputs.as_ptr(), cb_size) }.cast_signed();
-    if sent == 0 {
-        return Err(VnCoreError::Failure("SendInput failed".to_owned()));
+    if sent != expected {
+        return Err((
+            VnCoreError::Failure("SendInput failed or partially injected".to_owned()),
+            sent,
+            expected,
+        ));
     }
     Ok((sent, expected))
 }
@@ -210,8 +219,12 @@ pub fn create_dib_surface(
         }
         return Err(VnCoreError::Failure("CreateDIBSection failed".to_owned()));
     }
-    // SAFETY: Select the newly created DIB into `mem_dc` and record the previous object for restore.
+    // SAFETY: Select the newly created DIB into `mem_dc` and configure HALFTONE stretch mode.
     let prev: HGDIOBJ = unsafe { SelectObject(mem_dc, bmp.cast()) };
+    // SAFETY: `mem_dc` is a valid compatible memory DC.
+    unsafe {
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+    }
     Ok(DibSurfaceHandles {
         memory_dc: mem_dc as isize,
         bitmap: bmp as isize,
@@ -243,23 +256,23 @@ pub fn destroy_dib_surface(surface: &mut DibSurfaceHandles) {
     *surface = DibSurfaceHandles::default();
 }
 
-/// Creates a high-resolution manual-reset waitable timer (falling back to standard if unsupported).
+/// Creates an auto-reset high-resolution waitable timer (falling back to standard if unsupported).
 ///
 /// # Errors
 /// Returns [`VnCoreError::Failure`] when timer creation fails.
 pub fn create_high_res_timer() -> Result<isize, VnCoreError> {
-    // SAFETY: `CreateWaitableTimerExW` creates an anonymous manual-reset high-res waitable timer.
+    // SAFETY: `CreateWaitableTimerExW` creates an anonymous auto-reset high-res waitable timer.
     let mut handle = unsafe {
         CreateWaitableTimerExW(
             std::ptr::null(),
             std::ptr::null(),
-            CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
             TIMER_ALL_ACCESS,
         )
     };
     if handle.is_null() {
-        // SAFETY: Fallback to standard manual-reset waitable timer on downlevel systems.
-        handle = unsafe { CreateWaitableTimerW(std::ptr::null(), TRUE, std::ptr::null()) };
+        // SAFETY: Fallback to standard auto-reset waitable timer on downlevel systems.
+        handle = unsafe { CreateWaitableTimerW(std::ptr::null(), 0, std::ptr::null()) };
     }
     if handle.is_null() {
         return Err(VnCoreError::Failure(
@@ -298,10 +311,10 @@ pub fn cancel_waitable_timer(timer: isize) -> bool {
     unsafe { CancelWaitableTimer(timer as HANDLE) != 0 }
 }
 
-/// Waits for either `first` (`0`) or `second` (`1`) handle, returning `-1` on timeout or `-2` on error.
+/// Waits for either `first` (`0`) or `second` (`1`) handle, returning `258` on `WAIT_TIMEOUT`.
 ///
 /// # Errors
-/// Returns [`VnCoreError::InvalidArg`] if either handle is null.
+/// Returns [`VnCoreError::InvalidArg`] on null handle or [`VnCoreError::Failure`] on `WAIT_FAILED`.
 pub fn wait_for_any_of_two(
     first: isize,
     second: isize,
@@ -313,14 +326,20 @@ pub fn wait_for_any_of_two(
     let handles = [first as HANDLE, second as HANDLE];
     // SAFETY: Both handles in `handles` are non-null Win32 wait handles.
     let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+    if res == WAIT_FAILED {
+        return Err(VnCoreError::Failure(
+            "WaitForMultipleObjects failed".to_owned(),
+        ));
+    }
+    if res == WAIT_TIMEOUT {
+        return Ok(258);
+    }
     if res == WAIT_OBJECT_0 {
         Ok(0)
     } else if res == WAIT_OBJECT_0 + 1 {
         Ok(1)
-    } else if res == WAIT_TIMEOUT {
-        Ok(-1)
     } else {
-        Ok(-2)
+        Ok(res.cast_signed())
     }
 }
 
@@ -530,7 +549,7 @@ pub fn get_process_memory_info(
     process_handle: i64,
 ) -> Result<PROCESS_MEMORY_COUNTERS_EX, VnCoreError> {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX {
-        cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap_or(88),
+        cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap_or(80),
         ..Default::default()
     };
     let cb = counters.cb;
@@ -734,76 +753,151 @@ pub fn get_window_ex_style(hwnd: i64) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Legacy 4-slot C callback trampolines for `Win32Interop` hook ABI 2.1 shims
+// 4-slot keyboard & 8-slot WinEvent C callback trampolines with drain wait
 // ---------------------------------------------------------------------------
 
-const HOOK_SLOT_COUNT: usize = 4;
+const KBD_SLOT_COUNT: usize = 4;
+const WIN_EVENT_SLOT_COUNT: usize = 8;
 
-type LegacyKeyboardCallback = unsafe extern "system" fn(i32, usize, isize, i64) -> isize;
-type LegacyWinEventCallback = unsafe extern "system" fn(i32, isize, i64);
+type KeyboardHookCallback = unsafe extern "system" fn(i64, *const VnKeyboardHookEventV2) -> i32;
+type WinEventHookCallback = unsafe extern "system" fn(i64, u32, i64);
 
-struct LegacyKbdSlot {
-    hook: AtomicIsize,
-    cb: AtomicUsize,
-    ctx: AtomicIsize,
+#[derive(Clone, Copy)]
+struct HookSlotBinding {
+    hook: isize,
+    cb: usize,
+    ctx: i64,
 }
 
-impl LegacyKbdSlot {
+struct HookSlot {
+    binding: RwLock<HookSlotBinding>,
+    in_flight: AtomicI32,
+    active_thread: AtomicU32,
+    drain_lock: Mutex<()>,
+    drain_cv: Condvar,
+}
+
+impl HookSlot {
     const fn new() -> Self {
         Self {
-            hook: AtomicIsize::new(0),
-            cb: AtomicUsize::new(0),
-            ctx: AtomicIsize::new(0),
+            binding: RwLock::new(HookSlotBinding {
+                hook: 0,
+                cb: 0,
+                ctx: 0,
+            }),
+            in_flight: AtomicI32::new(0),
+            active_thread: AtomicU32::new(0),
+            drain_lock: Mutex::new(()),
+            drain_cv: Condvar::new(),
         }
+    }
+
+    fn enter_callback(&self) -> (isize, Option<(usize, i64, u32)>) {
+        let guard = self.binding.read();
+        let next_hook = guard.hook;
+        if guard.cb == 0 {
+            return (next_hook, None);
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: `GetCurrentThreadId` takes no args and returns current OS thread ID.
+        let tid = unsafe { GetCurrentThreadId() };
+        let prev = self.active_thread.swap(tid, Ordering::AcqRel);
+        (next_hook, Some((guard.cb, guard.ctx, prev)))
+    }
+
+    fn exit_callback(&self, prev_tid: u32) {
+        self.active_thread.store(prev_tid, Ordering::Release);
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self.drain_lock.lock();
+            self.drain_cv.notify_all();
+        }
+    }
+
+    fn wait_drain(&self) {
+        // SAFETY: `GetCurrentThreadId` takes no args and returns current OS thread ID.
+        let self_tid = unsafe { GetCurrentThreadId() };
+        let mut guard = self.drain_lock.lock();
+        while self.in_flight.load(Ordering::Acquire) != 0
+            && self.active_thread.load(Ordering::Acquire) != self_tid
+        {
+            self.drain_cv.wait(&mut guard);
+        }
+    }
+
+    fn try_claim(&self, callback: usize, context: i64) -> bool {
+        if self.binding.read().hook != 0 || self.in_flight.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let mut guard = self.binding.write();
+        guard.cb = callback;
+        guard.ctx = context;
+        true
+    }
+
+    fn clear_binding(&self) {
+        let mut guard = self.binding.write();
+        guard.cb = 0;
+        guard.ctx = 0;
+        guard.hook = 0;
+    }
+
+    fn set_hook(&self, hook: isize) {
+        self.binding.write().hook = hook;
     }
 }
 
-struct LegacyWinEventSlot {
-    hook: AtomicIsize,
-    cb: AtomicUsize,
-    ctx: AtomicIsize,
-}
+static KBD_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+static EVENT_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
-impl LegacyWinEventSlot {
-    const fn new() -> Self {
-        Self {
-            hook: AtomicIsize::new(0),
-            cb: AtomicUsize::new(0),
-            ctx: AtomicIsize::new(0),
-        }
-    }
-}
-
-static KBD_SLOTS: [LegacyKbdSlot; HOOK_SLOT_COUNT] = [
-    LegacyKbdSlot::new(),
-    LegacyKbdSlot::new(),
-    LegacyKbdSlot::new(),
-    LegacyKbdSlot::new(),
+static KBD_SLOTS: [HookSlot; KBD_SLOT_COUNT] = [
+    HookSlot::new(),
+    HookSlot::new(),
+    HookSlot::new(),
+    HookSlot::new(),
 ];
 
-static WIN_EVENT_SLOTS: [LegacyWinEventSlot; HOOK_SLOT_COUNT] = [
-    LegacyWinEventSlot::new(),
-    LegacyWinEventSlot::new(),
-    LegacyWinEventSlot::new(),
-    LegacyWinEventSlot::new(),
+static WIN_EVENT_SLOTS: [HookSlot; WIN_EVENT_SLOT_COUNT] = [
+    HookSlot::new(),
+    HookSlot::new(),
+    HookSlot::new(),
+    HookSlot::new(),
+    HookSlot::new(),
+    HookSlot::new(),
+    HookSlot::new(),
+    HookSlot::new(),
 ];
 
 unsafe fn dispatch_kbd_slot(slot_idx: usize, code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let slot = &KBD_SLOTS[slot_idx];
-    let cb_raw = slot.cb.load(Ordering::Acquire);
-    let hook = slot.hook.load(Ordering::Acquire) as HHOOK;
-    if cb_raw != 0 && code >= 0 {
+    let (next_hook, entered) = if code >= 0 && lparam != 0 {
+        slot.enter_callback()
+    } else {
+        (slot.binding.read().hook, None)
+    };
+    let mut handled = 0_i32;
+    if let Some((cb_raw, ctx, prev_tid)) = entered {
+        // SAFETY: `lparam` is non-null `KBDLLHOOKSTRUCT*` for `WH_KEYBOARD_LL` with `code >= 0`.
+        let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let event = VnKeyboardHookEventV2 {
+            vk_code: key.vkCode,
+            scan_code: key.scanCode,
+            flags: key.flags,
+            time: key.time,
+            extra_info: isize::try_from(key.dwExtraInfo).unwrap_or(0) as i64,
+            message: i32::try_from(wparam).unwrap_or(0),
+            reserved: 0,
+        };
         // SAFETY: `cb_raw` is a validated caller function pointer installed in this slot.
-        let cb: LegacyKeyboardCallback = unsafe { std::mem::transmute(cb_raw) };
-        let ctx = slot.ctx.load(Ordering::Acquire) as i64;
-        // SAFETY: Forwards Win32 hook args and context using ABI 2.1 signature.
-        let res = unsafe { cb(code, wparam, lparam, ctx) };
-        if res != 0 {
-            return res;
-        }
+        let cb: KeyboardHookCallback = unsafe { std::mem::transmute(cb_raw) };
+        // SAFETY: Invokes `KeyboardHookCallback(context, &event)`.
+        handled = unsafe { cb(ctx, &raw const event) };
+        slot.exit_callback(prev_tid);
+    }
+    if handled != 0 {
+        return 1;
     }
     // SAFETY: Standard Windows hook chain continuation.
-    unsafe { CallNextHookEx(hook, code, wparam, lparam) }
+    unsafe { CallNextHookEx(next_hook as HHOOK, code, wparam, lparam) }
 }
 
 unsafe extern "system" fn kbd_trampoline_0(c: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -823,8 +917,7 @@ unsafe extern "system" fn kbd_trampoline_3(c: i32, w: WPARAM, l: LPARAM) -> LRES
     unsafe { dispatch_kbd_slot(3, c, w, l) }
 }
 
-const KBD_TRAMPOLINES: [unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
-    HOOK_SLOT_COUNT] = [
+const KBD_TRAMPOLINES: [unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT; KBD_SLOT_COUNT] = [
     kbd_trampoline_0,
     kbd_trampoline_1,
     kbd_trampoline_2,
@@ -833,216 +926,200 @@ const KBD_TRAMPOLINES: [unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESUL
 
 unsafe fn dispatch_win_event_slot(slot_idx: usize, event: u32, hwnd: HWND) {
     let slot = &WIN_EVENT_SLOTS[slot_idx];
-    let cb_raw = slot.cb.load(Ordering::Acquire);
-    if cb_raw != 0 {
+    let (_, entered) = slot.enter_callback();
+    if let Some((cb_raw, ctx, prev_tid)) = entered {
         // SAFETY: `cb_raw` is a validated caller callback pointer installed in this slot.
-        let cb: LegacyWinEventCallback = unsafe { std::mem::transmute(cb_raw) };
-        let ctx = slot.ctx.load(Ordering::Acquire) as i64;
-        // SAFETY: Forwards event type, HWND, and caller context using ABI 2.1 signature.
-        unsafe { cb(event.cast_signed(), hwnd as isize, ctx) };
+        let cb: WinEventHookCallback = unsafe { std::mem::transmute(cb_raw) };
+        // SAFETY: Invokes `WinEventHookCallback(context, event_type, hwnd)`.
+        unsafe { cb(ctx, event, hwnd as isize as i64) };
+        slot.exit_callback(prev_tid);
     }
 }
 
-unsafe extern "system" fn we_trampoline_0(
-    _: HWINEVENTHOOK,
-    e: u32,
-    h: HWND,
-    _: i32,
-    _: i32,
-    _: u32,
-    _: u32,
-) {
-    // SAFETY: Delegates to slot 0 handler.
-    unsafe { dispatch_win_event_slot(0, e, h) };
-}
-unsafe extern "system" fn we_trampoline_1(
-    _: HWINEVENTHOOK,
-    e: u32,
-    h: HWND,
-    _: i32,
-    _: i32,
-    _: u32,
-    _: u32,
-) {
-    // SAFETY: Delegates to slot 1 handler.
-    unsafe { dispatch_win_event_slot(1, e, h) };
-}
-unsafe extern "system" fn we_trampoline_2(
-    _: HWINEVENTHOOK,
-    e: u32,
-    h: HWND,
-    _: i32,
-    _: i32,
-    _: u32,
-    _: u32,
-) {
-    // SAFETY: Delegates to slot 2 handler.
-    unsafe { dispatch_win_event_slot(2, e, h) };
-}
-unsafe extern "system" fn we_trampoline_3(
-    _: HWINEVENTHOOK,
-    e: u32,
-    h: HWND,
-    _: i32,
-    _: i32,
-    _: u32,
-    _: u32,
-) {
-    // SAFETY: Delegates to slot 3 handler.
-    unsafe { dispatch_win_event_slot(3, e, h) };
+macro_rules! win_event_trampoline {
+    ($name:ident, $idx:expr) => {
+        unsafe extern "system" fn $name(
+            _: HWINEVENTHOOK,
+            e: u32,
+            h: HWND,
+            _: i32,
+            _: i32,
+            _: u32,
+            _: u32,
+        ) {
+            // SAFETY: Delegates to fixed WinEvent hook slot `$idx`.
+            unsafe { dispatch_win_event_slot($idx, e, h) };
+        }
+    };
 }
 
+win_event_trampoline!(we_trampoline_0, 0);
+win_event_trampoline!(we_trampoline_1, 1);
+win_event_trampoline!(we_trampoline_2, 2);
+win_event_trampoline!(we_trampoline_3, 3);
+win_event_trampoline!(we_trampoline_4, 4);
+win_event_trampoline!(we_trampoline_5, 5);
+win_event_trampoline!(we_trampoline_6, 6);
+win_event_trampoline!(we_trampoline_7, 7);
+
 type WinEventTrampoline = unsafe extern "system" fn(HWINEVENTHOOK, u32, HWND, i32, i32, u32, u32);
-const WIN_EVENT_TRAMPOLINES: [WinEventTrampoline; HOOK_SLOT_COUNT] = [
+const WIN_EVENT_TRAMPOLINES: [WinEventTrampoline; WIN_EVENT_SLOT_COUNT] = [
     we_trampoline_0,
     we_trampoline_1,
     we_trampoline_2,
     we_trampoline_3,
+    we_trampoline_4,
+    we_trampoline_5,
+    we_trampoline_6,
+    we_trampoline_7,
 ];
 
-fn bind_kbd_slot(idx: usize, context: i64) -> Result<i32, (VnCoreError, i32)> {
-    let slot = &KBD_SLOTS[idx];
-    slot.ctx
-        .store(isize::try_from(context).unwrap_or(0), Ordering::Release);
-    // SAFETY: Installs OS low-level keyboard hook with static slot trampoline.
-    let hhook = unsafe {
-        SetWindowsHookExW(
-            WH_KEYBOARD_LL,
-            Some(KBD_TRAMPOLINES[idx]),
-            HINSTANCE::default(),
-            0,
-        )
-    };
-    if hhook.is_null() {
-        let err = last_win32_error();
-        slot.ctx.store(0, Ordering::Release);
-        slot.cb.store(0, Ordering::Release);
-        return Err((
-            VnCoreError::Failure("SetWindowsHookExW failed".to_owned()),
-            err,
-        ));
-    }
-    slot.hook.store(hhook as isize, Ordering::Release);
-    Ok(i32::try_from(idx).unwrap_or(0))
-}
-
-/// Installs a legacy 4-slot `WH_KEYBOARD_LL` callback hook.
+/// Installs a 4-slot `WH_KEYBOARD_LL` callback hook (`cb(context, &VnKeyboardHookEventV2)`).
 ///
 /// # Errors
-/// Returns `Err((VnCoreError::*, win32_err))` on null callback, slot exhaustion, or OS error.
-pub fn legacy_keyboard_hook_install(
-    callback: usize,
-    context: i64,
-) -> Result<i32, (VnCoreError, i32)> {
+/// Returns `Err((VnCoreError::*, win32_err))` on null callback, slot exhaustion (`ERROR_OUT_OF_STRUCTURES`), or OS error.
+pub fn keyboard_hook_install(callback: usize, context: i64) -> Result<i32, (VnCoreError, i32)> {
     if callback == 0 {
         return Err((VnCoreError::InvalidArg("null keyboard hook callback"), 0));
     }
+    let _guard = KBD_INSTALL_LOCK.lock();
     for (idx, slot) in KBD_SLOTS.iter().enumerate() {
-        if slot
-            .cb
-            .compare_exchange(0, callback, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return bind_kbd_slot(idx, context);
+        if !slot.try_claim(callback, context) {
+            continue;
         }
+        // SAFETY: Installs OS low-level keyboard hook using current module handle and slot trampoline.
+        let hhook = unsafe {
+            let hmod = GetModuleHandleW(std::ptr::null());
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(KBD_TRAMPOLINES[idx]), hmod, 0)
+        };
+        if hhook.is_null() {
+            let err = last_win32_error();
+            slot.clear_binding();
+            return Err((
+                VnCoreError::Failure("SetWindowsHookExW failed".to_owned()),
+                err,
+            ));
+        }
+        slot.set_hook(hhook as isize);
+        return Ok(i32::try_from(idx).unwrap_or(0));
     }
     Err((
-        VnCoreError::LimitExceeded("no free legacy keyboard hook slots"),
-        ERROR_SUCCESS.cast_signed(),
+        VnCoreError::LimitExceeded("no free keyboard hook slots"),
+        ERROR_OUT_OF_STRUCTURES.cast_signed(),
     ))
 }
 
-/// Uninstalls a legacy keyboard hook slot.
+/// Uninstalls a `WH_KEYBOARD_LL` hook slot and drains active off-thread callbacks.
 ///
 /// # Errors
-/// Returns [`VnCoreError::InvalidArg`] when `slot_index` is out of `0..4`.
-pub fn legacy_keyboard_hook_uninstall(slot_index: i32) -> Result<(), VnCoreError> {
+/// Returns [`VnCoreError::InvalidArg`] when `slot_index` is out of `0..4`, or [`VnCoreError::Failure`] on OS unhook failure.
+pub fn keyboard_hook_uninstall(slot_index: i32) -> Result<(), VnCoreError> {
     let Ok(idx) = usize::try_from(slot_index) else {
         return Err(VnCoreError::InvalidArg("invalid keyboard hook slot"));
     };
     let Some(slot) = KBD_SLOTS.get(idx) else {
         return Err(VnCoreError::InvalidArg("invalid keyboard hook slot"));
     };
-    let hhook = slot.hook.swap(0, Ordering::AcqRel);
-    if hhook != 0 {
-        // SAFETY: `hhook` was installed via `SetWindowsHookExW` in this slot.
-        unsafe {
-            let _ = UnhookWindowsHookEx(hhook as HHOOK);
-        }
+    let hook = {
+        let _guard = KBD_INSTALL_LOCK.lock();
+        let mut binding = slot.binding.write();
+        let h = binding.hook;
+        binding.cb = 0;
+        binding.ctx = 0;
+        binding.hook = 0;
+        h
+    };
+    let ok = if hook != 0 {
+        // SAFETY: `hook` was installed via `SetWindowsHookExW` in this slot.
+        unsafe { UnhookWindowsHookEx(hook as HHOOK) != 0 }
+    } else {
+        true
+    };
+    slot.wait_drain();
+    if ok {
+        Ok(())
+    } else {
+        Err(VnCoreError::Failure(
+            "UnhookWindowsHookEx failed".to_owned(),
+        ))
     }
-    slot.ctx.store(0, Ordering::Release);
-    slot.cb.store(0, Ordering::Release);
-    Ok(())
 }
 
-/// Installs a legacy 4-slot `WinEvent` callback hook.
+/// Installs an 8-slot `WinEvent` callback hook (`cb(context, event_type, hwnd)`).
 ///
 /// # Errors
 /// Returns [`VnCoreError::InvalidArg`], [`VnCoreError::LimitExceeded`], or [`VnCoreError::Failure`].
-pub fn legacy_win_event_hook_install(
-    event_min: u32,
-    event_max: u32,
+pub fn win_event_hook_install(
+    range: (u32, u32),
     callback: usize,
     context: i64,
 ) -> Result<i32, VnCoreError> {
     if callback == 0 {
         return Err(VnCoreError::InvalidArg("null WinEvent hook callback"));
     }
+    let _guard = EVENT_INSTALL_LOCK.lock();
     for (idx, slot) in WIN_EVENT_SLOTS.iter().enumerate() {
-        if slot
-            .cb
-            .compare_exchange(0, callback, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            slot.ctx
-                .store(isize::try_from(context).unwrap_or(0), Ordering::Release);
-            // SAFETY: Installs out-of-context WinEvent hook using static trampoline.
-            let hook = unsafe {
-                SetWinEventHook(
-                    event_min,
-                    event_max,
-                    std::ptr::null_mut(),
-                    Some(WIN_EVENT_TRAMPOLINES[idx]),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT,
-                )
-            };
-            if hook.is_null() {
-                slot.ctx.store(0, Ordering::Release);
-                slot.cb.store(0, Ordering::Release);
-                return Err(VnCoreError::Failure("SetWinEventHook failed".to_owned()));
-            }
-            slot.hook.store(hook as isize, Ordering::Release);
-            return Ok(i32::try_from(idx).unwrap_or(0));
+        if !slot.try_claim(callback, context) {
+            continue;
         }
+        // SAFETY: Installs out-of-context WinEvent hook using static slot trampoline.
+        let hook = unsafe {
+            SetWinEventHook(
+                range.0,
+                range.1,
+                std::ptr::null_mut(),
+                Some(WIN_EVENT_TRAMPOLINES[idx]),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_null() {
+            slot.clear_binding();
+            return Err(VnCoreError::Failure("SetWinEventHook failed".to_owned()));
+        }
+        slot.set_hook(hook as isize);
+        return Ok(i32::try_from(idx).unwrap_or(0));
     }
-    Err(VnCoreError::LimitExceeded(
-        "no free legacy win event hook slots",
-    ))
+    Err(VnCoreError::LimitExceeded("no free WinEvent hook slots"))
 }
 
-/// Uninstalls a legacy `WinEvent` hook slot.
+/// Uninstalls a `WinEvent` hook slot and drains active off-thread callbacks.
 ///
 /// # Errors
-/// Returns [`VnCoreError::InvalidArg`] when `slot_index` is out of `0..4`.
-pub fn legacy_win_event_hook_uninstall(slot_index: i32) -> Result<(), VnCoreError> {
+/// Returns [`VnCoreError::InvalidArg`] when `slot_index` is out of `0..8`, or [`VnCoreError::Failure`] on OS unhook failure.
+pub fn win_event_hook_uninstall(slot_index: i32) -> Result<(), VnCoreError> {
     let Ok(idx) = usize::try_from(slot_index) else {
         return Err(VnCoreError::InvalidArg("invalid WinEvent hook slot"));
     };
     let Some(slot) = WIN_EVENT_SLOTS.get(idx) else {
         return Err(VnCoreError::InvalidArg("invalid WinEvent hook slot"));
     };
-    let hook = slot.hook.swap(0, Ordering::AcqRel);
-    if hook != 0 {
-        // SAFETY: `hook` was installed via `SetWinEventHook` in this slot.
-        unsafe {
-            let _ = UnhookWinEvent(hook as HWINEVENTHOOK);
+    let ok = {
+        let _guard = EVENT_INSTALL_LOCK.lock();
+        let hook = {
+            let mut binding = slot.binding.write();
+            binding.cb = 0;
+            binding.ctx = 0;
+            binding.hook
+        };
+        let res = if hook != 0 {
+            // SAFETY: `hook` was installed via `SetWinEventHook` in this slot.
+            unsafe { UnhookWinEvent(hook as HWINEVENTHOOK) != 0 }
+        } else {
+            true
+        };
+        if res {
+            slot.binding.write().hook = 0;
         }
+        res
+    };
+    slot.wait_drain();
+    if ok {
+        Ok(())
+    } else {
+        Err(VnCoreError::Failure("UnhookWinEvent failed".to_owned()))
     }
-    slot.ctx.store(0, Ordering::Release);
-    slot.cb.store(0, Ordering::Release);
-    Ok(())
 }
 
 /// Calls `DwmSetWindowAttribute` for an integer attribute and returns raw `HRESULT`.

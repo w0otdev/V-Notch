@@ -1510,6 +1510,96 @@ mod tests {
     }
 
     #[test]
+    fn motion_v2_null_trailing_output_leaves_springs_untouched_under_miri() {
+        use std::ptr::null_mut;
+
+        let invalid = VnStatus::InvalidArg as i32;
+        let mut pill = VnNavPillSpringStateV2 {
+            top: 12.0,
+            bottom: 48.0,
+            top_velocity: 0.0,
+            bottom_velocity: 0.0,
+            width_scale: 1.0,
+            width_velocity: 0.0,
+        };
+        let req = VnMenuNavPillStepRequest {
+            target_y: 99.0,
+            item_height: 36.0,
+            elapsed_seconds: 0.016,
+            reduced_motion: 1,
+            reserved: [0; 7],
+        };
+        let mut vis = VnNavPillVisualV2::default();
+        assert_eq!(
+            vn_animation_step_nav_pill_v2(&raw mut pill, &raw const req, null_mut(), null_mut()),
+            invalid
+        );
+        assert_eq!(
+            vn_animation_step_nav_pill_v2(&raw mut pill, &raw const req, &raw mut vis, null_mut()),
+            invalid
+        );
+        assert!((pill.top - 12.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn motion_v2_null_trailing_output_leaves_surface_and_hover_untouched_under_miri() {
+        use std::ptr::null_mut;
+
+        let invalid = VnStatus::InvalidArg as i32;
+        let mut surf = VnMenuSurfaceMotionStateV2 {
+            opacity: 0.25,
+            ..VnMenuSurfaceMotionStateV2::default()
+        };
+        assert_eq!(
+            vn_animation_step_menu_surface_v2(&raw mut surf, 0.016, 1, null_mut()),
+            invalid
+        );
+        assert!((surf.opacity - 0.25).abs() < 1e-12);
+
+        let mut hover = VnNavHoverSpringStateV2 {
+            y: 33.0,
+            ..VnNavHoverSpringStateV2::default()
+        };
+        let h_req = VnNavHoverStepRequest {
+            target_y: 88.0,
+            elapsed_seconds: 0.016,
+            visible: 1,
+            selected: 1,
+            reduced_motion: 1,
+            reserved: [0; 5],
+        };
+        assert_eq!(
+            vn_animation_step_nav_hover_v2(&raw mut hover, &raw const h_req, null_mut()),
+            invalid
+        );
+        assert!((hover.y - 33.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn motion_v2_null_trailing_output_leaves_blur_untouched_under_miri() {
+        use std::ptr::null_mut;
+
+        let b_req = VnProgressiveBlurCascadeRequest {
+            item_count: 1,
+            base_delay_ms: 10,
+            direction: 1,
+            is_menu_list: 0,
+            reserved: [0; 3],
+        };
+        let mut b_steps = [VnProgressiveBlurStepV2::default(); 1];
+        // SAFETY: `b_steps` has capacity 1; testing null `out_written` rejection before mutating `b_steps`.
+        let rc = unsafe {
+            vn_ui_compute_progressive_blur_cascade_v2(
+                &raw const b_req,
+                b_steps.as_mut_ptr(),
+                1,
+                null_mut(),
+            )
+        };
+        assert_eq!((rc, b_steps[0].delay_ms), (VnStatus::InvalidArg as i32, 0));
+    }
+
+    #[test]
     fn orb_sequence_handle_lifecycle_and_golden_seed_420_match() {
         let (mut h, mut clone_h) = (0i64, 0i64);
         // SAFETY: Valid output handle pointers.

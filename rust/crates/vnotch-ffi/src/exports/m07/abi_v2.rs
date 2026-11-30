@@ -37,7 +37,7 @@ use crate::sys::m07::mixer::{
 use crate::sys::m07::mixer_sessions::{
     AudioMixerCommand, audio_mixer_command, audio_mixer_create, audio_mixer_destroy,
     audio_mixer_snapshot, audio_volume_close, audio_volume_get, audio_volume_get_state,
-    audio_volume_set_mute, audio_volume_set_volume, is_valid_mixer_handle, session_get_info,
+    audio_volume_set_mute, audio_volume_set_volume, is_valid_mixer_handle, session_get_basic_info,
     session_get_state, session_get_string, session_open_volume, session_read_peak, sessions_close,
     sessions_open,
 };
@@ -1000,13 +1000,9 @@ pub extern "system" fn vn_audio_session_get_info(
             (out_is_system_sounds.addr(), size_of::<u8>()),
         ])?;
         let idx = usize::try_from(index).map_err(|_| VnStatus::InvalidArg)?;
-        match session_get_info(snapshot, idx) {
-            Ok((pid, _, _, sys)) => {
-                write_out(out_process_id, pid)?;
-                write_out_bool(out_is_system_sounds, sys)
-            }
-            Err((err, _)) => Err(to_status(err)),
-        }
+        let (pid, sys) = session_get_basic_info(snapshot, idx).map_err(to_status)?;
+        write_out(out_process_id, pid)?;
+        write_out_bool(out_is_system_sounds, sys)
     })
 }
 

@@ -1809,7 +1809,7 @@ fn step_nav_pill_common(
 ) -> i32 {
     let (out_visual, out_settled) = outputs;
     ffi_guard(|| {
-        if out_settled.is_null() {
+        if out_visual.is_null() || !out_visual.is_aligned() || out_settled.is_null() {
             return Err(VnStatus::InvalidArg);
         }
         let r = read_aligned_v2(req)?;
@@ -1825,12 +1825,12 @@ fn step_nav_pill_common(
         } else {
             step_nav_pill(&mut core_st, step_in)
         };
-        write_aligned_v2(io_state, nav_pill_to_pod(core_st))?;
         let out_vis = VnNavPillVisualV2 {
             translate_y: vis.translate_y,
             scale_x: vis.scale_x,
             scale_y: vis.scale_y,
         };
+        write_aligned_v2(io_state, nav_pill_to_pod(core_st))?;
         write_aligned_v2(out_visual, out_vis)?;
         write_aligned_v2(out_settled, u8::from(settled))
     })
@@ -1910,10 +1910,10 @@ pub extern "system" fn vn_animation_step_menu_surface_v2(
     out_settled: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        let raw = read_aligned_v2(io_state.cast_const())?;
         if out_settled.is_null() {
             return Err(VnStatus::InvalidArg);
         }
+        let raw = read_aligned_v2(io_state.cast_const())?;
         let mut core = MenuSurfaceMotionState {
             scale_x: raw.scale_x,
             scale_y: raw.scale_y,
@@ -1980,6 +1980,9 @@ pub extern "system" fn vn_animation_step_nav_hover_v2(
     out_settled: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
+        if out_settled.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
         let mut core = nav_hover_from_pod(read_aligned_v2(io_state.cast_const())?);
         let r = read_aligned_v2(req)?;
         let settled = step_nav_hover(
@@ -2042,6 +2045,18 @@ fn blur_step_to_pod(item: ProgressiveBlurStep) -> VnProgressiveBlurStepV2 {
     }
 }
 
+const fn zero_blur_step() -> ProgressiveBlurStep {
+    ProgressiveBlurStep {
+        delay_ms: 0,
+        fade_duration_ms: 0,
+        blur_duration_ms: 0,
+        slide_duration_ms: 0,
+        start_blur_radius: 0.0,
+        start_opacity: 0.0,
+        start_translate_y: 0.0,
+    }
+}
+
 /// Computes progressive blur reveal cascade (`vn_ui_compute_progressive_blur_cascade_v2`).
 ///
 /// # Safety
@@ -2055,20 +2070,18 @@ pub unsafe extern "system" fn vn_ui_compute_progressive_blur_cascade_v2(
 ) -> i32 {
     ffi_guard(|| {
         let r = read_aligned_v2(req)?;
-        if r.item_count < 0 || out_cap < 0 || out_steps.is_null() || !out_steps.is_aligned() {
+        if r.item_count < 0
+            || out_cap < 0
+            || out_steps.is_null()
+            || !out_steps.is_aligned()
+            || out_written.is_null()
+            || !out_written.is_aligned()
+        {
             return Err(VnStatus::InvalidArg);
         }
         let cap = usize::try_from(out_cap).map_err(|_| VnStatus::InvalidArg)?;
-        let zero = ProgressiveBlurStep {
-            delay_ms: 0,
-            fade_duration_ms: 0,
-            blur_duration_ms: 0,
-            slide_duration_ms: 0,
-            start_blur_radius: 0.0,
-            start_opacity: 0.0,
-            start_translate_y: 0.0,
-        };
-        let mut core_buf = vec![zero; cap.min(usize::try_from(r.item_count).unwrap_or(0))];
+        let mut core_buf =
+            vec![zero_blur_step(); cap.min(usize::try_from(r.item_count).unwrap_or(0))];
         let input = ProgressiveBlurCascadeInput {
             item_count: r.item_count,
             base_delay_ms: r.base_delay_ms,

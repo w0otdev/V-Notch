@@ -1204,24 +1204,29 @@ pub extern "system" fn vn_win32_send_unicode_text_utf8(
 ) -> i32 {
     ffi_guard(|| {
         let s = read_utf8(text_utf8, text_len)?;
-        if out_sent.is_null()
+        if s.is_empty()
+            || out_sent.is_null()
             || !out_sent.is_aligned()
             || out_expected.is_null()
             || !out_expected.is_aligned()
         {
             return Err(VnStatus::InvalidArg);
         }
-        let units: Vec<u16> = if s.is_empty() {
-            Vec::new()
-        } else {
-            let mut w = to_wide_null(s).map_err(to_status)?;
-            let _ = w.pop();
-            w
-        };
-        let (sent, expected) = send_unicode_text_u16(&units).map_err(to_status)?;
-        write_out(out_sent, sent)?;
-        write_out(out_expected, expected)?;
-        Ok(())
+        let mut units = to_wide_null(s).map_err(to_status)?;
+        let _ = units.pop();
+        write_out(out_sent, 0)?;
+        write_out(out_expected, 0)?;
+        match send_unicode_text_u16(&units) {
+            Ok((sent, expected)) => {
+                write_out(out_sent, sent)?;
+                write_out(out_expected, expected)
+            }
+            Err((err, sent, expected)) => {
+                write_out(out_sent, sent)?;
+                write_out(out_expected, expected)?;
+                Err(to_status(err))
+            }
+        }
     })
 }
 

@@ -16,8 +16,8 @@ use crate::sys::m04::shell_icons::get_file_info_icon_raw;
 use crate::sys::m04::win32_misc::{
     SendMessageTimeoutArgs, WindowPosArgs, capture_screen_rect, create_delete_on_close_file,
     create_hard_link, find_window_by_class, get_class_name_u16, get_display_frequency,
-    get_window_text_u16, last_win32_error, legacy_win_event_hook_install, register_hotkey,
-    send_message_timeout, send_unicode_text_u16, set_rounded_window_region, set_window_pos,
+    get_window_text_u16, last_win32_error, register_hotkey, send_message_timeout,
+    send_unicode_text_u16, set_rounded_window_region, set_window_pos, win_event_hook_install,
 };
 
 use super::super::pods::{read_u16_strict, to_status, write_out, write_out_bool};
@@ -181,8 +181,9 @@ pub extern "system" fn vn_win32_win_event_hook_install(
         if out_slot.is_null() || !out_slot.is_aligned() {
             return Err(VnStatus::InvalidArg);
         }
-        let slot = legacy_win_event_hook_install(event_min, event_max, callback, context)
-            .map_err(to_status)?;
+        write_out(out_slot, -1)?;
+        let slot =
+            win_event_hook_install((event_min, event_max), callback, context).map_err(to_status)?;
         write_out(out_slot, slot)?;
         Ok(())
     })
@@ -227,17 +228,28 @@ pub extern "system" fn vn_win32_send_unicode_text(
 ) -> i32 {
     ffi_guard(|| {
         let units = read_u16_strict(text, length)?;
-        if out_sent.is_null()
+        if units.is_empty()
+            || units.len() > 65_536
+            || out_sent.is_null()
             || !out_sent.is_aligned()
             || out_expected.is_null()
             || !out_expected.is_aligned()
         {
             return Err(VnStatus::InvalidArg);
         }
-        let (sent, expected) = send_unicode_text_u16(units).map_err(to_status)?;
-        write_out(out_sent, sent)?;
-        write_out(out_expected, expected)?;
-        Ok(())
+        write_out(out_sent, 0)?;
+        write_out(out_expected, 0)?;
+        match send_unicode_text_u16(units) {
+            Ok((sent, expected)) => {
+                write_out(out_sent, sent)?;
+                write_out(out_expected, expected)
+            }
+            Err((err, sent, expected)) => {
+                write_out(out_sent, sent)?;
+                write_out(out_expected, expected)?;
+                Err(to_status(err))
+            }
+        }
     })
 }
 

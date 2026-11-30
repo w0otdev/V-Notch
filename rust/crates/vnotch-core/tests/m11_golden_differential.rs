@@ -715,30 +715,23 @@ fn verify_analyze_confidence(
     confidence: Option<f64>,
     passthrough: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
-    match c.id.as_str() {
-        "below-threshold-ja-script-override" => {
-            assert_eq!(confidence, Some(1.0));
-            assert_eq!(passthrough, Some("ja"));
+    if c.id == "below-threshold-ja-script-override" {
+        assert_eq!(confidence, Some(1.0));
+        assert_eq!(passthrough, Some("ja"));
+    } else {
+        match c.expect_confidence.as_str() {
+            "null" => assert_eq!(confidence, None, "{}", c.id),
+            "aboveThreshold" => assert!(confidence.is_some_and(|v| v >= 0.70), "{}", c.id),
+            "belowThreshold" => assert!(confidence.is_some_and(|v| v < 0.70), "{}", c.id),
+            "nullOrBelowThreshold" => assert!(confidence.is_none_or(|v| v < 0.70), "{}", c.id),
+            other => return Err(format!("unknown expect_confidence: {other}").into()),
         }
-        "above-threshold-fr" => {
-            assert!(confidence.is_some_and(|v| v > 0.4 && v < 0.70));
-            assert_eq!(passthrough, None);
-        }
-        _ => {
-            match c.expect_confidence.as_str() {
-                "null" => assert_eq!(confidence, None, "{}", c.id),
-                "aboveThreshold" => assert!(confidence.is_some_and(|v| v >= 0.70), "{}", c.id),
-                "belowThreshold" => assert!(confidence.is_some_and(|v| v < 0.70), "{}", c.id),
-                "nullOrBelowThreshold" => assert!(confidence.is_none_or(|v| v < 0.70), "{}", c.id),
-                other => return Err(format!("unknown expect_confidence: {other}").into()),
-            }
-            assert_eq!(
-                passthrough.map(str::to_owned),
-                c.expected_passthrough,
-                "{}",
-                c.id
-            );
-        }
+        assert_eq!(
+            passthrough.map(str::to_owned),
+            c.expected_passthrough,
+            "{}",
+            c.id
+        );
     }
     Ok(())
 }

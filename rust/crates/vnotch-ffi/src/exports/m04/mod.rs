@@ -873,6 +873,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn abi_v2_empty_utf8_and_zero_cap_enum_work_under_miri() {
+        let mut spec = VnOwnedBytes::empty();
+        assert_eq!(vn_text_build_font_spec_v2(null(), 0, &raw mut spec), 0);
+        assert!(spec.len > 0);
+        vn_free_bytes(spec.ptr, spec.len);
+
+        let invalid = VnStatus::InvalidArg as i32;
+        let (mut buf, mut written, mut slot, mut err) = ([0i64; 2], 0i32, 99i32, 99i32);
+        assert_eq!(
+            vn_win32_enum_top_level_windows(buf.as_mut_ptr(), 0, &raw mut written),
+            invalid
+        );
+        assert_eq!(
+            vn_win32_enum_child_windows(0, buf.as_mut_ptr(), 0, &raw mut written),
+            invalid
+        );
+        assert_eq!(
+            vn_win32_keyboard_hook_install_v2(0, 0, &raw mut slot, &raw mut err),
+            invalid
+        );
+        assert_eq!((slot, err), (-1, 0));
+
+        slot = 99;
+        let wreq = VnWinEventHookInstallRequest {
+            event_min: 3,
+            event_max: 3,
+            callback: 0,
+            context: 0,
+        };
+        assert_eq!(
+            vn_win32_win_event_hook_install_v2(&raw const wreq, &raw mut slot),
+            invalid
+        );
+        assert_eq!(slot, -1);
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn win32_promoted_and_new_os_queries_succeed() {
@@ -887,6 +924,69 @@ mod tests {
         if fg != 0 {
             assert_eq!(vn_win32_get_dpi_for_window(fg, &raw mut dpi), 0);
             assert!(dpi >= 96);
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn win32_timer_wait_display_and_hooks_match_contract() {
+        let mut hz = 0u32;
+        assert_eq!(
+            vn_win32_get_display_frequency_utf8(null(), 0, &raw mut hz),
+            0
+        );
+        assert!(hz > 0);
+
+        let (mut children, mut written) = ([0i64; 4], 0i32);
+        assert_eq!(
+            vn_win32_enum_child_windows(0, children.as_mut_ptr(), 4, &raw mut written),
+            0
+        );
+
+        let (mut timer, mut wait_res) = (0i64, 0i32);
+        assert_eq!(vn_win32_create_high_resolution_timer(&raw mut timer), 0);
+        assert_ne!(timer, 0);
+        assert_eq!(
+            vn_win32_wait_for_any_of_two(timer, timer, 0, &raw mut wait_res),
+            0
+        );
+        assert_eq!(wait_res, 258);
+        assert_eq!(
+            vn_win32_wait_for_any_of_two(-123_456, -123_456, 0, &raw mut wait_res),
+            VnStatus::Fail as i32
+        );
+        assert_eq!(wait_res, -1);
+        // SAFETY: `timer` was returned by `vn_win32_create_high_resolution_timer`.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(
+                timer as windows_sys::Win32::Foundation::HANDLE,
+            )
+        };
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn win32_win_event_hook_supports_eight_slots() {
+        extern "system" fn dummy_event_cb(_ctx: i64, _evt: u32, _hwnd: i64) {}
+        let req = VnWinEventHookInstallRequest {
+            event_min: 3,
+            event_max: 3,
+            callback: dummy_event_cb as *const () as usize,
+            context: 0x1234,
+        };
+        let mut slots = [-1i32; 8];
+        for slot in &mut slots {
+            assert_eq!(vn_win32_win_event_hook_install_v2(&raw const req, slot), 0);
+            assert!((0..8).contains(slot));
+        }
+        let mut overflow = -1i32;
+        assert_eq!(
+            vn_win32_win_event_hook_install_v2(&raw const req, &raw mut overflow),
+            VnStatus::LimitExceeded as i32
+        );
+        assert_eq!(overflow, -1);
+        for slot in slots {
+            assert_eq!(vn_win32_win_event_hook_uninstall(slot), 0);
         }
     }
 }

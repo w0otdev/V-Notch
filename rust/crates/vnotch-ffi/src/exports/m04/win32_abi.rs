@@ -5,6 +5,8 @@
     reason = "Every extern \"system\" FFI export validates pointer nullness, lengths, and natural alignment inside ffi_guard"
 )]
 
+use vnotch_core::VnCoreError;
+
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::sys::m04::process_startup::{
     process_app_user_model_id_equals_u16, process_image_path_equals_u16,
@@ -21,13 +23,13 @@ use crate::sys::m04::win32_misc::{
     get_gui_thread_focus, get_monitor_info, get_process_memory_info, get_process_times,
     get_screen_dc, get_system_metrics, get_system_times, get_window, get_window_long,
     get_window_rect, get_window_text_length, get_window_text_u16, get_window_thread_process_id,
-    is_child, is_iconic, is_window_visible, legacy_keyboard_hook_install,
-    legacy_keyboard_hook_uninstall, legacy_win_event_hook_install, legacy_win_event_hook_uninstall,
+    is_child, is_iconic, is_window_visible, keyboard_hook_install, keyboard_hook_uninstall,
     lock_workstation, monitor_from_point, register_hotkey, release_screen_dc,
     remove_clipboard_format_listener, send_extended_key_tap, send_message_timeout,
     set_foreground_window, set_rounded_window_region, set_waitable_timer,
     set_window_display_affinity, set_window_long, set_window_pos, show_window, time_begin_period,
-    time_end_period, unregister_hotkey, wait_for_any_of_two, window_from_point,
+    time_end_period, unregister_hotkey, wait_for_any_of_two, win_event_hook_install,
+    win_event_hook_uninstall, window_from_point,
 };
 
 use super::pods::{
@@ -583,7 +585,7 @@ pub extern "system" fn vn_win32_enum_top_level_windows(
     out_written: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if buffer.is_null() || !buffer.is_aligned() || capacity < 0 {
+        if buffer.is_null() || !buffer.is_aligned() || capacity <= 0 {
             return Err(VnStatus::InvalidArg);
         }
         ensure_out_ptr(out_written)?;
@@ -606,7 +608,7 @@ pub extern "system" fn vn_win32_enum_child_windows(
     out_written: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if parent == 0 || buffer.is_null() || !buffer.is_aligned() || capacity < 0 {
+        if buffer.is_null() || !buffer.is_aligned() || capacity <= 0 {
             return Err(VnStatus::InvalidArg);
         }
         ensure_out_ptr(out_written)?;
@@ -818,8 +820,14 @@ pub extern "system" fn vn_win32_wait_for_any_of_two(
         ensure_out_ptr(out_result)?;
         let f = isize::try_from(first).map_err(|_| VnStatus::InvalidArg)?;
         let s = isize::try_from(second).map_err(|_| VnStatus::InvalidArg)?;
-        let res = wait_for_any_of_two(f, s, timeout_ms).map_err(to_status)?;
-        write_out(out_result, res)
+        match wait_for_any_of_two(f, s, timeout_ms) {
+            Ok(res) => write_out(out_result, res),
+            Err(VnCoreError::Failure(_)) => {
+                write_out(out_result, -1)?;
+                Err(VnStatus::Fail)
+            }
+            Err(err) => Err(to_status(err)),
+        }
     })
 }
 
@@ -926,9 +934,7 @@ pub extern "system" fn vn_gdi_destroy_dib_surface(surface: *mut VnDibSurface) ->
     })
 }
 
-/// Installs a `WH_KEYBOARD_LL` hook slot (`vn_win32_keyboard_hook_install`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_keyboard_hook_install(
+fn install_kbd_common(
     callback: usize,
     context: i64,
     out_slot: *mut i32,
@@ -936,8 +942,9 @@ pub extern "system" fn vn_win32_keyboard_hook_install(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_slot)?;
+        write_out(out_slot, -1)?;
         write_opt_i32(out_last_error, 0)?;
-        match legacy_keyboard_hook_install(callback, context) {
+        match keyboard_hook_install(callback, context) {
             Ok(slot) => write_out(out_slot, slot),
             Err((err, win32)) => {
                 write_opt_i32(out_last_error, win32)?;
@@ -947,10 +954,32 @@ pub extern "system" fn vn_win32_keyboard_hook_install(
     })
 }
 
+/// Installs a `WH_KEYBOARD_LL` hook slot (`vn_win32_keyboard_hook_install`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_win32_keyboard_hook_install(
+    callback: usize,
+    context: i64,
+    out_slot: *mut i32,
+    out_last_error: *mut i32,
+) -> i32 {
+    install_kbd_common(callback, context, out_slot, out_last_error)
+}
+
+/// Installs a `WH_KEYBOARD_LL` hook slot passing natural [`super::pods::VnKeyboardHookEventV2`] (`vn_win32_keyboard_hook_install_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_win32_keyboard_hook_install_v2(
+    callback: usize,
+    context: i64,
+    out_slot: *mut i32,
+    out_last_error: *mut i32,
+) -> i32 {
+    install_kbd_common(callback, context, out_slot, out_last_error)
+}
+
 /// Uninstalls a `WH_KEYBOARD_LL` hook slot (`vn_win32_keyboard_hook_uninstall`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_win32_keyboard_hook_uninstall(slot_index: i32) -> i32 {
-    ffi_guard(|| legacy_keyboard_hook_uninstall(slot_index).map_err(to_status))
+    ffi_guard(|| keyboard_hook_uninstall(slot_index).map_err(to_status))
 }
 
 /// Installs an out-of-context `WinEvent` hook slot (`vn_win32_win_event_hook_install_v2`).
@@ -961,8 +990,9 @@ pub extern "system" fn vn_win32_win_event_hook_install_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_slot)?;
+        write_out(out_slot, -1)?;
         let r = read_req(req)?;
-        let slot = legacy_win_event_hook_install(r.event_min, r.event_max, r.callback, r.context)
+        let slot = win_event_hook_install((r.event_min, r.event_max), r.callback, r.context)
             .map_err(to_status)?;
         write_out(out_slot, slot)
     })
@@ -971,7 +1001,7 @@ pub extern "system" fn vn_win32_win_event_hook_install_v2(
 /// Uninstalls a `WinEvent` hook slot (`vn_win32_win_event_hook_uninstall`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_win32_win_event_hook_uninstall(slot_index: i32) -> i32 {
-    ffi_guard(|| legacy_win_event_hook_uninstall(slot_index).map_err(to_status))
+    ffi_guard(|| win_event_hook_uninstall(slot_index).map_err(to_status))
 }
 
 /// Creates a hard link from UTF-8 `(destination, existing)` paths (`vn_win32_create_hard_link_utf8`).
