@@ -25,32 +25,6 @@ public interface IMediaArtworkService
 
 public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposable
 {
-    private const string NativeDll = NativeAbi.LibraryName;
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_media_artwork_detect_content_bounds(
-        ReadOnlySpan<byte> pixels,
-        int pixelsLen,
-        int stride,
-        int sw,
-        int sh,
-        int width,
-        int height,
-        double scaleX,
-        double scaleY,
-        out int outX,
-        out int outY,
-        out int outW,
-        out int outH);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_media_artwork_compute_square_crop_metrics(
-        int width,
-        int height,
-        out double outAspect,
-        out int outSquareSize,
-        out int outCenterX,
-        out int outCenterY);
 
     private const string ArtworkLogTag = "ARTWORK";
     private const string CropPathLogTag = "CROP-PATH";
@@ -251,7 +225,9 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 height = trimmed.PixelHeight;
             }
 
-            vn_media_artwork_compute_square_crop_metrics(width, height, out _, out int squareSize, out _, out _);
+            double aspect = (double)width / height;
+            double zoom = aspect is >= 0.9 and <= 1.1 ? 1.0 : 0.97;
+            int squareSize = (int)(Math.Min(width, height) * zoom);
 
             Int32Rect rect = DetermineCropRect(workingSource, width, height, squareSize, forceCenterCrop, smartCropEnabled);
 
@@ -504,11 +480,11 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             }
             src.CopyPixels(pixels, stride, 0);
 
-            if (vn_media_artwork_detect_content_bounds(
-                    pixels.AsSpan(0, byteLen), byteLen, stride, sw, sh, width, height, scaleX, scaleY,
-                    out int contentX, out int contentY, out int contentW, out int contentH) == 0)
+            if (M10Native.TryDetectArtworkBounds(
+                    pixels.AsSpan(0, byteLen), stride, sw, sh, width, height, scaleX, scaleY,
+                    out M10Native.VnArtworkBoundsResult bounds))
             {
-                return new Int32Rect(contentX, contentY, contentW, contentH);
+                return new Int32Rect(bounds.X, bounds.Y, bounds.W, bounds.H);
             }
 
             return new Int32Rect(0, 0, width, height);

@@ -168,12 +168,7 @@ public partial class ProgressViewModel : ObservableObject
         return cachedText;
     }
 
-    private static unsafe string FormatTime(TimeSpan time)
-    {
-        char* buf = stackalloc char[32];
-        vn_progress_format_time(time.Ticks, buf, 32, out int len);
-        return len > 0 ? new string(buf, 0, len) : "0:00";
-    }
+    private static string FormatTime(TimeSpan time) => M10Native.FormatProgressTime(time);
 
     [LibraryImport(NativeAbi.LibraryName)]
     private static partial int vn_progress_interpolate_ticks(
@@ -186,8 +181,4 @@ public partial class ProgressViewModel : ObservableObject
         byte is_web_or_youtube,
         out long out_display_ticks,
         out double out_ratio);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static unsafe partial int vn_progress_format_time(
-        long time_ticks, char* out_buf, int buf_cap, out int out_len);
 }

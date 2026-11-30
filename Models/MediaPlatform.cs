@@ -1,6 +1,3 @@
-using System.Runtime.InteropServices;
-using VNotch.Interop;
-
 namespace VNotch.Models;
 
 public enum MediaPlatform
@@ -23,30 +20,51 @@ public enum MediaPlatform
     Vimeo
 }
 
-public static partial class MediaPlatformExtensions
+public static class MediaPlatformExtensions
 {
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static unsafe partial int vn_platform_parse(char* valPtr, int valLen, out int outPlatform);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static unsafe partial int vn_platform_to_display_string(int platform, char* outBuf, int outCap, out int outLen);
-
-    public static unsafe string ToDisplayString(this MediaPlatform platform)
+    public static string ToDisplayString(this MediaPlatform platform) => platform switch
     {
-        char* buf = stackalloc char[32];
-        _ = vn_platform_to_display_string((int)platform, buf, 32, out int len);
-        return len > 0 ? new string(buf, 0, len) : string.Empty;
-    }
+        MediaPlatform.Spotify => "Spotify",
+        MediaPlatform.YouTube => "YouTube",
+        MediaPlatform.SoundCloud => "SoundCloud",
+        MediaPlatform.AppleMusic => "Apple Music",
+        MediaPlatform.Browser => "Browser",
+        MediaPlatform.Instagram => "Instagram",
+        MediaPlatform.Twitter => "Twitter",
+        MediaPlatform.Twitch => "Twitch",
+        MediaPlatform.Discord => "Discord",
+        MediaPlatform.Netflix => "Netflix",
+        MediaPlatform.Tidal => "TIDAL",
+        MediaPlatform.Deezer => "Deezer",
+        MediaPlatform.Bandcamp => "Bandcamp",
+        MediaPlatform.Bilibili => "Bilibili",
+        MediaPlatform.Vimeo => "Vimeo",
+        _ => string.Empty,
+    };
 
-    public static unsafe MediaPlatform ParsePlatform(string? value)
+    public static MediaPlatform ParsePlatform(string? value)
     {
         if (string.IsNullOrEmpty(value))
-            return MediaPlatform.Unknown;
-
-        fixed (char* ptr = value)
         {
-            _ = vn_platform_parse(ptr, value.Length, out int p);
-            return (MediaPlatform)p;
+            return MediaPlatform.Unknown;
         }
+
+        if (value.Equals("Spotify", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Spotify;
+        if (value.Equals("YouTube", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.YouTube;
+        if (value.Equals("SoundCloud", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.SoundCloud;
+        if (value.Equals("Apple Music", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.AppleMusic;
+        if (value.Equals("Browser", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Browser;
+        if (value.Equals("Instagram", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Instagram;
+        if (value.Equals("Twitter", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Twitter;
+        if (value.Equals("Twitch", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Twitch;
+        if (value.Equals("Discord", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("Vesktop", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Discord;
+        if (value.Equals("Netflix", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Netflix;
+        if (value.Equals("TIDAL", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Tidal;
+        if (value.Equals("Deezer", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Deezer;
+        if (value.Equals("Bandcamp", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Bandcamp;
+        if (value.Equals("Bilibili", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Bilibili;
+        if (value.Equals("Vimeo", StringComparison.OrdinalIgnoreCase)) return MediaPlatform.Vimeo;
+        return MediaPlatform.Unknown;
     }
 }

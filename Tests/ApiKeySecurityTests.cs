@@ -85,25 +85,6 @@ public sealed class ApiKeySecurityTests
         Assert.Equal(401, json.RootElement.GetProperty("status").GetInt32());
     }
 
-    [Fact]
-    public void YouTubeKeyIsOnlyInHeader()
-    {
-        using var request = MediaMetadataLookupService.CreateYouTubeApiRequest(
-            "https://www.googleapis.com/youtube/v3/videos?id=test", "test-secret");
-        Assert.DoesNotContain("test-secret", request.RequestUri!.ToString());
-        Assert.Equal("test-secret", request.Headers.GetValues("x-goog-api-key").Single());
-    }
-
-    [Theory]
-    [InlineData("http://www.googleapis.com/youtube/v3/videos")]
-    [InlineData("https://evil.example/youtube/v3/videos")]
-    [InlineData("https://www.googleapis.com.evil.example/youtube/v3/videos")]
-    [InlineData("https://www.googleapis.com/other")]
-    public void YouTubeKeyCannotBeSentToOtherEndpoints(string url)
-    {
-        Assert.Throws<ArgumentException>(() => MediaMetadataLookupService.CreateYouTubeApiRequest(url, "test-secret"));
-    }
-
     [Theory]
     [InlineData("x-api-key: arbitrary-secret")]
     [InlineData("x-goog-api-key: arbitrary-secret")]

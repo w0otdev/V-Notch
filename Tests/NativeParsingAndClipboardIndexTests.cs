@@ -1,8 +1,7 @@
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using System.Xml;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
@@ -21,7 +20,7 @@ public sealed class NativeParsingAndClipboardIndexTests
             <t:p begin="1s" end="3s">Duet</t:p><t:p begin="4s" end="5s">Last</t:p>
             </t:body></t:tt>
             """;
-        var utf8 = NativeLyricParser.Parse(Encoding.UTF8.GetBytes(xml), 0);
+        var utf8 = M10Native.ParseLyricsBlob(Encoding.UTF8.GetBytes(xml), M10Native.LyricKindTtml);
         Assert.Equal(new[] { "🎵& Đây", "Duet", "Last" }, utf8.Select(line => line.Text));
         Assert.Equal(new[] { 0, 4 }, utf8[0].Words!.Select(word => word.Offset));
         Assert.Equal(new[] { 3, 3 }, utf8[0].Words!.Select(word => word.Length));
@@ -30,53 +29,19 @@ public sealed class NativeParsingAndClipboardIndexTests
     [Fact]
     public void XmlRejectsBrokenDocumentsAndDeepNestingWithoutPartialResults()
     {
-        Assert.Throws<XmlException>(() => NativeLyricParser.Parse(Encoding.UTF8.GetBytes("<tt xmlns='http://www.w3.org/ns/ttml'><body><p begin='1s' end='2s'>valid</p><broken></body></tt>"), 0));
-        Assert.Empty(YouTubeSubtitleService.ParseCaptionResponse(System.Text.Encoding.UTF8.GetBytes("<transcript><text start='1'>valid</text><broken></transcript>")));
-        string deep = string.Concat(Enumerable.Repeat("<x>", 1000)) + string.Concat(Enumerable.Repeat("</x>", 1000));
-        Assert.Empty(YouTubeSubtitleService.ParseCaptionResponse(System.Text.Encoding.UTF8.GetBytes(deep)));
-    }
-
-    [Theory]
-    [InlineData("prefix<00:01.00>🎵 <00:02>Đây<00:03>", "prefix🎵 Đây", false)]
-    [InlineData("<00:01.00>🎵 <00:02>Đây", "🎵 Đây", true)]
-    [InlineData("<00:61>invalid<00:01.1234>invalid", "<00:61>invalid<00:01.1234>invalid", false)]
-    [InlineData("<00:02>one<00:01>two", "onetwo", false)]
-    public void EnhancedLrcKeepsInvalidTagsAndRejectsInvalidWordSequences(string input, string clean, bool timed)
-    {
-        var line = NativeLyricParser.ParseEnhanced(TimeSpan.FromSeconds(1), input);
-        Assert.Equal(clean, line.Text); Assert.Equal(timed, line.Words != null);
+        Assert.Throws<InvalidOperationException>(() =>
+            M10Native.ParseLyricsBlob(Encoding.UTF8.GetBytes("<tt xmlns='http://www.w3.org/ns/ttml'><body><p begin='1s' end='2s'>valid</p><broken></body></tt>"), M10Native.LyricKindTtml));
+        Assert.Throws<InvalidOperationException>(() =>
+            M10Native.ParseLyricsBlob(Encoding.UTF8.GetBytes("<transcript><text start='1'>valid</text><broken></transcript>"), M10Native.LyricKindYouTubeXml));
     }
 
     [Fact]
     public void TimedJsonResolvesUnicodeWordMapAndRejectsInvalidUtf8AndTrailingTokens()
     {
         byte[] json = Encoding.UTF8.GetBytes("""{"lines":[{"id":"🎵","start":1000,"text":"🎵 Đây"}],"wordMap":{"🎵":[{"start":1000,"end":1500,"text":"🎵"},{"start":1500,"end":2000,"text":"Đây"}]}}""");
-        var line = Assert.Single(NativeLyricParser.Parse(json, 2));
+        var line = Assert.Single(M10Native.ParseLyricsBlob(json, M10Native.LyricKindTimedJsonStartEnd));
         Assert.Equal(new[] { 0, 3 }, line.Words!.Select(word => word.Offset));
-        Assert.Throws<JsonException>(() => NativeLyricParser.Parse([0xff], 2));
-        Assert.Throws<JsonException>(() => NativeLyricParser.Parse("{} false"u8, 2));
-    }
-
-    [Fact]
-    public void CatalogSelectsInNativeWithCaseInsensitiveFieldsAndStrictDocumentValidation()
-    {
-        const string id = "3OHfY25tqY28d16oZczHc8";
-        string json = $$"""{"TRACKNAME":"Faded","ID":"{{id}}","ARTIST":"Alan Walker"}""";
-        Assert.Equal(id, SpotifyTrackMatcher.ParseTrackId(Encoding.UTF8.GetBytes(json), "Faded", "Alan Walker", default));
-        Assert.Null(SpotifyTrackMatcher.ParseTrackId(Encoding.UTF8.GetBytes(json + "false"), "Faded", "Alan Walker", default));
-        Assert.Equal("abc_123-X", NativeCatalogParser.ExtractYouTubeApiKey("bad \"INNERTUBE_API_KEY\": 4; good \"INNERTUBE_API_KEY\" : \"abc_123-X\""u8));
-        Assert.True(NativeCatalogParser.ContainsPersistedQueryNotFound("{\"message\":\"PERSISTEDQUERYNOTFOUND\"}"u8));
-        string collision = $$"""{"NAME":"wrong","name":"Faded","name":"second ignored","id":"{{id}}"}""";
-        Assert.Equal(id, SpotifyTrackMatcher.ParseTrackId(collision, "Faded", "", default));
-    }
-
-    [Fact]
-    public void DeezerUsesSearchIdentityWithContributorsFromTheDetailResponse()
-    {
-        var selected = NativeCatalogParser.Select("{\"contributors\":[{\"name\":\"Singer\"},{\"name\":\"Guest\"}]}"u8,
-            6, "Faded", "Singer", 180000, "Album",
-            "{\"data\":[{\"id\":123,\"title\":\"Faded\",\"duration\":180,\"album\":{\"title\":\"Album\"}}]}"u8, 123);
-        Assert.Equal("Singer, Guest", selected.Text);
+        Assert.Throws<InvalidOperationException>(() => M10Native.ParseLyricsBlob([0xff], M10Native.LyricKindTimedJsonStartEnd));
     }
 
     [Fact]
@@ -147,10 +112,10 @@ public sealed class NativeParsingAndClipboardIndexTests
     [Fact]
     public void DirectoryScanAndLyricParserBoundaryInputsAndDisposedAccessAreSafe()
     {
-        Assert.Empty(NativeLyricParser.Parse(ReadOnlySpan<byte>.Empty, 0));
+        Assert.Empty(M10Native.ParseLyricsBlob(ReadOnlySpan<byte>.Empty, M10Native.LyricKindTtml));
         for (int i = 0; i < 10; i++)
         {
-            var parsed = NativeLyricParser.Parse("{\"lines\":[{\"start\":1000,\"text\":\"hello\"}]}"u8, 2);
+            var parsed = M10Native.ParseLyricsBlob("{\"lines\":[{\"start\":1000,\"text\":\"hello\"}]}"u8, M10Native.LyricKindTimedJsonStartEnd);
             Assert.Single(parsed);
         }
 

@@ -155,22 +155,6 @@ public sealed class AuditRemediationTests : IDisposable
     }
 
     [Fact]
-    public async Task LyricsFallbackRunsAfterThePrimaryTransportFails()
-    {
-        using var primary = Client((_, _) => throw new HttpRequestException("Primary unavailable."));
-        int fallbackRequests = 0;
-        using var fallback = Client((_, _) =>
-        {
-            fallbackRequests++;
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            { Content = new StringContent("{\"meta\":{\"level\":\"word\"},\"lines\":[{\"text\":\"Fallback lyric\",\"start\":1200,\"end\":2400}]}") });
-        });
-        using var lyrics = new LyricsService(primary, fallback);
-        Assert.NotNull(await lyrics.FetchSyncedLyricsAsync("Track", "Artist", 240));
-        Assert.Equal(1, fallbackRequests);
-    }
-
-    [Fact]
     public async Task AppIndexRefreshesAfterItsLifetime()
     {
         DateTime now = DateTime.UtcNow;
@@ -195,51 +179,6 @@ public sealed class AuditRemediationTests : IDisposable
         Assert.Equal("saved draft", Assert.Single(store.Load()).Draft);
     }
 
-    private static HttpClient Client(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) =>
-        new(new Handler(send)) { BaseAddress = new Uri("https://fixture.invalid") };
-
-    [Fact]
-    public async Task LyricsBodyTimeoutStillAllowsTheFallback()
-    {
-        var stalled = new StalledContent();
-        using var primary = Client((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = stalled }));
-        primary.Timeout = TimeSpan.FromMilliseconds(100);
-        using var fallback = Client((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-        { Content = new StringContent("{\"meta\":{\"level\":\"word\"},\"lines\":[{\"text\":\"Fallback\",\"start\":1000}]}") }));
-        using var lyrics = new LyricsService(primary, fallback);
-        Assert.NotNull(await lyrics.FetchSyncedLyricsAsync("Track", "Artist", 240).WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.True(stalled.Cancelled);
-    }
-
-    private sealed class StalledContent : StreamContent
-    {
-        private readonly StalledStream _stream;
-        internal bool Cancelled => _stream.Cancelled;
-        internal StalledContent() : this(new StalledStream()) { }
-        private StalledContent(StalledStream stream) : base(stream) => _stream = stream;
-    }
-
-    private sealed class StalledStream : Stream
-    {
-        internal bool Cancelled;
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
-        {
-            try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
-            finally { Cancelled = token.IsCancellationRequested; }
-            return 0;
-        }
-        public override void Flush() => throw new NotSupportedException();
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-    }
-
     [Fact]
     public async Task ClearingHistoryCannotReportSuccessWhileTheFileCannotBeDeleted()
     {
@@ -252,6 +191,9 @@ public sealed class AuditRemediationTests : IDisposable
         usage.ClearHistory();
         Assert.False(File.Exists(path));
     }
+
+    private static HttpClient Client(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) =>
+        new(new Handler(send)) { BaseAddress = new Uri("https://fixture.invalid") };
 
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {

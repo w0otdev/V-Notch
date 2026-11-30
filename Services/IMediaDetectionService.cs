@@ -47,4 +47,16 @@ public interface IMediaDetectionService : IDisposable
     bool TryToggleCurrentSessionMute();
 
     void InvalidateVolumeSessionCache();
+
+    bool TryGetProgressTick(DateTime nowUtc, out UiProgressFrame frame)
+    {
+        frame = default;
+        return false;
+    }
+
+    void NotifySeek(TimeSpan targetPosition, DateTime nowUtc)
+    {
+    }
+
+    bool TryActivateCurrentMediaWindow() => false;
 }

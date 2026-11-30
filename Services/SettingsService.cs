@@ -81,7 +81,6 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             DispatchSaveWarning(Loc.Get("error.apiKeyEncrypt"));
         }
 
-        WindowTitleScanner.UpdateInspectionAllowed(resp.Settings.EnableBrowserUrlInspection);
         return resp.Settings;
     }
 
@@ -143,7 +142,6 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
         int rc = _store.TryExecuteCommand(op, payloadUtf8, out _);
         if (rc == (int)NativeStatus.Ok)
         {
-            WindowTitleScanner.UpdateInspectionAllowed(settings.EnableBrowserUrlInspection);
             return;
         }
 

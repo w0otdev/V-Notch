@@ -895,7 +895,7 @@ public partial class MainWindow
 
     private (TimeSpan Position, bool Playing) GetLyricsPlayback()
     {
-        var frame = _progressEngine.GetUiFrame();
+        var frame = MediaPlayback.GetCurrentProgressFrame();
         if (frame.Duration > TimeSpan.Zero)
             return (frame.Position, frame.State is ProgressState.Playing or ProgressState.Seeking);
         if (_currentMediaInfo == null) return (TimeSpan.Zero, false);

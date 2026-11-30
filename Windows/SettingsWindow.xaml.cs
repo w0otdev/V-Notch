@@ -1061,7 +1061,6 @@ public partial class SettingsWindow : Window
     {
         if (_isLoadingSettings) return;
         _settings.EnableBrowserUrlInspection = EnableBrowserUrlInspectionCheck.IsChecked ?? true;
-        VNotch.Services.WindowTitleScanner.UpdateInspectionAllowed(_settings.EnableBrowserUrlInspection);
         PushLivePreview();
     }
 

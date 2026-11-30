@@ -148,7 +148,6 @@ public partial class SettingsWindow
         ApplyGpuPreference(GetEffectiveGpuPreference(baseline));
         InteractionSounds.Configure(baseline.EnableInteractionSounds, baseline.InteractionSoundVolume);
         ProcessPriorityPolicy.Apply(baseline.ProcessPriority);
-        WindowTitleScanner.UpdateInspectionAllowed(baseline.EnableBrowserUrlInspection);
         RuntimeLog.MinimumLevel = baseline.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.Info;
         _lastAppliedFps = baseline.AnimationFps;
         AnimationConfig.Configure(baseline.AnimationFps, baseline.AutoAnimationFps);
@@ -649,11 +648,6 @@ public partial class SettingsWindow
             _lastAppliedFps = snapshot.AnimationFps;
             VNotch.Services.AnimationConfig.Configure(snapshot.AnimationFps, snapshot.AutoAnimationFps);
             AnimationPrimitives.ApplyFpsToTree(this);
-        }
-
-        if (appliedSettings.EnableBrowserUrlInspection != snapshot.EnableBrowserUrlInspection)
-        {
-            VNotch.Services.WindowTitleScanner.UpdateInspectionAllowed(snapshot.EnableBrowserUrlInspection);
         }
 
         if (IsLiquidGlassConfigChanged(appliedSettings, snapshot))

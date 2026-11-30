@@ -19,6 +19,7 @@ public partial class MainWindow
         _aiQuotaPreviewSource = source;
         source.AddHook(OnAiQuotaPreviewMessage);
         M05SessionChannel.Shared.AttachWakeHwnd(source.Handle);
+        M10SessionChannel.Shared.AttachWakeHwnd(source.Handle);
         _m05WakeAttached = true;
         try
         {
@@ -40,6 +41,7 @@ public partial class MainWindow
         {
             handled = true;
             Dispatcher.BeginInvoke(M05SessionChannel.Shared.DrainEvents);
+            Dispatcher.BeginInvoke(M10SessionChannel.Shared.DrainEvents);
             return new IntPtr(1);
         }
 
@@ -57,6 +59,7 @@ public partial class MainWindow
         if (_m05WakeAttached)
         {
             M05SessionChannel.Shared.AttachWakeHwnd(0);
+            M10SessionChannel.Shared.AttachWakeHwnd(0);
             _m05WakeAttached = false;
         }
 

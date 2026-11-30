@@ -1,7 +1,7 @@
 using System.Windows;
 using Microsoft.Extensions.DependencyInjection;
-using VNotch.Modules;
 using VNotch.Models;
+using VNotch.Modules;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
 using VNotch.Services.Spotlight.Providers;
@@ -18,10 +18,7 @@ public static class ServiceConfigurator
         services.AddSingleton<ISettingsService, SettingsService>();
         services.AddSingleton<IStartupManager, WindowsStartupManager>();
         services.AddSingleton<ISettingsApplicationService, SettingsApplicationService>();
-        services.AddSingleton<IMediaMetadataLookupService>(sp =>
-            new MediaMetadataLookupService(sp.GetRequiredService<ISettingsService>()));
         services.AddSingleton<IMediaArtworkService, MediaArtworkService>();
-        services.AddSingleton<IWindowTitleScanner, WindowTitleScanner>();
         services.AddSingleton<IMediaDetectionService, MediaDetectionService>();
         services.AddSingleton<IVolumeService, VolumeService>();
         services.AddSingleton<AudioMixerService>();

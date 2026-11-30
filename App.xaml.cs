@@ -131,7 +131,6 @@ public partial class App : Application
             }
 
             if (!specialStartup) AppPaths.MigrateLegacyLocalData();
-            _ = MediaProtocolConfiguration.Current;
             var services = new ServiceCollection();
             ServiceConfigurator.ConfigureServices(services);
             SetServices(services.BuildServiceProvider());
@@ -139,7 +138,6 @@ public partial class App : Application
             var mainSettings = mainSettingsService.Load();
             AccentTheme.Apply(mainSettings.AccentColor);
             NetworkPrivacy.Current.Apply(mainSettings);
-            WindowTitleScanner.UpdateInspectionAllowed(mainSettings.EnableBrowserUrlInspection);
             WindowAnimationPolicy.SetInvisibleMode(mainSettings.InvisibleMode);
             WindowAnimationPolicy.SetShadowEnabled(mainSettings.EnableShadow);
             LocalizedPresentation.Initialize();
