@@ -22,7 +22,10 @@ internal sealed partial class ShellEventsSafeHandle : VNotchSafeHandle
         [property: JsonPropertyName("fullscreen_type")] int? FullscreenType,
         [property: JsonPropertyName("should_hide")] bool? ShouldHide,
         [property: JsonPropertyName("watch_tag")] ulong? WatchTag,
-        [property: JsonPropertyName("invisible_mode")] bool? InvisibleMode);
+        [property: JsonPropertyName("invisible_mode")] bool? InvisibleMode,
+        [property: JsonPropertyName("device_id")] string? DeviceId = null,
+        [property: JsonPropertyName("flow")] int? Flow = null,
+        [property: JsonPropertyName("reason")] string? Reason = null);
 
     private ShellEventsSafeHandle()
     {

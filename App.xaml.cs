@@ -410,6 +410,7 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         InteractionSounds.Shutdown();
+        SpotlightSfxPlayer.Shutdown();
         try { WhiteNoiseService.Shutdown(); } catch { /* Best-effort pause during shutdown. */ }
         try
         {

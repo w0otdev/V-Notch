@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -334,7 +333,7 @@ public partial class MusicVisualizer : FrameworkElement
     }
 
     private static void StepSpring(ref double value, ref double velocity, double target, double dt) =>
-        VNotch.Services.VisualizerDsp.StepSpring(ref value, ref velocity, target, dt);
+        M07Native.StepVisualizerSpring(ref value, ref velocity, target, dt);
 
     private void UpdatePlaybackMorph(double width, double height, ReadOnlySpan<double> barRectsXywh)
     {
@@ -375,7 +374,7 @@ public partial class MusicVisualizer : FrameworkElement
         EnsureHashCache(sid);
 
         float[] levels = GetLatestDisplayLevels(out bool hasFreshAudio, out double beatAccent);
-        return VNotch.Services.VisualizerDsp.UpdateAnimation(
+        return M07Native.StepVisualizerBarFrame(
             (int)_state,
             dt,
             totalSec,
@@ -385,14 +384,17 @@ public partial class MusicVisualizer : FrameworkElement
             _noAudioHash,
             _floorHash,
             ref _currentOpacity,
-            _currentHeights, _smoothedHeights, _sortedHeights, _drawHeights);
+            _currentHeights,
+            _smoothedHeights,
+            _sortedHeights,
+            _drawHeights);
     }
 
     private void EnsureHashCache(string sid)
     {
         if (_hashCacheSid == sid) return;
         _hashCacheSid = sid;
-        VNotch.Services.VisualizerDsp.ComputeHashes(sid, _noAudioHash, _floorHash);
+        M07Native.ComputeVisualizerHashes(sid, _noAudioHash, _floorHash);
     }
 
     private void EnsureAudioCaptureStarted(bool force = false)
@@ -450,7 +452,7 @@ public partial class MusicVisualizer : FrameworkElement
                     StopAudioCapture();
                     continue;
                 }
-                if (restart || AudioCaptureNeedsRestart(DateTime.UtcNow)) StopAudioCapture();
+                if (restart || AudioCaptureNeedsRestart()) StopAudioCapture();
                 StartAudioCapture();
             }
             catch (Exception ex)
@@ -460,36 +462,58 @@ public partial class MusicVisualizer : FrameworkElement
         }
     }
 
-    private static bool AudioCaptureNeedsRestart(DateTime now)
+    private static bool AudioCaptureNeedsRestart()
     {
+        LoopbackHandle? capture;
+        ShellEventsSafeHandle? events;
         string requestedDeviceId;
+        long startedTickMs;
         lock (_lockObj)
         {
-            if (_capture == null) return false;
+            capture = _capture;
+            events = _captureEvents;
             requestedDeviceId = _audioDeviceId;
+            startedTickMs = _captureStartTickMs;
         }
 
-        try
+        if (capture is null || capture.IsClosed || capture.IsInvalid)
         {
-            string? expectedId = VNotch.Services.NativeLoopbackCapture.ResolveDeviceId(requestedDeviceId);
-            lock (_lockObj)
-            {
-                if (_capture == null) return false;
-                if (expectedId == null || expectedId != _capture.DeviceId ||
-                    !_capture.IsDeviceActive()) return true;
-                long lastFrame;
-                lock (_outputLock) lastFrame = _publishedFrameTicks;
-                // A stopped endpoint does not always raise a stop notification.
-                // Allow silence, but periodically recover a stream delivering no packets.
-                var lastActivity = lastFrame > 0 ? new DateTime(lastFrame, DateTimeKind.Utc) : _captureStartedUtc;
-                return (now - lastActivity).TotalSeconds >= 8;
-            }
+            return false;
         }
-        catch (Exception ex)
+
+        if (!capture.TryPollSpectrum(out M07Native.VnAudioLevelsPod pod) || pod.IsActive == 0)
         {
-            Debug.WriteLine("Visualizer endpoint unavailable: " + ex.Message);
             return true;
         }
+
+        ulong nowMs = (ulong)Environment.TickCount64;
+        ulong lastActivityMs = pod.TimestampMs != 0 ? pod.TimestampMs : (ulong)startedTickMs;
+        if (nowMs > lastActivityMs && nowMs - lastActivityMs >= StallTimeoutMs)
+        {
+            return true;
+        }
+
+        if (events is not null && !events.IsClosed && !events.IsInvalid)
+        {
+            IReadOnlyList<ShellEventsSafeHandle.ShellEventDto> drained = events.PollEvents();
+            for (int i = 0; i < drained.Count; i++)
+            {
+                string kind = drained[i].Kind;
+                if (string.Equals(kind, LoopbackDeviceChangedEventKind, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                if (requestedDeviceId.Length == 0 &&
+                    string.Equals(kind, VolumeEndpointsChangedEventKind, StringComparison.Ordinal) &&
+                    drained[i].Flow is 0 or 2)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
 #pragma warning disable S2696 // Multi-instance visualizers coordinate a single shared loopback audio capture lease
@@ -758,144 +782,108 @@ public partial class MusicVisualizer : FrameworkElement
             group.Opacity = opacity;
     }
 
-    private static VNotch.Services.NativeLoopbackCapture? _capture;
-    private static DateTime _captureStartedUtc;
-    private static readonly object _lockObj = new object();
-    internal static int CaptureLeaseCount => Volatile.Read(ref _captureLeaseCount);
-    internal static object AudioStateLock => _lockObj;
+    private const int FreshAudioTimeoutMs = 800;
+    private const ulong StallTimeoutMs = 8000;
+    private const string LoopbackDeviceChangedEventKind = "audioLoopbackDeviceChanged";
+    private const string VolumeEndpointsChangedEventKind = "audioVolumeEndpointsChanged";
+
+    private static readonly object _lockObj = new();
+    private static LoopbackHandle? _capture;
+    private static ShellEventsSafeHandle? _captureEvents;
+    private static VolumeSourceSafeHandle? _captureDeviceMonitor;
+    private static long _captureStartTickMs;
     private static int _captureLeaseCount;
     private static string _audioDeviceId = string.Empty;
-    private const int FftLength = 512;
-    private const double RmsWindowSeconds = 0.020;
-    private const int FreshAudioTimeoutMs = 800;
 
-    private static readonly float[] _fftInputBuffer = new float[FftLength];
-    private static int _fftInputPos = 0;
-    internal static int FftInputPosition => _fftInputPos;
-    private static readonly VNotch.Services.SpectrumComplex[] _fftData = new VNotch.Services.SpectrumComplex[FftLength];
-    private static readonly VNotch.Services.VisualizerSpectrumBands _spectrumBands = new(FftLength);
-
-    private static readonly float[] _displayTargets = new float[BarCount];
-    private static VNotch.Services.VisualizerDspState _dspState;
-    private static double _rmsSumSquares;
-    private static int _rmsSampleCount;
-    private static int _rmsWindowSamples = 882;
-    private static float _latestRmsNormalized;
-    internal static float LatestRmsNormalized => _latestRmsNormalized;
-    private static int _sampleRate = 44100;
-
-    private static readonly object _outputLock = new object();
-    private static readonly float[] _publishedTargets = new float[BarCount];
-    internal static float[] PublishedTargets => _publishedTargets;
-    private static float _publishedBeatAccent;
-    internal static float PublishedBeatAccent => _publishedBeatAccent;
-    private static long _publishedFrameTicks;
-    internal static long PublishedFrameTicks { get => _publishedFrameTicks; set => _publishedFrameTicks = value; }
-
-    static MusicVisualizer()
-    {
-        VNotch.Services.VisualizerDsp.ResetState(ref _dspState);
-    }
+    internal static int CaptureLeaseCount => Volatile.Read(ref _captureLeaseCount);
+    internal static object AudioStateLock => _lockObj;
 
     public static void ConfigureAudioDevice(string? deviceId)
     {
         deviceId ??= string.Empty;
         string previous = System.Threading.Interlocked.Exchange(ref _audioDeviceId, deviceId);
         if (!string.Equals(previous, deviceId, StringComparison.Ordinal))
+        {
             RequestCaptureUpdate(restart: true);
+        }
     }
 
     private static void StartAudioCapture()
     {
         lock (_lockObj)
         {
-            if (_capture != null || System.Threading.Volatile.Read(ref _captureLeaseCount) == 0) return;
+            if (_capture != null || System.Threading.Volatile.Read(ref _captureLeaseCount) == 0)
+            {
+                return;
+            }
 
+            ShellEventsSafeHandle? events = null;
+            VolumeSourceSafeHandle? deviceMonitor = null;
+            LoopbackHandle? capture = null;
             try
             {
-                ResetAudioState();
-                var receiver = new NativeCaptureReceiver();
-                var capture = VNotch.Services.NativeLoopbackCapture.StartAnalyzed(
-                    _audioDeviceId, receiver.OnLevels, receiver.OnStopped, out int hresult);
-                if (capture == null)
+                events = ShellEventsSafeHandle.Create(0);
+                if (!LoopbackHandle.TryCreate(
+                    (long)events.DangerousGetHandle(),
+                    _audioDeviceId,
+                    out capture,
+                    out _,
+                    out int hresult) || capture is null)
                 {
                     Debug.WriteLine($"Failed to initialize audio capture: 0x{hresult:X8}");
+                    events.Dispose();
                     return;
                 }
 
-                receiver.Capture = capture;
-                _capture = capture;
-                _captureStartedUtc = DateTime.UtcNow;
-                _sampleRate = capture.SampleRate;
-                _rmsWindowSamples = Math.Max(64, (int)(_sampleRate * RmsWindowSeconds));
+                if (_audioDeviceId.Length == 0)
+                {
+                    _ = VolumeSourceSafeHandle.TryCreate((long)events.DangerousGetHandle(), out deviceMonitor, out _);
+                }
+
+                _captureEvents = events;
+                _captureDeviceMonitor = deviceMonitor;
+                Volatile.Write(ref _capture, capture);
+                _captureStartTickMs = Environment.TickCount64;
             }
             catch (Exception ex)
             {
                 Debug.WriteLine("Failed to initialize audio capture: " + ex.Message);
-                _capture?.Dispose();
-                _capture = null;
-            }
-        }
-    }
-
-    // Routes native capture callbacks to the static analysis, ignoring a capture that was already replaced.
-    private sealed class NativeCaptureReceiver
-    {
-        internal VNotch.Services.NativeLoopbackCapture? Capture;
-
-        internal void OnLevels(ReadOnlySpan<float> levels, float beat)
-        {
-            var capture = _capture;
-            if (capture == null || !ReferenceEquals(capture, Capture)) return;
-            lock (_outputLock)
-            {
-                if (!ReferenceEquals(_capture, Capture)) return;
-                levels.CopyTo(_publishedTargets);
-                _publishedBeatAccent = beat;
-                _publishedFrameTicks = DateTime.UtcNow.Ticks;
-            }
-        }
-
-        internal void OnStopped() => OnCaptureStopped(Capture);
-
-        private static void OnCaptureStopped(VNotch.Services.NativeLoopbackCapture? sender)
-        {
-            VNotch.Services.NativeLoopbackCapture? stopped = null;
-            lock (_lockObj)
-            {
-                if (sender != null && ReferenceEquals(_capture, sender))
-                {
-                    stopped = _capture;
-                    _capture = null;
-                    ResetAudioState();
-                }
-            }
-            // Release the native capture after its thread leaves the callback, outside the shared lock.
-            if (stopped != null)
-            {
-                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    try { stopped.Dispose(); }
-                    catch (Exception ex) { Debug.WriteLine(ex.Message); }
-                });
+                capture?.Dispose();
+                deviceMonitor?.Dispose();
+                events?.Dispose();
+                Volatile.Write(ref _capture, null);
+                _captureDeviceMonitor = null;
+                _captureEvents = null;
             }
         }
     }
 
     private static void StopAudioCapture()
     {
-        VNotch.Services.NativeLoopbackCapture? captureToDispose;
+        LoopbackHandle? captureToDispose;
+        VolumeSourceSafeHandle? monitorToDispose;
+        ShellEventsSafeHandle? eventsToDispose;
         lock (_lockObj)
         {
-            if (_capture == null) return;
-            captureToDispose = _capture;
-            _capture = null;
-            ResetAudioState();
+            captureToDispose = Volatile.Read(ref _capture);
+            if (captureToDispose == null)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _capture, null);
+            monitorToDispose = _captureDeviceMonitor;
+            _captureDeviceMonitor = null;
+            eventsToDispose = _captureEvents;
+            _captureEvents = null;
+            _captureStartTickMs = 0;
         }
 
         try
         {
             captureToDispose.Dispose();
+            monitorToDispose?.Dispose();
+            eventsToDispose?.Dispose();
         }
         catch (Exception ex)
         {
@@ -903,111 +891,27 @@ public partial class MusicVisualizer : FrameworkElement
         }
     }
 
-    internal static void ResetAudioState()
-    {
-        Array.Clear(_fftInputBuffer, 0, _fftInputBuffer.Length);
-        Array.Clear(_displayTargets, 0, _displayTargets.Length);
-        VNotch.Services.VisualizerDsp.ResetState(ref _dspState);
-        _fftInputPos = 0;
-        _rmsSumSquares = 0;
-        _rmsSampleCount = 0;
-        _latestRmsNormalized = 0;
-
-        lock (_outputLock)
-        {
-            Array.Clear(_publishedTargets, 0, _publishedTargets.Length);
-            _publishedBeatAccent = 0;
-            _publishedFrameTicks = 0;
-        }
-    }
-
-    internal static void ProcessAudioBuffer(byte[] buffer, int bytesRecorded, int channelCount, int bitsPerSample, bool isFloatLike)
-    {
-        lock (_lockObj)
-        {
-            int bytesPerSample = bitsPerSample / 8;
-            if (bytesPerSample <= 0) bytesPerSample = isFloatLike ? 4 : 2;
-            int channels = Math.Max(1, channelCount);
-            int bytesPerFrame = bytesPerSample * channels;
-            if (bytesPerFrame <= 0) return;
-
-            int framesRecorded = Math.Clamp(bytesRecorded, 0, buffer.Length) / bytesPerFrame;
-            if (framesRecorded <= 0) return;
-
-            float[]? rented = framesRecorded > 1024 ? ArrayPool<float>.Shared.Rent(framesRecorded) : null;
-            Span<float> monoSpan = framesRecorded <= 1024
-                ? stackalloc float[framesRecorded]
-                : rented!.AsSpan(0, framesRecorded);
-
-            try
-            {
-                int written = VNotch.Services.VisualizerDsp.MixFramesToMono(
-                    buffer, bytesRecorded, channelCount, bitsPerSample, isFloatLike, monoSpan);
-                for (int frame = 0; frame < written; frame++)
-                {
-                    PushSample(monoSpan[frame]);
-                }
-            }
-            finally
-            {
-                if (rented != null)
-                    ArrayPool<float>.Shared.Return(rented);
-            }
-
-            lock (_outputLock)
-            {
-                _publishedFrameTicks = DateTime.UtcNow.Ticks;
-            }
-        }
-    }
-
-    private static void PushSample(float sample)
-    {
-        _fftInputBuffer[_fftInputPos++] = sample;
-        _rmsSumSquares += sample * sample;
-        _rmsSampleCount++;
-
-        if (_rmsSampleCount >= _rmsWindowSamples)
-        {
-            double rms = Math.Sqrt(_rmsSumSquares / Math.Max(1, _rmsSampleCount));
-            _latestRmsNormalized = VNotch.Services.VisualizerDsp.NormalizeAmplitude(rms);
-            _rmsSumSquares = 0;
-            _rmsSampleCount = 0;
-        }
-
-        if (_fftInputPos >= FftLength)
-        {
-            ComputeDisplayTargets();
-            _fftInputPos = 0;
-        }
-    }
-
-    private static void ComputeDisplayTargets()
-    {
-        if (!VNotch.Services.VisualizerDsp.WindowedFft(_fftInputBuffer, _fftData)) return;
-
-        var energies = _spectrumBands.Compute(_fftData, _sampleRate);
-        VNotch.Services.VisualizerDsp.ComputeDisplayTargets(
-            energies, _latestRmsNormalized, ref _dspState, _displayTargets);
-
-        lock (_outputLock)
-        {
-            Array.Copy(_displayTargets, _publishedTargets, BarCount);
-            _publishedBeatAccent = (float)_dspState.BeatAccent;
-        }
-    }
-
     internal float[] GetLatestDisplayLevels(out bool hasFreshAudio, out double beatAccent)
     {
-        lock (_outputLock)
+        LoopbackHandle? capture = Volatile.Read(ref _capture);
+        if (capture is not null && capture.TryPollLevels(
+            _levelsBuffer,
+            FreshAudioTimeoutMs,
+            out hasFreshAudio,
+            out beatAccent,
+            out bool isActive))
         {
-            long ticks = _publishedFrameTicks;
-            hasFreshAudio = ticks != 0 &&
-                (DateTime.UtcNow.Ticks - ticks) <= TimeSpan.FromMilliseconds(FreshAudioTimeoutMs).Ticks;
-            beatAccent = _publishedBeatAccent;
+            if (!isActive)
+            {
+                RequestCaptureUpdate();
+            }
 
-            Array.Copy(_publishedTargets, _levelsBuffer, BarCount);
             return _levelsBuffer;
         }
+
+        hasFreshAudio = false;
+        beatAccent = 0;
+        Array.Clear(_levelsBuffer, 0, BarCount);
+        return _levelsBuffer;
     }
 }

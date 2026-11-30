@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using VNotch.Controls;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
 using VNotch.ViewModels;
@@ -49,6 +50,28 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
                 // Best-effort cleanup of isolated temp directory.
             }
         }
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct SpectrumComplex
+    {
+        public float X;
+        public float Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VisualizerDspState
+    {
+        public double AgcPeak;
+        public double PrevKickEnergy;
+        public double PrevSnareEnergy;
+        public double KickAccent;
+        public double SnareAccent;
+        public double PrevRmsForBeat;
+        public double BeatAccent;
+        public fixed double RolePeaks[5];
+        public double RmsSumSquares;
+        public int RmsSampleCount;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -374,15 +397,15 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
                     samples[i] = 0.75f * MathF.Sin(2f * MathF.PI * 440f * i / 44100f);
                 break;
             case "chirp_100_4000":
-            {
-                double dur = n / 48000.0;
-                for (int i = 0; i < n; i++)
                 {
-                    double t = i / 48000.0;
-                    samples[i] = (float)(0.8 * Math.Sin(2.0 * Math.PI * (100.0 * t + 0.5 * (3900.0 / dur) * t * t)));
+                    double dur = n / 48000.0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        double t = i / 48000.0;
+                        samples[i] = (float)(0.8 * Math.Sin(2.0 * Math.PI * (100.0 * t + 0.5 * (3900.0 / dur) * t * t)));
+                    }
+                    break;
                 }
-                break;
-            }
             case "multitone_50_1k_12k":
                 for (int i = 0; i < n; i++)
                 {
@@ -518,6 +541,115 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
         public void Dispose() => DisposeCount++;
     }
 
+    private static float ReadSampleShim(byte[] buffer, int offset, bool isFloat, int bitsPerSample)
+    {
+        float sample = 0f;
+        fixed (byte* p = buffer)
+        {
+            return vn_visualizer_read_sample(p, buffer.Length, offset, isFloat ? (byte)1 : (byte)0, bitsPerSample, &sample) == VnOk
+                ? sample
+                : 0f;
+        }
+    }
+
+    private static int MixFramesToMonoShim(byte[] buffer, int bytesRecorded, int channelCount, int bitsPerSample, bool isFloat, Span<float> outMono)
+    {
+        int written = 0;
+        fixed (byte* pBuf = buffer)
+        fixed (float* pMono = outMono)
+        {
+            return vn_visualizer_mix_frames_to_mono(
+                pBuf, buffer.Length, bytesRecorded, channelCount, bitsPerSample, isFloat ? (byte)1 : (byte)0,
+                pMono, outMono.Length, &written) == VnOk
+                ? written
+                : 0;
+        }
+    }
+
+    private static bool WindowedFftShim(float[] samples, SpectrumComplex[] output)
+    {
+        if (output.Length < samples.Length) return false;
+        fixed (float* pIn = samples)
+        fixed (SpectrumComplex* pOut = output)
+        {
+            return vn_visualizer_windowed_fft(pIn, samples.Length, pOut) == VnOk;
+        }
+    }
+
+    private static double[] ComputeSpectrumBandsShim(SpectrumComplex[] fft, int sampleRate)
+    {
+        var energies = new double[11];
+        if (sampleRate <= 0 || fft.Length < 4) return energies;
+        int powersLen = fft.Length / 2;
+        var starts = new int[11];
+        var ends = new int[11];
+        var scratch = new double[powersLen];
+        double norm = 2.0 / fft.Length;
+        double scale = norm * norm;
+        int lastBin = 0;
+        fixed (SpectrumComplex* pFft = fft)
+        fixed (int* pSt = starts, pEn = ends)
+        fixed (double* pScr = scratch, pEng = energies)
+        {
+            if (vn_visualizer_spectrum_update_ranges(sampleRate, fft.Length, powersLen, pSt, pEn, &lastBin) != VnOk)
+                return energies;
+            _ = vn_visualizer_spectrum_compute(pFft, fft.Length, pSt, pEn, lastBin, scale, pScr, pEng);
+        }
+        return energies;
+    }
+
+    private static float NormalizeAmplitudeShim(double amplitude)
+    {
+        float normalized = 0f;
+        return vn_visualizer_normalize_amplitude(amplitude, &normalized) == VnOk ? normalized : 0f;
+    }
+
+    private static void ResetDspStateShim(ref VisualizerDspState state)
+    {
+        fixed (VisualizerDspState* p = &state) _ = vn_visualizer_dsp_reset(p);
+    }
+
+    private static void ComputeDisplayTargetsShim(ReadOnlySpan<double> energies, float rms, ref VisualizerDspState state, float[] targets)
+    {
+        fixed (double* pE = energies)
+        fixed (VisualizerDspState* pS = &state)
+        fixed (float* pT = targets)
+        {
+            _ = vn_visualizer_compute_display_targets(pE, energies.Length, rms, pS, pT);
+        }
+    }
+
+    private static void ComputeHashesShim(string sid, uint[] noAudio, uint[] floor)
+    {
+        fixed (char* pSid = sid)
+        fixed (uint* pN = noAudio, pF = floor)
+        {
+            _ = vn_visualizer_compute_hashes(pSid, sid.Length, pN, pF);
+        }
+    }
+
+    private static void StepSpringShim(ref double value, ref double velocity, double target, double dt)
+    {
+        fixed (double* pV = &value, pVel = &velocity) _ = vn_visualizer_step_spring(pV, pVel, target, dt);
+    }
+
+    private static bool BarFrameShim(
+        int state, double dt, double totalSec, bool fresh, double beatAccent,
+        float[] levels, uint[] noAudio, uint[] floor, ref double opacity,
+        double[] heights, double[] smoothed, double[] sorted, double[] draw)
+    {
+        byte settled = 1;
+        fixed (float* pL = levels)
+        fixed (uint* pN = noAudio, pF = floor)
+        fixed (double* pOp = &opacity, pH = heights, pSm = smoothed, pSo = sorted, pDr = draw)
+        {
+            _ = vn_visualizer_bar_frame(
+                state, dt, totalSec, fresh ? (byte)1 : (byte)0, beatAccent,
+                pL, pN, pF, pOp, pH, pSm, pSo, pDr, &settled);
+        }
+        return settled != 0;
+    }
+
     [Fact]
     public void FftAndSpectrum_GoldenCases_MatchExactNativeBits()
     {
@@ -531,7 +663,7 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
 
             float[] samples = BuildGoldenFftInput(kind, n);
             var fft = new SpectrumComplex[n];
-            Assert.True(VisualizerDsp.WindowedFft(samples, fft));
+            Assert.True(WindowedFftShim(samples, fft));
 
             fixed (SpectrumComplex* pFft = fft)
             {
@@ -559,8 +691,7 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
                 Assert.Equal(b.GetProperty("yBits").GetUInt32(), BitConverter.SingleToUInt32Bits(fft[idx].Y));
             }
 
-            var bands = new VisualizerSpectrumBands(n);
-            ReadOnlySpan<double> actualEnergies = bands.Compute(fft, sampleRate);
+            double[] actualEnergies = ComputeSpectrumBandsShim(fft, sampleRate);
             int bandIndex = 0;
             foreach (var bitElem in c.GetProperty("bandEnergyBits").EnumerateArray())
             {
@@ -621,14 +752,14 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
             bool isFloat = c.GetProperty("isFloat").GetBoolean();
             int bits = c.GetProperty("bitsPerSample").GetInt32();
 
-            float sample = VisualizerDsp.ReadSample(bytes, offset, isFloat, bits);
+            float sample = ReadSampleShim(bytes, offset, isFloat, bits);
             Assert.Equal(c.GetProperty("expectedBits").GetUInt32(), BitConverter.SingleToUInt32Bits(sample));
         }
 
         foreach (var c in doc.RootElement.GetProperty("normalizeAmplitude").EnumerateArray())
         {
             double amp = ParseSpecialDouble(c.GetProperty("amplitude").GetString()!);
-            float actual = VisualizerDsp.NormalizeAmplitude(amp);
+            float actual = NormalizeAmplitudeShim(amp);
             Assert.Equal(c.GetProperty("expectedBits").GetUInt32(), BitConverter.SingleToUInt32Bits(actual));
         }
 
@@ -637,15 +768,14 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
         int rmsWindow = cadence.GetProperty("rmsWindow").GetInt32();
         byte[] pcmStereo = BuildGoldenStreamPcmStereo(2048, sr);
         var mono = new float[2048];
-        int framesWritten = VisualizerDsp.MixFramesToMono(pcmStereo, pcmStereo.Length, 2, 16, isFloat: false, mono);
+        int framesWritten = MixFramesToMonoShim(pcmStereo, pcmStereo.Length, 2, 16, isFloat: false, mono);
         Assert.Equal(2048, framesWritten);
 
         string monoHash = ComputeFnv1a64(MemoryMarshal.AsBytes(mono.AsSpan())).ToString("X16");
         Assert.Equal(cadence.GetProperty("monoFnv1a64").GetString(), monoHash);
 
-        var bands = new VisualizerSpectrumBands(512);
         VisualizerDspState dsp = default;
-        VisualizerDsp.ResetState(ref dsp);
+        ResetDspStateShim(ref dsp);
 
         var ring = new float[512];
         var fft = new SpectrumComplex[512];
@@ -663,16 +793,16 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
             rmsSum += (double)m * m;
             if (++rmsCount >= rmsWindow)
             {
-                rms = VisualizerDsp.NormalizeAmplitude(Math.Sqrt(rmsSum / rmsCount));
+                rms = NormalizeAmplitudeShim(Math.Sqrt(rmsSum / rmsCount));
                 rmsSum = 0;
                 rmsCount = 0;
             }
             if (pos == 512)
             {
                 pos = 0;
-                Assert.True(VisualizerDsp.WindowedFft(ring, fft));
-                ReadOnlySpan<double> energies = bands.Compute(fft, sr);
-                VisualizerDsp.ComputeDisplayTargets(energies, rms, ref dsp, targets);
+                Assert.True(WindowedFftShim(ring, fft));
+                double[] energies = ComputeSpectrumBandsShim(fft, sr);
+                ComputeDisplayTargetsShim(energies, rms, ref dsp, targets);
 
                 Assert.True(stepEnum.MoveNext());
                 var step = stepEnum.Current;
@@ -704,7 +834,7 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
             string sid = c.GetProperty("sid").GetString()!;
             var noAudio = new uint[5];
             var floor = new uint[5];
-            VisualizerDsp.ComputeHashes(sid, noAudio, floor);
+            ComputeHashesShim(sid, noAudio, floor);
 
             int i = 0;
             foreach (var v in c.GetProperty("noAudioHash").EnumerateArray())
@@ -718,18 +848,18 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
         double sv = 0.0, svel = 0.0;
         foreach (var s in spring.GetProperty("steps").EnumerateArray())
         {
-            VisualizerDsp.StepSpring(ref sv, ref svel, 1.0, 0.016);
+            StepSpringShim(ref sv, ref svel, 1.0, 0.016);
             Assert.Equal(s.GetProperty("value").GetDouble(), sv, 12);
             Assert.Equal(s.GetProperty("velocity").GetDouble(), svel, 12);
         }
         double snapV = 0.9995, snapVel = 0.005;
-        VisualizerDsp.StepSpring(ref snapV, ref snapVel, 1.0, 0.016);
+        StepSpringShim(ref snapV, ref snapVel, 1.0, 0.016);
         Assert.Equal(spring.GetProperty("snapValue").GetDouble(), snapV, 12);
         Assert.Equal(spring.GetProperty("snapVelocity").GetDouble(), snapVel, 12);
 
         var trackNoAudio = new uint[5];
         var trackFloor = new uint[5];
-        VisualizerDsp.ComputeHashes("track-golden", trackNoAudio, trackFloor);
+        ComputeHashesShim("track-golden", trackNoAudio, trackFloor);
         foreach (var bf in doc.RootElement.GetProperty("barFrames").EnumerateArray())
         {
             int state = bf.GetProperty("state").GetInt32();
@@ -745,7 +875,7 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
             var sm = new[] { 0.08, 0.08, 0.08, 0.08, 0.08 };
             var so = new double[5];
             var dr = new double[5];
-            bool settled = VisualizerDsp.UpdateAnimation(
+            bool settled = BarFrameShim(
                 state, 0.016, 1.25, fresh, beatAccent, lvls, trackNoAudio, trackFloor, ref op, h, sm, so, dr);
 
             Assert.Equal(bf.GetProperty("settled").GetBoolean(), settled);
@@ -784,34 +914,28 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
     }
 
     [Fact]
-    public void MusicVisualizer_StaticProcessAudioBuffer_UpdatesTargetsAndResetsCleanly()
+    public void VisualizerDsp_StreamCadence_UpdatesTargetsAndResetsCleanly()
     {
-        lock (MusicVisualizer.AudioStateLock)
-        {
-            try
-            {
-                MusicVisualizer.ResetAudioState();
-                Assert.Equal(0, MusicVisualizer.FftInputPosition);
-                Assert.Equal(0f, MusicVisualizer.LatestRmsNormalized);
+        byte[] pcm = BuildGoldenStreamPcmStereo(1024, 44100);
+        var mono = new float[1024];
+        int written = MixFramesToMonoShim(pcm, pcm.Length, 2, 16, isFloat: false, mono);
+        Assert.Equal(1024, written);
 
-                byte[] pcm = BuildGoldenStreamPcmStereo(1024, 44100);
-                MusicVisualizer.ProcessAudioBuffer(pcm, pcm.Length, 2, 16, isFloatLike: false);
+        VisualizerDspState dsp = default;
+        ResetDspStateShim(ref dsp);
+        var fft = new SpectrumComplex[512];
+        var targets = new float[5];
+        float rms = NormalizeAmplitudeShim(0.25);
 
-                Assert.Equal(0, MusicVisualizer.FftInputPosition);
-                Assert.True(MusicVisualizer.PublishedFrameTicks > 0);
-                Assert.True(MusicVisualizer.LatestRmsNormalized > 0f);
-                Assert.Contains(MusicVisualizer.PublishedTargets, t => t > 0f);
+        Assert.True(WindowedFftShim(mono[512..1024], fft));
+        double[] energies = ComputeSpectrumBandsShim(fft, 44100);
+        ComputeDisplayTargetsShim(energies, rms, ref dsp, targets);
+        Assert.True(rms > 0f);
+        Assert.Contains(targets, t => t > 0f);
 
-                MusicVisualizer.ResetAudioState();
-                Assert.Equal(0, MusicVisualizer.FftInputPosition);
-                Assert.Equal(0L, MusicVisualizer.PublishedFrameTicks);
-                Assert.All(MusicVisualizer.PublishedTargets, t => Assert.Equal(0f, t));
-            }
-            finally
-            {
-                MusicVisualizer.ResetAudioState();
-            }
-        }
+        ResetDspStateShim(ref dsp);
+        Assert.Equal(0.35, dsp.AgcPeak);
+        Assert.Equal(0.0, dsp.BeatAccent);
     }
 
     [Fact]
@@ -1097,11 +1221,7 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
             Assert.Equal(VnErrInvalidArg, vn_visualizer_spectrum_compute(pOut, 16, pSt, pEn, lastBin, 1.0, pScr, pEng));
         }
 
-        Assert.Throws<ArgumentOutOfRangeException>(() => new VisualizerSpectrumBands(3));
-        Assert.Throws<ArgumentOutOfRangeException>(() => new VisualizerSpectrumBands(6));
-        var bands = new VisualizerSpectrumBands(16);
-        Assert.Throws<ArgumentException>(() => bands.Compute(new SpectrumComplex[8], 44100));
-        ReadOnlySpan<double> zeroSr = bands.Compute(new SpectrumComplex[16], 0);
+        double[] zeroSr = ComputeSpectrumBandsShim(new SpectrumComplex[16], 0);
         Assert.Equal(11, zeroSr.Length);
         foreach (double e in zeroSr) Assert.Equal(0.0, e);
 
@@ -1479,7 +1599,7 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
         }
 
         var mono = new float[Frames];
-        int written = VisualizerDsp.MixFramesToMono(stereoPcm, stereoPcm.Length, 2, 16, isFloat: false, mono);
+        int written = MixFramesToMonoShim(stereoPcm, stereoPcm.Length, 2, 16, isFloat: false, mono);
         Assert.Equal(Frames, written);
         foreach (float s in mono)
         {
@@ -1493,10 +1613,9 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
             fftIn[i] = (float)(0.6 * Math.Sin(2.0 * Math.PI * 1000.0 * i / 48000.0));
 
         var fftOut = new SpectrumComplex[FftLen];
-        Assert.True(VisualizerDsp.WindowedFft(fftIn, fftOut));
+        Assert.True(WindowedFftShim(fftIn, fftOut));
 
-        var bands = new VisualizerSpectrumBands(FftLen);
-        ReadOnlySpan<double> energies = bands.Compute(fftOut, 48000);
+        double[] energies = ComputeSpectrumBandsShim(fftOut, 48000);
         Assert.Equal(11, energies.Length);
         foreach (double e in energies)
         {
@@ -1504,11 +1623,11 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
         }
 
         VisualizerDspState dsp = default;
-        VisualizerDsp.ResetState(ref dsp);
+        ResetDspStateShim(ref dsp);
         var targets = new float[5];
         var noAudio = new uint[5];
         var floor = new uint[5];
-        VisualizerDsp.ComputeHashes("stress-track", noAudio, floor);
+        ComputeHashesShim("stress-track", noAudio, floor);
 
         double opacity = 0.2;
         var heights = new[] { 0.08, 0.08, 0.08, 0.08, 0.08 };
@@ -1518,12 +1637,12 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
 
         for (int frame = 0; frame < 200; frame++)
         {
-            VisualizerDsp.ComputeDisplayTargets(energies, 0.7f, ref dsp, targets);
+            ComputeDisplayTargetsShim(energies, 0.7f, ref dsp, targets);
             foreach (float t in targets)
             {
                 Assert.True(float.IsFinite(t) && t >= 0.0f && t <= 1.0f);
             }
-            _ = VisualizerDsp.UpdateAnimation(1, 0.016, frame * 0.016, true, dsp.BeatAccent, targets, noAudio, floor, ref opacity, heights, smoothed, sorted, draw);
+            _ = BarFrameShim(1, 0.016, frame * 0.016, true, dsp.BeatAccent, targets, noAudio, floor, ref opacity, heights, smoothed, sorted, draw);
             foreach (double h in draw)
             {
                 Assert.True(double.IsFinite(h) && h >= 0.08 && h <= 1.0);
@@ -1542,15 +1661,14 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
                 samples[i] = 0.5f * MathF.Sin(2f * MathF.PI * 440f * i / 44100f);
 
             var fft = new SpectrumComplex[fftLen];
-            Assert.True(VisualizerDsp.WindowedFft(samples, fft));
+            Assert.True(WindowedFftShim(samples, fft));
 
-            var bands = new VisualizerSpectrumBands(fftLen);
-            ReadOnlySpan<double> energies = bands.Compute(fft, 44100);
+            double[] energies = ComputeSpectrumBandsShim(fft, 44100);
 
             VisualizerDspState dsp = default;
-            VisualizerDsp.ResetState(ref dsp);
+            ResetDspStateShim(ref dsp);
             var targets = new float[5];
-            VisualizerDsp.ComputeDisplayTargets(energies, 0.5f, ref dsp, targets);
+            ComputeDisplayTargetsShim(energies, 0.5f, ref dsp, targets);
             Assert.All(targets, t => Assert.InRange(t, 0f, 1f));
 
             byte[] wave = InteractionSoundPlayer.CreateWave((InteractionCue)(iter % 10), iter % 6);
@@ -1703,9 +1821,183 @@ public sealed unsafe partial class M07_AudioDspBaselineTests : IDisposable
         VisualizerDspState dsp = default;
         for (int i = 0; i < 50; i++)
         {
-            VisualizerDsp.ResetState(ref dsp);
+            ResetDspStateShim(ref dsp);
             Assert.Equal(0.35, dsp.AgcPeak);
             Assert.Equal(0.0, dsp.BeatAccent);
+        }
+    }
+
+    [Fact]
+    public void AbiV2_SafeHandles_RoundTripErrorPathsAndRepeatedCreateDestroy_DoNotLeak()
+    {
+        Assert.Equal(VnErrInvalidArg, SfxEngineHandle.DestroyRaw(0));
+        Assert.Equal(VnErrInvalidArg, SfxEngineHandle.DestroyRaw(-1));
+        Assert.Equal(VnErrInvalidArg, AudioMixerHandle.DestroyRaw(0));
+        Assert.Equal(VnErrInvalidArg, AudioMixerHandle.DestroyRaw(-1));
+        Assert.Equal(VnErrInvalidArg, NoisePlayerHandle.DestroyRaw(0));
+        Assert.Equal(VnErrInvalidArg, NoisePlayerHandle.DestroyRaw(-1));
+        Assert.Equal(VnErrInvalidArg, VolumeSourceSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnErrInvalidArg, VolumeSourceSafeHandle.DestroyRaw(-1));
+        Assert.Equal(VnErrInvalidArg, LoopbackHandle.DestroyRaw(0));
+        Assert.Equal(VnErrInvalidArg, LoopbackHandle.DestroyRaw(-1));
+
+        for (int i = 0; i < 15; i++)
+        {
+            using SfxEngineHandle sfx = SfxEngineHandle.Create();
+            Assert.Equal(VnErrInvalidArg, sfx.PlayInteraction(-1, 0.5f, 1000, 0));
+            Assert.Equal(VnErrInvalidArg, sfx.LoadSpotlight(string.Empty, out _));
+            Assert.Equal(VnErrInvalidArg, sfx.PlaySpotlight(float.NaN));
+            Assert.Equal(VnOk, sfx.StopInteraction());
+            Assert.Equal(VnOk, sfx.StopSpotlight());
+            sfx.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => sfx.PlaySpotlight(0.5f));
+
+            using AudioMixerHandle mixer = AudioMixerHandle.Create(0);
+            Assert.False(mixer.TryEnumerateDevices(99, out _, out _));
+            _ = mixer.TryEnumerateDevices(M07Native.FlowRender, out _, out _);
+            _ = mixer.TryGetSnapshot(out _, out _);
+            M07Native.VnAudioMixerCommandResultPod glyphRes = mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
+            {
+                Op = M07Native.MixerOpSelectIconGlyph,
+                Scalar = 0.5f,
+            });
+            Assert.Equal(0xE994u, glyphRes.GlyphCodepoint);
+            mixer.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => mixer.TryGetSnapshot(out _, out _));
+
+            using NoisePlayerHandle noise = NoisePlayerHandle.Create(0, Path.Combine(_tempRoot, $"noise-{i}"));
+            M07Native.VnNoiseStatePod ns = noise.SendCommand(M07Native.NoiseOpSetVolume, value: 0.42f);
+            Assert.Equal(0.42f, ns.Volume, 4);
+            Assert.Throws<InvalidOperationException>(() => noise.SendCommand(M07Native.NoiseOpSetVolume, value: float.NaN));
+            noise.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => noise.SendCommand(M07Native.NoiseOpGetState));
+
+            if (VolumeSourceSafeHandle.TryCreate(0, out VolumeSourceSafeHandle? vol, out _) && vol is not null)
+            {
+                using (vol)
+                {
+                    _ = vol.TryGetState(out _, out _, out _);
+                }
+
+                Assert.Throws<ObjectDisposedException>(() => vol.TryGetState(out _, out _, out _));
+            }
+
+            if (LoopbackHandle.TryCreate(0, string.Empty, out LoopbackHandle? lb, out _, out _) && lb is not null)
+            {
+                using (lb)
+                {
+                    _ = lb.TryPollSpectrum(out _);
+                }
+
+                Assert.False(lb.TryPollSpectrum(out _));
+            }
+        }
+    }
+
+    [Fact]
+    public void DualBackend_AudioDspAndSfxParity_MatchesCpp()
+    {
+        if (!NativeBackendRouter.IsDualBackendRequested)
+        {
+            return;
+        }
+
+        using var router = new NativeBackendRouter();
+        var cppFft = (delegate* unmanaged[Stdcall]<float*, int, SpectrumComplex*, int>)
+            router.GetExportPointer(router.CppModule, "vn_visualizer_windowed_fft");
+        var rustFft = (delegate* unmanaged[Stdcall]<float*, int, SpectrumComplex*, int>)
+            router.GetExportPointer(router.RustModule, "vn_visualizer_windowed_fft");
+
+        var cppRanges = (delegate* unmanaged[Stdcall]<int, int, int, int*, int*, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_visualizer_spectrum_update_ranges");
+        var rustRanges = (delegate* unmanaged[Stdcall]<int, int, int, int*, int*, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_visualizer_spectrum_update_ranges");
+
+        var cppBands = (delegate* unmanaged[Stdcall]<SpectrumComplex*, int, int*, int*, int, double, double*, double*, int>)
+            router.GetExportPointer(router.CppModule, "vn_visualizer_spectrum_compute");
+        var rustBands = (delegate* unmanaged[Stdcall]<SpectrumComplex*, int, int*, int*, int, double, double*, double*, int>)
+            router.GetExportPointer(router.RustModule, "vn_visualizer_spectrum_compute");
+
+        var cppWave = (delegate* unmanaged[Stdcall]<int, int, byte*, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_interaction_sounds_create_wave");
+        var rustWave = (delegate* unmanaged[Stdcall]<int, int, byte*, int, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_interaction_sounds_create_wave");
+
+        var cppGlyph = (delegate* unmanaged[Stdcall]<float, byte, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_audio_mixer_select_icon_glyph");
+
+        float[] samples = BuildGoldenFftInput("sine_440", 512);
+        var fftC = new SpectrumComplex[512];
+        var fftR = new SpectrumComplex[512];
+        fixed (float* pS = samples)
+        fixed (SpectrumComplex* pC = fftC, pR = fftR)
+        {
+            NativeBackendRouter.CompareStatus("M07", "vn_visualizer_windowed_fft", cppFft(pS, 512, pC), rustFft(pS, 512, pR));
+            NativeBackendRouter.CompareBuffer(
+                "M07",
+                "vn_visualizer_windowed_fft",
+                MemoryMarshal.Cast<SpectrumComplex, float>(fftC),
+                MemoryMarshal.Cast<SpectrumComplex, float>(fftR),
+                1e-6f);
+
+            var stC = new int[11];
+            var enC = new int[11];
+            var stR = new int[11];
+            var enR = new int[11];
+            int lastC = 0, lastR = 0;
+            fixed (int* pStC = stC, pEnC = enC, pStR = stR, pEnR = enR)
+            {
+                NativeBackendRouter.CompareStatus("M07", "vn_visualizer_spectrum_update_ranges",
+                    cppRanges(48000, 512, 256, pStC, pEnC, &lastC),
+                    rustRanges(48000, 512, 256, pStR, pEnR, &lastR));
+                Assert.Equal(lastC, lastR);
+                NativeBackendRouter.CompareBuffer("M07", "starts", MemoryMarshal.AsBytes(stC.AsSpan()), MemoryMarshal.AsBytes(stR.AsSpan()));
+                NativeBackendRouter.CompareBuffer("M07", "ends", MemoryMarshal.AsBytes(enC.AsSpan()), MemoryMarshal.AsBytes(enR.AsSpan()));
+
+                var scrC = new double[256];
+                var scrR = new double[256];
+                var engC = new double[11];
+                var engR = new double[11];
+                double scale = (2.0 / 512.0) * (2.0 / 512.0);
+                fixed (double* pScrC = scrC, pScrR = scrR, pEngC = engC, pEngR = engR)
+                {
+                    NativeBackendRouter.CompareStatus("M07", "vn_visualizer_spectrum_compute",
+                        cppBands(pC, 512, pStC, pEnC, lastC, scale, pScrC, pEngC),
+                        rustBands(pR, 512, pStR, pEnR, lastR, scale, pScrR, pEngR));
+                }
+
+                for (int b = 0; b < 11; b++)
+                {
+                    Assert.Equal(engC[b], engR[b], 10);
+                }
+            }
+        }
+
+        var waveC = new byte[16384];
+        var waveR = new byte[16384];
+        for (int cue = 0; cue < 10; cue++)
+        {
+            int lenC = 0, lenR = 0;
+            fixed (byte* pWC = waveC, pWR = waveR)
+            {
+                NativeBackendRouter.CompareStatus("M07", "vn_interaction_sounds_create_wave",
+                    cppWave(cue, 0, pWC, waveC.Length, &lenC),
+                    rustWave(cue, 0, pWR, waveR.Length, &lenR));
+            }
+
+            Assert.Equal(lenC, lenR);
+            NativeBackendRouter.CompareBuffer("M07", $"wave_{cue}", waveC.AsSpan(0, lenC), waveR.AsSpan(0, lenR));
+        }
+
+        foreach (float vol in new[] { 0f, 0.1f, 0.5f, 0.9f })
+        {
+            foreach (byte muted in new byte[] { 0, 1 })
+            {
+                int cppCode = 0;
+                NativeBackendRouter.CompareStatus("M07", "vn_audio_mixer_select_icon_glyph",
+                    cppGlyph(vol, muted, &cppCode), VnOk);
+                Assert.Equal(char.ConvertFromUtf32(cppCode), M07Native.SelectMixerIconGlyph(vol, muted != 0));
+            }
         }
     }
 }

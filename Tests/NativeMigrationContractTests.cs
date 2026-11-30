@@ -74,37 +74,18 @@ public sealed partial class NativeMigrationContractTests(ITestOutputHelper outpu
         Assert.Equal(0, allocated);
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct DeviceState { public int IdOffset, IdLength, NameOffset, NameLength; public byte IsDefault; }
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_audio_enumerate_devices_batch(
-        int flow,
-        Span<DeviceState> entries,
-        int capacity,
-        Span<char> text,
-        int textCapacity,
-        out int count,
-        out int textLength,
-        out int hresult);
-
     [Fact]
-    public void DeviceBatchReportsRequiredCapacityAndMatchesTheSameSnapshot()
+    public void DeviceEnumerationPostcardRoundTripsAndRejectsInvalidFlow()
     {
-        int status = vn_audio_enumerate_devices_batch(0, default, 0, default, 0, out int expectedCount, out int chars, out _);
-        Assert.Equal(expectedCount == 0 ? 0 : -2, status);
-        var entries = new DeviceState[Math.Max(1, expectedCount + 4)];
-        var text = new char[Math.Max(1, chars + 256)];
-        Assert.Equal(0, vn_audio_enumerate_devices_batch(0, entries, entries.Length, text, text.Length, out int count, out int writtenChars, out _));
-        for (int i = 0; i < count; i++)
+        using var mixer = VNotch.Interop.AudioMixerHandle.Create(0);
+        if (mixer.TryEnumerateDevices(VNotch.Interop.M07Native.FlowRender, out var devices, out _))
         {
-            Assert.InRange(entries[i].IdOffset, 0, writtenChars);
-            Assert.InRange(entries[i].IdOffset + entries[i].IdLength, entries[i].IdOffset, writtenChars);
-            Assert.InRange(entries[i].NameOffset, 0, writtenChars);
-            Assert.InRange(entries[i].NameOffset + entries[i].NameLength, entries[i].NameOffset, writtenChars);
-            Assert.True(entries[i].IdLength > 0);
-            Assert.InRange(entries[i].IsDefault, (byte)0, (byte)1);
+            foreach (AudioDeviceInfo dev in devices)
+            {
+                Assert.False(string.IsNullOrEmpty(dev.Id));
+            }
         }
-        Assert.Equal(-1, vn_audio_enumerate_devices_batch(99, default, 0, default, 0, out _, out _, out _));
+
+        Assert.False(mixer.TryEnumerateDevices(99, out _, out _));
     }
 }
