@@ -13,6 +13,7 @@ use vnotch_core::translation::{
     has_letter_outside_shortcodes, has_unresolved_placeholder, inspect_integrity,
     is_clear_statement, is_hunyuan_supported, is_keyboard_mash, preserves_statement,
     preserves_weekdays, sanitize_control_tokens, sanitize_input, split_passthrough_sentences,
+    structured::normalize_social_icons,
 };
 
 use super::pods::{
@@ -287,6 +288,20 @@ pub extern "system" fn vn_translation_format_text_v2(
     ffi_guard(|| {
         let text = read_utf8_opt(text_utf8, text_len, true)?;
         write_owned_str_or_empty(out_utf8, &format_text(text))
+    })
+}
+
+/// Normalizes Facebook CDN social emoji links (`vn_translation_structured_normalize_social_icons_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_translation_structured_normalize_social_icons_v2(
+    text_utf8: *const u8,
+    text_len: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_utf8)?;
+        let text = read_utf8_opt(text_utf8, text_len, true)?;
+        write_owned_str_or_empty(out_utf8, &normalize_social_icons(text))
     })
 }
 

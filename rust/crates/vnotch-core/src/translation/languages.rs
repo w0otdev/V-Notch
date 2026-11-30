@@ -21,6 +21,11 @@ pub const MIN_DETECTION_LETTERS: i32 = 12;
 /// Minimum letter count for an uncertain standalone sentence to reject passthrough.
 const MIN_UNCERTAIN_SENTENCE_LETTERS: i32 = 40;
 
+/// Minimum letter count & statistical confidence for a shorter divergent sentence (e.g. mixed-language trailing lines)
+/// to reject passthrough without triggering on short uncertain English headings (`"Overview of item details."`: 21 letters, 0.094).
+const MIN_DIVERGENT_SENTENCE_LETTERS: i32 = 24;
+const MIN_DIVERGENT_SENTENCE_CONFIDENCE: f64 = 0.15;
+
 /// All 100 supported M11 translation language codes (matching `TranslationLanguages.Codes`).
 pub const SUPPORTED_LANGUAGE_CODES: [&str; 100] = [
     "af", "am", "ar", "ast", "az", "ba", "be", "bg", "bn", "br", "bs", "ca", "ceb", "cs", "cy",
@@ -484,6 +489,19 @@ fn confident_language(normalized: &str) -> Option<&'static str> {
     (conf >= PASSTHROUGH_CONFIDENCE_THRESHOLD).then_some(code)
 }
 
+fn is_sentence_mismatch(sentence: &str, expected_lang: &'static str) -> bool {
+    if let Some(lang) = confident_language(sentence) {
+        return lang != expected_lang;
+    }
+    if has_at_least_letters(sentence, MIN_UNCERTAIN_SENTENCE_LETTERS) {
+        return true;
+    }
+    has_at_least_letters(sentence, MIN_DIVERGENT_SENTENCE_LETTERS)
+        && detect_statistical(sentence).is_some_and(|(lang, conf)| {
+            lang != expected_lang && conf >= MIN_DIVERGENT_SENTENCE_CONFIDENCE
+        })
+}
+
 fn passthrough_with_known(normalized: &str, language: &'static str) -> Option<&'static str> {
     let slices = split_passthrough_sentences(normalized);
     for &(offset, len) in &slices {
@@ -494,12 +512,7 @@ fn passthrough_with_known(normalized: &str, language: &'static str) -> Option<&'
         if !has_at_least_letters(sentence, MIN_DETECTION_LETTERS) {
             continue;
         }
-        let sentence_lang = confident_language(sentence);
-        let mismatch = match sentence_lang {
-            Some(lang) => lang != language,
-            None => has_at_least_letters(sentence, MIN_UNCERTAIN_SENTENCE_LETTERS),
-        };
-        if mismatch {
+        if is_sentence_mismatch(sentence, language) {
             return None;
         }
     }
@@ -565,5 +578,23 @@ pub fn analyze_language(text: &str) -> LanguageAnalysis {
         detected_language: hint,
         confidence,
         passthrough_language: passthrough,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREENSHOT_TEXT: &str = "Mng cho em hỏi cấu hình như này có thể build AI local về máy được không ạ? Em tính vọc vạch 1 tí vì cũng hơi tò mò về mảng này.";
+
+    #[test]
+    fn passthrough_preserves_vietnamese_with_short_device_line_and_rejects_mixed_english() {
+        assert_eq!(detect_for_passthrough(SCREENSHOT_TEXT), Some("vi"));
+        let with_specs = format!("{SCREENSHOT_TEXT} Máy có 16 GB RAM.");
+        assert_eq!(detect_for_passthrough(&with_specs), Some("vi"));
+
+        let mixed = format!("{SCREENSHOT_TEXT}\nPlease send invoice 42 tomorrow afternoon.");
+        assert_eq!(detect_for_passthrough(&mixed), None);
+        assert_eq!(analyze_language(&mixed).passthrough_language, None);
     }
 }

@@ -668,4 +668,29 @@ mod tests {
             VN_ERR_INVALID_ARG
         );
     }
+
+    #[test]
+    fn miri_safe_abi_v2_normalize_social_icons() {
+        let sample =
+            "Hi [😀](https://static.xx.fbcdn.net/images/emoji.php/v9/t1/1.5/16/1f600.png)!";
+        let mut out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_translation_structured_normalize_social_icons_v2(
+                sample.as_ptr(),
+                u32_len(sample.len()),
+                &raw mut out
+            ),
+            VN_OK
+        );
+        assert_eq!(take_owned_str(&mut out), "Hi 😀!");
+        assert_eq!(
+            vn_translation_structured_normalize_social_icons_v2(null(), 0, &raw mut out),
+            VN_OK
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+        assert_eq!(
+            vn_translation_structured_normalize_social_icons_v2(sample.as_ptr(), 2, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+    }
 }
