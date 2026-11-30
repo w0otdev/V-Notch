@@ -241,7 +241,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         return _queries.Submit(ct =>
         {
             ct.ThrowIfCancellationRequested();
-            var (_, page) = EnsureOpen().Search(query ?? string.Empty, category ?? "All", offset, count, DateTime.UtcNow.Ticks);
+            var page = SearchWithPreemptRetry(EnsureOpen(), query ?? string.Empty, category ?? "All", offset, count, ct);
             ct.ThrowIfCancellationRequested();
             UpdateCounts(page.CategoryCounts);
             return page;
@@ -523,9 +523,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
     public Task ReleasePersonalExportsAsync(IEnumerable<string>? paths = null)
     {
-        string personalRoot = Path.GetFullPath(Path.Combine(_root, "exports", "personal"));
-        string personalRootPrefix = personalRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            + Path.DirectorySeparatorChar;
+        (string personalRoot, string personalRootPrefix) = GetPersonalExportsRoot();
 
         string[]? pathArray;
         lock (_stateGate)
@@ -618,26 +616,60 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         });
     }
 
+    private (string Root, string Prefix) GetPersonalExportsRoot()
+    {
+        string root = Path.GetFullPath(Path.Combine(_root, "exports", "personal"));
+        string prefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        return (root, prefix);
+    }
+
     private void ReleaseExportsForEntries(ClipboardStoreSafeHandle handle, IEnumerable<Guid> entryIds)
     {
-        var toRelease = new List<string>();
+        List<string> toRelease = [];
+        string[] remainingPaths;
         lock (_stateGate)
         {
             foreach (var id in entryIds)
             {
-                if (_exportedPathsByEntry.Remove(id, out var paths))
+                if (!_exportedPathsByEntry.Remove(id, out var paths)) continue;
+                foreach (string path in paths)
                 {
-                    foreach (string path in paths)
-                    {
-                        _personalExportPaths.Remove(path);
-                        toRelease.Add(path);
-                    }
+                    _personalExportPaths.Remove(path);
+                    toRelease.Add(path);
                 }
             }
+
+            if (toRelease.Count == 0) return;
+            remainingPaths = _exportedPathsByEntry.Values.SelectMany(list => list).ToArray();
         }
-        if (toRelease.Count > 0)
+
+        (string personalRoot, string personalPrefix) = GetPersonalExportsRoot();
+        string[] personalToRelease = toRelease.Where(p => IsPersonalExportPath(p, personalRoot, personalPrefix)).ToArray();
+        if (personalToRelease.Length > 0) handle.Export(1, ReadOnlySpan<Guid>.Empty, personalToRelease);
+        if (personalToRelease.Length == toRelease.Count) return;
+
+        handle.Export(2, ReadOnlySpan<Guid>.Empty, remainingPaths);
+        string publicRoot = Path.GetFullPath(Path.Combine(_root, "exports", "public"));
+        foreach (string path in toRelease)
         {
-            handle.Export(1, ReadOnlySpan<Guid>.Empty, [.. toRelease]);
+            if (!IsPersonalExportPath(path, personalRoot, personalPrefix)) TryDeletePublicExportDirectory(path, publicRoot);
+        }
+    }
+
+    private static void TryDeletePublicExportDirectory(string exportedPath, string publicRoot)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(Path.GetFullPath(exportedPath));
+            if (dir == null) return;
+            if (!string.Equals(Path.GetDirectoryName(dir), publicRoot, StringComparison.OrdinalIgnoreCase)) return;
+            if (!Guid.TryParseExact(Path.GetFileName(dir), "N", out _)) return;
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+        catch (Exception)
+        {
+            // Ignore transient external locks; PruneAsync sweeps stale public exports later.
         }
     }
 
@@ -754,21 +786,33 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     }
 
     private static M08Postcard.SearchPageResult SearchSnapshotWithRetry(ClipboardStoreSafeHandle handle, string category, int count = 100_000)
+        => SearchWithPreemptRetry(handle, string.Empty, category, 0, count, CancellationToken.None);
+
+    private static M08Postcard.SearchPageResult SearchWithPreemptRetry(
+        ClipboardStoreSafeHandle handle,
+        string query,
+        string category,
+        int offset,
+        int count,
+        CancellationToken cancellation)
     {
         const int MaxPreemptRetries = 32;
         for (int attempt = 0; attempt < MaxPreemptRetries; attempt++)
         {
+            cancellation.ThrowIfCancellationRequested();
             try
             {
-                var (_, page) = handle.Search(string.Empty, category, 0, count, DateTime.UtcNow.Ticks);
+                var (_, page) = handle.Search(query, category, offset, count, DateTime.UtcNow.Ticks);
                 return page;
             }
-            catch (OperationCanceledException) when (attempt + 1 < MaxPreemptRetries)
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && attempt + 1 < MaxPreemptRetries)
             {
                 Thread.Yield();
             }
         }
-        return handle.Search(string.Empty, category, 0, count, DateTime.UtcNow.Ticks).Page;
+
+        cancellation.ThrowIfCancellationRequested();
+        return handle.Search(query, category, offset, count, DateTime.UtcNow.Ticks).Page;
     }
 
     private void NotifyStoreMutated()
