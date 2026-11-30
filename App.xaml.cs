@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using Microsoft.Extensions.DependencyInjection;
+using VNotch.Interop;
 using VNotch.Modules;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
@@ -15,6 +17,7 @@ namespace VNotch;
 public partial class App : Application
 {
     private SingleInstanceGuard? _guard;
+    private AppSessionCoordinator? _session;
     private static int _fatalUiExceptionInProgress;
     private static string MutexName => SingleInstanceGuard.GetCurrentUserMutexName();
     private Task? _shutdownTask;
@@ -45,6 +48,11 @@ public partial class App : Application
                 disposable.Dispose();
             _servicesDisposed = true;
             await GpuMonitorService.DisposeSharedAsync();
+            if (_session is not null)
+            {
+                await _session.DisposeAsync();
+                _session = null;
+            }
         }
         catch (Exception ex) { RuntimeLog.Error("APP-SHUTDOWN", ex, "Cleanup failed"); }
         finally
@@ -58,8 +66,9 @@ public partial class App : Application
     private const int LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x00001000;
     private const int LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800;
 
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetDefaultDllDirectories(int directoryFlags);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetDefaultDllDirectories(int directoryFlags);
 
     public App()
     {
@@ -95,22 +104,25 @@ public partial class App : Application
         {
             RegisterExceptionHandlers();
 
-            if (e.Args.Length > 0 && e.Args[0] == "--preview-quota")
+            M14Native.CliParseOutcome cli = M14Native.ParseCli(e.Args, Environment.ProcessPath);
+            if (cli.Decision.Mode == M14Native.CliModePreviewQuota)
             {
-                int result = e.Args.Length is 2 or 3
-                    ? VNotch.Services.AiUsage.AiQuotaPreview.Send(e.Args[1], e.Args.Length == 3 ? e.Args[2] : "Codex")
+                int result = cli.Parsed.PreviewQuotaArg is not null
+                    ? VNotch.Services.AiUsage.AiQuotaPreview.Send(
+                        cli.Parsed.PreviewQuotaArg,
+                        cli.Parsed.PreviewQuotaProvider ?? "Codex")
                     : -1;
                 Shutdown(result == 0 ? 0 : 2);
                 return;
             }
 
-            bool isSetupOrUninstall = IsSetupOrUninstall(e.Args);
+            bool isSetupOrUninstall = cli.Parsed.IsSetupOrUninstall;
             bool specialStartup = isSetupOrUninstall;
 #if DEBUG
             bool isDebugIntegrityTest = e.Args.Contains("--test-integrity") || e.Args.Contains("--test-hash");
             specialStartup |= isDebugIntegrityTest;
 #endif
-            if (!specialStartup && !EnsureSingleInstance(e)) return;
+            if (!specialStartup && !EnsureSingleInstance(cli.Decision.Mode == M14Native.CliModeRestart)) return;
 
             System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
 
@@ -125,18 +137,24 @@ public partial class App : Application
                 LocalizedPresentation.Initialize();
                 Loc.SetLanguage(loadedSettings.Language);
                 AnimationConfig.Configure(loadedSettings.AnimationFps, loadedSettings.AutoAnimationFps);
+                _session = AppSessionCoordinator.Create(
+                    language: loadedSettings.Language,
+                    appVersion: AppIntegrityService.GetAppVersion());
                 base.OnStartup(e);
-                RunSetupOrUninstallAsync(e, loadedSettings.Language).SafeFireAndForget("SETUP-STARTUP");
+                RunSetupOrUninstallAsync(cli, loadedSettings.Language).SafeFireAndForget("SETUP-STARTUP");
                 return;
             }
 
-            if (!specialStartup) AppPaths.MigrateLegacyLocalData();
+            if (!specialStartup) M14Native.MigrateLegacyLocalData();
             _ = MediaProtocolConfiguration.Current;
             var services = new ServiceCollection();
             ServiceConfigurator.ConfigureServices(services);
             SetServices(services.BuildServiceProvider());
             var mainSettingsService = Services.GetRequiredService<ISettingsService>();
             var mainSettings = mainSettingsService.Load();
+            _session = AppSessionCoordinator.Create(
+                language: mainSettings.Language,
+                appVersion: AppIntegrityService.GetAppVersion());
             AccentTheme.Apply(mainSettings.AccentColor);
             NetworkPrivacy.Current.Apply(mainSettings);
             WindowTitleScanner.UpdateInspectionAllowed(mainSettings.EnableBrowserUrlInspection);
@@ -195,21 +213,14 @@ public partial class App : Application
         }
     }
 
-    internal static bool IsSetupOrUninstall(string[] args, string? processPath = null)
-    {
-        var exeName = System.IO.Path.GetFileNameWithoutExtension(processPath ?? Environment.ProcessPath ?? "");
-        return args.Contains("--setup", StringComparer.OrdinalIgnoreCase) ||
-            args.Contains("--update", StringComparer.OrdinalIgnoreCase) ||
-            args.Contains("--uninstall", StringComparer.OrdinalIgnoreCase) ||
-            !string.IsNullOrWhiteSpace(TryGetArgumentValue(args, "--setup-source")) ||
-            exeName.Contains("Setup", StringComparison.OrdinalIgnoreCase);
-    }
+    internal static bool IsSetupOrUninstall(string[] args, string? processPath = null) =>
+        M14Native.ParseCli(args, processPath).Parsed.IsSetupOrUninstall;
 
-    private async Task RunSetupOrUninstallAsync(StartupEventArgs e, string language)
+    private async Task RunSetupOrUninstallAsync(M14Native.CliParseOutcome cli, string language)
     {
         try
         {
-            await HandleSetupOrUninstallAsync(e, language);
+            await HandleSetupOrUninstallAsync(cli, language);
         }
         catch (Exception ex)
         {
@@ -233,20 +244,15 @@ public partial class App : Application
         Shutdown(1);
     }
 
-    private async Task<bool> HandleSetupOrUninstallAsync(StartupEventArgs e, string language)
+    private async Task<bool> HandleSetupOrUninstallAsync(M14Native.CliParseOutcome cli, string language)
     {
         await Task.Yield();
-        var setupSource = TryGetArgumentValue(e.Args, "--setup-source");
-        var exeName = System.IO.Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "");
-        bool isAutoUpdate = e.Args.Contains("--update", StringComparer.OrdinalIgnoreCase);
-        var launchSetup = e.Args.Contains("--setup", StringComparer.OrdinalIgnoreCase) ||
-            isAutoUpdate ||
-            !string.IsNullOrWhiteSpace(setupSource) ||
-            exeName.Contains("Setup", StringComparison.OrdinalIgnoreCase);
+        bool isAutoUpdate = cli.Decision.Mode == M14Native.CliModeAutoUpdate;
+        bool launchSetup = cli.Decision.Mode is M14Native.CliModeSetup or M14Native.CliModeAutoUpdate;
 
         if (launchSetup)
         {
-            var installerPath = TryGetArgumentValue(e.Args, "--installer-path") ?? Environment.ProcessPath ?? "";
+            string installerPath = cli.Parsed.InstallerPath ?? Environment.ProcessPath ?? "";
             var (isTrusted, untrustedUrl) = AppIntegrityService.CheckDownloadOrigin(installerPath);
             if (!isTrusted && !string.IsNullOrWhiteSpace(untrustedUrl))
             {
@@ -265,33 +271,27 @@ public partial class App : Application
                 }
             }
 
-            var setupWindow = new SetupWindow(setupSource, language, isAutoUpdate: isAutoUpdate);
+            var setupWindow = new SetupWindow(cli.Parsed.SetupSource, language, isAutoUpdate: isAutoUpdate);
             setupWindow.ShowDialog();
             Shutdown(setupWindow.ResultExitCode);
             return true;
         }
 
-        if (e.Args.Contains("--uninstall", StringComparer.OrdinalIgnoreCase))
+        if (cli.Decision.Mode == M14Native.CliModeUninstall)
         {
-            bool silent = e.Args.Any(a =>
-                a.Equals("/S", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("/silent", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("--silent", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("/quiet", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("--quiet", StringComparison.OrdinalIgnoreCase));
-            SetupOperations.RunUninstallFlow(silent);
+            SetupOperations.RunUninstallFlow(cli.Decision.IsSilent != 0);
             return true;
         }
 
         return false;
     }
 
-    private bool EnsureSingleInstance(StartupEventArgs e)
+    private bool EnsureSingleInstance(bool isRestart)
     {
         _guard = new SingleInstanceGuard(MutexName);
         bool ownsMutex = _guard.TryAcquire();
 
-        if (!ownsMutex && e.Args.Contains("--restart"))
+        if (!ownsMutex && isRestart)
         {
             ownsMutex = _guard.TryWaitForPreviousInstance(TimeSpan.FromSeconds(10));
         }
@@ -419,6 +419,8 @@ public partial class App : Application
             }
 
             _guard?.Dispose();
+            _session?.Dispose();
+            _session = null;
             VNotch.Controllers.MagnifierCaptureSource.ShutdownShared();
             if (!_servicesDisposed) RuntimeLog.Log("SYSTEM", "Application exit");
             base.OnExit(e);
@@ -471,31 +473,6 @@ public partial class App : Application
         return ex is RecoverableAnimationException
             or RecoverableMediaException
             or System.Runtime.InteropServices.COMException { HResult: not unchecked((int)0x88980406) };
-    }
-
-    private static string? TryGetArgumentValue(string[] args, string argumentName)
-    {
-        for (int i = 0; i < args.Length; i++)
-        {
-            var argument = args[i];
-            if (string.Equals(argument, argumentName, StringComparison.OrdinalIgnoreCase))
-            {
-                if (i + 1 < args.Length)
-                {
-                    return args[i + 1];
-                }
-
-                return null;
-            }
-
-            var prefix = argumentName + "=";
-            if (argument.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            {
-                return argument[prefix.Length..];
-            }
-        }
-
-        return null;
     }
 
     internal static void ApplyProcessPriority(string priority)

@@ -9,6 +9,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Services;
 using IOPath = System.IO.Path;
 
@@ -49,6 +50,7 @@ public partial class SetupWindow : Window
     private readonly Func<UIElement>[] _pageFactories;
     private readonly bool _isUpgrade;
     private readonly bool _isAutoUpdate;
+    private readonly M14Native.SetupWizardModelDto _wizardModel;
     private readonly Func<SetupInstallOptions, Action<SetupProgressInfo>, Task> _install;
     private readonly IntroductionPage _introductionPage;
     private readonly DirectoryPage _directoryPage;
@@ -107,6 +109,10 @@ public partial class SetupWindow : Window
             _isAutoUpdate = true;
         }
         _isUpgrade = File.Exists(IOPath.Combine(installDirectory, "V-Notch.exe"));
+        _wizardModel = M14Native.BuildSetupWizardModel(
+            AppSessionCoordinator.Current?.SessionId ?? 0,
+            _isUpgrade,
+            _isAutoUpdate);
         _directoryPage = new DirectoryPage(installDirectory);
         _startupOptionsPage = new StartupOptionsPage(SetupOperations.GetInitialStartupPreference(installDirectory));
         _installProgressPage = new InstallProgressPage();
@@ -167,22 +173,23 @@ public partial class SetupWindow : Window
         TooltipHelper.SetLocalizedTooltip(CloseSetupButton, "tooltip.close");
         HeadlineText.Text = Loc.Get("setup.welcome.headline");
 
-        var steps = new[]
+        var stepLabels = new[]
         {
-            (Step1Text, "language"), (Step2Text, "welcome"), (Step3Text, "terms"),
-            (Step4Text, "about"), (Step5Text, "location"), (Step6Text, "startup"),
-            (Step7Text, "install"), (Step8Text, "finish")
+            Step1Text, Step2Text, Step3Text, Step4Text,
+            Step5Text, Step6Text, Step7Text, Step8Text
         };
-        int visibleStep = 0;
-        for (int i = 0; i < steps.Length; i++)
+        foreach (M14Native.WizardStepViewDto step in _wizardModel.Steps)
         {
-            var (element, key) = steps[i];
-            bool visible = _isAutoUpdate ? i is 6 or 7 : (!_isUpgrade || i is 2 or 6 or 7);
-            element.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-            if (visible) visibleStep++;
-            string label = Loc.Get("setup.step." + key);
-            element.Text = visible && _isUpgrade && label.Length >= 2 && char.IsAsciiDigit(label[0]) && char.IsAsciiDigit(label[1])
-                ? visibleStep.ToString("D2", System.Globalization.CultureInfo.InvariantCulture) + label[2..]
+            if (step.Index < 0 || step.Index >= stepLabels.Length)
+            {
+                continue;
+            }
+
+            TextBlock element = stepLabels[step.Index];
+            element.Visibility = step.Visible ? Visibility.Visible : Visibility.Collapsed;
+            string label = Loc.Get("setup.step." + step.Key);
+            element.Text = step.Visible && _isUpgrade && label.Length >= 2 && char.IsAsciiDigit(label[0]) && char.IsAsciiDigit(label[1])
+                ? step.VisibleOrdinal.ToString("D2", System.Globalization.CultureInfo.InvariantCulture) + label[2..]
                 : label;
         }
 
@@ -238,7 +245,7 @@ public partial class SetupWindow : Window
         HeadlineText.Visibility = Visibility.Collapsed;
         BodyText.Visibility = Visibility.Collapsed;
         _isWelcomePage = false;
-        _currentPageIndex = _isAutoUpdate ? 6 : (_isUpgrade ? 2 : 0);
+        _currentPageIndex = _wizardModel.InitialStepIndex;
 
         _languagePage.RefreshLocalization();
         _termsPage.RefreshLocalization();

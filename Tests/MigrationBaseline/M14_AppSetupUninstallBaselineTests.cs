@@ -12,6 +12,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using VNotch;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using Xunit;
@@ -1104,5 +1105,170 @@ public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
         Assert.True(SafeFileDeletion.PathsOverlap(dirA, dirASub));
         Assert.True(SafeFileDeletion.PathsOverlap(dirASub, dirA));
         Assert.False(SafeFileDeletion.PathsOverlap(dirA, dirB));
+    }
+
+    // =========================================================================
+    // ABI 2.2 SafeHandle, Error Paths, Leak Checks & Dual Backend Parity
+    // =========================================================================
+
+    [Fact]
+    public unsafe void M14Abi22_SessionSafeHandle_ErrorPaths_AndRepeatedCreateDestroy_HaveZeroLeaks()
+    {
+        Assert.Equal(16, sizeof(M14Native.VnSessionInitPod));
+        Assert.Equal(8, sizeof(M14Native.VnCliDecision));
+        Assert.Equal(12, sizeof(M14Native.VnSetupProgressPod));
+        Assert.Equal(24, sizeof(M14Native.VnCliParseRequest));
+        Assert.Equal(24, sizeof(M14Native.VnManifestEntryRef));
+        Assert.Equal(16, sizeof(M14Native.VnDialogModelRequest));
+        Assert.Equal(32, sizeof(M14Native.VnShowMessageRequest));
+
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_session_create(null, null, 0, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_events_drain(0, null, 0, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_app_parse_cli(null, null, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_select_install_dir(null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_validate_install_dir(null, 0, 0, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_requires_admin(null, 0, null, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_validate_manifest_entry_utf8(null, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_plan_cleanup(null, 0, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_execute_install(0, null, 0, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_cancel_install(0, 1));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_execute_uninstall_steps(null, 0, null, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_build_dialog_model(0, null, null));
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_show_message_utf8(null, null));
+
+        Assert.Equal(VnOk, VNotchSessionHandle.DestroyRaw(0));
+        Assert.Equal(VnOk, VNotchSessionHandle.DestroyRaw(-1));
+
+        for (int i = 0; i < 64; i++)
+        {
+            using var session = VNotchSessionHandle.Create(language: "en", appVersion: "2.4.2");
+            Assert.False(session.IsInvalid);
+            string drained = session.DrainEventsJson();
+            Assert.StartsWith("[", drained, StringComparison.Ordinal);
+
+            var wizard = session.BuildSetupWizardModel(isUpgrade: (i & 1) == 0, isAutoUpdate: false);
+            Assert.Equal(8, wizard.Steps.Count);
+            session.CancelInstallJob((ulong)(i + 1));
+        }
+
+        using var disposedSession = VNotchSessionHandle.Create();
+        disposedSession.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => disposedSession.DrainEventsJson());
+        Assert.Throws<ObjectDisposedException>(() => disposedSession.StartInstallJob("{}"));
+        Assert.Throws<ObjectDisposedException>(() => disposedSession.CancelInstallJob(1));
+        Assert.Throws<ObjectDisposedException>(() => disposedSession.BuildSetupWizardModel(false, false));
+
+        string planDir = CreateSubDir("plan-cleanup");
+        string exe = WriteTempFile(Path.Combine(planDir, "V-Notch.exe"), "exe");
+        WriteTempFile(Path.Combine(planDir, "vnotch-debug.log"), "log");
+        var manifest = new InstallDirectoryCleanup.InstallManifest(
+            2,
+            [new InstallDirectoryCleanup.InstalledFile("V-Notch.exe", InstallDirectoryCleanup.HashFile(exe))]);
+        WriteTempFile(Path.Combine(planDir, InstallDirectoryCleanup.ManifestFileName), JsonSerializer.Serialize(manifest));
+
+        M14Native.CleanupPlanDto plan = InstallDirectoryCleanup.PlanCleanup(planDir);
+        Assert.Equal(planDir, plan.InstallDir);
+        Assert.Single(plan.Targets);
+        Assert.Equal("V-Notch.exe", plan.Targets[0].RelativePath);
+        Assert.Single(plan.RuntimeLogs);
+
+        M14Native.CliParseOutcome cli = M14Native.ParseCli(["--setup-source=D:\\pkg", "/SILENT"], @"C:\Apps\V-Notch.exe");
+        Assert.Equal(M14Native.CliModeSetup, cli.Decision.Mode);
+        Assert.Equal((byte)1, cli.Decision.IsSilent);
+        Assert.Equal((byte)1, cli.Decision.HasSetupSource);
+        Assert.Equal(@"D:\pkg", cli.Parsed.SetupSource);
+    }
+
+    [Fact]
+    public unsafe void DualBackend_M14Exports_MatchBetweenCppAndRust()
+    {
+        if (!NativeBackendRouter.IsDualBackendRequested)
+        {
+            return;
+        }
+
+        using var router = new NativeBackendRouter();
+        var cppValidateManifest = (delegate* unmanaged[Stdcall]<char*, int, char*, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_install_cleanup_validate_manifest_entry");
+        var rustValidateManifest = (delegate* unmanaged[Stdcall]<char*, int, char*, int, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_install_cleanup_validate_manifest_entry");
+
+        var cppValidSyntax = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_install_cleanup_has_valid_input_syntax");
+        var rustValidSyntax = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_install_cleanup_has_valid_input_syntax");
+
+        var cppValidSegments = (delegate* unmanaged[Stdcall]<char*, int, char*, int, byte*, int>)
+            router.GetExportPointer(router.CppModule, "vn_install_cleanup_has_valid_full_path_segments");
+        var rustValidSegments = (delegate* unmanaged[Stdcall]<char*, int, char*, int, byte*, int>)
+            router.GetExportPointer(router.RustModule, "vn_install_cleanup_has_valid_full_path_segments");
+
+        var cppShowMessage = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int, int*, int>)
+            router.GetExportPointer(router.CppModule, "vn_setup_show_message");
+        var rustShowMessage = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int, int*, int>)
+            router.GetExportPointer(router.RustModule, "vn_setup_show_message");
+
+        using (JsonDocument manifestDoc = LoadGolden("manifest-cases.json"))
+        {
+            foreach (JsonElement item in manifestDoc.RootElement.GetProperty("nativeEntryCases").EnumerateArray())
+            {
+                string rel = item.GetProperty("relPath").GetString()!;
+                string sha = item.GetProperty("sha256").GetString()!;
+                byte cValid = 99;
+                byte rValid = 99;
+                fixed (char* pRel = rel)
+                fixed (char* pSha = sha)
+                {
+                    int cs = cppValidateManifest(pRel, rel.Length, pSha, sha.Length, &cValid);
+                    int rs = rustValidateManifest(pRel, rel.Length, pSha, sha.Length, &rValid);
+                    NativeBackendRouter.CompareStatus("m14", "vn_install_cleanup_validate_manifest_entry", cs, rs);
+                    Assert.Equal(cValid, rValid);
+                }
+            }
+        }
+
+        using (JsonDocument pathDoc = LoadGolden("install-paths.json"))
+        {
+            foreach (JsonElement item in pathDoc.RootElement.GetProperty("inputSyntaxCases").EnumerateArray())
+            {
+                string input = item.GetProperty("input").GetString()!;
+                byte cValid = 99;
+                byte rValid = 99;
+                fixed (char* pIn = input)
+                {
+                    int cs = cppValidSyntax(pIn, input.Length, &cValid);
+                    int rs = rustValidSyntax(pIn, input.Length, &rValid);
+                    NativeBackendRouter.CompareStatus("m14", "vn_install_cleanup_has_valid_input_syntax", cs, rs);
+                    Assert.Equal(cValid, rValid);
+                }
+            }
+
+            foreach (JsonElement item in pathDoc.RootElement.GetProperty("fullPathSegmentCases").EnumerateArray())
+            {
+                string fullPath = item.GetProperty("fullPath").GetString()!;
+                string root = item.GetProperty("root").GetString()!;
+                byte cValid = 99;
+                byte rValid = 99;
+                fixed (char* pFull = fullPath)
+                fixed (char* pRoot = root)
+                {
+                    int cs = cppValidSegments(pFull, fullPath.Length, pRoot, root.Length, &cValid);
+                    int rs = rustValidSegments(pFull, fullPath.Length, pRoot, root.Length, &rValid);
+                    NativeBackendRouter.CompareStatus("m14", "vn_install_cleanup_has_valid_full_path_segments", cs, rs);
+                    Assert.Equal(cValid, rValid);
+                }
+            }
+        }
+
+        fixed (char* pText = "Confirm?")
+        fixed (char* pTitle = "V-Notch")
+        {
+            int cRes = 123;
+            int rRes = 123;
+            int cs = cppShowMessage(pText, 8, pTitle, 7, 9, &cRes);
+            int rs = rustShowMessage(pText, 8, pTitle, 7, 9, &rRes);
+            NativeBackendRouter.CompareStatus("m14", "vn_setup_show_message_invalid_mode", cs, rs);
+            Assert.Equal(cRes, rRes);
+        }
     }
 }
