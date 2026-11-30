@@ -1,13 +1,14 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace VNotch.Interop;
 
 /// <summary>
-/// SafeHandle owning a native M12 <c>MagnifierSource</c> handle in <c>vnotch_rust.dll</c>.
+/// SafeHandle owning a native M12 <c>MagnifierSource</c> handle in <c>vnotch_rust.dll</c> (ABI 2.2).
 /// </summary>
 internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHandle
 {
-    private const int DebugStatusCapacity = 512;
+    private const int MaxDebugStatusBytes = 4096;
 
     private MagnifierCaptureSafeHandle()
     {
@@ -21,75 +22,58 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
     internal bool LastDestroyReleased { get; private set; }
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_create(out long handle);
+    private static partial int vn_magcap_create_v2(out long handle);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_initialize(long handle, long excludeHwnd, out byte ready, out int stage);
+    private static partial int vn_magcap_initialize_v2(long handle, long excludeHwnd, out byte ready, out int stage);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_stop(long handle, out byte exited);
+    private static partial int vn_magcap_stop_v2(long handle, out byte exited);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_destroy(long handle, out byte released);
+    private static partial int vn_magcap_destroy_v2(long handle, out byte released);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_set_capture_enabled(long handle, byte enabled);
+    private static partial int vn_magcap_set_capture_enabled_v2(long handle, byte enabled);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_get_state(long handle, out byte ready, out byte running);
+    private static partial int vn_magcap_get_state_v2(long handle, out byte ready, out byte running);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_add_exclude(long handle, long hwnd);
+    private static partial int vn_magcap_add_exclude_v2(long handle, long hwnd);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_remove_exclude(long handle, long hwnd);
+    private static partial int vn_magcap_remove_exclude_v2(long handle, long hwnd);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_capture_into(
+    private static partial int vn_magcap_capture_into_v2(
         long handle,
-        int x,
-        int y,
-        int width,
-        int height,
-        nint destination,
-        out byte ok);
+        M12Native.VnMagcapCaptureReq* req,
+        byte* destination,
+        byte* outOk);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_has_usable_frame(
+    private static partial int vn_magcap_has_usable_frame_v2(
         long handle,
-        int x,
-        int y,
-        int width,
-        int height,
-        out byte usable);
+        M12Native.VnMagcapRect* rect,
+        byte* outUsable);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_debug_status(
+    private static partial int vn_magcap_debug_status_utf8_v2(
         long handle,
-        int x,
-        int y,
-        int width,
-        int height,
-        char* buffer,
-        int capacity,
-        out int length);
+        M12Native.VnMagcapRect* rect,
+        VnOwnedBytes* outUtf8);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_magcap_test_install_frame(
+    private static partial int vn_magcap_test_install_frame_v2(
         long handle,
-        byte ready,
-        byte running,
-        int width,
-        int height,
-        byte* pixels,
-        int pixelBytes,
-        long frameAgeMs);
+        M12Native.VnMagcapInstallFrameReq* req);
 
-    internal static int DestroyRaw(long handle) => vn_magcap_destroy(handle, out _);
+    internal static int DestroyRaw(long handle) => vn_magcap_destroy_v2(handle, out _);
 
     internal static MagnifierCaptureSafeHandle? TryCreate()
     {
-        if (vn_magcap_create(out long rawHandle) != (int)NativeStatus.Ok || rawHandle <= 0)
+        if (vn_magcap_create_v2(out long rawHandle) != (int)NativeStatus.Ok || rawHandle <= 0)
         {
             return null;
         }
@@ -107,7 +91,7 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
 
         try
         {
-            return vn_magcap_initialize(rawHandle, excludeHwnd, out byte ready, out stage) == (int)NativeStatus.Ok
+            return vn_magcap_initialize_v2(rawHandle, excludeHwnd, out byte ready, out stage) == (int)NativeStatus.Ok
                 && ready != 0;
         }
         finally
@@ -125,7 +109,7 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
 
         try
         {
-            return vn_magcap_stop(rawHandle, out byte exited) == (int)NativeStatus.Ok && exited != 0;
+            return vn_magcap_stop_v2(rawHandle, out byte exited) == (int)NativeStatus.Ok && exited != 0;
         }
         finally
         {
@@ -142,7 +126,7 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
 
         try
         {
-            _ = vn_magcap_set_capture_enabled(rawHandle, enabled ? (byte)1 : (byte)0);
+            _ = vn_magcap_set_capture_enabled_v2(rawHandle, enabled ? (byte)1 : (byte)0);
         }
         finally
         {
@@ -159,7 +143,7 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
 
         try
         {
-            if (vn_magcap_get_state(rawHandle, out byte ready, out byte running) != (int)NativeStatus.Ok)
+            if (vn_magcap_get_state_v2(rawHandle, out byte ready, out byte running) != (int)NativeStatus.Ok)
             {
                 return (false, false);
             }
@@ -181,7 +165,7 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
 
         try
         {
-            _ = vn_magcap_add_exclude(rawHandle, hwnd);
+            _ = vn_magcap_add_exclude_v2(rawHandle, hwnd);
         }
         finally
         {
@@ -198,7 +182,7 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
 
         try
         {
-            _ = vn_magcap_remove_exclude(rawHandle, hwnd);
+            _ = vn_magcap_remove_exclude_v2(rawHandle, hwnd);
         }
         finally
         {
@@ -208,14 +192,25 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
 
     internal bool CaptureInto(int x, int y, int width, int height, nint destination)
     {
-        if (destination == 0 || width <= 0 || height <= 0 || !TryAcquireRawHandle(out long rawHandle, out bool addedRef))
+        long requiredBytes = (long)width * height * 4;
+        if (destination == 0 || width <= 0 || height <= 0 || requiredBytes > int.MaxValue ||
+            !TryAcquireRawHandle(out long rawHandle, out bool addedRef))
         {
             return false;
         }
 
         try
         {
-            return vn_magcap_capture_into(rawHandle, x, y, width, height, destination, out byte ok) == (int)NativeStatus.Ok
+            var req = new M12Native.VnMagcapCaptureReq
+            {
+                X = x,
+                Y = y,
+                Width = width,
+                Height = height,
+                DstCap = (int)requiredBytes
+            };
+            byte ok = 0;
+            return vn_magcap_capture_into_v2(rawHandle, &req, (byte*)destination, &ok) == (int)NativeStatus.Ok
                 && ok != 0;
         }
         finally
@@ -233,7 +228,15 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
 
         try
         {
-            return vn_magcap_has_usable_frame(rawHandle, x, y, width, height, out byte usable) == (int)NativeStatus.Ok
+            var rect = new M12Native.VnMagcapRect
+            {
+                X = x,
+                Y = y,
+                Width = width,
+                Height = height
+            };
+            byte usable = 0;
+            return vn_magcap_has_usable_frame_v2(rawHandle, &rect, &usable) == (int)NativeStatus.Ok
                 && usable != 0;
         }
         finally
@@ -249,16 +252,32 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
             return "native source unavailable";
         }
 
+        VnOwnedBytes owned = default;
         try
         {
-            char* buffer = stackalloc char[DebugStatusCapacity];
-            return vn_magcap_debug_status(rawHandle, x, y, width, height, buffer, DebugStatusCapacity, out int length)
-                == (int)NativeStatus.Ok
-                ? new string(buffer, 0, length)
-                : "status unavailable";
+            var rect = new M12Native.VnMagcapRect
+            {
+                X = x,
+                Y = y,
+                Width = width,
+                Height = height
+            };
+            if (vn_magcap_debug_status_utf8_v2(rawHandle, &rect, &owned) != (int)NativeStatus.Ok)
+            {
+                return "status unavailable";
+            }
+
+            if (owned.Ptr == 0 || owned.Len == 0)
+            {
+                return string.Empty;
+            }
+
+            int safeLen = Math.Clamp(unchecked((int)Math.Min(owned.Len, int.MaxValue)), 0, MaxDebugStatusBytes);
+            return Encoding.UTF8.GetString(new ReadOnlySpan<byte>((void*)owned.Ptr, safeLen));
         }
         finally
         {
+            owned.Free();
             ReleaseRawHandle(addedRef);
         }
     }
@@ -280,15 +299,17 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
         {
             fixed (byte* pPixels = pixels)
             {
-                _ = vn_magcap_test_install_frame(
-                    rawHandle,
-                    ready ? (byte)1 : (byte)0,
-                    running ? (byte)1 : (byte)0,
-                    width,
-                    height,
-                    pPixels,
-                    pixels.Length,
-                    frameAgeMs);
+                var req = new M12Native.VnMagcapInstallFrameReq
+                {
+                    Pixels = pPixels,
+                    FrameAgeMs = frameAgeMs,
+                    Width = width,
+                    Height = height,
+                    PixelBytes = pixels.Length,
+                    Ready = ready ? (byte)1 : (byte)0,
+                    Running = running ? (byte)1 : (byte)0
+                };
+                _ = vn_magcap_test_install_frame_v2(rawHandle, &req);
             }
         }
         finally
@@ -299,24 +320,32 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
 
     protected override bool ReleaseHandle()
     {
-        int rc = vn_magcap_destroy((long)handle, out byte released);
-        LastDestroyReleased = released != 0;
-        return rc == (int)NativeStatus.Ok;
+        long rawHandle = handle;
+        if (rawHandle <= 0)
+        {
+            LastDestroyReleased = true;
+            return true;
+        }
+
+        byte released = 0;
+        bool ok = vn_magcap_destroy_v2(rawHandle, out released) == (int)NativeStatus.Ok;
+        LastDestroyReleased = ok && released != 0;
+        return ok;
     }
 
     private bool TryAcquireRawHandle(out long rawHandle, out bool addedRef)
     {
-        rawHandle = 0;
         addedRef = false;
-        if (IsClosed || IsInvalid)
+        if (IsInvalid || IsClosed)
         {
+            rawHandle = 0;
             return false;
         }
 
         try
         {
             DangerousAddRef(ref addedRef);
-            rawHandle = (long)DangerousGetHandle();
+            rawHandle = handle;
             return rawHandle > 0;
         }
         catch (ObjectDisposedException)
@@ -327,6 +356,7 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
                 addedRef = false;
             }
 
+            rawHandle = 0;
             return false;
         }
     }

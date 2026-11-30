@@ -34,13 +34,10 @@ public sealed partial class GlassBoxBlurTests
         for (int pass = 0; pass < 3; pass++)
         {
             BaselineBoxBlur.BoxBlurHorizontal(expected, oldScratch, w, radius, 0, h);
-            GlassBoxBlur.Horizontal(actual, newScratch, w, radius, 0, h / 2);
-            GlassBoxBlur.Horizontal(actual, newScratch, w, radius, h / 2, h);
+            GlassBoxBlur.Horizontal(actual, newScratch, w, h, radius);
             Assert.True(oldScratch.AsSpan().SequenceEqual(newScratch), "Horizontal pixels differ");
             BaselineBoxBlur.BoxBlurVertical(oldScratch, expected, w, h, radius, 0, w);
-            Parallel.Invoke(
-                () => GlassBoxBlur.Vertical(newScratch, actual, w, h, radius, 0, w / 2),
-                () => GlassBoxBlur.Vertical(newScratch, actual, w, h, radius, w / 2, w));
+            GlassBoxBlur.Vertical(newScratch, actual, w, h, radius);
             Assert.True(expected.AsSpan().SequenceEqual(actual), "Vertical pixels differ");
         }
     }
@@ -53,8 +50,8 @@ public sealed partial class GlassBoxBlurTests
         const int w = 131, h = 79;
         byte[] pixels = Enumerable.Repeat(value, w * h * 4).ToArray();
         byte[] scratch = new byte[pixels.Length], output = new byte[pixels.Length];
-        GlassBoxBlur.Horizontal(pixels, scratch, w, 20, 0, h);
-        GlassBoxBlur.Vertical(scratch, output, w, h, 20, 0, w);
+        GlassBoxBlur.Horizontal(pixels, scratch, w, h, 20);
+        GlassBoxBlur.Vertical(scratch, output, w, h, 20);
         Assert.True(pixels.AsSpan().SequenceEqual(output));
     }
 

@@ -646,8 +646,8 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
 
             byte[] actualHoriz = new byte[input.Length];
             byte[] actualVert = new byte[input.Length];
-            GlassBoxBlur.Horizontal(input, actualHoriz, w, radius, 0, h);
-            GlassBoxBlur.Vertical(actualHoriz, actualVert, w, h, radius, 0, w);
+            GlassBoxBlur.Horizontal(input, actualHoriz, w, h, radius);
+            GlassBoxBlur.Vertical(actualHoriz, actualVert, w, h, radius);
 
             Assert.Equal(expectedHoriz, actualHoriz);
             Assert.Equal(expectedVert, actualVert);
@@ -1348,8 +1348,8 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
 
                 byte[] tmp = new byte[blurIn.Length];
                 byte[] outBuf = new byte[blurIn.Length];
-                GlassBoxBlur.Horizontal(blurIn, tmp, bw, br, 0, bh);
-                GlassBoxBlur.Vertical(tmp, outBuf, bw, bh, br, 0, bw);
+                GlassBoxBlur.Horizontal(blurIn, tmp, bw, bh, br);
+                GlassBoxBlur.Vertical(tmp, outBuf, bw, bh, br);
                 if (!outBuf.AsSpan().SequenceEqual(blurExpectedVert))
                     failures.Enqueue($"Blur mismatch on iter {iteration}");
 
@@ -1618,8 +1618,41 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
     }
 
     [Fact]
-    public void AbiV2_SafeHandleErrorPathsAndCreateDestroyCycles_DoNotLeak()
+    public unsafe void AbiV2_SafeHandleErrorPathsAndCreateDestroyCycles_DoNotLeak()
     {
+        Assert.Equal(536, sizeof(M12Native.VnGpuFrame));
+        Assert.Equal(32, sizeof(M12Native.VnGpuDiagnostics));
+        Assert.Equal(32, sizeof(M12Native.VnGlassPresenterCreateRequest));
+        Assert.Equal(24, sizeof(M12Native.VnGlassPresenterRecreateRequest));
+        Assert.Equal(24, sizeof(M12Native.VnGlassPresenterOpenResult));
+        Assert.Equal(16, sizeof(M12Native.VnPixelUploadSlice));
+        Assert.Equal(16, sizeof(M12Native.VnMagcapRect));
+        Assert.Equal(24, sizeof(M12Native.VnMagcapCaptureReq));
+        Assert.Equal(24, sizeof(M12Native.VnMagcapCompleteFrameReq));
+        Assert.Equal(32, sizeof(M12Native.VnMagcapInstallFrameReq));
+        Assert.Equal(40, sizeof(M12Native.VnBackdropCompositeReq));
+        Assert.Equal(152, sizeof(M12Native.VnGlassMapParamsV2));
+        Assert.Equal(16, sizeof(M12Native.VnGlassBoxBlurReq));
+        Assert.Equal(20, sizeof(M12Native.VnGlassRefractRenderReq));
+        Assert.Equal(16, sizeof(M12Native.VnGlassGaussianRadiiReq));
+        Assert.Equal(40, sizeof(M12Native.VnGlassRefractionLutReq));
+        Assert.Equal(16, sizeof(M12Native.VnGlassHash128));
+        Assert.Equal(40, sizeof(M12Native.VnGlassSubmitFrameReq));
+        Assert.Equal(24, sizeof(M12Native.VnBackdropSampleOpticsReq));
+        Assert.Equal(16, sizeof(M12Native.VnBackdropAnalyzeSamplesReq));
+        Assert.Equal(32, sizeof(M12Native.VnGlassBackdropOpticsOutV2));
+        Assert.Equal(32, sizeof(M12Native.VnCpuRimOpacitiesReq));
+        Assert.Equal(72, sizeof(M12Native.VnCpuRimOpacitiesV2));
+        Assert.Equal(80, sizeof(M12Native.VnDynamicFresnelStepReq));
+        Assert.Equal(96, sizeof(M12Native.VnDynamicFresnelStepV2));
+        Assert.Equal(128, sizeof(M12Native.VnGlassInteractionStateV2));
+        Assert.Equal(56, sizeof(M12Native.VnGlassFrameHistoryState));
+        Assert.Equal(16, sizeof(M12Native.VnGlassFrameCheckReq));
+        Assert.Equal(16, sizeof(M12Native.VnGlassClampOriginReq));
+        Assert.Equal(32, sizeof(M12Native.VnGlassRefractionAmpReq));
+        Assert.Equal(48, sizeof(M12Native.VnGlassSamplingMarginReq));
+        Assert.Equal(224, sizeof(M12Native.VnLiquidGlassScalarsV2));
+
         Assert.Equal((int)NativeStatus.InvalidArgument, GlassPresenterSafeHandle.DestroyRaw(0));
         Assert.Equal((int)NativeStatus.InvalidArgument, GlassPresenterSafeHandle.DestroyRaw(999_999_999));
         Assert.Throws<InvalidOperationException>(() =>
@@ -1636,9 +1669,18 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             var (ready, running) = mag.GetState();
             Assert.False(ready);
             Assert.False(running);
+            Assert.False(string.IsNullOrEmpty(mag.GetDebugStatus(0, 0, 64, 64)));
         }
 
         Assert.Equal((int)NativeStatus.Ok, MagnifierCaptureSafeHandle.DestroyRaw(999_999_999));
+
+        var preparedFrame = new M12Native.VnGpuFrame { Width = 32, Height = 32, Blur = 0.25f };
+        preparedFrame.Lens[0] = 64f;
+        preparedFrame.Lens[4] = 64f;
+        preparedFrame.Lens[8] = 32f;
+        preparedFrame.Lens[12] = 32f;
+        M12Native.PrepareGpuFrame(ref preparedFrame);
+        Assert.True(preparedFrame.Lens[1] > 0f);
 
         SharedStaTestRunner.Run(() =>
         {
@@ -1762,8 +1804,8 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         {
             NativeBackendRouter.CompareStatus("M12", "blur_h", cppBlurH(pIn, pCh, 16, 2, 0, 8), VnOk);
             NativeBackendRouter.CompareStatus("M12", "blur_v", cppBlurV(pCh, pCv, 16, 8, 2, 0, 16), VnOk);
-            M12Native.BoxBlurHorizontal(pIn, pRh, 16, 2, 0, 8);
-            M12Native.BoxBlurVertical(pRh, pRv, 16, 8, 2, 0, 16);
+            M12Native.BoxBlur(pIn, pRh, 16, 8, 2, 0);
+            M12Native.BoxBlur(pRh, pRv, 16, 8, 2, 1);
         }
         NativeBackendRouter.CompareBuffer("M12", "box_blur", cppV, rustV);
 
@@ -1793,13 +1835,13 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
 
         VnCpuRimOpacities cppRimOut = default;
         NativeBackendRouter.CompareStatus("M12", "rim_opacities", cppRim(0.5, 0.4, 0.3, 0.2, &cppRimOut), VnOk);
-        M12Native.VnCpuRimOpacities rustRimOut = M12Native.ComputeCpuRimOpacities(0.5, 0.4, 0.3, 0.2);
+        M12Native.VnCpuRimOpacitiesV2 rustRimOut = M12Native.ComputeCpuRimOpacities(0.5, 0.4, 0.3, 0.2);
         Assert.Equal(cppRimOut.ActiveFresnel, rustRimOut.ActiveFresnel, 12);
         Assert.Equal(cppRimOut.Rim, rustRimOut.Rim, 12);
         Assert.Equal(cppRimOut.Fresnel, rustRimOut.Fresnel, 12);
 
         var cppState = new VnGlassInteractionState { TargetX = 0.9, TargetY = 0.2, ActiveTarget = 1.0, LightX = 0.5, LightY = -0.08 };
-        var rustState = new M12Native.VnGlassInteractionState { TargetX = 0.9, TargetY = 0.2, ActiveTarget = 1.0, LightX = 0.5, LightY = -0.08 };
+        var rustState = new M12Native.VnGlassInteractionStateV2 { TargetX = 0.9, TargetY = 0.2, ActiveTarget = 1.0, LightX = 0.5, LightY = -0.08 };
         byte cppSettled = 0;
         NativeBackendRouter.CompareStatus("M12", "interaction", cppInteract(&cppState, 1.0 / 120.0, &cppSettled), VnOk);
         bool rustSettled = M12Native.AdvanceInteraction(ref rustState, 1.0 / 120.0);

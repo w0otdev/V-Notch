@@ -11,7 +11,7 @@ internal sealed class LiquidGlassInteractionState
     private const double RestLightX = 0.5;
     private const double RestLightY = -0.08;
 
-    private M12Native.VnGlassInteractionState _state = new()
+    private M12Native.VnGlassInteractionStateV2 _state = new()
     {
         TargetX = 0.5,
         TargetY = 0.5,

@@ -1,20 +1,10 @@
 #pragma warning disable S6640 // Direct unmanaged memory pointers and DIB raster processing are required for high-performance real-time glass rendering
 
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Threading;
-using System.Threading.Tasks;
-using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Threading;
-using Microsoft.Win32.SafeHandles;
 using VNotch.Interop;
-using VNotch.Services;
 using static VNotch.Services.Win32Interop;
 
 namespace VNotch.Controllers;
@@ -94,13 +84,6 @@ public sealed partial class LiquidGlassController : IDisposable
         _dibW = _dibH = 0;
     }
 
-    private const int ParallelPixelThreshold = 40_000;
-
-    private static readonly ParallelOptions ParallelOpts = new()
-    {
-        MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount - 1, 8))
-    };
-
     private unsafe void Refract(GlassParams p, byte[]? sourceOverride)
     {
         if (sourceOverride == null)
@@ -127,31 +110,9 @@ public sealed partial class LiquidGlassController : IDisposable
         fixed (byte* dst = _outBuffer)
         fixed (int* mapPtr = _refractMap)
         {
-            if (count >= ParallelPixelThreshold)
-            {
-                int chunks = Math.Max(1, ParallelOpts.MaxDegreeOfParallelism);
-                int chunkPixels = (count + chunks - 1) / chunks;
-                IntPtr srcP = (IntPtr)src, dstP = (IntPtr)dst, mapP = (IntPtr)mapPtr;
-                int st = stride;
-
-                Parallel.For(0, chunks, ParallelOpts, chunk =>
-                {
-                    int start = chunk * chunkPixels;
-                    int end = Math.Min(count, start + chunkPixels);
-                    if (start < end)
-                    {
-                        M12Native.RefractGather(
-                            (byte*)srcP, (byte*)dstP, (int*)mapP, st, start, end,
-                            adjust, satFactor, brightAdd);
-                    }
-                });
-            }
-            else
-            {
-                M12Native.RefractGather(
-                    src, dst, mapPtr, stride, 0, count,
-                    adjust, satFactor, brightAdd);
-            }
+            M12Native.RefractRender(
+                src, dst, mapPtr, stride, count,
+                adjust, satFactor, brightAdd);
         }
     }
 
@@ -177,10 +138,6 @@ public sealed partial class LiquidGlassController : IDisposable
 
         byte[] a = _sourceBlurBuffer, b = _sourceBlurTmp;
         int maximumRadius = Math.Max(1, Math.Min(w, h) / 2);
-        const int rowStripe = 16;
-        const int colStripe = 64;
-        int rowStripes = (h + rowStripe - 1) / rowStripe;
-        int colStripes = (w + colStripe - 1) / colStripe;
         bool blurred = false;
 
         for (int pass = 0; pass < passRadii.Length; pass++)
@@ -188,30 +145,18 @@ public sealed partial class LiquidGlassController : IDisposable
             int r = Math.Clamp(passRadii[pass], 0, maximumRadius);
             if (r < 1) continue;
 
+            // src and dst must stay disjoint across every pass: (_dibBits/a) -> b -> a.
             if (!blurred)
             {
-                IntPtr srcBits = _dibBits;
-                if (h >= 64)
-                    Parallel.For(0, rowStripes, ParallelOpts, stripe => GlassBoxBlur.Horizontal(
-                        srcBits, b, w, r, stripe * rowStripe, Math.Min(h, (stripe + 1) * rowStripe)));
-                else
-                    GlassBoxBlur.Horizontal(srcBits, b, w, r, 0, h);
+                GlassBoxBlur.Horizontal(_dibBits, b, w, h, r);
                 blurred = true;
             }
             else
             {
-                if (h >= 64)
-                    Parallel.For(0, rowStripes, ParallelOpts, stripe => GlassBoxBlur.Horizontal(
-                        a, b, w, r, stripe * rowStripe, Math.Min(h, (stripe + 1) * rowStripe)));
-                else
-                    GlassBoxBlur.Horizontal(a, b, w, r, 0, h);
+                GlassBoxBlur.Horizontal(a, b, w, h, r);
             }
 
-            if (w >= colStripe)
-                Parallel.For(0, colStripes, ParallelOpts, stripe => GlassBoxBlur.Vertical(
-                    b, a, w, h, r, stripe * colStripe, Math.Min(w, (stripe + 1) * colStripe)));
-            else
-                GlassBoxBlur.Vertical(b, a, w, h, r, 0, w);
+            GlassBoxBlur.Vertical(b, a, w, h, r);
         }
 
         if (!blurred)
@@ -247,19 +192,8 @@ public sealed partial class LiquidGlassController : IDisposable
         UpdateMapCacheState(p, d);
         EnsureMapBuffers(d.OutW, d.OutH);
 
-        var nativeParams = new M12Native.VnGlassMapParams
+        var nativeParams = new M12Native.VnGlassMapParamsV2
         {
-            OutW = d.OutW,
-            OutH = d.OutH,
-            SrcW = d.SrcW,
-            SrcH = d.SrcH,
-            Margin = d.Margin,
-            NotchW = d.NotchW,
-            NotchH = d.NotchH,
-            NotchOffX = d.NotchOffX,
-            NotchOffY = d.NotchOffY,
-            CaptureShiftX = d.CaptureShiftX,
-            CaptureShiftY = d.CaptureShiftY,
             OutScale = _outScale,
             TopCornerRadius = p.TopCornerRadius,
             BottomCornerRadius = p.BottomCornerRadius,
@@ -273,6 +207,17 @@ public sealed partial class LiquidGlassController : IDisposable
             RefractionD = p.RefractionD,
             Refraction = p.Refraction,
             ZRadius = p.ZRadius,
+            OutW = d.OutW,
+            OutH = d.OutH,
+            SrcW = d.SrcW,
+            SrcH = d.SrcH,
+            Margin = d.Margin,
+            NotchW = d.NotchW,
+            NotchH = d.NotchH,
+            NotchOffX = d.NotchOffX,
+            NotchOffY = d.NotchOffY,
+            CaptureShiftX = d.CaptureShiftX,
+            CaptureShiftY = d.CaptureShiftY,
             BevelMode = p.BevelMode
         };
 
@@ -282,27 +227,7 @@ public sealed partial class LiquidGlassController : IDisposable
             M12Native.BuildRefractionLut(
                 p.FPower, p.RefractionA, p.RefractionB, p.RefractionC, p.RefractionD,
                 lutPtr, RefractionLutSize);
-
-            if (d.OutH >= 64)
-            {
-                const int stripeRows = 16;
-                int stripes = (d.OutH + stripeRows - 1) / stripeRows;
-                IntPtr lutAddr = (IntPtr)lutPtr;
-                IntPtr mapAddr = (IntPtr)mapPtr;
-                int outH = d.OutH;
-                Parallel.For(0, stripes, ParallelOpts, stripe =>
-                {
-                    int y0 = stripe * stripeRows;
-                    int y1 = Math.Min(outH, y0 + stripeRows);
-                    M12Native.BuildRefractionRows(
-                        in nativeParams, (double*)lutAddr, RefractionLutSize, y0, y1, (int*)mapAddr);
-                });
-            }
-            else
-            {
-                M12Native.BuildRefractionRows(
-                    in nativeParams, lutPtr, RefractionLutSize, 0, d.OutH, mapPtr);
-            }
+            M12Native.BuildRefractionMap(in nativeParams, lutPtr, RefractionLutSize, mapPtr);
         }
 
         return true;

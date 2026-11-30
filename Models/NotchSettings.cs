@@ -431,7 +431,7 @@ public class LiquidGlassConfig
         return clone;
     }
 
-    private M12Native.VnLiquidGlassScalars ToNative() => new()
+    private M12Native.VnLiquidGlassScalarsV2 ToNative() => new()
     {
         BlurAmount = BlurAmount,
         Refraction = Refraction,
@@ -442,16 +442,11 @@ public class LiquidGlassConfig
         Specular = Specular,
         Fresnel = Fresnel,
         Distortion = Distortion,
-        CornerRadius = CornerRadius,
         ZRadius = ZRadius,
         Opacity = Opacity,
         Saturation = Saturation,
         Brightness = Brightness,
         ShadowOpacity = ShadowOpacity,
-        ShadowSpread = ShadowSpread,
-        BevelMode = BevelMode,
-        TargetFps = TargetFps,
-        Variant = Variant,
         PowerFactor = PowerFactor,
         RefractionA = RefractionA,
         RefractionB = RefractionB,
@@ -463,6 +458,11 @@ public class LiquidGlassConfig
         GlowBias = GlowBias,
         GlowEdge0 = GlowEdge0,
         GlowEdge1 = GlowEdge1,
+        CornerRadius = CornerRadius,
+        ShadowSpread = ShadowSpread,
+        BevelMode = BevelMode,
+        TargetFps = TargetFps,
+        Variant = Variant,
         HideFromScreenCapture = HideFromScreenCapture ? (byte)1 : (byte)0,
         UseGpuRefraction = UseGpuRefraction ? (byte)1 : (byte)0,
         UseUltimateGpu = UseUltimateGpu ? (byte)1 : (byte)0,
