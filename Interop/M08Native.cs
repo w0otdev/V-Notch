@@ -336,6 +336,30 @@ internal static unsafe partial class M08Native
         private fixed byte _reserved[7];
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnClipboardDropEvalReq
+    {
+        public byte* CategoryUtf8;
+        public int* EntryKindsPtr;
+        public byte* FilePathsPostcard;
+        public byte* TextUtf8;
+        public byte* HtmlUtf8;
+        public byte* UriListUtf8;
+        public byte* ImageUrlUtf8;
+        public byte* DownloadUrlUtf8;
+        public uint CategoryLen;
+        public uint EntryCount;
+        public uint FilePathsLen;
+        public uint TextLen;
+        public uint HtmlLen;
+        public uint UriListLen;
+        public uint ImageUrlLen;
+        public uint DownloadUrlLen;
+        public byte Mode;
+        public byte HasRawImage;
+        private fixed byte _reserved[6];
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_clipboard_store_open(long sessionHandle, VnClipboardOpenReq* req, out long outStoreHandle);
 
@@ -395,6 +419,12 @@ internal static unsafe partial class M08Native
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_clipboard_motion_card_delay(int itemIndex, int animatedCount, int baseDelayMs, out int outDelayMs);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_clipboard_try_parse_color_v2(byte* textUtf8, uint textLen, out uint outArgb, out byte outOk);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_clipboard_eval_drop_category_v2(VnClipboardDropEvalReq* req, out byte outMatches);
 
     internal static VnClipboardSelectionResp EvalSelection(ref VnClipboardSelectionReq req)
     {
@@ -486,6 +516,11 @@ internal static unsafe partial class M08Native
     internal static void EvalMotionStagger(ReadOnlySpan<int> candidateIndices, int baseDelayMs, Span<int> outSortedPositions, Span<int> outDelaysMs)
     {
         if (candidateIndices.IsEmpty) return;
+        if (outSortedPositions.Length < candidateIndices.Length || outDelaysMs.Length < candidateIndices.Length)
+        {
+            throw new ArgumentException("Output span lengths must be at least candidateIndices.Length.");
+        }
+
         fixed (int* inPtr = candidateIndices)
         fixed (int* posPtr = outSortedPositions)
         fixed (int* delayPtr = outDelaysMs)
@@ -500,6 +535,91 @@ internal static unsafe partial class M08Native
             NativeResult.RequireSuccess(status, nameof(vn_clipboard_motion_stagger_v2));
         }
     }
+
+    internal static bool TryParseColor(string? text, out uint argb)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            argb = 0;
+            return false;
+        }
+
+        uint parsedArgb = 0;
+        byte ok = WithUtf8(text, (ptr, len) =>
+        {
+            int status = vn_clipboard_try_parse_color_v2(ptr, len, out uint value, out byte matched);
+            NativeResult.RequireSuccess(status, nameof(vn_clipboard_try_parse_color_v2));
+            parsedArgb = value;
+            return matched;
+        });
+        argb = parsedArgb;
+        return ok != 0;
+    }
+
+    internal static bool EvalDropCategoryEntries(string category, ReadOnlySpan<int> entryKinds, string[]? filePaths)
+    {
+        if (string.IsNullOrEmpty(category)) return false;
+        byte[] categoryUtf8 = Encoding.UTF8.GetBytes(category);
+        byte[] pathsPostcard = filePaths is { Length: > 0 } ? M08Postcard.EncodeStringList(filePaths) : [];
+        fixed (byte* catPtr = categoryUtf8)
+        fixed (int* kindsPtr = entryKinds)
+        fixed (byte* pathsPtr = pathsPostcard)
+        {
+            var req = new VnClipboardDropEvalReq
+            {
+                CategoryUtf8 = catPtr,
+                CategoryLen = (uint)categoryUtf8.Length,
+                EntryKindsPtr = entryKinds.IsEmpty ? null : kindsPtr,
+                EntryCount = (uint)entryKinds.Length,
+                FilePathsPostcard = pathsPostcard.Length == 0 ? null : pathsPtr,
+                FilePathsLen = (uint)pathsPostcard.Length,
+                Mode = 0,
+            };
+            int status = vn_clipboard_eval_drop_category_v2(&req, out byte matches);
+            NativeResult.RequireSuccess(status, nameof(vn_clipboard_eval_drop_category_v2));
+            return matches != 0;
+        }
+    }
+
+    internal static bool EvalDropCategoryPayload(string category, VNotch.Services.Clipboard.ClipboardDropReader.Payload payload)
+    {
+        if (string.IsNullOrEmpty(category)) return false;
+        byte[] categoryUtf8 = Encoding.UTF8.GetBytes(category);
+        byte[] pathsPostcard = payload.FilePaths is { Length: > 0 } ? M08Postcard.EncodeStringList(payload.FilePaths) : [];
+        byte[] textUtf8 = EncodeUtf8OrEmpty(payload.Text);
+        byte[] htmlUtf8 = EncodeUtf8OrEmpty(payload.Html);
+        byte[] uriUtf8 = EncodeUtf8OrEmpty(payload.UriList);
+        byte[] imgUrlUtf8 = EncodeUtf8OrEmpty(payload.ImageUrl);
+        byte[] dlUrlUtf8 = EncodeUtf8OrEmpty(payload.DownloadUrl);
+        fixed (byte* catPtr = categoryUtf8, pathsPtr = pathsPostcard, tPtr = textUtf8, hPtr = htmlUtf8, uPtr = uriUtf8, iPtr = imgUrlUtf8, dPtr = dlUrlUtf8)
+        {
+            var req = new VnClipboardDropEvalReq
+            {
+                CategoryUtf8 = catPtr,
+                CategoryLen = (uint)categoryUtf8.Length,
+                FilePathsPostcard = pathsPostcard.Length == 0 ? null : pathsPtr,
+                FilePathsLen = (uint)pathsPostcard.Length,
+                TextUtf8 = textUtf8.Length == 0 ? null : tPtr,
+                TextLen = (uint)textUtf8.Length,
+                HtmlUtf8 = htmlUtf8.Length == 0 ? null : hPtr,
+                HtmlLen = (uint)htmlUtf8.Length,
+                UriListUtf8 = uriUtf8.Length == 0 ? null : uPtr,
+                UriListLen = (uint)uriUtf8.Length,
+                ImageUrlUtf8 = imgUrlUtf8.Length == 0 ? null : iPtr,
+                ImageUrlLen = (uint)imgUrlUtf8.Length,
+                DownloadUrlUtf8 = dlUrlUtf8.Length == 0 ? null : dPtr,
+                DownloadUrlLen = (uint)dlUrlUtf8.Length,
+                Mode = 1,
+                HasRawImage = payload.RawImageBytes.Length > 0 ? (byte)1 : (byte)0,
+            };
+            int status = vn_clipboard_eval_drop_category_v2(&req, out byte matches);
+            NativeResult.RequireSuccess(status, nameof(vn_clipboard_eval_drop_category_v2));
+            return matches != 0;
+        }
+    }
+
+    internal static byte[] EncodeUtf8OrEmpty(string? value)
+        => string.IsNullOrEmpty(value) ? [] : Encoding.UTF8.GetBytes(value);
 
     internal static VnClipboardReflowOut EvalMotionReflow(ref VnClipboardReflowRequest req)
     {

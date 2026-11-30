@@ -64,7 +64,7 @@ public sealed class AuditRemediationTests : IDisposable
         Directory.SetLastWriteTimeUtc(Path.GetDirectoryName(export)!, DateTime.UtcNow.AddHours(-3));
         await store.PruneAsync(DateTime.UtcNow);
         Assert.Equal("keep clipboard data", await File.ReadAllTextAsync(export));
-        await store.KeepClipboardExportsAsync([]);
+        await store.ReleasePersonalExportsAsync([export]);
         await store.PruneAsync(DateTime.UtcNow);
         Assert.False(File.Exists(export));
     }

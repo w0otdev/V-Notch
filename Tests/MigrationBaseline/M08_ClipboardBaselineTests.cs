@@ -1876,6 +1876,7 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         Assert.Equal(16, Marshal.SizeOf<M08Native.VnClipboardStaggerRequest>());
         Assert.Equal(48, Marshal.SizeOf<M08Native.VnClipboardReflowRequest>());
         Assert.Equal(24, Marshal.SizeOf<M08Native.VnClipboardReflowOut>());
+        Assert.Equal(104, Marshal.SizeOf<M08Native.VnClipboardDropEvalReq>());
 
         // Error paths on ABI 2.2 store open / invalid handle.
         Assert.NotEqual(VnOk, M08Native.vn_clipboard_store_open(0, null, out _));
@@ -1894,6 +1895,11 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
 
             var res = handle.Capture(new ClipboardCapture { Text = $"leak-cycle-{cycle}" }, approved: true);
             Assert.NotNull(res.Entry);
+            var fetched = handle.TryGetEntry(res.Entry!.Id);
+            Assert.NotNull(fetched);
+            Assert.Equal(res.Entry!.Id, fetched!.Id);
+            var (_, rawOrder) = handle.GetMetadata();
+            Assert.NotNull(rawOrder);
 
             var (_, page) = handle.Search("leak-cycle", "All", 0, 50, DateTime.UtcNow.Ticks);
             Assert.NotEmpty(page.Cards);
@@ -1977,5 +1983,11 @@ public sealed partial class M08_ClipboardBaselineTests : IDisposable
         };
         var reflowOut = M08Native.EvalMotionReflow(ref reflowReq);
         Assert.Equal(1, reflowOut.ShouldAnimate);
+
+        Assert.Throws<ArgumentException>(() => M08Native.EvalMotionStagger([0, 1], 18, new int[1], new int[2]));
+        Assert.True(M08Native.TryParseColor("rgba(10, 20, 30, 0.5)", out uint parsedRgba));
+        Assert.Equal(0x800A141Eu, parsedRgba);
+        Assert.False(M08Native.EvalDropCategoryEntries("Files", [], [@"\\.\NUL"]));
+        Assert.True(M08Native.EvalDropCategoryEntries("Files", [], [@"C:\docs\note.txt"]));
     }
 }

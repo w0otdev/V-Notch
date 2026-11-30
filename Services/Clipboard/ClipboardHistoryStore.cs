@@ -6,7 +6,6 @@ using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
@@ -34,12 +33,11 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     private readonly LatestQuery<M08Postcard.SearchPageResult> _queries = new();
     private readonly object _stateGate = new();
     private readonly Dictionary<string, int> _categoryCounts = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _personalExportPaths = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<Guid, List<string>> _exportedPathsByEntry = [];
 
     private ClipboardStoreSafeHandle? _handle;
     private ClipboardLabel[] _labels = CreateDefaultLabels();
     private string[] _categoryOrder = [.. DefaultCategoryOrder];
+    private bool _hasCustomCategoryOrder;
     private bool _personalUnlocked;
     private bool _disposed;
 
@@ -63,32 +61,32 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
     public int MaxUnpinnedEntries
     {
-        get => _maxUnpinnedEntries;
-        set { _maxUnpinnedEntries = value; SyncPolicyIfOpen(); }
+        get { lock (_stateGate) return _maxUnpinnedEntries; }
+        set { lock (_stateGate) _maxUnpinnedEntries = value; SyncPolicyIfOpen(); }
     }
 
     public long MaxUnpinnedBytes
     {
-        get => _maxUnpinnedBytes;
-        set { _maxUnpinnedBytes = value; SyncPolicyIfOpen(); }
+        get { lock (_stateGate) return _maxUnpinnedBytes; }
+        set { lock (_stateGate) _maxUnpinnedBytes = value; SyncPolicyIfOpen(); }
     }
 
     public int RetentionDays
     {
-        get => _retentionDays;
-        set { _retentionDays = value; SyncPolicyIfOpen(); }
+        get { lock (_stateGate) return _retentionDays; }
+        set { lock (_stateGate) _retentionDays = value; SyncPolicyIfOpen(); }
     }
 
     public int SensitiveTtlSeconds
     {
-        get => _sensitiveTtlSeconds;
-        set { _sensitiveTtlSeconds = value; SyncPolicyIfOpen(); }
+        get { lock (_stateGate) return _sensitiveTtlSeconds; }
+        set { lock (_stateGate) _sensitiveTtlSeconds = value; SyncPolicyIfOpen(); }
     }
 
     public bool AutoDeleteSensitive
     {
-        get => _autoDeleteSensitive;
-        set { _autoDeleteSensitive = value; SyncPolicyIfOpen(); }
+        get { lock (_stateGate) return _autoDeleteSensitive; }
+        set { lock (_stateGate) _autoDeleteSensitive = value; SyncPolicyIfOpen(); }
     }
 
     public bool IsPersonalUnlocked => Volatile.Read(ref _personalUnlocked);
@@ -102,8 +100,10 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         return RunWrite(() =>
         {
             var handle = EnsureOpen();
-            var labels = LoadLabelsFromDisk();
-            var order = LoadCategoryOrderFromDisk(labels);
+            var (customLabels, rawOrder) = handle.GetMetadata();
+            var labels = BuildLabels(customLabels);
+            var order = BuildCategoryOrder(rawOrder, labels);
+            lock (_stateGate) _hasCustomCategoryOrder = rawOrder.Length > 0;
             Volatile.Write(ref _labels, labels);
             Volatile.Write(ref _categoryOrder, order);
             var (_, page) = handle.Search(string.Empty, "All", 0, 1, DateTime.UtcNow.Ticks);
@@ -143,11 +143,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         }
     }
 
-    public ClipboardEntry? GetEntry(Guid id)
-    {
-        return Snapshot(personal: false).FirstOrDefault(e => e.Id == id)
-            ?? Snapshot(personal: true).FirstOrDefault(e => e.Id == id);
-    }
+    public ClipboardEntry? GetEntry(Guid id) => EnsureOpen().TryGetEntry(id);
 
     public bool IsLabel(string? category)
         => !string.IsNullOrEmpty(category) && (DefaultGroupNames.Contains(category, StringComparer.OrdinalIgnoreCase)
@@ -201,18 +197,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         {
             cancellation.ThrowIfCancellationRequested();
             EnsurePolicyCurrent();
-            return EnsureOpen().ResolveDrop(
-                payload.Text,
-                payload.Html,
-                payload.DownloadUrl,
-                payload.UriList,
-                payload.ImageUrl,
-                payload.RawImageBytes,
-                payload.RawWidth,
-                payload.RawHeight,
-                payload.RawStride,
-                payload.FilePaths,
-                allowNetwork);
+            return EnsureOpen().ResolveDrop(payload, allowNetwork);
         }, cancellation);
     }
 
@@ -252,9 +237,10 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     {
         return Task.Run(() =>
         {
-            var content = EnsureOpen().TryGetContent(id)
+            var handle = EnsureOpen();
+            var content = handle.TryGetContent(id)
                 ?? throw new KeyNotFoundException($"Clipboard entry '{id}' was not found.");
-            return GetEntry(id) is { } live ? content with { Entry = live } : content;
+            return handle.TryGetEntry(id) is { } live ? content with { Entry = live } : content;
         });
     }
 
@@ -293,8 +279,10 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
             var updatedLabels = currentLabels.Append(created).ToArray();
             var prevOrder = Volatile.Read(ref _categoryOrder);
+            bool hasCustomOrder;
+            lock (_stateGate) hasCustomOrder = _hasCustomCategoryOrder;
             string[] updatedOrder;
-            if (!File.Exists(Path.Combine(_root, "category-order.json")))
+            if (!hasCustomOrder)
             {
                 int archiveIdx = Array.IndexOf(prevOrder, "Archive");
                 updatedOrder = archiveIdx >= 0
@@ -342,6 +330,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
             byte[] payload = M08Postcard.EncodeStringList(next);
             EnsureOpen().Update(5, Guid.Empty, false, payload);
+            lock (_stateGate) _hasCustomCategoryOrder = true;
             Volatile.Write(ref _categoryOrder, next.ToArray());
             NotifyStoreMutated();
         });
@@ -468,7 +457,6 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         return RunWrite(() =>
         {
             EnsureOpen().Lock(resetVault: false);
-            lock (_stateGate) _personalExportPaths.Clear();
             NotifyStoreMutated();
         });
     }
@@ -479,95 +467,25 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         return RunWrite(() =>
         {
             EnsureOpen().Lock(resetVault: true);
-            lock (_stateGate) _personalExportPaths.Clear();
             NotifyStoreMutated();
         });
     }
 
     public Task<string[]> ExportFilesAsync(Guid id)
-    {
-        return Task.Run(() =>
-        {
-            string[] paths = EnsureOpen().Export(0, [id]);
-            string personalExports = Path.GetFullPath(Path.Combine(_root, "exports", "personal")) + Path.DirectorySeparatorChar;
-            lock (_stateGate)
-            {
-                if (!_exportedPathsByEntry.TryGetValue(id, out var list))
-                {
-                    list = [];
-                    _exportedPathsByEntry[id] = list;
-                }
-                foreach (string path in paths)
-                {
-                    list.Add(path);
-                    if (Path.GetFullPath(path).StartsWith(personalExports, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _personalExportPaths.Add(path);
-                    }
-                }
-            }
-            return paths;
-        });
-    }
+        => Task.Run(() => EnsureOpen().Export(0, [id]));
 
     public Task KeepClipboardExportsAsync(IEnumerable<string> paths)
     {
         ArgumentNullException.ThrowIfNull(paths);
         string[] pathArray = paths.ToArray();
-        lock (_stateGate)
-        {
-            foreach (string path in pathArray) _personalExportPaths.Remove(path);
-        }
         return Task.Run(() => EnsureOpen().Export(2, ReadOnlySpan<Guid>.Empty, pathArray));
     }
 
     public Task ReleasePersonalExportsAsync(IEnumerable<string>? paths = null)
     {
-        (string personalRoot, string personalRootPrefix) = GetPersonalExportsRoot();
-
-        string[]? pathArray;
-        lock (_stateGate)
-        {
-            if (paths == null)
-            {
-                pathArray = _personalExportPaths
-                    .Where(p => IsPersonalExportPath(p, personalRoot, personalRootPrefix))
-                    .ToArray();
-                _personalExportPaths.Clear();
-            }
-            else
-            {
-                List<string> filtered = [];
-                foreach (string path in paths)
-                {
-                    if (!IsPersonalExportPath(path, personalRoot, personalRootPrefix)) continue;
-                    string fullPath = Path.GetFullPath(path);
-                    filtered.Add(fullPath);
-                    _personalExportPaths.Remove(path);
-                    _personalExportPaths.Remove(fullPath);
-                }
-
-                pathArray = filtered.ToArray();
-            }
-        }
-
-        if (pathArray.Length == 0) return Task.CompletedTask;
+        string[] pathArray = paths?.ToArray() ?? [];
+        if (paths != null && pathArray.Length == 0) return Task.CompletedTask;
         return Task.Run(() => EnsureOpen().Export(1, ReadOnlySpan<Guid>.Empty, pathArray));
-    }
-
-    private static bool IsPersonalExportPath(string? candidate, string personalRoot, string personalRootPrefix)
-    {
-        if (string.IsNullOrWhiteSpace(candidate)) return false;
-        try
-        {
-            string full = Path.GetFullPath(candidate);
-            return full.StartsWith(personalRootPrefix, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(full, personalRoot, StringComparison.OrdinalIgnoreCase);
-        }
-        catch (Exception)
-        {
-            return false;
-        }
     }
 
     public Task DeleteAsync(Guid id) => DeleteManyAsync([id]);
@@ -578,9 +496,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         if (idArray.Length == 0) return Task.CompletedTask;
         return RunWrite(() =>
         {
-            var handle = EnsureOpen();
-            handle.Delete(0, idArray);
-            ReleaseExportsForEntries(handle, idArray);
+            EnsureOpen().Delete(0, idArray);
             NotifyStoreMutated();
         });
     }
@@ -594,12 +510,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
             var handle = EnsureOpen();
             if (idsCopy == null)
             {
-                var unprotectedIds = SearchSnapshotWithRetry(handle, "All").Cards
-                    .Where(c => !c.Entry.IsPinned && !c.Entry.IsArchived && !c.Entry.IsPersonal)
-                    .Select(c => c.Entry.Id)
-                    .ToArray();
                 handle.Delete(1, ReadOnlySpan<Guid>.Empty);
-                ReleaseExportsForEntries(handle, unprotectedIds);
             }
             else
             {
@@ -610,67 +521,9 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
                 Guid[] confirmed = idsCopy.Where(unprotected.Contains).Distinct().ToArray();
                 if (confirmed.Length == 0) return;
                 handle.Delete(0, confirmed);
-                ReleaseExportsForEntries(handle, confirmed);
             }
             NotifyStoreMutated();
         });
-    }
-
-    private (string Root, string Prefix) GetPersonalExportsRoot()
-    {
-        string root = Path.GetFullPath(Path.Combine(_root, "exports", "personal"));
-        string prefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            + Path.DirectorySeparatorChar;
-        return (root, prefix);
-    }
-
-    private void ReleaseExportsForEntries(ClipboardStoreSafeHandle handle, IEnumerable<Guid> entryIds)
-    {
-        List<string> toRelease = [];
-        string[] remainingPaths;
-        lock (_stateGate)
-        {
-            foreach (var id in entryIds)
-            {
-                if (!_exportedPathsByEntry.Remove(id, out var paths)) continue;
-                foreach (string path in paths)
-                {
-                    _personalExportPaths.Remove(path);
-                    toRelease.Add(path);
-                }
-            }
-
-            if (toRelease.Count == 0) return;
-            remainingPaths = _exportedPathsByEntry.Values.SelectMany(list => list).ToArray();
-        }
-
-        (string personalRoot, string personalPrefix) = GetPersonalExportsRoot();
-        string[] personalToRelease = toRelease.Where(p => IsPersonalExportPath(p, personalRoot, personalPrefix)).ToArray();
-        if (personalToRelease.Length > 0) handle.Export(1, ReadOnlySpan<Guid>.Empty, personalToRelease);
-        if (personalToRelease.Length == toRelease.Count) return;
-
-        handle.Export(2, ReadOnlySpan<Guid>.Empty, remainingPaths);
-        string publicRoot = Path.GetFullPath(Path.Combine(_root, "exports", "public"));
-        foreach (string path in toRelease)
-        {
-            if (!IsPersonalExportPath(path, personalRoot, personalPrefix)) TryDeletePublicExportDirectory(path, publicRoot);
-        }
-    }
-
-    private static void TryDeletePublicExportDirectory(string exportedPath, string publicRoot)
-    {
-        try
-        {
-            string? dir = Path.GetDirectoryName(Path.GetFullPath(exportedPath));
-            if (dir == null) return;
-            if (!string.Equals(Path.GetDirectoryName(dir), publicRoot, StringComparison.OrdinalIgnoreCase)) return;
-            if (!Guid.TryParseExact(Path.GetFileName(dir), "N", out _)) return;
-            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
-        }
-        catch (Exception)
-        {
-            // Ignore transient external locks; PruneAsync sweeps stale public exports later.
-        }
     }
 
     public Task PruneAsync(DateTime nowUtc)
@@ -740,7 +593,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_handle != null && !_handle.IsInvalid && !_handle.IsClosed) return _handle;
-            var policy = BuildPolicy();
+            var policy = BuildPolicyLocked();
             _handle = ClipboardStoreSafeHandle.Open(_root, policy);
             return _handle;
         }
@@ -749,23 +602,26 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     private void EnsurePolicyCurrent()
     {
         bool currentAllowNetwork = NetworkPrivacy.Current.IsAllowed(NetworkFeature.Artwork);
-        if (currentAllowNetwork != _lastAllowNetworkArtwork) SyncPolicyIfOpen();
+        bool changed;
+        lock (_stateGate) changed = currentAllowNetwork != _lastAllowNetworkArtwork;
+        if (changed) SyncPolicyIfOpen();
     }
 
     private void SyncPolicyIfOpen()
     {
         ClipboardStoreSafeHandle? existing;
+        M08Native.VnClipboardPolicyPod policy;
         lock (_stateGate)
         {
             existing = _handle;
+            if (existing == null || existing.IsInvalid || existing.IsClosed) return;
+            policy = BuildPolicyLocked();
         }
 
-        if (existing == null || existing.IsInvalid || existing.IsClosed) return;
-        var policy = BuildPolicy();
         existing.SetPolicy(policy);
     }
 
-    private M08Native.VnClipboardPolicyPod BuildPolicy()
+    private M08Native.VnClipboardPolicyPod BuildPolicyLocked()
     {
         bool allowNetwork = NetworkPrivacy.Current.IsAllowed(NetworkFeature.Artwork);
         _lastAllowNetworkArtwork = allowNetwork;
@@ -844,32 +700,21 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     private static ClipboardLabel[] CreateDefaultLabels()
         => DefaultGroupNames.Select(name => new ClipboardLabel(name, name)).ToArray();
 
-    private ClipboardLabel[] LoadLabelsFromDisk()
+    private static ClipboardLabel[] BuildLabels(ClipboardLabel[] customLabels)
     {
         var result = new List<ClipboardLabel>(CreateDefaultLabels());
         var seen = new HashSet<string>(result.Select(l => l.Id), StringComparer.OrdinalIgnoreCase);
-        string path = Path.Combine(_root, "labels.json");
-        if (!File.Exists(path)) return [.. result];
-
-        try
+        foreach (var label in customLabels)
         {
-            var saved = JsonSerializer.Deserialize<ClipboardLabel[]>(File.ReadAllBytes(path)) ?? [];
-            foreach (var label in saved)
+            if (ClipboardLabel.IsCustomId(label.Id) && !string.IsNullOrWhiteSpace(label.Name) && seen.Add(label.Id))
             {
-                if (ClipboardLabel.IsCustomId(label.Id) && !string.IsNullOrWhiteSpace(label.Name) && seen.Add(label.Id))
-                {
-                    result.Add(label with { Name = label.Name.Trim() });
-                }
+                result.Add(label with { Name = label.Name.Trim() });
             }
-        }
-        catch (Exception)
-        {
-            // Keep default labels if metadata cannot be read.
         }
         return [.. result];
     }
 
-    private string[] LoadCategoryOrderFromDisk(ClipboardLabel[] labels)
+    private static string[] BuildCategoryOrder(string[] rawOrder, ClipboardLabel[] labels)
     {
         var valid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (string id in DefaultCategoryOrder) valid[id] = id;
@@ -877,23 +722,11 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
         var result = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string path = Path.Combine(_root, "category-order.json");
-        if (File.Exists(path))
+        foreach (string raw in rawOrder)
         {
-            try
+            if (!string.IsNullOrEmpty(raw) && valid.TryGetValue(raw, out string? canonical) && seen.Add(canonical))
             {
-                var saved = JsonSerializer.Deserialize<string[]>(File.ReadAllBytes(path)) ?? [];
-                foreach (string? raw in saved)
-                {
-                    if (!string.IsNullOrEmpty(raw) && valid.TryGetValue(raw, out string? canonical) && seen.Add(canonical))
-                    {
-                        result.Add(canonical);
-                    }
-                }
-            }
-            catch (Exception)
-            {
-                // Fall back to default ordering.
+                result.Add(canonical);
             }
         }
 

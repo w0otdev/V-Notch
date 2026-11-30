@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Concurrent;
-using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -330,39 +329,9 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
     private static Brush CreateCardBrush(ClipboardEntry entry, bool isMasked)
     {
         if (isMasked || entry.Kind != ClipboardKind.Color) return SharedCardBrush;
-        if (!TryParseColorString(entry.Preview, out var color)) return SharedCardBrush;
-        var brush = new SolidColorBrush(color);
-        brush.Freeze();
-        return brush;
-    }
-
-    private static bool TryParseColorString(string text, out Color color)
-    {
-        color = default;
-        if (string.IsNullOrWhiteSpace(text)) return false;
-        string trimmed = text.Trim();
-        if (trimmed[0] != '#') return false;
-        string wpfHex = trimmed.Length switch
-        {
-            5 => string.Concat("#", trimmed.AsSpan(4, 1), trimmed.AsSpan(1, 3)),
-            9 => string.Concat("#", trimmed.AsSpan(7, 2), trimmed.AsSpan(1, 6)),
-            4 or 7 => trimmed,
-            _ => string.Empty,
-        };
-        if (wpfHex.Length == 0) return false;
-        try
-        {
-            if (ColorConverter.ConvertFromString(wpfHex) is Color parsed)
-            {
-                color = parsed;
-                return true;
-            }
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
-        return false;
+        return M08Native.TryParseColor(entry.Preview, out uint argb)
+            ? GetCachedArgbBrush(argb)
+            : SharedCardBrush;
     }
 
     private static LinearGradientBrush CreateFrozenSurfaceGradient()

@@ -2,6 +2,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using VNotch.Controllers;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
@@ -15,47 +16,7 @@ public sealed partial class ClipboardTray
     private int _personalDropVersion;
     private readonly List<ClipboardDropReader.Payload> _pendingBrowserDrops = [];
 
-    private static readonly string[] BuiltInGroupNames = ["Work", "Ideas", "Email", "Shopping", "Receipts", "Important"];
-
-    private static readonly string[] ImageDropExtensions = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico"];
-
     private static long DropPayloadBytes(ClipboardDropReader.Payload payload) => payload.EstimatedBytes;
-
-    private static bool IsLocalDropPath(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || path.Contains('\0')) return false;
-        string trimmed = path.Trim();
-        return !trimmed.StartsWith(@"\\", StringComparison.Ordinal)
-            && !trimmed.StartsWith("//", StringComparison.Ordinal)
-            && !trimmed.StartsWith(@"\??\", StringComparison.Ordinal)
-            && !trimmed.StartsWith("file://", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool MatchesDropCategory(ClipboardEntry entry, string category) => category switch
-    {
-        "All" => !entry.IsArchived,
-        "Pin" => entry.IsPinned,
-        "Personal" => entry.IsPersonal,
-        "Archive" => entry.IsArchived,
-        "Text" => entry.Kind == ClipboardKind.Text,
-        "Code" => entry.Kind == ClipboardKind.Code,
-        "Links" => entry.Kind == ClipboardKind.Link,
-        "Colors" => entry.Kind == ClipboardKind.Color,
-        "Images" => entry.Kind == ClipboardKind.Image,
-        "Files" => entry.Kind == ClipboardKind.File,
-        _ => entry.Groups.Contains(category, StringComparer.OrdinalIgnoreCase),
-    };
-
-    private static bool MatchesDropFileCategory(string path, string category)
-    {
-        bool isImage = ImageDropExtensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
-        return category switch
-        {
-            "Images" => isImage,
-            "Files" => !isImage,
-            _ => false,
-        };
-    }
 
     private bool TryQueueBrowserDrop(ClipboardDropReader.Payload payload)
     {
@@ -131,14 +92,9 @@ public sealed partial class ClipboardTray
     internal static bool CanDropCategory(string category, ClipboardEntry[] entries, string[] files)
     {
         if (entries.Length == 0 && files.Length == 0) return false;
-        if (files.Any(path => !IsLocalDropPath(path))) return false;
-        if (category is "All" or "Pin" or "Personal" or "Archive" || BuiltInGroupNames.Contains(category) || ClipboardLabel.IsCustomId(category))
-            return true;
-        if (category is not ("Images" or "Files" or "Text" or "Code" or "Links" or "Colors")) return false;
-        // Type tabs filter content; dropping must never relabel an incompatible item.
-        return entries.Length > 0
-            ? entries.All(entry => MatchesDropCategory(entry, category))
-            : files.All(path => MatchesDropFileCategory(path, category));
+        Span<int> kinds = entries.Length <= 128 ? stackalloc int[entries.Length] : new int[entries.Length];
+        for (int i = 0; i < entries.Length; i++) kinds[i] = (int)entries[i].Kind;
+        return M08Native.EvalDropCategoryEntries(category, kinds, files);
     }
 
     private (ClipboardEntry[] Entries, string[] Files) DropPayload(IDataObject data)
@@ -244,22 +200,7 @@ public sealed partial class ClipboardTray
     }
 
     private static bool CanDropPayloadCategory(string category, ClipboardDropReader.Payload payload)
-    {
-        if (category is "All" or "Pin" or "Personal" or "Archive" || BuiltInGroupNames.Contains(category) || ClipboardLabel.IsCustomId(category))
-            return true;
-        if (payload.FilePaths is { Length: > 0 } files)
-            return CanDropCategory(category, [], files);
-        return category switch
-        {
-            "Images" => payload.RawImageBytes.Length > 0 || !string.IsNullOrWhiteSpace(payload.ImageUrl)
-                || !string.IsNullOrWhiteSpace(payload.DownloadUrl)
-                || (!string.IsNullOrWhiteSpace(payload.Html) && payload.Html.Contains("<img", StringComparison.OrdinalIgnoreCase)),
-            "Links" => !string.IsNullOrWhiteSpace(payload.UriList)
-                || Uri.TryCreate((payload.Text ?? string.Empty).Trim(), UriKind.Absolute, out _),
-            "Text" or "Code" or "Colors" => !string.IsNullOrWhiteSpace(payload.Text) || !string.IsNullOrWhiteSpace(payload.Html),
-            _ => false,
-        };
-    }
+        => M08Native.EvalDropCategoryPayload(category, payload);
 
     internal async Task ImportCurrentCategoryDropAsync(IDataObject data)
     {

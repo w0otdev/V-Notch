@@ -64,23 +64,6 @@ internal static class M08Postcard
         return writer.ToArray();
     }
 
-    internal static byte[] EncodePolicy(in M08Native.VnClipboardPolicyPod policy)
-    {
-        var writer = new Writer();
-        writer.WriteZigZagInt32(policy.MaxUnpinnedEntries);
-        writer.WriteZigZagInt32(policy.RetentionDays);
-        writer.WriteZigZagInt32(policy.SensitiveTtlSeconds);
-        writer.WriteZigZagInt32(policy.MaxImportItems);
-        writer.WriteZigZagInt32(policy.MaxImportContents);
-        writer.WriteBool(policy.AutoDeleteSensitive != 0);
-        writer.WriteBool(policy.AllowNetworkArtwork != 0);
-        writer.WriteZigZagInt64(policy.MaxUnpinnedBytes);
-        writer.WriteZigZagInt64(policy.ApprovalThresholdBytes);
-        writer.WriteZigZagInt64(policy.MaxArchiveExtractBytes);
-        writer.WriteZigZagInt64(policy.MaxDropImageBytes);
-        return writer.ToArray();
-    }
-
     internal static ClipboardImportResult DecodeImportResult(ReadOnlySpan<byte> data)
     {
         var reader = new Reader(data);
@@ -187,6 +170,26 @@ internal static class M08Postcard
     {
         var reader = new Reader(data);
         return new ClipboardLabel(reader.ReadString(), reader.ReadString());
+    }
+
+    internal static ClipboardEntry? DecodeEntryOpt(ReadOnlySpan<byte> data)
+    {
+        var reader = new Reader(data);
+        return reader.ReadBool() ? ReadEntry(ref reader) : null;
+    }
+
+    internal static (ClipboardLabel[] CustomLabels, string[] RawOrder) DecodeMetadata(ReadOnlySpan<byte> data)
+    {
+        var reader = new Reader(data);
+        int labelCount = checked((int)reader.ReadVarint32());
+        var labels = new ClipboardLabel[labelCount];
+        for (int i = 0; i < labelCount; i++)
+        {
+            labels[i] = new ClipboardLabel(reader.ReadString(), reader.ReadString());
+        }
+
+        string[] rawOrder = ReadStringArray(ref reader);
+        return (labels, rawOrder);
     }
 
     private static ClipboardEntry ReadEntry(ref Reader reader)

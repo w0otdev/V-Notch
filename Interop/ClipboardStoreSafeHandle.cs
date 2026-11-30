@@ -363,62 +363,64 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         });
     }
 
-    internal ClipboardCapture ResolveDrop(
-        string? text,
-        string? html,
-        string? downloadUrl,
-        string? uriList,
-        string? imageUrl,
-        ReadOnlySpan<byte> rawImageBytes,
-        int rawWidth,
-        int rawHeight,
-        int rawStride,
-        string[]? filePaths,
-        bool allowNetwork)
+    internal ClipboardEntry? TryGetEntry(Guid id)
     {
-        byte[] pathsPayload = filePaths is { Length: > 0 } ? M08Postcard.EncodeStringList(filePaths) : [];
-        byte[] imageArr = rawImageBytes.IsEmpty ? [] : rawImageBytes.ToArray();
+        byte[] resp = Update(8, id, false, ReadOnlySpan<byte>.Empty);
+        return M08Postcard.DecodeEntryOpt(resp);
+    }
+
+    internal (ClipboardLabel[] CustomLabels, string[] RawOrder) GetMetadata()
+    {
+        byte[] resp = Update(9, Guid.Empty, false, ReadOnlySpan<byte>.Empty);
+        return M08Postcard.DecodeMetadata(resp);
+    }
+
+    internal ClipboardCapture ResolveDrop(ClipboardDropReader.Payload payload, bool allowNetwork)
+    {
+        byte[] textUtf8 = M08Native.EncodeUtf8OrEmpty(payload.Text);
+        byte[] htmlUtf8 = M08Native.EncodeUtf8OrEmpty(payload.Html);
+        byte[] dlUtf8 = M08Native.EncodeUtf8OrEmpty(payload.DownloadUrl);
+        byte[] uriUtf8 = M08Native.EncodeUtf8OrEmpty(payload.UriList);
+        byte[] imgUrlUtf8 = M08Native.EncodeUtf8OrEmpty(payload.ImageUrl);
+        byte[] pathsPayload = payload.FilePaths is { Length: > 0 } ? M08Postcard.EncodeStringList(payload.FilePaths) : [];
+        byte[] imageArr = payload.RawImageBytes;
         return UseHandle(rawHandle =>
-            M08Native.WithUtf8Pair(text, html, (tPtr, tLen, hPtr, hLen) =>
-            M08Native.WithUtf8Pair(downloadUrl, uriList, (dPtr, dLen, uPtr, uLen) =>
-            M08Native.WithUtf8(imageUrl, (iPtr, iLen) =>
+        {
+            fixed (byte* tPtr = textUtf8, hPtr = htmlUtf8, dPtr = dlUtf8, uPtr = uriUtf8, iPtr = imgUrlUtf8, imgPtr = imageArr, pathsPtr = pathsPayload)
             {
-                fixed (byte* imgPtr = imageArr)
-                fixed (byte* pathsPtr = pathsPayload)
+                var req = new M08Native.VnClipboardDropResolveReq
                 {
-                    var req = new M08Native.VnClipboardDropResolveReq
-                    {
-                        TextUtf8 = string.IsNullOrEmpty(text) ? null : tPtr,
-                        TextLen = string.IsNullOrEmpty(text) ? 0u : tLen,
-                        HtmlUtf8 = string.IsNullOrEmpty(html) ? null : hPtr,
-                        HtmlLen = string.IsNullOrEmpty(html) ? 0u : hLen,
-                        DownloadUrlUtf8 = string.IsNullOrEmpty(downloadUrl) ? null : dPtr,
-                        DownloadUrlLen = string.IsNullOrEmpty(downloadUrl) ? 0u : dLen,
-                        UriListUtf8 = string.IsNullOrEmpty(uriList) ? null : uPtr,
-                        UriListLen = string.IsNullOrEmpty(uriList) ? 0u : uLen,
-                        ImageUrlUtf8 = string.IsNullOrEmpty(imageUrl) ? null : iPtr,
-                        ImageUrlLen = string.IsNullOrEmpty(imageUrl) ? 0u : iLen,
-                        RawImageBytes = imageArr.Length == 0 ? null : imgPtr,
-                        RawImageLen = (uint)imageArr.Length,
-                        RawWidth = rawWidth,
-                        RawHeight = rawHeight,
-                        RawStride = rawStride,
-                        FilePathsPostcard = pathsPayload.Length == 0 ? null : pathsPtr,
-                        FilePathsLen = (uint)pathsPayload.Length,
-                        AllowNetwork = allowNetwork ? (byte)1 : (byte)0,
-                    };
-                    int status = M08Native.vn_clipboard_store_drop_resolve(rawHandle, &req, out var owned);
-                    try
-                    {
-                        ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_drop_resolve));
-                        return M08Postcard.DecodeCapture(owned.AsSpan());
-                    }
-                    finally
-                    {
-                        owned.Free();
-                    }
+                    TextUtf8 = textUtf8.Length == 0 ? null : tPtr,
+                    TextLen = (uint)textUtf8.Length,
+                    HtmlUtf8 = htmlUtf8.Length == 0 ? null : hPtr,
+                    HtmlLen = (uint)htmlUtf8.Length,
+                    DownloadUrlUtf8 = dlUtf8.Length == 0 ? null : dPtr,
+                    DownloadUrlLen = (uint)dlUtf8.Length,
+                    UriListUtf8 = uriUtf8.Length == 0 ? null : uPtr,
+                    UriListLen = (uint)uriUtf8.Length,
+                    ImageUrlUtf8 = imgUrlUtf8.Length == 0 ? null : iPtr,
+                    ImageUrlLen = (uint)imgUrlUtf8.Length,
+                    RawImageBytes = imageArr.Length == 0 ? null : imgPtr,
+                    RawImageLen = (uint)imageArr.Length,
+                    RawWidth = payload.RawWidth,
+                    RawHeight = payload.RawHeight,
+                    RawStride = payload.RawStride,
+                    FilePathsPostcard = pathsPayload.Length == 0 ? null : pathsPtr,
+                    FilePathsLen = (uint)pathsPayload.Length,
+                    AllowNetwork = allowNetwork ? (byte)1 : (byte)0,
+                };
+                int status = M08Native.vn_clipboard_store_drop_resolve(rawHandle, &req, out var owned);
+                try
+                {
+                    ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_drop_resolve));
+                    return M08Postcard.DecodeCapture(owned.AsSpan());
                 }
-            }))));
+                finally
+                {
+                    owned.Free();
+                }
+            }
+        });
     }
 
     protected override bool ReleaseHandle()

@@ -1,7 +1,10 @@
 using System.IO;
+using System.Windows.Media;
+using VNotch.Controls;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
+using VNotch.ViewModels;
 using Xunit;
 
 namespace VNotch.Tests;
@@ -138,5 +141,55 @@ public sealed class ClipboardDropPrivacyTests : IDisposable
 
         NetworkPrivacy.Current.Apply(new NotchSettings { EnableLocalOnlyMode = true });
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => store.ResolveDropAsync(loopbackUrl, allowNetwork: true));
+    }
+
+    [Theory]
+    [InlineData(@"\\.\NUL")]
+    [InlineData("CON")]
+    [InlineData(@"\\server\share\file.txt")]
+    [InlineData("//server/share/file.txt")]
+    [InlineData("file://server/share/file.txt")]
+    public void DeviceAndUncPathsAreRejectedByDropCategoryEvaluation(string blockedPath)
+    {
+        Assert.False(ClipboardTray.CanDropCategory("Files", [], [blockedPath]));
+        Assert.False(ClipboardTray.CanDropCategory("All", [], [blockedPath]));
+        Assert.True(ClipboardTray.CanDropCategory("Files", [], [@"C:\docs\report.pdf"]));
+    }
+
+    [Theory]
+    [InlineData("#112233", 255, 0x11, 0x22, 0x33)]
+    [InlineData("rgb(10, 20, 30)", 255, 10, 20, 30)]
+    [InlineData("rgba(10, 20, 30, 0.5)", 128, 10, 20, 30)]
+    [InlineData("hsl(120, 100%, 50%)", 255, 0, 255, 0)]
+    [InlineData("hsla(240, 100%, 50%, 0.5)", 128, 0, 0, 255)]
+    public void CssColorFormatsRenderRealCardBrushesViaRustColorParser(string colorText, byte a, byte r, byte g, byte b)
+        => SharedStaTestRunner.Run(() =>
+        {
+            var card = new ClipboardCardViewModel(new ClipboardEntry
+            {
+                Kind = ClipboardKind.Color,
+                Preview = colorText,
+                Title = colorText,
+            });
+            var brush = Assert.IsType<SolidColorBrush>(card.CardBrush);
+            Assert.Equal(Color.FromArgb(a, r, g, b), brush.Color);
+        });
+
+    [Fact]
+    public async Task ReleasePersonalExportsWithExplicitPublicPathReleasesLeaseWithoutDeletingPublicFile()
+    {
+        string source = Path.Combine(_root, "public-doc.txt");
+        await File.WriteAllTextAsync(source, "public lease payload");
+        await using var store = new ClipboardHistoryStore(Path.Combine(_root, "history"));
+        await store.InitializeAsync();
+        var entry = (await store.ImportAsync(new ClipboardCapture { FilePaths = [source] })).Entry!;
+        string export = Assert.Single(await store.ExportFilesAsync(entry.Id));
+        Directory.SetLastWriteTimeUtc(Path.GetDirectoryName(export)!, DateTime.UtcNow.AddHours(-3));
+
+        await store.ReleasePersonalExportsAsync([export]);
+        Assert.True(File.Exists(export));
+
+        await store.PruneAsync(DateTime.UtcNow);
+        Assert.False(File.Exists(export));
     }
 }
