@@ -199,8 +199,27 @@ impl SurfaceCopy {
         // SAFETY: Caller guarantees `device9_ptr` is a valid borrowed `IDirect3DDevice9Ex*`.
         let borrowed =
             unsafe { IDirect3DDevice9Ex::from_raw_borrowed(&raw_dev) }.ok_or(E_INVALIDARG.0)?;
-        let presentation = borrowed.clone();
-        // SAFETY: `presentation` is a valid `IDirect3DDevice9Ex`.
+        Self::from_device9(borrowed.clone(), width, height)
+    }
+
+    /// Rebinds this `SurfaceCopy` to new frame dimensions using its owned `IDirect3DDevice9Ex`.
+    ///
+    /// # Errors
+    /// Returns raw Win32/D3D9 `HRESULT` on invalid dimensions or D3D9 event query creation error.
+    pub fn clone_for_dimensions(&self, width: i32, height: i32) -> Result<Self, i32> {
+        let presentation = self.inner.lock().presentation.clone();
+        Self::from_device9(presentation, width, height)
+    }
+
+    fn from_device9(
+        presentation: IDirect3DDevice9Ex,
+        width: i32,
+        height: i32,
+    ) -> Result<Self, i32> {
+        if validate_gpu_dimensions(width, height).is_err() {
+            return Err(E_INVALIDARG.0);
+        }
+        // SAFETY: `presentation` is an owned valid `IDirect3DDevice9Ex` COM interface.
         let consumed =
             unsafe { presentation.CreateQuery(D3DQUERYTYPE_EVENT) }.map_err(|e| e.code().0)?;
         Ok(Self {

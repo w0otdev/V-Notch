@@ -235,6 +235,7 @@ impl TeardownLane {
 /// Thread-safe webcam capture engine managing WinRT capture, GPU `SurfaceCopy`, and CPU ping-pong.
 pub struct WebcamCaptureEngine {
     slot: Mutex<WebcamFrameSlot>,
+    cpu_upload_scratch: Mutex<Vec<u8>>,
     stop_cv: Condvar,
     gpu_device9_ptr: AtomicIsize,
     surface_copy: Mutex<Option<(isize, i32, i32, SurfaceCopy)>>,
@@ -251,6 +252,7 @@ impl WebcamCaptureEngine {
     pub fn new(events: WebcamEventSink) -> Self {
         Self {
             slot: Mutex::new(WebcamFrameSlot::default()),
+            cpu_upload_scratch: Mutex::new(Vec::new()),
             stop_cv: Condvar::new(),
             gpu_device9_ptr: AtomicIsize::new(0),
             surface_copy: Mutex::new(None),
@@ -337,7 +339,11 @@ impl WebcamCaptureEngine {
         }
         let active = self.active.lock().take();
         let init = self.initializing.lock().take();
-        *self.surface_copy.lock() = None;
+        {
+            let mut copy_guard = self.surface_copy.lock();
+            self.gpu_device9_ptr.store(0, Ordering::Release);
+            *copy_guard = None;
+        }
         if let Some(ref handles) = active {
             let _ = handles.reader.RemoveFrameArrived(handles.arrived_token);
             let _ = handles.capture.RemoveFailed(handles.failed_token);
@@ -460,29 +466,39 @@ impl WebcamCaptureEngine {
     }
 
     fn bind_presenter_device9(&self, presenter: &dyn WebcamPresenterSeam) {
-        presenter.with_locked_device9(&mut |dev9, (max_w, max_h)| {
-            let mut copy_guard = self.surface_copy.lock();
-            let prev = self.gpu_device9_ptr.swap(dev9, Ordering::AcqRel);
-            if dev9 == 0 {
-                *copy_guard = None;
-                self.slot.lock().clear_gpu_pending(false);
-                return;
-            }
-            let cleared_or_changed = prev != dev9
-                || copy_guard
-                    .as_ref()
-                    .is_some_and(|(cached_dev, _, _, _)| *cached_dev != dev9);
-            if cleared_or_changed {
-                *copy_guard = None;
-                self.slot.lock().clear_gpu_pending(false);
-            }
-            if copy_guard.is_none() && max_w > 0 && max_h > 0 {
-                // SAFETY: `dev9` is borrowed while `Mutex<D3D9Presenter>` is locked by caller.
-                if let Ok(copy) = unsafe { SurfaceCopy::from_raw_device9(dev9, max_w, max_h) } {
-                    *copy_guard = Some((dev9, max_w, max_h, copy));
-                }
-            }
+        let mut should_clear_slot = false;
+        presenter.with_locked_device9(&mut |dev9, dims| {
+            should_clear_slot = self.bind_copy_locked(dev9, dims);
         });
+        if should_clear_slot {
+            self.slot.lock().clear_gpu_pending(false);
+        }
+    }
+
+    fn bind_copy_locked(&self, dev9: isize, (max_w, max_h): (i32, i32)) -> bool {
+        let mut copy_guard = self.surface_copy.lock();
+        let stale = dev9 == 0
+            || self.gpu_device9_ptr.load(Ordering::Acquire) != dev9
+            || copy_guard
+                .as_ref()
+                .is_some_and(|(cached_dev, _, _, _)| *cached_dev != dev9);
+        if stale {
+            self.gpu_device9_ptr.store(0, Ordering::Release);
+            *copy_guard = None;
+        }
+        if dev9 != 0 && copy_guard.is_none() {
+            let bound = (max_w > 0 && max_h > 0)
+                // SAFETY: `dev9` is borrowed while `Mutex<D3D9Presenter>` is locked by caller.
+                .then(|| unsafe { SurfaceCopy::from_raw_device9(dev9, max_w, max_h) }.ok())
+                .flatten();
+            if let Some(copy) = bound {
+                *copy_guard = Some((dev9, max_w, max_h, copy));
+                self.gpu_device9_ptr.store(dev9, Ordering::Release);
+            } else {
+                self.gpu_device9_ptr.store(0, Ordering::Release);
+            }
+        }
+        stale
     }
 
     fn acquire_gpu_frame(
@@ -533,15 +549,10 @@ impl WebcamCaptureEngine {
         presenter: Option<&dyn WebcamPresenterSeam>,
         cpu_dst: Option<&mut [u8]>,
     ) -> Result<AcquiredFrame, VnCoreError> {
-        let mut slot = self.slot.lock();
         if let Some(p) = presenter {
-            let Some((meta, pixels)) = slot.take_cpu_front() else {
-                return Ok(idle_frame(slot.snapshot().generation));
-            };
-            let res = p.upload_cpu_bgra8(meta.width, meta.height, pixels);
-            slot.release_cpu_lease();
-            return Ok(cpu_presenter_result(p, meta, res));
+            return Ok(self.acquire_cpu_to_presenter(p));
         }
+        let mut slot = self.slot.lock();
         let Some((meta, pixels)) = slot.peek_cpu_front() else {
             return Ok(idle_frame(slot.snapshot().generation));
         };
@@ -560,6 +571,23 @@ impl WebcamCaptureEngine {
             kind: WebcamFrameKind::CpuReady,
             last_hresult: 0,
         })
+    }
+
+    fn acquire_cpu_to_presenter(&self, p: &dyn WebcamPresenterSeam) -> AcquiredFrame {
+        let mut scratch = self.cpu_upload_scratch.lock();
+        let meta = {
+            let mut slot = self.slot.lock();
+            let Some((meta, pixels)) = slot.take_cpu_front() else {
+                return idle_frame(slot.snapshot().generation);
+            };
+            scratch.clear();
+            scratch.extend_from_slice(pixels);
+            slot.release_cpu_lease();
+            meta
+        };
+        let res = p.upload_cpu_bgra8(meta.width, meta.height, &scratch);
+        drop(scratch);
+        cpu_presenter_result(p, meta, res)
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -1031,14 +1059,13 @@ fn submit_with_bound_copy(
 ) -> Option<i32> {
     let (frame_w, frame_h) = dims;
     let (surface_ptr, owner_ptr) = ptrs;
-    let needs_rebind = match *copy_guard {
-        Some((cached_dev, cw, ch, _)) => cached_dev != dev9 || cw != frame_w || ch != frame_h,
-        None => true,
-    };
-    if needs_rebind {
-        // SAFETY: `dev9` is borrowed from the bound `D3D9Presenter` and verified under `surface_copy` lock.
-        let copy = unsafe { SurfaceCopy::from_raw_device9(dev9, frame_w, frame_h) }.ok()?;
-        *copy_guard = Some((dev9, frame_w, frame_h, copy));
+    let (cached_dev, cw, ch, ref existing_copy) = *copy_guard.as_ref()?;
+    if cached_dev != dev9 {
+        return None;
+    }
+    if (cw, ch) != (frame_w, frame_h) {
+        let rebound = existing_copy.clone_for_dimensions(frame_w, frame_h).ok()?;
+        *copy_guard = Some((dev9, frame_w, frame_h, rebound));
     }
     let (_, _, _, ref copy) = *copy_guard.as_ref()?;
     // SAFETY: `surface_ptr` and `owner_ptr` are valid live WinRT interfaces borrowed for this call.
@@ -1360,6 +1387,7 @@ mod tests {
         let generation = engine.enter_start_state(30).unwrap();
         let presenter = Arc::new(MockPresenter(AtomicIsize::new(0x1000)));
         engine.bind_presenter_device9(&*presenter);
+        engine.gpu_device9_ptr.store(0x1000, Ordering::Release);
 
         let b1 = Arc::new(std::sync::Barrier::new(2));
         let b2 = Arc::new(std::sync::Barrier::new(2));
@@ -1395,6 +1423,7 @@ mod tests {
         let generation = engine.enter_start_state(30).unwrap();
         let presenter = Arc::new(MockPresenter(AtomicIsize::new(0x1000)));
         engine.bind_presenter_device9(&*presenter);
+        engine.gpu_device9_ptr.store(0x1000, Ordering::Release);
 
         let b1 = Arc::new(std::sync::Barrier::new(2));
         let b2 = Arc::new(std::sync::Barrier::new(2));
@@ -1422,5 +1451,23 @@ mod tests {
         assert!(!invoked.load(Ordering::Acquire));
         assert_eq!(outcome, GpuSubmitOutcome::FallbackCpu);
         assert_eq!(engine.slot.lock().slot_state(), FrameSlotState::Idle);
+    }
+
+    #[test]
+    fn stop_clears_gpu_device9_ptr_and_rebind_skips_when_surface_copy_none() {
+        let engine = Arc::new(WebcamCaptureEngine::new(WebcamEventSink::new_local()));
+        engine.gpu_device9_ptr.store(0x1000, Ordering::Release);
+        assert_eq!(engine.stop(0), 0);
+        assert_eq!(engine.gpu_device9_ptr.load(Ordering::Acquire), 0);
+
+        let mut guard: Option<(isize, i32, i32, SurfaceCopy)> = None;
+        assert_eq!(
+            submit_with_bound_copy(&mut guard, 0x1000, (1280, 720), (0, 0)),
+            None
+        );
+
+        let presenter = MockPresenter(AtomicIsize::new(0x1000));
+        engine.bind_presenter_device9(&presenter);
+        assert_eq!(engine.gpu_device9_ptr.load(Ordering::Acquire), 0);
     }
 }
