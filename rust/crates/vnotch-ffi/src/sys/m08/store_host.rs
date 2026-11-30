@@ -428,20 +428,28 @@ impl ClipboardStoreHost {
         let canon_root = normalize_export_path(exports_root);
         let personal_root = canon_root.join("personal");
         let mut leases = self.active_export_leases.lock();
-        let mut retained = HashMap::new();
+        let mut target_dirs = Vec::with_capacity(paths.len());
+        let mut acquired = HashMap::new();
         for p in paths {
             let Some(dir) = resolve_export_lease_dir(&canon_root, Path::new(p)) else {
                 continue;
             };
-            if let Some(existing) = leases.remove(&dir) {
-                retained.insert(dir, existing);
-            } else if let std::collections::hash_map::Entry::Vacant(slot) = retained.entry(dir) {
-                let guard = if slot.key().starts_with(&personal_root) {
-                    ExportLeaseGuard::acquire_protected_files(slot.key())?
+            if !leases.contains_key(&dir)
+                && let std::collections::hash_map::Entry::Vacant(slot) = acquired.entry(dir.clone())
+            {
+                let guard = if dir.starts_with(&personal_root) {
+                    ExportLeaseGuard::acquire_protected_files(&dir)?
                 } else {
                     ExportLeaseGuard::acquire(&self.export_lease_dir)?
                 };
                 slot.insert(guard);
+            }
+            target_dirs.push(dir);
+        }
+        let mut retained = HashMap::with_capacity(target_dirs.len());
+        for dir in target_dirs {
+            if let Some(guard) = leases.remove(&dir).or_else(|| acquired.remove(&dir)) {
+                retained.insert(dir, guard);
             }
         }
         *leases = retained;

@@ -567,37 +567,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn store_host_keep_export_paths_replaces_retained_set_and_prune_clears() {
-        use vnotch_core::clipboard::model::{ClipboardCapture, ClipboardPolicy, EntryId};
+    fn open_exported_single_file(
+        root: &std::path::Path,
+    ) -> (crate::sys::m08::store_host::ClipboardStoreHost, Vec<String>) {
+        use vnotch_core::clipboard::model::{ClipboardCapture, ClipboardPolicy};
 
-        let root = std::env::temp_dir().join(format!(
-            "vnotch_m08_keep_{}",
-            EntryId::new_random().unwrap().to_n_string()
-        ));
         let src = root.join("source.txt");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root).unwrap();
         std::fs::write(&src, b"keep clipboard data").unwrap();
         let host = crate::sys::m08::store_host::ClipboardStoreHost::open(
-            root.clone(),
+            root.to_path_buf(),
             ClipboardPolicy::default(),
             false,
             0,
         )
         .unwrap();
-        let entry = host
-            .capture(
-                ClipboardCapture {
-                    file_paths: vec![src.to_string_lossy().into_owned()],
-                    ..ClipboardCapture::default()
-                },
-                true,
-            )
-            .unwrap()
-            .entry
-            .unwrap();
+        let cap = ClipboardCapture {
+            file_paths: vec![src.to_string_lossy().into_owned()],
+            ..ClipboardCapture::default()
+        };
+        let entry = host.capture(cap, true).unwrap().entry.unwrap();
         let exported = host.export_batch(0, &[entry.id], &[]).unwrap();
+        (host, exported)
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_keep_export_paths_replaces_retained_set_and_prune_clears() {
+        use vnotch_core::clipboard::model::EntryId;
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_keep_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let (host, exported) = open_exported_single_file(&root);
+        assert_eq!(host.active_lease_count(), 1);
+        let bad_personal = root
+            .join("exports")
+            .join("personal")
+            .join(EntryId::new_random().unwrap().to_n_string())
+            .join("missing.txt")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            host.export_batch(2, &[], &[exported[0].clone(), bad_personal])
+                .is_err()
+        );
         assert_eq!(host.active_lease_count(), 1);
         let _ = host.export_batch(2, &[], &exported).unwrap();
         assert_eq!(host.active_lease_count(), 1);

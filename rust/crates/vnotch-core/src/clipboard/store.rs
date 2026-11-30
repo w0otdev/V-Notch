@@ -1154,11 +1154,11 @@ impl ClipboardStore {
                 read_public_blob_to_vec(&entry_dir.join(&file.stored_name), key.as_deref())
             && let Ok(hash) = hash_encoded_image_sha256(&raw)
         {
-            return Some(format!("image-v2:{}", hex_lower(&hash)));
+            return Some(format!("image-v2:{}", hex_upper(&hash)));
         }
         let preview = read_public_blob_to_vec(&entry_dir.join("image.png"), key.as_deref()).ok()?;
         let hash = hash_encoded_image_sha256(&preview).ok()?;
-        Some(format!("image-v2:{}", hex_lower(&hash)))
+        Some(format!("image-v2:{}", hex_upper(&hash)))
     }
 
     fn commit_duplicate_import(
@@ -1369,7 +1369,12 @@ impl ClipboardStore {
             return Err(err);
         }
         let _ = fs::remove_file(stage_dir.join(".moving"));
-        commit_staged_move(&src_dir, &dst_dir, &stage_dir, &self.root.join("staging"))?;
+        commit_staged_move(
+            &src_dir,
+            &dst_dir,
+            &stage_dir,
+            (&self.root.join("staging"), to_personal),
+        )?;
         self.preview_cache.remove(id, !to_personal);
         self.index.put(entry.clone());
         Ok(entry)
@@ -1925,6 +1930,7 @@ impl ClipboardStore {
                 }
             }
         }
+        self.reconcile_staging_dir(&items_root, &personal_root);
         if let Ok(iter) = fs::read_dir(&personal_root) {
             for item in iter.flatten() {
                 let path = item.path();
@@ -1937,6 +1943,34 @@ impl ClipboardStore {
                         let _ = fs::remove_dir_all(&dup_public);
                     }
                 }
+            }
+        }
+    }
+
+    fn reconcile_staging_dir(&self, items_root: &Path, personal_root: &Path) {
+        let Ok(iter) = fs::read_dir(self.root.join("staging")) else {
+            return;
+        };
+        for item in iter.flatten() {
+            let path = item.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some((orig, other)) = resolve_staging_trash_pair(name, items_root, personal_root)
+            {
+                if (!other.is_dir() || other.join(".moving").exists()) && !orig.exists() {
+                    let _ = fs::rename(&path, &orig);
+                } else {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            } else if name.starts_with("move-")
+                || name.starts_with("src-trash-")
+                || name.starts_with("dst-trash-")
+            {
+                let _ = fs::remove_dir_all(&path);
             }
         }
     }
@@ -2052,7 +2086,7 @@ fn resolve_incoming_image_fingerprint(q: &DedupQuery<'_>) -> Option<String> {
     }
     let bytes = fs::read(path).ok()?;
     let hash = hash_encoded_image_sha256(&bytes).ok()?;
-    Some(format!("image-v2:{}", hex_lower(&hash)))
+    Some(format!("image-v2:{}", hex_upper(&hash)))
 }
 
 fn attachment_names(target: &AttachTarget<'_>, is_dir: bool) -> (String, String, String) {
@@ -2118,7 +2152,7 @@ fn compute_fingerprint(
         }
         if let Some(png) = &capture.image_png {
             if let Ok(hash) = hash_encoded_image_sha256(png) {
-                return format!("image-v2:{}", hex_lower(&hash));
+                return format!("image-v2:{}", hex_upper(&hash));
             }
             let raw_hash: [u8; 32] = Sha256::digest(png).into();
             return format!("image-raw:{}", hex_upper(&raw_hash));
@@ -2135,7 +2169,7 @@ fn compute_fingerprint(
         h.update(p.as_bytes());
         h.update([0]);
     }
-    hex_lower(&h.finalize())
+    hex_upper(&h.finalize())
 }
 
 fn build_prune_candidates(snapshot: &[ClipboardEntry]) -> Vec<PruneCandidate> {
@@ -2272,35 +2306,48 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn hex_with_alphabet(bytes: &[u8], hex: &[u8; 16]) -> String {
+fn hex_upper(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(hex[(b >> 4) as usize] as char);
-        out.push(hex[(b & 0x0F) as usize] as char);
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    hex_with_alphabet(bytes, b"0123456789abcdef")
-}
-
-fn hex_upper(bytes: &[u8]) -> String {
-    hex_with_alphabet(bytes, b"0123456789ABCDEF")
+fn resolve_staging_trash_pair(
+    name: &str,
+    items_root: &Path,
+    personal_root: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    if let Some(id_str) = name.strip_prefix("src-trash-items-")
+        && EntryId::parse_str(id_str).is_some()
+    {
+        return Some((items_root.join(id_str), personal_root.join(id_str)));
+    }
+    if let Some(id_str) = name.strip_prefix("src-trash-personal-")
+        && EntryId::parse_str(id_str).is_some()
+    {
+        return Some((personal_root.join(id_str), items_root.join(id_str)));
+    }
+    None
 }
 
 fn commit_staged_move(
     src_dir: &Path,
     dst_dir: &Path,
     stage_dir: &Path,
-    staging_root: &Path,
+    (staging_root, to_personal): (&Path, bool),
 ) -> Result<(), VnCoreError> {
-    let suffix = stage_dir
+    let raw_name = stage_dir
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("m");
-    let src_trash = staging_root.join(format!("src-trash-{suffix}"));
-    let dst_trash = staging_root.join(format!("dst-trash-{suffix}"));
+    let id_suffix = raw_name.strip_prefix("move-").unwrap_or(raw_name);
+    let src_scope = if to_personal { "items" } else { "personal" };
+    let src_trash = staging_root.join(format!("src-trash-{src_scope}-{id_suffix}"));
+    let dst_trash = staging_root.join(format!("dst-trash-{id_suffix}"));
     let _ = fs::remove_dir_all(&src_trash);
     let _ = fs::remove_dir_all(&dst_trash);
     if let Err(err) = fs::rename(src_dir, &src_trash) {
@@ -3041,5 +3088,78 @@ mod tests {
         store.materialize_attachment_to(&lookup, &out_dir).unwrap();
         assert!(out_dir.join("keep.txt").is_file() && !out_dir.join("history").exists());
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    fn sample_2x1_png() -> Vec<u8> {
+        crate::clipboard::preview::encode_bgra32_to_png(
+            &[10u8, 20, 30, 255, 40, 50, 60, 255],
+            crate::clipboard::preview::BgraImageDims {
+                width: 2,
+                height: 1,
+                stride: 8,
+            },
+            1024 * 1024,
+        )
+        .unwrap()
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn screenshot_dedup_uppercase_pixel_fingerprint_then_png_file() {
+        let root = temp_store_root("upper_fp");
+        let (mut store, clock) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let png = sample_2x1_png();
+        let fp = format!(
+            "image-v2:{}",
+            hex_upper(&hash_encoded_image_sha256(&png).unwrap())
+        );
+        let first_cap = ClipboardCapture {
+            image_png: Some(png.clone()),
+            image_pixel_fingerprint: Some(fp),
+            source_app: "SnippingTool".to_owned(),
+            ..ClipboardCapture::default()
+        };
+        let first = store.import(&first_cap, true).unwrap().entry.unwrap();
+        let png_path = root.join("{11111111-2222-3333-4444-555555555555}.png");
+        fs::write(&png_path, &png).unwrap();
+        clock.0.fetch_add(TICKS_PER_SECOND, Ordering::SeqCst);
+        let next_cap = ClipboardCapture {
+            file_paths: vec![png_path.to_string_lossy().into_owned()],
+            source_app: "explorer".to_owned(),
+            ..ClipboardCapture::default()
+        };
+        let second = store.import(&next_cap, true).unwrap().entry.unwrap();
+        assert_eq!(second.id, first.id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn reconcile_interrupted_moves_restores_staged_src_trash_on_reload() {
+        let root = temp_store_root("reconcile_staging");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let cap = ClipboardCapture {
+            text: "survives crash".to_owned(),
+            ..ClipboardCapture::default()
+        };
+        let entry = store.import(&cap, true).unwrap().entry.unwrap();
+        let id_n = entry.id.to_n_string();
+        let staging = root.join("staging");
+        fs::create_dir_all(staging.join(format!("move-{id_n}"))).unwrap();
+        fs::rename(
+            store.entry_dir(entry.id, false),
+            staging.join(format!("src-trash-items-{id_n}")),
+        )
+        .unwrap();
+        drop(store);
+
+        let (reopened, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        assert_eq!(reopened.index.snapshot(false).len(), 1);
+        assert_eq!(
+            reopened.read_content(entry.id).unwrap().text,
+            "survives crash"
+        );
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }
