@@ -69,8 +69,9 @@ public sealed class ClipboardTrayLoadTests
                 // Use the store mutation path so both the entry and search indexes stay in sync.
                 for (int i = 0; i < 3; i++)
                 {
-                    var entry = new ClipboardEntry { Kind = ClipboardKind.File, Title = $"Latest {i}.pdf" };
-                    Invoke(store, "PutEntry", entry, true);
+                    string filePath = System.IO.Path.Combine(root, $"Latest-{i}.pdf");
+                    await System.IO.File.WriteAllTextAsync(filePath, $"file-{i}");
+                    await store.ImportAsync(new ClipboardCapture { FilePaths = [filePath] });
                 }
                 int queued = CountBurst(tray, 10_000);
                 Assert.Equal(1, queued);
@@ -82,8 +83,9 @@ public sealed class ClipboardTrayLoadTests
                 Assert.Equal(3, list.Items.Count);
                 Assert.Equal(3, Field<Dictionary<string, int>>(tray, "_categoryCounts")["Files"]);
 
-                var next = new ClipboardEntry { Kind = ClipboardKind.File, Title = "After the burst.pdf" };
-                Invoke(store, "PutEntry", next, true);
+                string nextPath = System.IO.Path.Combine(root, "After-the-burst.pdf");
+                await System.IO.File.WriteAllTextAsync(nextPath, "next-file");
+                await store.ImportAsync(new ClipboardCapture { FilePaths = [nextPath] });
                 Assert.Equal(1, CountBurst(tray, 1));
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 Field<UiScheduledTimer>(tray, "_searchTimer").Stop();

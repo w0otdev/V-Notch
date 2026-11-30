@@ -13,6 +13,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using VNotch.Controllers;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
@@ -22,16 +23,6 @@ namespace VNotch.Controls;
 
 public sealed partial class ClipboardTray : UserControl, IDisposable
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_tray_compute_reconcile_diff(
-        ReadOnlySpan<int> desiredToExistingIndex,
-        int desiredCount,
-        Span<byte> outExistingSurvivorMask,
-        int existingCount,
-        out int outChanges);
-
     public static readonly DependencyProperty NavigationWidthProperty = DependencyProperty.Register(
         nameof(NavigationWidth), typeof(double), typeof(ClipboardTray), new PropertyMetadata(0d),
         value => value is double width && double.IsFinite(width) && width >= 0);
@@ -396,15 +387,12 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         }
         try
         {
-            var page = await _controller.Store.SearchPageAsync(SearchBox.Text, _category, 0,
-                _pendingSelectAll != null ? int.MaxValue : 100, cancellation);
+            var page = await _controller.Store.SearchCardsAsync(SearchBox.Text, _category, 0,
+                _pendingSelectAll != null ? 100_000 : 100, cancellation);
             if (version != _refreshVersion || cancellation.IsCancellationRequested || _disposed) return;
-            var entries = page.Entries;
-            var counts = _controller.Store.GetCategoryCounts();
-            // Regex construction and matching belong to the query worker, not
-            // the first WPF binding/layout pass during the tray reveal.
-            var masking = await PrepareCardMaskingAsync(entries, cancellation);
-            if (version != _refreshVersion || cancellation.IsCancellationRequested || _disposed) return;
+            var entries = page.Cards.Select(c => c.Entry).ToArray();
+            var presentations = page.Cards.Select(c => c.Presentation).ToArray();
+            var counts = page.CategoryCounts;
             if (_cards.Count > 0)
             {
                 await PrepareResultsAsync(cancellation);
@@ -414,17 +402,17 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
             _categoryCounts = counts;
             bool wasEmpty = _cards.Count == 0;
             if (_animateResults) FindScrollViewer(Cards)?.ScrollToHorizontalOffset(0);
-            if (wasEmpty && entries.Count > 32)
+            if (wasEmpty && entries.Length > 32)
             {
-                var initial = new ClipboardCardViewModel[entries.Count];
+                var initial = new ClipboardCardViewModel[entries.Length];
                 for (int i = 0; i < initial.Length; i++)
-                    initial[i] = new ClipboardCardViewModel(entries[i], masking[entries[i].Id]);
+                    initial[i] = new ClipboardCardViewModel(entries[i], presentations[i]);
                 _cards.ReplaceAll(initial);
             }
             else if (!AreEntriesIdentical(entries))
             {
                 var positions = CaptureCardPositions();
-                ReconcilePreparedCards(entries, masking);
+                ReconcilePreparedCardsWithPresentations(entries, null, presentations);
                 AnimateCardPositions(positions);
             }
             if (wasEmpty && _cards.Count > 0 && IsVisible && !_trayLeaving)
@@ -460,10 +448,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         var cancellation = _searchToken;
         try
         {
-            var page = await _controller.Store.SearchPageAsync(SearchBox.Text, _category, _nextSearchOffset, 100, cancellation);
-            if (version != _refreshVersion || _queryDirty || _disposed || cancellation.IsCancellationRequested) return;
-            var entries = page.Entries;
-            var masking = await PrepareCardMaskingAsync(entries, cancellation);
+            var page = await _controller.Store.SearchCardsAsync(SearchBox.Text, _category, _nextSearchOffset, 100, cancellation);
             if (version != _refreshVersion || _queryDirty || _disposed || cancellation.IsCancellationRequested) return;
             if (_trayLeaving || _groupEntryId != null) return;
             var scroll = FindScrollViewer(Cards);
@@ -471,9 +456,9 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
             // explicit offset keeps the same card in view as this page arrives.
             double? endAnchor = scroll != null && scroll.ScrollableWidth > 0 &&
                 scroll.HorizontalOffset >= scroll.ScrollableWidth - 1 ? scroll.HorizontalOffset : null;
-            foreach (var entry in entries)
-                if (!_cards.ById.ContainsKey(entry.Id))
-                    _cards.Add(new ClipboardCardViewModel(entry, masking[entry.Id]));
+            foreach (var card in page.Cards)
+                if (!_cards.ById.ContainsKey(card.Entry.Id))
+                    _cards.Add(new ClipboardCardViewModel(card.Entry, card.Presentation));
             if (scroll != null && endAnchor is double offset) scroll.ScrollToHorizontalOffset(offset);
             _hasMoreResults = page.HasMore;
             _nextSearchOffset = page.NextOffset;
@@ -500,11 +485,8 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
 
     internal Task<Dictionary<Guid, bool>> PrepareCardMaskingAsync(IReadOnlyList<ClipboardEntry> entries, CancellationToken cancellation)
     {
-        // Reuse results for unchanged text/source metadata. Copy only values to
-        // the worker; view models and WPF bindings remain on the dispatcher.
         var existing = _cards.ById;
         var masking = new Dictionary<Guid, bool>(entries.Count);
-        List<ClipboardEntry>? pending = null;
         for (int i = 0; i < entries.Count; i++)
         {
             var entry = entries[i];
@@ -512,25 +494,18 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
             if (existing.TryGetValue(entry.Id, out var card) && card.GetCachedMasking(entry) is bool masked)
                 masking[entry.Id] = masked;
             else
-            {
-                pending ??= new List<ClipboardEntry>();
-                pending.Add(entry);
-            }
+                masking[entry.Id] = entry.IsSensitive;
         }
-        if (pending == null || pending.Count == 0) return Task.FromResult(masking);
-        return Task.Run(() =>
-        {
-            for (int i = 0; i < pending.Count; i++)
-            {
-                var entry = pending[i];
-                cancellation.ThrowIfCancellationRequested();
-                masking[entry.Id] = entry.IsSensitive || ClipboardSensitiveData.IsSensitive(entry.Preview, entry.SourceApp, entry.SourceExecutable);
-            }
-            return masking;
-        }, cancellation);
+        return Task.FromResult(masking);
     }
 
     internal void ReconcilePreparedCards(IReadOnlyList<ClipboardEntry> entries, IReadOnlyDictionary<Guid, bool>? masking)
+        => ReconcilePreparedCardsWithPresentations(entries, masking, null);
+
+    private void ReconcilePreparedCardsWithPresentations(
+        IReadOnlyList<ClipboardEntry> entries,
+        IReadOnlyDictionary<Guid, bool>? masking,
+        IReadOnlyList<M08Postcard.CardPresentation>? presentations)
     {
         bool? MaskFor(ClipboardEntry entry) => masking != null && masking.TryGetValue(entry.Id, out bool masked) ? masked : null;
         var existingById = _cards.ById;
@@ -555,12 +530,23 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
                     : -1;
             }
 
-            _ = vn_clipboard_tray_compute_reconcile_diff(
-                desiredToExistingIndex,
-                desiredCount,
-                existingSurvivorMask,
-                existingCount,
-                out int changes);
+            int changes;
+            unsafe
+            {
+                fixed (int* desiredPtr = desiredToExistingIndex)
+                fixed (byte* maskPtr = existingSurvivorMask)
+                {
+                    var req = new M08Native.VnClipboardTrayReq
+                    {
+                        Op = 0,
+                        DesiredCount = desiredCount,
+                        ExistingCount = existingCount,
+                        DesiredToExistingPtr = desiredCount == 0 ? null : desiredPtr,
+                        OutSurvivorMaskPtr = existingCount == 0 ? null : maskPtr,
+                    };
+                    changes = M08Native.EvalTray(ref req).ChangesOrBucket;
+                }
+            }
 
             if (_arrivingCards.Count > 0)
             {
@@ -569,7 +555,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
 
             if (changes > 32)
             {
-                ReplaceAllPreparedCards(entries, masking, desiredToExistingIndex, existingSurvivorMask, existingCount);
+                ReplaceAllPreparedCards(entries, masking, desiredToExistingIndex, existingSurvivorMask, existingCount, presentations);
                 return;
             }
 
@@ -585,14 +571,18 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
             for (int index = 0; index < desiredCount; index++)
             {
                 var entry = entries[index];
+                M08Postcard.CardPresentation? pres = presentations != null ? presentations[index] : null;
                 if (!existingById.TryGetValue(entry.Id, out var card))
                 {
-                    _cards.Insert(index, new ClipboardCardViewModel(entry, MaskFor(entry)));
+                    var added = pres.HasValue
+                        ? new ClipboardCardViewModel(entry, pres.Value)
+                        : new ClipboardCardViewModel(entry, MaskFor(entry));
+                    _cards.Insert(index, added);
                     continue;
                 }
                 int oldIndex = card.SlotIndex;
                 if (oldIndex != index) _cards.Move(oldIndex, index);
-                card.UpdatePreparedEntry(entry, MaskFor(entry));
+                card.UpdatePreparedEntry(entry, MaskFor(entry), pres);
             }
         }
         finally
@@ -607,7 +597,8 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         IReadOnlyDictionary<Guid, bool>? masking,
         ReadOnlySpan<int> desiredToExistingIndex,
         ReadOnlySpan<byte> existingSurvivorMask,
-        int existingCount)
+        int existingCount,
+        IReadOnlyList<M08Postcard.CardPresentation>? presentations = null)
     {
         bool? MaskFor(ClipboardEntry entry) => masking != null && masking.TryGetValue(entry.Id, out bool masked) ? masked : null;
 
@@ -626,16 +617,19 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         for (int i = 0; i < desiredCount; i++)
         {
             var entry = entries[i];
+            M08Postcard.CardPresentation? pres = presentations != null ? presentations[i] : null;
             int oldIdx = desiredToExistingIndex[i];
             if (oldIdx >= 0 && oldIdx < existingCount)
             {
                 var card = _cards[oldIdx];
-                card.UpdatePreparedEntry(entry, MaskFor(entry));
+                card.UpdatePreparedEntry(entry, MaskFor(entry), pres);
                 replacement[i] = card;
             }
             else
             {
-                replacement[i] = new ClipboardCardViewModel(entry, MaskFor(entry));
+                replacement[i] = pres.HasValue
+                    ? new ClipboardCardViewModel(entry, pres.Value)
+                    : new ClipboardCardViewModel(entry, MaskFor(entry));
             }
         }
 
@@ -877,7 +871,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         if (controller == null || !UnlockButton.IsEnabled || _disposed) return;
         using var pin = PasscodeBox.SecurePassword;
         PasscodeBox.Clear();
-        if (!ClipboardPasscode.IsValid(pin))
+        if (!IsSixDigitPin(pin))
         {
             LockHint.Text = Loc.Get("clipboard.sixDigits");
             ShakeLockContent();
@@ -892,7 +886,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
             UpdatePinStep();
             return;
         }
-        if (create && !ClipboardPasscode.Matches(_newPin!, pin))
+        if (create && !SecureStringsEqual(_newPin!, pin))
         {
             LockHint.Text = Loc.Get("clipboard.confirmRetry");
             ShakeLockContent();
@@ -937,6 +931,46 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         finally
         {
             UnlockButton.IsEnabled = true;
+        }
+    }
+
+    private static unsafe bool IsSixDigitPin(SecureString pin)
+    {
+        if (pin.Length != M08Native.PasscodeLength) return false;
+        nint bstr = 0;
+        try
+        {
+            bstr = Marshal.SecureStringToBSTR(pin);
+            var span = new ReadOnlySpan<char>((void*)bstr, pin.Length);
+            foreach (char ch in span)
+            {
+                if (!char.IsAsciiDigit(ch)) return false;
+            }
+            return true;
+        }
+        finally
+        {
+            if (bstr != 0) Marshal.ZeroFreeBSTR(bstr);
+        }
+    }
+
+    private static unsafe bool SecureStringsEqual(SecureString left, SecureString right)
+    {
+        if (left.Length != right.Length) return false;
+        nint leftPtr = 0;
+        nint rightPtr = 0;
+        try
+        {
+            leftPtr = Marshal.SecureStringToBSTR(left);
+            rightPtr = Marshal.SecureStringToBSTR(right);
+            var leftSpan = new ReadOnlySpan<char>((void*)leftPtr, left.Length);
+            var rightSpan = new ReadOnlySpan<char>((void*)rightPtr, right.Length);
+            return leftSpan.SequenceEqual(rightSpan);
+        }
+        finally
+        {
+            if (leftPtr != 0) Marshal.ZeroFreeBSTR(leftPtr);
+            if (rightPtr != 0) Marshal.ZeroFreeBSTR(rightPtr);
         }
     }
     private void UpdatePinStep()
@@ -1415,11 +1449,11 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         CloseDetails();
         detailVersion = _detailDismissVersion;
         DetailTextScroll.Visibility = Visibility.Visible;
-        bool isSensitive = card.Entry.IsSensitive || (content != null && (ClipboardSensitiveData.IsSensitive(content.Text, card.Entry.SourceApp, card.Entry.SourceExecutable) || ClipboardSensitiveData.IsSensitive(content.Html, card.Entry.SourceApp, card.Entry.SourceExecutable) || ClipboardSensitiveData.IsSensitive(content.Rtf, card.Entry.SourceApp, card.Entry.SourceExecutable)));
+        bool isSensitive = card.Entry.IsSensitive;
         if (isSensitive && !card.IsMasked) card.UpdatePreparedEntry(card.Entry, true);
         string text;
         if (isSensitive && !card.IsRevealed)
-            text = ClipboardSensitiveData.Mask;
+            text = M08Native.SensitiveMask;
         else if (content == null)
             text = "";
         else
@@ -1615,7 +1649,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         if (card.IsRevealed)
         {
             card.Hide();
-            DetailText.Text = ClipboardSensitiveData.Mask;
+            DetailText.Text = M08Native.SensitiveMask;
             RevealDetailButton.Content = card.RevealTooltip;
             return;
         }

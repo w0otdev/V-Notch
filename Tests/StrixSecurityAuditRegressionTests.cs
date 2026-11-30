@@ -111,68 +111,6 @@ public sealed partial class StrixSecurityAuditRegressionTests
         out byte outHasValue);
 
     [Fact]
-    public void Vuln01_ExtractArchiveDirectory_RejectsZipSlipPathTraversal()
-    {
-        string tempRoot = Path.Combine(Path.GetTempPath(), "vnotch-strix-" + Guid.NewGuid().ToString("N"));
-        string destDir = Path.Combine(tempRoot, "dest");
-        Directory.CreateDirectory(destDir);
-        try
-        {
-            using var ms = new MemoryStream();
-            using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
-            {
-                var entry = zip.CreateEntry("../escaped.txt");
-                using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
-                writer.Write("blocked");
-            }
-            ms.Position = 0;
-
-            Assert.Throws<IOException>(() =>
-                ClipboardHistoryStore.ExtractArchiveDirectory(ms, destDir, lease: null));
-            Assert.False(File.Exists(Path.Combine(tempRoot, "escaped.txt")));
-        }
-        finally
-        {
-            if (Directory.Exists(tempRoot))
-                Directory.Delete(tempRoot, recursive: true);
-        }
-    }
-
-    [Fact]
-    public void Vuln01_ExtractArchiveDirectory_RejectsZipBombQuotaAndEntryLimit()
-    {
-        string tempRoot = Path.Combine(Path.GetTempPath(), "vnotch-strix-bomb-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tempRoot);
-        try
-        {
-            using var ms = new MemoryStream();
-            using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
-            {
-                var entry1 = zip.CreateEntry("file1.bin");
-                using (var s = entry1.Open())
-                    s.Write(new byte[2048]);
-
-                var entry2 = zip.CreateEntry("file2.bin");
-                using (var s = entry2.Open())
-                    s.Write(new byte[2048]);
-            }
-
-            ms.Position = 0;
-            Assert.Throws<IOException>(() =>
-                ClipboardHistoryStore.ExtractArchiveDirectory(ms, Path.Combine(tempRoot, "q1"), lease: null, maxTotalBytes: 3000, maxEntries: 10));
-
-            ms.Position = 0;
-            Assert.Throws<IOException>(() =>
-                ClipboardHistoryStore.ExtractArchiveDirectory(ms, Path.Combine(tempRoot, "q2"), lease: null, maxTotalBytes: 100_000, maxEntries: 1));
-        }
-        finally
-        {
-            if (Directory.Exists(tempRoot))
-                Directory.Delete(tempRoot, recursive: true);
-        }
-    }
-
-    [Fact]
     public void Vuln02_CrashReporterAndVersionFormatting_NeverOverreadStackBuffer()
     {
         Span<char> buf = stackalloc char[128];

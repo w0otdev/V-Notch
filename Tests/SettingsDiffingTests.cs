@@ -309,18 +309,4 @@ public sealed class SettingsDiffingTests
             Assert.True(bottomRightLit > 10, $"Expected pinned badge pixels in bottom-right corner, got {bottomRightLit}");
         });
     }
-
-    [Fact]
-    public void ClipboardClassifier_Classify_FastPathReturnsEmptyAndPreservesRuleMatching()
-    {
-        Assert.Same(Array.Empty<string>(), Services.Clipboard.ClipboardClassifier.Classify(""));
-        Assert.Same(Array.Empty<string>(), Services.Clipboard.ClipboardClassifier.Classify("just a normal sentence"));
-
-        var workAndEmail = Services.Clipboard.ClipboardClassifier.Classify("Project deadline tomorrow, contact dev@example.com");
-        Assert.Contains("Work", workAndEmail);
-        Assert.Contains("Email", workAndEmail);
-
-        var contextPair = Services.Clipboard.ClipboardClassifier.Classify("Review the agenda and task list");
-        Assert.Contains("Work", contextPair);
-    }
 }

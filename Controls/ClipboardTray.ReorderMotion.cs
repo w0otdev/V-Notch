@@ -1,8 +1,8 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.ViewModels;
 
@@ -10,25 +10,6 @@ namespace VNotch.Controls;
 
 public sealed partial class ClipboardTray
 {
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_category_compute_preview_shift(
-        int itemIndex,
-        int sourceIndex,
-        int destinationIndex,
-        double span,
-        out double outShift);
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_category_compute_gap_x(
-        int sourceIndex,
-        int beforeIndex,
-        double beforeOriginX,
-        double lastOriginX,
-        double lastWidth,
-        double lastMarginRight,
-        double span,
-        out double outGapX);
-
     private sealed record CategoryPreview(Transform Original, TranslateTransform Offset, int Index);
     private readonly Dictionary<Button, CategoryPreview> _categoryReorderPreviews = [];
     private bool _categoryReorderVisualsReady;
@@ -83,11 +64,26 @@ public sealed partial class ClipboardTray
         int beforeIndex = _categoryReorderBeforeId == null ? -1 :
             Array.FindIndex(_categoryItems, category => category.Name == _categoryReorderBeforeId);
         if (_categoryReorderBeforeId != null && beforeIndex < 0) beforeIndex = _categoryItems.Length;
-        _ = vn_clipboard_category_resolve_move(_categoryItems.Length, sourceIndex, beforeIndex, out int destination, out _);
+        var moveReq = new M08Native.VnClipboardCategoryReorderReq
+        {
+            Op = 1,
+            Count = _categoryItems.Length,
+            SourceIndex = sourceIndex,
+            BeforeOrItemIndex = beforeIndex,
+        };
+        int destination = M08Native.EvalCategoryReorder(ref moveReq).DestinationIndex;
         double span = sourceButton.ActualWidth + sourceButton.Margin.Left + sourceButton.Margin.Right;
         foreach (var (_, preview) in _categoryReorderPreviews)
         {
-            _ = vn_clipboard_category_compute_preview_shift(preview.Index, sourceIndex, destination, span, out double shift);
+            var shiftReq = new M08Native.VnClipboardCategoryReorderReq
+            {
+                Op = 2,
+                BeforeOrItemIndex = preview.Index,
+                SourceIndex = sourceIndex,
+                DestinationIndex = destination,
+                Span = span,
+            };
+            double shift = M08Native.EvalCategoryReorder(ref shiftReq).ShiftOrGapX;
             AnimateCategoryReorderValue(preview.Offset, TranslateTransform.XProperty, shift, 170);
         }
 
@@ -103,15 +99,18 @@ public sealed partial class ClipboardTray
             lastWidth = lastButton.ActualWidth;
             lastMarginRight = lastButton.Margin.Right;
         }
-        _ = vn_clipboard_category_compute_gap_x(
-            sourceIndex,
-            beforeIndex < _categoryItems.Length ? beforeIndex : -1,
-            beforeOriginX,
-            lastOriginX,
-            lastWidth,
-            lastMarginRight,
-            span,
-            out double x);
+        var gapReq = new M08Native.VnClipboardCategoryReorderReq
+        {
+            Op = 3,
+            SourceIndex = sourceIndex,
+            BeforeOrItemIndex = beforeIndex < _categoryItems.Length ? beforeIndex : -1,
+            BeforeOriginX = beforeOriginX,
+            LastOriginX = lastOriginX,
+            LastWidth = lastWidth,
+            LastMarginRight = lastMarginRight,
+            Span = span,
+        };
+        double x = M08Native.EvalCategoryReorder(ref gapReq).ShiftOrGapX;
         Canvas.SetTop(CategoryReorderMarker, Math.Max(0, (CategoryScroll.ActualHeight - sourceButton.ActualHeight) / 2));
         AnimateCategoryReorderValue(CategoryReorderGapOffset, TranslateTransform.XProperty, x, _categoryReorderGapPlaced ? 170 : 0);
         _categoryReorderGapPlaced = true;

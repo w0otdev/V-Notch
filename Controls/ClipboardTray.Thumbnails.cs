@@ -93,10 +93,10 @@ public sealed partial class ClipboardTray
         QueueCardContentRefresh();
     }
 
-    private static ClipboardImagePreview.PixelTarget CardPixelTarget(FrameworkElement element)
+    private static (int Width, int Height) CardPixelTarget(FrameworkElement element)
     {
         var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(element);
-        return new((int)Math.Ceiling(element.ActualWidth * dpi.DpiScaleX), (int)Math.Ceiling(element.ActualHeight * dpi.DpiScaleY));
+        return ((int)Math.Ceiling(element.ActualWidth * dpi.DpiScaleX), (int)Math.Ceiling(element.ActualHeight * dpi.DpiScaleY));
     }
 
     private static bool NeedsCardContent(FrameworkElement element, ClipboardCardViewModel card) =>
@@ -132,7 +132,7 @@ public sealed partial class ClipboardTray
         var card = load.Card;
         var cancellation = load.Cancellation.Token;
         bool acquired = false;
-        ClipboardImagePreview.PixelTarget? attemptedTarget = null;
+        (int Width, int Height)? attemptedTarget = null;
         bool IsCurrent() => !_disposed && !cancellation.IsCancellationRequested && IsCardInViewport(element)
             && _realizedCardElements.Contains(element) && ReferenceEquals(element.DataContext, card)
             && (!card.Entry.IsPersonal || controller.Store.IsPersonalUnlocked);
@@ -186,8 +186,34 @@ public sealed partial class ClipboardTray
         }
     }
 
-    internal static BitmapSource CreateBitmap(byte[] bytes) =>
-        ClipboardImagePreview.Decode(bytes, isPersonal: false, CancellationToken.None);
+    internal static BitmapSource CreateBitmap(byte[] bytes)
+    {
+        const int MaxPreviewEdge = 420;
+        using var stream = new System.IO.MemoryStream(bytes, writable: false);
+        var probe = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+        int decodeWidth = 0;
+        int decodeHeight = 0;
+        if (probe.Frames.Count > 0)
+        {
+            int pw = probe.Frames[0].PixelWidth;
+            int ph = probe.Frames[0].PixelHeight;
+            if (pw > MaxPreviewEdge || ph > MaxPreviewEdge)
+            {
+                if (pw >= ph) decodeWidth = MaxPreviewEdge;
+                else decodeHeight = MaxPreviewEdge;
+            }
+        }
+        stream.Position = 0;
+        var image = new System.Windows.Media.Imaging.BitmapImage();
+        image.BeginInit();
+        image.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+        if (decodeWidth > 0) image.DecodePixelWidth = decodeWidth;
+        else if (decodeHeight > 0) image.DecodePixelHeight = decodeHeight;
+        image.StreamSource = stream;
+        image.EndInit();
+        image.Freeze();
+        return image;
+    }
 
     private void CancelThumbnailLoad(FrameworkElement element)
     {

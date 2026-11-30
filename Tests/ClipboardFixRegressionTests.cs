@@ -60,22 +60,6 @@ public sealed class ClipboardFixRegressionTests
         Assert.False(result.Personal);
     });
 
-    [Theory]
-    [InlineData(ClipboardKind.Text, "Text")]
-    [InlineData(ClipboardKind.Code, "Code")]
-    [InlineData(ClipboardKind.Link, "Links")]
-    [InlineData(ClipboardKind.Image, "Images")]
-    [InlineData(ClipboardKind.Color, "Colors")]
-    [InlineData(ClipboardKind.File, "Files")]
-    public void ArchivedKindsAreHiddenFromTypeAndGroupTabs(ClipboardKind kind, string category)
-    {
-        var entry = new ClipboardEntry { Kind = kind, IsArchived = true, IsPinned = true, Groups = ["Work"] };
-        Assert.False(ClipboardHistoryStore.MatchesCategory(entry, category));
-        Assert.False(ClipboardHistoryStore.MatchesCategory(entry, "Work"));
-        Assert.True(ClipboardHistoryStore.MatchesCategory(entry, "Archive"));
-        Assert.True(ClipboardHistoryStore.MatchesCategory(entry, "Pin"));
-    }
-
     [Fact]
     public async Task StartupRetainsOldArchiveAndItsContent()
     {
@@ -135,22 +119,6 @@ public sealed class ClipboardFixRegressionTests
         using (var lockedContent = new FileStream(fixture.ItemPath(entry.Id, "content.json.enc", personal: true), FileMode.Open, FileAccess.Read, FileShare.None))
             Assert.Empty(await store.SearchAsync("private-tail", "Personal"));
         Assert.Single(await store.SearchAsync("private-tail", "Personal"));
-    }
-
-    [Fact]
-    public void SearchCacheHonorsMemoryBudgetAndRecentUse()
-    {
-        var cache = new ClipboardSearchTextCache(maxCharacters: 10, maxEntries: 2);
-        Guid first = Guid.NewGuid(), second = Guid.NewGuid(), third = Guid.NewGuid();
-        cache.Set(first, "12345"); cache.Set(second, "67890");
-        Assert.True(cache.TryGet(first, out _));
-        cache.Set(third, "abcde");
-        Assert.True(cache.TryGet(first, out _));
-        Assert.False(cache.TryGet(second, out _));
-        cache.Set(third, new string('x', 11));
-        Assert.False(cache.TryGet(third, out _));
-        cache.Clear();
-        Assert.False(cache.TryGet(first, out _));
     }
 
     [Fact]

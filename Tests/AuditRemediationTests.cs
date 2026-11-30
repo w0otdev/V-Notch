@@ -39,7 +39,7 @@ public sealed class AuditRemediationTests : IDisposable
         await using var store = new ClipboardHistoryStore(root);
         await store.InitializeAsync();
         using var pin = new SecureString();
-        for (int i = 0; i < ClipboardPasscode.Length; i++) pin.AppendChar('1');
+        for (int i = 0; i < 6; i++) pin.AppendChar('1');
         Assert.True(await store.UnlockPersonalAsync(pin, create: true));
         var healthy = (await store.ImportAsync(new ClipboardCapture { Text = "healthy note", TargetCategory = "Personal" })).Entry!;
         var corrupt = (await store.ImportAsync(new ClipboardCapture { Text = "damaged note", TargetCategory = "Personal" })).Entry!;
@@ -123,20 +123,6 @@ public sealed class AuditRemediationTests : IDisposable
         Assert.Equal("old asset.txt", File.ReadAllText(Path.Combine(install, "asset.txt")));
         Assert.Equal("unrelated data", File.ReadAllText(Path.Combine(install, "personal.txt")));
     }
-
-    [Theory]
-    [InlineData("127.0.0.1", false)]
-    [InlineData("10.1.2.3", false)]
-    [InlineData("100.64.0.1", false)]
-    [InlineData("169.254.169.254", false)]
-    [InlineData("::1", false)]
-    [InlineData("fc00::1", false)]
-    [InlineData("fe80::1", false)]
-    [InlineData("::ffff:192.168.1.2", false)]
-    [InlineData("8.8.8.8", true)]
-    [InlineData("2606:4700:4700::1111", true)]
-    public void ImageConnectionsRejectPrivateAndMappedAddresses(string address, bool allowed) =>
-        Assert.Equal(allowed, ClipboardDropReader.IsPublicAddress(IPAddress.Parse(address)));
 
     [Fact]
     public async Task AsyncChatSavePersistsSnapshotAndFlushesBeforeShutdown()

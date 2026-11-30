@@ -1,786 +1,778 @@
-using System.Buffers;
-using System.Buffers.Binary;
-using System.Collections.Concurrent;
+using System;
+using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Media.Imaging;
+using VNotch.ApplicationServices;
 using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services.Clipboard;
 
-/// <summary>Owns immutable local copies, retention, deduplication and the Personal vault.
-/// Disk work is serialized off the UI thread; full-text search uses a bounded memory cache.</summary>
-public sealed partial class ClipboardHistoryStore : IDisposable, IAsyncDisposable
+public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 {
-    private const string NativeDll = NativeAbi.LibraryName;
+    public const int MaxImportItems = M08Native.DefaultMaxImportItems;
+    public const long ApprovalThreshold = M08Native.DefaultApprovalThresholdBytes;
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_store_matches_category_core(
-        byte isPersonal,
-        byte isArchived,
-        byte isPinned,
-        int kind,
-        byte includeArchived,
-        ReadOnlySpan<char> category,
-        int categoryLen,
-        out int outResult);
+    private static readonly string[] DefaultGroupNames = ["Work", "Ideas", "Email", "Shopping", "Receipts", "Important"];
+    private static readonly string[] DefaultCategoryOrder =
+    [
+        "All", "Pin", "Links", "Text", "Code", "Images", "Colors", "Files",
+        "Work", "Ideas", "Email", "Shopping", "Receipts", "Personal", "Important", "Archive"
+    ];
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_store_is_screenshot_file_name(
-        ReadOnlySpan<char> name,
-        int nameLen,
-        out byte outIsScreenshot);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_store_is_screenshot_source_app(
-        ReadOnlySpan<char> sourceApp,
-        int sourceAppLen,
-        out byte outIsScreenshotApp);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_store_is_sharing_violation_hresult(
-        int hresult,
-        out byte outIsSharingViolation);
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnClipboardEntryCategoryMeta
-    {
-        public byte IsPersonal;
-        public byte IsArchived;
-        public byte IsPinned;
-        public byte Kind;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnClipboardCategoryCountsOut
-    {
-        public int AllCount;
-        public int ArchiveCount;
-        public int PinCount;
-        public int TextCount;
-        public int CodeCount;
-        public int LinksCount;
-        public int ImagesCount;
-        public int ColorsCount;
-        public int FilesCount;
-    }
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_store_accumulate_category_counts(
-        ReadOnlySpan<VnClipboardEntryCategoryMeta> entries,
-        int entryCount,
-        out VnClipboardCategoryCountsOut outCounts);
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnClipboardPruneCandidate
-    {
-        public int EntryIndex;
-        public byte IsPersonal;
-        public byte IsPinned;
-        public byte IsArchived;
-        public long CopiedUtcTicks;
-        public long ByteSize;
-    }
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_store_equals_icase(
-        ReadOnlySpan<char> a,
-        int aLen,
-        ReadOnlySpan<char> b,
-        int bLen,
-        out byte outEquals);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_store_plan_prune(
-        ReadOnlySpan<VnClipboardPruneCandidate> candidates,
-        int candidateCount,
-        long cutoffUtcTicks,
-        int maxUnpinnedEntries,
-        long maxUnpinnedBytes,
-        Span<int> outOrderedIndices,
-        int maxIndices,
-        out int outExpiredCount,
-        out int outEvictCandidateCount,
-        out long outTotalActiveBytes);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_store_evaluate_sensitive_expiry(
-        byte hasEntry,
-        byte isPinned,
-        byte isArchived,
-        byte isPersonal,
-        byte hasPersonalDir,
-        byte ticksValid,
-        long markerTicks,
-        long expiryCutoffTicks,
-        out int outAction);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_store_is_vault_stream_magic(
-        ReadOnlySpan<byte> magic,
-        int magicLen,
-        out byte outIsMagic);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_store_format_prefixed_sha256_hex(
-        ReadOnlySpan<char> prefix,
-        int prefixLen,
-        ReadOnlySpan<byte> hashBytes,
-        int hashLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outWritten);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_store_are_signatures_equal(
-        ReadOnlySpan<char> sigA,
-        int lenA,
-        ReadOnlySpan<char> sigB,
-        int lenB,
-        out byte outEqual);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_store_is_probable_duplicate_image_candidate(
-        int kind,
-        byte isPersonal,
-        long captureTicks,
-        long entryTicks,
-        long bestTicks,
-        byte hasBest,
-        out byte outIsBetter);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_store_is_export_path_protected(
-        ReadOnlySpan<char> directory,
-        int directoryLen,
-        ReadOnlySpan<char> activeLease,
-        int activeLeaseLen,
-        ushort dirSep,
-        out byte outProtected);
-
-    private static readonly Comparison<ClipboardEntry> s_copiedUtcDescComparison =
-        static (a, b) => b.CopiedUtc.CompareTo(a.CopiedUtc);
-
-    public const long ApprovalThreshold = 50L * 1024 * 1024;
-    public const int DefaultMaxUnpinnedEntries = 500;
-    public const long DefaultMaxUnpinnedBytes = 2L * 1024 * 1024 * 1024;
-    public int MaxUnpinnedEntries { get; set; } = DefaultMaxUnpinnedEntries;
-    public long MaxUnpinnedBytes { get; set; } = DefaultMaxUnpinnedBytes;
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_store_validate_archive_extract_step(
-        int entryIndex,
-        int maxEntries,
-        long declaredLength,
-        long accumulatedBytes,
-        long maxTotalBytes,
-        ReadOnlySpan<char> rootPrefix,
-        int rootPrefixLen,
-        ReadOnlySpan<char> resolvedPath,
-        int resolvedPathLen,
-        out byte outIsValid);
-
-    public const int MaxImportItems = 512;
-    public const int MaxImportContents = 100_000;
-    public const long MaxArchiveExtractBytes = 512L * 1024 * 1024;
     private readonly string _root;
-    private readonly object _gate = new();
-    private readonly object _entriesLock = new();
-    private readonly NativeClipboardEntryIndex _entries = new();
-    private readonly ClipboardVault _vault;
-    private readonly object _publicBlobKeyLock = new();
-    private byte[]? _publicBlobKey;
-    private readonly ClipboardSearchTextCache _searchText = new();
-    private int _entriesMutationVersion = 1;
-    private int _cachedCategoryVersion = -1;
-    private int _cachedCategoryEntriesCount = -1;
-    private Dictionary<string, int>? _cachedCategoryCounts;
-    private readonly VNotch.ApplicationServices.BoundedSerialQueue _writes = new(64);
-    private readonly VNotch.ApplicationServices.LatestQuery<ClipboardSearchPage> _queries = new();
-    private readonly object _vaultReadLock = new();
-    private int _personalEpoch;
-    private readonly SortedSet<ClipboardEntry> _searchOrder = new(Comparer<ClipboardEntry>.Create((a, b) =>
-    {
-        int time = b.CopiedUtc.CompareTo(a.CopiedUtc);
-        return time != 0 ? time : a.Id.CompareTo(b.Id);
-    }));
-    private ClipboardEntry[]? _searchSnapshot;
-    private Task? _disposeTask;
-    private volatile bool _personalUnlocked;
+    private readonly Func<long>? _availableSpace;
+    private readonly BoundedSerialQueue _writes = new(64);
+    private readonly LatestQuery<M08Postcard.SearchPageResult> _queries = new();
+    private readonly object _stateGate = new();
+    private readonly Dictionary<string, int> _categoryCounts = new(StringComparer.OrdinalIgnoreCase);
+
+    private ClipboardStoreSafeHandle? _handle;
+    private ClipboardLabel[] _labels = CreateDefaultLabels();
+    private string[] _categoryOrder = [.. DefaultCategoryOrder];
+    private bool _hasCustomCategoryOrder;
+    private bool _personalUnlocked;
     private bool _disposed;
-    private bool _initialized;
-    private readonly Func<long> _availableSpace;
-    private readonly Dictionary<string, ClipboardPersonalExport> _personalExports = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, IDisposable> _exportLeases = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Guid> _exportEntries = new(StringComparer.OrdinalIgnoreCase);
-    public bool AutoDeleteSensitive { get; set; }
-    public event Action? Changed;
-    public bool IsPersonalUnlocked => _personalUnlocked;
-    private void EnsurePersonalUnlocked() { if (!IsPersonalUnlocked) throw new InvalidOperationException("Personal is locked."); }
-    public bool HasPersonalPasscode => _vault.IsConfigured;
+
+    private int _maxUnpinnedEntries = M08Native.DefaultMaxUnpinnedEntries;
+    private long _maxUnpinnedBytes = M08Native.DefaultMaxUnpinnedBytes;
+    private int _retentionDays = M08Native.DefaultRetentionDays;
+    private int _sensitiveTtlSeconds = M08Native.DefaultSensitiveTtlSeconds;
+    private bool _autoDeleteSensitive = true;
+    private bool _lastAllowNetworkArtwork;
 
     public ClipboardHistoryStore(string? root = null)
+        : this(root ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "V-Notch", "clipboard"), null)
     {
-        _root = root ?? Path.Combine(AppPaths.LocalAppDataRoot, "Clipboard");
-        _root = Path.GetFullPath(_root);
-        _vault = new ClipboardVault(_root);
-        _availableSpace = () => new DriveInfo(Path.GetPathRoot(_root)!).AvailableFreeSpace;
     }
 
-    internal ClipboardHistoryStore(string root, Func<long> availableSpace) : this(root) => _availableSpace = availableSpace;
-
-    internal Task KeepClipboardExportsAsync(IEnumerable<string> paths) => Run(() =>
+    internal ClipboardHistoryStore(string root, Func<long>? availableSpace)
     {
-        string publicRoot = Path.Combine(_root, "exports", "public");
-        foreach (string path in paths)
+        _root = root;
+        _availableSpace = availableSpace;
+    }
+
+    public int MaxUnpinnedEntries
+    {
+        get { lock (_stateGate) return _maxUnpinnedEntries; }
+        set { lock (_stateGate) _maxUnpinnedEntries = value; SyncPolicyIfOpen(); }
+    }
+
+    public long MaxUnpinnedBytes
+    {
+        get { lock (_stateGate) return _maxUnpinnedBytes; }
+        set { lock (_stateGate) _maxUnpinnedBytes = value; SyncPolicyIfOpen(); }
+    }
+
+    public int RetentionDays
+    {
+        get { lock (_stateGate) return _retentionDays; }
+        set { lock (_stateGate) _retentionDays = value; SyncPolicyIfOpen(); }
+    }
+
+    public int SensitiveTtlSeconds
+    {
+        get { lock (_stateGate) return _sensitiveTtlSeconds; }
+        set { lock (_stateGate) _sensitiveTtlSeconds = value; SyncPolicyIfOpen(); }
+    }
+
+    public bool AutoDeleteSensitive
+    {
+        get { lock (_stateGate) return _autoDeleteSensitive; }
+        set { lock (_stateGate) _autoDeleteSensitive = value; SyncPolicyIfOpen(); }
+    }
+
+    public bool IsPersonalUnlocked => Volatile.Read(ref _personalUnlocked);
+
+    public bool HasPersonalPasscode => File.Exists(Path.Combine(_root, "personal-key.json"));
+
+    public event Action? Changed;
+
+    public Task InitializeAsync(CancellationToken cancellation = default)
+    {
+        return RunWrite(() =>
         {
-            string? directory;
-            try { directory = Path.GetDirectoryName(Path.GetFullPath(path)); }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException) { continue; }
-            if (directory != null && string.Equals(Path.GetDirectoryName(directory), publicRoot, StringComparison.OrdinalIgnoreCase) &&
-                Guid.TryParseExact(Path.GetFileName(directory), "N", out _) && Directory.Exists(directory) && !_exportLeases.ContainsKey(directory))
-                _exportLeases.Add(directory, AppFileCleanupService.Protect(directory));
-        }
-        return true;
-    });
+            var handle = EnsureOpen();
+            var (customLabels, rawOrder) = handle.GetMetadata();
+            var labels = BuildLabels(customLabels);
+            var order = BuildCategoryOrder(rawOrder, labels);
+            lock (_stateGate) _hasCustomCategoryOrder = rawOrder.Length > 0;
+            Volatile.Write(ref _labels, labels);
+            Volatile.Write(ref _categoryOrder, order);
+            var (_, page) = handle.Search(string.Empty, "All", 0, 1, DateTime.UtcNow.Ticks);
+            UpdateCounts(page.CategoryCounts);
+        }, cancellation);
+    }
 
     public IReadOnlyList<ClipboardEntry> Snapshot(bool personal = false)
     {
-        if (personal && !IsPersonalUnlocked)
-            return Array.Empty<ClipboardEntry>();
-
-        List<ClipboardEntry> list;
-        lock (_entriesLock)
+        var handle = EnsureOpen();
+        if (personal)
         {
-            list = new List<ClipboardEntry>(_entries.Count);
-            foreach (var pair in _entries)
-            {
-                var entry = pair.Value;
-                if (entry.IsPersonal == personal)
-                    list.Add(entry);
-            }
+            if (!IsPersonalUnlocked) return [];
+            var page = SearchSnapshotWithRetry(handle, "Personal");
+            return page.Cards.Select(c => c.Entry).ToArray();
         }
 
-        if (list.Count == 0)
-            return Array.Empty<ClipboardEntry>();
+        var active = SearchSnapshotWithRetry(handle, "All");
+        var archived = SearchSnapshotWithRetry(handle, "Archive");
+        if (archived.Cards.Count == 0) return active.Cards.Select(c => c.Entry).ToArray();
 
-        list.Sort(s_copiedUtcDescComparison);
-        return list;
+        return active.Cards.Concat(archived.Cards)
+            .Select(c => c.Entry)
+            .OrderByDescending(e => e.CopiedUtc)
+            .ToArray();
     }
 
-    public ClipboardEntry? GetEntry(Guid id)
-    {
-        lock (_entriesLock)
-        {
-            return _entries.TryGetValue(id, out var entry) &&
-                (!entry.IsPersonal || IsPersonalUnlocked) ? entry : null;
-        }
-    }
+    public IReadOnlyList<ClipboardLabel> GetLabels() => Volatile.Read(ref _labels).ToArray();
+
+    public IReadOnlyList<string> GetCategoryOrder() => Volatile.Read(ref _categoryOrder).ToArray();
 
     public IReadOnlyDictionary<string, int> GetCategoryCounts()
     {
-        lock (_entriesLock)
+        lock (_stateGate)
         {
-            int currentVersion = Volatile.Read(ref _entriesMutationVersion);
-            int currentCount = _entries.Count;
-            var cached = _cachedCategoryCounts;
-            if (cached != null && _cachedCategoryVersion == currentVersion && _cachedCategoryEntriesCount == currentCount)
-                return cached;
+            return new Dictionary<string, int>(_categoryCounts, StringComparer.OrdinalIgnoreCase);
+        }
+    }
 
-            var counts = new Dictionary<string, int>(16, StringComparer.OrdinalIgnoreCase);
-            static void Increment(Dictionary<string, int> dict, string name) =>
-                dict[name] = dict.GetValueOrDefault(name) + 1;
+    public ClipboardEntry? GetEntry(Guid id) => EnsureOpen().TryGetEntry(id);
 
-            int capacity = Math.Max(1, currentCount);
-            VnClipboardEntryCategoryMeta[]? rented = capacity > 512
-                ? ArrayPool<VnClipboardEntryCategoryMeta>.Shared.Rent(capacity)
-                : null;
-            Span<VnClipboardEntryCategoryMeta> metaSpan = rented != null
-                ? rented.AsSpan(0, capacity)
-                : stackalloc VnClipboardEntryCategoryMeta[capacity];
+    public bool IsLabel(string? category)
+        => !string.IsNullOrEmpty(category) && (DefaultGroupNames.Contains(category, StringComparer.OrdinalIgnoreCase)
+            || Volatile.Read(ref _labels).Any(l => string.Equals(l.Id, category, StringComparison.OrdinalIgnoreCase))
+            || ClipboardLabel.IsCustomId(category));
 
+    public Task<ClipboardImportResult> ImportAsync(ClipboardCapture capture, bool approved = false, CancellationToken cancellation = default)
+        => ImportAsync(capture, approved, null, cancellation);
+
+    public Task<ClipboardImportResult> ImportAsync(
+        ClipboardCapture capture,
+        bool approved,
+        IProgress<double>? progress,
+        CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(capture);
+        if (cancellation.IsCancellationRequested) return Task.FromCanceled<ClipboardImportResult>(cancellation);
+        if (capture.FilePaths is { Length: > 0 })
+        {
             try
             {
-                int idx = 0;
-                foreach (var pair in _entries)
-                {
-                    var entry = pair.Value;
-                    if (entry.IsPersonal) continue;
-                    if (idx < metaSpan.Length)
-                    {
-                        metaSpan[idx++] = new VnClipboardEntryCategoryMeta
-                        {
-                            IsPersonal = 0,
-                            IsArchived = entry.IsArchived ? (byte)1 : (byte)0,
-                            IsPinned = entry.IsPinned ? (byte)1 : (byte)0,
-                            Kind = (byte)entry.Kind
-                        };
-                    }
-                    else
-                    {
-                        Increment(counts, entry.IsArchived ? "Archive" : "All");
-                        if (entry.IsPinned) Increment(counts, "Pin");
-                        if (!entry.IsArchived)
-                        {
-                            Increment(counts, entry.Kind switch
-                            {
-                                ClipboardKind.Text => "Text",
-                                ClipboardKind.Link => "Links",
-                                ClipboardKind.Image => "Images",
-                                ClipboardKind.Color => "Colors",
-                                ClipboardKind.File => "Files",
-                                _ => entry.Kind.ToString()
-                            });
-                        }
-                    }
-                    if (!entry.IsArchived)
-                    {
-                        var groups = entry.Groups;
-                        for (int i = 0; i < groups.Length; i++)
-                            Increment(counts, groups[i]);
-                    }
-                }
-
-                if (idx > 0 && vn_clipboard_store_accumulate_category_counts(metaSpan[..idx], idx, out var nativeCounts) == 0)
-                {
-                    static void AddCount(Dictionary<string, int> dict, string name, int add)
-                    {
-                        if (add > 0) dict[name] = dict.GetValueOrDefault(name) + add;
-                    }
-                    AddCount(counts, "All", nativeCounts.AllCount);
-                    AddCount(counts, "Archive", nativeCounts.ArchiveCount);
-                    AddCount(counts, "Pin", nativeCounts.PinCount);
-                    AddCount(counts, "Text", nativeCounts.TextCount);
-                    AddCount(counts, "Code", nativeCounts.CodeCount);
-                    AddCount(counts, "Links", nativeCounts.LinksCount);
-                    AddCount(counts, "Images", nativeCounts.ImagesCount);
-                    AddCount(counts, "Colors", nativeCounts.ColorsCount);
-                    AddCount(counts, "Files", nativeCounts.FilesCount);
-                }
+                EnsureOpen().ValidateImportPaths(capture.FilePaths);
             }
-            finally
+            catch (Exception ex)
             {
-                if (rented != null)
-                    ArrayPool<VnClipboardEntryCategoryMeta>.Shared.Return(rented);
+                return Task.FromException<ClipboardImportResult>(ex);
             }
-
-            _cachedCategoryCounts = counts;
-            _cachedCategoryEntriesCount = _entries.Count;
-            _cachedCategoryVersion = currentVersion;
-            return counts;
         }
-    }
 
-    public async Task<IReadOnlyList<ClipboardEntry>> SearchAsync(string query, string category, CancellationToken cancellation = default)
-        => (await SearchPageAsync(query, category, 0, int.MaxValue, cancellation).ConfigureAwait(false)).Entries;
-
-    public Task<ClipboardSearchPage> SearchPageAsync(string query, string category, int offset = 0, int count = 100, CancellationToken cancellation = default)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
-        lock (_gate)
+        return _writes.Enqueue(() =>
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            return _queries.Submit(token => SearchCore(query, category, offset, count, token), cancellation);
-        }
-    }
-
-    public static bool MatchesCategory(ClipboardEntry entry, string category, bool includeArchived = false) =>
-        MatchesCategory(entry, (category ?? string.Empty).AsSpan(), includeArchived);
-
-    private static bool MatchesCategory(ClipboardEntry entry, ReadOnlySpan<char> category, bool includeArchived = false)
-    {
-        _ = vn_clipboard_store_matches_category_core(
-            entry.IsPersonal ? (byte)1 : (byte)0,
-            entry.IsArchived ? (byte)1 : (byte)0,
-            entry.IsPinned ? (byte)1 : (byte)0,
-            (int)entry.Kind,
-            includeArchived ? (byte)1 : (byte)0,
-            category,
-            category.Length,
-            out int res);
-        if (res == 1) return true;
-        if (res == 0) return false;
-
-        var groups = entry.Groups;
-        for (int i = 0; i < groups.Length; i++)
-        {
-            ReadOnlySpan<char> grp = groups[i].AsSpan();
-            _ = vn_clipboard_store_equals_icase(grp, grp.Length, category, category.Length, out byte eq);
-            if (eq != 0)
-                return true;
-        }
-        return false;
-    }
-
-    public Task<ClipboardContent> GetContentAsync(Guid id) => Run(() => ReadContent(Find(id)));
-
-    public Task<byte[]?> GetImageAsync(Guid id, CancellationToken cancellation = default) => Run(() =>
-    {
-        cancellation.ThrowIfCancellationRequested();
-        var entry = Find(id);
-        string path = Path.Combine(EntryDirectory(entry), "image.png" + (entry.IsPersonal ? ".enc" : ""));
-        if (!File.Exists(path)) return null;
-        if (entry.IsPersonal) return _vault.ReadImage(path, cancellation);
-        return ReadPublicBlobBytes(path, cancellation);
-    });
-
-    private static Guid[] DeduplicateIds(IReadOnlyCollection<Guid> ids)
-    {
-        if (ids.Count == 0) return Array.Empty<Guid>();
-        var seen = new HashSet<Guid>(ids.Count);
-        var list = new List<Guid>(ids.Count);
-        foreach (Guid id in ids)
-        {
-            if (seen.Add(id))
-                list.Add(id);
-        }
-        return list.ToArray();
-    }
-
-    public Task UpdateAsync(Guid id, bool? pinned = null, string[]? groups = null, bool? archived = null) => Run(() =>
-    {
-        var entry = Find(id);
-        string[] updatedGroups = FilterValidGroups(groups, entry.Groups);
-        entry = entry with
-        {
-            IsPinned = pinned ?? entry.IsPinned,
-            Groups = updatedGroups,
-            IsArchived = archived ?? entry.IsArchived
-        };
-        WriteEntry(entry);
-        PutEntry(entry);
-        Changed?.Invoke();
-        return true;
-    });
-
-    public Task UpdateManyAsync(IReadOnlyCollection<Guid> ids, bool? pinned = null, string[]? groups = null, bool? archived = null, string? addGroup = null)
-    {
-        if (ids.Count == 0) return Task.CompletedTask;
-        var targetIds = DeduplicateIds(ids);
-        return Run(() =>
-        {
-            string[]? prefilteredGroups = groups != null ? FilterValidGroups(groups, Array.Empty<string>()) : null;
-            bool canAddGroup = prefilteredGroups == null && !string.IsNullOrEmpty(addGroup) && IsLabel(addGroup);
-            bool changed = false;
-            for (int i = 0; i < targetIds.Length; i++)
+            cancellation.ThrowIfCancellationRequested();
+            if (_availableSpace != null && _availableSpace() <= 0)
             {
-                ClipboardEntry? entry;
-                lock (_entriesLock)
-                {
-                    _entries.TryGetValue(targetIds[i], out entry);
-                }
-                if (entry == null || (entry.IsPersonal && !IsPersonalUnlocked))
-                    continue;
-
-                string[] updatedGroups = entry.Groups;
-                if (prefilteredGroups != null)
-                {
-                    updatedGroups = prefilteredGroups;
-                }
-                else if (canAddGroup && !ContainsGroupOrdinalIgnoreCase(entry.Groups, addGroup!))
-                {
-                    updatedGroups = AppendValidGroup(entry.Groups, addGroup!);
-                }
-
-                bool nextPinned = pinned ?? entry.IsPinned;
-                bool nextArchived = archived ?? entry.IsArchived;
-                if (nextPinned == entry.IsPinned && nextArchived == entry.IsArchived && ReferenceEquals(updatedGroups, entry.Groups))
-                    continue;
-
-                var updated = entry with
-                {
-                    IsPinned = nextPinned,
-                    Groups = updatedGroups,
-                    IsArchived = nextArchived
-                };
-                WriteEntry(updated);
-                PutEntry(updated);
-                changed = true;
+                throw new IOException("Insufficient disk space for clipboard import.");
             }
-            if (changed) Changed?.Invoke();
-            return true;
+
+            EnsurePolicyCurrent();
+            progress?.Report(0.25);
+            var result = EnsureOpen().Capture(capture, approved);
+            progress?.Report(1.0);
+            if (result.Entry != null || result.Entries.Count > 0) NotifyStoreMutated();
+            return result;
         });
     }
 
-    private static bool ContainsGroupOrdinalIgnoreCase(string[] groups, string target)
+    internal Task<ClipboardCapture> ResolveDropAsync(ClipboardDropReader.Payload payload, bool allowNetwork, CancellationToken cancellation = default)
     {
-        for (int i = 0; i < groups.Length; i++)
+        ArgumentNullException.ThrowIfNull(payload);
+        return Task.Run(() =>
         {
-            if (string.Equals(groups[i], target, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
+            cancellation.ThrowIfCancellationRequested();
+            EnsurePolicyCurrent();
+            return EnsureOpen().ResolveDrop(payload, allowNetwork);
+        }, cancellation);
     }
 
-    private string[] AppendValidGroup(string[] existingGroups, string groupToAdd)
+    public Task<IReadOnlyList<ClipboardEntry>> SearchAsync(string query, string category = "All", CancellationToken cancellation = default)
+        => SearchPageAsync(query, category, 0, 100_000, cancellation)
+            .ContinueWith(static t => t.GetAwaiter().GetResult().Entries, cancellation, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    public async Task<ClipboardSearchPage> SearchPageAsync(
+        string query,
+        string category,
+        int offset = 0,
+        int count = 100,
+        CancellationToken cancellation = default)
     {
-        var filtered = new List<string>(existingGroups.Length + 1);
-        var seen = new HashSet<string>(existingGroups.Length + 1, StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < existingGroups.Length; i++)
-        {
-            string g = existingGroups[i];
-            if (IsLabel(g) && seen.Add(g))
-                filtered.Add(g);
-        }
-        if (seen.Add(groupToAdd))
-            filtered.Add(groupToAdd);
-        return filtered.Count == 0 ? Array.Empty<string>() : filtered.ToArray();
+        var page = await SearchCardsAsync(query, category, offset, count, cancellation).ConfigureAwait(false);
+        return new ClipboardSearchPage(page.Cards.Select(c => c.Entry).ToArray(), page.HasMore, page.NextOffset);
     }
 
-    private string[] FilterValidGroups(string[]? candidateGroups, string[] fallbackGroups)
+    internal Task<M08Postcard.SearchPageResult> SearchCardsAsync(
+        string query,
+        string category,
+        int offset = 0,
+        int count = 100,
+        CancellationToken cancellation = default)
     {
-        if (candidateGroups == null) return fallbackGroups;
-        var filtered = new List<string>(candidateGroups.Length);
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < candidateGroups.Length; i++)
+        return _queries.Submit(ct =>
         {
-            string g = candidateGroups[i];
-            if (IsLabel(g) && seen.Add(g))
-                filtered.Add(g);
-        }
-        return filtered.Count == 0 ? Array.Empty<string>() : filtered.ToArray();
+            ct.ThrowIfCancellationRequested();
+            var page = SearchWithPreemptRetry(EnsureOpen(), query ?? string.Empty, category ?? "All", offset, count, ct);
+            ct.ThrowIfCancellationRequested();
+            UpdateCounts(page.CategoryCounts);
+            return page;
+        }, cancellation);
     }
 
-    private ClipboardEntry RestoreFileMetadata(ClipboardEntry entry)
+    public Task<ClipboardContent> GetContentAsync(Guid id)
     {
-        var original = entry;
-        if (!entry.IsSensitive && entry.SensitivityVersion < ClipboardSensitiveData.DetectorVersion)
+        return Task.Run(() =>
         {
-            var content = ReadContent(entry);
-            entry = entry with
+            var handle = EnsureOpen();
+            var content = handle.TryGetContent(id)
+                ?? throw new KeyNotFoundException($"Clipboard entry '{id}' was not found.");
+            return handle.TryGetEntry(id) is { } live ? content with { Entry = live } : content;
+        });
+    }
+
+    public Task<byte[]?> GetImageAsync(Guid id, CancellationToken cancellation = default)
+        => Task.Run(() => EnsureOpen().TryGetPreviewBytes(id), cancellation);
+
+    internal Task<BitmapSource?> GetImagePreviewAsync(
+        Guid id,
+        CancellationToken cancellation = default,
+        (int Width, int Height) target = default)
+    {
+        return Task.Run(() =>
+        {
+            cancellation.ThrowIfCancellationRequested();
+            byte[]? png = EnsureOpen().TryGetPreviewBytes(id);
+            return DecodePreviewBitmap(png, target, cancellation);
+        }, cancellation);
+    }
+
+    public Task<ClipboardLabel> AddLabelAsync(string name)
+    {
+        return _writes.Enqueue(() =>
+        {
+            string trimmed = (name ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(trimmed)) throw new ArgumentException("Label name cannot be empty.", nameof(name));
+
+            var currentLabels = Volatile.Read(ref _labels);
+            if (currentLabels.Any(l => string.Equals(l.Name, trimmed, StringComparison.CurrentCultureIgnoreCase)))
             {
-                IsSensitive = HasSensitiveFiles(content.Files)
-                || ClipboardSensitiveData.IsSensitive(content.Text, entry.SourceApp, entry.SourceExecutable)
-                || ClipboardSensitiveData.IsSensitive(content.Html, entry.SourceApp, entry.SourceExecutable)
-                || ClipboardSensitiveData.IsSensitive(content.Rtf, entry.SourceApp, entry.SourceExecutable)
-            };
-        }
-        if (entry.IsSensitive)
+                throw new ArgumentException("Label name already exists.", nameof(name));
+            }
+
+            byte[] payload = M08Postcard.EncodeLabelUpdate(0, string.Empty, trimmed);
+            byte[] resp = EnsureOpen().Update(4, Guid.Empty, false, payload);
+            var created = M08Postcard.DecodeLabel(resp);
+
+            var updatedLabels = currentLabels.Append(created).ToArray();
+            var prevOrder = Volatile.Read(ref _categoryOrder);
+            bool hasCustomOrder;
+            lock (_stateGate) hasCustomOrder = _hasCustomCategoryOrder;
+            string[] updatedOrder;
+            if (!hasCustomOrder)
+            {
+                int archiveIdx = Array.IndexOf(prevOrder, "Archive");
+                updatedOrder = archiveIdx >= 0
+                    ? [.. prevOrder[..archiveIdx], created.Id, .. prevOrder[archiveIdx..]]
+                    : [.. prevOrder, created.Id];
+            }
+            else
+            {
+                updatedOrder = [.. prevOrder, created.Id];
+            }
+            Volatile.Write(ref _labels, updatedLabels);
+            Volatile.Write(ref _categoryOrder, updatedOrder);
+            NotifyStoreMutated();
+            return created;
+        });
+    }
+
+    public Task ReorderCategoryAsync(string id, string? beforeId)
+    {
+        return RunWrite(() =>
         {
-            entry = entry with { Title = ClipboardSensitiveData.Mask, Preview = ClipboardSensitiveData.Mask, MaskedPreview = ClipboardSensitiveData.Mask };
+            if (string.IsNullOrWhiteSpace(id)) return;
+            var current = Volatile.Read(ref _categoryOrder);
+            int sourceIndex = Array.IndexOf(current, id);
+            if (sourceIndex < 0) return;
+
+            int beforeIndex = beforeId == null ? -1 : Array.IndexOf(current, beforeId);
+            if (beforeId != null && beforeIndex < 0) return;
+
+            var evalReq = new M08Native.VnClipboardCategoryReorderReq
+            {
+                Op = 1,
+                Count = current.Length,
+                SourceIndex = sourceIndex,
+                BeforeOrItemIndex = beforeIndex,
+            };
+            var evalResp = M08Native.EvalCategoryReorder(ref evalReq);
+            if (evalResp.Changed == 0) return;
+
+            var next = new List<string>(current);
+            string moved = next[sourceIndex];
+            next.RemoveAt(sourceIndex);
+            int insertIndex = Math.Clamp(evalResp.DestinationIndex, 0, next.Count);
+            next.Insert(insertIndex, moved);
+
+            byte[] payload = M08Postcard.EncodeStringList(next);
+            EnsureOpen().Update(5, Guid.Empty, false, payload);
+            lock (_stateGate) _hasCustomCategoryOrder = true;
+            Volatile.Write(ref _categoryOrder, next.ToArray());
+            NotifyStoreMutated();
+        });
+    }
+
+    public Task UpdateAsync(Guid id, bool? pinned = null, bool? archived = null, IEnumerable<string>? groups = null)
+        => UpdateManyAsync([id], pinned, archived, groups: groups);
+
+    public Task UpdateManyAsync(
+        IEnumerable<Guid> ids,
+        bool? pinned = null,
+        bool? archived = null,
+        string? addGroup = null,
+        IEnumerable<string>? groups = null)
+    {
+        Guid[] idArray = ids.ToArray();
+        if (idArray.Length == 0) return Task.CompletedTask;
+        string[]? groupArray = groups?.ToArray();
+        return RunWrite(() =>
+        {
+            var handle = EnsureOpen();
+            bool mutated = false;
+            byte[]? groupPayload = groupArray != null ? M08Postcard.EncodeStringList(groupArray) : null;
+            byte[]? addGroupPayload = !string.IsNullOrEmpty(addGroup)
+                ? M08Postcard.EncodeLabelUpdate(3, addGroup, string.Empty)
+                : null;
+
+            foreach (var id in idArray)
+            {
+                if (pinned.HasValue)
+                {
+                    handle.Update(0, id, pinned.Value, ReadOnlySpan<byte>.Empty);
+                    mutated = true;
+                }
+                if (archived.HasValue)
+                {
+                    handle.Update(1, id, archived.Value, ReadOnlySpan<byte>.Empty);
+                    mutated = true;
+                }
+                if (groupPayload != null)
+                {
+                    handle.Update(2, id, false, groupPayload);
+                    mutated = true;
+                }
+                if (addGroupPayload != null)
+                {
+                    handle.Update(4, id, true, addGroupPayload);
+                    mutated = true;
+                }
+            }
+            if (mutated) NotifyStoreMutated();
+        });
+    }
+
+    public Task MovePersonalAsync(Guid id, bool personal)
+    {
+        return RunWrite(() =>
+        {
+            EnsureOpen().Update(3, id, personal, ReadOnlySpan<byte>.Empty);
+            NotifyStoreMutated();
+        });
+    }
+
+    public async Task<bool> UnlockPersonalAsync(SecureString pin, bool create = false)
+        => (await UnlockPersonalWithResultAsync(pin, create).ConfigureAwait(false)).Succeeded;
+
+    public Task<ClipboardUnlockResult> UnlockPersonalWithResultAsync(SecureString pin, bool create = false)
+    {
+        ArgumentNullException.ThrowIfNull(pin);
+        if (pin.Length != M08Native.PasscodeLength)
+        {
+            return Task.FromResult(new ClipboardUnlockResult(ClipboardUnlockStatus.InvalidPin, default));
         }
-        entry = entry with { SensitivityVersion = ClipboardSensitiveData.DetectorVersion };
-        if (entry != original) WriteEntry(entry);
-        if (entry.FileCount != 0 || entry.Kind != ClipboardKind.File) return entry;
+
+        byte[] pinUtf8 = CopyPinUtf8(pin, out int pinLen);
         try
         {
-            var files = ReadContent(entry).Files;
-            entry = entry with
+            return _writes.Enqueue(() =>
             {
-                FileCount = files.Length,
-                PrimaryExtension = files.Length == 1 && !files[0].IsDirectory
-                    ? Path.GetExtension(files[0].Name).ToLowerInvariant() : ""
-            };
-            WriteEntry(entry);
-            return entry;
+                try
+                {
+                    var result = EnsureOpen().Unlock(pinUtf8.AsSpan(0, pinLen), create);
+                    if (result.Succeeded)
+                    {
+                        Volatile.Write(ref _personalUnlocked, true);
+                        NotifyStoreMutated();
+                    }
+                    return result;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(pinUtf8);
+                }
+            });
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch
         {
-            RuntimeLog.Warn("CLIPBOARD", "Could not restore file badge metadata.");
-            return entry;
+            CryptographicOperations.ZeroMemory(pinUtf8);
+            throw;
         }
     }
 
-    private void DeleteSensitiveExpiryMarker(Guid id)
+    private static unsafe byte[] CopyPinUtf8(SecureString pin, out int byteLen)
     {
-        string markerPath = Path.Combine(_root, "sensitive-expiry", id.ToString("N"));
-        if (File.Exists(markerPath))
+        nint bstr = 0;
+        try
         {
-            try { SafeFileDeletion.DeleteFile(markerPath); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            bstr = Marshal.SecureStringToBSTR(pin);
+            int charCount = pin.Length;
+            ReadOnlySpan<char> chars = bstr == 0 ? ReadOnlySpan<char>.Empty : new ReadOnlySpan<char>((void*)bstr, charCount);
+            byte[] utf8 = GC.AllocateArray<byte>(Math.Max(1, Encoding.UTF8.GetMaxByteCount(charCount)), pinned: true);
+            byteLen = chars.IsEmpty ? 0 : Encoding.UTF8.GetBytes(chars, utf8);
+            return utf8;
+        }
+        finally
+        {
+            if (bstr != 0) Marshal.ZeroFreeBSTR(bstr);
         }
     }
 
-    private void PutEntry(ClipboardEntry entry, bool persistExpiryMarker = true)
+    public Task LockPersonalAsync()
     {
-        if (entry.IsPersonal || entry.IsSensitive) RemoveImagePreview(entry.Id);
-        lock (_entriesLock)
+        Volatile.Write(ref _personalUnlocked, false);
+        return RunWrite(() =>
         {
-            if (_entries.TryGetValue(entry.Id, out var old)) _searchOrder.Remove(old);
-            _entries[entry.Id] = entry;
-            _searchOrder.Add(entry);
-            _searchSnapshot = null;
-            Interlocked.Increment(ref _entriesMutationVersion);
-            _cachedCategoryCounts = null;
-        }
-        if (entry.IsSensitive)
+            EnsureOpen().Lock(resetVault: false);
+            NotifyStoreMutated();
+        });
+    }
+
+    public Task ResetPersonalAsync()
+    {
+        Volatile.Write(ref _personalUnlocked, false);
+        return RunWrite(() =>
         {
-            _searchText.Remove(entry.Id);
-        }
-        if (entry.IsSensitive && !entry.IsPersonal && !entry.IsPinned && !entry.IsArchived)
+            EnsureOpen().Lock(resetVault: true);
+            NotifyStoreMutated();
+        });
+    }
+
+    public Task<string[]> ExportFilesAsync(Guid id)
+        => Task.Run(() => EnsureOpen().Export(0, [id]));
+
+    public Task KeepClipboardExportsAsync(IEnumerable<string> paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        string[] pathArray = paths.ToArray();
+        return Task.Run(() => EnsureOpen().Export(2, ReadOnlySpan<Guid>.Empty, pathArray));
+    }
+
+    public Task ReleasePersonalExportsAsync(IEnumerable<string>? paths = null)
+    {
+        string[] pathArray = paths?.ToArray() ?? [];
+        if (paths != null && pathArray.Length == 0) return Task.CompletedTask;
+        return Task.Run(() => EnsureOpen().Export(1, ReadOnlySpan<Guid>.Empty, pathArray));
+    }
+
+    public Task DeleteAsync(Guid id) => DeleteManyAsync([id]);
+
+    public Task DeleteManyAsync(IEnumerable<Guid> ids)
+    {
+        Guid[] idArray = ids.ToArray();
+        if (idArray.Length == 0) return Task.CompletedTask;
+        return RunWrite(() =>
         {
-            string expiryRoot = Path.Combine(_root, "sensitive-expiry");
-            string markerPath = Path.Combine(expiryRoot, entry.Id.ToString("N"));
-            if (persistExpiryMarker || !File.Exists(markerPath))
+            EnsureOpen().Delete(0, idArray);
+            NotifyStoreMutated();
+        });
+    }
+
+    public Task EmptyTrayAsync(IReadOnlyList<Guid>? entryIds = null)
+    {
+        if (entryIds != null && entryIds.Count == 0) return Task.CompletedTask;
+        Guid[]? idsCopy = entryIds?.ToArray();
+        return RunWrite(() =>
+        {
+            var handle = EnsureOpen();
+            if (idsCopy == null)
             {
-                Directory.CreateDirectory(expiryRoot);
-                ClipboardVault.AtomicWrite(markerPath,
-                    Encoding.UTF8.GetBytes(entry.CopiedUtc.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                handle.Delete(1, ReadOnlySpan<Guid>.Empty);
             }
-        }
-        else
-        {
-            DeleteSensitiveExpiryMarker(entry.Id);
-        }
-    }
-
-    private ClipboardEntry? FindDuplicate(string fingerprint, bool personal)
-    {
-        lock (_entriesLock) return _entries.FindDuplicate(fingerprint, personal);
-    }
-
-    private void RemoveEntry(Guid id)
-    {
-        RemoveImagePreview(id);
-        ReleaseEntryExports(id);
-        DeleteSensitiveExpiryMarker(id);
-        lock (_entriesLock)
-        {
-            if (_entries.TryRemove(id, out var entry))
+            else
             {
-                _searchOrder.Remove(entry);
-                _searchSnapshot = null;
-                Interlocked.Increment(ref _entriesMutationVersion);
-                _cachedCategoryCounts = null;
+                var unprotected = new HashSet<Guid>(
+                    SearchSnapshotWithRetry(handle, "All").Cards
+                        .Where(c => !c.Entry.IsPinned && !c.Entry.IsArchived && !c.Entry.IsPersonal)
+                        .Select(c => c.Entry.Id));
+                Guid[] confirmed = idsCopy.Where(unprotected.Contains).Distinct().ToArray();
+                if (confirmed.Length == 0) return;
+                handle.Delete(0, confirmed);
             }
-            // Search admits cached text under the same lock; deletion must win that race.
-            _searchText.Remove(id);
-        }
+            NotifyStoreMutated();
+        });
     }
 
-    private ClipboardEntry Find(Guid id)
+    public Task PruneAsync(DateTime nowUtc)
     {
-        lock (_entriesLock)
+        return RunWrite(() =>
         {
-            return _entries.TryGetValue(id, out var entry) && (!entry.IsPersonal || IsPersonalUnlocked)
-                ? entry : throw new KeyNotFoundException("Clipboard item is unavailable.");
+            EnsureOpen().Prune(nowUtc.ToUniversalTime().Ticks, clearPublicUnpinned: false);
+            NotifyStoreMutated();
+        });
+    }
+
+    public Task ExpireSensitiveAsync(DateTime nowUtc) => PruneAsync(nowUtc);
+
+    public Task TrimMemoryCachesAsync(CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        return Task.Run(() =>
+        {
+            cancellation.ThrowIfCancellationRequested();
+            EnsureOpen().Update(6, Guid.Empty, false, ReadOnlySpan<byte>.Empty);
+        }, cancellation);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _queries.CompleteAsync().GetAwaiter().GetResult();
+        _writes.CompleteAsync().GetAwaiter().GetResult();
+        DisposeHandle();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        await _queries.CompleteAsync().ConfigureAwait(false);
+        await _writes.CompleteAsync().ConfigureAwait(false);
+        DisposeHandle();
+    }
+
+    private Task RunWrite(Action action, CancellationToken cancellation = default)
+    {
+        if (cancellation.IsCancellationRequested) return Task.FromCanceled(cancellation);
+        return _writes.Enqueue<object?>(() =>
+        {
+            cancellation.ThrowIfCancellationRequested();
+            action();
+            return null;
+        });
+    }
+
+    private void DisposeHandle()
+    {
+        lock (_stateGate)
+        {
+            _handle?.Dispose();
+            _handle = null;
+            _personalUnlocked = false;
         }
     }
-    private static string ImagePixelFingerprint(byte[] image)
-    {
-        Span<byte> digest = stackalloc byte[32];
-        return NativeClipboardHash.TryHashImage(image, null, digest)
-            ? FormatPrefixedHashBytes("image-v2:", digest) : HashRawImageBytes(image);
-    }
 
-    private static string HashRawImageBytes(byte[] image)
+    private ClipboardStoreSafeHandle EnsureOpen()
     {
-        Span<byte> digest = stackalloc byte[32];
-        NativeClipboardHash.HashData(image, digest);
-        return FormatPrefixedHashBytes("image-raw:", digest);
-    }
-
-    internal static string FingerprintPixels(System.Windows.Media.Imaging.BitmapSource source)
-    {
-        var converted = source.Format == System.Windows.Media.PixelFormats.Pbgra32 ? source :
-            new System.Windows.Media.Imaging.FormatConvertedBitmap(source, System.Windows.Media.PixelFormats.Pbgra32, null, 0);
-        var pixels = new System.Windows.Media.Imaging.WriteableBitmap(converted);
-        Span<byte> digest = stackalloc byte[32];
-        pixels.Lock();
-        try { NativeClipboardHash.HashPixels(pixels.BackBuffer, pixels.PixelWidth, pixels.PixelHeight, pixels.BackBufferStride, digest); }
-        finally { pixels.Unlock(); }
-        return FormatPrefixedHashBytes("image-v2:", digest);
-    }
-
-    private static void AppendCaptureFingerprint(NativeClipboardHash hash, ClipboardCapture capture)
-    {
-        AppendUtf8String(hash, capture.Text, includeLengthPrefix: true);
-        AppendUtf8String(hash, capture.Html, includeLengthPrefix: true);
-        AppendUtf8String(hash, capture.Rtf, includeLengthPrefix: true);
-        if (capture.ImagePng != null) hash.AppendData(capture.ImagePng);
-    }
-
-    private static void AppendUtf8String(NativeClipboardHash hash, string? value, bool includeLengthPrefix)
-        => hash.AppendUtf16(value, includeLengthPrefix);
-
-    private void EnsureDiskSpace(long bytes)
-    {
-        if (_availableSpace() < checked(bytes + 1024 * 1024))
-            throw new IOException("Not enough free space to save this copy.");
-    }
-    private Task<T> Run<T>(Func<T> action)
-    {
-        lock (_gate)
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_stateGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            return _writes.Enqueue(action);
+            if (_handle != null && !_handle.IsInvalid && !_handle.IsClosed) return _handle;
+            var policy = BuildPolicyLocked();
+            _handle = ClipboardStoreSafeHandle.Open(_root, policy);
+            return _handle;
         }
     }
-    private static Stream OpenReadFileWithRetry(string path)
+
+    private void EnsurePolicyCurrent()
     {
-        int retries = 3;
-        while (true)
+        bool currentAllowNetwork = NetworkPrivacy.Current.IsAllowed(NetworkFeature.Artwork);
+        bool changed;
+        lock (_stateGate) changed = currentAllowNetwork != _lastAllowNetworkArtwork;
+        if (changed) SyncPolicyIfOpen();
+    }
+
+    private void SyncPolicyIfOpen()
+    {
+        ClipboardStoreSafeHandle? existing;
+        M08Native.VnClipboardPolicyPod policy;
+        lock (_stateGate)
+        {
+            existing = _handle;
+            if (existing == null || existing.IsInvalid || existing.IsClosed) return;
+            policy = BuildPolicyLocked();
+        }
+
+        existing.SetPolicy(policy);
+    }
+
+    private M08Native.VnClipboardPolicyPod BuildPolicyLocked()
+    {
+        bool allowNetwork = NetworkPrivacy.Current.IsAllowed(NetworkFeature.Artwork);
+        _lastAllowNetworkArtwork = allowNetwork;
+        return new()
+        {
+            MaxUnpinnedEntries = _maxUnpinnedEntries,
+            RetentionDays = _retentionDays,
+            SensitiveTtlSeconds = _sensitiveTtlSeconds,
+            MaxImportItems = M08Native.DefaultMaxImportItems,
+            MaxImportContents = M08Native.DefaultMaxImportContents,
+            AutoDeleteSensitive = _autoDeleteSensitive ? (byte)1 : (byte)0,
+            AllowNetworkArtwork = allowNetwork ? (byte)1 : (byte)0,
+            MaxUnpinnedBytes = _maxUnpinnedBytes,
+            ApprovalThresholdBytes = M08Native.DefaultApprovalThresholdBytes,
+            MaxArchiveExtractBytes = M08Native.DefaultMaxArchiveExtractBytes,
+            MaxDropImageBytes = M08Native.DefaultMaxDropImageBytes,
+        };
+    }
+
+    private static M08Postcard.SearchPageResult SearchSnapshotWithRetry(ClipboardStoreSafeHandle handle, string category, int count = 100_000)
+        => SearchWithPreemptRetry(handle, string.Empty, category, 0, count, CancellationToken.None);
+
+    private static M08Postcard.SearchPageResult SearchWithPreemptRetry(
+        ClipboardStoreSafeHandle handle,
+        string query,
+        string category,
+        int offset,
+        int count,
+        CancellationToken cancellation)
+    {
+        const int MaxPreemptRetries = 32;
+        for (int attempt = 0; attempt < MaxPreemptRetries; attempt++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            try
+            {
+                var (_, page) = handle.Search(query, category, offset, count, DateTime.UtcNow.Ticks);
+                return page;
+            }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && attempt + 1 < MaxPreemptRetries)
+            {
+                Thread.Yield();
+            }
+        }
+
+        cancellation.ThrowIfCancellationRequested();
+        return handle.Search(query, category, offset, count, DateTime.UtcNow.Ticks).Page;
+    }
+
+    private void NotifyStoreMutated()
+    {
+        if (_handle is { IsInvalid: false, IsClosed: false } handle)
         {
             try
             {
-                return ClipboardImportPaths.OpenValidatedRead(path);
+                var page = SearchSnapshotWithRetry(handle, "All", 1);
+                UpdateCounts(page.CategoryCounts);
             }
-            catch (IOException ex) when (IsSharingViolation(ex) && --retries >= 0)
+            catch (OperationCanceledException)
             {
-                Thread.Sleep(50 * (3 - retries));
+                // A newer search superseded count refresh; its completion updates counts.
             }
+        }
+        Changed?.Invoke();
+    }
+
+    private void UpdateCounts(Dictionary<string, int> counts)
+    {
+        lock (_stateGate)
+        {
+            _categoryCounts.Clear();
+            foreach (var pair in counts) _categoryCounts[pair.Key] = pair.Value;
         }
     }
 
-    private static bool IsSharingViolation(IOException ex)
+    private static ClipboardLabel[] CreateDefaultLabels()
+        => DefaultGroupNames.Select(name => new ClipboardLabel(name, name)).ToArray();
+
+    private static ClipboardLabel[] BuildLabels(ClipboardLabel[] customLabels)
     {
-        return vn_clipboard_store_is_sharing_violation_hresult(ex.HResult, out byte isSv) == 0 && isSv != 0;
+        var result = new List<ClipboardLabel>(CreateDefaultLabels());
+        var seen = new HashSet<string>(result.Select(l => l.Id), StringComparer.OrdinalIgnoreCase);
+        foreach (var label in customLabels)
+        {
+            if (ClipboardLabel.IsCustomId(label.Id) && !string.IsNullOrWhiteSpace(label.Name) && seen.Add(label.Id))
+            {
+                result.Add(label with { Name = label.Name.Trim() });
+            }
+        }
+        return [.. result];
     }
 
-    // UI owners use DisposeAsync to drain queued work. Synchronous disposal offloads the wait
-    // onto the thread pool so SyncContext continuations cannot deadlock against the caller.
-    public void Dispose()
+    private static string[] BuildCategoryOrder(string[] rawOrder, ClipboardLabel[] labels)
     {
+        var valid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string id in DefaultCategoryOrder) valid[id] = id;
+        foreach (var label in labels) valid[label.Id] = label.Id;
+
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in rawOrder)
+        {
+            if (!string.IsNullOrEmpty(raw) && valid.TryGetValue(raw, out string? canonical) && seen.Add(canonical))
+            {
+                result.Add(canonical);
+            }
+        }
+
+        foreach (string id in DefaultCategoryOrder)
+        {
+            if (!string.Equals(id, "Archive", StringComparison.OrdinalIgnoreCase) && seen.Add(id)) result.Add(id);
+        }
+        foreach (var label in labels)
+        {
+            if (seen.Add(label.Id)) result.Add(label.Id);
+        }
+        if (seen.Add("Archive")) result.Add("Archive");
+        return [.. result];
+    }
+
+    private static BitmapSource? DecodePreviewBitmap(byte[]? png, (int Width, int Height) target, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (png == null || png.Length == 0) return null;
         try
         {
-            if (!Task.Run(() => DisposeAsync().AsTask()).Wait(DisposeDrainTimeout))
-                RuntimeLog.Log("CLIPBOARD-STORE-DISPOSE", $"Pending work did not finish within {DisposeDrainTimeout.TotalSeconds:0}s");
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Error("CLIPBOARD-STORE-DISPOSE", ex, "Cleanup failed while draining");
-        }
-    }
-
-    private static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(3);
-
-    public ValueTask DisposeAsync()
-    {
-        lock (_gate)
-        {
-            if (_disposeTask != null) return new ValueTask(_disposeTask);
-            _disposed = true;
-            _personalUnlocked = false;
-            var pending = Task.WhenAll(_writes.CompleteAsync(), _queries.CompleteAsync());
-            _disposeTask = DisposeCoreAsync(pending);
-            return new ValueTask(_disposeTask);
-        }
-    }
-
-    private async Task DisposeCoreAsync(Task pending)
-    {
-        try { await pending.ConfigureAwait(false); } catch { /* Failed operations still release their resources. */ }
-        LockPersonalCore();
-        _searchText.Clear();
-        _imagePreviews.Clear();
-        _imagePreviewBytes = 0;
-        _vault.Dispose();
-        lock (_publicBlobKeyLock)
-        {
-            if (_publicBlobKey != null)
+            using var stream = new MemoryStream(png, writable: false);
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.StreamSource = stream;
+            if (target.Width > 0 && target.Height > 0)
             {
-                CryptographicOperations.ZeroMemory(_publicBlobKey);
-                _publicBlobKey = null;
+                var probe = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+                if (probe.Frames.Count > 0 && probe.Frames[0].PixelWidth > 0 && probe.Frames[0].PixelHeight > 0)
+                {
+                    int pw = probe.Frames[0].PixelWidth;
+                    int ph = probe.Frames[0].PixelHeight;
+                    double scale = Math.Min((double)target.Width / pw, (double)target.Height / ph);
+                    if (scale < 1.0) image.DecodePixelWidth = Math.Max(1, (int)Math.Round(pw * scale));
+                }
+                stream.Position = 0;
             }
+            image.EndInit();
+            image.Freeze();
+            cancellation.ThrowIfCancellationRequested();
+            return image;
         }
-        _publicRecords?.Dispose();
-        lock (_entriesLock) { _entries.Dispose(); _searchOrder.Clear(); _searchSnapshot = null; }
-        foreach (var lease in _exportLeases.Values) lease.Dispose();
-        _exportLeases.Clear();
-        _exportEntries.Clear();
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
     }
 }

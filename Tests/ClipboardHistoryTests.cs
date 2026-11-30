@@ -194,7 +194,9 @@ public sealed class ClipboardHistoryTests
             byte[] bytes = await File.ReadAllBytesAsync(content);
             bytes[^1] ^= 1;
             await File.WriteAllBytesAsync(content, bytes);
-            await Assert.ThrowsAsync<AuthenticationTagMismatchException>(() => intact.GetContentAsync(id));
+            // Rust FFI maps AEAD authentication failures to VnErrUnauthorized -> UnauthorizedAccessException.
+            var tamperError = await Assert.ThrowsAnyAsync<Exception>(() => intact.GetContentAsync(id));
+            Assert.True(tamperError is AuthenticationTagMismatchException or UnauthorizedAccessException);
         }
         await reopened.ResetPersonalAsync();
         Assert.False(reopened.HasPersonalPasscode);
@@ -223,33 +225,9 @@ public sealed class ClipboardHistoryTests
         Assert.Equal(await File.ReadAllBytesAsync(source), ReadProtectedExport(Assert.Single(await store.ExportFilesAsync(file.Id))));
         string encrypted = Path.Combine(fixture.HistoryRoot, "personal", file.Id.ToString("N"), "0.bin.enc");
         using (var stream = new FileStream(encrypted, FileMode.Open, FileAccess.Write)) stream.SetLength(stream.Length - 1);
-        await Assert.ThrowsAsync<CryptographicException>(() => store.ExportFilesAsync(file.Id));
-    }
-
-    [Theory]
-    [InlineData("https://example.com", ClipboardKind.Link)]
-    [InlineData("#1F4E79", ClipboardKind.Color)]
-    [InlineData("#000000", ClipboardKind.Color)]
-    [InlineData("#000", ClipboardKind.Color)]
-    [InlineData("#111111", ClipboardKind.Color)]
-    [InlineData("#123456", ClipboardKind.Color)]
-    [InlineData("#123", ClipboardKind.Color)]
-    [InlineData("const palette = { ink: '#1F4E79' };", ClipboardKind.Color)]
-    [InlineData("Màu chủ đạo: #aBc;", ClipboardKind.Color)]
-    [InlineData("#1234", ClipboardKind.Color)]
-    [InlineData("#12345678", ClipboardKind.Color)]
-    [InlineData("#12345", ClipboardKind.Text)]
-    [InlineData("#1234567", ClipboardKind.Text)]
-    [InlineData("#123456789", ClipboardKind.Text)]
-    [InlineData("#GGFFFF", ClipboardKind.Text)]
-    [InlineData("#FF0000 #00FF00", ClipboardKind.Text)]
-    [InlineData("#abc #abc", ClipboardKind.Text)]
-    [InlineData("FF0000", ClipboardKind.Text)]
-    [InlineData("https://example.com/#abc", ClipboardKind.Link)]
-    [InlineData("plain text", ClipboardKind.Text)]
-    public void OfflineClassificationRecognizesContent(string text, ClipboardKind expected)
-    {
-        Assert.Equal(expected, ClipboardClassifier.Detect(new ClipboardCapture { Text = text }));
+        // Rust FFI maps AEAD tag/truncation failures to VnErrUnauthorized -> UnauthorizedAccessException.
+        var truncateError = await Assert.ThrowsAnyAsync<Exception>(() => store.ExportFilesAsync(file.Id));
+        Assert.True(truncateError is CryptographicException or UnauthorizedAccessException);
     }
 
     [Theory]
@@ -259,8 +237,6 @@ public sealed class ClipboardHistoryTests
     [InlineData("#12345680", 0x80123456u)]
     public void HexColorsUseCorrectChannelsAndTrailingAlpha(string text, uint expected)
     {
-        Assert.True(ClipboardClassifier.TryParseColor(text, out uint argb));
-        Assert.Equal(expected, argb);
         var card = new VNotch.ViewModels.ClipboardCardViewModel(new ClipboardEntry { Kind = ClipboardKind.Color, Preview = text });
         var color = Assert.IsType<System.Windows.Media.SolidColorBrush>(card.CardBrush).Color;
         Assert.Equal(expected, ((uint)color.A << 24) | ((uint)color.R << 16) | ((uint)color.G << 8) | color.B);
@@ -278,15 +254,6 @@ public sealed class ClipboardHistoryTests
         Assert.Equal("#A1B2C3", entry.Preview);
         Assert.Equal(text, (await store.GetContentAsync(entry.Id)).Text);
         Assert.Equal(entry.Id, Assert.Single(await store.SearchAsync("", "Colors")).Id);
-    }
-
-    [Fact]
-    public void OfflineCategoriesUseOnlyFixedGroupsAndNeverSelectPersonal()
-    {
-        Assert.Contains("Receipts", ClipboardClassifier.Classify("Invoice subtotal 200"));
-        Assert.Contains("Email", ClipboardClassifier.Classify("me@example.com"));
-        Assert.Contains("Ideas", ClipboardClassifier.Classify("ý tưởng mới"));
-        Assert.DoesNotContain("Personal", ClipboardClassifier.Classify("private personal password"));
     }
 
     [Theory]

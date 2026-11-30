@@ -2,6 +2,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using VNotch.Controllers;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
@@ -15,16 +16,7 @@ public sealed partial class ClipboardTray
     private int _personalDropVersion;
     private readonly List<ClipboardDropReader.Payload> _pendingBrowserDrops = [];
 
-    private static long DropPayloadBytes(ClipboardDropReader.Payload payload)
-    {
-        long bytes = CapturePayloadBytes(payload.Capture) + (long)(payload.ImageUrl?.OriginalString.Length ?? 0) * sizeof(char);
-        if (payload.Bitmap is { } image)
-        {
-            long rowBytes = ((long)image.PixelWidth * Math.Max(32, image.Format.BitsPerPixel) + 7) / 8;
-            bytes += rowBytes * image.PixelHeight;
-        }
-        return bytes;
-    }
+    private static long DropPayloadBytes(ClipboardDropReader.Payload payload) => payload.EstimatedBytes;
 
     private bool TryQueueBrowserDrop(ClipboardDropReader.Payload payload)
     {
@@ -100,15 +92,9 @@ public sealed partial class ClipboardTray
     internal static bool CanDropCategory(string category, ClipboardEntry[] entries, string[] files)
     {
         if (entries.Length == 0 && files.Length == 0) return false;
-        if (files.Any(path => !ClipboardImportPaths.IsLocal(path))) return false;
-        if (category is "All" or "Pin" or "Personal" or "Archive" || ClipboardClassifier.GroupNames.Contains(category) || ClipboardLabel.IsCustomId(category))
-            return true;
-        if (category is not ("Images" or "Files" or "Text" or "Code" or "Links" or "Colors")) return false;
-        // Type tabs filter content; dropping must never relabel an incompatible item.
-        return entries.Length > 0
-            ? entries.All(entry => ClipboardHistoryStore.MatchesCategory(entry, category))
-            : files.All(path => ClipboardHistoryStore.MatchesCategory(
-                new ClipboardEntry { Kind = ClipboardClassifier.Detect(new ClipboardCapture { FilePaths = [path] }) }, category));
+        Span<int> kinds = entries.Length <= 128 ? stackalloc int[entries.Length] : new int[entries.Length];
+        for (int i = 0; i < entries.Length; i++) kinds[i] = (int)entries[i].Kind;
+        return M08Native.EvalDropCategoryEntries(category, kinds, files);
     }
 
     private (ClipboardEntry[] Entries, string[] Files) DropPayload(IDataObject data)
@@ -148,7 +134,7 @@ public sealed partial class ClipboardTray
             catch (Exception ex) when (IsContentError(ex) || ex is System.Runtime.InteropServices.ExternalException)
             { StatusChanged(Loc.Get("clipboard.error")); }
 
-            if (controller != _controller || payload == null || !CanDropCategory(category, [new ClipboardEntry { Kind = payload.Kind }], [])) return;
+            if (controller != _controller || payload == null || !CanDropPayloadCategory(category, payload)) return;
             e.Effects = DragDropEffects.Copy;
             if (category == "Personal" && !controller.Store.IsPersonalUnlocked)
             {
@@ -213,6 +199,9 @@ public sealed partial class ClipboardTray
         if (completed && !_disposed && _controller == controller) SelectCategory(category);
     }
 
+    private static bool CanDropPayloadCategory(string category, ClipboardDropReader.Payload payload)
+        => M08Native.EvalDropCategoryPayload(category, payload);
+
     internal async Task ImportCurrentCategoryDropAsync(IDataObject data)
     {
         if (_controller == null) return;
@@ -221,7 +210,7 @@ public sealed partial class ClipboardTray
         {
             var payload = ClipboardDropReader.Read(data);
             if (payload == null) return;
-            if (!CanDropCategory(category, [new ClipboardEntry { Kind = payload.Kind }], []))
+            if (!CanDropPayloadCategory(category, payload))
             {
                 StatusChanged(GetCategoryRejectReason(category));
                 return;

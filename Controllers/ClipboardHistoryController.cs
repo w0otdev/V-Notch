@@ -284,6 +284,7 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
 
     internal static async Task<ClipboardCapture> EncodeImageAsync(ClipboardCapture capture, BitmapSource image)
     {
+        ArgumentNullException.ThrowIfNull(image);
         // Keep capture order and every admitted snapshot, but avoid overlapping
         // full-size WIC encoders and their temporary output buffers.
         await ImageEncodingGate.WaitAsync().ConfigureAwait(false);
@@ -291,20 +292,11 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
         {
             return await Task.Run(() =>
             {
-                byte[] png;
-                using (var stream = new NativeBufferStream())
-                {
-                    var encoder = new PngBitmapEncoder();
-                    encoder.Frames.Add(BitmapFrame.Create(image));
-                    encoder.Save(stream);
-                    png = stream.ReadBuffered(static bytes => bytes.ToArray());
-                }
-                // Release encoded scratch before fingerprinting allocates pixels.
-                return capture with
-                {
-                    ImagePng = png,
-                    ImagePixelFingerprint = ClipboardHistoryStore.FingerprintPixels(image)
-                };
+                using var stream = new MemoryStream();
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(image));
+                encoder.Save(stream);
+                return capture with { ImagePng = stream.ToArray() };
             }).ConfigureAwait(false);
         }
         finally { ImageEncodingGate.Release(); }
@@ -327,11 +319,12 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
         if (IsPersonalCategory(category) && !Store.IsPersonalUnlocked) { Report("clipboard.saveError"); return; }
         try
         {
-            var capture = await ClipboardDropReader.ResolveAsync(payload);
+            bool allowNetwork = NetworkPrivacy.Current.IsAllowed(NetworkFeature.Artwork);
+            var capture = await Store.ResolveDropAsync(payload, allowNetwork);
             await ImportAsync(capture with { TargetCategory = IsPersonalCategory(category) ? "Personal" : category }, notifyDrop: true);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or System.Net.Http.HttpRequestException or OperationCanceledException or
-            NotSupportedException or FormatException or ArgumentException or InvalidOperationException)
+            NotSupportedException or FormatException or ArgumentException or InvalidOperationException or UnauthorizedAccessException)
         { Report("clipboard.readError"); }
     }
 

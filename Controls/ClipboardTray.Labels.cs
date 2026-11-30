@@ -1,9 +1,9 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
@@ -13,15 +13,6 @@ namespace VNotch.Controls;
 
 public sealed partial class ClipboardTray
 {
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_selection_merge_optimistic_order(
-        int desiredCount,
-        ReadOnlySpan<int> optimisticToDesiredIndex,
-        int optimisticCount,
-        Span<byte> scratchTakenMask,
-        Span<int> outMergedDesiredIndices,
-        out int outMergedCount);
-
     private int _labelEditorVersion;
     private bool _labelEditorOpen;
     private void SynchronizeLabels()
@@ -50,9 +41,23 @@ public sealed partial class ClipboardTray
             {
                 optToDesired[i] = IndexOfCategoryName(storeOrder, optimistic[i]);
             }
-            Span<byte> scratchTaken = desiredCount <= 256 ? stackalloc byte[desiredCount] : new byte[desiredCount];
-            _ = vn_clipboard_selection_merge_optimistic_order(
-                desiredCount, optToDesired, optCount, scratchTaken, mergedIndices, out mergedCount);
+            unsafe
+            {
+                fixed (int* inPtr = optToDesired)
+                fixed (int* outPtr = mergedIndices)
+                {
+                    var req = new M08Native.VnClipboardSelectionReq
+                    {
+                        Op = 5,
+                        ItemCount = desiredCount,
+                        IndicesPtr = inPtr,
+                        IndicesLen = (uint)optCount,
+                        OutIndicesPtr = outPtr,
+                        OutIndicesCap = (uint)mergedIndices.Length,
+                    };
+                    mergedCount = M08Native.EvalSelection(ref req).WrittenCount;
+                }
+            }
         }
         else
         {

@@ -320,21 +320,8 @@ public sealed class ClipboardTrayRegressionTests
             }
     });
 
-    [Theory]
-    [InlineData("12345")]
-    [InlineData("1234567")]
-    [InlineData("12345x")]
-    [InlineData("１２３４５６")]
-    public void InvalidPasscodeDoesNotLeavePartialDigits(string digits)
-    {
-        using var pin = Pin(digits);
-        byte[] output = [255, 255, 255, 255, 255, 255];
-        Assert.False(ClipboardPasscode.TryCopyDigits(pin, output));
-        Assert.All(output, digit => Assert.Equal(0, digit));
-    }
-
     [Fact]
-    public void SecurePinUnlocksVaultWrittenWithTheLegacyStringFormat()
+    public async Task SecurePinUnlocksVaultWrittenWithTheLegacyStringFormat()
     {
         string root = Path.Combine(Path.GetTempPath(), "vnotch-vault-v1-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -350,10 +337,12 @@ public sealed class ClipboardTrayRegressionTests
                 cipher.Encrypt(verification.AsSpan(0, 12), "VNotch.Personal.v1"u8, verification.AsSpan(28), verification.AsSpan(12, 16));
             File.WriteAllText(Path.Combine(root, "personal-key.json"), JsonSerializer.Serialize(new
             { Version = 1, Salt = salt, Pepper = DataProtection.Protect(pepper), Verification = verification }));
-            using var vault = new ClipboardVault(root);
+            using var store = new ClipboardHistoryStore(root);
+            await store.InitializeAsync();
             using var pin = Pin("123456");
-            Assert.True(vault.Unlock(pin, false));
-            Assert.Equal("secret"u8.ToArray(), vault.Open(vault.Seal("secret"u8)));
+            Assert.True(await store.UnlockPersonalAsync(pin, false));
+            var entry = (await store.ImportAsync(new ClipboardCapture { Text = "secret", TargetCategory = "Personal" })).Entry!;
+            Assert.Equal("secret", (await store.GetContentAsync(entry.Id)).Text);
         }
         finally { CryptographicOperations.ZeroMemory(password); CryptographicOperations.ZeroMemory(key); Directory.Delete(root, true); }
     }
@@ -391,7 +380,7 @@ public sealed class ClipboardTrayRegressionTests
             using var store = new ClipboardHistoryStore(root);
             await store.InitializeAsync();
             var entry = (await store.ImportAsync(new ClipboardCapture { Text = "entry lookup" })).Entry!;
-            Assert.Same(entry, store.GetEntry(entry.Id));
+            Assert.Equal(entry, store.GetEntry(entry.Id));
             await store.UpdateAsync(entry.Id, groups: ["Work"], pinned: true);
             var updated = store.GetEntry(entry.Id)!;
             Assert.True(updated.IsPinned);

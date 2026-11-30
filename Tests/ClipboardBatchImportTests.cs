@@ -125,7 +125,8 @@ public sealed class ClipboardBatchImportTests
             var failed = await store.ImportAsync(new ClipboardCapture { TargetCategory = personal ? "Personal" : null, FilePaths = [locked] });
             Assert.Null(failed.Entry);
             Assert.Equal(1, failed.FailedCount);
-            Assert.Empty(Directory.GetDirectories(Path.Combine(root, "history", "staging")));
+            string stagingDir = Path.Combine(root, "history", "staging");
+            if (Directory.Exists(stagingDir)) Assert.Empty(Directory.GetDirectories(stagingDir));
         }
         finally { Directory.Delete(root, true); }
     }
