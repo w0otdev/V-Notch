@@ -100,11 +100,11 @@ public sealed class NetworkPrivacyTests
     [InlineData("Gemini")]
     [InlineData("Claude")]
     [InlineData("DeepSeek")]
-    public async Task AiCannotBypassOfflineWithInjectedHttpClient(string provider)
+    public async Task AiCannotBypassOfflinePolicy(string provider)
     {
         var settings = new NotchSettings { EnableLocalOnlyMode = true, SpotlightAiProvider = provider };
-        using var client = new HttpClient(new Handler((_, _) => throw new Exception("Transport must not be called")));
-        var error = await Assert.ThrowsAsync<SpotlightAiException>(() => new SpotlightAiService(client).SendAsync(settings, [new("user", "hello")], default));
+        using var service = new SpotlightAiService();
+        var error = await Assert.ThrowsAsync<SpotlightAiException>(() => service.SendAsync(settings, [new("user", "hello")], default));
         Assert.Equal("spotlight.ai.privacyBlocked", error.Message);
     }
 

@@ -1,8 +1,6 @@
 using System;
 using System.Buffers.Binary;
-using System.IO;
 using System.Net;
-using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -10,7 +8,6 @@ using System.Threading.Tasks;
 using VNotch.Models;
 using VNotch.Services.AiUsage;
 using VNotch.Services.Clipboard;
-using VNotch.Services.Spotlight;
 using VNotch.Services.Translation;
 using Xunit;
 
@@ -110,45 +107,6 @@ public sealed class SubSafeConversionsTests
     }
 
     [Fact]
-    public async Task SpotlightAiService_SendAsync_ExtractsProviderResponsesViaNative()
-    {
-        using var geminiClient = CreateMockSpotlightClient("""
-            {
-              "candidates": [{
-                "content": {
-                  "parts": [
-                    { "text": "internal chain", "thought": true },
-                    { "text": "Hello " },
-                    { "text": "Gemini!" }
-                  ]
-                }
-              }]
-            }
-            """);
-        string geminiReply = await new SpotlightAiService(geminiClient).SendAsync(
-            CreateSpotlightSettings("Gemini"), [new SpotlightAiMessage("user", "hi")], CancellationToken.None);
-        Assert.Equal("Hello Gemini!", geminiReply);
-
-        using var claudeClient = CreateMockSpotlightClient("""
-            {
-              "content": [
-                { "type": "thinking", "thinking": "hmm" },
-                { "type": "text", "text": "Claude response" }
-              ]
-            }
-            """);
-        string claudeReply = await new SpotlightAiService(claudeClient).SendAsync(
-            CreateSpotlightSettings("Claude"), [new SpotlightAiMessage("user", "hi")], CancellationToken.None);
-        Assert.Equal("Claude response", claudeReply);
-
-        using var emptyClient = CreateMockSpotlightClient("{\"choices\":[{\"message\":{\"content\":\"   \"}}]}");
-        var err = await Assert.ThrowsAsync<SpotlightAiException>(() =>
-            new SpotlightAiService(emptyClient).SendAsync(
-                CreateSpotlightSettings("OpenAI"), [new SpotlightAiMessage("user", "hi")], CancellationToken.None));
-        Assert.Equal("spotlight.ai.emptyError", err.Message);
-    }
-
-    [Fact]
     public void ClipboardClassifier_DetectsCodeAndEmailViaNativeTraits()
     {
         Assert.Equal(ClipboardKind.Code, ClipboardClassifier.Detect(new ClipboardCapture { Text = "using System.Text.Json;" }));
@@ -222,24 +180,5 @@ public sealed class SubSafeConversionsTests
 
         Assert.True(actualNonce.SequenceEqual(expectedNonce));
         Assert.True(actualAad.SequenceEqual(expectedAad));
-    }
-
-    private static NotchSettings CreateSpotlightSettings(string provider)
-    {
-        var settings = new NotchSettings { SpotlightAiProvider = provider };
-        SpotlightAiService.Configure(settings, provider, "test-secret", "model-id");
-        return settings;
-    }
-
-    private static HttpClient CreateMockSpotlightClient(string jsonBody) =>
-        new(new StubHttpMessageHandler(jsonBody));
-
-    private sealed class StubHttpMessageHandler(string body) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(body, Encoding.UTF8, "application/json")
-            });
     }
 }

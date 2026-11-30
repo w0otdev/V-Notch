@@ -5,7 +5,6 @@ using System.Text.Json;
 using VNotch.Controllers;
 using VNotch.Models;
 using VNotch.Services;
-using VNotch.Services.Spotlight.Providers;
 using Xunit;
 
 namespace VNotch.Tests;
@@ -231,49 +230,5 @@ public sealed class SecurityAuditTests
         Assert.DoesNotContain("AQB_secret_cookie_leak", report);
         Assert.DoesNotContain("AIzaSySecretApiKey12345", report);
         Assert.Contains("[REDACTED]", report);
-    }
-
-    [Fact]
-    public void EverythingSearchProvider_ParseReply_HandlesNonTerminatedBufferWithoutCrash()
-    {
-        // Construct a buffer that has numitems = 1, but the string has NO null terminator before byteCount
-        int headerSize = 28;
-        int itemSize = 12;
-        int stringLength = 10;
-        int totalBytes = headerSize + itemSize + stringLength * 2;
-
-        IntPtr buffer = Marshal.AllocHGlobal(totalBytes);
-        try
-        {
-            // Zero memory
-            for (int i = 0; i < totalBytes; i++)
-                Marshal.WriteByte(buffer, i, 0);
-
-            // numitems offset = 20
-            Marshal.WriteInt32(buffer, 20, 1);
-
-            // Item at headerSize: flags = 0, nameOffset = headerSize + itemSize, pathOffset = headerSize + itemSize
-            int itemOffset = headerSize;
-            Marshal.WriteInt32(buffer, itemOffset, 0); // flags
-            Marshal.WriteInt32(buffer, itemOffset + 4, itemOffset + itemSize); // nameOffset
-            Marshal.WriteInt32(buffer, itemOffset + 8, itemOffset + itemSize); // pathOffset
-
-            // Fill string with non-zero chars ('A') all the way to the end of totalBytes (NO null terminator)
-            for (int i = itemOffset + itemSize; i < totalBytes; i += 2)
-            {
-                Marshal.WriteInt16(buffer, i, (short)'A');
-            }
-
-            // ParseReply should safely read up to byteCount and not crash or over-read unmapped memory
-            var results = EverythingSearchProvider.ParseReply(buffer, totalBytes);
-
-            Assert.NotNull(results);
-            Assert.Single(results);
-            Assert.Equal(new string('A', stringLength), results[0].Item1);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
-        }
     }
 }

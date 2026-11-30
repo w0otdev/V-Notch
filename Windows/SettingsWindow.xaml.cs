@@ -1086,9 +1086,9 @@ public partial class SettingsWindow : Window
         {
             var appDataPath = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             string usagePath = System.IO.Path.Combine(appDataPath, "V-Notch", "spotlight-usage.json");
-            var usage = App.Services?.GetService(typeof(VNotch.Services.Spotlight.SpotlightUsageStore)) as VNotch.Services.Spotlight.SpotlightUsageStore
-                ?? new VNotch.Services.Spotlight.SpotlightUsageStore(usagePath, () => DateTime.UtcNow);
-            usage.ClearHistory();
+            var resolved = App.Services?.GetService(typeof(VNotch.Services.Spotlight.SpotlightUsageStore)) as VNotch.Services.Spotlight.SpotlightUsageStore;
+            using var fallback = resolved is null ? new VNotch.Services.Spotlight.SpotlightUsageStore(usagePath) : null;
+            (resolved ?? fallback)!.ClearHistory();
             (App.Services?.GetService(typeof(VNotch.ViewModels.SpotlightViewModel)) as VNotch.ViewModels.SpotlightViewModel)?.Reset();
 
             AnimateButtonSuccessFeedback(ClearSpotlightHistoryButton, Loc.Get("settings.privacy.cleared"), "settings.privacy.clearSpotlight");

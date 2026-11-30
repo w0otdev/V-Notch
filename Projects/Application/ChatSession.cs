@@ -34,8 +34,12 @@ public sealed class ChatSession(IChatRepository repository)
     {
         var snapshot = new SpotlightSavedChat
         {
-            Id = chat.Id, Provider = chat.Provider, Model = chat.Model, Draft = chat.Draft,
-            UpdatedUtc = chat.UpdatedUtc, MessageOffset = chat.MessageOffset,
+            Id = chat.Id,
+            Provider = chat.Provider,
+            Model = chat.Model,
+            Draft = chat.Draft,
+            UpdatedUtc = chat.UpdatedUtc,
+            MessageOffset = chat.MessageOffset,
             Messages = chat.Messages.Select(m => m with { GeminiParts = m.GeminiParts?.Select(p => p.Clone()).ToArray() }).ToList()
         };
         lock (_gate)
@@ -90,22 +94,5 @@ public sealed class ChatSession(IChatRepository repository)
             _failedSaves.Clear();
             return StartSaveWorker();
         }
-    }
-
-    public static List<SpotlightAiMessage> RequestContext(IReadOnlyList<SpotlightAiMessage> messages)
-    {
-        var history = new List<SpotlightAiMessage>();
-        int characters = 0;
-        for (int i = messages.Count - 1; i >= 0; i--)
-        {
-            var message = messages[i];
-            if (message.IsIncomplete) { if (i > 0 && messages[i - 1].Role == "user") i--; continue; }
-            if (history.Count >= 21 || (history.Count > 1 && characters + message.Content.Length > 64000)) break;
-            history.Add(message);
-            characters += message.Content.Length;
-        }
-        while (history.Count > 0 && history[^1].Role != "user") history.RemoveAt(history.Count - 1);
-        history.Reverse();
-        return history;
     }
 }

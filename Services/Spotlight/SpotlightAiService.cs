@@ -1,83 +1,53 @@
-using System.IO;
-using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services.Spotlight;
 
-public sealed class SpotlightAiException(string resourceKey, string? diagnostic = null) : InvalidOperationException(resourceKey)
+public sealed class SpotlightAiException(string resourceKey, string? diagnostic = null)
+    : InvalidOperationException(resourceKey)
 {
     internal string? Diagnostic { get; } = diagnostic;
 }
 
-internal sealed partial class SpotlightAiService
+internal sealed class SpotlightAiService : IDisposable
 {
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_validate_api_key(
-        ReadOnlySpan<char> keyPtr,
-        int keyLen,
-        out byte outValid);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_resolve_provider_error(
-        int code,
-        byte streaming,
-        Span<char> outKeyBuf,
-        int keyCap,
-        out int outKeyLen,
-        Span<char> outDiagBuf,
-        int diagCap,
-        out int outDiagLen);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_resolve_stream_error(
-        ReadOnlySpan<char> labelPtr,
-        int labelLen,
-        int code,
-        Span<char> outKeyBuf,
-        int keyCap,
-        out int outKeyLen,
-        Span<char> outDiagBuf,
-        int diagCap,
-        out int outDiagLen);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_parse_sse_data_line(
-        ReadOnlySpan<char> linePtr,
-        int lineLen,
-        out int outPayloadOffset,
-        out int outPayloadLen,
-        out byte outIsData,
-        out byte outIsDone);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_extract_json_delta(
-        ReadOnlySpan<char> payloadPtr,
-        int payloadLen,
-        ReadOnlySpan<char> providerPtr,
-        int providerLen,
-        Span<char> outDeltaBuf,
-        int deltaCap,
-        out int outDeltaLen,
-        out byte outStatus,
-        out byte outCompleted);
-
-    private static readonly HttpClient SharedClient = new(NetworkPrivacy.Handler(NetworkFeature.Ai))
-    { Timeout = TimeSpan.FromSeconds(90), MaxResponseContentBufferSize = 2 * 1024 * 1024 };
-    private readonly HttpClient _client;
-    internal SpotlightAiService(HttpClient? client = null) => _client = client ?? SharedClient;
-    internal const int MaxStreamResponseChars = 1024 * 1024;
-    internal TimeSpan StreamReadIdleTimeout { get; init; } = TimeSpan.FromSeconds(30);
     internal static readonly string[] Providers = ["OpenAI", "Gemini", "Claude", "DeepSeek"];
+
+    private readonly SpotlightSessionChannel? _channel;
+    private readonly bool _ownsChannel;
+    private readonly SpotlightAiHandle? _handle;
+    private readonly Func<string, CancellationToken, Action<AiUsageSnapshot>?, IAsyncEnumerable<string>>? _streamOverride;
+    private int _disposed;
+
+    internal SpotlightAiService()
+        : this(new SpotlightSessionChannel(), ownsChannel: true)
+    {
+    }
+
+    internal SpotlightAiService(SpotlightSessionChannel channel)
+        : this(channel, ownsChannel: false)
+    {
+    }
+
+    internal SpotlightAiService(
+        Func<string, CancellationToken, Action<AiUsageSnapshot>?, IAsyncEnumerable<string>> streamOverride)
+    {
+        _streamOverride = streamOverride ?? throw new ArgumentNullException(nameof(streamOverride));
+    }
+
+    private SpotlightAiService(SpotlightSessionChannel channel, bool ownsChannel)
+    {
+        _channel = channel ?? throw new ArgumentNullException(nameof(channel));
+        _ownsChannel = ownsChannel;
+        _handle = SpotlightAiHandle.Create(_channel.SessionId);
+    }
 
     internal static bool IsConfigured(NotchSettings settings)
     {
-        var (key, model) = Configuration(settings, settings.SpotlightAiProvider);
+        (string key, string model) = Configuration(settings, settings.SpotlightAiProvider);
         return !string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(model);
     }
 
@@ -87,442 +57,363 @@ internal sealed partial class SpotlightAiService
         "Gemini" => (s.SpotlightGeminiApiKey, s.SpotlightGeminiModel),
         "Claude" => (s.SpotlightClaudeApiKey, s.SpotlightClaudeModel),
         "DeepSeek" => (s.SpotlightDeepSeekApiKey, s.SpotlightDeepSeekModel),
-        _ => ("", "")
+        _ => (string.Empty, string.Empty),
     };
 
     internal static void Configure(NotchSettings s, string provider, string key, string model)
     {
         switch (provider)
         {
-            case "OpenAI": s.SpotlightOpenAIApiKey = key; s.SpotlightOpenAIModel = model; break;
-            case "Gemini": s.SpotlightGeminiApiKey = key; s.SpotlightGeminiModel = model; break;
-            case "Claude": s.SpotlightClaudeApiKey = key; s.SpotlightClaudeModel = model; break;
-            case "DeepSeek": s.SpotlightDeepSeekApiKey = key; s.SpotlightDeepSeekModel = model; break;
-        }
-    }
-
-    internal static HttpRequestMessage CreateRequest(NotchSettings settings, IReadOnlyList<SpotlightAiMessage> history, bool streaming = false)
-    {
-        EnsurePrivacy(settings);
-        string provider = settings.SpotlightAiProvider;
-        var (key, model) = Configuration(settings, provider);
-        if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(model))
-            throw new SpotlightAiException("spotlight.ai.configure");
-        key = key.Trim();
-        model = model.Trim();
-        // Reject invalid header values before HTTP code can include them in an exception.
-        if (vn_spotlight_ai_validate_api_key(key.AsSpan(), key.Length, out byte validKey) != 0 || validKey == 0)
-            throw new SpotlightAiException("spotlight.ai.authError");
-        object body;
-        string url;
-        if (provider == "Gemini")
-        {
-            url = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:{(streaming ? "streamGenerateContent?alt=sse" : "generateContent")}";
-            var contents = new object[history.Count];
-            for (int i = 0; i < history.Count; i++)
-            {
-                var m = history[i];
-                object partsObj = m.GeminiParts is { Length: > 0 } saved ? saved : new[] { new { text = m.Content } };
-                contents[i] = new { role = m.Role == "assistant" ? "model" : "user", parts = partsObj };
-            }
-            body = new { contents };
-        }
-        else
-        {
-            var messages = new object[history.Count];
-            for (int i = 0; i < history.Count; i++)
-            {
-                var m = history[i];
-                messages[i] = new { role = m.Role, content = m.Content };
-            }
-            string endpoint = provider switch
-            {
-                "Claude" => "api.anthropic.com/v1/messages",
-                "DeepSeek" => "api.deepseek.com/chat/completions",
-                "OpenAI" => "api.openai.com/v1/chat/completions",
-                _ => throw new SpotlightAiException("spotlight.ai.configure")
-            };
-            url = $"{Uri.UriSchemeHttps}://{endpoint}";
-            if (provider == "Claude") body = new { model, max_tokens = 4096, messages, stream = streaming };
-            else if (streaming) body = new { model, messages, stream = true, stream_options = new { include_usage = true } };
-            else body = new { model, messages, stream = false };
-        }
-        var request = new HttpRequestMessage(HttpMethod.Post, url)
-        { Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json") };
-        if (provider == "Gemini") request.Headers.Add("x-goog-api-key", key);
-        else if (provider == "Claude")
-        {
-            request.Headers.Add("x-api-key", key);
-            request.Headers.Add("anthropic-version", "2023-06-01");
-        }
-        else request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        return request;
-    }
-
-    internal async IAsyncEnumerable<string> StreamAsync(NotchSettings settings,
-        IReadOnlyList<SpotlightAiMessage> history, [EnumeratorCancellation] CancellationToken token, Action<JsonElement[]>? onGeminiParts = null, Action<AiUsageSnapshot>? onUsage = null)
-    {
-        EnsurePrivacy(settings);
-        using var response = await OpenStreamAsync(settings, history, token).ConfigureAwait(false);
-        var usage = AiUsageSnapshot.FromHeaders(response, settings.SpotlightAiProvider);
-        onUsage?.Invoke(usage);
-        RuntimeLog.Debug("SPOTLIGHT-AI", $"response; HTTP {(int)response.StatusCode}");
-        if (!response.IsSuccessStatusCode)
-            throw ProviderError((int)response.StatusCode);
-        using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-        using var reader = new StreamReader(stream);
-        var events = new StreamEvents(settings, usage, onGeminiParts, onUsage);
-        var lines = new StreamLines(events);
-        // Dedicated buffer: timed-out ReadAsync calls on uncancellable streams may still touch it.
-        char[] readBuffer = new char[4096];
-        while (!events.Completed)
-        {
-            int count = await ReadStreamChunkAsync(reader, readBuffer, token).ConfigureAwait(false);
-            if (count == 0)
-            {
-                foreach (var delta in lines.Finish()) yield return delta;
+            case "OpenAI":
+                s.SpotlightOpenAIApiKey = key;
+                s.SpotlightOpenAIModel = model;
                 break;
-            }
-            foreach (var delta in lines.Process(readBuffer, count)) yield return delta;
+            case "Gemini":
+                s.SpotlightGeminiApiKey = key;
+                s.SpotlightGeminiModel = model;
+                break;
+            case "Claude":
+                s.SpotlightClaudeApiKey = key;
+                s.SpotlightClaudeModel = model;
+                break;
+            case "DeepSeek":
+                s.SpotlightDeepSeekApiKey = key;
+                s.SpotlightDeepSeekModel = model;
+                break;
         }
-        if (!events.Received) throw new SpotlightAiException("spotlight.ai.emptyError");
-        if (!events.Completed) throw new SpotlightAiException("spotlight.ai.networkError");
     }
 
-    private async Task<int> ReadStreamChunkAsync(StreamReader reader, char[] buffer, CancellationToken token)
+    internal async IAsyncEnumerable<string> StreamAsync(
+        NotchSettings settings,
+        IReadOnlyList<SpotlightAiMessage> history,
+        [EnumeratorCancellation] CancellationToken token,
+        Action<JsonElement[]>? onGeminiParts = null,
+        Action<AiUsageSnapshot>? onUsage = null)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(StreamReadIdleTimeout);
+        ArgumentNullException.ThrowIfNull(settings);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        EnsurePrivacy(settings);
+
+        string reqJson = BuildRequestJson(settings, history);
+        if (_streamOverride != null)
+        {
+            await foreach (string text in _streamOverride(reqJson, token, onUsage).WithCancellation(token).ConfigureAwait(false))
+            {
+                yield return text;
+            }
+
+            yield break;
+        }
+
+        var events = Channel.CreateUnbounded<StreamChunk>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+
+        var pendingId = new StrongBox<ulong>();
+        using IDisposable activity = _channel!.BeginActivity();
+        using IDisposable sub = _channel.Subscribe((kind, ev) =>
+            HandleStreamEvent(kind, ev, Volatile.Read(ref pendingId.Value), events.Writer));
+
+        int startStatus = _channel.SubmitSerialized(() =>
+        {
+            int status = _handle!.TryStartStream(reqJson, out ulong startedId);
+            if (status == (int)NativeStatus.Ok)
+            {
+                Volatile.Write(ref pendingId.Value, startedId);
+            }
+
+            return status;
+        });
+        ThrowIfRequestRejected(startStatus, nameof(_handle.TryStartStream));
+        _channel.DrainEvents();
+
+        ulong requestId = Volatile.Read(ref pendingId.Value);
+        using CancellationTokenRegistration cancelReg = token.Register(() => TryCancelStream(requestId));
+
+        await foreach (string delta in ReadStreamChunksAsync(events.Reader, onGeminiParts, onUsage, token).ConfigureAwait(false))
+        {
+            yield return delta;
+        }
+    }
+
+    internal static async IAsyncEnumerable<string> StreamFromSerializedEventsAsync(
+        SpotlightSessionChannel channel,
+        ulong requestId,
+        string eventsJson,
+        (Action<JsonElement[]>? OnGeminiParts, Action<AiUsageSnapshot>? OnUsage) callbacks = default)
+    {
+        var events = Channel.CreateUnbounded<StreamChunk>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        using IDisposable sub = channel.Subscribe((kind, ev) =>
+            HandleStreamEvent(kind, ev, requestId, events.Writer));
+        channel.DispatchSerializedEvents(eventsJson);
+
+        await foreach (string delta in ReadStreamChunksAsync(
+            events.Reader,
+            callbacks.OnGeminiParts,
+            callbacks.OnUsage,
+            CancellationToken.None).ConfigureAwait(false))
+        {
+            yield return delta;
+        }
+    }
+
+    private static async IAsyncEnumerable<string> ReadStreamChunksAsync(
+        ChannelReader<StreamChunk> reader,
+        Action<JsonElement[]>? onGeminiParts,
+        Action<AiUsageSnapshot>? onUsage,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        await foreach (StreamChunk chunk in reader.ReadAllAsync(token).ConfigureAwait(false))
+        {
+            if (chunk.Error != null)
+            {
+                throw chunk.Error;
+            }
+
+            if (chunk.GeminiParts is { Length: > 0 })
+            {
+                onGeminiParts?.Invoke(chunk.GeminiParts);
+            }
+
+            if (chunk.Usage != null)
+            {
+                onUsage?.Invoke(chunk.Usage);
+                yield break;
+            }
+
+            if (chunk.Delta != null)
+            {
+                yield return chunk.Delta;
+            }
+        }
+    }
+
+    internal Task<string> SendAsync(
+        NotchSettings settings,
+        IReadOnlyList<SpotlightAiMessage> history,
+        CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        EnsurePrivacy(settings);
+        string reqJson = BuildRequestJson(settings, history);
+        return Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            SpotlightAiHandle handle = _handle ?? throw new InvalidOperationException("AI transport override only supports streaming.");
+            int status = handle.TrySendOnce(reqJson, out string respJson);
+            ThrowIfRequestRejected(status, nameof(SpotlightAiHandle.TrySendOnce));
+            using var doc = JsonDocument.Parse(respJson);
+            return doc.RootElement.TryGetProperty("text", out JsonElement text)
+                ? text.GetString() ?? string.Empty
+                : string.Empty;
+        }, token);
+    }
+
+    internal Task<string> GetBalanceAsync(NotchSettings settings, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        EnsurePrivacy(settings);
+        string key = Configuration(settings, "DeepSeek").Key.Trim();
+        return Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            SpotlightAiHandle handle = _handle ?? throw new InvalidOperationException("AI transport override only supports streaming.");
+            int status = handle.TryGetBalance(key, out string balance);
+            if (status == (int)NativeStatus.Unauthorized)
+            {
+                throw new InvalidOperationException("Invalid credential format.");
+            }
+
+            NativeResult.RequireSuccess(status, nameof(SpotlightAiHandle.TryGetBalance));
+            return balance;
+        }, token);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _handle?.Dispose();
+        if (_ownsChannel)
+        {
+            _channel?.Dispose();
+        }
+    }
+
+    private void TryCancelStream(ulong requestId)
+    {
+        if (requestId == 0 || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
         try
         {
-            return await reader.ReadAsync(buffer.AsMemory(), timeout.Token).AsTask().WaitAsync(timeout.Token).ConfigureAwait(false);
+            _ = _handle?.CancelStream(requestId);
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        catch (ObjectDisposedException)
         {
-            throw new TimeoutException("AI stream stalled waiting for data.");
-        }
-    }
-
-    private sealed class StreamLines(StreamEvents events)
-    {
-        private readonly StringBuilder partialLine = new();
-        private int responseChars;
-
-        internal IEnumerable<string> Process(char[] buffer, int count)
-        {
-            int offset = 0;
-            while (offset < count && !events.Completed)
-            {
-                int newline = Array.IndexOf(buffer, '\n', offset, count - offset);
-                int length = (newline < 0 ? count : newline) - offset;
-                if (responseChars + partialLine.Length + length > MaxStreamResponseChars)
-                    throw new InvalidOperationException("AI stream response exceeded maximum allowed size.");
-                if (newline < 0)
-                {
-                    partialLine.Append(buffer, offset, length);
-                    yield break;
-                }
-                string? delta = ConsumeLine(buffer, offset, length);
-                offset = newline + 1;
-                if (delta != null) yield return delta;
-            }
-        }
-
-        private string? ConsumeLine(char[] buffer, int offset, int length)
-        {
-            if (partialLine.Length == 0) return Dispatch(buffer.AsSpan(offset, length));
-            partialLine.Append(buffer, offset, length);
-            return FlushPartialLine();
-        }
-
-        private string? Dispatch(ReadOnlySpan<char> line)
-        {
-            if (!line.IsEmpty && line[^1] == '\r') line = line[..^1];
-            responseChars += line.Length;
-            return events.ProcessLineSpan(line);
-        }
-
-        private string? FlushPartialLine()
-        {
-            string line = partialLine.ToString();
-            partialLine.Clear();
-            return Dispatch(line.AsSpan());
-        }
-
-        internal IEnumerable<string> Finish()
-        {
-            if (partialLine.Length > 0 && !events.Completed && FlushPartialLine() is { } delta) yield return delta;
-            if (!events.Completed && events.FlushEventPayload() is { } finalDelta) yield return finalDelta;
         }
     }
 
-    private sealed class StreamEvents(NotchSettings settings, AiUsageSnapshot usage, Action<JsonElement[]>? onGeminiParts, Action<AiUsageSnapshot>? onUsage)
-    {
-        private readonly StringBuilder data = new();
-        private int total;
-        internal bool Received { get; private set; }
-        internal bool Completed { get; private set; }
-
-        internal string? FlushEventPayload()
-        {
-            if (data.Length == 0) return null;
-
-            string payload = data.ToString();
-            data.Clear();
-            string provider = settings.SpotlightAiProvider ?? string.Empty;
-
-            if (TryReadNativeDelta(payload, provider, out var fastDelta)) return fastDelta;
-
-            if (payload == "[DONE]")
-            {
-                Completed = true;
-                return null;
-            }
-
-            JsonDocument json;
-            try { json = JsonDocument.Parse(payload); }
-            catch (JsonException) { throw new SpotlightAiException("spotlight.ai.emptyError"); }
-
-            using (json)
-            {
-                var root = json.RootElement;
-                JsonElement candidates = default;
-                bool hasGeminiCandidates = provider == "Gemini" &&
-                    root.TryGetProperty("candidates", out candidates) &&
-                    candidates.ValueKind == JsonValueKind.Array;
-
-                if (hasGeminiCandidates) ReadGeminiCompletion(candidates);
-
-                var updatedUsage = usage.Read(root, provider);
-                if (!Equals(updatedUsage, usage))
-                {
-                    usage = updatedUsage;
-                    onUsage?.Invoke(usage);
-                }
-                if (root.TryGetProperty("error", out var error))
-                    throw StreamError(error);
-
-                if (hasGeminiCandidates) ReportGeminiParts(candidates);
-
-                string? yielded = RecordDelta(ReadDelta(root, provider));
-
-                if (provider == "Claude" &&
-                    root.TryGetProperty("type", out var eventType) && eventType.GetString() == "message_stop")
-                {
-                    Completed = true;
-                }
-                return yielded;
-            }
-        }
-
-        private bool TryReadNativeDelta(string payload, string provider, out string? delta)
-        {
-            delta = null;
-            if (provider == "Gemini" && onGeminiParts != null) return false;
-            Span<char> buffer = stackalloc char[4096];
-            if (vn_spotlight_ai_extract_json_delta(payload.AsSpan(), payload.Length, provider.AsSpan(), provider.Length,
-                buffer, buffer.Length, out int length, out byte status, out byte completed) != 0) return false;
-            if (status == 1) { Completed = true; return true; }
-            if (status != 2) return false;
-            if (completed != 0) Completed = true;
-            if (length > 0) delta = RecordDelta(new string(buffer[..length]));
-            return true;
-        }
-
-        private string? RecordDelta(string delta)
-        {
-            if (delta.Length == 0) return null;
-            total += delta.Length;
-            if (total > 200000) throw new SpotlightAiException("spotlight.ai.tooLong");
-            Received = true;
-            return delta;
-        }
-
-        private void ReadGeminiCompletion(JsonElement candidates)
-        {
-            foreach (var candidate in candidates.EnumerateArray())
-            {
-                if (!candidate.TryGetProperty("finishReason", out var reason) || reason.ValueKind != JsonValueKind.String ||
-                    reason.GetString() is null or "" or "FINISH_REASON_UNSPECIFIED") continue;
-                Completed = true;
-                return;
-            }
-        }
-
-        private void ReportGeminiParts(JsonElement candidates)
-        {
-            if (onGeminiParts == null || candidates.GetArrayLength() == 0 ||
-                !candidates[0].TryGetProperty("content", out var content) ||
-                !content.TryGetProperty("parts", out var parts) || parts.ValueKind != JsonValueKind.Array) return;
-            var clonedParts = new JsonElement[parts.GetArrayLength()];
-            int index = 0;
-            foreach (var part in parts.EnumerateArray()) clonedParts[index++] = part.Clone();
-            onGeminiParts(clonedParts);
-        }
-
-        internal string? ProcessLineSpan(ReadOnlySpan<char> line)
-        {
-            if (line.IsEmpty)
-                return FlushEventPayload();
-
-            if (vn_spotlight_ai_parse_sse_data_line(
-                line, line.Length,
-                out int payloadOffset, out int payloadLen,
-                out byte isData, out _) == 0 && isData != 0)
-            {
-                if (data.Length > 0) data.Append('\n');
-                data.Append(line.Slice(payloadOffset, payloadLen));
-                if (data.Length > MaxStreamResponseChars) throw new SpotlightAiException("spotlight.ai.tooLong");
-            }
-            return null;
-        }
-    }
-
-    private async Task<HttpResponseMessage> OpenStreamAsync(NotchSettings settings,
-        IReadOnlyList<SpotlightAiMessage> history, CancellationToken token)
-    {
-        for (int attempt = 0; attempt <= 2; attempt++)
-        {
-            using var request = CreateRequest(settings, history, streaming: true);
-            RuntimeLog.Debug("SPOTLIGHT-AI", $"stream request; attempt={attempt + 1}");
-            var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-            RuntimeLog.Debug("SPOTLIGHT-AI", $"stream response; attempt={attempt + 1}; HTTP {(int)response.StatusCode}");
-            // Retry only explicit unavailability before any response text is consumed.
-            if ((int)response.StatusCode != 503 || attempt >= 2) return response;
-            var retryAfter = response.Headers.RetryAfter;
-            var delay = retryAfter?.Delta ?? (retryAfter?.Date is { } date
-                ? date - DateTimeOffset.UtcNow
-                : TimeSpan.FromSeconds(2 * (1 << attempt) + Random.Shared.NextDouble()));
-            // Respect a long server cooldown by returning the error instead of retrying early.
-            if (delay > TimeSpan.FromSeconds(15)) return response;
-            response.Dispose();
-            RuntimeLog.Warn("SPOTLIGHT-AI", $"HTTP 503; retry {attempt + 1}/2");
-            await Task.Delay(delay > TimeSpan.Zero ? delay : TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
-        }
-        throw new InvalidOperationException();
-    }
-
-    private static SpotlightAiException ProviderError(int code, bool streaming = false)
-    {
-        Span<char> keyBuf = stackalloc char[64];
-        Span<char> diagBuf = stackalloc char[64];
-        vn_spotlight_ai_resolve_provider_error(
-            code,
-            streaming ? (byte)1 : (byte)0,
-            keyBuf, keyBuf.Length, out int keyLen,
-            diagBuf, diagBuf.Length, out int diagLen);
-        return new SpotlightAiException(new string(keyBuf[..keyLen]), new string(diagBuf[..diagLen]));
-    }
-
-    // Only fixed labels and numeric status codes may cross into UI/log diagnostics.
-    // Never include provider messages, request URLs, headers, model IDs or chat text.
-    internal static SpotlightAiException StreamError(JsonElement error)
-    {
-        if (error.ValueKind != JsonValueKind.Object) return ProviderError(0, true);
-        int code = error.TryGetProperty("code", out var value) && value.ValueKind == JsonValueKind.Number &&
-            value.TryGetInt32(out int parsed) && parsed is >= 100 and <= 599 ? parsed : 0;
-        string? label = value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-        if (label == null && error.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String)
-            label = type.GetString();
-        if (label == null && error.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String)
-            label = status.GetString();
-        ReadOnlySpan<char> labelSpan = (label ?? string.Empty).AsSpan();
-        Span<char> keyBuf = stackalloc char[64];
-        Span<char> diagBuf = stackalloc char[64];
-        vn_spotlight_ai_resolve_stream_error(
-            labelSpan, labelSpan.Length, code,
-            keyBuf, keyBuf.Length, out int keyLen,
-            diagBuf, diagBuf.Length, out int diagLen);
-        return new SpotlightAiException(new string(keyBuf[..keyLen]), new string(diagBuf[..diagLen]));
-    }
-
-    private static string ReadDelta(JsonElement root, string provider)
-    {
-        if (provider == "Gemini")
-        {
-            if (!root.TryGetProperty("candidates", out var candidates) || candidates.ValueKind != JsonValueKind.Array || candidates.GetArrayLength() == 0 ||
-                !candidates[0].TryGetProperty("content", out var content) || !content.TryGetProperty("parts", out var parts) || parts.ValueKind != JsonValueKind.Array) return "";
-            return ConcatNonThoughtGeminiParts(parts);
-        }
-        if (provider == "Claude")
-        {
-            return root.TryGetProperty("delta", out var delta) && delta.TryGetProperty("type", out var type) &&
-                type.GetString() == "text_delta" && delta.TryGetProperty("text", out var text) ? text.GetString() ?? "" : "";
-        }
-        return root.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0 &&
-            choices[0].TryGetProperty("delta", out var d) && d.TryGetProperty("content", out var c) &&
-            c.ValueKind == JsonValueKind.String ? c.GetString() ?? "" : "";
-    }
-
-    private static string ConcatNonThoughtGeminiParts(JsonElement parts)
-    {
-        var sb = new StringBuilder();
-        foreach (var p in parts.EnumerateArray())
-        {
-            if (p.TryGetProperty("text", out var textProp) &&
-                (!p.TryGetProperty("thought", out var thought) || thought.ValueKind != JsonValueKind.True))
-            {
-                sb.Append(textProp.GetString());
-            }
-        }
-        return sb.ToString();
-    }
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_extract_response_text(
-        ReadOnlySpan<char> jsonPtr,
-        int jsonLen,
-        int providerKind,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen,
-        out byte outOk);
-
-    internal async Task<string> SendAsync(NotchSettings settings, IReadOnlyList<SpotlightAiMessage> history, CancellationToken token)
-    {
-        EnsurePrivacy(settings);
-        RuntimeLog.Debug("SPOTLIGHT-AI", "non-stream request started");
-        using var request = CreateRequest(settings, history);
-        using var response = await _client.SendAsync(request, token).ConfigureAwait(false);
-        RuntimeLog.Debug("SPOTLIGHT-AI", $"response; HTTP {(int)response.StatusCode}");
-        if (!response.IsSuccessStatusCode)
-            throw ProviderError((int)response.StatusCode);
-
-        string body = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
-        int providerKind = settings.SpotlightAiProvider switch
-        {
-            "Gemini" => 1,
-            "Claude" => 2,
-            _ => 0
-        };
-        return ExtractResponseText(body, providerKind);
-    }
-
-    private static string ExtractResponseText(string body, int providerKind)
-    {
-        ReadOnlySpan<char> bodySpan = body.AsSpan();
-        Span<char> stackBuf = stackalloc char[1024];
-        int rc = vn_spotlight_ai_extract_response_text(
-            bodySpan, bodySpan.Length, providerKind, stackBuf, stackBuf.Length, out int written, out byte ok);
-        if (ok == 0)
-            throw new SpotlightAiException("spotlight.ai.emptyError");
-        if (rc == 0)
-            return new string(stackBuf[..written]);
-        if (rc == -2 && written > 0)
-        {
-            char[] heapBuf = new char[written];
-            if (vn_spotlight_ai_extract_response_text(
-                    bodySpan, bodySpan.Length, providerKind, heapBuf, heapBuf.Length, out written, out ok) == 0 && ok != 0)
-            {
-                return new string(heapBuf, 0, written);
-            }
-        }
-        throw new SpotlightAiException("spotlight.ai.emptyError");
-    }
-
-    internal static void EnsurePrivacy(NotchSettings settings)
+    private static void EnsurePrivacy(NotchSettings settings)
     {
         if (!NetworkPrivacy.Allows(settings, NetworkFeature.Ai))
+        {
             throw new SpotlightAiException("spotlight.ai.privacyBlocked");
+        }
     }
+
+    private static string BuildRequestJson(NotchSettings settings, IReadOnlyList<SpotlightAiMessage> history)
+    {
+        string provider = settings.SpotlightAiProvider;
+        (string key, string model) = Configuration(settings, provider);
+        if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(model))
+        {
+            throw new SpotlightAiException("spotlight.ai.configure");
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            provider,
+            apiKey = key.Trim(),
+            model = model.Trim(),
+            messages = history,
+        });
+    }
+
+    private static void ThrowIfRequestRejected(int status, string operation)
+    {
+        if (status == (int)NativeStatus.Unauthorized)
+        {
+            throw new SpotlightAiException("spotlight.ai.authError");
+        }
+
+        if (status == (int)NativeStatus.InvalidArgument)
+        {
+            throw new SpotlightAiException("spotlight.ai.configure");
+        }
+
+        if (status == (int)NativeStatus.Failure)
+        {
+            throw new SpotlightAiException("spotlight.ai.networkError");
+        }
+
+        NativeResult.RequireSuccess(status, operation);
+    }
+
+    private static void HandleStreamEvent(
+        string kind,
+        JsonElement ev,
+        ulong requestId,
+        ChannelWriter<StreamChunk> writer)
+    {
+        if (requestId == 0 || !ev.TryGetProperty("request_id", out JsonElement idProp) ||
+            idProp.GetUInt64() != requestId)
+        {
+            return;
+        }
+
+        switch (kind)
+        {
+            case "aiStreamDelta":
+                string delta = ev.TryGetProperty("delta", out JsonElement d) ? d.GetString() ?? string.Empty : string.Empty;
+                _ = writer.TryWrite(new StreamChunk(delta, null, null, null));
+                break;
+            case "geminiParts":
+            case "aiStreamGeminiParts":
+                JsonElement[]? parts = TryParseGeminiParts(ev);
+                if (parts is { Length: > 0 })
+                {
+                    _ = writer.TryWrite(new StreamChunk(null, null, null, parts));
+                }
+
+                break;
+            case "aiStreamCompleted":
+                AiUsageSnapshot usage = ev.TryGetProperty("usage", out JsonElement u)
+                    ? ParseUsage(u)
+                    : new AiUsageSnapshot();
+                _ = writer.TryWrite(new StreamChunk(null, usage, null, TryParseGeminiParts(ev)));
+                writer.TryComplete();
+                break;
+            case "aiStreamError":
+                Exception error = MapStreamError(ev);
+                _ = writer.TryWrite(new StreamChunk(null, null, error, null));
+                writer.TryComplete();
+                break;
+        }
+    }
+
+    private static JsonElement[]? TryParseGeminiParts(JsonElement ev)
+    {
+        if (!TryGetArray(ev, "parts", out JsonElement arr) &&
+            !TryGetArray(ev, "gemini_parts", out arr) &&
+            !TryGetArray(ev, "geminiParts", out arr))
+        {
+            return null;
+        }
+
+        var parts = new List<JsonElement>();
+        foreach (JsonElement item in arr.EnumerateArray())
+        {
+            parts.Add(item.Clone());
+        }
+
+        return parts.Count > 0 ? [.. parts] : null;
+    }
+
+    private static bool TryGetArray(JsonElement ev, string propertyName, out JsonElement value) =>
+        ev.TryGetProperty(propertyName, out value) && value.ValueKind == JsonValueKind.Array;
+
+    private static Exception MapStreamError(JsonElement ev)
+    {
+        string key = ev.TryGetProperty("message_key", out JsonElement k)
+            ? k.GetString() ?? "spotlight.ai.networkError"
+            : "spotlight.ai.networkError";
+        string? diag = ev.TryGetProperty("diagnostic", out JsonElement d) && d.ValueKind == JsonValueKind.String
+            ? d.GetString()
+            : null;
+
+        if (key == "spotlight.ai.cancelled")
+        {
+            return new OperationCanceledException();
+        }
+
+        if (key == "spotlight.ai.timeout")
+        {
+            return new TimeoutException("AI stream stalled waiting for data.");
+        }
+
+        string mappedKey = key == "spotlight.ai.streamInterrupted" ? "spotlight.ai.networkError" : key;
+        return new SpotlightAiException(mappedKey, diag);
+    }
+
+    private static AiUsageSnapshot ParseUsage(JsonElement u)
+    {
+        static long? OptInt64(JsonElement obj, string name) =>
+            obj.TryGetProperty(name, out JsonElement p) && p.ValueKind == JsonValueKind.Number
+                ? p.GetInt64()
+                : null;
+
+        string? reset = u.TryGetProperty("reset", out JsonElement r) && r.ValueKind == JsonValueKind.String
+            ? r.GetString()
+            : null;
+        return new AiUsageSnapshot(
+            Tokens: OptInt64(u, "tokens"),
+            Remaining: OptInt64(u, "remaining"),
+            Limit: OptInt64(u, "limit"),
+            Reset: reset,
+            Updated: DateTimeOffset.Now);
+    }
+
+    private readonly record struct StreamChunk(
+        string? Delta,
+        AiUsageSnapshot? Usage,
+        Exception? Error,
+        JsonElement[]? GeminiParts);
 }

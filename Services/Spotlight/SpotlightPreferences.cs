@@ -1,375 +1,306 @@
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Text.Json;
 using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services.Spotlight;
 
-internal sealed partial class SpotlightPreferences
+internal sealed class SpotlightPreferences : IDisposable
 {
     public const int MaxPinnedApps = 10;
 
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_prefs_has_valid_folder_syntax(
-        ReadOnlySpan<char> folderPtr,
-        int folderLen,
-        out byte outValid);
+    private readonly SpotlightSearchService? _sharedService;
+    private readonly string? _standalonePath;
+    private SpotlightEngineHandle? _standaloneEngine;
+    private bool _disposed;
 
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_prefs_is_path_under_folder(
-        ReadOnlySpan<char> pathPtr,
-        int pathLen,
-        ReadOnlySpan<char> folderPtr,
-        int folderLen,
-        out byte outIsUnder);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_prefs_compute_score(
-        double baseScore,
-        ReadOnlySpan<char> queryPtr,
-        int queryLen,
-        ReadOnlySpan<char> aliasPtr,
-        int aliasLen,
-        byte isPinned,
-        out double outScore);
-
-    private readonly object _gate = new();
-    private readonly string _path;
-    private State? _state;
-    private bool _canSave = true;
-    private volatile string[]? _excludedFoldersSnapshot;
-    private string? _pendingSave;
-    private bool _saving;
-    private Task _saveTask = Task.CompletedTask;
-
-    internal SpotlightPreferences(string path) => _path = path;
-
-    internal sealed class AppPreference
+    internal SpotlightPreferences(string path)
     {
-        public string Id { get; set; } = "";
-        public string Title { get; set; } = "";
-        public string Target { get; set; } = "";
-        public string? IconPath { get; set; }
-        public string Alias { get; set; } = "";
-        public bool Pinned { get; set; }
+        _standalonePath = path;
     }
 
-    internal sealed class State
+    internal SpotlightPreferences(SpotlightSearchService searchService)
     {
-        public List<AppPreference> Apps { get; set; } = new();
-        public List<string> ExcludedFolders { get; set; } = new();
-    }
-
-    private State Data
-    {
-        get
-        {
-            if (_state != null) return _state;
-            try
-            {
-                if (File.Exists(_path)) _state = JsonSerializer.Deserialize<State>(File.ReadAllText(_path));
-                _canSave = true;
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or JsonException)
-            {
-                RuntimeLog.Error("SPOTLIGHT-PREFERENCES", ex, "Failed to load preferences");
-                _canSave = true;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                if (_canSave) RuntimeLog.Error("SPOTLIGHT-PREFERENCES", ex, "Preferences temporarily unreadable; preserving file on disk");
-                _canSave = false;
-                return new State();
-            }
-            _state ??= new State();
-            _state.Apps ??= new();
-            _state.ExcludedFolders ??= new();
-            _state.Apps.RemoveAll(a => a == null || string.IsNullOrWhiteSpace(a.Target));
-            int pinnedCount = 0;
-            foreach (var app in _state.Apps)
-            {
-                app.Alias ??= "";
-                if (app.Pinned && ++pinnedCount > MaxPinnedApps) app.Pinned = false;
-            }
-
-            var cleanedFolders = new List<string>(_state.ExcludedFolders.Count);
-            var seenFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < _state.ExcludedFolders.Count; i++)
-            {
-                string folder = _state.ExcludedFolders[i];
-                if (string.IsNullOrWhiteSpace(folder)) continue;
-                try
-                {
-                    string normalized = NormalizeFolder(folder);
-                    if (seenFolders.Add(normalized))
-                        cleanedFolders.Add(normalized);
-                }
-                catch (Exception)
-                {
-                    // Skip malformed excluded folder entries when loading preferences.
-                }
-            }
-
-            _state.ExcludedFolders = cleanedFolders;
-            _excludedFoldersSnapshot = null;
-            return _state;
-        }
+        _sharedService = searchService ?? throw new ArgumentNullException(nameof(searchService));
     }
 
     public bool IsPinned(string target)
     {
-        lock (_gate)
+        if (string.IsNullOrEmpty(target))
         {
-            var apps = Data.Apps;
-            for (int i = 0; i < apps.Count; i++)
-            {
-                var a = apps[i];
-                if (a.Pinned && a.Target.Equals(target, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
             return false;
         }
+
+        using var doc = GetSnapshotDocument();
+        if (!doc.RootElement.TryGetProperty("Apps", out JsonElement apps))
+        {
+            return false;
+        }
+
+        foreach (JsonElement app in apps.EnumerateArray())
+        {
+            if (app.TryGetProperty("Pinned", out JsonElement pin) && pin.GetBoolean() &&
+                app.TryGetProperty("Target", out JsonElement tgt) &&
+                string.Equals(tgt.GetString(), target, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public string GetAlias(string target)
     {
-        lock (_gate)
+        if (string.IsNullOrEmpty(target))
         {
-            var apps = Data.Apps;
-            for (int i = 0; i < apps.Count; i++)
-            {
-                var a = apps[i];
-                if (a.Target.Equals(target, StringComparison.OrdinalIgnoreCase))
-                    return a.Alias;
-            }
-            return "";
+            return string.Empty;
         }
+
+        using var doc = GetSnapshotDocument();
+        if (!doc.RootElement.TryGetProperty("Apps", out JsonElement apps))
+        {
+            return string.Empty;
+        }
+
+        foreach (JsonElement app in apps.EnumerateArray())
+        {
+            if (app.TryGetProperty("Target", out JsonElement tgt) &&
+                string.Equals(tgt.GetString(), target, StringComparison.OrdinalIgnoreCase))
+            {
+                return app.TryGetProperty("Alias", out JsonElement alias)
+                    ? alias.GetString() ?? string.Empty
+                    : string.Empty;
+            }
+        }
+
+        return string.Empty;
     }
 
     public bool SetApp(SpotlightSearchItem item, bool pinned, string alias)
     {
-        if (item.Kind != SpotlightResultKind.Application) return false;
-        lock (_gate)
+        if (item.Kind != SpotlightResultKind.Application)
         {
-            var state = Data;
-            if (!_canSave) return false;
-            var apps = state.Apps;
-            bool alreadyPinned = false;
-            int pinnedCount = 0;
-            for (int i = 0; i < apps.Count; i++)
-            {
-                var a = apps[i];
-                if (a.Pinned)
-                {
-                    pinnedCount++;
-                    if (a.Target.Equals(item.Target, StringComparison.OrdinalIgnoreCase))
-                        alreadyPinned = true;
-                }
-            }
-
-            if (pinned && !alreadyPinned && pinnedCount >= MaxPinnedApps) return false;
-            apps.RemoveAll(a => a.Target.Equals(item.Target, StringComparison.OrdinalIgnoreCase));
-            if (pinned || !string.IsNullOrWhiteSpace(alias))
-            {
-                string trimmedAlias = alias.Trim();
-                apps.Add(new AppPreference
-                {
-                    Id = item.Id,
-                    Title = item.Title,
-                    Target = item.Target,
-                    IconPath = item.IconPath,
-                    Pinned = pinned,
-                    Alias = trimmedAlias.Length > 80 ? trimmedAlias[..80] : trimmedAlias
-                });
-            }
-            Save();
-            return true;
+            return false;
         }
+
+        string payload = JsonSerializer.Serialize(new
+        {
+            item = SerializeItem(item),
+            pinned,
+            alias = alias ?? string.Empty,
+        });
+        SpotlightEngineHandle engine = ResolveEngine();
+        int status = engine.TryPrefsCommand(M09Native.PrefsOpSetApp, payload, out string respJson);
+        if (status != (int)NativeStatus.Ok)
+        {
+            return false;
+        }
+
+        if (pinned && !ContainsPinnedTarget(respJson, item.Target))
+        {
+            return false;
+        }
+
+        FlushCore(engine);
+        return true;
     }
 
     public string[] GetExcludedFolders()
     {
-        lock (_gate) return Data.ExcludedFolders.ToArray();
+        using var doc = GetSnapshotDocument();
+        if (!doc.RootElement.TryGetProperty("ExcludedFolders", out JsonElement folders) ||
+            folders.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var result = new string[folders.GetArrayLength()];
+        int idx = 0;
+        foreach (JsonElement folder in folders.EnumerateArray())
+        {
+            result[idx++] = folder.GetString() ?? string.Empty;
+        }
+
+        return result;
     }
 
     public void SetExcludedFolders(IEnumerable<string> folders)
     {
-        // Validate the whole edit before changing state; offline drives are valid.
-        var normalized = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string p in folders)
-        {
-            if (string.IsNullOrWhiteSpace(p)) continue;
-            string norm = NormalizeFolder(p);
-            if (seen.Add(norm))
-                normalized.Add(norm);
-        }
-
-        lock (_gate)
-        {
-            var state = Data;
-            if (!_canSave) return;
-            state.ExcludedFolders = normalized;
-            _excludedFoldersSnapshot = null;
-            Save();
-        }
+        string payload = JsonSerializer.Serialize(new { folders = folders.ToArray() });
+        SpotlightEngineHandle engine = ResolveEngine();
+        int status = engine.TryPrefsCommand(M09Native.PrefsOpSetExcludedFolders, payload, out _);
+        ThrowOnInvalidFolder(status, nameof(SetExcludedFolders));
+        FlushCore(engine);
     }
 
     public void AddExcludedFolder(string folder)
     {
-        if (string.IsNullOrWhiteSpace(folder)) return;
-        string norm = NormalizeFolder(folder);
-        lock (_gate)
+        if (string.IsNullOrWhiteSpace(folder))
         {
-            var state = Data;
-            if (!_canSave) return;
-            var list = state.ExcludedFolders;
-            for (int i = 0; i < list.Count; i++)
-            {
-                if (list[i].Equals(norm, StringComparison.OrdinalIgnoreCase))
-                {
-                    _excludedFoldersSnapshot = null;
-                    return;
-                }
-            }
-            list.Add(norm);
-            _excludedFoldersSnapshot = null;
-            Save();
+            return;
         }
+
+        string payload = JsonSerializer.Serialize(new { folder });
+        SpotlightEngineHandle engine = ResolveEngine();
+        int status = engine.TryPrefsCommand(M09Native.PrefsOpAddExcludedFolder, payload, out _);
+        ThrowOnInvalidFolder(status, nameof(AddExcludedFolder));
+        FlushCore(engine);
     }
 
     public bool RemoveExcludedFolder(string folder)
     {
-        if (string.IsNullOrWhiteSpace(folder)) return false;
-        string norm = NormalizeFolder(folder);
-        lock (_gate)
+        if (string.IsNullOrWhiteSpace(folder))
         {
-            var state = Data;
-            if (!_canSave) return false;
-            int removed = state.ExcludedFolders.RemoveAll(f => f.Equals(norm, StringComparison.OrdinalIgnoreCase));
-            _excludedFoldersSnapshot = null;
-            if (removed == 0) return false;
-            Save();
-            return true;
+            return false;
+        }
+
+        string[] before = GetExcludedFolders();
+        string payload = JsonSerializer.Serialize(new { folder });
+        SpotlightEngineHandle engine = ResolveEngine();
+        int status = engine.TryPrefsCommand(M09Native.PrefsOpRemoveExcludedFolder, payload, out string resp);
+        ThrowOnInvalidFolder(status, nameof(RemoveExcludedFolder));
+        using var doc = JsonDocument.Parse(resp);
+        int afterCount = doc.RootElement.TryGetProperty("ExcludedFolders", out JsonElement arr)
+            ? arr.GetArrayLength()
+            : before.Length;
+        bool removed = afterCount < before.Length;
+        if (removed)
+        {
+            FlushCore(engine);
+        }
+
+        return removed;
+    }
+
+    internal Task FlushAsync()
+    {
+        if (_disposed)
+        {
+            return Task.CompletedTask;
+        }
+
+        SpotlightEngineHandle? engine = _sharedService is { IsDisposed: false }
+            ? _sharedService.Engine
+            : _standaloneEngine;
+        if (engine != null)
+        {
+            FlushCore(engine);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _standaloneEngine?.Dispose();
+        _standaloneEngine = null;
+    }
+
+    private SpotlightEngineHandle ResolveEngine()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_sharedService != null)
+        {
+            return _sharedService.Engine;
+        }
+
+        if (_standaloneEngine != null)
+        {
+            return _standaloneEngine;
+        }
+
+        JsonElement? existing = TryReadJson(_standalonePath);
+        string config = JsonSerializer.Serialize(new
+        {
+            prefsPath = _standalonePath,
+            preferences = existing,
+        });
+        _standaloneEngine = SpotlightEngineHandle.Create(0, config);
+        return _standaloneEngine;
+    }
+
+    private JsonDocument GetSnapshotDocument()
+    {
+        int status = ResolveEngine().TryPrefsCommand(M09Native.PrefsOpGetSnapshot, null, out string json);
+        NativeResult.RequireSuccess(status, nameof(M09Native.PrefsOpGetSnapshot));
+        return JsonDocument.Parse(json);
+    }
+
+    private static void FlushCore(SpotlightEngineHandle engine)
+    {
+        int status = engine.TryPrefsCommand(M09Native.PrefsOpFlush, null, out _);
+        if (status != (int)NativeStatus.Ok)
+        {
+            throw new IOException($"Could not save spotlight preferences ({(NativeStatus)status}).");
         }
     }
 
-    private static string NormalizeFolder(string folder)
+    private static void ThrowOnInvalidFolder(int status, string op)
     {
-        folder = Environment.ExpandEnvironmentVariables(folder.Trim());
-        if (!Path.IsPathFullyQualified(folder) ||
-            vn_spotlight_prefs_has_valid_folder_syntax(folder.AsSpan(), folder.Length, out byte valid) != 0 ||
-            valid == 0)
-            throw new ArgumentException("Invalid folder path");
-        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
-    }
-
-    internal string[] GetExcludedFoldersSnapshot()
-    {
-        var snapshot = _excludedFoldersSnapshot;
-        if (snapshot != null) return snapshot;
-        lock (_gate)
+        if (status == (int)NativeStatus.InvalidArgument)
         {
-            if (_excludedFoldersSnapshot != null) return _excludedFoldersSnapshot;
-            var folders = Data.ExcludedFolders;
-            _excludedFoldersSnapshot = folders.Count == 0 ? Array.Empty<string>() : folders.ToArray();
-            return _excludedFoldersSnapshot;
+            throw new ArgumentException("Invalid excluded folder path.");
         }
+
+        NativeResult.RequireSuccess(status, op);
     }
 
-    public bool IsExcluded(string target)
+    private static bool ContainsPinnedTarget(string respJson, string target)
     {
-        string[] folders = GetExcludedFoldersSnapshot();
-        if (folders.Length == 0) return false;
-        if (!Path.IsPathFullyQualified(target)) return false;
-
-        string path;
-        try { path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target)); }
-        catch (Exception) { return false; }
-
-        ReadOnlySpan<char> pathSpan = path.AsSpan();
-        for (int i = 0; i < folders.Length; i++)
+        using var doc = JsonDocument.Parse(respJson);
+        if (!doc.RootElement.TryGetProperty("Apps", out JsonElement apps))
         {
-            string folder = folders[i];
-            if (vn_spotlight_prefs_is_path_under_folder(pathSpan, pathSpan.Length, folder.AsSpan(), folder.Length, out byte isUnder) == 0 && isUnder != 0)
+            return false;
+        }
+
+        foreach (JsonElement app in apps.EnumerateArray())
+        {
+            if (app.TryGetProperty("Pinned", out JsonElement p) && p.GetBoolean() &&
+                app.TryGetProperty("Target", out JsonElement t) &&
+                string.Equals(t.GetString(), target, StringComparison.OrdinalIgnoreCase))
+            {
                 return true;
+            }
         }
+
         return false;
     }
 
-    public IReadOnlyList<SpotlightSearchItem> Search(string query)
+    private static JsonElement? TryReadJson(string? path)
     {
-        AppPreference[] apps;
-        lock (_gate)
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
         {
-            var list = Data.Apps;
-            if (list.Count == 0) return Array.Empty<SpotlightSearchItem>();
-            apps = list.ToArray();
+            return null;
         }
 
-        string normalized = SettingsSearchMatcher.Normalize(query);
-        string appKindLabel = Loc.Get("spotlight.kind.application");
-        var results = new List<SpotlightSearchItem>(apps.Length);
-
-        for (int i = 0; i < apps.Length; i++)
+        try
         {
-            var app = apps[i];
-            var item = new SpotlightSearchItem(app.Id, SpotlightResultKind.Application, app.Title,
-                appKindLabel, app.Target, app.IconPath)
-            { IsPinned = app.Pinned };
-            string alias = SettingsSearchMatcher.Normalize(app.Alias);
-            double baseScore = normalized.Length == 0 ? 0 : SpotlightRanker.Score(item, query);
-            _ = vn_spotlight_prefs_compute_score(
-                baseScore,
-                normalized.AsSpan(), normalized.Length,
-                alias.AsSpan(), alias.Length,
-                app.Pinned ? (byte)1 : (byte)0,
-                out double finalScore);
-
-            if (finalScore > 0 && !IsExcluded(item.Target) && SpotlightLauncher.IsValidTarget(item))
-            {
-                results.Add(item with { Score = finalScore });
-            }
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            return doc.RootElement.Clone();
         }
-
-        return results.Count == 0 ? Array.Empty<SpotlightSearchItem>() : results;
-    }
-
-    private void Save()
-    {
-        if (!_canSave || _state == null) return;
-        _pendingSave = JsonSerializer.Serialize(_state);
-        if (_saving) return;
-        _saving = true;
-        _saveTask = Task.Run(() =>
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            while (true)
-            {
-                string json;
-                lock (_gate)
-                {
-                    if (_pendingSave == null) { _saving = false; return; }
-                    json = _pendingSave;
-                    _pendingSave = null;
-                }
-                string temp = $"{_path}.{Guid.NewGuid():N}.tmp";
-                try
-                {
-                    string? directory = Path.GetDirectoryName(_path);
-                    if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-                    File.WriteAllText(temp, json);
-                    File.Move(temp, _path, true);
-                }
-                catch (Exception ex) { RuntimeLog.Error("SPOTLIGHT-PREFERENCES", ex, "Failed to save preferences"); }
-                finally
-                {
-                    try { File.Delete(temp); }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Best-effort cleanup of temporary preferences file. */ }
-                }
-            }
-        });
+            return null;
+        }
     }
 
-    internal Task FlushAsync() { lock (_gate) return _saveTask; }
+    private static object SerializeItem(SpotlightSearchItem item) => new
+    {
+        id = item.Id,
+        kind = item.Kind.ToString(),
+        title = item.Title,
+        subtitle = item.Subtitle,
+        target = item.Target,
+        icon_path = item.IconPath,
+        score = item.Score,
+        is_recent = item.IsRecent,
+        is_pinned = item.IsPinned,
+    };
 }

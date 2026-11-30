@@ -33,6 +33,8 @@ public partial class SpotlightWindow : Window
     private static readonly TimeSpan FailureDisplayTime = TimeSpan.FromMilliseconds(2800);
     private readonly SpotlightViewModel _viewModel;
     private readonly SpotlightLauncher _launcher;
+    private readonly bool _ownsAiService;
+    private readonly bool _ownsChatStore;
     private bool _allowClose;
     private bool _isClosing;
     private int _animationGeneration;
@@ -102,6 +104,8 @@ public partial class SpotlightWindow : Window
         Func<bool>? systemTransparencyOverride = null)
     {
         _systemTransparencyOverride = systemTransparencyOverride;
+        _ownsAiService = aiService == null;
+        _ownsChatStore = chatStore == null;
         _aiService = aiService ?? new SpotlightAiService();
         _chatStore = chatStore ?? new SpotlightChatStore();
         _chatSession = new VNotch.ApplicationServices.ChatSession(_chatStore);
@@ -203,6 +207,7 @@ public partial class SpotlightWindow : Window
         }
         LocalizeAi();
         RefreshStatus();
+        _viewModel.UpdateLocale();
         if (IsSpotlightOpen && !_isClosing && SearchBox != null && !_aiMode)
         {
             _viewModel.SearchAsync(SearchBox.Text).SafeFireAndForget("SPOTLIGHT-SEARCH");
@@ -523,6 +528,8 @@ public partial class SpotlightWindow : Window
         _liquidGlass?.Dispose();
         _liquidGlass = null;
         _viewModel.Dispose();
+        if (_ownsAiService) _aiService.Dispose();
+        if (_ownsChatStore && _chatStore is IDisposable disposableStore) disposableStore.Dispose();
         Close();
     }
 

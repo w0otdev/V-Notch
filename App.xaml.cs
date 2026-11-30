@@ -8,7 +8,6 @@ using VNotch.Interop;
 using VNotch.Modules;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using VNotch.ViewModels;
 using VNotch.Windows;
 

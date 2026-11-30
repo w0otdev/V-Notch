@@ -22,7 +22,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
     private bool _publishingSelection;
     private bool _userSelectedResult;
 
-    private readonly SpotlightSearchService _search;
+    private readonly ISpotlightSearchBackend _search;
     private readonly SpotlightUsageStore _usage;
     private readonly Dispatcher _dispatcher;
     private CancellationTokenSource? _searchCts;
@@ -47,7 +47,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
     }
 
     public SpotlightViewModel(
-        SpotlightSearchService search,
+        ISpotlightSearchBackend search,
         SpotlightUsageStore usage,
         Dispatcher? dispatcher = null)
     {
@@ -77,7 +77,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
             IsFileSearchPartial = false;
             try
             {
-                var pinned = await Task.Run(() => _usage.Preferences.Search(""), cancellationToken);
+                var pinned = await Task.Run(() => _search.GetPinnedApps(ResultLimit), cancellationToken);
                 if (_disposed || generation != Interlocked.Read(ref _queryGeneration)) return;
                 Publish(TakeUpTo(pinned, ResultLimit), markNoResults: false);
                 StartIconHydration(Results, generation);
@@ -102,8 +102,8 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
                 // file query can show its searching status after the grace period.
                 // Only the completed query may declare that it has no results.
                 if (update.Results.Count == 0 && !update.IsImmediateComplete && !update.IsComplete) continue;
-                IsFileSearchPartial = update.FileCompleteness == Services.Spotlight.Providers.SearchCompleteness.Partial;
-                IsWindowsSearchUnavailable = update.FileCompleteness == Services.Spotlight.Providers.SearchCompleteness.Unavailable || !_search.IsWindowsSearchAvailable;
+                IsFileSearchPartial = update.FileCompleteness == SearchCompleteness.Partial;
+                IsWindowsSearchUnavailable = update.FileCompleteness == SearchCompleteness.Unavailable || !_search.IsWindowsSearchAvailable;
                 Publish(update.Results, markNoResults: update.IsComplete);
                 StartIconHydration(update.Results, generation);
             }
@@ -131,6 +131,8 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
     public bool HistoryEnabled { get => _usage.Enabled; set => _usage.Enabled = value; }
 
     public void RecordLaunch(SpotlightSearchItem item, string query = "") => _usage.RecordLaunch(item, query);
+
+    internal void UpdateLocale() => _search.UpdateLocale();
 
     public void RemoveResult(SpotlightSearchItem item)
     {
@@ -294,6 +296,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
         _requestedIcons.Clear();
         Interlocked.Increment(ref _queryGeneration);
         Interlocked.Exchange(ref _searchCts, null)?.Cancel();
+        _search.CancelQuery();
         lock (_hydrationLock)
         {
             for (int i = 0; i < _activeHydrationCts.Count; i++)

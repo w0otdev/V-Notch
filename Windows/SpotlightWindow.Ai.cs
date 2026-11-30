@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
 
@@ -489,7 +490,7 @@ public partial class SpotlightWindow
         Action onDeltaBuffered,
         Func<bool> hasPendingReveal)
     {
-        var history = VNotch.ApplicationServices.ChatSession.RequestContext(_aiHistory);
+        var history = M09Native.PruneAiContext(_aiHistory);
         var geminiParts = new List<System.Text.Json.JsonElement>();
         cts.CancelAfter(AiRequestTimeout);
         await foreach (string delta in _aiService.StreamAsync(settings, history, cts.Token, parts => geminiParts.AddRange(parts), usage =>
@@ -519,7 +520,7 @@ public partial class SpotlightWindow
             _aiHistory[^1] = _aiHistory[^1] with
             {
                 IsIncomplete = false,
-                GeminiParts = settings.SpotlightAiProvider == "Gemini" ? geminiParts.ToArray() : null
+                GeminiParts = settings.SpotlightAiProvider == "Gemini" && geminiParts.Count > 0 ? geminiParts.ToArray() : null
             };
         RuntimeLog.Debug("SPOTLIGHT-AI", $"stream completed; elapsedMs={started.ElapsedMilliseconds}");
         SetAiStatus("spotlight.ai.hint");
