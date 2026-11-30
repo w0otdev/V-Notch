@@ -4,21 +4,13 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
-internal sealed partial class TranslationModelStore
+internal sealed class TranslationModelStore
 {
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_translation_model_store_is_allowed_uri(
-        ReadOnlySpan<char> schemePtr, int schemeLen,
-        int userInfoLen,
-        byte isDefaultPort,
-        ReadOnlySpan<char> hostPtr, int hostLen,
-        out byte outAllowed);
 
     internal sealed record Asset(string Name, string RemotePath, long Size, string Sha256);
     internal TranslationModelProfile Profile { get; }
@@ -239,13 +231,28 @@ internal sealed partial class TranslationModelStore
         throw new TranslationException("translation.downloadFailed");
     }
 
-    internal static bool IsAllowedDownloadUri(Uri uri) =>
-        vn_translation_model_store_is_allowed_uri(
-            uri.Scheme.AsSpan(), uri.Scheme.Length,
-            uri.UserInfo.Length,
-            uri.IsDefaultPort ? (byte)1 : (byte)0,
-            uri.Host.AsSpan(), uri.Host.Length,
-            out byte allowed) == 0 && allowed != 0;
+    internal static unsafe bool IsAllowedDownloadUri(Uri uri)
+    {
+        int userInfoLen = uri.UserInfo.Length;
+        byte isDefaultPort = uri.IsDefaultPort ? (byte)1 : (byte)0;
+        return M11Native.WithUtf8Pair(uri.Scheme, uri.Host, (schemeUtf8, hostUtf8) =>
+        {
+            byte allowed = 0;
+            fixed (byte* pS = schemeUtf8, pH = hostUtf8)
+            {
+                var req = new M11Native.VnTranslationUriCheckReq
+                {
+                    SchemeUtf8 = (nint)pS,
+                    HostUtf8 = (nint)pH,
+                    SchemeLen = (uint)schemeUtf8.Length,
+                    HostLen = (uint)hostUtf8.Length,
+                    UserInfoLen = userInfoLen,
+                    IsDefaultPort = isDefaultPort,
+                };
+                return M11Native.vn_translation_model_store_is_allowed_uri_v2(&req, &allowed) == 0 && allowed != 0;
+            }
+        });
+    }
 
     internal async Task ImportAsync(string folder, CancellationToken ct)
     {
@@ -322,10 +329,28 @@ internal sealed partial class TranslationModelStore
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Best-effort cleanup. */ }
     }
 
-    internal Task TryEnsureVulkanRuntimeAsync(CancellationToken ct)
+    internal async Task TryEnsureVulkanRuntimeAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        return Task.CompletedTask;
+        if (Profile.IsLite || !ReferenceEquals(_client, Client) || !_privacy.IsAllowed(NetworkFeature.TranslationModels))
+        {
+            return;
+        }
+
+        try
+        {
+            using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
+            string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
+            await RustTranslationEngine.EnsureVulkanRuntimeAsync(modelsRoot, permission.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // CPU avx2 fallback remains available when network or NuGet is unreachable.
+        }
     }
 
     internal async Task RemoveAsync(CancellationToken ct = default)

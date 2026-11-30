@@ -44,8 +44,17 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
         string text,
         string source,
         string target,
-        CancellationToken ct) =>
-        null;
+        CancellationToken ct)
+    {
+        if (engine is not RustTranslationEngine rustEngine)
+        {
+            return null;
+        }
+
+        string prepared = PrepareRequest(text, source, target, ct);
+        TranslationResult? cached = rustEngine.TryLookupCache(prepared, source, target);
+        return cached is null ? null : cached with { InputTruncated = prepared.Length < text.Length };
+    }
 
     internal static TranslationResult? TrySameLanguage(
         string text,

@@ -72,7 +72,12 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         string TargetCurrency,
         string OverrideCurrency);
 
-    private sealed record TranslateOutputDto(string TranslatedText, bool FromCache);
+    private sealed record TranslateOutputDto(
+        string TranslatedText,
+        bool FromCache,
+        bool? LiteralsPreserved = null,
+        bool? WeekdaysPreserved = null,
+        bool UsedCpuFallback = false);
     private sealed record SummarizeOutputDto(string Summary);
     private sealed record CurrencyOutputDto(string SourceAmount, string SourceCurrency, string TargetAmount, string TargetCurrency, decimal? Rate);
     private sealed record CustomProfileDto(string ModelId, string PromptKind, string FileName, string Sha256, long SizeBytes);
@@ -92,25 +97,27 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
     private Task? _drainTask;
     private CancellationTokenSource? _drainCts;
     private volatile bool _disposed;
+    private volatile bool _usedCpuFallback;
     private volatile TranslationStage _stage = TranslationStage.Translating;
 
     internal RustTranslationEngine(
         TranslationModelStore store,
         Task? previousDisposal = null,
-        string? cacheDir = null)
+        string? cacheDir = null,
+        string? runtimeDir = null)
     {
         _store = store;
         _previousDisposal = previousDisposal;
         _modelsRoot = Path.GetDirectoryName(store.Root)
             ?? Path.Combine(AppPaths.LocalAppDataRoot, "translation-models");
-        _runtimeDir = Path.GetFullPath(AppContext.BaseDirectory);
+        _runtimeDir = runtimeDir ?? Path.GetFullPath(AppContext.BaseDirectory);
         _cacheDir = cacheDir ?? Path.Combine(AppPaths.LocalAppDataRoot, "currency-rates");
         _wakeListener = M11WakeListener.TryCreate(DrainAvailableEvents);
     }
 
     public Task Disposal => _disposeTcs.Task;
     public TranslationStage Stage => _stage;
-    public bool IsCpuFallback => false;
+    public bool IsCpuFallback => _usedCpuFallback;
 
     public void Configure(TranslationOptions options)
     {
@@ -192,9 +199,70 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             throw new TranslationException("translation.failed");
         }
 
-        return new TranslationResult(parsed.TranslatedText, sourceLanguage, targetLanguage, true)
+        _usedCpuFallback = parsed.UsedCpuFallback;
+        return new TranslationResult(
+            parsed.TranslatedText,
+            sourceLanguage,
+            targetLanguage,
+            parsed.LiteralsPreserved ?? true,
+            parsed.WeekdaysPreserved ?? true)
         {
             IsCached = parsed.FromCache,
+            UsedCpuFallback = parsed.UsedCpuFallback,
+        };
+    }
+
+    internal TranslationResult? TryLookupCache(
+        string text,
+        string sourceLanguage,
+        string targetLanguage,
+        string? sourceHint = null)
+    {
+        if (_disposed || _previousDisposal is { IsCompleted: false })
+        {
+            return null;
+        }
+
+        TranslationEngineSafeHandle handle;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            handle = CreateHandleLocked();
+        }
+
+        string reqJson = JsonSerializer.Serialize(new TranslateRequestDto(
+            text,
+            sourceLanguage,
+            targetLanguage,
+            ResolveRustModelId(_store.Profile),
+            sourceHint,
+            BypassCache: false), JsonOptions);
+
+        string? outputJson = handle.LookupCache(reqJson);
+        if (string.IsNullOrEmpty(outputJson))
+        {
+            return null;
+        }
+
+        var parsed = JsonSerializer.Deserialize<TranslateOutputDto>(outputJson, JsonOptions);
+        if (parsed == null || string.IsNullOrWhiteSpace(parsed.TranslatedText))
+        {
+            return null;
+        }
+
+        return new TranslationResult(
+            parsed.TranslatedText,
+            sourceLanguage,
+            targetLanguage,
+            parsed.LiteralsPreserved ?? true,
+            parsed.WeekdaysPreserved ?? true)
+        {
+            IsCached = true,
+            UsedCpuFallback = parsed.UsedCpuFallback,
         };
     }
 
@@ -280,6 +348,19 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         _ = await engine.AwaitJobAsync(handle, jobId, ct, null, combinedProgress, totalBytes).ConfigureAwait(false);
         details?.Report(new TranslationDownloadProgress(TranslationDownloadStage.Completed, totalBytes, totalBytes));
         progress?.Report(1d);
+    }
+
+    internal static async Task EnsureVulkanRuntimeAsync(
+        string modelsRoot,
+        CancellationToken ct,
+        string? runtimeDir = null)
+    {
+        using var engine = new RustTranslationEngine(
+            new TranslationModelStore(Path.Combine(modelsRoot, LiteModelId)),
+            runtimeDir: runtimeDir);
+        TranslationEngineSafeHandle handle = await engine.EnsureHandleAsync(ct).ConfigureAwait(false);
+        ulong jobId = SubmitJob(handle, static (h, _) => h.EnsureVulkanRuntime(), string.Empty);
+        _ = await engine.AwaitJobAsync(handle, jobId, ct).ConfigureAwait(false);
     }
 
     internal static async Task<TranslationModelProfile> ImportCustomModelAsync(

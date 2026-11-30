@@ -1,22 +1,18 @@
 using System.Globalization;
 using System.Net;
-using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using VNotch.Controls;
 using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
-internal static partial class TranslationStructuredText
+internal static class TranslationStructuredText
 {
-    private const int BufferTooSmallStatus = -2;
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSubTextSlice
-    {
-        public int Offset;
-        public int Length;
-    }
+    private sealed record SubSliceDto(
+        [property: JsonPropertyName("offset")] int Offset,
+        [property: JsonPropertyName("length")] int Length);
 
     internal static bool HasMarkdown(string text)
     {
@@ -106,10 +102,29 @@ internal static partial class TranslationStructuredText
             return false;
         }
 
-        fixed (char* ptr = element)
+        Span<byte> utf8Buf = stackalloc byte[64];
+        byte[]? rented = null;
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(element.Length);
+        Span<byte> target = maxBytes > utf8Buf.Length
+            ? (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(maxBytes))
+            : utf8Buf;
+        try
         {
-            vn_translation_structured_contains_emoji(ptr, element.Length, out byte contains);
+            int written = Encoding.UTF8.GetBytes(element, target);
+            byte contains = 0;
+            fixed (byte* p = target[..written])
+            {
+                _ = M11Native.vn_translation_structured_contains_emoji_v2(p, (uint)written, &contains);
+            }
+
             return contains != 0;
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            }
         }
     }
 
@@ -251,7 +266,7 @@ internal static partial class TranslationStructuredText
                 continue;
             }
 
-            if (op.Kind == MarkdownIrOpKind.Text && HasLetterOutsideShortcodes((op.Text ?? string.Empty).AsSpan()))
+            if (op.Kind == MarkdownIrOpKind.Text && HasLetterOutsideShortcodes(op.Text ?? string.Empty))
             {
                 return true;
             }
@@ -269,18 +284,25 @@ internal static partial class TranslationStructuredText
         }
 
         return !string.Equals(textOnly, url, StringComparison.Ordinal) &&
-               HasLetterOutsideShortcodes(textOnly.AsSpan());
+               HasLetterOutsideShortcodes(textOnly);
     }
 
-    private static bool HasLetterOutsideShortcodes(ReadOnlySpan<char> text)
+    private static unsafe bool HasLetterOutsideShortcodes(string text)
     {
-        if (text.IsEmpty)
+        if (string.IsNullOrEmpty(text))
         {
             return false;
         }
 
-        return vn_translation_structured_has_letter_outside_shortcodes(text, text.Length, out byte has) == 0 &&
-               has != 0;
+        return M11Native.WithUtf8(text, static utf8 =>
+        {
+            byte has = 0;
+            fixed (byte* p = utf8)
+            {
+                return M11Native.vn_translation_structured_has_letter_outside_shortcodes_v2(
+                    p, (uint)utf8.Length, &has) == 0 && has != 0;
+            }
+        });
     }
 
     private static string[] Signature(string text)
@@ -364,46 +386,39 @@ internal static partial class TranslationStructuredText
         }
     }
 
-    private static void CollectShortcodes(string text, List<string> parts)
-    {
-        ReadOnlySpan<char> textSpan = text.AsSpan();
-        Span<VnSubTextSlice> stackSlices = stackalloc VnSubTextSlice[16];
-        VnSubTextSlice[]? heapSlices = null;
-        int rc = vn_translation_structured_find_shortcodes(textSpan, textSpan.Length, stackSlices, stackSlices.Length, out int count);
-        if (rc == BufferTooSmallStatus && count > stackSlices.Length)
+    private static unsafe void CollectShortcodes(string text, List<string> parts) =>
+        M11Native.WithUtf8(text, utf8 =>
         {
-            heapSlices = new VnSubTextSlice[count];
-            rc = vn_translation_structured_find_shortcodes(textSpan, textSpan.Length, heapSlices, heapSlices.Length, out count);
-        }
+            VnOwnedBytes owned = default;
+            fixed (byte* p = utf8)
+            {
+                if (M11Native.vn_translation_structured_find_shortcodes_v2(p, (uint)utf8.Length, &owned) != 0)
+                {
+                    owned.Free();
+                    return true;
+                }
+            }
 
-        if (rc != 0 || count <= 0)
-        {
-            return;
-        }
+            string json = M11Native.CopyOwnedUtf8AndFree(ref owned);
+            if (string.IsNullOrEmpty(json) || json == "[]")
+            {
+                return true;
+            }
 
-        ReadOnlySpan<VnSubTextSlice> slices = heapSlices != null ? heapSlices.AsSpan(0, count) : stackSlices[..count];
-        for (int i = 0; i < slices.Length; i++)
-        {
-            VnSubTextSlice s = slices[i];
-            parts.Add(string.Concat("shortcode:".AsSpan(), textSpan.Slice(s.Offset, s.Length)));
-        }
-    }
+            SubSliceDto[]? slices = JsonSerializer.Deserialize<SubSliceDto[]>(json);
+            if (slices is null)
+            {
+                return true;
+            }
 
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_translation_structured_contains_emoji(
-        char* elemPtr, int elemLen, out byte outContains);
+            foreach (SubSliceDto slice in slices)
+            {
+                if (slice.Offset >= 0 && slice.Length > 0 && slice.Offset + slice.Length <= utf8.Length)
+                {
+                    parts.Add("shortcode:" + Encoding.UTF8.GetString(utf8.Slice(slice.Offset, slice.Length)));
+                }
+            }
 
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_translation_structured_find_shortcodes(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        Span<VnSubTextSlice> outSlices,
-        int sliceCap,
-        out int outCount);
-
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_translation_structured_has_letter_outside_shortcodes(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        out byte outHasLetter);
+            return true;
+        });
 }

@@ -1,38 +1,42 @@
-using System.Runtime.InteropServices;
 using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
-internal sealed partial record TranslationHardware(double RamGiB, double VramGiB, int LogicalProcessors, string GpuName)
+internal sealed unsafe record TranslationHardware(double RamGiB, double VramGiB, int LogicalProcessors, string GpuName)
 {
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_transhardware_detect_ram_gib(out double outRamGiB);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_transhardware_fits(
-        double ramGiB, int minRamGiB, out byte outFits);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_transhardware_recommended_id(
-        double ramGiB, double vramGiB, int logicalProcessors,
-        Span<ushort> outBuf, int outCap, out int outLen);
+    private const double BytesPerGiB = 1073741824d;
 
     internal static TranslationHardware Detect()
     {
-        vn_transhardware_detect_ram_gib(out double ram);
+        double ram = 0;
+        _ = M11Native.vn_transhardware_detect_ram_gib_v2(&ram);
         var gpu = GpuMonitorService.Instance.GetGpuInfo();
-        return new(ram, gpu.DedicatedVramBytes / 1073741824d, Environment.ProcessorCount, gpu.GpuName);
+        return new(ram, gpu.DedicatedVramBytes / BytesPerGiB, Environment.ProcessorCount, gpu.GpuName);
     }
 
-    // Capacity estimates for quantized weights + context + OS headroom, not speed benchmarks.
-    internal bool Fits(TranslationModelProfile model) =>
-        vn_transhardware_fits(RamGiB, model.MinimumRamGiB, out byte fits) == 0 && fits != 0;
+    internal bool Fits(TranslationModelProfile model)
+    {
+        byte fits = 0;
+        return M11Native.vn_transhardware_fits_v2(RamGiB, model.MinimumRamGiB, &fits) == 0 && fits != 0;
+    }
 
     internal TranslationModelProfile? Recommended()
     {
-        Span<char> buf = stackalloc char[32];
-        if (vn_transhardware_recommended_id(RamGiB, VramGiB, LogicalProcessors, MemoryMarshal.Cast<char, ushort>(buf), buf.Length, out int len) != 0 || len <= 0)
+        var req = new M11Native.VnHardwareRecommendReq
+        {
+            RamGiB = RamGiB,
+            VramGiB = VramGiB,
+            LogicalProcessors = LogicalProcessors,
+            Reserved = 0,
+        };
+        VnOwnedBytes owned = default;
+        if (M11Native.vn_transhardware_recommended_id_v2(&req, &owned) != 0)
+        {
+            owned.Free();
             return null;
-        return TranslationModelCatalog.Find(new string(buf[..len]));
+        }
+
+        string id = M11Native.CopyOwnedUtf8AndFree(ref owned);
+        return string.IsNullOrEmpty(id) ? null : TranslationModelCatalog.Find(id);
     }
 }

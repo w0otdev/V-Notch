@@ -98,6 +98,34 @@ internal sealed unsafe class TranslationEngineSafeHandle : VNotchSafeHandle
         });
     }
 
+    internal string? LookupCache(string requestJson)
+    {
+        EnsureOpen();
+        return M11Native.WithUtf8(requestJson, utf8 =>
+        {
+            VnOwnedBytes owned = default;
+            fixed (byte* p = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    M11Native.vn_translation_cache_lookup((long)handle, p, (uint)utf8.Length, &owned),
+                    nameof(M11Native.vn_translation_cache_lookup));
+            }
+
+            string cached = M11Native.CopyOwnedUtf8AndFree(ref owned);
+            return string.IsNullOrEmpty(cached) ? null : cached;
+        });
+    }
+
+    internal ulong EnsureVulkanRuntime()
+    {
+        EnsureOpen();
+        ulong jobId = 0;
+        NativeResult.RequireSuccess(
+            M11Native.vn_translation_ensure_vulkan_runtime_v2((long)handle, &jobId),
+            nameof(M11Native.vn_translation_ensure_vulkan_runtime_v2));
+        return jobId;
+    }
+
     internal ulong Summarize(string requestJson)
     {
         EnsureOpen();

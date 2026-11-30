@@ -1655,40 +1655,56 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
     public void LanguageDetection_Detect_MatchesGoldenDataset()
     {
         using var doc = LoadGoldenJson("language-detection-cases.json");
+        var errors = new List<string>();
         foreach (var item in doc.RootElement.GetProperty("detectCases").EnumerateArray())
         {
             string id = item.GetProperty("id").GetString()!;
             string text = item.GetProperty("text").GetString()!;
             string? expected = item.GetProperty("expected").GetString();
 
-            Assert.True(expected == TranslationLanguages.Detect(text), $"Detect mismatch for '{id}'.");
+            string? actual = TranslationLanguages.Detect(text);
+            if (expected != actual)
+            {
+                errors.Add($"Detect '{id}': expected '{expected}', got '{actual}'");
+            }
 
             if (item.TryGetProperty("checkFormD", out var formD) && formD.GetBoolean())
             {
                 string decomposed = text.Normalize(NormalizationForm.FormD);
-                Assert.True(expected == TranslationLanguages.Detect(decomposed), $"FormD Detect mismatch for '{id}'.");
+                string? actualFormD = TranslationLanguages.Detect(decomposed);
+                if (expected != actualFormD)
+                {
+                    errors.Add($"FormD Detect '{id}': expected '{expected}', got '{actualFormD}'");
+                }
             }
         }
+
+        Assert.True(errors.Count == 0, string.Join(" | ", errors));
     }
 
     [Fact]
     public async Task LanguageDetection_AnalyzeAsync_MatchesGoldenDataset()
     {
         using var doc = LoadGoldenJson("language-detection-cases.json");
+        var errors = new List<string>();
         foreach (var item in doc.RootElement.GetProperty("analyzeCases").EnumerateArray())
         {
             string id = item.GetProperty("id").GetString()!;
             string text = item.GetProperty("text").GetString()!;
             var analysis = await TranslationLanguages.AnalyzeAsync(text, CancellationToken.None);
-            AssertGoldenAnalyzeCase(item, id, text, analysis);
+            try { AssertGoldenAnalyzeCase(item, id, text, analysis); }
+            catch (Exception ex) { errors.Add($"{id} (det={analysis.DetectedLanguage}, conf={analysis.Confidence}, pass={analysis.PassthroughLanguage}): {ex.Message}"); }
 
             if (item.TryGetProperty("alsoTestFormD", out var formD) && formD.GetBoolean())
             {
                 string decomposed = text.Normalize(NormalizationForm.FormD);
                 var formDAnalysis = await TranslationLanguages.AnalyzeAsync(decomposed, CancellationToken.None);
-                AssertGoldenAnalyzeCase(item, id + "-FormD", decomposed, formDAnalysis);
+                try { AssertGoldenAnalyzeCase(item, id + "-FormD", decomposed, formDAnalysis); }
+                catch (Exception ex) { errors.Add($"{id}-FormD (det={formDAnalysis.DetectedLanguage}, conf={formDAnalysis.Confidence}, pass={formDAnalysis.PassthroughLanguage}): {ex.Message}"); }
             }
         }
+
+        Assert.True(errors.Count == 0, string.Join(" | ", errors));
     }
 
     [Fact]
@@ -1963,6 +1979,39 @@ public sealed partial class M11_TranslationBaselineTests : IDisposable
             Assert.NotNull(res.Rate);
             Assert.Equal(25000m, res.Rate!.Rate);
         });
+    }
+
+    [Fact]
+    public void RustTranslationEngine_TryLookupCache_MissesWithoutLoadingModelWeights()
+    {
+        string modelsDir = CreateSubDir("cache-lookup-models");
+        string cacheDir = CreateSubDir("cache-lookup-cache");
+        var store = new TranslationModelStore(Path.Combine(modelsDir, "translategemma-4b"));
+        Assert.False(store.IsInstalled);
+
+        using var engine = new RustTranslationEngine(store, cacheDir: cacheDir);
+        using var service = new LocalTranslationService(engine);
+
+        Assert.Null(service.TryGetCachedResult("Hello world", "en", "vi", CancellationToken.None));
+        Assert.False(engine.IsCpuFallback);
+    }
+
+    [Fact]
+    public async Task RustTranslationEngine_EnsureVulkanRuntimeAsync_CompletesWhenRuntimeAssetsExist()
+    {
+        string modelsDir = CreateSubDir("vulkan-models");
+        string runtimeDir = CreateSubDir("vulkan-runtime");
+        foreach (string assetName in new[] { "llama.dll", "ggml-vulkan.dll", "ggml-base.dll", "ggml.dll" })
+        {
+            await File.WriteAllBytesAsync(Path.Combine(runtimeDir, assetName), [1, 2, 3, 4]);
+        }
+
+        await RustTranslationEngine.EnsureVulkanRuntimeAsync(modelsDir, CancellationToken.None, runtimeDir);
+
+        using var canceledCts = new CancellationTokenSource();
+        canceledCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => RustTranslationEngine.EnsureVulkanRuntimeAsync(modelsDir, canceledCts.Token, runtimeDir));
     }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]

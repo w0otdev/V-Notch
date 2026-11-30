@@ -1,134 +1,175 @@
-using System;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
 internal sealed record SelectedPrice(decimal Amount, string Currency, bool AssumedCurrency = false);
 
-internal static partial class TranslationCurrencies
+internal static unsafe class TranslationCurrencies
 {
-    private const string NativeDll = NativeAbi.RustLibraryName;
+    private const decimal MaxPriceAmount = 1_000_000_000_000_000m;
+    private const int MaxInputLength = 128;
 
-    internal static readonly string[] Codes = "AED ARS AUD BDT BGN BHD BRL CAD CHF CLP CNY COP CZK DKK EGP EUR GBP HKD HUF IDR ILS INR ISK JPY KRW KWD LAK LKR MAD MMK MXN MYR NOK NPR NZD PEN PHP PKR PLN QAR RON RSD RUB SAR SEK SGD THB TRY TWD UAH USD UZS VND ZAR".Split(' ');
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_currency_supported(
-        ReadOnlySpan<char> codePtr,
-        int codeLen,
-        out byte outSupported);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_currency_decimal_places(
-        ReadOnlySpan<char> currencyPtr,
-        int currencyLen,
-        out int outPlaces);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_currency_for_language(
-        ReadOnlySpan<char> langPtr,
-        int langLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_selected_price_has_conflicting_currency(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        ReadOnlySpan<char> sourcePtr,
-        int sourceLen,
-        ReadOnlySpan<char> localDollarPtr,
-        int localDollarLen,
-        out byte outConflicting);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_selected_price_try_parse(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        ReadOnlySpan<char> sourcePtr,
-        int sourceLen,
-        ReadOnlySpan<char> localDollarPtr,
-        int localDollarLen,
-        ReadOnlySpan<char> overridePtr,
-        int overrideLen,
-        Span<char> outAmountBuf,
-        int amountCap,
-        out int outAmountLen,
-        Span<char> outCurrencyBuf,
-        int currencyCap,
-        out int outCurrencyLen,
-        out byte outAssumedCurrency,
-        out byte outOk);
+    internal static readonly string[] Codes =
+        "AED ARS AUD BDT BGN BHD BRL CAD CHF CLP CNY COP CZK DKK EGP EUR GBP HKD HUF IDR ILS INR ISK JPY KRW KWD LAK LKR MAD MMK MXN MYR NOK NPR NZD PEN PHP PKR PLN QAR RON RSD RUB SAR SEK SGD THB TRY TWD UAH USD UZS VND ZAR"
+            .Split(' ');
 
     internal static bool Supported(string? code)
     {
-        if (string.IsNullOrEmpty(code)) return false;
-        ReadOnlySpan<char> span = code.AsSpan();
-        vn_currency_supported(span, span.Length, out byte supported);
-        return supported != 0;
+        if (string.IsNullOrEmpty(code))
+        {
+            return false;
+        }
+
+        return M11Native.WithUtf8(code, static utf8 =>
+        {
+            byte supported = 0;
+            fixed (byte* p = utf8)
+            {
+                _ = M11Native.vn_currency_supported_v2(p, (uint)utf8.Length, &supported);
+            }
+
+            return supported != 0;
+        });
     }
 
     internal static string Normalize(string? code) => Supported(code) ? code! : "auto";
 
     internal static string? ForLanguage(string language)
     {
-        if (string.IsNullOrEmpty(language)) return null;
-        ReadOnlySpan<char> span = language.AsSpan();
-        Span<char> buf = stackalloc char[8];
-        vn_currency_for_language(span, span.Length, buf, buf.Length, out int len);
-        return len > 0 ? new string(buf[..len]) : null;
+        if (string.IsNullOrEmpty(language))
+        {
+            return null;
+        }
+
+        string code = M11Native.WithUtf8(language, static utf8 =>
+        {
+            VnOwnedBytes owned = default;
+            fixed (byte* p = utf8)
+            {
+                if (M11Native.vn_currency_for_language_v2(p, (uint)utf8.Length, &owned) != 0)
+                {
+                    owned.Free();
+                    return string.Empty;
+                }
+            }
+
+            return M11Native.CopyOwnedUtf8AndFree(ref owned);
+        });
+
+        return code.Length > 0 ? code : null;
     }
 
-    internal static int DecimalPlaces(string currency)
-    {
-        ReadOnlySpan<char> span = (currency ?? string.Empty).AsSpan();
-        vn_currency_decimal_places(span, span.Length, out int places);
-        return places;
-    }
+    internal static int DecimalPlaces(string currency) =>
+        M11Native.WithUtf8(currency ?? string.Empty, static utf8 =>
+        {
+            int places = 0;
+            fixed (byte* p = utf8)
+            {
+                _ = M11Native.vn_currency_decimal_places_v2(p, (uint)utf8.Length, &places);
+            }
 
-    // Also inspect prices inside sentences before either conversion or model inference.
+            return places;
+        });
+
     internal static bool HasConflictingCurrency(string text, string sourceLanguage)
     {
-        if (string.IsNullOrEmpty(text)) return false;
-        ReadOnlySpan<char> t = text.AsSpan();
-        ReadOnlySpan<char> s = (sourceLanguage ?? string.Empty).AsSpan();
-        string? localDollar = t.Contains('$') ? LocalDollar() : null;
-        ReadOnlySpan<char> ld = (localDollar ?? string.Empty).AsSpan();
-        return vn_selected_price_has_conflicting_currency(t, t.Length, s, s.Length, ld, ld.Length, out byte conflicting) == 0 &&
-               conflicting != 0;
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        string? localDollar = text.Contains('$') ? LocalDollar() : null;
+        return M11Native.WithUtf8Quad(text, sourceLanguage ?? string.Empty, localDollar ?? string.Empty, string.Empty,
+            static (t, s, ld, _) =>
+            {
+                byte conflicting = 0;
+                fixed (byte* pT = t, pS = s, pLd = ld)
+                {
+                    var req = new M11Native.VnUtf8QuadReq
+                    {
+                        S0Utf8 = (nint)pT,
+                        S1Utf8 = (nint)pS,
+                        S2Utf8 = (nint)pLd,
+                        S0Len = (uint)t.Length,
+                        S1Len = (uint)s.Length,
+                        S2Len = (uint)ld.Length,
+                    };
+                    return M11Native.vn_selected_price_has_conflicting_currency_v2(&req, &conflicting) == 0 &&
+                           conflicting != 0;
+                }
+            });
     }
 
-    internal static bool TryParse(string text, string sourceLanguage, out SelectedPrice price, string? currencyOverride = null)
+    internal static bool TryParse(
+        string text,
+        string sourceLanguage,
+        out SelectedPrice price,
+        string? currencyOverride = null)
     {
         price = null!;
-        if (string.IsNullOrEmpty(text) || text.Length > 128) return false;
-        ReadOnlySpan<char> t = text.AsSpan();
-        ReadOnlySpan<char> s = (sourceLanguage ?? string.Empty).AsSpan();
-        string? localDollar = t.Contains('$') ? LocalDollar() : null;
-        ReadOnlySpan<char> ld = (localDollar ?? string.Empty).AsSpan();
-        ReadOnlySpan<char> ov = (currencyOverride ?? string.Empty).AsSpan();
-        Span<char> amountBuf = stackalloc char[140];
-        Span<char> currencyBuf = stackalloc char[8];
-
-        if (vn_selected_price_try_parse(
-                t, t.Length, s, s.Length, ld, ld.Length, ov, ov.Length,
-                amountBuf, amountBuf.Length, out int amountLen,
-                currencyBuf, currencyBuf.Length, out int currencyLen,
-                out byte assumed, out byte ok) != 0 ||
-            ok == 0 || amountLen <= 0 || currencyLen <= 0)
+        if (string.IsNullOrEmpty(text) || text.Length > MaxInputLength)
         {
             return false;
         }
 
-        if (!decimal.TryParse(amountBuf[..amountLen], NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out decimal amount) ||
-            amount > 1_000_000_000_000_000m)
+        string? localDollar = text.Contains('$') ? LocalDollar() : null;
+        (bool ok, string amountText, string currency, bool assumed) parsed = M11Native.WithUtf8Quad(
+            text,
+            sourceLanguage ?? string.Empty,
+            localDollar ?? string.Empty,
+            currencyOverride ?? string.Empty,
+            static (t, s, ld, ov) =>
+            {
+                M11Native.VnSelectedPriceParseOut output = default;
+                try
+                {
+                    fixed (byte* pT = t, pS = s, pLd = ld, pOv = ov)
+                    {
+                        var req = new M11Native.VnUtf8QuadReq
+                        {
+                            S0Utf8 = (nint)pT,
+                            S1Utf8 = (nint)pS,
+                            S2Utf8 = (nint)pLd,
+                            S3Utf8 = (nint)pOv,
+                            S0Len = (uint)t.Length,
+                            S1Len = (uint)s.Length,
+                            S2Len = (uint)ld.Length,
+                            S3Len = (uint)ov.Length,
+                        };
+                        if (M11Native.vn_selected_price_try_parse_v2(&req, &output) != 0 || output.Ok == 0)
+                        {
+                            return (false, string.Empty, string.Empty, false);
+                        }
+                    }
+
+                    string amountStr = M11Native.CopyOwnedUtf8AndFree(ref output.AmountUtf8);
+                    string currencyStr = M11Native.CopyOwnedUtf8AndFree(ref output.CurrencyUtf8);
+                    return (
+                        amountStr.Length > 0 && currencyStr.Length > 0,
+                        amountStr,
+                        currencyStr,
+                        output.AssumedCurrency != 0);
+                }
+                finally
+                {
+                    output.AmountUtf8.Free();
+                    output.CurrencyUtf8.Free();
+                }
+            });
+
+        if (!parsed.ok ||
+            !decimal.TryParse(
+                parsed.amountText,
+                NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture,
+                out decimal amount) ||
+            amount > MaxPriceAmount)
         {
             return false;
         }
 
-        price = new(amount, new string(currencyBuf[..currencyLen]), assumed != 0);
+        price = new SelectedPrice(amount, parsed.currency, parsed.assumed);
         return true;
     }
 
@@ -141,8 +182,12 @@ internal static partial class TranslationCurrencies
         {
             var region = new RegionInfo(CultureInfo.CurrentCulture.Name);
             return region.ISOCurrencySymbol is "USD" or "CAD" or "AUD" or "NZD" or "HKD" or "SGD"
-                ? region.ISOCurrencySymbol : null;
+                ? region.ISOCurrencySymbol
+                : null;
         }
-        catch (ArgumentException) { return null; }
+        catch (ArgumentException)
+        {
+            return null;
+        }
     }
 }

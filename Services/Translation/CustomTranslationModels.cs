@@ -1,5 +1,4 @@
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Text.Json;
 using VNotch.Interop;
 
@@ -8,23 +7,11 @@ namespace VNotch.Services.Translation;
 /// <summary>
 /// Registry and UI manifest store for user-imported GGUF translation models backed by Rust <c>vn_translation_model_import_custom</c>.
 /// </summary>
-internal sealed partial class CustomTranslationModels
+internal sealed class CustomTranslationModels
 {
     private const int MaxManifestBytes = 8192;
     private const int MinGgufBytes = 24;
     private const int MaxDisplayNameLength = 128;
-
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_custom_translation_models_is_valid_id(
-        ReadOnlySpan<char> id,
-        int idLen,
-        out byte outValid);
-
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_custom_translation_models_is_valid_sha256_hex(
-        ReadOnlySpan<char> hash,
-        int hashLen,
-        out byte outValid);
 
     internal static CustomTranslationModels Shared { get; } =
         new(Path.Combine(AppPaths.LocalAppDataRoot, "translation-models"));
@@ -124,7 +111,7 @@ internal sealed partial class CustomTranslationModels
         foreach (string directory in Directory.EnumerateDirectories(_root, "custom-*"))
         {
             string id = Path.GetFileName(directory);
-            if (vn_custom_translation_models_is_valid_id(id.AsSpan(), id.Length, out byte validId) != 0 || validId == 0)
+            if (!IsValidId(id))
             {
                 continue;
             }
@@ -149,9 +136,7 @@ internal sealed partial class CustomTranslationModels
                 string.IsNullOrWhiteSpace(manifest.Name) ||
                 manifest.Name.Length > MaxDisplayNameLength ||
                 manifest.Size <= MinGgufBytes ||
-                vn_custom_translation_models_is_valid_sha256_hex(
-                    manifestHash.AsSpan(), manifestHash.Length, out byte validHash) != 0 ||
-                validHash == 0 ||
+                !IsValidSha256Hex(manifestHash) ||
                 !Enum.IsDefined(manifest.PromptKind))
             {
                 return;
@@ -165,6 +150,28 @@ internal sealed partial class CustomTranslationModels
             // Ignore unreadable or corrupt custom manifests.
         }
     }
+
+    private static unsafe bool IsValidId(string id) =>
+        M11Native.WithUtf8(id, static utf8 =>
+        {
+            byte valid = 0;
+            fixed (byte* p = utf8)
+            {
+                return M11Native.vn_custom_translation_models_is_valid_id_v2(p, (uint)utf8.Length, &valid) == 0 &&
+                       valid != 0;
+            }
+        });
+
+    private static unsafe bool IsValidSha256Hex(string hash) =>
+        M11Native.WithUtf8(hash, static utf8 =>
+        {
+            byte valid = 0;
+            fixed (byte* p = utf8)
+            {
+                return M11Native.vn_custom_translation_models_is_valid_sha256_hex_v2(p, (uint)utf8.Length, &valid) == 0 &&
+                       valid != 0;
+            }
+        });
 
     private static TranslationModelProfile CreateProfile(string id, Manifest manifest) =>
         new(id, string.Empty, manifest.Hash, [new(manifest.ModelPath ?? "model.gguf", string.Empty, manifest.Size, manifest.Hash)])
