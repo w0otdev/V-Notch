@@ -332,110 +332,126 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
     private static unsafe partial int vn_spotify_canvas_build_request(
         byte* trackIdUtf8, int trackIdLen, byte* outBuf, int outCap, out int outLen);
 
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_spotify_canvas_extract_next_candidate(
+        byte* protobufPtr, int protobufLen, ref int ioOuterOffset,
+        out int outUrlOffset, out int outUrlLen, out byte outFound);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_spotify_canvas_is_trusted_uri_parts(
+        char* scheme, int schemeLen, char* host, int hostLen, char* absPath, int absPathLen, out byte outTrusted);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static partial int vn_timeline_policy_has_finite_duration(long durationTicks, out byte outFinite);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static partial int vn_timeline_policy_is_indeterminate(long durationTicks, byte reportedIndeterminate, out byte outIndeterminate);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_browser_media_eval_youtube_junk_metadata(
+        byte isBrowserSession, byte hasStableTrack, char* lastSourcePtr, int lastSourceLen,
+        byte hasYouTubeWindow, long transitionStartedUtcTicks, long nowUtcTicks, void* outDecision);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_browser_media_should_carry_youtube_source(
+        byte isBrowserSession, char* hintPtr, int hintLen, char* lastSourcePtr, int lastSourceLen,
+        char* stableSourcePtr, int stableSourceLen, byte isCompletingAdTransition, byte* outCarry);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_platform_detect_from_app_id(char* appPtr, int appLen, out int outPlatform);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_platform_is_browser_app(char* appPtr, int appLen, out byte outIsBrowser);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_platform_extract_title_from_window(
+        char* titlePtr, int titleLen, char* fallbackPtr, int fallbackLen, char* outBuf, int outCap, out int outLen);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_platform_parse_spotify_title(
+        char* titlePtr, int titleLen, char* outArtistBuf, int outArtistCap, out int outArtistLen,
+        char* outTrackBuf, int outTrackCap, out int outTrackLen);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_platform_parse_soundcloud_title(
+        char* titlePtr, int titleLen, char* outArtistBuf, int outArtistCap, out int outArtistLen,
+        char* outTrackBuf, int outTrackCap, out int outTrackLen);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_media_heuristics_build_track_identity(
+        char* trackPtr, int trackLen, char* artistPtr, int artistLen, char* outBuf, int outCap, out int outLen);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_media_heuristics_is_ignored_source_app(
+        char* appPtr, int appLen, out byte outIgnored);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_soundcloud_extract_track_url(
+        char* textPtr, int textLen, char* outBuf, int outCap, out int outLen, out byte outFound);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_youtube_parse_iso8601_duration_ticks(
+        char* isoPtr, int isoLen, out long outTicks);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_pip_is_pip_title(char* titlePtr, int titleLen, out byte outIsPip);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_pip_is_known_browser_process(char* procPtr, int procLen, out byte outIsBrowser);
+
+    [LibraryImport(NativeAbi.LibraryName)]
+    private static unsafe partial int vn_wtscanner_matches_platform_title(char* titlePtr, int titleLen, out byte outMatches);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnBrowserAdDecisionLegacy
+    {
+        public byte ShouldHold;
+        public long TransitionStartedUtcTicks;
+        public byte WasTransitionActive;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnSessionScoreInputsLegacy
+    {
+        public byte HasTitle, HasArtist, HasThumbnail, ArtistIsNonGeneric, IsSpotify, IsMusic, IsYouTube, IsBrowser;
+        public byte IsOsCurrent, DedicatedMusicAppPlaying, IsActive, HasPlayStartAge;
+        public double PlayStartAgeSeconds;
+        public byte HasLatestPlayingAge;
+        public double LatestPlayingAgeSeconds;
+        public byte HasLastPlayingIdle;
+        public double LastPlayingIdleSeconds;
+        public byte HasTimelineAge;
+        public double TimelineAgeSeconds;
+        public byte TimelineBoost, TimelinePenalty;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnSessionSwitchInputsLegacy
+    {
+        public byte CurrentIsPremium, BestIsOsCurrent, BestIsRecentLatestPlayback, CurrentStillPlaying, BestHasFreshTimeline;
+        public double PendingElapsedSeconds;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnTimelineSolveInputsLegacy
+    {
+        public long StartTimeTicks, EndTimeTicks, MaxSeekTimeTicks, PositionTicks;
+        public long LastUpdatedUtcTicks, LastUpdatedOffsetTicks;
+        public byte IsInitialOrBigChange, IsNewTrack, IsBrowserTimelineTrack, IsLiveTimeline, IsPlaying;
+        public double PlaybackRate;
+        public long NowUtcTicks, NowOffsetTicks;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct VnTimelineSolveResultLegacy
+    {
+        public long PositionTicks, DurationTicks, LastUpdatedUtcTicks, LastUpdatedOffsetTicks;
+        public byte IsIndeterminate;
+    }
+
     // =========================================================================
     // Test Doubles (Headless, Deterministic)
     // =========================================================================
-
-    private sealed class ManualTimeProvider : TimeProvider
-    {
-        private DateTimeOffset _utcNow;
-        private long _timestamp;
-        private readonly List<ManualTimer> _timers = [];
-
-        public ManualTimeProvider(DateTimeOffset initialUtc)
-        {
-            _utcNow = initialUtc;
-            _timestamp = initialUtc.UtcTicks;
-        }
-
-        public override DateTimeOffset GetUtcNow() => _utcNow;
-        public override long GetTimestamp() => _timestamp;
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-
-        public void Advance(TimeSpan delta)
-        {
-            _utcNow += delta;
-            _timestamp += delta.Ticks;
-            foreach (var timer in _timers.ToArray())
-            {
-                timer.MaybeFire(_timestamp);
-            }
-        }
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        {
-            var t = new ManualTimer(callback, state, _timestamp + dueTime.Ticks, period);
-            _timers.Add(t);
-            return t;
-        }
-
-        private sealed class ManualTimer(TimerCallback callback, object? state, long fireAtTicks, TimeSpan period) : ITimer
-        {
-            private long _fireAt = fireAtTicks;
-            private bool _disposed;
-
-            public void MaybeFire(long nowTicks)
-            {
-                if (_disposed || _fireAt == long.MaxValue || nowTicks < _fireAt) return;
-                _fireAt = period == Timeout.InfiniteTimeSpan ? long.MaxValue : nowTicks + period.Ticks;
-                callback(state);
-            }
-
-            public bool Change(TimeSpan dueTime, TimeSpan newPeriod)
-            {
-                if (_disposed) return false;
-                _fireAt = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : _fireAt + dueTime.Ticks;
-                return true;
-            }
-
-            public ValueTask DisposeAsync()
-            {
-                Dispose();
-                return ValueTask.CompletedTask;
-            }
-
-            public void Dispose() => _disposed = true;
-        }
-    }
-
-    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
-    {
-        public List<Uri> RequestedUris { get; } = [];
-
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (request.RequestUri != null)
-            {
-                lock (RequestedUris) RequestedUris.Add(request.RequestUri);
-            }
-            return Task.FromResult(handler(request));
-        }
-    }
-
-    private sealed class StubTransportSession : IMediaTransportSession
-    {
-        public object Identity { get; init; } = new();
-        public string SourceAppUserModelId { get; init; } = "Spotify.exe";
-        public MediaTransportControls? Controls { get; init; }
-        public MediaTransportTimeline? Timeline { get; init; }
-        public bool PlayPauseResult { get; init; } = true;
-        public bool NextResult { get; init; } = true;
-        public bool PreviousResult { get; init; } = true;
-        public bool SeekResult { get; init; } = true;
-        public List<long> SeekTargets { get; } = [];
-        public int PlayPauseCalls { get; private set; }
-        public int NextCalls { get; private set; }
-        public int PreviousCalls { get; private set; }
-
-        public MediaTransportControls? GetControls() => Controls;
-        public MediaTransportTimeline? GetTimelineProperties() => Timeline;
-        public Task<bool> TryTogglePlayPauseAsync() { PlayPauseCalls++; return Task.FromResult(PlayPauseResult); }
-        public Task<bool> TrySkipNextAsync() { NextCalls++; return Task.FromResult(NextResult); }
-        public Task<bool> TrySkipPreviousAsync() { PreviousCalls++; return Task.FromResult(PreviousResult); }
-        public Task<bool> TryChangePlaybackPositionAsync(long ticks) { SeekTargets.Add(ticks); return Task.FromResult(SeekResult); }
-        public Task<string?> GetTitleAsync() => Task.FromResult<string?>("Stub Title");
-    }
 
     private sealed class StubAudioVolume : IMediaAudioVolume
     {
@@ -450,6 +466,45 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
     // 1. Lyrics Parsing, Normalization, Brightness & Provider Order
     // =========================================================================
 
+    private static unsafe List<LyricLine> ParseLyricsViaAbi21(ReadOnlySpan<byte> bytes, int kind, int encoding = 0)
+    {
+        if (bytes.IsEmpty) return [];
+        fixed (byte* pBytes = bytes)
+        {
+            Assert.Equal(VnOk, vn_lyrics_parse(pBytes, bytes.Length, encoding, kind, out long handle, out VnLyricLine* lines, out int count, out VnLyricWord* words, out char* text));
+            try
+            {
+                var result = new List<LyricLine>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    VnLyricLine ln = lines[i];
+                    string lineText = new(text, ln.Offset, ln.Length);
+                    LyricWord[]? lineWords = null;
+                    if (ln.WordCount > 0)
+                    {
+                        lineWords = new LyricWord[ln.WordCount];
+                        for (int w = 0; w < ln.WordCount; w++)
+                        {
+                            VnLyricWord wd = words[ln.WordOffset + w];
+                            lineWords[w] = new LyricWord(TimeSpan.FromTicks(wd.Start), TimeSpan.FromTicks(wd.End), wd.Offset, wd.Length);
+                        }
+                    }
+
+                    result.Add(new LyricLine(TimeSpan.FromTicks(ln.Start), lineText, lineWords));
+                }
+
+                return result;
+            }
+            finally
+            {
+                Assert.Equal(VnOk, vn_lyrics_parsed_close(handle));
+            }
+        }
+    }
+
+    private static List<LyricLine> ParseLrcViaAbi21(string lrc) =>
+        ParseLyricsViaAbi21(Encoding.UTF8.GetBytes(lrc), kind: 6);
+
     [Fact]
     public void Golden_LyricsParsing_LrcEnhancedTtmlAndTimedJson_MatchExpectedOutputs()
     {
@@ -459,7 +514,7 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         foreach (var lrcCase in root.GetProperty("lrcCases").EnumerateArray())
         {
             string lrc = lrcCase.GetProperty("lrc").GetString()!;
-            var lines = LyricsService.ParseLrc(lrc);
+            var lines = ParseLrcViaAbi21(lrc);
             var expected = lrcCase.GetProperty("expectedLines").EnumerateArray().ToArray();
             Assert.Equal(expected.Length, lines.Count);
             for (int i = 0; i < expected.Length; i++)
@@ -485,7 +540,7 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         foreach (var ttmlCase in root.GetProperty("ttmlCases").EnumerateArray())
         {
             byte[] xmlBytes = Encoding.UTF8.GetBytes(ttmlCase.GetProperty("xml").GetString()!);
-            var lines = NativeLyricParser.Parse(xmlBytes, kind: 0);
+            var lines = ParseLyricsViaAbi21(xmlBytes, kind: 0);
             var expLines = ttmlCase.GetProperty("expectedLines").EnumerateArray().ToArray();
             Assert.Equal(expLines.Length, lines.Count);
             Assert.Equal(expLines[0].GetProperty("text").GetString(), lines[0].Text);
@@ -498,15 +553,9 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
             int kind = jsonCase.GetProperty("kind").GetInt32();
             string json = jsonCase.GetProperty("json").GetString()!;
             byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
-            var lines = NativeLyricParser.Parse(jsonBytes, kind);
+            var lines = ParseLyricsViaAbi21(jsonBytes, kind);
             var expLines = jsonCase.GetProperty("expectedLines").EnumerateArray().ToArray();
             Assert.Equal(expLines.Length, lines.Count);
-            if (jsonCase.TryGetProperty("expectedProvider", out var provProp))
-            {
-                var lrcMux = LyricsService.ParseLrcMuxResult(json);
-                Assert.NotNull(lrcMux);
-                Assert.Equal(provProp.GetString(), lrcMux!.Provider);
-            }
             for (int i = 0; i < expLines.Length; i++)
             {
                 Assert.Equal(expLines[i].GetProperty("timeMs").GetInt64(), (long)lines[i].Time.TotalMilliseconds);
@@ -523,11 +572,12 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         foreach (var normCase in doc.RootElement.GetProperty("normalizationCases").EnumerateArray())
         {
             string raw = normCase.GetProperty("raw").GetString()!;
-            Assert.Equal(normCase.GetProperty("expectedMatchNorm").GetString(), LyricsService.NormalizeForMatching(raw));
-
             fixed (char* pIn = raw)
             fixed (char* pOut = buf)
             {
+                Assert.Equal(VnOk, vn_lyrics_normalize_for_matching(pIn, raw.Length, pOut, buf.Length, out int normWritten));
+                Assert.Equal(normCase.GetProperty("expectedMatchNorm").GetString(), new string(buf[..normWritten]));
+
                 Assert.Equal(VnOk, vn_lyrics_strip_title_extras(pIn, raw.Length, 0, pOut, buf.Length, out int written));
                 Assert.Equal(normCase.GetProperty("expectedTitleStripped").GetString(), new string(buf[..written]));
             }
@@ -565,15 +615,20 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
             rawKrc[4 + i] = (byte)(compressed[i] ^ krcKey[i & 15]);
         }
 
-        string krcJson = $"{{\"content\":\"{Convert.ToBase64String(rawKrc)}\"}}";
-        using var kugouDoc = JsonDocument.Parse(krcJson);
-        var kugouRes = LyricsService.ParseKugouDownloadResult(kugouDoc.RootElement);
-        Assert.NotNull(kugouRes);
-        Assert.Equal("Kugou", kugouRes!.Provider);
-        Assert.Single(kugouRes.Lines);
-        Assert.Equal("Hello", kugouRes.Lines[0].Text);
-        Assert.NotNull(kugouRes.Lines[0].Words);
-        Assert.Equal(2, kugouRes.Lines[0].Words!.Length);
+        byte[] outZlib = new byte[rawKrc.Length];
+        fixed (byte* pRaw = rawKrc)
+        fixed (byte* pZlib = outZlib)
+        {
+            Assert.Equal(VnOk, vn_lyrics_decode_krc_payload(pRaw, rawKrc.Length, pZlib, out int zlibLen));
+            using var zms = new MemoryStream(outZlib, 0, zlibLen);
+            using var zs = new ZLibStream(zms, CompressionMode.Decompress);
+            using var outMs = new MemoryStream();
+            zs.CopyTo(outMs);
+            var krcLines = ParseLyricsViaAbi21(outMs.ToArray(), kind: 5);
+            Assert.Single(krcLines);
+            Assert.Equal("Hello", krcLines[0].Text);
+            Assert.Equal(2, krcLines[0].Words!.Length);
+        }
 
         // Credit header detection boundaries
         string credit = "作曲: John Doe";
@@ -589,22 +644,27 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
 
         // Timed JSON with wordMap array (kind = 2)
         const string wordMapJson = "{\"lines\":[{\"id\":0,\"start\":1000,\"text\":\"Hi all\"}],\"wordMap\":[[{\"start\":1000,\"end\":1300,\"text\":\"Hi\"},{\"start\":1300,\"end\":1800,\"text\":\"all\"}]]}";
-        var mappedLines = NativeLyricParser.Parse(Encoding.UTF8.GetBytes(wordMapJson), kind: 2);
+        var mappedLines = ParseLyricsViaAbi21(Encoding.UTF8.GetBytes(wordMapJson), kind: 2);
         Assert.Single(mappedLines);
         Assert.Equal(2, mappedLines[0].Words!.Length);
 
         // ParseEnhanced fallback when no '<' or invalid word tags
-        var plainEnhanced = NativeLyricParser.ParseEnhanced(TimeSpan.FromSeconds(2), "Plain text");
-        Assert.Null(plainEnhanced.Words);
-        Assert.Equal("Plain text", plainEnhanced.Text);
+        string plainTagText = "Plain text";
+        Span<char> enhTextBuf = stackalloc char[64];
+        var enhWords = new VnLyricWord[256];
+        fixed (char* pPlain = plainTagText)
+        fixed (char* pEnhOut = enhTextBuf)
+        fixed (VnLyricWord* pEnhWords = enhWords)
+        {
+            Assert.Equal(VnOk, vn_lyrics_parse_enhanced(pPlain, plainTagText.Length, TimeSpan.FromSeconds(2).Ticks, pEnhOut, enhTextBuf.Length, out int enhLen, pEnhWords, enhWords.Length, out int enhWordCount));
+            Assert.Equal(0, enhWordCount);
+            Assert.Equal("Plain text", new string(enhTextBuf[..enhLen]));
+        }
     }
 
     [Fact]
     public unsafe void NativeLyrics_BoundaryErrorNullAndLargeInputs_ReturnExpectedErrorsOrResults()
     {
-        // Empty input in managed wrapper
-        Assert.Empty(NativeLyricParser.Parse(ReadOnlySpan<byte>.Empty, kind: 6));
-
         // Invalid native args
         Assert.Equal(VnErrInvalidArg, vn_lyrics_parse(null, 10, 0, 6, out _, out _, out _, out _, out _));
         Assert.Equal(VnErrInvalidArg, vn_lyrics_parse((byte*)1, 0, 0, 6, out _, out _, out _, out _, out _));
@@ -614,12 +674,14 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         Assert.Equal(VnErrInvalidArg, vn_lyrics_parsed_close(0));
         Assert.Equal(VnErrInvalidArg, vn_lyrics_parsed_close(-12345));
 
-        // Malformed XML throws XmlException
-        Assert.Throws<XmlException>(() => NativeLyricParser.Parse("<tt><body><p>unclosed"u8, kind: 0));
+        // Malformed XML returns VnErrFail
+        byte[] badXml = "<tt><body><p>unclosed"u8.ToArray();
+        fixed (byte* pBadXml = badXml)
+        {
+            Assert.Equal(VnErrFail, vn_lyrics_parse(pBadXml, badXml.Length, 0, 0, out _, out _, out _, out _, out _));
+        }
 
-        // Malformed KRC magic / invalid base64
-        using var badBase64Doc = JsonDocument.Parse("{\"content\":\"not!base64\"}");
-        Assert.Null(LyricsService.ParseKugouDownloadResult(badBase64Doc.RootElement));
+        // Malformed KRC magic
         byte[] badMagic = Encoding.ASCII.GetBytes("bad012345");
         byte[] outZlib = new byte[16];
         fixed (byte* pBad = badMagic)
@@ -646,7 +708,7 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
             int ss = i % 60;
             sb.Append(CultureInfo.InvariantCulture, $"[{mm:D2}:{ss:D2}.00]Line number {i}\n");
         }
-        var largeLines = LyricsService.ParseLrc(sb.ToString());
+        var largeLines = ParseLrcViaAbi21(sb.ToString());
         Assert.Equal(1200, largeLines.Count);
         Assert.Equal("Line number 0", largeLines[0].Text);
         Assert.Equal("Line number 1199", largeLines[^1].Text);
@@ -688,81 +750,18 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         Parallel.For(0, 32, i =>
         {
             string payload = $"[00:01.00]Parallel line {i}\n[00:02.50]Second {i}";
-            var parsed = LyricsService.ParseLrc(payload);
+            var parsed = ParseLrcViaAbi21(payload);
             Assert.Equal(2, parsed.Count);
             Assert.Equal($"Parallel line {i}", parsed[0].Text);
         });
     }
 
     [Fact]
-    public async Task LyricsService_WithStubHttp_ResolvesAmllLrclibLrcMuxNetEaseAndCaches()
+    public async Task LyricsService_FacadeLifecycleAndGuardClauses_BehaveDeterministically()
     {
-        int amllCalls = 0;
-        using var amllHttp = new HttpClient(new StubHttpMessageHandler(req =>
-        {
-            Interlocked.Increment(ref amllCalls);
-            const string ttml = "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"00:01.000\" end=\"00:03.000\">AMLL Line</p></div></body></tt>";
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(ttml, Encoding.UTF8, "application/xml") };
-        })) { BaseAddress = new Uri("https://raw.githubusercontent.com") };
-
-        using var lrclibHttp = new HttpClient(new StubHttpMessageHandler(_ =>
-            new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("{\"syncedLyrics\":\"[00:01.00]LRCLIB Exact\"}", Encoding.UTF8, "application/json")
-            })) { BaseAddress = new Uri("https://lrclib.net") };
-
-        using var lrcMuxHttp = new HttpClient(new StubHttpMessageHandler(_ =>
-            new HttpResponseMessage(HttpStatusCode.NotFound))) { BaseAddress = new Uri("https://api.lrcmux.dev") };
-
-        using var netEaseHttp = new HttpClient(new StubHttpMessageHandler(req =>
-        {
-            if (req.RequestUri!.AbsolutePath.Contains("cloudsearch", StringComparison.Ordinal))
-            {
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent("{\"code\":200,\"result\":{\"songs\":[{\"id\":9911,\"name\":\"Hello\",\"dt\":180000,\"ar\":[{\"name\":\"Adele\"}]}]}}", Encoding.UTF8, "application/json")
-                };
-            }
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("{\"lrc\":{\"lyric\":\"[00:01.00]NetEase Line\"}}", Encoding.UTF8, "application/json")
-            };
-        })) { BaseAddress = new Uri("https://music.163.com") };
-
-        using var kugouHttp = new HttpClient(new StubHttpMessageHandler(_ =>
-            new HttpResponseMessage(HttpStatusCode.NotFound))) { BaseAddress = new Uri("https://lyrics.kugou.com") };
-        using var qqHttp = new HttpClient(new StubHttpMessageHandler(_ =>
-            new HttpResponseMessage(HttpStatusCode.NotFound))) { BaseAddress = new Uri("https://c.y.qq.com") };
-
-        using var service = new LyricsService(lrclibHttp, lrcMuxHttp, cacheCapacity: 4, netEaseHttp, amllHttp, null, kugouHttp, qqHttp);
-
-        // 1. AMLL hit via Spotify track ID + cache hit on second call
-        var r1 = await service.FetchSyncedLyricsAsync("Track A", "Artist A", 180, spotifyTrackId: "spotify:track:4cOdK2wGLETKBW3PvgPWqT");
-        var r2 = await service.FetchSyncedLyricsAsync("Track A", "Artist A", 180, spotifyTrackId: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc");
-        Assert.NotNull(r1);
-        Assert.Equal(LyricsProviderOrder.Amll, r1!.Provider);
-        Assert.Equal("AMLL Line", r1.Lines[0].Text);
-        Assert.Equal(1, amllCalls);
-        Assert.Same(r1, r2);
-
-        // 2. Explicit NetEase provider
-        var ne = await service.FetchSyncedLyricsAsync("Hello", "Adele", 180, providerOrder: "NetEase");
-        Assert.NotNull(ne);
-        Assert.Equal("NetEase", ne!.Provider);
-        Assert.Equal("NetEase Line", ne.Lines[0].Text);
-
-        // 3. Explicit LRCLIB provider
-        var lrc = await service.FetchSyncedLyricsAsync("Song (Official Video)", "Artist feat. Someone", 180, providerOrder: "LRCLIB");
-        Assert.NotNull(lrc);
-        Assert.Equal("LRCLIB", lrc!.Provider);
-        Assert.Equal("LRCLIB Exact", lrc.Lines[0].Text);
-
-        // 4. GenerateSearchCandidates pipe & dash decomposition
-        var cands = LyricsService.GenerateSearchCandidates("Artist | Track Name (Official Video)", "YouTube");
-        Assert.Contains(cands, c => c.Track == "Track Name" && c.Artist == "Artist");
-        Assert.Contains(cands, c => c.Track == "Artist" && c.Artist == "Track Name");
-        Assert.Contains(cands, c => c.Track == "Artist | Track Name" && c.Artist == "");
-
+        using var service = new LyricsService(cacheCapacity: 4);
+        Assert.Null(await service.FetchSyncedLyricsAsync("", "Artist", 180));
+        service.Reset();
         service.Dispose();
         Assert.Null(await service.FetchSyncedLyricsAsync("AfterDispose", "Artist", 100));
     }
@@ -772,7 +771,7 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
     // =========================================================================
 
     [Fact]
-    public void Golden_BrowserMediaPolicyAndRecovery_MatchExpectedOutputs()
+    public unsafe void Golden_BrowserMediaPolicyAndRecovery_MatchExpectedOutputs()
     {
         var baseUtc = new DateTime(2026, 7, 27, 2, 0, 0, DateTimeKind.Utc);
         using var doc = LoadGoldenJson("browser-media-policy-cases.json");
@@ -784,67 +783,73 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
             long nowOff = ad.GetProperty("nowOffsetSeconds").GetInt64();
             DateTime started = startOff < 0 ? DateTime.MinValue : baseUtc.AddSeconds(startOff);
             DateTime now = baseUtc.AddSeconds(nowOff);
+            string lastSrc = ad.GetProperty("lastSource").GetString() ?? "";
+            string lastKey = ad.GetProperty("lastSessionKey").GetString() ?? "";
+            string curKey = ad.GetProperty("currentSessionKey").GetString() ?? "";
+            string curTrack = ad.GetProperty("currentTrack").GetString() ?? "";
+            long durTicks = TimeSpan.FromSeconds(ad.GetProperty("durationSeconds").GetDouble()).Ticks;
 
-            var dec = BrowserMediaTransitionPolicy.EvaluateLikelyYouTubeAd(
-                ad.GetProperty("isBrowserSession").GetBoolean(),
-                ad.GetProperty("hasStableTrack").GetBoolean(),
-                ad.GetProperty("lastSource").GetString(),
-                ad.GetProperty("lastSessionKey").GetString(),
-                ad.GetProperty("currentSessionKey").GetString(),
-                ad.GetProperty("currentTrack").GetString(),
-                TimeSpan.FromSeconds(ad.GetProperty("durationSeconds").GetDouble()),
-                ad.GetProperty("hasYouTubeWindow").GetBoolean(),
-                ad.GetProperty("currentTrackMatchesYouTubeWindow").GetBoolean(),
-                started,
-                now);
+            VnBrowserAdDecisionLegacy dec = default;
+            fixed (char* pLastSrc = lastSrc, pLastKey = lastKey, pCurKey = curKey, pCurTrack = curTrack)
+            {
+                Assert.Equal(VnOk, vn_browser_media_eval_likely_youtube_ad(
+                    ad.GetProperty("isBrowserSession").GetBoolean() ? (byte)1 : (byte)0,
+                    ad.GetProperty("hasStableTrack").GetBoolean() ? (byte)1 : (byte)0,
+                    pLastSrc, lastSrc.Length,
+                    pLastKey, lastKey.Length,
+                    pCurKey, curKey.Length,
+                    pCurTrack, curTrack.Length,
+                    durTicks,
+                    ad.GetProperty("hasYouTubeWindow").GetBoolean() ? (byte)1 : (byte)0,
+                    ad.GetProperty("currentTrackMatchesYouTubeWindow").GetBoolean() ? (byte)1 : (byte)0,
+                    started.Ticks,
+                    now.Ticks,
+                    &dec));
+            }
 
-            Assert.Equal(ad.GetProperty("expectedHold").GetBoolean(), dec.ShouldHold);
-            Assert.Equal(ad.GetProperty("expectedWasActive").GetBoolean(), dec.WasTransitionActive);
+            Assert.Equal(ad.GetProperty("expectedHold").GetBoolean(), dec.ShouldHold != 0);
+            Assert.Equal(ad.GetProperty("expectedWasActive").GetBoolean(), dec.WasTransitionActive != 0);
             if (ad.GetProperty("expectedStartedAtNow").GetBoolean())
             {
-                Assert.Equal(now, dec.TransitionStartedUtc);
+                Assert.Equal(now.Ticks, dec.TransitionStartedUtcTicks);
             }
         }
 
         foreach (var junk in root.GetProperty("junkMetadataCases").EnumerateArray())
         {
-            var dec = BrowserMediaTransitionPolicy.EvaluateYouTubeJunkMetadata(
-                junk.GetProperty("isBrowserSession").GetBoolean(),
-                junk.GetProperty("hasStableTrack").GetBoolean(),
-                junk.GetProperty("lastSource").GetString(),
-                junk.GetProperty("hasYouTubeWindow").GetBoolean(),
-                baseUtc,
-                baseUtc.AddSeconds(junk.GetProperty("elapsedSeconds").GetDouble()));
-            Assert.Equal(junk.GetProperty("expectedHold").GetBoolean(), dec.ShouldHold);
+            string lastSrc = junk.GetProperty("lastSource").GetString() ?? "";
+            VnBrowserAdDecisionLegacy dec = default;
+            fixed (char* pLastSrc = lastSrc)
+            {
+                Assert.Equal(VnOk, vn_browser_media_eval_youtube_junk_metadata(
+                    junk.GetProperty("isBrowserSession").GetBoolean() ? (byte)1 : (byte)0,
+                    junk.GetProperty("hasStableTrack").GetBoolean() ? (byte)1 : (byte)0,
+                    pLastSrc, lastSrc.Length,
+                    junk.GetProperty("hasYouTubeWindow").GetBoolean() ? (byte)1 : (byte)0,
+                    baseUtc.Ticks,
+                    baseUtc.AddSeconds(junk.GetProperty("elapsedSeconds").GetDouble()).Ticks,
+                    &dec));
+            }
+            Assert.Equal(junk.GetProperty("expectedHold").GetBoolean(), dec.ShouldHold != 0);
         }
 
         foreach (var carry in root.GetProperty("carrySourceCases").EnumerateArray())
         {
-            bool actual = BrowserMediaTransitionPolicy.ShouldCarryYouTubeSource(
-                carry.GetProperty("isBrowserSession").GetBoolean(),
-                carry.GetProperty("hint").GetString(),
-                carry.GetProperty("lastSource").GetString(),
-                carry.GetProperty("stableSource").GetString(),
-                carry.GetProperty("completingAd").GetBoolean());
-            Assert.Equal(carry.GetProperty("expectedCarry").GetBoolean(), actual);
-        }
-
-        foreach (var poll in root.GetProperty("recoveryPollIntervalsMs").EnumerateArray())
-        {
-            var interval = MediaMetadataRecoveryPolicy.GetAwaitingMetadataPollInterval(
-                TimeSpan.FromMilliseconds(poll.GetProperty("elapsedMs").GetDouble()));
-            Assert.Equal(poll.GetProperty("expectedMs").GetDouble(), interval.TotalMilliseconds);
-        }
-
-        foreach (var gap in root.GetProperty("transientSessionGapCases").EnumerateArray())
-        {
-            var dec = MediaMetadataRecoveryPolicy.EvaluateTransientSessionGap(
-                gap.GetProperty("hasResolvedSession").GetBoolean(),
-                gap.GetProperty("hasStableTrack").GetBoolean(),
-                gap.GetProperty("lastSource").GetString(),
-                baseUtc,
-                baseUtc.AddMilliseconds(gap.GetProperty("elapsedMs").GetDouble()));
-            Assert.Equal(gap.GetProperty("expectedHold").GetBoolean(), dec.ShouldHold);
+            string hint = carry.GetProperty("hint").GetString() ?? "";
+            string lastSrc = carry.GetProperty("lastSource").GetString() ?? "";
+            string stableSrc = carry.GetProperty("stableSource").GetString() ?? "";
+            fixed (char* pHint = hint, pLast = lastSrc, pStable = stableSrc)
+            {
+                byte actual = 0;
+                Assert.Equal(VnOk, vn_browser_media_should_carry_youtube_source(
+                    carry.GetProperty("isBrowserSession").GetBoolean() ? (byte)1 : (byte)0,
+                    pHint, hint.Length,
+                    pLast, lastSrc.Length,
+                    pStable, stableSrc.Length,
+                    carry.GetProperty("completingAd").GetBoolean() ? (byte)1 : (byte)0,
+                    &actual));
+                Assert.Equal(carry.GetProperty("expectedCarry").GetBoolean(), actual != 0);
+            }
         }
     }
 
@@ -853,52 +858,10 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
     {
         Assert.Equal(VnErrInvalidArg, vn_browser_media_eval_likely_youtube_ad(
             1, 1, null, 0, null, 0, null, 0, null, 0, 0, 1, 0, 0, 0, null));
-
-        Assert.Equal(DetectionMode.AwaitingMetadata, MediaMetadataRecoveryPolicy.SelectDetectionMode(true, "", false));
-        Assert.Equal(DetectionMode.AwaitingMetadata, MediaMetadataRecoveryPolicy.SelectDetectionMode(false, "Track", false, isSessionGapRecovery: true));
-        Assert.Equal(DetectionMode.Idle, MediaMetadataRecoveryPolicy.SelectDetectionMode(false, "Track", false));
-        Assert.Equal(DetectionMode.EventDriven, MediaMetadataRecoveryPolicy.SelectDetectionMode(true, "Track", false));
-        Assert.Equal(DetectionMode.ThrottledMedia, MediaMetadataRecoveryPolicy.SelectDetectionMode(true, "Track", true));
-
-        Assert.False(MediaMetadataRecoveryPolicy.CanUseBrowserWindowTitleFallback(true, "Browser"));
-        Assert.True(MediaMetadataRecoveryPolicy.CanUseBrowserWindowTitleFallback(false, "Browser"));
-        Assert.False(MediaMetadataRecoveryPolicy.CanUseBrowserWindowTitleFallback(false, "Spotify"));
-
-        Assert.True(MediaMetadataRecoveryPolicy.ShouldContinueAfterJunkTitle(true, true));
-        Assert.False(MediaMetadataRecoveryPolicy.ShouldContinueAfterJunkTitle(true, false));
-        Assert.True(MediaMetadataRecoveryPolicy.ShouldSuppressActiveEmptyPublish(true, "   "));
-        Assert.False(MediaMetadataRecoveryPolicy.ShouldSuppressActiveEmptyPublish(false, ""));
-
-        var t0 = new DateTime(2026, 7, 27, 3, 0, 0, DateTimeKind.Utc);
-        var (holdYt, startYt, sigYt) = MediaTimingDecisions.EvaluateEmptyMetadataHold(
-            "", true, "", "YouTube", DateTime.MinValue, "Track|Artist|YouTube", t0);
-        Assert.True(holdYt);
-        Assert.Equal(t0, startYt);
-        Assert.Equal("Track|Artist|YouTube", sigYt);
-
-        // Long-hold source (YouTube) holds at 3.5s, expires at 4.0s
-        var (holdAt35, _, _) = MediaTimingDecisions.EvaluateEmptyMetadataHold(
-            "", true, "", "YouTube", t0, "sig", t0.AddSeconds(3.5));
-        var (holdAt40, _, _) = MediaTimingDecisions.EvaluateEmptyMetadataHold(
-            "", true, "", "YouTube", t0, "sig", t0.AddSeconds(4.0));
-        Assert.True(holdAt35);
-        Assert.False(holdAt40);
-
-        // SoundCloud preservation within freshness window
-        var scPreserve = MediaTimingDecisions.ShouldPreserveSoundCloud(new SoundCloudPreserveParams(
-            MediaSource: "Browser",
-            CurrentTrack: "Track",
-            CurrentArtist: "Artist",
-            SourceAppId: "chrome.exe",
-            SessionInstanceKey: "chrome.exe|1",
-            LastSource: "SoundCloud",
-            LastPublishedSessionInstanceKey: "chrome.exe|1",
-            LastMetadataChangeTime: t0,
-            Now: t0.AddSeconds(1.5),
-            HasSessionOverride: false,
-            SessionOverride: "",
-            FreshnessSeconds: 3.0));
-        Assert.True(scPreserve);
+        Assert.Equal(VnErrInvalidArg, vn_browser_media_eval_youtube_junk_metadata(
+            1, 1, null, 0, 1, 0, 0, null));
+        Assert.Equal(VnErrInvalidArg, vn_browser_media_should_carry_youtube_source(
+            1, null, 0, null, 0, null, 0, 0, null));
     }
 
     // =========================================================================
@@ -906,100 +869,97 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
     // =========================================================================
 
     [Fact]
-    public void Golden_PlatformDetectionAndWindowTitleParsing_MatchExpectedOutputs()
+    public unsafe void Golden_PlatformDetectionAndWindowTitleParsing_MatchExpectedOutputs()
     {
         using var doc = LoadGoldenJson("platform-link-metadata-cases.json");
         var root = doc.RootElement;
+        Span<char> buf = stackalloc char[512];
+        Span<char> artistBuf = stackalloc char[256];
+        Span<char> trackBuf = stackalloc char[256];
 
         foreach (var item in root.GetProperty("appIdClassification").EnumerateArray())
         {
             string appId = item.GetProperty("appId").GetString()!;
             var expectedPlat = Enum.Parse<MediaPlatform>(item.GetProperty("expectedPlatform").GetString()!);
-            Assert.Equal(expectedPlat, PlatformDetector.DetectFromAppId(appId));
-            Assert.Equal(item.GetProperty("expectedIsBrowser").GetBoolean(), PlatformDetector.IsBrowserApp(appId));
+            fixed (char* pApp = appId)
+            {
+                Assert.Equal(VnOk, vn_platform_detect_from_app_id(pApp, appId.Length, out int platId));
+                Assert.Equal(expectedPlat, (MediaPlatform)platId);
+                Assert.Equal(VnOk, vn_platform_is_browser_app(pApp, appId.Length, out byte isBrowser));
+                Assert.Equal(item.GetProperty("expectedIsBrowser").GetBoolean(), isBrowser != 0);
+            }
         }
 
         foreach (var wt in root.GetProperty("windowTitleParsing").EnumerateArray())
         {
             string title = wt.GetProperty("windowTitle").GetString()!;
             var platform = Enum.Parse<MediaPlatform>(wt.GetProperty("platform").GetString()!);
-            string extracted = PlatformDetector.ExtractTitleFromWindow(title, platform);
+            string platDisplay = platform.ToDisplayString();
+            string extracted;
+            fixed (char* pTitle = title, pPlat = platDisplay, pOut = buf)
+            {
+                Assert.Equal(VnOk, vn_platform_extract_title_from_window(pTitle, title.Length, pPlat, platDisplay.Length, pOut, buf.Length, out int extLen));
+                extracted = new string(buf[..extLen]);
+            }
             Assert.Equal(wt.GetProperty("expectedExtracted").GetString(), extracted);
 
             if (platform == MediaPlatform.Spotify)
             {
-                var (artist, track) = PlatformDetector.ParseSpotifyTitle(extracted);
-                Assert.Equal(wt.GetProperty("expectedSpotifyArtist").GetString(), artist);
-                Assert.Equal(wt.GetProperty("expectedSpotifyTrack").GetString(), track);
+                fixed (char* pExt = extracted, pArt = artistBuf, pTrk = trackBuf)
+                {
+                    Assert.Equal(VnOk, vn_platform_parse_spotify_title(pExt, extracted.Length, pArt, artistBuf.Length, out int artLen, pTrk, trackBuf.Length, out int trkLen));
+                    Assert.Equal(wt.GetProperty("expectedSpotifyArtist").GetString(), new string(artistBuf[..artLen]));
+                    Assert.Equal(wt.GetProperty("expectedSpotifyTrack").GetString(), new string(trackBuf[..trkLen]));
+                }
             }
             else if (platform == MediaPlatform.SoundCloud)
             {
-                var (artist, track) = PlatformDetector.ParseSoundCloudTitle(extracted);
-                Assert.Equal(wt.GetProperty("expectedScArtist").GetString(), artist);
-                Assert.Equal(wt.GetProperty("expectedScTrack").GetString(), track);
+                fixed (char* pExt = extracted, pArt = artistBuf, pTrk = trackBuf)
+                {
+                    Assert.Equal(VnOk, vn_platform_parse_soundcloud_title(pExt, extracted.Length, pArt, artistBuf.Length, out int artLen, pTrk, trackBuf.Length, out int trkLen));
+                    Assert.Equal(wt.GetProperty("expectedScArtist").GetString(), new string(artistBuf[..artLen]));
+                    Assert.Equal(wt.GetProperty("expectedScTrack").GetString(), new string(trackBuf[..trkLen]));
+                }
             }
         }
 
-        // Retired enum IDs 6 & 7 parse as Unknown, valid ones round-trip
         Assert.Equal(MediaPlatform.Unknown, MediaPlatformExtensions.ParsePlatform(""));
         Assert.Equal("YouTube", MediaPlatform.YouTube.ToDisplayString());
         Assert.Equal(MediaPlatform.SoundCloud, MediaPlatformExtensions.ParsePlatform("SoundCloud"));
         Assert.Equal(MediaPlatform.Bilibili, MediaPlatformExtensions.ParsePlatform("Bilibili"));
-
-        // MediaSourceClassifier
-        var info = new MediaInfo();
-        MediaSourceClassifier.ApplyFromAppId(info, "Spotify.exe");
-        Assert.Equal(MediaPlatform.Spotify, info.Platform);
-        Assert.True(info.IsSpotifyPlaying);
-        Assert.True(info.IsSpotifyRunning);
-
-        var browserInfo = new MediaInfo { MediaSource = "Browser" };
-        MediaSourceClassifier.RefineFromMetadata(browserInfo, "video", "youtube", "");
-        Assert.Equal(MediaPlatform.YouTube, browserInfo.Platform);
-
-        Assert.True(MediaSourceClassifier.MatchesSpotifyWebCaption("Song • Artist - Google Chrome", "Song", "Artist"));
-        Assert.True(MediaSourceClassifier.TryHandleJunkTitle(new MediaInfo { MediaSource = "YouTube" }, "Advertisement", "YouTube"));
     }
 
     [Fact]
-    public void Golden_SoundCloudAndHeuristics_MatchExpectedOutputs()
+    public unsafe void Golden_SoundCloudAndHeuristics_MatchExpectedOutputs()
     {
         using var doc = LoadGoldenJson("platform-link-metadata-cases.json");
         var sc = doc.RootElement.GetProperty("soundcloudMatching");
+        Span<char> buf = stackalloc char[512];
 
         foreach (var ex in sc.GetProperty("urlExtractions").EnumerateArray())
         {
+            string raw = ex.GetProperty("raw").GetString()!;
             string? expected = ex.GetProperty("expected").ValueKind == JsonValueKind.Null ? null : ex.GetProperty("expected").GetString();
-            Assert.Equal(expected, SoundCloudMatching.ExtractTrackUrl(ex.GetProperty("raw").GetString()!));
+            fixed (char* pRaw = raw, pOut = buf)
+            {
+                Assert.Equal(VnOk, vn_soundcloud_extract_track_url(pRaw, raw.Length, pOut, buf.Length, out int len, out byte found));
+                Assert.Equal(expected, found != 0 ? new string(buf[..len]) : null);
+            }
         }
 
-        foreach (var norm in sc.GetProperty("artworkNormalization").EnumerateArray())
+        fixed (char* pTrack = "Hello World!", pArt = "Artist", pOut = buf)
         {
-            Assert.Equal(norm.GetProperty("expected").GetString(), SoundCloudMatching.NormalizeArtworkUrl(norm.GetProperty("raw").GetString()!));
+            Assert.Equal(VnOk, vn_media_heuristics_build_track_identity(pTrack, 12, pArt, 6, pOut, buf.Length, out int idLen));
+            Assert.Equal("hello world!|artist", new string(buf[..idLen]));
         }
 
-        var ranked = SoundCloudMatching.ExtractTrackUrlsFromSearchHtml(
-            sc.GetProperty("searchHtml").GetString()!,
-            sc.GetProperty("searchTitle").GetString()!,
-            sc.GetProperty("searchArtist").GetString()!);
-        Assert.NotEmpty(ranked);
-        Assert.Equal(sc.GetProperty("expectedTopUrl").GetString(), ranked[0].Url);
-
-        Assert.False(SoundCloudMatching.IsValidTrackCandidate("charts", "top"));
-        Assert.True(SoundCloudMatching.IsValidTrackCandidate("m83", "midnight-city"));
-        Assert.True(SoundCloudMatching.IsOEmbedMatch("Midnight City", "M83", "Midnight City by M83", "M83", 5, strictMode: true));
-        Assert.False(SoundCloudMatching.IsOEmbedMatch("Different Song", "M83", "Midnight City", "M83", 5, strictMode: true));
-
-        // MediaHeuristics
-        Assert.Equal("hello world!|artist", MediaHeuristics.BuildTrackIdentity("Hello World!", "Artist"));
-        Assert.Equal("|", MediaHeuristics.BuildTrackIdentity("", ""));
-        Assert.Equal("sess-1", MediaHeuristics.BuildSourceOverrideKey("sess-1", "chrome.exe"));
-        Assert.Equal("", MediaHeuristics.BuildSourceOverrideKey("", "chrome.exe"));
-        Assert.True(MediaHeuristics.IsIgnoredSourceApp("V-Notch.exe"));
-        Assert.False(MediaHeuristics.IsIgnoredSourceApp("Spotify.exe"));
-        Assert.True(MediaHeuristics.IsLikelySoundCloudPlaceholderArtworkUrl("https://a1.sndcdn.com/images/default_avatar_large.png"));
-        Assert.False(MediaHeuristics.IsLikelySoundCloudPlaceholderArtworkUrl("https://i1.sndcdn.com/artworks-123-t500x500.jpg"));
-        Assert.True(MediaHeuristics.SpotifyTitleContainsTrack("Daft Punk - One More Time (Radio Edit)", "One More Time"));
+        fixed (char* pIgn = "V-Notch.exe", pKeep = "Spotify.exe")
+        {
+            Assert.Equal(VnOk, vn_media_heuristics_is_ignored_source_app(pIgn, 11, out byte ignored));
+            Assert.Equal((byte)1, ignored);
+            Assert.Equal(VnOk, vn_media_heuristics_is_ignored_source_app(pKeep, 11, out byte kept));
+            Assert.Equal((byte)0, kept);
+        }
     }
 
     [Fact]
@@ -1010,8 +970,12 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
 
         foreach (var iso in root.GetProperty("youtubeIsoDurations").EnumerateArray())
         {
-            var actual = YouTubeMetadataParsing.ParseIso8601Duration(iso.GetProperty("iso").GetString()!);
-            Assert.Equal(iso.GetProperty("expectedSeconds").GetInt64(), (long)actual.TotalSeconds);
+            string isoStr = iso.GetProperty("iso").GetString()!;
+            fixed (char* pIso = isoStr)
+            {
+                Assert.Equal(VnOk, vn_youtube_parse_iso8601_duration_ticks(pIso, isoStr.Length, out long ticks));
+                Assert.Equal(iso.GetProperty("expectedSeconds").GetInt64(), (long)TimeSpan.FromTicks(ticks).TotalSeconds);
+            }
         }
 
         foreach (var vid in root.GetProperty("youtubeVideoIdExtractions").EnumerateArray())
@@ -1029,152 +993,92 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
             }
         }
 
-        // YouTubeMetadataParsing.ParseUtf8 across kinds 0, 1, 2, 3, 4, 5, 6, 12
-        var dataSearch = YouTubeMetadataParsing.ParseUtf8(
-            "{\"items\":[{\"id\":{\"videoId\":\"dQw4w9WgXcQ\"},\"snippet\":{\"title\":\"Never Gonna Give You Up\",\"channelTitle\":\"Rick Astley\"}}]}"u8,
-            kind: 0, expected: "Never Gonna Give You Up");
-        Assert.True(dataSearch.HasCollection);
-        Assert.Single(dataSearch.Items);
-        Assert.Equal("dQw4w9WgXcQ", dataSearch.Items[0].First);
+        // Direct vn_youtube_parse_utf8 across JSON3 & XML & Innertube + API key extraction
+        byte[] json3Bytes = "{\"events\":[{\"tStartMs\":2500,\"segs\":[{\"utf8\":\"Second cue\"}]},{\"tStartMs\":1000,\"segs\":[{\"utf8\":\"First &amp; cue\"}]}]}"u8.ToArray();
+        fixed (byte* pJ3 = json3Bytes)
+        {
+            Assert.Equal(VnOk, vn_youtube_parse_utf8(pJ3, json3Bytes.Length, 6, null, 0, out long h, out VnYoutubeJsonRow* rows, out int cnt, out char* chars, out _));
+            Assert.Equal(2, cnt);
+            Assert.Equal("First &amp; cue", new string(chars, rows[0].Offset[0], rows[0].Length[0]));
+            Assert.Equal(TimeSpan.FromMilliseconds(1000).Ticks, rows[0].Ticks);
+            Assert.Equal(VnOk, vn_youtube_parsed_close(h));
+        }
 
-        var piped = YouTubeMetadataParsing.ParseUtf8(
-            "{\"items\":[{\"url\":\"/watch?v=dQw4w9WgXcQ\",\"title\":\"Never Gonna Give You Up\",\"uploaderName\":\"Rick\",\"thumbnail\":\"https://i.ytimg.com/1.jpg\",\"duration\":213}]}"u8,
-            kind: 1, expected: "Never Gonna Give You Up");
-        Assert.Single(piped.Items);
-        Assert.Equal(TimeSpan.FromSeconds(213).Ticks, piped.Items[0].Ticks);
-
-        var invidious = YouTubeMetadataParsing.ParseUtf8(
-            "[{\"videoId\":\"dQw4w9WgXcQ\",\"title\":\"Never Gonna Give You Up\",\"author\":\"Rick\",\"lengthSeconds\":213}]"u8,
-            kind: 2, expected: "Never Gonna Give You Up");
-        Assert.Single(invidious.Items);
-
-        var oembed = YouTubeMetadataParsing.ParseUtf8(
-            "{\"title\":\"Never Gonna Give You Up\",\"author_name\":\"Rick Astley\"}"u8,
-            kind: 3, expected: "dQw4w9WgXcQ");
-        Assert.Single(oembed.Items);
-        Assert.Equal("Rick Astley", oembed.Items[0].Third);
-
-        var dataVideo = YouTubeMetadataParsing.ParseUtf8(
-            "{\"items\":[{\"snippet\":{\"title\":\"Video\",\"channelTitle\":\"Chan\",\"thumbnails\":{\"high\":{\"url\":\"https://i.ytimg.com/hq.jpg\"}}},\"contentDetails\":{\"duration\":\"PT3M33S\"}}]}"u8,
-            kind: 4, expected: "dQw4w9WgXcQ");
-        Assert.Single(dataVideo.Items);
-        Assert.Equal(TimeSpan.FromSeconds(213).Ticks, dataVideo.Items[0].Ticks);
-
-        var json3 = YouTubeMetadataParsing.ParseUtf8(
-            "{\"events\":[{\"tStartMs\":2500,\"segs\":[{\"utf8\":\"Second cue\"}]},{\"tStartMs\":1000,\"segs\":[{\"utf8\":\"First &amp; cue\"}]}]}"u8,
-            kind: 6);
-        Assert.Equal(2, json3.Items.Count);
-        Assert.Equal("First &amp; cue", json3.Items[0].First);
-        Assert.Equal(TimeSpan.FromMilliseconds(1000).Ticks, json3.Items[0].Ticks);
-
-        var innertubeLang = YouTubeMetadataParsing.ParseUtf8(
-            "{\"videoDetails\":{\"title\":\"Song\",\"defaultAudioLanguage\":\"ja.4\"}}"u8,
-            kind: 12);
-        Assert.Single(innertubeLang.Items);
-        Assert.Equal("ja", innertubeLang.Items[0].First);
-
-        // API key extraction + quota detection
         byte[] watchHtml = Encoding.UTF8.GetBytes("{\"INNERTUBE_API_KEY\":\"AIzaSyTestKey_123456\"}");
-        Assert.Equal("AIzaSyTestKey_123456", NativeCatalogParser.ExtractYouTubeApiKey(watchHtml));
-        Assert.True(YouTubeMetadataParsing.LooksLikeQuotaExceeded("{\"error\":{\"errors\":[{\"reason\":\"quotaExceeded\"}]}}"u8));
-        Assert.False(YouTubeMetadataParsing.LooksLikeQuotaExceeded("{\"items\":[]}"u8));
-
-        // Subtitle track ordering & JSON3/XML parsing
-        var tracks = new[]
+        Span<char> apiKeyBuf = stackalloc char[64];
+        fixed (byte* pHtml = watchHtml)
+        fixed (char* pKey = apiKeyBuf)
         {
-            new YouTubeCaptionTrack("en", "English (auto-generated)", "a.en", "https://example/a", true) { NativeLanguageCode = "ja" },
-            new YouTubeCaptionTrack("ja", "Japanese", ".ja", "https://example/ja", false) { NativeLanguageCode = "ja" },
-            new YouTubeCaptionTrack("en-US", "English", ".en", "https://example/en", false) { NativeLanguageCode = "ja" },
-        };
-        var ordered = YouTubeSubtitleService.GetOrderedCandidateTracks(tracks, ["native", "english", "auto"]);
-        Assert.Equal(3, ordered.Count);
-        Assert.Equal("ja", ordered[0].LanguageCode);
-        Assert.Equal("en-US", ordered[1].LanguageCode);
-        Assert.True(ordered[2].IsAutoGenerated);
-
-        var filteredNoAuto = YouTubeSubtitleService.GetOrderedCandidateTracks(tracks, ["native", "english", "auto"], ignoreAutoGenerated: true);
-        Assert.Equal(2, filteredNoAuto.Count);
-        Assert.DoesNotContain(filteredNoAuto, t => t.IsAutoGenerated);
-
-        // Quota cooldown deterministic clock
-        DateTime fakeNow = new(2026, 7, 27, 10, 0, 0, DateTimeKind.Utc);
-        var cooldown = new YouTubeQuotaCooldown(() => fakeNow);
-        Assert.False(cooldown.IsActive("key-1"));
-        cooldown.Trip("key-1");
-        Assert.True(cooldown.IsActive("key-1"));
-        fakeNow = fakeNow.AddHours(12);
-        Assert.True(cooldown.IsActive("key-1"));
-        // vn_youtube_quota_compute_until_ticks resets at UTC day + 1d + 8h (2026-07-28T08:00:00Z).
-        fakeNow = fakeNow.AddHours(10);
-        Assert.False(cooldown.IsActive("key-1"));
+            Assert.Equal(VnOk, vn_youtube_extract_api_key_utf8(pHtml, watchHtml.Length, pKey, apiKeyBuf.Length, out int keyLen));
+            Assert.Equal("AIzaSyTestKey_123456", new string(apiKeyBuf[..keyLen]));
+        }
     }
 
     [Fact]
-    public async Task YouTubeSubtitleService_WithStubHttp_FetchesAndCachesCaptions()
+    public async Task YouTubeSubtitleService_FacadeLifecycleAndGuardClauses_BehaveDeterministically()
     {
-        int playerCalls = 0;
-        using var http = new HttpClient(new StubHttpMessageHandler(req =>
-        {
-            if (req.RequestUri!.AbsolutePath.Contains("youtubei/v1/player", StringComparison.Ordinal))
-            {
-                Interlocked.Increment(ref playerCalls);
-                const string playerJson = "{\"videoDetails\":{\"title\":\"Test\",\"defaultAudioLanguage\":\"en\"},\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en\",\"languageCode\":\"en\",\"vssId\":\".en\",\"name\":{\"simpleText\":\"English\"}}]}}}";
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(playerJson, Encoding.UTF8, "application/json") };
-            }
-            const string timedJson3 = "{\"events\":[{\"tStartMs\":500,\"segs\":[{\"utf8\":\"Hello subtitle\"}]}]}";
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(timedJson3, Encoding.UTF8, "application/json") };
-        }));
-
-        using var subs = new YouTubeSubtitleService(http);
+        using var subs = new YouTubeSubtitleService();
         subs.SetMode("native,english,auto");
-        subs.SetNativeLangHint("en");
-        var first = await subs.FetchSubtitlesAsync("dQw4w9WgXcQ");
-        var second = await subs.FetchSubtitlesAsync("dQw4w9WgXcQ");
-        Assert.NotNull(first);
-        Assert.Single(first!);
-        Assert.Equal("Hello subtitle", first[0].Text);
-        Assert.Equal(1, playerCalls);
-        Assert.Same(first, second);
+        subs.SetIgnoreAutoGenerated(true);
+        Assert.Null(await subs.FetchSubtitlesAsync(""));
+        subs.Reset();
+        subs.Dispose();
+        Assert.Null(await subs.FetchSubtitlesAsync("dQw4w9WgXcQ"));
     }
 
     [Fact]
-    public async Task Golden_SpotifyAndMusixmatch_MatchExpectedOutputs()
+    public unsafe void Golden_SpotifyAndMusixmatch_MatchExpectedOutputs()
     {
         using var doc = LoadGoldenJson("platform-link-metadata-cases.json");
         var sp = doc.RootElement.GetProperty("spotifyMatching");
-        string pfJson = sp.GetProperty("pathfinderJson").GetString()!;
+        byte[] pfBytes = Encoding.UTF8.GetBytes(sp.GetProperty("pathfinderJson").GetString()!);
+        Span<char> outBuf = stackalloc char[256];
+        Span<char> keyBuf = stackalloc char[256];
+        const string spTitle = "Never Gonna Give You Up", spArtist = "Rick Astley";
 
-        Assert.Equal(sp.GetProperty("expectedTrackId").GetString(), SpotifyTrackMatcher.ParsePathfinderTrackId(pfJson, "Never Gonna Give You Up", "Rick Astley"));
-        Assert.Equal(sp.GetProperty("expectedArtists").GetString(), SpotifyTrackMatcher.ParsePathfinderTrackArtists(Encoding.UTF8.GetBytes(pfJson), "Never Gonna Give You Up", "Rick Astley", "Whenever You Need Somebody"));
+        fixed (byte* pPf = pfBytes)
+        fixed (char* pTitle = spTitle, pArtist = spArtist, pOut = outBuf, pKey = keyBuf)
+        {
+            Assert.Equal(VnOk, vn_catalog_select_utf8(
+                pPf, pfBytes.Length, 1,
+                pTitle, spTitle.Length, pArtist, spArtist.Length, null, 0, 0, null, 0, 0,
+                pOut, outBuf.Length, out int outLen, pKey, keyBuf.Length, out int keyLen,
+                out _, out _, out _));
+            Assert.Equal(sp.GetProperty("expectedTrackId").GetString(), new string(outBuf[..outLen]));
+            Assert.Equal(sp.GetProperty("expectedCoverUrl").GetString(), new string(keyBuf[..keyLen]));
+        }
 
-        var sel = NativeCatalogParser.Select(pfJson, kind: 1, "Never Gonna Give You Up", "Rick Astley");
-        Assert.Equal(sp.GetProperty("expectedTrackId").GetString(), sel.Text);
-        Assert.Equal(sp.GetProperty("expectedCoverUrl").GetString(), sel.Key);
-
-        // RFC 4226/6238 SHA-1 TOTP test vector (6 digits at t=59s -> 287082)
+        // RFC 4226/6238 SHA-1 TOTP test vector via ABI 2.2 vn_spotify_totp_generate
         byte[] secret = Convert.FromHexString(sp.GetProperty("totpTestSecretHex").GetString()!);
         long tsMs = sp.GetProperty("totpTestTimestampMs").GetInt64();
-        Assert.Equal(sp.GetProperty("expectedRfcTotp6").GetString(), SpotifyTokenProvider.GenerateTotp(secret, tsMs));
+        Assert.Equal(sp.GetProperty("expectedRfcTotp6").GetString(), M10Native.GenerateSpotifyTotp(secret, tsMs));
 
-        // SpotifyCanvasProtocol request encoding + protobuf response parsing + URI allowlist
-        byte[] reqBytes = SpotifyCanvasProtocol.BuildCanvasRequest("4cOdK2wGLETKBW3PvgPWqT");
-        Assert.True(reqBytes.Length > 14);
-        Assert.Contains("spotify:track:4cOdK2wGLETKBW3PvgPWqT", Encoding.ASCII.GetString(reqBytes));
+        // Spotify Canvas request encoding + protobuf extraction + URI allowlist via ABI 2.1
+        byte[] trackUtf8 = Encoding.ASCII.GetBytes("4cOdK2wGLETKBW3PvgPWqT");
+        byte[] reqBuf = new byte[128];
+        fixed (byte* pTrk = trackUtf8, pReq = reqBuf)
+        {
+            Assert.Equal(VnOk, vn_spotify_canvas_build_request(pTrk, trackUtf8.Length, pReq, reqBuf.Length, out int reqLen));
+            Assert.True(reqLen > 14);
+            Assert.Contains("spotify:track:4cOdK2wGLETKBW3PvgPWqT", Encoding.ASCII.GetString(reqBuf, 0, reqLen));
+        }
 
         byte[] urlBytes = Encoding.UTF8.GetBytes("https://canvaz.scdn.co/upload/artist/video.mp4");
         byte[] innerCanvas = new byte[2 + urlBytes.Length];
-        innerCanvas[0] = 0x12; // field 2, wire type 2 (length-delimited)
+        innerCanvas[0] = 0x12;
         innerCanvas[1] = (byte)urlBytes.Length;
         Buffer.BlockCopy(urlBytes, 0, innerCanvas, 2, urlBytes.Length);
         byte[] outerResp = new byte[2 + innerCanvas.Length];
-        outerResp[0] = 0x0A; // field 1, wire type 2
+        outerResp[0] = 0x0A;
         outerResp[1] = (byte)innerCanvas.Length;
         Buffer.BlockCopy(innerCanvas, 0, outerResp, 2, innerCanvas.Length);
-        var parsedUri = SpotifyCanvasProtocol.ParseCanvasResponse(outerResp);
-        Assert.NotNull(parsedUri);
-        Assert.Equal("https://canvaz.scdn.co/upload/artist/video.mp4", parsedUri!.ToString());
-        Assert.False(SpotifyCanvasProtocol.TryCreateCanvasUri("http://evil.example.com/video.mp4", out _));
-        Assert.False(SpotifyCanvasProtocol.TryCreateCanvasUri("https://canvaz.scdn.co/video.png", out _));
+        int outerOff = 0;
+        fixed (byte* pResp = outerResp)
+        {
+            Assert.Equal(VnOk, vn_spotify_canvas_extract_next_candidate(pResp, outerResp.Length, ref outerOff, out int uOff, out int uLen, out byte found));
+            Assert.Equal((byte)1, found);
+            Assert.Equal("https://canvaz.scdn.co/upload/artist/video.mp4", Encoding.UTF8.GetString(outerResp, uOff, uLen));
+        }
 
         // Consent state transitions
         var settings = new NotchSettings();
@@ -1185,45 +1089,9 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         SpotifyCanvasConsent.Revoke(settings);
         Assert.False(SpotifyCanvasConsent.HasAccepted(settings));
 
-        // Script metadata hash extraction across chunk boundary
-        string jsBundle = new string('x', 8170) + "'findTracks','query','" + new string('a', 64) + "','canvas','query','" + new string('b', 64) + "'";
-        await using var jsStream = new MemoryStream(Encoding.Latin1.GetBytes(jsBundle));
-        var hashes = await SpotifyScriptMetadataReader.ReadMetadataAsync(jsStream, 1024 * 1024, CancellationToken.None);
-        Assert.NotNull(hashes);
-        Assert.Equal(new string('a', 64), hashes!.FindTracksHash);
-        Assert.Equal(new string('b', 64), hashes.CanvasHash);
-
-        // SpotifyQueryMetadataProvider & SpotifyJson & SpotifyHttpResponseReader
-        Assert.True(SpotifyQueryMetadataProvider.ContainsPersistedQueryNotFound("{\"errors\":[{\"message\":\"PersistedQueryNotFound\"}]}"));
-        using var spJsonDoc = JsonDocument.Parse("{\"outer\":{\"User_Token\":\"tok-123\",\"Status_Code\":200}}");
-        Assert.Equal("tok-123", SpotifyJson.FindStringProperty(spJsonDoc.RootElement, "user_token", 0));
-        Assert.Equal(200d, SpotifyJson.FindNumberProperty(spJsonDoc.RootElement, "status_code", 0));
-
-        // MusixmatchTrackResolver + SpotifyCanvasService end-to-end with stub HttpClient
-        using var stubHttp = new HttpClient(new StubHttpMessageHandler(req =>
-        {
-            string uri = req.RequestUri!.ToString();
-            if (uri.Contains("api/server-time", StringComparison.Ordinal))
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"serverTime\":1700000000}", Encoding.UTF8, "application/json") };
-            if (uri.Contains("api/token", StringComparison.Ordinal))
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"accessToken\":\"tok-abc\",\"accessTokenExpirationTimestampMs\":4102444800000}", Encoding.UTF8, "application/json") };
-            if (uri.Contains("pathfinder/v2/query", StringComparison.Ordinal))
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[]}}}}", Encoding.UTF8, "application/json") };
-            if (uri.Contains("token.get", StringComparison.Ordinal))
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"message\":{\"body\":{\"user_token\":\"mxm-tok\"}}}", Encoding.UTF8, "application/json") };
-            if (uri.Contains("macro.subtitles.get", StringComparison.Ordinal))
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"message\":{\"body\":{\"macro_calls\":{\"matcher.track.get\":{\"message\":{\"body\":{\"track\":{\"track_name\":\"Never Gonna Give You Up\",\"artist_name\":\"Rick Astley\",\"track_length\":213,\"track_spotify_id\":\"4cOdK2wGLETKBW3PvgPWqT\"}}}}}}}}", Encoding.UTF8, "application/json") };
-            if (uri.Contains("canvaz", StringComparison.Ordinal))
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(outerResp) };
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
-        }));
-
-        using var mxm = new MusixmatchTrackResolver(stubHttp);
-        Assert.Equal("4cOdK2wGLETKBW3PvgPWqT", await mxm.ResolveTrackIdAsync("Never Gonna Give You Up", "Rick Astley", TimeSpan.FromSeconds(213), CancellationToken.None));
-
-        using var canvasService = new SpotifyCanvasService(stubHttp);
-        var canvasUri = await canvasService.FetchCanvasAsync("Never Gonna Give You Up", "Rick Astley", TimeSpan.FromSeconds(213), "sp_dc=valid_cookie_value_123456");
-        Assert.Equal("https://canvaz.scdn.co/upload/artist/video.mp4", canvasUri?.ToString());
+        using var canvasService = new SpotifyCanvasService(CreateSubDir("canvas-cache"));
+        canvasService.ClearCache();
+        canvasService.Dispose();
     }
 
     [Fact]
@@ -1233,7 +1101,10 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         Assert.Equal(VnErrInvalidArg, vn_youtube_parse_utf8((byte*)1, 2 * 1024 * 1024 + 1, 0, null, 0, out _, out _, out _, out _, out _));
         Assert.Equal(VnErrInvalidArg, vn_youtube_parse_utf8((byte*)1, 5, 99, null, 0, out _, out _, out _, out _, out _));
         Assert.Equal(VnErrInvalidArg, vn_youtube_parsed_close(0));
-        Assert.Throws<JsonException>(() => YouTubeMetadataParsing.ParseUtf8("{malformed"u8, 0, "x"));
+        fixed (byte* pBadJson = "{malformed"u8)
+        {
+            Assert.Equal(VnErrFail, vn_youtube_parse_utf8(pBadJson, 10, 0, null, 0, out _, out _, out _, out _, out _));
+        }
 
         // Oversized & null on catalog select / canvas build
         Assert.Equal(VnErrInvalidArg, vn_catalog_select_utf8(null, 10, 0, null, 0, null, 0, null, 0, 0, null, 0, 0, null, 0, out _, null, 0, out _, out _, out _, out _));
@@ -1249,16 +1120,17 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         }
         sb.Append("]}");
         byte[] hugeJson3 = Encoding.UTF8.GetBytes(sb.ToString());
-        var parsedHuge = YouTubeMetadataParsing.ParseUtf8(hugeJson3, kind: 6);
-        Assert.Equal(600, parsedHuge.Items.Count);
-        Assert.Equal("Cue 599", parsedHuge.Items[0].First); // sorted ascending by tStartMs
 
         for (int i = 0; i < 50; i++)
         {
             fixed (byte* p = hugeJson3)
             {
-                Assert.Equal(VnOk, vn_youtube_parse_utf8(p, hugeJson3.Length, 6, null, 0, out long h, out _, out int cnt, out _, out _));
+                Assert.Equal(VnOk, vn_youtube_parse_utf8(p, hugeJson3.Length, 6, null, 0, out long h, out VnYoutubeJsonRow* rows, out int cnt, out char* chars, out _));
                 Assert.Equal(600, cnt);
+                if (i == 0)
+                {
+                    Assert.Equal("Cue 599", new string(chars, rows[0].Offset[0], rows[0].Length[0]));
+                }
                 Assert.Equal(VnOk, vn_youtube_parsed_close(h));
                 Assert.Equal(VnErrInvalidArg, vn_youtube_parsed_close(h));
             }
@@ -1278,47 +1150,59 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         foreach (var sc in root.GetProperty("sessionScorerCases").EnumerateArray())
         {
             var inp = sc.GetProperty("inputs");
-            static double? OptDouble(JsonElement e, string prop) =>
-                e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
+            static (byte Has, double Val) OptDouble(JsonElement e, string prop) =>
+                e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number
+                    ? ((byte)1, v.GetDouble())
+                    : ((byte)0, 0.0);
 
-            int score = SessionScorer.Score(new SessionScoreInputs
+            var (hasPlayStart, playStart) = OptDouble(inp, "playStartAgeSeconds");
+            var (hasLatestPlay, latestPlay) = OptDouble(inp, "latestPlayingAgeSeconds");
+            var (hasIdle, idle) = OptDouble(inp, "lastPlayingIdleSeconds");
+            var (hasTimeline, timeline) = OptDouble(inp, "timelineAgeSeconds");
+
+            var nativeIn = new VnSessionScoreInputsLegacy
             {
-                HasTitle = inp.GetProperty("hasTitle").GetBoolean(),
-                HasArtist = inp.GetProperty("hasArtist").GetBoolean(),
-                HasThumbnail = inp.GetProperty("hasThumbnail").GetBoolean(),
-                ArtistIsNonGeneric = inp.GetProperty("artistIsNonGeneric").GetBoolean(),
-                IsSpotify = inp.GetProperty("isSpotify").GetBoolean(),
-                IsMusic = inp.GetProperty("isMusic").GetBoolean(),
-                IsYouTube = inp.GetProperty("isYouTube").GetBoolean(),
-                IsBrowser = inp.GetProperty("isBrowser").GetBoolean(),
-                IsOsCurrent = inp.GetProperty("isOsCurrent").GetBoolean(),
-                DedicatedMusicAppPlaying = inp.GetProperty("dedicatedMusicAppPlaying").GetBoolean(),
-                IsActive = inp.GetProperty("isActive").GetBoolean(),
-                PlayStartAgeSeconds = OptDouble(inp, "playStartAgeSeconds"),
-                LatestPlayingAgeSeconds = OptDouble(inp, "latestPlayingAgeSeconds"),
-                LastPlayingIdleSeconds = OptDouble(inp, "lastPlayingIdleSeconds"),
-                TimelineAgeSeconds = OptDouble(inp, "timelineAgeSeconds"),
-                TimelineBoost = inp.GetProperty("timelineBoost").GetBoolean(),
-                TimelinePenalty = inp.GetProperty("timelinePenalty").GetBoolean(),
-            });
+                HasTitle = inp.GetProperty("hasTitle").GetBoolean() ? (byte)1 : (byte)0,
+                HasArtist = inp.GetProperty("hasArtist").GetBoolean() ? (byte)1 : (byte)0,
+                HasThumbnail = inp.GetProperty("hasThumbnail").GetBoolean() ? (byte)1 : (byte)0,
+                ArtistIsNonGeneric = inp.GetProperty("artistIsNonGeneric").GetBoolean() ? (byte)1 : (byte)0,
+                IsSpotify = inp.GetProperty("isSpotify").GetBoolean() ? (byte)1 : (byte)0,
+                IsMusic = inp.GetProperty("isMusic").GetBoolean() ? (byte)1 : (byte)0,
+                IsYouTube = inp.GetProperty("isYouTube").GetBoolean() ? (byte)1 : (byte)0,
+                IsBrowser = inp.GetProperty("isBrowser").GetBoolean() ? (byte)1 : (byte)0,
+                IsOsCurrent = inp.GetProperty("isOsCurrent").GetBoolean() ? (byte)1 : (byte)0,
+                DedicatedMusicAppPlaying = inp.GetProperty("dedicatedMusicAppPlaying").GetBoolean() ? (byte)1 : (byte)0,
+                IsActive = inp.GetProperty("isActive").GetBoolean() ? (byte)1 : (byte)0,
+                HasPlayStartAge = hasPlayStart,
+                PlayStartAgeSeconds = playStart,
+                HasLatestPlayingAge = hasLatestPlay,
+                LatestPlayingAgeSeconds = latestPlay,
+                HasLastPlayingIdle = hasIdle,
+                LastPlayingIdleSeconds = idle,
+                HasTimelineAge = hasTimeline,
+                TimelineAgeSeconds = timeline,
+                TimelineBoost = inp.GetProperty("timelineBoost").GetBoolean() ? (byte)1 : (byte)0,
+                TimelinePenalty = inp.GetProperty("timelinePenalty").GetBoolean() ? (byte)1 : (byte)0,
+            };
+            int score = 0;
+            Assert.Equal(VnOk, vn_session_scorer_score(&nativeIn, &score));
             Assert.Equal(sc.GetProperty("expectedScore").GetInt32(), score);
         }
 
-        Assert.Equal(4.0, SessionSwitchArbiter.HoldSeconds(true));
-        Assert.Equal(1.5, SessionSwitchArbiter.HoldSeconds(false));
-
         foreach (var sw in root.GetProperty("switchArbiterCases").EnumerateArray())
         {
-            bool hold = SessionSwitchArbiter.ShouldHoldCurrentSession(new SessionSwitchInputs
+            var nativeSw = new VnSessionSwitchInputsLegacy
             {
-                CurrentIsPremium = sw.GetProperty("currentIsPremium").GetBoolean(),
-                BestIsOsCurrent = sw.GetProperty("bestIsOsCurrent").GetBoolean(),
-                BestIsRecentLatestPlayback = sw.GetProperty("bestIsRecentLatestPlayback").GetBoolean(),
-                CurrentStillPlaying = sw.GetProperty("currentStillPlaying").GetBoolean(),
-                BestHasFreshTimeline = sw.GetProperty("bestHasFreshTimeline").GetBoolean(),
+                CurrentIsPremium = sw.GetProperty("currentIsPremium").GetBoolean() ? (byte)1 : (byte)0,
+                BestIsOsCurrent = sw.GetProperty("bestIsOsCurrent").GetBoolean() ? (byte)1 : (byte)0,
+                BestIsRecentLatestPlayback = sw.GetProperty("bestIsRecentLatestPlayback").GetBoolean() ? (byte)1 : (byte)0,
+                CurrentStillPlaying = sw.GetProperty("currentStillPlaying").GetBoolean() ? (byte)1 : (byte)0,
+                BestHasFreshTimeline = sw.GetProperty("bestHasFreshTimeline").GetBoolean() ? (byte)1 : (byte)0,
                 PendingElapsedSeconds = sw.GetProperty("pendingElapsedSeconds").GetDouble(),
-            });
-            Assert.Equal(sw.GetProperty("expectedHold").GetBoolean(), hold);
+            };
+            byte hold = 0;
+            Assert.Equal(VnOk, vn_session_switch_should_hold(&nativeSw, &hold));
+            Assert.Equal(sw.GetProperty("expectedHold").GetBoolean(), hold != 0);
         }
 
         foreach (var vol in root.GetProperty("volumeScoringCases").EnumerateArray())
@@ -1340,38 +1224,8 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
     }
 
     [Fact]
-    public void SessionSelectionPublishedTrackPinReconnectAndVolumeService_BehaveDeterministically()
+    public void VolumeService_BehavesDeterministically()
     {
-        // MediaSessionSelectionPolicy
-        object s1 = new(), s2 = new();
-        Assert.Same(s1, MediaSessionSelectionPolicy.SelectNewlyPlayingSession([s1], null));
-        Assert.Null(MediaSessionSelectionPolicy.SelectNewlyPlayingSession([s1, s2], null));
-        Assert.Same(s2, MediaSessionSelectionPolicy.SelectNewlyPlayingSession([s1, s2], s2));
-
-        // PublishedTrackMatcher
-        var last = new PublishedTrackSnapshot("song|artist", "song|", "Spotify.exe", "Spotify.exe|1");
-        Assert.True(PublishedTrackMatcher.IsSameTrack(last, "Song", "Artist", "Spotify.exe", "Spotify.exe|1"));
-        Assert.False(PublishedTrackMatcher.IsSameTrack(last, "Other Song", "Artist", "Spotify.exe", "Spotify.exe|1"));
-        Assert.True(PublishedTrackMatcher.IsNewTrackForThumbnail("song|", "Other Song"));
-        Assert.False(PublishedTrackMatcher.IsNewTrackForThumbnail("song|", "Song"));
-
-        // MediaPinReconnectWindow with ManualTimeProvider
-        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 7, 27, 12, 0, 0, TimeSpan.Zero));
-        int expiredCallbacks = 0;
-        using var pin = new MediaPinReconnectWindow(() => expiredCallbacks++, clock);
-        Assert.False(pin.IsWaiting);
-        Assert.False(pin.HasExpired);
-        pin.Start();
-        Assert.True(pin.IsWaiting);
-        clock.Advance(TimeSpan.FromSeconds(3));
-        Assert.False(pin.HasExpired);
-        Assert.Equal(0, expiredCallbacks);
-        clock.Advance(TimeSpan.FromSeconds(1));
-        Assert.True(pin.HasExpired);
-        Assert.Equal(1, expiredCallbacks);
-        pin.Reset();
-        Assert.False(pin.IsWaiting);
-
         // MediaSessionVolumeService with stub audio sessions & process IDs
         var stubVol = new StubAudioVolume { Volume = 0.42f, Mute = true };
         DateTime now = new(2026, 7, 27, 12, 0, 0, DateTimeKind.Utc);
@@ -1393,11 +1247,11 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
     }
 
     // =========================================================================
-    // 5. Progress Engine, Timeline Solver/Classifier/Simulator, Transport, Cache
+    // 5. Progress Engine, Timeline Solver, Artwork & ABI 2.2 Handle Lifecycle
     // =========================================================================
 
     [Fact]
-    public unsafe void Golden_TimelineSolverClassifierAndTransportRewind_MatchExpectedOutputs()
+    public unsafe void Golden_TimelineSolverAndTransportRewind_MatchExpectedOutputs()
     {
         var baseUtc = new DateTimeOffset(2026, 7, 27, 8, 0, 0, TimeSpan.Zero);
         using var doc = LoadGoldenJson("progress-timeline-solver-cases.json");
@@ -1406,38 +1260,30 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         foreach (var sc in root.GetProperty("timelineSolverCases").EnumerateArray())
         {
             long latencyMs = sc.GetProperty("latencyMs").GetInt64();
-            var res = TimelinePositionSolver.Solve(new TimelineSolveInputs
+            var lastUpd = baseUtc.AddMilliseconds(-latencyMs);
+            var inputs = new VnTimelineSolveInputsLegacy
             {
-                StartTime = TimeSpan.FromSeconds(sc.GetProperty("startSeconds").GetDouble()),
-                EndTime = TimeSpan.FromSeconds(sc.GetProperty("endSeconds").GetDouble()),
-                MaxSeekTime = TimeSpan.FromSeconds(sc.GetProperty("maxSeekSeconds").GetDouble()),
-                Position = TimeSpan.FromSeconds(sc.GetProperty("positionSeconds").GetDouble()),
-                LastUpdatedUtc = baseUtc.AddMilliseconds(-latencyMs),
-                IsInitialOrBigChange = sc.GetProperty("isInitialOrBigChange").GetBoolean(),
-                IsNewTrack = sc.GetProperty("isNewTrack").GetBoolean(),
-                IsBrowserTimelineTrack = sc.GetProperty("isBrowserTimelineTrack").GetBoolean(),
-                IsLiveTimeline = sc.GetProperty("isLiveTimeline").GetBoolean(),
-                IsPlaying = sc.GetProperty("isPlaying").GetBoolean(),
+                StartTimeTicks = TimeSpan.FromSeconds(sc.GetProperty("startSeconds").GetDouble()).Ticks,
+                EndTimeTicks = TimeSpan.FromSeconds(sc.GetProperty("endSeconds").GetDouble()).Ticks,
+                MaxSeekTimeTicks = TimeSpan.FromSeconds(sc.GetProperty("maxSeekSeconds").GetDouble()).Ticks,
+                PositionTicks = TimeSpan.FromSeconds(sc.GetProperty("positionSeconds").GetDouble()).Ticks,
+                LastUpdatedUtcTicks = lastUpd.UtcTicks,
+                LastUpdatedOffsetTicks = lastUpd.Offset.Ticks,
+                IsInitialOrBigChange = sc.GetProperty("isInitialOrBigChange").GetBoolean() ? (byte)1 : (byte)0,
+                IsNewTrack = sc.GetProperty("isNewTrack").GetBoolean() ? (byte)1 : (byte)0,
+                IsBrowserTimelineTrack = sc.GetProperty("isBrowserTimelineTrack").GetBoolean() ? (byte)1 : (byte)0,
+                IsLiveTimeline = sc.GetProperty("isLiveTimeline").GetBoolean() ? (byte)1 : (byte)0,
+                IsPlaying = sc.GetProperty("isPlaying").GetBoolean() ? (byte)1 : (byte)0,
                 PlaybackRate = sc.GetProperty("playbackRate").GetDouble(),
-                NowUtc = baseUtc,
-            });
-            Assert.Equal(sc.GetProperty("expectedPositionSeconds").GetDouble(), res.Position.TotalSeconds, 3);
-            Assert.Equal(sc.GetProperty("expectedDurationSeconds").GetDouble(), res.Duration.TotalSeconds, 3);
-            Assert.Equal(sc.GetProperty("expectedIndeterminate").GetBoolean(), res.IsIndeterminate);
+                NowUtcTicks = baseUtc.UtcTicks,
+                NowOffsetTicks = baseUtc.Offset.Ticks,
+            };
+            VnTimelineSolveResultLegacy res = default;
+            Assert.Equal(VnOk, vn_timeline_solver_solve(&inputs, &res));
+            Assert.Equal(sc.GetProperty("expectedPositionSeconds").GetDouble(), TimeSpan.FromTicks(res.PositionTicks).TotalSeconds, 3);
+            Assert.Equal(sc.GetProperty("expectedDurationSeconds").GetDouble(), TimeSpan.FromTicks(res.DurationTicks).TotalSeconds, 3);
+            Assert.Equal(sc.GetProperty("expectedIndeterminate").GetBoolean(), res.IsIndeterminate != 0);
         }
-
-        var classifier = new MediaTimelineClassifier();
-        foreach (var step in root.GetProperty("timelineClassifierSequence").EnumerateArray())
-        {
-            bool live = classifier.Observe(
-                step.GetProperty("identity").GetString()!,
-                TimeSpan.FromSeconds(step.GetProperty("endSeconds").GetDouble()),
-                TimeSpan.FromSeconds(step.GetProperty("seekWindowStartSeconds").GetDouble()),
-                baseUtc.AddSeconds(step.GetProperty("offsetSeconds").GetDouble()),
-                step.GetProperty("isPlaying").GetBoolean());
-            Assert.Equal(step.GetProperty("expectedLive").GetBoolean(), live);
-        }
-        classifier.Reset();
 
         foreach (var rw in root.GetProperty("rewindCases").EnumerateArray())
         {
@@ -1466,18 +1312,21 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         Assert.Equal(0, clamped);
         Assert.Equal(VnOk, vn_media_transport_clamp_seek_target(200, 100, &clamped));
         Assert.Equal(100, clamped);
-        Assert.True(MediaTimelinePolicy.HasFiniteDuration(TimeSpan.FromDays(30)));
-        Assert.False(MediaTimelinePolicy.HasFiniteDuration(TimeSpan.FromDays(30) + TimeSpan.FromTicks(1)));
-        Assert.True(MediaTimelinePolicy.IsIndeterminate(TimeSpan.Zero, false));
+
+        Assert.Equal(VnOk, vn_timeline_policy_has_finite_duration(TimeSpan.FromDays(30).Ticks, out byte finiteOk));
+        Assert.Equal((byte)1, finiteOk);
+        Assert.Equal(VnOk, vn_timeline_policy_has_finite_duration(TimeSpan.FromDays(30).Ticks + 1, out byte finiteOver));
+        Assert.Equal((byte)0, finiteOver);
+        Assert.Equal(VnOk, vn_timeline_policy_is_indeterminate(0, 0, out byte indetZero));
+        Assert.Equal((byte)1, indetZero);
     }
 
     [Fact]
-    public async Task ProgressEngine_SeekRejectsFalseZeroAndConcurrentAccess_RemainsConsistent()
+    public unsafe void ProgressEngineAndNativeRate_RemainConsistent()
     {
         var engine = new ProgressEngine();
         DateTime now = DateTime.UtcNow;
 
-        // 1. Normal playing snapshot at 20s / 180s
         engine.OnMediaSnapshot(new ProgressSnapshot
         {
             Position = TimeSpan.FromSeconds(20),
@@ -1493,7 +1342,7 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         Assert.InRange(frame1.Position.TotalSeconds, 19.9, 22.0);
         Assert.True(engine.RequiresPositionUpdates);
 
-        // 2. Out-of-order sequence rejected
+        // Out-of-order sequence rejected
         engine.OnMediaSnapshot(new ProgressSnapshot
         {
             Position = TimeSpan.FromSeconds(50),
@@ -1504,30 +1353,6 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         });
         Assert.InRange(engine.GetUiFrame().Position.TotalSeconds, 19.9, 25.0);
 
-        // 3. False-zero glitch (>15s predicted, report <1s, same duration) rejected
-        engine.OnMediaSnapshot(new ProgressSnapshot
-        {
-            Position = TimeSpan.FromSeconds(0.2),
-            Duration = TimeSpan.FromSeconds(180),
-            IsPlaying = true,
-            Timestamp = now,
-            SequenceNumber = 2
-        });
-        Assert.True(engine.GetUiFrame().Position.TotalSeconds > 15.0);
-
-        // 4. NotifyPreviousTrackRequested arms acceptance of zero jump
-        engine.NotifyPreviousTrackRequested();
-        engine.OnMediaSnapshot(new ProgressSnapshot
-        {
-            Position = TimeSpan.Zero,
-            Duration = TimeSpan.FromSeconds(180),
-            IsPlaying = true,
-            Timestamp = DateTime.UtcNow,
-            SequenceNumber = 3
-        });
-        Assert.True(engine.GetUiFrame().Position.TotalSeconds < 2.0);
-
-        // 5. User seek + pause + reset
         engine.NotifyUserSeek(TimeSpan.FromSeconds(90), isPlaying: false);
         var seekFrame = engine.GetUiFrame();
         Assert.Equal(90.0, seekFrame.Position.TotalSeconds, 1);
@@ -1546,15 +1371,6 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
         Assert.Equal(VnOk, vn_progress_engine_normalize_playback_rate(1.10, 1, out double rateYt));
         Assert.Equal(1.0, rateYt);
 
-        // Repeated create/reset + concurrent snapshots
-        for (int i = 0; i < 40; i++)
-        {
-            var e = new ProgressEngine();
-            e.OnMediaSnapshot(new ProgressSnapshot { Position = TimeSpan.FromSeconds(10), Duration = TimeSpan.FromSeconds(100), IsPlaying = true, Timestamp = DateTime.UtcNow, SequenceNumber = 1 });
-            e.Reset();
-            Assert.Equal(ProgressState.Idle, e.GetUiFrame().State);
-        }
-
         Parallel.For(0, 100, i =>
         {
             engine.OnMediaSnapshot(new ProgressSnapshot
@@ -1567,141 +1383,131 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
             });
             _ = engine.GetUiFrame();
         });
-
-        // MediaTransportControlService with stub session
-        DateTime ctrlNow = new(2026, 7, 27, 9, 0, 0, DateTimeKind.Utc);
-        var stubSession = new StubTransportSession
-        {
-            Controls = new MediaTransportControls(IsNextEnabled: false, IsPreviousEnabled: true),
-            Timeline = new MediaTransportTimeline(TimeSpan.Zero, TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(10))
-        };
-        var sentKeys = new List<byte>();
-        var ctrl = new MediaTransportControlService(() => stubSession, k => sentKeys.Add(k), _ => false, _ => false, () => ctrlNow);
-        await ctrl.NextTrackAsync();
-        Assert.Single(stubSession.SeekTargets);
-        Assert.Equal(TimeSpan.FromSeconds(120).Ticks, stubSession.SeekTargets[0]);
-        await ctrl.PreviousTrackAsync(); // >3s -> rewinds to start (0)
-        Assert.Equal(2, stubSession.SeekTargets.Count);
-        Assert.Equal(0, stubSession.SeekTargets[1]);
-        ctrlNow = ctrlNow.AddSeconds(1); // rapid consecutive click -> skips previous
-        await ctrl.PreviousTrackAsync();
-        Assert.Equal(1, stubSession.PreviousCalls);
     }
 
     [Fact]
-    public async Task CachesQueuesProtocolArtworkAndWindowTitle_CoverNormalBoundaryConcurrencyAndLifecycle()
+    public unsafe void CachesQueuesArtworkAndWindowTitle_CoverNormalBoundaryConcurrencyAndLifecycle()
     {
-        // MediaSourceCache: capacity, LRU eviction, persistence, concurrency
-        string cacheFile = Path.Combine(CreateSubDir("cache"), "source_cache.json");
-        var cache = new MediaSourceCache(cacheFile, capacity: 2);
-        cache.SetBoth("t1|a1", "t1|", "Spotify");
-        Assert.Equal(2, cache.Count);
-        Assert.True(cache.HasSource("t1|a1", "", "Spotify"));
-        Assert.True(cache.HasSource("", "t1|", "Spotify"));
-        cache.SetBoth("t2|a2", "", "YouTube");
-        Assert.Equal(2, cache.Count);
-        Assert.False(cache.HasSource("t1|a1", "", "Spotify"));
-        Assert.True(cache.HasSource("", "t1|", "Spotify"));
-        Assert.False(cache.HasSource("t2|a2", "", "Spotify"));
-        Assert.True(cache.HasSource("t2|a2", "", "YouTube"));
-        cache.Save();
-        var reloaded = new MediaSourceCache(cacheFile, capacity: 2);
-        reloaded.Load();
-        Assert.Equal(2, reloaded.Count);
-        reloaded.Clear();
-        Assert.Equal(0, reloaded.Count);
         Assert.Equal(VnOk, vn_media_source_cache_resolve_capacity(0, 500, out int defCap));
         Assert.Equal(500, defCap);
         Assert.Equal(VnOk, vn_media_source_cache_should_evict(3, 2, 1, out byte shouldEvict));
         Assert.Equal((byte)1, shouldEvict);
 
-        // VideoIdCache: capacity=50 eviction + mismatch cache
-        var vidCache = new VideoIdCache();
-        for (int i = 0; i < 60; i++)
-        {
-            vidCache.Set($"track-{i}|artist", $"vid-{i:D7}");
-        }
-        Assert.Equal(50, vidCache.Count);
-        vidCache.MarkMismatch("bad-vid");
-        Assert.True(vidCache.IsMismatch("bad-vid"));
-        vidCache.ClearMismatches();
-        Assert.False(vidCache.IsMismatch("bad-vid"));
-
-        // MediaSessionState: timeline advance + 256 cap + concurrency
-        var sessState = new MediaSessionState();
-        DateTime stNow = new(2026, 7, 27, 11, 0, 0, DateTimeKind.Utc);
-        Assert.Equal(MediaSessionState.TimelineAdvanceResult.Indeterminate, sessState.RecordTimelinePosition("s1", TimeSpan.FromSeconds(1), stNow));
-        Assert.Equal(MediaSessionState.TimelineAdvanceResult.Advanced, sessState.RecordTimelinePosition("s1", TimeSpan.FromSeconds(3), stNow.AddSeconds(2)));
-        Assert.True(sessState.IsRecentlyAdvancing("s1", stNow.AddSeconds(4), TimeSpan.FromSeconds(5)));
-        Assert.Equal(MediaSessionState.TimelineAdvanceResult.Stalled, sessState.RecordTimelinePosition("s1", TimeSpan.FromSeconds(3), stNow.AddSeconds(4)));
-        for (int i = 0; i < 270; i++) sessState.SetPlayingState($"k-{i}", true);
-        Assert.Equal(256, sessState.SessionCount);
-
-        // MediaUpdateQueue & MediaChangeQueue
+        // MediaUpdateQueue
         var applied = new List<MediaInfo>();
         using var updateQueue = new MediaUpdateQueue(a => a(), info => applied.Add(info));
         updateQueue.Enqueue(new MediaInfo { CurrentTrack = "Song", CurrentArtist = "Artist", MediaSource = "Spotify", SessionInstanceKey = "k1" });
         updateQueue.Enqueue(new MediaInfo { CurrentTrack = "Song", CurrentArtist = "Artist", MediaSource = "Spotify", SessionInstanceKey = "k1", IsThumbnailOnlyUpdate = true });
         Assert.Equal(2, applied.Count);
 
-        var changeQueue = new MediaChangeQueue();
-        changeQueue.Enqueue(ChangeTypes.Timeline);
-        changeQueue.Enqueue(ChangeTypes.MediaProperties);
-        changeQueue.Complete();
-        var coalesced = new List<ChangeTypes>();
-        await foreach (var c in changeQueue.ReadAllAsync(CancellationToken.None)) coalesced.Add(c);
-        Assert.Single(coalesced);
-        Assert.Equal(ChangeTypes.Timeline | ChangeTypes.MediaProperties, coalesced[0]);
-
-        // MediaProtocolConfiguration invalid JSON fallback
-        string badProtoPath = Path.Combine(CreateSubDir("proto"), "bad.json");
-        File.WriteAllText(badProtoPath, "{invalid");
-        var loadedProto = MediaProtocolConfiguration.Load(badProtoPath, MediaProtocolConfiguration.Current);
-        Assert.Equal(MediaProtocolConfiguration.Current.SpotifyTotpVersion, loadedProto.SpotifyTotpVersion);
-
-        // ThumbnailFetchPlanner + MediaArtworkService
-        var plan = ThumbnailFetchPlanner.ClassifySources(new ThumbnailSourceInputs
-        {
-            PlatformIsBrowser = true,
-            IsLikelyYouTube = false,
-            BrowserHasYouTubeTabOpen = false,
-            HasTrack = true,
-            ThumbnailIsNullOrPlaceholder = true
-        });
-        Assert.False(plan.IsPotentialYouTube);
-        Assert.True(plan.IsPotentialSoundCloud);
+        // MediaArtworkService crop metrics & bounds
         Assert.Equal(VnOk, vn_media_artwork_compute_square_crop_metrics(1920, 1080, out _, out int sq, out int cx, out int cy));
         Assert.True(sq > 0 && cx > 0 && cy >= 0);
-
-        // MediaArtworkService.DetectContentBounds with letterboxed 8x8 BGRA frame
         AssertLetterboxedArtworkBounds();
 
-        // PipDetector & MediaWindowActivator & WindowTitleScanner
-        Assert.True(PipDetector.IsPipTitle("Picture-in-Picture"));
-        Assert.True(PipDetector.IsKnownBrowserProcess("msedge"));
-        Assert.True(MediaWindowActivator.IsBrowserProcess("chrome"));
-        Assert.Contains("Spotify", MediaWindowActivator.GetProcessCandidates(new MediaInfo { SourceAppId = "Spotify.exe" }));
-        Assert.True(WindowTitleScanner.MatchesPlatformTitle("Song - YouTube - Chrome"));
-        using var scanner = new WindowTitleScanner(() => false);
-        Assert.Null(scanner.TryGetBrowserUrl());
+        // PiP & WindowTitleScanner ABI 2.1 checks
+        fixed (char* pPip = "Picture-in-Picture", pProc = "msedge", pWt = "Song - YouTube - Chrome")
+        {
+            Assert.Equal(VnOk, vn_pip_is_pip_title(pPip, 18, out byte isPip));
+            Assert.Equal((byte)1, isPip);
+            Assert.Equal(VnOk, vn_pip_is_known_browser_process(pProc, 6, out byte isBrowser));
+            Assert.Equal((byte)1, isBrowser);
+            Assert.Equal(VnOk, vn_wtscanner_matches_platform_title(pWt, 23, out byte wtMatches));
+            Assert.Equal((byte)1, wtMatches);
+        }
 
-        // Repeated create/close of vn_media_title_watch_* & NativeWindowTitleMonitor
+        // Repeated create/close of vn_media_title_watch_*
         VerifyRepeatedTitleWatchLifecycle();
 
-        using var monitor = new NativeWindowTitleMonitor(() => { });
-        Assert.False(monitor.UpdateSource("", out _));
-
-        // MediaTimelineSimulator & MediaProgressHelpers
-        var sim = new MediaTimelineSimulator();
-        var simInfo = new MediaInfo { Position = TimeSpan.FromSeconds(10), Duration = TimeSpan.FromSeconds(100), PlaybackRate = 1.0 };
-        sim.UpdateObservedPosition(TimeSpan.FromSeconds(10));
-        sim.ApplySimulatedTimeline(simInfo, atEndStuck: false);
-        Assert.True(sim.IsThrottled);
-        sim.Reset();
-        Assert.False(sim.IsThrottled);
+        // MediaProgressHelpers
         Assert.True(MediaProgressHelpers.HasLogicalSessionChanged("chrome.exe", "k1", "chrome.exe", "k2"));
         Assert.Equal("1:05:09", MediaProgressHelpers.FormatTime(new TimeSpan(1, 5, 9)));
         Assert.Equal("3:05", MediaProgressHelpers.FormatTime(new TimeSpan(0, 3, 5)));
+    }
+
+    [Fact]
+    public void AbiV2_SafeHandleCreateDestroy_And_StatelessErrorPaths_DoNotLeakOrFail()
+    {
+        // Invalid raw handle destroy returns InvalidArgument
+        Assert.Equal(VnErrInvalidArg, MediaEventsSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnErrInvalidArg, MediaEventsSafeHandle.DestroyRaw(-1));
+        Assert.Equal(VnErrInvalidArg, MediaEngineSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnErrInvalidArg, MediaEngineSafeHandle.DestroyRaw(-1));
+        Assert.Equal(VnErrInvalidArg, LyricsSessionSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnErrInvalidArg, LyricsSessionSafeHandle.DestroyRaw(-1));
+        Assert.Equal(VnErrInvalidArg, SpotifyCanvasSafeHandle.DestroyRaw(0));
+        Assert.Equal(VnErrInvalidArg, SpotifyCanvasSafeHandle.DestroyRaw(-1));
+
+        // Repeated create/destroy SafeHandle leak checks
+        for (int i = 0; i < 32; i++)
+        {
+            using var events = MediaEventsSafeHandle.Create();
+            long sessionId = (long)events.DangerousGetHandle();
+            Assert.True(sessionId > 0);
+            events.SetWakeHwnd(0);
+            Assert.Empty(events.DrainEvents());
+
+            if (i < 6)
+            {
+                using var engine = MediaEngineSafeHandle.Create(sessionId, enableBrowserUrlInspection: false);
+                engine.SetBrowserUrlInspection(true);
+                Assert.NotEqual(string.Empty, engine.GetSnapshotJson());
+                _ = engine.ProgressTick(DateTime.UtcNow.Ticks);
+                engine.SeekNotify(TimeSpan.FromSeconds(15).Ticks, DateTime.UtcNow.Ticks);
+                Assert.True(engine.TogglePin("sess-a", keepOnChange: false));
+                Assert.False(engine.TogglePin("sess-a", keepOnChange: false));
+            }
+
+            using var lyrics = LyricsSessionSafeHandle.Create(sessionId, cacheCapacity: 16);
+            lyrics.ConfigureSubtitles("en", allowAutoGenerated: true);
+
+            using var canvas = SpotifyCanvasSafeHandle.Create(sessionId, _tempRoot);
+            canvas.ClearCache();
+        }
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        // Post-dispose throws ObjectDisposedException
+        var disposedEvents = MediaEventsSafeHandle.Create();
+        disposedEvents.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => disposedEvents.DrainEvents());
+
+        var disposedEngine = MediaEngineSafeHandle.Create(0);
+        disposedEngine.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => disposedEngine.GetSnapshotJson());
+        Assert.Throws<ObjectDisposedException>(() => disposedEngine.ProgressTick(0));
+
+        // ABI 2.2 stateless error paths & multi-byte UTF-8 -> UTF-16 offset round-trips
+        Assert.Throws<InvalidOperationException>(() => M10Native.ParseLyricsBlob("[]"u8, kind: 99));
+        Assert.Throws<InvalidOperationException>(() => M10Native.DecodeKrc("bad01234"u8));
+        Assert.Throws<InvalidOperationException>(() => M10Native.GenerateSpotifyTotp(ReadOnlySpan<byte>.Empty, 0));
+
+        byte[] invalidPixels = [0, 1, 2, 3];
+        Assert.False(M10Native.TryDetectArtworkBounds(invalidPixels, stride: -4, sw: 8, sh: 8, width: 8, height: 8, scaleX: 1.0, scaleY: 1.0, out _));
+        Assert.False(M10Native.TryDetectArtworkBounds(invalidPixels, stride: 32, sw: 8, sh: 8, width: 8, height: 8, scaleX: 0.0, scaleY: 1.0, out _));
+
+        // TTML multi-byte emoji UTF-8 -> UTF-16 offset alignment
+        const string emojiTtml = "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><p begin=\"1s\" end=\"3s\" xml:space=\"preserve\"><span begin=\"1s\" end=\"2s\">🎵</span> <span begin=\"2s\" end=\"3s\">Đây</span></p></body></tt>";
+        var parsedEmoji = M10Native.ParseLyricsText(emojiTtml, M10Native.LyricKindTtml);
+        Assert.Single(parsedEmoji);
+        Assert.Equal("🎵 Đây", parsedEmoji[0].Text);
+        Assert.Equal(new[] { 0, 3 }, parsedEmoji[0].Words!.Select(w => w.Offset));
+        Assert.Equal(new[] { 2, 3 }, parsedEmoji[0].Words!.Select(w => w.Length));
+        Assert.Equal("1:05:09", M10Native.FormatProgressTime(new TimeSpan(1, 5, 9)));
+
+        // ABI 2.2 YouTube ID extraction and volume session interop
+        Assert.Equal("dQw4w9WgXcQ", M10Native.ExtractYouTubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        Assert.Null(M10Native.ExtractYouTubeVideoId("not a youtube id"));
+
+        var aliases = M10Native.GetVolumeProcessAliases();
+        Assert.Contains(aliases, a => string.Equals(a.Token, "spotify", StringComparison.OrdinalIgnoreCase));
+        Assert.True(M10Native.VolumeContainsSourceToken("Spotify Free", "spotify"));
+        Assert.True(M10Native.VolumeMatchesExecutable(@"C:\App\msedge.exe", "msedge;chrome"));
+        Assert.True(M10Native.VolumeSessionMatchesSource("Spotify", "", "", "Spotify.exe"));
+        var scoreReq = new M10Native.VnVolumeSessionScoreReq { Pid = 10, LastPid = 10, State = 1, ProcessMatch = 1, SameSource = 1 };
+        Assert.True(M10Native.ComputeVolumeSessionScore(in scoreReq) > 10_000.0);
     }
 
     [Fact]

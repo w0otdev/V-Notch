@@ -1,936 +1,616 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Globalization;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
-using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using VNotch.Interop;
 using VNotch.Models;
 using Windows.Media.Control;
+using Windows.Storage.Streams;
 
 namespace VNotch.Services;
 
-public sealed partial class MediaDetectionService : IMediaDetectionService, IAsyncDisposable
+/// <summary>
+/// Thin WPF presentation and WinRT SMTC thumbnail facade over Rust ABI 2.2 <c>MediaEngineSafeHandle</c>.
+/// </summary>
+public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDisposable
 {
-    private const string NativeDll = NativeAbi.LibraryName;
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnMediaPublishParams
-    {
-        public byte ForceRefresh;
-        public byte MetadataChanged;
-        public byte ThumbnailChanged;
-        public byte PlaybackChanged;
-        public byte TimelineChanged;
-        public byte SourceChanged;
-        public byte SeekCapabilityChanged;
-        public byte PipChanged;
-        public byte ThrottleChanged;
-        public byte IsThrottled;
-        public byte IsPlaying;
-        public long PositionTicks;
-        public long LastPositionTicks;
-        public long DurationTicks;
-        public long NowUtcTicks;
-        public long StartupSyncUntilUtcTicks;
-    }
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_media_detection_resolve_heartbeat_interval_ms(
-        int detectionMode,
-        out int outIntervalMs);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_media_detection_should_skip_heartbeat(
-        int detectionMode,
-        long lastEventTicks,
-        long nowUtcTicks,
-        out byte outSkip);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_media_detection_evaluate_should_publish(
-        in VnMediaPublishParams @params,
-        out byte outShouldPublish);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_media_detection_extract_process_name(
-    ReadOnlySpan<char> sourceApp,
-    int sourceAppLen,
-    Span<char> outBuf,
-    int outCap,
-    out int outLen);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_media_detection_extract_youtube_video_id(
-        ReadOnlySpan<char> url,
-        int urlLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_media_detection_get_spotify_window_title(
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_media_detection_evaluate_spotify_secondary_correction(
-        ReadOnlySpan<char> groundTruth,
-        int groundTruthLen,
-        ReadOnlySpan<char> currentTrack,
-        int currentTrackLen,
-        ReadOnlySpan<char> currentArtist,
-        int currentArtistLen,
-        Span<char> outTrack,
-        int trackCap,
-        out int outTrackLen,
-        Span<char> outArtist,
-        int artistCap,
-        out int outArtistLen,
-        out byte outCorrected);
-
-    private enum ServiceLifecycleState
-    {
-        Stopped,
-        Starting,
-        Running,
-        Stopping,
-        Disposed
-    }
-
-    private const string MediaSessionLogTag = "MEDIA-SESSION";
-    private const string MediaThumbCropLogTag = "MEDIA-THUMB-CROP";
-    private const string SpotifyPlatformName = "Spotify";
-    private const string YouTubePlatformName = "YouTube";
-    private const string SoundCloudPlatformName = "SoundCloud";
-    private const string YouTubeLowerPlatformName = "youtube";
-    private const string MediaStopLogTag = "MEDIA-STOP";
-
-    private readonly object _lifecycleLock = new();
-    private ServiceLifecycleState _state = ServiceLifecycleState.Stopped;
-    private Task _stopTask = Task.CompletedTask;
-    private bool _restartRequested;
-    private int _lifecycleGeneration;
-    private Task? _initTask;
-    private Task? _processingTask;
-    private Task? _heartbeatTask;
-    private Task? _stagedRefreshTask;
-    private Task _workerDrainTask = Task.CompletedTask;
-    private Task? _disposeTask;
-    private readonly Func<CancellationToken, Task<GlobalSystemMediaTransportControlsSessionManager?>>? _sessionManagerFactory;
-
-    internal Task? InitTask => _initTask;
-    internal Task? ProcessingTask => _processingTask;
-    internal Task? HeartbeatTask => _heartbeatTask;
-    internal SemaphoreSlim UpdateLock => _updateLock;
-    internal MediaTimelineSimulator Timeline => _timelineSimulator;
-    internal MediaPinReconnectWindow PinReconnect => _pinReconnect;
-    internal CancellationTokenSource? ThumbnailCancellation => _thumbCts;
-    internal void SetSessionManagerForTest(GlobalSystemMediaTransportControlsSessionManager manager) => _sessionManager = manager;
-    internal GlobalSystemMediaTransportControlsSession? ActiveDisplaySession => _activeDisplaySession;
-
-    internal void SetRunningWorkerForTest(Task? worker, CancellationTokenSource? lifetime)
-    {
-        _bgCts = lifetime;
-        _processingTask = worker;
-        _state = ServiceLifecycleState.Running;
-    }
-
-    internal void SetRecentBrowserMediaForTest(DateTime observedAt)
-    {
-        _lastSource = "Browser";
-        _emptyMetadataStartTime = observedAt;
-    }
-
-    internal bool IsRunning => _state == ServiceLifecycleState.Running;
-    internal bool IsStarting => _state == ServiceLifecycleState.Starting;
-    internal bool IsStopped => _state == ServiceLifecycleState.Stopped;
-    internal bool IsDisposed => _state == ServiceLifecycleState.Disposed;
-    internal BitmapSource? CachedThumbnail { get; set; }
-
-    private GlobalSystemMediaTransportControlsSessionManager? _sessionManager;
-    private bool _disposed;
-    private readonly SemaphoreSlim _updateLock = new(1, 1);
-    private readonly IMediaMetadataLookupService _metadataLookup;
     private readonly IMediaArtworkService _artworkService;
-    private readonly IWindowTitleScanner _windowTitleScanner;
-    private readonly Func<string> _spotifyWindowTitle;
-    private readonly MediaSessionVolumeService _volumeService;
-    private readonly MediaTransportControlService _transportService;
+    private readonly MediaSessionVolumeService _volumeService = new();
+    private readonly object _stateLock = new();
+    private readonly HashSet<Task> _activeArtworkTasks = [];
+    private MediaEngineSafeHandle? _engine;
+    private IDisposable? _subscription;
+    private MediaInfo _currentInfo = new();
+    private string _pinnedSessionKey = string.Empty;
+    private bool _keepPinnedOnTrackChange;
+    private bool _enableBrowserUrlInspection = true;
+    private string _artworkTrackKey = string.Empty;
+    private BitmapSource? _artworkBitmap;
+    private CancellationTokenSource? _artworkCts;
+    private long _sessionEpoch;
+    private bool _receivedLiveEvent;
+    private bool _disposed;
 
-    private readonly MediaChangeQueue _changes = new();
-    private CancellationTokenSource? _bgCts;
-    private DetectionMode _currentMode = DetectionMode.Idle;
-    private long _lastEventTimeTicks;
-    private int _awaitingMetadataPollGeneration;
-    private DateTime _transientSessionGapStartedUtc = DateTime.MinValue;
-    private DateTime _youtubeAdTransitionStartedUtc = DateTime.MinValue;
-    private DateTime _startupProgressSyncUntilUtc = DateTime.MinValue;
-
-    public event EventHandler<MediaInfo>? MediaChanged;
-
-    private string _lastTrackSignature = "";
-    private string _lastThumbTrackIdentity = "";
-    private string _cachedThumbnailSource = "";
-
-    private string _pendingSessionInstanceKey = "";
-    private DateTime _pendingSessionStartTime = DateTime.MinValue;
-    private string _pendingNewTrackKey = "";
-    private DateTime _pendingNewTrackSince = DateTime.MinValue;
-
-    private CancellationTokenSource? _thumbCts;
-    private string _lastStableTrackSignature = "";
-    private DateTime _emptyMetadataStartTime = DateTime.MinValue;
-    private readonly MediaSessionState _sessionState = new();
-    private readonly MediaSourceCache _sourceCache;
-    private string _latestPlayingSessionKey = "";
-    private DateTime _latestPlayingSessionStartUtc = DateTime.MinValue;
-
-    private DateTime _lastMetadataChangeTime = DateTime.MinValue;
-    private string _lastTrackName = "";
-    private bool _isNewTrackThisUpdate;
-    private string _throttledStaleSmtcTrack = "";
-    private BitmapSource? _lastInitialCroppedThumbnail;
-    private readonly MediaTimelineSimulator _timelineSimulator = new();
-    private readonly MediaTimelineClassifier _timelineClassifier = new();
-    private string _lastSoundCloudArtworkIdentity = "";
-    private DateTime _lastSoundCloudArtworkAttemptTimeUtc = DateTime.MinValue;
-    private int _soundCloudArtworkAttemptCount = 0;
-    private const int MaxSoundCloudArtworkAttemptsPerTrack = 2;
-    private string _youTubeFetchIdentity = "";
-    private DateTime _lastYouTubeThumbnailAttemptTimeUtc = DateTime.MinValue;
-    private int _youTubeFetchGeneration;
-    private int _youTubeFetchInFlight;
-    private string _soundCloudFetchIdentity = "";
-    private int _soundCloudFetchGeneration = 0;
-    private int _soundCloudFetchInFlight = 0;
-    private int _thumbnailFetchGeneration = 0;
-    private ArtworkFingerprint? _lastSessionArtworkFingerprint;
-    private int _sessionArtworkGeneration = -1;
-    private int _deferredThumbRefreshGeneration = -1;
-    private static readonly TimeSpan YouTubeThumbnailRetryInterval = TimeSpan.FromSeconds(1.1);
-    private static readonly TimeSpan SoundCloudArtworkRetryInterval = TimeSpan.FromSeconds(1.1);
-
-    private string _lastSource = "";
-    private bool _lastIsPlaying = false;
-    private bool _lastIsPictureInPicture = false;
-    private bool _lastIsThrottled = false;
-    private bool _lastSeekEnabled = false;
-    private TimeSpan _lastPosition = TimeSpan.Zero;
-    private string _lastPublishedSignature = "";
-    private string _lastPublishedTrackIdentity = "";
-    private string _lastPublishedTrackOnlyIdentity = "";
-    private string _lastPublishedSourceAppId = "";
-    private string _lastPublishedSessionInstanceKey = "";
-
-    private DateTime _lastSourceConfirmedTime = DateTime.MinValue;
-    private string _stableSource = "";
-    private string _stableArtist = "";
-    private string _stableSourceTrackIdentity = "";
-    private const int MaxSpotifyArtistCacheEntries = 512;
-    private readonly ConcurrentDictionary<string, string> _spotifyArtistCache = new(StringComparer.OrdinalIgnoreCase);
-
-    public MediaDetectionService(
-        IMediaMetadataLookupService metadataLookup,
-        IMediaArtworkService artworkService,
-        IWindowTitleScanner windowTitleScanner)
-        : this(metadataLookup, artworkService, windowTitleScanner, null)
+    public MediaDetectionService(IMediaArtworkService artworkService)
     {
+        _artworkService = artworkService ?? throw new ArgumentNullException(nameof(artworkService));
     }
 
-    internal MediaDetectionService(
-        IMediaMetadataLookupService metadataLookup,
-        IMediaArtworkService artworkService,
-        IWindowTitleScanner windowTitleScanner,
-        Func<CancellationToken, Task<GlobalSystemMediaTransportControlsSessionManager?>>? sessionManagerFactory,
-        MediaSourceCache? sourceCache = null,
-        Func<string>? spotifyWindowTitle = null)
-    {
-        _metadataLookup = metadataLookup;
-        _artworkService = artworkService;
-        _windowTitleScanner = windowTitleScanner;
-        _pinReconnect = new MediaPinReconnectWindow(() => _changes.Enqueue(ChangeTypes.ForceRefresh));
-        _spotifyWindowTitle = spotifyWindowTitle ?? GetSpotifyWindowTitle;
-        _sessionManagerFactory = sessionManagerFactory;
-        _volumeService = new MediaSessionVolumeService();
-        _transportService = new MediaTransportControlService(GetActiveSession);
-
-        _sourceCache = sourceCache ?? new MediaSourceCache();
-        _sourceCache.Load();
-    }
     public IMediaArtworkService ArtworkService => _artworkService;
-
-    private sealed record PinnedSession(string Key, string Source, GlobalSystemMediaTransportControlsSession Session,
-        string Track, string SourceAppId, HashSet<string> OtherSessionKeys, string PreviousKey = "");
-    private volatile bool _keepPinnedOnTrackChange = true;
 
     public bool KeepPinnedOnTrackChange
     {
-        get => _keepPinnedOnTrackChange;
-        set => _keepPinnedOnTrackChange = value;
-    }
-    private PinnedSession? _pinnedSession;
-    private readonly MediaPinReconnectWindow _pinReconnect;
-    private MediaInfo? _lastPublishedInfo;
-    private bool _pinClosedThisUpdate;
-
-    public bool IsSessionPinned(string? sessionKey)
-    {
-        var pinned = Volatile.Read(ref _pinnedSession);
-        return pinned != null && !string.IsNullOrEmpty(sessionKey)
-            && (pinned.Key == sessionKey || pinned.PreviousKey == sessionKey);
+        get => Volatile.Read(ref _keepPinnedOnTrackChange);
+        set => Volatile.Write(ref _keepPinnedOnTrackChange, value);
     }
 
-    public bool AcceptsMediaUpdate(MediaInfo info)
+    public bool EnableBrowserUrlInspection
     {
-        var pinned = Volatile.Read(ref _pinnedSession);
-        return pinned == null || pinned.Key == info.SessionInstanceKey;
-    }
-
-    public bool ToggleSessionPin(MediaInfo info)
-    {
-        string sessionKey = info.SessionInstanceKey;
-        if (string.IsNullOrEmpty(sessionKey)) return false;
-        if (IsSessionPinned(sessionKey))
-            Interlocked.Exchange(ref _pinnedSession, null);
-        else
+        get => Volatile.Read(ref _enableBrowserUrlInspection);
+        set
         {
-            try
+            lock (_stateLock)
             {
-                // The displayed snapshot may lag behind the detector. Resolve the
-                // clicked session from the list rather than trusting active display.
-                var sessions = _sessionManager?.GetSessions();
-                var session = sessions?.FirstOrDefault(s => BuildSessionInstanceKey(s) == sessionKey);
-                if (session == null || sessions == null) return false;
-                var others = sessions.Select(BuildSessionInstanceKey).Where(key => key != sessionKey).ToHashSet(StringComparer.Ordinal);
-                Interlocked.Exchange(ref _pinnedSession, new PinnedSession(sessionKey, info.MediaSource, session,
-                    BuildTrackIdentity(info.CurrentTrack, ""), info.SourceAppId, others));
-            }
-            catch (Exception ex)
-            {
-                RuntimeLog.Warn("MEDIA-PIN", $"Unable to pin displayed session: {ex.Message}");
-                return false;
-            }
-        }
-        _pinReconnect.Reset();
-        _changes.Enqueue(ChangeTypes.ForceRefresh);
-        return true;
-    }
-
-    private GlobalSystemMediaTransportControlsSession? GetActiveSession()
-    {
-        var pinned = Volatile.Read(ref _pinnedSession);
-        if (pinned != null) return pinned.Session;
-
-        if (_activeDisplaySession != null)
-            return _activeDisplaySession;
-
-        if (!string.IsNullOrEmpty(_lastPublishedSourceAppId))
-        {
-            var match = FindSessionBySourceAppId(_lastPublishedSourceAppId);
-            if (match != null)
-                return match;
-        }
-
-        return _currentSession ?? _sessionManager?.GetCurrentSession();
-    }
-
-    private GlobalSystemMediaTransportControlsSession? FindSessionBySourceAppId(string sourceAppId)
-    {
-        try
-        {
-            var sessions = _sessionManager?.GetSessions();
-            if (sessions == null) return null;
-
-            foreach (var s in sessions)
-            {
-                var id = s.SourceAppUserModelId ?? "";
-                if (string.Equals(id, sourceAppId, StringComparison.OrdinalIgnoreCase))
-                {
-                    return s;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Log("MEDIA-FIND-SESSION", $"Failed to find session for {sourceAppId}: {ex.Message}");
-        }
-        return null;
-    }
-
-    private GlobalSystemMediaTransportControlsSession? _currentSession;
-    private GlobalSystemMediaTransportControlsSession? _activeDisplaySession;
-
-    public void Start()
-    {
-        lock (_lifecycleLock)
-        {
-            if (_disposed || _state == ServiceLifecycleState.Disposed) return;
-            if (_state == ServiceLifecycleState.Starting || _state == ServiceLifecycleState.Running) return;
-            if (_state == ServiceLifecycleState.Stopping)
-            {
-                if (_restartRequested) return;
-                _restartRequested = true;
-                RestartAfterStopAsync(_stopTask).SafeFireAndForget("MEDIA-RESTART");
-                return;
-            }
-
-            _restartRequested = false;
-            _state = ServiceLifecycleState.Starting;
-            int generation = unchecked(++_lifecycleGeneration);
-
-            var previousCts = Interlocked.Exchange(ref _bgCts, null);
-            previousCts?.Cancel();
-
-            var nextCts = new CancellationTokenSource();
-            Volatile.Write(ref _bgCts, nextCts);
-            var ct = nextCts.Token;
-
-            _startupProgressSyncUntilUtc = DateTime.UtcNow.AddSeconds(5);
-            _initTask = StartCoreAsync(generation, ct);
-        }
-    }
-
-    private async Task StartCoreAsync(int generation, CancellationToken ct)
-    {
-        try
-        {
-            var sessionManager = await GetSessionManagerAsync(ct).ConfigureAwait(false);
-
-            lock (_lifecycleLock)
-            {
-                if (ct.IsCancellationRequested || _disposed || generation != _lifecycleGeneration || _state != ServiceLifecycleState.Starting)
+                if (_enableBrowserUrlInspection == value)
                 {
                     return;
                 }
 
-                _sessionManager = sessionManager;
-                if (_sessionManager != null)
+                _enableBrowserUrlInspection = value;
+                if (_engine is { IsClosed: false, IsInvalid: false } active)
                 {
-                    _sessionManager.CurrentSessionChanged += OnSessionChanged;
-                    _sessionManager.SessionsChanged += OnSessionsChanged;
-                    SubscribeToCurrentSession();
-                }
-
-                _state = ServiceLifecycleState.Running;
-
-                _processingTask = Task.Run(() => ProcessingLoopAsync(ct), ct);
-                _heartbeatTask = Task.Run(() => HeartbeatLoopAsync(ct), ct);
-                _stagedRefreshTask = Task.Run(() => RunStagedRefreshAsync(ct), ct);
-            }
-
-            _changes.Enqueue(ChangeTypes.ForceRefresh);
-        }
-        catch (OperationCanceledException)
-        {
-            // Expected on cancellation during init
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Log("MEDIA-INIT", $"Failed to init SMTC: {ex.Message}");
-            lock (_lifecycleLock)
-            {
-                if (generation == _lifecycleGeneration && _state == ServiceLifecycleState.Starting)
-                {
-                    _state = ServiceLifecycleState.Stopped;
+                    active.SetBrowserUrlInspection(value);
                 }
             }
         }
     }
 
-    private async Task<GlobalSystemMediaTransportControlsSessionManager?> GetSessionManagerAsync(CancellationToken ct)
+    public event EventHandler<MediaInfo>? MediaChanged;
+
+    public bool IsSessionPinned(string? sessionKey)
     {
-        if (_sessionManagerFactory != null)
+        if (string.IsNullOrEmpty(sessionKey))
         {
-            return await _sessionManagerFactory(ct).ConfigureAwait(false);
+            return false;
         }
 
-        return await GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(ct).ConfigureAwait(false);
+        lock (_stateLock)
+        {
+            return string.Equals(_pinnedSessionKey, sessionKey, StringComparison.Ordinal);
+        }
     }
 
-    private async Task RunStagedRefreshAsync(CancellationToken ct)
+    public bool ToggleSessionPin(MediaInfo info)
     {
-        int[] stagedDelaysMs = { 120, 350, 800 };
-        foreach (int delayMs in stagedDelaysMs)
+        ArgumentNullException.ThrowIfNull(info);
+        MediaEngineSafeHandle? engine;
+        lock (_stateLock)
         {
-            try
+            engine = _engine;
+            if (engine is null || engine.IsClosed || engine.IsInvalid)
             {
-                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                return false;
             }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-
-            if (_disposed || ct.IsCancellationRequested)
-            {
-                return;
-            }
-
-            _changes.Enqueue(ChangeTypes.ForceRefresh);
         }
+
+        string key = info.SessionInstanceKey ?? string.Empty;
+        bool pinned = engine.TogglePin(key, KeepPinnedOnTrackChange);
+        lock (_stateLock)
+        {
+            _pinnedSessionKey = pinned ? key : string.Empty;
+        }
+
+        return pinned;
+    }
+
+    public Task<YouTubeLookupResult?> TryGetYouTubeVideoIdWithInfoAsync(string title, CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested || string.IsNullOrWhiteSpace(title))
+        {
+            return Task.FromResult<YouTubeLookupResult?>(null);
+        }
+
+        string? id = M10Native.ExtractYouTubeVideoId(title);
+        if (!string.IsNullOrEmpty(id))
+        {
+            return Task.FromResult<YouTubeLookupResult?>(new YouTubeLookupResult
+            {
+                Id = id,
+                Title = title,
+            });
+        }
+
+        lock (_stateLock)
+        {
+            if (string.Equals(_currentInfo.CurrentTrack, title, StringComparison.Ordinal) &&
+                !string.IsNullOrEmpty(_currentInfo.YouTubeVideoId))
+            {
+                return Task.FromResult<YouTubeLookupResult?>(new YouTubeLookupResult
+                {
+                    Id = _currentInfo.YouTubeVideoId,
+                    Title = title,
+                });
+            }
+        }
+
+        return Task.FromResult<YouTubeLookupResult?>(null);
+    }
+
+    public bool AcceptsMediaUpdate(MediaInfo info) => !Volatile.Read(ref _disposed);
+
+    public void Start()
+    {
+        MediaEngineSafeHandle createdEngine;
+        long epoch;
+        lock (_stateLock)
+        {
+            if (_disposed || _engine is not null)
+            {
+                return;
+            }
+
+            epoch = ++_sessionEpoch;
+            _receivedLiveEvent = false;
+            createdEngine = MediaEngineSafeHandle.Create(
+                M10SessionChannel.Shared.SessionHandle,
+                M10SessionChannel.Shared.WakeHwnd,
+                _enableBrowserUrlInspection);
+            _engine = createdEngine;
+            _subscription = M10SessionChannel.Shared.Subscribe(OnSessionEvent);
+        }
+
+        createdEngine.Start();
+        PublishInitialSnapshot(createdEngine, epoch);
     }
 
     public void Stop()
     {
-        StopAsync().SafeFireAndForget("MEDIA-STOP");
-    }
-
-    public Task StopAsync()
-    {
-        lock (_lifecycleLock)
+        MediaEngineSafeHandle? engine;
+        IDisposable? subscription;
+        CancellationTokenSource? artworkCts;
+        lock (_stateLock)
         {
-            _restartRequested = false;
-            if (_state == ServiceLifecycleState.Stopping) return _stopTask;
-            return _stopTask = StopCoreAsync(isDisposing: false);
+            _sessionEpoch++;
+            engine = _engine;
+            _engine = null;
+            subscription = _subscription;
+            _subscription = null;
+            artworkCts = _artworkCts;
+            _artworkCts = null;
+        }
+
+        artworkCts?.Cancel();
+        artworkCts?.Dispose();
+        subscription?.Dispose();
+        if (engine is not null)
+        {
+            engine.Stop();
+            engine.Dispose();
         }
     }
 
-    private async Task RestartAfterStopAsync(Task stopping)
+    public async Task StopAsync()
     {
-        await stopping.ConfigureAwait(false);
-        lock (_lifecycleLock)
-        {
-            if (!_restartRequested || _disposed) return;
-            _restartRequested = false;
-            Start();
-        }
+        Stop();
+        await DrainShutdownAsync().ConfigureAwait(false);
     }
 
-    private void SubscribeToCurrentSession()
+    public Task DrainShutdownAsync()
     {
-        if (_currentSession != null)
+        Task[] pending;
+        lock (_stateLock)
         {
-            if (!AreSameSession(_currentSession, _activeDisplaySession))
+            if (_activeArtworkTasks.Count == 0)
             {
-                try
-                {
-                    _currentSession.TimelinePropertiesChanged -= OnTimelineChanged;
-                    _currentSession.PlaybackInfoChanged -= OnPlaybackChanged;
-                    _currentSession.MediaPropertiesChanged -= OnMediaPropertiesChanged;
-                }
-                catch (Exception ex)
-                {
-                    RuntimeLog.Error("MEDIA-UNSUBSCRIBE", ex.ToString());
-                }
+                return Task.CompletedTask;
             }
-            _currentSession = null;
+
+            pending = [.. _activeArtworkTasks];
         }
 
-        var sessionManager = _sessionManager;
-        if (sessionManager == null) return;
-
-        try
-        {
-            _currentSession = sessionManager.GetCurrentSession();
-            if (_currentSession != null && !AreSameSession(_currentSession, _activeDisplaySession))
-            {
-                _currentSession.TimelinePropertiesChanged += OnTimelineChanged;
-                _currentSession.PlaybackInfoChanged += OnPlaybackChanged;
-                _currentSession.MediaPropertiesChanged += OnMediaPropertiesChanged;
-                RuntimeLog.Debug(MediaSessionLogTag, $"Subscribed to session: {_currentSession.SourceAppUserModelId}");
-            }
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Log(MediaSessionLogTag, $"Failed to subscribe to session: {ex.Message}");
-        }
+        return Task.WhenAll(pending);
     }
 
-    private void UnsubscribeFromSession()
+    public Task PlayPauseAsync() => RunTransportAsync(M10Native.TransportToggle);
+
+    public Task NextTrackAsync() => RunTransportAsync(M10Native.TransportNext);
+
+    public Task PreviousTrackAsync() => RunTransportAsync(M10Native.TransportPrev);
+
+    public Task SeekAsync(TimeSpan position)
     {
-        if (_currentSession != null)
+        TimeSpan clamped = position < TimeSpan.Zero ? TimeSpan.Zero : position;
+        return RunTransportAsync(M10Native.TransportSeek, clamped.Ticks);
+    }
+
+    public Task SeekRelativeAsync(double seconds)
+    {
+        TimeSpan current;
+        lock (_stateLock)
         {
-            try
-            {
-                _currentSession.TimelinePropertiesChanged -= OnTimelineChanged;
-                _currentSession.PlaybackInfoChanged -= OnPlaybackChanged;
-                _currentSession.MediaPropertiesChanged -= OnMediaPropertiesChanged;
-            }
-            catch (Exception ex)
-            {
-                RuntimeLog.Error("MEDIA-UNSUBSCRIBE", ex.ToString());
-            }
+            current = _currentInfo.Position;
         }
 
-        DetachActiveDisplaySession();
-        _currentSession = null;
+        return SeekAsync(current + TimeSpan.FromSeconds(seconds));
     }
 
-    private void DetachActiveDisplaySession()
-    {
-        if (_activeDisplaySession != null && !AreSameSession(_activeDisplaySession, _currentSession))
-        {
-            try
-            {
-                _activeDisplaySession.MediaPropertiesChanged -= OnMediaPropertiesChanged;
-                _activeDisplaySession.PlaybackInfoChanged -= OnPlaybackChanged;
-                _activeDisplaySession.TimelinePropertiesChanged -= OnTimelineChanged;
-            }
-            catch (Exception ex)
-            {
-                RuntimeLog.Error("MEDIA-DETECT-UNSUB", ex.ToString());
-            }
-        }
-
-        _activeDisplaySession = null;
-    }
-
-    private void OnTimelineChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
-    {
-        Interlocked.Exchange(ref _lastEventTimeTicks, DateTime.UtcNow.Ticks);
-        _changes.Enqueue(ChangeTypes.Timeline);
-    }
-
-    private void OnPlaybackChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
-    {
-        Interlocked.Exchange(ref _lastEventTimeTicks, DateTime.UtcNow.Ticks);
-        _changes.Enqueue(ChangeTypes.Playback);
-    }
-
-    private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
-    {
-        Interlocked.Exchange(ref _lastEventTimeTicks, DateTime.UtcNow.Ticks);
-        _changes.Enqueue(ChangeTypes.MediaProperties);
-    }
-
-    private void OnSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args)
-    {
-        Log("Session Changed", "System-wide session focus shifted");
-        _changes.Enqueue(ChangeTypes.SessionChanged);
-    }
-
-    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args)
-    {
-        Log("Sessions Changed", "Session list changed (app opened/closed)");
-        _changes.Enqueue(ChangeTypes.SessionChanged);
-    }
-
-    private static void Log(string tag, string message)
-    {
-        RuntimeLog.Log($"MEDIA-{tag}", message);
-    }
-
-    private async Task ProcessingLoopAsync(CancellationToken ct)
-    {
-        await foreach (var types in _changes.ReadAllAsync(ct).ConfigureAwait(false))
-        {
-            try
-            {
-                const ChangeTypes ForceRefreshMask = ChangeTypes.MediaProperties
-                    | ChangeTypes.Playback
-                    | ChangeTypes.SessionChanged
-                    | ChangeTypes.ForceRefresh;
-                bool forceRefresh = (types & ForceRefreshMask) != 0;
-
-                if ((types & ChangeTypes.SessionChanged) != 0)
-                {
-                    SubscribeToCurrentSession();
-                }
-
-                await UpdateMediaInfoAsync(forceRefresh, ct).ConfigureAwait(false);
-                SyncTitleMonitorTarget();
-            }
-            catch (OperationCanceledException) { break; }
-            catch (Exception ex)
-            {
-                Log("ProcessError", ex.Message);
-            }
-        }
-    }
-
-    private NativeWindowTitleMonitor? _titleMonitor;
-    private int _lastTitleNotificationsState = -1;
-
-    private void SyncTitleMonitorTarget()
-    {
-        if (_windowTitleScanner is not WindowTitleScanner scanner) return;
-        var monitor = Volatile.Read(ref _titleMonitor);
-        if (monitor == null) return;
-        bool active = monitor.UpdateSource(GetActiveSourceAppId(), out bool changed);
-        int nextState = active ? 1 : 0;
-        if (changed || Interlocked.Exchange(ref _lastTitleNotificationsState, nextState) != nextState)
-        {
-            Volatile.Write(ref _lastTitleNotificationsState, nextState);
-            scanner.SetTitleNotificationsActive(active);
-        }
-    }
-
-    private async Task HeartbeatLoopAsync(CancellationToken ct)
-    {
-        var scanner = _windowTitleScanner as WindowTitleScanner;
-        using var titleChanges = scanner == null ? null : new NativeWindowTitleMonitor(() =>
-        {
-            if (ct.IsCancellationRequested) return;
-            scanner?.InvalidateWindowTitles();
-            _windowTitleScanner.InvalidateUrlCaches();
-            Interlocked.Exchange(ref _lastEventTimeTicks, DateTime.UtcNow.Ticks);
-            _changes.Enqueue(ChangeTypes.MediaProperties);
-        });
-        Volatile.Write(ref _lastTitleNotificationsState, -1);
-        Volatile.Write(ref _titleMonitor, titleChanges);
-        SyncTitleMonitorTarget();
-        try
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                SyncTitleMonitorTarget();
-                int intervalMs = vn_media_detection_resolve_heartbeat_interval_ms((int)_currentMode, out int outMs) == 0 ? outMs : 3000;
-                var interval = TimeSpan.FromMilliseconds(intervalMs);
-
-                try
-                {
-                    await Task.Delay(interval, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) { break; }
-
-                var lastEvtTicks = Interlocked.Read(ref _lastEventTimeTicks);
-                if (vn_media_detection_should_skip_heartbeat((int)_currentMode, lastEvtTicks, DateTime.UtcNow.Ticks, out byte skip) == 0 && skip != 0)
-                {
-                    continue;
-                }
-
-                _changes.Enqueue(ChangeTypes.Heartbeat);
-            }
-        }
-        finally
-        {
-            Volatile.Write(ref _titleMonitor, null);
-            Volatile.Write(ref _lastTitleNotificationsState, -1);
-            scanner?.SetTitleNotificationsActive(false);
-        }
-    }
-
-    private void UpdateDetectionMode(MediaInfo info, bool isSessionGapRecovery = false)
-    {
-        var oldMode = _currentMode;
-        _currentMode = MediaMetadataRecoveryPolicy.SelectDetectionMode(
-            info.IsAnyMediaPlaying,
-            info.CurrentTrack,
-            info.IsThrottled,
-            isSessionGapRecovery);
-
-        if (oldMode != DetectionMode.AwaitingMetadata &&
-            _currentMode == DetectionMode.AwaitingMetadata)
-        {
-            StartAwaitingMetadataPolling();
-        }
-        else if (oldMode == DetectionMode.AwaitingMetadata &&
-                 _currentMode != DetectionMode.AwaitingMetadata)
-        {
-            Interlocked.Increment(ref _awaitingMetadataPollGeneration);
-        }
-
-        if (oldMode != _currentMode)
-        {
-            RuntimeLog.Debug("MEDIA-MODE", $"Detection mode: {oldMode} -> {_currentMode} (Playing={info.IsAnyMediaPlaying}, Track='{info.CurrentTrack}', Throttled={info.IsThrottled})");
-        }
-    }
-
-    private void StartAwaitingMetadataPolling()
-    {
-        var cts = Volatile.Read(ref _bgCts);
-        if (cts == null || cts.IsCancellationRequested)
-        {
-            return;
-        }
-
-        CancellationToken token;
-        try { token = cts.Token; }
-        catch (ObjectDisposedException) { return; }
-
-        int generation = Interlocked.Increment(ref _awaitingMetadataPollGeneration);
-        DateTime startedUtc = DateTime.UtcNow;
-
-        Task.Run(async () =>
-        {
-            try
-            {
-                while (generation == Volatile.Read(ref _awaitingMetadataPollGeneration))
-                {
-                    var interval = MediaMetadataRecoveryPolicy.GetAwaitingMetadataPollInterval(
-                        DateTime.UtcNow - startedUtc);
-                    await Task.Delay(interval, token).ConfigureAwait(false);
-
-                    if (generation != Volatile.Read(ref _awaitingMetadataPollGeneration))
-                    {
-                        return;
-                    }
-
-                    _changes.Enqueue(ChangeTypes.Heartbeat);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // Normal on token cancellation
-            }
-            catch (Exception ex)
-            {
-                RuntimeLog.Error("MEDIA-METADATA-POLL", ex.ToString());
-            }
-        }, token).SafeFireAndForget("MEDIA-METADATA-POLL");
-    }
-
-    internal async Task UpdateMediaInfoAsync(bool forceRefresh, CancellationToken ct)
-    {
-        await _updateLock.WaitAsync(ct).ConfigureAwait(false);
-
-        try
-        {
-            _pinClosedThisUpdate = false;
-            var info = new MediaInfo();
-            List<string>? windowTitles = null;
-
-            bool shouldQuarantineBrowserAd = await TryGetMediaSessionInfoAsync(info, forceRefresh, () =>
-            {
-                windowTitles ??= GetAllWindowTitles();
-                return windowTitles;
-            });
-            ct.ThrowIfCancellationRequested();
-
-            if (_pinClosedThisUpdate)
-            {
-                _timelineSimulator.Reset();
-                _throttledStaleSmtcTrack = "";
-                _transientSessionGapStartedUtc = DateTime.MinValue;
-                _emptyMetadataStartTime = DateTime.MinValue;
-                UpdateDetectionMode(info);
-                CommitPublishedState(info, info.GetSignature());
-                await FireMediaChangedAsync(info);
-                _changes.Enqueue(ChangeTypes.ForceRefresh);
-                return;
-            }
-
-            var waitingPin = Volatile.Read(ref _pinnedSession);
-            if (waitingPin != null && _pinReconnect.IsWaiting)
-            {
-                // Stop UI extrapolation immediately while allowing a short
-                // reconnection window for players that rebuild sessions per song.
-                if (_lastPublishedInfo is { } last && last.SessionInstanceKey == waitingPin.Key)
-                {
-                    var paused = last.Clone();
-                    paused.IsPlaying = false;
-                    paused.IsSeekEnabled = false;
-                    paused.IsThrottled = false;
-                    paused.LastUpdated = DateTimeOffset.Now;
-                    _timelineSimulator.Reset();
-                    _throttledStaleSmtcTrack = "";
-                    CommitPublishedState(paused, paused.GetSignature());
-                    await FireMediaChangedAsync(paused);
-                }
-                return;
-            }
-
-            if (UpdateTransientSessionGapHold(info))
-                return;
-
-            if (shouldQuarantineBrowserAd)
-            {
-                UpdateDetectionMode(info, isSessionGapRecovery: true);
-                return;
-            }
-
-            if (!AcceptsMediaUpdate(info)) return;
-            if (Volatile.Read(ref _pinnedSession) == null)
-            {
-                ApplyWindowTitleFallback(info, ref windowTitles);
-                TrackNameChangeBookkeeping(info);
-                ApplyVideoTimelineRecovery(info, ref windowTitles);
-            }
-            else
-            {
-                TrackNameChangeBookkeeping(info);
-            }
-
-            ct.ThrowIfCancellationRequested();
-            DetectPictureInPictureState(info);
-
-            TrackNameChangeBookkeeping(info, resetThrottle: false);
-            if (Volatile.Read(ref _pinnedSession) == null)
-                PreserveSoundCloudSourceIfNeeded(info, ref windowTitles);
-
-            await PublishMediaSnapshotAsync(info, forceRefresh, ct);
-        }
-        finally
-        {
-            _updateLock.Release();
-        }
-    }
+    public Task SeekToAbsoluteAsync(TimeSpan position) => SeekAsync(position);
 
     public bool TryGetCurrentSessionVolume(out float volume, out bool isMuted)
     {
-        string sourceAppId = GetActiveSourceAppId();
+        string sourceAppId = GetCurrentSourceAppId();
         return _volumeService.TryGetVolume(sourceAppId, out volume, out isMuted);
     }
 
     public bool TrySetCurrentSessionVolume(float volume)
     {
-        string sourceAppId = GetActiveSourceAppId();
+        string sourceAppId = GetCurrentSourceAppId();
         return _volumeService.TrySetVolume(sourceAppId, volume);
     }
 
     public bool TryToggleCurrentSessionMute()
     {
-        string sourceAppId = GetActiveSourceAppId();
+        string sourceAppId = GetCurrentSourceAppId();
         return _volumeService.TryToggleMute(sourceAppId);
     }
 
-    public void InvalidateVolumeSessionCache()
+    public void InvalidateVolumeSessionCache() => _volumeService.InvalidateVolumeSessionCache();
+
+    public bool TryGetProgressTick(DateTime nowUtc, out UiProgressFrame frame)
     {
-        _volumeService.InvalidateVolumeSessionCache();
+        MediaEngineSafeHandle? engine = GetActiveEngine();
+        if (engine is null)
+        {
+            frame = default;
+            return false;
+        }
+
+        M10Native.VnProgressTickPod pod = engine.ProgressTick(nowUtc.Ticks);
+        frame = new UiProgressFrame
+        {
+            Position = TimeSpan.FromTicks(pod.PositionTicks),
+            Duration = TimeSpan.FromTicks(pod.DurationTicks),
+            State = (ProgressState)pod.State,
+            ShowIndeterminate = pod.ShowIndeterminate != 0,
+            DurationJustChanged = pod.DurationJustChanged != 0,
+        };
+        return true;
     }
 
-    private string GetActiveSourceAppId()
+    public void NotifySeek(TimeSpan targetPosition, DateTime nowUtc)
+    {
+        MediaEngineSafeHandle? engine = GetActiveEngine();
+        engine?.SeekNotify(targetPosition.Ticks, nowUtc.Ticks);
+    }
+
+    public bool TryActivateCurrentMediaWindow()
+    {
+        MediaEngineSafeHandle? engine = GetActiveEngine();
+        return engine is not null && engine.BrowserTabAction(M10Native.BrowserTabActivate);
+    }
+
+    public void Dispose()
+    {
+        if (Volatile.Read(ref _disposed))
+        {
+            return;
+        }
+
+        Volatile.Write(ref _disposed, true);
+        Stop();
+        _volumeService.Dispose();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Volatile.Read(ref _disposed))
+        {
+            return;
+        }
+
+        Volatile.Write(ref _disposed, true);
+        await StopAsync().ConfigureAwait(false);
+        _volumeService.Dispose();
+    }
+
+    private MediaEngineSafeHandle? GetActiveEngine()
+    {
+        lock (_stateLock)
+        {
+            return _engine is { IsClosed: false, IsInvalid: false } ? _engine : null;
+        }
+    }
+
+    private string GetCurrentSourceAppId()
+    {
+        lock (_stateLock)
+        {
+            return _currentInfo.SourceAppId;
+        }
+    }
+
+    private Task RunTransportAsync(int action, long posTicks = 0)
+    {
+        MediaEngineSafeHandle? engine = GetActiveEngine();
+        if (engine is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        return Task.Run(() =>
+        {
+            if (!engine.IsClosed && !engine.IsInvalid)
+            {
+                _ = engine.Transport(action, posTicks);
+            }
+        });
+    }
+
+    private void PublishInitialSnapshot(MediaEngineSafeHandle engine, long epoch)
+    {
+        string json;
+        try
+        {
+            if (engine.IsClosed || engine.IsInvalid)
+            {
+                return;
+            }
+
+            json = engine.GetSnapshotJson();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return;
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(json);
+        PublishSnapshotElement(doc.RootElement, isInitialSnapshot: true, expectedEpoch: epoch);
+    }
+
+    private void OnSessionEvent(string kind, JsonElement root)
+    {
+        if (!string.Equals(kind, "snapshotChanged", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (root.TryGetProperty("snapshot", out JsonElement snap) && snap.ValueKind == JsonValueKind.Object)
+        {
+            PublishSnapshotElement(snap, isInitialSnapshot: false, expectedEpoch: null);
+        }
+    }
+
+    private void PublishSnapshotElement(JsonElement snap, bool isInitialSnapshot, long? expectedEpoch)
+    {
+        MediaInfo info = MapSnapshot(snap);
+        bool isPinned = snap.TryGetProperty("isPinned", out JsonElement pinProp) && pinProp.GetBoolean();
+        string trackKey = BuildArtworkTrackKey(info);
+
+        if (!TryCommitSnapshot(info, isPinned, trackKey, isInitialSnapshot, expectedEpoch, out CancellationTokenSource? oldCts, out CancellationTokenSource? newCts))
+        {
+            return;
+        }
+
+        oldCts?.Cancel();
+        oldCts?.Dispose();
+        MediaChanged?.Invoke(this, info.Clone());
+
+        if (newCts is not null)
+        {
+            TrackArtworkLoad(trackKey, info.SourceAppId, info.MediaSource, newCts.Token);
+        }
+    }
+
+    private bool TryCommitSnapshot(
+        MediaInfo info,
+        bool isPinned,
+        string trackKey,
+        bool isInitialSnapshot,
+        long? expectedEpoch,
+        out CancellationTokenSource? oldCts,
+        out CancellationTokenSource? newCts)
+    {
+        oldCts = null;
+        newCts = null;
+        lock (_stateLock)
+        {
+            if (_disposed || (expectedEpoch.HasValue && expectedEpoch.Value != _sessionEpoch) || (isInitialSnapshot && _receivedLiveEvent))
+            {
+                return false;
+            }
+
+            _receivedLiveEvent |= !isInitialSnapshot;
+            _pinnedSessionKey = isPinned ? info.SessionInstanceKey : string.Empty;
+
+            if (!string.Equals(_artworkTrackKey, trackKey, StringComparison.Ordinal))
+            {
+                _artworkTrackKey = trackKey;
+                _artworkBitmap = null;
+                oldCts = _artworkCts;
+                _artworkCts = info.IsAnyMediaPlaying && !string.IsNullOrEmpty(trackKey)
+                    ? (newCts = new CancellationTokenSource())
+                    : null;
+            }
+
+            info.Thumbnail = _artworkBitmap;
+            _currentInfo = info;
+            return true;
+        }
+    }
+
+    private void TrackArtworkLoad(string trackKey, string sourceAppId, string mediaSource, CancellationToken ct)
+    {
+        Task? loadTask = null;
+        loadTask = LoadSmtcThumbnailAsync(trackKey, sourceAppId, mediaSource, ct, () => loadTask);
+        if (loadTask.IsCompleted)
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            if (!loadTask.IsCompleted)
+            {
+                _activeArtworkTasks.Add(loadTask);
+            }
+        }
+    }
+
+    private async Task LoadSmtcThumbnailAsync(
+        string trackKey,
+        string sourceAppId,
+        string mediaSource,
+        CancellationToken ct,
+        Func<Task?> selfTask)
     {
         try
         {
-            var pinned = Volatile.Read(ref _pinnedSession);
-            if (pinned != null) return pinned.Session.SourceAppUserModelId ?? "";
-            return _activeDisplaySession?.SourceAppUserModelId
-                ?? _currentSession?.SourceAppUserModelId
-                ?? _sessionManager?.GetCurrentSession()?.SourceAppUserModelId
-                ?? "";
+            BitmapSource? bitmap = await FetchSmtcBitmapAsync(sourceAppId, mediaSource, ct).ConfigureAwait(false);
+            if (bitmap is null || ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            MediaInfo? update = null;
+            lock (_stateLock)
+            {
+                if (_disposed || !string.Equals(_artworkTrackKey, trackKey, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                _artworkBitmap = bitmap;
+                _currentInfo.Thumbnail = bitmap;
+                update = _currentInfo.Clone();
+                update.IsThumbnailOnlyUpdate = true;
+            }
+
+            MediaChanged?.Invoke(this, update);
         }
-        catch
+        catch (OperationCanceledException)
         {
-            return "";
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Log("MEDIA-ARTWORK", ex.Message);
+        }
+        finally
+        {
+            Task? completed = selfTask();
+            if (completed is not null)
+            {
+                lock (_stateLock)
+                {
+                    _activeArtworkTasks.Remove(completed);
+                }
+            }
         }
     }
 
-    public Task PlayPauseAsync() => _transportService.PlayPauseAsync();
+    private async Task<BitmapSource?> FetchSmtcBitmapAsync(string sourceAppId, string mediaSource, CancellationToken ct)
+    {
+        GlobalSystemMediaTransportControlsSessionManager mgr = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+        ct.ThrowIfCancellationRequested();
 
-    public Task NextTrackAsync() => _transportService.NextTrackAsync();
+        GlobalSystemMediaTransportControlsSession? session = mgr.GetSessions()
+            .FirstOrDefault(s => string.Equals(s.SourceAppUserModelId, sourceAppId, StringComparison.OrdinalIgnoreCase))
+            ?? mgr.GetCurrentSession();
+        if (session is null)
+        {
+            return null;
+        }
 
-    public Task PreviousTrackAsync() => _transportService.PreviousTrackAsync();
+        GlobalSystemMediaTransportControlsSessionMediaProperties? props = await session.TryGetMediaPropertiesAsync();
+        if (props?.Thumbnail is null || ct.IsCancellationRequested)
+        {
+            return null;
+        }
 
-    public Task SeekAsync(TimeSpan position) => _transportService.SeekAsync(position);
+        using IRandomAccessStreamWithContentType stream = await props.Thumbnail.OpenReadAsync();
+        BitmapImage? decoded = await _artworkService.ConvertToWpfBitmapAsync(stream, ct).ConfigureAwait(false);
+        return decoded is null ? null : _artworkService.CropToSquare(decoded, mediaSource);
+    }
 
-    public Task SeekRelativeAsync(double seconds) => _transportService.SeekRelativeAsync(seconds);
+    private static string BuildArtworkTrackKey(MediaInfo info) =>
+        string.IsNullOrEmpty(info.CurrentTrack)
+            ? string.Empty
+            : $"{info.SourceAppId}|{info.CurrentTrack}|{info.CurrentArtist}";
 
-    public Task SeekToAbsoluteAsync(TimeSpan position) => _transportService.SeekToAbsoluteAsync(position);
-}
+    private static MediaInfo MapSnapshot(JsonElement snap)
+    {
+        string track = ReadString(snap, "track");
+        string source = ReadString(snap, "mediaSource");
+        string ytId = ReadString(snap, "youtubeVideoId");
+        bool isPlaying = ReadBool(snap, "isPlaying");
 
-[Flags]
-public enum ChangeTypes
-{
-    None = 0,
-    Heartbeat = 1,
-    Timeline = 2,
-    Playback = 4,
-    MediaProperties = 8,
-    SessionChanged = 16,
-    ForceRefresh = 32
-}
+        var info = new MediaInfo
+        {
+            SessionInstanceKey = ReadString(snap, "sessionKey"),
+            SourceAppId = ReadString(snap, "sourceAppId"),
+            MediaSource = source,
+            CurrentTrack = track,
+            CurrentArtist = ReadString(snap, "artist"),
+            CurrentAlbum = ReadString(snap, "album"),
+            YouTubeVideoId = string.IsNullOrEmpty(ytId) ? null : ytId,
+            PlaybackRate = ReadDouble(snap, "playbackRate", fallback: 1.0),
+            IsPlaying = isPlaying,
+            IsAnyMediaPlaying = isPlaying || track.Length > 0,
+            IsSeekEnabled = ReadBool(snap, "isSeekEnabled"),
+            IsPictureInPicture = ReadBool(snap, "isPictureInPicture"),
+            IsIndeterminate = ReadBool(snap, "isIndeterminate"),
+            IsMetadataPending = ReadBool(snap, "isMetadataPending"),
+            Duration = TimeSpan.FromTicks(ReadInt64(snap, "durationTicks")),
+            Position = TimeSpan.FromTicks(ReadInt64(snap, "positionTicks")),
+            LastUpdated = DateTimeOffset.UtcNow,
+        };
+        ApplyPlatformFlags(info);
+        return info;
+    }
 
-public enum DetectionMode
-{
-    Idle,
-    AwaitingMetadata,
-    EventDriven,
-    ThrottledMedia
+    private static void ApplyPlatformFlags(MediaInfo info)
+    {
+        switch (info.Platform)
+        {
+            case MediaPlatform.Spotify:
+                info.IsSpotifyRunning = true;
+                info.IsSpotifyPlaying = info.IsPlaying;
+                break;
+            case MediaPlatform.YouTube: info.IsYouTubeRunning = true; break;
+            case MediaPlatform.SoundCloud: info.IsSoundCloudRunning = true; break;
+            case MediaPlatform.AppleMusic: info.IsAppleMusicRunning = true; break;
+            case MediaPlatform.Instagram: info.IsInstagramRunning = true; break;
+            case MediaPlatform.Twitter: info.IsTwitterRunning = true; break;
+            case MediaPlatform.Twitch: info.IsTwitchRunning = true; break;
+            case MediaPlatform.Discord: info.IsDiscordRunning = true; break;
+            case MediaPlatform.Netflix: info.IsNetflixRunning = true; break;
+            case MediaPlatform.Tidal: info.IsTidalRunning = true; break;
+            case MediaPlatform.Deezer: info.IsDeezerRunning = true; break;
+            case MediaPlatform.Bandcamp: info.IsBandcampRunning = true; break;
+            case MediaPlatform.Bilibili: info.IsBilibiliRunning = true; break;
+            case MediaPlatform.Vimeo: info.IsVimeoRunning = true; break;
+        }
+    }
+
+    private static string ReadString(JsonElement obj, string name) =>
+        obj.TryGetProperty(name, out JsonElement prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString() ?? string.Empty
+            : string.Empty;
+
+    private static bool ReadBool(JsonElement obj, string name) =>
+        obj.TryGetProperty(name, out JsonElement prop) &&
+        (prop.ValueKind == JsonValueKind.True || (prop.ValueKind == JsonValueKind.False ? false : false));
+
+    private static long ReadInt64(JsonElement obj, string name) =>
+        obj.TryGetProperty(name, out JsonElement prop) && prop.TryGetInt64(out long val) ? val : 0;
+
+    private static double ReadDouble(JsonElement obj, string name, double fallback) =>
+        obj.TryGetProperty(name, out JsonElement prop) &&
+        prop.TryGetDouble(out double val) &&
+        double.IsFinite(val) &&
+        val > 0
+            ? val
+            : fallback;
 }

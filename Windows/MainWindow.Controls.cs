@@ -193,7 +193,7 @@ public partial class MainWindow
     {
         var info = _currentMediaInfo;
         if (info == null || !info.IsAnyMediaPlaying) return;
-        Task.Run(() => MediaWindowActivator.TryActivateForMedia(info), System.Threading.CancellationToken.None)
+        Task.Run(() => _mediaService.TryActivateCurrentMediaWindow(), System.Threading.CancellationToken.None)
             .SafeFireAndForget("MEDIA-ACTIVATE");
     }
 

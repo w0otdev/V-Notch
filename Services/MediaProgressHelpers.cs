@@ -1,19 +1,13 @@
-using System;
-using System.Runtime.InteropServices;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services;
 
-internal static partial class MediaProgressHelpers
+/// <summary>
+/// Lightweight presentation helpers shared by <c>MediaPlaybackView</c> and UI test fakes.
+/// </summary>
+internal static class MediaProgressHelpers
 {
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_media_progress_has_logical_session_changed(
-        char* lastAppPtr, int lastAppLen,
-        char* lastKeyPtr, int lastKeyLen,
-        char* curAppPtr, int curAppLen,
-        char* curKeyPtr, int curKeyLen,
-        out byte outChanged);
-
     public static void NormalizeStartupSnapshotTimestamp(MediaInfo info)
     {
         if (!info.IsPlaying || info.Position <= TimeSpan.Zero)
@@ -21,8 +15,8 @@ internal static partial class MediaProgressHelpers
             return;
         }
 
-        var updatedUtc = info.LastUpdated.ToUniversalTime();
-        var nowUtc = DateTimeOffset.UtcNow;
+        DateTimeOffset updatedUtc = info.LastUpdated.ToUniversalTime();
+        DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
         if (updatedUtc > nowUtc.AddMilliseconds(250))
         {
             info.LastUpdated = nowUtc;
@@ -31,24 +25,31 @@ internal static partial class MediaProgressHelpers
 
     public static bool IsLikelyBrowserProgressSource(MediaInfo info)
     {
-        if (info.Platform == MediaPlatform.YouTube)
+        if (info.Platform is MediaPlatform.YouTube or MediaPlatform.SoundCloud or MediaPlatform.Browser)
+        {
             return true;
-        if (!string.IsNullOrWhiteSpace(info.YouTubeVideoId))
-            return true;
-        if (!string.IsNullOrWhiteSpace(info.SourceAppId) &&
-            info.SourceAppId.Contains("YouTube", StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (info.Platform == MediaPlatform.SoundCloud)
-            return true;
-        if (info.Platform == MediaPlatform.Browser)
-            return true;
-        if (PlatformDetector.IsBrowserApp(info.SourceAppId))
-            return true;
+        }
 
-        return false;
+        if (!string.IsNullOrWhiteSpace(info.YouTubeVideoId))
+        {
+            return true;
+        }
+
+        string appId = info.SourceAppId;
+        if (string.IsNullOrWhiteSpace(appId))
+        {
+            return false;
+        }
+
+        return appId.Contains("youtube", StringComparison.OrdinalIgnoreCase) ||
+               appId.Contains("chrome", StringComparison.OrdinalIgnoreCase) ||
+               appId.Contains("msedge", StringComparison.OrdinalIgnoreCase) ||
+               appId.Contains("firefox", StringComparison.OrdinalIgnoreCase) ||
+               appId.Contains("brave", StringComparison.OrdinalIgnoreCase) ||
+               appId.Contains("opera", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static unsafe bool HasLogicalSessionChanged(
+    public static bool HasLogicalSessionChanged(
         string? lastSourceAppId,
         string? lastSessionInstanceKey,
         string? currentSourceAppId,
@@ -59,27 +60,18 @@ internal static partial class MediaProgressHelpers
         string ca = currentSourceAppId ?? string.Empty;
         string ck = currentSessionInstanceKey ?? string.Empty;
 
-        fixed (char* pLa = la)
-        fixed (char* pLk = lk)
-        fixed (char* pCa = ca)
-        fixed (char* pCk = ck)
+        if (la.Length == 0 && lk.Length == 0)
         {
-            _ = vn_media_progress_has_logical_session_changed(
-                pLa, la.Length,
-                pLk, lk.Length,
-                pCa, ca.Length,
-                pCk, ck.Length,
-                out byte changed);
-            return changed != 0;
+            return false;
         }
+
+        if (lk.Length > 0 && ck.Length > 0)
+        {
+            return !string.Equals(lk, ck, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return !string.Equals(la, ca, StringComparison.OrdinalIgnoreCase);
     }
 
-    public static string FormatTime(TimeSpan time)
-    {
-        if (time.TotalHours >= 1)
-        {
-            return time.ToString(@"h\:mm\:ss");
-        }
-        return time.ToString(@"m\:ss");
-    }
+    public static string FormatTime(TimeSpan time) => M10Native.FormatProgressTime(time);
 }

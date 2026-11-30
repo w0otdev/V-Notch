@@ -1,27 +1,11 @@
-using System;
-using System.Runtime.InteropServices;
 using VNotch.Models;
 
 namespace VNotch.Services;
 
 // Retain metadata and artwork separately: artwork-only events must not displace
 // playback state. Only one dispatcher callback is outstanding per consumer.
-internal sealed partial class MediaUpdateQueue(Action<Action> schedule, Action<MediaInfo> apply) : IDisposable
+internal sealed class MediaUpdateQueue(Action<Action> schedule, Action<MediaInfo> apply) : IDisposable
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_media_update_queue_same_track(
-        ReadOnlySpan<char> leftTrack, int leftTrackLen,
-        ReadOnlySpan<char> rightTrack, int rightTrackLen,
-        ReadOnlySpan<char> leftArtist, int leftArtistLen,
-        ReadOnlySpan<char> rightArtist, int rightArtistLen,
-        ReadOnlySpan<char> leftSource, int leftSourceLen,
-        ReadOnlySpan<char> rightSource, int rightSourceLen,
-        ReadOnlySpan<char> leftSessionKey, int leftSessionLen,
-        ReadOnlySpan<char> rightSessionKey, int rightSessionLen,
-        out byte outSame);
-
     private readonly object _gate = new();
     private MediaInfo? _metadata;
     private MediaInfo? _artwork;
@@ -48,30 +32,50 @@ internal sealed partial class MediaUpdateQueue(Action<Action> schedule, Action<M
 
     internal static bool SameTrack(MediaInfo left, MediaInfo right)
     {
-        ReadOnlySpan<char> lt = left.CurrentTrack is not null ? left.CurrentTrack.AsSpan() : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> rt = right.CurrentTrack is not null ? right.CurrentTrack.AsSpan() : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> la = left.CurrentArtist is not null ? left.CurrentArtist.AsSpan() : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> ra = right.CurrentArtist is not null ? right.CurrentArtist.AsSpan() : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> ls = left.MediaSource is not null ? left.MediaSource.AsSpan() : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> rs = right.MediaSource is not null ? right.MediaSource.AsSpan() : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> lk = left.SessionInstanceKey is not null ? left.SessionInstanceKey.AsSpan() : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> rk = right.SessionInstanceKey is not null ? right.SessionInstanceKey.AsSpan() : ReadOnlySpan<char>.Empty;
-
-        if (vn_media_update_queue_same_track(
-                lt, lt.Length, rt, rt.Length,
-                la, la.Length, ra, ra.Length,
-                ls, ls.Length, rs, rs.Length,
-                lk, lk.Length, rk, rk.Length,
-                out byte outSame) == 0)
+        if (!string.Equals(left.CurrentTrack, right.CurrentTrack, StringComparison.OrdinalIgnoreCase))
         {
-            return outSame != 0;
+            return false;
         }
 
-        return string.Equals(left.CurrentTrack, right.CurrentTrack, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(left.CurrentArtist, right.CurrentArtist, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(left.MediaSource, right.MediaSource, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(left.SessionInstanceKey, right.SessionInstanceKey, StringComparison.Ordinal);
+        if (!string.IsNullOrEmpty(left.SessionInstanceKey) &&
+            !string.IsNullOrEmpty(right.SessionInstanceKey) &&
+            !string.Equals(left.SessionInstanceKey, right.SessionInstanceKey, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return ArtistsMatch(left.CurrentArtist, right.CurrentArtist) &&
+               SourcesMatch(left.MediaSource, right.MediaSource);
     }
+
+    private static bool ArtistsMatch(string? leftArtist, string? rightArtist) =>
+        string.Equals(leftArtist, rightArtist, StringComparison.OrdinalIgnoreCase) ||
+        IsCommaPrefixArtist(leftArtist, rightArtist) ||
+        IsCommaPrefixArtist(rightArtist, leftArtist) ||
+        IsGenericSourceOrArtist(leftArtist) ||
+        IsGenericSourceOrArtist(rightArtist);
+
+    private static bool IsCommaPrefixArtist(string? full, string? prefix) =>
+        !string.IsNullOrEmpty(full) &&
+        !string.IsNullOrEmpty(prefix) &&
+        full.Length > prefix.Length + 2 &&
+        full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+        full[prefix.Length] == ',' &&
+        full[prefix.Length + 1] == ' ';
+
+    private static bool IsGenericSourceOrArtist(string? value) =>
+        string.IsNullOrEmpty(value) ||
+        string.Equals(value, "Browser", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(value, "YouTube", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(value, "SoundCloud", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(value, "Unknown Artist", StringComparison.OrdinalIgnoreCase);
+
+    private static bool SourcesMatch(string? leftSource, string? rightSource) =>
+        string.Equals(leftSource, rightSource, StringComparison.OrdinalIgnoreCase) ||
+        string.IsNullOrEmpty(leftSource) ||
+        string.IsNullOrEmpty(rightSource) ||
+        string.Equals(leftSource, "Browser", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(rightSource, "Browser", StringComparison.OrdinalIgnoreCase);
 
     private void Schedule()
     {

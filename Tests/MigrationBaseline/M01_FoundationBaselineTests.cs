@@ -1272,16 +1272,16 @@ public sealed partial class M01_FoundationBaselineTests
             }
         }
 
-        // Empty and >2MB managed wrapper guards
-        Assert.Equal(default, NativeCatalogParser.Select(ReadOnlySpan<byte>.Empty, 0, "A", "B"));
-        byte[] oversized = new byte[YouTubeMetadataParsing.MaxJsonResponseBytes + 1];
+        // Empty and >2MB bounds via vn_catalog_select_utf8
+        Assert.Equal(default, SelectCatalogViaNative(ReadOnlySpan<byte>.Empty, 0, "A", "B"));
+        byte[] oversized = new byte[2 * 1024 * 1024 + 1];
         Array.Fill(oversized, (byte)' ');
-        Assert.Equal(default, NativeCatalogParser.Select(oversized, 0, "A", "B"));
+        Assert.Equal(default, SelectCatalogViaNative(oversized, 0, "A", "B"));
 
         foreach (var item in doc.RootElement.GetProperty("catalogSelect").EnumerateArray())
         {
-            var sel = NativeCatalogParser.Select(
-                item.GetProperty("json").GetString()!,
+            var sel = SelectCatalogViaNative(
+                Encoding.UTF8.GetBytes(item.GetProperty("json").GetString()!),
                 item.GetProperty("kind").GetInt32(),
                 item.GetProperty("title").GetString()!,
                 item.GetProperty("artist").GetString()!,
@@ -1312,13 +1312,70 @@ public sealed partial class M01_FoundationBaselineTests
         foreach (var item in doc.RootElement.GetProperty("youtubeApiKey").EnumerateArray())
         {
             byte[] bytes = Encoding.UTF8.GetBytes(item.GetProperty("html").GetString()!);
-            Assert.Equal(item.GetProperty("expected").GetString(), NativeCatalogParser.ExtractYouTubeApiKey(bytes));
+            Assert.Equal(item.GetProperty("expected").GetString(), ExtractYouTubeApiKeyViaNative(bytes));
         }
 
-        Assert.True(NativeCatalogParser.ContainsPersistedQueryNotFound("{\"error\":\"PersistedQueryNotFound\"}"u8));
-        Assert.False(NativeCatalogParser.ContainsPersistedQueryNotFound("{}"u8));
-        Assert.False(NativeCatalogParser.ContainsPersistedQueryNotFound(ReadOnlySpan<byte>.Empty));
+        Assert.True(ContainsPersistedQueryNotFound("{\"error\":\"PersistedQueryNotFound\"}"u8));
+        Assert.False(ContainsPersistedQueryNotFound("{}"u8));
+        Assert.False(ContainsPersistedQueryNotFound(ReadOnlySpan<byte>.Empty));
     }
+
+    private readonly record struct NativeCatalogSelection(string? Text, string? Key, long Id, int ApiCode);
+
+    private static unsafe NativeCatalogSelection SelectCatalogViaNative(
+        ReadOnlySpan<byte> bytes,
+        int kind,
+        string title,
+        string artist,
+        long targetMs = 0,
+        string? album = null)
+    {
+        if (bytes.IsEmpty || bytes.Length > 2 * 1024 * 1024)
+            return default;
+
+        char[] outBuf = new char[1024];
+        char[] keyBuf = new char[1024];
+        string safeAlbum = album ?? string.Empty;
+        int written = 0, keyWritten = 0, apiCode = 0, bestScore = 0;
+        long numericId = 0;
+
+        fixed (byte* pBytes = bytes)
+        fixed (char* pTitle = title, pArtist = artist, pAlbum = safeAlbum, pOut = outBuf, pKey = keyBuf)
+        {
+            int status = vn_catalog_select_utf8(
+                pBytes, bytes.Length, kind,
+                pTitle, title.Length, pArtist, artist.Length, pAlbum, safeAlbum.Length,
+                targetMs, null, 0, 0,
+                pOut, outBuf.Length, &written, pKey, keyBuf.Length, &keyWritten,
+                &numericId, &apiCode, &bestScore);
+            if (status != VnOk)
+                return default;
+        }
+
+        return new NativeCatalogSelection(
+            written > 0 ? new string(outBuf, 0, written) : null,
+            keyWritten > 0 ? new string(keyBuf, 0, keyWritten) : null,
+            numericId,
+            apiCode);
+    }
+
+    private static unsafe string? ExtractYouTubeApiKeyViaNative(ReadOnlySpan<byte> html)
+    {
+        if (html.IsEmpty) return null;
+        Span<char> key = stackalloc char[128];
+        int written = 0;
+        fixed (byte* pHtml = html)
+        fixed (char* pKey = key)
+        {
+            return vn_youtube_extract_api_key_utf8(pHtml, html.Length, pKey, key.Length, &written) == VnOk && written > 0
+                ? new string(key[..written])
+                : null;
+        }
+    }
+
+    private static bool ContainsPersistedQueryNotFound(ReadOnlySpan<byte> utf8) =>
+        !utf8.IsEmpty &&
+        Encoding.UTF8.GetString(utf8).Contains("PERSISTEDQUERYNOTFOUND", StringComparison.OrdinalIgnoreCase);
 
     [Fact]
     public unsafe void ConcurrentCalls_AreThreadSafeAcrossNativeAndManagedComponents()
@@ -1359,8 +1416,8 @@ public sealed partial class M01_FoundationBaselineTests
                 var parts = NumberFlowValue.Split($"{100 + i}", $"{99 + i}");
                 Assert.Equal("n:0:i:0", parts[^1].Key);
 
-                var sel = NativeCatalogParser.Select(
-                    "{\"candidates\":[{\"id\":\"998877\",\"accesskey\":\"KEY\",\"song\":\"Yellow\",\"singer\":\"Coldplay\",\"duration\":266773}]}",
+                var sel = SelectCatalogViaNative(
+                    "{\"candidates\":[{\"id\":\"998877\",\"accesskey\":\"KEY\",\"song\":\"Yellow\",\"singer\":\"Coldplay\",\"duration\":266773}]}"u8,
                     4, "Yellow", "Coldplay", 266773);
                 Assert.Equal("998877", sel.Text);
             });

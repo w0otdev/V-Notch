@@ -21,7 +21,6 @@ public sealed class ServicePrewarmerTests
         await warmup;
         Assert.DoesNotContain(typeof(PrivacyIndicatorService), provider.Requests);
         Assert.Contains(typeof(IBatteryService), provider.Requests);
-        Assert.Contains(typeof(IWindowTitleScanner), provider.Requests);
         Assert.DoesNotContain(typeof(AudioMixerService), provider.Requests);
     }
 

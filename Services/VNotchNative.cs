@@ -41,15 +41,6 @@ public static partial class VNotchNative
         byte allowFuzzy,
         out int outScore);
 
-    [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf16)]
-    internal static partial int vn_media_detection_build_session_instance_key(
-        nint unkPtr,
-        ReadOnlySpan<char> sourceApp,
-        int sourceAppLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
-
     [LibraryImport(DllName)]
     internal static partial int vn_perf_preset_apply(
         int presetId,

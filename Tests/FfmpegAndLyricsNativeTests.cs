@@ -66,28 +66,4 @@ public sealed partial class FfmpegAndLyricsNativeTests
         Assert.Equal(0, rc);
         Assert.Equal(expected, supported != 0);
     }
-
-    [Fact]
-    public void LyricsService_GenerateSearchCandidates_DecomposesDashesAndCleansBothSides()
-    {
-        var candidates = LyricsService.GenerateSearchCandidates("Artist - Song Title (Official Video)", "");
-
-        Assert.Contains(("Song Title", "Artist"), candidates);
-        Assert.Contains(("Artist", "Song Title"), candidates);
-
-        var liveCandidates = LyricsService.GenerateSearchCandidates("Artist - Live Forever (Official Video)", "");
-        Assert.Contains(("Live Forever", "Artist"), liveCandidates);
-        Assert.Contains(("Artist", "Live Forever"), liveCandidates);
-    }
-
-    [Theory]
-    [InlineData("Đừng Làm Trái Tim Anh Đau (Official Video) [4K]", "dung lam trai tim anh dau")]
-    [InlineData("Beyoncé - Halo!", "beyonce halo")]
-    [InlineData("  Hello --- World 123  ", "hello world 123")]
-    public void LyricsService_NormalizeForMatching_ProducesExpectedNormalizedText(string input, string expected)
-    {
-        string actual = LyricsService.NormalizeForMatching(input);
-
-        Assert.Equal(expected, actual);
-    }
 }

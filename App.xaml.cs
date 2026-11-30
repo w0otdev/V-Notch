@@ -147,7 +147,6 @@ public partial class App : Application
             }
 
             if (!specialStartup) M14Native.MigrateLegacyLocalData();
-            _ = MediaProtocolConfiguration.Current;
             var services = new ServiceCollection();
             ServiceConfigurator.ConfigureServices(services);
             SetServices(services.BuildServiceProvider());
@@ -158,7 +157,8 @@ public partial class App : Application
                 appVersion: AppIntegrityService.GetAppVersion());
             AccentTheme.Apply(mainSettings.AccentColor);
             NetworkPrivacy.Current.Apply(mainSettings);
-            WindowTitleScanner.UpdateInspectionAllowed(mainSettings.EnableBrowserUrlInspection);
+            Services.GetRequiredService<IMediaDetectionService>().EnableBrowserUrlInspection =
+                mainSettings.EnableBrowserUrlInspection;
             WindowAnimationPolicy.SetInvisibleMode(mainSettings.InvisibleMode);
             WindowAnimationPolicy.SetShadowEnabled(mainSettings.EnableShadow);
             LocalizedPresentation.Initialize();
