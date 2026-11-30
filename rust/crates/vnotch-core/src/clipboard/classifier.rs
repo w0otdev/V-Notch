@@ -905,6 +905,10 @@ fn file_matches_drop_category(path: &str, category: &str) -> bool {
     }
 }
 
+/// Returns `true` for RFC 3986-style absolute URIs with a `>= 2`-char scheme and no whitespace.
+///
+/// Requiring `colon >= 2` intentionally excludes Windows drive paths (`C:\...`, `D:/...`) and
+/// single-letter prefixes while accepting `https://`, `http://`, `mailto:`, `ftp://`, and custom schemes.
 fn is_absolute_uri_like(raw: &str) -> bool {
     let trimmed = raw.trim();
     let Some(colon) = trimmed.find(':') else {

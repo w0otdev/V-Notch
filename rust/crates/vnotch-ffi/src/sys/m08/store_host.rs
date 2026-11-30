@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -195,7 +195,12 @@ impl ClipboardStoreHost {
         capture: ClipboardCapture,
         approved: bool,
     ) -> Result<ClipboardImportResult, VnCoreError> {
-        let res = self.run_write(move |store| store.import(&capture, approved))?;
+        let (res, evicted_ids) =
+            self.run_write(move |store| store.import_with_evictions(&capture, approved))?;
+        if !evicted_ids.is_empty() {
+            self.release_entry_exports(&evicted_ids);
+            self.emit_event(4, false, None);
+        }
         if let Some(entry) = &res.entry {
             self.emit_event(1, entry.is_personal, Some(entry.id));
         }
@@ -307,14 +312,24 @@ impl ClipboardStoreHost {
                 .join("personal")
         };
         self.release_personal_export_leases(&personal_exports);
-        self.run_write(move |store| {
+        let tracked_ids: Vec<EntryId> = if reset_vault {
+            self.export_state.lock().by_entry.keys().copied().collect()
+        } else {
+            Vec::new()
+        };
+        let orphaned_ids = self.run_write(move |store| {
             if reset_vault {
                 store.reset_personal()?;
+                Ok(tracked_ids
+                    .into_iter()
+                    .filter(|&id| store.get_entry(id).is_none())
+                    .collect())
             } else {
                 store.lock_personal();
+                Ok(Vec::new())
             }
-            Ok(())
         })?;
+        self.release_entry_exports(&orphaned_ids);
         self.emit_event(5, true, None);
         Ok(())
     }
@@ -1048,6 +1063,10 @@ fn normalize_export_path(path: &Path) -> PathBuf {
     )
 }
 
+fn is_n_hex_uuid(s: &str) -> bool {
+    s.len() == 32 && EntryId::parse_str(s).is_some()
+}
+
 fn resolve_export_lease_dir(canon_root: &Path, raw_path: &Path) -> Option<PathBuf> {
     let candidate = if raw_path.exists() {
         normalize_export_path(raw_path)
@@ -1057,13 +1076,21 @@ fn resolve_export_lease_dir(canon_root: &Path, raw_path: &Path) -> Option<PathBu
     };
     let rel = candidate.strip_prefix(canon_root).ok()?;
     let mut comps = rel.components();
-    let scope = comps.next()?;
-    let scope_str = scope.as_os_str().to_str()?;
+    let Component::Normal(scope_os) = comps.next()? else {
+        return None;
+    };
+    let scope_str = scope_os.to_str()?;
     if scope_str != "public" && scope_str != "personal" {
         return None;
     }
-    let uuid_dir = comps.next()?;
-    Some(canon_root.join(scope).join(uuid_dir))
+    let Component::Normal(uuid_os) = comps.next()? else {
+        return None;
+    };
+    let uuid_str = uuid_os.to_str()?;
+    if !is_n_hex_uuid(uuid_str) || !comps.all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    Some(canon_root.join(scope_str).join(uuid_str))
 }
 
 fn remove_tracked_dir(by_entry: &mut HashMap<EntryId, HashSet<PathBuf>>, id: EntryId, dir: &Path) {
@@ -1100,16 +1127,24 @@ fn clear_personal_exports_locked(personal_root: &Path, reg: &mut ExportRegistry)
     let _ = fs::remove_dir_all(personal_root);
 }
 
+fn has_parent_dir_component(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
 fn delete_personal_export_target(personal_root: &Path, raw: &Path, lease_dir: &Path) {
     let norm = normalize_export_path(raw);
-    if norm.starts_with(personal_root) && norm != personal_root {
+    if !has_parent_dir_component(&norm) && norm.starts_with(personal_root) && norm != personal_root
+    {
         if norm.is_dir() {
             let _ = fs::remove_dir_all(&norm);
         } else if norm.is_file() {
             let _ = fs::remove_file(&norm);
         }
     }
-    if lease_dir != personal_root {
+    if !has_parent_dir_component(lease_dir)
+        && lease_dir.starts_with(personal_root)
+        && lease_dir != personal_root
+    {
         let _ = fs::remove_dir_all(lease_dir);
     }
 }

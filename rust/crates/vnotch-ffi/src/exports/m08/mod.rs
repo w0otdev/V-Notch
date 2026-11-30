@@ -1107,4 +1107,110 @@ mod tests {
         );
         assert_eq!(matched, 1);
     }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_release_export_paths_rejects_traversal_and_non_uuid() {
+        use std::path::Path;
+        use vnotch_core::clipboard::model::EntryId;
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_trav_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        let (host, pub_id, priv_id) = setup_pub_and_personal_exports(&root);
+        let pub_paths = host.export_batch(0, &[pub_id], &[]).unwrap();
+        let priv_paths = host.export_batch(0, &[priv_id], &[]).unwrap();
+        let non_uuid = root.join("exports").join("personal").join("somefile.txt");
+        std::fs::write(&non_uuid, b"keep").unwrap();
+        let trav = root
+            .join("exports")
+            .join("personal")
+            .join("..")
+            .join("missing")
+            .join("a.txt");
+        let args = [
+            trav.to_string_lossy().into_owned(),
+            non_uuid.to_string_lossy().into_owned(),
+        ];
+        let _ = host.export_batch(1, &[], &args).unwrap();
+        assert_eq!(host.active_lease_count(), 2);
+        assert!(Path::new(&pub_paths[0]).is_file() && Path::new(&priv_paths[0]).is_file());
+        assert!(non_uuid.is_file());
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_capture_evicts_excess_public_entry_exports() {
+        use std::path::Path;
+        use vnotch_core::clipboard::model::{ClipboardPolicy, EntryId};
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_evict_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let (f1, f2) = (root.join("first.txt"), root.join("second.txt"));
+        std::fs::write(&f1, b"first").unwrap();
+        std::fs::write(&f2, b"second").unwrap();
+        let pol = ClipboardPolicy {
+            max_unpinned_entries: 1,
+            ..ClipboardPolicy::default()
+        };
+        let host =
+            crate::sys::m08::store_host::ClipboardStoreHost::open(root.clone(), pol, false, 0)
+                .unwrap();
+        let id1 = capture_file_entry(&host, &f1, None);
+        let p1 = host.export_batch(0, &[id1], &[]).unwrap();
+        assert_eq!(host.active_lease_count(), 1);
+        assert!(Path::new(&p1[0]).is_file());
+
+        let _id2 = capture_file_entry(&host, &f2, None);
+        assert_eq!(host.active_lease_count(), 0);
+        assert!(!Path::new(&p1[0]).parent().unwrap().exists());
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_host_lock_reset_vault_cleans_public_export_of_moved_entry() {
+        use std::path::Path;
+        use vnotch_core::clipboard::model::{ClipboardPolicy, EntryId};
+
+        let root = std::env::temp_dir().join(format!(
+            "vnotch_m08_rst_pub_{}",
+            EntryId::new_random().unwrap().to_n_string()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let f1 = root.join("moved.txt");
+        std::fs::write(&f1, b"payload").unwrap();
+        let host = crate::sys::m08::store_host::ClipboardStoreHost::open(
+            root.clone(),
+            ClipboardPolicy::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(host.unlock("123456", true).unwrap().succeeded());
+        let id1 = capture_file_entry(&host, &f1, None);
+        let p1 = host.export_batch(0, &[id1], &[]).unwrap();
+        let mv_req = crate::sys::m08::store_host::AbiUpdateRequest {
+            op: 3,
+            id: id1,
+            flag: true,
+            payload: Vec::new(),
+        };
+        let _ = host.update_abi(mv_req).unwrap();
+        host.lock(false).unwrap();
+        assert_eq!(host.active_lease_count(), 1);
+        assert!(Path::new(&p1[0]).is_file());
+        host.lock(true).unwrap();
+        assert_eq!(host.active_lease_count(), 0);
+        assert!(!Path::new(&p1[0]).parent().unwrap().exists());
+        host.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

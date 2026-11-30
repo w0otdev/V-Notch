@@ -616,6 +616,19 @@ impl ClipboardStore {
         capture: &ClipboardCapture,
         approved: bool,
     ) -> Result<ClipboardImportResult, VnCoreError> {
+        self.import_with_evictions(capture, approved)
+            .map(|(r, _)| r)
+    }
+
+    /// Captures and persists a clipboard payload, returning `(result, evicted_entry_ids)`.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] on unauthorized personal capture, invalid paths, or persistence error.
+    pub fn import_with_evictions(
+        &mut self,
+        capture: &ClipboardCapture,
+        approved: bool,
+    ) -> Result<(ClipboardImportResult, Vec<EntryId>), VnCoreError> {
         let max_items = usize::try_from(self.policy.max_import_items.max(1)).unwrap_or(512);
         if capture.file_paths.len() > max_items {
             return Err(VnCoreError::LimitExceeded(
@@ -651,33 +664,33 @@ impl ClipboardStore {
         &mut self,
         capture: &ClipboardCapture,
         approved: bool,
-    ) -> Result<ClipboardImportResult, VnCoreError> {
+    ) -> Result<(ClipboardImportResult, Vec<EntryId>), VnCoreError> {
         let paths: Vec<&str> = capture.file_paths.iter().map(String::as_str).collect();
         let total_size = self.estimate_capture_size(capture, &paths)?;
         if !approved && total_size > self.policy.approval_threshold_bytes {
-            return Ok(ClipboardImportResult {
+            let res = ClipboardImportResult {
                 needs_approval: true,
                 byte_size: total_size,
                 ..ClipboardImportResult::default()
-            });
+            };
+            return Ok((res, Vec::new()));
         }
-        let mut combined = ClipboardImportResult::default();
+        let (mut combined, mut evicted) = (ClipboardImportResult::default(), Vec::new());
         for path in paths {
             let mut single = capture.clone();
             single.file_paths = vec![path.to_owned()];
             single.separate_files = false;
-            let one = self.import(&single, true)?;
+            let (one, one_evicted) = self.import_with_evictions(&single, true)?;
+            evicted.extend(one_evicted);
             combined.byte_size += one.byte_size;
             combined.imported_count += one.imported_count;
             combined.failed_count += one.failed_count;
             if let Some(entry) = one.entry {
-                if combined.entry.is_none() {
-                    combined.entry = Some(entry.clone());
-                }
+                combined.entry.get_or_insert_with(|| entry.clone());
                 combined.entries.push(entry);
             }
         }
-        Ok(combined)
+        Ok((combined, evicted))
     }
 
     fn import_single(
@@ -685,18 +698,21 @@ impl ClipboardStore {
         capture: &ClipboardCapture,
         approval: ApprovalMode,
         to_personal: bool,
-    ) -> Result<ClipboardImportResult, VnCoreError> {
+    ) -> Result<(ClipboardImportResult, Vec<EntryId>), VnCoreError> {
         let paths: Vec<&str> = capture.file_paths.iter().map(String::as_str).collect();
         let byte_size = self.estimate_capture_size(capture, &paths)?;
         if byte_size == 0 && capture.image_png.is_none() && paths.is_empty() {
-            return Ok(ClipboardImportResult::default());
+            return Ok((ClipboardImportResult::default(), Vec::new()));
         }
         if approval == ApprovalMode::Pending && byte_size > self.policy.approval_threshold_bytes {
-            return Ok(ClipboardImportResult {
-                needs_approval: true,
-                byte_size,
-                ..ClipboardImportResult::default()
-            });
+            return Ok((
+                ClipboardImportResult {
+                    needs_approval: true,
+                    byte_size,
+                    ..ClipboardImportResult::default()
+                },
+                Vec::new(),
+            ));
         }
         self.import_validated_single(&ValidatedSingle {
             capture,
@@ -709,7 +725,7 @@ impl ClipboardStore {
     fn import_validated_single(
         &mut self,
         req: &ValidatedSingle<'_>,
-    ) -> Result<ClipboardImportResult, VnCoreError> {
+    ) -> Result<(ClipboardImportResult, Vec<EntryId>), VnCoreError> {
         let kind = detect_kind(req.capture);
         let now_ticks = self.effective_ticks(req.capture.copied_utc.0);
         let fingerprint = compute_fingerprint(req.capture, kind, req.paths, req.byte_size);
@@ -723,13 +739,16 @@ impl ClipboardStore {
         };
         if let Some(existing) = self.find_dedup_match(&dedup, req.paths) {
             let updated = self.commit_duplicate_import(existing, &dedup)?;
-            return Ok(ClipboardImportResult {
-                entry: Some(updated.clone()),
-                byte_size: updated.byte_size,
-                imported_count: i32::from(!req.paths.is_empty()),
-                entries: vec![updated],
-                ..ClipboardImportResult::default()
-            });
+            return Ok((
+                ClipboardImportResult {
+                    entry: Some(updated.clone()),
+                    byte_size: updated.byte_size,
+                    imported_count: i32::from(!req.paths.is_empty()),
+                    entries: vec![updated],
+                    ..ClipboardImportResult::default()
+                },
+                Vec::new(),
+            ));
         }
         self.persist_new_entry(&PendingEntry {
             id: EntryId::new_random()?,
@@ -746,7 +765,7 @@ impl ClipboardStore {
     fn persist_new_entry(
         &mut self,
         pending: &PendingEntry<'_>,
-    ) -> Result<ClipboardImportResult, VnCoreError> {
+    ) -> Result<(ClipboardImportResult, Vec<EntryId>), VnCoreError> {
         let entry_dir = self.entry_dir(pending.id, pending.to_personal);
         fs::create_dir_all(&entry_dir)
             .map_err(|e| VnCoreError::Failure(format!("create entry dir: {e}")))?;
@@ -761,10 +780,13 @@ impl ClipboardStore {
             WrittenEntryOutcome::Persisted(p) => *p,
             WrittenEntryOutcome::AllAttachmentsFailed { failed_count } => {
                 let _ = fs::remove_dir_all(&entry_dir);
-                return Ok(ClipboardImportResult {
-                    failed_count,
-                    ..ClipboardImportResult::default()
-                });
+                return Ok((
+                    ClipboardImportResult {
+                        failed_count,
+                        ..ClipboardImportResult::default()
+                    },
+                    Vec::new(),
+                ));
             }
         };
         self.record_persisted_entry(pending, persisted)
@@ -774,21 +796,24 @@ impl ClipboardStore {
         &mut self,
         pending: &PendingEntry<'_>,
         persisted: PersistedEntryOutcome,
-    ) -> Result<ClipboardImportResult, VnCoreError> {
+    ) -> Result<(ClipboardImportResult, Vec<EntryId>), VnCoreError> {
         let entry = persisted.entry;
         if !entry.is_sensitive {
             self.search_cache.set(pending.id, &pending.capture.text);
         }
         self.index.put(entry.clone());
-        let _ = self.purge_expired()?;
-        Ok(ClipboardImportResult {
-            entry: Some(entry.clone()),
-            byte_size: entry.byte_size,
-            imported_count: persisted.imported_count,
-            failed_count: persisted.failed_count,
-            entries: vec![entry],
-            ..ClipboardImportResult::default()
-        })
+        let evicted = self.purge_expired()?;
+        Ok((
+            ClipboardImportResult {
+                entry: Some(entry.clone()),
+                byte_size: entry.byte_size,
+                imported_count: persisted.imported_count,
+                failed_count: persisted.failed_count,
+                entries: vec![entry],
+                ..ClipboardImportResult::default()
+            },
+            evicted,
+        ))
     }
 
     fn write_new_entry_files(
