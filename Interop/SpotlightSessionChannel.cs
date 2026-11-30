@@ -10,6 +10,7 @@ internal sealed class SpotlightSessionChannel : IDisposable
     private const int PollIntervalMs = 8;
     private const uint DefaultMaxBatch = 256;
 
+    private readonly object _dispatchGate = new();
     private readonly object _gate = new();
     private readonly List<Action<string, JsonElement>> _handlers = [];
     private readonly SpotlightEventSessionHandle _session;
@@ -57,22 +58,35 @@ internal sealed class SpotlightSessionChannel : IDisposable
         return new ActivityLease(this);
     }
 
+    internal T SubmitSerialized<T>(Func<T> submit)
+    {
+        ArgumentNullException.ThrowIfNull(submit);
+        // Hold the dispatch gate across submit + ID publication so PollEventsJson cannot drop early events.
+        lock (_dispatchGate)
+        {
+            return submit();
+        }
+    }
+
     internal void DrainEvents()
     {
-        Action<string, JsonElement>[] snapshot;
-        string json;
-        lock (_gate)
+        lock (_dispatchGate)
         {
-            if (_disposed || _handlers.Count == 0)
+            Action<string, JsonElement>[] snapshot;
+            string json;
+            lock (_gate)
             {
-                return;
+                if (_disposed || _handlers.Count == 0)
+                {
+                    return;
+                }
+
+                snapshot = [.. _handlers];
+                json = _session.PollEventsJson(DefaultMaxBatch);
             }
 
-            snapshot = [.. _handlers];
-            json = _session.PollEventsJson(DefaultMaxBatch);
+            DispatchEvents(json, snapshot);
         }
-
-        DispatchEvents(json, snapshot);
     }
 
     public void Dispose()

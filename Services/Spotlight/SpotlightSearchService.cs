@@ -71,12 +71,17 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
         var updates = Channel.CreateUnbounded<SearchUpdate>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
-        ulong expectedGen = 0;
+        var pendingGen = new StrongBox<ulong>();
         using IDisposable activity = _channel.BeginActivity();
         using IDisposable sub = _channel.Subscribe((kind, ev) =>
-            HandleSpotlightEvent(kind, ev, expectedGen, updates.Writer));
+            HandleSpotlightEvent(kind, ev, Volatile.Read(ref pendingGen.Value), updates.Writer));
 
-        expectedGen = engine.SubmitQuery(query ?? string.Empty, limit);
+        _ = _channel.SubmitSerialized(() =>
+        {
+            ulong gen = engine.SubmitQuery(query ?? string.Empty, limit);
+            Volatile.Write(ref pendingGen.Value, gen);
+            return gen;
+        });
         _channel.DrainEvents();
 
         try

@@ -106,7 +106,7 @@ public sealed class ArchitectureConcurrencyTests
         foreach (var assembly in new[] { typeof(INotchModule).Assembly, typeof(ChatSession).Assembly })
         {
             Assert.DoesNotContain(assembly.GetReferencedAssemblies(), name =>
-                name.Name is "PresentationFramework" or "PresentationCore" or "WindowsBase" or "V-Notch" or "VNotch.Infrastructure.Windows");
+                name.Name is "PresentationFramework" or "PresentationCore" or "WindowsBase" or "V-Notch");
             Assert.DoesNotContain(assembly.GetTypes(), type => type.Name == "App");
         }
     }

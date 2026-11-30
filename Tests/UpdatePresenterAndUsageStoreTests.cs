@@ -100,6 +100,35 @@ public sealed class UpdatePresenterAndUsageStoreTests : IDisposable
         Assert.Equal(1, reloadedDoc.RootElement.GetProperty("app:one").GetProperty("Count").GetInt32());
     }
 
+    [Fact]
+    public async Task ClearHistory_WithInFlightFlush_NeverResurrectsUsageFile()
+    {
+        var item = new SpotlightSearchItem(
+            "app:race",
+            SpotlightResultKind.Application,
+            "Race App",
+            "Application",
+            "shell:AppsFolder\\Race!App");
+
+        await using (var store = new SpotlightUsageStore(_usagePath))
+        {
+            for (int round = 0; round < 15; round++)
+            {
+                store.RecordLaunch(item, $"race-{round}");
+                store.RecordLaunch(item, $"race-b-{round}");
+                await Task.Run(() => store.ClearHistory());
+                await store.WaitForPendingSavesAsync();
+                Assert.False(File.Exists(_usagePath));
+            }
+        }
+
+        await using var reloaded = new SpotlightUsageStore(_usagePath);
+        reloaded.RecordLaunch(item);
+        await reloaded.WaitForPendingSavesAsync();
+        using var reloadedDoc = JsonDocument.Parse(await File.ReadAllTextAsync(_usagePath));
+        Assert.Equal(1, reloadedDoc.RootElement.GetProperty("app:race").GetProperty("Count").GetInt32());
+    }
+
     private sealed class FakeUpdateService(UpdateInfo? nextUpdate) : IUpdateService
     {
         public int DownloadCallCount { get; private set; }

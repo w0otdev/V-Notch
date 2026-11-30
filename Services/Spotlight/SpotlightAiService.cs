@@ -20,7 +20,7 @@ internal sealed class SpotlightAiService : IDisposable
     private readonly bool _ownsChannel;
     private readonly SpotlightAiHandle? _handle;
     private readonly Func<string, CancellationToken, Action<AiUsageSnapshot>?, IAsyncEnumerable<string>>? _streamOverride;
-    private bool _disposed;
+    private int _disposed;
 
     internal SpotlightAiService()
         : this(new SpotlightSessionChannel(), ownsChannel: true)
@@ -91,9 +91,8 @@ internal sealed class SpotlightAiService : IDisposable
         Action<AiUsageSnapshot>? onUsage = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         EnsurePrivacy(settings);
-        _ = onGeminiParts;
 
         string reqJson = BuildRequestJson(settings, history);
         if (_streamOverride != null)
@@ -109,27 +108,37 @@ internal sealed class SpotlightAiService : IDisposable
         var events = Channel.CreateUnbounded<StreamChunk>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
-        ulong requestId = 0;
+        var pendingId = new StrongBox<ulong>();
         using IDisposable activity = _channel!.BeginActivity();
         using IDisposable sub = _channel.Subscribe((kind, ev) =>
-            HandleStreamEvent(kind, ev, requestId, events.Writer));
+            HandleStreamEvent(kind, ev, Volatile.Read(ref pendingId.Value), events.Writer));
 
-        int startStatus = _handle!.TryStartStream(reqJson, out requestId);
-        ThrowIfRequestRejected(startStatus, nameof(_handle.TryStartStream));
-
-        using CancellationTokenRegistration cancelReg = token.Register(() =>
+        int startStatus = _channel.SubmitSerialized(() =>
         {
-            if (!_disposed)
+            int status = _handle!.TryStartStream(reqJson, out ulong startedId);
+            if (status == (int)NativeStatus.Ok)
             {
-                _ = _handle.CancelStream(requestId);
+                Volatile.Write(ref pendingId.Value, startedId);
             }
+
+            return status;
         });
+        ThrowIfRequestRejected(startStatus, nameof(_handle.TryStartStream));
+        _channel.DrainEvents();
+
+        ulong requestId = Volatile.Read(ref pendingId.Value);
+        using CancellationTokenRegistration cancelReg = token.Register(() => TryCancelStream(requestId));
 
         await foreach (StreamChunk chunk in events.Reader.ReadAllAsync(token).ConfigureAwait(false))
         {
             if (chunk.Error != null)
             {
                 throw chunk.Error;
+            }
+
+            if (chunk.GeminiParts is { Length: > 0 })
+            {
+                onGeminiParts?.Invoke(chunk.GeminiParts);
             }
 
             if (chunk.Usage != null)
@@ -151,7 +160,7 @@ internal sealed class SpotlightAiService : IDisposable
         CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         EnsurePrivacy(settings);
         string reqJson = BuildRequestJson(settings, history);
         return Task.Run(() =>
@@ -170,7 +179,7 @@ internal sealed class SpotlightAiService : IDisposable
     internal Task<string> GetBalanceAsync(NotchSettings settings, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         EnsurePrivacy(settings);
         string key = Configuration(settings, "DeepSeek").Key.Trim();
         return Task.Run(() =>
@@ -190,16 +199,31 @@ internal sealed class SpotlightAiService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         _handle?.Dispose();
         if (_ownsChannel)
         {
             _channel?.Dispose();
+        }
+    }
+
+    private void TryCancelStream(ulong requestId)
+    {
+        if (requestId == 0 || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = _handle?.CancelStream(requestId);
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
@@ -265,22 +289,52 @@ internal sealed class SpotlightAiService : IDisposable
         {
             case "aiStreamDelta":
                 string delta = ev.TryGetProperty("delta", out JsonElement d) ? d.GetString() ?? string.Empty : string.Empty;
-                _ = writer.TryWrite(new StreamChunk(delta, null, null));
+                _ = writer.TryWrite(new StreamChunk(delta, null, null, null));
+                break;
+            case "geminiParts":
+            case "aiStreamGeminiParts":
+                JsonElement[]? parts = TryParseGeminiParts(ev);
+                if (parts is { Length: > 0 })
+                {
+                    _ = writer.TryWrite(new StreamChunk(null, null, null, parts));
+                }
+
                 break;
             case "aiStreamCompleted":
                 AiUsageSnapshot usage = ev.TryGetProperty("usage", out JsonElement u)
                     ? ParseUsage(u)
                     : new AiUsageSnapshot();
-                _ = writer.TryWrite(new StreamChunk(null, usage, null));
+                _ = writer.TryWrite(new StreamChunk(null, usage, null, TryParseGeminiParts(ev)));
                 writer.TryComplete();
                 break;
             case "aiStreamError":
                 Exception error = MapStreamError(ev);
-                _ = writer.TryWrite(new StreamChunk(null, null, error));
+                _ = writer.TryWrite(new StreamChunk(null, null, error, null));
                 writer.TryComplete();
                 break;
         }
     }
+
+    private static JsonElement[]? TryParseGeminiParts(JsonElement ev)
+    {
+        if (!TryGetArray(ev, "parts", out JsonElement arr) &&
+            !TryGetArray(ev, "gemini_parts", out arr) &&
+            !TryGetArray(ev, "geminiParts", out arr))
+        {
+            return null;
+        }
+
+        var parts = new List<JsonElement>();
+        foreach (JsonElement item in arr.EnumerateArray())
+        {
+            parts.Add(item.Clone());
+        }
+
+        return parts.Count > 0 ? [.. parts] : null;
+    }
+
+    private static bool TryGetArray(JsonElement ev, string propertyName, out JsonElement value) =>
+        ev.TryGetProperty(propertyName, out value) && value.ValueKind == JsonValueKind.Array;
 
     private static Exception MapStreamError(JsonElement ev)
     {
@@ -323,5 +377,9 @@ internal sealed class SpotlightAiService : IDisposable
             Updated: DateTimeOffset.Now);
     }
 
-    private readonly record struct StreamChunk(string? Delta, AiUsageSnapshot? Usage, Exception? Error);
+    private readonly record struct StreamChunk(
+        string? Delta,
+        AiUsageSnapshot? Usage,
+        Exception? Error,
+        JsonElement[]? GeminiParts);
 }
