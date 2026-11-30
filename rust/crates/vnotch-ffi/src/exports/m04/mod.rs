@@ -5,12 +5,14 @@ mod legacy_shims;
 mod pods;
 mod shell_abi;
 mod stateless_abi;
+mod win32_abi;
 
 #[cfg(feature = "legacy-shims")]
 pub use legacy_shims::*;
 pub use pods::*;
 pub use shell_abi::*;
 pub use stateless_abi::*;
+pub use win32_abi::*;
 
 #[cfg(test)]
 mod tests {
@@ -764,5 +766,127 @@ mod tests {
         assert!(info.name_utf8.len > 0 && info.exec_utf8.len > 0);
         vn_free_bytes(info.name_utf8.ptr, info.name_utf8.len);
         vn_free_bytes(info.exec_utf8.ptr, info.exec_utf8.len);
+    }
+
+    #[test]
+    fn abi_v2_cleanup_guid_and_atomic_work_under_miri() {
+        let guid = b"0123456789abcdefABCDEF0123456789";
+        let mut flag = 0u8;
+        assert_eq!(
+            vn_app_file_cleanup_is_guid_name_v2(
+                guid.as_ptr(),
+                u32::try_from(guid.len()).unwrap(),
+                &raw mut flag
+            ),
+            0
+        );
+        assert_eq!(flag, 1);
+
+        let name = b"app.0123456789abcdefABCDEF0123456789.tmp";
+        let dest = b"app";
+        let pair = VnTwoUtf8SlicesRequest {
+            first_utf8: name.as_ptr(),
+            second_utf8: dest.as_ptr(),
+            first_len: u32::try_from(name.len()).unwrap(),
+            second_len: u32::try_from(dest.len()).unwrap(),
+        };
+        assert_eq!(
+            vn_app_file_cleanup_is_atomic_temporary_v2(&raw const pair, &raw mut flag),
+            0
+        );
+        assert_eq!(flag, 1);
+    }
+
+    #[test]
+    fn abi_v2_cleanup_candidate_and_path_work_under_miri() {
+        let mut flag = 0u8;
+        let cand = VnCleanupCandidateRequest {
+            age_ticks: 50,
+            min_age_ticks: 20,
+            retention_ticks: 100,
+            total_bytes: 600,
+            max_bytes: 500,
+        };
+        assert_eq!(
+            vn_app_file_cleanup_should_delete_candidate_v2(&raw const cand, &raw mut flag),
+            0
+        );
+        assert_eq!(flag, 1);
+
+        let paths = VnTwoUtf8SlicesRequest {
+            first_utf8: b"C:\\App\\sub".as_ptr(),
+            second_utf8: b"c:\\app".as_ptr(),
+            first_len: 10,
+            second_len: 6,
+        };
+        assert_eq!(
+            vn_app_file_cleanup_is_path_relation_protected_v2(&raw const paths, &raw mut flag),
+            0
+        );
+        assert_eq!(flag, 1);
+    }
+
+    #[test]
+    fn abi_v2_coalesce_and_text_policy_work_under_miri() {
+        let (mut flag, mut flag2) = (0u8, 0u8);
+        assert_eq!(
+            vn_coalescing_action_queue_evaluate_post_v2(0, 0, &raw mut flag, &raw mut flag2),
+            0
+        );
+        assert_eq!((flag, flag2), (1, 1));
+
+        let mut spec = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_text_build_font_spec_v2(b"Inter".as_ptr(), 5, &raw mut spec),
+            0
+        );
+        assert!(spec.len > 0);
+        vn_free_bytes(spec.ptr, spec.len);
+
+        let (mut weight, mut pol) = (0i32, VnTextRenderingPolicyV2::default());
+        assert_eq!(vn_text_snap_bundled_weight_v2(450, 1, &raw mut weight), 0);
+        assert_eq!(weight, 500);
+        assert_eq!(
+            vn_text_resolve_rendering_policy_v2(0, 0, 1, &raw mut pol),
+            0
+        );
+        assert_eq!((pol.rendering_mode, pol.hinting_mode), (2, 2));
+    }
+
+    #[test]
+    fn abi_v2_win32_exports_reject_null_and_invalid_args_under_miri() {
+        let invalid = VnStatus::InvalidArg as i32;
+        for rc in [
+            vn_win32_get_foreground_window(null_mut()),
+            vn_win32_get_dpi_for_monitor(0, 0, null_mut(), null_mut()),
+            vn_win32_set_window_pos_v2(null()),
+            vn_win32_register_hotkey_v2(null(), null_mut()),
+            vn_win32_capture_screen_rect_v2(null()),
+            vn_win32_set_rounded_window_region_v2(null()),
+            vn_win32_send_message_timeout_v2(null(), null_mut(), null_mut()),
+            vn_win32_win_event_hook_install_v2(null(), null_mut()),
+            vn_win32_create_hard_link_utf8(null(), null_mut()),
+            vn_win32_get_window_text_utf8(0, null_mut()),
+            vn_win32_get_class_name_utf8(0, null_mut()),
+        ] {
+            assert_eq!(rc, invalid);
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn win32_promoted_and_new_os_queries_succeed() {
+        let (mut pid, mut tid, mut seq, mut dpi) = (0i64, 0u32, 0u32, 0u32);
+        assert_eq!(vn_win32_get_current_process(&raw mut pid), 0);
+        assert_eq!(vn_win32_get_current_thread_id(&raw mut tid), 0);
+        assert_eq!(vn_win32_get_clipboard_sequence_number(&raw mut seq), 0);
+        assert!(pid != 0 && tid != 0);
+
+        let mut fg = 0i64;
+        assert_eq!(vn_win32_get_foreground_window(&raw mut fg), 0);
+        if fg != 0 {
+            assert_eq!(vn_win32_get_dpi_for_window(fg, &raw mut dpi), 0);
+            assert!(dpi >= 96);
+        }
     }
 }

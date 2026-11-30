@@ -17,7 +17,8 @@ use std::slice;
 use parking_lot::Mutex;
 use vnotch_core::foundation::catalog::catalog_select_json_bytes;
 use vnotch_core::foundation::markdown::{
-    MarkdownOptions, markdown_build_ir, markdown_plain_preview, markdown_stream_step_utf8,
+    MarkdownOptions, MarkdownWordSlice, markdown_build_ir, markdown_plain_preview,
+    markdown_scan_span_boundaries_utf8, markdown_scan_word_spans_utf8, markdown_stream_step_utf8,
 };
 use vnotch_core::foundation::math::{bezier_samples, karaoke_progress};
 use vnotch_core::foundation::numberflow::{
@@ -185,6 +186,56 @@ pub struct VnMarkdownStreamStepOut {
     pub postcard_ir: VnOwnedBytes,
 }
 
+/// Naturally aligned UTF-8 word span (`size_of == 8`, `align_of == 4`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnMarkdownWordSliceV2 {
+    /// Start byte offset in UTF-8 input.
+    pub start: i32,
+    /// Byte length including trailing whitespace.
+    pub len: i32,
+}
+
+/// Caller-supplied span buffer descriptor for `vn_markdown_scan_word_spans_utf8_v2` (`size_of == 16`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnMarkdownWordSpansOutV2 {
+    /// Caller buffer for word spans (nullable when `cap == 0`).
+    pub spans: *mut VnMarkdownWordSliceV2,
+    /// Element capacity of `spans`.
+    pub cap: u32,
+    /// Total word spans scanned (written before `BufferTooSmall`).
+    pub written: u32,
+}
+
+/// Naturally aligned Markdown boundary summary (`size_of == 12`, `align_of == 1`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnMarkdownBoundarySummaryV2 {
+    /// Non-zero when a fenced code block is open.
+    pub has_unclosed_fence: u8,
+    /// Fence delimiter byte.
+    pub fence_char: u8,
+    /// Fence delimiter count.
+    pub fence_count: u8,
+    /// Non-zero when inline code backticks are open.
+    pub has_unclosed_inline_code: u8,
+    /// Number of inline code ticks.
+    pub inline_code_ticks: u8,
+    /// Non-zero when bold (`**`/`__`) is open.
+    pub has_unclosed_bold: u8,
+    /// Bold delimiter byte.
+    pub bold_char: u8,
+    /// Non-zero when italic (`*`/`_`) is open.
+    pub has_unclosed_italic: u8,
+    /// Italic delimiter byte.
+    pub italic_char: u8,
+    /// Non-zero when bold was opened before italic.
+    pub bold_outer: u8,
+    /// Explicit tail alignment padding (`0`).
+    pub reserved: [u8; 2],
+}
+
 /// Request POD for `vn_visualizer_step_v2` (`size_of == 80`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -260,6 +311,15 @@ const _: () = assert!(size_of::<VnNumberFlowSplitRequest>() == 32);
 const _: () = assert!(size_of::<VnNumberFlowDestRequest>() == 24);
 const _: () = assert!(size_of::<VnMarkdownStreamStepRequest>() == 24);
 const _: () = assert!(size_of::<VnMarkdownStreamStepOut>() == 24);
+const _: () =
+    assert!(size_of::<VnMarkdownWordSliceV2>() == 8 && align_of::<VnMarkdownWordSliceV2>() == 4);
+const _: () = assert!(
+    size_of::<VnMarkdownWordSpansOutV2>() == 16 && align_of::<VnMarkdownWordSpansOutV2>() == 8
+);
+const _: () = assert!(
+    size_of::<VnMarkdownBoundarySummaryV2>() == 12
+        && align_of::<VnMarkdownBoundarySummaryV2>() == 1
+);
 const _: () = assert!(size_of::<VnVisualizerStepRequest>() == 80);
 const _: () = assert!(size_of::<VnVisualizerStepOut>() == 40);
 const _: () = assert!(size_of::<VnVisualizerMorphRequest>() == 48);
@@ -858,6 +918,96 @@ pub unsafe extern "system" fn vn_markdown_plain_preview_utf8(
     })
 }
 
+fn write_markdown_word_spans(
+    text: &str,
+    out_hdr: &mut VnMarkdownWordSpansOutV2,
+) -> Result<(), VnStatus> {
+    let total = markdown_scan_word_spans_utf8(text, None);
+    let total_u32 = u32::try_from(total).map_err(|_| VnStatus::LimitExceeded)?;
+    out_hdr.written = total_u32;
+    if out_hdr.spans.is_null() {
+        return (out_hdr.cap == 0).then_some(()).ok_or(VnStatus::InvalidArg);
+    }
+    if !out_hdr.spans.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    if out_hdr.cap < total_u32 {
+        return Err(VnStatus::BufferTooSmall);
+    }
+    let mut buf = vec![MarkdownWordSlice::default(); total];
+    let _ = markdown_scan_word_spans_utf8(text, Some(&mut buf));
+    // SAFETY: `out_hdr.spans` is non-null, aligned, and has `cap >= total`.
+    let dst = unsafe { slice::from_raw_parts_mut(out_hdr.spans, total) };
+    for (slot, item) in dst.iter_mut().zip(buf) {
+        *slot = VnMarkdownWordSliceV2 {
+            start: item.start,
+            len: item.len,
+        };
+    }
+    Ok(())
+}
+
+/// Scans UTF-8 Markdown word spans into a caller-supplied buffer (`vn_markdown_scan_word_spans_utf8_v2`).
+///
+/// # Safety
+/// `md` must be readable for `md_len` UTF-8 bytes, and `io_out` must point to a valid aligned [`VnMarkdownWordSpansOutV2`].
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_markdown_scan_word_spans_utf8_v2(
+    md: *const u8,
+    md_len: u32,
+    io_out: *mut VnMarkdownWordSpansOutV2,
+) -> i32 {
+    ffi_guard(|| {
+        if io_out.is_null() || !io_out.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `io_out` is verified non-null and aligned.
+        let mut out_hdr = unsafe { ptr::read(io_out) };
+        // SAFETY: Validated inside `read_utf8`.
+        let text = unsafe { read_utf8(md, md_len) }?;
+        let res = write_markdown_word_spans(text, &mut out_hdr);
+        // SAFETY: `io_out` is verified non-null and aligned.
+        unsafe { ptr::write(io_out, out_hdr) };
+        res
+    })
+}
+
+/// Scans UTF-8 Markdown streaming span boundaries (`vn_markdown_scan_span_boundaries_utf8_v2`).
+///
+/// # Safety
+/// `md` must be readable for `md_len` UTF-8 bytes and `out_summary` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_markdown_scan_span_boundaries_utf8_v2(
+    md: *const u8,
+    md_len: u32,
+    out_summary: *mut VnMarkdownBoundarySummaryV2,
+) -> i32 {
+    ffi_guard(|| {
+        if out_summary.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Validated inside `read_utf8`.
+        let text = unsafe { read_utf8(md, md_len) }?;
+        let sum = markdown_scan_span_boundaries_utf8(text);
+        let pod = VnMarkdownBoundarySummaryV2 {
+            has_unclosed_fence: sum.has_unclosed_fence,
+            fence_char: sum.fence_char,
+            fence_count: sum.fence_count,
+            has_unclosed_inline_code: sum.has_unclosed_inline_code,
+            inline_code_ticks: sum.inline_code_ticks,
+            has_unclosed_bold: sum.has_unclosed_bold,
+            bold_char: sum.bold_char,
+            has_unclosed_italic: sum.has_unclosed_italic,
+            italic_char: sum.italic_char,
+            bold_outer: sum.bold_outer,
+            reserved: [0; 2],
+        };
+        // SAFETY: `out_summary` verified non-null (`align_of == 1`).
+        unsafe { ptr::write(out_summary, pod) };
+        Ok(())
+    })
+}
+
 /// Selects best catalog match from coarse UTF-8 JSON DTO (`vn_foundation_catalog_select_utf8`).
 ///
 /// # Safety
@@ -1194,6 +1344,169 @@ mod tests {
                 .contains("4cOdK2wGLETKBW3PvgPWqT")
         );
         assert_eq!(vn_free_bytes(cat_out.ptr, cat_out.len), VnStatus::Ok as i32);
+    }
+
+    #[test]
+    fn markdown_v2_word_spans_and_boundaries_work_under_miri() {
+        let md = b"  **hello world";
+        let mut out_probe = VnMarkdownWordSpansOutV2 {
+            spans: ptr::null_mut(),
+            cap: 0,
+            written: 0,
+        };
+        // SAFETY: Valid UTF-8 slice and aligned out header.
+        let rc_probe =
+            unsafe { vn_markdown_scan_word_spans_utf8_v2(md.as_ptr(), 15, &raw mut out_probe) };
+        assert_eq!((rc_probe, out_probe.written), (0, 2));
+
+        let mut spans = [VnMarkdownWordSliceV2::default(); 2];
+        let mut out_fill = VnMarkdownWordSpansOutV2 {
+            spans: spans.as_mut_ptr(),
+            cap: 2,
+            written: 0,
+        };
+        // SAFETY: Valid UTF-8 slice and aligned span buffer of capacity 2.
+        let rc_fill =
+            unsafe { vn_markdown_scan_word_spans_utf8_v2(md.as_ptr(), 15, &raw mut out_fill) };
+        assert_eq!((rc_fill, out_fill.written), (0, 2));
+        assert_eq!(
+            spans,
+            [
+                VnMarkdownWordSliceV2 { start: 2, len: 8 },
+                VnMarkdownWordSliceV2 { start: 10, len: 5 }
+            ]
+        );
+
+        let mut summary = VnMarkdownBoundarySummaryV2::default();
+        // SAFETY: Valid UTF-8 slice and writable summary pointer.
+        let rc_sum =
+            unsafe { vn_markdown_scan_span_boundaries_utf8_v2(md.as_ptr(), 15, &raw mut summary) };
+        assert_eq!(
+            (rc_sum, summary.has_unclosed_bold, summary.bold_char),
+            (0, 1, b'*')
+        );
+    }
+
+    #[test]
+    fn motion_v2_menu_and_nav_springs_work_under_miri() {
+        let mut pill = VnNavPillSpringStateV2 {
+            top: 0.0,
+            bottom: 36.0,
+            top_velocity: 0.0,
+            bottom_velocity: 0.0,
+            width_scale: 1.0,
+            width_velocity: 0.0,
+        };
+        let req = VnMenuNavPillStepRequest {
+            target_y: 72.0,
+            item_height: 36.0,
+            elapsed_seconds: 0.016,
+            reduced_motion: 1,
+            reserved: [0; 7],
+        };
+        let (mut vis, mut settled) = (VnNavPillVisualV2::default(), 0u8);
+        let rc = vn_animation_step_menu_highlight_v2(
+            &raw mut pill,
+            &raw const req,
+            &raw mut vis,
+            &raw mut settled,
+        );
+        assert_eq!((rc, settled), (0, 1));
+        assert!((pill.top - 72.0).abs() < 1e-9);
+        let rc2 = vn_animation_step_nav_pill_v2(
+            &raw mut pill,
+            &raw const req,
+            &raw mut vis,
+            &raw mut settled,
+        );
+        assert_eq!((rc2, settled), (0, 1));
+    }
+
+    #[test]
+    fn motion_v2_surface_and_hover_springs_work_under_miri() {
+        let mut surf = VnMenuSurfaceMotionStateV2 {
+            scale_x: 0.9,
+            scale_y: 0.9,
+            opacity: 0.5,
+            ..VnMenuSurfaceMotionStateV2::default()
+        };
+        let mut settled = 0u8;
+        assert_eq!(
+            vn_animation_step_menu_surface_v2(&raw mut surf, 0.016, 1, &raw mut settled),
+            0
+        );
+        assert_eq!(settled, 1);
+        assert!((surf.opacity - 1.0).abs() < 1e-9);
+
+        let mut hover = VnNavHoverSpringStateV2::default();
+        let h_req = VnNavHoverStepRequest {
+            target_y: 48.0,
+            elapsed_seconds: 0.016,
+            visible: 1,
+            selected: 0,
+            reduced_motion: 1,
+            reserved: [0; 5],
+        };
+        assert_eq!(
+            vn_animation_step_nav_hover_v2(&raw mut hover, &raw const h_req, &raw mut settled),
+            0
+        );
+        assert_eq!(settled, 1);
+        assert!((hover.y - 48.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn motion_v2_scroll_and_volume_work_under_miri() {
+        let s_req = VnSmoothScrollStepRequest {
+            current_offset: 0.0,
+            target_offset: 100.0,
+            velocity: 0.0,
+            max_scroll: 500.0,
+            friction: 0.9,
+            min_velocity: 0.05,
+            dt_seconds: 0.016,
+        };
+        let mut s_out = VnSmoothScrollStepOut::default();
+        assert_eq!(
+            vn_ui_smooth_scroll_step_v2(&raw const s_req, &raw mut s_out),
+            0
+        );
+        assert!(s_out.next_offset > 0.0);
+
+        let (mut fill, mut over) = (0.0, VnVolumeHudOverscrollOutV2::default());
+        assert_eq!(
+            vn_animation_compute_volume_fill_width_v2(200.0, 0.5, &raw mut fill),
+            0
+        );
+        assert!((fill - 100.0).abs() < 1e-12);
+        assert_eq!(
+            vn_animation_compute_volume_overscroll_spring_v2(1.0, 0.1, &raw mut over),
+            0
+        );
+        assert!(over.scale_x > 1.0);
+    }
+
+    #[test]
+    fn motion_v2_blur_cascade_works_under_miri() {
+        let b_req = VnProgressiveBlurCascadeRequest {
+            item_count: 2,
+            base_delay_ms: 10,
+            direction: 1,
+            is_menu_list: 0,
+            reserved: [0; 3],
+        };
+        let (mut b_steps, mut written) = ([VnProgressiveBlurStepV2::default(); 2], 0i32);
+        let rc =
+            // SAFETY: Valid aligned arrays of capacity 2.
+            unsafe {
+                vn_ui_compute_progressive_blur_cascade_v2(
+                    &raw const b_req,
+                    b_steps.as_mut_ptr(),
+                    2,
+                    &raw mut written,
+                )
+            };
+        assert_eq!((rc, written, b_steps[0].delay_ms), (0, 2, 10));
     }
 
     #[test]

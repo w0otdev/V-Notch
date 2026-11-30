@@ -684,3 +684,57 @@ pub struct VnClipboardDropEvalReq {
 
 const _: () = assert!(size_of::<VnClipboardDropEvalReq>() == 104);
 const _: () = assert!(std::mem::align_of::<VnClipboardDropEvalReq>() == 8);
+
+/// Request POD for `vn_tray_icons_match_source_v2` (`sizeof == 24`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnTraySourceMatchReq {
+    /// UTF-8 application source name pointer.
+    pub app_utf8: *const u8,
+    /// UTF-8 executable path pointer.
+    pub exe_utf8: *const u8,
+    /// Byte length of `app_utf8`.
+    pub app_len: u32,
+    /// Byte length of `exe_utf8`.
+    pub exe_len: u32,
+}
+
+/// Request POD for `vn_tray_icons_compute_color_sector_v2` (`sizeof == 32`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnTrayColorSectorReq {
+    /// Center X coordinate.
+    pub cx: f64,
+    /// Center Y coordinate.
+    pub cy: f64,
+    /// Circle radius (`>= 0.0`).
+    pub radius: f64,
+    /// Zero-based sector index.
+    pub index: i32,
+    /// Total sector count (`> 0`).
+    pub count: i32,
+}
+
+/// Output POD for `vn_tray_icons_compute_color_sector_v2` (`sizeof == 32`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnTrayColorSectorOut {
+    /// Arc start X coordinate.
+    pub x1: f64,
+    /// Arc start Y coordinate.
+    pub y1: f64,
+    /// Arc end X coordinate.
+    pub x2: f64,
+    /// Arc end Y coordinate.
+    pub y2: f64,
+}
+
+const _: () = assert!(
+    size_of::<VnTraySourceMatchReq>() == 24 && std::mem::align_of::<VnTraySourceMatchReq>() == 8
+);
+const _: () = assert!(
+    size_of::<VnTrayColorSectorReq>() == 32 && std::mem::align_of::<VnTrayColorSectorReq>() == 8
+);
+const _: () = assert!(
+    size_of::<VnTrayColorSectorOut>() == 32 && std::mem::align_of::<VnTrayColorSectorOut>() == 8
+);

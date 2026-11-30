@@ -1,6 +1,11 @@
 //! ABI 2.2 coarse-grained `PrivacyMonitorHandle` exports.
 
-use super::pods::{map_core_err, write_aligned_pod, write_owned_json};
+use vnotch_core::settings::{NetworkPrivacyFlags, network_privacy_allows};
+
+use super::pods::{
+    VnNetPrivacyFlagsV2, map_core_err, read_aligned_pod, write_aligned_pod, write_owned_json,
+    write_u8_flag,
+};
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
 use crate::sys::m05::PrivacyMonitorHost;
@@ -67,5 +72,39 @@ pub extern "system" fn vn_privacy_snapshot_state(handle: i64, out_json: *mut VnO
         let snap = host.snapshot_state();
         // SAFETY: `write_owned_json` validates non-null and natural alignment on `out_json`.
         unsafe { write_owned_json(out_json, &snap) }
+    })
+}
+
+/// Evaluates whether a `NetworkFeature` is permitted under privacy settings (`vn_netprivacy_allows_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates request pointer and output byte pointer inside ffi_guard"
+)]
+pub extern "system" fn vn_netprivacy_allows_v2(
+    feature: i32,
+    flags: *const VnNetPrivacyFlagsV2,
+    out_allowed: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_aligned_pod` validates non-null pointer.
+        let raw = unsafe { read_aligned_pod(flags) }?;
+        let allowed = network_privacy_allows(
+            feature,
+            NetworkPrivacyFlags {
+                enable_local_only_mode: raw.enable_local_only_mode != 0,
+                enable_online_artwork_lookup: raw.enable_online_artwork_lookup != 0,
+                enable_online_lyrics: raw.enable_online_lyrics != 0,
+                allow_online_subtitles: raw.allow_online_subtitles != 0,
+                allow_online_canvas: raw.allow_online_canvas != 0,
+                enable_spotify_canvas: raw.enable_spotify_canvas != 0,
+                canvas_consent_accepted: raw.canvas_consent_accepted != 0,
+                allow_online_weather: raw.allow_online_weather != 0,
+                allow_online_ai: raw.allow_online_ai != 0,
+                enable_currency_conversion: raw.enable_currency_conversion != 0,
+            },
+        );
+        // SAFETY: `write_u8_flag` validates non-null `out_allowed`.
+        unsafe { write_u8_flag(out_allowed, allowed) }
     })
 }

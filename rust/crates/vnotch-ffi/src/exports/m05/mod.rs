@@ -72,10 +72,11 @@ pub extern "system" fn vn_m05_set_wake_hwnd(session: i64, hwnd: isize) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
 
     use super::*;
     use crate::abi::{VnOwnedBytes, VnStatus, vn_free_bytes};
+    use crate::exports::m05::m05_pods::VnNetPrivacyFlagsV2;
 
     const VN_OK: i32 = VnStatus::Ok as i32;
     const VN_ERR_INVALID_ARG: i32 = VnStatus::InvalidArg as i32;
@@ -301,6 +302,42 @@ mod tests {
             VN_OK
         );
         assert_eq!((dec.action, dec.can_refresh), (3, 1));
+    }
+
+    #[test]
+    fn abi22_claude_bridge_and_netprivacy_work_under_miri() {
+        let script = b"C:\\Users\\test\\claude-statusline.ps1";
+        let mut out = VnOwnedBytes::empty();
+        assert_eq!(
+            vn_claude_bridge_build_command_v2(
+                script.as_ptr(),
+                u32::try_from(script.len()).unwrap(),
+                &raw mut out
+            ),
+            VN_OK
+        );
+        // SAFETY: `out` holds valid UTF-8 command bytes allocated above.
+        let cmd = unsafe { std::slice::from_raw_parts(out.ptr, out.len as usize) };
+        let cmd_str = std::str::from_utf8(cmd).unwrap();
+        assert!(cmd_str.starts_with("powershell.exe "));
+        assert!(cmd_str.contains("-EncodedCommand "));
+        vn_free_bytes(out.ptr, out.len);
+
+        let flags = VnNetPrivacyFlagsV2 {
+            enable_local_only_mode: 0,
+            allow_online_weather: 1,
+            ..VnNetPrivacyFlagsV2::default()
+        };
+        let mut allowed = 0u8;
+        assert_eq!(
+            vn_netprivacy_allows_v2(5, &raw const flags, &raw mut allowed),
+            VN_OK
+        );
+        assert_eq!(allowed, 1);
+        assert_eq!(
+            vn_netprivacy_allows_v2(5, null(), &raw mut allowed),
+            VN_ERR_INVALID_ARG
+        );
     }
 
     #[cfg(not(miri))]

@@ -20,10 +20,11 @@ use vnotch_core::clipboard::selection::{
 };
 use vnotch_core::clipboard::store::SearchPageRequest;
 use vnotch_core::clipboard::tray_ui::{
-    CategoryGapInput, CategoryGhostInput, ScrollStepInput, category_drop_speed,
+    CategoryGapInput, CategoryGhostInput, ColorSectorInput, ScrollStepInput, category_drop_speed,
     category_overscroll, compute_category_gap_x, compute_category_preview_shift,
-    compute_reconcile_diff, eval_category_ghost, resolve_category_move, step_cards_frame,
-    step_category_frame,
+    compute_color_sector, compute_reconcile_diff, eval_category_ghost, match_tray_icon_extension,
+    match_tray_icon_source, resolve_category_move, step_cards_frame, step_category_frame,
+    tray_icon_for_clipboard_kind,
 };
 
 use super::pods::{
@@ -31,7 +32,8 @@ use super::pods::{
     VnClipboardDropEvalReq, VnClipboardDropResolveReq, VnClipboardExportReq, VnClipboardOpenReq,
     VnClipboardPolicyPod, VnClipboardScrollReq, VnClipboardScrollResp, VnClipboardSearchReq,
     VnClipboardSelectionReq, VnClipboardSelectionResp, VnClipboardTrayReq, VnClipboardTrayResp,
-    VnClipboardUnlockReq, VnClipboardUnlockResp, VnClipboardUpdateReq,
+    VnClipboardUnlockReq, VnClipboardUnlockResp, VnClipboardUpdateReq, VnTrayColorSectorOut,
+    VnTrayColorSectorReq, VnTraySourceMatchReq,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -871,5 +873,99 @@ pub extern "system" fn vn_clipboard_eval_drop_category_v2(
         let pod = read_aligned_pod(req)?;
         let matched = eval_drop_category_pod(&pod)?;
         write_aligned_pod(out_matches, u8::from(matched))
+    })
+}
+
+/// Matches UTF-8 source app/executable to a tray icon kind (`vn_tray_icons_match_source_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates request pointer, UTF-8 slices, and output pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_tray_icons_match_source_v2(
+    req: *const VnTraySourceMatchReq,
+    out_icon_kind: *mut i32,
+    out_matched: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        write_aligned_pod(out_icon_kind, 0)?;
+        write_aligned_pod(out_matched, 0)?;
+        let pod = read_aligned_pod(req)?;
+        let app = borrow_utf8(pod.app_utf8, pod.app_len)?;
+        let exe = borrow_utf8(pod.exe_utf8, pod.exe_len)?;
+        if let Some(kind) = match_tray_icon_source(app, exe) {
+            write_aligned_pod(out_icon_kind, kind)?;
+            write_aligned_pod(out_matched, 1)?;
+        }
+        Ok(())
+    })
+}
+
+/// Matches a UTF-8 file extension to a tray icon kind (`vn_tray_icons_match_extension_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates UTF-8 extension slice and output pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_tray_icons_match_extension_v2(
+    ext_utf8: *const u8,
+    ext_len: u32,
+    out_icon_kind: *mut i32,
+    out_matched: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        write_aligned_pod(out_icon_kind, 0)?;
+        write_aligned_pod(out_matched, 0)?;
+        let ext = borrow_utf8(ext_utf8, ext_len)?;
+        if let Some(kind) = match_tray_icon_extension(ext) {
+            write_aligned_pod(out_icon_kind, kind)?;
+            write_aligned_pod(out_matched, 1)?;
+        }
+        Ok(())
+    })
+}
+
+/// Maps a `ClipboardKind` discriminator to its tray app icon kind (`vn_tray_icons_for_clipboard_kind_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates output pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_tray_icons_for_clipboard_kind_v2(
+    clipboard_kind: i32,
+    out_icon_kind: *mut i32,
+) -> i32 {
+    ffi_guard(|| write_aligned_pod(out_icon_kind, tray_icon_for_clipboard_kind(clipboard_kind)))
+}
+
+/// Computes color sector endpoints (`vn_tray_icons_compute_color_sector_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates request and output pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_tray_icons_compute_color_sector_v2(
+    req: *const VnTrayColorSectorReq,
+    out_points: *mut VnTrayColorSectorOut,
+) -> i32 {
+    ffi_guard(|| {
+        let pod = read_aligned_pod(req)?;
+        let pts = compute_color_sector(ColorSectorInput {
+            index: pod.index,
+            count: pod.count,
+            cx: pod.cx,
+            cy: pod.cy,
+            radius: pod.radius,
+        })
+        .map_err(|e| VnStatus::from(&e))?;
+        write_aligned_pod(
+            out_points,
+            VnTrayColorSectorOut {
+                x1: pts.x1,
+                y1: pts.y1,
+                x2: pts.x2,
+                y2: pts.y2,
+            },
+        )
     })
 }

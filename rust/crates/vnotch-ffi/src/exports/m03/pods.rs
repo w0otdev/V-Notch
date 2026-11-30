@@ -862,5 +862,54 @@ pub struct VnLiquidGlassScalarsV2 {
     pub reserved: u8,
 }
 
+/// Naturally aligned ABI 2.2 system monitor state (`sizeof == 88`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSystemMonitorStateV2 {
+    /// Last sampled idle 100ns ticks.
+    pub last_idle: u64,
+    /// Last sampled kernel 100ns ticks.
+    pub last_kernel: u64,
+    /// Last sampled user 100ns ticks.
+    pub last_user: u64,
+    /// Last CPU QPC timestamp.
+    pub last_cpu_qpc: i64,
+    /// Smoothed CPU percent `[0.0, 100.0]`.
+    pub smoothed_cpu: f64,
+    /// Last received network octets.
+    pub last_recv_bytes: u64,
+    /// Last sent network octets.
+    pub last_sent_bytes: u64,
+    /// Last network QPC timestamp.
+    pub last_net_qpc: i64,
+    /// Download rate in bytes/sec.
+    pub down_bytes_per_sec: f64,
+    /// Upload rate in bytes/sec.
+    pub up_bytes_per_sec: f64,
+    /// Non-zero once CPU baseline delta has been measured.
+    pub has_cpu_measurement: u8,
+    /// Explicit tail alignment padding (`0`).
+    pub reserved: [u8; 7],
+}
+
+/// Naturally aligned ABI 2.2 system memory snapshot (`sizeof == 32`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSystemMemoryV2 {
+    /// OS-visible total physical RAM in bytes.
+    pub total_physical: u64,
+    /// Available physical RAM in bytes.
+    pub available_physical: u64,
+    /// Physically installed RAM in bytes (`0` when not queried).
+    pub installed_physical: u64,
+    /// Memory load percentage `[0, 100]`.
+    pub memory_load_percent: u32,
+    /// Explicit tail alignment padding (`0`).
+    pub pad0: u32,
+}
+
 const _: () = assert!(std::mem::size_of::<VnLiquidGlassScalarsV2>() == 224);
 const _: () = assert!(std::mem::align_of::<VnLiquidGlassScalarsV2>() == 8);
+const _: () =
+    assert!(size_of::<VnSystemMonitorStateV2>() == 88 && align_of::<VnSystemMonitorStateV2>() == 8);
+const _: () = assert!(size_of::<VnSystemMemoryV2>() == 32 && align_of::<VnSystemMemoryV2>() == 8);

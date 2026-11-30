@@ -3,19 +3,22 @@
 use std::ptr;
 
 use vnotch_core::perf::{
-    PerfHealthLevel, RuntimeLogInput, SelectionMatchFlags, apply_preset, decide_selection,
-    match_preset,
+    PerfHealthLevel, RuntimeLogInput, SelectionMatchFlags, SystemMonitorState, apply_preset,
+    decide_selection, match_preset,
 };
 
 use super::pods::{
     VnPerfLogPushRequest, VnPerfSampleInputPod, VnPerfSampleInputsPod, VnPerfSnapshotPod,
-    VnPerformancePresetState, VnPresetSelectionOut, VnPresetSelectionRequest,
-    from_core_preset_state, from_core_snapshot, read_utf8_slice, to_core_deterministic_sample,
-    to_core_preset_state, to_core_sample_input, write_owned_bytes,
+    VnPerformancePresetState, VnPresetSelectionOut, VnPresetSelectionRequest, VnSystemMemoryV2,
+    VnSystemMonitorStateV2, from_core_preset_state, from_core_snapshot, read_utf8_slice,
+    to_core_deterministic_sample, to_core_preset_state, to_core_sample_input, write_owned_bytes,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
-use crate::sys::m03::{PerfMonitorHost, find_best_gpu_adapter, recommend_hardware_tier};
+use crate::sys::m03::{
+    PerfMonitorHost, find_best_gpu_adapter, recommend_hardware_tier, sysmon_read_memory,
+    sysmon_sample_cpu, sysmon_sample_network,
+};
 
 static PERF_MONITORS: HandleRegistry<PerfMonitorHost> = HandleRegistry::new();
 
@@ -396,6 +399,155 @@ pub extern "system" fn vn_perf_preset_recommend_hardware_tier(out_preset_id: *mu
         // SAFETY: `out_preset_id` verified non-null.
         unsafe {
             ptr::write(out_preset_id, tier);
+        }
+        Ok(())
+    })
+}
+
+fn sysmon_from_pod(p: VnSystemMonitorStateV2) -> SystemMonitorState {
+    SystemMonitorState {
+        last_idle: p.last_idle,
+        last_kernel: p.last_kernel,
+        last_user: p.last_user,
+        last_cpu_qpc: p.last_cpu_qpc,
+        smoothed_cpu: p.smoothed_cpu,
+        has_cpu_measurement: p.has_cpu_measurement != 0,
+        last_recv_bytes: p.last_recv_bytes,
+        last_sent_bytes: p.last_sent_bytes,
+        last_net_qpc: p.last_net_qpc,
+        down_bytes_per_sec: p.down_bytes_per_sec,
+        up_bytes_per_sec: p.up_bytes_per_sec,
+    }
+}
+
+fn sysmon_to_pod(s: SystemMonitorState) -> VnSystemMonitorStateV2 {
+    VnSystemMonitorStateV2 {
+        last_idle: s.last_idle,
+        last_kernel: s.last_kernel,
+        last_user: s.last_user,
+        last_cpu_qpc: s.last_cpu_qpc,
+        smoothed_cpu: s.smoothed_cpu,
+        last_recv_bytes: s.last_recv_bytes,
+        last_sent_bytes: s.last_sent_bytes,
+        last_net_qpc: s.last_net_qpc,
+        down_bytes_per_sec: s.down_bytes_per_sec,
+        up_bytes_per_sec: s.up_bytes_per_sec,
+        has_cpu_measurement: u8::from(s.has_cpu_measurement),
+        reserved: [0; 7],
+    }
+}
+
+/// Resets system monitor sampling state (`vn_sysmon_reset_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_sysmon_reset_v2(state: *mut VnSystemMonitorStateV2) -> i32 {
+    ffi_guard(|| {
+        if state.is_null() || !state.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `state` verified non-null and 8-byte aligned.
+        unsafe { ptr::write(state, VnSystemMonitorStateV2::default()) };
+        Ok(())
+    })
+}
+
+/// Samples OS CPU usage into `state` and writes smoothed percentage (`vn_sysmon_sample_cpu_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_sysmon_sample_cpu_v2(
+    state: *mut VnSystemMonitorStateV2,
+    out_cpu_percent: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        if state.is_null()
+            || !state.is_aligned()
+            || out_cpu_percent.is_null()
+            || !out_cpu_percent.is_aligned()
+        {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Both pointers verified non-null and aligned.
+        let mut core = sysmon_from_pod(unsafe { ptr::read(state) });
+        let pct = sysmon_sample_cpu(&mut core);
+        // SAFETY: Both pointers verified non-null and aligned.
+        unsafe {
+            ptr::write(state, sysmon_to_pod(core));
+            ptr::write(out_cpu_percent, pct);
+        }
+        Ok(())
+    })
+}
+
+/// Samples OS network throughput into `state` and writes down/up rates (`vn_sysmon_sample_network_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates pointer nullness, alignment, and disjointness inside ffi_guard"
+)]
+pub extern "system" fn vn_sysmon_sample_network_v2(
+    state: *mut VnSystemMonitorStateV2,
+    out_down_bytes_per_sec: *mut f64,
+    out_up_bytes_per_sec: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        if state.is_null()
+            || !state.is_aligned()
+            || out_down_bytes_per_sec.is_null()
+            || !out_down_bytes_per_sec.is_aligned()
+            || out_up_bytes_per_sec.is_null()
+            || !out_up_bytes_per_sec.is_aligned()
+            || ptr::eq(out_down_bytes_per_sec, out_up_bytes_per_sec)
+        {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: All three pointers verified non-null and aligned.
+        let mut core = sysmon_from_pod(unsafe { ptr::read(state) });
+        let res = sysmon_sample_network(&mut core);
+        // SAFETY: All three pointers verified non-null and aligned.
+        unsafe {
+            ptr::write(state, sysmon_to_pod(core));
+            ptr::write(out_down_bytes_per_sec, core.down_bytes_per_sec);
+            ptr::write(out_up_bytes_per_sec, core.up_bytes_per_sec);
+        }
+        res.map(|_| ()).map_err(|e| VnStatus::from(&e))
+    })
+}
+
+/// Reads OS physical and optional installed RAM counters (`vn_sysmon_read_memory_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_sysmon_read_memory_v2(
+    include_installed: u8,
+    out_memory: *mut VnSystemMemoryV2,
+) -> i32 {
+    ffi_guard(|| {
+        if out_memory.is_null() || !out_memory.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_memory` verified non-null and aligned.
+        unsafe { ptr::write(out_memory, VnSystemMemoryV2::default()) };
+        let mem = sysmon_read_memory(include_installed != 0).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_memory` verified non-null and aligned.
+        unsafe {
+            ptr::write(
+                out_memory,
+                VnSystemMemoryV2 {
+                    total_physical: mem.total_physical,
+                    available_physical: mem.available_physical,
+                    installed_physical: mem.installed_physical,
+                    memory_load_percent: mem.memory_load_percent,
+                    pad0: 0,
+                },
+            );
         }
         Ok(())
     })

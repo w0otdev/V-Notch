@@ -9,6 +9,7 @@ pub use perf::{
     PdhGpuSampler, PerfMonitorHost, VnSystemMetricsSnapshot, VnSystemMetricsState,
     find_best_gpu_adapter, legacy_pdh_reset, legacy_pdh_sample, recommend_hardware_tier,
     sample_global_memory, sample_system_metrics, sample_thread_and_handle_counts,
+    sysmon_read_memory, sysmon_sample_cpu, sysmon_sample_network,
 };
 pub use updater::{
     CachedCheckSnapshot, DownloadRawRequest, DownloadVerifyRequest, HttpTestHook,

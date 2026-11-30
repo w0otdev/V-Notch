@@ -1030,6 +1030,164 @@ pub struct VnHoverConfigureRequest {
     pub flags: u32,
 }
 
+/// Request struct for two UTF-8 slices (`sizeof == 24`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnTwoUtf8SlicesRequest {
+    /// First UTF-8 byte slice pointer.
+    pub first_utf8: *const u8,
+    /// Second UTF-8 byte slice pointer.
+    pub second_utf8: *const u8,
+    /// Byte length of `first_utf8`.
+    pub first_len: u32,
+    /// Byte length of `second_utf8`.
+    pub second_len: u32,
+}
+
+/// Request struct for `vn_app_file_cleanup_should_delete_candidate_v2` (`sizeof == 40`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnCleanupCandidateRequest {
+    /// File age in 100ns ticks.
+    pub age_ticks: i64,
+    /// Minimum protected age in 100ns ticks.
+    pub min_age_ticks: i64,
+    /// Retention horizon in 100ns ticks.
+    pub retention_ticks: i64,
+    /// Total directory size in bytes.
+    pub total_bytes: i64,
+    /// Maximum directory size budget in bytes.
+    pub max_bytes: i64,
+}
+
+/// Output struct for `vn_text_resolve_rendering_policy_v2` (`sizeof == 16`, `align == 4`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnTextRenderingPolicyV2 {
+    /// `TextFormattingMode` (`0 = Ideal`).
+    pub formatting_mode: i32,
+    /// `TextRenderingMode` (`2 = Grayscale` when unspecified).
+    pub rendering_mode: i32,
+    /// `TextHintingMode` (`2 = Animated`).
+    pub hinting_mode: i32,
+    /// `UseLayoutRounding` (`0`/`1`).
+    pub use_layout_rounding: u8,
+    /// `SnapsToDevicePixels` (`0`/`1`).
+    pub snaps_to_device_pixels: u8,
+    /// Explicit tail alignment padding (`0`).
+    pub reserved: [u8; 2],
+}
+
+/// Request struct for `vn_win32_set_window_pos_v2` (`sizeof == 40`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSetWindowPosRequest {
+    /// Window handle.
+    pub hwnd: i64,
+    /// Z-order insert-after window handle.
+    pub insert_after: i64,
+    /// Left X coordinate.
+    pub x: i32,
+    /// Top Y coordinate.
+    pub y: i32,
+    /// Width in pixels.
+    pub cx: i32,
+    /// Height in pixels.
+    pub cy: i32,
+    /// Win32 `SWP_*` flags.
+    pub flags: u32,
+    /// Explicit tail alignment padding (`0`).
+    pub pad0: u32,
+}
+
+/// Request struct for `vn_win32_send_message_timeout_v2` (`sizeof == 40`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSendMessageTimeoutRequest {
+    /// Target window handle.
+    pub hwnd: i64,
+    /// `WPARAM` message parameter.
+    pub wparam: i64,
+    /// `LPARAM` message parameter.
+    pub lparam: i64,
+    /// Win32 window message ID.
+    pub message: u32,
+    /// `SMTO_*` flags.
+    pub flags: u32,
+    /// Timeout in milliseconds.
+    pub timeout_ms: u32,
+    /// Explicit tail alignment padding (`0`).
+    pub pad0: u32,
+}
+
+/// Request struct for `vn_win32_win_event_hook_install_v2` (`sizeof == 24`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnWinEventHookInstallRequest {
+    /// Unmanaged stdcall callback pointer.
+    pub callback: usize,
+    /// Caller context cookie.
+    pub context: i64,
+    /// Minimum `WinEvent` ID.
+    pub event_min: u32,
+    /// Maximum `WinEvent` ID.
+    pub event_max: u32,
+}
+
+/// Request struct for `vn_win32_register_hotkey_v2` (`sizeof == 24`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnRegisterHotKeyRequest {
+    /// Target window handle.
+    pub hwnd: i64,
+    /// Hotkey ID.
+    pub id: i32,
+    /// Modifier bitmask (`MOD_*`).
+    pub modifiers: u32,
+    /// Virtual-key code.
+    pub vk: u32,
+    /// Explicit tail alignment padding (`0`).
+    pub pad0: u32,
+}
+
+/// Request struct for `vn_win32_capture_screen_rect_v2` (`sizeof == 32`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnCaptureScreenRectRequest {
+    /// Destination memory HDC.
+    pub dest_dc: i64,
+    /// Source screen HDC.
+    pub source_dc: i64,
+    /// Rectangle width in pixels.
+    pub width: i32,
+    /// Rectangle height in pixels.
+    pub height: i32,
+    /// Source left X coordinate.
+    pub src_x: i32,
+    /// Source top Y coordinate.
+    pub src_y: i32,
+}
+
+/// Request struct for `vn_win32_set_rounded_window_region_v2` (`sizeof == 32`, `align == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnRoundedWindowRegionRequest {
+    /// Target window handle.
+    pub hwnd: i64,
+    /// Left bound.
+    pub left: i32,
+    /// Top bound.
+    pub top: i32,
+    /// Right bound.
+    pub right: i32,
+    /// Bottom bound.
+    pub bottom: i32,
+    /// Corner ellipse width.
+    pub ellipse_width: i32,
+    /// Corner ellipse height.
+    pub ellipse_height: i32,
+}
+
 // Compile-time layout assertions (must match `docs/migration/adr/m04-platform-shell.md:486-532`)
 const _: () = assert!(size_of::<VnProcessEntry>() == 528);
 const _: () = assert!(size_of::<VnTransitionSnapshotPod>() == 32);
@@ -1081,6 +1239,43 @@ const _: () = assert!(size_of::<VnCenteredBoundsRequest>() == 32);
 const _: () = assert!(size_of::<VnCenteredBoundsOut>() == 12);
 const _: () = assert!(size_of::<VnZOrderThrottleRequest>() == 32);
 const _: () = assert!(size_of::<VnHoverConfigureRequest>() == 40);
+const _: () =
+    assert!(size_of::<VnTwoUtf8SlicesRequest>() == 24 && align_of::<VnTwoUtf8SlicesRequest>() == 8);
+const _: () = assert!(
+    size_of::<VnCleanupCandidateRequest>() == 40 && align_of::<VnCleanupCandidateRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnTextRenderingPolicyV2>() == 16 && align_of::<VnTextRenderingPolicyV2>() == 4
+);
+const _: () =
+    assert!(size_of::<VnSetWindowPosRequest>() == 40 && align_of::<VnSetWindowPosRequest>() == 8);
+const _: () = assert!(
+    size_of::<VnSendMessageTimeoutRequest>() == 40
+        && align_of::<VnSendMessageTimeoutRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnWinEventHookInstallRequest>() == 24
+        && align_of::<VnWinEventHookInstallRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnRegisterHotKeyRequest>() == 24 && align_of::<VnRegisterHotKeyRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnCaptureScreenRectRequest>() == 32 && align_of::<VnCaptureScreenRectRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnRoundedWindowRegionRequest>() == 32
+        && align_of::<VnRoundedWindowRegionRequest>() == 8
+);
+const _: () = assert!(size_of::<VnWin32Rect>() == 16 && align_of::<VnWin32Rect>() == 4);
+const _: () = assert!(size_of::<VnWin32Point>() == 8 && align_of::<VnWin32Point>() == 4);
+const _: () = assert!(size_of::<VnWin32FileTime>() == 8 && align_of::<VnWin32FileTime>() == 4);
+const _: () = assert!(
+    size_of::<VnProcessMemoryCountersEx>() == 80 && align_of::<VnProcessMemoryCountersEx>() == 8
+);
+const _: () = assert!(size_of::<VnDibSurface>() == 40 && align_of::<VnDibSurface>() == 8);
+const _: () =
+    assert!(size_of::<VnWin32MonitorInfo>() == 40 && align_of::<VnWin32MonitorInfo>() == 4);
 
 // ===========================================================================
 // Frozen ABI 2.1 Legacy Packed PODs (`Pack = 1`, read/write via unaligned)

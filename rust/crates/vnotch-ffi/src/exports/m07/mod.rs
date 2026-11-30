@@ -984,4 +984,27 @@ mod tests {
             assert_eq!(v2_cp, leg_cp.cast_unsigned());
         }
     }
+
+    #[test]
+    fn abi_v2_audio_session_snapshot_rejects_invalid_handles_under_miri() {
+        let mut out_bytes = VnOwnedBytes::empty();
+        let mut out_hr = 0i32;
+        assert_eq!(
+            vn_audio_sessions_open(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(
+            vn_audio_sessions_close(999_999),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(
+            vn_audio_session_get_string_v2(999_999, 0, 0, &raw mut out_bytes),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(vn_audio_volume_close(999_999), VnStatus::InvalidArg as i32);
+        assert_eq!(
+            vn_audio_volume_set_volume(999_999, f32::NAN, &raw mut out_hr),
+            VnStatus::InvalidArg as i32
+        );
+    }
 }

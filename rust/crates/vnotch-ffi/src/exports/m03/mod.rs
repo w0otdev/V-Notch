@@ -1509,4 +1509,50 @@ mod tests {
         );
         assert_eq!(eq, 0);
     }
+
+    #[test]
+    fn sysmon_v2_validates_null_and_alignment_under_miri() {
+        let mut st = VnSystemMonitorStateV2 {
+            smoothed_cpu: 42.0,
+            ..VnSystemMonitorStateV2::default()
+        };
+        assert_eq!(vn_sysmon_reset_v2(null_mut()), VN_ERR_INVALID_ARG);
+        assert_eq!(vn_sysmon_reset_v2(&raw mut st), VN_OK);
+        assert!((st.smoothed_cpu - 0.0).abs() < f64::EPSILON);
+
+        let mut pct = 0.0;
+        assert_eq!(
+            vn_sysmon_sample_cpu_v2(null_mut(), &raw mut pct),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_sysmon_sample_cpu_v2(&raw mut st, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            vn_sysmon_sample_network_v2(&raw mut st, &raw mut pct, &raw mut pct),
+            VN_ERR_INVALID_ARG
+        );
+        assert_eq!(vn_sysmon_read_memory_v2(1, null_mut()), VN_ERR_INVALID_ARG);
+        assert_eq!(
+            vn_update_verify_authenticode_utf8(null(), 0, null_mut()),
+            VN_ERR_INVALID_ARG
+        );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn sysmon_v2_live_os_sampling_succeeds() {
+        let mut st = VnSystemMonitorStateV2::default();
+        let (mut cpu, mut down, mut up) = (0.0, 0.0, 0.0);
+        assert_eq!(vn_sysmon_sample_cpu_v2(&raw mut st, &raw mut cpu), VN_OK);
+        assert!((0.0..=100.0).contains(&cpu));
+        assert_eq!(
+            vn_sysmon_sample_network_v2(&raw mut st, &raw mut down, &raw mut up),
+            VN_OK
+        );
+        let mut mem = VnSystemMemoryV2::default();
+        assert_eq!(vn_sysmon_read_memory_v2(1, &raw mut mem), VN_OK);
+        assert!(mem.total_physical > 0 && mem.memory_load_percent <= 100);
+    }
 }

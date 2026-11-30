@@ -278,6 +278,37 @@ pub struct VnAiWindowVisualRequest {
 
 const _: () = assert!(size_of::<VnAiWindowVisualRequest>() == 40);
 
+/// Naturally aligned request POD for `vn_netprivacy_allows_v2` (`sizeof == 12`, `align == 1`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnNetPrivacyFlagsV2 {
+    /// Local-only mode (`0`/`1`).
+    pub enable_local_only_mode: u8,
+    /// Online artwork lookup toggle (`0`/`1`).
+    pub enable_online_artwork_lookup: u8,
+    /// Online lyrics lookup toggle (`0`/`1`).
+    pub enable_online_lyrics: u8,
+    /// Online subtitles lookup toggle (`0`/`1`).
+    pub allow_online_subtitles: u8,
+    /// Online canvas general toggle (`0`/`1`).
+    pub allow_online_canvas: u8,
+    /// Spotify Canvas feature toggle (`0`/`1`).
+    pub enable_spotify_canvas: u8,
+    /// Spotify Canvas consent accepted flag (`0`/`1`).
+    pub canvas_consent_accepted: u8,
+    /// Online weather lookup toggle (`0`/`1`).
+    pub allow_online_weather: u8,
+    /// Online AI lookup toggle (`0`/`1`).
+    pub allow_online_ai: u8,
+    /// Currency rate lookup toggle (`0`/`1`).
+    pub enable_currency_conversion: u8,
+    /// Explicit tail alignment padding (`0`).
+    pub reserved: [u8; 2],
+}
+
+const _: () =
+    assert!(size_of::<VnNetPrivacyFlagsV2>() == 12 && align_of::<VnNetPrivacyFlagsV2>() == 1);
+
 /// Naturally aligned output POD for `vn_ai_usage_compute_window_visual_v2` (`sizeof == 40`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]

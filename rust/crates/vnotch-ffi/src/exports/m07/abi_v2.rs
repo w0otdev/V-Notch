@@ -36,7 +36,10 @@ use crate::sys::m07::mixer::{
 };
 use crate::sys::m07::mixer_sessions::{
     AudioMixerCommand, audio_mixer_command, audio_mixer_create, audio_mixer_destroy,
-    audio_mixer_snapshot, is_valid_mixer_handle,
+    audio_mixer_snapshot, audio_volume_close, audio_volume_get, audio_volume_get_state,
+    audio_volume_set_mute, audio_volume_set_volume, is_valid_mixer_handle, session_get_info,
+    session_get_state, session_get_string, session_open_volume, session_read_peak, sessions_close,
+    sessions_open,
 };
 use crate::sys::m07::noise::{
     NoiseCommand, create_noise_session, destroy_noise_session, handle_noise_command,
@@ -902,6 +905,260 @@ pub extern "system" fn vn_audio_select_mixer_icon_glyph_v2(
         ])?;
         let r = read_req(req)?;
         write_out(out_codepoint, select_icon_glyph(r.scalar, r.muted != 0))
+    })
+}
+
+fn open_sessions_impl(
+    all_endpoints: bool,
+    out_snapshot: *mut i64,
+    out_count: *mut i32,
+    out_hresult: *mut i32,
+) -> Result<(), VnStatus> {
+    ensure_out_ptr(out_snapshot)?;
+    ensure_out_ptr(out_count)?;
+    ensure_out_ptr(out_hresult)?;
+    ensure_all_disjoint(&[
+        (out_snapshot.addr(), size_of::<i64>()),
+        (out_count.addr(), size_of::<i32>()),
+        (out_hresult.addr(), size_of::<i32>()),
+    ])?;
+    write_out(out_snapshot, 0)?;
+    write_out(out_count, 0)?;
+    write_out(out_hresult, 0)?;
+    match sessions_open(all_endpoints) {
+        Ok((id, cnt)) => {
+            write_out(out_snapshot, id)?;
+            write_out(out_count, i32::try_from(cnt).unwrap_or(i32::MAX))
+        }
+        Err((err, hr)) => {
+            write_out(out_hresult, hr)?;
+            Err(to_status(err))
+        }
+    }
+}
+
+/// Opens a session enumeration snapshot on the default render endpoint (`vn_audio_sessions_open`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_sessions_open(
+    out_snapshot: *mut i64,
+    out_count: *mut i32,
+    out_hresult: *mut i32,
+) -> i32 {
+    ffi_guard(|| open_sessions_impl(false, out_snapshot, out_count, out_hresult))
+}
+
+/// Opens a session enumeration snapshot across all active render endpoints (`vn_audio_sessions_open_all`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_sessions_open_all(
+    out_snapshot: *mut i64,
+    out_count: *mut i32,
+    out_hresult: *mut i32,
+) -> i32 {
+    ffi_guard(|| open_sessions_impl(true, out_snapshot, out_count, out_hresult))
+}
+
+/// Closes a session snapshot handle (`vn_audio_sessions_close`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_sessions_close(snapshot: i64) -> i32 {
+    ffi_guard(|| {
+        if sessions_close(snapshot) {
+            Ok(())
+        } else {
+            Err(VnStatus::InvalidArg)
+        }
+    })
+}
+
+/// Reads the `AudioSessionState` (`0/1/2`) of session `index` (`vn_audio_session_get_state`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_session_get_state(
+    snapshot: i64,
+    index: i32,
+    out_state: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_state)?;
+        let idx = usize::try_from(index).map_err(|_| VnStatus::InvalidArg)?;
+        let state = session_get_state(snapshot, idx).map_err(to_status)?;
+        write_out(out_state, state)
+    })
+}
+
+/// Reads `(process_id, is_system_sounds)` for session `index` (`vn_audio_session_get_info`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_session_get_info(
+    snapshot: i64,
+    index: i32,
+    out_process_id: *mut u32,
+    out_is_system_sounds: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_process_id)?;
+        ensure_out_u8(out_is_system_sounds)?;
+        ensure_all_disjoint(&[
+            (out_process_id.addr(), size_of::<u32>()),
+            (out_is_system_sounds.addr(), size_of::<u8>()),
+        ])?;
+        let idx = usize::try_from(index).map_err(|_| VnStatus::InvalidArg)?;
+        match session_get_info(snapshot, idx) {
+            Ok((pid, _, _, sys)) => {
+                write_out(out_process_id, pid)?;
+                write_out_bool(out_is_system_sounds, sys)
+            }
+            Err((err, _)) => Err(to_status(err)),
+        }
+    })
+}
+
+/// Reads a session UTF-8 string (`kind = 0/1/2`) into `VnOwnedBytes` (`vn_audio_session_get_string_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_session_get_string_v2(
+    snapshot: i64,
+    index: i32,
+    kind: i32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_utf8)?;
+        write_out(out_utf8, VnOwnedBytes::empty())?;
+        let idx = usize::try_from(index).map_err(|_| VnStatus::InvalidArg)?;
+        let units = session_get_string(snapshot, idx, kind).map_err(to_status)?;
+        let text = String::from_utf16_lossy(&units);
+        let owned = VnOwnedBytes::from_string(text).map_err(to_status)?;
+        write_out(out_utf8, owned)
+    })
+}
+
+/// Reads the live audio peak meter (`0.0..=1.0`) for session `index` (`vn_audio_session_read_peak`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_session_read_peak(
+    snapshot: i64,
+    index: i32,
+    out_peak: *mut f32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_peak)?;
+        let idx = usize::try_from(index).map_err(|_| VnStatus::InvalidArg)?;
+        match session_read_peak(snapshot, idx) {
+            Ok(p) => write_out(out_peak, p),
+            Err((err, _)) => Err(to_status(err)),
+        }
+    })
+}
+
+/// Opens an independent `ISimpleAudioVolume` handle for session `index` (`vn_audio_session_open_volume`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_session_open_volume(
+    snapshot: i64,
+    index: i32,
+    out_volume: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_volume)?;
+        write_out(out_volume, 0)?;
+        let idx = usize::try_from(index).map_err(|_| VnStatus::InvalidArg)?;
+        match session_open_volume(snapshot, idx) {
+            Ok(h) => write_out(out_volume, h),
+            Err((err, _)) => Err(to_status(err)),
+        }
+    })
+}
+
+/// Reads the live `AudioSessionState` from an open session volume handle (`vn_audio_volume_get_state`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_volume_get_state(volume: i64, out_state: *mut i32) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_state)?;
+        match audio_volume_get_state(volume) {
+            Ok(st) => write_out(out_state, st),
+            Err((err, _)) => Err(to_status(err)),
+        }
+    })
+}
+
+/// Reads `(scalar, muted)` from an open session volume handle (`vn_audio_volume_get`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_volume_get(
+    volume: i64,
+    out_scalar: *mut f32,
+    out_muted: *mut u8,
+    out_hresult: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_scalar)?;
+        ensure_out_u8(out_muted)?;
+        ensure_out_ptr(out_hresult)?;
+        ensure_all_disjoint(&[
+            (out_scalar.addr(), size_of::<f32>()),
+            (out_muted.addr(), size_of::<u8>()),
+            (out_hresult.addr(), size_of::<i32>()),
+        ])?;
+        write_out(out_hresult, 0)?;
+        match audio_volume_get(volume) {
+            Ok((scalar, muted)) => {
+                write_out(out_scalar, scalar)?;
+                write_out_bool(out_muted, muted)
+            }
+            Err((err, hr)) => {
+                write_out(out_hresult, hr)?;
+                Err(to_status(err))
+            }
+        }
+    })
+}
+
+/// Sets scalar volume (`0.0..=1.0`) on an open session volume handle (`vn_audio_volume_set_volume`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_volume_set_volume(
+    volume: i64,
+    scalar: f32,
+    out_hresult: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_hresult)?;
+        write_out(out_hresult, 0)?;
+        if !scalar.is_finite() {
+            return Err(VnStatus::InvalidArg);
+        }
+        match audio_volume_set_volume(volume, scalar) {
+            Ok(()) => Ok(()),
+            Err((err, hr)) => {
+                write_out(out_hresult, hr)?;
+                Err(to_status(err))
+            }
+        }
+    })
+}
+
+/// Sets mute state on an open session volume handle (`vn_audio_volume_set_mute`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_volume_set_mute(
+    volume: i64,
+    muted: u8,
+    out_hresult: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_hresult)?;
+        write_out(out_hresult, 0)?;
+        match audio_volume_set_mute(volume, muted != 0) {
+            Ok(()) => Ok(()),
+            Err((err, hr)) => {
+                write_out(out_hresult, hr)?;
+                Err(to_status(err))
+            }
+        }
+    })
+}
+
+/// Closes an open session volume handle (`vn_audio_volume_close`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_audio_volume_close(volume: i64) -> i32 {
+    ffi_guard(|| {
+        if audio_volume_close(volume) {
+            Ok(())
+        } else {
+            Err(VnStatus::InvalidArg)
+        }
     })
 }
 

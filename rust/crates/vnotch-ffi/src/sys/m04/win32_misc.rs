@@ -6,35 +6,46 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use vnotch_core::VnCoreError;
 use windows_sys::Win32::Foundation::{
     ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
-    TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    SetLastError, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
+use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DEVMODEW,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetDC,
-    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MonitorFromPoint, RGBQUAD,
-    SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    CreateRoundRectRgn, DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS,
+    EnumDisplaySettingsW, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFO, MonitorFromPoint, RGBQUAD, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn,
 };
+use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, CreateHardLinkW, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
     FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
+use windows_sys::Win32::System::DataExchange::{
+    AddClipboardFormatListener, GetClipboardOwner, GetClipboardSequenceNumber,
+    RemoveClipboardFormatListener,
+};
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET, CancelWaitableTimer,
-    CreateWaitableTimerExW, CreateWaitableTimerW, GetCurrentProcess, GetCurrentThread,
-    GetCurrentThreadId, GetProcessTimes, GetSystemTimes, GetThreadTimes, SetWaitableTimer,
-    TIMER_ALL_ACCESS, WaitForMultipleObjects,
+    AttachThreadInput, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET,
+    CancelWaitableTimer, CreateWaitableTimerExW, CreateWaitableTimerW, GetCurrentProcess,
+    GetCurrentThread, GetCurrentThreadId, GetProcessTimes, GetSystemTimes, GetThreadTimes,
+    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MONITOR_DPI_TYPE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, RegisterHotKey, SendInput, UnregisterHotKey, keybd_event,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DestroyIcon, EnumChildWindows, EnumWindows, FindWindowW, GWL_EXSTYLE,
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HHOOK, HICON, IsWindowVisible,
-    SendMessageTimeoutW, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT,
+    BringWindowToTop, CallNextHookEx, DestroyIcon, EnumChildWindows, EnumWindows, FindWindowW,
+    GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetGUIThreadInfo, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK, HICON, IsChild,
+    IsIconic, IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WindowFromPoint,
 };
 
 /// Result of creating a 32bpp top-down GDI DIB surface.
@@ -1032,4 +1043,320 @@ pub fn legacy_win_event_hook_uninstall(slot_index: i32) -> Result<(), VnCoreErro
     slot.ctx.store(0, Ordering::Release);
     slot.cb.store(0, Ordering::Release);
     Ok(())
+}
+
+/// Calls `DwmSetWindowAttribute` for an integer attribute and returns raw `HRESULT`.
+#[must_use]
+pub fn dwm_set_window_attribute_int(hwnd: i64, attribute: i32, value: i32) -> i32 {
+    // SAFETY: `DwmSetWindowAttribute` reads 4 bytes from stack `val` when `cbAttribute == 4`.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as HWND,
+            attribute.cast_unsigned(),
+            (&raw const value).cast(),
+            u32::try_from(std::mem::size_of::<i32>()).unwrap_or(4),
+        )
+    }
+}
+
+/// Calls `DwmFlush` and returns raw `HRESULT`.
+#[must_use]
+pub fn dwm_flush() -> i32 {
+    // SAFETY: `DwmFlush` takes no pointers and flushes the DWM composition queue.
+    unsafe { DwmFlush() }
+}
+
+/// Registers a global hotkey (`RegisterHotKey`), returning Win32 last-error on failure.
+///
+/// # Errors
+/// Returns `(VnCoreError::Failure, win32_err)` if `RegisterHotKey` fails.
+pub fn register_hotkey(
+    hwnd: i64,
+    id: i32,
+    modifiers: u32,
+    vk: u32,
+) -> Result<(), (VnCoreError, i32)> {
+    // SAFETY: `SetLastError` + `RegisterHotKey` write only thread-local error state.
+    unsafe {
+        SetLastError(0);
+        if RegisterHotKey(hwnd as HWND, id, modifiers, vk) != 0 {
+            Ok(())
+        } else {
+            Err((
+                VnCoreError::Failure("RegisterHotKey failed".to_owned()),
+                GetLastError().cast_signed(),
+            ))
+        }
+    }
+}
+
+/// Unregisters a global hotkey (`UnregisterHotKey`).
+#[must_use]
+pub fn unregister_hotkey(hwnd: i64, id: i32) -> bool {
+    // SAFETY: Valid Win32 HWND/id arguments.
+    unsafe { UnregisterHotKey(hwnd as HWND, id) != 0 }
+}
+
+/// Registers `hwnd` as a clipboard format listener (`AddClipboardFormatListener`).
+///
+/// # Errors
+/// Returns `(VnCoreError::Failure, win32_err)` on failure.
+pub fn add_clipboard_format_listener(hwnd: i64) -> Result<(), (VnCoreError, i32)> {
+    // SAFETY: Valid Win32 `AddClipboardFormatListener` call.
+    unsafe {
+        SetLastError(0);
+        if AddClipboardFormatListener(hwnd as HWND) != 0 {
+            Ok(())
+        } else {
+            Err((
+                VnCoreError::Failure("AddClipboardFormatListener failed".to_owned()),
+                GetLastError().cast_signed(),
+            ))
+        }
+    }
+}
+
+/// Unregisters `hwnd` as a clipboard format listener (`RemoveClipboardFormatListener`).
+#[must_use]
+pub fn remove_clipboard_format_listener(hwnd: i64) -> bool {
+    // SAFETY: Valid Win32 `RemoveClipboardFormatListener` call.
+    unsafe { RemoveClipboardFormatListener(hwnd as HWND) != 0 }
+}
+
+/// Queries the current clipboard owner window (`GetClipboardOwner`).
+#[must_use]
+pub fn get_clipboard_owner() -> i64 {
+    // SAFETY: No pointer arguments.
+    unsafe { GetClipboardOwner() as i64 }
+}
+
+/// Queries the system clipboard sequence number (`GetClipboardSequenceNumber`).
+#[must_use]
+pub fn get_clipboard_sequence_number() -> u32 {
+    // SAFETY: No pointer arguments.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Queries per-monitor effective/raw/angular DPI (`GetDpiForMonitor`).
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] when `GetDpiForMonitor` returns a failing `HRESULT`.
+pub fn get_dpi_for_monitor(monitor: i64, dpi_type: i32) -> Result<(u32, u32), VnCoreError> {
+    let (mut dx, mut dy) = (0_u32, 0_u32);
+    // SAFETY: Stack `dx`/`dy` pointers are valid writable `u32`s.
+    let hr = unsafe {
+        GetDpiForMonitor(
+            monitor as HMONITOR,
+            dpi_type as MONITOR_DPI_TYPE,
+            &raw mut dx,
+            &raw mut dy,
+        )
+    };
+    if hr >= 0 {
+        Ok((dx, dy))
+    } else {
+        Err(VnCoreError::Failure("GetDpiForMonitor failed".to_owned()))
+    }
+}
+
+/// Queries DPI for `hwnd` (`GetDpiForWindow`).
+#[must_use]
+pub fn get_dpi_for_window(hwnd: i64) -> u32 {
+    // SAFETY: Valid `GetDpiForWindow` call.
+    unsafe { GetDpiForWindow(hwnd as HWND) }
+}
+
+/// Copies a screen rectangle via `BitBlt(..., SRCCOPY)` and flushes GDI (`GdiFlush`).
+#[must_use]
+pub fn capture_screen_rect(
+    dest_dc: i64,
+    source_dc: i64,
+    size: [i32; 2],
+    src_origin: [i32; 2],
+) -> bool {
+    // SAFETY: Caller supplies valid GDI HDCs from `GetScreenDc`/`CreateDibSurface`.
+    let ok = unsafe {
+        BitBlt(
+            dest_dc as HDC,
+            0,
+            0,
+            size[0],
+            size[1],
+            source_dc as HDC,
+            src_origin[0],
+            src_origin[1],
+            SRCCOPY,
+        ) != 0
+    };
+    if ok {
+        // SAFETY: `GdiFlush` flushes the calling thread's GDI batch.
+        unsafe {
+            let _ = GdiFlush();
+        }
+    }
+    ok
+}
+
+/// Clips `hwnd` to a rounded rectangle region; cleans up `HRGN` on failure.
+#[must_use]
+pub fn set_rounded_window_region(hwnd: i64, bounds: [i32; 4], ellipse: [i32; 2]) -> bool {
+    // SAFETY: `CreateRoundRectRgn` returns an owned `HRGN` transferred to `SetWindowRgn` on success or deleted on failure.
+    unsafe {
+        let region = CreateRoundRectRgn(
+            bounds[0], bounds[1], bounds[2], bounds[3], ellipse[0], ellipse[1],
+        );
+        if region.is_null() {
+            return false;
+        }
+        if SetWindowRgn(hwnd as HWND, region, TRUE) == 0 {
+            let _ = DeleteObject(region.cast());
+            return false;
+        }
+        true
+    }
+}
+
+/// Calls `ShowWindow(hwnd, command)`.
+#[must_use]
+pub fn show_window(hwnd: i64, command: i32) -> bool {
+    // SAFETY: Standard Win32 `ShowWindow`.
+    unsafe { ShowWindow(hwnd as HWND, command) != 0 }
+}
+
+/// Calls `SetForegroundWindow(hwnd)`.
+#[must_use]
+pub fn set_foreground_window(hwnd: i64) -> bool {
+    // SAFETY: Standard Win32 `SetForegroundWindow`.
+    unsafe { SetForegroundWindow(hwnd as HWND) != 0 }
+}
+
+/// Calls `BringWindowToTop(hwnd)`.
+#[must_use]
+pub fn bring_window_to_top(hwnd: i64) -> bool {
+    // SAFETY: Standard Win32 `BringWindowToTop`.
+    unsafe { BringWindowToTop(hwnd as HWND) != 0 }
+}
+
+/// Calls `AttachThreadInput(attach_id, attach_to, attach)`.
+#[must_use]
+pub fn attach_thread_input(attach_id: u32, attach_to: u32, attach: bool) -> bool {
+    // SAFETY: Standard Win32 `AttachThreadInput`.
+    unsafe { AttachThreadInput(attach_id, attach_to, i32::from(attach)) != 0 }
+}
+
+/// Calls `GetAncestor(hwnd, flags)`.
+#[must_use]
+pub fn get_ancestor(hwnd: i64, flags: u32) -> i64 {
+    // SAFETY: Standard Win32 `GetAncestor`.
+    unsafe { GetAncestor(hwnd as HWND, flags) as i64 }
+}
+
+/// Queries focused control handle via `GetGUIThreadInfo`.
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] when `thread_id == 0` or `GetGUIThreadInfo` returns `0`.
+pub fn get_gui_thread_focus(thread_id: u32) -> Result<i64, VnCoreError> {
+    if thread_id == 0 {
+        return Err(VnCoreError::Failure("invalid thread_id".to_owned()));
+    }
+    // SAFETY: `GUITHREADINFO` is a plain C struct initialized with `cbSize`.
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = u32::try_from(std::mem::size_of::<GUITHREADINFO>()).unwrap_or(0);
+    // SAFETY: `info` has `cbSize` set properly.
+    if unsafe { GetGUIThreadInfo(thread_id, &raw mut info) } == 0 {
+        return Err(VnCoreError::Failure("GetGUIThreadInfo failed".to_owned()));
+    }
+    Ok(info.hwndFocus as i64)
+}
+
+/// Calls `IsChild(parent, child)`.
+#[must_use]
+pub fn is_child(parent: i64, child: i64) -> bool {
+    // SAFETY: Standard Win32 `IsChild`.
+    unsafe { IsChild(parent as HWND, child as HWND) != 0 }
+}
+
+/// Calls `IsIconic(hwnd)`.
+#[must_use]
+pub fn is_iconic(hwnd: i64) -> bool {
+    // SAFETY: Standard Win32 `IsIconic`.
+    unsafe { IsIconic(hwnd as HWND) != 0 }
+}
+
+/// Calls `LockWorkStation()`, returning Win32 last-error on failure.
+///
+/// # Errors
+/// Returns `(VnCoreError::Failure, win32_err)` if `LockWorkStation` fails.
+pub fn lock_workstation() -> Result<(), (VnCoreError, i32)> {
+    // SAFETY: No pointer arguments.
+    unsafe {
+        SetLastError(0);
+        if LockWorkStation() != 0 {
+            Ok(())
+        } else {
+            Err((
+                VnCoreError::Failure("LockWorkStation failed".to_owned()),
+                GetLastError().cast_signed(),
+            ))
+        }
+    }
+}
+
+/// Calls `WindowFromPoint(POINT { x, y })`.
+#[must_use]
+pub fn window_from_point(x: i32, y: i32) -> i64 {
+    // SAFETY: Standard Win32 `WindowFromPoint`.
+    unsafe { WindowFromPoint(POINT { x, y }) as i64 }
+}
+
+/// Calls `GetWindow(hwnd, command)`.
+#[must_use]
+pub fn get_window(hwnd: i64, command: u32) -> i64 {
+    // SAFETY: Standard Win32 `GetWindow`.
+    unsafe { GetWindow(hwnd as HWND, command) as i64 }
+}
+
+/// Calls `GetWindowTextLengthW(hwnd)`.
+#[must_use]
+pub fn get_window_text_length(hwnd: i64) -> i32 {
+    // SAFETY: Standard Win32 `GetWindowTextLengthW`.
+    unsafe { GetWindowTextLengthW(hwnd as HWND) }
+}
+
+/// Calls `GetAsyncKeyState(vk)`.
+#[must_use]
+pub fn get_async_key_state(vk: i32) -> i16 {
+    // SAFETY: Standard Win32 `GetAsyncKeyState`.
+    unsafe { GetAsyncKeyState(vk) }
+}
+
+/// Releases a desktop screen DC obtained via `GetDC(null)`.
+#[must_use]
+pub fn release_screen_dc(dc: i64) -> bool {
+    // SAFETY: `ReleaseDC` releases a `GetDC(null)` device context.
+    unsafe { ReleaseDC(std::ptr::null_mut(), dc as HDC) != 0 }
+}
+
+/// Sends an extended virtual key press + release via `keybd_event`.
+pub fn send_extended_key_tap(vk: u8) {
+    // SAFETY: Injects extended virtual key down/up events without pointer arguments.
+    unsafe {
+        keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, 0);
+        keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+    }
+}
+
+/// Requests minimum timer resolution (`timeBeginPeriod`).
+#[must_use]
+pub fn time_begin_period(period_ms: u32) -> (u32, bool) {
+    // SAFETY: Standard WinMM `timeBeginPeriod`.
+    let res = unsafe { timeBeginPeriod(period_ms) };
+    (res, res == TIMERR_NOERROR)
+}
+
+/// Ends a timer resolution request (`timeEndPeriod`).
+#[must_use]
+pub fn time_end_period(period_ms: u32) -> bool {
+    // SAFETY: Standard WinMM `timeEndPeriod`.
+    unsafe { timeEndPeriod(period_ms) == TIMERR_NOERROR }
 }

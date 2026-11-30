@@ -6,24 +6,31 @@
 )]
 
 use vnotch_core::VnCoreError;
+use vnotch_core::foundation::text_policy::{
+    build_font_spec, resolve_rendering_policy, snap_bundled_weight,
+};
 use vnotch_core::platform::{
-    CenteredBoundsRequest, DragPositionRequest, DragReleaseInput, DragStepInput,
-    ExpandedWidthFlags, FullscreenHidePolicy, GestureEndInput, GestureMoveInput, NavTabTokenSlice,
-    NotchGeometryRequest, NotchPosition, NotificationDragState, PointI32, RectI32,
-    RoundedRegionRequest, ScreenPositionRequest, ShellVisibilityFlags, TopEdgeZoneInput,
+    CenteredBoundsRequest, CoalescingPostInput, DragPositionRequest, DragReleaseInput,
+    DragStepInput, ExpandedWidthFlags, FullscreenHidePolicy, GestureEndInput, GestureMoveInput,
+    NavTabTokenSlice, NotchGeometryRequest, NotchPosition, NotificationDragState, PointI32,
+    RectI32, RoundedRegionRequest, ScreenPositionRequest, ShellVisibilityFlags, TopEdgeZoneInput,
     TranslationClampRequest, VolumeWheelState, calc_rounded_window_region, calc_scaled_pixels,
     calculate_centered_bounds, calculate_neighbor_offset, calculate_target_slot_hysteresis,
     can_probe_local_filesystem_path, clamp_translation_placement, classify_file_icon_extension,
     compute_due_timestamp, compute_expanded_width, compute_file_icon_evict_count,
     compute_notch_geometry, compute_screen_position, compute_translation_drag_position,
     compute_translation_popup_limits, compute_translation_viewport_height, compute_wakeup_delay_ms,
-    compute_zorder_burst_delays, eval_notification_drag_release, evaluate_gesture_end,
-    evaluate_gesture_move, greeting_uses_english_handwriting, greeting_uses_vietnamese,
-    is_blocked_window_class, is_effectively_notch_visible, is_high_process_priority,
-    is_in_top_edge_reveal_zone, is_os_reserved_hotkey, notch_position_ratio_from_anchor,
-    parse_hotkey_modifiers_utf8, parse_msc_icon_xml, parse_unique_tokens_utf8_into,
-    should_process_foreground_event, should_throttle_topmost_assert, step_notification_drag,
-    step_volume_wheel,
+    compute_zorder_burst_delays, eval_notification_drag_release, evaluate_coalescing_post,
+    evaluate_gesture_end, evaluate_gesture_move, greeting_uses_english_handwriting,
+    greeting_uses_vietnamese, is_blocked_window_class, is_effectively_notch_visible,
+    is_high_process_priority, is_in_top_edge_reveal_zone, is_os_reserved_hotkey,
+    notch_position_ratio_from_anchor, parse_hotkey_modifiers_utf8, parse_msc_icon_xml,
+    parse_unique_tokens_utf8_into, should_process_foreground_event, should_throttle_topmost_assert,
+    step_notification_drag, step_volume_wheel,
+};
+use vnotch_core::setup::cleanup::{
+    CleanupCandidateMetrics, is_atomic_temporary, is_guid_name, is_path_relation_protected,
+    should_delete_candidate,
 };
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
@@ -42,17 +49,18 @@ use crate::sys::m04::shell_icons::extract_icon_or_thumbnail_bgra8;
 use crate::sys::m04::win32_misc::send_unicode_text_u16;
 
 use super::pods::{
-    VnAppNotifyDragStateV2, VnCenteredBoundsOut, VnCenteredBoundsRequest, VnDragPositionRequest,
-    VnDragReleaseOut, VnDragReleaseRequest, VnDragStepOut, VnDragStepRequest,
-    VnFileIconExtensionFlagsV2, VnGestureEndRequest, VnGestureMoveOut, VnGestureMoveRequest,
-    VnHotkeyParseOut, VnMscIconParseOut, VnNavNeighborOffsetRequest, VnNavSlotHysteresisRequest,
-    VnNavTabTokenSliceV2, VnNavTokenSliceBuffer, VnNotchGeometryRequest, VnNotchGeometryV2,
-    VnNotchPositionRequest, VnProcessEntry, VnProcessInfoOut, VnRoundedRegionRequest,
-    VnRoundedWindowRegionV2, VnScreenPosOut, VnScreenPosRequest, VnShellIconHeader,
-    VnShellIconRequest, VnTopEdgeZoneRequest, VnTranslationClampRequest, VnViewportHeightRequest,
-    VnVolumeWheelStateV2, VnVolumeWheelStepOut, VnVolumeWheelStepRequest, VnZOrderThrottleRequest,
-    ensure_out_ptr, ensure_out_u8, read_mut, read_req, read_utf8, to_status, write_out,
-    write_out_bool,
+    VnAppNotifyDragStateV2, VnCenteredBoundsOut, VnCenteredBoundsRequest,
+    VnCleanupCandidateRequest, VnDragPositionRequest, VnDragReleaseOut, VnDragReleaseRequest,
+    VnDragStepOut, VnDragStepRequest, VnFileIconExtensionFlagsV2, VnGestureEndRequest,
+    VnGestureMoveOut, VnGestureMoveRequest, VnHotkeyParseOut, VnMscIconParseOut,
+    VnNavNeighborOffsetRequest, VnNavSlotHysteresisRequest, VnNavTabTokenSliceV2,
+    VnNavTokenSliceBuffer, VnNotchGeometryRequest, VnNotchGeometryV2, VnNotchPositionRequest,
+    VnProcessEntry, VnProcessInfoOut, VnRoundedRegionRequest, VnRoundedWindowRegionV2,
+    VnScreenPosOut, VnScreenPosRequest, VnShellIconHeader, VnShellIconRequest,
+    VnTextRenderingPolicyV2, VnTopEdgeZoneRequest, VnTranslationClampRequest,
+    VnTwoUtf8SlicesRequest, VnViewportHeightRequest, VnVolumeWheelStateV2, VnVolumeWheelStepOut,
+    VnVolumeWheelStepRequest, VnZOrderThrottleRequest, ensure_out_ptr, ensure_out_u8, read_mut,
+    read_req, read_utf8, to_status, write_out, write_out_bool,
 };
 
 // ---------------------------------------------------------------------------
@@ -1244,5 +1252,153 @@ pub extern "system" fn vn_ui_scheduled_timer_compute_wakeup_delay_ms(
         let delay_ms = compute_wakeup_delay_ms(next_timestamp, now_timestamp, stopwatch_frequency);
         write_out(out_delay_ms, delay_ms)?;
         Ok(())
+    })
+}
+
+/// Checks whether UTF-8 `name` is a 32-hex GUID name (`vn_app_file_cleanup_is_guid_name_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_file_cleanup_is_guid_name_v2(
+    name_utf8: *const u8,
+    name_len: u32,
+    out_is_guid: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_is_guid)?;
+        let name = read_utf8(name_utf8, name_len)?;
+        write_out_bool(out_is_guid, is_guid_name(name))
+    })
+}
+
+/// Checks whether `first` (`name`) is `<second>.<32-hex>.tmp` (`vn_app_file_cleanup_is_atomic_temporary_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_file_cleanup_is_atomic_temporary_v2(
+    req: *const VnTwoUtf8SlicesRequest,
+    out_is_temp: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_is_temp)?;
+        let r = read_req(req)?;
+        let name = read_utf8(r.first_utf8, r.first_len)?;
+        let dest = read_utf8(r.second_utf8, r.second_len)?;
+        write_out_bool(out_is_temp, is_atomic_temporary(name, dest))
+    })
+}
+
+/// Evaluates cleanup deletion eligibility (`vn_app_file_cleanup_should_delete_candidate_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_file_cleanup_should_delete_candidate_v2(
+    req: *const VnCleanupCandidateRequest,
+    out_should_delete: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_should_delete)?;
+        let r = read_req(req)?;
+        let del = should_delete_candidate(CleanupCandidateMetrics {
+            age_ticks: r.age_ticks,
+            min_age_ticks: r.min_age_ticks,
+            retention_ticks: r.retention_ticks,
+            total_bytes: r.total_bytes,
+            max_bytes: r.max_bytes,
+        });
+        write_out_bool(out_should_delete, del)
+    })
+}
+
+/// Checks whether `first` (`path`) and `second` (`active`) overlap hierarchically (`vn_app_file_cleanup_is_path_relation_protected_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_file_cleanup_is_path_relation_protected_v2(
+    req: *const VnTwoUtf8SlicesRequest,
+    out_protected: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_protected)?;
+        let r = read_req(req)?;
+        let path = read_utf8(r.first_utf8, r.first_len)?;
+        let active = read_utf8(r.second_utf8, r.second_len)?;
+        write_out_bool(out_protected, is_path_relation_protected(path, active))
+    })
+}
+
+/// Evaluates coalescing action queue enqueue/worker-start flags (`vn_coalescing_action_queue_evaluate_post_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_coalescing_action_queue_evaluate_post_v2(
+    key_already_pending: u8,
+    is_running: u8,
+    out_should_enqueue_key: *mut u8,
+    out_should_start_worker: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_should_enqueue_key)?;
+        ensure_out_u8(out_should_start_worker)?;
+        if std::ptr::eq(out_should_enqueue_key, out_should_start_worker) {
+            return Err(VnStatus::InvalidArg);
+        }
+        let d = evaluate_coalescing_post(CoalescingPostInput {
+            key_already_pending: key_already_pending != 0,
+            is_running: is_running != 0,
+        });
+        write_out_bool(out_should_enqueue_key, d.should_enqueue_key)?;
+        write_out_bool(out_should_start_worker, d.should_start_worker)
+    })
+}
+
+/// Builds the canonical UTF-8 font fallback chain (`vn_text_build_font_spec_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_text_build_font_spec_v2(
+    fallbacks_utf8: *const u8,
+    fallbacks_len: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_utf8)?;
+        let fallbacks = read_utf8(fallbacks_utf8, fallbacks_len)?;
+        let spec = build_font_spec(fallbacks);
+        let owned = VnOwnedBytes::from_string(spec).map_err(to_status)?;
+        write_out(out_utf8, owned)
+    })
+}
+
+/// Snaps requested font weight for bundled SF Pro Display (`vn_text_snap_bundled_weight_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_text_snap_bundled_weight_v2(
+    requested_weight: i32,
+    is_bundled_sf_pro: u8,
+    out_weight: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_weight)?;
+        write_out(
+            out_weight,
+            snap_bundled_weight(requested_weight, is_bundled_sf_pro != 0),
+        )
+    })
+}
+
+/// Resolves WPF text rendering policy (`vn_text_resolve_rendering_policy_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_text_resolve_rendering_policy_v2(
+    element_role: i32,
+    has_explicit_rendering_mode: u8,
+    current_rendering_mode: i32,
+    out_policy: *mut VnTextRenderingPolicyV2,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_policy)?;
+        let p = resolve_rendering_policy(
+            element_role,
+            has_explicit_rendering_mode != 0,
+            current_rendering_mode,
+        );
+        write_out(
+            out_policy,
+            VnTextRenderingPolicyV2 {
+                formatting_mode: p.formatting_mode,
+                rendering_mode: p.rendering_mode,
+                hinting_mode: p.hinting_mode,
+                use_layout_rounding: u8::from(p.use_layout_rounding),
+                snaps_to_device_pixels: u8::from(p.snaps_to_device_pixels),
+                reserved: [0; 2],
+            },
+        )
     })
 }

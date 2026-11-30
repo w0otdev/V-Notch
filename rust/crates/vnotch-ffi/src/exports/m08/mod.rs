@@ -139,6 +139,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn abi_v2_tray_icons_exports_work_under_miri() {
+        let (mut kind, mut matched) = (0i32, 0u8);
+        let req = VnTraySourceMatchReq {
+            app_utf8: b"Figma".as_ptr(),
+            exe_utf8: b"".as_ptr(),
+            app_len: 5,
+            exe_len: 0,
+        };
+        assert_eq!(
+            vn_tray_icons_match_source_v2(&raw const req, &raw mut kind, &raw mut matched),
+            0
+        );
+        assert_eq!((matched, kind), (1, 6));
+
+        assert_eq!(
+            vn_tray_icons_match_extension_v2(b".pdf".as_ptr(), 4, &raw mut kind, &raw mut matched),
+            0
+        );
+        assert_eq!((matched, kind), (1, 9));
+
+        assert_eq!(vn_tray_icons_for_clipboard_kind_v2(4, &raw mut kind), 0);
+        assert_eq!(kind, 5);
+
+        let sec_req = VnTrayColorSectorReq {
+            cx: 10.0,
+            cy: 20.0,
+            radius: 5.0,
+            index: 0,
+            count: 4,
+        };
+        let mut pts = VnTrayColorSectorOut::default();
+        assert_eq!(
+            vn_tray_icons_compute_color_sector_v2(&raw const sec_req, &raw mut pts),
+            0
+        );
+        assert!((pts.x1 - 15.0).abs() < 1e-12 && (pts.y2 - 25.0).abs() < 1e-12);
+    }
+
     #[cfg(feature = "legacy-shims")]
     #[test]
     fn legacy_shims_index_hash_and_selection_under_miri() {

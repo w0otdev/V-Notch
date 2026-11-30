@@ -9,14 +9,18 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use vnotch_core::VnCoreError;
 use vnotch_core::perf::{
-    AllocRateSample, DiagnosticLogEntry, HardwareProfile, PERF_PRESET_ECO, PerfHealthLevel,
-    PerfMonitorCore, PerfSampleInput, PerfSnapshot, PerfTimestamp, RuntimeLogInput,
-    classify_hardware_tier, compute_smoothed_alloc_rate, score_gpu_adapter,
+    AllocRateSample, DiagnosticLogEntry, HardwareProfile, NetworkInterfaceTotals, PERF_PRESET_ECO,
+    PerfHealthLevel, PerfMonitorCore, PerfSampleInput, PerfSnapshot, PerfTimestamp,
+    RuntimeLogInput, SystemMemoryInfo, SystemMonitorState, classify_hardware_tier,
+    compute_smoothed_alloc_rate, normalize_memory_info, score_gpu_adapter, step_cpu_sample,
+    step_network_sample,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
-use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::{FILETIME, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
@@ -32,7 +36,7 @@ use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    GetPhysicallyInstalledSystemMemory, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetCurrentProcessId,
@@ -922,4 +926,107 @@ fn update_alloc_rate(
         state.last_allocated_bytes = total_allocated_bytes;
         state.last_alloc_sample_ticks = now_ticks;
     }
+}
+
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const IF_TYPE_TUNNEL: u32 = 131;
+
+fn qpc_counter_and_freq() -> (i64, i64) {
+    let (mut counter, mut freq) = (0_i64, 0_i64);
+    // SAFETY: `QueryPerformanceCounter` and `QueryPerformanceFrequency` write scalar `i64` outputs.
+    unsafe {
+        let _ = QueryPerformanceCounter(&raw mut counter);
+        let _ = QueryPerformanceFrequency(&raw mut freq);
+    }
+    (counter, freq.max(1))
+}
+
+/// Samples OS CPU times via `GetSystemTimes` and advances [`SystemMonitorState`].
+#[must_use]
+pub fn sysmon_sample_cpu(state: &mut SystemMonitorState) -> f64 {
+    let (now_qpc, freq) = qpc_counter_and_freq();
+    let (mut idle, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: All three `FILETIME` out pointers are valid stack locals.
+    let ok = unsafe { GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user) };
+    let times = (ok != 0).then(|| {
+        (
+            filetime_ticks(idle),
+            filetime_ticks(kernel),
+            filetime_ticks(user),
+        )
+    });
+    step_cpu_sample(state, now_qpc, freq, times)
+}
+
+/// Samples active non-loopback/non-tunnel interface throughput via `GetIfTable2`.
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] when `GetIfTable2` fails.
+pub fn sysmon_sample_network(state: &mut SystemMonitorState) -> Result<(f64, f64), VnCoreError> {
+    let (now_qpc, freq) = qpc_counter_and_freq();
+    let mut table: *mut MIB_IF_TABLE2 = null_mut();
+    // SAFETY: `table` receives an OS-allocated `MIB_IF_TABLE2*` freed via `FreeMibTable` below.
+    let status = unsafe { GetIfTable2(&raw mut table) };
+    let totals = if status == NO_ERROR && !table.is_null() {
+        // SAFETY: `table` is valid for `NumEntries` `MIB_IF_ROW2` elements until `FreeMibTable`.
+        let rows = unsafe {
+            let count = usize::try_from((*table).NumEntries).unwrap_or(0);
+            std::slice::from_raw_parts((*table).Table.as_ptr(), count)
+        };
+        let mut acc = NetworkInterfaceTotals::default();
+        for row in rows {
+            if row.OperStatus != IfOperStatusUp
+                || row.Type == IF_TYPE_SOFTWARE_LOOPBACK
+                || row.Type == IF_TYPE_TUNNEL
+            {
+                continue;
+            }
+            acc.any_up = true;
+            acc.received = acc.received.saturating_add(row.InOctets);
+            acc.sent = acc.sent.saturating_add(row.OutOctets);
+        }
+        // SAFETY: `table` was allocated by `GetIfTable2`.
+        unsafe { FreeMibTable(table.cast()) };
+        Some(acc)
+    } else {
+        if !table.is_null() {
+            // SAFETY: `table` was allocated by `GetIfTable2`.
+            unsafe { FreeMibTable(table.cast()) };
+        }
+        None
+    };
+    step_network_sample(state, now_qpc, freq, totals)
+}
+
+/// Reads OS physical memory and optional installed RAM via `GlobalMemoryStatusEx`.
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] when `GlobalMemoryStatusEx` returns `0`.
+pub fn sysmon_read_memory(include_installed: bool) -> Result<SystemMemoryInfo, VnCoreError> {
+    // SAFETY: `MEMORYSTATUSEX` is a plain C struct initialized with `dwLength`.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = u32::try_from(size_of::<MEMORYSTATUSEX>()).unwrap_or(0);
+    // SAFETY: `mem` has valid `dwLength`.
+    if unsafe { GlobalMemoryStatusEx(&raw mut mem) } == 0 {
+        return Err(VnCoreError::Failure(
+            "GlobalMemoryStatusEx failed".to_owned(),
+        ));
+    }
+    let installed_kb = if include_installed {
+        let mut kb = 0_u64;
+        // SAFETY: `kb` is a valid stack `u64` out pointer.
+        (unsafe { GetPhysicallyInstalledSystemMemory(&raw mut kb) } != 0 && kb > 0).then_some(kb)
+    } else {
+        None
+    };
+    Ok(normalize_memory_info(
+        mem.ullTotalPhys,
+        mem.ullAvailPhys,
+        mem.dwMemoryLoad,
+        installed_kb,
+    ))
 }

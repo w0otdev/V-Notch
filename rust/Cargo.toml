@@ -46,6 +46,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Media",
     "Win32_Media_Audio",
     "Win32_Media_Multimedia",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",

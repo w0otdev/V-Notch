@@ -9,16 +9,23 @@ use vnotch_core::foundation::controls::{
     timer_format_remaining, timer_parse_custom_time, word_clock_format_time,
 };
 use vnotch_core::foundation::math::{
-    CategoryPillMotionInput, ClipboardReflowInput, MorphComputeInput, MorphSampleInput, MotionMode,
-    ProgressSpringState, SettingsSwitchInput, VolumeHudPaletteInput, VolumeHudStateInput,
-    VolumeHudTransitionInput, category_pill_motion, clipboard_motion_compute_reflow_offset,
-    clipboard_motion_compute_stagger, damped_spring_build_segments, morph_compute_points,
-    morph_sample_contour, progress_spring_step, settings_switch_motion,
-    spotlight_quick_actions_motion, volume_hud_palette, volume_hud_state, volume_hud_transition,
+    CategoryPillMotionInput, ClipboardReflowInput, MenuNavStepInput, MenuSurfaceMotionState,
+    MorphComputeInput, MorphSampleInput, MotionMode, NavHoverSpringState, NavHoverStepInput,
+    NavPillSpringState, ProgressSpringState, SettingsSwitchInput, VolumeHudPaletteInput,
+    VolumeHudStateInput, VolumeHudTransitionInput, category_pill_motion,
+    clipboard_motion_compute_reflow_offset, clipboard_motion_compute_stagger,
+    damped_spring_build_segments, morph_compute_points, morph_sample_contour, progress_spring_step,
+    settings_switch_motion, spotlight_quick_actions_motion, step_menu_highlight, step_menu_surface,
+    step_nav_hover, step_nav_pill, volume_fill_width, volume_hud_palette, volume_hud_state,
+    volume_hud_transition, volume_overscroll_spring,
 };
 use vnotch_core::foundation::particles::{
     DustParticle, DustRngState, DustStepInput, MAX_PARTICLES, dust_particles_dissolve_impulse,
     dust_particles_init, dust_particles_step,
+};
+use vnotch_core::platform::{
+    ProgressiveBlurCascadeInput, ProgressiveBlurStep, SmoothScrollInput,
+    compute_progressive_blur_cascade, smooth_scroll_step,
 };
 
 use super::{read_pod, read_slice, read_utf8, write_pod, write_slice_mut, write_utf8_exact};
@@ -600,6 +607,198 @@ pub struct VnHighlightMaskRequest {
     pub pad0: u32,
 }
 
+/// Naturally aligned Volume HUD overscroll output (`size_of == 32`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnVolumeHudOverscrollOutV2 {
+    /// Horizontal scale factor.
+    pub scale_x: f64,
+    /// Vertical scale factor.
+    pub scale_y: f64,
+    /// Horizontal translation in DIPs.
+    pub translate_x: f64,
+    /// Transform origin X in `[0.0, 1.0]`.
+    pub origin_x: f64,
+}
+
+/// Naturally aligned nav/menu pill spring state (`size_of == 48`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnNavPillSpringStateV2 {
+    /// Pill top edge in DIPs.
+    pub top: f64,
+    /// Pill bottom edge in DIPs.
+    pub bottom: f64,
+    /// Top edge velocity in DIPs/s.
+    pub top_velocity: f64,
+    /// Bottom edge velocity in DIPs/s.
+    pub bottom_velocity: f64,
+    /// Horizontal squash/stretch scale.
+    pub width_scale: f64,
+    /// Width scale velocity.
+    pub width_velocity: f64,
+}
+
+/// Naturally aligned nav/menu pill visual output (`size_of == 24`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnNavPillVisualV2 {
+    /// Vertical center translation in DIPs.
+    pub translate_y: f64,
+    /// Horizontal scale factor.
+    pub scale_x: f64,
+    /// Vertical scale factor.
+    pub scale_y: f64,
+}
+
+/// Request POD for `vn_animation_step_menu_highlight_v2` / `vn_animation_step_nav_pill_v2` (`size_of == 32`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnMenuNavPillStepRequest {
+    /// Target Y coordinate in DIPs.
+    pub target_y: f64,
+    /// Item height in DIPs.
+    pub item_height: f64,
+    /// Frame delta time in seconds.
+    pub elapsed_seconds: f64,
+    /// Non-zero when reduced motion is enabled.
+    pub reduced_motion: u8,
+    /// Explicit tail alignment padding (`0`).
+    pub reserved: [u8; 7],
+}
+
+/// Naturally aligned popup menu surface motion state (`size_of == 80`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnMenuSurfaceMotionStateV2 {
+    /// Horizontal scale factor.
+    pub scale_x: f64,
+    /// Vertical scale factor.
+    pub scale_y: f64,
+    /// Horizontal translation in DIPs.
+    pub x: f64,
+    /// Vertical translation in DIPs.
+    pub y: f64,
+    /// Surface opacity `[0.0, 1.0]`.
+    pub opacity: f64,
+    /// Horizontal scale velocity.
+    pub scale_x_velocity: f64,
+    /// Vertical scale velocity.
+    pub scale_y_velocity: f64,
+    /// Horizontal translation velocity.
+    pub x_velocity: f64,
+    /// Vertical translation velocity.
+    pub y_velocity: f64,
+    /// Opacity velocity.
+    pub opacity_velocity: f64,
+}
+
+/// Naturally aligned settings nav hover spring state (`size_of == 48`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnNavHoverSpringStateV2 {
+    /// Vertical position in DIPs.
+    pub y: f64,
+    /// Vertical velocity in DIPs/s.
+    pub y_velocity: f64,
+    /// Hover pill opacity.
+    pub opacity: f64,
+    /// Hover opacity velocity.
+    pub opacity_velocity: f64,
+    /// Selected accent opacity.
+    pub selected_opacity: f64,
+    /// Selected accent velocity.
+    pub selected_velocity: f64,
+}
+
+/// Request POD for `vn_animation_step_nav_hover_v2` (`size_of == 24`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnNavHoverStepRequest {
+    /// Target vertical position in DIPs.
+    pub target_y: f64,
+    /// Frame delta time in seconds.
+    pub elapsed_seconds: f64,
+    /// Non-zero when hover pill is visible.
+    pub visible: u8,
+    /// Non-zero when hovered item is selected.
+    pub selected: u8,
+    /// Non-zero when reduced motion is enabled.
+    pub reduced_motion: u8,
+    /// Explicit tail alignment padding (`0`).
+    pub reserved: [u8; 5],
+}
+
+/// Request POD for `vn_ui_smooth_scroll_step_v2` (`size_of == 56`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSmoothScrollStepRequest {
+    /// Current scroll offset in DIPs.
+    pub current_offset: f64,
+    /// Target scroll offset in DIPs.
+    pub target_offset: f64,
+    /// Current velocity in DIPs/frame.
+    pub velocity: f64,
+    /// Maximum scrollable extent in DIPs.
+    pub max_scroll: f64,
+    /// Velocity friction `[0.0, 0.999]`.
+    pub friction: f64,
+    /// Settle velocity/distance threshold.
+    pub min_velocity: f64,
+    /// Elapsed frame time in seconds.
+    pub dt_seconds: f64,
+}
+
+/// Output POD for `vn_ui_smooth_scroll_step_v2` (`size_of == 24`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnSmoothScrollStepOut {
+    /// Next scroll offset in DIPs.
+    pub next_offset: f64,
+    /// Next velocity.
+    pub next_velocity: f64,
+    /// Non-zero when scroll has settled.
+    pub settled: u8,
+    /// Explicit tail alignment padding (`0`).
+    pub reserved: [u8; 7],
+}
+
+/// Request POD for `vn_ui_compute_progressive_blur_cascade_v2` (`size_of == 16`, `align_of == 4`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnProgressiveBlurCascadeRequest {
+    /// Number of items (`>= 0`).
+    pub item_count: i32,
+    /// Base delay in milliseconds.
+    pub base_delay_ms: i32,
+    /// Slide direction (`< 0` from top, `>= 0` from bottom).
+    pub direction: i32,
+    /// Non-zero for popup menu list curve.
+    pub is_menu_list: u8,
+    /// Explicit tail alignment padding (`0`).
+    pub reserved: [u8; 3],
+}
+
+/// Naturally aligned progressive blur step POD (`size_of == 40`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnProgressiveBlurStepV2 {
+    /// Stagger delay in milliseconds.
+    pub delay_ms: i32,
+    /// Fade duration in milliseconds.
+    pub fade_duration_ms: i32,
+    /// Blur decay duration in milliseconds.
+    pub blur_duration_ms: i32,
+    /// Slide duration in milliseconds.
+    pub slide_duration_ms: i32,
+    /// Initial blur radius in DIPs.
+    pub start_blur_radius: f64,
+    /// Initial opacity (`0.0`).
+    pub start_opacity: f64,
+    /// Initial vertical translation offset in DIPs.
+    pub start_translate_y: f64,
+}
+
 const _: () = assert!(size_of::<VnDustParticleV2>() == 48);
 const _: () = assert!(size_of::<VnDustInitRequest>() == 24);
 const _: () = assert!(size_of::<VnDustStepRequest>() == 72);
@@ -628,6 +827,35 @@ const _: () = assert!(size_of::<VnClockTickSegmentV2>() == 40);
 const _: () = assert!(size_of::<VnElasticSliderEvalRequest>() == 48);
 const _: () = assert!(size_of::<VnElasticSliderEvalOut>() == 32);
 const _: () = assert!(size_of::<VnHighlightMaskRequest>() == 32);
+const _: () = assert!(
+    size_of::<VnVolumeHudOverscrollOutV2>() == 32 && align_of::<VnVolumeHudOverscrollOutV2>() == 8
+);
+const _: () =
+    assert!(size_of::<VnNavPillSpringStateV2>() == 48 && align_of::<VnNavPillSpringStateV2>() == 8);
+const _: () = assert!(size_of::<VnNavPillVisualV2>() == 24 && align_of::<VnNavPillVisualV2>() == 8);
+const _: () = assert!(
+    size_of::<VnMenuNavPillStepRequest>() == 32 && align_of::<VnMenuNavPillStepRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnMenuSurfaceMotionStateV2>() == 80 && align_of::<VnMenuSurfaceMotionStateV2>() == 8
+);
+const _: () = assert!(
+    size_of::<VnNavHoverSpringStateV2>() == 48 && align_of::<VnNavHoverSpringStateV2>() == 8
+);
+const _: () =
+    assert!(size_of::<VnNavHoverStepRequest>() == 24 && align_of::<VnNavHoverStepRequest>() == 8);
+const _: () = assert!(
+    size_of::<VnSmoothScrollStepRequest>() == 56 && align_of::<VnSmoothScrollStepRequest>() == 8
+);
+const _: () =
+    assert!(size_of::<VnSmoothScrollStepOut>() == 24 && align_of::<VnSmoothScrollStepOut>() == 8);
+const _: () = assert!(
+    size_of::<VnProgressiveBlurCascadeRequest>() == 16
+        && align_of::<VnProgressiveBlurCascadeRequest>() == 4
+);
+const _: () = assert!(
+    size_of::<VnProgressiveBlurStepV2>() == 40 && align_of::<VnProgressiveBlurStepV2>() == 8
+);
 
 // ---------------------------------------------------------------------------
 // Dust Particles V2
@@ -1531,5 +1759,329 @@ pub unsafe extern "system" fn vn_highlighted_text_fill_mask_utf8(
         // SAFETY: `out_matched` checked non-null above.
         unsafe { ptr::write(out_matched, u8::from(matched)) };
         Ok(())
+    })
+}
+
+fn read_aligned_v2<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Caller passed a non-null, naturally aligned pointer to `T`.
+    Ok(unsafe { ptr::read(ptr) })
+}
+
+fn write_aligned_v2<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: Caller passed a non-null, naturally aligned writable pointer to `T`.
+    unsafe { ptr::write(ptr, value) };
+    Ok(())
+}
+
+fn nav_pill_to_pod(s: NavPillSpringState) -> VnNavPillSpringStateV2 {
+    VnNavPillSpringStateV2 {
+        top: s.top,
+        bottom: s.bottom,
+        top_velocity: s.top_velocity,
+        bottom_velocity: s.bottom_velocity,
+        width_scale: s.width_scale,
+        width_velocity: s.width_velocity,
+    }
+}
+
+fn nav_pill_from_pod(raw: VnNavPillSpringStateV2) -> NavPillSpringState {
+    NavPillSpringState {
+        top: raw.top,
+        bottom: raw.bottom,
+        top_velocity: raw.top_velocity,
+        bottom_velocity: raw.bottom_velocity,
+        width_scale: raw.width_scale,
+        width_velocity: raw.width_velocity,
+    }
+}
+
+fn step_nav_pill_common(
+    io_state: *mut VnNavPillSpringStateV2,
+    req: *const VnMenuNavPillStepRequest,
+    outputs: (*mut VnNavPillVisualV2, *mut u8),
+    menu_mode: bool,
+) -> i32 {
+    let (out_visual, out_settled) = outputs;
+    ffi_guard(|| {
+        if out_settled.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let r = read_aligned_v2(req)?;
+        let mut core_st = nav_pill_from_pod(read_aligned_v2(io_state.cast_const())?);
+        let step_in = MenuNavStepInput {
+            target_y: r.target_y,
+            item_height: r.item_height,
+            elapsed_seconds: r.elapsed_seconds,
+            reduced_motion: r.reduced_motion != 0,
+        };
+        let (vis, settled) = if menu_mode {
+            step_menu_highlight(&mut core_st, step_in)
+        } else {
+            step_nav_pill(&mut core_st, step_in)
+        };
+        write_aligned_v2(io_state, nav_pill_to_pod(core_st))?;
+        let out_vis = VnNavPillVisualV2 {
+            translate_y: vis.translate_y,
+            scale_x: vis.scale_x,
+            scale_y: vis.scale_y,
+        };
+        write_aligned_v2(out_visual, out_vis)?;
+        write_aligned_v2(out_settled, u8::from(settled))
+    })
+}
+
+/// Computes volume fill width in DIPs (`vn_animation_compute_volume_fill_width_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_animation_compute_volume_fill_width_v2(
+    width: f64,
+    level: f64,
+    out_fill_width: *mut f64,
+) -> i32 {
+    ffi_guard(|| write_aligned_v2(out_fill_width, volume_fill_width(width, level)))
+}
+
+/// Computes Volume HUD overscroll spring transform (`vn_animation_compute_volume_overscroll_spring_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_animation_compute_volume_overscroll_spring_v2(
+    current_volume: f64,
+    step_delta: f64,
+    out_overscroll: *mut VnVolumeHudOverscrollOutV2,
+) -> i32 {
+    ffi_guard(|| {
+        let o = volume_overscroll_spring(current_volume, step_delta);
+        write_aligned_v2(
+            out_overscroll,
+            VnVolumeHudOverscrollOutV2 {
+                scale_x: o.scale_x,
+                scale_y: o.scale_y,
+                translate_x: o.translate_x,
+                origin_x: o.origin_x,
+            },
+        )
+    })
+}
+
+/// Advances fluid menu highlight spring (`vn_animation_step_menu_highlight_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_animation_step_menu_highlight_v2(
+    io_state: *mut VnNavPillSpringStateV2,
+    req: *const VnMenuNavPillStepRequest,
+    out_visual: *mut VnNavPillVisualV2,
+    out_settled: *mut u8,
+) -> i32 {
+    step_nav_pill_common(io_state, req, (out_visual, out_settled), true)
+}
+
+/// Advances settings navigation pill spring (`vn_animation_step_nav_pill_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_animation_step_nav_pill_v2(
+    io_state: *mut VnNavPillSpringStateV2,
+    req: *const VnMenuNavPillStepRequest,
+    out_visual: *mut VnNavPillVisualV2,
+    out_settled: *mut u8,
+) -> i32 {
+    step_nav_pill_common(io_state, req, (out_visual, out_settled), false)
+}
+
+/// Advances popup menu surface spring (`vn_animation_step_menu_surface_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_animation_step_menu_surface_v2(
+    io_state: *mut VnMenuSurfaceMotionStateV2,
+    elapsed_seconds: f64,
+    reduced_motion: u8,
+    out_settled: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        let raw = read_aligned_v2(io_state.cast_const())?;
+        if out_settled.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let mut core = MenuSurfaceMotionState {
+            scale_x: raw.scale_x,
+            scale_y: raw.scale_y,
+            x: raw.x,
+            y: raw.y,
+            opacity: raw.opacity,
+            scale_x_velocity: raw.scale_x_velocity,
+            scale_y_velocity: raw.scale_y_velocity,
+            x_velocity: raw.x_velocity,
+            y_velocity: raw.y_velocity,
+            opacity_velocity: raw.opacity_velocity,
+        };
+        let settled = step_menu_surface(&mut core, elapsed_seconds, reduced_motion != 0);
+        write_aligned_v2(
+            io_state,
+            VnMenuSurfaceMotionStateV2 {
+                scale_x: core.scale_x,
+                scale_y: core.scale_y,
+                x: core.x,
+                y: core.y,
+                opacity: core.opacity,
+                scale_x_velocity: core.scale_x_velocity,
+                scale_y_velocity: core.scale_y_velocity,
+                x_velocity: core.x_velocity,
+                y_velocity: core.y_velocity,
+                opacity_velocity: core.opacity_velocity,
+            },
+        )?;
+        write_aligned_v2(out_settled, u8::from(settled))
+    })
+}
+
+fn nav_hover_from_pod(raw: VnNavHoverSpringStateV2) -> NavHoverSpringState {
+    NavHoverSpringState {
+        y: raw.y,
+        y_velocity: raw.y_velocity,
+        opacity: raw.opacity,
+        opacity_velocity: raw.opacity_velocity,
+        selected_opacity: raw.selected_opacity,
+        selected_velocity: raw.selected_velocity,
+    }
+}
+
+fn nav_hover_to_pod(core: NavHoverSpringState) -> VnNavHoverSpringStateV2 {
+    VnNavHoverSpringStateV2 {
+        y: core.y,
+        y_velocity: core.y_velocity,
+        opacity: core.opacity,
+        opacity_velocity: core.opacity_velocity,
+        selected_opacity: core.selected_opacity,
+        selected_velocity: core.selected_velocity,
+    }
+}
+
+/// Advances settings navigation hover spring (`vn_animation_step_nav_hover_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_animation_step_nav_hover_v2(
+    io_state: *mut VnNavHoverSpringStateV2,
+    req: *const VnNavHoverStepRequest,
+    out_settled: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        let mut core = nav_hover_from_pod(read_aligned_v2(io_state.cast_const())?);
+        let r = read_aligned_v2(req)?;
+        let settled = step_nav_hover(
+            &mut core,
+            NavHoverStepInput {
+                target_y: r.target_y,
+                visible: r.visible != 0,
+                selected: r.selected != 0,
+                elapsed_seconds: r.elapsed_seconds,
+                reduced_motion: r.reduced_motion != 0,
+            },
+        );
+        write_aligned_v2(io_state, nav_hover_to_pod(core))?;
+        write_aligned_v2(out_settled, u8::from(settled))
+    })
+}
+
+/// Advances smooth inertial scroll (`vn_ui_smooth_scroll_step_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_ui_smooth_scroll_step_v2(
+    req: *const VnSmoothScrollStepRequest,
+    out_step: *mut VnSmoothScrollStepOut,
+) -> i32 {
+    ffi_guard(|| {
+        let r = read_aligned_v2(req)?;
+        let out = smooth_scroll_step(SmoothScrollInput {
+            current_offset: r.current_offset,
+            target_offset: r.target_offset,
+            velocity: r.velocity,
+            max_scroll: r.max_scroll,
+            friction: r.friction,
+            min_velocity: r.min_velocity,
+            dt_seconds: r.dt_seconds,
+        });
+        write_aligned_v2(
+            out_step,
+            VnSmoothScrollStepOut {
+                next_offset: out.next_offset,
+                next_velocity: out.next_velocity,
+                settled: u8::from(out.settled),
+                reserved: [0; 7],
+            },
+        )
+    })
+}
+
+fn blur_step_to_pod(item: ProgressiveBlurStep) -> VnProgressiveBlurStepV2 {
+    VnProgressiveBlurStepV2 {
+        delay_ms: item.delay_ms,
+        fade_duration_ms: item.fade_duration_ms,
+        blur_duration_ms: item.blur_duration_ms,
+        slide_duration_ms: item.slide_duration_ms,
+        start_blur_radius: item.start_blur_radius,
+        start_opacity: item.start_opacity,
+        start_translate_y: item.start_translate_y,
+    }
+}
+
+/// Computes progressive blur reveal cascade (`vn_ui_compute_progressive_blur_cascade_v2`).
+///
+/// # Safety
+/// `out_steps` must be writable and 8-byte aligned for `out_cap` elements when `out_cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_ui_compute_progressive_blur_cascade_v2(
+    req: *const VnProgressiveBlurCascadeRequest,
+    out_steps: *mut VnProgressiveBlurStepV2,
+    out_cap: i32,
+    out_written: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let r = read_aligned_v2(req)?;
+        if r.item_count < 0 || out_cap < 0 || out_steps.is_null() || !out_steps.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let cap = usize::try_from(out_cap).map_err(|_| VnStatus::InvalidArg)?;
+        let zero = ProgressiveBlurStep {
+            delay_ms: 0,
+            fade_duration_ms: 0,
+            blur_duration_ms: 0,
+            slide_duration_ms: 0,
+            start_blur_radius: 0.0,
+            start_opacity: 0.0,
+            start_translate_y: 0.0,
+        };
+        let mut core_buf = vec![zero; cap.min(usize::try_from(r.item_count).unwrap_or(0))];
+        let input = ProgressiveBlurCascadeInput {
+            item_count: r.item_count,
+            base_delay_ms: r.base_delay_ms,
+            direction: r.direction,
+            is_menu_list: r.is_menu_list != 0,
+        };
+        let written = compute_progressive_blur_cascade(input, &mut core_buf)
+            .map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_steps` is non-null, aligned, and has capacity `cap >= written`.
+        let dst = unsafe { slice::from_raw_parts_mut(out_steps, written) };
+        for (slot, item) in dst.iter_mut().zip(core_buf) {
+            *slot = blur_step_to_pod(item);
+        }
+        write_aligned_v2(out_written, i32::try_from(written).unwrap_or(i32::MAX))
     })
 }

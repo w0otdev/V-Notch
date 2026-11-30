@@ -2,14 +2,14 @@
 
 use vnotch_core::ai_usage::{
     AiUsageWindowEntry, CardSummaryInput, ClaudeSetupStateInput, WindowVisualInput,
-    compute_card_summary, compute_window_visual, resolve_account_windows,
-    resolve_claude_setup_state,
+    build_claude_bridge_command_utf8, compute_card_summary, compute_window_visual,
+    resolve_account_windows, resolve_claude_setup_state,
 };
 
 use super::pods::{
     VnAiCardSummaryPod, VnAiCardSummaryRequest, VnAiWindowEntryPod, VnAiWindowVisualPod,
     VnAiWindowVisualRequest, map_core_err, read_aligned_pod, read_utf8_slice, write_aligned_pod,
-    write_owned_json, write_u8_flag,
+    write_owned_json, write_owned_string, write_u8_flag,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -345,5 +345,25 @@ pub extern "system" fn vn_ai_usage_has_codex(
         let found = find_codex_executable(configured).is_some();
         // SAFETY: `write_u8_flag` validates non-null `out_found`.
         unsafe { write_u8_flag(out_found, found) }
+    })
+}
+
+/// Formats the PowerShell status-line bridge command for `script_utf8` (`vn_claude_bridge_build_command_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates UTF-8 slice and aligned VnOwnedBytes output inside ffi_guard"
+)]
+pub extern "system" fn vn_claude_bridge_build_command_v2(
+    script_utf8: *const u8,
+    script_len: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_utf8_slice` validates pointer bounds and UTF-8.
+        let script = unsafe { read_utf8_slice(script_utf8, script_len) }?;
+        let cmd = build_claude_bridge_command_utf8(script);
+        // SAFETY: `write_owned_string` validates non-null and natural alignment on `out_utf8`.
+        unsafe { write_owned_string(out_utf8, cmd) }
     })
 }

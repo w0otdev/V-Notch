@@ -21,6 +21,7 @@ pub(crate) use crate::sys::m03::build_changelog_page_url;
 use crate::sys::m03::{
     DownloadRawRequest, DownloadVerifyRequest, HttpTestHook, HttpsProbeRequest, SignatureTestHook,
     UpdateCheckRequest, UpdaterHost, UpdaterHostConfig, Win32AuthenticodeVerifier,
+    win_verify_trust_file,
 };
 
 static UPDATERS: HandleRegistry<UpdaterHost> = HandleRegistry::new();
@@ -338,6 +339,37 @@ pub extern "system" fn vn_updater_verify_authenticode(
             ptr::write(out_trusted, trusted);
             write_owned_bytes(out_reason_utf8, reason)?;
         }
+        Ok(())
+    })
+}
+
+/// Statelessly checks Windows Authenticode trust for UTF-8 file path (`vn_update_verify_authenticode_utf8`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "C ABI validates UTF-8 path slice and `out_trusted` inside ffi_guard"
+)]
+pub extern "system" fn vn_update_verify_authenticode_utf8(
+    path_utf8: *const u8,
+    path_len: u32,
+    out_trusted: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_trusted.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_trusted` verified non-null (`*mut u8` align 1).
+        unsafe { ptr::write(out_trusted, 0) };
+        // SAFETY: Caller passes valid UTF-8 `(path_utf8, path_len)`.
+        let path = unsafe { read_utf8_slice(path_utf8, path_len)? };
+        if path.is_empty() || path.contains('\0') {
+            return Err(VnStatus::InvalidArg);
+        }
+        let mut wide: Vec<u16> = path.encode_utf16().collect();
+        wide.push(0);
+        let trusted = win_verify_trust_file(&wide);
+        // SAFETY: `out_trusted` verified non-null.
+        unsafe { ptr::write(out_trusted, u8::from(trusted)) };
         Ok(())
     })
 }
