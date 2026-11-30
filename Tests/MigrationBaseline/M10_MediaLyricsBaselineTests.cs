@@ -1452,7 +1452,8 @@ public sealed partial class M10_MediaLyricsBaselineTests : IDisposable
                 Assert.NotEqual(string.Empty, engine.GetSnapshotJson());
                 _ = engine.ProgressTick(DateTime.UtcNow.Ticks);
                 engine.SeekNotify(TimeSpan.FromSeconds(15).Ticks, DateTime.UtcNow.Ticks);
-                Assert.False(engine.TogglePin("sess-a", keepOnChange: false) && false);
+                Assert.True(engine.TogglePin("sess-a", keepOnChange: false));
+                Assert.False(engine.TogglePin("sess-a", keepOnChange: false));
             }
 
             using var lyrics = LyricsSessionSafeHandle.Create(sessionId, cacheCapacity: 16);

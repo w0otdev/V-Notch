@@ -13,6 +13,7 @@ internal sealed class M10SessionChannel : IDisposable
 
     private readonly object _sync = new();
     private readonly object _drainGate = new();
+    private readonly object _deliverGate = new();
     private readonly MediaEventsSafeHandle _session;
     private readonly List<Action<string, JsonElement>> _subscribers = [];
     private PeriodicTimer? _pollTimer;
@@ -72,36 +73,56 @@ internal sealed class M10SessionChannel : IDisposable
         return new Subscription(this, handler);
     }
 
-    internal void DrainEvents()
+    internal ulong SubmitJob(Func<ulong> submit, Action<ulong> registerPending)
     {
-        List<(string Kind, JsonElement Root)> events;
-        Action<string, JsonElement>[] snapshot;
+        ArgumentNullException.ThrowIfNull(submit);
+        ArgumentNullException.ThrowIfNull(registerPending);
 
         lock (_drainGate)
         {
-            lock (_sync)
+            ulong jobId = submit();
+            if (jobId != 0)
             {
-                if (_disposed || _session.IsClosed || _session.IsInvalid || _subscribers.Count == 0)
-                {
-                    return;
-                }
-
-                snapshot = [.. _subscribers];
+                registerPending(jobId);
             }
 
-            events = _session.DrainEvents();
+            return jobId;
         }
+    }
 
-        if (events.Count == 0)
+    internal void DrainEvents()
+    {
+        lock (_deliverGate)
         {
-            return;
-        }
+            List<(string Kind, JsonElement Root)> events;
+            Action<string, JsonElement>[] snapshot;
 
-        foreach ((string kind, JsonElement root) in events)
-        {
-            foreach (Action<string, JsonElement> subscriber in snapshot)
+            lock (_drainGate)
             {
-                subscriber(kind, root);
+                lock (_sync)
+                {
+                    if (_disposed || _session.IsClosed || _session.IsInvalid || _subscribers.Count == 0)
+                    {
+                        return;
+                    }
+
+                    snapshot = [.. _subscribers];
+                }
+
+                events = _session.DrainEvents();
+            }
+
+            if (events.Count == 0)
+            {
+                return;
+            }
+
+            foreach ((string kind, JsonElement root) in events)
+            {
+                foreach (Action<string, JsonElement> subscriber in snapshot)
+                {
+                    subscriber(kind, root);
+                }
             }
         }
     }

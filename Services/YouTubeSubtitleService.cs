@@ -62,16 +62,24 @@ internal sealed class YouTubeSubtitleService : IDisposable
         }
 
         var tcs = new TaskCompletionSource<List<LyricLine>?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        ulong jobId;
-        lock (_handleLock)
-        {
-            if (_disposed)
+        ulong jobId = M10SessionChannel.Shared.SubmitJob(
+            () =>
             {
-                return null;
-            }
+                lock (_handleLock)
+                {
+                    if (_disposed)
+                    {
+                        return 0;
+                    }
 
-            jobId = _handle.FetchSubtitlesAsync(videoId, force);
-            _pendingJobs[jobId] = tcs;
+                    return _handle.FetchSubtitlesAsync(videoId, force);
+                }
+            },
+            id => _pendingJobs[id] = tcs);
+
+        if (jobId == 0)
+        {
+            return null;
         }
 
         M10SessionChannel.Shared.DrainEvents();

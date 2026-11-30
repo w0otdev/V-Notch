@@ -41,23 +41,31 @@ internal sealed class LyricsService : IDisposable
         }
 
         var tcs = new TaskCompletionSource<LyricsResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        ulong jobId;
-        lock (_handleLock)
-        {
-            if (_disposed)
+        ulong jobId = M10SessionChannel.Shared.SubmitJob(
+            () =>
             {
-                return null;
-            }
+                lock (_handleLock)
+                {
+                    if (_disposed)
+                    {
+                        return 0;
+                    }
 
-            jobId = _handle.FetchLyricsAsync(
-                trackName,
-                artistName ?? string.Empty,
-                album: string.Empty,
-                durationSeconds,
-                providerOrder,
-                spotifyTrackId,
-                findWordTiming: false);
-            _pendingJobs[jobId] = new PendingFetch(tcs, onLyricsAvailable);
+                    return _handle.FetchLyricsAsync(
+                        trackName,
+                        artistName ?? string.Empty,
+                        album: string.Empty,
+                        durationSeconds,
+                        providerOrder,
+                        spotifyTrackId,
+                        findWordTiming: false);
+                }
+            },
+            id => _pendingJobs[id] = new PendingFetch(tcs, onLyricsAvailable));
+
+        if (jobId == 0)
+        {
+            return null;
         }
 
         M10SessionChannel.Shared.DrainEvents();

@@ -10,18 +10,21 @@ namespace VNotch.Services;
 /// </summary>
 public sealed class SpotifyCanvasService : IDisposable
 {
+    private readonly object _handleLock = new();
+    private readonly NetworkPrivacy _privacy;
     private readonly SpotifyCanvasSafeHandle _handle;
     private readonly IDisposable _subscription;
     private readonly ConcurrentDictionary<ulong, TaskCompletionSource<Uri?>> _pendingJobs = new();
     private int _disposed;
 
     public SpotifyCanvasService()
-        : this(Path.Combine(AppPaths.LocalAppDataRoot, "CanvasMedia"))
+        : this(Path.Combine(AppPaths.LocalAppDataRoot, "CanvasMedia"), NetworkPrivacy.Current)
     {
     }
 
-    internal SpotifyCanvasService(string cacheDirectory)
+    internal SpotifyCanvasService(string cacheDirectory, NetworkPrivacy? privacy = null)
     {
+        _privacy = privacy ?? NetworkPrivacy.Current;
         _handle = SpotifyCanvasSafeHandle.Create(M10SessionChannel.Shared.SessionHandle, cacheDirectory);
         _subscription = M10SessionChannel.Shared.Subscribe(OnSessionEvent);
     }
@@ -33,29 +36,49 @@ public sealed class SpotifyCanvasService : IDisposable
         string? spDcCookie,
         CancellationToken cancellationToken = default)
     {
-        if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
+        if (Volatile.Read(ref _disposed) != 0 ||
+            cancellationToken.IsCancellationRequested ||
+            string.IsNullOrWhiteSpace(trackName))
         {
             return null;
         }
 
-        if (string.IsNullOrWhiteSpace(trackName))
+        bool canvasAllowed = _privacy.IsAllowed(NetworkFeature.Canvas);
+        if (!canvasAllowed)
         {
             return null;
         }
 
         var tcs = new TaskCompletionSource<Uri?>(TaskCreationOptions.RunContinuationsAsynchronously);
         long durationMs = duration > TimeSpan.Zero ? (long)duration.TotalMilliseconds : 0;
-        ulong jobId = _handle.FetchAsync(
-            trackName,
-            artistName,
-            trackIdOrUri: null,
-            durationMs,
-            consentGranted: true,
-            featureEnabled: true,
-            bearerToken: null,
-            sessionCookie: spDcCookie);
+        ulong jobId = M10SessionChannel.Shared.SubmitJob(
+            () =>
+            {
+                lock (_handleLock)
+                {
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        return 0;
+                    }
 
-        _pendingJobs[jobId] = tcs;
+                    return _handle.FetchAsync(
+                        trackName,
+                        artistName,
+                        trackIdOrUri: null,
+                        durationMs,
+                        consentGranted: canvasAllowed,
+                        featureEnabled: canvasAllowed,
+                        bearerToken: null,
+                        sessionCookie: spDcCookie);
+                }
+            },
+            id => _pendingJobs[id] = tcs);
+
+        if (jobId == 0)
+        {
+            return null;
+        }
+
         M10SessionChannel.Shared.DrainEvents();
 
         using CancellationTokenRegistration reg = cancellationToken.Register(() =>
@@ -78,9 +101,12 @@ public sealed class SpotifyCanvasService : IDisposable
 
     public void ClearCache()
     {
-        if (Volatile.Read(ref _disposed) == 0)
+        lock (_handleLock)
         {
-            _handle.ClearCache();
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                _handle.ClearCache();
+            }
         }
     }
 
@@ -100,7 +126,10 @@ public sealed class SpotifyCanvasService : IDisposable
             }
         }
 
-        _handle.Dispose();
+        lock (_handleLock)
+        {
+            _handle.Dispose();
+        }
     }
 
     private void OnSessionEvent(string kind, JsonElement root)

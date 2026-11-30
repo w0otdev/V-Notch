@@ -15,6 +15,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     private readonly IMediaArtworkService _artworkService;
     private readonly MediaSessionVolumeService _volumeService = new();
     private readonly object _stateLock = new();
+    private readonly HashSet<Task> _activeArtworkTasks = [];
     private MediaEngineSafeHandle? _engine;
     private IDisposable? _subscription;
     private MediaInfo _currentInfo = new();
@@ -23,7 +24,8 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     private string _artworkTrackKey = string.Empty;
     private BitmapSource? _artworkBitmap;
     private CancellationTokenSource? _artworkCts;
-    private Task _shutdownTask = Task.CompletedTask;
+    private long _sessionEpoch;
+    private bool _receivedLiveEvent;
     private bool _disposed;
 
     public MediaDetectionService(IMediaArtworkService artworkService)
@@ -85,6 +87,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     public void Start()
     {
         MediaEngineSafeHandle createdEngine;
+        long epoch;
         lock (_stateLock)
         {
             if (_disposed || _engine is not null)
@@ -92,6 +95,8 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
                 return;
             }
 
+            epoch = ++_sessionEpoch;
+            _receivedLiveEvent = false;
             createdEngine = MediaEngineSafeHandle.Create(
                 M10SessionChannel.Shared.SessionHandle,
                 M10SessionChannel.Shared.WakeHwnd);
@@ -100,7 +105,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         }
 
         createdEngine.Start();
-        PublishInitialSnapshot(createdEngine);
+        PublishInitialSnapshot(createdEngine, epoch);
     }
 
     public void Stop()
@@ -110,6 +115,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         CancellationTokenSource? artworkCts;
         lock (_stateLock)
         {
+            _sessionEpoch++;
             engine = _engine;
             _engine = null;
             subscription = _subscription;
@@ -128,13 +134,27 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         }
     }
 
-    public Task StopAsync()
+    public async Task StopAsync()
     {
         Stop();
-        return Task.CompletedTask;
+        await DrainShutdownAsync().ConfigureAwait(false);
     }
 
-    public Task DrainShutdownAsync() => _shutdownTask;
+    public Task DrainShutdownAsync()
+    {
+        Task[] pending;
+        lock (_stateLock)
+        {
+            if (_activeArtworkTasks.Count == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            pending = [.. _activeArtworkTasks];
+        }
+
+        return Task.WhenAll(pending);
+    }
 
     public Task PlayPauseAsync() => RunTransportAsync(M10Native.TransportToggle);
 
@@ -226,10 +246,16 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         _volumeService.Dispose();
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
-        Dispose();
-        return ValueTask.CompletedTask;
+        if (Volatile.Read(ref _disposed))
+        {
+            return;
+        }
+
+        Volatile.Write(ref _disposed, true);
+        await StopAsync().ConfigureAwait(false);
+        _volumeService.Dispose();
     }
 
     private MediaEngineSafeHandle? GetActiveEngine()
@@ -265,16 +291,30 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         });
     }
 
-    private void PublishInitialSnapshot(MediaEngineSafeHandle engine)
+    private void PublishInitialSnapshot(MediaEngineSafeHandle engine, long epoch)
     {
-        string json = engine.GetSnapshotJson();
+        string json;
+        try
+        {
+            if (engine.IsClosed || engine.IsInvalid)
+            {
+                return;
+            }
+
+            json = engine.GetSnapshotJson();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(json))
         {
             return;
         }
 
         using JsonDocument doc = JsonDocument.Parse(json);
-        PublishSnapshotElement(doc.RootElement);
+        PublishSnapshotElement(doc.RootElement, isInitialSnapshot: true, expectedEpoch: epoch);
     }
 
     private void OnSessionEvent(string kind, JsonElement root)
@@ -286,26 +326,50 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
 
         if (root.TryGetProperty("snapshot", out JsonElement snap) && snap.ValueKind == JsonValueKind.Object)
         {
-            PublishSnapshotElement(snap);
+            PublishSnapshotElement(snap, isInitialSnapshot: false, expectedEpoch: null);
         }
     }
 
-    private void PublishSnapshotElement(JsonElement snap)
+    private void PublishSnapshotElement(JsonElement snap, bool isInitialSnapshot, long? expectedEpoch)
     {
         MediaInfo info = MapSnapshot(snap);
-        bool needsArtworkLoad = false;
-        CancellationTokenSource? newCts = null;
-        CancellationTokenSource? oldCts = null;
+        bool isPinned = snap.TryGetProperty("isPinned", out JsonElement pinProp) && pinProp.GetBoolean();
         string trackKey = BuildArtworkTrackKey(info);
 
+        if (!TryCommitSnapshot(info, isPinned, trackKey, isInitialSnapshot, expectedEpoch, out CancellationTokenSource? oldCts, out CancellationTokenSource? newCts))
+        {
+            return;
+        }
+
+        oldCts?.Cancel();
+        oldCts?.Dispose();
+        MediaChanged?.Invoke(this, info.Clone());
+
+        if (newCts is not null)
+        {
+            TrackArtworkLoad(trackKey, info.SourceAppId, info.MediaSource, newCts.Token);
+        }
+    }
+
+    private bool TryCommitSnapshot(
+        MediaInfo info,
+        bool isPinned,
+        string trackKey,
+        bool isInitialSnapshot,
+        long? expectedEpoch,
+        out CancellationTokenSource? oldCts,
+        out CancellationTokenSource? newCts)
+    {
+        oldCts = null;
+        newCts = null;
         lock (_stateLock)
         {
-            if (_disposed)
+            if (_disposed || (expectedEpoch.HasValue && expectedEpoch.Value != _sessionEpoch) || (isInitialSnapshot && _receivedLiveEvent))
             {
-                return;
+                return false;
             }
 
-            bool isPinned = snap.TryGetProperty("isPinned", out JsonElement pinProp) && pinProp.GetBoolean();
+            _receivedLiveEvent |= !isInitialSnapshot;
             _pinnedSessionKey = isPinned ? info.SessionInstanceKey : string.Empty;
 
             if (!string.Equals(_artworkTrackKey, trackKey, StringComparison.Ordinal))
@@ -313,26 +377,41 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
                 _artworkTrackKey = trackKey;
                 _artworkBitmap = null;
                 oldCts = _artworkCts;
-                _artworkCts = new CancellationTokenSource();
-                newCts = _artworkCts;
-                needsArtworkLoad = info.IsAnyMediaPlaying && !string.IsNullOrEmpty(trackKey);
+                _artworkCts = info.IsAnyMediaPlaying && !string.IsNullOrEmpty(trackKey)
+                    ? (newCts = new CancellationTokenSource())
+                    : null;
             }
 
             info.Thumbnail = _artworkBitmap;
             _currentInfo = info;
-        }
-
-        oldCts?.Cancel();
-        oldCts?.Dispose();
-        MediaChanged?.Invoke(this, info.Clone());
-
-        if (needsArtworkLoad && newCts is not null)
-        {
-            _shutdownTask = LoadSmtcThumbnailAsync(trackKey, info.SourceAppId, info.MediaSource, newCts.Token);
+            return true;
         }
     }
 
-    private async Task LoadSmtcThumbnailAsync(string trackKey, string sourceAppId, string mediaSource, CancellationToken ct)
+    private void TrackArtworkLoad(string trackKey, string sourceAppId, string mediaSource, CancellationToken ct)
+    {
+        Task? loadTask = null;
+        loadTask = LoadSmtcThumbnailAsync(trackKey, sourceAppId, mediaSource, ct, () => loadTask);
+        if (loadTask.IsCompleted)
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            if (!loadTask.IsCompleted)
+            {
+                _activeArtworkTasks.Add(loadTask);
+            }
+        }
+    }
+
+    private async Task LoadSmtcThumbnailAsync(
+        string trackKey,
+        string sourceAppId,
+        string mediaSource,
+        CancellationToken ct,
+        Func<Task?> selfTask)
     {
         try
         {
@@ -364,6 +443,17 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         catch (Exception ex)
         {
             RuntimeLog.Log("MEDIA-ARTWORK", ex.Message);
+        }
+        finally
+        {
+            Task? completed = selfTask();
+            if (completed is not null)
+            {
+                lock (_stateLock)
+                {
+                    _activeArtworkTasks.Remove(completed);
+                }
+            }
         }
     }
 

@@ -81,8 +81,14 @@ public sealed class SpotifyCanvasControllerTests
         public void Dispose() => DisposeCount++;
     }
 
-    private static SpotifyCanvasService CreateTestService() =>
-        new(Path.Combine(Path.GetTempPath(), "vnotch-canvas-ctrl-" + Guid.NewGuid().ToString("N")));
+    private static SpotifyCanvasService CreateTestService(NotchSettings? privacySettings = null)
+    {
+        var privacy = new NetworkPrivacy();
+        privacy.Apply(privacySettings ?? OptedInSettings());
+        return new SpotifyCanvasService(
+            Path.Combine(Path.GetTempPath(), "vnotch-canvas-ctrl-" + Guid.NewGuid().ToString("N")),
+            privacy);
+    }
 
     [Fact]
     public void UpdateTrack_WhenNotSpotify_HidesBackgroundAndResetsState()
@@ -243,5 +249,16 @@ public sealed class SpotifyCanvasControllerTests
         Assert.False(controller.HasPendingFetch);
         Assert.Null(presenter.CurrentSource);
         Assert.Empty(presenter.SetSourceCalls);
+    }
+
+    [Fact]
+    public async Task FetchCanvasAsync_WhenCanvasPrivacyDisallowed_ReturnsNullWithoutNetwork()
+    {
+        var denied = OptedInSettings();
+        denied.EnableLocalOnlyMode = true;
+        using var service = CreateTestService(denied);
+
+        Uri? result = await service.FetchCanvasAsync("Track", "Artist", TimeSpan.FromMinutes(3), "dummy_sp_dc");
+        Assert.Null(result);
     }
 }
