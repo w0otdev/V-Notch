@@ -1,71 +1,15 @@
 using System;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controllers;
 
-
-internal sealed partial class LiquidGlassSurfaceBinder
+internal sealed class LiquidGlassSurfaceBinder
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnCpuRimOpacities
-    {
-        public double ActiveFresnel;
-        public double Rim;
-        public double DepthRim;
-        public double FresnelBloom;
-        public double Fresnel;
-        public double InnerFresnel;
-        public double Specular;
-        public double CoolRim;
-        public double WarmRim;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnDynamicFresnelStep
-    {
-        public double FresnelX;
-        public double FresnelY;
-        public double FresnelContrast;
-        public byte TintR;
-        public byte TintG;
-        public byte TintB;
-        public byte BrightR;
-        public byte BrightG;
-        public byte BrightB;
-        public byte MidR;
-        public byte MidG;
-        public byte MidB;
-        public byte InnerShadowA;
-        public double OriginX;
-        public double OriginY;
-        public double RadiusX;
-        public double RadiusY;
-        public double BloomOpacity;
-        public double FresnelOpacity;
-        public double InnerFresnelOpacity;
-    }
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_glass_binder_compute_cpu_rim_opacities(
-        double edge_highlight, double specular, double fresnel, double chroma, out VnCpuRimOpacities out_opacities);
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_glass_binder_step_dynamic_fresnel(
-        long now_ticks, long last_ticks, double active_fresnel_level,
-        double light_x, double light_y, double contrast,
-        byte optic_r, byte optic_g, byte optic_b,
-        double cur_x, double cur_y, double cur_contrast,
-        byte cur_tint_r, byte cur_tint_g, byte cur_tint_b,
-        out VnDynamicFresnelStep out_step);
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_glass_binder_read_system_transparency(out byte out_enabled);
-
     private readonly Border _depthRim;
     private readonly Border _coolRim;
     private readonly Border _warmRim;
@@ -143,7 +87,7 @@ internal sealed partial class LiquidGlassSurfaceBinder
     {
         EnsureDynamicFresnelBrush();
 
-        vn_glass_binder_compute_cpu_rim_opacities(edgeHighlight, specular, fresnel, chroma, out var opacities);
+        var opacities = M12Native.ComputeCpuRimOpacities(edgeHighlight, specular, fresnel, chroma);
         _activeFresnelLevel = opacities.ActiveFresnel;
 
         // A square-root response preserves a delicate rim at low slider values
@@ -203,7 +147,7 @@ internal sealed partial class LiquidGlassSurfaceBinder
         var innerBrush = _dynamicInnerFresnelBrush!;
 
         long now = Environment.TickCount64;
-        vn_glass_binder_step_dynamic_fresnel(
+        var step = M12Native.StepDynamicFresnel(
             now,
             _lastDynamicFresnelTicks,
             _activeFresnelLevel,
@@ -218,8 +162,7 @@ internal sealed partial class LiquidGlassSurfaceBinder
             _dynamicFresnelContrast,
             _dynamicFresnelTint.R,
             _dynamicFresnelTint.G,
-            _dynamicFresnelTint.B,
-            out var step);
+            _dynamicFresnelTint.B);
         _lastDynamicFresnelTicks = now;
 
         _dynamicFresnelX = step.FresnelX;
@@ -275,8 +218,6 @@ internal sealed partial class LiquidGlassSurfaceBinder
     }
 
     /// <summary>Reads the Windows "Transparency effects" personalization toggle (defaults to enabled).</summary>
-    public static bool ReadSystemTransparencySetting()
-    {
-        return vn_glass_binder_read_system_transparency(out byte enabled) == 0 ? enabled != 0 : true;
-    }
+    public static bool ReadSystemTransparencySetting() =>
+        M12Native.ReadSystemTransparencySetting();
 }

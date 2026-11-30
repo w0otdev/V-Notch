@@ -1,20 +1,11 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
-internal static partial class GlassClipBuilder
+internal static class GlassClipBuilder
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_glass_compute_squircle_lut")]
-    private static unsafe partial int NativeComputeSquircleLut(
-        double power,
-        int segments,
-        double* outPowCos,
-        double* outPowSin);
-
     // The shell, hover glow and material host request the same silhouette in
     // one layout pass. Share the frozen resource without retaining old frames.
     [ThreadStatic] private static StreamGeometry? _lastClip;
@@ -23,28 +14,7 @@ internal static partial class GlassClipBuilder
     [ThreadStatic] private static double _lastClipPower;
     private const int CornerSegments = 64;
 
-    private static double _cachedPower = double.NaN;
-    private static readonly double[] _cachedPowCos = new double[CornerSegments];
-    private static readonly double[] _cachedPowSin = new double[CornerSegments];
-    private static readonly object _lutLock = new();
-
-    private static unsafe (double[] PowCos, double[] PowSin) GetUnitCurve(double power)
-    {
-        lock (_lutLock)
-        {
-            if (Math.Abs(power - _cachedPower) < 1e-6)
-                return (_cachedPowCos, _cachedPowSin);
-
-            fixed (double* cosPtr = _cachedPowCos, sinPtr = _cachedPowSin)
-            {
-                NativeComputeSquircleLut(power, CornerSegments, cosPtr, sinPtr);
-            }
-            _cachedPower = power;
-            return (_cachedPowCos, _cachedPowSin);
-        }
-    }
-
-    public static StreamGeometry? CreateClip(Size size, CornerRadius radius, double powerFactor = 2)
+    public static unsafe StreamGeometry? CreateClip(Size size, CornerRadius radius, double powerFactor = 2)
     {
         double w = size.Width;
         double h = size.Height;
@@ -60,9 +30,16 @@ internal static partial class GlassClipBuilder
         double bottomRight = ClampRadius(radius.BottomRight, maxRadius);
         double bottomLeft = ClampRadius(radius.BottomLeft, maxRadius);
 
-        var (powCos, powSin) = Math.Abs(power - 2) >= 0.01
-            ? GetUnitCurve(power)
-            : (System.Array.Empty<double>(), System.Array.Empty<double>());
+        bool useSquircle = Math.Abs(power - 2) >= 0.01;
+        Span<double> powCos = useSquircle ? stackalloc double[CornerSegments] : Span<double>.Empty;
+        Span<double> powSin = useSquircle ? stackalloc double[CornerSegments] : Span<double>.Empty;
+        if (useSquircle)
+        {
+            fixed (double* cosPtr = powCos, sinPtr = powSin)
+            {
+                M12Native.ComputeSquircleLut(power, CornerSegments, cosPtr, sinPtr);
+            }
+        }
 
         var geometry = new StreamGeometry();
         using (var context = geometry.Open())
@@ -88,14 +65,21 @@ internal static partial class GlassClipBuilder
     private static double ClampRadius(double radius, double maxRadius) =>
         double.IsNaN(radius) ? 0 : Math.Clamp(radius, 0, maxRadius);
 
-    private static void AddCorner(StreamGeometryContext context, Point end, Point center,
-        int quadrant, double radius, double power, double[] powCos, double[] powSin)
+    private static void AddCorner(
+        StreamGeometryContext context,
+        Point end,
+        Point center,
+        int quadrant,
+        double radius,
+        double power,
+        ReadOnlySpan<double> powCos,
+        ReadOnlySpan<double> powSin)
     {
         if (radius > 0 && Math.Abs(power - 2) < 0.01)
             context.ArcTo(end, new Size(radius, radius), 0, false, SweepDirection.Clockwise, false, false);
         else if (radius > 0)
         {
-            // Match the shader's |x/r|^n + |y/r|^n = 1 boundary using cached unit quadrant curve.
+            // Match the shader's |x/r|^n + |y/r|^n = 1 boundary using the Rust-computed unit quadrant curve.
             for (int i = 1; i < CornerSegments; i++)
             {
                 double c = powCos[i];
