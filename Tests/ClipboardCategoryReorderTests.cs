@@ -439,6 +439,7 @@ public sealed class ClipboardCategoryReorderTests
             try
             {
                 window.Show();
+                await (Task)Invoke(tray, "RefreshAsync")!;
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 tray.UpdateLayout();
                 await body(tray, store, root);
