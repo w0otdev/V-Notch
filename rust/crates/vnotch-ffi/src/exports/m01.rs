@@ -1013,7 +1013,7 @@ fn to_core_boundary_summary(s: VnMarkdownBoundarySummaryV2) -> MarkdownBoundaryS
 /// Closes unclosed Markdown streaming spans (`vn_ai_markdown_close_stream_spans_v2`).
 ///
 /// # Safety
-/// `req` and `out_res` must be non-null and naturally aligned; `out_closer` must be writable for `cap` UTF-16 units.
+/// `req` and `out_res` must be non-null and naturally aligned; `r.md` must be non-null and readable for `r.len` UTF-16 units; `out_closer` must be writable for `cap` UTF-16 units.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vn_ai_markdown_close_stream_spans_v2(
     req: *const VnMarkdownCloseSpansRequest,
@@ -1034,7 +1034,10 @@ pub unsafe extern "system" fn vn_ai_markdown_close_stream_spans_v2(
         }
         // SAFETY: `req` validated non-null and aligned above.
         let r = unsafe { ptr::read(req) };
-        // SAFETY: Validated against `r.len`.
+        if r.md.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Validated non-null `r.md` against `r.len`.
         let units = unsafe { read_slice(r.md, r.len) }?;
         // SAFETY: `out_closer` validated non-null, aligned, and `cap > 0`.
         let dst = unsafe { write_slice_mut(out_closer, cap) }?;
@@ -2120,6 +2123,27 @@ mod tests {
         };
         assert_eq!((rc_c, close_out.written_len), (0, 2));
         assert_eq!(String::from_utf16_lossy(&closer[..2]), "**");
+    }
+
+    #[test]
+    fn v2_close_stream_spans_rejects_null_md_under_miri() {
+        let req = VnMarkdownCloseSpansRequest {
+            md: ptr::null(),
+            len: 0,
+            summary: VnMarkdownBoundarySummaryV2::default(),
+        };
+        let mut closer = [0u16; 8];
+        let mut out = VnMarkdownCloseSpansOut::default();
+        // SAFETY: Request, output slice, and result POD are valid and aligned; testing null `r.md` guard.
+        let rc = unsafe {
+            vn_ai_markdown_close_stream_spans_v2(
+                &raw const req,
+                closer.as_mut_ptr(),
+                8,
+                &raw mut out,
+            )
+        };
+        assert_eq!(rc, -1);
     }
 
     fn run_highlight_mask(text: &str, query: &str, cap: u32, buf: &mut [u8]) -> (i32, u8, u32) {
