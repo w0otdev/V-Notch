@@ -142,6 +142,7 @@ public partial class SettingsWindow
         StopAndDisposeTagTimer(ImportSettingsButton);
         StopAndDisposeTagTimer(CheckUpdateButton);
         _updatePresenter.Dispose();
+        CancelRepoAnnouncementsFetch();
         Loc.ReleaseTranslationIndex();
         _monitorChoicesClosed = true;
         UnsubscribeDisplaySettingsChanged();

@@ -156,7 +156,7 @@ impl AppSession {
             install_jobs: Arc::new(Mutex::new(HashMap::new())),
             next_job_id: AtomicU64::new(1),
             locale_service,
-            app_version: cfg.app_version.unwrap_or_else(|| "2.4.2".to_owned()),
+            app_version: cfg.app_version.unwrap_or_else(|| "2.5.0".to_owned()),
         })
     }
 

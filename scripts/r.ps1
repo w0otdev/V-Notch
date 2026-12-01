@@ -1,7 +1,9 @@
 ﻿param(
     # Use -Clean to force a full rebuild (e.g. when BAML/animations are suspected stale).
     # Defaults to a fast incremental build.
-    [switch]$Clean
+    [switch]$Clean,
+    # Use -ReleaseRust to build vnotch_rust.dll with full LTO release profile instead of dev-fast.
+    [switch]$ReleaseRust
 )
 
 Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
@@ -202,9 +204,9 @@ Write-TreeSpacer
 $assetsPath          = Join-Path $repoRoot "obj\project.assets.json"
 $lockFilePath        = Join-Path $repoRoot "packages.lock.json"
 $rustRoot            = Join-Path $repoRoot "rust"
-$rustManifestPath    = Join-Path $rustRoot "Cargo.toml"
-$outNativeDllPath    = Join-Path $rustRoot "target\release\vnotch_rust.dll"
-$tripleNativeDllPath = Join-Path $rustRoot "target\x86_64-pc-windows-msvc\release\vnotch_rust.dll"
+$rustProfile         = if ($ReleaseRust) { "release" } else { "dev-fast" }
+$outNativeDllPath    = Join-Path $rustRoot "target\$rustProfile\vnotch_rust.dll"
+$tripleNativeDllPath = Join-Path $rustRoot "target\x86_64-pc-windows-msvc\$rustProfile\vnotch_rust.dll"
 $binManagedDllPath   = Join-Path $binPath "V-Notch.dll"
 $restoreReady        = (Test-Path -LiteralPath $assetsPath) -and (-not (Test-Path -LiteralPath $lockFilePath) -or (Get-Item -LiteralPath $assetsPath).LastWriteTimeUtc -ge (Get-Item -LiteralPath $lockFilePath).LastWriteTimeUtc)
 $useNoRestore        = (-not $Clean -and $restoreReady)
@@ -350,21 +352,25 @@ if ($buildScope.Rust) {
     }
 
     $rustSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $prevPriority = [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass
     $rustOutput = @()
     $rustExitCode = 0
+    $rustArgs = if ($ReleaseRust) {
+        @("build", "--release", "-p", "vnotch-ffi")
+    } else {
+        @("build", "--profile", "dev-fast", "-p", "vnotch-ffi")
+    }
+    Push-Location -LiteralPath $rustRoot
     try {
-        [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
-        $rustOutput = & cargo build --release --manifest-path $rustManifestPath -p vnotch-ffi 2>&1
+        $rustOutput = & cargo @rustArgs 2>&1
         $rustExitCode = $LASTEXITCODE
     } finally {
-        [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = $prevPriority
+        Pop-Location
     }
     $rustSw.Stop()
 
     $rustDiagLines = @($rustOutput | ForEach-Object { "$_" } | Where-Object { $_.Trim().Length -gt 0 })
     if ($rustExitCode -ne 0) {
-        Write-TreeItem ("Rust build failed in {0:N2}s (exit code {1}):" -f $rustSw.Elapsed.TotalSeconds, $rustExitCode) -State Error
+        Write-TreeItem ("Rust build ($rustProfile) failed in {0:N2}s (exit code {1}):" -f $rustSw.Elapsed.TotalSeconds, $rustExitCode) -State Error
         foreach ($line in $rustDiagLines) {
             $lineColor = if ($line -match "^error(\[|\:)") { "Red" } elseif ($line -match "^warning(\[|\:)") { "Yellow" } else { "Gray" }
             Write-Host "  $gVert       $line" -ForegroundColor $lineColor
@@ -385,7 +391,7 @@ if ($buildScope.Rust) {
         Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
         exit 1
     }
-    Write-TreeItem ("Built vnotch_rust.dll in {0:N2}s." -f $rustSw.Elapsed.TotalSeconds) -State Success
+    Write-TreeItem ("Built vnotch_rust.dll ($rustProfile) in {0:N2}s." -f $rustSw.Elapsed.TotalSeconds) -State Success
 }
 
 if (-not $buildScope.Managed) {
@@ -398,7 +404,7 @@ if (-not $buildScope.Managed) {
     }
     $buildSw.Stop()
     if ($buildScope.Rust) {
-        Write-TreeItem ("Staged vnotch_rust.dll; skipped C# build ({0:N2}s total)." -f $buildSw.Elapsed.TotalSeconds) -State Success
+        Write-TreeItem ("Staged vnotch_rust.dll ($rustProfile); skipped C# build ({0:N2}s total)." -f $buildSw.Elapsed.TotalSeconds) -State Success
     } else {
         Write-TreeItem ("No changes detected; skipped build in {0:N2}s." -f $buildSw.Elapsed.TotalSeconds) -State Success
     }
@@ -410,6 +416,7 @@ if (-not $buildScope.Managed) {
         [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
         $buildArgs = @(
             "build", $csprojPath, "-nologo", "-v:q", "-clp:NoSummary", "-m:2",
+            "-p:VNotchRustArtifactPath=$outNativeDllPath",
             "-p:RunAnalyzers=false",
             "-p:EnforceCodeStyleInBuild=false", "-p:EnableNETAnalyzers=false",
             "-p:CreateHardLinksForCopyFilesToOutputDirectoryIfPossible=true",
