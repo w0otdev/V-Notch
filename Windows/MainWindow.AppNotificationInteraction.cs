@@ -187,17 +187,7 @@ public partial class MainWindow
         var active = _activeAppNotification;
         bool activateApp = !_isAiQuotaNotification;
         BeginAppNotificationDismiss(0, keyboard);
-        if (activateApp && active != null)
-        {
-            if (!string.IsNullOrWhiteSpace(active.ActionUrl))
-            {
-                _ = SafeLauncher.TryOpenUrl(active.ActionUrl);
-            }
-            else
-            {
-                _ = AppNotificationService.TryActivateApp(active.AppId, active.AppName);
-            }
-        }
+        if (activateApp && active != null) _ = AppNotificationService.TryActivateApp(active.AppId, active.AppName);
     }
 
     private void AppNotificationBanner_KeyDown(object sender, KeyEventArgs e)

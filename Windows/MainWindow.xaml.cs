@@ -565,7 +565,6 @@ public partial class MainWindow : Window
             SetAvailableUpdate(initialUpdate);
         }
         CheckForUpdatesAsync().SafeFireAndForget("UPDATE-CHECK");
-        StartRepoAnnouncementsMonitor();
 
         PrepareFirstOpenUi();
 
@@ -754,7 +753,6 @@ public partial class MainWindow : Window
         _ownedTrayIcon = null;
         _updateTimer?.Dispose();
         _updateCheckTimer?.Dispose();
-        DisposeRepoAnnouncementsMonitor();
         _updatePulseTimer?.Dispose();
         _updatePulseTimer = null;
         if (_updateService != null)

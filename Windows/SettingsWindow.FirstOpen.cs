@@ -151,5 +151,6 @@ public partial class SettingsWindow
         {
             _updatePresenter.CheckForUpdatesAsync().SafeFireAndForget("SETTINGS-UPDATE-CHECK");
         }
+        LoadRepoAnnouncementsAsync().SafeFireAndForget("SETTINGS-ANNOUNCEMENTS");
     }
 }

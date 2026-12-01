@@ -12,6 +12,4 @@ public sealed class AppNotificationInfo
     public string Body { get; init; } = string.Empty;
     public ImageSource? AppIcon { get; init; }
     public DateTimeOffset CreationTime { get; init; } = DateTimeOffset.UtcNow;
-    public string? ActionUrl { get; init; }
-    public string? AnnouncementId { get; init; }
 }

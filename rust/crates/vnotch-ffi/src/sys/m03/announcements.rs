@@ -61,7 +61,7 @@ pub struct MarkAnnouncementsSeenRequest {
 ///
 /// # Errors
 /// Returns [`VnCoreError::InvalidArg`] if the target URL fails the official origin check, or
-/// [`VnCoreError::Io`] on network/runtime errors.
+/// [`VnCoreError::Failure`] on network/runtime errors.
 pub fn fetch_unseen_announcements(
     req: &FetchAnnouncementsRequest,
 ) -> Result<FetchAnnouncementsResponse, VnCoreError> {
@@ -95,14 +95,15 @@ pub fn fetch_unseen_announcements(
 /// Records `req.ids` as seen in `req.cache_path` and returns the total tracked seen count.
 ///
 /// # Errors
-/// Returns [`VnCoreError::InvalidArg`] if `cache_path` is empty, or [`VnCoreError::Io`] on I/O failure.
+/// Returns [`VnCoreError::InvalidArg`] if `cache_path` is empty, or [`VnCoreError::Failure`] on I/O failure.
 pub fn mark_announcements_seen(req: &MarkAnnouncementsSeenRequest) -> Result<u32, VnCoreError> {
     let path = req.cache_path.trim();
     if path.is_empty() {
         return Err(VnCoreError::InvalidArg("cachePath must not be empty"));
     }
     let mut cache = load_cache(path);
-    cache.seen_ids = merge_seen_announcement_ids(&cache.seen_ids, &req.ids, MAX_SEEN_ANNOUNCEMENT_IDS);
+    cache.seen_ids =
+        merge_seen_announcement_ids(&cache.seen_ids, &req.ids, MAX_SEEN_ANNOUNCEMENT_IDS);
     cache.schema_version = ANNOUNCEMENTS_CACHE_SCHEMA_VERSION;
     save_cache(path, &cache)?;
     Ok(u32::try_from(cache.seen_ids.len()).unwrap_or(u32::MAX))
@@ -148,7 +149,7 @@ fn fetch_discussions_html(
     let rt = Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| VnCoreError::Io("failed to start announcements tokio runtime"))?;
+        .map_err(|e| VnCoreError::Failure(format!("announcements runtime failed: {e}")))?;
     rt.block_on(fetch_discussions_html_async(url, cached_etag))
 }
 
@@ -166,13 +167,16 @@ async fn fetch_discussions_html_async(
     let mut resp = builder
         .send()
         .await
-        .map_err(|_| VnCoreError::Io("failed to fetch GitHub Discussions page"))?;
+        .map_err(|e| VnCoreError::Failure(format!("failed fetching GitHub Discussions: {e}")))?;
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_MODIFIED {
         return Ok(FetchOutcome::NotModified);
     }
     if !status.is_success() {
-        return Err(VnCoreError::Io("GitHub Discussions returned non-success status"));
+        return Err(VnCoreError::Failure(format!(
+            "GitHub Discussions returned HTTP {}",
+            status.as_u16()
+        )));
     }
     let etag = resp
         .headers()
@@ -200,7 +204,7 @@ fn build_http_client() -> Result<reqwest::Client, VnCoreError> {
         .user_agent(ANNOUNCEMENTS_USER_AGENT)
         .redirect(policy)
         .build()
-        .map_err(|_| VnCoreError::Io("failed to build announcements HTTP client"))
+        .map_err(|e| VnCoreError::Failure(format!("announcements HTTP client failed: {e}")))
 }
 
 async fn read_bounded_utf8(resp: &mut reqwest::Response) -> Result<String, VnCoreError> {
@@ -208,7 +212,7 @@ async fn read_bounded_utf8(resp: &mut reqwest::Response) -> Result<String, VnCor
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|_| VnCoreError::Io("failed reading GitHub Discussions body"))?
+        .map_err(|e| VnCoreError::Failure(format!("failed reading GitHub Discussions body: {e}")))?
     {
         if bytes.len().saturating_add(chunk.len()) > MAX_ANNOUNCEMENTS_HTML_BYTES {
             let remaining = MAX_ANNOUNCEMENTS_HTML_BYTES.saturating_sub(bytes.len());
@@ -244,12 +248,15 @@ fn save_cache(path: &str, cache: &AnnouncementsCache) -> Result<(), VnCoreError>
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
-            .map_err(|_| VnCoreError::Io("failed creating announcements cache directory"))?;
+            .map_err(|e| VnCoreError::Failure(format!("failed creating cache dir: {e}")))?;
     }
     let json = serde_json::to_vec_pretty(cache)
-        .map_err(|_| VnCoreError::Internal("failed serializing announcements cache"))?;
+        .map_err(|e| VnCoreError::Failure(format!("failed serializing cache: {e}")))?;
+    let tmp_path = format!("{path}.tmp");
+    fs::write(&tmp_path, &json)
+        .map_err(|e| VnCoreError::Failure(format!("failed writing temp cache: {e}")))?;
     let replacer = Win32FileReplacer;
-    replacer.replace_atomic(target, &json)
+    replacer.replace_file(&tmp_path, path)
 }
 
 fn current_unix_seconds() -> i64 {

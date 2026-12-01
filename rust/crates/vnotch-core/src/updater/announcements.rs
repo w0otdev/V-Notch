@@ -237,7 +237,7 @@ fn find_pinned_section<'a>(html: &'a str, lower: &str) -> Option<&'a str> {
 }
 
 fn extract_discussions_from_slice(slice: &str) -> Vec<PinnedAnnouncement> {
-    let mut results = Vec::new();
+    let mut results: Vec<PinnedAnnouncement> = Vec::new();
     let mut cursor = 0usize;
     while cursor < slice.len() && results.len() < MAX_PINNED_ANNOUNCEMENTS {
         let Some((next_cursor, item)) = parse_next_anchor(slice, cursor) else {
@@ -245,7 +245,7 @@ fn extract_discussions_from_slice(slice: &str) -> Vec<PinnedAnnouncement> {
         };
         cursor = next_cursor;
         if let Some(ann) = item
-            && !results.iter().any(|existing: &PinnedAnnouncement| existing.number == ann.number)
+            && !results.iter().any(|existing| existing.number == ann.number)
         {
             results.push(ann);
         }
@@ -254,7 +254,7 @@ fn extract_discussions_from_slice(slice: &str) -> Vec<PinnedAnnouncement> {
 }
 
 fn extract_discussions_near_pin_markers(html: &str, lower: &str) -> Vec<PinnedAnnouncement> {
-    let mut results = Vec::new();
+    let mut results: Vec<PinnedAnnouncement> = Vec::new();
     let mut pos = 0usize;
     while pos < lower.len() && results.len() < MAX_PINNED_ANNOUNCEMENTS {
         let Some(hit) = find_next_pin_marker(lower, pos) else {
