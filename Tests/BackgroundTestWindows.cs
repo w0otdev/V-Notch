@@ -5,7 +5,7 @@ using System.Windows.Interop;
 
 namespace VNotch.Tests;
 
-internal static class BackgroundTestWindows
+internal static partial class BackgroundTestWindows
 {
     private const int GwlExStyle = -20;
     private const int BackgroundStyles = 0x08000000 | 0x00000080 | 0x00000020; // NOACTIVATE, TOOLWINDOW, TRANSPARENT
@@ -110,11 +110,11 @@ internal static class BackgroundTestWindows
         return IntPtr.Zero;
     }
 
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
-    private static extern int GetWindowLong(IntPtr hwnd, int index);
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static partial int GetWindowLong(IntPtr hwnd, int index);
 
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
-    private static extern int SetWindowLong(IntPtr hwnd, int index, int value);
+    [LibraryImport("user32.dll", EntryPoint = "SetWindowLongW")]
+    private static partial int SetWindowLong(IntPtr hwnd, int index, int value);
 }
 
 internal sealed class BackgroundWindow : Window

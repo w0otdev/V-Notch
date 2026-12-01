@@ -1,6 +1,6 @@
-param(
+﻿param(
     [Parameter(Mandatory=$true)][string]$ModelDirectory,
-    [string]$RuntimeDll = (Join-Path $PSScriptRoot '../../Native/out/translation/VNotch.Translation.dll'),
+    [string]$RuntimeDll = (Join-Path $PSScriptRoot 'out/VNotch.Translation.dll'),
     [int]$Threads = 4,
     [switch]$Facade,
     [switch]$AllLanguages,

@@ -8,8 +8,8 @@ namespace VNotch.Tests;
 
 public sealed partial class GlassBoxBlurTests
 {
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_glass_frame_fingerprint_compute(
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_glass_frame_fingerprint_compute_v2(
         ReadOnlySpan<byte> pixels,
         int width,
         int height,
@@ -64,11 +64,11 @@ public sealed partial class GlassBoxBlurTests
         for (int i = 0; i < width * height * 4; i++)
             buffer[i] = (byte)((i * 31 + 17) & 0xFF);
 
-        Assert.Equal(0, vn_glass_frame_fingerprint_compute(buffer.AsSpan(0, width * height * 4), width, height, out ulong alignedHash));
+        Assert.Equal(0, vn_glass_frame_fingerprint_compute_v2(buffer.AsSpan(0, width * height * 4), width, height, out ulong alignedHash));
         Assert.NotEqual(0UL, alignedHash);
 
         Buffer.BlockCopy(buffer, 0, buffer, 1, width * height * 4);
-        Assert.Equal(0, vn_glass_frame_fingerprint_compute(buffer.AsSpan(1, width * height * 4), width, height, out ulong unalignedHash));
+        Assert.Equal(0, vn_glass_frame_fingerprint_compute_v2(buffer.AsSpan(1, width * height * 4), width, height, out ulong unalignedHash));
         Assert.Equal(alignedHash, unalignedHash);
     }
 }

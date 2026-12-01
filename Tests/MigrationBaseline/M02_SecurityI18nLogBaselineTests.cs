@@ -958,7 +958,7 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
     }
 
     // =========================================================================
-    // DualBackendRouter & 1000-cycle SafeHandle Leak / Error-Path Checks
+    // ABI 2.2 Export Contract & 1000-cycle SafeHandle Leak / Error-Path Checks
     // =========================================================================
 
     [LibraryImport(NativeAbi.RustLibraryName)]
@@ -1093,199 +1093,63 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
         long handle, VnOwnedBytes* outUtf8);
 
     [Fact]
-    public unsafe void DualBackendRouter_M02RepresentativeExports_MatchCppAndRust()
+    public void RustAbi22_M02Exports_AllPresentInRustLibrary()
     {
-        using var router = new NativeBackendRouter();
-
-        // 1. SensitiveDataScrubber
-        var cppScrub = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_sensitive_data_scrub");
-        var rustScrub = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, byte*, int>)
-            router.GetExportPointer(router.RustModule, "vn_sensitive_data_scrub");
-        string scrubInput = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig api_key=secret123";
-        Span<char> scrubOutC = stackalloc char[128], scrubOutR = stackalloc char[128];
-        int scrubLenC = 0, scrubLenR = 0;
-        byte scrubChangedC = 0, scrubChangedR = 0;
-        fixed (char* pIn = scrubInput, pOutC = scrubOutC, pOutR = scrubOutR)
+        nint rustModule = NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, NativeAbi.RustLibraryName));
+        try
         {
-            NativeBackendRouter.CompareStatus("m02", "vn_sensitive_data_scrub",
-                cppScrub(pIn, scrubInput.Length, pOutC, scrubOutC.Length, &scrubLenC, &scrubChangedC),
-                rustScrub(pIn, scrubInput.Length, pOutR, scrubOutR.Length, &scrubLenR, &scrubChangedR));
+            string[] abi22Exports =
+            [
+                "vn_sec_scrub_utf8",
+                "vn_sec_dpapi_protect_utf8",
+                "vn_sec_dpapi_unprotect_utf8",
+                "vn_log_create",
+                "vn_log_destroy",
+                "vn_log_write",
+                "vn_log_flush",
+                "vn_log_set_level",
+                "vn_log_clear",
+                "vn_diagnostic_log_try_capture",
+                "vn_crash_reporter_write_utf8",
+                "vn_sec_integrity_check_origin_utf8",
+                "vn_sec_integrity_sha256_file_utf8",
+                "vn_locale_create",
+                "vn_locale_destroy",
+                "vn_locale_set_language",
+                "vn_locale_get",
+                "vn_locale_available_languages",
+                "vn_locale_find_translations",
+                "vn_sec_local_path_is_unc_utf8",
+                "vn_sec_safe_delete_path_utf8",
+                "vn_sec_safe_launcher_validate_url_utf8",
+                "vn_sec_app_paths_migrate_legacy_utf8",
+                "vn_sec_app_version_resolve_utf8",
+                "vn_sec_dpapi_protect_bytes",
+                "vn_sec_dpapi_unprotect_bytes",
+                "vn_sec_integrity_parse_zone_utf8",
+                "vn_sec_integrity_eval_url_utf8",
+                "vn_locale_discover_dir_utf8",
+                "vn_locale_keys_utf8",
+                "vn_locale_canonical_language_utf8",
+                "vn_sec_safe_delete_validate_utf8",
+                "vn_sec_safe_delete_paths_overlap_utf8",
+                "vn_sec_safe_delete_is_blocked_reparse_tag",
+                "vn_sec_safe_delete_is_drive_root_utf8",
+                "vn_crash_reporter_format_duration_utf8",
+                "vn_runtime_log_should_forward",
+                "vn_sec_sha256_create",
+                "vn_sec_sha256_update",
+                "vn_sec_sha256_finish_hex",
+                "vn_sec_sha256_destroy"
+            ];
+            foreach (string export in abi22Exports)
+            {
+                Assert.True(NativeLibrary.TryGetExport(rustModule, export, out nint addr) && addr != 0, $"Missing export {export}");
+            }
         }
-        Assert.Equal(scrubChangedC, scrubChangedR);
-        Assert.Equal(1, scrubChangedR);
-        Assert.Equal(scrubOutC[..scrubLenC].ToString(), scrubOutR[..scrubLenR].ToString());
-
-        // 2. DPAPI bytes round-trip across C++ and Rust
-        var cppProtect = (delegate* unmanaged[Stdcall]<byte*, int, byte*, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_dpapi_protect_bytes");
-        var rustProtect = (delegate* unmanaged[Stdcall]<byte*, int, byte*, int, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_dpapi_protect_bytes");
-        var cppUnprotect = (delegate* unmanaged[Stdcall]<byte*, int, byte*, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_dpapi_unprotect_bytes");
-        var rustUnprotect = (delegate* unmanaged[Stdcall]<byte*, int, byte*, int, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_dpapi_unprotect_bytes");
-        byte[] dpapiPlain = "m02-dual-dpapi-secret"u8.ToArray();
-        byte[] cipherC = new byte[512], cipherR = new byte[512], backC = new byte[64], backR = new byte[64];
-        int cLenC = 0, cLenR = 0, bLenC = 0, bLenR = 0;
-        fixed (byte* pPlain = dpapiPlain, pCC = cipherC, pCR = cipherR, pBC = backC, pBR = backR)
+        finally
         {
-            NativeBackendRouter.CompareStatus("m02", "vn_dpapi_protect_bytes",
-                cppProtect(pPlain, dpapiPlain.Length, pCC, cipherC.Length, &cLenC),
-                rustProtect(pPlain, dpapiPlain.Length, pCR, cipherR.Length, &cLenR));
-            NativeBackendRouter.CompareStatus("m02", "vn_dpapi_unprotect_bytes",
-                cppUnprotect(pCR, cLenR, pBC, backC.Length, &bLenC),
-                rustUnprotect(pCC, cLenC, pBR, backR.Length, &bLenR));
-        }
-        Assert.Equal(dpapiPlain, backC[..bLenC]);
-        Assert.Equal(dpapiPlain, backR[..bLenR]);
-
-        // 3. RuntimeLog & DiagnosticLogCapturePolicy & CrashReporter predicates
-        var cppLvl = (delegate* unmanaged[Stdcall]<byte, int, int, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_runtime_log_is_level_enabled");
-        var rustLvl = (delegate* unmanaged[Stdcall]<byte, int, int, byte*, int>)
-            router.GetExportPointer(router.RustModule, "vn_runtime_log_is_level_enabled");
-        byte enC = 0, enR = 0;
-        NativeBackendRouter.CompareStatus("m02", "vn_runtime_log_is_level_enabled",
-            cppLvl(1, (int)LogLevel.Warn, (int)LogLevel.Info, &enC),
-            rustLvl(1, (int)LogLevel.Warn, (int)LogLevel.Info, &enR));
-        Assert.Equal(enC, enR);
-
-        var cppCap = (delegate* unmanaged[Stdcall]<long*, long, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_diagnostic_log_try_capture");
-        var rustCap = (delegate* unmanaged[Stdcall]<long*, long, byte*, int>)
-            router.GetExportPointer(router.RustModule, "vn_diagnostic_log_try_capture");
-        long stateC = -1, stateR = -1;
-        byte capC = 0, capR = 0;
-        for (int i = 0; i < 34; i++)
-        {
-            NativeBackendRouter.CompareStatus("m02", "vn_diagnostic_log_try_capture",
-                cppCap(&stateC, 5000 + i, &capC),
-                rustCap(&stateR, 5000 + i, &capR));
-            Assert.Equal(capC, capR);
-            Assert.Equal(stateC, stateR);
-        }
-
-        var cppDur = (delegate* unmanaged[Stdcall]<double, double, double, double, int, int, int, char*, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_crash_reporter_format_duration");
-        var rustDur = (delegate* unmanaged[Stdcall]<double, double, double, double, int, int, int, char*, int, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_crash_reporter_format_duration");
-        Span<char> durC = stackalloc char[32], durR = stackalloc char[32];
-        int durLenC = 0, durLenR = 0;
-        fixed (char* pDurC = durC, pDurR = durR)
-        {
-            NativeBackendRouter.CompareStatus("m02", "vn_crash_reporter_format_duration",
-                cppDur(1.5, 36.0, 2160.0, 129600.0, 12, 5, 9, pDurC, 32, &durLenC),
-                rustDur(1.5, 36.0, 2160.0, 129600.0, 12, 5, 9, pDurR, 32, &durLenR));
-        }
-        Assert.Equal(durC[..durLenC].ToString(), durR[..durLenR].ToString());
-
-        // 4. AppIntegrity, Localization, LocalPath, SafeLauncher, AppPaths, AppVersion
-        var cppZone = (delegate* unmanaged[Stdcall]<char*, int, int*, int*, int*, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_app_integrity_parse_zone_identifier");
-        var rustZone = (delegate* unmanaged[Stdcall]<char*, int, int*, int*, int*, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_app_integrity_parse_zone_identifier");
-        string zoneText = "[ZoneTransfer]\r\nHostUrl=https://github.com/w0otdev/V-Notch/releases\r\n";
-        int hsC = 0, hlC = 0, rsC = 0, rlC = 0, hsR = 0, hlR = 0, rsR = 0, rlR = 0;
-        fixed (char* pZone = zoneText)
-        {
-            NativeBackendRouter.CompareStatus("m02", "vn_app_integrity_parse_zone_identifier",
-                cppZone(pZone, zoneText.Length, &hsC, &hlC, &rsC, &rlC),
-                rustZone(pZone, zoneText.Length, &hsR, &hlR, &rsR, &rlR));
-        }
-        Assert.Equal((hsC, hlC, rsC, rlC), (hsR, hlR, rsR, rlR));
-
-        var cppCulture = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_localization_resolve_default_culture");
-        var rustCulture = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_localization_resolve_default_culture");
-        Span<char> culC = stackalloc char[16], culR = stackalloc char[16];
-        int clC = 0, clR = 0;
-        fixed (char* pLang = "vi", pCC = culC, pCR = culR)
-        {
-            NativeBackendRouter.CompareStatus("m02", "vn_localization_resolve_default_culture",
-                cppCulture(pLang, 2, pCC, 16, &clC),
-                rustCulture(pLang, 2, pCR, 16, &clR));
-        }
-        Assert.Equal(culC[..clC].ToString(), culR[..clR].ToString());
-
-        var cppUnc = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_local_path_is_unc");
-        var rustUnc = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
-            router.GetExportPointer(router.RustModule, "vn_local_path_is_unc");
-        byte uncC = 0, uncR = 0;
-        fixed (char* pUnc = @"\\server\share\file.txt")
-        {
-            NativeBackendRouter.CompareStatus("m02", "vn_local_path_is_unc",
-                cppUnc(pUnc, 23, &uncC),
-                rustUnc(pUnc, 23, &uncR));
-        }
-        Assert.Equal(uncC, uncR);
-        Assert.Equal(1, uncR);
-
-        var cppVer = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_app_version_strip_informational");
-        var rustVer = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_app_version_strip_informational");
-        string rawVer = "v2.4.2+build.99";
-        Span<char> verC = stackalloc char[32], verR = stackalloc char[32];
-        int vlC = 0, vlR = 0;
-        fixed (char* pVer = rawVer, pVC = verC, pVR = verR)
-        {
-            NativeBackendRouter.CompareStatus("m02", "vn_app_version_strip_informational",
-                cppVer(pVer, rawVer.Length, pVC, 32, &vlC),
-                rustVer(pVer, rawVer.Length, pVR, 32, &vlR));
-        }
-        Assert.Equal(verC[..vlC].ToString(), verR[..vlR].ToString());
-
-        // 5. Verify all M02 ABI 2.2 coarse UTF-8 exports exist on router.RustModule
-        string[] abi22Exports =
-        [
-            "vn_sec_scrub_utf8",
-            "vn_sec_dpapi_protect_utf8",
-            "vn_sec_dpapi_unprotect_utf8",
-            "vn_log_create",
-            "vn_log_destroy",
-            "vn_log_write",
-            "vn_log_flush",
-            "vn_log_set_level",
-            "vn_log_clear",
-            "vn_diagnostic_log_try_capture",
-            "vn_crash_reporter_write_utf8",
-            "vn_sec_integrity_check_origin_utf8",
-            "vn_sec_integrity_sha256_file_utf8",
-            "vn_locale_create",
-            "vn_locale_destroy",
-            "vn_locale_set_language",
-            "vn_locale_get",
-            "vn_locale_available_languages",
-            "vn_locale_find_translations",
-            "vn_sec_local_path_is_unc_utf8",
-            "vn_sec_safe_delete_path_utf8",
-            "vn_sec_safe_launcher_validate_url_utf8",
-            "vn_sec_app_paths_migrate_legacy_utf8",
-            "vn_sec_app_version_resolve_utf8",
-            "vn_sec_dpapi_protect_bytes",
-            "vn_sec_dpapi_unprotect_bytes",
-            "vn_sec_integrity_parse_zone_utf8",
-            "vn_sec_integrity_eval_url_utf8",
-            "vn_locale_discover_dir_utf8",
-            "vn_locale_keys_utf8",
-            "vn_locale_canonical_language_utf8",
-            "vn_sec_safe_delete_validate_utf8",
-            "vn_sec_safe_delete_paths_overlap_utf8",
-            "vn_sec_safe_delete_is_blocked_reparse_tag",
-            "vn_sec_safe_delete_is_drive_root_utf8",
-            "vn_crash_reporter_format_duration_utf8",
-            "vn_runtime_log_should_forward",
-            "vn_sec_sha256_create",
-            "vn_sec_sha256_update",
-            "vn_sec_sha256_finish_hex",
-            "vn_sec_sha256_destroy"
-        ];
-        foreach (string export in abi22Exports)
-        {
-            Assert.NotEqual(0, router.GetExportPointer(router.RustModule, export));
+            NativeLibrary.Free(rustModule);
         }
     }
 

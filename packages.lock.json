@@ -20,12 +20,6 @@
         "resolved": "0.27.0",
         "contentHash": "fZOfnsWKx/kaOqCMSkZ2w5ww++/YGq56T8PWst0KjtmXQBthNAuE11HIaxMK5TBD0EWqoCxqlC8oVCOssF4+MQ=="
       },
-      "Markdig": {
-        "type": "Direct",
-        "requested": "[0.41.3, )",
-        "resolved": "0.41.3",
-        "contentHash": "i3vSTyGpBGWbJB04aJ3cPJs0T3BV2e1nduW3EUHK/i+xUupYbym75iZPss/XjqhS5JlBErwQYnx7ofK3Zcsozg=="
-      },
       "Microsoft.Bcl.AsyncInterfaces": {
         "type": "Direct",
         "requested": "[10.0.5, )",
@@ -145,12 +139,6 @@
       },
       "vnotch.core": {
         "type": "Project"
-      },
-      "vnotch.infrastructure.windows": {
-        "type": "Project",
-        "dependencies": {
-          "VNotch.Core": "[2.4.2, )"
-        }
       }
     },
     "net10.0-windows10.0.19041/win-x64": {

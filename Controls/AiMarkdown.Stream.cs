@@ -29,18 +29,30 @@ internal static partial class AiMarkdown
         internal VnOwnedBytes PostcardIr;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct VnMarkdownCloseSpansRequest
+    {
+        public char* Md;
+        public int Len;
+        public VnMarkdownBoundarySummaryV2 Summary;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnMarkdownCloseSpansOut
+    {
+        public int InsertPos;
+        public int WrittenLen;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
     private static partial int vn_markdown_reveal_prefix(ReadOnlySpan<char> text, int length, int words, out int end);
 
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_ai_markdown_close_stream_spans(
-        ReadOnlySpan<char> md,
-        int len,
-        in VnMarkdownBoundarySummary summary,
-        out int outInsertPos,
-        Span<char> outCloser,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_ai_markdown_close_stream_spans_v2(
+        in VnMarkdownCloseSpansRequest req,
+        char* outCloser,
         int cap,
-        out int outLen);
+        out VnMarkdownCloseSpansOut outRes);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_markdown_stream_step_utf8(
@@ -55,23 +67,31 @@ internal static partial class AiMarkdown
         return end;
     }
 
-    internal static string CloseSpans(string markdown)
+    internal static unsafe string CloseSpans(string markdown)
     {
         if (string.IsNullOrEmpty(markdown)) return markdown;
 
-        var summary = ScanSpanBoundaries(markdown);
+        var summary = ScanSpanBoundariesV2(markdown);
         Span<char> closer = stackalloc char[264];
-        if (vn_ai_markdown_close_stream_spans(
-                markdown, markdown.Length, in summary,
-                out int insertPos, closer, closer.Length, out int closerLen) != 0 ||
-            closerLen <= 0)
+        fixed (char* pMd = markdown)
+        fixed (char* pCloser = closer)
         {
-            return markdown;
-        }
+            var req = new VnMarkdownCloseSpansRequest
+            {
+                Md = pMd,
+                Len = markdown.Length,
+                Summary = summary
+            };
+            if (vn_ai_markdown_close_stream_spans_v2(in req, pCloser, closer.Length, out var res) != 0 ||
+                res.WrittenLen <= 0)
+            {
+                return markdown;
+            }
 
-        return insertPos == markdown.Length
-            ? string.Concat(markdown, closer[..closerLen])
-            : string.Concat(markdown.AsSpan(0, insertPos), closer[..closerLen], markdown.AsSpan(insertPos));
+            return res.InsertPos == markdown.Length
+                ? string.Concat(markdown, closer[..res.WrittenLen])
+                : string.Concat(markdown.AsSpan(0, res.InsertPos), closer[..res.WrittenLen], markdown.AsSpan(res.InsertPos));
+        }
     }
 
     private sealed record StreamInlineNode(

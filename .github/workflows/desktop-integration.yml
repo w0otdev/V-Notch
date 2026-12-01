@@ -25,7 +25,8 @@ jobs:
     timeout-minutes: 45
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
-      VNotchNativeArtifactPath: ${{ github.workspace }}/artifacts/native/VNotch.Native.dll
+      VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
+      VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
     steps:
       # actions/checkout@v4.2.2
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -40,7 +41,6 @@ jobs:
           cache-dependency-path: |
             packages.lock.json
             Tests/packages.lock.json
-            Uninstall/packages.lock.json
 
       - name: Restore
         run: dotnet restore V-Notch.sln --locked-mode
@@ -50,15 +50,16 @@ jobs:
         with:
           name: tested-native
           path: artifacts/native
-      - name: Build native source for standalone run
+      - name: Build Rust native artifacts for standalone run
         if: ${{ !inputs.use-tested-native }}
         shell: pwsh
-        run: ./Tools/New-NativeArtifact.ps1
-      - name: Verify native source identity
-        shell: pwsh
-        run: ./Tools/Assert-NativeArtifact.ps1
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi -p vnotch-uninstall
+          New-Item -ItemType Directory -Path artifacts/native -Force | Out-Null
+          Copy-Item rust/target/release/vnotch_rust.dll artifacts/native/ -Force
+          Copy-Item rust/target/release/vnotch-uninstall.exe artifacts/native/ -Force
       - name: Build
-        run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror -p:SkipNativeCompile=true
+        run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror
 
       - name: Prepare desktop and audio prerequisites
         shell: pwsh

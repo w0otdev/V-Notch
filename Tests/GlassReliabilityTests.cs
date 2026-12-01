@@ -9,7 +9,7 @@ using Xunit;
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed class GlassReliabilityTests
+public sealed partial class GlassReliabilityTests
 {
     [Theory]
     [InlineData(0, 0, 2.0, 3200, 1200)]
@@ -101,7 +101,7 @@ public sealed class GlassReliabilityTests
         finally { controller.Stop(); window.Close(); }
     });
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
+    private static partial bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
 }

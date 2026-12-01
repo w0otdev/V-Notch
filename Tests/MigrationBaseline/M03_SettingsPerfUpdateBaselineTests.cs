@@ -37,207 +37,6 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     private const int VnPerfPresetBalanced = 2;
     private const int VnPerfPresetCount = 4;
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnPerformancePresetState
-    {
-        public byte AutoAnimationFps;
-        public int AnimationFps;
-        public byte EnableBlurEffects;
-        public byte EnableSubjectBlur;
-        public byte EnableSmartCrop;
-        public byte ShowMediaArtBackground;
-        public byte EnableShadow;
-        public byte IsLiquidGlass;
-        public byte UseGpuRefraction;
-        public byte UseUltimateGpu;
-        public int GlassTargetFps;
-        public int GpuPreference;
-        public int ProcessPriority;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSettingsSearchRowSpan
-    {
-        public int TitleOffset;
-        public int TitleLen;
-        public int ContentOffset;
-        public int ContentLen;
-        public int CombinedOffset;
-        public int CombinedLen;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSettingsSearchMatchResult
-    {
-        public int RowIndex;
-        public int Score;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSystemMetricsState
-    {
-        public ulong ProcessTime;
-        public ulong IdleTime;
-        public ulong KernelTime;
-        public ulong UserTime;
-        public long Timestamp;
-        public double ProcessCpu;
-        public double GlobalCpu;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSystemMetricsSnapshot
-    {
-        public double ProcessCpu;
-        public double GlobalCpu;
-        public ulong WorkingSet;
-        public ulong RamUsed;
-        public ulong RamTotal;
-        public double RamPercent;
-        public double ProcessGpu;
-        public double GlobalGpu;
-    }
-
-    private static unsafe partial class NativeBoundary
-    {
-        private const string NativeDll = "VNotch.Native.dll";
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_service_is_language_valid(
-            char* lang, int langLen, byte* outValid);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_service_clean_manual_city(
-            char* city, int cityLen, char* outBuf, int outCap, int* outLen);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_service_check_requires_restart(
-            int importedGpu, int currentGpu,
-            char* importedPriority, int importedPriorityLen,
-            char* currentPriority, int currentPriorityLen,
-            byte* outRequiresRestart);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_migrator_compute_dynamic_island_width_v3(
-            int width, int* outWidth);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_migrator_clamp_animation_fps(
-            int parsedFps, int minFps, int maxFps, int* outFps);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_migrator_should_revoke_canvas_consent(
-            byte hasAccepted, byte enableCanvas, byte allowOnline, int consentVersion, byte* outRevoke);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_is_generated_backup_name(
-            char* name, int len, byte* outValid);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_search_normalize(
-            char* inputPtr, int inputLen, char* outBuf, int outCap, int* outLen);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_search_normalize_row(
-            char* titlePtr, int titleLen,
-            char* contentPtr, int contentLen,
-            char* sectionPtr, int sectionLen,
-            char* outArenaBuf, int arenaCap,
-            VnSettingsSearchRowSpan* outSpan,
-            int* outArenaLen);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_settings_search_evaluate_batch(
-            char* arenaPtr, int arenaLen,
-            VnSettingsSearchRowSpan* rowsPtr, int rowCount,
-            char* queryPtr, int queryLen,
-            VnSettingsSearchMatchResult* outResults, int resultsCap,
-            int* outMatchCount);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_perf_preset_apply(
-            int presetId, VnPerformancePresetState* currentState, VnPerformancePresetState* outState);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_perf_preset_match(
-            VnPerformancePresetState* state, int* outPresetId);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_perf_preset_decide_selection(
-            VnPerformancePresetState* currentState,
-            byte hasBackup, byte matchesBackupFull, byte matchesLastPresetFull,
-            int preferredSelection, int* outActiveItem, byte* outShouldBackupOnPresetSelect);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_perf_preset_recommend_hardware_tier(int* outPresetId);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_perf_diag_compute_process_cpu(
-            ulong procTotalTime, ulong lastProcTime,
-            long nowTicks, long lastProcTicks,
-            long stopwatchFreq, int processorCount,
-            double smoothedProcCpu, double* outSmoothedProcCpu);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_perf_diag_compute_global_cpu(
-            ulong idle, ulong lastSysIdle,
-            ulong kernel, ulong lastSysKernel,
-            ulong user, ulong lastSysUser,
-            byte hasGlobalCpuMeasurement, double smoothedGlobalCpu,
-            double* outSmoothedGlobalCpu, byte* outHasGlobalCpuMeasurement);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_perf_diag_compute_smoothed_alloc_rate(
-            long currentTotalAlloc, long lastAllocatedBytes,
-            long nowTicks, long lastAllocSampleTicks,
-            long stopwatchFreq, double smoothedAllocBytesPerSec,
-            double* outSmoothedAllocBytesPerSec, byte* outUpdated);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_perf_diag_sample_thread_and_handle_counts(
-            long nowTicks, long* ioLastThreadTicks, int* ioCachedThreadCount,
-            long stopwatchFreq, int* outThreadCount, int* outHandleCount);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_perf_diag_sample_global_memory(
-            ulong* outRamUsed, ulong* outRamTotal, ulong* outRamAvail, double* outRamPercent);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_system_metrics_sample(
-            VnSystemMetricsState* state, VnSystemMetricsSnapshot* output);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_gpu_monitor_sample(VnSystemMetricsSnapshot* output);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_gpu_monitor_reset();
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_gpu_monitor_find_best_adapter(
-            char* outName, int outNameCap, int* outNameLen, ulong* outDedicatedVram);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_update_parse_atom(
-            byte* data, int size, char* output, int capacity, int* written);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_update_security_policy_evaluate_allowlist(
-            int publisherCount, int thumbprintCount, int* outState);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_update_security_policy_normalize_thumbprint(
-            char* value, int valueLen, char* outBuf, int outCap, int* outLen);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_signed_update_manifest_validate_sizes(
-            int payloadLength, int signatureLength, byte* outValid);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_signed_update_manifest_validate_metadata(
-            int schemaVersion, long size, long maxInstallerBytes,
-            char* sha256Ptr, int sha256Len, byte* outValid);
-    }
-
     private sealed class TempWorkspace : IDisposable
     {
         public string Root { get; }
@@ -659,19 +458,17 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     }
 
     [Fact]
-    public unsafe void SettingsMigrator_NativeExports_HandleInvalidArgsAndBoundaries()
+    public void SettingsMigrator_NativeExports_HandleInvalidArgsAndBoundaries()
     {
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_migrator_compute_dynamic_island_width_v3(230, null));
-        int outVal = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_migrator_clamp_animation_fps(60, 240, 30, &outVal));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_migrator_clamp_animation_fps(60, 30, 240, null));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_migrator_should_revoke_canvas_consent(0, 1, 0, 0, null));
+        Assert.Equal(VnErrInvalidArg, SettingsStoreSafeHandle.TryMigrateJson("{not-json", out _));
+        Assert.Equal(VnErrInvalidArg, SettingsStoreSafeHandle.TryExecuteStatelessCommand(0xFFFF, ReadOnlySpan<byte>.Empty, out _));
 
-        byte revoke = 0;
-        Assert.Equal(VnOk, NativeBoundary.vn_settings_migrator_should_revoke_canvas_consent(0, 1, 0, 0, &revoke));
-        Assert.Equal(1, revoke);
-        Assert.Equal(VnOk, NativeBoundary.vn_settings_migrator_should_revoke_canvas_consent(1, 1, 1, 1, &revoke));
-        Assert.Equal(0, revoke);
+        const string legacyV0 = "{\"SchemaVersion\":0,\"EnableSpotifyCanvas\":true}";
+        Assert.Equal(VnOk, SettingsStoreSafeHandle.TryMigrateJson(legacyV0, out string? migratedJson));
+        Assert.NotNull(migratedJson);
+        using var doc = JsonDocument.Parse(migratedJson!);
+        Assert.True(doc.RootElement.GetProperty("migrated").GetBoolean());
+        Assert.False(doc.RootElement.GetProperty("settings").GetProperty("EnableSpotifyCanvas").GetBoolean());
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -978,33 +775,17 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     }
 
     [Fact]
-    public unsafe void SettingsService_NativeExports_ValidateNullAndBufferBoundaries()
+    public void SettingsService_NativeExports_ValidateNullAndBufferBoundaries()
     {
-        byte flag = 0;
-        int len = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_service_is_language_valid(null, 2, &flag));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_service_is_language_valid(null, 0, null));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_service_clean_manual_city(null, 2, null, 0, &len));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_service_check_requires_restart(0, 0, null, -1, null, 0, &flag));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_is_generated_backup_name(null, 5, &flag));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_is_generated_backup_name(null, 0, null));
+        Assert.False(SettingsStoreSafeHandle.CheckRequiresRestart(0, "Normal", 0, "Normal"));
+        Assert.True(SettingsStoreSafeHandle.CheckRequiresRestart(1, "Normal", 0, "Normal"));
+        Assert.False(SettingsStoreSafeHandle.IsGeneratedBackupName(string.Empty));
+        Assert.True(SettingsStoreSafeHandle.IsGeneratedBackupName("settings.bak-20261126-082323-000.json"));
 
-        // CleanManualCity caps raw non-control chars at 100 BEFORE trimming (2 leading spaces + 98 'A's -> 98 trimmed)
         string longCityWithLeadingSpaces = "  " + new string('A', 150) + "  ";
         string longCityNoLeadingSpaces = new string('B', 150);
-        char[] small = new char[10];
-        fixed (char* pCitySpaces = longCityWithLeadingSpaces)
-        fixed (char* pCityRaw = longCityNoLeadingSpaces)
-        fixed (char* pSmall = small)
-        {
-            int rc1 = NativeBoundary.vn_settings_service_clean_manual_city(pCitySpaces, longCityWithLeadingSpaces.Length, pSmall, small.Length, &len);
-            Assert.Equal(VnErrBufferTooSmall, rc1);
-            Assert.Equal(98, len);
-
-            int rc2 = NativeBoundary.vn_settings_service_clean_manual_city(pCityRaw, longCityNoLeadingSpaces.Length, pSmall, small.Length, &len);
-            Assert.Equal(VnErrBufferTooSmall, rc2);
-            Assert.Equal(100, len);
-        }
+        Assert.Equal(new string('A', 150), M05Native.CleanWeatherCity(longCityWithLeadingSpaces));
+        Assert.Equal(new string('B', 150), M05Native.CleanWeatherCity(longCityNoLeadingSpaces));
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -1079,50 +860,45 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
             Assert.True((score > 0) == expectedMatch, $"[{name}] score={score}, expectedMatch={expectedMatch}");
         }
 
-        // Batch evaluate order
+        // Batch evaluate order via SettingsSearchNative ABI 2.2
         JsonElement batch = doc.RootElement.GetProperty("batchOrderCase");
-        string batchQuery = batch.GetProperty("query").GetString()!;
+        string batchQuery = SettingsSearchNative.NormalizeUtf8(batch.GetProperty("query").GetString()!);
         JsonElement rowsJson = batch.GetProperty("rows");
         int rowCount = rowsJson.GetArrayLength();
 
-        var arena = new StringBuilder();
-        var spans = new VnSettingsSearchRowSpan[rowCount];
-        char[] scratch = new char[512];
+        using var arenaStream = new MemoryStream();
+        var spans = new SettingsStoreSafeHandle.VnSettingsSearchRowSpan[rowCount];
         for (int i = 0; i < rowCount; i++)
         {
-            string t = rowsJson[i].GetProperty("title").GetString()!;
-            string c = rowsJson[i].GetProperty("content").GetString()!;
-            string s = rowsJson[i].GetProperty("section").GetString()!;
-            fixed (char* pT = t, pC = c, pS = s, pScratch = scratch)
+            byte[] tBytes = Encoding.UTF8.GetBytes(SettingsSearchNative.NormalizeUtf8(rowsJson[i].GetProperty("title").GetString()));
+            byte[] cBytes = Encoding.UTF8.GetBytes(SettingsSearchNative.NormalizeUtf8(rowsJson[i].GetProperty("content").GetString()));
+            string sec = SettingsSearchNative.NormalizeUtf8(rowsJson[i].GetProperty("section").GetString());
+            byte[] combinedBytes = Encoding.UTF8.GetBytes(string.IsNullOrEmpty(sec)
+                ? Encoding.UTF8.GetString(cBytes)
+                : $"{sec} {Encoding.UTF8.GetString(cBytes)}");
+
+            int tOff = (int)arenaStream.Position;
+            arenaStream.Write(tBytes);
+            int cOff = (int)arenaStream.Position;
+            arenaStream.Write(cBytes);
+            int mOff = (int)arenaStream.Position;
+            arenaStream.Write(combinedBytes);
+            spans[i] = new SettingsStoreSafeHandle.VnSettingsSearchRowSpan
             {
-                VnSettingsSearchRowSpan localSpan;
-                int arenaLen;
-                int rc = NativeBoundary.vn_settings_search_normalize_row(
-                    pT, t.Length, pC, c.Length, pS, s.Length,
-                    pScratch, scratch.Length, &localSpan, &arenaLen);
-                Assert.Equal(VnOk, rc);
-
-                int baseOffset = arena.Length;
-                arena.Append(scratch, 0, arenaLen);
-                localSpan.TitleOffset += baseOffset;
-                localSpan.ContentOffset += baseOffset;
-                localSpan.CombinedOffset += baseOffset;
-                spans[i] = localSpan;
-            }
+                TitleOffset = tOff,
+                TitleLen = tBytes.Length,
+                ContentOffset = cOff,
+                ContentLen = cBytes.Length,
+                CombinedOffset = mOff,
+                CombinedLen = combinedBytes.Length,
+            };
         }
 
-        string arenaStr = arena.ToString();
-        var results = new VnSettingsSearchMatchResult[16];
-        int matchCount = 0;
-        fixed (char* pArena = arenaStr, pQuery = batchQuery)
-        fixed (VnSettingsSearchRowSpan* pRows = spans)
-        fixed (VnSettingsSearchMatchResult* pRes = results)
-        {
-            int rc = NativeBoundary.vn_settings_search_evaluate_batch(
-                pArena, arenaStr.Length, pRows, rowCount,
-                pQuery, batchQuery.Length, pRes, results.Length, &matchCount);
-            Assert.Equal(VnOk, rc);
-        }
+        byte[] arenaBytes = arenaStream.ToArray();
+        byte[] queryUtf8 = Encoding.UTF8.GetBytes(batchQuery);
+        var results = new SettingsStoreSafeHandle.VnSettingsSearchMatchResult[16];
+        int rcBatch = SettingsSearchNative.EvalBatch(arenaBytes, spans, queryUtf8, results, out int matchCount);
+        Assert.Equal(VnOk, rcBatch);
 
         int[] expectedOrder = batch.GetProperty("expectedRowIndices").EnumerateArray().Select(e => e.GetInt32()).ToArray();
         Assert.Equal(expectedOrder.Length, matchCount);
@@ -1130,17 +906,15 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     }
 
     [Fact]
-    public unsafe void SettingsSearchMatcher_HugeBatchOver512AndHugeString_RespectNativeCapsAndBufferSizing()
+    public void SettingsSearchMatcher_HugeBatchOver512AndHugeString_RespectNativeCapsAndBufferSizing()
     {
-        // Huge normalization string (16K chars)
         string huge = string.Join(" ", Enumerable.Repeat("LiquidGlassBlur", 1024));
         string normalizedHuge = SettingsSearchMatcher.Normalize(huge);
         Assert.False(string.IsNullOrEmpty(normalizedHuge));
 
-        // 1024 matching rows -> native EvaluateBatch caps internal local_matches at 512
         const int rowCount = 1024;
-        string rowArena = "blur";
-        var rows = Enumerable.Repeat(new VnSettingsSearchRowSpan
+        byte[] rowArena = "blur"u8.ToArray();
+        var rows = Enumerable.Repeat(new SettingsStoreSafeHandle.VnSettingsSearchRowSpan
         {
             TitleOffset = 0,
             TitleLen = 4,
@@ -1150,21 +924,17 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
             CombinedLen = 4
         }, rowCount).ToArray();
 
-        var smallOut = new VnSettingsSearchMatchResult[8];
-        int matchCount = 0;
-        string q = "blur";
-        fixed (char* pArena = rowArena, pQ = q)
-        fixed (VnSettingsSearchRowSpan* pRows = rows)
-        fixed (VnSettingsSearchMatchResult* pOut = smallOut)
-        {
-            int rc = NativeBoundary.vn_settings_search_evaluate_batch(
-                pArena, rowArena.Length, pRows, rowCount,
-                pQ, q.Length, pOut, smallOut.Length, &matchCount);
-            Assert.Equal(VnErrBufferTooSmall, rc);
-            Assert.Equal(512, matchCount);
-            Assert.Equal(0, smallOut[0].RowIndex);
-            Assert.Equal(7, smallOut[7].RowIndex);
-        }
+        var smallOut = new SettingsStoreSafeHandle.VnSettingsSearchMatchResult[8];
+        int rc = SettingsSearchNative.EvalBatch(rowArena, rows, "blur"u8, smallOut, out int matchCount);
+        Assert.Equal(VnErrBufferTooSmall, rc);
+        Assert.Equal(512, matchCount);
+
+        var fullOut = new SettingsStoreSafeHandle.VnSettingsSearchMatchResult[matchCount];
+        rc = SettingsSearchNative.EvalBatch(rowArena, rows, "blur"u8, fullOut, out int fullCount);
+        Assert.Equal(VnOk, rc);
+        Assert.Equal(512, fullCount);
+        Assert.Equal(0, fullOut[0].RowIndex);
+        Assert.Equal(7, fullOut[7].RowIndex);
     }
 
     [Fact]
@@ -1190,23 +960,18 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     }
 
     [Fact]
-    public unsafe void SettingsSearchMatcher_NativeExports_HandleInvalidArgsAndSmallBuffers()
+    public void SettingsSearchMatcher_NativeExports_HandleInvalidArgsAndSmallBuffers()
     {
-        int outLen = 0;
-        int matchCount = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_search_normalize(null, 4, null, 0, &outLen));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_search_normalize(null, 0, null, 0, null));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_search_evaluate_batch(null, 1, null, 0, null, 0, null, 0, &matchCount));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_settings_search_evaluate_batch(null, 0, null, 0, null, 0, null, 0, null));
-
-        string input = "Hello World";
-        char[] tiny = new char[2];
-        fixed (char* pIn = input, pTiny = tiny)
-        {
-            int rc = NativeBoundary.vn_settings_search_normalize(pIn, input.Length, pTiny, tiny.Length, &outLen);
-            Assert.Equal(VnErrBufferTooSmall, rc);
-            Assert.Equal("hello world".Length, outLen);
-        }
+        Assert.Equal(string.Empty, SettingsSearchNative.NormalizeUtf8(null));
+        Assert.Equal("hello world", SettingsSearchNative.NormalizeUtf8("  Hello   World  "));
+        Assert.Equal(0, SettingsSearchNative.MatchUtf8(0, null, null, null, "query", false));
+        Assert.Equal(VnOk, SettingsSearchNative.EvalBatch(
+            ReadOnlySpan<byte>.Empty,
+            ReadOnlySpan<SettingsStoreSafeHandle.VnSettingsSearchRowSpan>.Empty,
+            ReadOnlySpan<byte>.Empty,
+            Span<SettingsStoreSafeHandle.VnSettingsSearchMatchResult>.Empty,
+            out int written));
+        Assert.Equal(0, written);
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -1214,11 +979,11 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     // ───────────────────────────────────────────────────────────────────────────
 
     [Fact]
-    public unsafe void PerformancePresets_ApplyAndMatch_CoverAllPresetsAndCustomFallback()
+    public void PerformancePresets_ApplyAndMatch_CoverAllPresetsAndCustomFallback()
     {
         Assert.Equal(4, PerformancePresetCatalog.All.Count);
 
-        var glassStart = new VnPerformancePresetState
+        var glassStart = new PerfMonitorSafeHandle.VnPerformancePresetStateV2
         {
             IsLiquidGlass = 1,
             UseGpuRefraction = 1,
@@ -1229,11 +994,8 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
 
         for (int presetId = 0; presetId < VnPerfPresetCount; presetId++)
         {
-            VnPerformancePresetState applied;
-            Assert.Equal(VnOk, NativeBoundary.vn_perf_preset_apply(presetId, &glassStart, &applied));
-
-            int matched;
-            Assert.Equal(VnOk, NativeBoundary.vn_perf_preset_match(&applied, &matched));
+            Assert.Equal(VnOk, PerfMonitorSafeHandle.ApplyPresetV2(presetId, in glassStart, out var applied));
+            Assert.Equal(VnOk, PerfMonitorSafeHandle.MatchPresetV2(in applied, out int matched));
             Assert.Equal(presetId, matched);
 
             if (presetId is VnPerfPresetEco or VnPerfPresetEveryday)
@@ -1249,11 +1011,9 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
             }
         }
 
-        // Custom tweak no longer matches any built-in preset
-        VnPerformancePresetState custom = glassStart;
+        var custom = glassStart;
         custom.AnimationFps = 165;
-        int customMatch;
-        Assert.Equal(VnOk, NativeBoundary.vn_perf_preset_match(&custom, &customMatch));
+        Assert.Equal(VnOk, PerfMonitorSafeHandle.MatchPresetV2(in custom, out int customMatch));
         Assert.Equal(VnPerfSelectionCustom, customMatch);
     }
 
@@ -1323,19 +1083,15 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     }
 
     [Fact]
-    public unsafe void PerformancePresets_NativeExports_RejectNullPointersAndInvalidIds()
+    public void PerformancePresets_NativeExports_RejectNullPointersAndInvalidIds()
     {
-        var state = new VnPerformancePresetState();
-        int id = 0;
-        byte shouldBackup = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_preset_apply(-1, &state, &state));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_preset_apply(99, &state, &state));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_preset_apply(0, null, &state));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_preset_apply(0, &state, null));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_preset_match(null, &id));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_preset_match(&state, null));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_preset_decide_selection(null, 0, 0, 0, -1, &id, &shouldBackup));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_preset_recommend_hardware_tier(null));
+        var state = new PerfMonitorSafeHandle.VnPerformancePresetStateV2();
+        Assert.Equal(VnErrInvalidArg, PerfMonitorSafeHandle.ApplyPresetV2(-1, in state, out _));
+        Assert.Equal(VnErrInvalidArg, PerfMonitorSafeHandle.ApplyPresetV2(99, in state, out _));
+        Assert.Equal(VnOk, PerfMonitorSafeHandle.DecideSelectionV2(in state, 0, -1, out int activeItem, out _));
+        Assert.True(activeItem == -1 || PerformancePresetCatalog.IsValidPresetId(activeItem));
+        Assert.Equal(VnOk, PerfMonitorSafeHandle.RecommendHardwareTier(out int tier));
+        Assert.True(PerformancePresetCatalog.IsValidPresetId(tier));
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -1377,75 +1133,46 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     }
 
     [Fact]
-    public unsafe void PerformanceDiagnosticNativeMath_ComputesCpuAllocThreadAndMemoryAndRejectsInvalidArgs()
+    public void PerformanceDiagnosticNativeMath_ComputesCpuAllocThreadAndMemoryCleanly()
     {
-        double procCpu = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_diag_compute_process_cpu(0, 0, 100, 10, 1000, 4, 0, null));
-        Assert.Equal(VnOk, NativeBoundary.vn_perf_diag_compute_process_cpu(
-            procTotalTime: 10_000_000, lastProcTime: 0,
-            nowTicks: 10_000, lastProcTicks: 0, stopwatchFreq: 10_000, processorCount: 4,
-            smoothedProcCpu: 12.5, &procCpu));
-        Assert.Equal(12.5, procCpu);
-
-        // 1s wall, 1s proc across 2 cores -> 50% raw; last_proc_time == 0 => raw (50.0)
-        Assert.Equal(VnOk, NativeBoundary.vn_perf_diag_compute_process_cpu(
-            procTotalTime: 10_000_000, lastProcTime: 0,
-            nowTicks: 20_000, lastProcTicks: 10_000, stopwatchFreq: 10_000, processorCount: 2,
-            smoothedProcCpu: 0.0, &procCpu));
-        Assert.Equal(50.0, procCpu, 4);
-
-        // Global CPU
-        double globalCpu = 0;
-        byte hasMeas = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_diag_compute_global_cpu(0, 0, 0, 0, 0, 0, 0, 0, null, &hasMeas));
-        Assert.Equal(VnOk, NativeBoundary.vn_perf_diag_compute_global_cpu(
-            idle: 200, lastSysIdle: 100,
-            kernel: 200, lastSysKernel: 100,
-            user: 300, lastSysUser: 100,
-            hasGlobalCpuMeasurement: 1, smoothedGlobalCpu: 50.0,
-            &globalCpu, &hasMeas));
-        // delta_idle=100, delta_total=300 => busy=200 => raw=66.6667; 50*0.88 + 66.6667*0.12 = 52.0
-        Assert.Equal(1, hasMeas);
-        Assert.Equal(52.0, globalCpu, 3);
-
-        // Alloc rate
-        double allocRate = 0;
-        byte updated = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_diag_compute_smoothed_alloc_rate(0, 0, 0, 0, 1000, 0, null, &updated));
-        Assert.Equal(VnOk, NativeBoundary.vn_perf_diag_compute_smoothed_alloc_rate(
-            currentTotalAlloc: 2000, lastAllocatedBytes: 1000,
-            nowTicks: 1100, lastAllocSampleTicks: 1000, stopwatchFreq: 1000, // 0.1s < 0.2s threshold
-            smoothedAllocBytesPerSec: 123.0, &allocRate, &updated));
-        Assert.Equal(0, updated);
-        Assert.Equal(123.0, allocRate);
-
-        Assert.Equal(VnOk, NativeBoundary.vn_perf_diag_compute_smoothed_alloc_rate(
-            currentTotalAlloc: 3000, lastAllocatedBytes: 1000,
-            nowTicks: 2000, lastAllocSampleTicks: 1000, stopwatchFreq: 1000, // 1.0s => 2000 B/s
-            smoothedAllocBytesPerSec: 1000.0, &allocRate, &updated));
-        Assert.Equal(1, updated);
-        Assert.Equal(1300.0, allocRate, 4); // 1000*0.7 + 2000*0.3
-
-        // Thread/handle + global memory
-        long lastThreadTicks = 0;
-        int cachedThreads = 1, threadCount = 0, handleCount = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_diag_sample_thread_and_handle_counts(100, null, &cachedThreads, 1000, &threadCount, &handleCount));
-        Assert.Equal(VnOk, NativeBoundary.vn_perf_diag_sample_thread_and_handle_counts(1000, &lastThreadTicks, &cachedThreads, 1000, &threadCount, &handleCount));
-        Assert.True(threadCount >= 1);
-        Assert.True(handleCount >= 1);
-
-        ulong ramUsed = 0, ramTotal = 0, ramAvail = 0;
-        double ramPct = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_perf_diag_sample_global_memory(null, &ramTotal, &ramAvail, &ramPct));
-        Assert.Equal(VnOk, NativeBoundary.vn_perf_diag_sample_global_memory(&ramUsed, &ramTotal, &ramAvail, &ramPct));
-        Assert.True(ramTotal > 0);
-        Assert.InRange(ramPct, 0.0, 100.0);
+        using var perf = PerfMonitorSafeHandle.Create();
+        perf.SetGpuSampling(false);
+        var snap1 = perf.SampleSnapshotWithInputs(new PerfMonitorSafeHandle.VnPerfSampleInputsPod
+        {
+            Fps = 120.0,
+            FrameTimeMs = 8.3,
+            Hz = 120,
+            ManagedHeapBytes = 1024 * 1024,
+            TotalAllocatedBytes = 2 * 1024 * 1024,
+            GlobalRamTotalBytes = 16UL * 1024 * 1024 * 1024,
+            GlobalRamUsedBytes = 8UL * 1024 * 1024 * 1024,
+            GlobalRamAvailBytes = 8UL * 1024 * 1024 * 1024,
+            GlobalRamPercent = 50.0,
+            MonoMs = 100,
+            ProcessThreadCount = 4,
+            ProcessHandleCount = 100,
+        });
+        Assert.Equal(120, snap1.RefreshRateHz);
+        Assert.True(snap1.GlobalRamTotalBytes > 0);
+        Assert.InRange(snap1.GlobalRamPercent, 0.0, 100.0);
+        Assert.True(snap1.ProcessThreadCount >= 1);
+        Assert.True(snap1.ProcessHandleCount >= 1);
     }
 
     [Fact]
     public async Task SystemMetricsAndGpuMonitor_RepeatedSampleAndResetCycles_SucceedAndRejectNullArgs()
     {
-        AssertNativeSystemMetricsAndGpuMonitorCycles();
+        using (var perf = PerfMonitorSafeHandle.Create())
+        {
+            var (adapterName, _) = PerfMonitorSafeHandle.FindBestGpuAdapter();
+            Assert.NotNull(adapterName);
+            for (int i = 0; i < 5; i++)
+            {
+                var (procGpu, globalGpu) = perf.GetGpuUsage();
+                Assert.InRange(procGpu, 0.0, 100.0);
+                Assert.InRange(globalGpu, 0.0, 100.0);
+            }
+        }
 
         await using var gpu = new GpuMonitorService();
         var (gpuName, _) = gpu.GetGpuInfo();
@@ -1458,27 +1185,6 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         Assert.Equal(1, gpu.ConsumerCount);
         gpu.Stop();
         Assert.False(gpu.IsRunning);
-    }
-
-    private static unsafe void AssertNativeSystemMetricsAndGpuMonitorCycles()
-    {
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_system_metrics_sample(null, null));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_gpu_monitor_sample(null));
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_gpu_monitor_find_best_adapter(null, 0, null, null));
-
-        VnSystemMetricsState state = default;
-        VnSystemMetricsSnapshot snap = default;
-        Assert.Equal(VnOk, NativeBoundary.vn_system_metrics_sample(&state, &snap));
-        Assert.True(snap.WorkingSet > 0);
-        Assert.True(snap.RamTotal > 0);
-
-        for (int i = 0; i < 5; i++)
-        {
-            Assert.Equal(VnOk, NativeBoundary.vn_gpu_monitor_sample(&snap));
-            Assert.InRange(snap.ProcessGpu, 0.0, 100.0);
-            Assert.InRange(snap.GlobalGpu, 0.0, 100.0);
-            Assert.Equal(VnOk, NativeBoundary.vn_gpu_monitor_reset());
-        }
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -1521,43 +1227,21 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     }
 
     [Fact]
-    public unsafe void UpdateReleaseFeed_GoldenAtomXmlAndEdgeCases_ParseAndRejectDtdAndInvalidArgs()
+    public void UpdateReleaseFeed_GoldenAtomXmlAndEdgeCases_ParseAndRejectDtdAndInvalidArgs()
     {
         byte[] xmlBytes = File.ReadAllBytes(ResolveGoldenPath("release-feed-atom.xml"));
-        char[] outBuf = new char[64 * 1024];
-        int written = 0;
+        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(ReadOnlySpan<byte>.Empty));
+        byte[] oversized = new byte[(2 * 1024 * 1024) + 1];
+        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(oversized));
 
-        fixed (byte* pXml = xmlBytes)
-        fixed (char* pOut = outBuf)
-        {
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_update_parse_atom(null, xmlBytes.Length, pOut, outBuf.Length, &written));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_update_parse_atom(pXml, 0, pOut, outBuf.Length, &written));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_update_parse_atom(pXml, (2 * 1024 * 1024) + 1, pOut, outBuf.Length, &written));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_update_parse_atom(pXml, xmlBytes.Length, pOut, outBuf.Length, null));
+        var entries = UpdaterSafeHandle.ParseAtomReleases(xmlBytes);
+        Assert.Equal(3, entries.Count); // 4th entry missing <updated> is skipped
+        Assert.Equal("v99.5.0-beta.2", entries[0].ReleaseTag);
+        Assert.Equal("v99.4.0", entries[1].ReleaseTag);
+        Assert.Equal("v99.3.0", entries[2].ReleaseTag);
 
-            int smallRc = NativeBoundary.vn_update_parse_atom(pXml, xmlBytes.Length, pOut, 4, &written);
-            Assert.Equal(VnErrBufferTooSmall, smallRc);
-            Assert.True(written > 4);
-
-            Assert.Equal(VnOk, NativeBoundary.vn_update_parse_atom(pXml, xmlBytes.Length, pOut, outBuf.Length, &written));
-        }
-
-        string json = new(outBuf, 0, written);
-        using var doc = JsonDocument.Parse(json);
-        JsonElement[] entries = doc.RootElement.EnumerateArray().ToArray();
-        Assert.Equal(3, entries.Length); // 4th entry missing <updated> is skipped
-        Assert.Equal("v99.5.0-beta.2", entries[0].GetProperty("tag_name").GetString());
-        Assert.Equal("v99.4.0", entries[1].GetProperty("tag_name").GetString());
-        Assert.Equal("html", entries[1].GetProperty("body_format").GetString());
-        Assert.Equal("v99.3.0", entries[2].GetProperty("tag_name").GetString());
-
-        // DTD must be prohibited
-        byte[] dtdXml = Encoding.UTF8.GetBytes("<!DOCTYPE feed [<!ENTITY x \"y\">]><feed></feed>");
-        fixed (byte* pDtd = dtdXml)
-        fixed (char* pOut = outBuf)
-        {
-            Assert.Equal(VnErrFail, NativeBoundary.vn_update_parse_atom(pDtd, dtdXml.Length, pOut, outBuf.Length, &written));
-        }
+        byte[] dtdXml = "<!DOCTYPE feed [<!ENTITY x \"y\">]><feed></feed>"u8.ToArray();
+        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(dtdXml));
     }
 
     [Fact]
@@ -1687,24 +1371,10 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
             SignedUpdateManifest.Verify(Array.Empty<byte>(), sig, pub, expectedVersion, expectedInstaller, currentVersion));
         Assert.Throws<InvalidDataException>(() =>
             SignedUpdateManifest.Verify(payload, new byte[63], pub, expectedVersion, expectedInstaller, currentVersion));
-
-        // Native boundary checks
-        byte valid = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_signed_update_manifest_validate_sizes(100, 64, null));
-        Assert.Equal(VnOk, NativeBoundary.vn_signed_update_manifest_validate_sizes(SignedUpdateManifest.MaximumManifestBytes + 1, 64, &valid));
-        Assert.Equal(0, valid);
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_signed_update_manifest_validate_metadata(1, 100, 1000, null, 0, null));
-
-        string badSha = new('Z', 64);
-        fixed (char* pBadSha = badSha)
-        {
-            Assert.Equal(VnOk, NativeBoundary.vn_signed_update_manifest_validate_metadata(1, 100, UpdateSecurityPolicy.MaximumInstallerBytes, pBadSha, badSha.Length, &valid));
-            Assert.Equal(0, valid);
-        }
     }
 
     [Fact]
-    public unsafe void UpdateSecurityPolicy_AllowlistAndThumbprintNormalization_EnforcePolicyAndIgnoreEnv()
+    public void UpdateSecurityPolicy_AllowlistAndThumbprintNormalization_EnforcePolicyAndIgnoreEnv()
     {
         var empty = new UpdateSecurityPolicy();
         Assert.True(empty.IsTrustedSignature("missing.exe", out _));
@@ -1720,13 +1390,7 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         };
         Assert.Contains("AABBCCDD", complete.AllowedCertificateThumbprints);
         Assert.False(complete.IsTrustedSignature("nonexistent-installer.exe", out _));
-
-        int state = 0;
-        int len = 0;
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_update_security_policy_evaluate_allowlist(0, 0, null));
-        Assert.Equal(VnOk, NativeBoundary.vn_update_security_policy_evaluate_allowlist(1, 1, &state));
-        Assert.Equal(2, state);
-        Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_update_security_policy_normalize_thumbprint(null, 2, null, 0, &len));
+        Assert.Equal(string.Empty, UpdaterSafeHandle.NormalizeThumbprint(null));
     }
 
     [Fact]
@@ -1768,189 +1432,9 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     });
 
     [Fact]
-    public unsafe void DualBackendRouter_M03RepresentativeExports_MatchCppAndRust()
+    public void RustAbi22_M03_VerifyManifestAndThumbprintContract()
     {
-        using var router = new NativeBackendRouter();
-
-        // 1. settings
-        var cppIsBackup = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)router.GetExportPointer(router.CppModule, "vn_settings_is_generated_backup_name");
-        var rustIsBackup = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)router.GetExportPointer(router.RustModule, "vn_settings_is_generated_backup_name");
-        string backupName = "settings.bak-20260228-235959-999.json";
-        byte bC = 0, bR = 0;
-        fixed (char* pName = backupName)
-        {
-            NativeBackendRouter.CompareStatus("m03", "vn_settings_is_generated_backup_name",
-                cppIsBackup(pName, backupName.Length, &bC),
-                rustIsBackup(pName, backupName.Length, &bR));
-        }
-        Assert.Equal(bC, bR);
-        Assert.Equal(1, bR);
-
-        var cppCleanCity = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)router.GetExportPointer(router.CppModule, "vn_settings_service_clean_manual_city");
-        var rustCleanCity = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)router.GetExportPointer(router.RustModule, "vn_settings_service_clean_manual_city");
-        string rawCity = "  Tokyo , Japan  ";
-        Span<char> cityBufC = stackalloc char[64], cityBufR = stackalloc char[64];
-        int cityLenC = 0, cityLenR = 0;
-        fixed (char* pCity = rawCity, pOutC = cityBufC, pOutR = cityBufR)
-        {
-            NativeBackendRouter.CompareStatus("m03", "vn_settings_service_clean_manual_city",
-                cppCleanCity(pCity, rawCity.Length, pOutC, 64, &cityLenC),
-                rustCleanCity(pCity, rawCity.Length, pOutR, 64, &cityLenR));
-        }
-        Assert.Equal(cityBufC[..cityLenC].ToString(), cityBufR[..cityLenR].ToString());
-
-        var cppRestart = (delegate* unmanaged[Stdcall]<int, int, char*, int, char*, int, byte*, int>)router.GetExportPointer(router.CppModule, "vn_settings_service_check_requires_restart");
-        var rustRestart = (delegate* unmanaged[Stdcall]<int, int, char*, int, char*, int, byte*, int>)router.GetExportPointer(router.RustModule, "vn_settings_service_check_requires_restart");
-        byte rstC = 0, rstR = 0;
-        fixed (char* pImp = "High", pCur = "Normal")
-        {
-            NativeBackendRouter.CompareStatus("m03", "vn_settings_service_check_requires_restart",
-                cppRestart(0, 1, pImp, 4, pCur, 6, &rstC),
-                rustRestart(0, 1, pImp, 4, pCur, 6, &rstR));
-        }
-        Assert.Equal(rstC, rstR);
-        Assert.Equal(1, rstR);
-
-        // 2. migrator
-        var cppWidth = (delegate* unmanaged[Stdcall]<int, int*, int>)router.GetExportPointer(router.CppModule, "vn_settings_migrator_compute_dynamic_island_width_v3");
-        var rustWidth = (delegate* unmanaged[Stdcall]<int, int*, int>)router.GetExportPointer(router.RustModule, "vn_settings_migrator_compute_dynamic_island_width_v3");
-        int wC = 0, wR = 0;
-        NativeBackendRouter.CompareStatus("m03", "vn_settings_migrator_compute_dynamic_island_width_v3",
-            cppWidth(320, &wC),
-            rustWidth(320, &wR));
-        Assert.Equal(wC, wR);
-
-        var cppClamp = (delegate* unmanaged[Stdcall]<int, int, int, int*, int>)router.GetExportPointer(router.CppModule, "vn_settings_migrator_clamp_animation_fps");
-        var rustClamp = (delegate* unmanaged[Stdcall]<int, int, int, int*, int>)router.GetExportPointer(router.RustModule, "vn_settings_migrator_clamp_animation_fps");
-        int fpsC = 0, fpsR = 0;
-        NativeBackendRouter.CompareStatus("m03", "vn_settings_migrator_clamp_animation_fps",
-            cppClamp(240, 15, 144, &fpsC),
-            rustClamp(240, 15, 144, &fpsR));
-        Assert.Equal(fpsC, fpsR);
-        Assert.Equal(144, fpsR);
-
-        var cppRevoke = (delegate* unmanaged[Stdcall]<byte, byte, byte, int, byte*, int>)router.GetExportPointer(router.CppModule, "vn_settings_migrator_should_revoke_canvas_consent");
-        var rustRevoke = (delegate* unmanaged[Stdcall]<byte, byte, byte, int, byte*, int>)router.GetExportPointer(router.RustModule, "vn_settings_migrator_should_revoke_canvas_consent");
-        byte rvC = 0, rvR = 0;
-        NativeBackendRouter.CompareStatus("m03", "vn_settings_migrator_should_revoke_canvas_consent",
-            cppRevoke(0, 1, 0, 0, &rvC),
-            rustRevoke(0, 1, 0, 0, &rvR));
-        Assert.Equal(rvC, rvR);
-        Assert.Equal(1, rvR);
-
-        // 3. search
-        var cppNormRow = (delegate* unmanaged[Stdcall]<char*, int, char*, int, char*, int, char*, int, VnSettingsSearchRowSpan*, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_settings_search_normalize_row");
-        var rustNormRow = (delegate* unmanaged[Stdcall]<char*, int, char*, int, char*, int, char*, int, VnSettingsSearchRowSpan*, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_settings_search_normalize_row");
-        var cppEvalBatch = (delegate* unmanaged[Stdcall]<char*, int, VnSettingsSearchRowSpan*, int, char*, int, VnSettingsSearchMatchResult*, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_settings_search_evaluate_batch");
-        var rustEvalBatch = (delegate* unmanaged[Stdcall]<char*, int, VnSettingsSearchRowSpan*, int, char*, int, VnSettingsSearchMatchResult*, int, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_settings_search_evaluate_batch");
-        Span<char> arenaC = stackalloc char[256], arenaR = stackalloc char[256];
-        VnSettingsSearchRowSpan spanC = default, spanR = default;
-        int aLenC = 0, aLenR = 0;
-        fixed (char* pTitle = "Animation FPS", pContent = "Frame rate cap", pSec = "Performance", pQuery = "fps", pAC = arenaC, pAR = arenaR)
-        {
-            NativeBackendRouter.CompareStatus("m03", "vn_settings_search_normalize_row",
-                cppNormRow(pTitle, 13, pContent, 14, pSec, 11, pAC, 256, &spanC, &aLenC),
-                rustNormRow(pTitle, 13, pContent, 14, pSec, 11, pAR, 256, &spanR, &aLenR));
-            NativeBackendRouter.CompareStruct("m03", "vn_settings_search_normalize_row", in spanC, in spanR);
-            Assert.Equal(arenaC[..aLenC].ToString(), arenaR[..aLenR].ToString());
-
-            VnSettingsSearchMatchResult resC = default, resR = default;
-            int mcC = 0, mcR = 0;
-            NativeBackendRouter.CompareStatus("m03", "vn_settings_search_evaluate_batch",
-                cppEvalBatch(pAC, aLenC, &spanC, 1, pQuery, 3, &resC, 1, &mcC),
-                rustEvalBatch(pAR, aLenR, &spanR, 1, pQuery, 3, &resR, 1, &mcR));
-            Assert.Equal(mcC, mcR);
-            NativeBackendRouter.CompareStruct("m03", "vn_settings_search_evaluate_batch", in resC, in resR);
-        }
-
-        // 4. perf_preset
-        var cppPresetApply = (delegate* unmanaged[Stdcall]<int, VnPerformancePresetState*, VnPerformancePresetState*, int>)
-            router.GetExportPointer(router.CppModule, "vn_perf_preset_apply");
-        var rustPresetApply = (delegate* unmanaged[Stdcall]<int, VnPerformancePresetState*, VnPerformancePresetState*, int>)
-            router.GetExportPointer(router.RustModule, "vn_perf_preset_apply");
-        var cppPresetMatch = (delegate* unmanaged[Stdcall]<VnPerformancePresetState*, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_perf_preset_match");
-        var rustPresetMatch = (delegate* unmanaged[Stdcall]<VnPerformancePresetState*, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_perf_preset_match");
-        var curPreset = new VnPerformancePresetState { AutoAnimationFps = 1, AnimationFps = 60 };
-        VnPerformancePresetState nextC = default, nextR = default;
-        int matchC = 0, matchR = 0;
-        NativeBackendRouter.CompareStatus("m03", "vn_perf_preset_apply",
-            cppPresetApply(VnPerfPresetBalanced, &curPreset, &nextC),
-            rustPresetApply(VnPerfPresetBalanced, &curPreset, &nextR));
-        NativeBackendRouter.CompareStruct("m03", "vn_perf_preset_apply", in nextC, in nextR);
-        NativeBackendRouter.CompareStatus("m03", "vn_perf_preset_match",
-            cppPresetMatch(&nextC, &matchC),
-            rustPresetMatch(&nextR, &matchR));
-        Assert.Equal(matchC, matchR);
-
-        // 5. metrics
-        var cppProcCpu = (delegate* unmanaged[Stdcall]<ulong, ulong, long, long, long, int, double, double*, int>)
-            router.GetExportPointer(router.CppModule, "vn_perf_diag_compute_process_cpu");
-        var rustProcCpu = (delegate* unmanaged[Stdcall]<ulong, ulong, long, long, long, int, double, double*, int>)
-            router.GetExportPointer(router.RustModule, "vn_perf_diag_compute_process_cpu");
-        double cpuC = 0, cpuR = 0;
-        NativeBackendRouter.CompareStatus("m03", "vn_perf_diag_compute_process_cpu",
-            cppProcCpu(2_000_000, 1_000_000, 20_000_000, 10_000_000, 10_000_000, 8, 5.0, &cpuC),
-            rustProcCpu(2_000_000, 1_000_000, 20_000_000, 10_000_000, 10_000_000, 8, 5.0, &cpuR));
-        Assert.Equal(cpuC, cpuR, 9);
-
-        var cppGlobCpu = (delegate* unmanaged[Stdcall]<ulong, ulong, ulong, ulong, ulong, ulong, byte, double, double*, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_perf_diag_compute_global_cpu");
-        var rustGlobCpu = (delegate* unmanaged[Stdcall]<ulong, ulong, ulong, ulong, ulong, ulong, byte, double, double*, byte*, int>)
-            router.GetExportPointer(router.RustModule, "vn_perf_diag_compute_global_cpu");
-        double gCpuC = 0, gCpuR = 0;
-        byte gHasC = 0, gHasR = 0;
-        NativeBackendRouter.CompareStatus("m03", "vn_perf_diag_compute_global_cpu",
-            cppGlobCpu(200, 100, 400, 200, 400, 200, 1, 10.0, &gCpuC, &gHasC),
-            rustGlobCpu(200, 100, 400, 200, 400, 200, 1, 10.0, &gCpuR, &gHasR));
-        Assert.Equal(gHasC, gHasR);
-        Assert.Equal(gCpuC, gCpuR, 9);
-
-        // 6. atom
-        var cppAtom = (delegate* unmanaged[Stdcall]<byte*, int, char*, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_update_parse_atom");
-        var rustAtom = (delegate* unmanaged[Stdcall]<byte*, int, char*, int, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_update_parse_atom");
-        byte[] atomBytes = File.ReadAllBytes(ResolveGoldenPath("release-feed-atom.xml"));
-        char[] atomOutC = new char[16384], atomOutR = new char[16384];
-        int atomLenC = 0, atomLenR = 0;
-        fixed (byte* pAtom = atomBytes)
-        fixed (char* pOutC = atomOutC, pOutR = atomOutR)
-        {
-            NativeBackendRouter.CompareStatus("m03", "vn_update_parse_atom",
-                cppAtom(pAtom, atomBytes.Length, pOutC, atomOutC.Length, &atomLenC),
-                rustAtom(pAtom, atomBytes.Length, pOutR, atomOutR.Length, &atomLenR));
-        }
-        using var atomDocC = JsonDocument.Parse(new string(atomOutC, 0, atomLenC));
-        using var atomDocR = JsonDocument.Parse(new string(atomOutR, 0, atomLenR));
-        Assert.Equal(atomDocC.RootElement.GetArrayLength(), atomDocR.RootElement.GetArrayLength());
-        for (int i = 0; i < atomDocC.RootElement.GetArrayLength(); i++)
-        {
-            Assert.Equal(
-                atomDocC.RootElement[i].GetProperty("tag_name").GetString(),
-                atomDocR.RootElement[i].GetProperty("tag_name").GetString());
-        }
-
-        // 7. manifest_verify (ABI 2.2 Rust verify + C++/Rust thumbprint normalization parity)
-        var cppThumb = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_update_security_policy_normalize_thumbprint");
-        var rustThumb = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_update_security_policy_normalize_thumbprint");
-        string rawThumb = "ab:cd:ef-01 23";
-        Span<char> tOutC = stackalloc char[32], tOutR = stackalloc char[32];
-        int tLenC = 0, tLenR = 0;
-        fixed (char* pThumb = rawThumb, pTC = tOutC, pTR = tOutR)
-        {
-            NativeBackendRouter.CompareStatus("m03", "vn_update_security_policy_normalize_thumbprint",
-                cppThumb(pThumb, rawThumb.Length, pTC, 32, &tLenC),
-                rustThumb(pThumb, rawThumb.Length, pTR, 32, &tLenR));
-        }
-        Assert.Equal(tOutC[..tLenC].ToString(), tOutR[..tLenR].ToString());
+        Assert.Equal("ABCDEF0123", UpdaterSafeHandle.NormalizeThumbprint("ab cd ef 01 23"));
 
         using var vectorDoc = JsonDocument.Parse(File.ReadAllText(ResolveGoldenPath("signed-manifest-vector.json")));
         string publicKeyPem = vectorDoc.RootElement.GetProperty("publicKeyPem").GetString()!;

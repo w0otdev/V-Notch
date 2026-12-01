@@ -5,7 +5,7 @@ using Xunit;
 
 namespace VNotch.Tests;
 
-public sealed class ServicePollingOptimizationTests
+public sealed partial class ServicePollingOptimizationTests
 {
     [Theory]
     [InlineData("Progman", true)]
@@ -55,15 +55,11 @@ public sealed class ServicePollingOptimizationTests
         return window;
     }
 
-    [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern IntPtr CreateWindowEx(uint extendedStyle, string className, string title, uint style,
+    [LibraryImport("user32.dll", EntryPoint = "CreateWindowExW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial IntPtr CreateWindowEx(uint extendedStyle, string className, string title, uint style,
         int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr parameter);
 
-    [DllImport("user32.dll", EntryPoint = "SetWindowTextW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetWindowText(IntPtr window, string text);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DestroyWindow(IntPtr window);
+    private static partial bool DestroyWindow(IntPtr window);
 }

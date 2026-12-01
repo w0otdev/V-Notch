@@ -11,7 +11,7 @@ using Xunit;
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed class BackgroundTestWindowTests
+public sealed partial class BackgroundTestWindowTests
 {
     [Fact]
     public void TestWindowsAndModalDialogsStayOutsideTheUsersInputDesktop() => SharedStaTestRunner.Run(() =>
@@ -147,48 +147,67 @@ public sealed class BackgroundTestWindowTests
 
     internal static string CurrentDesktopName() => DesktopName(GetThreadDesktop(GetCurrentThreadId()));
 
-    private static string DesktopName(IntPtr desktop)
+    private static unsafe string DesktopName(IntPtr desktop)
     {
-        var name = new StringBuilder(256);
-        Assert.True(GetUserObjectInformation(desktop, 2, name, name.Capacity * sizeof(char), out _));
-        return name.ToString();
+        Span<char> name = stackalloc char[256];
+        fixed (char* ptr = name)
+        {
+            Assert.True(GetUserObjectInformation(desktop, 2, ptr, name.Length * sizeof(char), out int needed));
+            int charCount = Math.Max(0, (needed / sizeof(char)) - 1);
+            return new string(name[..Math.Min(charCount, name.Length)]);
+        }
     }
 
-    private static void AssertNotOnInputDesktop(Window window, IntPtr inputDesktop)
+    private static unsafe void AssertNotOnInputDesktop(Window window, IntPtr inputDesktop)
     {
         IntPtr hwnd = new WindowInteropHelper(window).Handle;
         Assert.NotEqual(IntPtr.Zero, hwnd);
-        bool found = false;
-        Assert.True(EnumDesktopWindows(inputDesktop, (candidate, _) => { found |= candidate == hwnd; return true; }, IntPtr.Zero));
-        Assert.False(found, "A test window escaped onto the user's input desktop.");
+        var state = new EnumDesktopSearchState { Target = hwnd };
+        Assert.True(EnumDesktopWindows(inputDesktop, &OnEnumDesktopWindow, (IntPtr)(&state)));
+        Assert.False(state.Found, "A test window escaped onto the user's input desktop.");
     }
 
-    private delegate bool EnumDesktopWindowCallback(IntPtr hwnd, IntPtr parameter);
+    private struct EnumDesktopSearchState
+    {
+        public IntPtr Target;
+        public bool Found;
+    }
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr OpenInputDesktop(uint flags, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint access);
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    private static unsafe int OnEnumDesktopWindow(IntPtr hwnd, IntPtr parameter)
+    {
+        var state = (EnumDesktopSearchState*)parameter;
+        if (hwnd == state->Target)
+        {
+            state->Found = true;
+        }
+        return 1;
+    }
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetThreadDesktop(uint threadId);
+    [LibraryImport("user32.dll", SetLastError = true)]
+    private static partial IntPtr OpenInputDesktop(uint flags, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint access);
 
-    [DllImport("kernel32.dll")]
-    private static extern uint GetCurrentThreadId();
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr GetThreadDesktop(uint threadId);
 
-    [DllImport("user32.dll", EntryPoint = "GetUserObjectInformationW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetCurrentThreadId();
+
+    [LibraryImport("user32.dll", EntryPoint = "GetUserObjectInformationW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder information, int length, out int needed);
+    private static unsafe partial bool GetUserObjectInformation(IntPtr handle, int index, char* information, int length, out int needed);
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool EnumDesktopWindows(IntPtr desktop, EnumDesktopWindowCallback callback, IntPtr parameter);
+    private static unsafe partial bool EnumDesktopWindows(IntPtr desktop, delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int> callback, IntPtr parameter);
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseDesktop(IntPtr desktop);
+    private static partial bool CloseDesktop(IntPtr desktop);
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr GetForegroundWindow();
 
-    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
-    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
+    [LibraryImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static partial IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
 }

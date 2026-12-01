@@ -62,10 +62,16 @@ if ($RequireAuthenticode -and -not $CertificateThumbprint) {
 $restoreArguments = @(if ($LockedRestore) { '-p:RestoreLockedMode=true' })
 $nativeArguments = @()
 if ($TestedNativeArtifactDirectory) {
-    & (Join-Path $repoRoot 'Tools/Assert-NativeArtifact.ps1') -ArtifactDirectory $TestedNativeArtifactDirectory
-    $nativeBinary = [IO.Path]::GetFullPath((Join-Path $TestedNativeArtifactDirectory 'VNotch.Native.dll'))
-    $nativeArguments = @('-p:SkipNativeCompile=true', "-p:VNotchNativeArtifactPath=$nativeBinary")
-    # The tested artifact contains the main DLL. Stage the pinned Lite runtime separately.
+    $rustBinary = [IO.Path]::GetFullPath((Join-Path $TestedNativeArtifactDirectory 'vnotch_rust.dll'))
+    if (-not (Test-Path -LiteralPath $rustBinary -PathType Leaf)) {
+        throw "Tested Rust library is missing: $rustBinary"
+    }
+    $nativeArguments += "-p:VNotchRustArtifactPath=$rustBinary"
+    $uninstallBinary = [IO.Path]::GetFullPath((Join-Path $TestedNativeArtifactDirectory 'vnotch-uninstall.exe'))
+    if (Test-Path -LiteralPath $uninstallBinary -PathType Leaf) {
+        $nativeArguments += "-p:VNotchUninstallArtifactPath=$uninstallBinary"
+    }
+    # Stage the pinned Lite runtime separately.
     & (Join-Path $scriptDir 'Build-TranslationRuntime.ps1') -Root $repoRoot
 }
 
@@ -192,46 +198,33 @@ $exeVersion = $publishedVersion.FileVersion
 if ($exeVersion -ne $installerVersion -or $publishedVersion.ProductVersion -cne $InformationalVersion) {
     throw 'Published application version does not match the installer release identity.'
 }
-if (-not (Test-Path -LiteralPath "$publishDir\VNotch.Native.dll")) {
-    throw 'Published VNotch.Native.dll is missing from the release output directory.'
+if (-not (Test-Path -LiteralPath "$publishDir\vnotch_rust.dll")) {
+    throw 'Published vnotch_rust.dll is missing from the release output directory.'
 }
-if ($TestedNativeArtifactDirectory) {
-    & (Join-Path $repoRoot 'Tools/Assert-NativeArtifact.ps1') -ArtifactDirectory $TestedNativeArtifactDirectory -BinaryPath "$publishDir\VNotch.Native.dll"
+if (-not (Test-Path -LiteralPath "$publishDir\uninstall.exe")) {
+    throw 'Published uninstall.exe is missing from the release output directory.'
 }
 $appExeHash = (Get-FileHash -Algorithm SHA256 "$publishDir\V-Notch.exe").Hash.ToLowerInvariant()
 Set-Content -Path "$publishDir\V-Notch.exe.sha256" -Value "$appExeHash  V-Notch.exe"
-Write-TreeItem ("Published V-Notch.exe & VNotch.Native.dll (v$exeVersion) in {0:N1}s." -f $pubSw.Elapsed.TotalSeconds) -State "Success"
-
-# Step 2b: Publish the standalone uninstaller into the same release folder so it
-# ships next to V-Notch.exe and ends up in the install directory.
-$uninstOut = Invoke-CapturedNative { & dotnet publish .\Uninstall\Uninstall.csproj -c Release -r win-x64 --self-contained $SelfContained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -p:DebugType=none -p:DebugSymbols=false -nologo -v:q -o $publishDir @restoreArguments @versionArguments }
-if ($LASTEXITCODE -ne 0) {
-    foreach ($l in @($uninstOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) {
-        Write-TreeItem $l.Trim() -State "Error"
-    }
-    Write-TreeItem "Uninstaller publish failed!" -State "Error"
-    Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
-    exit 1
-}
-Write-TreeItem "Published standalone uninstaller (uninstall.exe)." -State "Success"
+Write-TreeItem ("Published V-Notch.exe, vnotch_rust.dll & uninstall.exe (v$exeVersion) in {0:N1}s." -f $pubSw.Elapsed.TotalSeconds) -State "Success"
 
 $modelCheckOut = & ./Tools/Assert-ModelAssets.ps1 -RootDirectory $publishDir *>&1
 Write-TreeItem "Verified bundled ONNX model provenance & license." -State "Success"
 
 if ($CertificateThumbprint) {
-    & (Join-Path $scriptDir 'Sign-ReleaseBinary.ps1') -Path "$publishDir\V-Notch.exe", "$publishDir\VNotch.Native.dll", "$publishDir\uninstall.exe" -CertificateThumbprint $CertificateThumbprint
+    & (Join-Path $scriptDir 'Sign-ReleaseBinary.ps1') -Path "$publishDir\V-Notch.exe", "$publishDir\vnotch_rust.dll", "$publishDir\uninstall.exe" -CertificateThumbprint $CertificateThumbprint
     $appExeHash = (Get-FileHash -Algorithm SHA256 "$publishDir\V-Notch.exe").Hash.ToLowerInvariant()
     Set-Content -Path "$publishDir\V-Notch.exe.sha256" -Value "$appExeHash  V-Notch.exe"
-    Write-TreeItem "Signed V-Notch.exe, VNotch.Native.dll and uninstall.exe (thumbprint)." -State "Success"
+    Write-TreeItem "Signed V-Notch.exe, vnotch_rust.dll and uninstall.exe (thumbprint)." -State "Success"
 }
 
 if ($CertificatePath -and -not $CertificateThumbprint) {
     $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
     if (-not $signtool) { Write-TreeItem "signtool.exe not found; cannot sign binaries." -State "Error"; exit 1 }
-    Write-TreeItem "Signing V-Notch.exe, VNotch.Native.dll and uninstall.exe..." -State "Info"
-    & $signtool.Source sign /fd SHA256 /f $CertificatePath /p $CertificatePassword /tr "http://timestamp.digicert.com" /td SHA256 "$publishDir\V-Notch.exe" "$publishDir\VNotch.Native.dll" "$publishDir\uninstall.exe"
+    Write-TreeItem "Signing V-Notch.exe, vnotch_rust.dll and uninstall.exe..." -State "Info"
+    & $signtool.Source sign /fd SHA256 /f $CertificatePath /p $CertificatePassword /tr "http://timestamp.digicert.com" /td SHA256 "$publishDir\V-Notch.exe" "$publishDir\vnotch_rust.dll" "$publishDir\uninstall.exe"
     if ($LASTEXITCODE -ne 0) { Write-TreeItem "Authenticode signing of binaries failed!" -State "Error"; exit 1 }
-    Write-TreeItem "V-Notch.exe, VNotch.Native.dll and uninstall.exe signed successfully." -State "Success"
+    Write-TreeItem "V-Notch.exe, vnotch_rust.dll and uninstall.exe signed successfully." -State "Success"
 
     $appExeHash = (Get-FileHash -Algorithm SHA256 "$publishDir\V-Notch.exe").Hash.ToLowerInvariant()
     Set-Content -Path "$publishDir\V-Notch.exe.sha256" -Value "$appExeHash  V-Notch.exe"
@@ -332,7 +325,7 @@ if ($CertificateThumbprint) {
     if ($LASTEXITCODE -ne 0) { Write-TreeItem "Authenticode signing failed!" -State "Error"; exit 1 }
     Write-TreeItem "Installer Authenticode signature applied." -State "Success"
 } else {
-    Write-TreeItem "Built without Authenticode. Windows Smart App Control may block VNotch.Native.dll." -State "Warn"
+    Write-TreeItem "Built without Authenticode. Windows Smart App Control may block vnotch_rust.dll." -State "Warn"
 }
 if ($CertificateThumbprint -or $CertificatePath) {
     & (Join-Path $scriptDir 'Assert-InstallerSignatures.ps1') -InstallerPath 'installers\V-Notch-Setup.exe' -CertificateThumbprint $CertificateThumbprint

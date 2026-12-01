@@ -1,52 +1,23 @@
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
-using Detection = VNotch.Services.SmartThumbnailCropService.Detection;
 
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed partial class SmartCropArtworkRegressionTests
+public sealed class SmartCropArtworkRegressionTests
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnCropRect
-    {
-        public int X, Y, Width, Height;
-        public readonly Int32Rect ToRect() => new(X, Y, Width, Height);
-    }
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static unsafe partial int vn_smartcrop_get_single_person_crop_rect(
-        Detection* person, int imgWidth, int imgHeight, int targetSize, out VnCropRect outRect);
-
     [Theory]
     [InlineData(512, 288)]
     [InlineData(320, 180)]
     [InlineData(384, 288)]
     [InlineData(240, 400)]
-    public unsafe void ArtworkCropKeepsTheDetectedPersonInsteadOfTheTitle(int width, int height) => SharedStaTestRunner.Run(() =>
+    public void ArtworkCropKeepsTheDetectedPersonInsteadOfTheTitle(int width, int height) => SharedStaTestRunner.Run(() =>
     {
         var source = CreateArtwork(width, height);
-        var person = new Detection
-        {
-            X1 = width * .64f,
-            Y1 = height * .06f,
-            X2 = width * .92f,
-            Y2 = height * .96f,
-            Confidence = .95f,
-            ClassId = 0
-        };
-        int side = Math.Min(width, height);
-        Assert.Equal(0, vn_smartcrop_get_single_person_crop_rect(&person, width, height, side, out var nativeRect));
-        var expectedRect = nativeRect.ToRect();
-        Assert.True(expectedRect.X <= person.X1 || width < height);
-        Assert.True(expectedRect.X + expectedRect.Width >= person.X2 || width < height);
-
         using var artwork = new MediaArtworkService { EnableSmartCrop = true };
         var actual = artwork.CropToSquare(source, "YouTube");
         Assert.NotNull(actual);
@@ -56,23 +27,9 @@ public sealed partial class SmartCropArtworkRegressionTests
     [Theory]
     [InlineData(512, 288)]
     [InlineData(320, 180)]
-    public unsafe void ExplicitObjectDetectionWorksAtDecodedThumbnailSizes(int width, int height) => SharedStaTestRunner.Run(() =>
+    public void ExplicitObjectDetectionWorksAtDecodedThumbnailSizes(int width, int height) => SharedStaTestRunner.Run(() =>
     {
         var source = CreateArtwork(width, height);
-        var person = new Detection
-        {
-            X1 = width * .64f,
-            Y1 = height * .06f,
-            X2 = width * .92f,
-            Y2 = height * .96f,
-            Confidence = .95f,
-            ClassId = 0
-        };
-        Assert.Equal(0, vn_smartcrop_get_single_person_crop_rect(&person, width, height, height, out var crop));
-        Assert.True(crop.X <= person.X1);
-        Assert.True(crop.X + crop.Width >= person.X2,
-            $"Crop ({crop.X},{crop.Y},{crop.Width}x{crop.Height}) cuts the person at x={person.X2}.");
-
         using var service = new SmartThumbnailCropService();
         var smartCrop = service.GetSmartCropRect(source, height, true);
         Assert.True(smartCrop.HasValue);

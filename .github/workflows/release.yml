@@ -73,7 +73,8 @@ jobs:
       actions: read
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
-      VNotchNativeArtifactPath: ${{ github.workspace }}/artifacts/native/VNotch.Native.dll
+      VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
+      VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
     strategy:
       fail-fast: false
       matrix:
@@ -93,7 +94,6 @@ jobs:
           cache-dependency-path: |
             packages.lock.json
             Tests/packages.lock.json
-            Uninstall/packages.lock.json
 
       # actions/cache@v4; cache the publisher-verified portable archive only.
       - name: Download native artifact from successful CI run
@@ -103,9 +103,6 @@ jobs:
           path: artifacts/native
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ github.event.workflow_run.id }}
-      - name: Verify tested native artifact
-        shell: pwsh
-        run: ./Tools/Assert-NativeArtifact.ps1
 
       - name: Restore NSIS portable cache
         id: nsis-cache

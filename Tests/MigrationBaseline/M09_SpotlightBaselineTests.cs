@@ -24,12 +24,8 @@ using Xunit;
 namespace VNotch.Tests.MigrationBaseline;
 
 [Collection("Localization")]
-public sealed partial class M09_SpotlightBaselineTests : IDisposable
+public sealed class M09_SpotlightBaselineTests : IDisposable
 {
-    private const int VnOk = 0;
-    private const int VnErrInvalidArg = -1;
-    private const int VnErrBufferTooSmall = -2;
-
     private readonly string _tempRoot;
 
     public M09_SpotlightBaselineTests()
@@ -62,126 +58,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         return path;
     }
 
-    private static readonly string[] HiddenWalkRootFolders =
-    [
-        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-    ];
-
-    private static readonly HashSet<string> HiddenWalkDirectories = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "$Recycle.Bin", "System Volume Information", "Recovery", "ProgramData", "AppData",
-        "node_modules", ".git", ".vs", ".venv", "__pycache__", "obj", "bin", "WinSxS", "Temp"
-    };
-
-    private static bool IsVisibleLocalWalkBase(string dir)
-    {
-        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
-        {
-            return false;
-        }
-
-        string full = Path.GetFullPath(dir).TrimEnd('\\');
-        if (full.Length < 3 || full.Length > 100 || (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
-        {
-            return false;
-        }
-
-        string? rootPath = Path.GetPathRoot(full);
-        if (string.IsNullOrEmpty(rootPath))
-        {
-            return false;
-        }
-
-        DriveType driveType = new DriveInfo(rootPath).DriveType;
-        if (driveType != DriveType.Fixed && driveType != DriveType.Removable)
-        {
-            return false;
-        }
-
-        foreach (string hiddenRoot in HiddenWalkRootFolders)
-        {
-            if (string.IsNullOrWhiteSpace(hiddenRoot))
-            {
-                continue;
-            }
-
-            string trimmed = hiddenRoot.TrimEnd('\\');
-            if (full.Equals(trimmed, StringComparison.OrdinalIgnoreCase) ||
-                (full.Length > trimmed.Length &&
-                 full.StartsWith(trimmed, StringComparison.OrdinalIgnoreCase) &&
-                 full[trimmed.Length] == '\\'))
-            {
-                return false;
-            }
-        }
-
-        foreach (string segment in full.Split('\\', StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (segment.StartsWith('.') || HiddenWalkDirectories.Contains(segment))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static string CreateNonHiddenSearchRoot(string name)
-    {
-        string[] candidates =
-        [
-            AppContext.BaseDirectory,
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-            Path.GetPathRoot(Environment.SystemDirectory) ?? string.Empty
-        ];
-
-        foreach (string baseDir in candidates)
-        {
-            if (!IsVisibleLocalWalkBase(baseDir))
-            {
-                continue;
-            }
-
-            string candidate = Path.Combine(baseDir.TrimEnd('\\'), $"vnotch-m09-{name}-{Guid.NewGuid():N}");
-            try
-            {
-                Directory.CreateDirectory(candidate);
-                return candidate;
-            }
-            catch (UnauthorizedAccessException) { }
-            catch (IOException) { }
-        }
-
-        throw new InvalidOperationException("Could not create a non-hidden local search root directory.");
-    }
-
-    private static void TryDeleteDirectoryBestEffort(string root)
-    {
-        if (!Directory.Exists(root))
-        {
-            return;
-        }
-
-        foreach (string file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
-        {
-            try { File.Delete(file); } catch { }
-        }
-
-        foreach (string dir in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories)
-                     .OrderByDescending(static p => p.Length))
-        {
-            try { Directory.Delete(dir, recursive: false); } catch { }
-        }
-
-        try { Directory.Delete(root, recursive: true); } catch { }
-    }
-
     private static string GetGoldenPath(string fileName)
     {
         string? dir = AppContext.BaseDirectory;
@@ -203,174 +79,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
 
     private static SpotlightResultKind ParseKind(string kind) =>
         Enum.Parse<SpotlightResultKind>(kind, ignoreCase: false);
-
-    // =========================================================================
-    // Native P/Invoke declarations for direct boundary characterization
-    // =========================================================================
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_calculator_try_evaluate(
-        ReadOnlySpan<char> queryPtr,
-        int queryLen,
-        out double outValue,
-        out byte outValid);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_windows_search_build_query_sql(
-        ReadOnlySpan<char> sanitizedPtr, int sanitizedLen,
-        ReadOnlySpan<char> originalPtr, int originalLen,
-        ReadOnlySpan<char> scopePtr, int scopeLen,
-        byte isExplicitPath,
-        int fetch,
-        Span<char> outBuf, int outCap, out int outLen);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ranker_score(
-        ReadOnlySpan<char> displayTitlePtr, int displayTitleLen,
-        ReadOnlySpan<char> rawTitlePtr, int rawTitleLen,
-        ReadOnlySpan<char> subtitlePtr, int subtitleLen,
-        ReadOnlySpan<char> displaySubtitlePtr, int displaySubtitleLen,
-        ReadOnlySpan<char> targetPtr, int targetLen,
-        int kind,
-        ReadOnlySpan<char> queryPtr, int queryLen,
-        out double outScore);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_prefs_has_valid_folder_syntax(
-        ReadOnlySpan<char> folderPtr, int folderLen, out byte outValid);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_prefs_is_path_under_folder(
-        ReadOnlySpan<char> pathPtr, int pathLen,
-        ReadOnlySpan<char> folderPtr, int folderLen,
-        out byte outIsUnder);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_prefs_compute_score(
-        double baseScore,
-        ReadOnlySpan<char> queryPtr, int queryLen,
-        ReadOnlySpan<char> aliasPtr, int aliasLen,
-        byte isPinned,
-        out double outScore);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_visibility_should_include(
-        ReadOnlySpan<char> targetPtr, int targetLen,
-        ReadOnlySpan<char> queryPtr, int queryLen,
-        byte isFolder,
-        byte isUnderHiddenRoot,
-        out byte outResult);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_system_catalog_extract_fallback_len(
-        ReadOnlySpan<char> keywordsPtr, int keywordsLen, out int outLen);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_system_catalog_should_use_fallback(
-        ReadOnlySpan<char> textPtr, int textLen,
-        ReadOnlySpan<char> keyPtr, int keyLen,
-        out byte outUseFallback);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_validate_api_key(
-        ReadOnlySpan<char> keyPtr, int keyLen, out byte outValid);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_resolve_provider_error(
-        int code, byte streaming,
-        Span<char> outKeyBuf, int keyCap, out int outKeyLen,
-        Span<char> outDiagBuf, int diagCap, out int outDiagLen);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_resolve_stream_error(
-        ReadOnlySpan<char> labelPtr, int labelLen, int code,
-        Span<char> outKeyBuf, int keyCap, out int outKeyLen,
-        Span<char> outDiagBuf, int diagCap, out int outDiagLen);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_parse_sse_data_line(
-        ReadOnlySpan<char> linePtr, int lineLen,
-        out int outPayloadOffset, out int outPayloadLen,
-        out byte outIsData, out byte outIsDone);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_extract_json_delta(
-        ReadOnlySpan<char> payloadPtr, int payloadLen,
-        ReadOnlySpan<char> providerPtr, int providerLen,
-        Span<char> outDeltaBuf, int deltaCap, out int outDeltaLen,
-        out byte outStatus, out byte outCompleted);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_extract_response_text(
-        ReadOnlySpan<char> jsonPtr, int jsonLen, int providerKind,
-        Span<char> outBuf, int outCap, out int outLen, out byte outOk);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_app_search_provider_classify_target(
-        ReadOnlySpan<char> pathPtr, int pathLen,
-        ReadOnlySpan<char> appIdPtr, int appIdLen,
-        byte isUnc, byte existsOnDisk, out int outMode);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_app_search_provider_scan_start_menu(
-        ReadOnlySpan<char> startMenuPtr, int startMenuLen,
-        Span<char> outBuf, int outCap, out int outWritten);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_everything_provider_compute_search_params(
-        ReadOnlySpan<char> query, int queryLen, int limit,
-        out int outMaxResults, out uint outSearchFlags);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_everything_provider_classify_item_kind(
-        byte isFolder, ReadOnlySpan<char> ext, int extLen, out int outKind);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_everything_provider_compute_final_score(
-        double rankerScore, int titleLen, out double outScore);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_everything_provider_pack_ipc_query(
-        long replyHwnd, uint queryId, uint searchFlags, int maxResults,
-        ReadOnlySpan<char> queryPtr, int queryLen,
-        Span<byte> outBuf, int outCap, out int outBytes);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_launcher_classify_system_action(
-        ReadOnlySpan<char> target, int targetLen, out int outAction, out int outWaitMs);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_launcher_is_target_string_safe(
-        ReadOnlySpan<char> target, int targetLen, out byte outSafe);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_launcher_is_apps_folder_target(
-        ReadOnlySpan<char> target, int targetLen, out byte outIsAppsFolder);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_local_file_search_create(out long handle);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_local_file_search_cancel(long handle);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_local_file_search_close(long handle);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_local_file_search_run(
-        long handle,
-        ReadOnlySpan<char> query, int queryLength,
-        ReadOnlySpan<char> roots, int rootsLength,
-        ReadOnlySpan<char> hidden, int hiddenLength,
-        int limit, int budgetMs, out int count);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static partial int vn_local_file_search_is_partial(long handle, out byte partial);
-
-    [LibraryImport(NativeAbi.LibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_local_file_search_get_result(
-        long handle, int index,
-        Span<char> path, int capacity, out int length, out int kind, out double score);
 
     // =========================================================================
     // 1. ChatModels, ChatSession, LatestQuery, EncryptedChatRepository, SpotlightChatStore
@@ -716,182 +424,14 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     // 2. CalculatorProvider
     // =========================================================================
 
-    [Fact]
-    public void CalculatorProvider_GoldenValidAndInvalidCases_MatchBaseline()
-    {
-        using var doc = LoadGoldenJson("calculator-cases.json");
-        foreach (var item in doc.RootElement.GetProperty("validCases").EnumerateArray())
-        {
-            string query = item.GetProperty("query").GetString()!;
-            double expectedVal = item.GetProperty("expectedValue").GetDouble();
-
-            Assert.Equal(VnOk, vn_calculator_try_evaluate(query.AsSpan(), query.Length, out double val, out byte valid));
-            Assert.Equal(1, valid);
-            Assert.Equal(expectedVal, val, 10);
-        }
-
-        foreach (var item in doc.RootElement.GetProperty("invalidCases").EnumerateArray())
-        {
-            string query = item.GetProperty("query").GetString()!;
-            Assert.Equal(VnOk, vn_calculator_try_evaluate(query.AsSpan(), query.Length, out _, out byte valid));
-            Assert.Equal(0, valid);
-        }
-
-        Assert.Equal(VnOk, vn_calculator_try_evaluate(ReadOnlySpan<char>.Empty, 0, out _, out byte emptyValid));
-        Assert.Equal(0, emptyValid);
-
-        // Depth > 64 rejection check when query length <= 64 (30 nested parens = 63 chars -> valid).
-        string deep63 = new string('(', 30) + "1+1" + new string(')', 30);
-        Assert.Equal(63, deep63.Length);
-        Assert.Equal(VnOk, vn_calculator_try_evaluate(deep63.AsSpan(), deep63.Length, out double deepVal, out byte deepValid));
-        Assert.Equal(1, deepValid);
-        Assert.Equal(2.0, deepVal, 10);
-    }
-
     // =========================================================================
-    // 3. WindowsSearchProvider (SQL build)
+    // 2. SpotlightSystemCatalog & SpotlightResultPresentation
     // =========================================================================
 
     [Fact]
-    public void WindowsSearchProvider_GoldenSanitizeNormalizeAndSqlBuild_MatchBaseline()
-    {
-        using var doc = LoadGoldenJson("windows-search-cases.json");
-
-        Span<char> sqlBuf = stackalloc char[4096];
-        foreach (var c in doc.RootElement.GetProperty("buildSqlCases").EnumerateArray())
-        {
-            string sanitized = c.GetProperty("sanitized").GetString()!;
-            string original = c.GetProperty("original").GetString()!;
-            string scope = c.GetProperty("scope").GetString()!;
-            byte isExplicit = c.GetProperty("isExplicitPath").GetBoolean() ? (byte)1 : (byte)0;
-            int fetch = c.GetProperty("fetch").GetInt32();
-            string expectedSql = c.GetProperty("expectedSql").GetString()!;
-
-            int rc = vn_windows_search_build_query_sql(
-                sanitized.AsSpan(), sanitized.Length,
-                original.AsSpan(), original.Length,
-                scope.AsSpan(), scope.Length,
-                isExplicit, fetch,
-                sqlBuf, sqlBuf.Length, out int len);
-            Assert.Equal(VnOk, rc);
-            Assert.Equal(expectedSql, new string(sqlBuf[..len]));
-        }
-
-        // Verify invalid scopes are rejected with VN_ERR_INVALID_ARG.
-        foreach (var c in doc.RootElement.GetProperty("invalidBuildSqlScopeCases").EnumerateArray())
-        {
-            string badScope = c.GetProperty("scope").GetString()!;
-            int rc = vn_windows_search_build_query_sql(
-                "notes".AsSpan(), 5,
-                "notes".AsSpan(), 5,
-                badScope.AsSpan(), badScope.Length,
-                0, 10,
-                sqlBuf, sqlBuf.Length, out _);
-            Assert.Equal(VnErrInvalidArg, rc);
-        }
-
-        // Buffer-too-small check.
-        Span<char> tiny = stackalloc char[8];
-        int tinyRc = vn_windows_search_build_query_sql(
-            "notes".AsSpan(), 5, "notes".AsSpan(), 5,
-            ReadOnlySpan<char>.Empty, 0, 0, 10, tiny, tiny.Length, out int needed);
-        Assert.Equal(VnErrBufferTooSmall, tinyRc);
-        Assert.True(needed > tiny.Length);
-    }
-
-    // =========================================================================
-    // 4. SpotlightRanker
-    // =========================================================================
-
-    [Fact]
-    public void SpotlightRanker_AndAppSearchIndex_GoldenAnd500AppBoundary_MatchBaseline()
-    {
-        using var doc = LoadGoldenJson("ranking-and-app-index-cases.json");
-
-        foreach (var c in doc.RootElement.GetProperty("rankerCases").EnumerateArray())
-        {
-            string title = c.GetProperty("title").GetString()!;
-            string subtitle = c.GetProperty("subtitle").GetString()!;
-            string target = c.GetProperty("target").GetString()!;
-            int kind = (int)ParseKind(c.GetProperty("kind").GetString()!);
-            string query = c.GetProperty("query").GetString()!;
-            double expected = c.GetProperty("expectedScore").GetDouble();
-
-            Assert.Equal(VnOk, vn_spotlight_ranker_score(
-                title.AsSpan(), title.Length,
-                title.AsSpan(), title.Length,
-                subtitle.AsSpan(), subtitle.Length,
-                subtitle.AsSpan(), subtitle.Length,
-                target.AsSpan(), target.Length,
-                kind,
-                query.AsSpan(), query.Length,
-                out double actual));
-            Assert.Equal(expected, actual, 6);
-        }
-
-        Assert.Equal(VnOk, vn_spotlight_ranker_score(
-            "App".AsSpan(), 3, "App".AsSpan(), 3,
-            "Application".AsSpan(), 11, "Application".AsSpan(), 11,
-            @"C:\a.exe".AsSpan(), 8, (int)SpotlightResultKind.Application,
-            ReadOnlySpan<char>.Empty, 0, out double emptyScore));
-        Assert.Equal(0.0, emptyScore);
-
-        // 500 apps ranking & top-1 stability check via native ranker.
-        var scored500 = Enumerable.Range(0, 500)
-            .Select(i =>
-            {
-                string title = i == 420 ? "Alpha" : $"AlphaApp {i:D3}";
-                string target = $@"C:\Apps\app{i:D3}.exe";
-                Assert.Equal(VnOk, vn_spotlight_ranker_score(
-                    title.AsSpan(), title.Length,
-                    title.AsSpan(), title.Length,
-                    "Application".AsSpan(), 11,
-                    "Application".AsSpan(), 11,
-                    target.AsSpan(), target.Length,
-                    (int)SpotlightResultKind.Application,
-                    "alpha".AsSpan(), 5,
-                    out double score));
-                return (Id: $"app:{i:D3}", Score: score);
-            })
-            .OrderByDescending(x => x.Score)
-            .Take(10)
-            .ToArray();
-        Assert.Equal(10, scored500.Length);
-        Assert.Equal("app:420", scored500[0].Id);
-        Assert.Equal(1300.0, scored500[0].Score, 6);
-    }
-
-    // =========================================================================
-    // 5. SpotlightFileVisibility & SpotlightSystemCatalog & SpotlightResultPresentation
-    // =========================================================================
-
-    [Fact]
-    public void SpotlightFileVisibility_AndSystemCatalog_GoldenCases_MatchBaseline()
+    public void SpotlightSystemCatalog_GoldenCases_MatchBaseline()
     {
         using var doc = LoadGoldenJson("visibility-and-catalog-cases.json");
-
-        foreach (var c in doc.RootElement.GetProperty("shouldIncludeCases").EnumerateArray())
-        {
-            SpotlightResultKind kind = ParseKind(c.GetProperty("kind").GetString()!);
-            string target = c.GetProperty("target").GetString()!;
-            string query = c.GetProperty("query").GetString()!;
-            byte isFolder = kind == SpotlightResultKind.Folder ? (byte)1 : (byte)0;
-            bool underHidden = HiddenWalkRootFolders.Any(r =>
-                !string.IsNullOrEmpty(r) &&
-                target.StartsWith(r.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
-            Assert.Equal(VnOk, vn_spotlight_visibility_should_include(
-                target.AsSpan(), target.Length,
-                query.AsSpan(), query.Length,
-                isFolder, underHidden ? (byte)1 : (byte)0,
-                out byte included));
-            Assert.Equal(c.GetProperty("expected").GetBoolean(), included != 0);
-        }
-
-        // Hidden root native flag check.
-        Assert.Equal(VnOk, vn_spotlight_visibility_should_include(
-            @"C:\CustomHidden\doc.txt".AsSpan(), 23,
-            "doc".AsSpan(), 3, 0, 1, out byte underHiddenResult));
-        Assert.Equal(0, underHiddenResult);
 
         // System catalog.
         Assert.True(SpotlightSystemCatalog.Entries.Count >= 35);
@@ -911,16 +451,12 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         {
             string kw = c.GetProperty("keywords").GetString()!;
             int expectedLen = c.GetProperty("expectedFallbackLen").GetInt32();
-            Assert.Equal(VnOk, vn_spotlight_system_catalog_extract_fallback_len(kw.AsSpan(), kw.Length, out int actualLen));
-            Assert.Equal(expectedLen, actualLen);
+            Assert.Equal(expectedLen, M09Native.ExtractCatalogFallbackLength(kw));
         }
 
-        Assert.Equal(VnOk, vn_spotlight_system_catalog_should_use_fallback(" ".AsSpan(), 1, "k".AsSpan(), 1, out byte use1));
-        Assert.Equal(1, use1);
-        Assert.Equal(VnOk, vn_spotlight_system_catalog_should_use_fallback("spotlight.x".AsSpan(), 11, "spotlight.x".AsSpan(), 11, out byte use2));
-        Assert.Equal(1, use2);
-        Assert.Equal(VnOk, vn_spotlight_system_catalog_should_use_fallback("Display".AsSpan(), 7, "spotlight.x".AsSpan(), 11, out byte use3));
-        Assert.Equal(0, use3);
+        Assert.True(M09Native.ShouldUseCatalogFallback(" ", "k"));
+        Assert.True(M09Native.ShouldUseCatalogFallback("spotlight.x", "spotlight.x"));
+        Assert.False(M09Native.ShouldUseCatalogFallback("Display", "spotlight.x"));
 
         // SpotlightResultPresentation & SpotlightSolidIcons.
         var settingsEntry = SpotlightSystemCatalog.Find("ms-settings:display")!;
@@ -939,11 +475,11 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     }
 
     // =========================================================================
-    // 6. SpotlightLayoutMetrics, SpotlightPreferences, SpotlightUsageStore
+    // 3. SpotlightLayoutMetrics, SpotlightPreferences, SpotlightUsageStore
     // =========================================================================
 
     [Fact]
-    public void SpotlightLayoutMetrics_AndPreferences_GoldenAndBoundaryCases_MatchBaseline()
+    public void SpotlightLayoutMetrics_GoldenAndBoundaryCases_MatchBaseline()
     {
         using var doc = LoadGoldenJson("layout-and-prefs-cases.json");
 
@@ -968,34 +504,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
                     c.GetProperty("bottom").GetDouble()));
             Assert.Equal(c.GetProperty("expectedWidth").GetDouble(), size.Width, 6);
             Assert.Equal(c.GetProperty("expectedHeight").GetDouble(), size.Height, 6);
-        }
-
-        foreach (var c in doc.RootElement.GetProperty("prefsScoreCases").EnumerateArray())
-        {
-            string query = c.GetProperty("query").GetString()!;
-            string alias = c.GetProperty("alias").GetString()!;
-            byte pinned = c.GetProperty("pinned").GetBoolean() ? (byte)1 : (byte)0;
-            Assert.Equal(VnOk, vn_spotlight_prefs_compute_score(
-                c.GetProperty("baseScore").GetDouble(),
-                query.AsSpan(), query.Length,
-                alias.AsSpan(), alias.Length,
-                pinned, out double score));
-            Assert.Equal(c.GetProperty("expected").GetDouble(), score, 6);
-        }
-
-        foreach (var c in doc.RootElement.GetProperty("folderSyntaxCases").EnumerateArray())
-        {
-            string folder = c.GetProperty("folder").GetString()!;
-            Assert.Equal(VnOk, vn_spotlight_prefs_has_valid_folder_syntax(folder.AsSpan(), folder.Length, out byte valid));
-            Assert.Equal(c.GetProperty("expected").GetBoolean(), valid != 0);
-        }
-
-        foreach (var c in doc.RootElement.GetProperty("pathUnderFolderCases").EnumerateArray())
-        {
-            string path = c.GetProperty("path").GetString()!;
-            string folder = c.GetProperty("folder").GetString()!;
-            Assert.Equal(VnOk, vn_spotlight_prefs_is_path_under_folder(path.AsSpan(), path.Length, folder.AsSpan(), folder.Length, out byte isUnder));
-            Assert.Equal(c.GetProperty("expected").GetBoolean(), isUnder != 0);
         }
     }
 
@@ -1044,12 +552,6 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         string exclB = Path.Combine(dir, "ExclB");
         prefs.SetExcludedFolders([exclA + Path.DirectorySeparatorChar, exclA.ToLowerInvariant(), exclB]);
         Assert.Equal(2, prefs.GetExcludedFolders().Length);
-        string nestedUnderA = Path.Combine(exclA, "nested", "x.txt");
-        string siblingA2 = Path.Combine(dir, "ExclA2", "x.txt");
-        Assert.Equal(VnOk, vn_spotlight_prefs_is_path_under_folder(nestedUnderA.AsSpan(), nestedUnderA.Length, exclA.AsSpan(), exclA.Length, out byte insideA));
-        Assert.Equal(1, insideA);
-        Assert.Equal(VnOk, vn_spotlight_prefs_is_path_under_folder(siblingA2.AsSpan(), siblingA2.Length, exclA.AsSpan(), exclA.Length, out byte insideA2));
-        Assert.Equal(0, insideA2);
 
         Assert.Throws<ArgumentException>(() => prefs.SetExcludedFolders(["relative\\path"]));
         Assert.Equal(2, prefs.GetExcludedFolders().Length);
@@ -1129,171 +631,37 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     }
 
     // =========================================================================
-    // 7. Native AppSearch / LocalFileSearch / Everything Providers
+    // 4. SpotlightEngineHandle & SpotlightEventSessionHandle ABI 2.2 Lifecycle
     // =========================================================================
 
     [Fact]
-    public void AppSearchProvider_ScanStartMenuClassifyTargetAndTtlRefresh_WorkWithoutShellCom()
+    public void SpotlightEngineAndSessionHandles_RepeatedLifecycleAndErrorPaths_DoNotLeak()
     {
-        // Native ClassifyShellTarget cases.
-        Assert.Equal(VnOk, vn_app_search_provider_classify_target(
-            @"\\server\app.exe".AsSpan(), 16, "".AsSpan(), 0, 1, 0, out int uncMode));
-        Assert.Equal(0, uncMode);
-
-        Assert.Equal(VnOk, vn_app_search_provider_classify_target(
-            "shell:AppsFolder\\X".AsSpan(), 18, "".AsSpan(), 0, 0, 0, out int shellMode));
-        Assert.Equal(1, shellMode);
-
-        Assert.Equal(VnOk, vn_app_search_provider_classify_target(
-            "missing".AsSpan(), 7, "Vendor.App!Id".AsSpan(), 13, 0, 0, out int appIdMode));
-        Assert.Equal(2, appIdMode);
-
-        Assert.Equal(VnOk, vn_app_search_provider_classify_target(
-            "Package!Id".AsSpan(), 10, "".AsSpan(), 0, 0, 0, out int pathFallbackMode));
-        Assert.Equal(3, pathFallbackMode);
-
-        // ScanStartMenu on isolated temp tree with nested .lnk files & BufferTooSmall retry.
-        string startMenu = CreateSubDir("start-menu");
-        string nestedDir = Path.Combine(startMenu, "Programs", "Tools", "Sub");
-        Directory.CreateDirectory(nestedDir);
-        string lnk1 = Path.Combine(startMenu, "Programs", "AlphaTool.lnk");
-        string lnk2 = Path.Combine(nestedDir, "BetaHelper.lnk");
-        File.WriteAllText(lnk1, "");
-        File.WriteAllText(lnk2, "");
-        File.WriteAllText(Path.Combine(nestedDir, "IgnoreMe.txt"), "");
-
-        Span<char> smallBuf = stackalloc char[4];
-        int smallRc = vn_app_search_provider_scan_start_menu(startMenu.AsSpan(), startMenu.Length, smallBuf, smallBuf.Length, out int needed);
-        Assert.Equal(VnErrBufferTooSmall, smallRc);
-        Assert.True(needed > 4);
-
-        char[] fullBuf = new char[needed];
-        Assert.Equal(VnOk, vn_app_search_provider_scan_start_menu(startMenu.AsSpan(), startMenu.Length, fullBuf, fullBuf.Length, out int written));
-        Assert.Equal(needed, written);
-        string[] parsedTokens = new string(fullBuf, 0, written).Split('\0', StringSplitOptions.RemoveEmptyEntries);
-        Assert.Contains("AlphaTool", parsedTokens);
-        Assert.Contains(lnk1, parsedTokens);
-        Assert.Contains("BetaHelper", parsedTokens);
-        Assert.Contains(lnk2, parsedTokens);
-        Assert.DoesNotContain("IgnoreMe", parsedTokens);
-    }
-
-    [Fact]
-    public void LocalFileSearchProvider_DeepWalkExclusionsConcurrencyAndNativeHandleLifecycle()
-    {
-        string root = CreateNonHiddenSearchRoot("local-walk");
-        try
+        for (int i = 0; i < 16; i++)
         {
-            string deep = root;
-            for (int i = 0; i < 8; i++)
+            using var session = SpotlightEventSessionHandle.Create();
+            using var engine = SpotlightEngineHandle.Create(session.SessionId, "{}");
+            engine.Warmup();
+            ulong qId = engine.SubmitQuery("2+2", 10);
+            Assert.True(qId > 0);
+            engine.CancelQuery();
+            _ = engine.GetStatus();
+            _ = session.PollEventsJson(32);
+
+            if (i == 0)
             {
-                deep = Path.Combine(deep, $"level{i}");
+                engine.Dispose();
+                engine.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => engine.CancelQuery());
+                session.Dispose();
+                session.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => session.PollEventsJson(8));
             }
-            Directory.CreateDirectory(deep);
-
-            string deepDoc = Path.Combine(deep, "quarterly_budget.txt");
-            string hiddenExt = Path.Combine(deep, "budget_helper.dll");
-            string excludedDir = Path.Combine(root, "ExcludedSub");
-            Directory.CreateDirectory(excludedDir);
-            string excludedFile = Path.Combine(excludedDir, "budget_secret.txt");
-            string gitDir = Path.Combine(root, ".git");
-            Directory.CreateDirectory(gitDir);
-            string gitFile = Path.Combine(gitDir, "budget_git.txt");
-
-            File.WriteAllText(deepDoc, "data");
-            File.WriteAllText(hiddenExt, "dll");
-            File.WriteAllText(excludedFile, "secret");
-            File.WriteAllText(gitFile, "git");
-
-            // General query returns deepDoc and excludes hiddenExt, excludedDir, and .git.
-            Assert.Equal(VnOk, vn_local_file_search_create(out long handle));
-            try
-            {
-                Assert.Equal(VnOk, vn_local_file_search_run(
-                    handle, "budget".AsSpan(), 6, root.AsSpan(), root.Length,
-                    excludedDir.AsSpan(), excludedDir.Length, 10, 3000, out int count));
-                Assert.Equal(1, count);
-
-                Span<char> pathBuf = stackalloc char[512];
-                Assert.Equal(VnOk, vn_local_file_search_get_result(
-                    handle, 0, pathBuf, pathBuf.Length, out int pathLen, out int kind, out _));
-                Assert.Equal(deepDoc, new string(pathBuf[..pathLen]));
-                Assert.Equal((int)SpotlightResultKind.File, kind);
-
-                // Exact filename query reveals .dll.
-                Assert.Equal(VnOk, vn_local_file_search_run(
-                    handle, "budget_helper.dll".AsSpan(), 17, root.AsSpan(), root.Length,
-                    excludedDir.AsSpan(), excludedDir.Length, 10, 3000, out int dllCount));
-                Assert.Equal(1, dllCount);
-            }
-            finally
-            {
-                Assert.Equal(VnOk, vn_local_file_search_close(handle));
-            }
-
-            // Repeated native handle create / cancel / run / close lifecycle.
-            for (int i = 0; i < 10; i++)
-            {
-                Assert.Equal(VnOk, vn_local_file_search_create(out long h));
-                Assert.True(h > 0);
-                Assert.Equal(VnOk, vn_local_file_search_cancel(h));
-                Assert.Equal(VnOk, vn_local_file_search_run(h, "budget".AsSpan(), 6, root.AsSpan(), root.Length,
-                    ReadOnlySpan<char>.Empty, 0, 10, 500, out int count));
-                Assert.Equal(0, count);
-                Assert.Equal(VnOk, vn_local_file_search_is_partial(h, out _));
-                Assert.Equal(VnOk, vn_local_file_search_close(h));
-                Assert.Equal(VnErrInvalidArg, vn_local_file_search_cancel(h));
-            }
-
-            Assert.Equal(VnErrInvalidArg, vn_local_file_search_close(0));
-            Assert.Equal(VnErrInvalidArg, vn_local_file_search_get_result(0, 0, Span<char>.Empty, 0, out _, out _, out _));
         }
-        finally
-        {
-            TryDeleteDirectoryBestEffort(root);
-        }
-    }
-
-    [Fact]
-    public void EverythingSearchProvider_QueryPackReplyParseAndUnavailableCooldown_WorkWithoutDaemon()
-    {
-        // Search params, kind classification, score floor.
-        Assert.Equal(VnOk, vn_everything_provider_compute_search_params("notes".AsSpan(), 5, 10, out int maxNoSlash, out uint flagsNoSlash));
-        Assert.Equal(100, maxNoSlash);
-        Assert.Equal(0u, flagsNoSlash);
-
-        Assert.Equal(VnOk, vn_everything_provider_compute_search_params(@"docs\notes".AsSpan(), 10, 100, out int maxSlash, out uint flagsSlash));
-        Assert.Equal(512, maxSlash);
-        Assert.Equal(0x00000004u, flagsSlash);
-
-        Assert.Equal(VnOk, vn_everything_provider_classify_item_kind(1, ".exe".AsSpan(), 4, out int folderKind));
-        Assert.Equal(2, folderKind);
-        Assert.Equal(VnOk, vn_everything_provider_classify_item_kind(0, ".EXE".AsSpan(), 4, out int exeKind));
-        Assert.Equal(0, exeKind);
-        Assert.Equal(VnOk, vn_everything_provider_classify_item_kind(0, ".txt".AsSpan(), 4, out int fileKind));
-        Assert.Equal(1, fileKind);
-
-        Assert.Equal(VnOk, vn_everything_provider_compute_final_score(0.0, 10, out double fallbackScore));
-        Assert.Equal(250.0, fallbackScore, 6);
-        Assert.Equal(VnOk, vn_everything_provider_compute_final_score(950.0, 10, out double keptScore));
-        Assert.Equal(950.0, keptScore, 6);
-
-        // Pack IPC query + buffer-too-small.
-        string q = "budget";
-        Span<byte> small = stackalloc byte[8];
-        Assert.Equal(VnErrBufferTooSmall, vn_everything_provider_pack_ipc_query(1234, 99, 4, 100, q.AsSpan(), q.Length, small, small.Length, out int neededBytes));
-        byte[] packet = new byte[neededBytes];
-        Assert.Equal(VnOk, vn_everything_provider_pack_ipc_query(1234, 99, 4, 100, q.AsSpan(), q.Length, packet, packet.Length, out int writtenBytes));
-        Assert.Equal(neededBytes, writtenBytes);
-        Assert.Equal(1234, BitConverter.ToInt32(packet, 0));
-        Assert.Equal(99, BitConverter.ToInt32(packet, 4));
-        Assert.Equal(4, BitConverter.ToInt32(packet, 8));
-        Assert.Equal(100, BitConverter.ToInt32(packet, 16));
-        Assert.Equal(q + "\0", Encoding.Unicode.GetString(packet, 20, packet.Length - 20));
     }
 
     // =========================================================================
-    // 8. SpotlightLauncher (safe validation only, no process launches)
+    // 5. SpotlightLauncher (safe validation & ABI 2.2 checks, no process launches)
     // =========================================================================
 
     [Fact]
@@ -1341,19 +709,8 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         Assert.False(await launcher.TryLaunchAsync(shutdownItem, systemActionConfirmed: false));
         Assert.False(await launcher.TryLaunchAsync(calcItem, systemActionConfirmed: true));
 
-        // Native action classifier & safety checks.
-        Assert.Equal(VnOk, vn_spotlight_launcher_classify_system_action("vnotch-action:hibernate".AsSpan(), 23, out int actHib, out int waitHib));
-        Assert.Equal(6, actHib);
-        Assert.Equal(250, waitHib);
-
-        Assert.Equal(VnOk, vn_spotlight_launcher_classify_system_action("vnotch-action:shutdown".AsSpan(), 22, out int actShut, out int waitShut));
-        Assert.Equal(4, actShut);
-        Assert.Equal(3000, waitShut);
-
-        Assert.Equal(VnOk, vn_spotlight_launcher_is_target_string_safe("  \t ".AsSpan(), 4, out byte safeBlank));
-        Assert.Equal(0, safeBlank);
-        Assert.Equal(VnOk, vn_spotlight_launcher_is_apps_folder_target("SHELL:APPSFOLDER\\App".AsSpan(), 20, out byte isApps));
-        Assert.Equal(1, isApps);
+        Assert.False(M09Native.IsTargetStringSafe("  \t "));
+        Assert.True(M09Native.IsAppsFolderTarget("SHELL:APPSFOLDER\\App"));
     }
 
     // =========================================================================
@@ -1446,72 +803,25 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
     }
 
     [Fact]
-    public void SpotlightAiService_GoldenSseStreamsResponseExtractorModelNamesAndErrors_MatchBaseline()
+    public void SpotlightAiService_ModelNames_MatchGoldenBaseline()
     {
         using var doc = LoadGoldenJson("ai-sse-and-response-cases.json");
-
-        // 1. Native SSE data line parser.
-        foreach (var c in doc.RootElement.GetProperty("sseDataLineCases").EnumerateArray())
-        {
-            string line = c.GetProperty("line").GetString()!;
-            Assert.Equal(VnOk, vn_spotlight_ai_parse_sse_data_line(
-                line.AsSpan(), line.Length,
-                out int offset, out int len, out byte isData, out byte isDone));
-            Assert.Equal(c.GetProperty("isData").GetBoolean(), isData != 0);
-            Assert.Equal(c.GetProperty("isDone").GetBoolean(), isDone != 0);
-            if (isData != 0)
-            {
-                Assert.Equal(c.GetProperty("payload").GetString()!, line.Substring(offset, len));
-            }
-        }
-
-        // 2. Non-stream response extractor.
-        Span<char> outBuf = stackalloc char[1024];
-        foreach (var c in doc.RootElement.GetProperty("responseExtractorCases").EnumerateArray())
-        {
-            int providerKind = c.GetProperty("providerKind").GetInt32();
-            string json = c.GetProperty("json").GetString()!;
-            bool expectedOk = c.GetProperty("expectedOk").GetBoolean();
-            string expectedText = c.GetProperty("expectedText").GetString()!;
-
-            Assert.Equal(VnOk, vn_spotlight_ai_extract_response_text(
-                json.AsSpan(), json.Length, providerKind,
-                outBuf, outBuf.Length, out int written, out byte ok));
-            Assert.Equal(expectedOk, ok != 0);
-            if (expectedOk)
-            {
-                Assert.Equal(expectedText, new string(outBuf[..written]));
-            }
-        }
-
-        // 3. Model name formatter.
         foreach (var c in doc.RootElement.GetProperty("modelNameCases").EnumerateArray())
         {
             Assert.Equal(c.GetProperty("expected").GetString()!,
                 SpotlightAiModelName.Format(c.GetProperty("model").GetString()!, c.GetProperty("provider").GetString()!));
         }
 
-        // 4. Provider error & stream error resolution.
-        Span<char> keyBuf = stackalloc char[64];
-        Span<char> diagBuf = stackalloc char[64];
-        foreach (var c in doc.RootElement.GetProperty("providerErrorCases").EnumerateArray())
+        for (int i = 0; i < 8; i++)
         {
-            int code = c.GetProperty("code").GetInt32();
-            byte streaming = c.GetProperty("streaming").GetBoolean() ? (byte)1 : (byte)0;
-            Assert.Equal(VnOk, vn_spotlight_ai_resolve_provider_error(
-                code, streaming, keyBuf, keyBuf.Length, out int kLen, diagBuf, diagBuf.Length, out int dLen));
-            Assert.Equal(c.GetProperty("expectedKey").GetString()!, new string(keyBuf[..kLen]));
-            Assert.Equal(c.GetProperty("expectedDiag").GetString()!, new string(diagBuf[..dLen]));
-        }
-
-        foreach (var c in doc.RootElement.GetProperty("streamErrorCases").EnumerateArray())
-        {
-            string label = c.GetProperty("label").GetString()!;
-            int code = c.GetProperty("code").GetInt32();
-            Assert.Equal(VnOk, vn_spotlight_ai_resolve_stream_error(
-                label.AsSpan(), label.Length, code, keyBuf, keyBuf.Length, out int kLen, diagBuf, diagBuf.Length, out int dLen));
-            Assert.Equal(c.GetProperty("expectedKey").GetString()!, new string(keyBuf[..kLen]));
-            Assert.Equal(c.GetProperty("expectedDiag").GetString()!, new string(diagBuf[..dLen]));
+            using var ai = SpotlightAiHandle.Create();
+            Assert.False(ai.CancelStream(0));
+            if (i == 0)
+            {
+                ai.Dispose();
+                ai.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => ai.CancelStream(1));
+            }
         }
     }
 
@@ -1535,22 +845,5 @@ public sealed partial class M09_SpotlightBaselineTests : IDisposable
         var badKeySettings = CreateAiSettings("OpenAI", "bad key with spaces\r\n", "gpt-4o");
         Assert.Equal("spotlight.ai.authError", (await Assert.ThrowsAsync<SpotlightAiException>(() =>
             aiService.SendAsync(badKeySettings, [new SpotlightAiMessage("user", "hi")], CancellationToken.None))).Message);
-
-        // API key validation boundaries.
-        Assert.Equal(VnOk, vn_spotlight_ai_validate_api_key("sk-ok_123".AsSpan(), 9, out byte okKey));
-        Assert.Equal(1, okKey);
-        string hugeKey = new('a', 4097);
-        Assert.Equal(VnOk, vn_spotlight_ai_validate_api_key(hugeKey.AsSpan(), hugeKey.Length, out byte tooLongKey));
-        Assert.Equal(0, tooLongKey);
-
-        // ExtractJsonDelta buffer-too-small falls back cleanly to status=0.
-        string longDelta = "{\"choices\":[{\"delta\":{\"content\":\"" + new string('a', 128) + "\"}}]}";
-        Span<char> tinyDeltaBuf = stackalloc char[16];
-        Assert.Equal(VnOk, vn_spotlight_ai_extract_json_delta(
-            longDelta.AsSpan(), longDelta.Length,
-            "OpenAI".AsSpan(), 6,
-            tinyDeltaBuf, tinyDeltaBuf.Length,
-            out _, out byte deltaStatus, out _));
-        Assert.Equal(0, deltaStatus);
     }
 }

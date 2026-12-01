@@ -128,19 +128,20 @@ public partial class ProgressViewModel : ObservableObject
 
         long elapsedTicks = (DateTime.UtcNow - _lastMediaUpdate).Ticks;
         byte isWebOrYouTube = CurrentMediaInfo.Platform is MediaPlatform.YouTube or MediaPlatform.Browser ? (byte)1 : (byte)0;
-        vn_progress_interpolate_ticks(
-            _lastKnownPosition.Ticks,
-            _lastKnownDuration.Ticks,
-            elapsedTicks,
-            CurrentMediaInfo.PlaybackRate,
-            IsPlaying ? (byte)1 : (byte)0,
-            CurrentMediaInfo.IsThrottled ? (byte)1 : (byte)0,
-            isWebOrYouTube,
-            out long displayTicks,
-            out double ratio);
+        var req = new VnProgressInterpolateRequest
+        {
+            LastPositionTicks = _lastKnownPosition.Ticks,
+            DurationTicks = _lastKnownDuration.Ticks,
+            ElapsedTicks = elapsedTicks,
+            PlaybackRate = CurrentMediaInfo.PlaybackRate,
+            IsPlaying = IsPlaying ? (byte)1 : (byte)0,
+            IsThrottled = CurrentMediaInfo.IsThrottled ? (byte)1 : (byte)0,
+            IsWebOrYoutube = isWebOrYouTube
+        };
+        vn_progress_interpolate_ticks_v2(in req, out var progress);
 
-        var display = TimeSpan.FromTicks(displayTicks);
-        Position = ratio;
+        var display = TimeSpan.FromTicks(progress.DisplayTicks);
+        Position = progress.Ratio;
         CurrentTimeText = FormatCachedTime(display, ref _formattedPositionSecond, ref _formattedPosition);
         RemainingTimeText = FormatCachedTime(_lastKnownDuration, ref _formattedDurationSecond, ref _formattedDuration);
     }
@@ -170,15 +171,28 @@ public partial class ProgressViewModel : ObservableObject
 
     private static string FormatTime(TimeSpan time) => M10Native.FormatProgressTime(time);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnProgressInterpolateRequest
+    {
+        public long LastPositionTicks;
+        public long DurationTicks;
+        public long ElapsedTicks;
+        public double PlaybackRate;
+        public byte IsPlaying;
+        public byte IsThrottled;
+        public byte IsWebOrYoutube;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnProgressInterpolateOut
+    {
+        public long DisplayTicks;
+        public double Ratio;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_progress_interpolate_ticks(
-        long last_position_ticks,
-        long duration_ticks,
-        long elapsed_ticks,
-        double playback_rate,
-        byte is_playing,
-        byte is_throttled,
-        byte is_web_or_youtube,
-        out long out_display_ticks,
-        out double out_ratio);
+    private static partial int vn_progress_interpolate_ticks_v2(
+        in VnProgressInterpolateRequest req,
+        out VnProgressInterpolateOut outProgress);
 }

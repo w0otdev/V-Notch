@@ -1,52 +1,39 @@
 using System.IO;
-using System.Runtime.InteropServices;
-using VNotch.Services;
+using VNotch.Interop;
 using Xunit;
 
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed partial class SmartCropRuntimeLifetimeTests
+public sealed class SmartCropRuntimeLifetimeTests
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_smartcrop_session_create(string model, int modelLength,
-        string directory, int directoryLength, byte preferDml, out long handle, out byte dml);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_smartcrop_session_destroy(long handle);
-
-    [DllImport("VNotch.Native.dll")]
-    private static extern int vn_smartcrop_session_infer(long handle, byte[] pixels,
-        int length, int width, int height, int stride, [Out] SmartThumbnailCropService.Detection[] detections,
-        int capacity, out int count, out byte dml);
-
     [Fact]
     public void RuntimeSurvivesAnotherSessionsDisposalAndCanReloadAfterTheLastSession()
     {
         const int width = 160, height = 96, stride = width * 4;
         var pixels = new byte[height * stride];
         new Random(42).NextBytes(pixels);
-        var detections = new SmartThumbnailCropService.Detection[3549];
+        var detections = new ImagingNative.VnCoreDetection[SmartCropSessionSafeHandle.MinDetectionCapacity];
         int? previousCount = null;
         for (int cycle = 0; cycle < 3; cycle++)
         {
-            long first = 0, second = 0;
+            SmartCropSessionSafeHandle? first = null;
+            SmartCropSessionSafeHandle? second = null;
             try
             {
                 first = CreateSession();
                 second = CreateSession();
-                Assert.Equal(0, vn_smartcrop_session_destroy(first));
-                first = 0;
-                Assert.Equal(0, vn_smartcrop_session_infer(second, pixels, pixels.Length, width, height,
-                    stride, detections, detections.Length, out int count, out byte dml));
-                Assert.Equal(0, dml);
+                first.Dispose();
+                first = null;
+                int count = second.Infer(pixels, width, height, stride, detections, out bool usedDml);
+                Assert.False(usedDml);
                 if (previousCount.HasValue) Assert.Equal(previousCount.Value, count);
                 previousCount = count;
             }
             finally
             {
-                if (first != 0) vn_smartcrop_session_destroy(first);
-                if (second != 0) vn_smartcrop_session_destroy(second);
+                first?.Dispose();
+                second?.Dispose();
             }
         }
     }
@@ -56,22 +43,19 @@ public sealed partial class SmartCropRuntimeLifetimeTests
     {
         string directory = AppContext.BaseDirectory;
         string missingModel = Path.Combine(directory, "Models", "missing-memory-test.onnx");
-        Assert.NotEqual(0, vn_smartcrop_session_create(missingModel, missingModel.Length,
-            directory, directory.Length, 0, out long invalid, out _));
-        Assert.Equal(0, invalid);
-        long valid = CreateSession();
-        Assert.Equal(0, vn_smartcrop_session_destroy(valid));
+        Assert.ThrowsAny<Exception>(() => SmartCropSessionSafeHandle.Create(missingModel, directory, preferDml: false));
+        using var valid = CreateSession();
+        Assert.False(valid.IsInvalid);
     }
 
-    private static long CreateSession()
+    private static SmartCropSessionSafeHandle CreateSession()
     {
         string directory = AppContext.BaseDirectory;
         string model = Path.Combine(directory, "Models", "yolox_nano.onnx");
         Assert.True(File.Exists(model));
-        Assert.Equal(0, vn_smartcrop_session_create(model, model.Length,
-            directory, directory.Length, 0, out long handle, out byte dml));
-        Assert.NotEqual(0, handle);
-        Assert.Equal(0, dml);
+        (SmartCropSessionSafeHandle handle, bool usedDml) = SmartCropSessionSafeHandle.Create(model, directory, preferDml: false);
+        Assert.False(handle.IsInvalid);
+        Assert.False(usedDml);
         return handle;
     }
 }

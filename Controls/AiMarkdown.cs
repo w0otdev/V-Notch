@@ -36,7 +36,7 @@ internal static partial class AiMarkdown
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct VnMarkdownBoundarySummaryV2
+    internal struct VnMarkdownBoundarySummaryV2
     {
         public byte HasUnclosedFence;
         public byte FenceChar;
@@ -52,13 +52,19 @@ internal static partial class AiMarkdown
         private byte _pad1;
     }
 
-    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_markdown_scan_word_spans(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        Span<VnMarkdownWordSlice> outSpans,
-        int spanCap,
-        out int outWritten);
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct VnMarkdownWordSpansOutV2
+    {
+        public VnMarkdownWordSlice* Spans;
+        public uint Cap;
+        public uint Written;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_markdown_scan_word_spans_utf8_v2(
+        ReadOnlySpan<byte> md,
+        uint mdLen,
+        ref VnMarkdownWordSpansOutV2 ioOut);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_markdown_scan_span_boundaries_utf8_v2(
@@ -84,13 +90,56 @@ internal static partial class AiMarkdown
     private static readonly MarkdownFlowOptions CachedNormalOptions = CreateAiFlowOptions(FallbackBodyFont, normalBody: true);
     private static readonly MarkdownFlowOptions CachedBoldOptions = CreateAiFlowOptions(FallbackBodyFont, normalBody: false, uniformBold: true);
 
-    internal static int ScanWordSpans(
+    internal static unsafe int ScanWordSpans(
         ReadOnlySpan<char> text,
         Span<VnMarkdownWordSlice> outSpans,
-        out int outWritten) =>
-        vn_markdown_scan_word_spans(text, text.Length, outSpans, outSpans.Length, out outWritten);
+        out int outWritten)
+    {
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
+        byte[]? rented = maxBytes > 2048 ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
+        Span<byte> utf8 = rented is null ? stackalloc byte[2048] : rented;
+        try
+        {
+            int byteLen = Encoding.UTF8.GetBytes(text, utf8);
+            ReadOnlySpan<byte> utf8Slice = utf8[..byteLen];
+            fixed (VnMarkdownWordSlice* pSpans = outSpans)
+            {
+                var ioOut = new VnMarkdownWordSpansOutV2
+                {
+                    Spans = outSpans.IsEmpty ? null : pSpans,
+                    Cap = (uint)outSpans.Length,
+                    Written = 0
+                };
+                int status = vn_markdown_scan_word_spans_utf8_v2(utf8Slice, (uint)byteLen, ref ioOut);
+                outWritten = (int)ioOut.Written;
+                if (status != 0) return status;
 
-    internal static VnMarkdownBoundarySummary ScanSpanBoundaries(ReadOnlySpan<char> markdown)
+                int bytePos = 0;
+                int charPos = 0;
+                for (int i = 0; i < outWritten; i++)
+                {
+                    int bStart = outSpans[i].Start;
+                    int bEnd = bStart + outSpans[i].Length;
+                    if (bStart > bytePos)
+                    {
+                        charPos += Encoding.UTF8.GetCharCount(utf8Slice[bytePos..bStart]);
+                    }
+                    int cStart = charPos;
+                    int cLen = bEnd > bStart ? Encoding.UTF8.GetCharCount(utf8Slice[bStart..bEnd]) : 0;
+                    outSpans[i] = new VnMarkdownWordSlice { Start = cStart, Length = cLen };
+                    bytePos = bEnd;
+                    charPos += cLen;
+                }
+                return status;
+            }
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    internal static VnMarkdownBoundarySummaryV2 ScanSpanBoundariesV2(ReadOnlySpan<char> markdown)
     {
         int maxBytes = Encoding.UTF8.GetMaxByteCount(markdown.Length);
         byte[]? rented = maxBytes > 2048 ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
@@ -99,24 +148,30 @@ internal static partial class AiMarkdown
         {
             int len = Encoding.UTF8.GetBytes(markdown, utf8);
             vn_markdown_scan_span_boundaries_utf8_v2(utf8[..len], (uint)len, out var summary);
-            return new VnMarkdownBoundarySummary
-            {
-                HasUnclosedFence = summary.HasUnclosedFence,
-                FenceChar = summary.FenceChar,
-                FenceCount = summary.FenceCount,
-                HasUnclosedInlineCode = summary.HasUnclosedInlineCode,
-                InlineCodeTicks = summary.InlineCodeTicks,
-                HasUnclosedBold = summary.HasUnclosedBold,
-                BoldChar = summary.BoldChar,
-                HasUnclosedItalic = summary.HasUnclosedItalic,
-                ItalicChar = summary.ItalicChar,
-                BoldOuter = summary.BoldOuter
-            };
+            return summary;
         }
         finally
         {
             if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
         }
+    }
+
+    internal static VnMarkdownBoundarySummary ScanSpanBoundaries(ReadOnlySpan<char> markdown)
+    {
+        var summary = ScanSpanBoundariesV2(markdown);
+        return new VnMarkdownBoundarySummary
+        {
+            HasUnclosedFence = summary.HasUnclosedFence,
+            FenceChar = summary.FenceChar,
+            FenceCount = summary.FenceCount,
+            HasUnclosedInlineCode = summary.HasUnclosedInlineCode,
+            InlineCodeTicks = summary.InlineCodeTicks,
+            HasUnclosedBold = summary.HasUnclosedBold,
+            BoldChar = summary.BoldChar,
+            HasUnclosedItalic = summary.HasUnclosedItalic,
+            ItalicChar = summary.ItalicChar,
+            BoldOuter = summary.BoldOuter
+        };
     }
 
     internal static List<MarkdownIrOp> ParseIr(

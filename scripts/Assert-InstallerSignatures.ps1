@@ -33,18 +33,18 @@ $directory = Join-Path $tempRoot ('vnotch-signatures-' + [guid]::NewGuid().ToStr
 $work = New-Item -ItemType Directory -Path $directory
 try {
     # Read only the exact payload paths used by V-Notch-Setup.nsi. Never run setup.
-    & $sevenZip e -tNsis -y -bso0 "-o$directory" $installer '$PLUGINSDIR\payload\VNotch.Native.dll' '$PLUGINSDIR\extract-payload.exe'
+    & $sevenZip e -tNsis -y -bso0 "-o$directory" $installer '$PLUGINSDIR\payload\vnotch_rust.dll' '$PLUGINSDIR\extract-payload.exe'
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the NSIS installer for signature verification.' }
-    $dll = Join-Path $directory 'VNotch.Native.dll'
+    $dll = Join-Path $directory 'vnotch_rust.dll'
     $packed = Join-Path $directory 'extract-payload.exe'
     if (Test-Path -LiteralPath $packed -PathType Leaf) {
         if (Test-Path -LiteralPath $dll) { throw 'Ambiguous installer contains both native payload layouts.' }
-        & $sevenZip e -t7z -y -bso0 "-o$directory" $packed 'VNotch.Native.dll'
+        & $sevenZip e -t7z -y -bso0 "-o$directory" $packed 'vnotch_rust.dll'
         if ($LASTEXITCODE -ne 0) { throw 'Could not read the 7-Zip installer payload.' }
     }
-    if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'Packaged VNotch.Native.dll is missing.' }
-    if ((Get-ReleaseSigner $dll) -ne $publisher) { throw 'Packaged VNotch.Native.dll and installer signers differ.' }
-    Write-Host 'Verified the installer and packaged VNotch.Native.dll publisher signatures.'
+    if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'Packaged vnotch_rust.dll is missing.' }
+    if ((Get-ReleaseSigner $dll) -ne $publisher) { throw 'Packaged vnotch_rust.dll and installer signers differ.' }
+    Write-Host 'Verified the installer and packaged vnotch_rust.dll publisher signatures.'
 } finally {
     if ($work.FullName -eq [IO.Path]::GetFullPath($directory) -and $work.Parent.FullName -eq $tempRoot.TrimEnd('\', '/')) {
         Remove-Item -LiteralPath $work.FullName -Recurse -Force
