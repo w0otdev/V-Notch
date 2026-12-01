@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 using Xunit.Abstractions;
@@ -11,8 +12,22 @@ namespace VNotch.Tests;
 
 public sealed partial class SpringEasingPerformanceTests(ITestOutputHelper output)
 {
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_damped_spring_build_segments(double dampingRatio, Span<double> coefficients, int count);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnDampedSpringRequest
+    {
+        public double DampingRatio;
+        public int CoefficientCount;
+        private int _pad0;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_damped_spring_build_segments_v2(in VnDampedSpringRequest req, Span<double> coefficients);
+
+    private static int BuildSegments(double dampingRatio, Span<double> coefficients, int count)
+    {
+        var req = new VnDampedSpringRequest { DampingRatio = dampingRatio, CoefficientCount = count };
+        return vn_damped_spring_build_segments_v2(in req, coefficients);
+    }
 
     [Theory]
     [InlineData(0)]
@@ -24,7 +39,7 @@ public sealed partial class SpringEasingPerformanceTests(ITestOutputHelper outpu
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new DampedSpringEase(damping));
         double[] coefficients = [42, 43, 44, 45];
-        Assert.Equal(-1, vn_damped_spring_build_segments(damping, coefficients, coefficients.Length));
+        Assert.Equal(-1, BuildSegments(damping, coefficients, coefficients.Length));
         Assert.Equal([42d, 43d, 44d, 45d], coefficients);
     }
 
@@ -32,10 +47,10 @@ public sealed partial class SpringEasingPerformanceTests(ITestOutputHelper outpu
     public void SegmentBuilderValidatesCapacityAndPreservesNodeValues()
     {
         double[] coefficients = Enumerable.Repeat(42d, 9).ToArray();
-        Assert.Equal(-1, vn_damped_spring_build_segments(.82, coefficients, 0));
-        Assert.Equal(-1, vn_damped_spring_build_segments(.82, coefficients, 5));
+        Assert.Equal(-1, BuildSegments(.82, coefficients, 0));
+        Assert.Equal(-1, BuildSegments(.82, coefficients, 5));
         Assert.All(coefficients, value => Assert.Equal(42, value));
-        Assert.Equal(0, vn_damped_spring_build_segments(.82, coefficients, 8));
+        Assert.Equal(0, BuildSegments(.82, coefficients, 8));
         Assert.Equal(42, coefficients[8]);
         Assert.Equal(0, coefficients[0]);
         double midpoint = AnalyticSpringCore(.82, .5);

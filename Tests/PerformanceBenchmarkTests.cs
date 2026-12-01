@@ -12,7 +12,7 @@ using Xunit.Abstractions;
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed class PerformanceBenchmarkTests
+public sealed partial class PerformanceBenchmarkTests
 {
     private readonly ITestOutputHelper _output;
 
@@ -21,9 +21,9 @@ public sealed class PerformanceBenchmarkTests
         _output = output;
     }
 
-    [DllImport("kernel32.dll", EntryPoint = "K32EnumProcesses", SetLastError = true)]
+    [LibraryImport("kernel32.dll", EntryPoint = "K32EnumProcesses", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool EnumProcesses([Out] uint[] lpidProcess, uint cb, out uint lpcbNeeded);
+    private static partial bool EnumProcesses(Span<uint> lpidProcess, uint cb, out uint lpcbNeeded);
 
     [Fact]
     public void Benchmark_ProcessEnumeration_OptimizedVsLegacy()

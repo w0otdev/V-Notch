@@ -20,7 +20,7 @@ using Xunit;
 namespace VNotch.Tests.MigrationBaseline;
 
 [Collection("Localization")]
-public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
+public sealed class M14_AppSetupUninstallBaselineTests : IDisposable
 {
     private const int VnOk = 0;
     private const int VnErrInvalidArg = -1;
@@ -102,87 +102,6 @@ public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
         return string.IsNullOrEmpty(subPath) ? root : Path.Combine(root, subPath);
     }
 
-    private static unsafe partial class NativeBoundary
-    {
-        private const string NativeDll = "VNotch.Native.dll";
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_install_cleanup_validate_manifest_entry(
-            char* relPath,
-            int pathLen,
-            char* sha256,
-            int shaLen,
-            byte* outValid);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_install_cleanup_has_valid_input_syntax(
-            char* dirPtr,
-            int dirLen,
-            byte* outValid);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_install_cleanup_has_valid_full_path_segments(
-            char* fullPtr,
-            int fullLen,
-            char* rootPtr,
-            int rootLen,
-            byte* outValid);
-
-        [LibraryImport(NativeDll)]
-        internal static partial int vn_setup_show_message(
-            char* text,
-            int textLength,
-            char* title,
-            int titleLength,
-            int mode,
-            int* outResult);
-    }
-
-    private static unsafe (int Status, byte Valid) CallValidateManifestEntry(string? relPath, int? pathLenOverride, string? sha256, int? shaLenOverride)
-    {
-        byte valid = 99;
-        fixed (char* pPath = relPath)
-        fixed (char* pSha = sha256)
-        {
-            int status = NativeBoundary.vn_install_cleanup_validate_manifest_entry(
-                pPath,
-                pathLenOverride ?? relPath?.Length ?? 0,
-                pSha,
-                shaLenOverride ?? sha256?.Length ?? 0,
-                &valid);
-            return (status, valid);
-        }
-    }
-
-    private static unsafe (int Status, byte Valid) CallHasValidInputSyntax(string? directory, int? lenOverride = null)
-    {
-        byte valid = 99;
-        fixed (char* pDir = directory)
-        {
-            int status = NativeBoundary.vn_install_cleanup_has_valid_input_syntax(
-                pDir,
-                lenOverride ?? directory?.Length ?? 0,
-                &valid);
-            return (status, valid);
-        }
-    }
-
-    private static unsafe (int Status, byte Valid) CallHasValidFullPathSegments(string? fullPath, int? fullLenOverride, string? root, int? rootLenOverride)
-    {
-        byte valid = 99;
-        fixed (char* pFull = fullPath)
-        fixed (char* pRoot = root)
-        {
-            int status = NativeBoundary.vn_install_cleanup_has_valid_full_path_segments(
-                pFull,
-                fullLenOverride ?? fullPath?.Length ?? 0,
-                pRoot,
-                rootLenOverride ?? root?.Length ?? 0,
-                &valid);
-            return (status, valid);
-        }
-    }
-
     private static string ComputeSha256Hex(string content)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(content);
@@ -203,41 +122,19 @@ public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
             SaveSettings: lang => trace?.Add($"settings:{lang}"));
     }
 
-    // =========================================================================
-    // Native boundary: InstallerManifestValidation & InstallDirectoryCleanup
-    // =========================================================================
-
     [Fact]
     public unsafe void NativeManifestValidation_NullAndInvalidArgs_ReturnExpectedStatus()
     {
-        fixed (char* pPath = "V-Notch.exe")
-        fixed (char* pSha = ValidSha256)
-        {
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_install_cleanup_validate_manifest_entry(
-                pPath, "V-Notch.exe".Length, pSha, ValidSha256.Length, null));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_install_cleanup_validate_manifest_entry(
-                null, 0, null, 0, null));
-        }
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_validate_manifest_entry_utf8(null, null));
+        byte valid = 99;
+        M14Native.VnManifestEntryRef emptyRef = default;
+        Assert.Equal(VnOk, M14Native.vn_setup_validate_manifest_entry_utf8(&emptyRef, &valid));
+        Assert.Equal((byte)0, valid);
 
-        var (nullPathStatus, nullPathValid) = CallValidateManifestEntry(null, 5, ValidSha256, 64);
-        Assert.Equal(VnOk, nullPathStatus);
-        Assert.Equal(0, nullPathValid);
-
-        var (zeroLenStatus, zeroLenValid) = CallValidateManifestEntry("V-Notch.exe", 0, ValidSha256, 64);
-        Assert.Equal(VnOk, zeroLenStatus);
-        Assert.Equal(0, zeroLenValid);
-
-        var (negLenStatus, negLenValid) = CallValidateManifestEntry("V-Notch.exe", -3, ValidSha256, 64);
-        Assert.Equal(VnOk, negLenStatus);
-        Assert.Equal(0, negLenValid);
-
-        var (nullShaStatus, nullShaValid) = CallValidateManifestEntry("V-Notch.exe", 11, null, 64);
-        Assert.Equal(VnOk, nullShaStatus);
-        Assert.Equal(0, nullShaValid);
-
-        var (badShaLenStatus, badShaLenValid) = CallValidateManifestEntry("V-Notch.exe", 11, ValidSha256, 63);
-        Assert.Equal(VnOk, badShaLenStatus);
-        Assert.Equal(0, badShaLenValid);
+        Assert.False(M14Native.ValidateManifestEntry(null, ValidSha256));
+        Assert.False(M14Native.ValidateManifestEntry(string.Empty, ValidSha256));
+        Assert.False(M14Native.ValidateManifestEntry("V-Notch.exe", null));
+        Assert.False(M14Native.ValidateManifestEntry("V-Notch.exe", ValidSha256[..63]));
     }
 
     [Fact]
@@ -250,9 +147,7 @@ public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
             string sha256 = item.GetProperty("sha256").GetString()!;
             bool expected = item.GetProperty("expected").GetBoolean();
 
-            var (status, valid) = CallValidateManifestEntry(relPath, relPath.Length, sha256, sha256.Length);
-            Assert.Equal(VnOk, status);
-            Assert.Equal(expected ? (byte)1 : (byte)0, valid);
+            Assert.Equal(expected, M14Native.ValidateManifestEntry(relPath, sha256));
         }
     }
 
@@ -261,68 +156,10 @@ public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
     {
         string longSegment = new('a', 128);
         string deepPath = string.Join("/", Enumerable.Repeat(longSegment, 64)) + "/payload.dll";
-        var (status, valid) = CallValidateManifestEntry(deepPath, deepPath.Length, ValidSha256, 64);
-        Assert.Equal(VnOk, status);
-        Assert.Equal((byte)1, valid);
+        Assert.True(M14Native.ValidateManifestEntry(deepPath, ValidSha256));
 
         string deepTraversal = string.Join("/", Enumerable.Repeat(longSegment, 64)) + "/../payload.dll";
-        var (travStatus, travValid) = CallValidateManifestEntry(deepTraversal, deepTraversal.Length, ValidSha256, 64);
-        Assert.Equal(VnOk, travStatus);
-        Assert.Equal((byte)0, travValid);
-    }
-
-    [Fact]
-    public unsafe void NativeInstallCleanupSyntaxAndSegments_NullAndInvalidArgs_ReturnExpectedStatus()
-    {
-        fixed (char* pDir = "C:\\Apps\\V-Notch")
-        fixed (char* pRoot = "C:\\")
-        {
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_install_cleanup_has_valid_input_syntax(pDir, 15, null));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_install_cleanup_has_valid_full_path_segments(pDir, 15, pRoot, 3, null));
-        }
-
-        var (nullDirStatus, nullDirValid) = CallHasValidInputSyntax(null, 5);
-        Assert.Equal(VnOk, nullDirStatus);
-        Assert.Equal((byte)0, nullDirValid);
-
-        var (negDirStatus, negDirValid) = CallHasValidInputSyntax("C:\\Apps\\V-Notch", -1);
-        Assert.Equal(VnOk, negDirStatus);
-        Assert.Equal((byte)0, negDirValid);
-
-        var (nullFullStatus, nullFullValid) = CallHasValidFullPathSegments(null, 10, "C:\\", 3);
-        Assert.Equal(VnOk, nullFullStatus);
-        Assert.Equal((byte)0, nullFullValid);
-
-        var (nullRootStatus, nullRootValid) = CallHasValidFullPathSegments("C:\\Apps\\V-Notch", 15, null, 3);
-        Assert.Equal(VnOk, nullRootStatus);
-        Assert.Equal((byte)0, nullRootValid);
-    }
-
-    [Fact]
-    public void NativeInstallCleanupSyntaxAndSegments_GoldenCases_MatchBaseline()
-    {
-        using JsonDocument doc = LoadGolden("install-paths.json");
-
-        foreach (JsonElement item in doc.RootElement.GetProperty("inputSyntaxCases").EnumerateArray())
-        {
-            string input = item.GetProperty("input").GetString()!;
-            bool expected = item.GetProperty("expected").GetBoolean();
-
-            var (status, valid) = CallHasValidInputSyntax(input);
-            Assert.Equal(VnOk, status);
-            Assert.Equal(expected ? (byte)1 : (byte)0, valid);
-        }
-
-        foreach (JsonElement item in doc.RootElement.GetProperty("fullPathSegmentCases").EnumerateArray())
-        {
-            string fullPath = item.GetProperty("fullPath").GetString()!;
-            string root = item.GetProperty("root").GetString()!;
-            bool expected = item.GetProperty("expected").GetBoolean();
-
-            var (status, valid) = CallHasValidFullPathSegments(fullPath, fullPath.Length, root, root.Length);
-            Assert.Equal(VnOk, status);
-            Assert.Equal(expected ? (byte)1 : (byte)0, valid);
-        }
+        Assert.False(M14Native.ValidateManifestEntry(deepTraversal, ValidSha256));
     }
 
     [Fact]
@@ -331,23 +168,11 @@ public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
         var manifestInputs = new (string Path, string Sha, bool Expected)[]
         {
             ("V-Notch.exe", ValidSha256, true),
-            ("sub/native/VNotch.Native.dll", ValidSha256.ToUpperInvariant(), true),
+            ("sub/native/vnotch_rust.dll", ValidSha256.ToUpperInvariant(), true),
             ("../escape.dll", ValidSha256, false),
             ("installed-files.json", ValidSha256, false),
             ("V-Notch.exe", "bad", false),
             ("sub/file:stream", ValidSha256, false),
-        };
-
-        var dirInputs = new (string Full, string Root, bool ExpectedSyntax, bool ExpectedSegments)[]
-        {
-            ("C:\\Apps\\V-Notch", "C:\\", true, true),
-            ("D:/Tools/V-Notch", "D:/", true, true),
-            ("C:\\", "C:\\", true, false),
-            // HasValidFullPathSegments only validates root ([A-Za-z]:?) and segment chars in fullPath[3..];
-            // UNC rejection happens in HasValidInputSyntax (or via non-3-char UNC root).
-            ("\\\\server\\share\\V-Notch", "C:\\", false, true),
-            ("\\\\server\\share\\V-Notch", "\\\\server\\share", false, false),
-            ("C:\\Apps\\Bad*Dir", "C:\\", true, false),
         };
 
         const int workers = 8;
@@ -359,23 +184,9 @@ public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
             for (int iter = 0; iter < iterations; iter++)
             {
                 var m = manifestInputs[(workerId + iter) % manifestInputs.Length];
-                var (mStatus, mValid) = CallValidateManifestEntry(m.Path, m.Path.Length, m.Sha, m.Sha.Length);
-                if (mStatus != VnOk || mValid != (m.Expected ? 1 : 0))
+                if (M14Native.ValidateManifestEntry(m.Path, m.Sha) != m.Expected)
                 {
-                    failures.Enqueue($"Manifest mismatch for '{m.Path}': status={mStatus}, valid={mValid}");
-                }
-
-                var d = dirInputs[(workerId + iter) % dirInputs.Length];
-                var (sStatus, sValid) = CallHasValidInputSyntax(d.Full);
-                if (sStatus != VnOk || sValid != (d.ExpectedSyntax ? 1 : 0))
-                {
-                    failures.Enqueue($"Syntax mismatch for '{d.Full}': status={sStatus}, valid={sValid}");
-                }
-
-                var (fStatus, fValid) = CallHasValidFullPathSegments(d.Full, d.Full.Length, d.Root, d.Root.Length);
-                if (fStatus != VnOk || fValid != (d.ExpectedSegments ? 1 : 0))
-                {
-                    failures.Enqueue($"Segments mismatch for '{d.Full}': status={fStatus}, valid={fValid}");
+                    failures.Enqueue($"Manifest mismatch for '{m.Path}'");
                 }
             }
         })).ToArray();
@@ -384,33 +195,26 @@ public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
         Assert.Empty(failures);
     }
 
-    // =========================================================================
-    // Native SetupDialogs boundary (never invokes MessageBoxW)
-    // =========================================================================
-
     [Fact]
     public unsafe void NativeSetupDialogs_InvalidArguments_ReturnVnErrInvalidArgWithoutShowingDialog()
     {
-        fixed (char* pText = "Confirm uninstall?")
-        fixed (char* pTitle = "V-Notch")
+        int result = 123;
+        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_show_message_utf8(null, null));
+
+        byte[] textUtf8 = "Confirm uninstall?"u8.ToArray();
+        byte[] titleUtf8 = "V-Notch"u8.ToArray();
+        fixed (byte* pText = textUtf8, pTitle = titleUtf8)
         {
-            int result = 123;
-
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_setup_show_message(null, 0, pTitle, 7, 0, &result));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_setup_show_message(pText, 18, null, 0, 0, &result));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_setup_show_message(pText, 18, pTitle, 7, 0, null));
-
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_setup_show_message(pText, -1, pTitle, 7, 0, &result));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_setup_show_message(pText, 32769, pTitle, 7, 0, &result));
-
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_setup_show_message(pText, 18, pTitle, -1, 1, &result));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_setup_show_message(pText, 18, pTitle, 32769, 1, &result));
-
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_setup_show_message(pText, 18, pTitle, 7, -1, &result));
-            Assert.Equal(VnErrInvalidArg, NativeBoundary.vn_setup_show_message(pText, 18, pTitle, 7, 3, &result));
-
-            // result is untouched on VN_ERR_INVALID_ARG because validation happens before *out_result = 0.
-            Assert.Equal(123, result);
+            var badMode = new M14Native.VnShowMessageRequest
+            {
+                TextUtf8 = pText,
+                TextLen = (uint)textUtf8.Length,
+                TitleUtf8 = pTitle,
+                TitleLen = (uint)titleUtf8.Length,
+                Mode = 9,
+            };
+            Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_show_message_utf8(&badMode, &result));
+            Assert.Equal(0, result);
         }
     }
 
@@ -1177,98 +981,5 @@ public sealed partial class M14_AppSetupUninstallBaselineTests : IDisposable
         Assert.Equal((byte)1, cli.Decision.IsSilent);
         Assert.Equal((byte)1, cli.Decision.HasSetupSource);
         Assert.Equal(@"D:\pkg", cli.Parsed.SetupSource);
-    }
-
-    [Fact]
-    public unsafe void DualBackend_M14Exports_MatchBetweenCppAndRust()
-    {
-        if (!NativeBackendRouter.IsDualBackendRequested)
-        {
-            return;
-        }
-
-        using var router = new NativeBackendRouter();
-        var cppValidateManifest = (delegate* unmanaged[Stdcall]<char*, int, char*, int, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_install_cleanup_validate_manifest_entry");
-        var rustValidateManifest = (delegate* unmanaged[Stdcall]<char*, int, char*, int, byte*, int>)
-            router.GetExportPointer(router.RustModule, "vn_install_cleanup_validate_manifest_entry");
-
-        var cppValidSyntax = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_install_cleanup_has_valid_input_syntax");
-        var rustValidSyntax = (delegate* unmanaged[Stdcall]<char*, int, byte*, int>)
-            router.GetExportPointer(router.RustModule, "vn_install_cleanup_has_valid_input_syntax");
-
-        var cppValidSegments = (delegate* unmanaged[Stdcall]<char*, int, char*, int, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_install_cleanup_has_valid_full_path_segments");
-        var rustValidSegments = (delegate* unmanaged[Stdcall]<char*, int, char*, int, byte*, int>)
-            router.GetExportPointer(router.RustModule, "vn_install_cleanup_has_valid_full_path_segments");
-
-        var cppShowMessage = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_setup_show_message");
-        var rustShowMessage = (delegate* unmanaged[Stdcall]<char*, int, char*, int, int, int*, int>)
-            router.GetExportPointer(router.RustModule, "vn_setup_show_message");
-
-        using (JsonDocument manifestDoc = LoadGolden("manifest-cases.json"))
-        {
-            foreach (JsonElement item in manifestDoc.RootElement.GetProperty("nativeEntryCases").EnumerateArray())
-            {
-                string rel = item.GetProperty("relPath").GetString()!;
-                string sha = item.GetProperty("sha256").GetString()!;
-                byte cValid = 99;
-                byte rValid = 99;
-                fixed (char* pRel = rel)
-                fixed (char* pSha = sha)
-                {
-                    int cs = cppValidateManifest(pRel, rel.Length, pSha, sha.Length, &cValid);
-                    int rs = rustValidateManifest(pRel, rel.Length, pSha, sha.Length, &rValid);
-                    NativeBackendRouter.CompareStatus("m14", "vn_install_cleanup_validate_manifest_entry", cs, rs);
-                    Assert.Equal(cValid, rValid);
-                }
-            }
-        }
-
-        using (JsonDocument pathDoc = LoadGolden("install-paths.json"))
-        {
-            foreach (JsonElement item in pathDoc.RootElement.GetProperty("inputSyntaxCases").EnumerateArray())
-            {
-                string input = item.GetProperty("input").GetString()!;
-                byte cValid = 99;
-                byte rValid = 99;
-                fixed (char* pIn = input)
-                {
-                    int cs = cppValidSyntax(pIn, input.Length, &cValid);
-                    int rs = rustValidSyntax(pIn, input.Length, &rValid);
-                    NativeBackendRouter.CompareStatus("m14", "vn_install_cleanup_has_valid_input_syntax", cs, rs);
-                    Assert.Equal(cValid, rValid);
-                }
-            }
-
-            foreach (JsonElement item in pathDoc.RootElement.GetProperty("fullPathSegmentCases").EnumerateArray())
-            {
-                string fullPath = item.GetProperty("fullPath").GetString()!;
-                string root = item.GetProperty("root").GetString()!;
-                byte cValid = 99;
-                byte rValid = 99;
-                fixed (char* pFull = fullPath)
-                fixed (char* pRoot = root)
-                {
-                    int cs = cppValidSegments(pFull, fullPath.Length, pRoot, root.Length, &cValid);
-                    int rs = rustValidSegments(pFull, fullPath.Length, pRoot, root.Length, &rValid);
-                    NativeBackendRouter.CompareStatus("m14", "vn_install_cleanup_has_valid_full_path_segments", cs, rs);
-                    Assert.Equal(cValid, rValid);
-                }
-            }
-        }
-
-        fixed (char* pText = "Confirm?")
-        fixed (char* pTitle = "V-Notch")
-        {
-            int cRes = 123;
-            int rRes = 123;
-            int cs = cppShowMessage(pText, 8, pTitle, 7, 9, &cRes);
-            int rs = rustShowMessage(pText, 8, pTitle, 7, 9, &rRes);
-            NativeBackendRouter.CompareStatus("m14", "vn_setup_show_message_invalid_mode", cs, rs);
-            Assert.Equal(cRes, rRes);
-        }
     }
 }

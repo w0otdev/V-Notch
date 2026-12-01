@@ -30,14 +30,31 @@ public partial class AnalogClock : FrameworkElement
         private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnClockHandAnglesRequest
+    {
+        public int Hour;
+        public int Minute;
+        public int Second;
+        public int Millisecond;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnClockHandAnglesOut
+    {
+        public double HourAngle;
+        public double MinuteAngle;
+        public double SecondAngle;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_analog_clock_calculate_face_radius(
         double width, double height, double facePadding, out double outRadius);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_analog_clock_compute_hand_angles(
-        int hour, int minute, int second, int millisecond,
-        out double outHourAngle, out double outMinuteAngle, out double outSecondAngle);
+    private static partial int vn_analog_clock_compute_hand_angles_v2(
+        in VnClockHandAnglesRequest req,
+        out VnClockHandAnglesOut outAngles);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_analog_clock_compute_ticks_v2(
@@ -302,14 +319,19 @@ public partial class AnalogClock : FrameworkElement
 
     private void UpdateHandAngles(DateTime now)
     {
-        if (vn_analog_clock_compute_hand_angles(
-                now.Hour, now.Minute, now.Second, now.Millisecond,
-                out double hourAngle, out double minuteAngle, out double secondAngle) != 0)
+        var req = new VnClockHandAnglesRequest
+        {
+            Hour = now.Hour,
+            Minute = now.Minute,
+            Second = now.Second,
+            Millisecond = now.Millisecond
+        };
+        if (vn_analog_clock_compute_hand_angles_v2(in req, out var angles) != 0)
             return;
 
-        _hourRotation.Angle = hourAngle;
-        _minuteRotation.Angle = minuteAngle;
-        _secondRotation.Angle = secondAngle;
+        _hourRotation.Angle = angles.HourAngle;
+        _minuteRotation.Angle = angles.MinuteAngle;
+        _secondRotation.Angle = angles.SecondAngle;
     }
 
     private static void DrawRetainedHand(DrawingContext dc, Point center, RotateTransform rotation,

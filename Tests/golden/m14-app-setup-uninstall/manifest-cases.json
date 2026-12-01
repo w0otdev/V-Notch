@@ -7,7 +7,7 @@
       "reason": "root executable with mixed-case 64-hex sha256"
     },
     {
-      "relPath": "runtimes/win-x64/native/VNotch.Native.dll",
+      "relPath": "runtimes/win-x64/native/vnotch_rust.dll",
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "expected": true,
       "reason": "forward-slash nested path"
@@ -172,7 +172,7 @@
     },
     {
       "name": "legacy_array_returns_empty",
-      "json": "[\"V-Notch.exe\",\"VNotch.Native.dll\"]",
+      "json": "[\"V-Notch.exe\",\"vnotch_rust.dll\"]",
       "outcome": "valid",
       "expectedCount": 0
     },

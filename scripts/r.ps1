@@ -21,10 +21,9 @@ $repoRoot    = Split-Path $PSScriptRoot -Parent
 $processName   = "V-Notch"
 $csprojPath    = Join-Path $repoRoot "V-Notch.csproj"
 $objPath       = Join-Path $repoRoot "obj\Debug\net10.0-windows10.0.19041.0\win-x64"
-$nativeObjPath = Join-Path $repoRoot "obj\native"
 $binPath       = Join-Path $repoRoot "bin\Debug\net10.0-windows10.0.19041.0\win-x64"
 $exePath       = [IO.Path]::GetFullPath((Join-Path $binPath "V-Notch.exe"))
-$nativeDllPath = Join-Path $binPath "VNotch.Native.dll"
+$nativeDllPath = Join-Path $binPath "vnotch_rust.dll"
 
 $version = "dev"
 if (Test-Path $csprojPath) {
@@ -188,12 +187,11 @@ function Remove-Folder-Hard {
 if ($Clean) {
     Write-TreeSpacer
     Write-TreeStep (Next-StepTag) "Clean Cache"
-    $objClean       = Remove-Folder-Hard $objPath
-    $nativeObjClean = Remove-Folder-Hard $nativeObjPath
-    $binClean       = Remove-Folder-Hard $binPath
+    $objClean = Remove-Folder-Hard $objPath
+    $binClean = Remove-Folder-Hard $binPath
 
-    if ($objClean -and $nativeObjClean -and $binClean) {
-        Write-TreeItem "Cleared obj, native obj & bin directories (fresh BAML & C++20)." -State Success
+    if ($objClean -and $binClean) {
+        Write-TreeItem "Cleared obj & bin directories (fresh BAML)." -State Success
     } else {
         Write-TreeItem "Partial cleanup - some files were locked." -State Warn
     }
@@ -203,30 +201,27 @@ if ($Clean) {
 Write-TreeSpacer
 $assetsPath        = Join-Path $repoRoot "obj\project.assets.json"
 $lockFilePath      = Join-Path $repoRoot "packages.lock.json"
-$outNativeDllPath  = Join-Path $repoRoot "Native\out\VNotch.Native.dll"
+$outNativeDllPath  = Join-Path $repoRoot "rust\target\release\vnotch_rust.dll"
 $binManagedDllPath = Join-Path $binPath "V-Notch.dll"
 $restoreReady      = (Test-Path -LiteralPath $assetsPath) -and (-not (Test-Path -LiteralPath $lockFilePath) -or (Get-Item -LiteralPath $assetsPath).LastWriteTimeUtc -ge (Get-Item -LiteralPath $lockFilePath).LastWriteTimeUtc)
 $useNoRestore      = (-not $Clean -and $restoreReady)
 
 function Get-DevBuildScope {
     if ($Clean -or -not $useNoRestore) {
-        return @{ Native = $true; Managed = $true; Reason = if ($Clean) { "Full Rebuild" } else { "Incremental + Restore" } }
+        return @{ Managed = $true; Reason = if ($Clean) { "Full Rebuild" } else { "Incremental + Restore" } }
     }
     if (-not [IO.File]::Exists($exePath) -or -not [IO.File]::Exists($binManagedDllPath) -or
         -not [IO.File]::Exists($nativeDllPath) -or -not [IO.File]::Exists($outNativeDllPath)) {
-        return @{ Native = $true; Managed = $true; Reason = "Incremental --no-restore" }
+        return @{ Managed = $true; Reason = "Incremental --no-restore" }
     }
 
     $exeTicks = [IO.File]::GetLastWriteTimeUtc($exePath).Ticks
     $dllTicks = [IO.File]::GetLastWriteTimeUtc($binManagedDllPath).Ticks
     $binTicks = [Math]::Min($exeTicks, $dllTicks)
-    $nativeTicks = [IO.File]::GetLastWriteTimeUtc($outNativeDllPath).Ticks
 
-    $nativeChanged = $false
     $managedChanged = $false
 
     $csprojTicks = [IO.File]::GetLastWriteTimeUtc($csprojPath).Ticks
-    if ($csprojTicks -gt $nativeTicks) { $nativeChanged = $true }
     if ($csprojTicks -gt $binTicks) { $managedChanged = $true }
 
     foreach ($rootFile in @("packages.lock.json", "Package.appxmanifest", "app.manifest", "LICENSE", "Directory.Build.props", "Directory.Build.targets", "global.json")) {
@@ -235,51 +230,23 @@ function Get-DevBuildScope {
             $managedChanged = $true
         }
     }
-    foreach ($nativeScript in @("scripts\Generate-GlassShaders.ps1", "scripts\Prepare-VNotchNative.ps1")) {
-        $p = Join-Path $repoRoot $nativeScript
-        if ([IO.File]::Exists($p) -and [IO.File]::GetLastWriteTimeUtc($p).Ticks -gt $nativeTicks) {
-            $nativeChanged = $true
-        }
-    }
 
     $skipDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($d in @(".git", ".vs", ".cache", ".codegraph", ".github", ".agents", "artifacts", "bin", "obj", "TestResults", "Tests", "Tools", "Uninstall", "Introduction", "scripts")) {
+    foreach ($d in @(".git", ".vs", ".cache", ".codegraph", ".github", ".agents", "artifacts", "bin", "obj", "rust", "TestResults", "Tests", "Tools", "Introduction", "scripts")) {
         $null = $skipDirs.Add($d)
     }
-    $nativeOutDir = [IO.Path]::GetFullPath((Join-Path $repoRoot "Native\out"))
-    $nativeRootDir = [IO.Path]::GetFullPath((Join-Path $repoRoot "Native"))
-    $shadersRootDir = [IO.Path]::GetFullPath((Join-Path $repoRoot "Shaders"))
-    $toolsShaderDir = [IO.Path]::GetFullPath((Join-Path $repoRoot "Tools\ShaderCompiler"))
     $stack = [System.Collections.Generic.Stack[IO.DirectoryInfo]]::new()
     foreach ($dir in ([IO.DirectoryInfo]::new($repoRoot)).GetDirectories()) {
         if (-not $skipDirs.Contains($dir.Name)) { $stack.Push($dir) }
     }
-    if ([IO.Directory]::Exists($toolsShaderDir)) {
-        $stack.Push([IO.DirectoryInfo]::new($toolsShaderDir))
-    }
 
-    while ($stack.Count -gt 0 -and (-not $nativeChanged -or -not $managedChanged)) {
+    while ($stack.Count -gt 0 -and -not $managedChanged) {
         $cur = $stack.Pop()
-        $full = $cur.FullName
-        if ($full.Equals($nativeOutDir, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-        $isNativeTree = $full.StartsWith($nativeRootDir, [System.StringComparison]::OrdinalIgnoreCase) -or
-                        $full.StartsWith($shadersRootDir, [System.StringComparison]::OrdinalIgnoreCase) -or
-                        $full.StartsWith($toolsShaderDir, [System.StringComparison]::OrdinalIgnoreCase)
-
         $dirTicks = $cur.LastWriteTimeUtc.Ticks
-        if ($isNativeTree) {
-            if ($dirTicks -gt $nativeTicks) { $nativeChanged = $true }
-        } else {
-            if ($dirTicks -gt $binTicks) { $managedChanged = $true }
-        }
+        if ($dirTicks -gt $binTicks) { $managedChanged = $true }
 
         foreach ($f in $cur.EnumerateFiles()) {
-            $t = $f.LastWriteTimeUtc.Ticks
-            if ($isNativeTree) {
-                if ($t -gt $nativeTicks) { $nativeChanged = $true; break }
-            } else {
-                if ($t -gt $binTicks) { $managedChanged = $true; break }
-            }
+            if ($f.LastWriteTimeUtc.Ticks -gt $binTicks) { $managedChanged = $true; break }
         }
         foreach ($sub in $cur.EnumerateDirectories()) {
             if (-not $sub.Name.Equals("bin", [System.StringComparison]::OrdinalIgnoreCase) -and
@@ -289,23 +256,19 @@ function Get-DevBuildScope {
         }
     }
 
-    $reason = if (-not $nativeChanged -and -not $managedChanged) {
+    $reason = if (-not $managedChanged) {
         "Up-to-date (Fast Skip)"
-    } elseif ($nativeChanged -and -not $managedChanged) {
-        "Native-Only Fast Incremental"
-    } elseif (-not $nativeChanged -and $managedChanged) {
-        "C#/XAML Incremental (SkipNativeCompile)"
     } else {
         "Incremental --no-restore"
     }
-    return @{ Native = $nativeChanged; Managed = $managedChanged; Reason = $reason }
+    return @{ Managed = $managedChanged; Reason = $reason }
 }
 
 $buildScope = Get-DevBuildScope
 Write-TreeStep (Next-StepTag) "Compile ($($buildScope.Reason))"
 
 $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
-if (-not $buildScope.Native -and -not $buildScope.Managed) {
+if (-not $buildScope.Managed) {
     if ([IO.File]::GetLastWriteTimeUtc($outNativeDllPath).Ticks -gt [IO.File]::GetLastWriteTimeUtc($nativeDllPath).Ticks) {
         [IO.File]::Copy($outNativeDllPath, $nativeDllPath, $true)
     }
@@ -317,30 +280,16 @@ if (-not $buildScope.Native -and -not $buildScope.Managed) {
     $buildExitCode = 0
     try {
         [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
-        if ($buildScope.Native -and -not $buildScope.Managed) {
-            $buildArgs = @(
-                "msbuild", $csprojPath, "-t:BuildNativeDll", "-nologo", "-v:q", "-clp:NoSummary",
-                "-p:Configuration=Debug", "-p:NativeFastCompile=true"
-            )
-            $buildOutput = & dotnet @buildArgs 2>&1
-            $buildExitCode = $LASTEXITCODE
-            if ($buildExitCode -eq 0 -and [IO.File]::Exists($outNativeDllPath)) {
-                [IO.File]::Copy($outNativeDllPath, $nativeDllPath, $true)
-            }
-        } else {
-            # shortcut: skips /GL & /LTCG on dev builds, use scripts/b.ps1 or scripts/c.ps1 for LTCG verification
-            $buildArgs = @(
-                "build", $csprojPath, "-nologo", "-v:q", "-clp:NoSummary", "-m:2",
-                "-p:NativeFastCompile=true", "-p:RunAnalyzers=false",
-                "-p:EnforceCodeStyleInBuild=false", "-p:EnableNETAnalyzers=false",
-                "-p:CreateHardLinksForCopyFilesToOutputDirectoryIfPossible=true",
-                "-p:CreateHardLinksForCopyLocalIfPossible=true"
-            )
-            if ($useNoRestore) { $buildArgs += "--no-restore" }
-            if (-not $buildScope.Native) { $buildArgs += "-p:SkipNativeCompile=true" }
-            $buildOutput = & dotnet @buildArgs 2>&1
-            $buildExitCode = $LASTEXITCODE
-        }
+        $buildArgs = @(
+            "build", $csprojPath, "-nologo", "-v:q", "-clp:NoSummary", "-m:2",
+            "-p:RunAnalyzers=false",
+            "-p:EnforceCodeStyleInBuild=false", "-p:EnableNETAnalyzers=false",
+            "-p:CreateHardLinksForCopyFilesToOutputDirectoryIfPossible=true",
+            "-p:CreateHardLinksForCopyLocalIfPossible=true"
+        )
+        if ($useNoRestore) { $buildArgs += "--no-restore" }
+        $buildOutput = & dotnet @buildArgs 2>&1
+        $buildExitCode = $LASTEXITCODE
     } finally {
         [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = $prevPriority
     }
@@ -364,11 +313,11 @@ if (-not $buildScope.Native -and -not $buildScope.Managed) {
         }
     }
     if (-not (Test-Path $nativeDllPath)) {
-        Write-TreeItem "VNotch.Native.dll missing from build output directory: $nativeDllPath" -State Error
+        Write-TreeItem "vnotch_rust.dll missing from build output directory: $nativeDllPath" -State Error
         Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
         exit 1
     }
-    Write-TreeItem ("Built V-Notch.dll & VNotch.Native.dll in {0:N2}s." -f $buildSw.Elapsed.TotalSeconds) -State Success
+    Write-TreeItem ("Built V-Notch.dll & staged vnotch_rust.dll in {0:N2}s." -f $buildSw.Elapsed.TotalSeconds) -State Success
 }
 
 # --- 4. Launch --------------------------------------------------------------

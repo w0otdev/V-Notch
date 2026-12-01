@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using VNotch.Controllers;
 using VNotch.Services;
 using Xunit;
@@ -10,11 +11,11 @@ using Xunit;
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed class LiquidGlassCapturePolicyTests
+public sealed partial class LiquidGlassCapturePolicyTests
 {
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
+    private static partial bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
 
     [Theory]
     [InlineData(false, false, false)]
@@ -28,8 +29,12 @@ public sealed class LiquidGlassCapturePolicyTests
     public void GhostModeAloneControlsCaptureAcrossRenderers(bool gpu, bool ghost, bool legacyHide)
         => SharedStaTestRunner.RunAsync(async () =>
     {
-        using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", greeting: false);
+        await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", greeting: false);
         var window = fixture.Window;
+        window.ShowActivated = false;
+        window.Opacity = 0;
+        window.Show();
+        await Dispatcher.Yield(DispatcherPriority.Render);
         var hwnd = new WindowInteropHelper(window).EnsureHandle();
         using var controller = new LiquidGlassController(new Image(), () => hwnd, () => null);
         Set(controller, "_gpuMode", gpu);

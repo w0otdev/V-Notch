@@ -117,11 +117,8 @@ update_settings.ps1
 !/Tools/validate_locales.py
 !/Tools/TestSupport/
 !/Tools/UpdateCompatibility/
-!/Tools/ShaderCompiler/
-!/Tools/GlassGpuProbe/
 !/Tools/TranslationRuntime/
 !/Tools/MemoryProbe/
-/Native/out/translation/
 !/docs/TRANSLATION_LITE.md
 /changes
 build-installer.ps1
@@ -168,8 +165,6 @@ CLAUDE.md
 skills-lock.json
 .brooks-lint-history.json
 /.claude/
-!/Tools/NativePipelineBench/
-!/Tools/NativePipelineBench/README.md
 !/docs/native-pipeline-benchmark.md
 !/docs/native-hotpath-optimizations.md
 

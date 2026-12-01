@@ -77,8 +77,6 @@ ConvertTo-Json -InputObject @($global:commands) -Depth 5 |
                 commands.append(normalized)
             expected = {
                 "ArtifactsPath": root / "artifacts/pre-push",
-                "VNotchNativeArtifactPath": root / "artifacts/pre-push/native/VNotch.Native.dll",
-                "_VNotchNativeObjDir": root / "artifacts/pre-push/native/obj",
             }
             for command in commands:
                 properties = dict(arg[3:].split("=", 1) for arg in command if arg.startswith("-p:"))
@@ -91,7 +89,6 @@ ConvertTo-Json -InputObject @($global:commands) -Depth 5 |
         commands = self.run_hook()
         self.assertEqual(["restore", "build", "test"], [command[0] for command in commands])
         self.assertIn("--locked-mode", commands[0])
-        self.assertIn("-p:SkipNativeCompile=false", commands[1])
         self.assertIn("-warnaserror", commands[1])
         self.assertIn("--no-build", commands[2])
         self.assertIn("--no-restore", commands[2])

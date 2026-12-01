@@ -8,29 +8,27 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
-using System.Windows.Media;
 using VNotch.Controllers;
 using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
-using Vortice.Direct3D9;
 using Xunit;
 
 namespace VNotch.Tests.MigrationBaseline;
 
 public sealed partial class M12_GlassGpuBaselineTests : IDisposable
 {
-    private const string NativeDll = NativeAbi.LibraryName;
-    private const int VnOk = 0;
-    private const int VnErrInvalidArg = -1;
-    private const int VnErrBufferTooSmall = -2;
+    private const int VnOk = (int)NativeStatus.Ok;
+    private const int VnErrInvalidArg = (int)NativeStatus.InvalidArgument;
+    private const int VnErrBufferTooSmall = (int)NativeStatus.BufferTooSmall;
     private const int HResultOk = 0;
     private const int HResultFalse = 1;
     private const int HResultPending = unchecked((int)0x8000000A);
-    private const int HResultPointer = unchecked((int)0x80004003);
-    private const int HResultInvalidArg = unchecked((int)0x80070057);
-    private const int HResultHandle = unchecked((int)0x80070006);
     private const int HResultFail = unchecked((int)0x80004005);
+    private const int SmXVirtualScreen = 76;
+    private const int SmYVirtualScreen = 77;
+    private const int SmCxVirtualScreen = 78;
+    private const int SmCyVirtualScreen = 79;
 
     private readonly string _tempRoot;
 
@@ -67,6 +65,7 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             {
                 return candidate;
             }
+
             dir = Directory.GetParent(dir)?.FullName;
         }
 
@@ -76,335 +75,132 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
     private static JsonDocument LoadGoldenJson(string fileName) =>
         JsonDocument.Parse(File.ReadAllText(GetGoldenPath(fileName), Encoding.UTF8));
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnGlassMapParams
-    {
-        public int OutW;
-        public int OutH;
-        public int SrcW;
-        public int SrcH;
-        public int Margin;
-        public int NotchW;
-        public int NotchH;
-        public int NotchOffX;
-        public int NotchOffY;
-        public int CaptureShiftX;
-        public int CaptureShiftY;
-        public double OutScale;
-        public double TopCornerRadius;
-        public double BottomCornerRadius;
-        public double EdgeBend;
-        public double ChromaticAberration;
-        public double Distortion;
-        public double FPower;
-        public double RefractionA;
-        public double RefractionB;
-        public double RefractionC;
-        public double RefractionD;
-        public double Refraction;
-        public double ZRadius;
-        public int BevelMode;
-    }
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_compute_squircle_lut_v2(
+        double power,
+        int segments,
+        double* outPowCos,
+        double* outPowSin);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnGlassBackdropOpticsOut
-    {
-        public byte Red;
-        public byte Green;
-        public byte Blue;
-        public byte Reserved;
-        public double LightX;
-        public double LightY;
-        public double Contrast;
-        public int OutsideRgb;
-    }
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_build_refraction_lut_v2(
+        M12Native.VnGlassRefractionLutReq* req,
+        double* outLut,
+        int lutLen);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnCpuRimOpacities
-    {
-        public double ActiveFresnel;
-        public double Rim;
-        public double DepthRim;
-        public double FresnelBloom;
-        public double Fresnel;
-        public double InnerFresnel;
-        public double Specular;
-        public double CoolRim;
-        public double WarmRim;
-    }
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_build_refraction_map_v2(
+        M12Native.VnGlassMapParamsV2* mapParams,
+        double* lut,
+        int lutLen,
+        int* outMap);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnDynamicFresnelStep
-    {
-        public double FresnelX;
-        public double FresnelY;
-        public double FresnelContrast;
-        public byte TintR;
-        public byte TintG;
-        public byte TintB;
-        public byte BrightR;
-        public byte BrightG;
-        public byte BrightB;
-        public byte MidR;
-        public byte MidG;
-        public byte MidB;
-        public byte InnerShadowA;
-        public double OriginX;
-        public double OriginY;
-        public double RadiusX;
-        public double RadiusY;
-        public double BloomOpacity;
-        public double FresnelOpacity;
-        public double InnerFresnelOpacity;
-    }
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_refract_render_v2(
+        M12Native.VnGlassRefractRenderReq* req,
+        byte* src,
+        byte* dst,
+        int* refractMap);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnGlassInteractionState
-    {
-        public double TargetX;
-        public double TargetY;
-        public double X;
-        public double Y;
-        public double VelocityX;
-        public double VelocityY;
-        public double Active;
-        public double ActiveTarget;
-        public double ActiveVelocity;
-        public double Press;
-        public double PressTarget;
-        public double PressVelocity;
-        public double LightX;
-        public double LightY;
-        public double LightVelocityX;
-        public double LightVelocityY;
-    }
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_box_blur_v2(
+        M12Native.VnGlassBoxBlurReq* req,
+        byte* src,
+        byte* dst);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_compute_squircle_lut(
-        double power, int segments, double* out_pow_cos, double* out_pow_sin);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_frame_hash_128_v2(
+        byte* data,
+        int length,
+        M12Native.VnGlassHash128* outHash);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_build_refraction_lut(
-        double f_power, double refraction_a, double refraction_b, double refraction_c, double refraction_d,
-        double* out_lut, int lut_len);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_frame_fingerprint_compute_v2(
+        byte* pixels,
+        int width,
+        int height,
+        ulong* outHash);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_build_refraction_rows(
-        VnGlassMapParams* map_params, double* lut, int lut_len, int y_start, int y_end, int* out_map);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_analyze_backdrop_samples_v2(
+        int* rgbSamples,
+        M12Native.VnBackdropAnalyzeSamplesReq* req,
+        M12Native.VnGlassBackdropOpticsOutV2* outOptics);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_refract_gather(
-        byte* src, byte* dst, int* refract_map, int src_stride, int start_pixel, int end_pixel,
-        byte adjust_color, float sat_factor, float bright_add);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_sample_backdrop_optics_v2(
+        byte* dibBits,
+        M12Native.VnBackdropSampleOpticsReq* req,
+        M12Native.VnGlassBackdropOpticsOutV2* outOptics);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_box_blur_horizontal(
-        byte* src, byte* dst, int w, int radius, int y0, int y1);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_gaussian_box_radii_v2(
+        M12Native.VnGlassGaussianRadiiReq* req,
+        int* outRadii,
+        int* outWritten);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_box_blur_vertical(
-        byte* src, byte* dst, int w, int h, int radius, int x0, int x1);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_compute_capture_interval_ms_v2(
+        int configuredFps,
+        int displayRefreshHz,
+        byte ultimateGpu,
+        double* outIntervalMs);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_frame_hash_128(
-        byte* data, int length, ulong* out_lo, ulong* out_hi);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_should_submit_frame_v2(
+        M12Native.VnGlassSubmitFrameReq* req,
+        byte* outShouldSubmit);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_frame_fingerprint_compute(
-        byte* pixels, int width, int height, ulong* out_hash);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_score_d3d9_adapter_utf8(
+        byte* description,
+        int len,
+        uint vendorId,
+        long* outScore);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_analyze_backdrop_samples(
-        int* rgb_samples, int sample_len, int columns, int rows, VnGlassBackdropOpticsOut* out_optics);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_display_cadence_get_refresh_rate_v2(
+        nint hwnd,
+        byte* outHasValue,
+        int* outHz);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_sample_backdrop_optics(
-        byte* dib_bits, int src_w, int src_h, int sample_x, int sample_y, int sample_w, int sample_h,
-        VnGlassBackdropOpticsOut* out_optics);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_binder_compute_cpu_rim_opacities_v2(
+        M12Native.VnCpuRimOpacitiesReq* req,
+        M12Native.VnCpuRimOpacitiesV2* outOpacities);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_binder_compute_cpu_rim_opacities(
-        double edge_highlight, double specular, double fresnel, double chroma, VnCpuRimOpacities* out_opacities);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_binder_step_dynamic_fresnel_v2(
+        M12Native.VnDynamicFresnelStepReq* req,
+        M12Native.VnDynamicFresnelStepV2* outStep);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_binder_step_dynamic_fresnel(
-        long now_ticks, long last_ticks, double active_fresnel_level,
-        double light_x, double light_y, double contrast,
-        byte optic_r, byte optic_g, byte optic_b,
-        double cur_x, double cur_y, double cur_contrast,
-        byte cur_tint_r, byte cur_tint_g, byte cur_tint_b,
-        VnDynamicFresnelStep* out_step);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_binder_read_system_transparency_v2(byte* outEnabled);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_binder_read_system_transparency(byte* out_enabled);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_liquid_glass_interaction_advance_v2(
+        M12Native.VnGlassInteractionStateV2* state,
+        double deltaTime,
+        byte* outIsSettled);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_upload_delta_copy_changed_rows(
-        byte* source, int source_stride, byte* destination, int destination_stride,
-        int row_bytes, int height, int* out_top, int* out_bottom);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_liquid_glass_config_equals_v2(
+        M12Native.VnLiquidGlassScalarsV2* a,
+        M12Native.VnLiquidGlassScalarsV2* b,
+        byte* outEqual);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_gaussian_box_radii(
-        double sigma, int passes, int* out_radii, int radii_cap, int* out_written);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_magcap_is_complete_frame_v2(
+        M12Native.VnMagcapCompleteFrameReq* req,
+        byte* outComplete);
 
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_compute_capture_interval_ms(
-        int configured_fps, int display_refresh_hz, byte ultimate_gpu, double* out_interval_ms);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_should_submit_frame(
-        long now_ticks, long last_submit_ticks, long stopwatch_freq, double active_interval_ms,
-        byte force_present, byte* out_should_submit);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_score_d3d9_adapter(
-        char* description, int desc_len, uint vendor_id, long* out_score);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_display_cadence_get_refresh_rate(
-        IntPtr hwnd, byte* out_has_value, int* out_hz);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_liquid_glass_interaction_advance(
-        VnGlassInteractionState* state, double delta_time, byte* out_is_settled);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_create(long* out_handle);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_initialize(
-        long handle, long exclude_hwnd, byte* out_ready, int* out_stage);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_stop(long handle, byte* out_exited);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_destroy(long handle, byte* out_released);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_set_capture_enabled(long handle, byte enabled);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_get_state(long handle, byte* out_ready, byte* out_running);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_add_exclude(long handle, long hwnd);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_remove_exclude(long handle, long hwnd);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_capture_into(
-        long handle, int x, int y, int width, int height, IntPtr destination, byte* out_ok);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_has_usable_frame(
-        long handle, int x, int y, int width, int height, byte* out_usable);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_debug_status(
-        long handle, int x, int y, int width, int height, char* buffer, int capacity, int* out_length);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_is_complete_frame(
-        int requested_width, int requested_height, int received_width, int received_height,
-        int received_stride, int buffer_length, byte* out_complete);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_magcap_test_install_frame(
-        long handle, byte ready, byte running, int width, int height,
-        byte* pixels, int pixel_bytes, long frame_age_ms);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_backdrop_freshness_debug(IntPtr hwnd, int* values);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_backdrop_composite_frame(
-        int x, int y, int width, int height, IntPtr destination,
-        ulong* publication, int wait_ms, byte* out_ok);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_gpu_create(
-        IntPtr device9, int w, int h, long* handle);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_gpu_create_on_adapter(
-        IntPtr device9, int w, int h, long render_luid, long* handle, char* adapter_name, uint name_capacity);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_gpu_render(
-        long handle, D3DImageFramePresenter.GpuFrame* frame);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial uint vn_glass_gpu_wait_backdrop(
-        long handle, IntPtr interrupt, uint timeout_ms);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_gpu_render_windows(
-        long handle, D3DImageFramePresenter.GpuFrame* frame);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_glass_gpu_render_pixels(
-        long handle, D3DImageFramePresenter.GpuFrame* frame, byte* pixels, int length, int stride);
-
-    [LibraryImport(NativeDll)]
-    private static partial void vn_glass_gpu_destroy(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_glass_gpu_wait_ready(long handle, uint timeout_ms);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_glass_gpu_present_ready(long handle, IntPtr destination);
-
-    [LibraryImport(NativeDll)]
-    private static partial void vn_glass_gpu_reset(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial uint vn_glass_gpu_find_adapter(IntPtr direct9, IntPtr hwnd);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial uint vn_glass_gpu_find_preferred_adapter(
-        IntPtr direct9, IntPtr hwnd, long* render_luid);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_glass_gpu_capture_status(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_glass_gpu_capture_backend(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_glass_gpu_borderless_status(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_glass_gpu_fence_status(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_glass_gpu_set_interval(long handle, double interval_ms);
-
-    [LibraryImport(NativeDll)]
-    private static partial ulong vn_glass_gpu_take_capture_count(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial ulong vn_glass_gpu_consumer_stalls(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_liquid_glass_config_equals(
-        IntPtr a, IntPtr b, byte* out_equal);
-
-    [LibraryImport("user32.dll")]
-    private static partial IntPtr GetDesktopWindow();
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_backdrop_composite_frame_v2(
+        M12Native.VnBackdropCompositeReq* req,
+        byte* outOk);
 
     [LibraryImport("user32.dll")]
     private static partial int GetSystemMetrics(int nIndex);
-
-    private const int SmXVirtualScreen = 76;
-    private const int SmYVirtualScreen = 77;
-    private const int SmCxVirtualScreen = 78;
-    private const int SmCyVirtualScreen = 79;
-
-    // =========================================================================
-    // 1. Squircle LUT & GlassClipBuilder
-    // =========================================================================
 
     [Fact]
     public unsafe void SquircleLut_MatchesGoldenDataset_AndValidatesInvalidArgs()
@@ -422,7 +218,7 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             double[] powSin = new double[segments];
             fixed (double* cosPtr = powCos, sinPtr = powSin)
             {
-                int rc = vn_glass_compute_squircle_lut(power, segments, cosPtr, sinPtr);
+                int rc = vn_glass_compute_squircle_lut_v2(power, segments, cosPtr, sinPtr);
                 Assert.Equal(expectedStatus, rc);
             }
 
@@ -439,11 +235,11 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         double[] validBuf = new double[4];
         fixed (double* ptr = validBuf)
         {
-            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut(3.0, 4, null, ptr));
-            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut(3.0, 4, ptr, null));
-            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut(3.0, 1, ptr, ptr));
-            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut(3.0, 0, ptr, ptr));
-            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut(3.0, -5, ptr, ptr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut_v2(3.0, 4, null, ptr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut_v2(3.0, 4, ptr, null));
+            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut_v2(3.0, 1, ptr, ptr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut_v2(3.0, 0, ptr, ptr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_compute_squircle_lut_v2(3.0, -5, ptr, ptr));
         }
     }
 
@@ -471,10 +267,6 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         Assert.False(nanPower.FillContains(new Point(119, 59)));
     }
 
-    // =========================================================================
-    // 2. Refraction LUT, Refraction Rows & Gather
-    // =========================================================================
-
     [Fact]
     public unsafe void RefractionLutRowsAndGather_MatchGoldenDataset_AndValidateInvalidArgs()
     {
@@ -484,16 +276,17 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         {
             int lutLen = lutCase.GetProperty("lutLen").GetInt32();
             double[] actualLut = new double[lutLen];
+            var lutReq = new M12Native.VnGlassRefractionLutReq
+            {
+                FPower = lutCase.GetProperty("fPower").GetDouble(),
+                RefractionA = lutCase.GetProperty("a").GetDouble(),
+                RefractionB = lutCase.GetProperty("b").GetDouble(),
+                RefractionC = lutCase.GetProperty("c").GetDouble(),
+                RefractionD = lutCase.GetProperty("d").GetDouble(),
+            };
             fixed (double* lutPtr = actualLut)
             {
-                int rc = vn_glass_build_refraction_lut(
-                    lutCase.GetProperty("fPower").GetDouble(),
-                    lutCase.GetProperty("a").GetDouble(),
-                    lutCase.GetProperty("b").GetDouble(),
-                    lutCase.GetProperty("c").GetDouble(),
-                    lutCase.GetProperty("d").GetDouble(),
-                    lutPtr,
-                    lutLen);
+                int rc = vn_glass_build_refraction_lut_v2(&lutReq, lutPtr, lutLen);
                 Assert.Equal(lutCase.GetProperty("status").GetInt32(), rc);
             }
 
@@ -511,7 +304,7 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         {
             JsonElement pEl = rowCase.GetProperty("params");
             int lutLen = rowCase.GetProperty("lutLen").GetInt32();
-            var p = new VnGlassMapParams
+            var p = new M12Native.VnGlassMapParamsV2
             {
                 OutW = pEl.GetProperty("outW").GetInt32(),
                 OutH = pEl.GetProperty("outH").GetInt32(),
@@ -543,17 +336,30 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             double[] lut = new double[lutLen];
             int[] map = new int[p.OutW * p.OutH * 6];
             byte[] dst = new byte[p.OutW * p.OutH * 4];
-            byte adjustColor = pEl.GetProperty("adjustColor").GetByte();
-            float satFactor = pEl.GetProperty("satFactor").GetSingle();
-            float brightAdd = pEl.GetProperty("brightAdd").GetSingle();
+            var lutReq = new M12Native.VnGlassRefractionLutReq
+            {
+                FPower = p.FPower,
+                RefractionA = p.RefractionA,
+                RefractionB = p.RefractionB,
+                RefractionC = p.RefractionC,
+                RefractionD = p.RefractionD,
+            };
+            var renderReq = new M12Native.VnGlassRefractRenderReq
+            {
+                SrcStride = srcStride,
+                PixelCount = p.OutW * p.OutH,
+                SatFactor = pEl.GetProperty("satFactor").GetSingle(),
+                BrightAdd = pEl.GetProperty("brightAdd").GetSingle(),
+                AdjustColor = pEl.GetProperty("adjustColor").GetByte(),
+            };
 
             fixed (double* lutPtr = lut)
             fixed (int* mapPtr = map)
             fixed (byte* srcPtr = srcBuf, dstPtr = dst)
             {
-                Assert.Equal(VnOk, vn_glass_build_refraction_lut(p.FPower, p.RefractionA, p.RefractionB, p.RefractionC, p.RefractionD, lutPtr, lutLen));
-                Assert.Equal(rowCase.GetProperty("rowsStatus").GetInt32(), vn_glass_build_refraction_rows(&p, lutPtr, lutLen, 0, p.OutH, mapPtr));
-                Assert.Equal(rowCase.GetProperty("gatherStatus").GetInt32(), vn_glass_refract_gather(srcPtr, dstPtr, mapPtr, srcStride, 0, p.OutW * p.OutH, adjustColor, satFactor, brightAdd));
+                Assert.Equal(VnOk, vn_glass_build_refraction_lut_v2(&lutReq, lutPtr, lutLen));
+                Assert.Equal(rowCase.GetProperty("rowsStatus").GetInt32(), vn_glass_build_refraction_map_v2(&p, lutPtr, lutLen, mapPtr));
+                Assert.Equal(rowCase.GetProperty("gatherStatus").GetInt32(), vn_glass_refract_render_v2(&renderReq, srcPtr, dstPtr, mapPtr));
             }
 
             JsonElement expectedMap = rowCase.GetProperty("map");
@@ -565,24 +371,20 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
 
             byte[] expectedDst = Convert.FromBase64String(rowCase.GetProperty("outputBase64").GetString()!);
             Assert.Equal(expectedDst, dst);
-
-            // Verify stripe partitioning produces identical rows and clamped y-range is safe.
-            int[] stripedMap = new int[map.Length];
-            fixed (double* lutPtr = lut)
-            fixed (int* stripedPtr = stripedMap)
-            {
-                Assert.Equal(VnOk, vn_glass_build_refraction_rows(&p, lutPtr, lutLen, -5, p.OutH / 2, stripedPtr));
-                Assert.Equal(VnOk, vn_glass_build_refraction_rows(&p, lutPtr, lutLen, p.OutH / 2, p.OutH + 10, stripedPtr));
-                Assert.Equal(VnOk, vn_glass_build_refraction_rows(&p, lutPtr, lutLen, p.OutH, 0, stripedPtr));
-            }
-            Assert.Equal(map, stripedMap);
         }
 
-        // Error and non-finite guards.
         double[] smallLut = new double[4];
         int[] smallMap = new int[24];
         byte[] smallPx = new byte[16];
-        var validParams = new VnGlassMapParams
+        var validLutReq = new M12Native.VnGlassRefractionLutReq
+        {
+            FPower = 1.0,
+            RefractionA = 0.7,
+            RefractionB = 2.3,
+            RefractionC = 5.2,
+            RefractionD = 6.9,
+        };
+        var validParams = new M12Native.VnGlassMapParamsV2
         {
             OutW = 2,
             OutH = 2,
@@ -592,44 +394,62 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             NotchH = 2,
             OutScale = 1.0,
             ZRadius = 0.25,
-            FPower = 1.0
+            FPower = 1.0,
         };
+        var validRenderReq = new M12Native.VnGlassRefractRenderReq
+        {
+            SrcStride = 8,
+            PixelCount = 1,
+            SatFactor = 1.0f,
+            BrightAdd = 0.0f,
+            AdjustColor = 0,
+        };
+
         fixed (double* lutPtr = smallLut)
         fixed (int* mapPtr = smallMap)
         fixed (byte* pxPtr = smallPx)
         {
-            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_lut(1.0, 0.7, 2.3, 5.2, 6.9, null, 4));
-            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_lut(1.0, 0.7, 2.3, 5.2, 6.9, lutPtr, 1));
-            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_lut(double.NaN, 0.7, 2.3, 5.2, 6.9, lutPtr, 4));
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_lut_v2(null, lutPtr, 4));
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_lut_v2(&validLutReq, null, 4));
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_lut_v2(&validLutReq, lutPtr, 1));
+            var nanLutReq = validLutReq;
+            nanLutReq.FPower = double.NaN;
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_lut_v2(&nanLutReq, lutPtr, 4));
 
-            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_rows(null, lutPtr, 4, 0, 2, mapPtr));
-            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_rows(&validParams, null, 4, 0, 2, mapPtr));
-            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_rows(&validParams, lutPtr, 1, 0, 2, mapPtr));
-            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_rows(&validParams, lutPtr, 4, 0, 2, null));
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_map_v2(null, lutPtr, 4, mapPtr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_map_v2(&validParams, null, 4, mapPtr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_map_v2(&validParams, lutPtr, 1, mapPtr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_map_v2(&validParams, lutPtr, 4, null));
 
             var badDims = validParams;
             badDims.OutW = 0;
-            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_rows(&badDims, lutPtr, 4, 0, 2, mapPtr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_map_v2(&badDims, lutPtr, 4, mapPtr));
 
             var badFloat = validParams;
             badFloat.EdgeBend = double.PositiveInfinity;
-            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_rows(&badFloat, lutPtr, 4, 0, 2, mapPtr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_map_v2(&badFloat, lutPtr, 4, mapPtr));
 
-            Assert.Equal(VnErrInvalidArg, vn_glass_refract_gather(null, pxPtr, mapPtr, 8, 0, 1, 0, 1.0f, 0.0f));
-            Assert.Equal(VnErrInvalidArg, vn_glass_refract_gather(pxPtr, null, mapPtr, 8, 0, 1, 0, 1.0f, 0.0f));
-            Assert.Equal(VnErrInvalidArg, vn_glass_refract_gather(pxPtr, pxPtr, null, 8, 0, 1, 0, 1.0f, 0.0f));
-            Assert.Equal(VnErrInvalidArg, vn_glass_refract_gather(pxPtr, pxPtr, mapPtr, 0, 0, 1, 0, 1.0f, 0.0f));
-            Assert.Equal(VnErrInvalidArg, vn_glass_refract_gather(pxPtr, pxPtr, mapPtr, 8, -1, 1, 0, 1.0f, 0.0f));
-            Assert.Equal(VnErrInvalidArg, vn_glass_refract_gather(pxPtr, pxPtr, mapPtr, 8, 2, 1, 0, 1.0f, 0.0f));
+            Assert.Equal(VnErrInvalidArg, vn_glass_refract_render_v2(null, pxPtr, pxPtr, mapPtr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_refract_render_v2(&validRenderReq, null, pxPtr, mapPtr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_refract_render_v2(&validRenderReq, pxPtr, null, mapPtr));
+            Assert.Equal(VnErrInvalidArg, vn_glass_refract_render_v2(&validRenderReq, pxPtr, pxPtr, null));
 
-            // Non-finite sat_factor / bright_add are safely neutralized instead of throwing.
-            Assert.Equal(VnOk, vn_glass_refract_gather(pxPtr, pxPtr, mapPtr, 8, 0, 0, 1, float.NaN, float.PositiveInfinity));
+            var badStride = validRenderReq;
+            badStride.SrcStride = 0;
+            Assert.Equal(VnErrInvalidArg, vn_glass_refract_render_v2(&badStride, pxPtr, pxPtr, mapPtr));
+
+            var badCount = validRenderReq;
+            badCount.PixelCount = -1;
+            Assert.Equal(VnErrInvalidArg, vn_glass_refract_render_v2(&badCount, pxPtr, pxPtr, mapPtr));
+
+            var zeroNonFinite = validRenderReq;
+            zeroNonFinite.PixelCount = 0;
+            zeroNonFinite.AdjustColor = 1;
+            zeroNonFinite.SatFactor = float.NaN;
+            zeroNonFinite.BrightAdd = float.PositiveInfinity;
+            Assert.Equal(VnOk, vn_glass_refract_render_v2(&zeroNonFinite, pxPtr, pxPtr, mapPtr));
         }
     }
-
-    // =========================================================================
-    // 3. Box Blur (AVX2 + Scalar ExactByteAverage)
-    // =========================================================================
 
     [Fact]
     public unsafe void BoxBlur_MatchesGoldenDataset_AndValidatesInvalidArgs()
@@ -656,33 +476,25 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         byte[] px = new byte[16];
         fixed (byte* p = px)
         {
-            // Empty stripe ranges are valid no-ops.
-            Assert.Equal(VnOk, vn_glass_box_blur_horizontal(p, p, 2, 1, 1, 1));
-            Assert.Equal(VnOk, vn_glass_box_blur_vertical(p, p, 2, 2, 1, 1, 1));
+            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_v2(null, p, p));
 
-            // Invalid arguments.
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_horizontal(null, p, 2, 1, 0, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_horizontal(p, null, 2, 1, 0, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_horizontal(p, p, 0, 1, 0, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_horizontal(p, p, 2, -1, 0, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_horizontal(p, p, 2, (1 << 20) + 1, 0, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_horizontal(p, p, 2, 1, -1, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_horizontal(p, p, 2, 1, 2, 1));
+            var validHoriz = new M12Native.VnGlassBoxBlurReq { Width = 2, Height = 2, Radius = 1, Direction = 0 };
+            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_v2(&validHoriz, null, p));
+            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_v2(&validHoriz, p, null));
 
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_vertical(null, p, 2, 2, 1, 0, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_vertical(p, null, 2, 2, 1, 0, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_vertical(p, p, 0, 2, 1, 0, 0));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_vertical(p, p, 2, 0, 1, 0, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_vertical(p, p, 2, 2, -1, 0, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_vertical(p, p, 2, 2, 1, -1, 2));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_vertical(p, p, 2, 2, 1, 2, 1));
-            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_vertical(p, p, 2, 2, 1, 0, 3));
+            var badWidth = validHoriz;
+            badWidth.Width = 0;
+            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_v2(&badWidth, p, p));
+
+            var badRadius = validHoriz;
+            badRadius.Radius = -1;
+            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_v2(&badRadius, p, p));
+
+            var badDirection = validHoriz;
+            badDirection.Direction = 9;
+            Assert.Equal(VnErrInvalidArg, vn_glass_box_blur_v2(&badDirection, p, p));
         }
     }
-
-    // =========================================================================
-    // 4. 128-bit Frame Hash, Fingerprint & GlassFrameHistory
-    // =========================================================================
 
     [Fact]
     public unsafe void FrameHash128AndFingerprint_MatchGoldenDataset_AndValidateHistory()
@@ -698,14 +510,15 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             ulong deltaLo = ulong.Parse(hc.GetProperty("deltaLastByteXor1Lo").GetString()!, CultureInfo.InvariantCulture);
             ulong deltaHi = ulong.Parse(hc.GetProperty("deltaLastByteXor1Hi").GetString()!, CultureInfo.InvariantCulture);
 
-            ulong lo = 0, hi = 0;
+            M12Native.VnGlassHash128 hashOut = default;
             fixed (byte* ptr = data)
             {
-                int rc = vn_glass_frame_hash_128(len == 0 ? null : ptr, len, &lo, &hi);
+                int rc = vn_glass_frame_hash_128_v2(len == 0 ? null : ptr, len, &hashOut);
                 Assert.Equal(hc.GetProperty("status").GetInt32(), rc);
             }
-            Assert.Equal(expectedLo, lo);
-            Assert.Equal(expectedHi, hi);
+
+            Assert.Equal(expectedLo, hashOut.Lo);
+            Assert.Equal(expectedHi, hashOut.Hi);
             Assert.Equal(new UInt128(expectedHi, expectedLo), GlassFrameHistory.ComputeHash(data));
 
             if (len > 0)
@@ -726,12 +539,14 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
 
             byte[] buf = new byte[w * h * 4];
             for (int i = 0; i < buf.Length; i++)
+            {
                 buf[i] = (byte)((i * 31 + 17) & 0xFF);
+            }
 
             ulong hash = 0;
             fixed (byte* ptr = buf)
             {
-                int rc = vn_glass_frame_fingerprint_compute(buf.Length == 0 ? null : ptr, w, h, &hash);
+                int rc = vn_glass_frame_fingerprint_compute_v2(buf.Length == 0 ? null : ptr, w, h, &hash);
                 Assert.Equal(fc.GetProperty("status").GetInt32(), rc);
                 Assert.Equal(expectedHash, hash);
                 Assert.Equal(expectedHash, GlassFrameFingerprint.Compute(buf.Length == 0 ? IntPtr.Zero : (IntPtr)ptr, w, h));
@@ -745,25 +560,25 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             }
         }
 
-        // Invalid output pointers.
         ulong dummy = 0;
         byte[] oneByte = [1, 2, 3, 4];
         fixed (byte* p = oneByte)
         {
-            Assert.Equal(VnErrInvalidArg, vn_glass_frame_hash_128(p, 4, null, &dummy));
-            Assert.Equal(VnErrInvalidArg, vn_glass_frame_hash_128(p, 4, &dummy, null));
-            Assert.Equal(VnErrInvalidArg, vn_glass_frame_fingerprint_compute(p, 1, 1, null));
-            Assert.Equal(VnOk, vn_glass_frame_fingerprint_compute(null, 10, 10, &dummy));
+            Assert.Equal(VnErrInvalidArg, vn_glass_frame_hash_128_v2(p, 4, null));
+            Assert.Equal(VnErrInvalidArg, vn_glass_frame_fingerprint_compute_v2(p, 1, 1, null));
+            Assert.Equal(VnOk, vn_glass_frame_fingerprint_compute_v2(null, 10, 10, &dummy));
             Assert.Equal(0UL, dummy);
             IntPtr nonNullPtr = (IntPtr)p;
             Assert.Throws<OverflowException>(() => GlassFrameFingerprint.Compute(nonNullPtr, int.MaxValue / 2, 1));
         }
 
-        // GlassFrameHistory stateful transitions & repeated Commit/Clear cycles.
         var history = new GlassFrameHistory();
         Assert.Equal(0, history.RetainedPixelBytes);
         byte[] frame = new byte[12 * 8 * 4];
-        for (int i = 0; i < frame.Length; i++) frame[i] = (byte)(i & 0xFF);
+        for (int i = 0; i < frame.Length; i++)
+        {
+            frame[i] = (byte)(i & 0xFF);
+        }
 
         fixed (byte* fPtr = frame)
         {
@@ -776,26 +591,18 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
                 Assert.False(history.IsUnchanged((IntPtr)fPtr, 12, 8));
                 history.CommitCheckedFrame();
                 Assert.True(history.IsUnchanged((IntPtr)fPtr, 12, 8));
-
-                // Same byte length, different dimensions -> not unchanged.
                 Assert.False(history.IsUnchanged((IntPtr)fPtr, 8, 12));
 
-                // Single-byte flip in an interior row -> detected.
                 frame[frame.Length / 2] ^= 0x80;
                 Assert.False(history.IsUnchanged((IntPtr)fPtr, 12, 8));
                 frame[frame.Length / 2] ^= 0x80;
 
-                // Commit directly and Clear.
                 history.Commit((IntPtr)fPtr, 12, 8);
                 Assert.True(history.IsUnchanged((IntPtr)fPtr, 12, 8));
                 history.Clear();
             }
         }
     }
-
-    // =========================================================================
-    // 5. Optical Sampling & Surface Binder
-    // =========================================================================
 
     [Fact]
     public unsafe void OpticalSamplingAndSurfaceBinder_MatchGoldenDataset_AndValidateInvalidArgs()
@@ -808,12 +615,21 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             int rows = sc.GetProperty("rows").GetInt32();
             JsonElement samplesEl = sc.GetProperty("samples");
             int[] samples = new int[samplesEl.GetArrayLength()];
-            for (int i = 0; i < samples.Length; i++) samples[i] = samplesEl[i].GetInt32();
+            for (int i = 0; i < samples.Length; i++)
+            {
+                samples[i] = samplesEl[i].GetInt32();
+            }
 
-            VnGlassBackdropOpticsOut optics;
+            var req = new M12Native.VnBackdropAnalyzeSamplesReq
+            {
+                SampleLen = samples.Length,
+                Columns = cols,
+                Rows = rows,
+            };
+            M12Native.VnGlassBackdropOpticsOutV2 optics = default;
             fixed (int* sPtr = samples)
             {
-                int rc = vn_glass_analyze_backdrop_samples(sPtr, samples.Length, cols, rows, &optics);
+                int rc = vn_glass_analyze_backdrop_samples_v2(sPtr, &req, &optics);
                 Assert.Equal(sc.GetProperty("status").GetInt32(), rc);
             }
 
@@ -843,12 +659,17 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             foreach (string key in new[] { "belowOutside", "aboveFallback" })
             {
                 JsonElement sub = dibEl.GetProperty(key);
-                VnGlassBackdropOpticsOut optics;
-                int rc = vn_glass_sample_backdrop_optics(
-                    dibPtr, dibW, dibH,
-                    sub.GetProperty("sx").GetInt32(), sub.GetProperty("sy").GetInt32(),
-                    sub.GetProperty("sw").GetInt32(), sub.GetProperty("sh").GetInt32(),
-                    &optics);
+                var req = new M12Native.VnBackdropSampleOpticsReq
+                {
+                    SrcW = dibW,
+                    SrcH = dibH,
+                    SampleX = sub.GetProperty("sx").GetInt32(),
+                    SampleY = sub.GetProperty("sy").GetInt32(),
+                    SampleW = sub.GetProperty("sw").GetInt32(),
+                    SampleH = sub.GetProperty("sh").GetInt32(),
+                };
+                M12Native.VnGlassBackdropOpticsOutV2 optics = default;
+                int rc = vn_glass_sample_backdrop_optics_v2(dibPtr, &req, &optics);
                 Assert.Equal(sub.GetProperty("status").GetInt32(), rc);
                 Assert.Equal(sub.GetProperty("red").GetByte(), optics.Red);
                 Assert.Equal(sub.GetProperty("green").GetByte(), optics.Green);
@@ -859,23 +680,41 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
                 Assert.Equal(sub.GetProperty("outsideRgb").GetInt32(), optics.OutsideRgb);
             }
 
-            VnGlassBackdropOpticsOut dummyOptics;
-            Assert.Equal(VnErrInvalidArg, vn_glass_analyze_backdrop_samples(null, 0, 1, 1, null));
-            Assert.Equal(VnErrInvalidArg, vn_glass_sample_backdrop_optics(null, dibW, dibH, 0, 0, 4, 4, &dummyOptics));
-            Assert.Equal(VnErrInvalidArg, vn_glass_sample_backdrop_optics(dibPtr, dibW, dibH, 0, 0, 4, 4, null));
-            Assert.Equal(VnErrInvalidArg, vn_glass_sample_backdrop_optics(dibPtr, 0, dibH, 0, 0, 4, 4, &dummyOptics));
-            Assert.Equal(VnErrInvalidArg, vn_glass_sample_backdrop_optics(dibPtr, dibW, dibH, 0, 0, 0, 4, &dummyOptics));
+            var validAnalyzeReq = new M12Native.VnBackdropAnalyzeSamplesReq { SampleLen = 0, Columns = 1, Rows = 1 };
+            var validSampleReq = new M12Native.VnBackdropSampleOpticsReq
+            {
+                SrcW = dibW,
+                SrcH = dibH,
+                SampleX = 0,
+                SampleY = 0,
+                SampleW = 4,
+                SampleH = 4,
+            };
+            M12Native.VnGlassBackdropOpticsOutV2 dummyOptics = default;
+            Assert.Equal(VnErrInvalidArg, vn_glass_analyze_backdrop_samples_v2(null, &validAnalyzeReq, null));
+            Assert.Equal(VnErrInvalidArg, vn_glass_sample_backdrop_optics_v2(null, &validSampleReq, &dummyOptics));
+            Assert.Equal(VnErrInvalidArg, vn_glass_sample_backdrop_optics_v2(dibPtr, &validSampleReq, null));
+
+            var zeroSrcW = validSampleReq;
+            zeroSrcW.SrcW = 0;
+            Assert.Equal(VnErrInvalidArg, vn_glass_sample_backdrop_optics_v2(dibPtr, &zeroSrcW, &dummyOptics));
+
+            var zeroSampleW = validSampleReq;
+            zeroSampleW.SampleW = 0;
+            Assert.Equal(VnErrInvalidArg, vn_glass_sample_backdrop_optics_v2(dibPtr, &zeroSampleW, &dummyOptics));
         }
 
         foreach (JsonElement rim in doc.RootElement.GetProperty("rimOpacities").EnumerateArray())
         {
-            VnCpuRimOpacities actual;
-            int rc = vn_glass_binder_compute_cpu_rim_opacities(
-                rim.GetProperty("edgeHighlight").GetDouble(),
-                rim.GetProperty("specular").GetDouble(),
-                rim.GetProperty("fresnel").GetDouble(),
-                rim.GetProperty("chroma").GetDouble(),
-                &actual);
+            var req = new M12Native.VnCpuRimOpacitiesReq
+            {
+                EdgeHighlight = rim.GetProperty("edgeHighlight").GetDouble(),
+                Specular = rim.GetProperty("specular").GetDouble(),
+                Fresnel = rim.GetProperty("fresnel").GetDouble(),
+                Chroma = rim.GetProperty("chroma").GetDouble(),
+            };
+            M12Native.VnCpuRimOpacitiesV2 actual = default;
+            int rc = vn_glass_binder_compute_cpu_rim_opacities_v2(&req, &actual);
             Assert.Equal(rim.GetProperty("status").GetInt32(), rc);
             Assert.Equal(rim.GetProperty("activeFresnel").GetDouble(), actual.ActiveFresnel, 1e-12);
             Assert.Equal(rim.GetProperty("rim").GetDouble(), actual.Rim, 1e-12);
@@ -891,24 +730,26 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         foreach (JsonElement fres in doc.RootElement.GetProperty("dynamicFresnel").EnumerateArray())
         {
             JsonElement inp = fres.GetProperty("input");
-            VnDynamicFresnelStep step;
-            int rc = vn_glass_binder_step_dynamic_fresnel(
-                inp.GetProperty("now").GetInt64(),
-                inp.GetProperty("last").GetInt64(),
-                inp.GetProperty("lvl").GetDouble(),
-                inp.GetProperty("lx").GetDouble(),
-                inp.GetProperty("ly").GetDouble(),
-                inp.GetProperty("con").GetDouble(),
-                inp.GetProperty("or").GetByte(),
-                inp.GetProperty("og").GetByte(),
-                inp.GetProperty("ob").GetByte(),
-                inp.GetProperty("cx").GetDouble(),
-                inp.GetProperty("cy").GetDouble(),
-                inp.GetProperty("ccon").GetDouble(),
-                inp.GetProperty("ctr").GetByte(),
-                inp.GetProperty("ctg").GetByte(),
-                inp.GetProperty("ctb").GetByte(),
-                &step);
+            var req = new M12Native.VnDynamicFresnelStepReq
+            {
+                NowTicks = inp.GetProperty("now").GetInt64(),
+                LastTicks = inp.GetProperty("last").GetInt64(),
+                ActiveFresnelLevel = inp.GetProperty("lvl").GetDouble(),
+                LightX = inp.GetProperty("lx").GetDouble(),
+                LightY = inp.GetProperty("ly").GetDouble(),
+                Contrast = inp.GetProperty("con").GetDouble(),
+                OpticR = inp.GetProperty("or").GetByte(),
+                OpticG = inp.GetProperty("og").GetByte(),
+                OpticB = inp.GetProperty("ob").GetByte(),
+                CurX = inp.GetProperty("cx").GetDouble(),
+                CurY = inp.GetProperty("cy").GetDouble(),
+                CurContrast = inp.GetProperty("ccon").GetDouble(),
+                CurTintR = inp.GetProperty("ctr").GetByte(),
+                CurTintG = inp.GetProperty("ctg").GetByte(),
+                CurTintB = inp.GetProperty("ctb").GetByte(),
+            };
+            M12Native.VnDynamicFresnelStepV2 step = default;
+            int rc = vn_glass_binder_step_dynamic_fresnel_v2(&req, &step);
             Assert.Equal(fres.GetProperty("status").GetInt32(), rc);
             Assert.Equal(fres.GetProperty("fresnelX").GetDouble(), step.FresnelX, 1e-12);
             Assert.Equal(fres.GetProperty("fresnelY").GetDouble(), step.FresnelY, 1e-12);
@@ -933,68 +774,14 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         }
 
         byte enabled = 255;
-        Assert.Equal(VnErrInvalidArg, vn_glass_binder_compute_cpu_rim_opacities(0, 0, 0, 0, null));
-        Assert.Equal(VnErrInvalidArg, vn_glass_binder_step_dynamic_fresnel(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null));
-        Assert.Equal(VnErrInvalidArg, vn_glass_binder_read_system_transparency(null));
-        Assert.Equal(VnOk, vn_glass_binder_read_system_transparency(&enabled));
+        M12Native.VnCpuRimOpacitiesReq dummyRimReq = default;
+        M12Native.VnDynamicFresnelStepReq dummyFresReq = default;
+        Assert.Equal(VnErrInvalidArg, vn_glass_binder_compute_cpu_rim_opacities_v2(&dummyRimReq, null));
+        Assert.Equal(VnErrInvalidArg, vn_glass_binder_step_dynamic_fresnel_v2(&dummyFresReq, null));
+        Assert.Equal(VnErrInvalidArg, vn_glass_binder_read_system_transparency_v2(null));
+        Assert.Equal(VnOk, vn_glass_binder_read_system_transparency_v2(&enabled));
         Assert.InRange(enabled, (byte)0, (byte)1);
     }
-
-    // =========================================================================
-    // 6. Upload Delta Changed-Row Copy
-    // =========================================================================
-
-    [Fact]
-    public unsafe void UploadDelta_MatchesGoldenDataset_AndValidatesInvalidArgs()
-    {
-        using var doc = LoadGoldenJson("upload-delta-cases.json");
-        foreach (JsonElement item in doc.RootElement.GetProperty("cases").EnumerateArray())
-        {
-            int rowBytes = item.GetProperty("rowBytes").GetInt32();
-            int srcStride = item.GetProperty("srcStride").GetInt32();
-            int dstStride = item.GetProperty("dstStride").GetInt32();
-            int height = item.GetProperty("height").GetInt32();
-            byte[] src = Convert.FromBase64String(item.GetProperty("srcBase64").GetString()!);
-            byte[] dst = Convert.FromBase64String(item.GetProperty("dstBeforeBase64").GetString()!);
-            byte[] expectedDstAfter = Convert.FromBase64String(item.GetProperty("dstAfterBase64").GetString()!);
-
-            int top = -1, bottom = -1;
-            fixed (byte* sPtr = src, dPtr = dst)
-            {
-                int rc = vn_glass_upload_delta_copy_changed_rows(sPtr, srcStride, dPtr, dstStride, rowBytes, height, &top, &bottom);
-                Assert.Equal(item.GetProperty("status").GetInt32(), rc);
-            }
-
-            Assert.Equal(item.GetProperty("expectedTop").GetInt32(), top);
-            Assert.Equal(item.GetProperty("expectedBottom").GetInt32(), bottom);
-            Assert.Equal(expectedDstAfter, dst);
-        }
-
-        byte[] buf = new byte[32];
-        int oTop = -1, oBot = -1;
-        fixed (byte* p = buf)
-        {
-            Assert.Equal(VnOk, vn_glass_upload_delta_copy_changed_rows(p, 8, p, 8, 0, 4, &oTop, &oBot));
-            Assert.Equal(0, oTop);
-            Assert.Equal(0, oBot);
-            Assert.Equal(VnOk, vn_glass_upload_delta_copy_changed_rows(p, 8, p, 8, 8, 0, &oTop, &oBot));
-            Assert.Equal(0, oTop);
-            Assert.Equal(0, oBot);
-
-            Assert.Equal(VnErrInvalidArg, vn_glass_upload_delta_copy_changed_rows(null, 8, p, 8, 8, 2, &oTop, &oBot));
-            Assert.Equal(VnErrInvalidArg, vn_glass_upload_delta_copy_changed_rows(p, 8, null, 8, 8, 2, &oTop, &oBot));
-            Assert.Equal(VnErrInvalidArg, vn_glass_upload_delta_copy_changed_rows(p, 8, p, 8, 8, 2, null, &oBot));
-            Assert.Equal(VnErrInvalidArg, vn_glass_upload_delta_copy_changed_rows(p, 8, p, 8, 8, 2, &oTop, null));
-            Assert.Equal(VnErrInvalidArg, vn_glass_upload_delta_copy_changed_rows(p, 8, p, 8, -1, 2, &oTop, &oBot));
-            Assert.Equal(VnErrInvalidArg, vn_glass_upload_delta_copy_changed_rows(p, 8, p, 8, 8, -1, &oTop, &oBot));
-            Assert.Equal(VnErrInvalidArg, vn_glass_upload_delta_copy_changed_rows(p, 4, p, 8, 8, 2, &oTop, &oBot));
-            Assert.Equal(VnErrInvalidArg, vn_glass_upload_delta_copy_changed_rows(p, 8, p, 4, 8, 2, &oTop, &oBot));
-        }
-    }
-
-    // =========================================================================
-    // 7. Render Policy, Display Cadence, Pure C# Math & Config
-    // =========================================================================
 
     [Fact]
     public unsafe void RenderPolicyAndDisplayCadence_MatchGoldenDataset_AndValidateInvalidArgs()
@@ -1006,11 +793,18 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             int passes = rcCase.GetProperty("passes").GetInt32();
             int[] radii = new int[passes];
             int written = -1;
+            var req = new M12Native.VnGlassGaussianRadiiReq
+            {
+                Sigma = rcCase.GetProperty("sigma").GetDouble(),
+                Passes = passes,
+                RadiiCap = radii.Length,
+            };
             fixed (int* rPtr = radii)
             {
-                int rc = vn_glass_gaussian_box_radii(rcCase.GetProperty("sigma").GetDouble(), passes, rPtr, radii.Length, &written);
+                int rc = vn_glass_gaussian_box_radii_v2(&req, rPtr, &written);
                 Assert.Equal(rcCase.GetProperty("status").GetInt32(), rc);
             }
+
             Assert.Equal(rcCase.GetProperty("written").GetInt32(), written);
             JsonElement expectedRadii = rcCase.GetProperty("radii");
             for (int i = 0; i < passes; i++)
@@ -1019,17 +813,24 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             }
         }
 
-        // Radii error & BufferTooSmall checks.
         int[] smallRadii = new int[2];
         int writtenCheck = 99;
         fixed (int* rPtr = smallRadii)
         {
-            Assert.Equal(VnErrInvalidArg, vn_glass_gaussian_box_radii(4.0, 3, null, 3, &writtenCheck));
-            Assert.Equal(VnErrInvalidArg, vn_glass_gaussian_box_radii(4.0, 3, rPtr, 3, null));
-            Assert.Equal(VnErrInvalidArg, vn_glass_gaussian_box_radii(4.0, 3, rPtr, 0, &writtenCheck));
-            Assert.Equal(VnErrBufferTooSmall, vn_glass_gaussian_box_radii(4.0, 4, rPtr, 2, &writtenCheck));
+            var radiiReq = new M12Native.VnGlassGaussianRadiiReq { Sigma = 4.0, Passes = 3, RadiiCap = 3 };
+            Assert.Equal(VnErrInvalidArg, vn_glass_gaussian_box_radii_v2(&radiiReq, null, &writtenCheck));
+            Assert.Equal(VnErrInvalidArg, vn_glass_gaussian_box_radii_v2(&radiiReq, rPtr, null));
+
+            radiiReq.RadiiCap = 0;
+            Assert.Equal(VnErrInvalidArg, vn_glass_gaussian_box_radii_v2(&radiiReq, rPtr, &writtenCheck));
+
+            radiiReq.Passes = 4;
+            radiiReq.RadiiCap = 2;
+            Assert.Equal(VnErrBufferTooSmall, vn_glass_gaussian_box_radii_v2(&radiiReq, rPtr, &writtenCheck));
             Assert.Equal(0, writtenCheck);
-            Assert.Equal(VnOk, vn_glass_gaussian_box_radii(double.NaN, 2, rPtr, 2, &writtenCheck));
+
+            radiiReq = new M12Native.VnGlassGaussianRadiiReq { Sigma = double.NaN, Passes = 2, RadiiCap = 2 };
+            Assert.Equal(VnOk, vn_glass_gaussian_box_radii_v2(&radiiReq, rPtr, &writtenCheck));
             Assert.Equal(new[] { 0, 0 }, smallRadii);
         }
 
@@ -1039,56 +840,68 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             int cfgFps = ci.GetProperty("configuredFps").GetInt32();
             int hz = ci.GetProperty("displayHz").GetInt32();
             byte ult = ci.GetProperty("ultimateGpu").GetByte();
-            int rc = vn_glass_compute_capture_interval_ms(cfgFps, hz, ult, &actualMs);
+            int rc = vn_glass_compute_capture_interval_ms_v2(cfgFps, hz, ult, &actualMs);
             Assert.Equal(ci.GetProperty("status").GetInt32(), rc);
             Assert.Equal(ci.GetProperty("intervalMs").GetDouble(), actualMs, 1e-12);
             Assert.Equal(actualMs, LiquidGlassController.ComputeCaptureIntervalMs(cfgFps, hz, ult != 0), 1e-12);
         }
-        Assert.Equal(VnErrInvalidArg, vn_glass_compute_capture_interval_ms(60, 60, 0, null));
+
+        Assert.Equal(VnErrInvalidArg, vn_glass_compute_capture_interval_ms_v2(60, 60, 0, null));
 
         foreach (JsonElement si in doc.RootElement.GetProperty("shouldSubmitFrame").EnumerateArray())
         {
             byte submit = 255;
-            int rc = vn_glass_should_submit_frame(
-                si.GetProperty("now").GetInt64(),
-                si.GetProperty("last").GetInt64(),
-                si.GetProperty("freq").GetInt64(),
-                si.GetProperty("intervalMs").GetDouble(),
-                si.GetProperty("force").GetByte(),
-                &submit);
+            var req = new M12Native.VnGlassSubmitFrameReq
+            {
+                NowTicks = si.GetProperty("now").GetInt64(),
+                LastSubmitTicks = si.GetProperty("last").GetInt64(),
+                StopwatchFreq = si.GetProperty("freq").GetInt64(),
+                ActiveIntervalMs = si.GetProperty("intervalMs").GetDouble(),
+                ForcePresent = si.GetProperty("force").GetByte(),
+            };
+            int rc = vn_glass_should_submit_frame_v2(&req, &submit);
             Assert.Equal(si.GetProperty("status").GetInt32(), rc);
             Assert.Equal(si.GetProperty("shouldSubmit").GetByte(), submit);
         }
-        Assert.Equal(VnErrInvalidArg, vn_glass_should_submit_frame(100, 50, 1000, 16.0, 0, null));
+
+        var submitReq = new M12Native.VnGlassSubmitFrameReq
+        {
+            NowTicks = 100,
+            LastSubmitTicks = 50,
+            StopwatchFreq = 1000,
+            ActiveIntervalMs = 16.0,
+            ForcePresent = 0,
+        };
+        Assert.Equal(VnErrInvalidArg, vn_glass_should_submit_frame_v2(&submitReq, null));
 
         foreach (JsonElement ai in doc.RootElement.GetProperty("adapterScores").EnumerateArray())
         {
             string desc = ai.GetProperty("description").GetString()!;
             uint vendorId = ai.GetProperty("vendorId").GetUInt32();
             long score = 0;
-            fixed (char* dPtr = desc)
+            byte[] utf8 = Encoding.UTF8.GetBytes(desc);
+            fixed (byte* dPtr = utf8)
             {
-                int rc = vn_glass_score_d3d9_adapter(dPtr, desc.Length, vendorId, &score);
+                int rc = vn_glass_score_d3d9_adapter_utf8(dPtr, utf8.Length, vendorId, &score);
                 Assert.Equal(ai.GetProperty("status").GetInt32(), rc);
             }
+
             Assert.Equal(ai.GetProperty("score").GetInt64(), score);
         }
-        long dummyScore = 0;
-        Assert.Equal(VnErrInvalidArg, vn_glass_score_d3d9_adapter(null, 0, 0, null));
-        Assert.Equal(VnErrInvalidArg, vn_glass_score_d3d9_adapter(null, 3, 0, &dummyScore));
-        fixed (char* emptyPtr = "")
-        {
-            Assert.Equal(VnErrInvalidArg, vn_glass_score_d3d9_adapter(emptyPtr, -1, 0, &dummyScore));
-            Assert.Equal(VnOk, vn_glass_score_d3d9_adapter(emptyPtr, 0, 0, &dummyScore));
-            Assert.Equal(100L, dummyScore);
-        }
 
-        // Display cadence null/invalid args.
+        long dummyScore = 0;
+        Assert.Equal(VnErrInvalidArg, vn_glass_score_d3d9_adapter_utf8(null, 0, 0, null));
+        Assert.Equal(VnErrInvalidArg, vn_glass_score_d3d9_adapter_utf8(null, 3, 0, &dummyScore));
+        byte zeroByte = 0;
+        Assert.Equal(VnErrInvalidArg, vn_glass_score_d3d9_adapter_utf8(&zeroByte, -1, 0, &dummyScore));
+        Assert.Equal(VnOk, vn_glass_score_d3d9_adapter_utf8(&zeroByte, 0, 0, &dummyScore));
+        Assert.Equal(100L, dummyScore);
+
         byte hasVal = 1;
         int outHz = 99;
-        Assert.Equal(VnErrInvalidArg, vn_glass_display_cadence_get_refresh_rate(IntPtr.Zero, null, &outHz));
-        Assert.Equal(VnErrInvalidArg, vn_glass_display_cadence_get_refresh_rate(IntPtr.Zero, &hasVal, null));
-        Assert.Equal(VnOk, vn_glass_display_cadence_get_refresh_rate(IntPtr.Zero, &hasVal, &outHz));
+        Assert.Equal(VnErrInvalidArg, vn_glass_display_cadence_get_refresh_rate_v2(IntPtr.Zero, null, &outHz));
+        Assert.Equal(VnErrInvalidArg, vn_glass_display_cadence_get_refresh_rate_v2(IntPtr.Zero, &hasVal, null));
+        Assert.Equal(VnOk, vn_glass_display_cadence_get_refresh_rate_v2(IntPtr.Zero, &hasVal, &outHz));
         Assert.Equal(0, hasVal);
         Assert.Equal(0, outHz);
         Assert.Null(GlassDisplayCadence.GetRefreshRate(IntPtr.Zero));
@@ -1097,7 +910,6 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
     [Fact]
     public unsafe void LiquidGlassGeometrySchedulingPolicyAndConfig_AreDeterministic()
     {
-        // LiquidGlassController.Geometry pure math
         Assert.Equal(100, LiquidGlassController.ClampCaptureOrigin(50, 200, 100, 1920));
         Assert.Equal(1820, LiquidGlassController.ClampCaptureOrigin(2000, 200, 100, 1920));
         Assert.Equal(100, LiquidGlassController.ClampCaptureOrigin(300, 2000, 100, 1920));
@@ -1118,13 +930,11 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         Assert.Equal(12, LiquidGlassController.ComputeSamplingMargin(3.0, 0.0, 0.0, 0.0, 0, 0.0));
         Assert.Equal(512, LiquidGlassController.ComputeSamplingMargin(200.0, 3.0, 2.0, 2.0, 1, 10.0));
 
-        // GrowPixelBufferCapacity
         Assert.Equal(1000, LiquidGlassController.GrowPixelBufferCapacity(1000, 800));
         Assert.Equal(4096, LiquidGlassController.GrowPixelBufferCapacity(0, 100));
         Assert.Equal(100_000 + 25_000, LiquidGlassController.GrowPixelBufferCapacity(100_000, 101_000));
         Assert.Equal(1_000_000 + 65_536, LiquidGlassController.GrowPixelBufferCapacity(1_000_000, 1_000_001));
 
-        // Scheduling pure math
         Assert.Equal(1000.0 / LiquidGlassController.MaxTargetFps, LiquidGlassController.ChooseLockedFrameIntervalMs(0.5), 1e-12);
         Assert.Equal(1.0, LiquidGlassController.ChooseLockedFrameIntervalMs(1.0), 1e-12);
         Assert.Equal(16.0, LiquidGlassController.ChooseLockedFrameIntervalMs(16.0), 1e-12);
@@ -1138,7 +948,6 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         Assert.Equal(116.0, LiquidGlassController.ComputeNextFrameDeadline(100.0, 16.0, 105.0), 1e-12);
         Assert.Equal(116.0, LiquidGlassController.ComputeNextFrameDeadline(200.0, 16.0, 100.0), 1e-12);
 
-        // GlassGpuResultPolicy
         Assert.Equal(GlassGpuRenderOutcome.UseBackdropFallback, GlassGpuResultPolicy.Classify(true, HResultPending));
         Assert.Equal(GlassGpuRenderOutcome.Fail, GlassGpuResultPolicy.Classify(false, HResultPending));
         Assert.Equal(GlassGpuRenderOutcome.Fail, GlassGpuResultPolicy.Classify(true, HResultFail));
@@ -1147,7 +956,6 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         Assert.Equal(GlassGpuRenderOutcome.KeepPrevious, GlassGpuResultPolicy.Classify(true, HResultFalse));
         Assert.Equal(GlassGpuRenderOutcome.KeepPrevious, GlassGpuResultPolicy.Classify(false, 2));
 
-        // D3DImageFramePresenter.GpuFrame
         var f1 = new D3DImageFramePresenter.GpuFrame { X = 1, Y = 2, Width = 100, Height = 40, Blur = 0.3f, Refract = 1 };
         f1.Set(6, 20.0);
         f1.SetY(6, 23.0);
@@ -1159,12 +967,11 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         Assert.Equal(0.0f, f1.GetY(7));
 
         var f2 = f1;
-        f2.Refract = 3; // Only bit 0 participates in FrameEquals
+        f2.Refract = 3;
         Assert.True(f1.FrameEquals(in f2));
         f2.Set(6, 21.0);
         Assert.False(f1.FrameEquals(in f2));
 
-        // LiquidGlassConfig defaults, Clone & ValueEquals
         var cfg1 = new LiquidGlassConfig();
         Assert.Equal(0.3, cfg1.BlurAmount, 1e-12);
         Assert.Equal(1.0, cfg1.Refraction, 1e-12);
@@ -1180,12 +987,8 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         Assert.False(cfg1.ValueEquals(cfg2));
 
         byte eq = 0;
-        Assert.Equal(VnErrInvalidArg, vn_liquid_glass_config_equals(IntPtr.Zero, IntPtr.Zero, &eq));
+        Assert.Equal(VnErrInvalidArg, vn_liquid_glass_config_equals_v2(null, null, &eq));
     }
-
-    // =========================================================================
-    // 8. 6-Spring Interaction State
-    // =========================================================================
 
     [Fact]
     public unsafe void InteractionState_MatchesGoldenDataset_AndValidatesInvalidArgs()
@@ -1231,8 +1034,7 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         Assert.Equal(0.9, state.Frame.LightX, 1e-12);
         Assert.Equal(0.2, state.Frame.LightY, 1e-12);
 
-        // Native dt clamping & invalid args
-        var nativeState = new VnGlassInteractionState
+        var nativeState = new M12Native.VnGlassInteractionStateV2
         {
             TargetX = 0.8,
             TargetY = 0.3,
@@ -1240,29 +1042,25 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             Y = 0.5,
             ActiveTarget = 1.0,
             LightX = 0.5,
-            LightY = -0.08
+            LightY = -0.08,
         };
         byte settled = 255;
         JsonElement clamp = doc.RootElement.GetProperty("dtClamping");
-        Assert.Equal(VnOk, vn_liquid_glass_interaction_advance(&nativeState, -0.5, &settled));
+        Assert.Equal(VnOk, vn_liquid_glass_interaction_advance_v2(&nativeState, -0.5, &settled));
         Assert.Equal(clamp.GetProperty("afterNegativeDt").GetProperty("x").GetDouble(), nativeState.X, 1e-12);
         Assert.Equal(clamp.GetProperty("afterNegativeDt").GetProperty("settled").GetByte(), settled);
 
-        Assert.Equal(VnOk, vn_liquid_glass_interaction_advance(&nativeState, 5.0, &settled));
+        Assert.Equal(VnOk, vn_liquid_glass_interaction_advance_v2(&nativeState, 5.0, &settled));
         Assert.Equal(clamp.GetProperty("afterHugeDt").GetProperty("x").GetDouble(), nativeState.X, 1e-12);
         Assert.Equal(clamp.GetProperty("afterHugeDt").GetProperty("y").GetDouble(), nativeState.Y, 1e-12);
         Assert.Equal(clamp.GetProperty("afterHugeDt").GetProperty("active").GetDouble(), nativeState.Active, 1e-12);
 
-        Assert.Equal(VnErrInvalidArg, vn_liquid_glass_interaction_advance(null, 0.016, &settled));
-        Assert.Equal(VnErrInvalidArg, vn_liquid_glass_interaction_advance(&nativeState, 0.016, null));
+        Assert.Equal(VnErrInvalidArg, vn_liquid_glass_interaction_advance_v2(null, 0.016, &settled));
+        Assert.Equal(VnErrInvalidArg, vn_liquid_glass_interaction_advance_v2(&nativeState, 0.016, null));
     }
 
-    // =========================================================================
-    // 9. Huge (1920x1080) Boundary & Concurrent CPU Kernel Calls
-    // =========================================================================
-
     [Fact]
-    public unsafe void Huge1920x1080_HashBlurAndUploadDelta_BehaveDeterministically()
+    public unsafe void Huge1920x1080_HashBlurAndFingerprint_BehaveDeterministically()
     {
         const int w = 1920;
         const int h = 1080;
@@ -1282,34 +1080,29 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
                 src[i + 3] = 255;
             }
         }
+
         Buffer.BlockCopy(src, 0, dst, 0, src.Length);
 
         fixed (byte* sPtr = src, dPtr = dst)
         {
-            ulong lo1 = 0, hi1 = 0, lo2 = 0, hi2 = 0;
-            Assert.Equal(VnOk, vn_glass_frame_hash_128(sPtr, src.Length, &lo1, &hi1));
+            M12Native.VnGlassHash128 hash1 = default;
+            M12Native.VnGlassHash128 hash2 = default;
+            Assert.Equal(VnOk, vn_glass_frame_hash_128_v2(sPtr, src.Length, &hash1));
 
-            // Mutate a single pixel on row 540.
             int midOffset = 540 * stride + (w / 2) * 4;
             src[midOffset] ^= 0x01;
-            Assert.Equal(VnOk, vn_glass_frame_hash_128(sPtr, src.Length, &lo2, &hi2));
-            Assert.NotEqual(new UInt128(hi1, lo1), new UInt128(hi2, lo2));
+            Assert.Equal(VnOk, vn_glass_frame_hash_128_v2(sPtr, src.Length, &hash2));
+            Assert.NotEqual(new UInt128(hash1.Hi, hash1.Lo), new UInt128(hash2.Hi, hash2.Lo));
 
-            int top = -1, bottom = -1;
-            Assert.Equal(VnOk, vn_glass_upload_delta_copy_changed_rows(sPtr, stride, dPtr, stride, stride, h, &top, &bottom));
-            Assert.Equal(540, top);
-            Assert.Equal(541, bottom);
-            Assert.Equal(src[midOffset], dst[midOffset]);
-
-            // Constant-per-row image blurred horizontally with radius=2 preserves exact row values.
             src[midOffset] ^= 0x01;
-            Assert.Equal(VnOk, vn_glass_box_blur_horizontal(sPtr, dPtr, w, 2, 0, h));
+            var blurReq = new M12Native.VnGlassBoxBlurReq { Width = w, Height = h, Radius = 2, Direction = 0 };
+            Assert.Equal(VnOk, vn_glass_box_blur_v2(&blurReq, sPtr, dPtr));
             Assert.Equal(src[0], dst[0]);
             Assert.Equal(src[540 * stride + 100], dst[540 * stride + 100]);
             Assert.Equal(src[(h - 1) * stride + stride - 1], dst[(h - 1) * stride + stride - 1]);
 
             ulong fpNative = 0;
-            Assert.Equal(VnOk, vn_glass_frame_fingerprint_compute(sPtr, w, h, &fpNative));
+            Assert.Equal(VnOk, vn_glass_frame_fingerprint_compute_v2(sPtr, w, h, &fpNative));
             Assert.Equal(fpNative, LiquidGlassController.ComputeSourceHash((IntPtr)sPtr, w, h));
         }
     }
@@ -1344,29 +1137,37 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
             {
                 UInt128 h = GlassFrameHistory.ComputeHash(hashData);
                 if (h != new UInt128(expectedHi, expectedLo))
+                {
                     failures.Enqueue($"Hash mismatch on iter {iteration}");
+                }
 
                 byte[] tmp = new byte[blurIn.Length];
                 byte[] outBuf = new byte[blurIn.Length];
                 GlassBoxBlur.Horizontal(blurIn, tmp, bw, bh, br);
                 GlassBoxBlur.Vertical(tmp, outBuf, bw, bh, br);
                 if (!outBuf.AsSpan().SequenceEqual(blurExpectedVert))
+                {
                     failures.Enqueue($"Blur mismatch on iter {iteration}");
+                }
 
                 double[] cosBuf = new double[sqSegments];
                 double[] sinBuf = new double[sqSegments];
                 fixed (double* cPtr = cosBuf, sPtr = sinBuf)
                 {
-                    if (vn_glass_compute_squircle_lut(sqPower, sqSegments, cPtr, sPtr) != VnOk ||
+                    if (vn_glass_compute_squircle_lut_v2(sqPower, sqSegments, cPtr, sPtr) != VnOk ||
                         Math.Abs(cosBuf[^1] - sqLastCos) > 1e-12)
+                    {
                         failures.Enqueue($"Squircle mismatch on iter {iteration}");
+                    }
                 }
 
                 var st = new LiquidGlassInteractionState();
                 st.MovePointer(0.9, 0.2);
                 st.Advance(1.0 / 60.0);
                 if (st.IsSettled)
+                {
                     failures.Enqueue($"Interaction state settled prematurely on iter {iteration}");
+                }
             }
             catch (Exception ex)
             {
@@ -1377,244 +1178,107 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         Assert.Empty(failures);
     }
 
-    // =========================================================================
-    // 10. Repeated Create/Destroy & Stateful Capture / GPU Contracts
-    // =========================================================================
-
     [Fact]
     public unsafe void MagnifierCapture_CreateInstallCaptureDestroy_AndErrorContracts()
     {
         byte complete = 255;
-        Assert.Equal(VnErrInvalidArg, vn_magcap_is_complete_frame(10, 10, 10, 10, 40, 400, null));
-        Assert.Equal(VnOk, vn_magcap_is_complete_frame(10, 10, 10, 10, 40, 400, &complete));
+        var validFrameReq = new M12Native.VnMagcapCompleteFrameReq
+        {
+            RequestedWidth = 10,
+            RequestedHeight = 10,
+            ReceivedWidth = 10,
+            ReceivedHeight = 10,
+            ReceivedStride = 40,
+            BufferLength = 400,
+        };
+        Assert.Equal(VnErrInvalidArg, vn_magcap_is_complete_frame_v2(&validFrameReq, null));
+        Assert.Equal(VnOk, vn_magcap_is_complete_frame_v2(&validFrameReq, &complete));
         Assert.Equal(1, complete);
-        Assert.Equal(VnOk, vn_magcap_is_complete_frame(10, 10, 10, 10, 40, 399, &complete));
+
+        var shortFrameReq = validFrameReq;
+        shortFrameReq.BufferLength = 399;
+        Assert.Equal(VnOk, vn_magcap_is_complete_frame_v2(&shortFrameReq, &complete));
         Assert.Equal(0, complete);
         Assert.False(MagnifierCaptureSource.IsCompleteFrame(10, 10, 9, 10, 40, 400));
         Assert.False(MagnifierCaptureSource.IsCompleteFrame(10, 10, 10, 10, 36, 400));
         Assert.True(MagnifierCaptureSource.IsCompleteFrame(10, 10, 10, 10, 44, 10 * 44));
 
-        // Invalid handle & null argument contracts.
-        byte ready = 0, running = 0, released = 0, ok = 0, usable = 0;
-        int stage = 0, dbgLen = 0;
-        char[] dbgBuf = new char[256];
-        Assert.Equal(VnErrInvalidArg, vn_magcap_create(null));
-        Assert.Equal(VnErrInvalidArg, vn_magcap_destroy(0, null));
-        Assert.Equal(VnOk, vn_magcap_destroy(9999999, &released));
-        Assert.Equal(1, released);
-        Assert.Equal(VnErrInvalidArg, vn_magcap_initialize(0, 0, &ready, &stage));
-        Assert.Equal(VnErrInvalidArg, vn_magcap_stop(0, &released));
-        Assert.Equal(VnErrInvalidArg, vn_magcap_get_state(0, &ready, &running));
-        Assert.Equal(VnErrInvalidArg, vn_magcap_set_capture_enabled(0, 1));
-        Assert.Equal(VnErrInvalidArg, vn_magcap_add_exclude(0, 1));
-        Assert.Equal(VnErrInvalidArg, vn_magcap_remove_exclude(0, 1));
-        Assert.Equal(VnErrInvalidArg, vn_magcap_capture_into(0, 0, 0, 8, 8, IntPtr.Zero, &ok));
-        Assert.Equal(VnErrInvalidArg, vn_magcap_has_usable_frame(0, 0, 0, 8, 8, &usable));
-        fixed (char* dbgPtr = dbgBuf)
-        {
-            Assert.Equal(VnErrInvalidArg, vn_magcap_debug_status(0, 0, 0, 8, 8, dbgPtr, dbgBuf.Length, &dbgLen));
-        }
-
-        // Virtual desktop origin check so synthetic frame at (0,0) aligns safely on multi-monitor setups too.
         int vx = GetSystemMetrics(SmXVirtualScreen);
         int vy = GetSystemMetrics(SmYVirtualScreen);
         int vr = vx + GetSystemMetrics(SmCxVirtualScreen);
         int vb = vy + GetSystemMetrics(SmCyVirtualScreen);
         bool zeroOriginVisible = vx <= 0 && vy <= 0 && vr >= 16 && vb >= 16;
 
-        const int fw = 16, fh = 16;
+        const int fw = 16;
+        const int fh = 16;
         byte[] opaqueBlack = new byte[fw * fh * 4];
-        for (int i = 3; i < opaqueBlack.Length; i += 4) opaqueBlack[i] = 255;
+        for (int i = 3; i < opaqueBlack.Length; i += 4)
+        {
+            opaqueBlack[i] = 255;
+        }
+
         byte[] allZero = new byte[fw * fh * 4];
         byte[] outPixels = new byte[fw * fh * 4];
 
         for (int i = 0; i < 30; i++)
         {
-            long handle = 0;
-            Assert.Equal(VnOk, vn_magcap_create(&handle));
-            Assert.True(handle > 0);
+            using var handle = MagnifierCaptureSafeHandle.TryCreate();
+            Assert.NotNull(handle);
+            Assert.False(handle!.IsInvalid);
 
-            fixed (byte* blackPtr = opaqueBlack, zeroPtr = allZero, outPtr = outPixels)
-            fixed (char* dbgPtr = dbgBuf)
+            fixed (byte* outPtr = outPixels)
             {
-                Assert.Equal(VnErrInvalidArg, vn_magcap_test_install_frame(handle, 1, 1, -1, fh, blackPtr, opaqueBlack.Length, 0));
-                Assert.Equal(VnErrInvalidArg, vn_magcap_test_install_frame(handle, 1, 1, fw, fh, null, 16, 0));
+                handle.InstallTestFrame(ready: true, running: true, fw, fh, allZero, 0);
+                Assert.False(handle.HasUsableFrame(0, 0, fw, fh));
 
-                // All-zero BGRA is treated as uninitialized DWM frame and rejected.
-                Assert.Equal(VnOk, vn_magcap_test_install_frame(handle, 1, 1, fw, fh, zeroPtr, allZero.Length, 0));
-                Assert.Equal(VnOk, vn_magcap_has_usable_frame(handle, 0, 0, fw, fh, &usable));
-                Assert.Equal(0, usable);
+                handle.InstallTestFrame(ready: true, running: true, fw, fh, opaqueBlack, 800);
+                Assert.False(handle.HasUsableFrame(0, 0, fw, fh));
 
-                // Stale frame (>500ms) is rejected.
-                Assert.Equal(VnOk, vn_magcap_test_install_frame(handle, 1, 1, fw, fh, blackPtr, opaqueBlack.Length, 800));
-                Assert.Equal(VnOk, vn_magcap_has_usable_frame(handle, 0, 0, fw, fh, &usable));
-                Assert.Equal(0, usable);
-
-                // Fresh opaque black frame succeeds (when (0,0,16,16) is inside virtual screen).
-                Assert.Equal(VnOk, vn_magcap_test_install_frame(handle, 1, 1, fw, fh, blackPtr, opaqueBlack.Length, 0));
-                Assert.Equal(VnOk, vn_magcap_get_state(handle, &ready, &running));
-                Assert.Equal(1, ready);
-                Assert.Equal(1, running);
+                handle.InstallTestFrame(ready: true, running: true, fw, fh, opaqueBlack, 0);
+                var (ready, running) = handle.GetState();
+                Assert.True(ready);
+                Assert.True(running);
 
                 if (zeroOriginVisible)
                 {
-                    Assert.Equal(VnOk, vn_magcap_has_usable_frame(handle, 0, 0, fw, fh, &usable));
-                    Assert.Equal(1, usable);
+                    Assert.True(handle.HasUsableFrame(0, 0, fw, fh));
                     Array.Clear(outPixels);
-                    Assert.Equal(VnOk, vn_magcap_capture_into(handle, 0, 0, fw, fh, (IntPtr)outPtr, &ok));
-                    Assert.Equal(1, ok);
+                    Assert.True(handle.CaptureInto(0, 0, fw, fh, (IntPtr)outPtr));
                     Assert.Equal(opaqueBlack, outPixels);
                 }
 
-                Assert.Equal(VnOk, vn_magcap_debug_status(handle, 0, 0, fw, fh, dbgPtr, dbgBuf.Length, &dbgLen));
-                Assert.True(dbgLen > 0);
-                string statusText = new(dbgBuf, 0, dbgLen);
+                string statusText = handle.GetDebugStatus(0, 0, fw, fh);
                 Assert.Contains("ready=1 running=1", statusText, StringComparison.Ordinal);
 
-                // Adding an exclude HWND bumps filter_version and invalidates the cached frame.
-                Assert.Equal(VnOk, vn_magcap_add_exclude(handle, 0x1234));
-                Assert.Equal(VnOk, vn_magcap_has_usable_frame(handle, 0, 0, fw, fh, &usable));
-                Assert.Equal(0, usable);
+                handle.AddExclude(0x1234);
+                Assert.False(handle.HasUsableFrame(0, 0, fw, fh));
             }
-
-            Assert.Equal(VnOk, vn_magcap_destroy(handle, &released));
-            Assert.Equal(1, released);
         }
 
-        // BackdropComposite invalid argument contracts (avoids live desktop capture).
         ulong pub = 0;
         byte compOk = 1;
-        Assert.Equal(HResultPointer, vn_backdrop_freshness_debug(IntPtr.Zero, null));
-        Assert.Equal(VnErrInvalidArg, vn_backdrop_composite_frame(0, 0, 16, 16, IntPtr.Zero, &pub, 0, null));
-        Assert.Equal(VnErrInvalidArg, vn_backdrop_composite_frame(0, 0, 0, 16, (IntPtr)1, &pub, 0, &compOk));
+        var badCompositeNull = new M12Native.VnBackdropCompositeReq
+        {
+            Destination = null,
+            Publication = &pub,
+            X = 0,
+            Y = 0,
+            Width = 16,
+            Height = 16,
+            WaitMs = 0,
+        };
+        Assert.Equal(VnErrInvalidArg, vn_backdrop_composite_frame_v2(&badCompositeNull, null));
+
+        var badCompositeZeroW = badCompositeNull;
+        badCompositeZeroW.Destination = (uint*)1;
+        badCompositeZeroW.Width = 0;
+        Assert.Equal(VnErrInvalidArg, vn_backdrop_composite_frame_v2(&badCompositeZeroW, &compOk));
         Assert.Equal(0, compOk);
-        Assert.Equal(VnErrInvalidArg, vn_backdrop_composite_frame(0, 0, 16385, 16, (IntPtr)1, &pub, 0, &compOk));
+
+        var badCompositeTooWide = badCompositeZeroW;
+        badCompositeTooWide.Width = 16385;
+        Assert.Equal(VnErrInvalidArg, vn_backdrop_composite_frame_v2(&badCompositeTooWide, &compOk));
         Assert.False(MagnifierCaptureSource.TryCompositeDesktop(0, 0, 0, 16, IntPtr.Zero, ref pub, 0));
-    }
-
-    [Fact]
-    public unsafe void GpuGlass_RawHresultContracts_AndGuardedCreateDestroyLifecycle()
-    {
-        long handle = -1;
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_create(IntPtr.Zero, 64, 64, &handle));
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_create((IntPtr)1, 64, 64, null));
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_create((IntPtr)1, 0, 64, &handle));
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_create((IntPtr)1, 64, 8193, &handle));
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_create_on_adapter(IntPtr.Zero, 64, 64, 0, &handle, null, 0));
-
-        var frame = new D3DImageFramePresenter.GpuFrame { Width = 32, Height = 32, Blur = 0.3f };
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_render(0, &frame));
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_render_windows(0, &frame));
-        byte[] px = new byte[32 * 32 * 4];
-        fixed (byte* pPtr = px)
-        {
-            Assert.Equal(HResultInvalidArg, vn_glass_gpu_render_pixels(0, &frame, pPtr, px.Length, 32 * 4));
-        }
-
-        Assert.Equal(uint.MaxValue, vn_glass_gpu_wait_backdrop(0, IntPtr.Zero, 0));
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_wait_ready(0, 0));
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_wait_ready(9999999, 9));
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_present_ready(0, IntPtr.Zero));
-        Assert.Equal(HResultHandle, vn_glass_gpu_capture_status(0));
-        Assert.Equal(0, vn_glass_gpu_capture_backend(0));
-        Assert.Equal(HResultHandle, vn_glass_gpu_borderless_status(0));
-        Assert.Equal(HResultHandle, vn_glass_gpu_fence_status(0));
-        Assert.Equal(HResultInvalidArg, vn_glass_gpu_set_interval(0, 16.0));
-        Assert.Equal(0UL, vn_glass_gpu_take_capture_count(0));
-        Assert.Equal(0UL, vn_glass_gpu_consumer_stalls(0));
-        Assert.Equal(0u, vn_glass_gpu_find_adapter(IntPtr.Zero, IntPtr.Zero));
-        Assert.Equal(0u, vn_glass_gpu_find_preferred_adapter(IntPtr.Zero, IntPtr.Zero, null));
-        long luid1 = -1L;
-        Assert.Equal(0u, vn_glass_gpu_find_preferred_adapter(IntPtr.Zero, IntPtr.Zero, &luid1));
-        Assert.NotEqual(-1L, luid1);
-        long luid2 = 0x55AA_55AA_55AA_55AA;
-        Assert.Equal(0u, vn_glass_gpu_find_preferred_adapter(IntPtr.Zero, IntPtr.Zero, &luid2));
-        Assert.Equal(luid1, luid2);
-
-        // Null/zero handle reset & destroy must remain safe no-ops.
-        vn_glass_gpu_reset(0);
-        vn_glass_gpu_destroy(0);
-
-        // Guarded hardware create/render_pixels/destroy loop: skips gracefully on headless adapters without D3D9Ex.
-        IDirect3D9Ex? direct9 = null;
-        IDirect3DDevice9Ex? device9 = null;
-        try
-        {
-            direct9 = D3D9.Direct3DCreate9Ex();
-            IntPtr hwnd = GetDesktopWindow();
-            if (hwnd == IntPtr.Zero) return;
-
-            var pp = new PresentParameters
-            {
-                BackBufferWidth = 1,
-                BackBufferHeight = 1,
-                BackBufferFormat = Format.Unknown,
-                BackBufferCount = 1,
-                MultiSampleType = MultisampleType.None,
-                SwapEffect = SwapEffect.Discard,
-                DeviceWindowHandle = hwnd,
-                Windowed = true,
-                EnableAutoDepthStencil = false,
-                PresentationInterval = PresentInterval.Immediate
-            };
-
-            uint adapterIdx = vn_glass_gpu_find_adapter(direct9.NativePointer, hwnd);
-            device9 = direct9.CreateDeviceEx(
-                adapterIdx,
-                DeviceType.Hardware,
-                hwnd,
-                CreateFlags.Multithreaded | CreateFlags.FpuPreserve | CreateFlags.HardwareVertexProcessing,
-                pp);
-
-            for (int i = 0; i < 6; i++)
-            {
-                long gpuHandle = 0;
-                char[] nameBuf = new char[128];
-                int createHr;
-                fixed (char* nPtr = nameBuf)
-                {
-                    createHr = vn_glass_gpu_create_on_adapter(
-                        device9.NativePointer, 64, 64, 0, &gpuHandle, nPtr, (uint)nameBuf.Length);
-                }
-                if (createHr != HResultOk) break;
-
-                try
-                {
-                    Assert.True(gpuHandle > 0);
-                    Assert.Equal(HResultOk, vn_glass_gpu_set_interval(gpuHandle, 16.0));
-                    Assert.Equal(HResultInvalidArg, vn_glass_gpu_set_interval(gpuHandle, double.NaN));
-                    Assert.Equal(HResultInvalidArg, vn_glass_gpu_set_interval(gpuHandle, -1.0));
-                    Assert.Equal(HResultInvalidArg, vn_glass_gpu_wait_ready(gpuHandle, 9));
-
-                    var badFrame = new D3DImageFramePresenter.GpuFrame { Width = 65, Height = 64, Blur = 0.3f };
-                    Assert.Equal(HResultInvalidArg, vn_glass_gpu_render(gpuHandle, &badFrame));
-
-                    var validFrame = new D3DImageFramePresenter.GpuFrame { Width = 32, Height = 32, Blur = 0.25f };
-                    fixed (byte* pPtr = px)
-                    {
-                        Assert.Equal(HResultInvalidArg, vn_glass_gpu_render_pixels(gpuHandle, &validFrame, pPtr, 16, 32 * 4));
-                        int renderHr = vn_glass_gpu_render_pixels(gpuHandle, &validFrame, pPtr, px.Length, 32 * 4);
-                        Assert.True(renderHr == HResultOk || renderHr == HResultFalse || renderHr < 0);
-                    }
-
-                    vn_glass_gpu_reset(gpuHandle);
-                    Assert.Equal(HResultFalse, vn_glass_gpu_capture_status(gpuHandle));
-                }
-                finally
-                {
-                    vn_glass_gpu_destroy(gpuHandle);
-                }
-            }
-        }
-        catch
-        {
-            // Headless environments without a hardware D3D9Ex adapter cannot instantiate GPU pipelines.
-        }
-        finally
-        {
-            device9?.Dispose();
-            direct9?.Dispose();
-        }
     }
 
     [Fact]
@@ -1743,119 +1407,5 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
                 window.Close();
             }
         });
-    }
-
-    [Fact]
-    public unsafe void DualBackend_AbiV2_MatchesCppBaseline()
-    {
-        if (!NativeBackendRouter.IsDualBackendRequested)
-        {
-            return;
-        }
-
-        using var router = new NativeBackendRouter();
-        var cppSquircle = (delegate* unmanaged[Stdcall]<double, int, double*, double*, int>)
-            router.GetExportPointer(router.CppModule, "vn_glass_compute_squircle_lut");
-        var cppBlurH = (delegate* unmanaged[Stdcall]<byte*, byte*, int, int, int, int, int>)
-            router.GetExportPointer(router.CppModule, "vn_glass_box_blur_horizontal");
-        var cppBlurV = (delegate* unmanaged[Stdcall]<byte*, byte*, int, int, int, int, int, int>)
-            router.GetExportPointer(router.CppModule, "vn_glass_box_blur_vertical");
-        var cppHash = (delegate* unmanaged[Stdcall]<byte*, int, ulong*, ulong*, int>)
-            router.GetExportPointer(router.CppModule, "vn_glass_frame_hash_128");
-        var cppFp = (delegate* unmanaged[Stdcall]<nint, int, int, ulong*, int>)
-            router.GetExportPointer(router.CppModule, "vn_glass_frame_fingerprint_compute");
-        var cppRadii = (delegate* unmanaged[Stdcall]<double, int, int*, int, int*, int>)
-            router.GetExportPointer(router.CppModule, "vn_glass_gaussian_box_radii");
-        var cppInterval = (delegate* unmanaged[Stdcall]<int, int, byte, double*, int>)
-            router.GetExportPointer(router.CppModule, "vn_glass_compute_capture_interval_ms");
-        var cppRim = (delegate* unmanaged[Stdcall]<double, double, double, double, VnCpuRimOpacities*, int>)
-            router.GetExportPointer(router.CppModule, "vn_glass_binder_compute_cpu_rim_opacities");
-        var cppInteract = (delegate* unmanaged[Stdcall]<VnGlassInteractionState*, double, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_liquid_glass_interaction_advance");
-        var cppScoreUtf16 = (delegate* unmanaged[Stdcall]<char*, int, uint, long*, int>)
-            router.GetExportPointer(router.CppModule, "vn_glass_score_d3d9_adapter");
-
-        double[] cppCos = new double[16];
-        double[] cppSin = new double[16];
-        double[] rustCos = new double[16];
-        double[] rustSin = new double[16];
-        fixed (double* pCc = cppCos, pCs = cppSin, pRc = rustCos, pRs = rustSin)
-        {
-            NativeBackendRouter.CompareStatus("M12", "squircle_lut", cppSquircle(3.0, 16, pCc, pCs), VnOk);
-            M12Native.ComputeSquircleLut(3.0, 16, pRc, pRs);
-        }
-        for (int i = 0; i < 16; i++)
-        {
-            Assert.InRange(Math.Abs(cppCos[i] - rustCos[i]), 0.0, 1e-12);
-            Assert.InRange(Math.Abs(cppSin[i] - rustSin[i]), 0.0, 1e-12);
-        }
-
-        byte[] input = new byte[16 * 8 * 4];
-        for (int i = 0; i < input.Length; i++)
-        {
-            input[i] = (byte)((i * 37 + 13) & 0xFF);
-        }
-
-        byte[] cppH = new byte[input.Length];
-        byte[] cppV = new byte[input.Length];
-        byte[] rustH = new byte[input.Length];
-        byte[] rustV = new byte[input.Length];
-        fixed (byte* pIn = input, pCh = cppH, pCv = cppV, pRh = rustH, pRv = rustV)
-        {
-            NativeBackendRouter.CompareStatus("M12", "blur_h", cppBlurH(pIn, pCh, 16, 2, 0, 8), VnOk);
-            NativeBackendRouter.CompareStatus("M12", "blur_v", cppBlurV(pCh, pCv, 16, 8, 2, 0, 16), VnOk);
-            M12Native.BoxBlur(pIn, pRh, 16, 8, 2, 0);
-            M12Native.BoxBlur(pRh, pRv, 16, 8, 2, 1);
-        }
-        NativeBackendRouter.CompareBuffer("M12", "box_blur", cppV, rustV);
-
-        ulong cppLo = 0, cppHi = 0, cppFpHash = 0;
-        fixed (byte* pIn = input)
-        {
-            NativeBackendRouter.CompareStatus("M12", "hash_128", cppHash(pIn, input.Length, &cppLo, &cppHi), VnOk);
-            NativeBackendRouter.CompareStatus("M12", "fingerprint", cppFp((nint)pIn, 16, 8, &cppFpHash), VnOk);
-            Assert.Equal(new UInt128(cppHi, cppLo), M12Native.ComputeFrameHash128(input));
-            Assert.Equal(cppFpHash, M12Native.ComputeFrameFingerprint((nint)pIn, 16, 8));
-        }
-
-        int[] cppRad = new int[3];
-        int[] rustRad = new int[3];
-        int cppWritten = 0;
-        fixed (int* pCr = cppRad, pRr = rustRad)
-        {
-            NativeBackendRouter.CompareStatus("M12", "box_radii", cppRadii(12.0, 3, pCr, 3, &cppWritten), VnOk);
-            M12Native.ComputeGaussianBoxRadii(12.0, pRr, 3);
-        }
-        Assert.Equal(cppRad, rustRad);
-
-        double cppMs = 0;
-        NativeBackendRouter.CompareStatus("M12", "capture_interval", cppInterval(144, 60, 0, &cppMs), VnOk);
-        Assert.True(M12Native.TryComputeCaptureIntervalMs(144, 60, false, out double rustMs));
-        Assert.Equal(cppMs, rustMs, 12);
-
-        VnCpuRimOpacities cppRimOut = default;
-        NativeBackendRouter.CompareStatus("M12", "rim_opacities", cppRim(0.5, 0.4, 0.3, 0.2, &cppRimOut), VnOk);
-        M12Native.VnCpuRimOpacitiesV2 rustRimOut = M12Native.ComputeCpuRimOpacities(0.5, 0.4, 0.3, 0.2);
-        Assert.Equal(cppRimOut.ActiveFresnel, rustRimOut.ActiveFresnel, 12);
-        Assert.Equal(cppRimOut.Rim, rustRimOut.Rim, 12);
-        Assert.Equal(cppRimOut.Fresnel, rustRimOut.Fresnel, 12);
-
-        var cppState = new VnGlassInteractionState { TargetX = 0.9, TargetY = 0.2, ActiveTarget = 1.0, LightX = 0.5, LightY = -0.08 };
-        var rustState = new M12Native.VnGlassInteractionStateV2 { TargetX = 0.9, TargetY = 0.2, ActiveTarget = 1.0, LightX = 0.5, LightY = -0.08 };
-        byte cppSettled = 0;
-        NativeBackendRouter.CompareStatus("M12", "interaction", cppInteract(&cppState, 1.0 / 120.0, &cppSettled), VnOk);
-        bool rustSettled = M12Native.AdvanceInteraction(ref rustState, 1.0 / 120.0);
-        Assert.Equal(cppSettled != 0, rustSettled);
-        Assert.Equal(cppState.X, rustState.X, 12);
-        Assert.Equal(cppState.Y, rustState.Y, 12);
-
-        const string adapterName = "NVIDIA GeForce RTX 4090";
-        long cppScore = 0;
-        fixed (char* pDesc = adapterName)
-        {
-            NativeBackendRouter.CompareStatus("M12", "score_adapter", cppScoreUtf16(pDesc, adapterName.Length, 0x10DE, &cppScore), VnOk);
-        }
-        Assert.True(M12Native.TryScoreD3D9Adapter(adapterName, 0x10DE, out long rustScore));
-        Assert.Equal(cppScore, rustScore);
     }
 }

@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Runtime.InteropServices;
 using VNotch.Services;
 using Xunit;
 
@@ -22,17 +21,6 @@ public sealed class StartupManagerFailureTests
         Assert.Throws<InvalidOperationException>(() => WindowsStartupManager.EnsureChangeSucceeded(-3, 0));
 
     [Theory]
-    [InlineData(1, 0)]
-    [InlineData(1, -1)]
-    [InlineData(1, 1)]
-    [InlineData(2, 0)]
-    public void InvalidNativeRequestsFailBeforeTouchingStartupRegistration(byte enable, int length)
-    {
-        Assert.NotEqual(0, SetEnabled(enable, 0, length, out int error));
-        Assert.Equal(87, error);
-    }
-
-    [Theory]
     [InlineData(1, 0u)]
     [InlineData(1, 1u)]
     [InlineData(2, 0u)]
@@ -46,7 +34,4 @@ public sealed class StartupManagerFailureTests
         Assert.NotEqual(0, rc);
         Assert.Equal(87, error);
     }
-
-    [DllImport("VNotch.Native.dll", EntryPoint = "vn_startup_set_enabled")]
-    private static extern int SetEnabled(byte enable, nint path, int length, out int error);
 }

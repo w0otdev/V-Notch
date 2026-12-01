@@ -1010,7 +1010,7 @@ try {
     if (Test-Path -LiteralPath $tempWorkDir) {
         Remove-Item -LiteralPath $tempWorkDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    foreach ($cleanupRel in @("Tests\TestResults", "Tests\bin", "Tools\ShaderCompiler\bin", "Tools\ShaderCompiler\obj")) {
+    foreach ($cleanupRel in @("Tests\TestResults", "Tests\bin")) {
         $cleanupPath = Join-Path $repoRoot $cleanupRel
         if (Test-Path -LiteralPath $cleanupPath) {
             Remove-Item -LiteralPath $cleanupPath -Recurse -Force -ErrorAction SilentlyContinue

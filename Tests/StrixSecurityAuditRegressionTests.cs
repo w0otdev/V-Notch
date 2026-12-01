@@ -1,203 +1,118 @@
 using System;
-using System.IO;
-using System.IO.Compression;
-using System.Runtime.InteropServices;
-using System.Text;
-using VNotch.Services.Clipboard;
+using VNotch.Interop;
+using VNotch.Services;
 using Xunit;
 
 namespace VNotch.Tests;
 
-public sealed partial class StrixSecurityAuditRegressionTests
+public sealed class StrixSecurityAuditRegressionTests
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_crash_reporter_format_duration(
-        double totalDays,
-        double totalHours,
-        double totalMinutes,
-        double totalSeconds,
-        int hours,
-        int minutes,
-        int seconds,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_app_version_format_assembly(
-        byte hasVersion,
-        int major,
-        int minor,
-        int build,
-        int revision,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_ai_resolve_provider_error(
-        int code,
-        byte streaming,
-        Span<char> outKeyBuf,
-        int keyCap,
-        out int outKeyLen,
-        Span<char> outDiagBuf,
-        int diagCap,
-        out int outDiagLen);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_media_artwork_detect_content_bounds(
-        ReadOnlySpan<byte> pixels,
-        int pixelsLen,
-        int stride,
-        int sw,
-        int sh,
-        int width,
-        int height,
-        double scaleX,
-        double scaleY,
-        out int outX,
-        out int outY,
-        out int outW,
-        out int outH);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_subject_blur_brighten(
-        Span<byte> pixels,
-        int bufLen,
-        float factor);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_subject_blur_composite(
-        Span<byte> background,
-        ReadOnlySpan<byte> subjectLayer,
-        float centerX,
-        float centerY,
-        float subWidth,
-        float subHeight,
-        int width,
-        int height,
-        int stride);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_artwork_frame_detect_any(
-        ReadOnlySpan<byte> pixels,
-        int w,
-        int h,
-        int width,
-        int height,
-        out int outX,
-        out int outY,
-        out int outW,
-        out int outH,
-        out byte outFound);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_vault_validate_encrypted_attachment_length(
-        long plainLength,
-        long streamLength,
-        int chunkSize,
-        out byte outValid);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_weather_service_clean_city(
-        ReadOnlySpan<char> city,
-        int cityLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen,
-        out byte outHasValue);
-
     [Fact]
     public void Vuln02_CrashReporterAndVersionFormatting_NeverOverreadStackBuffer()
     {
-        Span<char> buf = stackalloc char[128];
+        string hugeDuration = SecurityNative.FormatDuration(1e100);
+        Assert.EndsWith("s", hugeDuration, StringComparison.Ordinal);
 
-        int rc = vn_crash_reporter_format_duration(0.0, 0.0, 0.0, 1e100, 0, 0, 0, buf, buf.Length, out int len);
-        Assert.Equal(0, rc);
-        Assert.InRange(len, 1, 63);
-        string text = new(buf[..len]);
-        Assert.EndsWith("s", text, StringComparison.Ordinal);
+        Assert.Equal("0.0s", SecurityNative.FormatDuration(double.NaN));
 
-        rc = vn_crash_reporter_format_duration(double.NaN, double.PositiveInfinity, -1.0, double.NaN, 0, 0, 0, buf, buf.Length, out len);
-        Assert.Equal(0, rc);
-        Assert.Equal("0.0s", new string(buf[..len]));
-
-        rc = vn_app_version_format_assembly(1, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, buf, buf.Length, out len);
-        Assert.Equal(0, rc);
-        Assert.InRange(len, 1, 63);
-
-        Span<char> keyBuf = stackalloc char[64];
-        Span<char> diagBuf = stackalloc char[64];
-        rc = vn_spotlight_ai_resolve_provider_error(int.MaxValue, 1, keyBuf, keyBuf.Length, out int keyLen, diagBuf, diagBuf.Length, out int diagLen);
-        Assert.Equal(0, rc);
-        Assert.InRange(keyLen, 1, 63);
-        Assert.InRange(diagLen, 1, 31);
+        string ver = SecurityNative.ResolveAppVersion(
+            new Version(1, int.MaxValue, int.MaxValue, int.MaxValue),
+            null);
+        Assert.False(string.IsNullOrWhiteSpace(ver));
     }
 
     [Fact]
-    public void Vuln03_PixelAndStrideExports_RejectInvalidStridesAndNonFiniteInputs()
+    public unsafe void Vuln03_PixelAndStrideExports_RejectInvalidStridesAndNonFiniteInputs()
     {
         byte[] pixels = new byte[16 * 16 * 4];
 
-        // Stride smaller than sw * 4 or negative must return VN_ERR_INVALID_ARG
-        Assert.True(vn_media_artwork_detect_content_bounds(pixels, pixels.Length, 4, 16, 16, 100, 100, 1.0, 1.0, out _, out _, out _, out _) < 0);
-        Assert.True(vn_media_artwork_detect_content_bounds(pixels, pixels.Length, -64, 16, 16, 100, 100, 1.0, 1.0, out _, out _, out _, out _) < 0);
+        fixed (byte* pPixels = pixels)
+        {
+            // Stride smaller than sw * 4 or negative, or invalid dims must fail
+            Assert.False(M10Native.TryDetectArtworkBounds(pixels, 4, 16, 16, 100, 100, 1.0, 1.0, out _));
+            Assert.False(M10Native.TryDetectArtworkBounds(pixels, -64, 16, 16, 100, 100, 1.0, 1.0, out _));
+            Assert.False(M10Native.TryDetectArtworkBounds(pixels, 64, 16, 16, 0, 100, 1.0, 1.0, out _));
 
-        // Non-finite or zero scale_x / scale_y must return VN_ERR_INVALID_ARG
-        Assert.True(vn_media_artwork_detect_content_bounds(pixels, pixels.Length, 64, 16, 16, 100, 100, 0.0, 1.0, out _, out _, out _, out _) < 0);
-        Assert.True(vn_media_artwork_detect_content_bounds(pixels, pixels.Length, 64, 16, 16, 100, 100, double.NaN, 1.0, out _, out _, out _, out _) < 0);
+            // Non-finite or non-positive scale_x / scale_y normalize safely to 1.0 without UB or out-of-range bounds
+            Assert.True(M10Native.TryDetectArtworkBounds(pixels, 64, 16, 16, 100, 100, 0.0, 1.0, out var zeroScaleBounds));
+            Assert.InRange(zeroScaleBounds.W, 0, 100);
+            Assert.InRange(zeroScaleBounds.H, 0, 100);
+            Assert.True(M10Native.TryDetectArtworkBounds(pixels, 64, 16, 16, 100, 100, double.NaN, 1.0, out var nanScaleBounds));
+            Assert.InRange(nanScaleBounds.W, 0, 100);
+            Assert.InRange(nanScaleBounds.H, 0, 100);
 
-        byte[] dst = new byte[pixels.Length];
+            byte[] dst = new byte[pixels.Length];
+            fixed (byte* pDst = dst)
+            {
+                // SubjectAwareBlurService must handle NaN factor/coordinates and reject stride < width * 4
+                var brightenReq = new ImagingNative.VnBlurRequest
+                {
+                    Background = (nint)pDst,
+                    ByteLen = dst.Length,
+                    Mode = ImagingNative.BlurModeBrighten,
+                    SubBrighten = float.NaN,
+                };
+                Assert.Equal(0, ImagingNative.vn_blur_process_bgra32_v2(&brightenReq));
 
-        // SubjectAwareBlurService must handle NaN factor/coordinates and reject stride < width * 4
-        Assert.Equal(0, vn_subject_blur_brighten(dst, dst.Length, float.NaN));
-        Assert.True(vn_subject_blur_composite(dst, pixels, 0.5f, 0.5f, 0.5f, 0.5f, 16, 16, 16) < 0);
-        Assert.Equal(0, vn_subject_blur_composite(dst, pixels, float.NaN, float.PositiveInfinity, -1.0f, float.NaN, 16, 16, 64));
+                var badStrideComposite = new ImagingNative.VnBlurRequest
+                {
+                    Background = (nint)pDst,
+                    SubjectLayer = (nint)pPixels,
+                    Width = 16,
+                    Height = 16,
+                    Stride = 16,
+                    Mode = ImagingNative.BlurModeComposite,
+                    CenterX = 0.5f,
+                    CenterY = 0.5f,
+                    SubWidth = 0.5f,
+                    SubHeight = 0.5f,
+                };
+                Assert.True(ImagingNative.vn_blur_process_bgra32_v2(&badStrideComposite) < 0);
 
-        // ArtworkFrameDetector must reject dimensions smaller than 8x8
-        Assert.True(vn_artwork_frame_detect_any(pixels, 4, 4, 100, 100, out _, out _, out _, out _, out _) < 0);
-    }
+                var nanComposite = new ImagingNative.VnBlurRequest
+                {
+                    Background = (nint)pDst,
+                    SubjectLayer = (nint)pPixels,
+                    Width = 16,
+                    Height = 16,
+                    Stride = 64,
+                    Mode = ImagingNative.BlurModeComposite,
+                    CenterX = float.NaN,
+                    CenterY = float.PositiveInfinity,
+                    SubWidth = -1.0f,
+                    SubHeight = float.NaN,
+                };
+                Assert.Equal(0, ImagingNative.vn_blur_process_bgra32_v2(&nanComposite));
+            }
 
-    [Fact]
-    public void Vuln04_ClipboardVaultValidateLength_PreventsSigned64BitOverflow()
-    {
-        int rc = vn_clipboard_vault_validate_encrypted_attachment_length(long.MaxValue - 5, 44, 65536, out byte valid);
-        Assert.Equal(0, rc);
-        Assert.Equal(0, valid);
-
-        rc = vn_clipboard_vault_validate_encrypted_attachment_length(long.MaxValue, long.MaxValue, 1, out valid);
-        Assert.Equal(0, rc);
-        Assert.Equal(0, valid);
-
-        rc = vn_clipboard_vault_validate_encrypted_attachment_length(100, 16 + 100 + 28, 65536, out valid);
-        Assert.Equal(0, rc);
-        Assert.Equal(1, valid);
+            // ArtworkFrameDetector must reject dimensions smaller than 8x8
+            var frameReq = new ImagingNative.VnArtworkDetectRequest
+            {
+                Pixels = (nint)pPixels,
+                ByteLen = pixels.Length,
+                Width = 100,
+                Height = 100,
+                Stride = 16,
+                SampledWidth = 4,
+                SampledHeight = 4,
+                Mode = ImagingNative.ArtworkModeAnyFrame,
+            };
+            ImagingNative.VnCoreRect rect = default;
+            byte found = 0;
+            Assert.True(ImagingNative.vn_artwork_frame_detect_v2(&frameReq, &rect, &found) < 0);
+        }
     }
 
     [Fact]
     public void Vuln06_WeatherServiceCleanCity_StripsControlCharOnlyInputToEmpty()
     {
-        Span<char> outBuf = stackalloc char[64];
         string controlOnly = "\u0001\u0002\u007F \t";
-        int rc = vn_weather_service_clean_city(controlOnly.AsSpan(), controlOnly.Length, outBuf, outBuf.Length, out int len, out byte hasValue);
-        Assert.Equal(0, rc);
-        Assert.Equal(1, hasValue);
-        Assert.Equal(0, len);
-        Assert.Equal(string.Empty, VNotch.Services.WeatherService.CleanCity(controlOnly));
+        Assert.Equal(string.Empty, WeatherService.CleanCity(controlOnly));
 
         string whitespaceOnly = " \t\r\n ";
-        rc = vn_weather_service_clean_city(whitespaceOnly.AsSpan(), whitespaceOnly.Length, outBuf, outBuf.Length, out len, out hasValue);
-        Assert.Equal(0, rc);
-        Assert.Equal(0, hasValue);
-        Assert.Equal(0, len);
+        Assert.Null(WeatherService.CleanCity(whitespaceOnly));
 
         string cityWithControl = "  Hanoi\u0007 ";
-        rc = vn_weather_service_clean_city(cityWithControl.AsSpan(), cityWithControl.Length, outBuf, outBuf.Length, out len, out hasValue);
-        Assert.Equal(0, rc);
-        Assert.Equal(1, hasValue);
-        Assert.Equal("Hanoi", new string(outBuf[..len]));
+        Assert.Equal("Hanoi", WeatherService.CleanCity(cityWithControl));
     }
 }

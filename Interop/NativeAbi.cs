@@ -10,11 +10,8 @@ namespace VNotch.Interop;
 // Registration is cheap: the DLL is loaded and checked only on its first actual import.
 internal static class NativeAbi
 {
-    internal const string LibraryName = "VNotch.Native.dll";
     internal const string RustLibraryName = "vnotch_rust.dll";
-    private const string ShortLibraryName = "VNotch.Native";
     private const string ShortRustLibraryName = "vnotch_rust";
-    private const string BackendEnvVar = "VNOTCH_BACKEND";
     private const uint AbiMajorVersion = 2;
     private const uint AbiMinMinorVersion = 1;
     private const uint AbiRegistryHandleVersion = 1;
@@ -24,8 +21,6 @@ internal static class NativeAbi
     private static readonly ConcurrentDictionary<Assembly, byte> _registeredAssemblies = new();
     private static readonly Lazy<nint> _rustModule = new(
         () => LoadCheckedModule(Path.Combine(AppContext.BaseDirectory, RustLibraryName)),
-        LazyThreadSafetyMode.ExecutionAndPublication);
-    private static readonly Lazy<nint> _module = new(LoadCompatibleModule,
         LazyThreadSafetyMode.ExecutionAndPublication);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -61,35 +56,11 @@ internal static class NativeAbi
         }
     }
 
-    internal static string ResolveLibraryFileName()
-    {
-        string? backend = Environment.GetEnvironmentVariable(BackendEnvVar);
-        return string.Equals(backend?.Trim(), "rust", StringComparison.OrdinalIgnoreCase)
-            ? RustLibraryName
-            : LibraryName;
-    }
-
-    private static nint Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath)
-    {
-        if (string.Equals(name, RustLibraryName, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(name, ShortRustLibraryName, StringComparison.OrdinalIgnoreCase))
-        {
-            return _rustModule.Value;
-        }
-
-        return string.Equals(name, LibraryName, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(name, ShortLibraryName, StringComparison.OrdinalIgnoreCase)
-            ? _module.Value
-            : 0;
-    }
-
-    private static nint LoadCompatibleModule()
-    {
-        string fileName = ResolveLibraryFileName();
-        return string.Equals(fileName, RustLibraryName, StringComparison.OrdinalIgnoreCase)
+    private static nint Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath) =>
+        string.Equals(name, RustLibraryName, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, ShortRustLibraryName, StringComparison.OrdinalIgnoreCase)
             ? _rustModule.Value
-            : LoadCheckedModule(Path.Combine(AppContext.BaseDirectory, fileName));
-    }
+            : 0;
 
     internal static unsafe nint LoadCheckedModule(string path)
     {
@@ -126,9 +97,9 @@ internal static class NativeAbi
         }
     }
 
-    internal static void Validate(Info info, string libraryName = LibraryName)
+    internal static void Validate(Info info, string libraryName = RustLibraryName)
     {
-        string displayName = string.IsNullOrWhiteSpace(libraryName) ? LibraryName : libraryName;
+        string displayName = string.IsNullOrWhiteSpace(libraryName) ? RustLibraryName : libraryName;
         if (info.Size != Marshal.SizeOf<Info>() || info.Major != AbiMajorVersion || info.Minor < AbiMinMinorVersion ||
             info.PointerSize != (uint)IntPtr.Size || info.RegistryHandleVersion != AbiRegistryHandleVersion ||
             info.StatusVersion != AbiStatusVersion)

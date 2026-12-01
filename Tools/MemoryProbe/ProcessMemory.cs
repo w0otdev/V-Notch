@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
-internal static class ProcessMemory
+internal static partial class ProcessMemory
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct Counters
@@ -13,8 +13,9 @@ internal static class ProcessMemory
         public ulong SharedCommit;
     }
 
-    [DllImport("psapi.dll", SetLastError = true)]
-    private static extern bool GetProcessMemoryInfo(nint process, ref Counters counters, uint size);
+    [LibraryImport("psapi.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetProcessMemoryInfo(nint process, ref Counters counters, uint size);
 
     internal static object Read(Process process, double seconds, string phase)
     {

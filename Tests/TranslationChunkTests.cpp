@@ -1,4 +1,4 @@
-#include "../Native/Services/Translation/LiteTranslationChunks.h"
+#include "../Tools/TranslationRuntime/LiteTranslationChunks.h"
 #include <array>
 #include <cstdio>
 #include <string_view>

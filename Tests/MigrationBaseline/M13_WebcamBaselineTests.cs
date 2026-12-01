@@ -17,10 +17,8 @@ namespace VNotch.Tests.MigrationBaseline;
 
 public sealed partial class M13_WebcamBaselineTests : IDisposable
 {
-    private const string NativeDll = NativeAbi.LibraryName;
     private const int VnOk = 0;
     private const int VnErrInvalidArg = -1;
-    private const int HResultOk = 0;
     private const int HResultFalse = 1;
     private const int HResultNoInterface = unchecked((int)0x80004002);
     private const int HResultInvalidArg = unchecked((int)0x80070057);
@@ -70,60 +68,31 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
     private static JsonDocument LoadGoldenJson(string fileName) =>
         JsonDocument.Parse(File.ReadAllText(GetGoldenPath(fileName), Encoding.UTF8));
 
-    [LibraryImport(NativeDll)]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_webcam_convert_rgb_in_place(
         byte* pixels,
         int length,
         byte is_rgba,
         int alpha_mode);
 
-    [LibraryImport(NativeDll)]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_webcam_convert_gray8_to_bgra8(
         byte* src,
         int pixel_count,
         byte* dst);
 
-    [LibraryImport(NativeDll)]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_webcam_convert_nv12_to_bgra8(
         byte* src,
         int width,
         int height,
         byte* dst);
 
-    [LibraryImport(NativeDll)]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_webcam_convert_yuy2_to_bgra8(
         byte* src,
         int pixel_count,
         byte* dst);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_webcam_write_surface(
-        nint source,
-        byte* target,
-        int pitch,
-        int width,
-        int height);
-
-    [LibraryImport(NativeDll)]
-    private static unsafe partial int vn_webcam_gpu_create(
-        nint device,
-        int w,
-        int h,
-        long* handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_webcam_gpu_submit(
-        long handle,
-        nint surface,
-        nint owner);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_webcam_gpu_present(
-        long handle,
-        nint destination);
-
-    [LibraryImport(NativeDll)]
-    private static partial void vn_webcam_gpu_destroy(long handle);
 
     private static (byte b, byte g, byte r, byte a) ScalarBt601ToBgra(int y, int u, int v)
     {
@@ -511,103 +480,6 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
         Assert.Empty(failures);
     }
 
-    [Fact]
-    public unsafe void WriteSurface_MatchesGoldenVectors_And_EnforcesStrideAndComErrors()
-    {
-        using var doc = LoadGoldenJson("surface-write-cases.json");
-        foreach (var item in doc.RootElement.GetProperty("cases").EnumerateArray())
-        {
-            string formatName = item.GetProperty("pixelFormat").GetString()!;
-            BitmapPixelFormat format = Enum.Parse<BitmapPixelFormat>(formatName);
-            BitmapAlphaMode alphaMode = (BitmapAlphaMode)item.GetProperty("alphaMode").GetInt32();
-            int width = item.GetProperty("width").GetInt32();
-            int height = item.GetProperty("height").GetInt32();
-            int pitch = item.GetProperty("pitch").GetInt32();
-            int expectedHr = item.GetProperty("expectedHResult").GetInt32();
-            byte[] src = Convert.FromBase64String(item.GetProperty("srcBase64").GetString()!);
-            byte[] expectedTarget = Convert.FromBase64String(item.GetProperty("expectedTargetBase64").GetString()!);
-
-            using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(src.AsBuffer(), format, width, height, alphaMode);
-            byte[] target = new byte[pitch * height];
-            Array.Fill(target, (byte)0xCC);
-
-            nint bitmapPtr = ((WinRT.IWinRTObject)bitmap).NativeObject.ThisPtr;
-            fixed (byte* pTarget = target)
-            {
-                int hr = vn_webcam_write_surface(bitmapPtr, pTarget, pitch, width, height);
-                Assert.Equal(expectedHr, hr);
-                GC.KeepAlive(bitmap);
-            }
-
-            Assert.Equal(expectedTarget, target);
-        }
-
-        using var sampleBitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, 4, 4, BitmapAlphaMode.Premultiplied);
-        nint samplePtr = ((WinRT.IWinRTObject)sampleBitmap).NativeObject.ThisPtr;
-        byte[] dummyTarget = new byte[64];
-        fixed (byte* pDummy = dummyTarget)
-        {
-            Assert.Equal(HResultInvalidArg, vn_webcam_write_surface(nint.Zero, pDummy, 16, 4, 4));
-            Assert.Equal(HResultInvalidArg, vn_webcam_write_surface(samplePtr, null, 16, 4, 4));
-
-            foreach (var bad in doc.RootElement.GetProperty("invalidArgs").EnumerateArray())
-            {
-                int w = bad.GetProperty("width").GetInt32();
-                int h = bad.GetProperty("height").GetInt32();
-                int pitch = bad.GetProperty("pitch").GetInt32();
-                int expectedHr = bad.GetProperty("expectedHResult").GetInt32();
-                Assert.Equal(expectedHr, vn_webcam_write_surface(samplePtr, pDummy, pitch, w, h));
-            }
-
-            // Dimension mismatch vs SoftwareBitmap actual size (4x4 vs requested 8x4 or 4x8)
-            Assert.Equal(HResultInvalidArg, vn_webcam_write_surface(samplePtr, pDummy, 32, 8, 4));
-            Assert.Equal(HResultInvalidArg, vn_webcam_write_surface(samplePtr, pDummy, 16, 4, 8));
-
-            // Non-ISoftwareBitmap WinRT COM object -> E_NOINTERFACE
-            var nonBitmap = new PropertySet();
-            nint nonBitmapPtr = ((WinRT.IWinRTObject)nonBitmap).NativeObject.ThisPtr;
-            Assert.Equal(HResultNoInterface, vn_webcam_write_surface(nonBitmapPtr, pDummy, 16, 4, 4));
-            GC.KeepAlive(nonBitmap);
-        }
-        GC.KeepAlive(sampleBitmap);
-    }
-
-    [Theory]
-    [InlineData(BitmapPixelFormat.Nv12, 8, 4)]
-    [InlineData(BitmapPixelFormat.Yuy2, 8, 4)]
-    [InlineData(BitmapPixelFormat.Rgba16, 5, 3)]
-    public unsafe void WriteSurface_ConvertsNonDirectFormatsViaSoftwareBitmapConvert(
-        BitmapPixelFormat format, int width, int height)
-    {
-        using var source = format is BitmapPixelFormat.Nv12 or BitmapPixelFormat.Yuy2
-            ? new SoftwareBitmap(format, width, height)
-            : new SoftwareBitmap(format, width, height, BitmapAlphaMode.Premultiplied);
-        using var reference = SoftwareBitmap.Convert(source, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
-        byte[] expected = new byte[width * height * 4];
-        reference.CopyToBuffer(expected.AsBuffer());
-
-        int pitch = width * 4 + 12;
-        byte[] target = new byte[pitch * height];
-        Array.Fill(target, (byte)0xA5);
-
-        nint srcPtr = ((WinRT.IWinRTObject)source).NativeObject.ThisPtr;
-        fixed (byte* pTarget = target)
-        {
-            int hr = vn_webcam_write_surface(srcPtr, pTarget, pitch, width, height);
-            Assert.Equal(HResultOk, hr);
-            GC.KeepAlive(source);
-        }
-
-        int rowBytes = width * 4;
-        for (int y = 0; y < height; y++)
-        {
-            Assert.Equal(
-                expected.AsSpan(y * rowBytes, rowBytes).ToArray(),
-                target.AsSpan(y * pitch, rowBytes).ToArray());
-            Assert.All(target.AsSpan(y * pitch + rowBytes, pitch - rowBytes).ToArray(), b => Assert.Equal(0xA5, b));
-        }
-    }
-
     private static unsafe void CopyToBgra8Shim(SoftwareBitmap bitmap, byte[] output, int requiredSize, ref byte[] scratch)
     {
         BitmapPixelFormat format = bitmap.BitmapPixelFormat;
@@ -722,135 +594,8 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
         }
     }
 
-    [Fact]
-    public unsafe void WebcamGpu_InvalidArgsAndInvalidHandles_ReturnExpectedHResult()
-    {
-        using var doc = LoadGoldenJson("gpu-error-cases.json");
-
-        long outHandle = 999;
-        Assert.Equal(HResultInvalidArg, vn_webcam_gpu_create(nint.Zero, 64, 64, &outHandle));
-        Assert.Equal(HResultInvalidArg, vn_webcam_gpu_create(nint.Zero, 64, 64, null));
-
-        using var dummyObj = new SoftwareBitmap(BitmapPixelFormat.Bgra8, 2, 2, BitmapAlphaMode.Premultiplied);
-        nint dummyPtr = ((WinRT.IWinRTObject)dummyObj).NativeObject.ThisPtr;
-
-        foreach (var item in doc.RootElement.GetProperty("invalidHandles").EnumerateArray())
-        {
-            long badHandle = item.GetProperty("handle").GetInt64();
-            int expectedHr = item.GetProperty("expectedHResult").GetInt32();
-
-            Assert.Equal(expectedHr, vn_webcam_gpu_submit(badHandle, dummyPtr, dummyPtr));
-            Assert.Equal(expectedHr, vn_webcam_gpu_submit(badHandle, nint.Zero, dummyPtr));
-            Assert.Equal(expectedHr, vn_webcam_gpu_submit(badHandle, dummyPtr, nint.Zero));
-            Assert.Equal(expectedHr, vn_webcam_gpu_present(badHandle, dummyPtr));
-            Assert.Equal(expectedHr, vn_webcam_gpu_present(badHandle, nint.Zero));
-
-            // Destroy on invalid/zero handles must remain a safe no-op.
-            vn_webcam_gpu_destroy(badHandle);
-        }
-
-        GC.KeepAlive(dummyObj);
-    }
-
     [LibraryImport("user32.dll")]
     private static partial nint GetDesktopWindow();
-
-    [Fact]
-    public unsafe void WebcamGpu_RepeatedCreateDestroy_And_ErrorPaths_GuardedForHeadlessD3D9Ex()
-    {
-        using var doc = LoadGoldenJson("gpu-error-cases.json");
-        IDirect3D9Ex? direct9 = null;
-        IDirect3DDevice9Ex? device9 = null;
-        IDirect3DSurface9? backBuffer = null;
-
-        try
-        {
-            direct9 = D3D9.Direct3DCreate9Ex();
-            nint hwnd = GetDesktopWindow();
-            if (hwnd == nint.Zero) return;
-
-            var pp = new PresentParameters
-            {
-                BackBufferWidth = 64,
-                BackBufferHeight = 64,
-                BackBufferFormat = Format.A8R8G8B8,
-                BackBufferCount = 1,
-                MultiSampleType = MultisampleType.None,
-                SwapEffect = SwapEffect.Discard,
-                DeviceWindowHandle = hwnd,
-                Windowed = true,
-                EnableAutoDepthStencil = false,
-                PresentationInterval = PresentInterval.Immediate
-            };
-
-            device9 = direct9.CreateDeviceEx(
-                0,
-                DeviceType.Hardware,
-                hwnd,
-                CreateFlags.Multithreaded | CreateFlags.FpuPreserve | CreateFlags.HardwareVertexProcessing,
-                pp);
-
-            backBuffer = device9.GetBackBuffer(0, 0);
-
-            // Dimension bounds checks with a real D3D9Ex device.
-            long badHandle = 0;
-            Assert.Equal(HResultInvalidArg, vn_webcam_gpu_create(device9.NativePointer, 64, 64, null));
-            foreach (var badDim in doc.RootElement.GetProperty("invalidCreateDimensions").EnumerateArray())
-            {
-                int w = badDim.GetProperty("width").GetInt32();
-                int h = badDim.GetProperty("height").GetInt32();
-                int expectedHr = badDim.GetProperty("expectedHResult").GetInt32();
-                Assert.Equal(expectedHr, vn_webcam_gpu_create(device9.NativePointer, w, h, &badHandle));
-            }
-
-            using var nonDxgiSurface = new SoftwareBitmap(BitmapPixelFormat.Bgra8, 64, 64, BitmapAlphaMode.Premultiplied);
-            var nonClosableOwner = new PropertySet();
-            nint nonDxgiPtr = ((WinRT.IWinRTObject)nonDxgiSurface).NativeObject.ThisPtr;
-            nint ownerPtr = ((WinRT.IWinRTObject)nonClosableOwner).NativeObject.ThisPtr;
-
-            for (int cycle = 0; cycle < 10; cycle++)
-            {
-                long handle = 0;
-                int createHr = vn_webcam_gpu_create(device9.NativePointer, 64, 64, &handle);
-                if (createHr != HResultOk) break;
-
-                try
-                {
-                    Assert.True(handle > 0);
-                    // No frame queued -> Present returns S_FALSE (1).
-                    Assert.Equal(HResultFalse, vn_webcam_gpu_present(handle, backBuffer.NativePointer));
-                    // Null pointers on valid handle -> E_INVALIDARG.
-                    Assert.Equal(HResultInvalidArg, vn_webcam_gpu_submit(handle, nint.Zero, ownerPtr));
-                    Assert.Equal(HResultInvalidArg, vn_webcam_gpu_submit(handle, nonDxgiPtr, nint.Zero));
-                    Assert.Equal(HResultInvalidArg, vn_webcam_gpu_present(handle, nint.Zero));
-                    // Non-DXGI surface -> E_NOINTERFACE from QueryInterface(IDirect3DDxgiInterfaceAccess).
-                    Assert.Equal(HResultNoInterface, vn_webcam_gpu_submit(handle, nonDxgiPtr, ownerPtr));
-                }
-                finally
-                {
-                    vn_webcam_gpu_destroy(handle);
-                }
-
-                // Stale handle after destroy must reject submit/present and tolerate repeat destroy.
-                Assert.Equal(HResultInvalidArg, vn_webcam_gpu_present(handle, backBuffer.NativePointer));
-                Assert.Equal(HResultInvalidArg, vn_webcam_gpu_submit(handle, nonDxgiPtr, ownerPtr));
-                vn_webcam_gpu_destroy(handle);
-            }
-
-            GC.KeepAlive(nonDxgiSurface);
-            GC.KeepAlive(nonClosableOwner);
-        }
-        catch
-        {
-            // Headless environments without a hardware D3D9Ex adapter cannot instantiate GPU pipelines.
-        }
-        finally
-        {
-            backBuffer?.Dispose();
-            device9?.Dispose();
-            direct9?.Dispose();
-        }
-    }
 
     [Fact]
     public async Task WebcamCaptureController_Lifecycle_GracefulStop_And_BufferManagement()
@@ -1024,83 +769,5 @@ public sealed partial class M13_WebcamBaselineTests : IDisposable
             device9?.Dispose();
             direct9?.Dispose();
         }
-    }
-
-    [Fact]
-    public unsafe void DualBackend_AbiV2_MatchesCppBaseline()
-    {
-        if (!NativeBackendRouter.IsDualBackendRequested)
-        {
-            return;
-        }
-
-        using var router = new NativeBackendRouter();
-        var cppRgb = (delegate* unmanaged[Stdcall]<byte*, int, byte, int, int>)
-            router.GetExportPointer(router.CppModule, "vn_webcam_convert_rgb_in_place");
-        var cppGray = (delegate* unmanaged[Stdcall]<byte*, int, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_webcam_convert_gray8_to_bgra8");
-        var cppNv12 = (delegate* unmanaged[Stdcall]<byte*, int, int, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_webcam_convert_nv12_to_bgra8");
-        var cppYuy2 = (delegate* unmanaged[Stdcall]<byte*, int, byte*, int>)
-            router.GetExportPointer(router.CppModule, "vn_webcam_convert_yuy2_to_bgra8");
-        var cppGpuCreate = (delegate* unmanaged[Stdcall]<nint, int, int, long*, int>)
-            router.GetExportPointer(router.CppModule, "vn_webcam_gpu_create");
-
-        byte[] cppRgbBuf = { 11, 22, 33, 128, 44, 55, 66, 200 };
-        byte[] rustRgbBuf = (byte[])cppRgbBuf.Clone();
-        fixed (byte* pCpp = cppRgbBuf)
-        {
-            NativeBackendRouter.CompareStatus(
-                "M13",
-                "vn_webcam_convert_rgb_in_place",
-                cppRgb(pCpp, cppRgbBuf.Length, 1, 1),
-                M13Native.ConvertRgbInPlace(rustRgbBuf, isRgba: true, alphaMode: 1));
-        }
-        NativeBackendRouter.CompareBuffer("M13", "rgb_in_place", cppRgbBuf, rustRgbBuf);
-
-        byte[] graySrc = { 0, 42, 128, 255 };
-        byte[] cppGrayDst = new byte[16];
-        byte[] rustGrayDst = new byte[16];
-        fixed (byte* pSrc = graySrc, pDst = cppGrayDst)
-        {
-            NativeBackendRouter.CompareStatus(
-                "M13",
-                "vn_webcam_convert_gray8_to_bgra8",
-                cppGray(pSrc, graySrc.Length, pDst),
-                M13Native.ConvertGray8ToBgra8(graySrc, graySrc.Length, rustGrayDst));
-        }
-        NativeBackendRouter.CompareBuffer("M13", "gray8_to_bgra8", cppGrayDst, rustGrayDst);
-
-        byte[] nv12Src = { 16, 128, 235, 80, 90, 240 };
-        byte[] cppNv12Dst = new byte[16];
-        byte[] rustNv12Dst = new byte[16];
-        fixed (byte* pSrc = nv12Src, pDst = cppNv12Dst)
-        {
-            NativeBackendRouter.CompareStatus(
-                "M13",
-                "vn_webcam_convert_nv12_to_bgra8",
-                cppNv12(pSrc, 2, 2, pDst),
-                M13Native.ConvertNv12ToBgra8(nv12Src, 2, 2, rustNv12Dst));
-        }
-        NativeBackendRouter.CompareBuffer("M13", "nv12_to_bgra8", cppNv12Dst, rustNv12Dst);
-
-        byte[] yuy2Src = { 40, 100, 200, 180 };
-        byte[] cppYuy2Dst = new byte[8];
-        byte[] rustYuy2Dst = new byte[8];
-        fixed (byte* pSrc = yuy2Src, pDst = cppYuy2Dst)
-        {
-            NativeBackendRouter.CompareStatus(
-                "M13",
-                "vn_webcam_convert_yuy2_to_bgra8",
-                cppYuy2(pSrc, 2, pDst),
-                M13Native.ConvertYuy2ToBgra8(yuy2Src, 2, rustYuy2Dst));
-        }
-        NativeBackendRouter.CompareBuffer("M13", "yuy2_to_bgra8", cppYuy2Dst, rustYuy2Dst);
-
-        long cppHandle = 0;
-        Assert.Equal(HResultInvalidArg, cppGpuCreate(nint.Zero, 64, 64, &cppHandle));
-        Assert.False(WebcamGpuSafeHandle.TryCreate(nint.Zero, 64, 64, out _, out int rustStatus, out int rustHr));
-        Assert.Equal((int)NativeStatus.InvalidArgument, rustStatus);
-        Assert.Equal(HResultInvalidArg, rustHr);
     }
 }

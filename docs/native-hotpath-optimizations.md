@@ -66,11 +66,6 @@ The intermediate clipboard variant uses the old native DLL with the new stack/po
 - All native/source SHA-256 hashes and build logs are retained. JSON contains actual sample/batch counts, raw observations and validation details; CSV exports separate primary and repeat runs. p95 is the nearest-rank statistic of batch averages, not a production tail guarantee. Managed allocation measurements cover the calling thread only.
 - Artifact directory: `D:/CodeShii/V-Notch/artifacts/native-hotpath-final-20261102`.
 
-```powershell
-pwsh -File ./scripts/Invoke-NativePipelineBenchmark.ps1 `
-  -BaselineCommit 518824be4fc9e497ff0fee16933aba1d490f6664 `
-  -OutputPath ./artifacts/native-hotpath-new -HotPathsOnly -Verify `
-  -PreviousNativeDll ./artifacts/native-benchmark-20261102/native/current.dll
-```
+Historical benchmark record (the legacy C++ `Native/` and `Tools/NativePipelineBench` harnesses were retired in the Rust cutover).
 
 The earlier full pipeline report remains a historical record. Its description incorrectly said the size query also authenticated the record; that text has been corrected. The size query opened/mapped the file but did not decrypt. Its recorded timings are unchanged.

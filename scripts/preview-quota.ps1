@@ -8,17 +8,14 @@ $appPath = Join-Path $repoRoot 'bin\Debug\net10.0-windows10.0.19041.0\win-x64\V-
 if (-not (Test-Path -LiteralPath $appPath)) { throw 'Build and start the updated V-Notch app first.' }
 $outputDirectory = Split-Path $appPath -Parent
 $assemblyPath = Join-Path $outputDirectory 'V-Notch.dll'
-$nativePath = Join-Path $outputDirectory 'VNotch.Native.dll'
+$nativePath = Join-Path $outputDirectory 'vnotch_rust.dll'
 if (-not (Test-Path -LiteralPath $assemblyPath) -or -not (Test-Path -LiteralPath $nativePath)) {
-    throw 'The updated managed and native app binaries are required for this preview.'
+    throw 'The updated managed and Rust native binaries are required for this preview.'
 }
 foreach ($source in @('App.xaml.cs', 'Controls\AiQuotaBanner.cs', 'Windows\MainWindow.AiUsage.cs', 'Windows\MainWindow.AiQuotaPreview.cs', 'Windows\MainWindow.AppNotification.cs')) {
     if ((Get-Item -LiteralPath (Join-Path $repoRoot $source)).LastWriteTimeUtc -gt (Get-Item -LiteralPath $assemblyPath).LastWriteTimeUtc) {
         throw 'The app binary predates the quota preview code. Build and restart V-Notch first; no dialog was opened.'
     }
-}
-if ((Get-Item -LiteralPath (Join-Path $repoRoot 'Native\Services\AiQuotaPreview.cpp')).LastWriteTimeUtc -gt (Get-Item -LiteralPath $nativePath).LastWriteTimeUtc) {
-    throw 'The native library predates the quota preview command. Build and restart V-Notch first.'
 }
 $previewProcess = Start-Process -FilePath $appPath -ArgumentList @('--preview-quota', "$Threshold", $Provider) -WindowStyle Hidden -PassThru -Wait
 if ($previewProcess.ExitCode -ne 0) {

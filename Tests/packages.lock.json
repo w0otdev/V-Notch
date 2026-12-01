@@ -75,11 +75,6 @@
         "resolved": "0.27.0",
         "contentHash": "fZOfnsWKx/kaOqCMSkZ2w5ww++/YGq56T8PWst0KjtmXQBthNAuE11HIaxMK5TBD0EWqoCxqlC8oVCOssF4+MQ=="
       },
-      "Markdig": {
-        "type": "Transitive",
-        "resolved": "0.41.3",
-        "contentHash": "i3vSTyGpBGWbJB04aJ3cPJs0T3BV2e1nduW3EUHK/i+xUupYbym75iZPss/XjqhS5JlBErwQYnx7ofK3Zcsozg=="
-      },
       "Microsoft.AI.DirectML": {
         "type": "Transitive",
         "resolved": "1.15.4",
@@ -200,13 +195,11 @@
           "CommunityToolkit.Mvvm": "[8.4.0, )",
           "Hardcodet.NotifyIcon.Wpf": "[2.0.1, )",
           "LLamaSharp.Backend.Cpu": "[0.27.0, )",
-          "Markdig": "[0.41.3, )",
           "Microsoft.Extensions.DependencyInjection": "[8.0.1, )",
           "Microsoft.ML.OnnxRuntime.DirectML": "[1.24.4, )",
           "Microsoft.Web.WebView2": "[1.0.4078.44, )",
           "VNotch.Application": "[2.4.2, )",
           "VNotch.Core": "[2.4.2, )",
-          "VNotch.Infrastructure.Windows": "[2.4.2, )",
           "Vortice.Direct3D9": "[3.8.3, )"
         }
       },
@@ -218,12 +211,6 @@
       },
       "vnotch.core": {
         "type": "Project"
-      },
-      "vnotch.infrastructure.windows": {
-        "type": "Project",
-        "dependencies": {
-          "VNotch.Core": "[2.4.2, )"
-        }
       }
     },
     "net10.0-windows10.0.19041/win-x64": {

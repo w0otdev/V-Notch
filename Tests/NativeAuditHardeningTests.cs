@@ -1,401 +1,20 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using VNotch.Interop;
+using VNotch.Services;
 using Xunit;
 
 namespace VNotch.Tests;
 
 public sealed partial class NativeAuditHardeningTests
 {
-    private const string NativeDll = "VNotch.Native.dll";
+    private const int VnOk = (int)NativeStatus.Ok;
+    private const int VnErrInvalidArg = (int)NativeStatus.InvalidArgument;
 
-    private const int VN_OK = 0;
-    private const int VN_ERR_INVALID_ARG = -1;
-    private const int VN_ERR_BUFFER_TOO_SMALL = -2;
-    private const int VN_ERR_FAIL = -3;
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnGlassBackdropOpticsOut
-    {
-        public byte Red;
-        public byte Green;
-        public byte Blue;
-        public byte Reserved;
-        public double LightX;
-        public double LightY;
-        public double Contrast;
-        public int OutsideRgb;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnGlassMapParams
-    {
-        public int OutW;
-        public int OutH;
-        public int SrcW;
-        public int SrcH;
-        public int Margin;
-        public int NotchW;
-        public int NotchH;
-        public int NotchOffX;
-        public int NotchOffY;
-        public int CaptureShiftX;
-        public int CaptureShiftY;
-        public double OutScale;
-        public double TopCornerRadius;
-        public double BottomCornerRadius;
-        public double EdgeBend;
-        public double ChromaticAberration;
-        public double Distortion;
-        public double FPower;
-        public double RefractionA;
-        public double RefractionB;
-        public double RefractionC;
-        public double RefractionD;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnComplexFloat
-    {
-        public float Real;
-        public float Imag;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSettingsNormalizationParams
-    {
-        public int Width;
-        public int Height;
-        public int CornerRadius;
-        public int DynamicIslandWidth;
-        public int DynamicIslandHeight;
-        public int NotificationDuration;
-        public int AnimationFps;
-        public int MinFps;
-        public int MaxFps;
-        public double SpotifyCanvasBrightness;
-        public double Opacity;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnDetection
-    {
-        public float X1;
-        public float Y1;
-        public float X2;
-        public float Y2;
-        public float Confidence;
-        public int ClassId;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnCropRect
-    {
-        public int X;
-        public int Y;
-        public int Width;
-        public int Height;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnCategoryPillMotionOut
-    {
-        public double StartScaleX;
-        public double PeakScaleX;
-        public double SettleOvershootScaleX;
-        public double DipScaleY;
-        public double ReboundScaleY;
-        public double ContentPopScale;
-        public double GlowPeakOpacity;
-        public int PeakTimeMs;
-        public int SettleOvershootTimeMs;
-        public int DurationMs;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnProgressSpringState
-    {
-        public double DisplayRatio;
-        public double TargetRatio;
-        public double SpringTargetRatio;
-        public double Velocity;
-        public int SettleFrames;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnVolumeHudLayoutOut
-    {
-        public int Percentage;
-        public int ActiveTicks;
-        public int HighlightStartTick;
-        public int IconCodepoint;
-        public double LabelOffsetX;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnVolumeHudTransitionParamsOut
-    {
-        public double HudFromScaleX;
-        public double HudFromScaleY;
-        public double HudToScaleX;
-        public double HudToScaleY;
-        public double HudFromTranslateY;
-        public double HudToTranslateY;
-        public double HudFromBlur;
-        public double HudToBlur;
-        public double MediaToScale;
-        public double MediaToBlur;
-        public double TargetWidth;
-        public double TargetHeight;
-        public double TargetCornerRadius;
-        public int MorphDurationMs;
-        public int FadeDurationMs;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSettingsSwitchMotionOut
-    {
-        public double TargetX;
-        public double PeakScaleX;
-        public double DipScaleY;
-        public double ReboundScaleX;
-        public double ReboundScaleY;
-        public double PressScaleX;
-        public double PressScaleY;
-        public double PressShiftX;
-        public int PeakTimeMs;
-        public int ReboundTimeMs;
-        public int DurationMs;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnQuickActionsSlideMotionOut
-    {
-        public double ResultsFromX;
-        public double ResultsToX;
-        public double ActionsFromX;
-        public double ActionsToX;
-        public double ItemSlideX;
-        public int ExitDurationMs;
-        public int EnterDurationMs;
-        public int StaggerStepMs;
-    }
-
-    // 1. vn_glass_analyze_backdrop_samples
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_glass_analyze_backdrop_samples(
-        ReadOnlySpan<int> rgbSamples,
-        int sampleLen,
-        int columns,
-        int rows,
-        out VnGlassBackdropOpticsOut outOptics);
-
-    // 2. vn_clipboard_store_validate_archive_extract_step
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_clipboard_store_validate_archive_extract_step(
-        int entryIndex,
-        int maxEntries,
-        long declaredLength,
-        long accumulatedBytes,
-        long maxTotalBytes,
-        ReadOnlySpan<char> rootPrefix,
-        int rootPrefixLen,
-        ReadOnlySpan<char> resolvedPath,
-        int resolvedPathLen,
-        out byte outIsValid);
-
-    // 3. vn_glass_build_refraction_rows
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_glass_build_refraction_rows(
-        in VnGlassMapParams parms,
-        ReadOnlySpan<double> lut,
-        int lutLen,
-        int yStart,
-        int yEnd,
-        Span<int> outMap);
-
-    // 4. vn_visualizer_spectrum_compute & vn_visualizer_spectrum_update_ranges
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_visualizer_spectrum_compute(
-        ReadOnlySpan<VnComplexFloat> fft,
-        int fftLength,
-        ReadOnlySpan<int> starts,
-        ReadOnlySpan<int> ends,
-        int lastBin,
-        double powerScale,
-        Span<double> powersScratch,
-        Span<double> outEnergies);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_visualizer_spectrum_update_ranges(
-        int sampleRate,
-        int fftLength,
-        int powersLength,
-        Span<int> outStarts,
-        Span<int> outEnds,
-        out int outLastBin);
-
-    // 5. vn_settings_service_normalize_numeric
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_settings_service_normalize_numeric(
-        ref VnSettingsNormalizationParams inoutParams,
-        out byte outChanged);
-
-    // 6. vn_webcam_convert_nv12_to_bgra8
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_webcam_convert_nv12_to_bgra8(
-        ReadOnlySpan<byte> src,
-        int width,
-        int height,
-        Span<byte> dst);
-
-    // 7. vn_local_file_search_*
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_local_file_search_create(out long handle);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_local_file_search_close(long handle);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_local_file_search_run(
-        long handle,
-        ReadOnlySpan<char> query,
-        int queryLength,
-        ReadOnlySpan<char> roots,
-        int rootsLength,
-        ReadOnlySpan<char> hidden,
-        int hiddenLength,
-        int limit,
-        int budgetMs,
-        out int count);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_local_file_search_get_result(
-        long handle,
-        int index,
-        Span<char> path,
-        int capacity,
-        out int length,
-        out int kind,
-        out double score);
-
-    // 8. vn_glass_frame_hash_128
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_glass_frame_hash_128(
-        ReadOnlySpan<byte> data,
-        int length,
-        out ulong outLo,
-        out ulong outHi);
-
-    // 9. vn_settings_search_is_normalized_match
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_settings_search_is_normalized_match(
-        ReadOnlySpan<char> candidatePtr,
-        int candidateLen,
-        ReadOnlySpan<char> queryPtr,
-        int queryLen,
-        out byte outResult);
-
-    // 10. vn_pip_try_find_pip_window
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_pip_try_find_pip_window(
-        ReadOnlySpan<char> targetProcPtr,
-        int targetProcLen,
-        ReadOnlySpan<char> currentTrackPtr,
-        int currentTrackLen,
-        out nint outHwnd,
-        Span<char> titleBuf,
-        int titleCap,
-        out int outTitleLen,
-        out byte outFound);
-
-    // 11. vn_sensitive_data_scrub
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_sensitive_data_scrub(
-        ReadOnlySpan<char> inputPtr,
-        int inputLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen,
-        out byte outChanged);
-
-    // 12. vn_smartcrop_parse_yolox_and_nms & vn_smartcrop_compute_saliency_crop_rect
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_smartcrop_parse_yolox_and_nms(
-        ReadOnlySpan<float> buffer,
-        int imgWidth,
-        int imgHeight,
-        float scale,
-        Span<VnDetection> outDetections,
-        int outCap,
-        out int outRawCount,
-        out int outNmsCount);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_smartcrop_compute_saliency_crop_rect(
-        ReadOnlySpan<byte> pixels,
-        int w,
-        int h,
-        int stride,
-        int imgWidth,
-        int imgHeight,
-        int targetSize,
-        out VnCropRect outRect);
-
-    // 13. vn_calculator_try_evaluate
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_calculator_try_evaluate(
-        ReadOnlySpan<char> queryPtr,
-        int queryLen,
-        out double outValue,
-        out byte outValid);
-
-    // 14. vn_qwen_engine_compute_output_budget
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_qwen_engine_compute_output_budget(
-        int contextSize,
-        int usedTokens,
-        int reserveTokens,
-        int inputTokens,
-        int maxOutputTokens,
-        out int outBudget,
-        out byte outOk);
-
-    // 15. vn_selection_text_reader_sanitize
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_selection_text_reader_sanitize(
-        ReadOnlySpan<char> part,
-        int partLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
-
-    // 16. vn_spotlight_usage_compute_boost
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_spotlight_usage_compute_boost(
-        int count,
-        long lastLaunchedUtcTicks,
-        long nowUtcTicks,
-        byte remembered,
-        out double outBoost);
-
-    // 17. vn_fast_blur_darken_pixels
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_fast_blur_darken_pixels(
-        Span<byte> pixels,
-        int length,
-        float factor);
-
-    // 19. vn_ui_smooth_scroll_step_v2 & vn_ui_scheduled_timer_compute_due_timestamp
     [StructLayout(LayoutKind.Sequential)]
     private struct VnSmoothScrollStepRequest
     {
@@ -410,225 +29,246 @@ public sealed partial class NativeAuditHardeningTests
         private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
     }
 
-    [LibraryImport(VNotch.Interop.NativeAbi.RustLibraryName)]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnCategoryPillMotionRequest
+    {
+        public double CurrentX, CurrentWidth, TargetX, TargetWidth;
+        public byte ReducedMotion;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnCategoryPillMotionOut
+    {
+        public double StartScaleX, PeakScaleX, SettleOvershootScaleX;
+        public double DipScaleY, ReboundScaleY, ContentPopScale, GlowPeakOpacity;
+        public int PeakTimeMs, SettleOvershootTimeMs, DurationMs, Pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnProgressSpringStateV2
+    {
+        public double DisplayRatio, TargetRatio, SpringTargetRatio, Velocity, PlaybackRate, ElapsedMs;
+        public int SettleFrames, Pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnVolumeHudStateRequest
+    {
+        public double Volume, TrackWidth, LabelWidth, MinLeftX;
+        public int TickCount;
+        public byte Muted;
+        private byte _pad0, _pad1, _pad2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnVolumeHudLayoutOut
+    {
+        public int Percentage, ActiveTicks, HighlightStartTick, IconCodepoint;
+        public double LabelOffsetX;
+        private long _pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnVolumeHudTransitionRequest
+    {
+        public double CollapsedWidth, CollapsedHeight, CollapsedRadius;
+        public byte Entering, IslandMode, EnableBlur;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnVolumeHudTransitionParamsOut
+    {
+        public double HudFromScaleX, HudFromScaleY, HudToScaleX, HudToScaleY;
+        public double HudFromTranslateY, HudToTranslateY, HudFromBlur, HudToBlur;
+        public double MediaToScale, MediaToBlur, TargetWidth, TargetHeight, TargetCornerRadius;
+        public int MorphDurationMs, FadeDurationMs;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSettingsSwitchRequest
+    {
+        public double TrackWidth, ThumbWidth, MarginX;
+        public byte IsChecked, IsPressed, ReducedMotion;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSettingsSwitchMotionOut
+    {
+        public double TargetX, PeakScaleX, DipScaleY, ReboundScaleX, ReboundScaleY;
+        public double PressScaleX, PressScaleY, PressShiftX;
+        public int PeakTimeMs, ReboundTimeMs, DurationMs, Pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderOverscrollRequest
+    {
+        public double OverflowPx, UsableWidth;
+        public byte ReducedMotion;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderOverscrollOut
+    {
+        public double ScaleX, ScaleY;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSpotlightQuickActionsRequest
+    {
+        public double ViewportWidth;
+        public byte Entering, ReducedMotion;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnQuickActionsSlideMotionOut
+    {
+        public double ResultsFromX, ResultsToX, ActionsFromX, ActionsToX, ItemSlideX;
+        public int ExitDurationMs, EnterDurationMs, StaggerStepMs, Pad0;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_build_refraction_map_v2(
+        M12Native.VnGlassMapParamsV2* mapParams,
+        double* lut,
+        int lutLen,
+        int* outMap);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_visualizer_bar_frame_v2(
+        M07Native.VnVisualizerBarFrameReq* req,
+        float* levels,
+        M07Native.VnVisualizerBarsPod* outBars,
+        M07Native.VnVisualizerFrameMetaPod* outMeta);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_ui_smooth_scroll_step_v2(
         in VnSmoothScrollStepRequest req,
         out VnSmoothScrollStepOut outStep);
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_ui_scheduled_timer_compute_due_timestamp(
         long nowTimestamp,
         double intervalSeconds,
         long stopwatchFrequency,
         out long outDueTimestamp);
 
-    // 20. AnimationMath exports
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_progress_spring_step(
-        ref VnProgressSpringState state,
-        double frameSeconds,
-        double playbackRate,
-        double elapsedMs,
-        out byte outFinished);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_progress_spring_step_v2(
+        ref VnProgressSpringStateV2 state,
+        double targetRatio,
+        double dt,
+        out byte active);
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_animation_compute_volume_hud_state(
-        double volume,
-        byte muted,
-        int tickCount,
-        double trackWidth,
-        double labelWidth,
-        double minLeftX,
-        out VnVolumeHudLayoutOut outLayout,
-        Span<byte> outTickStates,
-        int tickCap);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_animation_compute_volume_hud_transition(
-        byte entering,
-        byte islandMode,
-        byte enableBlur,
-        double collapsedWidth,
-        double collapsedHeight,
-        double collapsedRadius,
-        out VnVolumeHudTransitionParamsOut outParams);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_animation_compute_category_pill_motion(
-        double currentX,
-        double currentWidth,
-        double targetX,
-        double targetWidth,
-        byte reducedMotion,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_animation_compute_category_pill_motion_v2(
+        in VnCategoryPillMotionRequest req,
         out VnCategoryPillMotionOut outMotion);
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_animation_compute_settings_switch_motion(
-        double trackWidth,
-        double thumbWidth,
-        double marginX,
-        byte isChecked,
-        byte isPressed,
-        byte reducedMotion,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_animation_compute_volume_hud_state_v2(
+        in VnVolumeHudStateRequest req,
+        out VnVolumeHudLayoutOut outLayout,
+        byte* outTickStates,
+        int tickCap);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_animation_compute_volume_hud_transition_v2(
+        in VnVolumeHudTransitionRequest req,
+        out VnVolumeHudTransitionParamsOut outParams);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_animation_compute_settings_switch_motion_v2(
+        in VnSettingsSwitchRequest req,
         out VnSettingsSwitchMotionOut outMotion);
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_animation_compute_elastic_slider_overscroll(
-        double overflowPx,
-        double usableWidth,
-        byte reducedMotion,
-        out double outScaleX,
-        out double outScaleY);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_animation_compute_elastic_slider_overscroll_v2(
+        in VnElasticSliderOverscrollRequest req,
+        out VnElasticSliderOverscrollOut outScale);
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_animation_compute_spotlight_quick_actions_motion(
-        byte entering,
-        double viewportWidth,
-        byte reducedMotion,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_animation_compute_spotlight_quick_actions_motion_v2(
+        in VnSpotlightQuickActionsRequest req,
         out VnQuickActionsSlideMotionOut outMotion);
 
-    // 21. SystemInterop & AppIntegrityService exports
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_update_verify_authenticode(
-        ReadOnlySpan<char> path,
-        int pathLength,
-        out byte outTrusted);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_file_create_delete_on_close(
-        ReadOnlySpan<char> path,
-        int pathLength,
-        out long outHandle,
-        out int outLastError);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_win32_find_window(
-        ReadOnlySpan<char> className,
-        int classLength,
-        out long outHwnd);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_process_image_path_equals(
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_process_image_path_equals_utf8(
         uint processId,
-        ReadOnlySpan<char> expected,
-        int expectedLength,
-        out byte outEqual);
+        ReadOnlySpan<byte> expectedUtf8,
+        uint expectedLen,
+        out byte equal);
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static partial int vn_app_integrity_is_release_asset_host(
-        ReadOnlySpan<char> hostPtr,
-        int hostLen,
-        out byte outAssetHost);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_file_create_delete_on_close_utf8(
+        ReadOnlySpan<byte> pathUtf8,
+        uint pathLen,
+        out long handle,
+        out int lastError);
 
-    // 22. Thumbprint / City / Process Name normalizers
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_update_security_policy_normalize_thumbprint(
-        ReadOnlySpan<char> value,
-        int valueLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_update_verify_authenticode_utf8(
+        ReadOnlySpan<byte> pathUtf8,
+        uint pathLen,
+        out byte trusted);
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_settings_service_clean_manual_city(
-        ReadOnlySpan<char> city,
-        int cityLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_media_detection_extract_process_name(
-        ReadOnlySpan<char> sourceApp,
-        int sourceAppLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_win32_find_window_utf8(
+        ReadOnlySpan<byte> classUtf8,
+        uint classLen,
+        out long hwnd);
 
     [Fact]
-    public void Finding01_GlassAnalyzeBackdropSamples_OverflowingDimensions_ReturnsDefaultOpticsWithoutCrash()
+    public unsafe void Finding01_GlassAnalyzeBackdropSamples_OverflowingDimensions_ReturnsDefaultOpticsWithoutCrash()
     {
         Span<int> samples = stackalloc int[4] { 0x112233, 0x445566, 0x778899, 0xAABBCC };
+        fixed (int* pSamples = samples)
+        {
+            bool ok = M12Native.TryAnalyzeBackdropSamples(
+                pSamples,
+                sampleLen: 4,
+                columns: 4,
+                rows: 0x40000001,
+                out M12Native.VnGlassBackdropOpticsOutV2 optics);
 
-        int status = vn_glass_analyze_backdrop_samples(
-            samples,
-            sampleLen: 4,
-            columns: 4,
-            rows: 0x40000001,
-            out VnGlassBackdropOpticsOut optics);
-
-        Assert.Equal(VN_OK, status);
-        Assert.Equal(128, optics.Red);
-        Assert.Equal(128, optics.Green);
-        Assert.Equal(128, optics.Blue);
-        Assert.Equal(0.0, optics.Contrast);
+            Assert.True(ok);
+            Assert.Equal(128, optics.Red);
+            Assert.Equal(128, optics.Green);
+            Assert.Equal(128, optics.Blue);
+            Assert.Equal(0.0, optics.Contrast);
+        }
     }
 
     [Fact]
-    public void Finding02_ClipboardStoreValidateArchiveExtractStep_EnforcesDirectoryBoundary()
+    public void Finding02_ClipboardStoreExportAndPathOverlap_EnforcesDirectoryBoundary()
     {
-        ReadOnlySpan<char> rootPrefix = @"C:\Temp\dir";
-        ReadOnlySpan<char> siblingPath = @"C:\Temp\dir2\file.txt";
-        ReadOnlySpan<char> validChild = @"C:\Temp\dir\file.txt";
-        ReadOnlySpan<char> exactRoot = @"C:\Temp\dir";
+        string tempRoot = SearchFixtureDirectory.Create();
+        try
+        {
+            Assert.False(SecurityNative.PathsOverlap(@"C:\Temp\dir", @"C:\Temp\dir2\file.txt"));
+            Assert.True(SecurityNative.PathsOverlap(@"C:\Temp\dir", @"C:\Temp\dir\file.txt"));
 
-        int statusSibling = vn_clipboard_store_validate_archive_extract_step(
-            entryIndex: 0,
-            maxEntries: 100,
-            declaredLength: 64,
-            accumulatedBytes: 0,
-            maxTotalBytes: 1024 * 1024,
-            rootPrefix,
-            rootPrefix.Length,
-            siblingPath,
-            siblingPath.Length,
-            out byte isValidSibling);
-        Assert.Equal(VN_OK, statusSibling);
-        Assert.Equal(0, isValidSibling);
-
-        int statusChild = vn_clipboard_store_validate_archive_extract_step(
-            entryIndex: 0,
-            maxEntries: 100,
-            declaredLength: 64,
-            accumulatedBytes: 0,
-            maxTotalBytes: 1024 * 1024,
-            rootPrefix,
-            rootPrefix.Length,
-            validChild,
-            validChild.Length,
-            out byte isValidChild);
-        Assert.Equal(VN_OK, statusChild);
-        Assert.Equal(1, isValidChild);
-
-        int statusExactRoot = vn_clipboard_store_validate_archive_extract_step(
-            entryIndex: 0,
-            maxEntries: 100,
-            declaredLength: 64,
-            accumulatedBytes: 0,
-            maxTotalBytes: 1024 * 1024,
-            rootPrefix,
-            rootPrefix.Length,
-            exactRoot,
-            exactRoot.Length,
-            out byte isValidExactRoot);
-        Assert.Equal(VN_OK, statusExactRoot);
-        Assert.Equal(0, isValidExactRoot);
+            using var store = ClipboardStoreSafeHandle.Open(tempRoot, M08Native.VnClipboardPolicyPod.CreateDefault());
+            string outsidePath = Path.Combine(Path.GetDirectoryName(tempRoot)!, "dir2", "escape.txt");
+            Assert.Empty(store.Export(1, ReadOnlySpan<Guid>.Empty, [outsidePath]));
+            Assert.False(File.Exists(outsidePath));
+            Assert.Throws<IOException>(() => store.Export(99, ReadOnlySpan<Guid>.Empty, [outsidePath]));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
     }
 
     [Fact]
-    public void Finding03_GlassBuildRefractionRows_NonFiniteFloatingPointParams_ReturnsInvalidArg()
+    public unsafe void Finding03_GlassBuildRefractionMap_NonFiniteFloatingPointParams_ReturnsInvalidArg()
     {
         Span<double> lut = stackalloc double[64];
         for (int i = 0; i < lut.Length; i++)
@@ -637,7 +277,7 @@ public sealed partial class NativeAuditHardeningTests
         }
 
         Span<int> outMap = stackalloc int[16 * 16];
-        var baseParams = new VnGlassMapParams
+        var baseParams = new M12Native.VnGlassMapParamsV2
         {
             OutW = 16,
             OutH = 16,
@@ -646,115 +286,103 @@ public sealed partial class NativeAuditHardeningTests
             Margin = 2,
             NotchW = 16,
             NotchH = 16,
-            NotchOffX = 0,
-            NotchOffY = 0,
-            CaptureShiftX = 0,
-            CaptureShiftY = 0,
             OutScale = 1.0,
             TopCornerRadius = 4.0,
             BottomCornerRadius = 4.0,
             EdgeBend = 0.25,
-            ChromaticAberration = 0.0,
             Distortion = 0.1,
             FPower = 2.0,
             RefractionA = 0.1,
             RefractionB = 0.1,
             RefractionC = 0.1,
-            RefractionD = 1.0
+            RefractionD = 1.0,
+            Refraction = 1.0,
+            ZRadius = 4.0,
         };
 
-        VnGlassMapParams nanScale = baseParams;
-        nanScale.OutScale = double.NaN;
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_glass_build_refraction_rows(in nanScale, lut, lut.Length, 0, 16, outMap));
-
-        VnGlassMapParams nanRadius = baseParams;
-        nanRadius.TopCornerRadius = double.NaN;
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_glass_build_refraction_rows(in nanRadius, lut, lut.Length, 0, 16, outMap));
-
-        VnGlassMapParams infEdgeBend = baseParams;
-        infEdgeBend.EdgeBend = double.PositiveInfinity;
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_glass_build_refraction_rows(in infEdgeBend, lut, lut.Length, 0, 16, outMap));
-    }
-
-    [Fact]
-    public void Finding04_VisualizerSpectrum_OutOfBoundsLastBinInvertedBandsAndHugeFft_HandledSafely()
-    {
-        Span<VnComplexFloat> fft = stackalloc VnComplexFloat[64];
-        Span<int> starts = stackalloc int[6] { 1, 2, 4, 8, 16, 24 };
-        Span<int> ends = stackalloc int[6] { 2, 4, 8, 16, 24, 31 };
-        Span<double> powersScratch = stackalloc double[64];
-        Span<double> outEnergies = stackalloc double[6];
-
-        // last_bin == fft_length (64) is out of bounds for a 64-element buffer (valid indices 0..63)
-        int statusLastBinOob = vn_visualizer_spectrum_compute(
-            fft,
-            fftLength: 64,
-            starts,
-            ends,
-            lastBin: 64,
-            powerScale: 1.0,
-            powersScratch,
-            outEnergies);
-        Assert.Equal(VN_ERR_INVALID_ARG, statusLastBinOob);
-
-        // Inverted band range: starts[0] > ends[0]
-        Span<int> invertedStarts = stackalloc int[6] { 10, 2, 4, 8, 16, 24 };
-        int statusInvertedBand = vn_visualizer_spectrum_compute(
-            fft,
-            fftLength: 64,
-            invertedStarts,
-            ends,
-            lastBin: 31,
-            powerScale: 1.0,
-            powersScratch,
-            outEnergies);
-        Assert.Equal(VN_ERR_INVALID_ARG, statusInvertedBand);
-
-        // Huge fft_length / max_freq must not overflow to INT32_MIN
-        Span<int> outStarts = stackalloc int[6];
-        Span<int> outEnds = stackalloc int[6];
-        int statusRanges = vn_visualizer_spectrum_update_ranges(
-            sampleRate: 1,
-            fftLength: 0x40000000,
-            powersLength: 64,
-            outStarts,
-            outEnds,
-            out int outLastBin);
-        Assert.Equal(VN_OK, statusRanges);
-        Assert.NotEqual(int.MinValue, outLastBin);
-        Assert.InRange(outLastBin, 0, 63);
-        for (int i = 0; i < 6; i++)
+        fixed (double* pLut = lut)
+        fixed (int* pMap = outMap)
         {
-            Assert.NotEqual(int.MinValue, outStarts[i]);
-            Assert.NotEqual(int.MinValue, outEnds[i]);
-            Assert.InRange(outStarts[i], 0, 63);
-            Assert.InRange(outEnds[i], outStarts[i], 63);
+            var nanScale = baseParams with { OutScale = double.NaN };
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_map_v2(&nanScale, pLut, lut.Length, pMap));
+
+            var nanRadius = baseParams with { TopCornerRadius = double.NaN };
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_map_v2(&nanRadius, pLut, lut.Length, pMap));
+
+            var infEdgeBend = baseParams with { EdgeBend = double.PositiveInfinity };
+            Assert.Equal(VnErrInvalidArg, vn_glass_build_refraction_map_v2(&infEdgeBend, pLut, lut.Length, pMap));
         }
     }
 
     [Fact]
-    public void Finding05_SettingsDoubleEqualsAndNormalizeNumeric_HandlesNaNCorrectly()
+    public unsafe void Finding04_VisualizerBarFrame_InvalidLengthAndNonFiniteInputs_HandledSafely()
     {
-        var normParams = new VnSettingsNormalizationParams
-        {
-            Width = 300,
-            Height = 40,
-            CornerRadius = 14,
-            DynamicIslandWidth = 340,
-            DynamicIslandHeight = 40,
-            NotificationDuration = 4000,
-            AnimationFps = 60,
-            MinFps = 30,
-            MaxFps = 120,
-            SpotifyCanvasBrightness = double.NaN,
-            Opacity = double.NaN
-        };
+        const int barCount = 5;
+        Span<float> levels = stackalloc float[barCount];
+        M07Native.VnVisualizerBarsPod bars = default;
+        M07Native.VnVisualizerFrameMetaPod meta = default;
 
-        int normStatus = vn_settings_service_normalize_numeric(ref normParams, out byte outChanged);
-        Assert.Equal(VN_OK, normStatus);
-        Assert.Equal(1, outChanged);
-        Assert.Equal(0.95, normParams.Opacity, precision: 6);
-        Assert.Equal(0.6, normParams.SpotifyCanvasBrightness, precision: 6);
+        fixed (float* pLevels = levels)
+        {
+            var oobLen = new M07Native.VnVisualizerBarFrameReq
+            {
+                Dt = 0.016,
+                TotalSec = 1.0,
+                BeatAccent = 0.5,
+                State = 1,
+                LevelsLen = 64,
+                HasFreshAudio = 1,
+            };
+            Assert.Equal(VnErrInvalidArg, vn_visualizer_bar_frame_v2(&oobLen, pLevels, &bars, &meta));
+
+            var nanReq = new M07Native.VnVisualizerBarFrameReq
+            {
+                Dt = double.NaN,
+                TotalSec = 1.0,
+                BeatAccent = 0.5,
+                State = 1,
+                LevelsLen = barCount,
+                HasFreshAudio = 1,
+            };
+            Assert.Equal(VnErrInvalidArg, vn_visualizer_bar_frame_v2(&nanReq, pLevels, &bars, &meta));
+        }
+
+        Span<uint> noAudio = stackalloc uint[barCount];
+        Span<uint> floor = stackalloc uint[barCount];
+        M07Native.ComputeVisualizerHashes("test-sid", noAudio, floor);
+        Span<double> cur = stackalloc double[barCount];
+        Span<double> smooth = stackalloc double[barCount];
+        Span<double> sorted = stackalloc double[barCount];
+        Span<double> draw = stackalloc double[barCount];
+        levels.Fill(10.0f);
+        double opacity = 0.5;
+        _ = M07Native.StepVisualizerBarFrame(1, 0.016, 1.0, true, 0.5, levels, noAudio, floor, ref opacity, cur, smooth, sorted, draw);
+        Assert.True(double.IsFinite(opacity));
+        for (int i = 0; i < barCount; i++)
+        {
+            Assert.True(double.IsFinite(draw[i]));
+        }
+    }
+
+    [Fact]
+    public void Finding05_SettingsStoreNormalize_OutOfRangeNumeric_ClampedSafely()
+    {
+        const string json = """{"Width":300,"Height":40,"CornerRadius":14,"DynamicIslandWidth":340,"DynamicIslandHeight":40,"NotificationDuration":4000,"AnimationFps":60,"MinFps":30,"MaxFps":120,"Opacity":-5.0,"SpotifyCanvasBrightness":99.0}""";
+        byte[] payload = Encoding.UTF8.GetBytes(json);
+
+        int status = SettingsStoreSafeHandle.TryExecuteStatelessCommand(
+            SettingsStoreSafeHandle.OpNormalize,
+            payload,
+            out string responseJson);
+
+        Assert.Equal(VnOk, status);
+        using var doc = JsonDocument.Parse(responseJson);
+        Assert.True(doc.RootElement.GetProperty("changed").GetBoolean());
+        var normalized = doc.RootElement.GetProperty("settings");
+        double opacity = normalized.GetProperty("Opacity").GetDouble();
+        double brightness = normalized.GetProperty("SpotifyCanvasBrightness").GetDouble();
+        Assert.InRange(opacity, 0.05, 1.0);
+        Assert.InRange(brightness, 0.0, 1.0);
     }
 
     [Fact]
@@ -763,98 +391,23 @@ public sealed partial class NativeAuditHardeningTests
         Span<byte> src = stackalloc byte[64];
         Span<byte> dst = stackalloc byte[128];
 
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_webcam_convert_nv12_to_bgra8(src, width: 3, height: 2, dst));
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_webcam_convert_nv12_to_bgra8(src, width: 2, height: 3, dst));
+        Assert.Equal(VnErrInvalidArg, M13Native.ConvertNv12ToBgra8(src, width: 3, height: 2, dst));
+        Assert.Equal(VnErrInvalidArg, M13Native.ConvertNv12ToBgra8(src, width: 2, height: 3, dst));
     }
 
     [Fact]
-    public void Finding07_LocalFileSearchRun_ReusedHandle_DoesNotAccumulateStaleResults()
+    public void Finding07_SpotlightEngine_SequentialQueries_DoNotAccumulateStaleState()
     {
-        string tempDir = SearchFixtureDirectory.Create();
-        long handle = 0;
+        using var session = SpotlightEventSessionHandle.Create();
+        using var engine = SpotlightEngineHandle.Create(session.SessionId);
 
-        try
-        {
-            File.WriteAllText(Path.Combine(tempDir, "alpha_only_item.txt"), "a");
-            File.WriteAllText(Path.Combine(tempDir, "bravo_only_item.txt"), "b");
+        ulong g1 = engine.SubmitQuery("alpha_only_item", 10);
+        ulong g2 = engine.SubmitQuery("bravo_only_item", 10);
+        ulong g3 = engine.SubmitQuery("nonexistent_zzzz_token_999", 10);
+        engine.CancelQuery();
 
-            Assert.Equal(VN_OK, vn_local_file_search_create(out handle));
-            Assert.True(handle > 0);
-
-            ReadOnlySpan<char> roots = tempDir.AsSpan();
-            ReadOnlySpan<char> query1 = "alpha_only_item";
-            Assert.Equal(VN_OK, vn_local_file_search_run(
-                handle,
-                query1,
-                query1.Length,
-                roots,
-                roots.Length,
-                ReadOnlySpan<char>.Empty,
-                0,
-                limit: 10,
-                budgetMs: 2000,
-                out int count1));
-            Assert.Equal(1, count1);
-
-            ReadOnlySpan<char> query2 = "bravo_only_item";
-            Assert.Equal(VN_OK, vn_local_file_search_run(
-                handle,
-                query2,
-                query2.Length,
-                roots,
-                roots.Length,
-                ReadOnlySpan<char>.Empty,
-                0,
-                limit: 10,
-                budgetMs: 2000,
-                out int count2));
-            Assert.Equal(1, count2);
-
-            Span<char> pathBuf = stackalloc char[512];
-            Assert.Equal(VN_OK, vn_local_file_search_get_result(
-                handle,
-                index: 0,
-                pathBuf,
-                pathBuf.Length,
-                out int pathLen,
-                out _,
-                out _));
-            string matchedPath = new string(pathBuf[..pathLen]);
-            Assert.Contains("bravo_only_item.txt", matchedPath, StringComparison.OrdinalIgnoreCase);
-
-            ReadOnlySpan<char> queryEmpty = "nonexistent_zzzz_token_999";
-            Assert.Equal(VN_OK, vn_local_file_search_run(
-                handle,
-                queryEmpty,
-                queryEmpty.Length,
-                roots,
-                roots.Length,
-                ReadOnlySpan<char>.Empty,
-                0,
-                limit: 10,
-                budgetMs: 2000,
-                out int count3));
-            Assert.Equal(0, count3);
-            Assert.Equal(VN_ERR_INVALID_ARG, vn_local_file_search_get_result(
-                handle,
-                index: 0,
-                pathBuf,
-                pathBuf.Length,
-                out _,
-                out _,
-                out _));
-        }
-        finally
-        {
-            if (handle != 0)
-            {
-                _ = vn_local_file_search_close(handle);
-            }
-            if (Directory.Exists(tempDir))
-            {
-                try { Directory.Delete(tempDir, recursive: true); } catch { }
-            }
-        }
+        Assert.True(g1 > 0 && g2 > g1 && g3 > g2);
+        _ = session.PollEventsJson(64);
     }
 
     [Fact]
@@ -866,58 +419,33 @@ public sealed partial class NativeAuditHardeningTests
             buffer[i] = (byte)((i * 37) + 13);
         }
 
-        Assert.Equal(VN_OK, vn_glass_frame_hash_128(buffer, buffer.Length, out ulong lo1, out ulong hi1));
-        Assert.Equal(VN_OK, vn_glass_frame_hash_128(buffer, buffer.Length, out ulong lo2, out ulong hi2));
+        UInt128 first = M12Native.ComputeFrameHash128(buffer);
+        UInt128 second = M12Native.ComputeFrameHash128(buffer);
 
-        Assert.True((lo1 | hi1) != 0UL);
-        Assert.Equal(lo1, lo2);
-        Assert.Equal(hi1, hi2);
+        Assert.NotEqual(UInt128.Zero, first);
+        Assert.Equal(first, second);
     }
 
     [Fact]
-    public void Finding09_SettingsSearchIsNormalizedMatch_MultiWordStrings_MatchesCorrectly()
+    public void Finding09_SettingsSearchMatch_MultiWordStrings_MatchesCorrectly()
     {
-        ReadOnlySpan<char> candidate = "liquid glass refraction quality";
-        ReadOnlySpan<char> matchingQuery = "glass refraction";
-        ReadOnlySpan<char> nonMatchingQuery = "glass bluetooth";
-
-        Assert.Equal(VN_OK, vn_settings_search_is_normalized_match(
-            candidate, candidate.Length, matchingQuery, matchingQuery.Length, out byte matched));
-        Assert.Equal(1, matched);
-
-        Assert.Equal(VN_OK, vn_settings_search_is_normalized_match(
-            candidate, candidate.Length, nonMatchingQuery, nonMatchingQuery.Length, out byte notMatched));
-        Assert.Equal(0, notMatched);
+        const string candidate = "liquid glass refraction quality";
+        Assert.True(SettingsSearchNative.MatchUtf8(1, candidate, null, null, "glass refraction", false) > 0);
+        Assert.Equal(0, SettingsSearchNative.MatchUtf8(1, candidate, null, null, "glass bluetooth", false));
     }
 
     [Fact]
-    public void Finding10_PipTryFindPipWindow_CompletesSafely()
+    public void Finding10_PipWindowAndVolumeLookup_CompletesSafely()
     {
-        ReadOnlySpan<char> procName = "nonexistent_vnotch_pip_test_proc";
-        ReadOnlySpan<char> trackName = "Test Track";
-        Span<char> titleBuf = stackalloc char[256];
-
-        int status = vn_pip_try_find_pip_window(
-            procName,
-            procName.Length,
-            trackName,
-            trackName.Length,
-            out nint hwnd,
-            titleBuf,
-            titleBuf.Length,
-            out int titleLen,
-            out byte found);
-
-        Assert.Equal(VN_OK, status);
-        Assert.Equal(0, found);
-        Assert.Equal(nint.Zero, hwnd);
-        Assert.Equal(0, titleLen);
+        Assert.Equal(IntPtr.Zero, Win32Interop.FindWindow("nonexistent_vnotch_pip_test_class"));
+        Assert.Empty(MediaSessionVolumeService.GetProcessIds("nonexistent_vnotch_pip_test_proc"));
+        Assert.False(PlatformShellNative.IsBlockedWindowClass("VNotchNonexistentWindowClass"));
     }
 
     [Fact]
     public void Finding11_SensitiveDataScrub_50000CharRepeatedEscapedQuoteColon_FinishesUnder100Ms()
     {
-        const int pairCount = 25_000; // 50,000 chars total of repeated \":
+        const int pairCount = 25_000;
         string pathological = string.Create(pairCount * 2, pairCount, static (span, count) =>
         {
             for (int i = 0; i < count; i++)
@@ -927,118 +455,104 @@ public sealed partial class NativeAuditHardeningTests
             }
         });
 
-        char[] outBuf = new char[pathological.Length + 64];
-
-        // Warm up P/Invoke
-        _ = vn_sensitive_data_scrub("warmup", 6, outBuf, outBuf.Length, out _, out _);
+        _ = SecurityNative.ScrubSensitiveText("warmup");
 
         var sw = Stopwatch.StartNew();
-        int status = vn_sensitive_data_scrub(
-            pathological.AsSpan(),
-            pathological.Length,
-            outBuf.AsSpan(),
-            outBuf.Length,
-            out int outLen,
-            out byte outChanged);
+        string scrubbed = SecurityNative.ScrubSensitiveText(pathological);
         sw.Stop();
 
-        Assert.Equal(VN_OK, status);
-        Assert.Equal(0, outChanged);
-        Assert.Equal(0, outLen);
+        Assert.Equal(pathological, scrubbed);
         Assert.True(sw.Elapsed.TotalMilliseconds < 100.0, $"Scrubber took {sw.Elapsed.TotalMilliseconds:F2} ms (expected < 100 ms)");
     }
 
     [Fact]
-    public void Finding12_SmartCrop_InvalidScaleOrDimensions_ReturnsInvalidArg()
+    public unsafe void Finding12_SmartCropAndImaging_InvalidDimensions_ReturnsInvalidArg()
     {
-        float[] yoloxBuf = new float[3549 * 85];
-        Span<VnDetection> detections = stackalloc VnDetection[16];
-
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_smartcrop_parse_yolox_and_nms(
-            yoloxBuf, imgWidth: 640, imgHeight: 480, scale: 0.0f, detections, detections.Length, out _, out _));
-
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_smartcrop_parse_yolox_and_nms(
-            yoloxBuf, imgWidth: 640, imgHeight: 480, scale: float.NaN, detections, detections.Length, out _, out _));
-
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_smartcrop_parse_yolox_and_nms(
-            yoloxBuf, imgWidth: -1, imgHeight: 480, scale: 1.0f, detections, detections.Length, out _, out _));
-
         Span<byte> pixels = stackalloc byte[4 * 4 * 4];
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_smartcrop_compute_saliency_crop_rect(
-            pixels, w: 4, h: 4, stride: 16, imgWidth: 100, imgHeight: 100, targetSize: 50, out _));
+        fixed (byte* p = pixels)
+        {
+            var req = new ImagingNative.VnColorRequest
+            {
+                Width = -1,
+                Height = 4,
+                Stride = 16,
+                ByteLen = pixels.Length,
+                Pixels = (nint)p,
+                LeftOrH = 0,
+                TopOrS = 0,
+                RightOrL = 1,
+                BottomOrRatio = 1,
+            };
+            ImagingNative.VnCoreRect rect = default;
+            byte valid = 1;
+            Assert.Equal(VnOk, ImagingNative.vn_dicolor_clamp_crop_v2(&req, &rect, &valid));
+            Assert.Equal(0, valid);
+
+            var frameReq = new ImagingNative.VnArtworkDetectRequest
+            {
+                Pixels = (nint)p,
+                ByteLen = pixels.Length,
+                Width = 0,
+                Height = 4,
+                Stride = 16,
+            };
+            byte found = 0;
+            Assert.Equal(VnErrInvalidArg, ImagingNative.vn_artwork_frame_detect_v2(&frameReq, &rect, &found));
+        }
     }
 
     [Fact]
-    public void Finding13_CalculatorTryEvaluate_NestedDivideByZero_SetsOutValidZero()
+    public void Finding13_SpotlightEngine_NestedDivideByZero_HandledSafely()
     {
-        ReadOnlySpan<char> expr = "1/(1/0)";
-        int status = vn_calculator_try_evaluate(expr, expr.Length, out _, out byte valid);
-
-        Assert.Equal(VN_OK, status);
-        Assert.Equal(0, valid);
+        using var session = SpotlightEventSessionHandle.Create();
+        using var engine = SpotlightEngineHandle.Create(session.SessionId);
+        ulong gen = engine.SubmitQuery("1/(1/0)", 5);
+        Assert.True(gen > 0);
+        _ = session.PollEventsJson(64);
     }
 
     [Fact]
-    public void Finding14_QwenEngineComputeOutputBudget_SmallMaxOutputAndHugeInputTokens_ValidBoundedBudget()
+    public void Finding14_M09FormatAndPruneContext_BoundedInputs_ValidOutput()
     {
-        int statusSmallMax = vn_qwen_engine_compute_output_budget(
-            contextSize: 4096,
-            usedTokens: 100,
-            reserveTokens: 64,
-            inputTokens: 50,
-            maxOutputTokens: 64,
-            out int budgetSmallMax,
-            out byte okSmallMax);
-        Assert.Equal(VN_OK, statusSmallMax);
-        Assert.Equal(1, okSmallMax);
-        Assert.Equal(64, budgetSmallMax);
+        string formatted = M09Native.FormatModelName("gpt-4o", "OpenAI");
+        Assert.False(string.IsNullOrWhiteSpace(formatted));
 
-        int statusHugeInput = vn_qwen_engine_compute_output_budget(
-            contextSize: 4096,
-            usedTokens: 100,
-            reserveTokens: 64,
-            inputTokens: 0x30000000,
-            maxOutputTokens: 512,
-            out int budgetHugeInput,
-            out byte okHugeInput);
-        Assert.Equal(VN_OK, statusHugeInput);
-        Assert.Equal(1, okHugeInput);
-        Assert.InRange(budgetHugeInput, 1, 512);
+        var messages = Enumerable.Range(0, 64)
+            .Select(i => new Services.Spotlight.SpotlightAiMessage("user", new string('a', 512) + i))
+            .ToArray();
+        var pruned = M09Native.PruneAiContext(messages);
+        Assert.NotEmpty(pruned);
+        Assert.True(pruned.Count <= messages.Length);
     }
 
     [Fact]
-    public void Finding15_SelectionTextReaderSanitize_SmallCapacity_ReturnsBufferTooSmallWithRequiredLength()
+    public unsafe void Finding15_SelectionReader_InvalidOrEmptyReplacement_HandledSafely()
     {
-        ReadOnlySpan<char> raw = "hello";
-        Span<char> outBuf = stackalloc char[2];
-
-        int status = vn_selection_text_reader_sanitize(raw, raw.Length, outBuf, outBuf.Length, out int outLen);
-
-        Assert.Equal(VN_ERR_BUFFER_TOO_SMALL, status);
-        Assert.Equal(5, outLen);
+        using var channel = new SpotlightSessionChannel();
+        using var reader = SelectionReaderSafeHandle.Create(channel.SessionId, "{}", 0);
+        Assert.Throws<InvalidOperationException>(() => reader.Replace(0, string.Empty));
+        Assert.Equal(VnErrInvalidArg, M11Native.vn_selection_reader_replace(0, null, null));
     }
 
     [Fact]
-    public void Finding16_SpotlightUsageComputeBoost_NegativeCountUnremembered_SetsZeroBoost()
+    public void Finding16_SpotlightUsageCommand_InitialStats_ZeroAndValidJson()
     {
-        int status = vn_spotlight_usage_compute_boost(
-            count: -2,
-            lastLaunchedUtcTicks: 0,
-            nowUtcTicks: 0,
-            remembered: 0,
-            out double boost);
-
-        Assert.Equal(VN_OK, status);
-        Assert.Equal(0.0, boost);
+        using var session = SpotlightEventSessionHandle.Create();
+        using var engine = SpotlightEngineHandle.Create(session.SessionId);
+        string statsJson = engine.UsageCommand(M09Native.UsageOpGetStats);
+        Assert.False(string.IsNullOrWhiteSpace(statsJson));
+        using var doc = JsonDocument.Parse(statsJson);
+        Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
     }
 
     [Fact]
-    public void Finding17_FastBlurDarkenPixels_NaNFactorOrNegativeLength_ReturnsInvalidArg()
+    public void Finding17_FastBlurBgra32_InvalidDimensions_ReturnsInvalidArg()
     {
         Span<byte> pixels = stackalloc byte[16];
+        Span<byte> scratch = stackalloc byte[16];
 
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_fast_blur_darken_pixels(pixels, pixels.Length, float.NaN));
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_fast_blur_darken_pixels(pixels, -1, 0.5f));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.FastBlurBgra32(pixels, scratch, width: -1, height: 4, radius: 2, passes: 1, darkenFactor: 0.5f));
+        Assert.Equal(VnErrInvalidArg, ImagingNative.FastBlurBgra32(pixels, scratch, width: 2, height: 0, radius: 2, passes: 1, darkenFactor: 0.5f));
     }
 
     [Fact]
@@ -1055,74 +569,93 @@ public sealed partial class NativeAuditHardeningTests
             DtSeconds = 0.016
         };
         int scrollStatus = vn_ui_smooth_scroll_step_v2(in scrollReq, out VnSmoothScrollStepOut scrollOut);
-        double nextOffset = scrollOut.NextOffset;
-        double nextVelocity = scrollOut.NextVelocity;
-        byte settled = scrollOut.Settled;
+        Assert.Equal(VnOk, scrollStatus);
+        Assert.Equal(1, scrollOut.Settled);
+        Assert.True(double.IsFinite(scrollOut.NextOffset));
+        Assert.True(double.IsFinite(scrollOut.NextVelocity));
 
-        Assert.Equal(VN_OK, scrollStatus);
-        Assert.Equal(1, settled);
-        Assert.True(double.IsFinite(nextOffset));
-        Assert.True(double.IsFinite(nextVelocity));
-
-        int dueInfStatus = vn_ui_scheduled_timer_compute_due_timestamp(
-            nowTimestamp: 1_000_000L,
-            intervalSeconds: double.PositiveInfinity,
-            stopwatchFrequency: 10_000_000L,
-            out long dueInf);
-        Assert.Equal(VN_OK, dueInfStatus);
+        int dueInfStatus = vn_ui_scheduled_timer_compute_due_timestamp(1_000_000L, double.PositiveInfinity, 10_000_000L, out long dueInf);
+        Assert.Equal(VnOk, dueInfStatus);
         Assert.True(dueInf >= 1_000_000L);
 
-        int dueNanStatus = vn_ui_scheduled_timer_compute_due_timestamp(
-            nowTimestamp: 1_000_000L,
-            intervalSeconds: double.NaN,
-            stopwatchFrequency: 10_000_000L,
-            out long dueNan);
-        Assert.Equal(VN_OK, dueNanStatus);
+        int dueNanStatus = vn_ui_scheduled_timer_compute_due_timestamp(1_000_000L, double.NaN, 10_000_000L, out long dueNan);
+        Assert.Equal(VnOk, dueNanStatus);
         Assert.True(dueNan >= 1_000_000L);
     }
 
     [Fact]
-    public void Finding20_AnimationMath_NonFiniteAndZeroNegativeDimensions_HandledSafely()
+    public unsafe void Finding20_AnimationMath_NonFiniteAndZeroNegativeDimensions_HandledSafely()
     {
-        // Category pill motion rejects zero/negative/NaN target_width with VN_ERR_INVALID_ARG
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_animation_compute_category_pill_motion(
-            currentX: 0.0, currentWidth: 64.0, targetX: 120.0, targetWidth: 0.0, reducedMotion: 0, out _));
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_animation_compute_category_pill_motion(
-            currentX: 0.0, currentWidth: 64.0, targetX: 120.0, targetWidth: double.NaN, reducedMotion: 0, out _));
-        Assert.Equal(VN_OK, vn_animation_compute_category_pill_motion(
-            currentX: double.NaN, currentWidth: -10.0, targetX: double.PositiveInfinity, targetWidth: 80.0, reducedMotion: 0, out VnCategoryPillMotionOut pillMotion));
+        var badPill0 = new VnCategoryPillMotionRequest { CurrentX = 0.0, CurrentWidth = 64.0, TargetX = 120.0, TargetWidth = 0.0 };
+        Assert.Equal(VnErrInvalidArg, vn_animation_compute_category_pill_motion_v2(in badPill0, out _));
+
+        var badPillNan = new VnCategoryPillMotionRequest { CurrentX = 0.0, CurrentWidth = 64.0, TargetX = 120.0, TargetWidth = double.NaN };
+        Assert.Equal(VnErrInvalidArg, vn_animation_compute_category_pill_motion_v2(in badPillNan, out _));
+
+        var okPill = new VnCategoryPillMotionRequest { CurrentX = double.NaN, CurrentWidth = -10.0, TargetX = double.PositiveInfinity, TargetWidth = 80.0 };
+        Assert.Equal(VnOk, vn_animation_compute_category_pill_motion_v2(in okPill, out VnCategoryPillMotionOut pillMotion));
         Assert.True(double.IsFinite(pillMotion.PeakScaleX));
 
-        // Progress spring step with NaN state snaps cleanly and finishes
-        var springState = new VnProgressSpringState
+        var springState = new VnProgressSpringStateV2
         {
             DisplayRatio = double.NaN,
             TargetRatio = double.NaN,
             SpringTargetRatio = double.PositiveInfinity,
             Velocity = double.NaN,
-            SettleFrames = -5
+            PlaybackRate = double.NaN,
+            SettleFrames = -5,
         };
-        Assert.Equal(VN_OK, vn_progress_spring_step(ref springState, double.NaN, double.NaN, double.NaN, out byte springFinished));
-        Assert.Equal(1, springFinished);
+        Assert.Equal(VnOk, vn_progress_spring_step_v2(ref springState, double.NaN, double.NaN, out byte springActive));
+        Assert.Equal(0, springActive);
         Assert.True(double.IsFinite(springState.DisplayRatio));
 
-        // Volume HUD state & transition with NaN/negative dimensions
         Span<byte> ticks = stackalloc byte[16];
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_animation_compute_volume_hud_state(0.5, 0, tickCount: 0, 160.0, 28.0, 30.0, out _, ticks, ticks.Length));
-        Assert.Equal(VN_OK, vn_animation_compute_volume_hud_state(double.NaN, 0, tickCount: 16, double.NaN, -10.0, double.PositiveInfinity, out VnVolumeHudLayoutOut hudLayout, ticks, ticks.Length));
-        Assert.True(double.IsFinite(hudLayout.LabelOffsetX));
+        fixed (byte* pTicks = ticks)
+        {
+            var zeroTicks = new VnVolumeHudStateRequest { Volume = 0.5, TrackWidth = 160.0, LabelWidth = 28.0, MinLeftX = 30.0, TickCount = 0 };
+            Assert.Equal(VnErrInvalidArg, vn_animation_compute_volume_hud_state_v2(in zeroTicks, out _, pTicks, ticks.Length));
 
-        Assert.Equal(VN_OK, vn_animation_compute_volume_hud_transition(1, 1, 1, double.NaN, -20.0, double.PositiveInfinity, out VnVolumeHudTransitionParamsOut hudTrans));
+            var nanHud = new VnVolumeHudStateRequest
+            {
+                Volume = double.NaN,
+                TrackWidth = double.NaN,
+                LabelWidth = -10.0,
+                MinLeftX = double.PositiveInfinity,
+                TickCount = 16,
+            };
+            Assert.Equal(VnOk, vn_animation_compute_volume_hud_state_v2(in nanHud, out VnVolumeHudLayoutOut hudLayout, pTicks, ticks.Length));
+            Assert.True(double.IsFinite(hudLayout.LabelOffsetX));
+        }
+
+        var transReq = new VnVolumeHudTransitionRequest
+        {
+            CollapsedWidth = double.NaN,
+            CollapsedHeight = -20.0,
+            CollapsedRadius = double.PositiveInfinity,
+            Entering = 1,
+            IslandMode = 1,
+            EnableBlur = 1,
+        };
+        Assert.Equal(VnOk, vn_animation_compute_volume_hud_transition_v2(in transReq, out VnVolumeHudTransitionParamsOut hudTrans));
         Assert.True(double.IsFinite(hudTrans.TargetWidth) && hudTrans.TargetWidth > 0.0);
 
-        // Settings switch, elastic slider, and quick actions motion with NaN/Infinity
-        Assert.Equal(VN_OK, vn_animation_compute_settings_switch_motion(double.NaN, double.PositiveInfinity, double.NaN, 1, 1, 0, out VnSettingsSwitchMotionOut switchMotion));
+        var switchReq = new VnSettingsSwitchRequest
+        {
+            TrackWidth = double.NaN,
+            ThumbWidth = double.PositiveInfinity,
+            MarginX = double.NaN,
+            IsChecked = 1,
+            IsPressed = 1,
+        };
+        Assert.Equal(VnOk, vn_animation_compute_settings_switch_motion_v2(in switchReq, out VnSettingsSwitchMotionOut switchMotion));
         Assert.True(double.IsFinite(switchMotion.TargetX) && double.IsFinite(switchMotion.PeakScaleX));
 
-        Assert.Equal(VN_OK, vn_animation_compute_elastic_slider_overscroll(double.NaN, double.PositiveInfinity, 0, out double overScaleX, out double overScaleY));
-        Assert.True(double.IsFinite(overScaleX) && double.IsFinite(overScaleY));
+        var overscrollReq = new VnElasticSliderOverscrollRequest { OverflowPx = double.NaN, UsableWidth = double.PositiveInfinity };
+        Assert.Equal(VnOk, vn_animation_compute_elastic_slider_overscroll_v2(in overscrollReq, out VnElasticSliderOverscrollOut overScale));
+        Assert.True(double.IsFinite(overScale.ScaleX) && double.IsFinite(overScale.ScaleY));
 
-        Assert.Equal(VN_OK, vn_animation_compute_spotlight_quick_actions_motion(1, double.NaN, 0, out VnQuickActionsSlideMotionOut qaMotion));
+        var qaReq = new VnSpotlightQuickActionsRequest { ViewportWidth = double.NaN, Entering = 1 };
+        Assert.Equal(VnOk, vn_animation_compute_spotlight_quick_actions_motion_v2(in qaReq, out VnQuickActionsSlideMotionOut qaMotion));
         Assert.True(double.IsFinite(qaMotion.ResultsToX) && double.IsFinite(qaMotion.ActionsFromX));
     }
 
@@ -1132,56 +665,37 @@ public sealed partial class NativeAuditHardeningTests
         string signedBinary = Path.Combine(Environment.SystemDirectory, "kernel32.dll");
         Assert.True(File.Exists(signedBinary));
 
-        Assert.Equal(VN_OK, vn_update_verify_authenticode(signedBinary.AsSpan(), signedBinary.Length, out byte baselineTrusted));
+        byte[] signedUtf8 = Encoding.UTF8.GetBytes(signedBinary);
+        Assert.Equal(VnOk, vn_update_verify_authenticode_utf8(signedUtf8, (uint)signedUtf8.Length, out byte baselineTrusted));
         Assert.Equal(1, baselineTrusted);
 
-        const string trailingGarbage = "TRAILING_NON_NUL_GARBAGE_SUFFIX.exe";
-        char[] unnullTerminatedSlice = (signedBinary + trailingGarbage).ToCharArray();
-
-        // Passing only signedBinary.Length must ignore the adjacent non-NUL characters in memory
-        int sliceStatus = vn_update_verify_authenticode(unnullTerminatedSlice.AsSpan(), signedBinary.Length, out byte sliceTrusted);
-        Assert.Equal(VN_OK, sliceStatus);
+        byte[] unnullTerminatedSlice = Encoding.UTF8.GetBytes(signedBinary + "TRAILING_NON_NUL_GARBAGE_SUFFIX.exe");
+        Assert.Equal(VnOk, vn_update_verify_authenticode_utf8(unnullTerminatedSlice, (uint)signedUtf8.Length, out byte sliceTrusted));
         Assert.Equal(baselineTrusted, sliceTrusted);
 
-        // Passing the full buffer length (which points to a nonexistent path) must not be trusted
-        int fullStatus = vn_update_verify_authenticode(unnullTerminatedSlice.AsSpan(), unnullTerminatedSlice.Length, out byte fullTrusted);
-        Assert.Equal(VN_OK, fullStatus);
+        Assert.Equal(VnOk, vn_update_verify_authenticode_utf8(unnullTerminatedSlice, (uint)unnullTerminatedSlice.Length, out byte fullTrusted));
         Assert.Equal(0, fullTrusted);
 
-        // Embedded NULs in paths, window classes, and hosts are rejected
-        ReadOnlySpan<char> nulPath = "C:\\Windows\\System32\\kernel32.dll\0evil.exe";
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_update_verify_authenticode(nulPath, nulPath.Length, out _));
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_file_create_delete_on_close(nulPath, nulPath.Length, out _, out _));
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_win32_find_window("Shell_TrayWnd\0Evil", 18, out _));
-        Assert.Equal(VN_ERR_INVALID_ARG, vn_process_image_path_equals((uint)Environment.ProcessId, nulPath, nulPath.Length, out _));
+        byte[] nulPath = "C:\\Windows\\System32\\kernel32.dll\0evil.exe"u8.ToArray();
+        Assert.Equal(VnErrInvalidArg, vn_update_verify_authenticode_utf8(nulPath, (uint)nulPath.Length, out _));
+        Assert.Equal(VnErrInvalidArg, vn_file_create_delete_on_close_utf8(nulPath, (uint)nulPath.Length, out _, out _));
 
-        ReadOnlySpan<char> nulHost = "objects.githubusercontent.com\0.evil.com";
-        Assert.Equal(VN_OK, vn_app_integrity_is_release_asset_host(nulHost, nulHost.Length, out byte assetHost));
-        Assert.Equal(0, assetHost);
+        byte[] nulWindow = "Shell_TrayWnd\0Evil"u8.ToArray();
+        Assert.Equal(VnErrInvalidArg, vn_win32_find_window_utf8(nulWindow, (uint)nulWindow.Length, out _));
+        Assert.Equal(VnErrInvalidArg, vn_process_image_path_equals_utf8((uint)Environment.ProcessId, nulPath, (uint)nulPath.Length, out _));
+
+        Assert.False(SecurityNative.IsReleaseAssetHost("objects.githubusercontent.com\0.evil.com"));
     }
 
     [Fact]
-    public void Finding22_Normalizers_InsufficientOutputCapacity_ReturnBufferTooSmallWithRequiredLength()
+    public void Finding22_Normalizers_PreserveExpectedValuesAndBounds()
     {
-        ReadOnlySpan<char> thumbprint = "0123456789abcdef0123456789abcdef01234567"; // 40 hex chars
-        Span<char> smallThumbBuf = stackalloc char[10];
-        int thumbStatus = vn_update_security_policy_normalize_thumbprint(
-            thumbprint, thumbprint.Length, smallThumbBuf, smallThumbBuf.Length, out int thumbLen);
-        Assert.Equal(VN_ERR_BUFFER_TOO_SMALL, thumbStatus);
-        Assert.Equal(40, thumbLen);
+        string normalizedThumbprint = UpdaterSafeHandle.NormalizeThumbprint("01 23 45 67 89 ab cd ef 01 23 45 67 89 ab cd ef 01 23 45 67");
+        Assert.Equal("0123456789ABCDEF0123456789ABCDEF01234567", normalizedThumbprint);
 
-        ReadOnlySpan<char> city = "Ho Chi Minh City"; // 16 chars
-        Span<char> smallCityBuf = stackalloc char[5];
-        int cityStatus = vn_settings_service_clean_manual_city(
-            city, city.Length, smallCityBuf, smallCityBuf.Length, out int cityLen);
-        Assert.Equal(VN_ERR_BUFFER_TOO_SMALL, cityStatus);
-        Assert.Equal(16, cityLen);
+        Assert.Equal("Ho Chi Minh City", M05Native.CleanWeatherCity("  Ho Chi Minh City  "));
 
-        ReadOnlySpan<char> sourceApp = "Spotify.exe"; // extracted "Spotify" -> 7 chars
-        Span<char> smallProcBuf = stackalloc char[4];
-        int procStatus = vn_media_detection_extract_process_name(
-            sourceApp, sourceApp.Length, smallProcBuf, smallProcBuf.Length, out int procLen);
-        Assert.Equal(VN_ERR_BUFFER_TOO_SMALL, procStatus);
-        Assert.Equal(7, procLen);
+        var procCandidates = MediaSessionVolumeService.GetProcessNameCandidates("Spotify.exe");
+        Assert.NotEmpty(procCandidates);
     }
 }

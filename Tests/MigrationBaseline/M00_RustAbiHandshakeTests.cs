@@ -63,16 +63,6 @@ public sealed partial class M00_RustAbiHandshakeTests
         Assert.Equal(ExpectedCapabilitiesSize, caps.Size);
         Assert.Equal(ExpectedRustBackendId, caps.BackendId);
         Assert.Equal(ExpectedRustAbiMinor, caps.AbiMinor);
-
-        using var router = new NativeBackendRouter();
-        var queryCaps = (delegate* unmanaged[Stdcall]<NativeAbi.Capabilities*, int>)
-            router.GetExportPointer(router.RustModule, "vn_abi_capabilities");
-
-        NativeAbi.Capabilities routedCaps = default;
-        Assert.Equal(VnOk, queryCaps(&routedCaps));
-        Assert.Equal(caps.Size, routedCaps.Size);
-        Assert.Equal(caps.BackendId, routedCaps.BackendId);
-        Assert.Equal(caps.AbiMinor, routedCaps.AbiMinor);
     }
 
     [Fact]
@@ -87,12 +77,6 @@ public sealed partial class M00_RustAbiHandshakeTests
         byte dummy = 0;
         Assert.Equal(VnErrInvalidArg, vn_free_bytes((nint)(&dummy), 0));
 
-        using var router = new NativeBackendRouter();
-        var freeBytes = (delegate* unmanaged[Stdcall]<nint, uint, int>)
-            router.GetExportPointer(router.RustModule, "vn_free_bytes");
-        Assert.Equal(VnOk, freeBytes(0, 0));
-        Assert.Equal(VnErrInvalidArg, freeBytes(0, 1));
-
         VnOwnedBytes empty = default;
         Assert.True(empty.AsSpan().IsEmpty);
         empty.Free();
@@ -104,34 +88,6 @@ public sealed partial class M00_RustAbiHandshakeTests
             var view = new VnOwnedBytes { Ptr = (nint)samplePtr, Len = (uint)sample.Length };
             Assert.Equal(sample, view.AsSpan().ToArray());
         }
-    }
-
-    [Fact]
-    public unsafe void DualBackendRouter_ComparesCppAndRustAbiHandshake()
-    {
-        using var router = new NativeBackendRouter();
-        Assert.NotEqual(0, router.CppModule);
-        Assert.NotEqual(0, router.RustModule);
-
-        var cppQuery = (delegate* unmanaged[Stdcall]<uint, NativeAbi.Info*, int>)
-            router.GetExportPointer(router.CppModule, "vn_abi_query");
-        var rustQuery = (delegate* unmanaged[Stdcall]<uint, NativeAbi.Info*, int>)
-            router.GetExportPointer(router.RustModule, "vn_abi_query");
-
-        NativeAbi.Info cppInfo = default;
-        NativeAbi.Info rustInfo = default;
-        int cppStatus = cppQuery((uint)sizeof(NativeAbi.Info), &cppInfo);
-        int rustStatus = rustQuery((uint)sizeof(NativeAbi.Info), &rustInfo);
-
-        NativeBackendRouter.CompareStatus("abi", "vn_abi_query", cppStatus, rustStatus);
-        Assert.Equal(VnOk, cppStatus);
-        Assert.Equal(cppInfo.Size, rustInfo.Size);
-        Assert.Equal(cppInfo.Major, rustInfo.Major);
-        Assert.True(cppInfo.Minor >= 1);
-        Assert.Equal(ExpectedRustAbiMinor, rustInfo.Minor);
-        Assert.Equal(cppInfo.PointerSize, rustInfo.PointerSize);
-        Assert.Equal(cppInfo.RegistryHandleVersion, rustInfo.RegistryHandleVersion);
-        Assert.Equal(cppInfo.StatusVersion, rustInfo.StatusVersion);
     }
 
     [Fact]

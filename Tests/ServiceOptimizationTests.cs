@@ -5,24 +5,14 @@ using System.Text;
 using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 
 namespace VNotch.Tests;
 
-public sealed partial class ServiceOptimizationTests
+public sealed class ServiceOptimizationTests
 {
-    [Fact]
-    public void ReciprocalMatchesDivisionForEverySupportedChannelSum()
-    {
-        for (int radius = 1; radius <= 32; radius++)
-        {
-            int window = radius * 2 + 1;
-            uint reciprocal = GetWindowReciprocal(window);
-            for (int sum = 0; sum <= 255 * window; sum++)
-                Assert.Equal(sum / window, (int)(((uint)sum * reciprocal) >> 24));
-        }
-    }
 
     [Theory]
     [InlineData(0f)]
@@ -152,24 +142,19 @@ public sealed partial class ServiceOptimizationTests
         Assert.False(SafeLauncher.TryOpenUrl(new Uri("relative", UriKind.Relative)));
     }
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_fast_blur_get_window_reciprocal(int window, out uint outReciprocal);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_fast_blur_darken_pixels(byte* pixels, int length, float factor);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_fast_blur_box_horizontal(byte* source, byte* target, int w, int h, int radius);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_fast_blur_box_vertical(byte* source, byte* target, int w, int h, int radius);
-
     private static unsafe void DarkenPixels(byte[] pixels, int length, float factor = 0.96f)
     {
         if (pixels == null || length <= 0) return;
         fixed (byte* p = pixels)
         {
-            _ = vn_fast_blur_darken_pixels(p, Math.Min(pixels.Length, length), factor);
+            var req = new ImagingNative.VnBlurRequest
+            {
+                Background = (nint)p,
+                ByteLen = Math.Min(pixels.Length, length),
+                Mode = ImagingNative.BlurModeDarken,
+                BgDarken = factor,
+            };
+            _ = ImagingNative.vn_blur_process_bgra32_v2(&req);
         }
     }
 
@@ -178,14 +163,18 @@ public sealed partial class ServiceOptimizationTests
         fixed (byte* pSrc = source)
         fixed (byte* pDst = target)
         {
-            _ = vn_fast_blur_box_horizontal(pSrc, pDst, w, h, radius);
+            var req = new ImagingNative.VnBlurRequest
+            {
+                Background = (nint)pSrc,
+                Scratch = (nint)pDst,
+                Width = w,
+                Height = h,
+                Stride = w * 4,
+                BgRadius = radius,
+                Mode = ImagingNative.BlurModeBoxH,
+            };
+            _ = ImagingNative.vn_blur_process_bgra32_v2(&req);
         }
-    }
-
-    private static uint GetWindowReciprocal(int window)
-    {
-        _ = vn_fast_blur_get_window_reciprocal(window, out uint rec);
-        return rec;
     }
 
     private static unsafe void BoxBlurVertical(byte[] source, byte[] target, int w, int h, int radius)
@@ -193,7 +182,17 @@ public sealed partial class ServiceOptimizationTests
         fixed (byte* pSrc = source)
         fixed (byte* pDst = target)
         {
-            _ = vn_fast_blur_box_vertical(pSrc, pDst, w, h, radius);
+            var req = new ImagingNative.VnBlurRequest
+            {
+                Background = (nint)pSrc,
+                Scratch = (nint)pDst,
+                Width = w,
+                Height = h,
+                Stride = w * 4,
+                BgRadius = radius,
+                Mode = ImagingNative.BlurModeBoxV,
+            };
+            _ = ImagingNative.vn_blur_process_bgra32_v2(&req);
         }
     }
 }

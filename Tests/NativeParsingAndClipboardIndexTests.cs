@@ -1,8 +1,6 @@
 using System.IO;
-using System.Security.Cryptography;
 using System.Text;
 using VNotch.Interop;
-using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
 using Xunit;
@@ -54,38 +52,7 @@ public sealed class NativeParsingAndClipboardIndexTests
         stream.Position = 70_000; stream.WriteByte(42); stream.Position = 20;
         byte[] tail = ReadAll(stream); Assert.Equal(69_981, tail.Length);
         Assert.All(tail[..^1], value => Assert.Equal(0, value)); Assert.Equal(42, tail[^1]);
-        stream.Dispose(); Assert.Throws<ObjectDisposedException>(() => stream.ReadByte());
-    }
-
-    [Fact]
-    public void NativeStreamTransferHonorsQuotasAndPreservesCallbackExceptions()
-    {
-        byte[] input = new byte[131_073]; new Random(42).NextBytes(input);
-        using var source = new MemoryStream(input); using var target = new NativeBufferStream();
-        Assert.Equal(input.Length, NativeClipboardStreamCopy.Copy(source, target, input.Length));
-        target.Position = 0; Assert.Equal(input, ReadAll(target));
-        source.Position = 0;
-        Assert.Throws<ClipboardImportLimitException>(() => NativeClipboardStreamCopy.Copy(source, Stream.Null, input.Length - 1));
-        source.Position = 0;
-        var failure = new InvalidDataException("Expected adapter failure");
-        Assert.Same(failure, Assert.Throws<InvalidDataException>(() => NativeClipboardStreamCopy.Copy(source, new FailingStream(failure), input.Length)));
-    }
-
-    [Fact]
-    public void NativeFileTransferResumesAtTheExistingPositions()
-    {
-        string root = Path.Combine(Path.GetTempPath(), "VNotch-transfer-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        try
-        {
-            byte[] bytes = new byte[150_000]; new Random(10).NextBytes(bytes); File.WriteAllBytes(Path.Combine(root, "source"), bytes);
-            using var source = File.OpenRead(Path.Combine(root, "source")); using var destination = File.Create(Path.Combine(root, "dest"));
-            source.ReadByte(); destination.WriteByte(99);
-            Assert.Equal(bytes.Length - 1, NativeClipboardStreamCopy.Copy(source, destination, bytes.Length));
-            Assert.Equal(bytes.Length, source.Position); Assert.Equal(bytes.Length, destination.Position);
-            destination.Dispose(); Assert.Equal(new byte[] { 99 }.Concat(bytes.Skip(1)), File.ReadAllBytes(Path.Combine(root, "dest")));
-        }
-        finally { Directory.Delete(root, recursive: true); }
+        stream.Dispose(); Assert.Throws<ObjectDisposedException>(() => _ = stream.ReadByte());
     }
 
     [Fact]
@@ -99,32 +66,5 @@ public sealed class NativeParsingAndClipboardIndexTests
         }
     }
 
-    [Fact]
-    public void StreamCopyQuotaFailureKeepsFileStreamPositionSynchronized()
-    {
-        string root = Path.Combine(Path.GetTempPath(), "VNotch-quota-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        try
-        {
-            byte[] bytes = new byte[150_000];
-            new Random(7).NextBytes(bytes);
-            string srcPath = Path.Combine(root, "source.bin");
-            string dstPath = Path.Combine(root, "dest.bin");
-            File.WriteAllBytes(srcPath, bytes);
-            using var source = File.OpenRead(srcPath);
-            using var destination = File.Create(dstPath);
-            Assert.Throws<ClipboardImportLimitException>(() =>
-                NativeClipboardStreamCopy.Copy(source, destination, 70_000));
-            Assert.Equal(65_536, source.Position);
-            Assert.Equal(65_536, destination.Position);
-        }
-        finally
-        {
-            Directory.Delete(root, recursive: true);
-        }
-    }
-
     private static byte[] ReadAll(Stream stream) { using var result = new MemoryStream(); stream.CopyTo(result); return result.ToArray(); }
-    private sealed class FailingStream(Exception failure) : MemoryStream
-    { public override void Write(ReadOnlySpan<byte> buffer) => throw failure; }
 }

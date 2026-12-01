@@ -307,22 +307,22 @@ if ($startStep -le 3) {
 }
 
 if ($startStep -le 4) {
-    Write-TreeStep "4/8" "Native C++26 DLL & Release Build (-warnaserror)"
+    Write-TreeStep "4/8" "Release Build (-warnaserror)"
     if ($FixFormat) {
         Write-TreeItem "Auto-formatting with 'dotnet format whitespace' (-FixFormat)..." -State "Info"
         Invoke-CapturedNative { & dotnet format whitespace "$repository/V-Notch.sln" --no-restore } | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Automatic formatting failed.' }
     }
     $bldSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $bldOut = Invoke-CapturedNative { & dotnet build "$repository/V-Notch.sln" --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m -p:NativeFastCompile=true }
+    $bldOut = Invoke-CapturedNative { & dotnet build "$repository/V-Notch.sln" --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m }
     $bldSw.Stop()
     if ($LASTEXITCODE -ne 0) {
         foreach ($l in @($bldOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
         throw "Build failed with warnings or errors."
     }
-    if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE -and -not (Test-Path -LiteralPath (Join-Path $repository 'Native\out\VNotch.Native.dll'))) {
-        Write-TreeItem "Native/out/VNotch.Native.dll was not found after build." -State "Error"
-        throw "Failed to compile VNotch.Native.dll."
+    if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE -and -not (Test-Path -LiteralPath (Join-Path $repository 'rust\target\release\vnotch_rust.dll'))) {
+        Write-TreeItem "rust/target/release/vnotch_rust.dll was not found." -State "Error"
+        throw "Missing vnotch_rust.dll."
     }
     Write-TreeItem ("Release build succeeded (0 warnings, 0 errors) in {0:N1}s." -f $bldSw.Elapsed.TotalSeconds) -State "Success"
 
@@ -414,7 +414,7 @@ if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
     if ((Test-Path -LiteralPath $artifactsDir) -and @(Get-ChildItem -LiteralPath $artifactsDir -Force -ErrorAction SilentlyContinue).Count -eq 0) {
         Remove-Item -LiteralPath $artifactsDir -Force -ErrorAction SilentlyContinue
     }
-    foreach ($cleanupRel in @('Tests\TestResults', 'Tests\bin', 'Tools\ShaderCompiler\bin', 'Tools\ShaderCompiler\obj', 'Uninstall\bin')) {
+    foreach ($cleanupRel in @('Tests\TestResults', 'Tests\bin')) {
         $cleanupPath = Join-Path $repository $cleanupRel
         if (Test-Path -LiteralPath $cleanupPath) {
             Remove-Item -LiteralPath $cleanupPath -Recurse -Force -ErrorAction SilentlyContinue

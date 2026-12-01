@@ -198,45 +198,9 @@ public sealed partial class PerformanceAuditRegressionTests
         }
     });
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSubjectBoundsShim
-    {
-        public float CenterX, CenterY, Width, Height, Confidence;
-        public int ClassId;
-    }
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static unsafe partial int vn_smartcrop_translate_crop_detections(
-        SmartThumbnailCropService.Detection* src, int srcCount,
-        int cropX, int cropY, int cropWidth, int cropHeight,
-        SmartThumbnailCropService.Detection* outDst, int dstCap, out int outWritten);
-
-    [LibraryImport(NativeAbi.LibraryName)]
-    private static unsafe partial int vn_smartcrop_find_best_subject_bounds(
-        SmartThumbnailCropService.Detection* detections, int count,
-        int imgWidth, int imgHeight,
-        out VnSubjectBoundsShim outBounds, out byte outFound);
-
     [Fact]
-    public unsafe void CroppedArtworkReusesSubjectDetectionsWithoutLoadingAnInferenceSession() => SharedStaTestRunner.Run(() =>
+    public void CroppedArtworkReusesSubjectDetectionsWithoutLoadingAnInferenceSession() => SharedStaTestRunner.Run(() =>
     {
-        SmartThumbnailCropService.Detection[] sourceDetections =
-        [
-            new() { X1 = 80, X2 = 144, Y1 = 20, Y2 = 100, Confidence = .9f, ClassId = 39 }
-        ];
-        SmartThumbnailCropService.Detection* translated = stackalloc SmartThumbnailCropService.Detection[1];
-        fixed (SmartThumbnailCropService.Detection* pSrc = sourceDetections)
-        {
-            Assert.Equal(0, vn_smartcrop_translate_crop_detections(
-                pSrc, sourceDetections.Length, 64, 0, 128, 128, translated, 1, out int written));
-            Assert.Equal(1, written);
-            Assert.Equal(0, vn_smartcrop_find_best_subject_bounds(
-                translated, written, 128, 128, out var subject, out byte found));
-            Assert.Equal((byte)1, found);
-            Assert.Equal(.375f, subject.CenterX);
-            Assert.Equal(.5f, subject.Width);
-        }
-
         using var service = new SmartThumbnailCropService();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         var original = System.Windows.Media.Imaging.BitmapSource.Create(256, 128, 96, 96,

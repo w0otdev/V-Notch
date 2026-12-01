@@ -63,26 +63,6 @@ try {
             foreach ($dependency in 'NativeWinHttpHandler', 'Win32Interop', 'Win32Interop.Process', 'WindowAnimationPolicy') {
                 [IO.File]::WriteAllText((Join-Path $temporary "$dependency.cs"), (Read-Legacy "Services/$dependency.cs"))
             }
-            # Preserve binary bytes and the installed client's native trust policy.
-            # Redirect stdin/stderr as well so git.exe never inherits Start-Job's
-            # pwsh -ServerMode IPC pipe and deadlocks Wait-Job in CI.
-            $start = [Diagnostics.ProcessStartInfo]::new((Get-Command git).Source)
-            $start.UseShellExecute = $false
-            $start.CreateNoWindow = $true
-            $start.RedirectStandardInput = $true
-            $start.RedirectStandardOutput = $true
-            $start.RedirectStandardError = $true
-            $start.ArgumentList.Add('-C'); $start.ArgumentList.Add($repository)
-            $start.ArgumentList.Add('--no-pager')
-            $start.ArgumentList.Add('show'); $start.ArgumentList.Add("${legacyCommit}:Native/out/VNotch.Native.dll")
-            $process = [Diagnostics.Process]::Start($start)
-            $process.StandardInput.Close()
-            $file = [IO.File]::Create((Join-Path $temporary 'VNotch.Native.dll'))
-            try { $process.StandardOutput.BaseStream.CopyTo($file) } finally { $file.Dispose() }
-            $null = $process.StandardError.ReadToEnd()
-            $process.WaitForExit()
-            if ($process.ExitCode -ne 0) { throw 'The installed client native library is required.' }
-            $process.Dispose()
         }
     }
     if ($useCurrentUpdater) {
@@ -90,7 +70,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $repository 'Services/Win32Interop.cs') -Destination $temporary
         Copy-Item -LiteralPath (Join-Path $repository 'Services/Win32Interop.Process.cs') -Destination $temporary
         Copy-Item -LiteralPath (Join-Path $repository 'Services/WindowAnimationPolicy.cs') -Destination $temporary
-        Copy-Item -LiteralPath (Join-Path $repository 'Native/out/VNotch.Native.dll') -Destination $temporary
+        $rustDll = Join-Path $repository 'rust/target/release/vnotch_rust.dll'
+        if (Test-Path -LiteralPath $rustDll -PathType Leaf) {
+            Copy-Item -LiteralPath $rustDll -Destination $temporary
+        }
     }
     [IO.File]::WriteAllText((Join-Path $temporary 'update-public-key.pem'), $legacyPem)
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'UpdateCompatibility/Program.cs') -Destination $temporary
@@ -108,7 +91,7 @@ try {
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="update-public-key.pem" LogicalName="VNotch.UpdatePublicKey.pem" />
-    <Content Include="VNotch.Native.dll" Condition="Exists('VNotch.Native.dll')" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="vnotch_rust.dll" Condition="Exists('vnotch_rust.dll')" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
 '@

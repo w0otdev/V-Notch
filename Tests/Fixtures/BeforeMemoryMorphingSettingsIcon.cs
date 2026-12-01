@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Tests.Fixtures;
@@ -25,32 +26,52 @@ public partial class BeforeMemoryMorphingSettingsIcon : FrameworkElement
     private GeometryGroup? _progressGeometry;
     private Transform _renderTransform = Transform.Identity;
 
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_morph_settings_icon_sample_contour(
-        ReadOnlySpan<double> rawXy,
-        int rawPointCount,
-        ReadOnlySpan<double> matrix6,
-        byte isClosed,
-        int sampleCount,
-        Span<double> outSampledXy,
-        int outCapDoubles,
-        out double outCenterX,
-        out double outCenterY,
-        out double outMinX,
-        out double outBboxArea);
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct VnMorphSampleContourRequest
+    {
+        public double* RawXy;
+        public double* Matrix6;
+        public int RawPointCount;
+        public int SampleCount;
+        public byte IsClosed;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
+    }
 
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_morph_settings_icon_compute_points(
-        ReadOnlySpan<double> fromXy,
-        int fromPointCount,
-        ReadOnlySpan<double> toXy,
-        int toPointCount,
-        double centerX,
-        double centerY,
-        double progress,
-        int sampleCount,
-        Span<double> outXy,
-        int outCapDoubles,
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSampledContourStatsOut
+    {
+        public double CenterX;
+        public double CenterY;
+        public double MinX;
+        public double BboxArea;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct VnMorphComputePointsRequest
+    {
+        public double* FromXy;
+        public double* ToXy;
+        public double CenterX;
+        public double CenterY;
+        public double Progress;
+        public int FromPointCount;
+        public int ToPointCount;
+        public int SampleCount;
+        private int _pad0;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_morph_settings_icon_sample_contour_v2(
+        in VnMorphSampleContourRequest req,
+        double* outSampledXy,
+        int capDoubles,
+        out VnSampledContourStatsOut outStats);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_morph_settings_icon_compute_points_v2(
+        in VnMorphComputePointsRequest req,
+        double* outXy,
+        int capDoubles,
         out int outPointCount);
 
     private static readonly DependencyProperty ProgressProperty = DependencyProperty.Register(
@@ -215,26 +236,31 @@ public partial class BeforeMemoryMorphingSettingsIcon : FrameworkElement
                 }
             }
 
-            int status = vn_morph_settings_icon_sample_contour(
-                rawXy,
-                writeIdx / 2,
-                matrix6,
-                figure.IsClosed ? (byte)1 : (byte)0,
-                Samples,
-                sampledXy,
-                sampledXy.Length,
-                out double centerX,
-                out double centerY,
-                out double minX,
-                out double bboxArea);
+            int status;
+            VnSampledContourStatsOut stats;
+            unsafe
+            {
+                fixed (double* pRaw = rawXy, pMatrix = matrix6, pOut = sampledXy)
+                {
+                    var req = new VnMorphSampleContourRequest
+                    {
+                        RawXy = pRaw,
+                        Matrix6 = pMatrix,
+                        RawPointCount = writeIdx / 2,
+                        SampleCount = Samples,
+                        IsClosed = figure.IsClosed ? (byte)1 : (byte)0
+                    };
+                    status = vn_morph_settings_icon_sample_contour_v2(in req, pOut, sampledXy.Length, out stats);
+                }
+            }
 
             if (status != 0) continue;
 
             var points = new Point[Samples];
             sampledXy.CopyTo(MemoryMarshal.Cast<Point, double>(points.AsSpan()));
             contours.Add(points);
-            centers.Add(new Point(centerX, centerY));
-            sortKeys.Add(IsTextGeometry ? minX : -bboxArea);
+            centers.Add(new Point(stats.CenterX, stats.CenterY));
+            sortKeys.Add(IsTextGeometry ? stats.MinX : -stats.BboxArea);
         }
 
         int count = contours.Count;
@@ -316,18 +342,24 @@ public partial class BeforeMemoryMorphingSettingsIcon : FrameworkElement
                 var figure = shape.Figures[i];
                 var points = _framePoints[i];
 
-                vn_morph_settings_icon_compute_points(
-                    source,
-                    source.Length / 2,
-                    destination,
-                    destination.Length / 2,
-                    center.X,
-                    center.Y,
-                    progress,
-                    Samples,
-                    coords,
-                    coords.Length,
-                    out _);
+                unsafe
+                {
+                    fixed (double* pFrom = source, pTo = destination, pOut = coords)
+                    {
+                        var req = new VnMorphComputePointsRequest
+                        {
+                            FromXy = pFrom,
+                            ToXy = pTo,
+                            CenterX = center.X,
+                            CenterY = center.Y,
+                            Progress = progress,
+                            FromPointCount = source.Length / 2,
+                            ToPointCount = destination.Length / 2,
+                            SampleCount = Samples
+                        };
+                        _ = vn_morph_settings_icon_compute_points_v2(in req, pOut, coords.Length, out _);
+                    }
+                }
 
                 figure.StartPoint = new Point(coords[0], coords[1]);
                 coords.Slice(2).CopyTo(MemoryMarshal.Cast<Point, double>(points.AsSpan()));
