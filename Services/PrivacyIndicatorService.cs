@@ -23,6 +23,7 @@ public sealed class PrivacyIndicatorService : IDisposable
     private PrivacyIndicatorState _currentState = PrivacyIndicatorState.Empty;
     private bool _started;
     private bool _disposed;
+    private volatile bool _ignoreNativeEventsForTests;
 
     public PrivacyIndicatorService(TimeSpan? pollInterval = null)
     {
@@ -68,6 +69,7 @@ public sealed class PrivacyIndicatorService : IDisposable
             }
 
             _started = false;
+            _ignoreNativeEventsForTests = false;
         }
 
         if (!_disposed)
@@ -95,7 +97,11 @@ public sealed class PrivacyIndicatorService : IDisposable
         return state;
     }
 
-    internal void PublishTestState(PrivacyIndicatorState next) => DispatchState(next);
+    internal void PublishTestState(PrivacyIndicatorState next)
+    {
+        _ignoreNativeEventsForTests = true;
+        DispatchState(next);
+    }
 
     public void Dispose()
     {
@@ -108,6 +114,7 @@ public sealed class PrivacyIndicatorService : IDisposable
 
             _disposed = true;
             _started = false;
+            _ignoreNativeEventsForTests = false;
         }
 
         _subscription.Dispose();
@@ -117,7 +124,7 @@ public sealed class PrivacyIndicatorService : IDisposable
 
     private void OnNativeEvent(string kind, JsonElement ev)
     {
-        if (kind != "privacyChanged")
+        if (_ignoreNativeEventsForTests || kind != "privacyChanged")
         {
             return;
         }
