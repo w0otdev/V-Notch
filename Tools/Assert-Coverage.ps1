@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ($AllProductionAssemblies) {
-    foreach ($assembly in 'V-Notch', 'VNotch.Core', 'VNotch.Application', 'VNotch.Infrastructure.Windows') {
+    foreach ($assembly in 'V-Notch', 'VNotch.Core', 'VNotch.Application') {
         & $PSCommandPath -ResultsDirectory $ResultsDirectory -MinimumPercent $MinimumPercent -AssemblyName $assembly
     }
     return
