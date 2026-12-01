@@ -134,7 +134,7 @@
       "vnotch.application": {
         "type": "Project",
         "dependencies": {
-          "VNotch.Core": "[2.4.2, )"
+          "VNotch.Core": "[2.5.0, )"
         }
       },
       "vnotch.core": {
