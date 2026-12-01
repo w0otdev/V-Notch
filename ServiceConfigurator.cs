@@ -32,7 +32,7 @@ public static class ServiceConfigurator
         services.AddSingleton<IUpdateService, UpdateService>();
         services.AddSingleton<AppFileCleanupService>();
         services.AddSingleton<IWeatherService, WeatherService>();
-        services.AddSingleton<SpotlightSessionChannel>();
+        services.AddSingleton(_ => new SpotlightSessionChannel());
         services.AddSingleton<SpotlightSearchService>(sp =>
             new SpotlightSearchService(sp.GetRequiredService<SpotlightSessionChannel>()));
         services.AddSingleton<ISpotlightSearchBackend>(sp => sp.GetRequiredService<SpotlightSearchService>());

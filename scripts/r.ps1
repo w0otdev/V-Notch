@@ -199,20 +199,79 @@ if ($Clean) {
 
 # --- 3. Build ---------------------------------------------------------------
 Write-TreeSpacer
-$assetsPath        = Join-Path $repoRoot "obj\project.assets.json"
-$lockFilePath      = Join-Path $repoRoot "packages.lock.json"
-$outNativeDllPath  = Join-Path $repoRoot "rust\target\release\vnotch_rust.dll"
-$binManagedDllPath = Join-Path $binPath "V-Notch.dll"
-$restoreReady      = (Test-Path -LiteralPath $assetsPath) -and (-not (Test-Path -LiteralPath $lockFilePath) -or (Get-Item -LiteralPath $assetsPath).LastWriteTimeUtc -ge (Get-Item -LiteralPath $lockFilePath).LastWriteTimeUtc)
-$useNoRestore      = (-not $Clean -and $restoreReady)
+$assetsPath          = Join-Path $repoRoot "obj\project.assets.json"
+$lockFilePath        = Join-Path $repoRoot "packages.lock.json"
+$rustRoot            = Join-Path $repoRoot "rust"
+$rustManifestPath    = Join-Path $rustRoot "Cargo.toml"
+$outNativeDllPath    = Join-Path $rustRoot "target\release\vnotch_rust.dll"
+$tripleNativeDllPath = Join-Path $rustRoot "target\x86_64-pc-windows-msvc\release\vnotch_rust.dll"
+$binManagedDllPath   = Join-Path $binPath "V-Notch.dll"
+$restoreReady        = (Test-Path -LiteralPath $assetsPath) -and (-not (Test-Path -LiteralPath $lockFilePath) -or (Get-Item -LiteralPath $assetsPath).LastWriteTimeUtc -ge (Get-Item -LiteralPath $lockFilePath).LastWriteTimeUtc)
+$useNoRestore        = (-not $Clean -and $restoreReady)
+
+function Sync-RustTargetDll {
+    if (-not [IO.File]::Exists($tripleNativeDllPath)) { return }
+    $shouldCopy = (-not [IO.File]::Exists($outNativeDllPath)) -or
+        ([IO.File]::GetLastWriteTimeUtc($tripleNativeDllPath).Ticks -gt [IO.File]::GetLastWriteTimeUtc($outNativeDllPath).Ticks)
+    if ($shouldCopy) {
+        $outDir = Split-Path $outNativeDllPath -Parent
+        if (-not (Test-Path -LiteralPath $outDir)) {
+            $null = New-Item -ItemType Directory -Path $outDir -Force
+        }
+        [IO.File]::Copy($tripleNativeDllPath, $outNativeDllPath, $true)
+    }
+}
+
+function Test-RustBuildNeeded {
+    Sync-RustTargetDll
+    if ($Clean) { return $true }
+    if (-not [IO.File]::Exists($outNativeDllPath)) { return $true }
+
+    $dllTicks = [IO.File]::GetLastWriteTimeUtc($outNativeDllPath).Ticks
+
+    foreach ($rustRootFile in @("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo\config.toml")) {
+        $p = Join-Path $rustRoot $rustRootFile
+        if ([IO.File]::Exists($p) -and [IO.File]::GetLastWriteTimeUtc($p).Ticks -gt $dllTicks) {
+            return $true
+        }
+    }
+
+    $stack = [System.Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    foreach ($crateName in @("vnotch-core", "vnotch-ffi")) {
+        $crateDir = Join-Path $rustRoot "crates\$crateName"
+        if ([IO.Directory]::Exists($crateDir)) {
+            $stack.Push([IO.DirectoryInfo]::new($crateDir))
+        }
+    }
+
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        if ($cur.LastWriteTimeUtc.Ticks -gt $dllTicks) { return $true }
+        foreach ($f in $cur.EnumerateFiles()) {
+            if ($f.LastWriteTimeUtc.Ticks -gt $dllTicks) { return $true }
+        }
+        foreach ($sub in $cur.EnumerateDirectories()) {
+            if (-not $sub.Name.Equals("target", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $stack.Push($sub)
+            }
+        }
+    }
+
+    return $false
+}
 
 function Get-DevBuildScope {
+    $rustNeeded = Test-RustBuildNeeded
+
     if ($Clean -or -not $useNoRestore) {
-        return @{ Managed = $true; Reason = if ($Clean) { "Full Rebuild" } else { "Incremental + Restore" } }
+        $mReason = if ($Clean) { "Full Rebuild" } else { "Incremental + Restore" }
+        $reason  = if ($rustNeeded) { "Rust + $mReason" } else { $mReason }
+        return @{ Rust = $rustNeeded; Managed = $true; Reason = $reason }
     }
     if (-not [IO.File]::Exists($exePath) -or -not [IO.File]::Exists($binManagedDllPath) -or
-        -not [IO.File]::Exists($nativeDllPath) -or -not [IO.File]::Exists($outNativeDllPath)) {
-        return @{ Managed = $true; Reason = "Incremental --no-restore" }
+        -not [IO.File]::Exists($nativeDllPath) -or (-not $rustNeeded -and -not [IO.File]::Exists($outNativeDllPath))) {
+        $reason = if ($rustNeeded) { "Rust + Incremental --no-restore" } else { "Incremental --no-restore" }
+        return @{ Rust = $rustNeeded; Managed = $true; Reason = $reason }
     }
 
     $exeTicks = [IO.File]::GetLastWriteTimeUtc($exePath).Ticks
@@ -228,6 +287,17 @@ function Get-DevBuildScope {
         $p = Join-Path $repoRoot $rootFile
         if ([IO.File]::Exists($p) -and [IO.File]::GetLastWriteTimeUtc($p).Ticks -gt $binTicks) {
             $managedChanged = $true
+        }
+    }
+
+    if (-not $managedChanged) {
+        foreach ($f in ([IO.DirectoryInfo]::new($repoRoot)).EnumerateFiles()) {
+            if (($f.Extension.Equals(".cs", [System.StringComparison]::OrdinalIgnoreCase) -or
+                 $f.Extension.Equals(".xaml", [System.StringComparison]::OrdinalIgnoreCase)) -and
+                $f.LastWriteTimeUtc.Ticks -gt $binTicks) {
+                $managedChanged = $true
+                break
+            }
         }
     }
 
@@ -256,24 +326,82 @@ function Get-DevBuildScope {
         }
     }
 
-    $reason = if (-not $managedChanged) {
-        "Up-to-date (Fast Skip)"
-    } else {
+    $reason = if ($rustNeeded -and $managedChanged) {
+        "Rust + Incremental --no-restore"
+    } elseif ($rustNeeded) {
+        "Rust Only (C# Up-to-date)"
+    } elseif ($managedChanged) {
         "Incremental --no-restore"
+    } else {
+        "Up-to-date (Fast Skip)"
     }
-    return @{ Managed = $managedChanged; Reason = $reason }
+    return @{ Rust = $rustNeeded; Managed = $managedChanged; Reason = $reason }
 }
 
 $buildScope = Get-DevBuildScope
 Write-TreeStep (Next-StepTag) "Compile ($($buildScope.Reason))"
 
 $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
+if ($buildScope.Rust) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Write-TreeItem "Rust changes detected, but 'cargo' is not on PATH." -State Error
+        Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
+        exit 1
+    }
+
+    $rustSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $prevPriority = [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass
+    $rustOutput = @()
+    $rustExitCode = 0
+    try {
+        [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
+        $rustOutput = & cargo build --release --manifest-path $rustManifestPath -p vnotch-ffi 2>&1
+        $rustExitCode = $LASTEXITCODE
+    } finally {
+        [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = $prevPriority
+    }
+    $rustSw.Stop()
+
+    $rustDiagLines = @($rustOutput | ForEach-Object { "$_" } | Where-Object { $_.Trim().Length -gt 0 })
+    if ($rustExitCode -ne 0) {
+        Write-TreeItem ("Rust build failed in {0:N2}s (exit code {1}):" -f $rustSw.Elapsed.TotalSeconds, $rustExitCode) -State Error
+        foreach ($line in $rustDiagLines) {
+            $lineColor = if ($line -match "^error(\[|\:)") { "Red" } elseif ($line -match "^warning(\[|\:)") { "Yellow" } else { "Gray" }
+            Write-Host "  $gVert       $line" -ForegroundColor $lineColor
+        }
+        Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
+        exit $rustExitCode
+    }
+
+    foreach ($line in $rustDiagLines) {
+        if ($line -match "^warning(\[|\:)") {
+            Write-TreeItem $line.Trim() -State Warn
+        }
+    }
+
+    Sync-RustTargetDll
+    if (-not [IO.File]::Exists($outNativeDllPath)) {
+        Write-TreeItem "vnotch_rust.dll missing after cargo build: $outNativeDllPath" -State Error
+        Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
+        exit 1
+    }
+    Write-TreeItem ("Built vnotch_rust.dll in {0:N2}s." -f $rustSw.Elapsed.TotalSeconds) -State Success
+}
+
 if (-not $buildScope.Managed) {
-    if ([IO.File]::GetLastWriteTimeUtc($outNativeDllPath).Ticks -gt [IO.File]::GetLastWriteTimeUtc($nativeDllPath).Ticks) {
+    if (-not [IO.File]::Exists($nativeDllPath) -or
+        [IO.File]::GetLastWriteTimeUtc($outNativeDllPath).Ticks -gt [IO.File]::GetLastWriteTimeUtc($nativeDllPath).Ticks) {
+        if ([IO.File]::Exists($nativeDllPath)) {
+            [IO.File]::Delete($nativeDllPath)
+        }
         [IO.File]::Copy($outNativeDllPath, $nativeDllPath, $true)
     }
     $buildSw.Stop()
-    Write-TreeItem ("No changes detected; skipped build in {0:N2}s." -f $buildSw.Elapsed.TotalSeconds) -State Success
+    if ($buildScope.Rust) {
+        Write-TreeItem ("Staged vnotch_rust.dll; skipped C# build ({0:N2}s total)." -f $buildSw.Elapsed.TotalSeconds) -State Success
+    } else {
+        Write-TreeItem ("No changes detected; skipped build in {0:N2}s." -f $buildSw.Elapsed.TotalSeconds) -State Success
+    }
 } else {
     $prevPriority = [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass
     $buildOutput = @()
