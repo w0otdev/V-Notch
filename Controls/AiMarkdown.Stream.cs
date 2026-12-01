@@ -123,17 +123,17 @@ internal static partial class AiMarkdown
             try
             {
                 int totalBytes = Encoding.UTF8.GetBytes(revealedSpan, utf8);
-                int tailStart = Math.Min(_committedBytes, totalBytes);
-                int tailLen = totalBytes - tailStart;
+                int tailStart = Math.Clamp(_committedBytes, 0, totalBytes);
+                ReadOnlySpan<byte> tailUtf8 = utf8.Slice(tailStart, totalBytes - tailStart);
 
                 VnMarkdownStreamStepOut step = default;
                 List<MarkdownIrOp> ops;
-                fixed (byte* pUtf8 = utf8)
+                fixed (byte* pTail = tailUtf8)
                 {
                     var req = new VnMarkdownStreamStepRequest
                     {
-                        TailMd = pUtf8 + tailStart,
-                        TailLen = (uint)tailLen,
+                        TailMd = pTail,
+                        TailLen = (uint)tailUtf8.Length,
                         RevealWords = uint.MaxValue,
                         Flags = StreamCloseSpansFlag
                     };
