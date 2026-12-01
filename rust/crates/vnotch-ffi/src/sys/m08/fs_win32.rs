@@ -40,8 +40,8 @@ struct Win32FileAttributeTagInfo {
     reparse_tag: u32,
 }
 
-/// Packed row matching `NativeClipboardDirectoryScan.Row` (ABI 2.1, 32 bytes).
-#[repr(C, packed(1))]
+/// Naturally aligned directory scan row (32 bytes).
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectoryScanRow {
     /// Uncompressed file byte size (`0` for directories).

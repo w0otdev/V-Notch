@@ -273,8 +273,14 @@ pub fn resolve_process_name_and_exec_utf8(pid: u32) -> Option<(String, String)> 
 /// Compares `pid`'s executable image path against `expected` (ordinal case-insensitive).
 ///
 /// # Errors
-/// Returns [`VnCoreError::Failure`] if `OpenProcess` fails for `pid`.
+/// Returns [`VnCoreError::InvalidArg`] if `expected` is empty or contains NUL, or
+/// [`VnCoreError::Failure`] if `OpenProcess` fails for `pid`.
 pub fn process_image_path_equals_u16(pid: u32, expected: &[u16]) -> Result<bool, VnCoreError> {
+    if expected.is_empty() || expected.contains(&0) {
+        return Err(VnCoreError::InvalidArg(
+            "expected image path empty or contains NUL",
+        ));
+    }
     // SAFETY: `OpenProcess` returns null if `pid` cannot be opened.
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if raw.is_null() {

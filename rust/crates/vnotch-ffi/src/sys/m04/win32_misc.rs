@@ -883,7 +883,7 @@ unsafe fn dispatch_kbd_slot(slot_idx: usize, code: i32, wparam: WPARAM, lparam: 
             scan_code: key.scanCode,
             flags: key.flags,
             time: key.time,
-            extra_info: isize::try_from(key.dwExtraInfo).unwrap_or(0) as i64,
+            extra_info: key.dwExtraInfo.cast_signed() as i64,
             message: i32::try_from(wparam).unwrap_or(0),
             reserved: 0,
         };
@@ -1020,20 +1020,24 @@ pub fn keyboard_hook_uninstall(slot_index: i32) -> Result<(), VnCoreError> {
     let Some(slot) = KBD_SLOTS.get(idx) else {
         return Err(VnCoreError::InvalidArg("invalid keyboard hook slot"));
     };
-    let hook = {
+    let ok = {
         let _guard = KBD_INSTALL_LOCK.lock();
-        let mut binding = slot.binding.write();
-        let h = binding.hook;
-        binding.cb = 0;
-        binding.ctx = 0;
-        binding.hook = 0;
-        h
-    };
-    let ok = if hook != 0 {
-        // SAFETY: `hook` was installed via `SetWindowsHookExW` in this slot.
-        unsafe { UnhookWindowsHookEx(hook as HHOOK) != 0 }
-    } else {
-        true
+        let hook = {
+            let mut binding = slot.binding.write();
+            binding.cb = 0;
+            binding.ctx = 0;
+            binding.hook
+        };
+        let res = if hook != 0 {
+            // SAFETY: `hook` was installed via `SetWindowsHookExW` in this slot.
+            unsafe { UnhookWindowsHookEx(hook as HHOOK) != 0 }
+        } else {
+            true
+        };
+        if res {
+            slot.binding.write().hook = 0;
+        }
+        res
     };
     slot.wait_drain();
     if ok {

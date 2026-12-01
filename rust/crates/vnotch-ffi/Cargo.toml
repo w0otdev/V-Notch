@@ -12,9 +12,8 @@ name = "vnotch_rust"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["ffi-exports", "legacy-shims"]
+default = ["ffi-exports"]
 ffi-exports = ["dep:reqwest", "dep:tokio", "dep:windows", "dep:windows-core"]
-legacy-shims = ["ffi-exports"]
 
 [dependencies]
 vnotch-core = { path = "../vnotch-core" }

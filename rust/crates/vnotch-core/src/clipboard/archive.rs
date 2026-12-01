@@ -118,9 +118,13 @@ fn validate_root_and_resolved_bounds(root_prefix: &str, resolved_path: &str) -> 
             return false;
         }
     }
-    resolved_path.len() >= root_prefix.len()
-        && resolved_path.is_char_boundary(root_prefix.len())
-        && resolved_path[..root_prefix.len()].eq_ignore_ascii_case(root_prefix)
+    if !resolved_path.is_char_boundary(root_prefix.len())
+        || !resolved_path[..root_prefix.len()].eq_ignore_ascii_case(root_prefix)
+    {
+        return false;
+    }
+    root_prefix.ends_with(['\\', '/'])
+        || resolved_path[root_prefix.len()..].starts_with(['\\', '/'])
 }
 
 fn extract_relative_slice<'a>(root_prefix: &str, resolved_path: &'a str) -> &'a str {
@@ -478,6 +482,25 @@ mod tests {
         assert!(step(r"C:\safe\out\ok.txt"));
         assert!(!step(r"C:\safe\out\CON"));
         assert!(!step(r"C:\other\evil.txt"));
+
+        // Sibling prefix sharing string prefix without path separator must be rejected.
+        let sibling = |root_prefix, resolved_path| {
+            validate_archive_extract_step(ArchiveStepInput {
+                entry_index: 0,
+                max_entries: 10,
+                declared_length: 100,
+                accumulated_bytes: 0,
+                max_total_bytes: 1000,
+                root_prefix,
+                resolved_path,
+            })
+        };
+        assert!(!sibling(r"C:\Temp\dir", r"C:\Temp\dir2\file.txt"));
+        assert!(!sibling(r"C:\Temp\dir", r"C:\Temp\dir2"));
+        assert!(!sibling(r"C:\Temp\dir", r"C:\Temp\dir"));
+        assert!(!sibling(r"C:\Temp\dir", r"C:\Temp\dir\"));
+        assert!(sibling(r"C:\Temp\dir", r"C:\Temp\dir\file.txt"));
+        assert!(sibling(r"C:\Temp\dir", r"C:\Temp\dir/file.txt"));
     }
 
     fn temp_zip_test_root() -> PathBuf {

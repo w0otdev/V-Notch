@@ -1,12 +1,10 @@
-//! M14 App Bootstrap, Setup, and Uninstall FFI exports (ABI 2.2 coarse API + 4 ABI 2.1 shims).
+//! M14 App Bootstrap, Setup, and Uninstall FFI exports (ABI 2.2 coarse API).
 
 #![allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Every extern \"system\" FFI export validates pointer nullness, lengths, and alignment inside ffi_guard"
 )]
 
-#[cfg(feature = "legacy-shims")]
-mod legacy_shims;
 mod pods;
 
 use std::path::{Path, PathBuf};
@@ -31,8 +29,6 @@ use vnotch_core::setup::uninstall::{
 };
 use vnotch_core::setup::{APP_NAME, PROCESS_EXIT_TIMEOUT_MS};
 
-#[cfg(feature = "legacy-shims")]
-pub use legacy_shims::*;
 pub use pods::{
     VnCliDecision, VnCliParseRequest, VnDialogModelRequest, VnManifestEntryRef, VnSessionInitPod,
     VnSetupProgressPod, VnShowMessageRequest,
@@ -520,7 +516,7 @@ fn remove_app_data_trees(install_dir: &str, folders: &crate::sys::setup_fs::Know
 
 #[cfg(test)]
 mod tests {
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
 
     use crate::abi::vn_free_bytes;
 
@@ -581,97 +577,6 @@ mod tests {
             vn_free_bytes(model_bytes.ptr, model_bytes.len),
             VnStatus::Ok as i32
         );
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn miri_legacy_show_message_preserves_out_result_on_invalid_args() {
-        let text: Vec<u16> = "Confirm?".encode_utf16().collect();
-        let title: Vec<u16> = "V-Notch".encode_utf16().collect();
-        let mut res = 123i32;
-        assert_eq!(
-            vn_setup_show_message(
-                null(),
-                0,
-                title.as_ptr(),
-                i32::try_from(title.len()).unwrap(),
-                0,
-                &raw mut res
-            ),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!(res, 123);
-        assert_eq!(
-            vn_setup_show_message(
-                text.as_ptr(),
-                i32::try_from(text.len()).unwrap(),
-                title.as_ptr(),
-                i32::try_from(title.len()).unwrap(),
-                3,
-                &raw mut res
-            ),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!(res, 123);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn miri_legacy_manifest_shim_matches_contract() {
-        let mut valid = 99u8;
-        let exe: Vec<u16> = "V-Notch.exe".encode_utf16().collect();
-        let sha: Vec<u16> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-            .encode_utf16()
-            .collect();
-        assert_eq!(
-            vn_install_cleanup_validate_manifest_entry(
-                exe.as_ptr(),
-                i32::try_from(exe.len()).unwrap(),
-                sha.as_ptr(),
-                64,
-                &raw mut valid
-            ),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(valid, 1);
-        assert_eq!(
-            vn_install_cleanup_validate_manifest_entry(
-                exe.as_ptr(),
-                i32::try_from(exe.len()).unwrap(),
-                sha.as_ptr(),
-                64,
-                null_mut()
-            ),
-            VnStatus::InvalidArg as i32
-        );
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn miri_legacy_path_shims_match_contract() {
-        let mut valid = 99u8;
-        let dir: Vec<u16> = r"C:\Apps\V-Notch".encode_utf16().collect();
-        let root: Vec<u16> = r"C:\".encode_utf16().collect();
-        assert_eq!(
-            vn_install_cleanup_has_valid_input_syntax(
-                dir.as_ptr(),
-                i32::try_from(dir.len()).unwrap(),
-                &raw mut valid
-            ),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(valid, 1);
-        assert_eq!(
-            vn_install_cleanup_has_valid_full_path_segments(
-                dir.as_ptr(),
-                i32::try_from(dir.len()).unwrap(),
-                root.as_ptr(),
-                i32::try_from(root.len()).unwrap(),
-                &raw mut valid
-            ),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(valid, 1);
     }
 
     #[test]

@@ -10,10 +10,6 @@ fn u32_len(len: usize) -> u32 {
     u32::try_from(len).unwrap()
 }
 
-fn i32_len(len: usize) -> i32 {
-    i32::try_from(len).unwrap()
-}
-
 fn take_owned_string(bytes: VnOwnedBytes) -> String {
     if bytes.ptr.is_null() || bytes.len == 0 {
         return String::new();
@@ -22,10 +18,6 @@ fn take_owned_string(bytes: VnOwnedBytes) -> String {
     let s = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len as usize) }.to_vec();
     assert_eq!(vn_free_bytes(bytes.ptr, bytes.len), VnStatus::Ok as i32);
     String::from_utf8(s).unwrap()
-}
-
-fn to_u16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
 }
 
 #[test]
@@ -82,249 +74,6 @@ fn miri_safe_ai_prune_and_format_exports() {
         0
     );
     assert_eq!(take_owned_string(name_out), "GPT-4o");
-}
-
-#[test]
-fn miri_safe_legacy_calculator_and_ai_shims() {
-    let q = to_u16("2 + 3 * 4");
-    let (mut val, mut valid) = (0.0f64, 0u8);
-    assert_eq!(
-        vn_calculator_try_evaluate(q.as_ptr(), i32_len(q.len()), &raw mut val, &raw mut valid),
-        0
-    );
-    assert_eq!(valid, 1);
-    assert!((val - 14.0).abs() < 1e-12);
-
-    let line = to_u16("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}");
-    let (mut off, mut len, mut is_data, mut is_done) = (0i32, 0i32, 0u8, 0u8);
-    assert_eq!(
-        vn_spotlight_ai_parse_sse_data_line(
-            line.as_ptr(),
-            i32_len(line.len()),
-            &raw mut off,
-            &raw mut len,
-            &raw mut is_data,
-            &raw mut is_done,
-        ),
-        0
-    );
-    assert_eq!((off, is_data, is_done), (6, 1, 0));
-    verify_extracted_delta(&line, off, len);
-    verify_delta_overflow_returns_ok_status_zero();
-}
-
-fn verify_delta_overflow_returns_ok_status_zero() {
-    let prov = to_u16("OpenAI");
-    let big = format!(
-        "{{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}",
-        "a".repeat(64)
-    );
-    let big_u16 = to_u16(&big);
-    let mut tiny = [0u16; 8];
-    let (mut dlen, mut status, mut comp) = (99i32, 9u8, 1u8);
-    assert_eq!(
-        vn_spotlight_ai_extract_json_delta(
-            big_u16.as_ptr(),
-            i32_len(big_u16.len()),
-            prov.as_ptr(),
-            i32_len(prov.len()),
-            tiny.as_mut_ptr(),
-            i32_len(tiny.len()),
-            &raw mut dlen,
-            &raw mut status,
-            &raw mut comp,
-        ),
-        0
-    );
-    assert_eq!((status, comp, dlen), (0, 0, 0));
-}
-
-fn verify_extracted_delta(line: &[u16], off: i32, len: i32) {
-    let prov = to_u16("OpenAI");
-    let mut delta_buf = [0u16; 32];
-    let (mut dlen, mut status, mut comp) = (0i32, 0u8, 0u8);
-    let start = usize::try_from(off).unwrap();
-    assert_eq!(
-        vn_spotlight_ai_extract_json_delta(
-            line[start..].as_ptr(),
-            len,
-            prov.as_ptr(),
-            i32_len(prov.len()),
-            delta_buf.as_mut_ptr(),
-            i32_len(delta_buf.len()),
-            &raw mut dlen,
-            &raw mut status,
-            &raw mut comp,
-        ),
-        0
-    );
-    let used = usize::try_from(dlen).unwrap();
-    assert_eq!(
-        (
-            status,
-            comp,
-            String::from_utf16_lossy(&delta_buf[..used]).as_str()
-        ),
-        (2, 0, "Hi")
-    );
-}
-
-#[test]
-fn miri_safe_legacy_wsearch_everything_and_visibility_shims() {
-    let raw_uri = to_u16("file:///C:/Users/Alice/doc%20name.txt");
-    let mut out_u16 = [0u16; 128];
-    let mut out_len = 0i32;
-    assert_eq!(
-        vn_windows_search_normalize_result_path(
-            raw_uri.as_ptr(),
-            i32_len(raw_uri.len()),
-            out_u16.as_mut_ptr(),
-            128,
-            &raw mut out_len
-        ),
-        0
-    );
-    let used = usize::try_from(out_len).unwrap();
-    assert_eq!(
-        String::from_utf16_lossy(&out_u16[..used]),
-        "C:\\Users\\Alice\\doc name.txt"
-    );
-    verify_everything_pack_shim();
-}
-
-fn verify_everything_pack_shim() {
-    let q = to_u16("C:\\Work\\file.txt");
-    let mut pkt = [0u8; 64];
-    let (mut pkt_bytes, mut count) = (0i32, 0i32);
-    assert_eq!(
-        vn_everything_provider_pack_ipc_query(
-            42,
-            7,
-            4,
-            20,
-            q.as_ptr(),
-            i32_len(q.len()),
-            pkt.as_mut_ptr(),
-            64,
-            &raw mut pkt_bytes
-        ),
-        0
-    );
-    assert_eq!(pkt_bytes, 54);
-    assert_eq!(
-        vn_everything_provider_read_reply_item_count(pkt.as_ptr(), 20, &raw mut count),
-        0
-    );
-    assert_eq!(count, 0);
-    let unc = to_u16(r"\\server\share\file.txt");
-    assert_eq!(
-        vn_spotlight_launcher_reveal_in_explorer(unc.as_ptr(), i32_len(unc.len())),
-        VnStatus::InvalidArg as i32
-    );
-}
-
-#[test]
-fn miri_safe_legacy_prepare_app_layout_and_prefs_shims() {
-    let (disp, sub, tgt) = (
-        to_u16("Visual Studio Code"),
-        to_u16("Application"),
-        to_u16("C:\\Apps\\Code.exe"),
-    );
-    let (mut arena, mut row, mut written) = ([0u16; 256], VnAppRankRow::default(), 0i32);
-    let rc = vn_spotlight_prepare_app(
-        disp.as_ptr(),
-        i32_len(disp.len()),
-        disp.as_ptr(),
-        i32_len(disp.len()),
-        sub.as_ptr(),
-        i32_len(sub.len()),
-        tgt.as_ptr(),
-        i32_len(tgt.len()),
-        arena.as_mut_ptr(),
-        256,
-        &raw mut row,
-        &raw mut written,
-    );
-    assert_eq!(rc, 0);
-    assert!(written > 0);
-    verify_layout_shims();
-}
-
-fn verify_layout_shims() {
-    let (mut w, mut h) = (0.0, 0.0);
-    assert_eq!(
-        vn_spotlight_layout_resolve_measure_width(600.0, 0.0, &raw mut w),
-        0
-    );
-    assert_eq!(
-        vn_spotlight_layout_calculate_entrance_size(
-            640.0, 120.0, 100.0, 16.0, 8.0, 16.0, 12.0, &raw mut w, &raw mut h
-        ),
-        0
-    );
-    assert!((w - 608.0).abs() < 1e-9 && (h - 100.0).abs() < 1e-9);
-}
-
-fn build_rank_tie_break_fixture(titles: &[&str]) -> (Vec<u16>, Vec<VnAppRankRow>) {
-    let mut arena = Vec::<u16>::new();
-    let mut rows = Vec::<VnAppRankRow>::new();
-    for title in titles {
-        let off = i32_len(arena.len());
-        let (t, s, st) = (to_u16(title), to_u16("app"), to_u16("alpha"));
-        rows.push(VnAppRankRow {
-            offset: off,
-            raw_title: i32_len(t.len()),
-            title: i32_len(st.len()),
-            subtitle: i32_len(s.len()),
-            stem: i32_len(st.len()),
-            filename: i32_len(st.len()),
-            bonus: 0,
-        });
-        arena.extend_from_slice(&t);
-        arena.extend_from_slice(&st);
-        arena.extend_from_slice(&s);
-        arena.extend_from_slice(&st);
-        arena.extend_from_slice(&st);
-    }
-    (arena, rows)
-}
-
-fn run_rank_apps_query(
-    rows: &[VnAppRankRow],
-    arena: &[u16],
-    query: &[u16],
-    out: &mut [VnAppRankMatch],
-) -> i32 {
-    let mut found = 0i32;
-    let rc = vn_spotlight_rank_apps(
-        rows.as_ptr(),
-        i32_len(rows.len()),
-        arena.as_ptr(),
-        i32_len(arena.len()),
-        query.as_ptr(),
-        i32_len(query.len()),
-        out.as_mut_ptr(),
-        i32_len(out.len()),
-        &raw mut found,
-    );
-    assert_eq!(rc, 0);
-    found
-}
-
-#[cfg_attr(miri, ignore)]
-#[test]
-fn rank_apps_tie_breaking_matches_cpp_baseline() {
-    let (arena, rows) = build_rank_tie_break_fixture(&["Alpha", "Beta", "Alpha"]);
-    let query = to_u16("a");
-    let mut matches = [VnAppRankMatch::default(); 3];
-    let found3 = run_rank_apps_query(&rows, &arena, &query, &mut matches);
-    assert_eq!(
-        (found3, matches[0].index, matches[1].index, matches[2].index),
-        (3, 0, 2, 1)
-    );
-    let mut top1 = [VnAppRankMatch::default(); 1];
-    let found1 = run_rank_apps_query(&rows, &arena, &query, &mut top1);
-    assert_eq!((found1, top1[0].index), (1, 0));
 }
 
 #[cfg_attr(miri, ignore)]
@@ -407,7 +156,7 @@ mod os_mock_helpers {
 
     use crate::sys::m03::to_wide_null;
 
-    use super::{i32_len, u32_len};
+    use super::u32_len;
 
     pub struct MockCfg {
         pub reply_bad_nonce: bool,
@@ -579,7 +328,6 @@ mod os_mock_helpers {
         out[28..32].copy_from_slice(&0i32.to_le_bytes());
         out[32..36].copy_from_slice(&name_off.to_le_bytes());
         out[36..40].copy_from_slice(&path_off.to_le_bytes());
-        let _ = i32_len(1);
         out
     }
 }
@@ -745,43 +493,6 @@ fn verify_chat_crud_cycle(repo: i64) {
     assert_eq!(vn_chat_repo_delete(repo, id.as_ptr(), u32_len(id.len())), 0);
 }
 
-#[test]
-fn miri_safe_local_search_pre_cancel_and_copy_validation() {
-    let (mut handle, mut count, mut text_len) = (0i64, 99i32, 99i32);
-    let inv = VnStatus::InvalidArg as i32;
-    assert_eq!(vn_local_file_search_create(&raw mut handle), 0);
-    assert_eq!(vn_local_file_search_cancel(handle), 0);
-    let rc_null = vn_local_file_search_copy_results(
-        handle,
-        null_mut(),
-        4,
-        null_mut(),
-        0,
-        &raw mut count,
-        &raw mut text_len,
-    );
-    assert_eq!(rc_null, inv);
-    let mut res = [LegacyLocalNativeResult {
-        offset: 0,
-        length: 0,
-        kind: 0,
-        score: 0.0,
-    }];
-    let mut u16_raw = [0u16; 2];
-    let bad_text_ptr = u16_raw.as_mut_ptr().wrapping_byte_add(1);
-    let rc_unaligned = vn_local_file_search_copy_results(
-        handle,
-        res.as_mut_ptr(),
-        1,
-        bad_text_ptr,
-        2,
-        &raw mut count,
-        &raw mut text_len,
-    );
-    assert_eq!(rc_unaligned, inv);
-    assert_eq!(vn_local_file_search_close(handle), 0);
-}
-
 #[cfg_attr(miri, ignore)]
 #[test]
 fn round1_os_fixes_backup_legacy_migration_launcher_and_start_menu() {
@@ -866,7 +577,7 @@ fn verify_start_menu_normalization_and_precancel(root: &std::path::Path) {
         "  {}/StartMenu/  ",
         root.to_string_lossy().replace('\\', "/")
     );
-    let padded_u16 = to_u16(&padded);
+    let padded_u16: Vec<u16> = padded.encode_utf16().collect();
     let (needed, fit) = scan_start_menu_u16_pairs(&padded_u16, None).unwrap();
     assert!(!fit && needed > 0);
     let mut out = vec![0u16; needed];
@@ -1063,83 +774,4 @@ fn miri_safe_m09_abi_v2_launcher_safety_roundtrip() {
         0
     );
     assert_eq!(is_apps, 1);
-}
-
-#[cfg(feature = "legacy-shims")]
-#[test]
-fn miri_safe_m09_abi_v2_width_matches_legacy_shims() {
-    let (mut leg_w, mut v2_w) = (0.0f64, 0.0f64);
-    assert_eq!(
-        vn_spotlight_layout_resolve_measure_width(500.0, 0.0, &raw mut leg_w),
-        0
-    );
-    assert_eq!(
-        vn_spotlight_layout_resolve_measure_width_v2(500.0, 0.0, &raw mut v2_w),
-        0
-    );
-    assert_eq!(v2_w.to_bits(), leg_w.to_bits());
-}
-
-#[cfg(feature = "legacy-shims")]
-#[test]
-fn miri_safe_m09_abi_v2_entrance_matches_legacy_shims() {
-    let (mut lw, mut lh) = (0.0f64, 0.0f64);
-    assert_eq!(
-        vn_spotlight_layout_calculate_entrance_size(
-            640.0,
-            120.0,
-            100.0,
-            8.0,
-            4.0,
-            8.0,
-            4.0,
-            &raw mut lw,
-            &raw mut lh
-        ),
-        0
-    );
-    let sreq = VnSpotlightEntranceSizeReq {
-        measure_width: 640.0,
-        desired_height: 120.0,
-        actual_height: 100.0,
-        margin_left: 8.0,
-        margin_top: 4.0,
-        margin_right: 8.0,
-        margin_bottom: 4.0,
-    };
-    let mut sout = VnSpotlightEntranceSizeOut::default();
-    assert_eq!(
-        vn_spotlight_layout_calculate_entrance_size_v2(&raw const sreq, &raw mut sout),
-        0
-    );
-    assert_eq!(
-        (sout.width.to_bits(), sout.height.to_bits()),
-        (lw.to_bits(), lh.to_bits())
-    );
-}
-
-#[cfg(feature = "legacy-shims")]
-#[test]
-fn miri_safe_m09_abi_v2_catalog_matches_legacy_shims() {
-    let kw = "Alpha|Beta";
-    let kw16 = to_u16(kw);
-    let mut leg_len = 0i32;
-    let mut v2_len = 0u32;
-    assert_eq!(
-        vn_spotlight_system_catalog_extract_fallback_len(
-            kw16.as_ptr(),
-            i32_len(kw16.len()),
-            &raw mut leg_len
-        ),
-        0
-    );
-    assert_eq!(
-        vn_spotlight_system_catalog_extract_fallback_len_v2(
-            kw.as_ptr(),
-            u32_len(kw.len()),
-            &raw mut v2_len
-        ),
-        0
-    );
-    assert_eq!(v2_len, u32_len(usize::try_from(leg_len).unwrap()));
 }

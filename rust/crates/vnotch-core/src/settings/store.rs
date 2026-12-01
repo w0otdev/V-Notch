@@ -1218,18 +1218,115 @@ fn seal_plain_keys_in_map(doc: &mut Map<String, Value>, protector: &dyn SecretPr
 }
 
 fn preserve_encrypted_and_redact_plain(raw: &str) -> String {
-    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw) else {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
         return scrub_settings_secrets(raw);
     };
-    for key in PROTECTED_KEY_PLUS_PAX {
-        if let Some(Value::String(v)) = obj.get(key)
-            && !is_encrypted(v)
-            && !v.is_empty()
-        {
-            obj.insert(key.to_owned(), json!("[REDACTED]"));
+    let needs_redact = PROTECTED_KEY_PLUS_PAX.iter().any(
+        |key| matches!(obj.get(*key), Some(Value::String(v)) if !is_encrypted(v) && !v.is_empty()),
+    );
+    if !needs_redact {
+        return raw.to_owned();
+    }
+    redact_plain_protected_keys_preserving_order(raw).unwrap_or_else(|| scrub_settings_secrets(raw))
+}
+
+fn redact_plain_protected_keys_preserving_order(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = skip_ascii_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(&raw[..i]);
+    loop {
+        let ws_start = i;
+        i = skip_ascii_ws(bytes, i);
+        out.push_str(&raw[ws_start..i]);
+        if bytes.get(i) == Some(&b'}') {
+            out.push_str(&raw[i..]);
+            return Some(out);
+        }
+        i = append_redacted_member(raw, bytes, i, &mut out)?;
+        if bytes.get(i) == Some(&b',') {
+            out.push(',');
+            i += 1;
         }
     }
-    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| scrub_settings_secrets(raw))
+}
+
+fn append_redacted_member(
+    raw: &str,
+    bytes: &[u8],
+    start: usize,
+    out: &mut String,
+) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let (key_end, _) = scan_json_string(raw, start);
+    let key: String = serde_json::from_str(&raw[start..key_end]).ok()?;
+    let colon_pos = skip_ascii_ws(bytes, key_end);
+    if bytes.get(colon_pos) != Some(&b':') {
+        return None;
+    }
+    let val_start = skip_ascii_ws(bytes, colon_pos + 1);
+    out.push_str(&raw[start..val_start]);
+    let val_end = skip_json_value(raw, val_start)?;
+    let redact = PROTECTED_KEY_PLUS_PAX.contains(&key.as_str())
+        && bytes.get(val_start) == Some(&b'"')
+        && serde_json::from_str::<String>(&raw[val_start..val_end])
+            .is_ok_and(|v| !v.is_empty() && !is_encrypted(&v));
+    if redact {
+        out.push_str("\"[REDACTED]\"");
+    } else {
+        out.push_str(&raw[val_start..val_end]);
+    }
+    let after = skip_ascii_ws(bytes, val_end);
+    out.push_str(&raw[val_end..after]);
+    Some(after)
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
+}
+
+fn skip_json_value(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let first = *bytes.get(start)?;
+    if first == b'"' {
+        return Some(scan_json_string(raw, start).0);
+    }
+    if matches!(first, b'{' | b'[') {
+        let mut depth = 0usize;
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => i = scan_json_string(raw, i).0,
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+    let mut i = start;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b',' | b'}') {
+        i += 1;
+    }
+    Some(i)
 }
 
 fn scrub_settings_secrets(raw: &str) -> String {

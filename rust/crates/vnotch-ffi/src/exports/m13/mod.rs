@@ -1,13 +1,9 @@
-//! M13 Webcam FFI exports (ABI 2.2 POD/coarse API + frozen ABI 2.1 compatibility shims).
+//! M13 Webcam FFI exports (ABI 2.2 POD/coarse API).
 
 mod abi_v2;
-#[cfg(feature = "legacy-shims")]
-mod legacy_shims;
 mod pods;
 
 pub use abi_v2::*;
-#[cfg(feature = "legacy-shims")]
-pub use legacy_shims::*;
 pub use pods::*;
 
 #[cfg(test)]
@@ -253,23 +249,5 @@ mod tests {
             VN_ERR_INVALID_ARG
         );
         assert_eq!(vn_webcam_gpu_destroy_v2(0), VN_ERR_INVALID_ARG);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_shims_reject_invalid_args_and_handles_under_miri() {
-        let mut out_h = 123i64;
-        assert_eq!(
-            vn_webcam_gpu_create(0, 64, 64, &raw mut out_h),
-            -2_147_024_809
-        );
-        assert_eq!(vn_webcam_gpu_submit(0, 1, 1), -2_147_024_809);
-        assert_eq!(vn_webcam_gpu_present(-1, 1), -2_147_024_809);
-        vn_webcam_gpu_destroy(0);
-        vn_webcam_gpu_destroy(-1);
-        assert_eq!(
-            vn_webcam_write_surface(0, null_mut(), 16, 4, 4),
-            -2_147_024_809
-        );
     }
 }
