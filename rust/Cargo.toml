@@ -168,3 +168,14 @@ strip = "symbols"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 1
+debug = 0
+lto = false
+codegen-units = 256
+incremental = true
+
+[profile.dev-fast.package."*"]
+opt-level = 2

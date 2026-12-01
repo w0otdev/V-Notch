@@ -1,9 +1,15 @@
 //! M03 OS integration modules (`SettingsStore`, `PerfMonitor`, `Updater`, DPAPI, DXGI, PDH, NLS, Authenticode).
 
+pub mod announcements;
 pub(crate) mod hook_slot;
 pub mod perf;
 pub mod updater;
 pub mod win32;
+
+pub use announcements::{
+    FetchAnnouncementsRequest, FetchAnnouncementsResponse, MarkAnnouncementsSeenRequest,
+    fetch_unseen_announcements, mark_announcements_seen,
+};
 
 pub use perf::{
     PdhGpuSampler, PerfMonitorHost, VnSystemMetricsSnapshot, VnSystemMetricsState,

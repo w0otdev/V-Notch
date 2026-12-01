@@ -1,10 +1,12 @@
 //! M03 C ABI 2.2 exports (`SettingsStore`, `PerfMonitor`, `Updater`).
 
+pub mod announcements_abi;
 pub mod perf_abi;
 pub mod pods;
 pub mod settings_abi;
 pub mod updater_abi;
 
+pub use announcements_abi::*;
 pub use perf_abi::*;
 pub use pods::*;
 pub use settings_abi::*;

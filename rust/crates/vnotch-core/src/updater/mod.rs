@@ -1,10 +1,18 @@
 //! Atom/GitHub release feed parsing, `SemVer` comparison, changelog merging, and signed manifest security.
 
+pub mod announcements;
 pub mod changelog;
 pub mod feed;
 pub mod security;
 pub mod version;
 
+pub use announcements::{
+    ANNOUNCEMENTS_CACHE_SCHEMA_VERSION, ANNOUNCEMENTS_CACHE_TTL_SECS, AnnouncementsCache,
+    MAX_ANNOUNCEMENTS_HTML_BYTES, MAX_PINNED_ANNOUNCEMENTS, MAX_SEEN_ANNOUNCEMENT_IDS,
+    OFFICIAL_DISCUSSIONS_URL, PinnedAnnouncement, is_official_discussion_url,
+    is_official_discussions_page_url, merge_seen_announcement_ids, parse_pinned_discussions_html,
+    select_unseen_announcements,
+};
 pub use changelog::{
     ChangelogEntry, ChangelogMergeRequest, ChangelogMergeState, ChangelogSnapshot,
 };
