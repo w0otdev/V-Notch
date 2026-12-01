@@ -1,12 +1,8 @@
-//! M08 Clipboard FFI exports (ABI 2.2 coarse UTF-8/POD API + frozen ABI 2.1 shims).
+//! M08 Clipboard FFI exports (ABI 2.2 coarse UTF-8/POD API).
 
-#[cfg(feature = "legacy-shims")]
-mod legacy;
 mod pods;
 mod store_abi;
 
-#[cfg(feature = "legacy-shims")]
-pub use legacy::*;
 pub use pods::*;
 pub use store_abi::*;
 
@@ -178,90 +174,6 @@ mod tests {
         assert!((pts.x1 - 15.0).abs() < 1e-12 && (pts.y2 - 25.0).abs() < 1e-12);
     }
 
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_shims_index_hash_and_selection_under_miri() {
-        let mut idx_h = 0i64;
-        assert_eq!(vn_clipboard_index_create(&raw mut idx_h), 0);
-        let fp: Vec<u16> = "fp-1".encode_utf16().collect();
-        assert_eq!(
-            vn_clipboard_index_put(idx_h, 1, 2, -1, fp.as_ptr(), 4, 100, 0),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!(
-            vn_clipboard_index_put(idx_h, 1, 2, 7, fp.as_ptr(), 4, 100, 0),
-            0
-        );
-        let mut slot = -1i32;
-        assert_eq!(vn_clipboard_index_find(idx_h, 1, 2, &raw mut slot), 0);
-        assert_eq!(slot, 7);
-        assert_eq!(vn_clipboard_index_close(idx_h), 0);
-
-        let mut hash_h = 0i64;
-        assert_eq!(vn_clipboard_hash_create(&raw mut hash_h), 0);
-        assert_eq!(vn_clipboard_hash_append(hash_h, b"abc".as_ptr(), 3), 0);
-        let mut digest = [0u8; 32];
-        assert_eq!(vn_clipboard_hash_finish(hash_h, digest.as_mut_ptr(), 32), 0);
-        assert_eq!(digest[0], 0xBA);
-        assert_eq!(vn_clipboard_hash_close(hash_h), 0);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_utf16_hash_matches_utf8_bytes_under_miri() {
-        let mut utf16_h = 0i64;
-        assert_eq!(vn_clipboard_hash_create(&raw mut utf16_h), 0);
-        let txt: Vec<u16> = "hi".encode_utf16().collect();
-        assert_eq!(
-            vn_clipboard_hash_append_utf16(utf16_h, txt.as_ptr(), 2, 1),
-            0
-        );
-        let mut framed_u8_digest = [0u8; 32];
-        assert_eq!(
-            vn_clipboard_hash_finish(utf16_h, framed_u8_digest.as_mut_ptr(), 32),
-            0
-        );
-        let mut expected_bytes = Vec::from(2i32.to_le_bytes());
-        expected_bytes.extend_from_slice(b"hi");
-        let mut expected_digest = [0u8; 32];
-        let exp_len = i32::try_from(expected_bytes.len()).unwrap_or(0);
-        assert_eq!(
-            vn_clipboard_hash_bytes(
-                expected_bytes.as_ptr(),
-                exp_len,
-                expected_digest.as_mut_ptr(),
-                32
-            ),
-            0
-        );
-        assert_eq!(framed_u8_digest, expected_digest);
-        assert_eq!(vn_clipboard_hash_close(utf16_h), 0);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    fn empty_legacy_search_entry() -> LegacySearchEntry {
-        let zero = LegacySearchSlice {
-            offset: 0,
-            length: 0,
-        };
-        LegacySearchEntry {
-            title: zero,
-            preview: zero,
-            source: zero,
-            full_text: LegacySearchSlice {
-                offset: 0,
-                length: -1,
-            },
-            group_start: 0,
-            group_count: 0,
-            kind: 0,
-            personal: 0,
-            archived: 0,
-            pinned: 0,
-            sensitive: 0,
-        }
-    }
-
     fn zero_tray_req() -> VnClipboardTrayReq {
         VnClipboardTrayReq {
             op: 0,
@@ -277,37 +189,6 @@ mod tests {
             primary_ext_len: 0,
             kind: 0,
         }
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_filter_deferred_under_miri() {
-        let e = empty_legacy_search_entry();
-        let mut sens = e;
-        sens.sensitive = 1;
-        let rows = [e, sens];
-        let mut matches = [0u8; 2];
-        let q: Vec<u16> = "needle".encode_utf16().collect();
-        let cat: Vec<u16> = "All".encode_utf16().collect();
-        let rc = vn_clipboard_store_filter_entries_batch(
-            rows.as_ptr(),
-            2,
-            null(),
-            0,
-            null(),
-            0,
-            null(),
-            0,
-            q.as_ptr(),
-            6,
-            cat.as_ptr(),
-            3,
-            0,
-            matches.as_mut_ptr(),
-            2,
-        );
-        assert_eq!(rc, 0);
-        assert_eq!(matches, [2, 0]);
     }
 
     #[test]
@@ -418,50 +299,6 @@ mod tests {
         assert_eq!(updated.unwrap().groups, vec!["Work".to_owned()]);
         host.close();
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_hash_finish_resets_reusable_handle() {
-        use sha2::{Digest, Sha256};
-        let mut h = 0i64;
-        assert_eq!(vn_clipboard_hash_create(&raw mut h), 0);
-        let msg1 = b"abc";
-        assert_eq!(vn_clipboard_hash_append(h, msg1.as_ptr(), 3), 0);
-        let mut d1 = [0u8; 32];
-        assert_eq!(vn_clipboard_hash_finish(h, d1.as_mut_ptr(), 32), 0);
-        assert_eq!(d1.as_slice(), Sha256::digest(msg1).as_slice());
-
-        let msg2 = b"def";
-        assert_eq!(vn_clipboard_hash_append(h, msg2.as_ptr(), 3), 0);
-        let mut d2 = [0u8; 32];
-        assert_eq!(vn_clipboard_hash_finish(h, d2.as_mut_ptr(), 32), 0);
-        assert_eq!(d2.as_slice(), Sha256::digest(msg2).as_slice());
-        assert_eq!(vn_clipboard_hash_close(h), 0);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_directory_scan_rejects_null_out_pointers_without_leak() {
-        let root: Vec<u16> = r"C:\".encode_utf16().collect();
-        let mut h = 0i64;
-        let mut rows = null();
-        let mut count = 0i32;
-        let mut text = null();
-        let rc = vn_clipboard_directory_scan(
-            root.as_ptr(),
-            i32::try_from(root.len()).unwrap(),
-            null(),
-            0,
-            10,
-            &raw mut h,
-            &raw mut rows,
-            &raw mut count,
-            &raw mut text,
-            null_mut(),
-        );
-        assert_eq!(rc, VnStatus::InvalidArg as i32);
-        assert_eq!(h, 0);
     }
 
     #[cfg_attr(miri, ignore)]
@@ -747,46 +584,6 @@ mod tests {
         assert!(text_cap.image_png.is_none() && text_cap.text == "plain non-url caption");
         host.close();
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_stream_copy_rejects_invalid_handle_value_without_os_deref() {
-        unsafe extern "system" fn noop_read(_ctx: isize, _buf: *mut u8, _cap: i32) -> i32 {
-            0
-        }
-        unsafe extern "system" fn noop_write(_ctx: isize, _buf: *const u8, _len: i32) -> i32 {
-            0
-        }
-        let mut written = -1i64;
-        let mut err = 0i32;
-        let rc_src = legacy::vn_clipboard_stream_copy(
-            -1,
-            0,
-            None,
-            Some(noop_write),
-            0,
-            1024,
-            &raw mut written,
-            &raw mut err,
-        );
-        assert_eq!(rc_src, VnStatus::Fail as i32);
-        assert_eq!(err, 6);
-        assert_eq!(written, 0);
-
-        let mut err_dst = 0i32;
-        let rc_dst = legacy::vn_clipboard_stream_copy(
-            0,
-            -1,
-            Some(noop_read),
-            None,
-            0,
-            1024,
-            &raw mut written,
-            &raw mut err_dst,
-        );
-        assert_eq!(rc_dst, VnStatus::Fail as i32);
-        assert_eq!(err_dst, 6);
     }
 
     fn empty_drop_input<'a>() -> crate::sys::m08::store_host::DropResolveInput<'a> {

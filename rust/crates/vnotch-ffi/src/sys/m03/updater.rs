@@ -1410,7 +1410,7 @@ impl HttpResponse {
     }
 
     fn is_redirection(&self) -> bool {
-        matches!(self.status_code(), 300..=399)
+        matches!(self.status_code(), 301 | 302 | 303 | 307 | 308)
     }
 
     fn redirect_location(&self) -> Option<String> {
@@ -3671,5 +3671,45 @@ mod tests {
         }
         drop(host);
         assert!(ctx.exited.load(Ordering::Acquire));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn check_async_handles_304_not_modified_without_redirect_error() {
+        let host = UpdaterHost::new(0).unwrap();
+        host.set_http_hook(Some(HttpTestHook::new(
+            test_304_not_modified_fetch,
+            test_hook_free,
+            ptr::null_mut(),
+        )));
+        let req = UpdateCheckRequest {
+            current_version: "1.0.0".to_owned(),
+            include_prereleases: false,
+            cached_etag: Some("\"etag-v1\"".to_owned()),
+            feed_url: None,
+            force_refresh: false,
+            use_feed_cache: true,
+        };
+        let _j = host.start_check_async(req);
+        let ev = drain_until_event(&host).unwrap();
+        assert!(matches!(
+            ev,
+            UpdaterEvent::CheckCompleted {
+                not_modified: true,
+                error_code: None,
+                etag: Some(ref tag),
+                ..
+            } if tag == "\"etag-v1\""
+        ));
+    }
+
+    unsafe extern "system" fn test_304_not_modified_fetch(
+        _ctx: *mut c_void,
+        _req_ptr: *const u8,
+        _req_len: u32,
+        out: *mut VnOwnedBytes,
+    ) -> i32 {
+        let body = serde_json::json!({ "statusCode": 304, "etag": "\"etag-v1\"" });
+        alloc_hook_json(out, &body)
     }
 }

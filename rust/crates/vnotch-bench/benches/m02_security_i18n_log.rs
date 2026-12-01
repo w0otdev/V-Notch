@@ -18,7 +18,7 @@ use vnotch_core::log::capture_policy::DiagnosticLogCapturePolicy;
 use vnotch_core::log::runtime_log::{LogLevel, RuntimeLogEngine};
 use vnotch_core::security::integrity::compute_bufread_sha256_hex;
 use vnotch_core::security::scrubber::{scrub, scrub_into};
-use vnotch_rust::exports::m02::vn_sensitive_data_scrub;
+use vnotch_rust::exports::m02::{VnBufferTransformRequest, vn_sec_scrub_utf8};
 
 fn ordinary_1kib_payload() -> String {
     "INFO request=42 completed status=200 elapsed=7ms; ".repeat(22)
@@ -77,52 +77,56 @@ fn bench_scrubber(c: &mut Criterion) {
     large.finish();
 }
 
-fn run_utf16_scrub(input: &[u16], out: &mut [u16]) -> i32 {
-    let mut out_len = 0i32;
+fn run_utf8_scrub(input: &[u8], out: &mut [u8]) -> i32 {
+    let mut out_len = 0u32;
     let mut changed = 0u8;
-    vn_sensitive_data_scrub(
-        input.as_ptr(),
-        i32::try_from(input.len()).unwrap_or(i32::MAX),
-        out.as_mut_ptr(),
-        i32::try_from(out.len()).unwrap_or(i32::MAX),
-        &raw mut out_len,
-        &raw mut changed,
-    )
+    let req = VnBufferTransformRequest {
+        in_ptr: input.as_ptr(),
+        out_buf: out.as_mut_ptr(),
+        in_len: u32::try_from(input.len()).unwrap_or(u32::MAX),
+        out_cap: u32::try_from(out.len()).unwrap_or(u32::MAX),
+    };
+    vn_sec_scrub_utf8(&raw const req, &raw mut out_len, &raw mut changed)
 }
 
-fn bench_scrubber_utf16_ffi(c: &mut Criterion) {
-    let mut group = c.benchmark_group("m02_scrubber_utf16_ffi");
+fn bench_scrubber_utf8_ffi(c: &mut Criterion) {
+    let mut group = c.benchmark_group("m02_scrubber_utf8_ffi");
 
-    let ord_u16: Vec<u16> = ordinary_1kib_payload().encode_utf16().collect();
-    let mut ord_out = vec![0u16; ord_u16.len() + 64];
-    group.throughput(Throughput::Bytes((ord_u16.len() * 2) as u64));
-    group.bench_function("scrub_1kib_ordinary_utf16", |b| {
-        b.iter(|| black_box(run_utf16_scrub(black_box(&ord_u16), &mut ord_out)));
+    let ord = ordinary_1kib_payload();
+    let mut ord_out = vec![0u8; ord.len() + 64];
+    group.throughput(Throughput::Bytes(ord.len() as u64));
+    group.bench_function("scrub_1kib_ordinary_utf8", |b| {
+        b.iter(|| black_box(run_utf8_scrub(black_box(ord.as_bytes()), &mut ord_out)));
     });
 
-    let cred_u16: Vec<u16> = creds_64kib_payload().encode_utf16().collect();
-    let mut cred_out = vec![0u16; cred_u16.len() + 64];
-    group.throughput(Throughput::Bytes((cred_u16.len() * 2) as u64));
-    group.bench_function("scrub_64kib_credentials_utf16", |b| {
-        b.iter(|| black_box(run_utf16_scrub(black_box(&cred_u16), &mut cred_out)));
+    let cred = creds_64kib_payload();
+    let mut cred_out = vec![0u8; cred.len() + 64];
+    group.throughput(Throughput::Bytes(cred.len() as u64));
+    group.bench_function("scrub_64kib_credentials_utf8", |b| {
+        b.iter(|| black_box(run_utf8_scrub(black_box(cred.as_bytes()), &mut cred_out)));
     });
     group.finish();
 
-    let mut large = c.benchmark_group("m02_scrubber_20mib_utf16_ffi");
+    let mut large = c.benchmark_group("m02_scrubber_20mib_utf8_ffi");
     large.sample_size(15);
 
-    let sparse_u16: Vec<u16> = sparse_20mib_payload().encode_utf16().collect();
-    let mut sparse_out = vec![0u16; sparse_u16.len() + 64];
-    large.throughput(Throughput::Bytes((sparse_u16.len() * 2) as u64));
-    large.bench_function("scrub_20mib_sparse_utf16", |b| {
-        b.iter(|| black_box(run_utf16_scrub(black_box(&sparse_u16), &mut sparse_out)));
+    let sparse = sparse_20mib_payload();
+    let mut sparse_out = vec![0u8; sparse.len() + 64];
+    large.throughput(Throughput::Bytes(sparse.len() as u64));
+    large.bench_function("scrub_20mib_sparse_utf8", |b| {
+        b.iter(|| {
+            black_box(run_utf8_scrub(
+                black_box(sparse.as_bytes()),
+                &mut sparse_out,
+            ))
+        });
     });
 
-    let dense_u16: Vec<u16> = dense_20mib_payload().encode_utf16().collect();
-    let mut dense_out = vec![0u16; dense_u16.len() + 64];
-    large.throughput(Throughput::Bytes((dense_u16.len() * 2) as u64));
-    large.bench_function("scrub_20mib_dense_utf16", |b| {
-        b.iter(|| black_box(run_utf16_scrub(black_box(&dense_u16), &mut dense_out)));
+    let dense = dense_20mib_payload();
+    let mut dense_out = vec![0u8; dense.len() + 64];
+    large.throughput(Throughput::Bytes(dense.len() as u64));
+    large.bench_function("scrub_20mib_dense_utf8", |b| {
+        b.iter(|| black_box(run_utf8_scrub(black_box(dense.as_bytes()), &mut dense_out)));
     });
     large.finish();
 }
@@ -222,7 +226,7 @@ fn bench_i18n_and_log(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_scrubber,
-    bench_scrubber_utf16_ffi,
+    bench_scrubber_utf8_ffi,
     bench_i18n_and_log
 );
 criterion_main!(benches);

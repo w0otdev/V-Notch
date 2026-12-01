@@ -1,4 +1,4 @@
-//! Naturally aligned C ABI 2.2 POD structs, legacy packed PODs, and pointer validation helpers.
+//! Naturally aligned C ABI 2.2 POD structs and pointer validation helpers.
 
 #![allow(
     clippy::not_unsafe_ptr_arg_deref,
@@ -90,33 +90,6 @@ pub fn write_out<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
 /// Returns [`VnStatus::InvalidArg`] if `ptr` is null.
 pub fn write_out_bool(ptr: *mut u8, value: bool) -> Result<(), VnStatus> {
     write_out(ptr, u8::from(value))
-}
-
-/// Reads an unaligned packed `Copy` struct (for frozen ABI 2.1 `Pack = 1` C# layouts).
-///
-/// # Errors
-/// Returns [`VnStatus::InvalidArg`] if `ptr` is null.
-pub fn read_unaligned_req<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
-    if ptr.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: Checked non-null; `read_unaligned` handles `Pack = 1` legacy caller structs safely.
-    Ok(unsafe { ptr.read_unaligned() })
-}
-
-/// Writes an unaligned packed struct (for frozen ABI 2.1 `Pack = 1` C# layouts).
-///
-/// # Errors
-/// Returns [`VnStatus::InvalidArg`] if `ptr` is null.
-pub fn write_unaligned_out<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
-    if ptr.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: Checked non-null; `write_unaligned` handles `Pack = 1` legacy caller structs safely.
-    unsafe {
-        ptr.write_unaligned(value);
-    }
-    Ok(())
 }
 
 /// Validates and borrows a UTF-8 slice from raw FFI parts (`(null, 0)` yields `Ok("")`).
@@ -1280,114 +1253,7 @@ const _: () = assert!(size_of::<VnDibSurface>() == 40 && align_of::<VnDibSurface
 const _: () =
     assert!(size_of::<VnWin32MonitorInfo>() == 40 && align_of::<VnWin32MonitorInfo>() == 4);
 
-// ===========================================================================
-// Frozen ABI 2.1 Legacy Packed PODs (`Pack = 1`, read/write via unaligned)
-// ===========================================================================
-
-/// Legacy packed `VnRoundedWindowRegion` (`20` bytes, `Pack = 1`).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnRoundedWindowRegionLegacy {
-    /// Left pixel coordinate.
-    pub left: i32,
-    /// Top pixel coordinate.
-    pub top: i32,
-    /// Right pixel coordinate.
-    pub right: i32,
-    /// Bottom pixel coordinate.
-    pub bottom: i32,
-    /// Corner ellipse diameter.
-    pub corner_diameter: i32,
-}
-
-/// Legacy packed `VnNavTabTokenSlice` (`8` bytes, `Pack = 1`).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnNavTabTokenSliceLegacy {
-    /// Offset in UTF-16 code units.
-    pub offset: i32,
-    /// Length in UTF-16 code units.
-    pub length: i32,
-}
-
-/// Legacy packed `VnNotchGeometryOut` (`64` bytes, `Pack = 1`).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnNotchGeometryLegacy {
-    /// Notch left coordinate.
-    pub notch_left: f64,
-    /// Notch top coordinate.
-    pub notch_top: f64,
-    /// Notch width.
-    pub notch_width: f64,
-    /// Notch height.
-    pub notch_height: f64,
-    /// Safe left coordinate.
-    pub safe_left: f64,
-    /// Safe top coordinate.
-    pub safe_top: f64,
-    /// Safe width.
-    pub safe_width: f64,
-    /// Safe height.
-    pub safe_height: f64,
-}
-
-/// Legacy packed `VnAppNotifyDragState` (`36` bytes, `Pack = 1`).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnAppNotifyDragStateLegacy {
-    /// Last pointer X coordinate.
-    pub last_x: f64,
-    /// Last pointer Y coordinate.
-    pub last_y: f64,
-    /// Last step timestamp ticks.
-    pub last_timestamp: i64,
-    /// Current horizontal velocity.
-    pub velocity: f64,
-    /// Dragging flag byte.
-    pub is_dragging: u8,
-    /// Reserved padding.
-    pub reserved: [u8; 3],
-}
-const _: () = assert!(size_of::<VnAppNotifyDragStateLegacy>() == 36);
-
-/// Legacy packed `VnVolumeWheelState` (`28` bytes, `Pack = 1`).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnVolumeWheelStateLegacy {
-    /// Sub-notch accumulator.
-    pub accumulator: f64,
-    /// Last accepted UTC ticks.
-    pub last_wheel_utc_ticks: i64,
-    /// Suppression deadline UTC ticks.
-    pub suppress_until_utc_ticks: i64,
-    /// Wheel active flag byte.
-    pub is_wheel_active: u8,
-    /// Reserved padding.
-    pub reserved: [u8; 3],
-}
-const _: () = assert!(size_of::<VnVolumeWheelStateLegacy>() == 28);
-
-/// Legacy packed `VnFileIconExtensionFlags` (`6` bytes, `Pack = 1`).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnFileIconExtensionFlagsLegacy {
-    /// Raster image flag.
-    pub is_image: u8,
-    /// Video flag.
-    pub is_video: u8,
-    /// SVG flag.
-    pub is_svg: u8,
-    /// EXE/LNK flag.
-    pub is_exe_or_lnk: u8,
-    /// MSC flag.
-    pub is_msc: u8,
-    /// LNK flag.
-    pub is_lnk: u8,
-}
-const _: () = assert!(size_of::<VnFileIconExtensionFlagsLegacy>() == 6);
-
-/// Legacy Win32 `RECT` (`16` bytes).
+/// Win32 `RECT` (`16` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VnWin32Rect {

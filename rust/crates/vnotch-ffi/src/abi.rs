@@ -62,8 +62,8 @@ impl From<&VnCoreError> for VnStatus {
     }
 }
 
-/// Frozen ABI 2.1/2.2 handshake struct matching `VnAbiInfo` in `Native/vnotch_abi.h` (24 bytes).
-#[repr(C, packed)]
+/// Handshake struct matching `VnAbiInfo` (24 bytes, 6 x `u32`).
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VnAbiInfo {
     /// Struct byte size (`24`).
@@ -288,7 +288,7 @@ pub extern "system" fn vn_abi_query(capacity: u32, info: *mut VnAbiInfo) -> i32 
             status_version: STATUS_VERSION,
         };
         // SAFETY: `info` is non-null and `capacity >= size_of::<VnAbiInfo>()`; `write_unaligned`
-        // satisfies the `#[repr(C, packed)]` ABI contract without requiring natural alignment.
+        // satisfies the `#[repr(C)]` ABI contract without requiring caller alignment.
         unsafe {
             ptr::write_unaligned(info, payload);
         }

@@ -1,13 +1,9 @@
-//! M06 Imaging & Color C ABI 2.2 exports and Phase 4–5 ABI 2.1 compatibility shims.
+//! M06 Imaging & Color C ABI 2.2 exports.
 
 mod abi_v2;
-#[cfg(feature = "legacy-shims")]
-mod legacy_shims;
 mod pods;
 
 pub use abi_v2::*;
-#[cfg(feature = "legacy-shims")]
-pub use legacy_shims::*;
 pub use pods::*;
 
 #[cfg(test)]
@@ -202,34 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_blur_rejects_overlapping_buffers_without_ub() {
-        const W: i32 = 4;
-        const H: i32 = 4;
-        const STRIDE: i32 = W * 4;
-        let mut arena = vec![0x7Fu8; (STRIDE as usize) * (H as usize) * 3];
-        let p0 = arena.as_mut_ptr();
-        // SAFETY: `p_overlap` is `4` bytes into `p0`'s image range.
-        let p_overlap = unsafe { p0.add(4) };
-        // SAFETY: `p_disjoint` sits in the second non-overlapping image slice.
-        let p_disjoint = unsafe { p0.add((STRIDE * H) as usize) };
-        let bad = VnStatus::InvalidArg as i32;
-
-        assert_eq!(vn_fast_blur_box_horizontal(p0, p0, W, H, 1), bad);
-        assert_eq!(vn_fast_blur_box_vertical(p0, p_overlap, W, H, 1), bad);
-        assert_eq!(vn_fast_blur_process_bgra32(p0, p0, W, H, 1, 1, 0.5), bad);
-        assert_eq!(
-            vn_subject_blur_composite(p0, p_overlap, 0.5, 0.5, 0.5, 0.5, W, H, STRIDE),
-            bad
-        );
-        assert_eq!(
-            vn_subject_blur_process_bgra32(
-                p0, p_disjoint, p0, W, H, STRIDE, 0.5, 0.5, 0.5, 0.5, 1, 1, 0.5, 1.0
-            ),
-            bad
-        );
-    }
-
-    #[test]
     fn palette_v2_rejects_negative_byte_len() {
         let mut out_pal = PaletteResult::default();
         let neg_req = VnColorRequest {
@@ -252,33 +220,6 @@ mod tests {
         };
         assert_eq!(
             vn_dicolor_extract_palette_v2(&raw const neg_req, &raw mut out_pal),
-            VnStatus::InvalidArg as i32
-        );
-    }
-
-    #[test]
-    fn to_hsl_and_empty_tint_edge_cases() {
-        let (mut h, mut s) = (-1.0f64, -1.0f64);
-        assert_eq!(
-            vn_dicolor_to_hsl(255, 0, 0, &raw mut h, &raw mut s, ptr::null_mut()),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!((h, s), (-1.0, -1.0));
-
-        assert_eq!(
-            vn_fast_blur_darken_pixels(ptr::null_mut(), 0, 0.5),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(
-            vn_subject_blur_brighten(ptr::null_mut(), 0, 1.5),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(
-            vn_fast_blur_darken_pixels(ptr::null_mut(), 4, 0.5),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!(
-            vn_subject_blur_brighten(ptr::null_mut(), -1, 1.0),
             VnStatus::InvalidArg as i32
         );
     }
@@ -337,24 +278,5 @@ mod tests {
             VnStatus::Ok as i32
         );
         assert_eq!(out_pal.is_monotone, 1);
-    }
-
-    #[test]
-    fn artwork_fingerprint_legacy_shim_allows_null_zero_and_rejects_null_nonzero() {
-        let mut hash = 0u64;
-        assert_eq!(
-            vn_artwork_fingerprint_compute(ptr::null(), 0, 0, 0, 0, 0, &raw mut hash),
-            VnStatus::Ok as i32
-        );
-        assert_ne!(hash, 0);
-
-        assert_eq!(
-            vn_artwork_fingerprint_compute(ptr::null(), 4, 1, 1, 1, 1, &raw mut hash),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!(
-            vn_artwork_fingerprint_compute(ptr::null(), -1, 0, 0, 0, 0, &raw mut hash),
-            VnStatus::InvalidArg as i32
-        );
     }
 }

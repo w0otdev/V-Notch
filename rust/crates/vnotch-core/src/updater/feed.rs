@@ -124,19 +124,76 @@ pub fn parse_atom_feed(xml_bytes: &[u8]) -> Result<Vec<AtomFeedEntry>, VnCoreErr
     reader.config_mut().trim_text(false);
     let mut entries = Vec::new();
     let mut builder = AtomEntryBuilder::default();
+    let mut state = AtomParseState::default();
 
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(ev) => process_atom_event(ev, &mut builder, &mut entries)?,
+            Ok(ev) => process_atom_event(ev, &mut state, &mut builder, &mut entries)?,
             Err(e) => return Err(VnCoreError::Failure(format!("Atom XML parse error: {e}"))),
         }
+    }
+    if !state.tag_stack.is_empty() {
+        return Err(VnCoreError::Failure(
+            "unclosed XML element in Atom feed".to_owned(),
+        ));
+    }
+    if state.root_count == 0 {
+        return Err(VnCoreError::InvalidArg("atom feed contains no XML root"));
     }
     Ok(entries)
 }
 
+#[derive(Default)]
+struct AtomParseState {
+    tag_stack: Vec<Vec<u8>>,
+    root_count: usize,
+}
+
+impl AtomParseState {
+    fn push_open(&mut self, name: &[u8]) -> Result<(), VnCoreError> {
+        if self.tag_stack.is_empty() {
+            self.root_count += 1;
+            if self.root_count > 1 {
+                return Err(VnCoreError::Failure(
+                    "multiple XML root elements in Atom feed".to_owned(),
+                ));
+            }
+        }
+        self.tag_stack.push(name.to_vec());
+        Ok(())
+    }
+
+    fn note_empty(&mut self) -> Result<(), VnCoreError> {
+        if self.tag_stack.is_empty() {
+            self.root_count += 1;
+            if self.root_count > 1 {
+                return Err(VnCoreError::Failure(
+                    "multiple XML root elements in Atom feed".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn pop_close(&mut self, name: &[u8]) -> Result<(), VnCoreError> {
+        let Some(expected) = self.tag_stack.pop() else {
+            return Err(VnCoreError::Failure(
+                "unexpected closing XML tag in Atom feed".to_owned(),
+            ));
+        };
+        if expected != name {
+            return Err(VnCoreError::Failure(
+                "mismatched closing XML tag in Atom feed".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn process_atom_event(
     ev: Event<'_>,
+    state: &mut AtomParseState,
     builder: &mut AtomEntryBuilder,
     entries: &mut Vec<AtomFeedEntry>,
 ) -> Result<(), VnCoreError> {
@@ -144,35 +201,77 @@ fn process_atom_event(
         Event::DocType(_) => Err(VnCoreError::Failure(
             "DTD processing is prohibited in Atom feed".to_owned(),
         )),
-        Event::Start(e) => handle_atom_start(&e, builder),
+        Event::Start(e) => {
+            state.push_open(e.name().as_ref())?;
+            handle_atom_start(&e, builder)
+        }
         Event::Empty(_) => {
+            state.note_empty()?;
             if builder.in_entry {
                 builder.field.clear();
             }
             Ok(())
         }
         Event::End(e) => {
+            state.pop_close(e.name().as_ref())?;
             handle_atom_end(&e, builder, entries);
             Ok(())
         }
-        Event::Text(e) => {
-            append_atom_text(&e.decode(), builder);
-            Ok(())
-        }
-        Event::CData(e) => {
-            append_atom_text(&e.decode(), builder);
-            Ok(())
-        }
-        Event::GeneralRef(e) => {
-            let entity = e
-                .decode()
-                .map_err(|err| VnCoreError::Failure(format!("invalid entity ref: {err}")))?;
-            let decoded = decode_xml_entity(&entity)?;
-            push_atom_field(&decoded, builder);
-            Ok(())
-        }
+        Event::Text(e) => handle_atom_text_event(&e.decode(), state, builder),
+        Event::CData(e) => handle_atom_cdata_event(&e.decode(), state, builder),
+        Event::GeneralRef(e) => handle_atom_entity_ref(&e.decode(), state, builder),
         _ => Ok(()),
     }
+}
+
+fn handle_atom_cdata_event<E: std::fmt::Display>(
+    res: &Result<std::borrow::Cow<'_, str>, E>,
+    state: &AtomParseState,
+    builder: &mut AtomEntryBuilder,
+) -> Result<(), VnCoreError> {
+    if state.tag_stack.is_empty() {
+        return Err(VnCoreError::Failure(
+            "unexpected CDATA outside XML root".to_owned(),
+        ));
+    }
+    append_atom_text(res, builder);
+    Ok(())
+}
+
+fn handle_atom_entity_ref<E: std::fmt::Display>(
+    res: &Result<std::borrow::Cow<'_, str>, E>,
+    state: &AtomParseState,
+    builder: &mut AtomEntryBuilder,
+) -> Result<(), VnCoreError> {
+    if state.tag_stack.is_empty() {
+        return Err(VnCoreError::Failure(
+            "unexpected entity ref outside XML root".to_owned(),
+        ));
+    }
+    let entity = res
+        .as_ref()
+        .map_err(|err| VnCoreError::Failure(format!("invalid entity ref: {err}")))?;
+    let decoded = decode_xml_entity(entity)?;
+    push_atom_field(&decoded, builder);
+    Ok(())
+}
+
+fn handle_atom_text_event<E: std::fmt::Display>(
+    res: &Result<std::borrow::Cow<'_, str>, E>,
+    state: &AtomParseState,
+    builder: &mut AtomEntryBuilder,
+) -> Result<(), VnCoreError> {
+    if state.tag_stack.is_empty() {
+        let non_ws = res.as_ref().map_or(true, |txt| !txt.trim().is_empty());
+        if non_ws {
+            return Err(VnCoreError::Failure(
+                "unexpected text outside XML root".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+    append_atom_text(res, builder);
+    Ok(())
 }
 
 fn handle_atom_start(e: &BytesStart<'_>, b: &mut AtomEntryBuilder) -> Result<(), VnCoreError> {
@@ -958,6 +1057,41 @@ mod tests {
         let dtd = br#"<!DOCTYPE feed [<!ENTITY x "y">]><feed></feed>"#;
         assert!(parse_atom_feed(dtd).is_err());
         assert!(parse_atom_feed(b"").is_err());
+    }
+
+    #[test]
+    fn atom_parser_rejects_malformed_whitespace_and_unclosed_xml() {
+        for bad in [
+            "<feed><entry><id>unclosed",
+            "",
+            "   \r\n\t  ",
+            "{{{not-xml-garbage!@#$",
+            "<?xml version=\"1.0\"?><!DOCTYPE feed [<!ENTITY xxe \"boom\">]><feed/>",
+            "<feed><entry><id>1</id><updated>2</updated></entry>",
+            "<feed/>trailing",
+            "<feed/><feed/>",
+        ] {
+            assert!(
+                parse_atom_feed(bad.as_bytes()).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+        assert_eq!(parse_atom_feed_to_json(b"<feed/>").unwrap(), "[]");
+    }
+
+    #[test]
+    fn atom_parser_skips_partial_entries_and_keeps_valid_ones() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry><updated>2026-10-30T10:00:00Z</updated><content type="html">missing id</content></entry>
+          <entry><id>tag:github.com,2008:Repo/100/v2.1.0</id><content>missing updated</content></entry>
+          <entry><id>tag:github.com,2008:Repo/100/</id><updated>2026-10-30T11:00:00Z</updated></entry>
+          <entry><id>tag:github.com,2008:Repo/100/v2.2.2</id><updated>2026-10-31T12:00:00Z</updated><content type="html">&lt;p&gt;ok&lt;/p&gt;</content></entry>
+        </feed>"#;
+        let entries = parse_atom_feed(xml).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tag_name, "v2.2.2");
+        assert_eq!(entries[0].body, "<p>ok</p>");
     }
 
     #[test]

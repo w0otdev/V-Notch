@@ -1,4 +1,4 @@
-//! Naturally aligned C ABI 2.2 POD structs, legacy packed PODs, and pointer/overlap guards for M07.
+//! Naturally aligned C ABI 2.2 POD structs and pointer/overlap guards for M07.
 
 #![allow(
     clippy::not_unsafe_ptr_arg_deref,
@@ -10,8 +10,8 @@ use std::slice;
 
 use crate::abi::VnStatus;
 pub use crate::exports::m04::{
-    ensure_out_ptr, ensure_out_u8, read_mut, read_req, read_u16_strict, read_unaligned_req,
-    read_utf8, to_status, write_out, write_out_bool, write_u16_out, write_unaligned_out,
+    ensure_out_ptr, ensure_out_u8, read_mut, read_req, read_u16_strict, read_utf8, to_status,
+    write_out, write_out_bool, write_u16_out,
 };
 
 // ---------------------------------------------------------------------------
@@ -576,121 +576,3 @@ pub struct VnMixerIconGlyphReq {
 }
 const _: () = assert!(size_of::<VnMixerIconGlyphReq>() == 8);
 const _: () = assert!(align_of::<VnMixerIconGlyphReq>() == 4);
-
-// ---------------------------------------------------------------------------
-// Frozen Legacy ABI 2.1 Packed Structs (legacy-shims only)
-// ---------------------------------------------------------------------------
-
-/// Complex FFT bin matching C# `SpectrumComplex` (8 bytes, naturally aligned).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnSpectrumComplex {
-    /// Real component.
-    pub x: f32,
-    /// Imaginary component.
-    pub y: f32,
-}
-const _: () = assert!(size_of::<VnSpectrumComplex>() == 8);
-
-/// Frozen ABI 2.1 packed loopback format (`13` bytes).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnLoopbackFormat {
-    /// Sample rate in Hz.
-    pub sample_rate: i32,
-    /// Channel count.
-    pub channels: i32,
-    /// Bits per sample.
-    pub bits_per_sample: i32,
-    /// `1` if IEEE float, `0` if PCM.
-    pub is_float: u8,
-}
-const _: () = assert!(size_of::<VnLoopbackFormat>() == 13);
-
-/// Frozen ABI 2.1 packed audio endpoint state (`17` bytes).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnAudioDeviceState {
-    /// Start offset of device ID in UTF-16 text arena.
-    pub id_offset: i32,
-    /// UTF-16 code unit count of device ID.
-    pub id_length: i32,
-    /// Start offset of friendly name in UTF-16 text arena.
-    pub name_offset: i32,
-    /// UTF-16 code unit count of friendly name.
-    pub name_length: i32,
-    /// `1` if default multimedia endpoint, `0` otherwise.
-    pub is_default: u8,
-}
-const _: () = assert!(size_of::<VnAudioDeviceState>() == 17);
-
-/// Frozen ABI 2.1 packed audio session state (`34` bytes).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnAudioSessionState {
-    /// Owning Windows PID (`0` = system sounds).
-    pub process_id: u32,
-    /// Scalar volume `0.0..=1.0`.
-    pub volume: f32,
-    /// Mute flag (`0`/`1`).
-    pub muted: u8,
-    /// System sounds flag (`0`/`1`).
-    pub system_sounds: u8,
-    /// Display name UTF-16 start offset.
-    pub name_offset: i32,
-    /// Display name UTF-16 length.
-    pub name_length: i32,
-    /// Exe path UTF-16 start offset.
-    pub path_offset: i32,
-    /// Exe path UTF-16 length.
-    pub path_length: i32,
-    /// Session identifier UTF-16 start offset.
-    pub raw_offset: i32,
-    /// Session identifier UTF-16 length.
-    pub raw_length: i32,
-}
-const _: () = assert!(size_of::<VnAudioSessionState>() == 34);
-
-/// Frozen ABI 2.1 packed visualizer DSP AGC/beat state (`108` bytes).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnVisualizerDspState {
-    /// Tracked AGC envelope peak.
-    pub agc_peak: f64,
-    /// Previous frame kick band energy.
-    pub prev_kick_energy: f64,
-    /// Previous frame snare band energy.
-    pub prev_snare_energy: f64,
-    /// Current kick transient accent.
-    pub kick_accent: f64,
-    /// Current snare transient accent.
-    pub snare_accent: f64,
-    /// Previous RMS value used for beat flux.
-    pub prev_rms_for_beat: f64,
-    /// Current beat accent output.
-    pub beat_accent: f64,
-    /// Per-role running peak envelope `[5]`.
-    pub role_peaks: [f64; 5],
-    /// Accumulated sum-of-squares for current display window.
-    pub rms_sum_squares: f64,
-    /// Number of frames accumulated in `rms_sum_squares`.
-    pub rms_sample_count: i32,
-}
-const _: () = assert!(size_of::<VnVisualizerDspState>() == 108);
-
-/// Frozen ABI 2.1 packed interaction sound cooldown state (`133` bytes).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnInteractionGateState {
-    /// Timestamp (ms) of last played cue.
-    pub last_played: i64,
-    /// Nonzero if any cue has played previously.
-    pub has_last: u8,
-    /// Per-cue last play timestamps.
-    pub last_cue_played: [i64; 10],
-    /// Last selected variant index per cue.
-    pub last_variants: [i32; 10],
-    /// Consecutive rapid cue counter.
-    pub rapid_burst_count: i32,
-}
-const _: () = assert!(size_of::<VnInteractionGateState>() == 133);

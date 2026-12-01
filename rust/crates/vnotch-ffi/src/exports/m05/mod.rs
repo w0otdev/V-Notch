@@ -1,11 +1,7 @@
-//! M05 C ABI 2.2 exports (`Power/Bluetooth`, `Privacy`, `Notifications`, `AI Usage`, `Weather`, `Countdown/Calendar`)
-//! and frozen ABI 2.1 compatibility shims.
+//! M05 C ABI 2.2 exports (`Power/Bluetooth`, `Privacy`, `Notifications`, `AI Usage`, `Weather`, `Countdown/Calendar`).
 
 pub mod ai_usage_abi;
 pub mod countdown_abi;
-#[cfg(feature = "legacy-shims")]
-#[path = "legacy_shims/mod.rs"]
-mod m05_legacy_shims;
 #[path = "pods.rs"]
 mod m05_pods;
 pub mod notify_abi;
@@ -17,8 +13,6 @@ use m05_pods as pods;
 
 pub use ai_usage_abi::*;
 pub use countdown_abi::*;
-#[cfg(feature = "legacy-shims")]
-pub use m05_legacy_shims::*;
 pub use m05_pods::{
     VnAiCardSummaryPod, VnAiCardSummaryRequest, VnAiWindowEntryPod, VnAiWindowVisualPod,
     VnAiWindowVisualRequest, VnBatterySnapshotPod, VnBtBatteryQueryRequest,
@@ -210,27 +204,6 @@ mod tests {
         );
         assert!(!owned.ptr.is_null() && owned.len > 0);
         assert_eq!(vn_free_bytes(owned.ptr, owned.len), VN_OK);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_shims_pure_boundary_checks_are_miri_safe() {
-        let mut rounded = -1i32;
-        assert_eq!(
-            vn_weather_service_round_temperature(f64::NAN, &raw mut rounded),
-            VN_OK
-        );
-        assert_eq!(rounded, 0);
-
-        let mut out_flag = 99u8;
-        assert_eq!(vn_weather_can_refresh(1, 0, 1, 0, &raw mut out_flag), VN_OK);
-        assert_eq!(out_flag, 1);
-
-        let mut h = 0isize;
-        assert_eq!(vn_ai_quota_notifications_create(&raw mut h), VN_OK);
-        assert!(h > 0);
-        assert_eq!(vn_ai_quota_notifications_destroy(h), VN_OK);
-        assert_eq!(vn_ai_quota_notifications_destroy(0), VN_OK);
     }
 
     #[test]
@@ -521,23 +494,6 @@ mod tests {
             VN_ERR_INVALID_ARG
         );
         assert_eq!(vn_ai_usage_destroy(ai_h), VN_OK);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_clean_city_trailing_out_validation() {
-        let city = [u16::from(b'H'), u16::from(b'a'), u16::from(b'n')];
-        let mut has_val = 99u8;
-        let rc = vn_weather_service_clean_city(
-            city.as_ptr(),
-            3,
-            null_mut(),
-            0,
-            null_mut(),
-            &raw mut has_val,
-        );
-        assert_eq!(rc, VN_ERR_INVALID_ARG);
-        assert_eq!(has_val, 99);
     }
 
     #[cfg(not(miri))]

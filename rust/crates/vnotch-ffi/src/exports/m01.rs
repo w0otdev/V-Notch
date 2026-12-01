@@ -1,14 +1,8 @@
-//! M01 Foundation C ABI 2.2 exports and Phase 4–5 ABI 2.1 compatibility shims.
+//! M01 Foundation C ABI 2.2 exports.
 
-#[path = "m01_shims_controls.rs"]
-mod shims_controls;
-#[path = "m01_shims_math.rs"]
-mod shims_math;
 #[path = "m01_v2_motion.rs"]
 mod v2_motion;
 
-pub use shims_controls::*;
-pub use shims_math::*;
 pub use v2_motion::*;
 
 use std::ptr::{self, NonNull};
@@ -17,7 +11,8 @@ use std::slice;
 use parking_lot::Mutex;
 use vnotch_core::foundation::catalog::catalog_select_json_bytes;
 use vnotch_core::foundation::markdown::{
-    MarkdownOptions, MarkdownWordSlice, markdown_build_ir, markdown_plain_preview,
+    MarkdownBoundarySummary, MarkdownOptions, MarkdownWordSlice, markdown_build_ir,
+    markdown_close_stream_spans_utf16, markdown_plain_preview, markdown_reveal_prefix_utf16,
     markdown_scan_span_boundaries_utf8, markdown_scan_word_spans_utf8, markdown_stream_step_utf8,
 };
 use vnotch_core::foundation::math::{bezier_samples, karaoke_progress};
@@ -236,6 +231,28 @@ pub struct VnMarkdownBoundarySummaryV2 {
     pub reserved: [u8; 2],
 }
 
+/// Request POD for `vn_ai_markdown_close_stream_spans_v2` (`size_of == 24`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnMarkdownCloseSpansRequest {
+    /// UTF-16 Markdown code units pointer (`nullable` when `len == 0`).
+    pub md: *const u16,
+    /// Number of UTF-16 code units in `md`.
+    pub len: i32,
+    /// Streaming boundary summary from `vn_markdown_scan_span_boundaries_utf8_v2`.
+    pub summary: VnMarkdownBoundarySummaryV2,
+}
+
+/// Output POD for `vn_ai_markdown_close_stream_spans_v2` (`size_of == 8`, `align_of == 4`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnMarkdownCloseSpansOut {
+    /// UTF-16 insertion offset inside `md`.
+    pub insert_pos: i32,
+    /// Number of UTF-16 code units written into `out_closer`.
+    pub written_len: i32,
+}
+
 /// Request POD for `vn_visualizer_step_v2` (`size_of == 80`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -320,6 +337,13 @@ const _: () = assert!(
     size_of::<VnMarkdownBoundarySummaryV2>() == 12
         && align_of::<VnMarkdownBoundarySummaryV2>() == 1
 );
+const _: () = assert!(
+    size_of::<VnMarkdownCloseSpansRequest>() == 24
+        && align_of::<VnMarkdownCloseSpansRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnMarkdownCloseSpansOut>() == 8 && align_of::<VnMarkdownCloseSpansOut>() == 4
+);
 const _: () = assert!(size_of::<VnVisualizerStepRequest>() == 80);
 const _: () = assert!(size_of::<VnVisualizerStepOut>() == 40);
 const _: () = assert!(size_of::<VnVisualizerMorphRequest>() == 48);
@@ -388,69 +412,6 @@ pub(super) unsafe fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, 
     // SAFETY: `read_slice_u32` enforces non-null when `len > 0`.
     let bytes = unsafe { read_slice_u32(ptr, len) }?;
     std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
-}
-
-pub(super) unsafe fn read_utf16_string(ptr: *const u16, len: i32) -> Result<String, VnStatus> {
-    // SAFETY: Caller guarantees `ptr` has `len` UTF-16 code units when `len > 0`.
-    let units = unsafe { read_slice(ptr, len) }?;
-    Ok(String::from_utf16_lossy(units))
-}
-
-pub(super) fn write_utf16_truncating(
-    text: &str,
-    out_buf: *mut u16,
-    cap: i32,
-    out_len: *mut i32,
-) -> Result<(), VnStatus> {
-    if out_buf.is_null() || out_len.is_null() || cap <= 0 {
-        return Err(VnStatus::InvalidArg);
-    }
-    let cap_u = usize::try_from(cap).map_err(|_| VnStatus::InvalidArg)?;
-    // SAFETY: `out_buf` is non-null with `cap_u > 0` writable UTF-16 units.
-    let dst = unsafe { slice::from_raw_parts_mut(out_buf, cap_u) };
-    let utf16_len = text.encode_utf16().count();
-    if utf16_len >= cap_u {
-        dst[0] = 0;
-        // SAFETY: `out_len` checked non-null above.
-        unsafe { ptr::write(out_len, 0) };
-        return Ok(());
-    }
-    for (idx, unit) in text.encode_utf16().enumerate() {
-        dst[idx] = unit;
-    }
-    dst[utf16_len] = 0;
-    let written = i32::try_from(utf16_len).map_err(|_| VnStatus::LimitExceeded)?;
-    // SAFETY: `out_len` checked non-null above.
-    unsafe { ptr::write(out_len, written) };
-    Ok(())
-}
-
-pub(super) fn write_utf16_exact(
-    text: &str,
-    out_buf: *mut u16,
-    cap: i32,
-    out_len: *mut i32,
-) -> Result<(), VnStatus> {
-    if out_buf.is_null() || out_len.is_null() || cap <= 0 {
-        return Err(VnStatus::InvalidArg);
-    }
-    let cap_u = usize::try_from(cap).map_err(|_| VnStatus::InvalidArg)?;
-    let utf16_len = text.encode_utf16().count();
-    let written = i32::try_from(utf16_len).map_err(|_| VnStatus::LimitExceeded)?;
-    if utf16_len >= cap_u {
-        // SAFETY: `out_len` checked non-null above.
-        unsafe { ptr::write(out_len, 0) };
-        return Err(VnStatus::BufferTooSmall);
-    }
-    // SAFETY: `out_buf` is non-null with `cap_u > utf16_len` writable UTF-16 units.
-    let dst = unsafe { slice::from_raw_parts_mut(out_buf, cap_u) };
-    for (idx, unit) in text.encode_utf16().enumerate() {
-        dst[idx] = unit;
-    }
-    dst[utf16_len] = 0;
-    // SAFETY: `out_len` checked non-null above.
-    unsafe { ptr::write(out_len, written) };
-    Ok(())
 }
 
 pub(super) fn write_utf8_exact(
@@ -1008,6 +969,88 @@ pub unsafe extern "system" fn vn_markdown_scan_span_boundaries_utf8_v2(
     })
 }
 
+/// Computes UTF-16 prefix length covering `words` words (`vn_markdown_reveal_prefix`).
+///
+/// # Safety
+/// `text` must be readable for `length` UTF-16 units when `length > 0`; `end` must be non-null and 4-byte aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_markdown_reveal_prefix(
+    text: *const u16,
+    length: i32,
+    words: i32,
+    end: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if end.is_null() || !end.is_aligned() || length < 0 || words <= 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Validated against `length`.
+        let units = unsafe { read_slice(text, length) }?;
+        let n_words = usize::try_from(words).map_err(|_| VnStatus::InvalidArg)?;
+        let pos = markdown_reveal_prefix_utf16(units, n_words).map_err(|e| VnStatus::from(&e))?;
+        let pos_i32 = i32::try_from(pos).map_err(|_| VnStatus::LimitExceeded)?;
+        // SAFETY: `end` checked non-null and aligned above.
+        unsafe { ptr::write(end, pos_i32) };
+        Ok(())
+    })
+}
+
+fn to_core_boundary_summary(s: VnMarkdownBoundarySummaryV2) -> MarkdownBoundarySummary {
+    MarkdownBoundarySummary {
+        has_unclosed_fence: s.has_unclosed_fence,
+        fence_char: s.fence_char,
+        fence_count: s.fence_count,
+        has_unclosed_inline_code: s.has_unclosed_inline_code,
+        inline_code_ticks: s.inline_code_ticks,
+        has_unclosed_bold: s.has_unclosed_bold,
+        bold_char: s.bold_char,
+        has_unclosed_italic: s.has_unclosed_italic,
+        italic_char: s.italic_char,
+        bold_outer: s.bold_outer,
+    }
+}
+
+/// Closes unclosed Markdown streaming spans (`vn_ai_markdown_close_stream_spans_v2`).
+///
+/// # Safety
+/// `req` and `out_res` must be non-null and naturally aligned; `out_closer` must be writable for `cap` UTF-16 units.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_ai_markdown_close_stream_spans_v2(
+    req: *const VnMarkdownCloseSpansRequest,
+    out_closer: *mut u16,
+    cap: i32,
+    out_res: *mut VnMarkdownCloseSpansOut,
+) -> i32 {
+    ffi_guard(|| {
+        if req.is_null()
+            || !req.is_aligned()
+            || out_closer.is_null()
+            || !out_closer.is_aligned()
+            || out_res.is_null()
+            || !out_res.is_aligned()
+            || cap <= 0
+        {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `req` validated non-null and aligned above.
+        let r = unsafe { ptr::read(req) };
+        // SAFETY: Validated against `r.len`.
+        let units = unsafe { read_slice(r.md, r.len) }?;
+        // SAFETY: `out_closer` validated non-null, aligned, and `cap > 0`.
+        let dst = unsafe { write_slice_mut(out_closer, cap) }?;
+        let core_sum = to_core_boundary_summary(r.summary);
+        let (insert_pos, written) = markdown_close_stream_spans_utf16(units, &core_sum, dst)
+            .map_err(|e| VnStatus::from(&e))?;
+        let out = VnMarkdownCloseSpansOut {
+            insert_pos: i32::try_from(insert_pos).map_err(|_| VnStatus::LimitExceeded)?,
+            written_len: i32::try_from(written).map_err(|_| VnStatus::LimitExceeded)?,
+        };
+        // SAFETY: `out_res` checked non-null and aligned above.
+        unsafe { ptr::write(out_res, out) };
+        Ok(())
+    })
+}
+
 /// Selects best catalog match from coarse UTF-8 JSON DTO (`vn_foundation_catalog_select_utf8`).
 ///
 /// # Safety
@@ -1230,8 +1273,7 @@ mod tests {
     fn ffi_rejects_invalid_utf8_and_negative_lengths() {
         let invalid_utf8 = [0xFFu8, 0xFEu8];
         let mut owned = VnOwnedBytes::empty();
-        let mut len = -1i32;
-        // SAFETY: Output pointers are valid; invalid UTF-8 and negative lengths are rejected.
+        // SAFETY: Output pointers are valid; invalid UTF-8 and null payloads are rejected.
         unsafe {
             assert_eq!(
                 vn_markdown_parse_ir_utf8(invalid_utf8.as_ptr(), 2, 0, &raw mut owned),
@@ -1239,22 +1281,6 @@ mod tests {
             );
             assert_eq!(
                 vn_foundation_catalog_select_utf8(ptr::null(), 0, &raw mut owned),
-                VnStatus::InvalidArg as i32
-            );
-            assert_eq!(
-                vn_word_clock_format_time(
-                    ptr::null(),
-                    -1,
-                    12,
-                    0,
-                    ptr::null(),
-                    0,
-                    ptr::null(),
-                    0,
-                    ptr::null_mut(),
-                    0,
-                    &raw mut len,
-                ),
                 VnStatus::InvalidArg as i32
             );
         }
@@ -1635,19 +1661,14 @@ mod tests {
             intervals: 8,
             cap: 9,
         };
-        let (mut bez_v2, mut bez_v1) = ([0.0f64; 9], [0.0f64; 9]);
-        // SAFETY: Valid aligned PODs and 9-element buffers.
-        unsafe {
-            assert_eq!(
-                vn_foundation_bezier_samples(&raw const bez_req, bez_v2.as_mut_ptr()),
-                0
-            );
-            vn_bezier_samples(0.42, 0.58, bez_v1.as_mut_ptr(), 8, 9);
-        }
-        assert_eq!(bez_v2, bez_v1);
+        let mut bez_v2 = [0.0f64; 9];
+        // SAFETY: Valid aligned POD and 9-element buffer.
+        let rc_b = unsafe { vn_foundation_bezier_samples(&raw const bez_req, bez_v2.as_mut_ptr()) };
+        assert_eq!(rc_b, 0);
+        assert_eq!((bez_v2[0], bez_v2[8]), (0.0, 1.0));
 
         let (starts, ends) = ([0.0f64, 1.0, 2.0], [0.8f64, 1.8, 2.8]);
-        let (mut kp_v2, mut kp_v1) = ([0.0f64; 3], [0.0f64; 3]);
+        let mut kp_v2 = [0.0f64; 3];
         let kp_req = VnKaraokeProgressRequest {
             pos: 1.4,
             starts: starts.as_ptr(),
@@ -1656,14 +1677,9 @@ mod tests {
             pad0: 0,
         };
         // SAFETY: Valid slices of length 3.
-        unsafe {
-            assert_eq!(
-                vn_foundation_karaoke_progress(&raw const kp_req, kp_v2.as_mut_ptr()),
-                0
-            );
-            vn_karaoke_progress(1.4, starts.as_ptr(), ends.as_ptr(), kp_v1.as_mut_ptr(), 3);
-        }
-        assert_eq!(kp_v2, kp_v1);
+        let rc_k = unsafe { vn_foundation_karaoke_progress(&raw const kp_req, kp_v2.as_mut_ptr()) };
+        assert_eq!(rc_k, 0);
+        assert!((kp_v2[0] - -2.0).abs() < 1e-12 && (kp_v2[1] - 0.5).abs() < 1e-12);
     }
 
     #[test]
@@ -1715,71 +1731,9 @@ mod tests {
     }
 
     #[test]
-    fn abi_dust_particles_shim_roundtrip() {
-        let mut dust_v1 = [VnDustParticle::default(); 16];
-        let (mut rng, mut r2, mut active) = (42u32, 0i32, 0i32);
-        // SAFETY: Valid packed buffer and scalar state pointers.
-        let init_rc = unsafe {
-            vn_dust_particles_init(
-                dust_v1.as_mut_ptr(),
-                16,
-                240.0,
-                40.0,
-                &raw mut rng,
-                &raw mut r2,
-                &raw mut active,
-            )
-        };
-        // SAFETY: `dust_v1` initialized for `active == 16` elements above.
-        let step_rc = unsafe {
-            vn_dust_particles_step(
-                dust_v1.as_mut_ptr(),
-                active,
-                240.0,
-                40.0,
-                1.0 / 60.0,
-                0,
-                0.0,
-                1.0,
-                &raw mut rng,
-                &raw mut r2,
-            )
-        };
-        assert_eq!((init_rc, step_rc, active), (0, 0, 16));
-    }
-
-    fn run_vis_v1(cur: &[f64; 4], rects: &mut [f64; 16], cr: &mut f64) -> i32 {
-        let (mut smo, mut draw) = (*cur, *cur);
-        let (mut fo, mut mo, mut bo, mut ds) = (0.0, 0.0, 0.0, 0u8);
-        // SAFETY: Valid arrays and output pointers.
-        unsafe {
-            vn_visualizer_step_bars(
-                cur.as_ptr(),
-                smo.as_mut_ptr(),
-                draw.as_mut_ptr(),
-                4,
-                100.0,
-                30.0,
-                1.0,
-                1.0,
-                1.0,
-                0.0,
-                rects.as_mut_ptr(),
-                16,
-                cr,
-                &raw mut fo,
-                &raw mut mo,
-                &raw mut bo,
-                &raw mut ds,
-            )
-        }
-    }
-
-    #[test]
-    fn abi_visualizer_v1_and_v2_match() {
+    fn abi_visualizer_v2_step_succeeds() {
         let cur = [0.2f64, 0.5, 0.8, 0.4];
-        let (mut rects_v1, mut rects_v2, mut cr) = ([0.0f64; 16], [0.0f64; 16], 0.0);
-        let v1_rc = run_vis_v1(&cur, &mut rects_v1, &mut cr);
+        let mut rects_v2 = [0.0f64; 16];
         let vis_req = VnVisualizerStepRequest {
             current_heights: cur.as_ptr(),
             smoothed_heights: cur.as_ptr(),
@@ -1803,55 +1757,8 @@ mod tests {
                 &raw mut vis_out,
             )
         };
-        assert_eq!((v1_rc, v2_rc), (0, 0));
-        assert_eq!(rects_v1, rects_v2);
-        assert_eq!(cr, vis_out.corner_radius);
-    }
-
-    #[test]
-    fn abi_word_clock_shim_formats_expected_phrase() {
-        let lang: Vec<u16> = "en".encode_utf16().collect();
-        let wc_prefix: Vec<u16> = "It is ".encode_utf16().collect();
-        let ocl: Vec<u16> = "o'clock".encode_utf16().collect();
-        let mut wc_out = [0u16; 64];
-        let mut wc_len = 0i32;
-        // SAFETY: Valid UTF-16 input and output slices.
-        let wc_rc = unsafe {
-            vn_word_clock_format_time(
-                lang.as_ptr(),
-                i32::try_from(lang.len()).unwrap(),
-                15,
-                0,
-                wc_prefix.as_ptr(),
-                i32::try_from(wc_prefix.len()).unwrap(),
-                ocl.as_ptr(),
-                i32::try_from(ocl.len()).unwrap(),
-                wc_out.as_mut_ptr(),
-                64,
-                &raw mut wc_len,
-            )
-        };
-        assert_eq!(wc_rc, 0);
-        let len_u = usize::try_from(wc_len).unwrap();
-        assert_eq!(
-            String::from_utf16_lossy(&wc_out[..len_u]),
-            "It is \nThree\no'clock"
-        );
-    }
-
-    #[test]
-    fn abi_calendar_shims_clamp_and_roundtrip_strip_x() {
-        let (mut clamped, mut strip_x, mut center) = (0i32, 0.0f64, 0i32);
-        // SAFETY: Valid output scalars.
-        unsafe {
-            assert_eq!(vn_calendar_clamp_index(99, &raw mut clamped), 0);
-            assert_eq!(vn_calendar_strip_x_for_index(2, &raw mut strip_x), 0);
-            assert_eq!(
-                vn_calendar_center_index_from_strip_x(strip_x, &raw mut center),
-                0
-            );
-        }
-        assert_eq!((clamped, center), (10, 2));
+        assert_eq!(v2_rc, 0);
+        assert!(vis_out.corner_radius > 0.0);
     }
 
     #[test]
@@ -1891,59 +1798,6 @@ mod tests {
             )
         };
         assert_eq!((rc, out_count), (0, 208));
-    }
-
-    fn call_catalog_shim(
-        bytes: Option<&[u8]>,
-        out: &mut [u16; 16],
-        key: &mut [u16; 16],
-    ) -> (i32, i32, i32, i64, i32, i32) {
-        let (mut written, mut key_written, mut numeric_id, mut api_code, mut best_score) =
-            (77i32, 88i32, 999i64, 55i32, 42i32);
-        let (ptr, len) = bytes.map_or((ptr::null(), 0), |b| {
-            (b.as_ptr(), i32::try_from(b.len()).unwrap())
-        });
-        // SAFETY: Output buffers and scalar pointers are valid.
-        let rc = unsafe {
-            vn_catalog_select_utf8(
-                ptr,
-                len,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                0,
-                0,
-                ptr::null(),
-                0,
-                0,
-                out.as_mut_ptr(),
-                16,
-                &raw mut written,
-                key.as_mut_ptr(),
-                16,
-                &raw mut key_written,
-                &raw mut numeric_id,
-                &raw mut api_code,
-                &raw mut best_score,
-            )
-        };
-        (rc, written, key_written, numeric_id, api_code, best_score)
-    }
-
-    #[test]
-    fn catalog_select_utf8_resets_outputs_and_uses_i32_min_on_malformed_json() {
-        let (mut out, mut key) = ([0u16; 16], [0u16; 16]);
-        assert_eq!(
-            call_catalog_shim(None, &mut out, &mut key),
-            (-1, 0, 0, 0, 0, i32::MIN)
-        );
-        assert_eq!(
-            call_catalog_shim(Some(b"{malformed"), &mut out, &mut key),
-            (0, 0, 0, 0, 0, i32::MIN)
-        );
     }
 
     #[test]
@@ -2104,93 +1958,165 @@ mod tests {
 
     #[test]
     fn progress_spring_v2_handles_unaligned_caller_buffer() {
-        #[repr(C, packed)]
-        struct PackedSpringBuf {
-            _pad: u8,
-            state: VnProgressSpringStateV2,
-        }
-        let mut buf = PackedSpringBuf {
-            _pad: 0,
-            state: test_spring_state(1.0, 16.0),
-        };
-        let unaligned: *mut VnProgressSpringStateV2 = &raw mut buf.state;
+        let mut raw = [0u8; size_of::<VnProgressSpringStateV2>() + 1];
+        #[allow(
+            clippy::cast_ptr_alignment,
+            reason = "Intentional misaligned test pointer for unaligned POD handling"
+        )]
+        // SAFETY: `raw.as_mut_ptr().add(1)` has `size_of::<VnProgressSpringStateV2>()` bytes in-bounds.
+        let unaligned: *mut VnProgressSpringStateV2 =
+            unsafe { raw.as_mut_ptr().add(1).cast::<VnProgressSpringStateV2>() };
+        // SAFETY: `unaligned` points to writable `size_of::<VnProgressSpringStateV2>()` bytes.
+        unsafe { ptr::write_unaligned(unaligned, test_spring_state(1.0, 16.0)) };
         let mut active = 0u8;
         // SAFETY: `unaligned` and `active` are valid; FFI handles unaligned POD read/write safely.
         let rc = unsafe { vn_progress_spring_step_v2(unaligned, 1.0, 0.016, &raw mut active) };
-        let out = buf.state;
+        // SAFETY: `unaligned` remains initialized after `vn_progress_spring_step_v2`.
+        let out = unsafe { ptr::read_unaligned(unaligned) };
         assert_eq!((rc, active), (0, 1));
         assert!(out.display_ratio > 0.0);
     }
 
-    fn call_catalog_shim_with_bufs(
-        ctx_len: i32,
-        out_pair: (*mut u16, i32),
-        key_pair: (*mut u16, i32),
-        scalars: &mut (i32, i32, i64, i32, i32),
-    ) -> i32 {
-        let payload = b"{}";
-        // SAFETY: Valid input JSON and scalar out pointers; output buffer nullness/cap under test.
-        unsafe {
-            vn_catalog_select_utf8(
-                payload.as_ptr(),
-                2,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                0,
-                0,
-                ptr::null(),
-                ctx_len,
-                0,
-                out_pair.0,
-                out_pair.1,
-                &raw mut scalars.0,
-                key_pair.0,
-                key_pair.1,
-                &raw mut scalars.1,
-                &raw mut scalars.2,
-                &raw mut scalars.3,
-                &raw mut scalars.4,
-            )
-        }
-    }
-
     #[test]
-    fn catalog_shim_validates_buffers_up_front() {
-        let mut scalars = (5i32, 6i32, 7i64, 8i32, 9i32);
-        let (mut out, mut key) = ([0u16; 8], [0u16; 8]);
-        let (op, kp) = (out.as_mut_ptr(), key.as_mut_ptr());
-        assert_eq!(
-            call_catalog_shim_with_bufs(2 * 1024 * 1024 + 1, (op, 8), (kp, 8), &mut scalars),
-            -1
-        );
-        assert_eq!(
-            call_catalog_shim_with_bufs(0, (op, -1), (kp, 8), &mut scalars),
-            -1
-        );
-        assert_eq!(
-            call_catalog_shim_with_bufs(0, (ptr::null_mut(), 8), (kp, 8), &mut scalars),
-            -1
-        );
-        assert_eq!(
-            call_catalog_shim_with_bufs(0, (op, 8), (ptr::null_mut(), 8), &mut scalars),
-            -1
-        );
-        assert_eq!(scalars, (0, 0, 0, 0, i32::MIN));
-    }
+    fn promoted_and_v2_clock_exports_roundtrip_under_miri() {
+        let mut radius = 0.0f64;
+        // SAFETY: Valid aligned scalar out pointer.
+        let rc_r =
+            unsafe { vn_analog_clock_calculate_face_radius(100.0, 80.0, 6.0, &raw mut radius) };
+        assert_eq!(rc_r, 0);
+        assert!((radius - 34.0).abs() < 1e-12);
 
-    #[test]
-    fn youtube_shim_rejects_null_output_with_positive_cap() {
-        let html = b"<html>no key</html>";
-        let mut written = 99i32;
-        // SAFETY: Valid HTML bytes and `written`; null `output` with positive `capacity` must return -1.
-        let rc = unsafe {
-            vn_youtube_extract_api_key_utf8(html.as_ptr(), 19, ptr::null_mut(), 8, &raw mut written)
+        let clock_req = VnClockHandAnglesRequest {
+            hour: 3,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
         };
-        assert_eq!(rc, -1);
+        let mut clock_out = VnClockHandAnglesOut::default();
+        // SAFETY: Valid aligned POD request and output.
+        let rc_c = unsafe {
+            vn_analog_clock_compute_hand_angles_v2(&raw const clock_req, &raw mut clock_out)
+        };
+        assert_eq!(rc_c, 0);
+        assert!((clock_out.hour_angle - 90.0).abs() < 1e-12);
+
+        let (mut r, mut g, mut b) = (0u8, 0u8, 0u8);
+        // SAFETY: Valid scalar out pointers.
+        let rc_p = unsafe {
+            vn_animation_compute_update_pulse_rgb(0.0, &raw mut r, &raw mut g, &raw mut b)
+        };
+        assert_eq!(rc_p, 0);
+    }
+
+    #[test]
+    fn promoted_and_v2_slider_exports_roundtrip_under_miri() {
+        let over_req = VnElasticSliderOverscrollRequest {
+            overflow_px: 12.0,
+            usable_width: 100.0,
+            reduced_motion: 0,
+            pad0: [0; 7],
+        };
+        let mut over_out = VnElasticSliderOverscrollOut::default();
+        // SAFETY: Valid aligned PODs.
+        let rc_o = unsafe {
+            vn_animation_compute_elastic_slider_overscroll_v2(
+                &raw const over_req,
+                &raw mut over_out,
+            )
+        };
+        assert_eq!(rc_o, 0);
+        assert!(over_out.scale_x > 1.0 && over_out.scale_y < 1.0);
+
+        let met_req = VnElasticSliderMetricsRequest {
+            value: 50.0,
+            min_val: 0.0,
+            max_val: 100.0,
+            tick_freq: 10.0,
+        };
+        let mut met_out = VnElasticSliderMetricsOut::default();
+        // SAFETY: Valid aligned PODs.
+        let rc_m =
+            unsafe { vn_elastic_slider_compute_metrics_v2(&raw const met_req, &raw mut met_out) };
+        assert_eq!(rc_m, 0);
+        assert!((met_out.fraction - 0.5).abs() < 1e-12 && met_out.tick_count == 10);
+
+        let lay_req = VnElasticSliderLayoutRequest {
+            value: 50.0,
+            min_val: 0.0,
+            max_val: 100.0,
+            width: 220.0,
+            track_edge_pad: 10.0,
+            indicator_width: 20.0,
+        };
+        let mut lay_out = VnElasticSliderLayoutOut::default();
+        // SAFETY: Valid aligned PODs.
+        let rc_l = unsafe {
+            vn_elastic_slider_compute_indicator_layout_v2(&raw const lay_req, &raw mut lay_out)
+        };
+        assert_eq!(rc_l, 0);
+        assert!(lay_out.fill_width > 0.0);
+    }
+
+    #[test]
+    fn promoted_and_v2_progress_and_card_delay_roundtrip_under_miri() {
+        let prog_req = VnProgressInterpolateRequest {
+            last_position_ticks: 10_000_000,
+            duration_ticks: 100_000_000,
+            elapsed_ticks: 10_000_000,
+            playback_rate: 1.0,
+            is_playing: 1,
+            is_throttled: 0,
+            is_web_or_youtube: 0,
+            pad0: [0; 5],
+        };
+        let mut prog_out = VnProgressInterpolateOut::default();
+        // SAFETY: Valid aligned PODs.
+        let rc_i =
+            unsafe { vn_progress_interpolate_ticks_v2(&raw const prog_req, &raw mut prog_out) };
+        assert_eq!((rc_i, prog_out.display_ticks), (0, 20_000_000));
+
+        let mut card_delay = -1i32;
+        // SAFETY: Valid aligned scalar out pointer.
+        let rc_d = unsafe { vn_clipboard_motion_card_delay(2, 5, 10, &raw mut card_delay) };
+        assert_eq!(rc_d, 0);
+        assert!(card_delay >= 10);
+    }
+
+    #[test]
+    fn promoted_and_v2_markdown_exports_roundtrip_under_miri() {
+        let md_u16: Vec<u16> = "**bold".encode_utf16().collect();
+        let md_len = i32::try_from(md_u16.len()).unwrap();
+        let mut reveal_end = 0i32;
+        // SAFETY: Valid UTF-16 slice and aligned out pointer.
+        let rc_rev =
+            unsafe { vn_markdown_reveal_prefix(md_u16.as_ptr(), md_len, 1, &raw mut reveal_end) };
+        assert_eq!((rc_rev, reveal_end), (0, 6));
+
+        let mut summary = VnMarkdownBoundarySummaryV2::default();
+        let md_u8 = b"**bold";
+        // SAFETY: Valid UTF-8 slice and writable summary.
+        let rc_s = unsafe {
+            vn_markdown_scan_span_boundaries_utf8_v2(md_u8.as_ptr(), 6, &raw mut summary)
+        };
+        assert_eq!(rc_s, 0);
+        let close_req = VnMarkdownCloseSpansRequest {
+            md: md_u16.as_ptr(),
+            len: md_len,
+            summary,
+        };
+        let mut closer = [0u16; 16];
+        let mut close_out = VnMarkdownCloseSpansOut::default();
+        // SAFETY: Valid request, UTF-16 buffer, and aligned output POD.
+        let rc_c = unsafe {
+            vn_ai_markdown_close_stream_spans_v2(
+                &raw const close_req,
+                closer.as_mut_ptr(),
+                16,
+                &raw mut close_out,
+            )
+        };
+        assert_eq!((rc_c, close_out.written_len), (0, 2));
+        assert_eq!(String::from_utf16_lossy(&closer[..2]), "**");
     }
 
     fn run_highlight_mask(text: &str, query: &str, cap: u32, buf: &mut [u8]) -> (i32, u8, u32) {

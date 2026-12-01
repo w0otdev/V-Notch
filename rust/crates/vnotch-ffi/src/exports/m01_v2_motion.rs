@@ -4,19 +4,23 @@
 use std::{ptr, slice};
 
 use vnotch_core::foundation::controls::{
-    ClockTickSegment, ElasticSliderMouseInput, WordClockInput, analog_clock_compute_ticks,
-    elastic_slider_eval_mouse, highlighted_text_fill_mask_utf8, progress_format_time,
-    timer_format_remaining, timer_parse_custom_time, word_clock_format_time,
+    ClockTickSegment, ElasticSliderLayoutInput, ElasticSliderMouseInput, ProgressInterpolateInput,
+    WordClockInput, analog_clock_calculate_face_radius, analog_clock_compute_hand_angles,
+    analog_clock_compute_ticks, elastic_slider_compute_indicator_layout,
+    elastic_slider_compute_metrics, elastic_slider_eval_mouse, highlighted_text_fill_mask_utf8,
+    progress_format_time, progress_interpolate_ticks, timer_format_remaining,
+    timer_parse_custom_time, word_clock_format_time,
 };
 use vnotch_core::foundation::math::{
     CategoryPillMotionInput, ClipboardReflowInput, MenuNavStepInput, MenuSurfaceMotionState,
     MorphComputeInput, MorphSampleInput, MotionMode, NavHoverSpringState, NavHoverStepInput,
     NavPillSpringState, ProgressSpringState, SettingsSwitchInput, VolumeHudPaletteInput,
     VolumeHudStateInput, VolumeHudTransitionInput, category_pill_motion,
-    clipboard_motion_compute_reflow_offset, clipboard_motion_compute_stagger,
-    damped_spring_build_segments, morph_compute_points, morph_sample_contour, progress_spring_step,
-    settings_switch_motion, spotlight_quick_actions_motion, step_menu_highlight, step_menu_surface,
-    step_nav_hover, step_nav_pill, volume_fill_width, volume_hud_palette, volume_hud_state,
+    clipboard_motion_card_delay, clipboard_motion_compute_reflow_offset,
+    clipboard_motion_compute_stagger, damped_spring_build_segments, elastic_slider_overscroll,
+    morph_compute_points, morph_sample_contour, progress_spring_step, settings_switch_motion,
+    spotlight_quick_actions_motion, step_menu_highlight, step_menu_surface, step_nav_hover,
+    step_nav_pill, update_pulse_rgb, volume_fill_width, volume_hud_palette, volume_hud_state,
     volume_hud_transition, volume_overscroll_spring,
 };
 use vnotch_core::foundation::particles::{
@@ -799,6 +803,146 @@ pub struct VnProgressiveBlurStepV2 {
     pub start_translate_y: f64,
 }
 
+/// Request POD for `vn_analog_clock_compute_hand_angles_v2` (`size_of == 16`, `align_of == 4`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnClockHandAnglesRequest {
+    /// Hour (`0..24`).
+    pub hour: i32,
+    /// Minute (`0..60`).
+    pub minute: i32,
+    /// Second (`0..60`).
+    pub second: i32,
+    /// Millisecond (`0..1000`).
+    pub millisecond: i32,
+}
+
+/// Output POD for `vn_analog_clock_compute_hand_angles_v2` (`size_of == 24`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnClockHandAnglesOut {
+    /// Hour hand angle in degrees.
+    pub hour_angle: f64,
+    /// Minute hand angle in degrees.
+    pub minute_angle: f64,
+    /// Second hand angle in degrees.
+    pub second_angle: f64,
+}
+
+/// Request POD for `vn_animation_compute_elastic_slider_overscroll_v2` (`size_of == 24`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnElasticSliderOverscrollRequest {
+    /// Overflow distance in px.
+    pub overflow_px: f64,
+    /// Usable track width in DIPs.
+    pub usable_width: f64,
+    /// Non-zero when reduced motion is enabled.
+    pub reduced_motion: u8,
+    /// Explicit tail alignment padding.
+    pub pad0: [u8; 7],
+}
+
+/// Output POD for `vn_animation_compute_elastic_slider_overscroll_v2` (`size_of == 16`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnElasticSliderOverscrollOut {
+    /// Horizontal scale factor.
+    pub scale_x: f64,
+    /// Vertical scale factor.
+    pub scale_y: f64,
+}
+
+/// Request POD for `vn_elastic_slider_compute_metrics_v2` (`size_of == 32`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnElasticSliderMetricsRequest {
+    /// Current slider value.
+    pub value: f64,
+    /// Minimum slider value.
+    pub min_val: f64,
+    /// Maximum slider value.
+    pub max_val: f64,
+    /// Tick frequency.
+    pub tick_freq: f64,
+}
+
+/// Output POD for `vn_elastic_slider_compute_metrics_v2` (`size_of == 32`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnElasticSliderMetricsOut {
+    /// Normalized fraction `[0.0, 1.0]`.
+    pub fraction: f64,
+    /// Effective tick step.
+    pub effective_step: f64,
+    /// Snapped value.
+    pub snapped_value: f64,
+    /// Discrete tick count.
+    pub tick_count: i32,
+    /// Explicit tail alignment padding.
+    pub pad0: i32,
+}
+
+/// Request POD for `vn_elastic_slider_compute_indicator_layout_v2` (`size_of == 48`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnElasticSliderLayoutRequest {
+    /// Current slider value.
+    pub value: f64,
+    /// Minimum slider value.
+    pub min_val: f64,
+    /// Maximum slider value.
+    pub max_val: f64,
+    /// Total control width in DIPs.
+    pub width: f64,
+    /// Track edge padding in DIPs.
+    pub track_edge_pad: f64,
+    /// Indicator thumb width in DIPs.
+    pub indicator_width: f64,
+}
+
+/// Output POD for `vn_elastic_slider_compute_indicator_layout_v2` (`size_of == 16`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnElasticSliderLayoutOut {
+    /// Target indicator left X in DIPs.
+    pub target_left: f64,
+    /// Fill bar width in DIPs.
+    pub fill_width: f64,
+}
+
+/// Request POD for `vn_progress_interpolate_ticks_v2` (`size_of == 40`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnProgressInterpolateRequest {
+    /// Last reported position in 100ns ticks.
+    pub last_position_ticks: i64,
+    /// Total track duration in 100ns ticks.
+    pub duration_ticks: i64,
+    /// Elapsed wall time in 100ns ticks.
+    pub elapsed_ticks: i64,
+    /// Playback speed multiplier.
+    pub playback_rate: f64,
+    /// Non-zero when actively playing.
+    pub is_playing: u8,
+    /// Non-zero when UI refresh is throttled.
+    pub is_throttled: u8,
+    /// Non-zero for browser/YouTube sources.
+    pub is_web_or_youtube: u8,
+    /// Explicit tail alignment padding.
+    pub pad0: [u8; 5],
+}
+
+/// Output POD for `vn_progress_interpolate_ticks_v2` (`size_of == 16`, `align_of == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnProgressInterpolateOut {
+    /// Interpolated display ticks.
+    pub display_ticks: i64,
+    /// Normalized progress ratio `[0.0, 1.0]`.
+    pub ratio: f64,
+}
+
 const _: () = assert!(size_of::<VnDustParticleV2>() == 48);
 const _: () = assert!(size_of::<VnDustInitRequest>() == 24);
 const _: () = assert!(size_of::<VnDustStepRequest>() == 72);
@@ -855,6 +999,40 @@ const _: () = assert!(
 );
 const _: () = assert!(
     size_of::<VnProgressiveBlurStepV2>() == 40 && align_of::<VnProgressiveBlurStepV2>() == 8
+);
+const _: () = assert!(
+    size_of::<VnClockHandAnglesRequest>() == 16 && align_of::<VnClockHandAnglesRequest>() == 4
+);
+const _: () =
+    assert!(size_of::<VnClockHandAnglesOut>() == 24 && align_of::<VnClockHandAnglesOut>() == 8);
+const _: () = assert!(
+    size_of::<VnElasticSliderOverscrollRequest>() == 24
+        && align_of::<VnElasticSliderOverscrollRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnElasticSliderOverscrollOut>() == 16
+        && align_of::<VnElasticSliderOverscrollOut>() == 8
+);
+const _: () = assert!(
+    size_of::<VnElasticSliderMetricsRequest>() == 32
+        && align_of::<VnElasticSliderMetricsRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnElasticSliderMetricsOut>() == 32 && align_of::<VnElasticSliderMetricsOut>() == 8
+);
+const _: () = assert!(
+    size_of::<VnElasticSliderLayoutRequest>() == 48
+        && align_of::<VnElasticSliderLayoutRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnElasticSliderLayoutOut>() == 16 && align_of::<VnElasticSliderLayoutOut>() == 8
+);
+const _: () = assert!(
+    size_of::<VnProgressInterpolateRequest>() == 40
+        && align_of::<VnProgressInterpolateRequest>() == 8
+);
+const _: () = assert!(
+    size_of::<VnProgressInterpolateOut>() == 16 && align_of::<VnProgressInterpolateOut>() == 8
 );
 
 // ---------------------------------------------------------------------------
@@ -2096,5 +2274,199 @@ pub unsafe extern "system" fn vn_ui_compute_progressive_blur_cascade_v2(
             *slot = blur_step_to_pod(item);
         }
         write_aligned_v2(out_written, i32::try_from(written).unwrap_or(i32::MAX))
+    })
+}
+
+/// Calculates analog clock face radius (`vn_analog_clock_calculate_face_radius`).
+///
+/// # Safety
+/// `out_radius` must be non-null, 8-byte aligned, and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_analog_clock_calculate_face_radius(
+    width: f64,
+    height: f64,
+    face_padding: f64,
+    out_radius: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        write_aligned_v2(
+            out_radius,
+            analog_clock_calculate_face_radius(width, height, face_padding),
+        )
+    })
+}
+
+/// Computes analog clock hand angles (`vn_analog_clock_compute_hand_angles_v2`).
+///
+/// # Safety
+/// `req` and `out_angles` must be non-null and naturally aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_analog_clock_compute_hand_angles_v2(
+    req: *const VnClockHandAnglesRequest,
+    out_angles: *mut VnClockHandAnglesOut,
+) -> i32 {
+    ffi_guard(|| {
+        let r = read_aligned_v2(req)?;
+        let (hour_angle, minute_angle, second_angle) =
+            analog_clock_compute_hand_angles(r.hour, r.minute, r.second, r.millisecond);
+        write_aligned_v2(
+            out_angles,
+            VnClockHandAnglesOut {
+                hour_angle,
+                minute_angle,
+                second_angle,
+            },
+        )
+    })
+}
+
+/// Computes update pulse RGB accent (`vn_animation_compute_update_pulse_rgb`).
+///
+/// # Safety
+/// `out_r`, `out_g`, and `out_b` must be non-null and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_animation_compute_update_pulse_rgb(
+    elapsed_ms: f64,
+    out_r: *mut u8,
+    out_g: *mut u8,
+    out_b: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_r.is_null() || out_g.is_null() || out_b.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let [r, g, b] = update_pulse_rgb(elapsed_ms);
+        // SAFETY: All three output pointers checked non-null above.
+        unsafe {
+            ptr::write(out_r, r);
+            ptr::write(out_g, g);
+            ptr::write(out_b, b);
+        }
+        Ok(())
+    })
+}
+
+/// Computes elastic slider overscroll squash/stretch (`vn_animation_compute_elastic_slider_overscroll_v2`).
+///
+/// # Safety
+/// `req` and `out_scale` must be non-null and naturally aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_animation_compute_elastic_slider_overscroll_v2(
+    req: *const VnElasticSliderOverscrollRequest,
+    out_scale: *mut VnElasticSliderOverscrollOut,
+) -> i32 {
+    ffi_guard(|| {
+        let r = read_aligned_v2(req)?;
+        let mode = if r.reduced_motion != 0 {
+            MotionMode::Reduced
+        } else {
+            MotionMode::Normal
+        };
+        let (scale_x, scale_y) = elastic_slider_overscroll(r.overflow_px, r.usable_width, mode);
+        write_aligned_v2(out_scale, VnElasticSliderOverscrollOut { scale_x, scale_y })
+    })
+}
+
+/// Computes elastic slider metrics (`vn_elastic_slider_compute_metrics_v2`).
+///
+/// # Safety
+/// `req` and `out_metrics` must be non-null and naturally aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_elastic_slider_compute_metrics_v2(
+    req: *const VnElasticSliderMetricsRequest,
+    out_metrics: *mut VnElasticSliderMetricsOut,
+) -> i32 {
+    ffi_guard(|| {
+        let r = read_aligned_v2(req)?;
+        let m = elastic_slider_compute_metrics(r.value, r.min_val, r.max_val, r.tick_freq);
+        write_aligned_v2(
+            out_metrics,
+            VnElasticSliderMetricsOut {
+                fraction: m.fraction,
+                effective_step: m.effective_step,
+                snapped_value: m.snapped_value,
+                tick_count: m.tick_count,
+                pad0: 0,
+            },
+        )
+    })
+}
+
+/// Computes elastic slider indicator layout (`vn_elastic_slider_compute_indicator_layout_v2`).
+///
+/// # Safety
+/// `req` and `out_layout` must be non-null and naturally aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_elastic_slider_compute_indicator_layout_v2(
+    req: *const VnElasticSliderLayoutRequest,
+    out_layout: *mut VnElasticSliderLayoutOut,
+) -> i32 {
+    ffi_guard(|| {
+        let r = read_aligned_v2(req)?;
+        let layout = elastic_slider_compute_indicator_layout(&ElasticSliderLayoutInput {
+            value: r.value,
+            min_val: r.min_val,
+            max_val: r.max_val,
+            width: r.width,
+            track_edge_pad: r.track_edge_pad,
+            indicator_width: r.indicator_width,
+        })
+        .map_err(|e| VnStatus::from(&e))?;
+        write_aligned_v2(
+            out_layout,
+            VnElasticSliderLayoutOut {
+                target_left: layout.target_left,
+                fill_width: layout.fill_width,
+            },
+        )
+    })
+}
+
+/// Interpolates media playback progress ticks (`vn_progress_interpolate_ticks_v2`).
+///
+/// # Safety
+/// `req` and `out_progress` must be non-null and naturally aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_progress_interpolate_ticks_v2(
+    req: *const VnProgressInterpolateRequest,
+    out_progress: *mut VnProgressInterpolateOut,
+) -> i32 {
+    ffi_guard(|| {
+        let r = read_aligned_v2(req)?;
+        let (display_ticks, ratio) = progress_interpolate_ticks(&ProgressInterpolateInput {
+            last_position_ticks: r.last_position_ticks,
+            duration_ticks: r.duration_ticks,
+            elapsed_ticks: r.elapsed_ticks,
+            playback_rate: r.playback_rate,
+            is_playing: r.is_playing != 0,
+            is_throttled: r.is_throttled != 0,
+            is_web_or_youtube: r.is_web_or_youtube != 0,
+        });
+        write_aligned_v2(
+            out_progress,
+            VnProgressInterpolateOut {
+                display_ticks,
+                ratio,
+            },
+        )
+    })
+}
+
+/// Computes clipboard card entrance delay (`vn_clipboard_motion_card_delay`).
+///
+/// # Safety
+/// `out_delay_ms` must be non-null, 4-byte aligned, and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_clipboard_motion_card_delay(
+    item_index: i32,
+    animated_count: i32,
+    base_delay_ms: i32,
+    out_delay_ms: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        write_aligned_v2(
+            out_delay_ms,
+            clipboard_motion_card_delay(item_index, animated_count, base_delay_ms),
+        )
     })
 }

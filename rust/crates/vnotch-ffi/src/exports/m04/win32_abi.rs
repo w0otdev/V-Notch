@@ -1,4 +1,4 @@
-//! M04 C ABI 2.2 Win32/GDI/Process/DWM/Timer/Input OS wrapper exports (non-`legacy-shims`).
+//! M04 C ABI 2.2 Win32/GDI/Process/DWM/Timer/Input OS wrapper exports.
 
 #![allow(
     clippy::not_unsafe_ptr_arg_deref,
@@ -1038,10 +1038,10 @@ pub extern "system" fn vn_process_image_path_equals_utf8(
     ffi_guard(|| {
         ensure_out_u8(out_equal)?;
         let expected = read_utf8(expected_utf8, expected_len)?;
-        let wide: Vec<u16> = expected.encode_utf16().collect();
-        if wide.is_empty() {
+        if expected.is_empty() || expected.contains('\0') {
             return Err(VnStatus::InvalidArg);
         }
+        let wide: Vec<u16> = expected.encode_utf16().collect();
         let eq = process_image_path_equals_u16(process_id, &wide).map_err(to_status)?;
         write_out_bool(out_equal, eq)
     })
@@ -1061,10 +1061,10 @@ pub extern "system" fn vn_process_app_user_model_id_equals_utf8(
             return Err(VnStatus::InvalidArg);
         }
         let expected = read_utf8(expected_utf8, expected_len)?;
-        let wide: Vec<u16> = expected.encode_utf16().collect();
-        if wide.is_empty() {
+        if expected.is_empty() || expected.contains('\0') {
             return Err(VnStatus::InvalidArg);
         }
+        let wide: Vec<u16> = expected.encode_utf16().collect();
         let h = isize::try_from(process_handle).map_err(|_| VnStatus::InvalidArg)?;
         write_out_bool(out_equal, process_app_user_model_id_equals_u16(h, &wide))
     })

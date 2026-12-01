@@ -46,8 +46,7 @@ use windows_sys::Win32::System::Threading::{
 use super::win32::{Win32Clock, to_wide_null};
 use vnotch_core::seam::Clock;
 
-/// Legacy packed state matching C# `VnSystemMetricsState`.
-#[repr(C, packed)]
+/// Internal CPU metrics sampler state.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VnSystemMetricsState {
     /// Last sampled process kernel+user 100ns ticks.
@@ -66,8 +65,7 @@ pub struct VnSystemMetricsState {
     pub global_cpu: f64,
 }
 
-/// Legacy packed snapshot matching C# `VnSystemMetricsSnapshot`.
-#[repr(C, packed)]
+/// Internal system metrics snapshot.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VnSystemMetricsSnapshot {
     /// Smoothed process CPU percent.

@@ -138,19 +138,6 @@ pub struct WSearchRawRow {
     pub is_folder: bool,
 }
 
-/// Owned raw `BSTR` row for frozen ABI 2.1 `vn_windows_search_execute` parity.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct LegacyWSearchResult {
-    /// Owned `BSTR` item name (`SysFreeString` responsibility transfers to caller).
-    pub name: *mut u16,
-    /// Owned `BSTR` item path (`SysFreeString` responsibility transfers to caller).
-    pub path: *mut u16,
-    /// `1` when directory, `0` otherwise.
-    pub folder: i32,
-}
-const _: () = assert!(size_of::<LegacyWSearchResult>() == 20);
-
 struct ComPtr(*mut c_void);
 
 impl ComPtr {
@@ -375,64 +362,6 @@ fn spawn_wsearch_blocking(
             Ok(rows)
         }
     })
-}
-
-/// Output buffer descriptor for [`execute_legacy_wsearch`].
-pub struct LegacyWSearchOut {
-    /// Output array of [`LegacyWSearchResult`] elements.
-    pub output: *mut LegacyWSearchResult,
-    /// Maximum element count writable at `output`.
-    pub capacity: i32,
-    /// Receives actual rows written.
-    pub count: *mut i32,
-}
-
-/// Executes raw Windows Search SQL filling `out` (`LegacyWSearchResult` BSTR ownership transfers to caller).
-///
-/// # Safety
-/// `sql` must be NUL-terminated UTF-16, `cancel` a valid Win32 event handle, and `out` writable for `capacity`.
-pub unsafe fn execute_legacy_wsearch(
-    sql: *const u16,
-    cancel: HANDLE,
-    out: &LegacyWSearchOut,
-) -> HRESULT {
-    if sql.is_null()
-        || cancel.is_null()
-        || out.output.is_null()
-        || out.capacity <= 0
-        || out.count.is_null()
-    {
-        return E_INVALIDARG;
-    }
-    // SAFETY: Caller verified `out.count` is non-null and writable.
-    unsafe { *out.count = 0 };
-    let Ok(cap) = usize::try_from(out.capacity) else {
-        return E_INVALIDARG;
-    };
-    let mut fetched = 0usize;
-    let hr = run_oledb_pipeline(sql, cancel, cap, |cols| {
-        if fetched >= cap {
-            return false;
-        }
-        // SAFETY: `cols[2].value` is a valid BSTR returned by `IRowset::GetData`.
-        let is_dir = cols[2].status == DBSTATUS_S_OK
-            && !cols[2].value.is_null()
-            && unsafe { bstr_eq_icase(cols[2].value, "Directory") };
-        let item = LegacyWSearchResult {
-            name: cols[0].value,
-            path: cols[1].value,
-            folder: i32::from(is_dir),
-        };
-        // SAFETY: `fetched < cap` and `out.output` points to `capacity` writable elements.
-        unsafe { out.output.add(fetched).write_unaligned(item) };
-        fetched += 1;
-        cols[0].value = null_mut();
-        cols[1].value = null_mut();
-        true
-    });
-    // SAFETY: Caller verified `out.count` is non-null; `fetched <= capacity`.
-    unsafe { *out.count = i32::try_from(fetched).unwrap_or(i32::MAX) };
-    hr
 }
 
 fn execute_oledb_utf8(

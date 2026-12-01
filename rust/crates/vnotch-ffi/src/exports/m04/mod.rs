@@ -1,14 +1,10 @@
-//! M04 Platform Shell FFI exports (ABI 2.2 coarse UTF-8/POD API + frozen ABI 2.1 shims).
+//! M04 Platform Shell FFI exports (ABI 2.2 coarse UTF-8/POD API).
 
-#[cfg(feature = "legacy-shims")]
-mod legacy_shims;
 mod pods;
 mod shell_abi;
 mod stateless_abi;
 mod win32_abi;
 
-#[cfg(feature = "legacy-shims")]
-pub use legacy_shims::*;
 pub use pods::*;
 pub use shell_abi::*;
 pub use stateless_abi::*;
@@ -209,64 +205,6 @@ mod tests {
         );
         assert_eq!(msc_out.matched, 1);
         assert_eq!(msc_out.index, 3);
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_shims_packed_structs_and_null_guards_work_under_miri() {
-        let mut reg = VnRoundedWindowRegionLegacy::default();
-        assert_eq!(
-            vn_window_calc_rounded_region(200.0, 40.0, 4.0, 12.0, 1.5, &raw mut reg),
-            VnStatus::Ok as i32
-        );
-        let right = { reg.right };
-        assert!(right > 0);
-
-        let mut ext_flags = VnFileIconExtensionFlagsLegacy::default();
-        let ext: Vec<u16> = ".png".encode_utf16().collect();
-        assert_eq!(
-            vn_file_icon_provider_classify_extension(ext.as_ptr(), 4, &raw mut ext_flags),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(ext_flags.is_image, 1);
-
-        let mut err = 0i32;
-        assert_eq!(
-            vn_startup_set_enabled(2, null(), 0, &raw mut err),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!(err, 87);
-        assert_eq!(
-            vn_process_priority_is_high(null(), 0, null_mut()),
-            VnStatus::InvalidArg as i32
-        );
-    }
-
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_startup_set_enabled_sets_invalid_arg_win32_error_under_miri() {
-        for (enable, len) in [(2u8, 0i32), (1, 0), (1, -1), (1, 1), (0, -1), (0, 1)] {
-            let mut err = 0i32;
-            assert_eq!(
-                vn_startup_set_enabled(enable, null(), len, &raw mut err),
-                VnStatus::InvalidArg as i32
-            );
-            assert_eq!(err, 87);
-        }
-        let blank: [u16; 2] = [u16::from(b' '), u16::from(b'\t')];
-        let mut err = 0i32;
-        assert_eq!(
-            vn_startup_set_enabled(1, blank.as_ptr(), 2, &raw mut err),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!(err, 87);
-        let quoted: [u16; 3] = [u16::from(b'a'), u16::from(b'"'), u16::from(b'b')];
-        err = 0;
-        assert_eq!(
-            vn_startup_set_enabled(1, quoted.as_ptr(), 3, &raw mut err),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!(err, 87);
     }
 
     #[test]
@@ -704,46 +642,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "legacy-shims")]
-    #[test]
-    fn legacy_shims_validate_out_ptrs_and_large_nav_tabs_under_miri() {
-        let (mut slot, mut tok, mut next, mut rev) = (0i32, 0i32, 1i32, 0i64);
-        assert_eq!(
-            vn_compact_pill_try_acquire(
-                2,
-                &raw mut slot,
-                &raw mut tok,
-                &raw mut next,
-                &raw mut rev,
-                null_mut(),
-                &raw mut slot,
-                &raw mut tok
-            ),
-            VnStatus::InvalidArg as i32
-        );
-        assert_eq!((slot, tok, next, rev), (0, 0, 1, 0));
-
-        let csv: Vec<u16> = (0..70)
-            .map(|i| format!("k{i}"))
-            .collect::<Vec<_>>()
-            .join(",")
-            .encode_utf16()
-            .collect();
-        let mut out = vec![VnNavTabTokenSliceLegacy::default(); 72];
-        let mut written = 0i32;
-        assert_eq!(
-            vn_nav_tabs_parse_unique_tokens(
-                csv.as_ptr(),
-                i32::try_from(csv.len()).unwrap_or(0),
-                out.as_mut_ptr(),
-                72,
-                &raw mut written
-            ),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(written, 70);
-    }
-
     #[cfg(not(miri))]
     #[test]
     fn win32_live_process_snapshot_and_startup_probe_succeed() {
@@ -908,6 +806,32 @@ mod tests {
             invalid
         );
         assert_eq!(slot, -1);
+    }
+
+    #[test]
+    fn abi_v2_embedded_nul_equals_rejected_under_miri() {
+        let invalid = VnStatus::InvalidArg as i32;
+        let nul_path = b"C:\\Windows\\System32\\kernel32.dll\0evil.exe";
+        let mut eq_out = 99u8;
+        assert_eq!(
+            vn_process_image_path_equals_utf8(
+                1234,
+                nul_path.as_ptr(),
+                u32::try_from(nul_path.len()).unwrap_or(0),
+                &raw mut eq_out,
+            ),
+            invalid
+        );
+        assert_eq!(
+            vn_process_app_user_model_id_equals_utf8(
+                1234,
+                nul_path.as_ptr(),
+                u32::try_from(nul_path.len()).unwrap_or(0),
+                &raw mut eq_out,
+            ),
+            invalid
+        );
+        assert_eq!(eq_out, 99);
     }
 
     #[cfg(not(miri))]
