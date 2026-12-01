@@ -3,7 +3,6 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
-using System.Windows.Threading;
 using VNotch.Controllers;
 using VNotch.Services;
 using Xunit;
@@ -29,13 +28,9 @@ public sealed partial class LiquidGlassCapturePolicyTests
     public void GhostModeAloneControlsCaptureAcrossRenderers(bool gpu, bool ghost, bool legacyHide)
         => SharedStaTestRunner.RunAsync(async () =>
     {
-        await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", greeting: false);
-        var window = fixture.Window;
-        window.ShowActivated = false;
-        window.Opacity = 0;
-        window.Show();
-        await Dispatcher.Yield(DispatcherPriority.Render);
+        var window = new Window { ShowInTaskbar = false, ShowActivated = false, Opacity = 0 };
         var hwnd = new WindowInteropHelper(window).EnsureHandle();
+        WindowAnimationPolicy.Attach(window);
         using var controller = new LiquidGlassController(new Image(), () => hwnd, () => null);
         Set(controller, "_gpuMode", gpu);
         controller.HideFromScreenCapture = legacyHide;
@@ -59,7 +54,11 @@ public sealed partial class LiquidGlassCapturePolicyTests
             await Task.Run(() => ApplyCapturePolicy(controller));
             Assert.False(Get<bool>(controller, "_exactBitBltCapture"));
         }
-        finally { WindowAnimationPolicy.SetInvisibleMode(false); }
+        finally
+        {
+            WindowAnimationPolicy.SetInvisibleMode(false);
+            window.Close();
+        }
     });
 
     [Theory]

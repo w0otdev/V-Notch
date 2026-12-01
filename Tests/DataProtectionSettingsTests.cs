@@ -76,10 +76,11 @@ public sealed class DataProtectionSettingsTests : IDisposable
         }
         Assert.NotNull(dir);
 
-        string cppSource = File.ReadAllText(Path.Combine(dir!.FullName, "Native", "Services", "DataProtection.cpp"));
-        Assert.Contains("SecureZeroMemory(out_blob.pbData, out_blob.cbData);", cppSource, StringComparison.Ordinal);
-        Assert.DoesNotContain("struct BlobGuard", cppSource, StringComparison.Ordinal);
-        Assert.Contains("catch (...)", cppSource, StringComparison.Ordinal);
+        string rustSource = File.ReadAllText(Path.Combine(dir!.FullName, "rust", "crates", "vnotch-ffi", "src", "sys", "dpapi.rs"));
+        Assert.Contains("struct LocalBlobGuard(CRYPT_INTEGER_BLOB);", rustSource, StringComparison.Ordinal);
+        Assert.Contains("impl Drop for LocalBlobGuard", rustSource, StringComparison.Ordinal);
+        Assert.Contains(".zeroize();", rustSource, StringComparison.Ordinal);
+        Assert.Contains("LocalFree(", rustSource, StringComparison.Ordinal);
 
         string csSource = File.ReadAllText(Path.Combine(dir.FullName, "Services", "DataProtection.cs"));
         Assert.Contains("ArrayPool<byte>.Shared.Rent", csSource, StringComparison.Ordinal);
