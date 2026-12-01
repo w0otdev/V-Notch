@@ -1,37 +1,16 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using VNotch.Interop;
+using VNotch.Services;
 using VNotch.ViewModels;
 
 namespace VNotch.Controls;
 
 public sealed partial class ClipboardTray
 {
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_category_eval_ghost(
-        double pointX,
-        double pointY,
-        double gripX,
-        double scrollWidth,
-        double scrollHeight,
-        double sourceHeight,
-        byte stateValid,
-        out double outGhostLeft,
-        out double outGhostTop,
-        out double outGhostOpacity,
-        out byte outReorderValid);
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_category_resolve_move(
-        int count,
-        int sourceIndex,
-        int beforeIndex,
-        out int outDestination,
-        out byte outChanged);
-
     private Button? _categoryReorderSource;
     private Point _categoryReorderStart;
     private Point _categoryReorderGrip;
@@ -82,18 +61,22 @@ public sealed partial class ClipboardTray
         if (!_categoryReordering || _categoryReorderSource?.DataContext is not ClipboardCategoryViewModel source) return;
         byte stateValid = !_disposed && !_trayLeaving && IsVisible && CategoryScroll.IsVisible &&
             CategoryPanel.IsAncestorOf(_categoryReorderSource) ? (byte)1 : (byte)0;
-        _ = vn_clipboard_category_eval_ghost(
-            viewportPoint.X,
-            viewportPoint.Y,
-            _categoryReorderGrip.X,
-            CategoryScroll.ActualWidth,
-            CategoryScroll.ActualHeight,
-            _categoryReorderSource.ActualHeight,
-            stateValid,
-            out double ghostLeft,
-            out double ghostTop,
-            out double ghostOpacity,
-            out byte reorderValid);
+        var evalReq = new M08Native.VnClipboardCategoryReorderReq
+        {
+            Op = 0,
+            PointX = viewportPoint.X,
+            PointY = viewportPoint.Y,
+            GripX = _categoryReorderGrip.X,
+            ScrollWidth = CategoryScroll.ActualWidth,
+            ScrollHeight = CategoryScroll.ActualHeight,
+            SourceHeight = _categoryReorderSource.ActualHeight,
+            StateValid = stateValid,
+        };
+        var evalResp = M08Native.EvalCategoryReorder(ref evalReq);
+        double ghostLeft = evalResp.GhostLeft;
+        double ghostTop = evalResp.GhostTop;
+        double ghostOpacity = evalResp.GhostOpacity;
+        byte reorderValid = evalResp.ReorderValid;
         _categoryReorderValid = reorderValid != 0;
         Canvas.SetLeft(CategoryReorderGhost, ghostLeft);
         Canvas.SetTop(CategoryReorderGhost, ghostTop);
@@ -224,14 +207,23 @@ public sealed partial class ClipboardTray
         int source = order.IndexOf(id);
         int before = beforeId == null ? -1 : order.IndexOf(beforeId);
         if (beforeId != null && before < 0) before = order.Count;
-        _ = vn_clipboard_category_resolve_move(order.Count, source, before, out int destination, out byte changed);
+        var evalReq = new M08Native.VnClipboardCategoryReorderReq
+        {
+            Op = 1,
+            Count = order.Count,
+            SourceIndex = source,
+            BeforeOrItemIndex = before,
+        };
+        var evalResp = M08Native.EvalCategoryReorder(ref evalReq);
+        int destination = evalResp.DestinationIndex;
+        byte changed = evalResp.Changed;
         if (changed == 0) return false;
         order.RemoveAt(source);
         order.Insert(destination, id);
         return true;
     }
 
-    private async void CategoryReorder_KeyDown(object sender, KeyEventArgs e)
+    private void CategoryReorder_KeyDown(object sender, KeyEventArgs e)
     {
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (Keyboard.Modifiers != ModifierKeys.Alt || key is not (Key.Left or Key.Right) ||
@@ -245,6 +237,6 @@ public sealed partial class ClipboardTray
         string? beforeId = key == Key.Left ? _categoryItems[destination].Name : rightTargetId;
 
         CancelCategoryReorder();
-        await SafeAsync(() => CommitCategoryReorderAsync(category.Name, beforeId));
+        SafeAsync(() => CommitCategoryReorderAsync(category.Name, beforeId)).SafeFireAndForget("CLIPBOARD-UI");
     }
 }

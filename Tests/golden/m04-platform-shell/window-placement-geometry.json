@@ -1,0 +1,54 @@
+{
+  "description": "M04 window placement, screen geometry, rounded region, notch geometry, and overlay bounds golden dataset.",
+  "windowScreenGeometry": [
+    { "originX": 0.0, "originY": 0.0, "localX": 100.2, "localY": 50.8, "dpiScaleX": 1.0, "dpiScaleY": 1.0, "expectedX": 100.0, "expectedY": 51.0, "expectedFinite": true },
+    { "originX": 1920.0, "originY": 0.0, "localX": 10.5, "localY": -10.5, "dpiScaleX": 1.0, "dpiScaleY": 1.0, "expectedX": 1931.0, "expectedY": -11.0, "expectedFinite": true },
+    { "originX": -1920.0, "originY": -120.0, "localX": 12.2, "localY": 8.6, "dpiScaleX": 1.25, "dpiScaleY": 1.5, "expectedX": -1905.0, "expectedY": -107.0, "expectedFinite": true },
+    { "originX": 0.0, "originY": 0.0, "localX": 0.5, "localY": 2.5, "dpiScaleX": 1.0, "dpiScaleY": 1.0, "expectedX": 1.0, "expectedY": 3.0, "expectedFinite": true }
+  ],
+  "translationClampPlacement": [
+    { "selLeft": 100.0, "selTop": 200.0, "selBottom": 220.0, "workLeft": 0.0, "workTop": 0.0, "workRight": 1920.0, "workBottom": 1040.0, "width": 400.0, "height": 300.0, "expectedX": 100.0, "expectedY": 228.0 },
+    { "selLeft": 100.0, "selTop": 800.0, "selBottom": 820.0, "workLeft": 0.0, "workTop": 0.0, "workRight": 1920.0, "workBottom": 1040.0, "width": 400.0, "height": 300.0, "expectedX": 100.0, "expectedY": 492.0 },
+    { "selLeft": 1700.0, "selTop": 100.0, "selBottom": 120.0, "workLeft": 0.0, "workTop": 0.0, "workRight": 1920.0, "workBottom": 350.0, "width": 400.0, "height": 300.0, "expectedX": 1520.0, "expectedY": 0.0 },
+    { "selLeft": -1800.0, "selTop": -400.0, "selBottom": -380.0, "workLeft": -1920.0, "workTop": -500.0, "workRight": 0.0, "workBottom": 500.0, "width": 400.0, "height": 200.0, "expectedX": -1800.0, "expectedY": -372.0 },
+    { "selLeft": 50.0, "selTop": 50.0, "selBottom": 70.0, "workLeft": 10.0, "workTop": 20.0, "workRight": 100.0, "workBottom": 100.0, "width": 400.0, "height": 300.0, "expectedX": 10.0, "expectedY": 20.0 }
+  ],
+  "roundedWindowRegion": [
+    { "widthDip": 400.0, "heightDip": 600.0, "marginDip": 12.0, "cornerRadiusDip": 16.0, "dpiScale": 1.0, "left": 12, "top": 12, "right": 388, "bottom": 588, "cornerDiameter": 32 },
+    { "widthDip": 400.0, "heightDip": 600.0, "marginDip": 12.0, "cornerRadiusDip": 16.0, "dpiScale": 1.5, "left": 18, "top": 18, "right": 582, "bottom": 882, "cornerDiameter": 48 },
+    { "widthDip": 400.0, "heightDip": 600.0, "marginDip": 10.0, "cornerRadiusDip": 10.0, "dpiScale": 1.25, "left": 12, "top": 12, "right": 488, "bottom": 738, "cornerDiameter": 25 },
+    { "widthDip": 5.0, "heightDip": 5.0, "marginDip": 12.0, "cornerRadiusDip": 0.0, "dpiScale": 0.0, "left": 12, "top": 12, "right": 13, "bottom": 13, "cornerDiameter": 1 },
+    { "widthDip": 5.0, "heightDip": 5.0, "marginDip": 12.0, "cornerRadiusDip": 0.0, "dpiScale": -2.0, "left": 12, "top": 12, "right": 13, "bottom": 13, "cornerDiameter": 1 }
+  ],
+  "translationPopupLimits": [
+    { "workHeight": 1040.0, "dpiScaleY": 1.0, "maxHeight": 1024.0, "panelMaxHeight": 934.0 },
+    { "workHeight": 1040.0, "dpiScaleY": 1.25, "maxHeight": 816.0, "panelMaxHeight": 726.0 },
+    { "workHeight": 100.0, "dpiScaleY": 2.0, "maxHeight": 60.0, "panelMaxHeight": 1.0 }
+  ],
+  "translationViewportHeight": [
+    { "panelMaxHeight": 500.0, "chromeHeight": 100.0, "currentMaxHeight": 200.0, "expectedHeight": 260.0, "expectedChanged": true },
+    { "panelMaxHeight": 220.0, "chromeHeight": 80.0, "currentMaxHeight": 140.49, "expectedHeight": 140.0, "expectedChanged": false },
+    { "panelMaxHeight": 220.0, "chromeHeight": 80.0, "currentMaxHeight": 140.5, "expectedHeight": 140.0, "expectedChanged": true },
+    { "panelMaxHeight": 50.0, "chromeHeight": 100.0, "currentMaxHeight": 10.0, "expectedHeight": 1.0, "expectedChanged": true }
+  ],
+  "translationDragPosition": [
+    { "originX": 100.0, "originY": 200.0, "startX": 150.0, "startY": 250.0, "screenX": 180.4, "screenY": 210.6, "expectedX": 130, "expectedY": 161 },
+    { "originX": 0.0, "originY": 0.0, "startX": 0.0, "startY": 0.0, "screenX": 2.5, "screenY": 3.5, "expectedX": 2, "expectedY": 4 },
+    { "originX": -50.0, "originY": 20.0, "startX": 10.0, "startY": 30.0, "screenX": -5.0, "screenY": 10.0, "expectedX": -65, "expectedY": 0 }
+  ],
+  "notchPosition": [
+    { "screenX": 0, "screenY": 0, "screenW": 1920, "screenH": 1080, "xFraction": 0.5, "yFraction": 0.0, "notchW": 200, "notchH": 32, "expectedX": 960, "expectedY": 0 },
+    { "screenX": 0, "screenY": 0, "screenW": 1920, "screenH": 1080, "xFraction": 0.0, "yFraction": 0.0, "notchW": 200, "notchH": 32, "expectedX": 100, "expectedY": 0 },
+    { "screenX": 0, "screenY": 0, "screenW": 1920, "screenH": 1080, "xFraction": 1.0, "yFraction": 1.0, "notchW": 200, "notchH": 32, "expectedX": 1820, "expectedY": 1048 },
+    { "screenX": -1920, "screenY": 100, "screenW": 1280, "screenH": 720, "xFraction": 0.0, "yFraction": 2.0, "notchW": 201, "notchH": 40, "expectedX": -1820, "expectedY": 780 },
+    { "screenX": 0, "screenY": 0, "screenW": 800, "screenH": 600, "xFraction": 0.25, "yFraction": 0.5, "notchW": 1000, "notchH": 800, "expectedX": 400, "expectedY": 0 }
+  ],
+  "notchManagerGeometry": [
+    { "screenLeft": 0, "screenTop": 0, "screenWidth": 1920, "settingsWidth": 220.0, "settingsHeight": 32.0, "scale": 1.0, "margin": 4.0, "notchLeft": 850.0, "notchTop": 0.0, "notchWidth": 220.0, "notchHeight": 32.0, "safeLeft": 846.0, "safeTop": 0.0, "safeWidth": 228.0, "safeHeight": 36.0 },
+    { "screenLeft": -1920, "screenTop": 0, "screenWidth": 2560, "settingsWidth": 220.0, "settingsHeight": 32.0, "scale": 1.5, "margin": 4.0, "notchLeft": -805.0, "notchTop": 0.0, "notchWidth": 330.0, "notchHeight": 48.0, "safeLeft": -809.0, "safeTop": 0.0, "safeWidth": 338.0, "safeHeight": 52.0 }
+  ],
+  "overlayCenteredBounds": [
+    { "screenLeft": 0, "screenWidth": 1920, "widthDip": 576.0, "heightDip": 227.0, "dpiScale": 1.0, "expectedX": 672, "expectedWidth": 576, "expectedHeight": 227 },
+    { "screenLeft": 1920, "screenWidth": 2560, "widthDip": 576.0, "heightDip": 227.0, "dpiScale": 1.25, "expectedX": 2840, "expectedWidth": 720, "expectedHeight": 284 }
+  ]
+}

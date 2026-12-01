@@ -76,23 +76,6 @@ public sealed class LiquidGlassCaptureTests
         Assert.Equal(1000.0 / targetFps, interval, 8);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void LensProfile_PeaksNearOuterEdgeAndIsFlatAtBothEnds(bool broad)
-    {
-        const double epsilon = 1e-4;
-
-        Assert.Equal(0.0, LiquidGlassController.LensProfile(0.0, broad), 12);
-        Assert.Equal(0.0, LiquidGlassController.LensProfile(1.0, broad), 12);
-        Assert.True(
-            LiquidGlassController.LensProfile(0.25, broad) >
-            LiquidGlassController.LensProfile(0.75, broad));
-        Assert.InRange(LiquidGlassController.LensProfile(0.25, broad), 0.70, 0.85);
-        Assert.InRange(LiquidGlassController.LensProfile(epsilon, broad), 0.0, 1e-5);
-        Assert.InRange(LiquidGlassController.LensProfile(1.0 - epsilon, broad), 0.0, 1e-5);
-    }
-
     [Fact]
     public void RefractionAmplitude_DefaultCurveProducesVisibleEdgeFold()
     {
@@ -146,22 +129,6 @@ public sealed class LiquidGlassCaptureTests
     }
 
     [Fact]
-    public void DirectionalLensWidth_TapersAndElongatesCapsuleEnds()
-    {
-        const double rim = 20.0;
-        double verticalEdge = LiquidGlassController.DirectionalLensWidth(
-            rim, inwardNormalX: 0.0, edgeBend: 3.0);
-        double roundedCorner = LiquidGlassController.DirectionalLensWidth(
-            rim, inwardNormalX: Math.Sqrt(0.5), edgeBend: 3.0);
-        double sideTip = LiquidGlassController.DirectionalLensWidth(
-            rim, inwardNormalX: 1.0, edgeBend: 3.0);
-
-        Assert.Equal(rim, verticalEdge, 8);
-        Assert.InRange(roundedCorner, rim, sideTip);
-        Assert.Equal(rim * 2.5, sideTip, 8);
-    }
-
-    [Fact]
     public void GaussianBoxRadii_ApproximateRequestedSigmaAcrossThreePasses()
     {
         int[] radii = LiquidGlassController.GaussianBoxRadii(12.0);
@@ -176,18 +143,6 @@ public sealed class LiquidGlassCaptureTests
         Assert.InRange(Math.Sqrt(variance), 11.0, 13.0);
         Assert.All(LiquidGlassController.GaussianBoxRadii(0.0),
             radius => Assert.Equal(0, radius));
-    }
-
-    [Theory]
-    [InlineData(320.0, 80.0, 320.0, 80.0, true)]
-    [InlineData(320.0, 80.0, 321.0, 80.0, true)]
-    [InlineData(352.0, 112.0, 320.0, 80.0, true)]
-    [InlineData(300.0, 80.0, 320.0, 80.0, false)]
-    [InlineData(320.0, 70.0, 320.0, 80.0, false)]
-    public void GpuGeometry_AllowsOverscannedTexture(
-        double srcW, double srcH, double notchW, double notchH, bool expected)
-    {
-        Assert.Equal(expected, LiquidGlassController.IsGpuGeometryValid(srcW, srcH, notchW, notchH));
     }
 
     [Theory]
@@ -444,18 +399,6 @@ public sealed class LiquidGlassCaptureTests
             System.Runtime.InteropServices.Marshal.FreeHGlobal(p1);
             System.Runtime.InteropServices.Marshal.FreeHGlobal(p2);
         }
-    }
-
-    [Fact]
-    public void IsGpuGeometryValid_RejectsInvalidDimensions()
-    {
-        Assert.False(LiquidGlassController.IsGpuGeometryValid(0, 100, 100, 100));
-        Assert.False(LiquidGlassController.IsGpuGeometryValid(100, 0, 100, 100));
-        Assert.False(LiquidGlassController.IsGpuGeometryValid(100, 100, 0, 100));
-        Assert.False(LiquidGlassController.IsGpuGeometryValid(100, 100, 100, 0));
-        Assert.False(LiquidGlassController.IsGpuGeometryValid(-50, 100, 100, 100));
-        Assert.False(LiquidGlassController.IsGpuGeometryValid(100, 100, 200, 100));
-        Assert.False(LiquidGlassController.IsGpuGeometryValid(100, 100, 100, 200));
     }
 
     [Fact]

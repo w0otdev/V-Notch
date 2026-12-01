@@ -15,6 +15,7 @@ using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using VNotch.Controllers;
 using VNotch.Controls;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Modules;
 using VNotch.Presenters;
@@ -26,18 +27,31 @@ public partial class SettingsWindow
 {
     #region Smooth Scroll
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_ui_smooth_scroll_step(
-        double currentOffset,
-        double targetOffset,
-        double velocity,
-        double maxScroll,
-        double friction,
-        double minVelocity,
-        double dtSeconds,
-        out double outNextOffset,
-        out double outNextVelocity,
-        out byte outSettled);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSmoothScrollStepRequest
+    {
+        public double CurrentOffset;
+        public double TargetOffset;
+        public double Velocity;
+        public double MaxScroll;
+        public double Friction;
+        public double MinVelocity;
+        public double DtSeconds;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSmoothScrollStepOut
+    {
+        public double NextOffset;
+        public double NextVelocity;
+        public byte Settled;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_ui_smooth_scroll_step_v2(
+        in VnSmoothScrollStepRequest req,
+        out VnSmoothScrollStepOut outStep);
 
     private double _scrollVelocity;
     internal double ScrollTarget => _scrollTarget;
@@ -169,22 +183,22 @@ public partial class SettingsWindow
         _scrollTarget = Math.Clamp(_scrollTarget, 0, maxScroll);
         double current = SettingsScrollViewer.VerticalOffset;
 
-        _ = vn_ui_smooth_scroll_step(
-            current,
-            _scrollTarget,
-            _scrollVelocity,
-            maxScroll,
-            ScrollFriction,
-            ScrollMinVelocity,
-            dtSeconds,
-            out double nextOffset,
-            out double nextVelocity,
-            out byte settled);
+        var req = new VnSmoothScrollStepRequest
+        {
+            CurrentOffset = current,
+            TargetOffset = _scrollTarget,
+            Velocity = _scrollVelocity,
+            MaxScroll = maxScroll,
+            Friction = ScrollFriction,
+            MinVelocity = ScrollMinVelocity,
+            DtSeconds = dtSeconds
+        };
+        _ = vn_ui_smooth_scroll_step_v2(in req, out var step);
 
-        _scrollVelocity = nextVelocity;
-        SettingsScrollViewer.ScrollToVerticalOffset(nextOffset);
+        _scrollVelocity = step.NextVelocity;
+        SettingsScrollViewer.ScrollToVerticalOffset(step.NextOffset);
 
-        if (settled != 0)
+        if (step.Settled != 0)
         {
             _isScrollAnimating = false;
             CompositionTarget.Rendering -= SmoothScroll_Tick;

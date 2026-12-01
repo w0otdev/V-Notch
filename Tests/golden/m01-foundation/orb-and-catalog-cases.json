@@ -1,0 +1,125 @@
+{
+  "thinkingOrb": [
+    { "state": "Working", "size": 20.0, "seconds": 0.15384615384615385, "expectedCount": 39 },
+    { "state": "Composing", "size": 20.0, "seconds": 0.19230769230769232, "expectedCount": 208 },
+    { "state": "Solving", "size": 34.0, "seconds": 0.25, "expectedCount": 152 },
+    { "state": "Searching", "size": 40.0, "seconds": 0.37, "expectedCount": 112 },
+    { "state": "Shaping", "size": 40.0, "seconds": 0.37, "expectedCount": 18 },
+    { "state": "Listening", "size": 40.0, "seconds": 0.37, "expectedCount": 82 }
+  ],
+  "agentOrbSequenceSeed420First12": [
+    "Searching",
+    "Shaping",
+    "Listening",
+    "Solving",
+    "Searching",
+    "Solving",
+    "Shaping",
+    "Listening",
+    "Searching",
+    "Solving",
+    "Listening",
+    "Shaping"
+  ],
+  "catalogSelect": [
+    {
+      "name": "kind0_spotify_generic",
+      "kind": 0,
+      "title": "Blinding Lights",
+      "artist": "The Weeknd",
+      "album": "After Hours",
+      "milliseconds": 200040,
+      "json": "{\"tracks\":{\"items\":[{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Blinding Lights\",\"duration_ms\":200040,\"artists\":[{\"name\":\"The Weeknd\"}]},{\"id\":\"1111111111111111111111\",\"name\":\"Blinding Lights (Remix)\",\"duration_ms\":210000,\"artists\":[{\"name\":\"Other\"}]}]}}",
+      "expectedText": "0VjIjW4GlUZAMYd2vXMi3b"
+    },
+    {
+      "name": "kind1_pathfinder_thumbnail",
+      "kind": 1,
+      "title": "Any",
+      "artist": "Any",
+      "album": "",
+      "milliseconds": 0,
+      "json": "{\"thumbnail_url\":\"https://i.scdn.co/image/abc123\"}",
+      "expectedKey": "https://i.scdn.co/image/abc123"
+    },
+    {
+      "name": "kind2_itunes_artwork_upgrade",
+      "kind": 2,
+      "title": "Nights",
+      "artist": "Frank Ocean",
+      "album": "Blonde",
+      "milliseconds": 307151,
+      "json": "{\"results\":[{\"trackName\":\"Nights\",\"artistName\":\"Frank Ocean\",\"collectionName\":\"Blonde\",\"trackTimeMillis\":307151,\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg\"}]}",
+      "expectedKey": "https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg"
+    },
+    {
+      "name": "kind3_netease_id",
+      "kind": 3,
+      "title": "Yellow",
+      "artist": "Coldplay",
+      "album": "",
+      "milliseconds": 266773,
+      "json": "{\"code\":200,\"result\":{\"songs\":[{\"id\":123456,\"name\":\"Yellow\",\"dt\":266773,\"ar\":[{\"name\":\"Coldplay\"}]}]}}",
+      "expectedId": 123456,
+      "expectedApiCode": 200
+    },
+    {
+      "name": "kind4_kugou_key",
+      "kind": 4,
+      "title": "Yellow",
+      "artist": "Coldplay",
+      "album": "",
+      "milliseconds": 266773,
+      "json": "{\"candidates\":[{\"id\":\"998877\",\"accesskey\":\"SECRETKEY123\",\"song\":\"Yellow\",\"singer\":\"Coldplay\",\"duration\":266773}]}",
+      "expectedText": "998877",
+      "expectedKey": "SECRETKEY123"
+    },
+    {
+      "name": "kind5_qq_songmid",
+      "kind": 5,
+      "title": "Yellow",
+      "artist": "Coldplay",
+      "album": "",
+      "milliseconds": 266773,
+      "json": "{\"code\":0,\"data\":{\"song\":{\"list\":[{\"songmid\":\"001AbCdEfG\",\"songname\":\"Yellow\",\"singer\":[{\"name\":\"Coldplay\"}],\"interval\":267}]}}}",
+      "expectedText": "001AbCdEfG"
+    },
+    {
+      "name": "kind6_deezer_artists",
+      "kind": 6,
+      "title": "Nights",
+      "artist": "Frank Ocean",
+      "album": "Blonde",
+      "milliseconds": 307000,
+      "json": "{\"title\":\"Nights\",\"duration\":307,\"album\":{\"title\":\"Blonde\",\"cover_xl\":\"https://cdn.deezer.com/xl.jpg\"},\"contributors\":[{\"name\":\"Frank Ocean\"}]}",
+      "expectedKey": "https://cdn.deezer.com/xl.jpg"
+    },
+    {
+      "name": "kind7_pathfinder_display",
+      "kind": 7,
+      "title": "Nights",
+      "artist": "Frank Ocean",
+      "album": "Blonde",
+      "milliseconds": 0,
+      "json": "{\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"__typename\":\"Track\",\"name\":\"Nights\",\"albumOfTrack\":{\"name\":\"Blonde\",\"coverArt\":{\"sources\":[{\"url\":\"https://i.scdn.co/small.jpg\",\"width\":64},{\"url\":\"https://i.scdn.co/large.jpg\",\"width\":640}]}},\"artists\":{\"items\":[{\"profile\":{\"name\":\"Frank Ocean\"}},{\"profile\":{\"name\":\"Buddy Ross\"}}]}}}}]}}}}",
+      "expectedText": "Frank Ocean, Buddy Ross",
+      "expectedKey": "https://i.scdn.co/large.jpg"
+    },
+    {
+      "name": "malformed_json_returns_empty",
+      "kind": 0,
+      "title": "Yellow",
+      "artist": "Coldplay",
+      "album": "",
+      "milliseconds": 0,
+      "json": "{broken json [[[",
+      "expectedText": null
+    }
+  ],
+  "youtubeApiKey": [
+    { "name": "valid_key", "html": "<script>ytcfg.set({\"INNERTUBE_API_KEY\": \"AIzaSyTest_Key-0123456789\"});</script>", "expected": "AIzaSyTest_Key-0123456789" },
+    { "name": "missing_key", "html": "<html><body>no key here</body></html>", "expected": null },
+    { "name": "malformed_unclosed", "html": "\"INNERTUBE_API_KEY\": \"AIzaSyUnclosed", "expected": null },
+    { "name": "empty", "html": "", "expected": null }
+  ]
+}

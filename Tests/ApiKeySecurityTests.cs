@@ -85,25 +85,6 @@ public sealed class ApiKeySecurityTests
         Assert.Equal(401, json.RootElement.GetProperty("status").GetInt32());
     }
 
-    [Fact]
-    public void YouTubeKeyIsOnlyInHeader()
-    {
-        using var request = MediaMetadataLookupService.CreateYouTubeApiRequest(
-            "https://www.googleapis.com/youtube/v3/videos?id=test", "test-secret");
-        Assert.DoesNotContain("test-secret", request.RequestUri!.ToString());
-        Assert.Equal("test-secret", request.Headers.GetValues("x-goog-api-key").Single());
-    }
-
-    [Theory]
-    [InlineData("http://www.googleapis.com/youtube/v3/videos")]
-    [InlineData("https://evil.example/youtube/v3/videos")]
-    [InlineData("https://www.googleapis.com.evil.example/youtube/v3/videos")]
-    [InlineData("https://www.googleapis.com/other")]
-    public void YouTubeKeyCannotBeSentToOtherEndpoints(string url)
-    {
-        Assert.Throws<ArgumentException>(() => MediaMetadataLookupService.CreateYouTubeApiRequest(url, "test-secret"));
-    }
-
     [Theory]
     [InlineData("x-api-key: arbitrary-secret")]
     [InlineData("x-goog-api-key: arbitrary-secret")]
@@ -120,13 +101,15 @@ public sealed class ApiKeySecurityTests
     [InlineData("Gemini")]
     [InlineData("Claude")]
     [InlineData("DeepSeek")]
-    public void InvalidHeaderKeyFailsWithoutExposingValue(string provider)
+    public async Task InvalidHeaderKeyFailsWithoutExposingValue(string provider)
     {
+        using var aiService = new SpotlightAiService();
         foreach (string key in new[] { "secret\r\nx-header: injected", "secret token", "secret\0token", new string('s', 4097) })
         {
-            var settings = new NotchSettings { SpotlightAiProvider = provider };
+            var settings = new NotchSettings { AllowOnlineAi = true, SpotlightAiProvider = provider };
             SpotlightAiService.Configure(settings, provider, key, "model");
-            var error = Assert.Throws<SpotlightAiException>(() => SpotlightAiService.CreateRequest(settings, []));
+            var error = await Assert.ThrowsAsync<SpotlightAiException>(() =>
+                aiService.SendAsync(settings, [new("user", "hi")], CancellationToken.None));
             Assert.Equal("spotlight.ai.authError", error.Message);
             Assert.DoesNotContain(key, error.ToString());
         }

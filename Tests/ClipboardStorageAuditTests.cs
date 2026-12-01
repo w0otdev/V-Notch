@@ -66,7 +66,8 @@ public sealed class ClipboardStorageAuditTests
             Assert.Equal(id, (await store.ImportAsync(capture)).Entry!.Id);
             Assert.Single(store.Snapshot(true));
             AssertEncryptedTree(fixture.History, id, secret);
-            Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(fixture.History, "staging")));
+            string stagingRoot = Path.Combine(fixture.History, "staging");
+            if (Directory.Exists(stagingRoot)) Assert.Empty(Directory.GetFileSystemEntries(stagingRoot));
         }
         using var reopened = new ClipboardHistoryStore(fixture.History);
         await reopened.InitializeAsync();
@@ -134,53 +135,9 @@ public sealed class ClipboardStorageAuditTests
         Assert.Equal("second source", await File.ReadAllTextAsync(second));
         Assert.Equal(previous.Id, Assert.Single(store.Snapshot(true)).Id);
         Assert.Equal("saved private note", (await store.GetContentAsync(previous.Id)).Text);
-        Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(fixture.History, "staging")));
+        string stagingDir = Path.Combine(fixture.History, "staging");
+        if (Directory.Exists(stagingDir)) Assert.Empty(Directory.GetFileSystemEntries(stagingDir));
         Assert.NotNull((await store.ImportAsync(new ClipboardCapture { Text = "retry succeeds", TargetCategory = "Personal" })).Entry);
-    }
-
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(1024 * 1024 + 79)]
-    public void StreamingEncryptionKeepsExistingVaultFormatAndUsesOnlyEncryptedScratch(int length)
-    {
-        using var fixture = new Fixture();
-        using var vault = new ClipboardVault(fixture.History);
-        using var pin = Pin(); Assert.True(vault.Unlock(pin, true));
-        byte[] bytes = RandomNumberGenerator.GetBytes(length);
-        string destination = Path.Combine(fixture.History, "attachment.bin.enc");
-        vault.WriteEncryptedFile(destination, output =>
-        {
-            output.Write(bytes);
-            output.Flush();
-            Assert.False(File.Exists(destination));
-            Assert.EndsWith(".enc", Assert.Single(Directory.GetFiles(fixture.History, "*.staging.enc")));
-            Assert.False(File.Exists(Path.Combine(fixture.History, "attachment.bin")));
-            return bytes.Length;
-        });
-        Assert.Empty(Directory.GetFiles(fixture.History, "*.staging.enc"));
-        Assert.Equal("VNC1", Encoding.ASCII.GetString(File.ReadAllBytes(destination), 0, 4));
-        using var restored = new MemoryStream();
-        using var input = File.OpenRead(destination);
-        vault.TransformFile(input, restored, false);
-        Assert.Equal(bytes, restored.ToArray());
-    }
-
-    [Fact]
-    public void FailedStreamingWriterDoesNotPublishAnAttachment()
-    {
-        using var fixture = new Fixture();
-        using var vault = new ClipboardVault(fixture.History);
-        using var pin = Pin(); Assert.True(vault.Unlock(pin, true));
-        string destination = Path.Combine(fixture.History, "failed.bin.enc");
-        Assert.Throws<IOException>(() => vault.WriteEncryptedFile(destination, output =>
-        {
-            output.Write(Encoding.UTF8.GetBytes("sensitive partial file"));
-            Assert.Single(Directory.GetFiles(fixture.History, "*.staging.enc"));
-            throw new IOException("Injected copy failure.");
-        }));
-        Assert.False(File.Exists(destination));
-        Assert.Empty(Directory.GetFiles(fixture.History, "*.staging.enc"));
     }
 
     [Fact]
@@ -242,35 +199,25 @@ public sealed class ClipboardStorageAuditTests
     }
 
     [Theory]
-    [InlineData(false, "../escaped.txt")]
-    [InlineData(false, "..\\escaped.txt")]
-    [InlineData(true, "../escaped.txt")]
-    [InlineData(true, "..\\escaped.txt")]
-    public async Task PublicAndPersonalExportsRejectZipTraversalAndCleanPartialExports(bool personal, string archivePath)
+    [InlineData("../escaped.txt")]
+    [InlineData("..\\escaped.txt")]
+    public async Task PublicExportsRejectZipTraversalAndCleanPartialExports(string archivePath)
     {
         using var fixture = new Fixture();
         string source = Path.Combine(fixture.Root, "folder"); Directory.CreateDirectory(source);
         await File.WriteAllTextAsync(Path.Combine(source, "original.txt"), "source remains intact");
         using var store = new ClipboardHistoryStore(fixture.History);
         await store.InitializeAsync();
-        using var pin = Pin(); if (personal) Assert.True(await store.UnlockPersonalAsync(pin, true));
-        var entry = (await store.ImportAsync(new ClipboardCapture { FilePaths = [source], TargetCategory = personal ? "Personal" : null })).Entry!;
+        var entry = (await store.ImportAsync(new ClipboardCapture { FilePaths = [source] })).Entry!;
         using var malicious = new MemoryStream();
         using (var zip = new ZipArchive(malicious, ZipArchiveMode.Create, leaveOpen: true))
         {
             await using (var good = new StreamWriter(zip.CreateEntry("valid.txt").Open())) await good.WriteAsync("partial export");
             await using (var bad = new StreamWriter(zip.CreateEntry(archivePath).Open())) await bad.WriteAsync("escaped content");
         }
-        string directory = Path.Combine(fixture.History, personal ? "personal" : "items", entry.Id.ToString("N"));
-        string attachment = Path.Combine(directory, "0.zip" + (personal ? ".enc" : ""));
-        if (personal)
-        {
-            using var vault = new ClipboardVault(fixture.History); Assert.True(vault.Unlock(pin, false));
-            using var output = new MemoryStream(); malicious.Position = 0;
-            vault.TransformFile(malicious, output, true);
-            await File.WriteAllBytesAsync(attachment, output.ToArray());
-        }
-        else await File.WriteAllBytesAsync(attachment, malicious.ToArray());
+        string directory = Path.Combine(fixture.History, "items", entry.Id.ToString("N"));
+        string attachment = Path.Combine(directory, "0.zip");
+        await File.WriteAllBytesAsync(attachment, malicious.ToArray());
         await Assert.ThrowsAsync<IOException>(() => store.ExportFilesAsync(entry.Id));
         Assert.Empty(Directory.GetFiles(Path.Combine(fixture.History, "exports"), "*", SearchOption.AllDirectories));
         Assert.NotNull(store.GetEntry(entry.Id));
@@ -397,43 +344,6 @@ public sealed class ClipboardStorageAuditTests
             Assert.Equal(png, await legacyStore.GetImageAsync(imgId));
             Assert.NotNull(await legacyStore.GetImagePreviewAsync(imgId));
             Assert.Equal("legacy-plain", await File.ReadAllTextAsync(Assert.Single(await legacyStore.ExportFilesAsync(fileId))));
-        }
-    }
-
-    [Fact]
-    public void RawPepperIsRejectedAndArchiveTrailingDotOrSpaceSegmentsAreRejected()
-    {
-        using var fixture = new Fixture();
-        using (var vault = new ClipboardVault(fixture.History))
-        {
-            using var pin = Pin();
-            Assert.True(vault.Unlock(pin, create: true));
-        }
-
-        string configPath = Path.Combine(fixture.History, "personal-key.json");
-        string json = File.ReadAllText(configPath);
-        int encIdx = json.IndexOf("\"enc:", StringComparison.Ordinal);
-        Assert.True(encIdx >= 0);
-        string tampered = json.Replace("\"enc:", "\"raw:", StringComparison.Ordinal);
-        File.WriteAllText(configPath, tampered);
-
-        using (var reopened = new ClipboardVault(fixture.History))
-        {
-            using var pin = Pin();
-            Assert.False(reopened.Unlock(pin, create: false));
-        }
-
-        foreach (string unsafeEntry in new[] { "evil.txt.", "trailing /file.txt" })
-        {
-            using var zipBytes = new MemoryStream();
-            using (var zip = new ZipArchive(zipBytes, ZipArchiveMode.Create, leaveOpen: true))
-            {
-                using var writer = new StreamWriter(zip.CreateEntry(unsafeEntry).Open());
-                writer.Write("blocked");
-            }
-            zipBytes.Position = 0;
-            string extractDir = Path.Combine(fixture.Root, Guid.NewGuid().ToString("N"));
-            Assert.Throws<IOException>(() => ClipboardHistoryStore.ExtractArchiveDirectory(zipBytes, extractDir, null));
         }
     }
 

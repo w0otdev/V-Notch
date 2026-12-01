@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
@@ -9,15 +10,24 @@ namespace VNotch.Controls;
 internal sealed partial class SettingsNavHoverMotion(TranslateTransform position, UIElement indicator,
     UIElement selectedOverlay, Func<bool> canAnimate)
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     internal struct NavHoverSpringState
     {
         public double Y, YVelocity, Opacity, OpacityVelocity, SelectedOpacity, SelectedVelocity;
     }
 
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_animation_step_nav_hover")]
-    private static partial int NativeStepNavHover(ref NavHoverSpringState state, double targetY,
-        byte visible, byte selected, double seconds, byte reducedMotion, out byte settled);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NavHoverStepRequest
+    {
+        public double TargetY, ElapsedSeconds;
+        public byte Visible, Selected, ReducedMotion, Pad0, Pad1, Pad2, Pad3, Pad4;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_nav_hover_v2")]
+    private static partial int NativeStepNavHover(
+        ref NavHoverSpringState state,
+        in NavHoverStepRequest req,
+        out byte settled);
 
     internal NavHoverSpringState State => _navHoverState;
     internal double TargetY => _navHoverTargetY;
@@ -74,8 +84,14 @@ internal sealed partial class SettingsNavHoverMotion(TranslateTransform position
         if (!_navHoverAnimating) return;
         try
         {
-            if (NativeStepNavHover(ref _navHoverState, _navHoverTargetY, _navHoverVisible ? (byte)1 : (byte)0,
-                    _navHoverSelected ? (byte)1 : (byte)0, seconds, 0, out byte settled) != 0 || settled != 0)
+            var req = new NavHoverStepRequest
+            {
+                TargetY = _navHoverTargetY,
+                ElapsedSeconds = seconds,
+                Visible = _navHoverVisible ? (byte)1 : (byte)0,
+                Selected = _navHoverSelected ? (byte)1 : (byte)0
+            };
+            if (NativeStepNavHover(ref _navHoverState, in req, out byte settled) != 0 || settled != 0)
             {
                 Settle();
                 return;
@@ -99,7 +115,9 @@ internal sealed partial class SettingsNavHoverMotion(TranslateTransform position
         _navHoverAnimating = false;
         _navHoverState = new NavHoverSpringState
         {
-            Y = _navHoverTargetY, Opacity = _navHoverVisible ? 1 : 0, SelectedOpacity = _navHoverSelected ? 1 : 0
+            Y = _navHoverTargetY,
+            Opacity = _navHoverVisible ? 1 : 0,
+            SelectedOpacity = _navHoverSelected ? 1 : 0
         };
         ApplyNavHoverVisual();
     }

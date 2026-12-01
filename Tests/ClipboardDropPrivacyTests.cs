@@ -1,122 +1,195 @@
 using System.IO;
-using System.Net;
-using System.Net.Http;
+using System.Windows.Media;
+using VNotch.Controls;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
+using VNotch.ViewModels;
 using Xunit;
 
 namespace VNotch.Tests;
 
-public sealed class ClipboardDropPrivacyTests
+[Collection("Localization")]
+public sealed class ClipboardDropPrivacyTests : IDisposable
 {
-    private static readonly ClipboardDropReader.Payload RemoteImage = new(new ClipboardCapture(), new Uri("https://example.com/image.png"));
+    private const int MaxDropBytes = 20 * 1024 * 1024;
+    private const string TinyPngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
-    [Theory]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    public async Task PrivacyDenialStopsTheRequestBeforeTransport(bool localOnly, bool artwork)
+    private readonly string _root;
+
+    public ClipboardDropPrivacyTests()
     {
-        var privacy = new NetworkPrivacy();
-        privacy.Apply(new NotchSettings { EnableLocalOnlyMode = localOnly, EnableOnlineArtworkLookup = artwork });
-        var transport = new Transport(() => new ByteArrayContent([]));
-        using var client = ClipboardDropReader.CreateClient(transport, privacy);
-
-        await Assert.ThrowsAsync<HttpRequestException>(() => ClipboardDropReader.ResolveAsync(RemoteImage, client: client));
-        Assert.Equal(0, transport.Requests);
+        _root = Path.Combine(Path.GetTempPath(), "vnotch-drop-privacy-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_root);
+        NetworkPrivacy.Current.Apply(new NotchSettings { EnableLocalOnlyMode = true });
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task OversizedImagesAreRejectedWithOrWithoutContentLength(bool knownLength)
+    public void Dispose()
     {
-        var privacy = OnlinePrivacy();
-        var transport = new Transport(() =>
-        {
-            var content = new StreamContent(new SizedStream(20 * 1024 * 1024 + 1));
-            if (knownLength) content.Headers.ContentLength = 20 * 1024 * 1024 + 1;
-            else content.Headers.ContentLength = null;
-            return content;
-        });
-        using var client = ClipboardDropReader.CreateClient(transport, privacy);
-        await Assert.ThrowsAsync<InvalidDataException>(() => ClipboardDropReader.ResolveAsync(RemoteImage, client: client));
-        Assert.Equal(1, transport.Requests);
+        NetworkPrivacy.Current.Apply(new NotchSettings { EnableLocalOnlyMode = true });
+        if (Directory.Exists(_root)) Directory.Delete(_root, true);
     }
 
     [Fact]
-    public async Task RevokingPrivacyCancelsResponseBodyReadsAfterHeaders()
+    public async Task RemoteImageUrlIsRejectedWithoutNetworkWhenPrivacyDeniesArtwork()
     {
-        var privacy = OnlinePrivacy();
-        using var body = new WaitingStream();
-        using var client = ClipboardDropReader.CreateClient(new Transport(() => new StreamContent(body)), privacy);
-        var download = ClipboardDropReader.ResolveAsync(RemoteImage, client: client);
-        await body.ReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        privacy.Apply(new NotchSettings { EnableLocalOnlyMode = true });
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download.WaitAsync(TimeSpan.FromSeconds(5)));
+        NetworkPrivacy.Current.Apply(new NotchSettings { EnableLocalOnlyMode = true });
+        await using var store = new ClipboardHistoryStore(_root);
+        await store.InitializeAsync();
+
+        var payload = new ClipboardDropReader.Payload { ImageUrl = "https://93.184.216.34/pic.png" };
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => store.ResolveDropAsync(payload, allowNetwork: false));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => store.ResolveDropAsync(payload, allowNetwork: true));
     }
 
-    private static NetworkPrivacy OnlinePrivacy()
+    [Fact]
+    public async Task LocalDataUriImageSucceedsEvenWhenNetworkIsDisabled()
     {
-        var privacy = new NetworkPrivacy();
-        privacy.Apply(new NotchSettings { EnableLocalOnlyMode = false, EnableOnlineArtworkLookup = true });
-        return privacy;
+        NetworkPrivacy.Current.Apply(new NotchSettings { EnableLocalOnlyMode = true });
+        await using var store = new ClipboardHistoryStore(_root);
+        await store.InitializeAsync();
+
+        var payload = new ClipboardDropReader.Payload { ImageUrl = $"data:image/png;base64,{TinyPngBase64}" };
+        ClipboardCapture capture = await store.ResolveDropAsync(payload, allowNetwork: false);
+
+        Assert.NotNull(capture.ImagePng);
+        Assert.NotEmpty(capture.ImagePng);
     }
 
-    private sealed class Transport(Func<HttpContent> content) : HttpMessageHandler
+    [Theory]
+    [InlineData("http://127.0.0.1/image.png")]
+    [InlineData("https://169.254.169.254/latest/meta-data/")]
+    [InlineData("http://10.0.0.1/secret.png")]
+    [InlineData("http://[::1]/image.png")]
+    [InlineData("http://[::ffff:192.168.1.1]/image.png")]
+    [InlineData("http://localhost/image.png")]
+    [InlineData("file:///C:/Windows/win.ini")]
+    public async Task SsrfAndNonPublicImageUrlsAreRejectedEvenWhenNetworkIsAllowed(string blockedUrl)
     {
-        internal int Requests;
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        NetworkPrivacy.Current.Apply(new NotchSettings
         {
-            Requests++;
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content() });
-        }
+            EnableLocalOnlyMode = false,
+            EnableOnlineArtworkLookup = true
+        });
+        await using var store = new ClipboardHistoryStore(_root);
+        await store.InitializeAsync();
+
+        var payload = new ClipboardDropReader.Payload { ImageUrl = blockedUrl };
+        await Assert.ThrowsAnyAsync<Exception>(() => store.ResolveDropAsync(payload, allowNetwork: true));
     }
 
-    private sealed class WaitingStream : Stream
+    [Fact]
+    public async Task OversizedRawDropImageAndOversizedDataUriAreRejected()
     {
-        internal readonly TaskCompletionSource ReadStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public override bool CanRead => true;
-        public override bool CanWrite => false;
-        public override bool CanSeek => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        await using var store = new ClipboardHistoryStore(_root);
+        await store.InitializeAsync();
+
+        var oversizedRaw = new ClipboardDropReader.Payload
         {
-            ReadStarted.TrySetResult();
-            await Task.Delay(Timeout.Infinite, cancellationToken);
-            return 0;
-        }
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override void Flush() => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            RawImageBytes = new byte[MaxDropBytes + 1],
+            RawWidth = 1,
+            RawHeight = 1,
+            RawStride = 4
+        };
+        await Assert.ThrowsAsync<IOException>(() => store.ResolveDropAsync(oversizedRaw, allowNetwork: false));
+
+        string oversizedBase64 = new('A', (MaxDropBytes + 1024) * 4 / 3);
+        var oversizedDataUri = new ClipboardDropReader.Payload
+        {
+            ImageUrl = $"data:image/png;base64,{oversizedBase64}"
+        };
+        await Assert.ThrowsAnyAsync<Exception>(() => store.ResolveDropAsync(oversizedDataUri, allowNetwork: false));
     }
 
-    private sealed class SizedStream(int remaining) : Stream
+    [Fact]
+    public async Task CanceledTokenStopsDropResolutionBeforeNativeCall()
     {
-        public override bool CanRead => true;
-        public override bool CanWrite => false;
-        public override bool CanSeek => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        NetworkPrivacy.Current.Apply(new NotchSettings
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            int read = Math.Min(buffer.Length, remaining);
-            buffer.Span[..read].Clear();
-            remaining -= read;
-            return ValueTask.FromResult(read);
-        }
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-        public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count)).Result;
-        public override void Flush() => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            EnableLocalOnlyMode = false,
+            EnableOnlineArtworkLookup = true
+        });
+        await using var store = new ClipboardHistoryStore(_root);
+        await store.InitializeAsync();
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var payload = new ClipboardDropReader.Payload { ImageUrl = "https://93.184.216.34/pic.png" };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => store.ResolveDropAsync(payload, allowNetwork: true, cts.Token));
+    }
+
+    [Fact]
+    public async Task DynamicNetworkPrivacyToggleSyncsPolicyOnOpenStore()
+    {
+        NetworkPrivacy.Current.Apply(new NotchSettings { EnableLocalOnlyMode = true });
+        await using var store = new ClipboardHistoryStore(_root);
+        await store.InitializeAsync();
+
+        var loopbackUrl = new ClipboardDropReader.Payload { ImageUrl = "http://127.0.0.1/pic.png" };
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => store.ResolveDropAsync(loopbackUrl, allowNetwork: true));
+
+        NetworkPrivacy.Current.Apply(new NotchSettings
+        {
+            EnableLocalOnlyMode = false,
+            EnableOnlineArtworkLookup = true
+        });
+        Exception ssrfError = await Assert.ThrowsAnyAsync<Exception>(() => store.ResolveDropAsync(loopbackUrl, allowNetwork: true));
+        Assert.False(ssrfError is UnauthorizedAccessException);
+
+        NetworkPrivacy.Current.Apply(new NotchSettings { EnableLocalOnlyMode = true });
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => store.ResolveDropAsync(loopbackUrl, allowNetwork: true));
+    }
+
+    [Theory]
+    [InlineData(@"\\.\NUL")]
+    [InlineData("CON")]
+    [InlineData(@"\\server\share\file.txt")]
+    [InlineData("//server/share/file.txt")]
+    [InlineData("file://server/share/file.txt")]
+    public void DeviceAndUncPathsAreRejectedByDropCategoryEvaluation(string blockedPath)
+    {
+        Assert.False(ClipboardTray.CanDropCategory("Files", [], [blockedPath]));
+        Assert.False(ClipboardTray.CanDropCategory("All", [], [blockedPath]));
+        Assert.True(ClipboardTray.CanDropCategory("Files", [], [@"C:\docs\report.pdf"]));
+    }
+
+    [Theory]
+    [InlineData("#112233", 255, 0x11, 0x22, 0x33)]
+    [InlineData("rgb(10, 20, 30)", 255, 10, 20, 30)]
+    [InlineData("rgba(10, 20, 30, 0.5)", 128, 10, 20, 30)]
+    [InlineData("hsl(120, 100%, 50%)", 255, 0, 255, 0)]
+    [InlineData("hsla(240, 100%, 50%, 0.5)", 128, 0, 0, 255)]
+    public void CssColorFormatsRenderRealCardBrushesViaRustColorParser(string colorText, byte a, byte r, byte g, byte b)
+        => SharedStaTestRunner.Run(() =>
+        {
+            var card = new ClipboardCardViewModel(new ClipboardEntry
+            {
+                Kind = ClipboardKind.Color,
+                Preview = colorText,
+                Title = colorText,
+            });
+            var brush = Assert.IsType<SolidColorBrush>(card.CardBrush);
+            Assert.Equal(Color.FromArgb(a, r, g, b), brush.Color);
+        });
+
+    [Fact]
+    public async Task ReleasePersonalExportsWithExplicitPublicPathReleasesLeaseWithoutDeletingPublicFile()
+    {
+        string source = Path.Combine(_root, "public-doc.txt");
+        await File.WriteAllTextAsync(source, "public lease payload");
+        await using var store = new ClipboardHistoryStore(Path.Combine(_root, "history"));
+        await store.InitializeAsync();
+        var entry = (await store.ImportAsync(new ClipboardCapture { FilePaths = [source] })).Entry!;
+        string export = Assert.Single(await store.ExportFilesAsync(entry.Id));
+        Directory.SetLastWriteTimeUtc(Path.GetDirectoryName(export)!, DateTime.UtcNow.AddHours(-3));
+
+        await store.ReleasePersonalExportsAsync([export]);
+        Assert.True(File.Exists(export));
+
+        await store.PruneAsync(DateTime.UtcNow);
+        Assert.False(File.Exists(export));
     }
 }

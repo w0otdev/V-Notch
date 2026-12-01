@@ -152,8 +152,12 @@ public sealed class AiUsageWidgetTests
         host.Settings.EnableLocalOnlyMode = true;
         using var presenter = new ClockWidgetPresenter(host, new ClockWidgetViewRefs
         {
-            Window = host.Window, NotchBorder = new Border(), CalendarWidget = new Grid(),
-            CalendarStripContainer = new Border(), ClockWidget = new Border(), AiUsageWidgetContent = widget
+            Window = host.Window,
+            NotchBorder = new Border(),
+            CalendarWidget = new Grid(),
+            CalendarStripContainer = new Border(),
+            ClockWidget = new Border(),
+            AiUsageWidgetContent = widget
         });
         presenter.Initialize();
         var peer = UIElementAutomationPeer.CreatePeerForElement(widget)!;
@@ -315,12 +319,23 @@ public sealed class AiUsageWidgetTests
     public void AiUsageNotchViewRendersMainViewLayoutAndNativeVisualsAcrossAllLocales() => SharedStaTestRunner.Run(() =>
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        Assert.Equal(0, VNotchNative.vn_ai_usage_compute_window_visual(
-            75.0, 300, 1, now.AddMinutes(42).UtcDateTime.Ticks, 1, now.UtcDateTime.Ticks, now.UtcDateTime.Ticks, out var visual));
+        var visual = VNotch.Interop.M05Native.ComputeAiWindowVisual(new VNotch.Interop.M05Native.VnAiWindowVisualRequest
+        {
+            UsedPercent = 75.0,
+            ResetsAtUtcTicks = now.AddMinutes(42).UtcDateTime.Ticks,
+            UpdatedAtUtcTicks = now.UtcDateTime.Ticks,
+            NowUtcTicks = now.UtcDateTime.Ticks,
+            DurationMinutes = 300,
+            Flags = 3u,
+        });
         Assert.Equal((byte)1, visual.SeverityTier);
         Assert.Equal((byte)2, visual.ResetMode);
         Assert.Equal(42, visual.ResetMinutes);
-        Assert.Equal(0, VNotchNative.vn_ai_usage_compute_card_summary((int)AiUsageState.Disabled, 0, 0, 0, now.UtcDateTime.Ticks, out var disabledSummary));
+        var disabledSummary = VNotch.Interop.M05Native.ComputeAiCardSummary(new VNotch.Interop.M05Native.VnAiCardSummaryRequest
+        {
+            NowUtcTicks = now.UtcDateTime.Ticks,
+            State = (int)AiUsageState.Disabled,
+        });
         Assert.Equal((byte)0, disabledSummary.ShowQuotaRows);
         Assert.Equal((byte)1, disabledSummary.ActionKind);
 

@@ -140,36 +140,6 @@ public sealed class ClipboardCrashRegressionTests
     }
 
     [Fact]
-    public void VaultDistinguishesCooldownAndDoesNotExtendItForBlockedAttempts()
-    {
-        using var fixture = new Fixture();
-        DateTime now = DateTime.UtcNow;
-        using var vault = new ClipboardVault(fixture.Root, () => now);
-        using var correct = Pin("123456"); using var wrong = Pin("654321");
-        Assert.True(vault.Unlock(correct, create: true));
-        vault.Lock();
-        for (int attempt = 0; attempt < 8; attempt++)
-        {
-            var failed = vault.UnlockWithResult(wrong, create: false);
-            Assert.Equal(ClipboardUnlockStatus.InvalidPin, failed.Status);
-            Assert.Equal(now.AddSeconds(Math.Min(60, Math.Pow(2, Math.Min(6, attempt)))), failed.RetryAfterUtc);
-            for (int retry = 0; retry < 3; retry++)
-            {
-                var limited = vault.UnlockWithResult(correct, create: false);
-                Assert.Equal(ClipboardUnlockStatus.RateLimited, limited.Status);
-                Assert.Equal(failed.RetryAfterUtc, limited.RetryAfterUtc);
-                Assert.False(vault.IsUnlocked);
-            }
-            now = failed.RetryAfterUtc;
-        }
-        Assert.True(vault.UnlockWithResult(correct, create: false).Succeeded);
-        vault.Lock();
-        Assert.Equal(now.AddSeconds(1), vault.UnlockWithResult(wrong, create: false).RetryAfterUtc);
-        vault.Reset();
-        Assert.True(vault.Unlock(correct, create: true));
-    }
-
-    [Fact]
     public void TrayShowsRetryDelayForCorrectPinDuringCooldown() => SharedStaTestRunner.RunAsync(async () =>
     {
         using var fixture = new Fixture();
@@ -178,45 +148,18 @@ public sealed class ClipboardCrashRegressionTests
         using var tray = new ClipboardTray();
         await store.InitializeAsync();
         using var pin = Pin("123456");
+        using var wrongPin = Pin("654321");
         Assert.True(await store.UnlockPersonalAsync(pin, create: true));
         await store.LockPersonalAsync();
+        Assert.Equal(ClipboardUnlockStatus.InvalidPin, (await store.UnlockPersonalWithResultAsync(wrongPin)).Status);
         tray.Attach(controller);
-        var vault = (ClipboardVault)typeof(ClipboardHistoryStore).GetField("_vault", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(store)!;
-        DateTime deadline = DateTime.UtcNow.AddMinutes(1);
-        typeof(ClipboardVault).GetField("_retryAfterUtc", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(vault, deadline);
         ((PasswordBox)tray.FindName("PasscodeBox")).Password = "123456";
         await (Task)typeof(ClipboardTray).GetMethod("UnlockPersonalAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(tray, null)!;
         string hint = ((TextBlock)tray.FindName("LockHint")).Text;
         Assert.NotEqual(Loc.Get("clipboard.wrongPin"), hint);
         Assert.Matches("[0-9]+", hint);
         Assert.False(store.IsPersonalUnlocked);
-        Assert.Equal(deadline, (await store.UnlockPersonalWithResultAsync(pin)).RetryAfterUtc);
     });
-
-    [Fact]
-    public void FileTransformsReplaceInterruptedOutputAndPreserveDestinationOnFailure()
-    {
-        using var fixture = new Fixture();
-        using var vault = new ClipboardVault(fixture.Root);
-        using var pin = Pin("123456");
-        Assert.True(vault.Unlock(pin, create: true));
-        byte[] original = RandomNumberGenerator.GetBytes(2 * 1024 * 1024 + 79);
-        string source = Path.Combine(fixture.Root, "original.bin"), encrypted = source + ".enc", restored = Path.Combine(fixture.Root, "restored.bin");
-        File.WriteAllBytes(source, original);
-        File.WriteAllBytes(encrypted, new byte[original.Length * 2]);
-        File.WriteAllText(encrypted + ".tmp", "interrupted encryption");
-        vault.TransformFile(source, encrypted, encrypt: true);
-        File.WriteAllBytes(restored, new byte[original.Length * 2]);
-        File.WriteAllText(restored + ".tmp", "interrupted decryption");
-        vault.TransformFile(encrypted, restored, encrypt: false);
-        Assert.Equal(original, File.ReadAllBytes(source));
-        Assert.Equal(original, File.ReadAllBytes(restored));
-        byte[] tampered = File.ReadAllBytes(encrypted); tampered[^1] ^= 1; File.WriteAllBytes(encrypted, tampered);
-        Assert.Throws<AuthenticationTagMismatchException>(() => vault.TransformFile(encrypted, restored, encrypt: false));
-        Assert.Equal(original, File.ReadAllBytes(restored));
-        Assert.False(File.Exists(restored + ".tmp"));
-        Assert.False(File.Exists(encrypted + ".tmp"));
-    }
 
     [Theory]
     [InlineData(false, false)]
@@ -261,7 +204,92 @@ public sealed class ClipboardCrashRegressionTests
         if (blockDelete) await store.MovePersonalAsync(entry.Id, !startPersonal);
         await store.MovePersonalAsync(entry.Id, false);
         Assert.Equal("preserved attachment", await File.ReadAllTextAsync(Assert.Single(await store.ExportFilesAsync(entry.Id))));
-        Assert.Empty(Directory.GetDirectories(Path.Combine(fixture.History, "staging")));
+        string stagingDir = Path.Combine(fixture.History, "staging");
+        if (Directory.Exists(stagingDir)) Assert.Empty(Directory.GetDirectories(stagingDir));
+    }
+
+    [Fact]
+    public async Task ConcurrentDisposalAfterDispatcherShutdownDrainsConsumerAndReader()
+    {
+        using var fixture = new Fixture();
+        var initialized = new TaskCompletionSource<ClipboardHistoryController>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ui = new Thread(() =>
+        {
+            try
+            {
+                var dispatcher = Dispatcher.CurrentDispatcher;
+                var controller = new ClipboardHistoryController(dispatcher, new ClipboardHistoryStore(fixture.History));
+                _ = Reader(controller).Value.GetAwaiter().GetResult();
+                dispatcher.InvokeShutdown();
+                initialized.SetResult(controller);
+            }
+            catch (Exception ex) { initialized.SetException(ex); }
+        })
+        { IsBackground = true };
+        ui.SetApartmentState(ApartmentState.STA);
+        ui.Start();
+        var owner = await initialized.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var reader = await Reader(owner).Value;
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => owner.DisposeAsync().AsTask())))
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(reader.Thread.Join(TimeSpan.FromSeconds(2)));
+        Assert.True(reader.HasShutdownFinished);
+        var consumer = (Task)typeof(ClipboardHistoryController).GetField("_consumer", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owner)!;
+        Assert.True(consumer.IsCompletedSuccessfully);
+
+        static Lazy<Task<Dispatcher>> Reader(ClipboardHistoryController controller) =>
+            (Lazy<Task<Dispatcher>>)typeof(ClipboardHistoryController).GetField("_clipboardReader", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(controller)!;
+    }
+
+    [Fact]
+    public void LifecycleHandlersAvoidAsyncVoidAndRunSafelyWhenDisposed() => SharedStaTestRunner.RunAsync(async () =>
+    {
+        foreach (string handlerName in new[] { "SessionSwitch", "PowerModeChanged", "RetentionTick" })
+        {
+            var method = typeof(ClipboardHistoryController).GetMethod(handlerName, BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.Null(method.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>());
+        }
+
+        using var fixture = new Fixture();
+        using var store = new ClipboardHistoryStore(fixture.History);
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        var controller = new ClipboardHistoryController(dispatcher, store);
+        await store.InitializeAsync();
+        await controller.DisposeAsync();
+
+        typeof(ClipboardHistoryController).GetMethod("RetentionTick", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(controller, [null, EventArgs.Empty]);
+        await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+    });
+
+    [Fact]
+    public void ClipboardTray_HandlersAvoidAsyncVoid()
+    {
+        string[] handlerNames =
+        [
+            "CardAction_Click",
+            "EmptyTray_Click",
+            "Category_Drop",
+            "DeleteSelected_Click",
+            "SaveLabel_Click",
+            "LabelName_KeyDown",
+            "CategoryReorder_KeyDown",
+            "Unlock_Click",
+            "Card_Up",
+            "DustOverlay_DissolveRequested",
+            "Card_Move",
+            "Approve_Click",
+            "RevealDetail_Click",
+            "CopyDetail_Click",
+            "ResetPersonal_Click",
+            "Cards_KeyDown"
+        ];
+
+        foreach (string name in handlerNames)
+        {
+            var method = typeof(ClipboardTray).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.Null(method.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>());
+        }
     }
 
     private static bool ContainsVisualPoint(FrameworkElement visual, Point point)

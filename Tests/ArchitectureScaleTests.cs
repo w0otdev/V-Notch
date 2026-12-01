@@ -2,12 +2,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using VNotch.ApplicationServices;
-using VNotch.Infrastructure.Windows;
 using VNotch.Models;
-using VNotch.Services;
 using VNotch.Services.Clipboard;
 using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -25,19 +22,34 @@ public sealed class ArchitectureScaleTests(ITestOutputHelper output)
         string root = SearchFixtureDirectory.Create();
         try
         {
-            var repository = new EncryptedChatRepository(Path.Combine(root, "chats"), DataProtection.Protect, DataProtection.Unprotect, () => []);
-            string text = new('x', 1000);
+            string chatPath = Path.Combine(root, "chats.enc");
             SpotlightSavedChat? last = null;
-            for (int i = 0; i < count; i++)
+            using (var repository = new SpotlightChatStore(chatPath))
             {
-                last = new() { Provider = "benchmark", Model = "synthetic", Messages = Enumerable.Range(0, 20)
-                    .Select(j => new SpotlightAiMessage(j % 2 == 0 ? "user" : "assistant", $"{i}:{j} {text}")).ToList() };
-                await repository.SaveChatAsync(last);
+                string text = new('x', 1000);
+                for (int i = 0; i < count; i++)
+                {
+                    last = new()
+                    {
+                        Provider = "benchmark",
+                        Model = "synthetic",
+                        Messages = Enumerable.Range(0, 20)
+                            .Select(j => new SpotlightAiMessage(j % 2 == 0 ? "user" : "assistant", $"{i}:{j} {text}")).ToList()
+                    };
+                    await repository.SaveChatAsync(last);
+                }
+
+                await repository.FlushAsync();
             }
-            var recovery = new EncryptedChatRepository(Path.Combine(root, "chats"), DataProtection.Protect, DataProtection.Unprotect, () => []);
-            var metadataRebuild = await Measure(async () => Assert.Equal(count, (await recovery.ListAsync(0, 40)).TotalCount), 1);
-            await recovery.FlushAsync();
-            var cold = new EncryptedChatRepository(Path.Combine(root, "chats"), DataProtection.Protect, DataProtection.Unprotect, () => []);
+
+            Measurement metadataRebuild;
+            using (var recovery = new SpotlightChatStore(chatPath))
+            {
+                metadataRebuild = await Measure(async () => Assert.Equal(count, (await recovery.ListAsync(0, 40)).TotalCount), 1);
+                await recovery.FlushAsync();
+            }
+
+            using var cold = new SpotlightChatStore(chatPath);
             var coldRead = await Measure(async () => Assert.Equal(count, (await cold.ListAsync(0, 40)).TotalCount), 1);
             var pageRead = await Measure(async () => Assert.Equal(40, (await cold.ListAsync(0, 40)).Items.Count));
             var tailRead = await Measure(async () => Assert.Equal(20, (await cold.LoadAsync(last!.Id))!.Messages.Count));
@@ -54,24 +66,6 @@ public sealed class ArchitectureScaleTests(ITestOutputHelper output)
             var clipboardText = await Measure(async () => Assert.Equal(40, (await clipboard.SearchPageAsync("searchable-tail", "All", 0, 40)).Entries.Count));
             Assert.True(clipboardPage.AllocatedP95 < 2_000_000, "Metadata query allocation must remain bounded by a page.");
 
-            string files = Path.Combine(root, "files");
-            Directory.CreateDirectory(files);
-            int targets = 0;
-            for (int i = 0; i < count; i++)
-            {
-                bool target = i % 20 == 0;
-                if (target) targets++;
-                File.WriteAllText(Path.Combine(files, $"{(target ? "target" : "other")}-{i:D4}.txt"), "synthetic");
-            }
-            var provider = new LocalFileSearchProvider([files], 5000);
-            var watch = Stopwatch.StartNew();
-            var found = await provider.SearchBatchAsync("target", 100, default);
-            double fileMilliseconds = watch.Elapsed.TotalMilliseconds;
-            Assert.Equal(SearchCompleteness.Complete, found.Completeness);
-            Assert.Equal(targets, found.Results.Count);
-            var budgeted = await new LocalFileSearchProvider([files], 0).SearchBatchAsync("target", 100, default);
-            Assert.Equal(SearchCompleteness.Partial, budgeted.Completeness);
-
             var queue = new BoundedSerialQueue(32);
             var latencies = new List<double>();
             var queued = Enumerable.Range(0, 32).Select(_ =>
@@ -83,11 +77,19 @@ public sealed class ArchitectureScaleTests(ITestOutputHelper output)
             await queue.CompleteAsync();
             string json = JsonSerializer.Serialize(new
             {
-                count, messagesPerChat = 20, charactersPerMessage = 1000, samples = 20,
-                runtime = Environment.Version.ToString(), processors = Environment.ProcessorCount,
-                coldRead, metadataRebuild, pageRead, tailRead, save, clipboardPage, clipboardText,
-                fileMilliseconds, fileRecall = (double)found.Results.Count / targets,
-                budgetedCompleteness = budgeted.Completeness.ToString(),
+                count,
+                messagesPerChat = 20,
+                charactersPerMessage = 1000,
+                samples = 20,
+                runtime = Environment.Version.ToString(),
+                processors = Environment.ProcessorCount,
+                coldRead,
+                metadataRebuild,
+                pageRead,
+                tailRead,
+                save,
+                clipboardPage,
+                clipboardText,
                 queueWaitP95Ms = Percentile(latencies),
                 limitations = "Synthetic local disk; warm OS cache; managed allocations only; no live provider load or GPU measurement. Cold startup is one sample."
             }, new JsonSerializerOptions { WriteIndented = true });

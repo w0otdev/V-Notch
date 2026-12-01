@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Threading.Channels;
 using VNotch.Controllers;
 using VNotch.ViewModels;
@@ -14,7 +15,7 @@ public class CountdownControllerTests
         var vm = new TimerViewModel();
         vm.SetCustomDuration(TimeSpan.FromSeconds(5));
 
-        var controller = new CountdownController(vm, action => action());
+        using var controller = new CountdownController(vm, action => action());
         int tickCount = 0;
         bool completedFired = false;
         controller.Tick += (_, _) => tickCount++;
@@ -23,23 +24,20 @@ public class CountdownControllerTests
         controller.Start();
         Assert.True(controller.IsRunning);
 
-        long startTimestamp = controller.Tracker.LastCountdownTimestamp;
-        // Advance time by 1 second
-        controller.Advance(startTimestamp + System.Diagnostics.Stopwatch.Frequency);
+        // Advance time by > 1 second since handle creation
+        Assert.False(controller.Advance(Stopwatch.Frequency + TimeSpan.FromMilliseconds(50).Ticks));
 
         Assert.Equal(1, tickCount);
         Assert.True(controller.Remaining <= TimeSpan.FromSeconds(4));
         Assert.False(completedFired);
 
         // Advance past remaining duration
-        controller.Advance(startTimestamp + System.Diagnostics.Stopwatch.Frequency * 6);
+        Assert.True(controller.Advance(Stopwatch.Frequency * 6));
 
         Assert.True(tickCount >= 2);
         Assert.True(completedFired);
         Assert.False(controller.IsRunning);
         Assert.Equal(TimeSpan.Zero, controller.Remaining);
-
-        controller.Dispose();
     }
 
     [Fact]
@@ -48,15 +46,13 @@ public class CountdownControllerTests
         var vm = new TimerViewModel();
         vm.SetCustomDuration(TimeSpan.FromSeconds(10));
 
-        var controller = new CountdownController(vm, action => action());
+        using var controller = new CountdownController(vm, action => action());
         controller.Start();
         Assert.True(controller.IsRunning);
 
         controller.Reset();
         Assert.False(controller.IsRunning);
         Assert.Equal(TimeSpan.FromSeconds(10), controller.Remaining);
-
-        controller.Dispose();
     }
 
     [Fact]
@@ -70,7 +66,7 @@ public class CountdownControllerTests
         controller.Tick += (_, _) => ticks++;
         controller.Completed += (_, _) => completions++;
         controller.Start();
-        long end = controller.Tracker.LastCountdownTimestamp + System.Diagnostics.Stopwatch.Frequency * 6;
+        long end = Stopwatch.Frequency * 6;
 
         Assert.True(controller.Advance(end));
         Assert.False(controller.Advance(end));

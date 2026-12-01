@@ -127,10 +127,4 @@ Artifact directory: `D:/CodeShii/V-Notch/artifacts/native-benchmark-20261102`. M
 - `cold-*.json`, `environment.json`: fresh-process observations, hardware, versions and binary/model/source SHA-256 hashes.
 - `baseline/Native`, `current/Native`, `native/`, `runtime/` and `build-*.log`: frozen inputs and build evidence.
 
-```powershell
-./scripts/Invoke-NativePipelineBenchmark.ps1 -BaselineCommit 518824be4fc9e497ff0fee16933aba1d490f6664
-# Re-render an existing artifact directory without rerunning the benchmarks:
-python ./Tools/NativePipelineBench/report.py ./artifacts/native-benchmark-20261102
-```
-
-A new invocation snapshots the then-current working tree. Use the saved native snapshots to reproduce the exact current binary input from this report. See `Tools/NativePipelineBench/README.md` for prerequisites and selective verification commands.
+Historical benchmark record (the legacy C++ `Native/` and `Tools/NativePipelineBench` harnesses were retired in the Rust cutover).

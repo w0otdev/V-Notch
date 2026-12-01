@@ -1,0 +1,37 @@
+{
+  "fnv1aHashVectors": [
+    { "ascii": "", "expectedHex": "CBF29CE484222325" },
+    { "ascii": "a", "expectedHex": "AF63DC4C8601EC8C" },
+    { "ascii": "foobar", "expectedHex": "85944171F73967E8" }
+  ],
+  "indexEntries": [
+    { "key": "old-public", "id": "00000000-0000-0000-0000-000000000001", "fingerprint": "fp-alpha", "ticks": 1000, "personal": false },
+    { "key": "new-public", "id": "00000000-0000-0000-0000-000000000002", "fingerprint": "fp-alpha", "ticks": 2000, "personal": false },
+    { "key": "personal-same-fp", "id": "00000000-0000-0000-0000-000000000003", "fingerprint": "fp-alpha", "ticks": 9000, "personal": true },
+    { "key": "beta-public", "id": "00000000-0000-0000-0000-000000000004", "fingerprint": "fp-beta", "ticks": 3000, "personal": false }
+  ],
+  "searchBatchEntries": [
+    { "name": "public_text_work", "title": "Sprint Plan", "preview": "Sprint Plan details", "source": "Notepad", "fullText": "Full sprint backlog text", "groups": ["Work"], "kind": 0, "personal": false, "archived": false, "pinned": true, "sensitive": false },
+    { "name": "public_code_ideas", "title": "Helper", "preview": "void Run()", "source": "VSCode", "fullText": "public void Run() { /* secret-word-in-body */ }", "groups": ["Ideas", "label:00000000000000000000000000000001"], "kind": 1, "personal": false, "archived": false, "pinned": false, "sensitive": false },
+    { "name": "archived_link", "title": "Docs", "preview": "https://docs.example", "source": "Edge", "fullText": "https://docs.example", "groups": [], "kind": 2, "personal": false, "archived": true, "pinned": false, "sensitive": false },
+    { "name": "sensitive_public", "title": "••••••••", "preview": "••••••••", "source": "Bitwarden", "fullText": "MyRealSecretPassword123", "groups": ["Work"], "kind": 0, "personal": false, "archived": false, "pinned": false, "sensitive": true },
+    { "name": "personal_note", "title": "Vault Note", "preview": "Vault Note", "source": "VNotch", "fullText": "Private vault content", "groups": [], "kind": 0, "personal": true, "archived": false, "pinned": false, "sensitive": false }
+  ],
+  "searchBatchLabels": [
+    { "id": "Work", "name": "Work" },
+    { "id": "Ideas", "name": "Ideas" },
+    { "id": "label:00000000000000000000000000000001", "name": "Custom Tag" }
+  ],
+  "searchBatchCases": [
+    { "name": "all_empty_query", "query": "", "category": "All", "personal": false, "expectedMatches": [1, 1, 0, 1, 0] },
+    { "name": "archive_category", "query": "", "category": "Archive", "personal": false, "expectedMatches": [0, 0, 1, 0, 0] },
+    { "name": "pin_category", "query": "", "category": "Pin", "personal": false, "expectedMatches": [1, 0, 0, 0, 0] },
+    { "name": "personal_category", "query": "", "category": "Personal", "personal": true, "expectedMatches": [0, 0, 0, 0, 1] },
+    { "name": "token_at_code", "query": "@code", "category": "All", "personal": false, "expectedMatches": [0, 1, 0, 0, 0] },
+    { "name": "token_at_archive_with_all", "query": "@archive", "category": "All", "personal": false, "expectedMatches": [0, 0, 0, 0, 0] },
+    { "name": "token_custom_label_name", "query": "Custom", "category": "All", "personal": false, "expectedMatches": [0, 1, 0, 0, 0] },
+    { "name": "full_text_match", "query": "secret-word-in-body", "category": "All", "personal": false, "expectedMatches": [0, 1, 0, 0, 0] },
+    { "name": "sensitive_blocks_plaintext_search", "query": "MyRealSecretPassword123", "category": "All", "personal": false, "expectedMatches": [0, 0, 0, 0, 0] },
+    { "name": "sensitive_matches_source_app", "query": "Bitwarden", "category": "All", "personal": false, "expectedMatches": [0, 0, 0, 1, 0] }
+  ]
+}

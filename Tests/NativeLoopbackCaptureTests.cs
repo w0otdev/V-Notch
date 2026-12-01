@@ -1,4 +1,4 @@
-using VNotch.Services;
+using VNotch.Interop;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -6,13 +6,16 @@ namespace VNotch.Tests;
 
 public sealed class NativeLoopbackCaptureTests(ITestOutputHelper output)
 {
-    // Read-only: the default render endpoint is tapped in loopback mode and released again.
     [Fact]
     public async Task DefaultEndpointStartsReportsItsFormatAndStopsCleanly()
     {
-        int packets = 0;
-        var capture = NativeLoopbackCapture.Start(string.Empty, (_, bytes) => Interlocked.Add(ref packets, bytes > 0 ? 1 : 0), () => { }, out int hresult);
-        if (capture == null)
+        using ShellEventsSafeHandle events = ShellEventsSafeHandle.Create(0);
+        if (!LoopbackHandle.TryCreate(
+            (long)events.DangerousGetHandle(),
+            string.Empty,
+            out LoopbackHandle? capture,
+            out M07Native.VnLoopbackFormatPod format,
+            out int hresult) || capture is null)
         {
             output.WriteLine($"no endpoint (0x{hresult:X8})");
             return; // No render endpoint, for example a headless CI agent.
@@ -20,26 +23,46 @@ public sealed class NativeLoopbackCaptureTests(ITestOutputHelper output)
 
         using (capture)
         {
-            output.WriteLine($"{capture.SampleRate} Hz, {capture.Channels} ch, {capture.BitsPerSample} bit, float={capture.IsFloat}, id={capture.DeviceId}");
-            Assert.InRange(capture.SampleRate, 8000, 384000);
-            Assert.InRange(capture.Channels, 1, 16);
-            Assert.True(capture.BitsPerSample is 8 or 16 or 24 or 32 or 64);
-            Assert.False(string.IsNullOrWhiteSpace(capture.DeviceId));
-            Assert.True(capture.IsDeviceActive());
-            Assert.Equal(capture.DeviceId, NativeLoopbackCapture.ResolveDeviceId(string.Empty));
+            output.WriteLine($"{format.SampleRate} Hz, {format.Channels} ch, {format.BitsPerSample} bit, float={format.IsFloat}");
+            Assert.InRange(format.SampleRate, 8000, 384000);
+            Assert.InRange(format.Channels, 1, 16);
+            Assert.True(format.BitsPerSample is 8 or 16 or 24 or 32 or 64);
+
             await Task.Delay(150);
+            var levels = new float[5];
+            Assert.True(capture.TryPollLevels(levels, 800, out _, out double beat, out bool isActive));
+            Assert.True(isActive);
+            Assert.InRange(beat, 0.0, 1.0);
+            Assert.All(levels, v => Assert.InRange(v, 0f, 1f));
         }
 
-        int seen = Volatile.Read(ref packets);
-        await Task.Delay(100);
-        Assert.Equal(seen, Volatile.Read(ref packets)); // No callbacks after dispose.
+        Assert.False(capture.TryPollSpectrum(out _));
     }
 
     [Fact]
-    public void UnknownEndpointFallsBackToTheDefault()
+    public void RepeatedCreateAndDisposeCyclesReleaseCleanly()
     {
-        string? resolved = NativeLoopbackCapture.ResolveDeviceId("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}");
-        string? defaultId = NativeLoopbackCapture.ResolveDeviceId(string.Empty);
-        Assert.Equal(defaultId, resolved);
+        for (int i = 0; i < 10; i++)
+        {
+            if (!LoopbackHandle.TryCreate(0, string.Empty, out LoopbackHandle? capture, out _, out int hresult) || capture is null)
+            {
+                output.WriteLine($"no endpoint on cycle {i} (0x{hresult:X8})");
+                return;
+            }
+
+            capture.Dispose();
+            capture.Dispose(); // Idempotent double-dispose.
+        }
+    }
+
+    [Fact]
+    public void BoundaryRejectsInvalidHandlesAndOversizedDeviceIds()
+    {
+        Assert.Equal((int)NativeStatus.InvalidArgument, LoopbackHandle.DestroyRaw(0));
+        Assert.Equal((int)NativeStatus.InvalidArgument, LoopbackHandle.DestroyRaw(-1));
+
+        string oversized = new('a', 1025);
+        Assert.False(LoopbackHandle.TryCreate(0, oversized, out LoopbackHandle? capture, out _, out _));
+        Assert.Null(capture);
     }
 }

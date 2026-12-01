@@ -61,7 +61,10 @@ public class MediaInfo
     // Playback/session identity is current while complete display credits load.
     public bool IsMetadataPending { get; set; }
 
-    public bool IsTimelineIndeterminate => MediaTimelinePolicy.IsIndeterminate(Duration, IsIndeterminate);
+    private static readonly TimeSpan MaxReasonableDuration = TimeSpan.FromDays(30);
+
+    public bool IsTimelineIndeterminate =>
+        IsIndeterminate || Duration <= TimeSpan.Zero || Duration > MaxReasonableDuration;
     public double Progress => HasTimeline ? Position.TotalSeconds / Duration.TotalSeconds : 0;
     public bool HasTimeline => !IsTimelineIndeterminate;
     public bool CanSeekTimeline => HasTimeline && IsSeekEnabled;

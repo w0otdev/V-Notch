@@ -1,0 +1,433 @@
+//! Immortal process-lifetime `AppSession` owning Tokio runtime, event queue, and install jobs.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::watch;
+use vnotch_core::VnCoreError;
+use vnotch_core::i18n::LocaleService;
+use vnotch_core::seam::FileReparseInspector;
+use vnotch_core::setup::APP_NAME;
+use vnotch_core::setup::install::{
+    InstallRequest, SetupInstallHost, SetupInstallOptions, SetupInstallOutcome, SetupProgress,
+    execute_install, initialize_settings_file,
+};
+
+use crate::events::{EventQueue, WM_VNOTCH_WAKE};
+use crate::handles::ImmortalRegistry;
+
+use super::fs::Win32ReparseInspector;
+use super::setup_fs::{
+    copy_file_with_retry, is_network_drive, query_known_setup_folders,
+    restore_backup_clear_readonly,
+};
+use super::setup_reg::{configure_startup, register_uninstall};
+use super::setup_shell::{create_shortcuts, stop_running_vnotch_instances};
+
+const EVENT_QUEUE_CAPACITY: usize = 4096;
+const SHUTDOWN_TIMEOUT_MS: u64 = 2000;
+const PREWARM_DELAY_MS: u64 = 1200;
+const WORKER_THREADS: usize = 2;
+
+/// Optional JSON configuration passed to `vn_session_create`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SessionInitConfig {
+    /// Initial UI language code.
+    pub language: Option<String>,
+    /// Application version string used for ARP registration during install.
+    pub app_version: Option<String>,
+}
+
+/// Typed event pushed onto `AppSession`'s bounded queue and drained by `vn_events_drain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AppSessionEvent {
+    /// Setup installation progress tick.
+    InstallProgress {
+        /// Active job handle returned by `vn_setup_execute_install`.
+        job_id: u64,
+        /// Coarse stage code (`0..=7`).
+        stage_code: u8,
+        /// Localization key for status text.
+        status_key: &'static str,
+        /// Optional relative file path detail.
+        detail: Option<String>,
+        /// Completed file count.
+        current_step: u32,
+        /// Total file count.
+        total_steps: u32,
+        /// Whether progress indicator should render indeterminate.
+        is_indeterminate: bool,
+    },
+    /// Setup installation completion/failure result.
+    InstallFinished {
+        /// Completed job identifier.
+        job_id: u64,
+        /// Whether installation succeeded.
+        succeeded: bool,
+        /// Outcome details on success.
+        outcome: Option<SetupInstallOutcome>,
+        /// Localized/diagnostic error string on failure.
+        error: Option<String>,
+    },
+    /// Deferred background prewarm completion marker.
+    PrewarmCompleted {
+        /// Active language loaded by prewarmer.
+        language: Option<String>,
+    },
+}
+
+/// Root runtime session managed by [`ImmortalRegistry`] to avoid `DLL_PROCESS_DETACH` loader-lock hangs.
+pub struct AppSession {
+    runtime: Option<Runtime>,
+    queue: Arc<EventQueue<AppSessionEvent>>,
+    shutdown_tx: watch::Sender<bool>,
+    stop_flag: Arc<AtomicBool>,
+    install_jobs: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    next_job_id: AtomicU64,
+    locale_service: Arc<LocaleService>,
+    app_version: String,
+}
+
+impl Drop for AppSession {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        if let Some(rt) = self.runtime.take() {
+            let timeout = Duration::from_millis(SHUTDOWN_TIMEOUT_MS);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::spawn(move || rt.shutdown_timeout(timeout));
+            } else {
+                rt.shutdown_timeout(timeout);
+            }
+        }
+    }
+}
+
+static APP_SESSIONS: ImmortalRegistry<AppSession> = ImmortalRegistry::new();
+
+impl AppSession {
+    /// Creates and registers a new `AppSession` handle with Tokio runtime and deferred prewarm.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::Failure`] if Tokio runtime initialization fails or
+    /// [`VnCoreError::LimitExceeded`] if the handle registry is full.
+    pub fn create(
+        notify_hwnd: isize,
+        wake_msg: u32,
+        init_json: Option<&str>,
+    ) -> Result<i64, VnCoreError> {
+        let cfg = parse_session_init(init_json)?;
+        let resolved_wake = if wake_msg == 0 {
+            WM_VNOTCH_WAKE
+        } else {
+            wake_msg
+        };
+        let queue = Arc::new(EventQueue::new(
+            EVENT_QUEUE_CAPACITY,
+            notify_hwnd,
+            resolved_wake,
+        ));
+        let runtime = build_session_runtime()?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let locale_service = Arc::new(LocaleService::new(&[]));
+        if let Some(lang) = cfg.language.as_deref() {
+            locale_service.set_language(lang);
+        }
+        spawn_prewarm_task(
+            runtime.handle(),
+            Arc::clone(&queue),
+            shutdown_rx,
+            cfg.language,
+        );
+
+        APP_SESSIONS.insert(Self {
+            runtime: Some(runtime),
+            queue,
+            shutdown_tx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            install_jobs: Arc::new(Mutex::new(HashMap::new())),
+            next_job_id: AtomicU64::new(1),
+            locale_service,
+            app_version: cfg.app_version.unwrap_or_else(|| "2.4.2".to_owned()),
+        })
+    }
+
+    /// Acquires a short-lived `Arc` lease for an active session handle.
+    #[must_use]
+    pub fn acquire(handle: i64) -> Option<Arc<Self>> {
+        APP_SESSIONS.acquire(handle)
+    }
+
+    /// Signals shutdown, cancels active install jobs, and tears down the session deterministically.
+    #[must_use]
+    pub fn destroy(handle: i64) -> bool {
+        if let Some(session) = APP_SESSIONS.acquire(handle) {
+            session.stop_flag.store(true, Ordering::Release);
+            let _ = session.shutdown_tx.send(true);
+            for flag in session.install_jobs.lock().values() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        APP_SESSIONS.remove(handle)
+    }
+
+    /// Drains queued [`AppSessionEvent`] items into `out` (bounded by `max_items`).
+    pub fn drain_events(&self, out: &mut Vec<AppSessionEvent>, max_items: usize) -> usize {
+        self.queue.drain_into(out, max_items)
+    }
+
+    /// Returns a reference to the session's shared `LocaleService`.
+    #[must_use]
+    pub fn locale_service(&self) -> &LocaleService {
+        &self.locale_service
+    }
+
+    /// Spawns an asynchronous installation job on the session's blocking pool and returns `job_id`.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::Cancelled`] if shutdown has started or [`VnCoreError::Failure`] if runtime stopped.
+    pub fn start_install_job(&self, options: SetupInstallOptions) -> Result<u64, VnCoreError> {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return Err(VnCoreError::Cancelled);
+        }
+        let Some(rt) = &self.runtime else {
+            return Err(VnCoreError::Failure(
+                "session runtime unavailable".to_owned(),
+            ));
+        };
+        let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.install_jobs.lock().insert(job_id, Arc::clone(&cancel));
+
+        let jobs = Arc::clone(&self.install_jobs);
+        let queue = Arc::clone(&self.queue);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let app_version = self.app_version.clone();
+
+        drop(rt.spawn_blocking(move || {
+            run_install_job_blocking(&InstallJobRun {
+                job_id,
+                options: &options,
+                cancel: &cancel,
+                stop_flag: &stop_flag,
+                app_version: &app_version,
+                queue: &queue,
+            });
+            let _ = jobs.lock().remove(&job_id);
+        }));
+        Ok(job_id)
+    }
+
+    /// Requests cooperative cancellation of `job_id` (`true` if the job was live).
+    #[must_use]
+    pub fn cancel_install_job(&self, job_id: u64) -> bool {
+        if let Some(flag) = self.install_jobs.lock().get(&job_id) {
+            flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn parse_session_init(init_json: Option<&str>) -> Result<SessionInitConfig, VnCoreError> {
+    match init_json {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<SessionInitConfig>(raw)
+            .map_err(|_| VnCoreError::InvalidArg("invalid session init json")),
+        _ => Ok(SessionInitConfig::default()),
+    }
+}
+
+fn build_session_runtime() -> Result<Runtime, VnCoreError> {
+    Builder::new_multi_thread()
+        .worker_threads(WORKER_THREADS)
+        .thread_name("vnotch-session")
+        .enable_time()
+        .build()
+        .map_err(|e| VnCoreError::Failure(format!("tokio runtime init failed: {e}")))
+}
+
+fn spawn_prewarm_task(
+    handle: &tokio::runtime::Handle,
+    queue: Arc<EventQueue<AppSessionEvent>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    language: Option<String>,
+) {
+    drop(handle.spawn(async move {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(PREWARM_DELAY_MS)) => {
+                let _ = queue.push(AppSessionEvent::PrewarmCompleted { language });
+            }
+            _ = shutdown_rx.changed() => {}
+        }
+    }));
+}
+
+struct InstallJobRun<'a> {
+    job_id: u64,
+    options: &'a SetupInstallOptions,
+    cancel: &'a AtomicBool,
+    stop_flag: &'a AtomicBool,
+    app_version: &'a str,
+    queue: &'a EventQueue<AppSessionEvent>,
+}
+
+static RECOVERY_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_unique_recovery_dir(temp_root: &Path, job_id: u64) -> PathBuf {
+    let base = temp_root.join(APP_NAME);
+    let _ = std::fs::create_dir_all(&base);
+    let pid = std::process::id();
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    loop {
+        let seq = RECOVERY_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("job-{job_id}-{pid}-{epoch_ms}-{seq}.recovery"));
+        if std::fs::create_dir(&candidate).is_ok() || !base.is_dir() {
+            return candidate;
+        }
+    }
+}
+
+fn run_install_job_blocking(run: &InstallJobRun<'_>) {
+    let folders = query_known_setup_folders();
+    let recovery_dir = allocate_unique_recovery_dir(Path::new(&folders.temp_dir), run.job_id);
+    let combined_cancel = AtomicBool::new(
+        run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire),
+    );
+    let mut host = Win32InstallHost {
+        roaming_app_data: folders.roaming_app_data,
+        app_version: run.app_version.to_owned(),
+    };
+    let req = InstallRequest {
+        options: run.options,
+        recovery_dir: &recovery_dir,
+        cancel: Some(&combined_cancel),
+    };
+    let res = execute_install(&req, &mut host, &mut |progress: SetupProgress| {
+        if run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire) {
+            combined_cancel.store(true, Ordering::Release);
+        }
+        let _ = run.queue.push(AppSessionEvent::InstallProgress {
+            job_id: run.job_id,
+            stage_code: progress.stage as u8,
+            status_key: progress.status_key,
+            detail: progress.detail,
+            current_step: progress.current_step,
+            total_steps: progress.total_steps,
+            is_indeterminate: progress.is_indeterminate,
+        });
+    });
+    push_install_outcome(run.job_id, res, run.queue);
+}
+
+fn push_install_outcome(
+    job_id: u64,
+    res: Result<SetupInstallOutcome, VnCoreError>,
+    queue: &EventQueue<AppSessionEvent>,
+) {
+    let event = match res {
+        Ok(outcome) => AppSessionEvent::InstallFinished {
+            job_id,
+            succeeded: true,
+            outcome: Some(outcome),
+            error: None,
+        },
+        Err(err) => AppSessionEvent::InstallFinished {
+            job_id,
+            succeeded: false,
+            outcome: None,
+            error: Some(err.to_string()),
+        },
+    };
+    let _ = queue.push(event);
+}
+
+struct Win32InstallHost {
+    roaming_app_data: String,
+    app_version: String,
+}
+
+impl SetupInstallHost for Win32InstallHost {
+    fn inspector(&self) -> &dyn FileReparseInspector {
+        &Win32ReparseInspector
+    }
+
+    fn is_network_drive(&self, root: &str) -> bool {
+        is_network_drive(root)
+    }
+
+    fn stop_running_instances(&mut self) -> Result<(), VnCoreError> {
+        stop_running_vnotch_instances(vnotch_core::setup::PROCESS_EXIT_TIMEOUT_MS)
+    }
+
+    fn copy_file_with_retry(&mut self, src: &Path, dst: &Path) -> Result<(), VnCoreError> {
+        copy_file_with_retry(src, dst, 5)
+    }
+
+    fn restore_backup_file(&mut self, saved: &Path, target: &Path) -> Result<(), VnCoreError> {
+        restore_backup_clear_readonly(saved, target)
+    }
+
+    fn create_shortcuts(
+        &mut self,
+        installed_exe: &Path,
+        install_dir: &Path,
+    ) -> Result<(), VnCoreError> {
+        create_shortcuts(installed_exe, install_dir)
+    }
+
+    fn configure_startup(
+        &mut self,
+        installed_exe: &Path,
+        start_with_windows: bool,
+    ) -> Result<(), VnCoreError> {
+        configure_startup(installed_exe, start_with_windows)
+    }
+
+    fn register_uninstall(
+        &mut self,
+        installed_exe: &Path,
+        install_dir: &Path,
+    ) -> Result<(), VnCoreError> {
+        register_uninstall(installed_exe, install_dir, &self.app_version)
+    }
+
+    fn save_settings(&mut self, language: &str) -> Result<(), VnCoreError> {
+        let settings_path = Path::new(&self.roaming_app_data)
+            .join(APP_NAME)
+            .join("settings.json");
+        initialize_settings_file(&settings_path, language)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn allocate_unique_recovery_dir_never_collides_across_same_job_id() {
+        let temp_root = std::env::temp_dir().join(format!("vnotch-rec-{}", std::process::id()));
+        let first = allocate_unique_recovery_dir(&temp_root, 1);
+        let second = allocate_unique_recovery_dir(&temp_root, 1);
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        assert_eq!(first.extension().and_then(|e| e.to_str()), Some("recovery"));
+        assert_eq!(
+            second.extension().and_then(|e| e.to_str()),
+            Some("recovery")
+        );
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+}

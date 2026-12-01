@@ -1,0 +1,140 @@
+{
+  "liteChunks": [
+    {
+      "name": "sentence_boundary",
+      "tokens": ["▁First", "▁sentence", ".", "▁Next", "▁sentence", "▁continues", "."],
+      "begin": 0,
+      "budget": 5,
+      "expectedEnd": 3
+    },
+    {
+      "name": "quote_closer_attached",
+      "tokens": ["▁Hello", ".", "”", "▁Next", "▁words"],
+      "begin": 0,
+      "budget": 4,
+      "expectedEnd": 3
+    },
+    {
+      "name": "decimal_not_sentence_break",
+      "tokens": ["▁Cost", "▁3", ".", "14", "▁euros", "▁today", "."],
+      "begin": 0,
+      "budget": 5,
+      "expectedEnd": 5
+    },
+    {
+      "name": "abbreviation_not_sentence_break",
+      "tokens": ["▁Call", "▁Dr", ".", "▁Smith", "▁tomorrow", "."],
+      "begin": 0,
+      "budget": 4,
+      "expectedEnd": 4
+    },
+    {
+      "name": "initial_not_sentence_break",
+      "tokens": ["▁Tell", "▁A", ".", "▁Smith", "▁today", "."],
+      "begin": 0,
+      "budget": 4,
+      "expectedEnd": 4
+    },
+    {
+      "name": "cjk_unspaced_sentence",
+      "tokens": ["今日は", "晴れ", "。", "明日", "も", "晴れ"],
+      "begin": 0,
+      "budget": 4,
+      "expectedEnd": 3
+    },
+    {
+      "name": "arabic_sentence",
+      "tokens": ["▁مرحبا", "؟", "▁مرحبا", "▁بك"],
+      "begin": 0,
+      "budget": 3,
+      "expectedEnd": 2
+    },
+    {
+      "name": "indic_sentence",
+      "tokens": ["▁नमस्ते", "।", "▁फिर", "▁मिलेंगे"],
+      "begin": 0,
+      "budget": 3,
+      "expectedEnd": 2
+    },
+    {
+      "name": "clause_fallback",
+      "tokens": ["▁First", "▁part", ",", "▁another", "▁part", "▁continues"],
+      "begin": 0,
+      "budget": 4,
+      "expectedEnd": 3
+    },
+    {
+      "name": "subword_word_boundary",
+      "tokens": ["▁a", "▁long", "sub", "word", "▁next"],
+      "begin": 0,
+      "budget": 3,
+      "expectedEnd": 3
+    },
+    {
+      "name": "subword_steps_back_to_word_start",
+      "tokens": ["▁a", "▁b", "▁c", "▁long", "sub", "word"],
+      "begin": 0,
+      "budget": 5,
+      "expectedEnd": 3
+    },
+    {
+      "name": "zero_budget",
+      "tokens": ["▁a", "▁b"],
+      "begin": 0,
+      "budget": 0,
+      "expectedEnd": 0
+    }
+  ],
+  "shiftShortcutSequences": [
+    {
+      "name": "double_tap_left_shift_triggers_once_then_waits_for_quiet",
+      "events": [
+        { "key": 160, "down": true,  "time": 1000, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": false, "time": 1080, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": true,  "time": 1200, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": false, "time": 1260, "window": 100, "blocked": false, "expected": true },
+        { "key": 160, "down": true,  "time": 1400, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": false, "time": 1450, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": true,  "time": 2100, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": false, "time": 2150, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": true,  "time": 2300, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": false, "time": 2360, "window": 100, "blocked": false, "expected": true }
+      ]
+    },
+    {
+      "name": "slow_hold_exceeds_300ms_does_not_trigger",
+      "events": [
+        { "key": 161, "down": true,  "time": 1000, "window": 100, "blocked": false, "expected": false },
+        { "key": 161, "down": false, "time": 1350, "window": 100, "blocked": false, "expected": false },
+        { "key": 161, "down": true,  "time": 1450, "window": 100, "blocked": false, "expected": false },
+        { "key": 161, "down": false, "time": 1500, "window": 100, "blocked": false, "expected": false }
+      ]
+    },
+    {
+      "name": "gap_exceeds_500ms_starts_fresh_tap",
+      "events": [
+        { "key": 16, "down": true,  "time": 1000, "window": 100, "blocked": false, "expected": false },
+        { "key": 16, "down": false, "time": 1050, "window": 100, "blocked": false, "expected": false },
+        { "key": 16, "down": true,  "time": 1600, "window": 100, "blocked": false, "expected": false },
+        { "key": 16, "down": false, "time": 1650, "window": 100, "blocked": false, "expected": false },
+        { "key": 16, "down": true,  "time": 1800, "window": 100, "blocked": false, "expected": false },
+        { "key": 16, "down": false, "time": 1850, "window": 100, "blocked": false, "expected": true }
+      ]
+    },
+    {
+      "name": "other_key_and_window_switch_and_blocked_reset",
+      "events": [
+        { "key": 160, "down": true,  "time": 1000, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": false, "time": 1050, "window": 100, "blocked": false, "expected": false },
+        { "key": 65,  "down": true,  "time": 1100, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": true,  "time": 1150, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": false, "time": 1200, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": true,  "time": 1400, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": false, "time": 1450, "window": 100, "blocked": false, "expected": false },
+        { "key": 160, "down": true,  "time": 1550, "window": 200, "blocked": false, "expected": false },
+        { "key": 160, "down": false, "time": 1600, "window": 200, "blocked": false, "expected": false },
+        { "key": 160, "down": true,  "time": 1700, "window": 200, "blocked": true,  "expected": false }
+      ]
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Windows;
@@ -8,6 +9,7 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using VNotch;
 using VNotch.Controls;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.Windows;
 using Xunit;
@@ -17,6 +19,42 @@ namespace VNotch.Tests;
 
 public class MarkdownNativeParserTests
 {
+    [Fact]
+    public void BoundedRevealMatchesFullWordScanAtEveryBudget()
+    {
+        foreach (string text in new[] { "", " \t\r\n", "🪷", "\u2003one\u00A0hai\r\n三🪷  ",
+            string.Join("\u202F", Enumerable.Range(0, 310).Select(i => $"**w{i}**")) })
+        {
+            var spans = new AiMarkdown.VnMarkdownWordSlice[text.Length];
+            Assert.Equal(0, AiMarkdown.ScanWordSpans(text, spans, out int count));
+            foreach (int budget in Enumerable.Range(-1, count + 4).Append(int.MaxValue))
+            {
+                int words = Math.Max(1, budget);
+                int expected = words >= count ? text.Length : spans[words - 1].Start + spans[words - 1].Length;
+                Assert.Equal(expected, AiMarkdown.RevealPrefixLength(text, budget));
+            }
+        }
+    }
+
+    [Fact]
+    public void ClosedMarkdownStreamReleasesLastSourceOnTheSameUiThread() => SharedStaTestRunner.Run(() =>
+    {
+        var sources = Enumerable.Range(0, 8).Select(_ => RenderAndRelease()).ToArray();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.All(sources, source => Assert.False(source.IsAlive));
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static WeakReference RenderAndRelease()
+        {
+            string text = "Retained? " + new string('x', 48000);
+            var renderer = new AiMarkdown.StreamRenderer();
+            Assert.True(renderer.Advance(text, int.MaxValue, 0));
+            return new WeakReference(text);
+        }
+    });
+
     private static void RunOnSta(Action action)
     {
         Exception? captured = null;
@@ -255,12 +293,12 @@ public class MarkdownNativeParserTests
         const string sample = "  Hello\u00A0world\nThird  ";
         Span<AiMarkdown.VnMarkdownWordSlice> tinyBuf = stackalloc AiMarkdown.VnMarkdownWordSlice[1];
         int rcSmall = AiMarkdown.ScanWordSpans(sample, tinyBuf, out int needed);
-        Assert.Equal(VNotchNative.VN_ERR_BUFFER_TOO_SMALL, rcSmall);
+        Assert.Equal((int)NativeStatus.BufferTooSmall, rcSmall);
         Assert.Equal(3, needed);
 
         Span<AiMarkdown.VnMarkdownWordSlice> fullBuf = stackalloc AiMarkdown.VnMarkdownWordSlice[4];
         int rcOk = AiMarkdown.ScanWordSpans(sample, fullBuf, out int written);
-        Assert.Equal(VNotchNative.VN_OK, rcOk);
+        Assert.Equal((int)NativeStatus.Ok, rcOk);
         Assert.Equal(3, written);
         Assert.Equal("Hello\u00A0", sample.Substring(fullBuf[0].Start, fullBuf[0].Length));
         Assert.Equal("world\n", sample.Substring(fullBuf[1].Start, fullBuf[1].Length));
@@ -284,5 +322,52 @@ public class MarkdownNativeParserTests
         var escapedAndBlankReset = AiMarkdown.ScanSpanBoundaries("Paragraph *unclosed\n\nEscaped \\*not italic");
         Assert.Equal(0, escapedAndBlankReset.HasUnclosedItalic);
         Assert.Equal(0, escapedAndBlankReset.HasUnclosedBold);
+    }
+
+    [Fact]
+    public void MarkdownIrReader_AndRenderer_RejectCorruptLengthsOpcodesAndExcessiveDepth()
+    {
+        // 1. Unbounded op count / wraparound lengths / 10th-byte varint overflow / invalid opcode & bool / trailing byte
+        byte[][] malformedPayloads =
+        [
+            [0xFF, 0xFF, 0xFF, 0xFF, 0x07], // op count = 0x7FFF_FFFF
+            [0x01, 0x1C, 0xFF, 0xFF, 0xFF, 0xFF, 0x07], // Text string len = 0x7FFF_FFFF
+            [0x01, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0x07], // StartTable alignments len = 0x7FFF_FFFF
+            [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02], // 10th-byte varint overflow
+            [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], // 11-byte varint
+            [0x01, 0x80, 0x02], // opcode 256 (must not truncate to 0 / StartParagraph)
+            [0x01, 0x22], // opcode 34 (out of range)
+            [0x01, 0x08, 0x02, 0x00], // StartList with invalid ordered bool = 2
+            [0x01, 0x21, 0x02], // TaskCheck with invalid bool = 2
+            [0x01, 0x1E, 0x00] // 1 SoftBreak op followed by trailing garbage byte
+        ];
+
+        foreach (byte[] payload in malformedPayloads)
+        {
+            Assert.Throws<InvalidDataException>(() => MarkdownIrReader.Decode(payload));
+        }
+
+        // 2. Excessive nesting depth (> MaxIrNestingDepth = 128) on block and inline recursion
+        int excessive = MarkdownWpfRenderer.MaxIrNestingDepth + 2;
+        var deepBlockOps = new List<MarkdownIrOp>(excessive * 2);
+        for (int i = 0; i < excessive; i++) deepBlockOps.Add(new(MarkdownIrOpKind.StartBlockQuote));
+        for (int i = 0; i < excessive; i++) deepBlockOps.Add(new(MarkdownIrOpKind.EndBlockQuote));
+
+        var deepInlineOps = new List<MarkdownIrOp>(excessive * 2 + 2) { new(MarkdownIrOpKind.StartParagraph) };
+        for (int i = 0; i < excessive; i++) deepInlineOps.Add(new(MarkdownIrOpKind.StartEmphasis));
+        for (int i = 0; i < excessive; i++) deepInlineOps.Add(new(MarkdownIrOpKind.EndEmphasis));
+        deepInlineOps.Add(new(MarkdownIrOpKind.EndParagraph));
+
+        RunOnSta(() =>
+        {
+            Assert.Throws<InvalidDataException>(() =>
+                MarkdownWpfRenderer.RenderFlowBlocksFromIr(deepBlockOps, MarkdownFlowOptions.Default));
+            Assert.Throws<InvalidDataException>(() =>
+                MarkdownWpfRenderer.RenderFlowBlocksFromIr(deepInlineOps, MarkdownFlowOptions.Default));
+            Assert.Throws<InvalidDataException>(() =>
+                MarkdownWpfRenderer.AppendIrBlocksToPanel(new StackPanel(), deepBlockOps, MarkdownPanelOptions.Default));
+            Assert.Throws<InvalidDataException>(() =>
+                MarkdownWpfRenderer.AppendIrBlocksToPanel(new StackPanel(), deepInlineOps, MarkdownPanelOptions.Default));
+        });
     }
 }

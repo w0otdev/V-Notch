@@ -1,25 +1,46 @@
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 using Xunit;
 
 namespace VNotch.Tests;
 
 public sealed partial class SettingsNavPillMotionTests
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct State
     {
         public double Top, Bottom, TopVelocity, BottomVelocity, WidthScale, WidthVelocity;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct Visual
     {
         public double TranslateY, ScaleX, ScaleY;
     }
 
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_animation_step_nav_pill")]
-    private static partial int Step(ref State state, double target, double height, double seconds, byte reduced,
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NavPillStepRequest
+    {
+        public double TargetY, ItemHeight, ElapsedSeconds;
+        public byte ReducedMotion, Pad0, Pad1, Pad2, Pad3, Pad4, Pad5, Pad6;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_nav_pill_v2")]
+    private static partial int StepRaw(ref State state, in NavPillStepRequest req,
         out Visual visual, out byte settled);
+
+    private static int Step(ref State state, double target, double height, double seconds, byte reduced,
+        out Visual visual, out byte settled)
+    {
+        var req = new NavPillStepRequest
+        {
+            TargetY = target,
+            ItemHeight = height,
+            ElapsedSeconds = seconds,
+            ReducedMotion = reduced
+        };
+        return StepRaw(ref state, in req, out visual, out settled);
+    }
 
     [Theory]
     [InlineData(30)]

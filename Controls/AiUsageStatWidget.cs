@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
@@ -8,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.AiUsage;
@@ -144,7 +144,7 @@ public sealed partial class AiUsageStatWidget : UserControl
         ClaudeBridgeSetupStatus? claudeSetup = null, bool reveal = false)
     {
         DateTimeOffset now = observedNow ?? DateTimeOffset.UtcNow;
-        var setup = claudeSetup ?? new ClaudeUsageBridge().InspectSetupState();
+        var setup = claudeSetup ?? AiAccountUsageMonitor.Shared.InspectClaudeBridge();
         var appearance = AiUsageAppearance.Current;
         bool animateChanges = IsPreview && _hasPresentedAppearance && _motion.CanAnimateNow;
         PreviewSnapshot? snapshot = animateChanges && _root.IsLoaded && _root.Children.Count > 0 && _root.IsArrangeValid
@@ -469,23 +469,6 @@ public sealed partial class AiUsageStatWidget : UserControl
             usage.State is AiUsageState.Waiting or AiUsageState.Loading or AiUsageState.Unavailable or AiUsageState.PrivacyBlocked;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnAiUsageWindowEntry
-    {
-        public byte IsCodexBucket;
-        public byte MatchesFirstBucket;
-        public byte HasDuration;
-        public byte Reserved;
-        public int DurationMinutes;
-    }
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_ai_usage_resolve_account_windows(
-        ReadOnlySpan<VnAiUsageWindowEntry> entries,
-        int count,
-        out int outShortIdx,
-        out int outLongIdx);
-
     private static void ResolveAccountWindows(AiAccountUsage usage, out AiQuotaWindow? shortWin, out AiQuotaWindow? longWin)
     {
         shortWin = null;
@@ -494,37 +477,40 @@ public sealed partial class AiUsageStatWidget : UserControl
 
         int count = windows.Count;
         string? firstBucket = windows[0].Bucket;
-        Span<VnAiUsageWindowEntry> entries = count <= 32
-            ? stackalloc VnAiUsageWindowEntry[count]
-            : new VnAiUsageWindowEntry[count];
+        Span<M05Native.VnAiWindowEntryPod> entries = count <= 32
+            ? stackalloc M05Native.VnAiWindowEntryPod[count]
+            : new M05Native.VnAiWindowEntryPod[count];
 
         for (int i = 0; i < count; i++)
         {
             var w = windows[i];
-            entries[i] = new VnAiUsageWindowEntry
+            entries[i] = new M05Native.VnAiWindowEntryPod
             {
+                DurationMinutes = w.DurationMinutes ?? 0,
                 IsCodexBucket = w.Bucket == "codex" ? (byte)1 : (byte)0,
                 MatchesFirstBucket = w.Bucket == firstBucket ? (byte)1 : (byte)0,
                 HasDuration = w.DurationMinutes.HasValue ? (byte)1 : (byte)0,
-                DurationMinutes = w.DurationMinutes ?? 0
             };
         }
 
-        if (vn_ai_usage_resolve_account_windows(entries, count, out int shortIdx, out int longIdx) == 0)
-        {
-            if ((uint)shortIdx < (uint)count) shortWin = windows[shortIdx];
-            if ((uint)longIdx < (uint)count) longWin = windows[longIdx];
-        }
+        M05Native.ResolveAiAccountWindows(entries, out int shortIdx, out int longIdx);
+        if ((uint)shortIdx < (uint)count) shortWin = windows[shortIdx];
+        if ((uint)longIdx < (uint)count) longWin = windows[longIdx];
     }
 
     private static (string text, Brush fill, double percent) Measure(AiAccountUsage usage, AiQuotaWindow? window, DateTimeOffset now)
     {
         if (window is not { } w) return (usage.State == AiUsageState.Loading ? "…" : "—", UiPalette.TertiaryBrush, 0);
-        VNotchNative.vn_ai_usage_compute_window_visual(
-            w.UsedPercent, w.DurationMinutes ?? 0,
-            w.ResetsAt.HasValue ? (byte)1 : (byte)0, w.ResetsAt?.UtcDateTime.Ticks ?? 0L,
-            usage.UpdatedAt.HasValue ? (byte)1 : (byte)0, usage.UpdatedAt?.UtcDateTime.Ticks ?? 0L,
-            now.UtcDateTime.Ticks, out var v);
+        uint flags = (w.ResetsAt.HasValue ? 1u : 0u) | (usage.UpdatedAt.HasValue ? 2u : 0u);
+        var v = M05Native.ComputeAiWindowVisual(new M05Native.VnAiWindowVisualRequest
+        {
+            UsedPercent = w.UsedPercent,
+            ResetsAtUtcTicks = w.ResetsAt?.UtcDateTime.Ticks ?? 0L,
+            UpdatedAtUtcTicks = usage.UpdatedAt?.UtcDateTime.Ticks ?? 0L,
+            NowUtcTicks = now.UtcDateTime.Ticks,
+            DurationMinutes = w.DurationMinutes ?? 0,
+            Flags = flags,
+        });
         if (v.IsExpired != 0) return ("—", UiPalette.TertiaryBrush, 0);
         Brush fill = AiUsageAppearance.Current.Fill(usage.Provider);
         double percent = AiUsageAppearance.Current.ShowUsed ? v.ClampedUsedPercent : v.ClampedRemainingPercent;
@@ -615,9 +601,17 @@ public sealed partial class AiUsageStatWidget : UserControl
         });
         head.Children.Add(brand);
         var valueText = expanded
-            ? new NumberFlowText { Name = "SubscriptionPlan", Text = appearance.ShowPlan ? AiUsageTypography.PlanName(usage.Plan) : "",
-                FontSize = compact ? 9 : 10, Foreground = LabelBrush, TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxWidth = 70, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center }
+            ? new NumberFlowText
+            {
+                Name = "SubscriptionPlan",
+                Text = appearance.ShowPlan ? AiUsageTypography.PlanName(usage.Plan) : "",
+                FontSize = compact ? 9 : 10,
+                Foreground = LabelBrush,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxWidth = 70,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            }
             : CreateAllowance(usage, window, now, "PrimaryAllowance", weekly: false, build);
         Grid.SetColumn(valueText, 1);
         head.Children.Add(valueText);
@@ -642,9 +636,17 @@ public sealed partial class AiUsageStatWidget : UserControl
         var (text, _, percent) = Measure(usage, window, now);
         bool available = window != null && !window.IsExpired(now);
         string value = available ? AiUsageAppearance.Current.PercentText(percent) : text;
-        var label = new NumberFlowText { Name = name, Text = value, FontSize = compact ? 8 : 9,
-            Margin = new Thickness(4, 0, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis,
-            Foreground = UiPalette.PrimaryBrush, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+        var label = new NumberFlowText
+        {
+            Name = name,
+            Text = value,
+            FontSize = compact ? 8 : 9,
+            Margin = new Thickness(4, 0, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Foreground = UiPalette.PrimaryBrush,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
+        };
         if (available)
         {
             AiUsageTypography.EmphasizePercent(label, value, percent, compact ? 12 : 16);
@@ -667,15 +669,24 @@ public sealed partial class AiUsageStatWidget : UserControl
     {
         var appearance = AiUsageAppearance.Current;
         bool compact = appearance.Compact;
-        var row = new StackPanel { Name = weekly ? "WeeklyQuota" : "PrimaryQuota", Width = ColumnWidth,
-            Margin = new Thickness(0, weekly ? compact ? 6 : 8 : compact ? 4 : 6, 0, 0) };
+        var row = new StackPanel
+        {
+            Name = weekly ? "WeeklyQuota" : "PrimaryQuota",
+            Width = ColumnWidth,
+            Margin = new Thickness(0, weekly ? compact ? 6 : 8 : compact ? 4 : 6, 0, 0)
+        };
         var line = new Grid();
         line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        line.Children.Add(new NumberFlowText { Name = weekly ? "WeeklyWindowLabel" : "PrimaryWindowLabel",
+        line.Children.Add(new NumberFlowText
+        {
+            Name = weekly ? "WeeklyWindowLabel" : "PrimaryWindowLabel",
             Text = weekly ? Loc.Get("aiUsage.compactSevenDay") : WindowDuration(window),
-            FontSize = compact ? 9 : 10, Foreground = LabelBrush, VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis });
+            FontSize = compact ? 9 : 10,
+            Foreground = LabelBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
         var value = CreateAllowance(usage, window, now, weekly ? "WeeklyAllowance" : "PrimaryAllowance", weekly, build);
         Grid.SetColumn(value, 1);
         line.Children.Add(value);
@@ -691,11 +702,26 @@ public sealed partial class AiUsageStatWidget : UserControl
         bool compact = appearance.Compact;
         var (_, fill, percent) = Measure(usage, window, now);
         int height = appearance.BarHeight;
-        var track = new Border { Name = weekly ? "WeeklyQuotaTrack" : "PrimaryQuotaTrack", Width = ColumnWidth, Height = height,
-            CornerRadius = new CornerRadius(height / 2.0), Margin = new Thickness(0, compact ? 2 : 4, 0, 0),
-            HorizontalAlignment = HorizontalAlignment.Left, Background = TrackBrush, ClipToBounds = true };
-        var fillBorder = new Border { Name = weekly ? "WeeklyQuotaFill" : "PrimaryQuotaFill", Width = ColumnWidth, Height = height, CornerRadius = new CornerRadius(height / 2.0),
-            HorizontalAlignment = HorizontalAlignment.Left, Background = fill };
+        var track = new Border
+        {
+            Name = weekly ? "WeeklyQuotaTrack" : "PrimaryQuotaTrack",
+            Width = ColumnWidth,
+            Height = height,
+            CornerRadius = new CornerRadius(height / 2.0),
+            Margin = new Thickness(0, compact ? 2 : 4, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Background = TrackBrush,
+            ClipToBounds = true
+        };
+        var fillBorder = new Border
+        {
+            Name = weekly ? "WeeklyQuotaFill" : "PrimaryQuotaFill",
+            Width = ColumnWidth,
+            Height = height,
+            CornerRadius = new CornerRadius(height / 2.0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Background = fill
+        };
         appearance.BindFill(fillBorder, usage.Provider);
         _motion.BindBar(fillBorder, usage.Provider + (weekly ? ":weekly" : ":compact"), percent, window != null && !window.IsExpired(now));
         if (build != null)
@@ -720,23 +746,36 @@ public sealed partial class AiUsageStatWidget : UserControl
     {
         var appearance = AiUsageAppearance.Current;
         bool compact = appearance.Compact;
-        var summary = new Grid { Name = "SubscriptionSummary", Width = ColumnWidth,
-            Margin = new Thickness(0, compact ? 1 : 3, 0, 0) };
+        var summary = new Grid
+        {
+            Name = "SubscriptionSummary",
+            Width = ColumnWidth,
+            Margin = new Thickness(0, compact ? 1 : 3, 0, 0)
+        };
         summary.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         summary.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         summary.Children.Add(new NumberFlowText
         {
-            Name = "SubscriptionPlan", Text = Summary(usage, window, setup, now), FontSize = compact ? 8.5 : 9.5,
-            Foreground = LabelBrush, TextTrimming = TextTrimming.CharacterEllipsis
+            Name = "SubscriptionPlan",
+            Text = Summary(usage, window, setup, now),
+            FontSize = compact ? 8.5 : 9.5,
+            Foreground = LabelBrush,
+            TextTrimming = TextTrimming.CharacterEllipsis
         });
         if (appearance.ShowWeekly && usage.State == AiUsageState.Ready)
         {
             string weeklyPrefix = Loc.Get("aiUsage.compactSevenDay");
             var (weekText, _, weekPercent) = Measure(usage, weekly, now);
             string finalText = weeklyPrefix + " " + weekText;
-            var week = new NumberFlowText { Name = "WeeklySummary", Text = finalText,
-                FontSize = compact ? 8.5 : 9.5, Foreground = LabelBrush, HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(6, 0, 0, 0) };
+            var week = new NumberFlowText
+            {
+                Name = "WeeklySummary",
+                Text = finalText,
+                FontSize = compact ? 8.5 : 9.5,
+                Foreground = LabelBrush,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(6, 0, 0, 0)
+            };
             Grid.SetColumn(week, 1);
             summary.Children.Add(week);
             if (build != null && weekly != null && !weekly.IsExpired(now))

@@ -1,62 +1,28 @@
-using System;
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO;
-using System.Linq;
-using System.Runtime.InteropServices;
-using System.Threading;
-using System.Threading.Tasks;
-using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Xml;
-using System.Xml.Linq;
-using Windows.Storage;
-using Windows.Storage.FileProperties;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
-internal static partial class FileIconProvider
+internal static class FileIconProvider
 {
-    private const string NativeDll = "VNotch.Native.dll";
+    private const int MaxCacheSize = 64;
+    private const int MaxMscFileBytes = 1024 * 1024;
+    private const int DirectDecodeMaxPixels = 48;
+    private const int ThumbnailSize = 64;
+    private const int FolderThumbnailSize = 128;
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnFileIconExtensionFlags
-    {
-        public byte IsImage;
-        public byte IsVideo;
-        public byte IsSvg;
-        public byte IsExeOrLnk;
-        public byte IsMsc;
-        public byte IsLnk;
-    }
+    private const uint KindFileInfo = 0;
+    private const uint KindBaseIcon = 1;
+    private const uint KindExtractIcon = 2;
+    private const uint KindThumbnail = 3;
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_file_icon_provider_classify_extension(
-        ReadOnlySpan<char> ext,
-        int extLen,
-        out VnFileIconExtensionFlags outFlags);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_file_icon_provider_parse_msc_icon_xml(
-        ReadOnlySpan<char> xml,
-        int xmlLen,
-        out int outIndex,
-        out int outFileStart,
-        out int outFileLen,
-        out byte outMatched);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_file_icon_provider_compute_evict_count(
-        int currentCount,
-        int maxCacheSize,
-        out int outRemoveCount);
-
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_file_icon_can_probe_local_path(
-        ReadOnlySpan<char> path,
-        int len,
-        out byte outCanProbe);
+    private const uint ShgfiLargeIcon = 0x0000_0000;
+    private const uint ShgfiSmallIcon = 0x0000_0001;
+    private const uint ShgfiUseFileAttributes = 0x0000_0010;
 
     private sealed class CacheEntry
     {
@@ -65,13 +31,16 @@ internal static partial class FileIconProvider
     }
 
     private static readonly ConcurrentDictionary<string, CacheEntry> _iconCache = new(StringComparer.OrdinalIgnoreCase);
-    private const int MaxCacheSize = 64;
-    private static long _accessCounter;
     private static readonly object _evictLock = new();
+    private static long _accessCounter;
 
     public static void Invalidate(string filePath)
     {
-        if (string.IsNullOrEmpty(filePath)) return;
+        if (string.IsNullOrEmpty(filePath))
+        {
+            return;
+        }
+
         _iconCache.TryRemove(filePath, out _);
         _iconCache.TryRemove($"app:s:{filePath}", out _);
         _iconCache.TryRemove($"app:l:{filePath}", out _);
@@ -79,149 +48,28 @@ internal static partial class FileIconProvider
 
     public static void ClearCache() => _iconCache.Clear();
 
-    private static void DeleteObject(IntPtr handle) => _ = Win32Interop.DeleteObject(handle);
-
-    private static void DestroyIcon(IntPtr handle) => _ = Win32Interop.DestroyIcon(handle);
-
-    private const uint SHGFI_LARGEICON = Win32Interop.SHGFI_LARGEICON;
-    private const uint SHGFI_SMALLICON = Win32Interop.SHGFI_SMALLICON;
-    private const uint SHGFI_USEFILEATTRIBUTES = Win32Interop.SHGFI_USEFILEATTRIBUTES;
-    private const uint FILE_ATTRIBUTE_NORMAL = Win32Interop.FILE_ATTRIBUTE_NORMAL;
-
-    // The Shell associates every .msc with a generic document icon. Each MMC
-    // console declares its real artwork in its XML (<Icon Index File>).
-    internal static bool CanProbeLocalFilesystemPath(string? path)
-    {
-        if (string.IsNullOrEmpty(path))
-            return false;
-
-        ReadOnlySpan<char> span = path.AsSpan();
-        return vn_file_icon_can_probe_local_path(span, span.Length, out byte canProbe) == 0 && canProbe != 0;
-    }
-
-    internal static ImageSource? TryGetMscIcon(string mscPath, bool small = false)
-    {
-        if (!CanProbeLocalFilesystemPath(mscPath))
-            return null;
-
-        ReadOnlySpan<char> extSpan = Path.GetExtension(mscPath.AsSpan());
-        if (vn_file_icon_provider_classify_extension(extSpan, extSpan.Length, out var extFlags) != 0 || extFlags.IsMsc == 0)
-            return null;
-        try
-        {
-            string? file = null;
-            int index = 0;
-            var mscInfo = new FileInfo(mscPath);
-            if (!mscInfo.Exists || mscInfo.Length <= 0 || mscInfo.Length > 1024 * 1024)
-                return null;
-
-            using var fs = new FileStream(mscPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var reader = XmlReader.Create(fs, new XmlReaderSettings
-            {
-                DtdProcessing = DtdProcessing.Prohibit,
-                XmlResolver = null,
-                MaxCharactersInDocument = 1_000_000
-            });
-            var doc = XDocument.Load(reader);
-            foreach (var iconElement in doc.Descendants())
-            {
-                if (!string.Equals(iconElement.Name.LocalName, "Icon", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                string? attrFile = iconElement.Attributes()
-                    .FirstOrDefault(a => string.Equals(a.Name.LocalName, "File", StringComparison.OrdinalIgnoreCase))
-                    ?.Value;
-                if (attrFile != null)
-                {
-                    string expandedAttr = Environment.ExpandEnvironmentVariables(attrFile.Trim());
-                    if (!CanProbeLocalFilesystemPath(expandedAttr))
-                        return null;
-                }
-            }
-
-            string xml = doc.ToString(SaveOptions.DisableFormatting);
-            if (true)
-            {
-                // The Icon element sits near the top; avoid reading large embedded binaries.
-
-
-                try
-                {
-                    ReadOnlySpan<char> xmlSpan = xml.AsSpan();
-                    // xmlSpan initialized above
-                    if (vn_file_icon_provider_parse_msc_icon_xml(xmlSpan, xmlSpan.Length, out int parsedIdx, out int fileStart, out int fileLen, out byte matched) == 0 && matched != 0)
-                    {
-                        index = parsedIdx;
-                        file = Environment.ExpandEnvironmentVariables(new string(xmlSpan.Slice(fileStart, fileLen)).Trim());
-                        if (!CanProbeLocalFilesystemPath(file))
-                            return null;
-                        // Some consoles ship a malformed path (e.g. %SystemRoot%\Windows\system32).
-                        if (!File.Exists(file))
-                        {
-                            string sysPath = Path.Combine(Environment.SystemDirectory, Path.GetFileName(file));
-                            if (!CanProbeLocalFilesystemPath(sysPath))
-                                return null;
-                            file = sysPath;
-                        }
-                        // Some consoles ship a malformed path (e.g. %SystemRoot%\Windows\system32).
-                        // System32 fallback handled above
-                    }
-                }
-                finally
-                {
-
-                }
-            }
-            if (file == null || !File.Exists(file))
-            {
-                string mmcPath = Path.Combine(Environment.SystemDirectory, "mmc.exe");
-                if (!CanProbeLocalFilesystemPath(mmcPath) || !File.Exists(mmcPath))
-                    return null;
-                file = mmcPath;
-                index = 0;
-            }
-            IntPtr handle = Win32Interop.ExtractShellIcon(file, index, small);
-            if (handle == IntPtr.Zero) return null;
-            try
-            {
-                var source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-                    handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                source.Freeze();
-                return source;
-            }
-            finally { DestroyIcon(handle); }
-        }
-        catch (Exception)
-        {
-            return null;
-        }
-    }
-
     public static ImageSource? GetAppIcon(string exePath, bool small = true)
     {
-        if (string.IsNullOrEmpty(exePath)) return null;
-        string key = $"app:{(small ? "s" : "l")}:{exePath}";
-        if (_iconCache.TryGetValue(key, out var cached) && cached.Icon != null)
+        if (string.IsNullOrEmpty(exePath))
         {
-            cached.LastAccess = Interlocked.Increment(ref _accessCounter);
-            return cached.Icon;
+            return null;
+        }
+
+        string key = $"app:{(small ? "s" : "l")}:{exePath}";
+        if (TryGetCached(key, out var cached))
+        {
+            return cached;
         }
 
         try
         {
-            if (!File.Exists(exePath)) return null;
+            if (!File.Exists(exePath))
+            {
+                return null;
+            }
 
             var icon = TryGetMscIcon(exePath, small) ?? TryGetShellFileIcon(exePath, small) ?? TryGetAssociatedIcon(exePath);
-            if (icon != null)
-            {
-                if (_iconCache.Count >= MaxCacheSize) EvictOldest();
-                _iconCache[key] = new CacheEntry
-                {
-                    Icon = icon,
-                    LastAccess = Interlocked.Increment(ref _accessCounter)
-                };
-            }
-            return icon;
+            return CacheAndReturn(key, icon);
         }
         catch (Exception)
         {
@@ -231,28 +79,25 @@ internal static partial class FileIconProvider
 
     public static ImageSource? GetExtensionIcon(string extension, bool small = false)
     {
-        if (string.IsNullOrWhiteSpace(extension)) return null;
-        if (!extension.StartsWith('.')) extension = "." + extension;
-        string key = $"ext:{(small ? "s" : "l")}:{extension}";
-        if (_iconCache.TryGetValue(key, out var cached) && cached.Icon != null)
+        if (string.IsNullOrWhiteSpace(extension))
         {
-            cached.LastAccess = Interlocked.Increment(ref _accessCounter);
-            return cached.Icon;
+            return null;
+        }
+
+        if (!extension.StartsWith('.'))
+        {
+            extension = "." + extension;
+        }
+
+        string key = $"ext:{(small ? "s" : "l")}:{extension}";
+        if (TryGetCached(key, out var cached))
+        {
+            return cached;
         }
 
         try
         {
-            var icon = TryGetShellFileIcon(extension, small);
-            if (icon != null)
-            {
-                if (_iconCache.Count >= MaxCacheSize) EvictOldest();
-                _iconCache[key] = new CacheEntry
-                {
-                    Icon = icon,
-                    LastAccess = Interlocked.Increment(ref _accessCounter)
-                };
-            }
-            return icon;
+            return CacheAndReturn(key, TryGetShellFileIcon(extension, small));
         }
         catch (Exception)
         {
@@ -262,54 +107,62 @@ internal static partial class FileIconProvider
 
     public static ImageSource? GetFileIcon(string filePath)
     {
-        if (_iconCache.TryGetValue(filePath, out var cached) && cached.Icon != null)
+        if (TryGetCached(filePath, out var cached))
         {
-            cached.LastAccess = Interlocked.Increment(ref _accessCounter);
-            return cached.Icon;
+            return cached;
         }
 
         try
         {
-            if (!File.Exists(filePath) && !Directory.Exists(filePath)) return null;
-
-            ReadOnlySpan<char> extSpan = Path.GetExtension(filePath.AsSpan());
-            _ = vn_file_icon_provider_classify_extension(extSpan, extSpan.Length, out var flags);
-            bool isImage = flags.IsImage != 0;
-            bool isVideo = flags.IsVideo != 0;
-
-            ImageSource? result = null;
-
-            if (isImage || isVideo)
+            if (!File.Exists(filePath) && !Directory.Exists(filePath))
             {
-                result ??= TryGetShellThumbnail(filePath, 64);
+                return null;
+            }
 
-                if (result == null && isImage && flags.IsSvg == 0)
+            var flags = PlatformShellNative.ClassifyFileIconExtension(Path.GetExtension(filePath));
+            var result = ResolveFileIcon(filePath, flags);
+            return CacheAndReturn(filePath, result);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    internal static bool CanProbeLocalFilesystemPath(string? path) =>
+        PlatformShellNative.CanProbeLocalPath(path);
+
+    internal static ImageSource? TryGetMscIcon(string mscPath, bool small = false)
+    {
+        if (!CanProbeLocalFilesystemPath(mscPath))
+        {
+            return null;
+        }
+
+        var extFlags = PlatformShellNative.ClassifyFileIconExtension(Path.GetExtension(mscPath));
+        if (extFlags.IsMsc == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (!TryResolveMscTarget(mscPath, out string? file, out int index))
+            {
+                return null;
+            }
+
+            if (file == null || !File.Exists(file))
+            {
+                file = Path.Combine(Environment.SystemDirectory, "mmc.exe");
+                index = 0;
+                if (!CanProbeLocalFilesystemPath(file) || !File.Exists(file))
                 {
-                    result = TryGetDirectImage(filePath);
+                    return null;
                 }
             }
 
-            if (flags.IsExeOrLnk != 0)
-            {
-                result ??= TryGetShellFileIcon(filePath, small: false);
-            }
-
-            result ??= TryGetMscIcon(filePath, small: false);
-            result ??= TryGetAssociatedIcon(filePath);
-            result ??= TryGetShellFileIcon(filePath, small: false);
-
-            if (result != null)
-            {
-                if (_iconCache.Count >= MaxCacheSize)
-                    EvictOldest();
-
-                _iconCache[filePath] = new CacheEntry
-                {
-                    Icon = result,
-                    LastAccess = Interlocked.Increment(ref _accessCounter)
-                };
-            }
-            return result;
+            return TryExtractNativeIcon(file, KindExtractIcon, index, small ? 1u : 0u);
         }
         catch (Exception)
         {
@@ -317,70 +170,121 @@ internal static partial class FileIconProvider
         }
     }
 
-    private static void EvictOldest()
+    private static bool TryResolveMscTarget(string mscPath, out string? file, out int index)
     {
-        lock (_evictLock)
+        file = null;
+        index = 0;
+        var mscInfo = new FileInfo(mscPath);
+        if (!mscInfo.Exists || mscInfo.Length <= 0 || mscInfo.Length > MaxMscFileBytes)
         {
-            if (vn_file_icon_provider_compute_evict_count(_iconCache.Count, MaxCacheSize, out int removeCount) != 0 || removeCount <= 0)
-                return;
-
-            var oldest = _iconCache
-                .OrderBy(kvp => kvp.Value.LastAccess)
-                .Take(removeCount)
-                .Select(kvp => kvp.Key)
-                .ToArray();
-
-            foreach (var key in oldest)
-                _iconCache.TryRemove(key, out _);
+            return false;
         }
+
+        string xml = File.ReadAllText(mscPath);
+        if (!IsSafeMscXml(xml))
+        {
+            return false;
+        }
+
+        if (!PlatformShellNative.TryParseMscIconXml(xml, out int parsedIdx, out string rawFile))
+        {
+            return true;
+        }
+
+        index = parsedIdx;
+        file = Environment.ExpandEnvironmentVariables(rawFile.Trim());
+        if (!CanProbeLocalFilesystemPath(file))
+        {
+            return false;
+        }
+
+        if (File.Exists(file))
+        {
+            return true;
+        }
+
+        string sysPath = Path.Combine(Environment.SystemDirectory, Path.GetFileName(file));
+        if (!CanProbeLocalFilesystemPath(sysPath))
+        {
+            return false;
+        }
+
+        file = sysPath;
+        return true;
     }
 
-    private static ImageSource? TryGetShellThumbnail(string filePath, int size)
+    private static bool IsSafeMscXml(string xml)
     {
         try
         {
-            // Ask the Shell to fit the requested box. BIGGERSIZEOK can hand back
-            // a much larger cached thumbnail that we would then retain in WPF.
-            IntPtr hBitmap = Win32Interop.GetShellThumbnailBitmap(filePath, size, 0);
-            if (hBitmap == IntPtr.Zero) return null;
-
-            try
+            var settings = new XmlReaderSettings
             {
-                var source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
-                    hBitmap, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                source.Freeze();
-                return source;
-            }
-            finally
-            {
-                DeleteObject(hBitmap);
-            }
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = MaxMscFileBytes,
+            };
+            using var stringReader = new StringReader(xml);
+            using var xmlReader = XmlReader.Create(stringReader, settings);
+            while (xmlReader.Read()) { }
+            return true;
         }
-        catch (Exception)
+        catch (XmlException)
         {
-            return null;
+            return false;
         }
     }
+
+    private static ImageSource? ResolveFileIcon(string filePath, PlatformShellNative.VnFileIconExtensionFlagsV2 flags)
+    {
+        bool isImage = flags.IsImage != 0;
+        bool isVideo = flags.IsVideo != 0;
+        ImageSource? result = null;
+
+        if (isImage || isVideo)
+        {
+            result ??= TryGetShellThumbnail(filePath, ThumbnailSize);
+            if (result == null && isImage && flags.IsSvg == 0)
+            {
+                result = TryGetDirectImage(filePath);
+            }
+        }
+
+        if (flags.IsExeOrLnk != 0)
+        {
+            result ??= TryGetShellFileIcon(filePath, small: false);
+        }
+
+        result ??= TryGetMscIcon(filePath, small: false);
+        result ??= TryGetAssociatedIcon(filePath);
+        return result ?? TryGetShellFileIcon(filePath, small: false);
+    }
+
+    private static ImageSource? TryGetShellThumbnail(string filePath, int size) =>
+        TryExtractNativeIcon(filePath, KindThumbnail, size, 0);
 
     private static ImageSource? TryGetDirectImage(string filePath)
     {
         try
         {
-            // Read only the dimensions before decoding. Limiting width alone
-            // lets a tall image retain thousands of rows for a tiny file icon.
-            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
+            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
             var frame = decoder.Frames[0];
-            int width = frame.PixelWidth, height = frame.PixelHeight;
+            int width = frame.PixelWidth;
+            int height = frame.PixelHeight;
             stream.Position = 0;
+
             var bitmap = new BitmapImage();
             bitmap.BeginInit();
             bitmap.StreamSource = stream;
             if (height > width)
-                bitmap.DecodePixelHeight = Math.Min(48, height);
+            {
+                bitmap.DecodePixelHeight = Math.Min(DirectDecodeMaxPixels, height);
+            }
             else
-                bitmap.DecodePixelWidth = Math.Min(48, width);
+            {
+                bitmap.DecodePixelWidth = Math.Min(DirectDecodeMaxPixels, width);
+            }
+
             bitmap.CacheOption = BitmapCacheOption.OnLoad;
             bitmap.EndInit();
             bitmap.Freeze();
@@ -396,12 +300,21 @@ internal static partial class FileIconProvider
     {
         try
         {
-            if (Directory.Exists(filePath)) return TryGetShellThumbnail(filePath, 128);
+            if (Directory.Exists(filePath))
+            {
+                return TryGetShellThumbnail(filePath, FolderThumbnailSize);
+            }
+
             using var icon = System.Drawing.Icon.ExtractAssociatedIcon(filePath);
-            if (icon == null) return null;
+            if (icon == null)
+            {
+                return null;
+            }
 
             var source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-                icon.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                icon.Handle,
+                System.Windows.Int32Rect.Empty,
+                BitmapSizeOptions.FromEmptyOptions());
             source.Freeze();
             return source;
         }
@@ -415,54 +328,115 @@ internal static partial class FileIconProvider
     {
         try
         {
-            uint flags = small ? SHGFI_SMALLICON : SHGFI_LARGEICON;
-            // Extract the base image without the Shell's tiny shortcut overlay;
-            // Spotlight draws its own larger vector arrow above the artwork.
-            ReadOnlySpan<char> lnkExtSpan = Path.GetExtension(filePath.AsSpan());
-            if (vn_file_icon_provider_classify_extension(lnkExtSpan, lnkExtSpan.Length, out var lnkFlags) == 0 && lnkFlags.IsLnk != 0)
+            uint flags = small ? ShgfiSmallIcon : ShgfiLargeIcon;
+            var lnkFlags = PlatformShellNative.ClassifyFileIconExtension(Path.GetExtension(filePath));
+            if (lnkFlags.IsLnk != 0)
             {
-                IntPtr baseIcon = Win32Interop.GetShellBaseIcon(filePath, small);
-                if (baseIcon != IntPtr.Zero)
+                var baseSource = TryExtractNativeIcon(filePath, KindBaseIcon, small ? 1 : 0, 0);
+                if (baseSource != null)
                 {
-                    try
-                    {
-                        var baseSource = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-                            baseIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                        baseSource.Freeze();
-                        return baseSource;
-                    }
-                    finally { DestroyIcon(baseIcon); }
+                    return baseSource;
                 }
             }
-            IntPtr hIcon = Win32Interop.GetShellFileInfoIcon(filePath, 0, flags);
 
-            if (hIcon == IntPtr.Zero)
+            var directSource = TryExtractNativeIcon(filePath, KindFileInfo, 0, flags);
+            if (directSource != null)
             {
-                string ext = Path.GetExtension(filePath);
-                if (string.IsNullOrEmpty(ext)) return null;
-
-                hIcon = Win32Interop.GetShellFileInfoIcon(ext, FILE_ATTRIBUTE_NORMAL, flags | SHGFI_USEFILEATTRIBUTES);
+                return directSource;
             }
 
-            if (hIcon == IntPtr.Zero) return null;
+            string ext = Path.GetExtension(filePath);
+            if (string.IsNullOrEmpty(ext))
+            {
+                return null;
+            }
 
-            try
-            {
-                var source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-                    hIcon,
-                    Int32Rect.Empty,
-                    BitmapSizeOptions.FromEmptyOptions());
-                source.Freeze();
-                return source;
-            }
-            finally
-            {
-                DestroyIcon(hIcon);
-            }
+            return TryExtractNativeIcon(ext, KindFileInfo, 0, flags | ShgfiUseFileAttributes);
         }
         catch (Exception)
         {
             return null;
+        }
+    }
+
+    private static ImageSource? TryExtractNativeIcon(string path, uint kind, int sizeOrIndex, uint flags)
+    {
+        if (!PlatformShellNative.TryGetShellIconBgra8(path, kind, sizeOrIndex, flags, out var header, out byte[]? pixels)
+            || pixels == null
+            || header.Width == 0
+            || header.Height == 0
+            || header.Stride == 0)
+        {
+            return null;
+        }
+
+        var source = BitmapSource.Create(
+            checked((int)header.Width),
+            checked((int)header.Height),
+            96.0,
+            96.0,
+            PixelFormats.Bgra32,
+            null,
+            pixels,
+            checked((int)header.Stride));
+        source.Freeze();
+        return source;
+    }
+
+    private static bool TryGetCached(string key, out ImageSource? icon)
+    {
+        if (_iconCache.TryGetValue(key, out var cached) && cached.Icon != null)
+        {
+            cached.LastAccess = Interlocked.Increment(ref _accessCounter);
+            icon = cached.Icon;
+            return true;
+        }
+
+        icon = null;
+        return false;
+    }
+
+    private static ImageSource? CacheAndReturn(string key, ImageSource? icon)
+    {
+        if (icon == null)
+        {
+            return null;
+        }
+
+        if (_iconCache.Count >= MaxCacheSize)
+        {
+            EvictOldest();
+        }
+
+        _iconCache[key] = new CacheEntry
+        {
+            Icon = icon,
+            LastAccess = Interlocked.Increment(ref _accessCounter)
+        };
+        return icon;
+    }
+
+    private static void EvictOldest()
+    {
+        lock (_evictLock)
+        {
+            int count = _iconCache.Count;
+            if (PlatformShellNative.vn_file_icon_compute_evict_count_v2(count, MaxCacheSize, out int removeCount) != 0
+                || removeCount <= 0)
+            {
+                return;
+            }
+
+            var oldest = _iconCache
+                .OrderBy(kvp => kvp.Value.LastAccess)
+                .Take(removeCount)
+                .Select(kvp => kvp.Key)
+                .ToArray();
+
+            foreach (string key in oldest)
+            {
+                _iconCache.TryRemove(key, out _);
+            }
         }
     }
 }

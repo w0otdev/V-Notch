@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.AiUsage;
@@ -128,7 +129,7 @@ public sealed class AiUsageNotchView : UserControl
     internal void Present(AiAccountUsage codex, AiAccountUsage claude, DateTimeOffset? observedNow = null, bool reveal = false)
     {
         DateTimeOffset now = observedNow ?? DateTimeOffset.UtcNow;
-        _claudeSetup = new ClaudeUsageBridge().InspectSetupState();
+        _claudeSetup = AiAccountUsageMonitor.Shared.InspectClaudeBridge();
         _motion.BeginPresentation(reveal && !_isPreview);
 
         _numberFlow.Capture(_rootGrid);
@@ -238,13 +239,14 @@ public sealed class AiUsageNotchView : UserControl
         long updatedTicks = usage.UpdatedAt?.UtcDateTime.Ticks ?? 0L;
         long nowTicks = now.UtcDateTime.Ticks;
 
-        VNotchNative.vn_ai_usage_compute_card_summary(
-            (int)usage.State,
-            windowCount,
-            hasUpdated,
-            updatedTicks,
-            nowTicks,
-            out var summary);
+        var summary = M05Native.ComputeAiCardSummary(new M05Native.VnAiCardSummaryRequest
+        {
+            UpdatedAtUtcTicks = updatedTicks,
+            NowUtcTicks = nowTicks,
+            State = (int)usage.State,
+            WindowCount = windowCount,
+            HasUpdatedAt = hasUpdated,
+        });
 
         string statusText = ResolveStatusDisplay(usage, _claudeSetup, out byte claudeActionKind);
         if (usage.State == AiUsageState.Ready && windowCount == 0) statusText = Loc.Get("aiUsage.chooseProviders");
@@ -424,15 +426,16 @@ public sealed class AiUsageNotchView : UserControl
 
     private StackPanel CreateQuotaRow(AiAccountUsage usage, AiQuotaWindow window, bool isFirst, DateTimeOffset now)
     {
-        VNotchNative.vn_ai_usage_compute_window_visual(
-            window.UsedPercent,
-            window.DurationMinutes ?? 0,
-            window.ResetsAt.HasValue ? (byte)1 : (byte)0,
-            window.ResetsAt?.UtcDateTime.Ticks ?? 0L,
-            usage.UpdatedAt.HasValue ? (byte)1 : (byte)0,
-            usage.UpdatedAt?.UtcDateTime.Ticks ?? 0L,
-            now.UtcDateTime.Ticks,
-            out var visual);
+        uint flags = (window.ResetsAt.HasValue ? 1u : 0u) | (usage.UpdatedAt.HasValue ? 2u : 0u);
+        var visual = M05Native.ComputeAiWindowVisual(new M05Native.VnAiWindowVisualRequest
+        {
+            UsedPercent = window.UsedPercent,
+            ResetsAtUtcTicks = window.ResetsAt?.UtcDateTime.Ticks ?? 0L,
+            UpdatedAtUtcTicks = usage.UpdatedAt?.UtcDateTime.Ticks ?? 0L,
+            NowUtcTicks = now.UtcDateTime.Ticks,
+            DurationMinutes = window.DurationMinutes ?? 0,
+            Flags = flags,
+        });
 
         bool expired = visual.IsExpired != 0;
         string label = ResolveWindowLabel(window);
@@ -548,19 +551,21 @@ public sealed class AiUsageNotchView : UserControl
     {
         if (usage.Provider != "Claude")
         {
-            VNotchNative.vn_ai_usage_compute_card_summary((int)usage.State, usage.Windows?.Count ?? 0, 0, 0L, 0L, out var s);
+            var s = M05Native.ComputeAiCardSummary(new M05Native.VnAiCardSummaryRequest
+            {
+                State = (int)usage.State,
+                WindowCount = usage.Windows?.Count ?? 0,
+            });
             actionKind = s.ActionKind;
             return Loc.Get("aiUsage.state." + usage.State);
         }
 
-        VNotchNative.vn_ai_usage_resolve_claude_setup_state(
-            (int)usage.State,
-            setup.HasSettingsFile ? (byte)1 : (byte)0,
-            setup.HasStatusLine ? (byte)1 : (byte)0,
-            setup.MatchesBridgeCommand ? (byte)1 : (byte)0,
-            setup.HasCustomApiEndpoint ? (byte)1 : (byte)0,
-            out actionKind,
-            out int promptMode);
+        uint setupFlags =
+            (setup.HasSettingsFile ? 1u : 0u) |
+            (setup.HasStatusLine ? 2u : 0u) |
+            (setup.MatchesBridgeCommand ? 4u : 0u) |
+            (setup.HasCustomApiEndpoint ? 8u : 0u);
+        M05Native.ResolveClaudeSetupState((int)usage.State, setupFlags, out actionKind, out int promptMode);
 
         string key = promptMode switch
         {
@@ -662,7 +667,7 @@ public sealed class AiUsageNotchView : UserControl
         });
     }
 
-    private static string FormatResetText(AiQuotaWindow window, in VnAiQuotaWindowVisualOut visual)
+    private static string FormatResetText(AiQuotaWindow window, in M05Native.VnAiWindowVisualPod visual)
     {
         return visual.ResetMode switch
         {

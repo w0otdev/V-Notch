@@ -1,7 +1,9 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 using VNotch.Services.Translation;
 
 namespace VNotch.Services;
@@ -9,35 +11,44 @@ namespace VNotch.Services;
 /// <summary>Reclaims only disposable artifacts owned by this app, off the UI thread.</summary>
 public sealed partial class AppFileCleanupService : IDisposable, IAsyncDisposable
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_app_file_cleanup_is_guid_name(
-        ReadOnlySpan<char> namePtr,
-        int nameLen,
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct VnTwoUtf8SlicesRequest
+    {
+        public byte* FirstUtf8;
+        public byte* SecondUtf8;
+        public uint FirstLen;
+        public uint SecondLen;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnCleanupCandidateRequest
+    {
+        public long AgeTicks;
+        public long MinAgeTicks;
+        public long RetentionTicks;
+        public long TotalBytes;
+        public long MaxBytes;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_app_file_cleanup_is_guid_name_v2(
+        ReadOnlySpan<byte> nameUtf8,
+        uint nameLen,
         out byte outIsGuid);
 
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_app_file_cleanup_is_atomic_temporary(
-        ReadOnlySpan<char> namePtr,
-        int nameLen,
-        ReadOnlySpan<char> destPtr,
-        int destLen,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_app_file_cleanup_is_atomic_temporary_v2(
+        in VnTwoUtf8SlicesRequest req,
         out byte outIsTemp);
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_app_file_cleanup_should_delete_candidate(
-        long ageTicks,
-        long minAgeTicks,
-        long retentionTicks,
-        long totalBytes,
-        long maxBytes,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_app_file_cleanup_should_delete_candidate_v2(
+        in VnCleanupCandidateRequest req,
         out byte outShouldDelete);
 
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_app_file_cleanup_is_path_relation_protected(
-        ReadOnlySpan<char> pathPtr,
-        int pathLen,
-        ReadOnlySpan<char> activePtr,
-        int activeLen,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_app_file_cleanup_is_path_relation_protected_v2(
+        in VnTwoUtf8SlicesRequest req,
         out byte outProtected);
 
     private static readonly ConcurrentDictionary<string, int> ActivePaths = new(StringComparer.OrdinalIgnoreCase);
@@ -143,16 +154,44 @@ public sealed partial class AppFileCleanupService : IDisposable, IAsyncDisposabl
     private static bool IsGuidName(string name)
     {
         if (string.IsNullOrEmpty(name)) return false;
-        ReadOnlySpan<char> span = name.AsSpan();
-        return vn_app_file_cleanup_is_guid_name(span, span.Length, out byte isGuid) == 0 && isGuid != 0;
+        byte[]? rented = null;
+        try
+        {
+            ReadOnlySpan<byte> utf8 = PlatformShellNative.EncodeUtf8(name, stackalloc byte[256], out rented);
+            return vn_app_file_cleanup_is_guid_name_v2(utf8, (uint)utf8.Length, out byte isGuid) == 0 && isGuid != 0;
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
-    private static bool IsAtomicTemporary(string name, string destination)
+    private static unsafe bool IsAtomicTemporary(string name, string destination)
     {
         if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(destination)) return false;
-        ReadOnlySpan<char> nSpan = name.AsSpan();
-        ReadOnlySpan<char> dSpan = destination.AsSpan();
-        return vn_app_file_cleanup_is_atomic_temporary(nSpan, nSpan.Length, dSpan, dSpan.Length, out byte isTemp) == 0 && isTemp != 0;
+        byte[]? rentedName = null;
+        byte[]? rentedDest = null;
+        try
+        {
+            ReadOnlySpan<byte> nameUtf8 = PlatformShellNative.EncodeUtf8(name, stackalloc byte[256], out rentedName);
+            ReadOnlySpan<byte> destUtf8 = PlatformShellNative.EncodeUtf8(destination, stackalloc byte[512], out rentedDest);
+            fixed (byte* pName = nameUtf8, pDest = destUtf8)
+            {
+                var req = new VnTwoUtf8SlicesRequest
+                {
+                    FirstUtf8 = pName,
+                    SecondUtf8 = pDest,
+                    FirstLen = (uint)nameUtf8.Length,
+                    SecondLen = (uint)destUtf8.Length
+                };
+                return vn_app_file_cleanup_is_atomic_temporary_v2(in req, out byte isTemp) == 0 && isTemp != 0;
+            }
+        }
+        finally
+        {
+            if (rentedName is not null) ArrayPool<byte>.Shared.Return(rentedName);
+            if (rentedDest is not null) ArrayPool<byte>.Shared.Return(rentedDest);
+        }
     }
 
     internal static Result Clean(IEnumerable<Policy> policies, DateTime nowUtc, CancellationToken ct = default,
@@ -200,8 +239,15 @@ public sealed partial class AppFileCleanupService : IDisposable, IAsyncDisposabl
                 if (!budget.Available) break;
                 var candidate = candidates[c].Item;
                 var age = nowUtc - candidate.LastActivity;
-                vn_app_file_cleanup_should_delete_candidate(
-                    age.Ticks, minAgeTicks, retentionTicks, total, policy.MaxBytes, out byte shouldDelete);
+                var candidateReq = new VnCleanupCandidateRequest
+                {
+                    AgeTicks = age.Ticks,
+                    MinAgeTicks = minAgeTicks,
+                    RetentionTicks = retentionTicks,
+                    TotalBytes = total,
+                    MaxBytes = policy.MaxBytes
+                };
+                vn_app_file_cleanup_should_delete_candidate_v2(in candidateReq, out byte shouldDelete);
                 if (shouldDelete == 0 || IsProtected(candidate.Path)) continue;
                 // Recheck before deleting: a producer may have touched an artifact since enumeration.
                 if (!AreCandidateEntriesUnchangedAndSafe(root, candidate)) continue;
@@ -302,11 +348,31 @@ public sealed partial class AppFileCleanupService : IDisposable, IAsyncDisposabl
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
-    private static bool IsProtected(string path) => ActivePaths.Keys.Any(active =>
+    private static unsafe bool IsProtected(string path) => ActivePaths.Keys.Any(active =>
     {
-        ReadOnlySpan<char> pSpan = path.AsSpan();
-        ReadOnlySpan<char> aSpan = active.AsSpan();
-        return vn_app_file_cleanup_is_path_relation_protected(pSpan, pSpan.Length, aSpan, aSpan.Length, out byte prot) == 0 && prot != 0;
+        byte[]? rentedPath = null;
+        byte[]? rentedActive = null;
+        try
+        {
+            ReadOnlySpan<byte> pathUtf8 = PlatformShellNative.EncodeUtf8(path, stackalloc byte[512], out rentedPath);
+            ReadOnlySpan<byte> activeUtf8 = PlatformShellNative.EncodeUtf8(active, stackalloc byte[512], out rentedActive);
+            fixed (byte* pPath = pathUtf8, pActive = activeUtf8)
+            {
+                var req = new VnTwoUtf8SlicesRequest
+                {
+                    FirstUtf8 = pPath,
+                    SecondUtf8 = pActive,
+                    FirstLen = (uint)pathUtf8.Length,
+                    SecondLen = (uint)activeUtf8.Length
+                };
+                return vn_app_file_cleanup_is_path_relation_protected_v2(in req, out byte prot) == 0 && prot != 0;
+            }
+        }
+        finally
+        {
+            if (rentedPath is not null) ArrayPool<byte>.Shared.Return(rentedPath);
+            if (rentedActive is not null) ArrayPool<byte>.Shared.Return(rentedActive);
+        }
     });
 
     internal static bool IsSafePath(string root, string path)

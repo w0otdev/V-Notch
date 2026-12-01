@@ -1,3 +1,4 @@
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Modules;
 using VNotch.Services;
@@ -38,8 +39,14 @@ public sealed class BatterySourceTests
 
     private static BatteryInfo SystemBattery() => new()
     {
-        Percentage = 87, HasBattery = true, IsCharging = true, IsPluggedIn = true,
-        PowerWatts = 30, HasPowerRate = true, RemainingMinutes = 60, IsBatterySaver = true
+        Percentage = 87,
+        HasBattery = true,
+        IsCharging = true,
+        IsPluggedIn = true,
+        PowerWatts = 30,
+        HasPowerRate = true,
+        RemainingMinutes = 60,
+        IsBatterySaver = true
     };
 
     [Fact]
@@ -87,14 +94,23 @@ public sealed class BatterySourceTests
     [InlineData(255, false)]
     public void WindowsBatteryPropertiesRejectUnknownAndInvalidPercentages(int level, bool valid)
     {
-        int actual = BluetoothBatteryReader.ParsePercentage(new[] { (byte)level });
+        int actual = M05Native.ParseBtBatteryPercentage(new[] { (byte)level });
         Assert.Equal(valid ? level : -1, actual);
     }
 
     [Fact]
     public void MissingOrMalformedBatteryPropertyIsNotAReading()
     {
-        Assert.Equal(-1, BluetoothBatteryReader.ParsePercentage(Array.Empty<byte>()));
-        Assert.Equal(-1, BluetoothBatteryReader.ParsePercentage(new byte[] { 50, 0 }));
+        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage(Array.Empty<byte>()));
+        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage(new byte[] { 50, 0 }));
+    }
+
+    [Fact]
+    public void BatteryModule_EmitUpdate_AvoidsAsyncVoid()
+    {
+        var method = typeof(VNotch.Modules.BatteryModule).GetMethod(
+            "EmitUpdate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        Assert.Null(System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>(method));
     }
 }

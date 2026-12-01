@@ -156,8 +156,15 @@ public sealed class NumberFlowTests
         {
             var panel = new StackPanel { Margin = new Thickness(28, 14, 20, 10), VerticalAlignment = VerticalAlignment.Center };
             panel.Children.Add(new TextBlock { Text = labels[i], FontSize = 12, Foreground = Brushes.Gray, Margin = new Thickness(0, 0, 0, 5) });
-            var number = new NumberFlowText { Text = initial[i], FontFamily = AppFonts.Get(), FontWeight = FontWeights.Bold,
-                FontSize = i == 5 ? 28 : 38, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Left };
+            var number = new NumberFlowText
+            {
+                Text = initial[i],
+                FontFamily = AppFonts.Get(),
+                FontWeight = FontWeights.Bold,
+                FontSize = i == 5 ? 28 : 38,
+                Foreground = Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Left
+            };
             if (i == 4) AiUsageTypography.EmphasizePercent(number, initial[i], 82, 44);
             panel.Children.Add(number); readouts.Add(number);
             Grid.SetColumn(panel, i % 2); Grid.SetRow(panel, i / 2); grid.Children.Add(panel);
@@ -189,6 +196,8 @@ public sealed class NumberFlowTests
             Assert.Equal("79% left", readouts[4].Text);
             Assert.All(readouts, n => Assert.True(n.IsAnimating, n.Text));
             for (int frame = 1; frame <= 22; frame++) { Capture(frame); await Task.Delay(30); }
+            if (output == null)
+                await WpfFrameWaiter.UntilAsync(() => readouts.All(n => !n.IsAnimating), "all number reels settled");
             Assert.All(readouts, n => Assert.False(n.IsAnimating));
             Assert.All(readouts, n => Assert.Null(n.OpacityMask));
             Capture(23);

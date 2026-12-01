@@ -526,7 +526,7 @@ public partial class WhiteNoiseStrip : UserControl
             AnimateElementOpacity(ChipSelection, 1.0, 180);
         }
 
-        if (ClipboardTray.vn_animation_compute_category_pill_motion(
+        if (ClipboardTray.ComputeCategoryPillMotion(
                 currentX,
                 currentWidth,
                 bounds.X,

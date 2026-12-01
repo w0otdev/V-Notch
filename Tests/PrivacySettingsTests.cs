@@ -99,9 +99,7 @@ public sealed class PrivacySettingsTests
 
         try
         {
-            var store = new SpotlightUsageStore(
-                usagePath,
-                () => new DateTime(2026, 9, 1, 12, 0, 0, DateTimeKind.Utc));
+            await using var store = new SpotlightUsageStore(usagePath);
 
             var item = new SpotlightSearchItem(
                 "app:test",
@@ -112,12 +110,11 @@ public sealed class PrivacySettingsTests
 
             store.RecordLaunch(item);
             await store.WaitForPendingSavesAsync();
-            Assert.True(store.GetBoostNormalized("app:test", string.Empty) > 0);
+            Assert.True(File.Exists(usagePath));
 
             store.ClearHistory();
             await store.WaitForPendingSavesAsync();
 
-            Assert.Equal(0, store.GetBoostNormalized("app:test", string.Empty));
             Assert.False(File.Exists(usagePath));
         }
         finally

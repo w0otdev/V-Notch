@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using static VNotch.Services.AnimationPrimitives;
@@ -17,8 +18,6 @@ namespace VNotch;
 
 public partial class MainWindow
 {
-    #region Media Controls
-
     private const string MediaCtrlLogTag = "MEDIA-CTRL";
     private bool _isPlaying = true;
 
@@ -97,9 +96,14 @@ public partial class MainWindow
         }
     }
 
-    private async void InlinePlayPauseButton_Click(object sender, MouseButtonEventArgs e)
+    private void InlinePlayPauseButton_Click(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
+        ExecuteInlinePlayPauseAsync().SafeFireAndForget(MediaCtrlLogTag);
+    }
+
+    private async Task ExecuteInlinePlayPauseAsync()
+    {
         try
         {
             _lastMediaActionTime = DateTime.UtcNow;
@@ -117,9 +121,14 @@ public partial class MainWindow
         }
     }
 
-    private async void InlineNextButton_Click(object sender, MouseButtonEventArgs e)
+    private void InlineNextButton_Click(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
+        ExecuteInlineNextAsync().SafeFireAndForget(MediaCtrlLogTag);
+    }
+
+    private async Task ExecuteInlineNextAsync()
+    {
         try
         {
             PlayButtonPressAnimation(InlineNextButton);
@@ -134,9 +143,14 @@ public partial class MainWindow
         }
     }
 
-    private async void InlinePrevButton_Click(object sender, MouseButtonEventArgs e)
+    private void InlinePrevButton_Click(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
+        ExecuteInlinePrevAsync().SafeFireAndForget(MediaCtrlLogTag);
+    }
+
+    private async Task ExecuteInlinePrevAsync()
+    {
         try
         {
             PlayButtonPressAnimation(InlinePrevButton);
@@ -179,7 +193,7 @@ public partial class MainWindow
     {
         var info = _currentMediaInfo;
         if (info == null || !info.IsAnyMediaPlaying) return;
-        Task.Run(() => MediaWindowActivator.TryActivateForMedia(info), System.Threading.CancellationToken.None)
+        Task.Run(() => _mediaService.TryActivateCurrentMediaWindow(), System.Threading.CancellationToken.None)
             .SafeFireAndForget("MEDIA-ACTIVATE");
     }
 
@@ -218,10 +232,6 @@ public partial class MainWindow
         }
     }
 
-    #endregion
-
-    #region Volume Control
-
     private float _currentVolume = 0.5f;
     private const float VolumeScrollStep = 0.05f;
     private const double CompactVolumeClickSuppressMs = 600.0;
@@ -249,65 +259,46 @@ public partial class MainWindow
         _isCompactVolumeWheelActive = false;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnVolumeWheelState
-    {
-        public double Accumulator;
-        public long LastWheelUtcTicks;
-        public long SuppressUntilUtcTicks;
-        public byte IsWheelActive;
-        public byte Reserved0;
-        public byte Reserved1;
-        public byte Reserved2;
-    }
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_mainwindow_step_volume_wheel(
-        ref VnVolumeWheelState ioState,
-        int rawDelta,
-        long nowUtcTicks,
-        byte isIndicatorActive,
-        out int outVolumeDelta,
-        out byte outAccepted,
-        out byte outSuppressed);
-
-    private bool TryGetCompactVolumeWheelDelta(int rawDelta, out int volumeDelta)
+    private unsafe bool TryGetCompactVolumeWheelDelta(int rawDelta, out int volumeDelta)
     {
         volumeDelta = 0;
-        if (rawDelta == 0) return false;
+        if (rawDelta == 0)
+        {
+            return false;
+        }
 
-        var state = new VnVolumeWheelState
+        var state = new PlatformShellNative.VnVolumeWheelStateV2
         {
             Accumulator = _compactVolumeWheelAccumulator,
             LastWheelUtcTicks = _lastCompactVolumeWheelUtc.Ticks,
             SuppressUntilUtcTicks = _suppressCompactVolumeWheelUntilUtc.Ticks,
             IsWheelActive = _isCompactVolumeWheelActive ? (byte)1 : (byte)0
         };
-
-        if (vn_mainwindow_step_volume_wheel(
-                ref state,
-                rawDelta,
-                DateTime.UtcNow.Ticks,
-                _isVolumeIndicatorActive ? (byte)1 : (byte)0,
-                out volumeDelta,
-                out byte accepted,
-                out byte suppressed) != 0)
+        var req = new PlatformShellNative.VnVolumeWheelStepRequest
+        {
+            NowUtcTicks = DateTime.UtcNow.Ticks,
+            RawDelta = rawDelta,
+            IndicatorActive = _isVolumeIndicatorActive ? (byte)1 : (byte)0
+        };
+        PlatformShellNative.VnVolumeWheelStepOut res = default;
+        if (PlatformShellNative.vn_shell_step_volume_wheel_v2(&state, &req, &res) != (int)NativeStatus.Ok)
         {
             return false;
         }
 
-        if (suppressed != 0)
+        if (res.Suppressed != 0)
         {
             ResetCompactVolumeWheelIntent();
             return false;
         }
 
+        volumeDelta = res.VolumeDelta;
         _compactVolumeWheelAccumulator = state.Accumulator;
         _lastCompactVolumeWheelUtc = state.LastWheelUtcTicks <= 0
             ? DateTime.MinValue
             : new DateTime(state.LastWheelUtcTicks, DateTimeKind.Utc);
         _isCompactVolumeWheelActive = state.IsWheelActive != 0;
-        return accepted != 0;
+        return res.Accepted != 0;
     }
 
     private bool _volumeBaselinePending;
@@ -328,7 +319,19 @@ public partial class MainWindow
     private int _lastVolumeHudActiveTicks = -1;
     private int _volumeIndicatorTransitionVersion;
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnVolumeHudStateRequest
+    {
+        public double Volume;
+        public double TrackWidth;
+        public double LabelWidth;
+        public double MinLeftX;
+        public int TickCount;
+        public byte Muted;
+        private byte _pad0, _pad1, _pad2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct VnVolumeHudLayoutOut
     {
         public int Percentage;
@@ -336,9 +339,23 @@ public partial class MainWindow
         public int HighlightStartTick;
         public int IconCodepoint;
         public double LabelOffsetX;
+        private long _pad0;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnVolumeHudPaletteRequest
+    {
+        public int TickCount;
+        public int ActiveTicks;
+        public int HighlightStartTick;
+        public byte MediaR;
+        public byte MediaG;
+        public byte MediaB;
+        public byte HasMediaTint;
+        private long _pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct VnVolumeHudOverscrollOut
     {
         public double ScaleX;
@@ -347,7 +364,19 @@ public partial class MainWindow
         public double OriginX;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnVolumeHudTransitionRequest
+    {
+        public double CollapsedWidth;
+        public double CollapsedHeight;
+        public double CollapsedRadius;
+        public byte Entering;
+        public byte IslandMode;
+        public byte EnableBlur;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct VnVolumeHudTransitionParamsOut
     {
         public double HudFromScaleX;
@@ -367,45 +396,29 @@ public partial class MainWindow
         public int FadeDurationMs;
     }
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_animation_compute_volume_hud_state(
-        double volume,
-        byte muted,
-        int tickCount,
-        double trackWidth,
-        double labelWidth,
-        double minLeftX,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_animation_compute_volume_hud_state_v2(
+        in VnVolumeHudStateRequest req,
         out VnVolumeHudLayoutOut outLayout,
         byte* outTickStates,
         int tickCap);
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_animation_compute_volume_hud_palette(
-        int tickCount,
-        int activeTicks,
-        int highlightStartTick,
-        byte mediaR,
-        byte mediaG,
-        byte mediaB,
-        byte hasMediaTint,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_animation_compute_volume_hud_palette_v2(
+        in VnVolumeHudPaletteRequest req,
         uint* outArgb,
         double* outScaleY,
         int tickCap);
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_animation_compute_volume_overscroll_spring(
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_animation_compute_volume_overscroll_spring_v2(
         double currentVolume,
         double stepDelta,
         out VnVolumeHudOverscrollOut outOverscroll);
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_animation_compute_volume_hud_transition(
-        byte entering,
-        byte islandMode,
-        byte enableBlur,
-        double collapsedWidth,
-        double collapsedHeight,
-        double collapsedRadius,
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_animation_compute_volume_hud_transition_v2(
+        in VnVolumeHudTransitionRequest req,
         out VnVolumeHudTransitionParamsOut outParams);
 
     private void ClearVolumeIndicatorTransitionEffects()
@@ -537,13 +550,17 @@ public partial class MainWindow
             ? VolumeIndicatorPercentText.ActualWidth
             : 28.0;
 
-        if (vn_animation_compute_volume_hud_state(
-                volume,
-                isMuted ? (byte)1 : (byte)0,
-                VolumeHudTickCount,
-                trackWidth,
-                approxLabelWidth,
-                30.0,
+        var stateReq = new VnVolumeHudStateRequest
+        {
+            Volume = volume,
+            TrackWidth = trackWidth,
+            LabelWidth = approxLabelWidth,
+            MinLeftX = 30.0,
+            TickCount = VolumeHudTickCount,
+            Muted = isMuted ? (byte)1 : (byte)0
+        };
+        if (vn_animation_compute_volume_hud_state_v2(
+                in stateReq,
                 out var layout,
                 tickStates,
                 VolumeHudTickCount) != 0)
@@ -571,13 +588,9 @@ public partial class MainWindow
 
             if (Math.Abs(measuredLabelW - approxLabelWidth) > 0.5)
             {
-                _ = vn_animation_compute_volume_hud_state(
-                    volume,
-                    isMuted ? (byte)1 : (byte)0,
-                    VolumeHudTickCount,
-                    trackWidth,
-                    measuredLabelW,
-                    30.0,
+                stateReq.LabelWidth = measuredLabelW;
+                _ = vn_animation_compute_volume_hud_state_v2(
+                    in stateReq,
                     out layout,
                     tickStates,
                     VolumeHudTickCount);
@@ -597,14 +610,18 @@ public partial class MainWindow
             }
         }
 
-        if (vn_animation_compute_volume_hud_palette(
-                VolumeHudTickCount,
-                layout.ActiveTicks,
-                layout.HighlightStartTick,
-                _volumeHudMediaColor.R,
-                _volumeHudMediaColor.G,
-                _volumeHudMediaColor.B,
-                _hasVolumeHudMediaTint ? (byte)1 : (byte)0,
+        var paletteReq = new VnVolumeHudPaletteRequest
+        {
+            TickCount = VolumeHudTickCount,
+            ActiveTicks = layout.ActiveTicks,
+            HighlightStartTick = layout.HighlightStartTick,
+            MediaR = _volumeHudMediaColor.R,
+            MediaG = _volumeHudMediaColor.G,
+            MediaB = _volumeHudMediaColor.B,
+            HasMediaTint = _hasVolumeHudMediaTint ? (byte)1 : (byte)0
+        };
+        if (vn_animation_compute_volume_hud_palette_v2(
+                in paletteReq,
                 tickArgb,
                 tickScaleY,
                 VolumeHudTickCount) == 0)
@@ -655,7 +672,7 @@ public partial class MainWindow
     private void PlayVolumeOverscrollSpring(double currentVolume, double stepDelta)
     {
         if (AnimationConfig.ReduceMotion || VolumeIndicatorContainer == null) return;
-        if (vn_animation_compute_volume_overscroll_spring(currentVolume, stepDelta, out var over) != 0) return;
+        if (vn_animation_compute_volume_overscroll_spring_v2(currentVolume, stepDelta, out var over) != 0) return;
         if (Math.Abs(over.TranslateX) < 0.01) return;
 
         VolumeIndicatorContainer.RenderTransformOrigin = new Point(over.OriginX, 0.5);
@@ -844,14 +861,16 @@ public partial class MainWindow
             SuppressPrivacyDot();
 
             bool enableBlur = _settings.EnableBlurEffects && !AnimationConfig.ReduceMotion;
-            if (vn_animation_compute_volume_hud_transition(
-                    1,
-                    _settings.EnableDynamicIslandMode ? (byte)1 : (byte)0,
-                    enableBlur ? (byte)1 : (byte)0,
-                    _collapsedWidth,
-                    _collapsedHeight,
-                    _cornerRadiusCollapsed,
-                    out var trans) != 0)
+            var enterReq = new VnVolumeHudTransitionRequest
+            {
+                CollapsedWidth = _collapsedWidth,
+                CollapsedHeight = _collapsedHeight,
+                CollapsedRadius = _cornerRadiusCollapsed,
+                Entering = 1,
+                IslandMode = _settings.EnableDynamicIslandMode ? (byte)1 : (byte)0,
+                EnableBlur = enableBlur ? (byte)1 : (byte)0
+            };
+            if (vn_animation_compute_volume_hud_transition_v2(in enterReq, out var trans) != 0)
             {
                 trans = new VnVolumeHudTransitionParamsOut
                 {
@@ -1021,14 +1040,16 @@ public partial class MainWindow
         VolumeIndicatorContainer.IsHitTestVisible = false;
 
         bool enableBlur = _settings.EnableBlurEffects && !AnimationConfig.ReduceMotion;
-        if (vn_animation_compute_volume_hud_transition(
-                0,
-                _settings.EnableDynamicIslandMode ? (byte)1 : (byte)0,
-                enableBlur ? (byte)1 : (byte)0,
-                _collapsedWidth,
-                _collapsedHeight,
-                _cornerRadiusCollapsed,
-                out var trans) != 0)
+        var exitReq = new VnVolumeHudTransitionRequest
+        {
+            CollapsedWidth = _collapsedWidth,
+            CollapsedHeight = _collapsedHeight,
+            CollapsedRadius = _cornerRadiusCollapsed,
+            Entering = 0,
+            IslandMode = _settings.EnableDynamicIslandMode ? (byte)1 : (byte)0,
+            EnableBlur = enableBlur ? (byte)1 : (byte)0
+        };
+        if (vn_animation_compute_volume_hud_transition_v2(in exitReq, out var trans) != 0)
         {
             trans = new VnVolumeHudTransitionParamsOut
             {
@@ -1228,8 +1249,6 @@ public partial class MainWindow
         if (restoreMedia) RestoreCompactMediaPresentation();
     }
 
-    #region Volume Indicator Drag
-
     private bool _isDraggingVolumeIndicator = false;
 
     private void VolumeIndicator_MouseDown(object sender, MouseButtonEventArgs e)
@@ -1286,8 +1305,6 @@ public partial class MainWindow
             UpdateVolumeIcon(newVolume, false);
         }
     }
-
-    #endregion
 
     private void VolumeIcon_MouseDown(object sender, MouseButtonEventArgs e)
     {
@@ -1421,6 +1438,4 @@ public partial class MainWindow
     {
         _viewModel.AudioMixer.UpdateState(volume, isMuted);
     }
-
-    #endregion
 }

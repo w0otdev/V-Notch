@@ -1,0 +1,44 @@
+{
+  "runtimeLogCases": [
+    { "relativePath": "vnotch-debug.log", "shouldBeDeleted": true },
+    { "relativePath": "vnotch-debug.log.old", "shouldBeDeleted": true },
+    { "relativePath": "vnotch-debug.log.1", "shouldBeDeleted": true },
+    { "relativePath": "vnotch-debug.log.2026-11-26", "shouldBeDeleted": true },
+    { "relativePath": "vnotch-crash.log", "shouldBeDeleted": true },
+    { "relativePath": "vnotch-crash.log.old", "shouldBeDeleted": true },
+    { "relativePath": "vnotch-crash.log.dmp", "shouldBeDeleted": true },
+    { "relativePath": "V-Notch.exe", "shouldBeDeleted": false },
+    { "relativePath": "settings.json", "shouldBeDeleted": false },
+    { "relativePath": "other.log", "shouldBeDeleted": false },
+    { "relativePath": "vnotch-debug.txt", "shouldBeDeleted": false },
+    { "relativePath": "logs\\vnotch-debug.log", "shouldBeDeleted": false }
+  ],
+  "tempArtifactCases": {
+    "rootFiles": [
+      { "name": "V-Notch-Setup.exe", "shouldBeDeleted": true },
+      { "name": "V-Notch-Setup-SelfContained.exe", "shouldBeDeleted": true },
+      { "name": "V-Notch-Setup.exe.manifest.json", "shouldBeDeleted": true },
+      { "name": "V-Notch-Setup.exe.sig", "shouldBeDeleted": true },
+      { "name": "V-Notch-Setup-SelfContained.exe.manifest.json", "shouldBeDeleted": true },
+      { "name": "V-Notch-Setup-SelfContained.exe.sig", "shouldBeDeleted": true },
+      { "name": "V-Notch-Other.exe", "shouldBeDeleted": false },
+      { "name": "notes.txt", "shouldBeDeleted": false },
+      { "name": "V-Notch-Setup.exe.bak", "shouldBeDeleted": false }
+    ],
+    "vnotchSubdirs": [
+      { "name": "staging-123", "shouldBeDeleted": true },
+      { "name": "download-abc", "shouldBeDeleted": true },
+      { "name": "abc.recovery", "shouldBeDeleted": false },
+      { "name": "XYZ.RECOVERY", "shouldBeDeleted": false }
+    ],
+    "vnotchRootFiles": [
+      { "name": "keep-file.txt", "shouldBeDeleted": false }
+    ]
+  },
+  "startInfoCommandCases": [
+    { "folderName": "simple-install", "ownerPid": 1234 },
+    { "folderName": "with spaces and (parens)", "ownerPid": 42 },
+    { "folderName": "quote's $env; & %TEMP%", "ownerPid": 99999 },
+    { "folderName": "unicode-ỨngDụng-日本語", "ownerPid": 7 }
+  ]
+}

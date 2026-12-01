@@ -1,0 +1,81 @@
+[package]
+name = "vnotch-bench"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dev-dependencies]
+vnotch-core = { path = "../vnotch-core" }
+vnotch-ffi = { path = "../vnotch-ffi" }
+criterion.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+
+[[bench]]
+name = "abi_smoke"
+harness = false
+
+[[bench]]
+name = "m01_foundation"
+harness = false
+
+[[bench]]
+name = "m02_security_i18n_log"
+harness = false
+
+[[bench]]
+name = "m03_settings_perf_update"
+harness = false
+
+[[bench]]
+name = "m04_platform_shell"
+harness = false
+
+[[bench]]
+name = "m05_power_privacy_notify"
+harness = false
+
+[[bench]]
+name = "m06_imaging_color"
+harness = false
+
+[[bench]]
+name = "m07_audio_dsp"
+harness = false
+
+[[bench]]
+name = "m08_clipboard"
+harness = false
+
+[[bench]]
+name = "m09_spotlight"
+harness = false
+
+[[bench]]
+name = "m10_media_lyrics"
+harness = false
+
+[[bench]]
+name = "m11_translation"
+harness = false
+
+[[bench]]
+name = "m12_glass"
+harness = false
+
+[[bench]]
+name = "m13_webcam"
+harness = false
+
+[[bench]]
+name = "m14_app_setup"
+harness = false
+
+[lints]
+workspace = true

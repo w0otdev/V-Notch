@@ -1,0 +1,36 @@
+{
+  "description": "M04 navigation tab ordering, hysteresis slot calculation, neighbor offset, and unique CSV token parsing golden dataset.",
+  "hysteresisCases": [
+    { "currentTarget": 1, "visualPos": 44.0, "pitch": 44.0, "totalSlots": 6, "expectedSlot": 1 },
+    { "currentTarget": 1, "visualPos": 68.0, "pitch": 44.0, "totalSlots": 6, "expectedSlot": 1 },
+    { "currentTarget": 1, "visualPos": 68.3, "pitch": 44.0, "totalSlots": 6, "expectedSlot": 2 },
+    { "currentTarget": 2, "visualPos": 64.0, "pitch": 44.0, "totalSlots": 6, "expectedSlot": 2 },
+    { "currentTarget": 2, "visualPos": 63.7, "pitch": 44.0, "totalSlots": 6, "expectedSlot": 1 },
+    { "currentTarget": 0, "visualPos": 500.0, "pitch": 44.0, "totalSlots": 6, "expectedSlot": 5 },
+    { "currentTarget": 5, "visualPos": -200.0, "pitch": 44.0, "totalSlots": 6, "expectedSlot": 0 }
+  ],
+  "neighborOffsetCases": [
+    { "index": 0, "initialSlot": 3, "targetSlot": 1, "pitch": 44.0, "expectedOffset": 0.0 },
+    { "index": 1, "initialSlot": 3, "targetSlot": 1, "pitch": 44.0, "expectedOffset": 44.0 },
+    { "index": 2, "initialSlot": 3, "targetSlot": 1, "pitch": 44.0, "expectedOffset": 44.0 },
+    { "index": 3, "initialSlot": 3, "targetSlot": 1, "pitch": 44.0, "expectedOffset": 0.0 },
+    { "index": 1, "initialSlot": 1, "targetSlot": 4, "pitch": 44.0, "expectedOffset": 0.0 },
+    { "index": 2, "initialSlot": 1, "targetSlot": 4, "pitch": 44.0, "expectedOffset": -44.0 },
+    { "index": 4, "initialSlot": 1, "targetSlot": 4, "pitch": 44.0, "expectedOffset": -44.0 },
+    { "index": 5, "initialSlot": 1, "targetSlot": 4, "pitch": 44.0, "expectedOffset": 0.0 },
+    { "index": 2, "initialSlot": 2, "targetSlot": 2, "pitch": 44.0, "expectedOffset": 0.0 }
+  ],
+  "parseUniqueTokenCases": [
+    { "raw": "", "expected": [] },
+    { "raw": " , \t , \u00A0 , \u3000 ", "expected": [] },
+    { "raw": "Media,Secondary,Timer", "expected": ["Media", "Secondary", "Timer"] },
+    { "raw": " Media , media , MEDIA , Timer , \u3000Camera\u00A0 , timer ", "expected": ["Media", "Timer", "Camera"] },
+    { "raw": "AiUsage,,AudioMixer,Secondary,Media,Camera,Timer", "expected": ["AiUsage", "AudioMixer", "Secondary", "Media", "Camera", "Timer"] }
+  ],
+  "resolveFullOrderCases": [
+    { "rawOrder": null, "expected": ["Media", "Secondary", "Timer", "AudioMixer", "Camera", "AiUsage"] },
+    { "rawOrder": "", "expected": ["Media", "Secondary", "Timer", "AudioMixer", "Camera", "AiUsage"] },
+    { "rawOrder": "Timer, media", "expected": ["Timer", "media", "Secondary", "AudioMixer", "Camera", "AiUsage"] },
+    { "rawOrder": "Custom,Timer,Timer", "expected": ["Custom", "Timer", "Media", "Secondary", "AudioMixer", "Camera", "AiUsage"] }
+  ]
+}

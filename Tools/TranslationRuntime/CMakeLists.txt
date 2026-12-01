@@ -44,7 +44,7 @@ endif()
 # The public processor header exposes absl::Status and absl::Span.
 target_link_libraries(sentencepiece-static INTERFACE absl::status)
 
-add_library(VNotchTranslation SHARED ../../Native/Services/Translation/LiteTranslationRuntime.cpp)
+add_library(VNotchTranslation SHARED LiteTranslationRuntime.cpp)
 target_compile_options(VNotchTranslation PRIVATE /std:c++latest /O2 /utf-8 /EHsc)
 target_include_directories(VNotchTranslation PRIVATE "${CT2_SOURCE}/include" "${SPM_SOURCE}/src")
 target_link_libraries(VNotchTranslation PRIVATE "${CT2_IMPORT_LIB}" sentencepiece-static)

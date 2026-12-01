@@ -3,20 +3,21 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
 
 internal sealed partial class MenuSurfaceSpring
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct State
     {
         public double ScaleX, ScaleY, X, Y, Opacity;
         public double ScaleXVelocity, ScaleYVelocity, XVelocity, YVelocity, OpacityVelocity;
     }
 
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_animation_step_menu_surface")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_menu_surface_v2")]
     private static partial int Step(ref State state, double seconds, byte reduced, out byte settled);
 
     private static readonly ConditionalWeakTable<FrameworkElement, MenuSurfaceSpring> Motions = new();

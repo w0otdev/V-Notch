@@ -1,6 +1,5 @@
-using System.Net;
-using System.Net.Http;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -26,12 +25,13 @@ public sealed class SpotlightAiPresentationTests
     public void StreamingConversationRendersBothTurnsAndResetsToWelcome(bool reducedMotion) => Run(reducedMotion, async ct =>
     {
         string? requestBody = null;
-        using var client = new HttpClient(new Handler(async (request, token) =>
+        using var aiService = new SpotlightAiService((body, token, onUsage) =>
         {
-            requestBody = await request.Content!.ReadAsStringAsync(token);
-            return Stream("Hello **world**.\n\n- One\n- Two");
-        }));
-        using var fixture = new SpotlightWindowFixture(Settings(), new SpotlightAiService(client), saveChatHistory: true);
+            requestBody = body;
+            onUsage?.Invoke(new AiUsageSnapshot(Tokens: 12));
+            return SingleChunkAsync("Hello **world**.\n\n- One\n- Two", token);
+        });
+        using var fixture = new SpotlightWindowFixture(Settings(), aiService, saveChatHistory: true);
         var window = fixture.Window;
         window.ShowSpotlight();
         Invoke(window, "ToggleAiMode");
@@ -40,7 +40,7 @@ public sealed class SpotlightAiPresentationTests
         await (Task)Invoke(window, "SendAiAsync")!;
         Assert.NotNull(requestBody);
         using var json = JsonDocument.Parse(requestBody);
-        Assert.Equal("Explain this", json.RootElement.GetProperty("messages")[0].GetProperty("content").GetString());
+        Assert.Equal("Explain this", json.RootElement.GetProperty("messages")[0].GetProperty("Content").GetString());
         var history = Field<List<SpotlightAiMessage>>(window, "_aiHistory");
         Assert.Equal(2, history.Count);
         Assert.False(history[1].IsIncomplete);
@@ -57,7 +57,7 @@ public sealed class SpotlightAiPresentationTests
             "Stop button fades out after completion", ct);
         Assert.Equal(Visibility.Collapsed, window.AiStopButton.Visibility);
         await WpfFrameWaiter.UntilAsync(() => window.AiUsageRow.Visibility == Visibility.Visible, "stream usage published", ct);
-        var store = new SpotlightChatStore(System.IO.Path.Combine(fixture.DirectoryPath, "chats.enc"));
+        using var store = new SpotlightChatStore(System.IO.Path.Combine(fixture.DirectoryPath, "chats.enc"));
         await window.FlushPersistenceAsync();
         Assert.Equal(history, (await store.LoadAsync((await store.ListAsync(0, 40)).Items.Single().Id))!.Messages);
         string originalId = Field<string>(window, "_chatId");
@@ -72,17 +72,20 @@ public sealed class SpotlightAiPresentationTests
     });
 
     [Theory]
-    [InlineData(401, "spotlight.ai.authError")]
-    [InlineData(429, "spotlight.ai.rateError")]
-    [InlineData(500, "spotlight.ai.serverError")]
-    [InlineData(200, "spotlight.ai.emptyError")]
-    public void FailedRequestRestoresPromptAndCanRetry(int status, string error) => Run(false, async ct =>
+    [InlineData("spotlight.ai.authError")]
+    [InlineData("spotlight.ai.rateError")]
+    [InlineData("spotlight.ai.serverError")]
+    [InlineData("spotlight.ai.emptyError")]
+    public void FailedRequestRestoresPromptAndCanRetry(string error) => Run(false, async ct =>
     {
         int attempts = 0;
-        using var client = new HttpClient(new Handler((_, _) => Task.FromResult(++attempts == 2
-            ? Stream("Retry succeeded")
-            : new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent("data: [DONE]\n\n") })));
-        using var fixture = new SpotlightWindowFixture(Settings(), new SpotlightAiService(client));
+        using var aiService = new SpotlightAiService((_, token, _) =>
+        {
+            if (++attempts == 2)
+                return SingleChunkAsync("Retry succeeded", token);
+            return FailStreamAsync(new SpotlightAiException(error), token);
+        });
+        using var fixture = new SpotlightWindowFixture(Settings(), aiService);
         var window = fixture.Window;
         window.ShowSpotlight();
         Invoke(window, "ToggleAiMode");
@@ -115,14 +118,8 @@ public sealed class SpotlightAiPresentationTests
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool cancelled = false;
-        using var client = new HttpClient(new Handler(async (_, token) =>
-        {
-            started.TrySetResult();
-            try { await Task.Delay(Timeout.Infinite, token); }
-            catch (OperationCanceledException) { cancelled = true; throw; }
-            return Stream("unreachable");
-        }));
-        using var fixture = new SpotlightWindowFixture(Settings(), new SpotlightAiService(client));
+        using var aiService = new SpotlightAiService((_, token, _) => CancelStreamAsync(started, () => cancelled = true, token));
+        using var fixture = new SpotlightWindowFixture(Settings(), aiService);
         var window = fixture.Window;
         window.ShowSpotlight();
         Invoke(window, "ToggleAiMode");
@@ -224,8 +221,12 @@ public sealed class SpotlightAiPresentationTests
         if (condition == "configure") settings.SpotlightOpenAIApiKey = "";
         if (condition == "privacyBlocked") settings.EnableLocalOnlyMode = true;
         int requests = 0;
-        using var client = new HttpClient(new Handler((_, _) => { requests++; throw new HttpRequestException("test failure"); }));
-        using var fixture = new SpotlightWindowFixture(settings, new SpotlightAiService(client));
+        using var aiService = new SpotlightAiService((_, token, _) =>
+        {
+            requests++;
+            return FailStreamAsync(new SpotlightAiException("spotlight.ai.networkError"), token);
+        });
+        using var fixture = new SpotlightWindowFixture(settings, aiService);
         var window = fixture.Window;
         Invoke(window, "ToggleAiMode");
         window.SearchBox.Text = condition == "tooLong" ? new string('x', 16001) : "Test question";
@@ -241,12 +242,12 @@ public sealed class SpotlightAiPresentationTests
     public void ConversationContextDropsIncompleteTurnsAndBoundsRequestWithoutLosingTranscript() => Run(true, async ct =>
     {
         string? requestBody = null;
-        using var client = new HttpClient(new Handler(async (request, token) =>
+        using var aiService = new SpotlightAiService((body, token, _) =>
         {
-            requestBody = await request.Content!.ReadAsStringAsync(token);
-            return Stream("Answer");
-        }));
-        using var fixture = new SpotlightWindowFixture(Settings(), new SpotlightAiService(client));
+            requestBody = body;
+            return SingleChunkAsync("Answer", token);
+        });
+        using var fixture = new SpotlightWindowFixture(Settings(), aiService);
         var window = fixture.Window;
         Invoke(window, "ToggleAiMode");
         Set(window, "_aiConversationProvider", "OpenAI");
@@ -263,8 +264,8 @@ public sealed class SpotlightAiPresentationTests
         using var json = JsonDocument.Parse(requestBody!);
         var messages = json.RootElement.GetProperty("messages");
         Assert.True(messages.GetArrayLength() <= 21);
-        Assert.True(messages.EnumerateArray().Sum(m => m.GetProperty("content").GetString()!.Length) <= 64000);
-        Assert.DoesNotContain(messages.EnumerateArray(), m => m.GetProperty("content").GetString()!.EndsWith("14", StringComparison.Ordinal));
+        Assert.True(messages.EnumerateArray().Sum(m => m.GetProperty("Content").GetString()!.Length) <= 64000);
+        Assert.DoesNotContain(messages.EnumerateArray(), m => m.GetProperty("Content").GetString()!.EndsWith("14", StringComparison.Ordinal));
         Assert.Equal(32, history.Count);
         Assert.Equal("Follow up", history[^2].Content);
         Assert.Equal("Answer", history[^1].Content);
@@ -283,16 +284,14 @@ public sealed class SpotlightAiPresentationTests
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         CancellationToken requestToken = default;
-        using var client = new HttpClient(new Handler(async (_, token) =>
+        using var aiService = new SpotlightAiService((_, token, _) =>
         {
             requestToken = token;
-            started.TrySetResult();
-            await release.Task.WaitAsync(token);
-            return Stream("Completed in the background");
-        }));
+            return DelayedChunkAsync(started, release, "Completed in the background", token);
+        });
         var settings = Settings();
         settings.SpotlightDefaultAi = false;
-        using var fixture = new SpotlightWindowFixture(settings, new SpotlightAiService(client), saveChatHistory: true);
+        using var fixture = new SpotlightWindowFixture(settings, aiService, saveChatHistory: true);
         var window = fixture.Window;
         window.ShowSpotlight();
         Invoke(window, "ToggleAiMode");
@@ -339,14 +338,11 @@ public sealed class SpotlightAiPresentationTests
     public void OrbsFollowWaitingStreamingMotionPreferenceAndVisibility() => Run(false, async ct =>
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var client = new HttpClient(new Handler(async (_, token) =>
-        {
-            await release.Task.WaitAsync(token);
-            return Stream(string.Join(" ", Enumerable.Repeat("The orb follows the response as it is composed.", 8)));
-        }));
+        using var aiService = new SpotlightAiService((_, token, _) =>
+            DelayedChunkAsync(null, release, string.Join(" ", Enumerable.Repeat("The orb follows the response as it is composed.", 8)), token));
         var settings = Settings();
         settings.SpotlightAiWordsPerSecond = 30;
-        using var fixture = new SpotlightWindowFixture(settings, new SpotlightAiService(client));
+        using var fixture = new SpotlightWindowFixture(settings, aiService);
         var window = fixture.Window;
         window.ShowSpotlight();
         Invoke(window, "ToggleAiMode");
@@ -455,15 +451,6 @@ public sealed class SpotlightAiPresentationTests
         return settings;
     }
 
-    private static HttpResponseMessage Stream(string text) => new(HttpStatusCode.OK)
-    {
-        Content = new StringContent("data: " + JsonSerializer.Serialize(new
-        {
-            choices = new[] { new { delta = new { content = text } } },
-            usage = new { total_tokens = 12 }
-        }) + "\n\ndata: [DONE]\n\n")
-    };
-
     private static void Run(bool reducedMotion, Func<CancellationToken, Task> action) => SharedStaTestRunner.RunAsync(async ct =>
     {
         bool previous = AnimationConfig.ReduceMotion;
@@ -484,8 +471,46 @@ public sealed class SpotlightAiPresentationTests
         }
     }
 
-    private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    private static async IAsyncEnumerable<string> SingleChunkAsync(
+        string text,
+        [EnumeratorCancellation] CancellationToken token)
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request, cancellationToken);
+        await Task.Yield();
+        token.ThrowIfCancellationRequested();
+        yield return text;
+    }
+
+    private static async IAsyncEnumerable<string> FailStreamAsync(
+        Exception error,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        await Task.Yield();
+        token.ThrowIfCancellationRequested();
+        throw error;
+#pragma warning disable CS0162
+        yield break;
+#pragma warning restore CS0162
+    }
+
+    private static async IAsyncEnumerable<string> CancelStreamAsync(
+        TaskCompletionSource started,
+        Action onCancelled,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        started.TrySetResult();
+        try { await Task.Delay(Timeout.Infinite, token); }
+        catch (OperationCanceledException) { onCancelled(); throw; }
+        yield break;
+    }
+
+    private static async IAsyncEnumerable<string> DelayedChunkAsync(
+        TaskCompletionSource? started,
+        TaskCompletionSource release,
+        string text,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        started?.TrySetResult();
+        await release.Task.WaitAsync(token);
+        yield return text;
     }
 }

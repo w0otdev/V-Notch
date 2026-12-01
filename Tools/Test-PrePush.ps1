@@ -10,14 +10,12 @@ $ErrorActionPreference = 'Stop'
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $repoRoot = Split-Path $PSScriptRoot -Parent
 # Publish and coverage builds can remove each other's PDBs when they share obj/bin.
-# Keep the complete validation graph (including native intermediates) separate,
+# Keep the complete validation graph separate,
 # and use the same paths for restore, build, and --no-build test execution.
 $validationArtifacts = Join-Path $repoRoot 'artifacts/pre-push'
 $validationLock = $null
 $validationArguments = @(
-    "-p:ArtifactsPath=$validationArtifacts",
-    "-p:VNotchNativeArtifactPath=$(Join-Path $validationArtifacts 'native/VNotch.Native.dll')",
-    "-p:_VNotchNativeObjDir=$(Join-Path $validationArtifacts 'native/obj')"
+    "-p:ArtifactsPath=$validationArtifacts"
 )
 Push-Location $repoRoot
 
@@ -174,11 +172,8 @@ try {
                 $testHostProcess.WaitForExit()
             }
         }
-        Invoke-Step 'Build Release including native library (-warnaserror)' {
-            # Local checks do not download a verified native artifact like CI.
-            # Build the DLL from this checkout so managed imports and native ABI
-            # stay in sync. MSBuild still skips up-to-date native compilation.
-            & dotnet build V-Notch.sln --configuration Release -warnaserror -nologo -v:q -clp:NoSummary -m -p:SkipNativeCompile=false -p:NativeFastCompile=true @validationArguments
+        Invoke-Step 'Build Release (-warnaserror)' {
+            & dotnet build V-Notch.sln --configuration Release -warnaserror -nologo -v:q -clp:NoSummary -m @validationArguments
         }
     }
 

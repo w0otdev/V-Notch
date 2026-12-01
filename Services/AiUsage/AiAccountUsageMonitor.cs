@@ -1,161 +1,341 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services.AiUsage;
 
 internal sealed class AiAccountUsageMonitor : IAsyncDisposable
 {
-    internal static AiAccountUsageMonitor Shared { get; } = new(new CodexAccountUsageReader());
-    private readonly ICodexAccountUsageReader _codex;
-    private readonly Func<AiAccountUsage> _claude;
-    private readonly Func<DateTimeOffset> _utcNow;
+    private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
+
     private readonly object _gate = new();
-    private readonly SemaphoreSlim _refresh = new(1, 1);
-    private readonly AiQuotaNotifications _quotaNotifications = new();
-    private readonly AiUsagePollPolicy _codexPollPolicy = new();
-    private CancellationTokenSource? _lifetime;
-    private Task _loop = Task.CompletedTask;
-    private readonly List<Task> _retired = [];
-    private (bool Enabled, bool Codex, bool Claude, bool Blocked, string Path) _options;
-    private DateTimeOffset _nextCodexRead;
-    private DateTimeOffset _nextManualCodexRead;
+    private readonly object _settingsGate = new();
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
+    private readonly AiUsageMonitorHandle _handle;
+    private readonly IDisposable _subscription;
+    private readonly Action<bool>? _refreshRunner;
+    private MonitorOptions _options;
     private bool _disposed;
-    internal AiAccountUsageMonitor(ICodexAccountUsageReader codex, Func<AiAccountUsage>? claude = null,
-        Func<DateTimeOffset>? utcNow = null)
-    { _codex = codex; _claude = claude ?? (() => ClaudeUsageBridge.Read()); _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow); }
+
+    internal AiAccountUsageMonitor(Action<bool>? refreshRunner = null)
+    {
+        _refreshRunner = refreshRunner;
+        _handle = AiUsageMonitorHandle.Create(M05SessionChannel.Shared.SessionId);
+        _subscription = M05SessionChannel.Shared.Subscribe(OnSessionEvent);
+    }
+
+    internal static AiAccountUsageMonitor Shared { get; } = new();
 
     internal AiAccountUsage Codex { get; private set; } = new("Codex", AiUsageState.Disabled);
+
     internal AiAccountUsage Claude { get; private set; } = new("Claude", AiUsageState.Disabled);
+
     internal event EventHandler? Updated;
+
     internal event Action<IReadOnlyList<AiQuotaAlert>>? QuotaLow;
 
     internal void ApplySettings(NotchSettings settings)
     {
         AiUsageAppearance.Apply(settings);
-        var options = (settings.EnableAiUsageMonitoring, settings.TrackCodexUsage, settings.TrackClaudeUsage,
-            settings.EnableLocalOnlyMode || !settings.AllowOnlineAi, settings.CodexUsageExecutable ?? "");
-        CancellationTokenSource? previous;
+        bool blocked = settings.EnableLocalOnlyMode || !settings.AllowOnlineAi;
+        var next = new MonitorOptions(
+            settings.EnableAiUsageMonitoring,
+            settings.TrackCodexUsage,
+            settings.TrackClaudeUsage,
+            blocked,
+            settings.CodexUsageExecutable ?? string.Empty);
+
         lock (_gate)
         {
-            if (_disposed || options == _options) return;
-            _options = options;
-            previous = _lifetime;
-            _retired.RemoveAll(t => t.IsCompleted);
-            _retired.Add(_loop);
-            var source = new CancellationTokenSource();
-            _lifetime = source;
-            CancellationToken lifetime = source.Token;
-            _nextCodexRead = default;
-            _nextManualCodexRead = default;
-            _codexPollPolicy.Reset();
-            var state = !options.Item1 ? AiUsageState.Disabled : options.Item4 ? AiUsageState.PrivacyBlocked : AiUsageState.Loading;
-            Codex = new("Codex", options.Item2 ? state : AiUsageState.Disabled);
-            Claude = new("Claude", options.Item3 ? state : AiUsageState.Disabled);
-            _loop = options.Item1 && ((options.Item2 && !options.Item4) || options.Item3)
-                ? Task.Run(() => RunAsync(lifetime)) : Task.CompletedTask;
-        }
-        previous?.Cancel();
-        previous?.Dispose();
-        Updated?.Invoke(this, EventArgs.Empty);
-    }
+            if (_disposed || next == _options)
+            {
+                return;
+            }
 
-    private async Task RunAsync(CancellationToken token)
-    {
+            _options = next;
+            Codex = new("Codex", ResolveInitialState(next.Enabled, next.Codex, next.Blocked));
+            Claude = new("Claude", ResolveInitialState(next.Enabled, next.Claude, blocked: false));
+        }
+
         try
         {
-            token.ThrowIfCancellationRequested();
-            await RefreshCoreAsync(token, token, wait: true).ConfigureAwait(false);
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
-            while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false)) await RefreshCoreAsync(token, token, wait: true).ConfigureAwait(false);
+            lock (_settingsGate)
+            {
+                string settingsJson;
+                lock (_gate)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    MonitorOptions current = _options;
+                    bool enableCodex = current.Enabled && current.Codex && !current.Blocked;
+                    bool enableClaude = current.Enabled && current.Claude;
+                    settingsJson = JsonSerializer.Serialize(
+                        new MonitorSettingsDto(
+                            enableCodex,
+                            enableClaude,
+                            string.IsNullOrWhiteSpace(current.CodexPath) ? null : current.CodexPath),
+                        JsonOptions);
+                }
+
+                _handle.ApplySettingsJson(settingsJson);
+            }
         }
-        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        Updated?.Invoke(this, EventArgs.Empty);
     }
 
     internal async Task RefreshAsync(CancellationToken token = default, bool forceCodex = false)
     {
-        CancellationToken lifetime;
         lock (_gate)
         {
-            if (_disposed || !_options.Enabled || _lifetime == null) return;
-            lifetime = _lifetime.Token;
+            if (_disposed || !_options.Enabled)
+            {
+                return;
+            }
         }
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime);
-        await RefreshCoreAsync(lifetime, linked.Token, wait: false, forceCodex).ConfigureAwait(false);
-    }
 
-    private async Task RefreshCoreAsync(CancellationToken lifetime, CancellationToken token, bool wait, bool forceCodex = false)
-    {
-        if (wait) await _refresh.WaitAsync(token).ConfigureAwait(false);
-        else if (!await _refresh.WaitAsync(0, token).ConfigureAwait(false)) return;
+        if (!await _refreshGate.WaitAsync(0, token).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        string? json = null;
         try
         {
-            (bool Enabled, bool Codex, bool Claude, bool Blocked, string Path) options;
-            bool readCodex;
-            lock (_gate)
+            json = await Task.Run(() =>
             {
-                if (_disposed || lifetime != _lifetime?.Token || token.IsCancellationRequested) return;
-                options = _options;
-                DateTimeOffset now = _utcNow();
-                readCodex = options.Codex && !options.Blocked &&
-                    (now >= _nextCodexRead || (forceCodex && now >= _nextManualCodexRead));
-                if (readCodex)
+                lock (_gate)
                 {
-                    _nextCodexRead = now.AddMinutes(2);
-                    _nextManualCodexRead = now.AddSeconds(10);
+                    if (_disposed || !_options.Enabled || token.IsCancellationRequested)
+                    {
+                        return null;
+                    }
                 }
-            }
-            AiAccountUsage? claude = null, codex = null;
-            // Claude's bridge is local; it is safe to read even when online requests are blocked.
-            if (options.Claude)
-            {
-                try { claude = _claude(); }
-                catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException)
-                { claude = new("Claude", AiUsageState.Unavailable); }
-            }
-            if (readCodex)
-            {
-                token.ThrowIfCancellationRequested();
-                try { codex = await _codex.ReadAsync(options.Path, token).ConfigureAwait(false); }
-                catch (OperationCanceledException) when (!token.IsCancellationRequested) { codex = new("Codex", AiUsageState.Unavailable); }
-                catch (Exception ex) when (ex is System.IO.IOException or System.ComponentModel.Win32Exception or
-                    UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or System.Net.Http.HttpRequestException)
-                { codex = new("Codex", AiUsageState.Unavailable); }
-            }
-            List<AiQuotaAlert> alerts = [];
-            lock (_gate)
-            {
-                if (_disposed || lifetime != _lifetime?.Token || token.IsCancellationRequested) return;
-                if (claude != null)
+
+                try
                 {
-                    Claude = claude;
-                    _quotaNotifications.Evaluate(claude, _utcNow(), alerts);
+                    if (_refreshRunner is not null)
+                    {
+                        _refreshRunner(forceCodex);
+                    }
+                    else
+                    {
+                        _handle.Refresh(forceCodex);
+                    }
+
+                    return _handle.SnapshotJson();
                 }
-                if (codex != null)
+                catch (ObjectDisposedException)
                 {
-                    _nextCodexRead = _utcNow() + _codexPollPolicy.After(codex.State);
-                    Codex = codex;
-                    _quotaNotifications.Evaluate(codex, _utcNow(), alerts);
+                    return null;
                 }
-            }
-            if (alerts.Count > 0) QuotaLow?.Invoke(alerts);
+            }, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _refreshGate.Release();
+        }
+
+        if (json is not null && ApplySnapshotJson(json, emitAlerts: false))
+        {
             Updated?.Invoke(this, EventArgs.Empty);
         }
-        finally { _refresh.Release(); }
     }
 
-    public async ValueTask DisposeAsync()
+    internal ClaudeBridgeSetupStatus InspectClaudeBridge()
     {
-        Task[] tasks;
-        CancellationTokenSource? source;
+        EnsureNotDisposed();
+        string json = _handle.ClaudeBridgeOpJson(M05Native.ClaudeBridgeOpInspect);
+        return JsonSerializer.Deserialize<ClaudeBridgeSetupStatus>(json, JsonOptions);
+    }
+
+    internal ClaudeBridgeSetup InstallClaudeBridge()
+    {
+        EnsureNotDisposed();
+        string json = _handle.ClaudeBridgeOpJson(M05Native.ClaudeBridgeOpInstall);
+        return JsonSerializer.Deserialize<ClaudeBridgeSetup>(json, JsonOptions);
+    }
+
+    internal void RemoveClaudeBridge()
+    {
+        EnsureNotDisposed();
+        _ = _handle.ClaudeBridgeOpJson(M05Native.ClaudeBridgeOpRemove);
+    }
+
+    public ValueTask DisposeAsync()
+    {
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                return ValueTask.CompletedTask;
+            }
+
             _disposed = true;
-            source = _lifetime;
-            tasks = _retired.Append(_loop).ToArray();
         }
-        source?.Cancel();
-        await Task.WhenAll(tasks).ConfigureAwait(false);
-        lock (_gate) _quotaNotifications.Dispose();
-        _lifetime?.Dispose();
+
+        _subscription.Dispose();
+        _handle.Dispose();
+        return ValueTask.CompletedTask;
     }
+
+    private void EnsureNotDisposed()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+        }
+    }
+
+    private void OnSessionEvent(string kind, JsonElement ev)
+    {
+        if (kind != "aiUsageUpdated")
+        {
+            return;
+        }
+
+        bool changed = ApplySnapshotElement(ev, emitAlerts: true, out IReadOnlyList<AiQuotaAlert>? alerts);
+        if (alerts is { Count: > 0 })
+        {
+            QuotaLow?.Invoke(alerts);
+        }
+
+        if (changed)
+        {
+            Updated?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    private bool ApplySnapshotJson(string json, bool emitAlerts)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return ApplySnapshotElement(doc.RootElement, emitAlerts, out _);
+    }
+
+    private bool ApplySnapshotElement(
+        JsonElement root,
+        bool emitAlerts,
+        out IReadOnlyList<AiQuotaAlert>? alerts)
+    {
+        alerts = null;
+        CombinedSnapshotDto? dto = root.Deserialize<CombinedSnapshotDto>(JsonOptions);
+        if (dto is null)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            MonitorOptions opts = _options;
+            if (!opts.Enabled)
+            {
+                Codex = new("Codex", AiUsageState.Disabled);
+                Claude = new("Claude", AiUsageState.Disabled);
+                return true;
+            }
+
+            Codex = !opts.Codex
+                ? new("Codex", AiUsageState.Disabled)
+                : opts.Blocked
+                    ? new("Codex", AiUsageState.PrivacyBlocked)
+                    : ToModel(dto.Codex, "Codex");
+
+            Claude = !opts.Claude
+                ? new("Claude", AiUsageState.Disabled)
+                : ToModel(dto.Claude, "Claude");
+
+            if (emitAlerts && dto.Alerts is { Count: > 0 })
+            {
+                var mapped = new List<AiQuotaAlert>(dto.Alerts.Count);
+                foreach (AlertDto item in dto.Alerts)
+                {
+                    if (item.Window is not null)
+                    {
+                        mapped.Add(new AiQuotaAlert(
+                            item.Provider ?? string.Empty,
+                            ToWindow(item.Window),
+                            item.ThresholdPercent));
+                    }
+                }
+
+                alerts = mapped;
+            }
+        }
+
+        return true;
+    }
+
+    private static AiUsageState ResolveInitialState(bool enabled, bool tracked, bool blocked) =>
+        !enabled || !tracked ? AiUsageState.Disabled :
+        blocked ? AiUsageState.PrivacyBlocked : AiUsageState.Loading;
+
+    private static AiAccountUsage ToModel(UsageDto? dto, string fallbackProvider)
+    {
+        if (dto is null)
+        {
+            return new(fallbackProvider, AiUsageState.Loading);
+        }
+
+        DateTimeOffset? updatedAt = dto.UpdatedAtUnixSec is { } uSec
+            ? DateTimeOffset.FromUnixTimeSeconds(uSec)
+            : null;
+        AiQuotaWindow[] windows = dto.Windows is { Count: > 0 }
+            ? dto.Windows.Select(ToWindow).ToArray()
+            : [];
+        return new(dto.Provider ?? fallbackProvider, dto.State, updatedAt, windows, dto.Plan, dto.AccountLabel);
+    }
+
+    private static AiQuotaWindow ToWindow(WindowDto dto)
+    {
+        DateTimeOffset? resetsAt = dto.ResetsAtUnixSec is { } rSec
+            ? DateTimeOffset.FromUnixTimeSeconds(rSec)
+            : null;
+        return new(dto.LabelKey ?? string.Empty, dto.UsedPercent, dto.DurationMinutes, resetsAt, dto.Bucket);
+    }
+
+    private static JsonSerializerOptions CreateJsonOptions()
+    {
+        var opts = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            PropertyNameCaseInsensitive = true
+        };
+        opts.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+        return opts;
+    }
+
+    private readonly record struct MonitorOptions(bool Enabled, bool Codex, bool Claude, bool Blocked, string CodexPath);
+
+    private sealed record MonitorSettingsDto(bool EnableCodex, bool EnableClaude, string? CodexExeOverride);
+
+    private sealed record CombinedSnapshotDto(UsageDto? Codex, UsageDto? Claude, List<AlertDto>? Alerts);
+
+    private sealed record UsageDto(
+        string? Provider,
+        AiUsageState State,
+        long? UpdatedAtUnixSec,
+        List<WindowDto>? Windows,
+        string? Plan,
+        string? AccountLabel);
+
+    private sealed record WindowDto(
+        string? LabelKey,
+        double UsedPercent,
+        int? DurationMinutes,
+        long? ResetsAtUnixSec,
+        string? Bucket);
+
+    private sealed record AlertDto(string? Provider, WindowDto? Window, int ThresholdPercent);
 }

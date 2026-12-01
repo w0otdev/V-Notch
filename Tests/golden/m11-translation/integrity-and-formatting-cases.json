@@ -1,0 +1,107 @@
+{
+  "dateExtract": [
+    { "text": "Meet on Monday and Friday.", "lang": "en", "sortedDays": [1, 5], "unsortedDays": [1, 5] },
+    { "text": "Sundays are busy, Sunday is free.", "lang": "en", "sortedDays": [0], "unsortedDays": [0] },
+    { "text": "Họp thứ Hai và Chủ Nhật.", "lang": "vi", "sortedDays": [1, 0], "unsortedDays": [0, 1] },
+    { "text": "周日和星期三以及礼拜五", "lang": "zh", "sortedDays": [0, 3, 5], "unsortedDays": [0, 3, 5] },
+    { "text": "月曜と水曜日と土曜日", "lang": "ja", "sortedDays": [1, 3, 6], "unsortedDays": [1, 3, 6] },
+    { "text": "월요일과 금요일", "lang": "ko", "sortedDays": [1, 5], "unsortedDays": [1, 5] },
+    { "text": "lundi, mercredi, dimanche", "lang": "fr", "sortedDays": [1, 3, 0], "unsortedDays": [0, 1, 3] },
+    { "text": "miércoles y sábado", "lang": "es", "sortedDays": [3, 6], "unsortedDays": [3, 6] },
+    { "text": "Dienstag und Donnerstag", "lang": "de", "sortedDays": [2, 4], "unsortedDays": [2, 4] },
+    { "text": "в понедельник и среду и в пятницу", "lang": "ru", "sortedDays": [1, 3, 5], "unsortedDays": [1, 3, 5] },
+    { "text": "วันจันทร์และวันพฤหัสบดี", "lang": "th", "sortedDays": [1, 4], "unsortedDays": [1, 4] },
+    { "text": "Monday", "lang": "pt", "sortedDays": [], "unsortedDays": [] }
+  ],
+  "datePreserves": [
+    { "orig": "Meet Monday and Friday", "src": "en", "trans": "Gặp thứ Hai và thứ Sáu", "tgt": "vi", "expected": true },
+    { "orig": "Meet Monday and Friday", "src": "en", "trans": "Gặp thứ Sáu và thứ Hai", "tgt": "vi", "expected": false },
+    { "orig": "Meet Monday", "src": "en", "trans": "Gặp thứ Hai và thứ Ba", "tgt": "vi", "expected": false },
+    { "orig": "Meet Monday", "src": "en", "trans": "Encontrar segunda", "tgt": "pt", "expected": true }
+  ],
+  "factScanner": [
+    {
+      "text": "Order PROJ-42_A costs $1,234.56 (25°C) at https://example.com/a. Email a+b@test.org &amp; wait 1 tí.",
+      "expectedFacts": [
+        { "val": "PROJ-42_A", "trimmed": "PROJ-42_A", "numeric": false, "idiomaticOne": false, "entity": false },
+        { "val": "$1,234.56", "trimmed": "$1,234.56", "numeric": true, "idiomaticOne": false, "entity": false },
+        { "val": "25°C", "trimmed": "25°C", "numeric": true, "idiomaticOne": false, "entity": false },
+        { "val": "https://example.com/a.", "trimmed": "https://example.com/a", "numeric": false, "idiomaticOne": false, "entity": false },
+        { "val": "a+b@test.org", "trimmed": "a+b@test.org", "numeric": false, "idiomaticOne": false, "entity": false },
+        { "val": "&amp;", "trimmed": "&amp", "numeric": false, "idiomaticOne": false, "entity": true },
+        { "val": "1", "trimmed": "1", "numeric": true, "idiomaticOne": true, "entity": false }
+      ]
+    },
+    {
+      "text": "Price 100 元, 200 人民币, 50%, 10 kg, docs.example.org/x.",
+      "expectedFacts": [
+        { "val": "100 元", "trimmed": "100 元", "numeric": true, "idiomaticOne": false, "entity": false },
+        { "val": "200", "trimmed": "200", "numeric": true, "idiomaticOne": false, "entity": false },
+        { "val": "50%", "trimmed": "50%", "numeric": true, "idiomaticOne": false, "entity": false },
+        { "val": "10 kg", "trimmed": "10 kg", "numeric": true, "idiomaticOne": false, "entity": false },
+        { "val": "docs.example.org/x.", "trimmed": "docs.example.org/x", "numeric": false, "idiomaticOne": false, "entity": false }
+      ]
+    }
+  ],
+  "factInspect": [
+    { "src": "Total $100 for PROJ-1.", "dst": "Tổng $100 cho PROJ-1.", "literalsPreserved": true, "protectedPreserved": true },
+    { "src": "Chờ 1 tí nhé", "dst": "Wait a bit please", "literalsPreserved": true, "protectedPreserved": true },
+    { "src": "Use 10 and 20", "dst": "Dùng 20 và 10", "literalsPreserved": false, "protectedPreserved": true },
+    { "src": "See PROJ-1 and PROJ-2", "dst": "Xem PROJ-2 và PROJ-1", "literalsPreserved": true, "protectedPreserved": true },
+    { "src": "See PROJ-1", "dst": "Xem PROJ-2", "literalsPreserved": false, "protectedPreserved": false }
+  ],
+  "meaningIntegrity": [
+    { "text": "Tôi đang làm việc.", "src": "vi", "tgt": "en", "isClear": true, "subject": "I", "validTrans": "I am working.", "invalidTrans": "Am I working?" },
+    { "text": "Các bạn đã đến.", "src": "vi", "tgt": "en", "isClear": true, "subject": "You", "validTrans": "You have arrived.", "invalidTrans": "Have you arrived?" },
+    { "text": "Cô ấy sẽ đi!", "src": "vi", "tgt": "en", "isClear": true, "subject": "She", "validTrans": "She will go!", "invalidTrans": "She will go?" },
+    { "text": "Tôi có đi không", "src": "vi", "tgt": "en", "isClear": false, "subject": "", "validTrans": "Am I going?", "invalidTrans": "" },
+    { "text": "Bạn đi đâu", "src": "vi", "tgt": "en", "isClear": false, "subject": "", "validTrans": "Where are you going?", "invalidTrans": "" },
+    { "text": "Bạn ăn chưa.", "src": "vi", "tgt": "en", "isClear": false, "subject": "", "validTrans": "Have you eaten yet?", "invalidTrans": "" },
+    { "text": "You are ready.", "src": "en", "tgt": "vi", "isClear": true, "subject": "", "validTrans": "Bạn đã sẵn sàng.", "invalidTrans": "Bạn đã sẵn sàng?" },
+    { "text": "It does not work.", "src": "en", "tgt": "vi", "isClear": true, "subject": "", "validTrans": "Nó không hoạt động.", "invalidTrans": "Nó có hoạt động không?" }
+  ],
+  "textIntegrity": {
+    "unresolvedPlaceholders": [
+      { "src": "Hello world", "dst": "Xin chào __VNT_LITERAL0__", "unresolved": true },
+      { "src": "Keep __VNT_LITERAL0__ here", "dst": "Giữ __VNT_LITERAL0__ ở đây", "unresolved": false },
+      { "src": "Hello", "dst": "Xin chào __VNT_ alone", "unresolved": false }
+    ],
+    "cleanText": [
+      { "input": "  hello \n\t ", "expected": "hello" },
+      { "input": "\u00A0padded\u3000", "expected": "padded" },
+      { "input": "   ", "expected": "" }
+    ]
+  },
+  "structuredText": {
+    "containsEmoji": [
+      { "input": "😀", "expected": true },
+      { "input": "☀", "expected": true },
+      { "input": "A", "expected": false },
+      { "input": "1\uFE0F\u20E3", "expected": true },
+      { "inputCodeUnits": [55357], "expected": false }
+    ],
+    "shortcodes": [
+      { "input": "Hello :smile: and :+1: and :_ok-1:!", "expected": [":smile:", ":_ok-1:"], "hasLetterOutside": true },
+      { "input": ":smile: 123 :rocket:", "expected": [":smile:", ":rocket:"], "hasLetterOutside": false },
+      { "input": ":not valid:", "expected": [], "hasLetterOutside": true }
+    ]
+  },
+  "textFormatting": [
+    {
+      "input": "Line 1\r\nLine 2\u2028Line 3",
+      "expected": "Line 1\n\nLine 2\n\nLine 3"
+    },
+    {
+      "input": "- Item 1\n- Item 2\n\n1. First\n2) Second\n| a | b |\n| 1 | 2 |\n> quote 1\n> quote 2",
+      "expected": "- Item 1\n- Item 2\n\n1. First\n2) Second\n\n| a | b |\n| 1 | 2 |\n\n> quote 1\n> quote 2"
+    },
+    {
+      "input": "```csharp\nint x = 1;\n\nint y = 2;\n```\nAfter",
+      "expected": "```csharp\nint x = 1;\n\nint y = 2;\n```\n\nAfter"
+    },
+    {
+      "input": "```inline`notfence\nNext",
+      "expected": "```inline`notfence\n\nNext"
+    }
+  ]
+}

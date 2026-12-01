@@ -1,96 +1,141 @@
-using System;
-using System.Runtime.InteropServices;
+using VNotch.Interop;
 
 namespace VNotch.Controllers;
 
-public enum CompactPillSlot
+public sealed class CompactPillArbiter : IDisposable
 {
-    None = 0,
-    Clipboard = 1,
-    Volume = 2,
-    Bluetooth = 3,
-    Charging = 4,
-    Greeting = 5
-}
+    private const uint OpTryAcquire = 0;
+    private const uint OpRelease = 1;
+    private const uint OpForceClear = 2;
+    private const uint OpCanRestoreMedia = 3;
 
-public sealed partial class CompactPillArbiter
-{
     private readonly object _gate = new();
-    private CompactPillSlot _activeSlot = CompactPillSlot.None;
-    private int _activeToken = 0;
-    private int _nextToken = 1;
-    private long _revision;
+    private readonly ShellCoordinatorSafeHandle _coordinator = ShellCoordinatorSafeHandle.Create();
+    private CompactPillSlot _lastWinningSlot = CompactPillSlot.None;
+    private bool _disposed;
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_compact_pill_try_acquire(
-        int requestedSlot,
-        ref int ioActiveSlot,
-        ref int ioActiveToken,
-        ref int ioNextToken,
-        ref long ioRevision,
-        out byte outWon,
-        out int outPreempted,
-        out int outToken);
-
-    public long Revision { get { lock (_gate) return _revision; } }
-
-    public bool CanRestoreMedia(long revision)
+    internal bool IsDisposed
     {
-        lock (_gate) return revision == _revision && _activeSlot == CompactPillSlot.None;
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed;
+            }
+        }
+    }
+
+    public long Revision
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return QueryStateLocked(0, out _).Rev;
+            }
+        }
     }
 
     public CompactPillSlot ActiveSlot
     {
-        get { lock (_gate) return _activeSlot; }
+        get
+        {
+            lock (_gate)
+            {
+                QueryStateLocked(0, out var slot);
+                return slot;
+            }
+        }
     }
 
     public int ActiveToken
     {
-        get { lock (_gate) return _activeToken; }
+        get
+        {
+            lock (_gate)
+            {
+                return QueryStateLocked(0, out _).Token;
+            }
+        }
+    }
+
+    public bool CanRestoreMedia(long revision)
+    {
+        lock (_gate)
+        {
+            return QueryStateLocked(revision, out _).Ok != 0;
+        }
     }
 
     public bool IsActive(CompactPillSlot slot)
     {
-        lock (_gate) return _activeSlot == slot;
+        lock (_gate)
+        {
+            QueryStateLocked(0, out var activeSlot);
+            return activeSlot == slot;
+        }
     }
 
     public bool CanAcquire(CompactPillSlot slot)
     {
-        if (slot == CompactPillSlot.None) return false;
+        if (slot == CompactPillSlot.None)
+        {
+            return false;
+        }
+
         lock (_gate)
         {
-            return _activeSlot == CompactPillSlot.None
-                || (int)slot >= (int)_activeSlot;
+            QueryStateLocked(0, out var activeSlot);
+            return activeSlot == CompactPillSlot.None || (int)slot >= (int)activeSlot;
         }
     }
 
     public AcquireResult TryAcquire(CompactPillSlot slot)
     {
+        if (slot == CompactPillSlot.None)
+        {
+            return new AcquireResult(false, CompactPillSlot.None, 0);
+        }
+
         lock (_gate)
         {
-            int activeSlot = (int)_activeSlot;
-            _ = vn_compact_pill_try_acquire(
-                (int)slot,
-                ref activeSlot,
-                ref _activeToken,
-                ref _nextToken,
-                ref _revision,
-                out byte won,
-                out int preempted,
-                out int token);
-            _activeSlot = (CompactPillSlot)activeSlot;
-            return new AcquireResult(won != 0, (CompactPillSlot)preempted, token);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var result = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
+            {
+                ExpectedRev = 0,
+                Op = OpTryAcquire,
+                SlotOrToken = (int)slot
+            });
+            bool won = result.Ok != 0;
+            if (won)
+            {
+                _lastWinningSlot = slot;
+            }
+
+            return new AcquireResult(won, (CompactPillSlot)result.Preempted, result.Token);
         }
     }
 
     public void Release(int token)
     {
+        if (token == 0)
+        {
+            return;
+        }
+
         lock (_gate)
         {
-            if (token == 0 || token != _activeToken) return;
-            _activeSlot = CompactPillSlot.None;
-            _activeToken = 0;
-            _revision++;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var result = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
+            {
+                ExpectedRev = 0,
+                Op = OpRelease,
+                SlotOrToken = token
+            });
+            if (result.Token == 0)
+            {
+                _lastWinningSlot = CompactPillSlot.None;
+            }
         }
     }
 
@@ -98,16 +143,64 @@ public sealed partial class CompactPillArbiter
     {
         lock (_gate)
         {
-            _activeSlot = CompactPillSlot.None;
-            _activeToken = 0;
-            _revision++;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _ = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
+            {
+                ExpectedRev = 0,
+                Op = OpForceClear,
+                SlotOrToken = 0
+            });
+            _lastWinningSlot = CompactPillSlot.None;
         }
     }
 
     public bool IsTokenCurrent(int token)
     {
-        if (token == 0) return false;
-        lock (_gate) return token == _activeToken;
+        if (token == 0)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            return token == QueryStateLocked(0, out _).Token;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _coordinator.Dispose();
+        }
+    }
+
+    private PlatformShellNative.VnCompactPillOut QueryStateLocked(long expectedRevision, out CompactPillSlot activeSlot)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var result = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
+        {
+            ExpectedRev = expectedRevision,
+            Op = OpCanRestoreMedia,
+            SlotOrToken = 0
+        });
+        if (result.Token == 0)
+        {
+            _lastWinningSlot = CompactPillSlot.None;
+            activeSlot = CompactPillSlot.None;
+        }
+        else
+        {
+            activeSlot = _lastWinningSlot;
+        }
+
+        return result;
     }
 
     public readonly struct AcquireResult

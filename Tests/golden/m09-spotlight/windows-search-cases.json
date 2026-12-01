@@ -1,0 +1,73 @@
+{
+  "sanitizeCases": [
+    { "name": "plain_words", "input": "hello world", "expected": "hello world" },
+    { "name": "strips_quotes_parens_wildcards_colons_slashes", "input": "  foo*:\"bar\"\\(baz)'  ", "expected": "foobarbaz" },
+    { "name": "strips_control_chars", "input": "ab\t\r\ncd", "expected": "abcd" },
+    { "name": "only_unsafe_chars", "input": "  *:\"\"()\\  ", "expected": "" }
+  ],
+  "normalizePathCases": [
+    { "name": "empty", "input": "", "expected": "" },
+    { "name": "whitespace", "input": "   ", "expected": "" },
+    { "name": "embedded_nul", "input": "C:\\test\u0000file.txt", "expected": "" },
+    { "name": "percent_encoded_nul", "input": "file:///C:/test%00file.txt", "expected": "" },
+    { "name": "forward_slashes", "input": "C:/Users/Alice/notes.txt", "expected": "C:\\Users\\Alice\\notes.txt" },
+    { "name": "file_uri_drive_percent_utf8", "input": "file:///C:/Users/Alice/doc%20name%20%C3%A9.txt", "expected": "C:\\Users\\Alice\\doc name é.txt" },
+    { "name": "file_uri_pipe_drive", "input": "file:///D|/Projects/a%2Bb.pdf", "expected": "D:\\Projects\\a+b.pdf" },
+    { "name": "file_uri_unc_share", "input": "file://server/share/my%20file.docx", "expected": "\\\\server\\share\\my file.docx" }
+  ],
+  "buildSqlCases": [
+    {
+      "name": "standard_multiword_query",
+      "sanitized": "report 2026",
+      "original": "report 2026",
+      "scope": "",
+      "isExplicitPath": false,
+      "fetch": 20,
+      "expectedSql": "SELECT TOP 20 System.ItemNameDisplay, System.ItemPathDisplay, System.ItemType FROM SystemIndex WHERE SCOPE='file:' AND (System.FileName LIKE '%report 2026%' OR CONTAINS(System.FileName, '\"report*\" AND \"2026*\"')) ORDER BY System.Search.Rank DESC"
+    },
+    {
+      "name": "like_wildcards_escaped",
+      "sanitized": "a%b_c[d",
+      "original": "a%b_c[d",
+      "scope": "",
+      "isExplicitPath": false,
+      "fetch": 50,
+      "expectedSql": "SELECT TOP 50 System.ItemNameDisplay, System.ItemPathDisplay, System.ItemType FROM SystemIndex WHERE SCOPE='file:' AND (System.FileName LIKE '%a[%]b[_]c[[]d%' OR CONTAINS(System.FileName, '\"a%b_c[d*\"')) ORDER BY System.Search.Rank DESC"
+    },
+    {
+      "name": "fetch_clamped_to_500",
+      "sanitized": "budget",
+      "original": "budget",
+      "scope": "AND NOT SCOPE='file:C:/Windows/'",
+      "isExplicitPath": false,
+      "fetch": 9999,
+      "expectedSql": "SELECT TOP 500 System.ItemNameDisplay, System.ItemPathDisplay, System.ItemType FROM SystemIndex WHERE SCOPE='file:' AND (System.FileName LIKE '%budget%' OR CONTAINS(System.FileName, '\"budget*\"')) AND NOT SCOPE='file:C:/Windows/' ORDER BY System.Search.Rank DESC"
+    },
+    {
+      "name": "explicit_path_with_quotes_and_wildcards",
+      "sanitized": "",
+      "original": "\"C:/Users/Alice/doc's_file[1].txt\"",
+      "scope": "",
+      "isExplicitPath": true,
+      "fetch": 25,
+      "expectedSql": "SELECT TOP 25 System.ItemNameDisplay, System.ItemPathDisplay, System.ItemType FROM SystemIndex WHERE SCOPE='file:' AND (System.ItemPathDisplay LIKE 'C:\\Users\\Alice\\doc''s[_]file[[]1].txt%') ORDER BY System.Search.Rank DESC"
+    },
+    {
+      "name": "drive_scope_shorthand",
+      "sanitized": "notes",
+      "original": "notes",
+      "scope": "D:\\Work's",
+      "isExplicitPath": false,
+      "fetch": 10,
+      "expectedSql": "SELECT TOP 10 System.ItemNameDisplay, System.ItemPathDisplay, System.ItemType FROM SystemIndex WHERE SCOPE='file:' AND (System.FileName LIKE '%notes%' OR CONTAINS(System.FileName, '\"notes*\"')) AND SCOPE='file:D:/Work''s' ORDER BY System.Search.Rank DESC"
+    }
+  ],
+  "invalidBuildSqlScopeCases": [
+    { "name": "control_char_in_scope", "scope": "AND NOT SCOPE='file:C:/\n'" },
+    { "name": "unbalanced_paren", "scope": "AND (NOT SCOPE='file:C:/Windows/'" },
+    { "name": "extra_close_paren", "scope": "AND NOT SCOPE='file:C:/Windows/')" },
+    { "name": "unterminated_quote", "scope": "AND NOT SCOPE='file:C:/Windows/" },
+    { "name": "disallowed_semicolon", "scope": "AND NOT SCOPE='file:C:/Windows/'; DROP TABLE" },
+    { "name": "non_file_non_drive_scope", "scope": "http://example.com" }
+  ]
+}

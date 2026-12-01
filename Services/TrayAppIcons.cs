@@ -1,7 +1,9 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services;
@@ -9,27 +11,58 @@ namespace VNotch.Services;
 public enum TrayAppIconKind { Notes, Finder, Safari, Chrome, Photos, Colors, Figma, Terminal, Document, Pdf, Archive, Audio, Video, Folder }
 
 /// <summary>Official app artwork and shared macOS-style vectors for tray file previews.</summary>
-public static partial class TrayAppIcons
+public static unsafe partial class TrayAppIcons
 {
-    [LibraryImport("VNotch.Native", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_tray_icons_match_source(
-        ReadOnlySpan<char> appPtr, int appLen,
-        ReadOnlySpan<char> exePtr, int exeLen,
-        out int outIconKind, out byte outMatched);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnTraySourceMatchReq
+    {
+        public byte* AppUtf8;
+        public byte* ExeUtf8;
+        public uint AppLen;
+        public uint ExeLen;
+    }
 
-    [LibraryImport("VNotch.Native", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_tray_icons_match_extension(
-        ReadOnlySpan<char> extPtr, int extLen,
-        out int outIconKind, out byte outMatched);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnTrayColorSectorReq
+    {
+        public double Cx;
+        public double Cy;
+        public double Radius;
+        public int Index;
+        public int Count;
+    }
 
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_tray_icons_for_clipboard_kind(
-        int clipboardKind, out int outIconKind);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnTrayColorSectorOut
+    {
+        public double X1;
+        public double Y1;
+        public double X2;
+        public double Y2;
+    }
 
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_tray_icons_compute_color_sector(
-        int index, int count, double cx, double cy, double radius,
-        out double outX1, out double outY1, out double outX2, out double outY2);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_tray_icons_match_source_v2(
+        in VnTraySourceMatchReq req,
+        out int outIconKind,
+        out byte outMatched);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_tray_icons_match_extension_v2(
+        ReadOnlySpan<byte> extUtf8,
+        uint extLen,
+        out int outIconKind,
+        out byte outMatched);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_tray_icons_for_clipboard_kind_v2(
+        int clipboardKind,
+        out int outIconKind);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_tray_icons_compute_color_sector_v2(
+        in VnTrayColorSectorReq req,
+        out VnTrayColorSectorOut outPoints);
 
     private static readonly IReadOnlyDictionary<TrayAppIconKind, Lazy<ImageSource>> Icons = CreateIcons();
 
@@ -37,24 +70,52 @@ public static partial class TrayAppIcons
 
     internal static ImageSource? FindSource(string app, string executable)
     {
-        ReadOnlySpan<char> appSpan = app is not null ? app.AsSpan() : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> exeSpan = executable is not null ? executable.AsSpan() : ReadOnlySpan<char>.Empty;
-        return vn_tray_icons_match_source(appSpan, appSpan.Length, exeSpan, exeSpan.Length, out int kind, out byte matched) == 0 && matched != 0
-            ? Get((TrayAppIconKind)kind)
-            : null;
+        byte[]? rentedApp = null;
+        byte[]? rentedExe = null;
+        try
+        {
+            ReadOnlySpan<byte> appUtf8 = PlatformShellNative.EncodeUtf8(app ?? string.Empty, stackalloc byte[256], out rentedApp);
+            ReadOnlySpan<byte> exeUtf8 = PlatformShellNative.EncodeUtf8(executable ?? string.Empty, stackalloc byte[512], out rentedExe);
+            fixed (byte* pApp = appUtf8, pExe = exeUtf8)
+            {
+                var req = new VnTraySourceMatchReq
+                {
+                    AppUtf8 = pApp,
+                    ExeUtf8 = pExe,
+                    AppLen = (uint)appUtf8.Length,
+                    ExeLen = (uint)exeUtf8.Length
+                };
+                return vn_tray_icons_match_source_v2(in req, out int kind, out byte matched) == 0 && matched != 0
+                    ? Get((TrayAppIconKind)kind)
+                    : null;
+            }
+        }
+        finally
+        {
+            if (rentedApp is not null) ArrayPool<byte>.Shared.Return(rentedApp);
+            if (rentedExe is not null) ArrayPool<byte>.Shared.Return(rentedExe);
+        }
     }
 
     internal static ImageSource ForContent(ClipboardKind kind)
-        => vn_tray_icons_for_clipboard_kind((int)kind, out int iconKind) == 0
+        => vn_tray_icons_for_clipboard_kind_v2((int)kind, out int iconKind) == 0
             ? Get((TrayAppIconKind)iconKind)
             : Get(TrayAppIconKind.Notes);
 
     internal static ImageSource? FindFile(string extension)
     {
-        ReadOnlySpan<char> extSpan = extension is not null ? extension.AsSpan() : ReadOnlySpan<char>.Empty;
-        return vn_tray_icons_match_extension(extSpan, extSpan.Length, out int kind, out byte matched) == 0 && matched != 0
-            ? Get((TrayAppIconKind)kind)
-            : null;
+        byte[]? rentedExt = null;
+        try
+        {
+            ReadOnlySpan<byte> extUtf8 = PlatformShellNative.EncodeUtf8(extension ?? string.Empty, stackalloc byte[128], out rentedExt);
+            return vn_tray_icons_match_extension_v2(extUtf8, (uint)extUtf8.Length, out int kind, out byte matched) == 0 && matched != 0
+                ? Get((TrayAppIconKind)kind)
+                : null;
+        }
+        finally
+        {
+            if (rentedExt is not null) ArrayPool<byte>.Shared.Return(rentedExt);
+        }
     }
 
     // First card realization needs only its source/file icons. Decode each shared
@@ -71,14 +132,22 @@ public static partial class TrayAppIcons
             string[] colors = ["#FF4C5B", "#FF9C35", "#FFE44A", "#75D354", "#48D5C4", "#3FA8FF", "#7764E8", "#DF58B4"];
             for (int i = 0; i < colors.Length; i++)
             {
-                if (vn_tray_icons_compute_color_sector(i, colors.Length, 32, 32, 28, out double x1, out double y1, out double x2, out double y2) != 0)
+                var sectorReq = new VnTrayColorSectorReq
+                {
+                    Cx = 32,
+                    Cy = 32,
+                    Radius = 28,
+                    Index = i,
+                    Count = colors.Length
+                };
+                if (vn_tray_icons_compute_color_sector_v2(in sectorReq, out var pts) != 0)
                     continue;
                 var sector = new StreamGeometry();
                 using (var shape = sector.Open())
                 {
                     shape.BeginFigure(new Point(32, 32), true, true);
-                    shape.LineTo(new Point(x1, y1), true, false);
-                    shape.ArcTo(new Point(x2, y2), new Size(28, 28), 0, false, SweepDirection.Clockwise, true, false);
+                    shape.LineTo(new Point(pts.X1, pts.Y1), true, false);
+                    shape.ArcTo(new Point(pts.X2, pts.Y2), new Size(28, 28), 0, false, SweepDirection.Clockwise, true, false);
                 }
                 dc.DrawGeometry(Brush(colors[i]), null, sector);
             }

@@ -4,20 +4,13 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
-internal sealed partial class TranslationModelStore
+internal sealed class TranslationModelStore
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_translation_model_store_is_allowed_uri(
-        ReadOnlySpan<char> schemePtr, int schemeLen,
-        int userInfoLen,
-        byte isDefaultPort,
-        ReadOnlySpan<char> hostPtr, int hostLen,
-        out byte outAllowed);
 
     internal sealed record Asset(string Name, string RemotePath, long Size, string Sha256);
     internal TranslationModelProfile Profile { get; }
@@ -115,6 +108,11 @@ internal sealed partial class TranslationModelStore
             _verifiedState = null;
             Replacing?.Invoke();
             File.Delete(Path.Combine(Root, "verified.txt"));
+            if (ReferenceEquals(_client, Client) && RustTranslationEngine.SupportsBuiltinDownload(Profile.Id))
+            {
+                await DownloadBuiltinWithRustAsync(progress, details, ct).ConfigureAwait(false);
+                return;
+            }
             long completed = 0;
             foreach (var asset in Assets)
             {
@@ -186,8 +184,24 @@ internal sealed partial class TranslationModelStore
             await File.WriteAllTextAsync(Path.Combine(Root, "verified.txt"), Profile.Revision, ct).ConfigureAwait(false);
             await TryEnsureVulkanRuntimeAsync(ct).ConfigureAwait(false);
             details?.Report(new(TranslationDownloadStage.Completed, TotalBytes, TotalBytes));
+            progress?.Report(1d);
         }
         finally { Gate.Release(); Changed?.Invoke(); }
+    }
+
+    private async Task DownloadBuiltinWithRustAsync(
+        IProgress<double>? progress,
+        IProgress<TranslationDownloadProgress>? details,
+        CancellationToken ct)
+    {
+        string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
+        var request = new RustTranslationEngine.BuiltinDownloadRequest(
+            modelsRoot, Profile.Id, TotalBytes, progress, details);
+        await RustTranslationEngine.DownloadBuiltinModelAsync(request, ct).ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(Root, "verified.txt"), Profile.Revision, ct).ConfigureAwait(false);
+        await TryEnsureVulkanRuntimeAsync(ct).ConfigureAwait(false);
+        details?.Report(new(TranslationDownloadStage.Completed, TotalBytes, TotalBytes));
+        progress?.Report(1d);
     }
 
     private async Task<HttpResponseMessage> OpenDownloadAsync(Asset asset, long offset, string partialPath, CancellationToken ct)
@@ -229,13 +243,28 @@ internal sealed partial class TranslationModelStore
         throw new TranslationException("translation.downloadFailed");
     }
 
-    internal static bool IsAllowedDownloadUri(Uri uri) =>
-        vn_translation_model_store_is_allowed_uri(
-            uri.Scheme.AsSpan(), uri.Scheme.Length,
-            uri.UserInfo.Length,
-            uri.IsDefaultPort ? (byte)1 : (byte)0,
-            uri.Host.AsSpan(), uri.Host.Length,
-            out byte allowed) == 0 && allowed != 0;
+    internal static unsafe bool IsAllowedDownloadUri(Uri uri)
+    {
+        int userInfoLen = uri.UserInfo.Length;
+        byte isDefaultPort = uri.IsDefaultPort ? (byte)1 : (byte)0;
+        return M11Native.WithUtf8Pair(uri.Scheme, uri.Host, (schemeUtf8, hostUtf8) =>
+        {
+            byte allowed = 0;
+            fixed (byte* pS = schemeUtf8, pH = hostUtf8)
+            {
+                var req = new M11Native.VnTranslationUriCheckReq
+                {
+                    SchemeUtf8 = (nint)pS,
+                    HostUtf8 = (nint)pH,
+                    SchemeLen = (uint)schemeUtf8.Length,
+                    HostLen = (uint)hostUtf8.Length,
+                    UserInfoLen = userInfoLen,
+                    IsDefaultPort = isDefaultPort,
+                };
+                return M11Native.vn_translation_model_store_is_allowed_uri_v2(&req, &allowed) == 0 && allowed != 0;
+            }
+        });
+    }
 
     internal async Task ImportAsync(string folder, CancellationToken ct)
     {
@@ -314,16 +343,17 @@ internal sealed partial class TranslationModelStore
 
     internal async Task TryEnsureVulkanRuntimeAsync(CancellationToken ct)
     {
-        if (Profile.IsLite) return;
-        if (!ReferenceEquals(_client, Client)) return;
-        if (TranslationNativeRuntime.HasBundledVulkanRuntime()) return;
-        if (await TranslationNativeRuntime.IsOnDemandVulkanValidAsync(ct).ConfigureAwait(false)) return;
-        if (!_privacy.IsAllowed(NetworkFeature.TranslationModels)) return;
+        ct.ThrowIfCancellationRequested();
+        if (Profile.IsLite || !ReferenceEquals(_client, Client) || !_privacy.IsAllowed(NetworkFeature.TranslationModels))
+        {
+            return;
+        }
 
         try
         {
             using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
-            await TranslationNativeRuntime.EnsureVulkanRuntimeAsync(_client, permission.Token).ConfigureAwait(false);
+            string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
+            await RustTranslationEngine.EnsureVulkanRuntimeAsync(modelsRoot, permission.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

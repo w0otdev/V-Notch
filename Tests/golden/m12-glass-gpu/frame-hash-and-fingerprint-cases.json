@@ -1,0 +1,100 @@
+{
+  "hash128Cases": [
+    {
+      "name": "len_0",
+      "length": 0,
+      "dataBase64": "",
+      "status": 0,
+      "lo": "0",
+      "hi": "0",
+      "deltaLastByteXor1Lo": "0",
+      "deltaLastByteXor1Hi": "0"
+    },
+    {
+      "name": "len_1",
+      "length": 1,
+      "dataBase64": "Cw==",
+      "status": 0,
+      "lo": "3304611482289655348",
+      "hi": "17044655949907218244",
+      "deltaLastByteXor1Lo": "10572705564703311898",
+      "deltaLastByteXor1Hi": "1871887936613593798"
+    },
+    {
+      "name": "len_7",
+      "length": 7,
+      "dataBase64": "CzBVep/E6Q==",
+      "status": 0,
+      "lo": "7023875640170482762",
+      "hi": "7021798805572436869",
+      "deltaLastByteXor1Lo": "3690401230892088167",
+      "deltaLastByteXor1Hi": "1414764141999538716"
+    },
+    {
+      "name": "len_8",
+      "length": 8,
+      "dataBase64": "CzBVep/E6Q4=",
+      "status": 0,
+      "lo": "11673371455091028175",
+      "hi": "16536823183618410805",
+      "deltaLastByteXor1Lo": "8091952711507084033",
+      "deltaLastByteXor1Hi": "14449080020017610045"
+    },
+    {
+      "name": "len_63",
+      "length": 63,
+      "dataBase64": "CzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW+yBFao+02f4jSG2St9wB",
+      "status": 0,
+      "lo": "5226808141355799563",
+      "hi": "13968739636266348646",
+      "deltaLastByteXor1Lo": "15506671109178903309",
+      "deltaLastByteXor1Hi": "18334373230766989565"
+    },
+    {
+      "name": "len_64",
+      "length": 64,
+      "dataBase64": "CzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW+yBFao+02f4jSG2St9wBJg==",
+      "status": 0,
+      "lo": "7742482607477129346",
+      "hi": "4034592735501117093",
+      "deltaLastByteXor1Lo": "14594281624162330719",
+      "deltaLastByteXor1Hi": "3194455420550464425"
+    },
+    {
+      "name": "len_135",
+      "length": 135,
+      "dataBase64": "CzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vccQWaLsNX6H0Rp",
+      "status": 0,
+      "lo": "8194364532405111430",
+      "hi": "8890230171403133638",
+      "deltaLastByteXor1Lo": "2190055626164465274",
+      "deltaLastByteXor1Hi": "16023881550674098830"
+    }
+  ],
+  "fingerprintCases": [
+    {
+      "name": "zero_dims",
+      "width": 0,
+      "height": 0,
+      "status": 0,
+      "hash": "0",
+      "deltaFirstByteXor1Hash": "0"
+    },
+    {
+      "name": "odd_width_7x5",
+      "width": 7,
+      "height": 5,
+      "status": 0,
+      "hash": "14868684853385569552",
+      "deltaFirstByteXor1Hash": "14341810178663120657"
+    },
+    {
+      "name": "strided_128x128",
+      "width": 128,
+      "height": 128,
+      "status": 0,
+      "hash": "1444609526824417140",
+      "deltaFirstByteXor1Hash": "10294896224365716175"
+    }
+  ]
+}

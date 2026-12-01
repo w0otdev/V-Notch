@@ -22,8 +22,6 @@ namespace VNotch;
 
 public partial class SettingsWindow
 {
-    #region Liquid Glass UI Support
-
     private void ApplyLiquidGlassSkin()
     {
         if (GlassBackdropHost == null) return;
@@ -135,6 +133,8 @@ public partial class SettingsWindow
         _livePreviewDebounce?.Dispose();
         _searchDebounce?.Dispose();
         DetachSearchObservers();
+        _editSession.Dispose();
+        _perfPresetSession.Dispose();
         StopAndDisposeTagTimer(ClearLogButton);
         StopAndDisposeTagTimer(ClearSpotlightHistoryButton);
         StopAndDisposeTagTimer(BackupStatusText);
@@ -148,6 +148,4 @@ public partial class SettingsWindow
         base.OnClosed(e);
         DetachGpuRefraction();
     }
-
-    #endregion
 }

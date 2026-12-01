@@ -1,8 +1,8 @@
 using System;
-using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
-using System.Reflection;
+using System.Runtime.InteropServices;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using Xunit;
@@ -14,30 +14,51 @@ public class PerformanceDiagnosticServiceTests
     [Fact]
     public void MemoryAlertsKeepDecimalMeasurementsAndDoNotInventACause()
     {
+        Assert.Equal(168, Marshal.SizeOf<PerfMonitorSafeHandle.VnPerfSampleInputsPod>());
         var culture = CultureInfo.CurrentCulture;
         try
         {
             CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-            var service = new PerformanceDiagnosticService(subscribeToRuntimeLog: false);
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            var type = typeof(PerformanceDiagnosticService);
-            var metricsType = type.GetNestedType("AnomalyMetrics", BindingFlags.NonPublic)!;
-            object metrics = Activator.CreateInstance(metricsType)!;
-            metricsType.GetProperty("ManagedHeapBytes")!.SetValue(metrics, (long)(63.4 * 1048576));
-            metricsType.GetProperty("Gen2")!.SetValue(metrics, int.MaxValue);
-            type.GetMethod("CheckGcGen2", flags)!.Invoke(service, [metrics, DateTime.Now]);
-            var gc = service.GetRecentLogs().Single(x => x.Category == "BOTTLENECK-GC");
+            using var service = new PerformanceDiagnosticService(subscribeToRuntimeLog: false);
+
+            var baseline = new PerfMonitorSafeHandle.VnPerfSampleInputsPod
+            {
+                Fps = 60.0,
+                Hz = 60,
+                FrameTimeMs = 16.6,
+                ProcessPrivateBytes = 140_000_000,
+                ProcessWorkingSetBytes = 180_000_000,
+                ManagedHeapBytes = (long)(63.4 * 1048576),
+                GcGen2 = int.MaxValue,
+                MonoMs = 10_000
+            };
+            service.SampleSnapshotWithInputs(in baseline);
+
+            var gc = service.GetRecentLogs()
+                .Single(x => x.Category == "BOTTLENECK-GC");
             Assert.Contains("63.4 MB", gc.Message);
             Assert.DoesNotContain("Cause:", gc.Message);
 
-            type.GetField("_lastMemSampleTicks", flags)!.SetValue(service, Stopwatch.GetTimestamp() - 2 * Stopwatch.Frequency);
-            type.GetField("_lastPrivateBytes", flags)!.SetValue(service, (ulong)(500 * 1048576));
-            metricsType.GetProperty("ProcPrivateBytes")!.SetValue(metrics, (ulong)(564 * 1048576));
-            type.GetMethod("CheckMemorySurge", flags)!.Invoke(service, [metrics, 20.0, DateTime.Now]);
-            var ram = service.GetRecentLogs().Single(x => x.Category == "BOTTLENECK-RAM");
-            Assert.Contains("within 2.0s", ram.Message);
-            Assert.Contains("MB/s", ram.Message);
-            Assert.DoesNotContain("Cause:", ram.Message);
+            var surge = new PerfMonitorSafeHandle.VnPerfSampleInputsPod
+            {
+                Fps = 60.0,
+                Hz = 60,
+                FrameTimeMs = 16.6,
+                ProcessPrivateBytes = 250_000_000,
+                ProcessWorkingSetBytes = 300_000_000,
+                ManagedHeapBytes = (long)(63.4 * 1048576),
+                GcGen2 = 0,
+                MonoMs = 12_000
+            };
+            PerformanceDebugSnapshot surgeSnap = service.SampleSnapshotWithInputs(in surge);
+
+            var ramLog = service.GetRecentLogs().Single(x => x.Category == "BOTTLENECK-RAM");
+            Assert.Equal(PerformanceHealthLevel.Warning, surgeSnap.HealthLevel);
+            Assert.Contains("within 2.0s", ramLog.Message);
+            Assert.Contains("MB/s", ramLog.Message);
+            Assert.DoesNotContain("Cause:", ramLog.Message);
+            Assert.Contains("52.5", surgeSnap.HealthStatusSummary);
+            Assert.DoesNotContain("Cause:", surgeSnap.HealthStatusSummary);
         }
         finally { CultureInfo.CurrentCulture = culture; }
     }

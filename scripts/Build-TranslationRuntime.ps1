@@ -9,12 +9,12 @@ $ErrorActionPreference = 'Stop'
 # Prefer this host's built-ins before autoloading Utility (Get-FileHash, etc.).
 $env:PSModulePath = (Join-Path $PSHOME 'Modules') + [IO.Path]::PathSeparator + $env:PSModulePath
 $Root = [IO.Path]::GetFullPath($Root)
-if (!$OutputDirectory) { $OutputDirectory = Join-Path $Root 'Native/out/translation' }
+if (!$OutputDirectory) { $OutputDirectory = Join-Path $Root 'Tools/TranslationRuntime/out' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 $cache = if ($CacheDirectory) { [IO.Path]::GetFullPath($CacheDirectory) } else { Join-Path $Root '.cache/opus-runtime' }
 $inputs = @('scripts/Build-TranslationRuntime.ps1', 'Tools/TranslationRuntime/CMakeLists.txt', 'Tools/TranslationRuntime/sentencepiece.json',
-    'Native/Services/Translation/LiteTranslationRuntime.cpp', 'Native/Services/Translation/LiteTranslationAbi.h',
-    'Native/Services/Translation/LiteTranslationChunks.h')
+    'Tools/TranslationRuntime/LiteTranslationRuntime.cpp', 'Tools/TranslationRuntime/LiteTranslationAbi.h',
+    'Tools/TranslationRuntime/LiteTranslationChunks.h')
 $signature = ($inputs | ForEach-Object { (Get-FileHash -LiteralPath (Join-Path $Root $_) -Algorithm SHA256).Hash }) -join ':'
 $stamp = Join-Path $OutputDirectory 'build.signature'
 $runtimeFiles = @('VNotch.Translation.dll', 'ctranslate2.dll', 'libiomp5md.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')

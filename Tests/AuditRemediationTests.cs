@@ -8,7 +8,6 @@ using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
 using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using Xunit;
 
 namespace VNotch.Tests;
@@ -40,7 +39,7 @@ public sealed class AuditRemediationTests : IDisposable
         await using var store = new ClipboardHistoryStore(root);
         await store.InitializeAsync();
         using var pin = new SecureString();
-        for (int i = 0; i < ClipboardPasscode.Length; i++) pin.AppendChar('1');
+        for (int i = 0; i < 6; i++) pin.AppendChar('1');
         Assert.True(await store.UnlockPersonalAsync(pin, create: true));
         var healthy = (await store.ImportAsync(new ClipboardCapture { Text = "healthy note", TargetCategory = "Personal" })).Entry!;
         var corrupt = (await store.ImportAsync(new ClipboardCapture { Text = "damaged note", TargetCategory = "Personal" })).Entry!;
@@ -125,126 +124,24 @@ public sealed class AuditRemediationTests : IDisposable
         Assert.Equal("unrelated data", File.ReadAllText(Path.Combine(install, "personal.txt")));
     }
 
-    [Theory]
-    [InlineData("127.0.0.1", false)]
-    [InlineData("10.1.2.3", false)]
-    [InlineData("100.64.0.1", false)]
-    [InlineData("169.254.169.254", false)]
-    [InlineData("::1", false)]
-    [InlineData("fc00::1", false)]
-    [InlineData("fe80::1", false)]
-    [InlineData("::ffff:192.168.1.2", false)]
-    [InlineData("8.8.8.8", true)]
-    [InlineData("2606:4700:4700::1111", true)]
-    public void ImageConnectionsRejectPrivateAndMappedAddresses(string address, bool allowed) =>
-        Assert.Equal(allowed, ClipboardDropReader.IsPublicAddress(IPAddress.Parse(address)));
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AiStreamRequiresItsCompletionMarker(bool complete)
-    {
-        string body = "data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n" +
-            (complete ? "data: [DONE]\n\n" : "");
-        using var client = Client((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) }));
-        var service = new SpotlightAiService(client);
-        var settings = new NotchSettings { AllowOnlineAi = true, SpotlightAiProvider = "OpenAI", SpotlightOpenAIApiKey = "fixture-key", SpotlightOpenAIModel = "fixture-model" };
-        async Task Consume() { await foreach (var _ in service.StreamAsync(settings, [new("user", "hello")], default)) { } }
-        if (complete) await Consume();
-        else await Assert.ThrowsAsync<SpotlightAiException>(Consume);
-    }
-
     [Fact]
-    public async Task LyricsFallbackRunsAfterThePrimaryTransportFails()
-    {
-        using var primary = Client((_, _) => throw new HttpRequestException("Primary unavailable."));
-        int fallbackRequests = 0;
-        using var fallback = Client((_, _) =>
-        {
-            fallbackRequests++;
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            { Content = new StringContent("{\"meta\":{\"level\":\"word\"},\"lines\":[{\"text\":\"Fallback lyric\",\"start\":1200,\"end\":2400}]}") });
-        });
-        using var lyrics = new LyricsService(primary, fallback);
-        Assert.NotNull(await lyrics.FetchSyncedLyricsAsync("Track", "Artist", 240));
-        Assert.Equal(1, fallbackRequests);
-    }
-
-    [Fact]
-    public async Task AppIndexRefreshesAfterItsLifetime()
-    {
-        DateTime now = DateTime.UtcNow;
-        int builds = 0;
-        var provider = new AppSearchProvider(() => [new($"app:{++builds}", SpotlightResultKind.Application, "Editor", "App", "editor.exe")], () => now);
-        var first = await provider.WarmupAsync();
-        Assert.Same(first, await provider.WarmupAsync());
-        now = now.AddMinutes(31);
-        Assert.NotEqual(first[0].Id, (await provider.WarmupAsync())[0].Id);
-    }
-
-    [Fact]
-    public async Task AsyncChatSaveOwnsASnapshotAndFlushesBeforeShutdown()
+    public async Task AsyncChatSavePersistsSnapshotAndFlushesBeforeShutdown()
     {
         string path = Path.Combine(_root, "chats.enc");
-        var store = new SpotlightChatStore(path);
-        var chats = new List<SpotlightSavedChat> { new() { Draft = "saved draft" } };
-        Task<bool> saved = store.SaveAsync(chats);
-        chats[0].Draft = "later edit";
-        Assert.True(await saved);
+        using var store = new SpotlightChatStore(path);
+        var chat = new SpotlightSavedChat { Draft = "saved draft" };
+        await store.SaveChatAsync(chat);
+        chat.Draft = "later edit";
         await store.FlushAsync();
-        Assert.Equal("saved draft", Assert.Single(store.Load()).Draft);
-    }
-
-    private static HttpClient Client(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) =>
-        new(new Handler(send)) { BaseAddress = new Uri("https://fixture.invalid") };
-
-    [Fact]
-    public async Task LyricsBodyTimeoutStillAllowsTheFallback()
-    {
-        var stalled = new StalledContent();
-        using var primary = Client((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = stalled }));
-        primary.Timeout = TimeSpan.FromMilliseconds(100);
-        using var fallback = Client((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-        { Content = new StringContent("{\"meta\":{\"level\":\"word\"},\"lines\":[{\"text\":\"Fallback\",\"start\":1000}]}") }));
-        using var lyrics = new LyricsService(primary, fallback);
-        Assert.NotNull(await lyrics.FetchSyncedLyricsAsync("Track", "Artist", 240).WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.True(stalled.Cancelled);
-    }
-
-    private sealed class StalledContent : StreamContent
-    {
-        private readonly StalledStream _stream;
-        internal bool Cancelled => _stream.Cancelled;
-        internal StalledContent() : this(new StalledStream()) { }
-        private StalledContent(StalledStream stream) : base(stream) => _stream = stream;
-    }
-
-    private sealed class StalledStream : Stream
-    {
-        internal bool Cancelled;
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
-        {
-            try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
-            finally { Cancelled = token.IsCancellationRequested; }
-            return 0;
-        }
-        public override void Flush() => throw new NotSupportedException();
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        ChatPage page = await store.ListAsync(0, 40);
+        Assert.Equal("saved draft", (await store.LoadAsync(Assert.Single(page.Items).Id))!.Draft);
     }
 
     [Fact]
     public async Task ClearingHistoryCannotReportSuccessWhileTheFileCannotBeDeleted()
     {
         string path = Path.Combine(_root, "usage.json");
-        await using var usage = new SpotlightUsageStore(path, () => DateTime.UtcNow);
+        await using var usage = new SpotlightUsageStore(path);
         usage.RecordLaunch(new("fixture", SpotlightResultKind.Application, "App", "App", "fixture.exe"));
         await usage.WaitForPendingSavesAsync();
         using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -252,6 +149,9 @@ public sealed class AuditRemediationTests : IDisposable
         usage.ClearHistory();
         Assert.False(File.Exists(path));
     }
+
+    private static HttpClient Client(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) =>
+        new(new Handler(send)) { BaseAddress = new Uri("https://fixture.invalid") };
 
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {

@@ -1,0 +1,713 @@
+//! `CoreAudio` device enumeration, `IPolicyConfig` default endpoint switching,
+//! `IMMNotificationClient` source, and render/capture `IAudioEndpointVolume` controls.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32};
+
+use parking_lot::Mutex;
+use vnotch_core::VnCoreError;
+use vnotch_core::audio::AudioDeviceInfo;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator,
+    IMMNotificationClient, MMDeviceEnumerator, eCapture, eCommunications, eConsole, eMultimedia,
+    eRender,
+};
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::core::{GUID, PWSTR};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+
+use crate::events::{EventQueue, ShellEvent};
+use crate::handles::ImmortalRegistry;
+
+use super::ComMtaGuard;
+
+const CAPTURE_CACHE_LIFETIME_MS: u64 = 3_000;
+static CLSID_POLICY_CONFIG_CLIENT: GUID =
+    GUID::from_u128(0x870A_F99C_171D_4F9E_AF0D_E63D_F40C_2BC9);
+static IID_POLICY_CONFIG: GUID = GUID::from_u128(0xF867_9F50_850A_41CF_9C72_430F_2902_90C8);
+
+/// Legacy endpoint notification callback (`fn(context)`).
+pub type LegacyEndpointCallback = unsafe extern "system" fn(i64);
+
+#[repr(C)]
+struct PolicyConfigVtbl {
+    query_interface: *const c_void,
+    add_ref: *const c_void,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_mix_format: *const c_void,
+    get_device_format: *const c_void,
+    reset_device_format: *const c_void,
+    set_device_format: *const c_void,
+    get_processing_period: *const c_void,
+    set_processing_period: *const c_void,
+    get_share_mode: *const c_void,
+    set_share_mode: *const c_void,
+    get_property_value: *const c_void,
+    set_property_value: *const c_void,
+    set_default_endpoint: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
+    set_endpoint_visibility: *const c_void,
+}
+
+#[repr(C)]
+struct RawPolicyConfig {
+    vtbl: *const PolicyConfigVtbl,
+}
+
+struct OwnedComVtblPtr(*mut RawPolicyConfig);
+
+impl Drop for OwnedComVtblPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Non-null COM interface pointer released once via `IUnknown::Release`.
+            unsafe {
+                let release = (*(*self.0).vtbl).release;
+                let _ = release(self.0.cast());
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+struct CoStrGuard(PWSTR);
+
+impl Drop for CoStrGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: COM-allocated `PWSTR` freed via `CoTaskMemFree`.
+            unsafe {
+                CoTaskMemFree(Some(self.0.0.cast()));
+            }
+            self.0 = PWSTR::null();
+        }
+    }
+}
+
+fn read_device_id(device: &IMMDevice) -> String {
+    // SAFETY: Valid COM pointer `IMMDevice::GetId`.
+    let Ok(pwstr) = (unsafe { device.GetId() }) else {
+        return String::new();
+    };
+    let guard = CoStrGuard(pwstr);
+    // SAFETY: NUL-terminated UTF-16 buffer owned until `guard` drops.
+    unsafe { guard.0.to_string().unwrap_or_default() }
+}
+
+fn read_friendly_name(device: &IMMDevice) -> String {
+    // SAFETY: Standard read-only CoreAudio `OpenPropertyStore`.
+    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
+        return String::new();
+    };
+    // SAFETY: `GetValue` initializes an owned `PROPVARIANT`; cleared before return.
+    let Ok(mut prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
+        return String::new();
+    };
+    // SAFETY: Reading union discriminant `vt` initialized by `IPropertyStore::GetValue`.
+    let out = if unsafe { prop.Anonymous.Anonymous.vt } == VT_LPWSTR {
+        // SAFETY: `vt == VT_LPWSTR` validates `pwszVal` string pointer inside union.
+        let p = unsafe { prop.Anonymous.Anonymous.Anonymous.pwszVal };
+        if p.is_null() {
+            String::new()
+        } else {
+            // SAFETY: Non-null NUL-terminated UTF-16 pointer owned by `prop`.
+            unsafe { p.to_string().unwrap_or_default() }
+        }
+    } else {
+        String::new()
+    };
+    // SAFETY: Cleans up `PROPVARIANT` allocated by `IPropertyStore::GetValue`.
+    unsafe {
+        let _ = PropVariantClear(&raw mut prop);
+    }
+    out
+}
+
+/// Enumerates active `CoreAudio` endpoints (`0 = render`, `1 = capture`).
+///
+/// # Errors
+/// Returns `Err(hresult)` if COM enumeration fails.
+pub fn enumerate_devices(flow: i32) -> Result<Vec<AudioDeviceInfo>, i32> {
+    let data_flow = match flow {
+        0 => eRender,
+        1 => eCapture,
+        _ => return Err(-2_147_024_809_i32),
+    };
+    let _com = ComMtaGuard::enter();
+    // SAFETY: `MMDeviceEnumerator` COM activation under MTA scope.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| e.code().0)?;
+    // SAFETY: Valid enumerator querying default endpoint ID.
+    let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(data_flow, eMultimedia) }
+        .ok()
+        .map_or_else(String::new, |d| read_device_id(&d));
+    // SAFETY: Enumerates active endpoints matching `data_flow`.
+    let collection: IMMDeviceCollection =
+        unsafe { enumerator.EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE) }
+            .map_err(|e| e.code().0)?;
+    // SAFETY: `GetCount` on live `IMMDeviceCollection`.
+    let count = unsafe { collection.GetCount() }.map_err(|e| e.code().0)?;
+    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for i in 0..count {
+        // SAFETY: Valid collection index `< count`.
+        let Ok(dev) = (unsafe { collection.Item(i) }) else {
+            continue;
+        };
+        let id = read_device_id(&dev);
+        if id.is_empty() {
+            continue;
+        }
+        let friendly_name = read_friendly_name(&dev);
+        let is_default = !default_id.is_empty() && id == default_id;
+        out.push(AudioDeviceInfo {
+            id,
+            friendly_name,
+            is_default,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn build_endpoint_id_z(device_id_utf16: &[u16]) -> Option<Vec<u16>> {
+    if device_id_utf16.is_empty() || device_id_utf16.len() >= 512 {
+        return None;
+    }
+    let mut wide_z = Vec::with_capacity(device_id_utf16.len() + 1);
+    wide_z.extend_from_slice(device_id_utf16);
+    wide_z.push(0);
+    Some(wide_z)
+}
+
+/// Switches the default audio endpoint for Console, Multimedia, and Communications roles via `IPolicyConfig`.
+///
+/// Returns `(console_hr, multimedia_hr, communications_hr)`.
+#[must_use]
+pub fn set_default_endpoint(device_id_utf16: &[u16]) -> (i32, i32, i32) {
+    let Some(wide_z) = build_endpoint_id_z(device_id_utf16) else {
+        return (-2_147_024_809_i32, -2_147_024_809_i32, -2_147_024_809_i32);
+    };
+    let _com = ComMtaGuard::enter();
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `CoCreateInstance` with exact COM CLSID/IID for `IPolicyConfig`; released by `OwnedComVtblPtr`.
+    let hr = unsafe {
+        windows_sys::Win32::System::Com::CoCreateInstance(
+            (&raw const CLSID_POLICY_CONFIG_CLIENT).cast(),
+            std::ptr::null_mut(),
+            23, // CLSCTX_ALL
+            (&raw const IID_POLICY_CONFIG).cast(),
+            &raw mut raw,
+        )
+    };
+    if hr < 0 || raw.is_null() {
+        return (hr, hr, hr);
+    }
+    let owned = OwnedComVtblPtr(raw.cast());
+    // SAFETY: `PolicyConfigVtbl` slot 13 matches `IPolicyConfig::SetDefaultEndpoint(PCWSTR, ERole)`.
+    unsafe {
+        let f = (*(*owned.0).vtbl).set_default_endpoint;
+        let c = f(owned.0.cast(), wide_z.as_ptr(), eConsole.0);
+        let m = f(owned.0.cast(), wide_z.as_ptr(), eMultimedia.0);
+        let cm = f(owned.0.cast(), wide_z.as_ptr(), eCommunications.0);
+        (c, m, cm)
+    }
+}
+
+struct SendEndpointVolume(IAudioEndpointVolume);
+// SAFETY: CoreAudio MTA COM `IAudioEndpointVolume` proxy is safe when synchronized across MTA threads.
+unsafe impl Send for SendEndpointVolume {}
+// SAFETY: Shared access invokes COM MTA apartment-marshaled interface methods safely.
+unsafe impl Sync for SendEndpointVolume {}
+
+struct CaptureCache {
+    volume: Option<SendEndpointVolume>,
+    tick: u64,
+}
+
+static CAPTURE_CACHE: Mutex<CaptureCache> = Mutex::new(CaptureCache {
+    volume: None,
+    tick: 0,
+});
+
+fn ensure_capture_volume(cache: &mut CaptureCache) -> Result<&IAudioEndpointVolume, i32> {
+    // SAFETY: `GetTickCount64` has no preconditions.
+    let now = unsafe { GetTickCount64() };
+    if now.saturating_sub(cache.tick) < CAPTURE_CACHE_LIFETIME_MS
+        && let Some(ref v) = cache.volume
+    {
+        return Ok(&v.0);
+    }
+    cache.volume = None;
+    let _com = ComMtaGuard::enter();
+    // SAFETY: Standard CoreAudio capture endpoint activation.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| e.code().0)?;
+    // SAFETY: Active default capture multimedia endpoint lookup.
+    let dev: IMMDevice = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) }
+        .map_err(|e| e.code().0)?;
+    // SAFETY: `IAudioEndpointVolume` activation on live `IMMDevice`.
+    let vol: IAudioEndpointVolume =
+        unsafe { dev.Activate(CLSCTX_ALL, None) }.map_err(|e| e.code().0)?;
+    cache.tick = now;
+    cache.volume = Some(SendEndpointVolume(vol));
+    cache
+        .volume
+        .as_ref()
+        .map(|v| &v.0)
+        .ok_or(-2_147_467_259_i32)
+}
+
+/// Gets the master scalar volume (`0.0..=1.0`) of the default capture endpoint.
+///
+/// # Errors
+/// Returns `Err(hresult)` on `CoreAudio` failure.
+pub fn capture_volume_get() -> Result<f32, i32> {
+    let mut cache = CAPTURE_CACHE.lock();
+    let vol = ensure_capture_volume(&mut cache)?;
+    // SAFETY: Valid COM `IAudioEndpointVolume` call.
+    match unsafe { vol.GetMasterVolumeLevelScalar() } {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            cache.volume = None;
+            Err(e.code().0)
+        }
+    }
+}
+
+/// Sets the master scalar volume (`0.0..=1.0`) of the default capture endpoint.
+///
+/// # Errors
+/// Returns `Err(hresult)` on `CoreAudio` failure.
+pub fn capture_volume_set(scalar: f32) -> Result<(), i32> {
+    let mut cache = CAPTURE_CACHE.lock();
+    let vol = ensure_capture_volume(&mut cache)?;
+    let clamped = scalar.clamp(0.0, 1.0);
+    // SAFETY: Valid COM `SetMasterVolumeLevelScalar` call.
+    match unsafe { vol.SetMasterVolumeLevelScalar(clamped, std::ptr::null()) } {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            cache.volume = None;
+            Err(e.code().0)
+        }
+    }
+}
+
+/// Clears the cached default capture `IAudioEndpointVolume` pointer.
+pub fn capture_volume_invalidate() {
+    let mut cache = CAPTURE_CACHE.lock();
+    cache.volume = None;
+    cache.tick = 0;
+}
+
+/// Active default render `IAudioEndpointVolume` handle target.
+pub struct VolumeEndpoint {
+    volume: SendEndpointVolume,
+}
+
+static VOLUME_ENDPOINTS: ImmortalRegistry<VolumeEndpoint> = ImmortalRegistry::new();
+
+/// Opens the default render endpoint `IAudioEndpointVolume` in [`VOLUME_ENDPOINTS`].
+///
+/// # Errors
+/// Returns `Err((VnCoreError, hresult))` on COM failure.
+pub fn volume_endpoint_open() -> Result<i64, (VnCoreError, i32)> {
+    let _com = ComMtaGuard::enter();
+    // SAFETY: Standard CoreAudio `MMDeviceEnumerator` + default render endpoint activation.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|e| {
+            (
+                VnCoreError::Failure("MMDeviceEnumerator failed".to_owned()),
+                e.code().0,
+            )
+        })?;
+    // SAFETY: Default render multimedia endpoint lookup.
+    let dev: IMMDevice = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+        .map_err(|e| {
+            (
+                VnCoreError::Failure("GetDefaultAudioEndpoint failed".to_owned()),
+                e.code().0,
+            )
+        })?;
+    // SAFETY: `IAudioEndpointVolume` activation.
+    let vol: IAudioEndpointVolume = unsafe { dev.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+        (
+            VnCoreError::Failure("IAudioEndpointVolume activate failed".to_owned()),
+            e.code().0,
+        )
+    })?;
+    let id = VOLUME_ENDPOINTS
+        .insert(VolumeEndpoint {
+            volume: SendEndpointVolume(vol),
+        })
+        .map_err(|e| (e, -2_147_024_882_i32))?;
+    Ok(id)
+}
+
+/// Reads scalar volume + mute state from `VOLUME_ENDPOINTS`.
+///
+/// # Errors
+/// Returns `Err((VnCoreError, hresult))` on invalid handle or COM failure.
+pub fn volume_endpoint_get(handle: i64) -> Result<(f32, bool), (VnCoreError, i32)> {
+    let lease = VOLUME_ENDPOINTS.acquire(handle).ok_or((
+        VnCoreError::InvalidArg("invalid volume endpoint handle"),
+        -2_147_024_809_i32,
+    ))?;
+    let _com = ComMtaGuard::enter();
+    // SAFETY: Valid COM calls on `IAudioEndpointVolume`.
+    let scalar = unsafe { lease.volume.0.GetMasterVolumeLevelScalar() }.map_err(|e| {
+        (
+            VnCoreError::Failure("GetMasterVolumeLevelScalar failed".to_owned()),
+            e.code().0,
+        )
+    })?;
+    // SAFETY: Valid COM call on `IAudioEndpointVolume`.
+    let muted = unsafe { lease.volume.0.GetMute() }.map_err(|e| {
+        (
+            VnCoreError::Failure("GetMute failed".to_owned()),
+            e.code().0,
+        )
+    })?;
+    Ok((scalar, muted.as_bool()))
+}
+
+/// Sets scalar volume (`0.0..=1.0`) on `VOLUME_ENDPOINTS`.
+///
+/// # Errors
+/// Returns `Err((VnCoreError, hresult))` on invalid handle or COM failure.
+pub fn volume_endpoint_set_volume(handle: i64, scalar: f32) -> Result<(), (VnCoreError, i32)> {
+    let lease = VOLUME_ENDPOINTS.acquire(handle).ok_or((
+        VnCoreError::InvalidArg("invalid volume endpoint handle"),
+        -2_147_024_809_i32,
+    ))?;
+    let _com = ComMtaGuard::enter();
+    // SAFETY: Valid COM call on `IAudioEndpointVolume`.
+    unsafe {
+        lease
+            .volume
+            .0
+            .SetMasterVolumeLevelScalar(scalar.clamp(0.0, 1.0), std::ptr::null())
+    }
+    .map_err(|e| {
+        (
+            VnCoreError::Failure("SetMasterVolumeLevelScalar failed".to_owned()),
+            e.code().0,
+        )
+    })
+}
+
+/// Sets mute state on `VOLUME_ENDPOINTS`.
+///
+/// # Errors
+/// Returns `Err((VnCoreError, hresult))` on invalid handle or COM failure.
+pub fn volume_endpoint_set_mute(handle: i64, muted: bool) -> Result<(), (VnCoreError, i32)> {
+    let lease = VOLUME_ENDPOINTS.acquire(handle).ok_or((
+        VnCoreError::InvalidArg("invalid volume endpoint handle"),
+        -2_147_024_809_i32,
+    ))?;
+    let _com = ComMtaGuard::enter();
+    // SAFETY: Valid COM call on `IAudioEndpointVolume`.
+    unsafe { lease.volume.0.SetMute(muted, std::ptr::null()) }.map_err(|e| {
+        (
+            VnCoreError::Failure("SetMute failed".to_owned()),
+            e.code().0,
+        )
+    })
+}
+
+/// Closes a [`VolumeEndpoint`] handle.
+pub fn volume_endpoint_close(handle: i64) -> bool {
+    VOLUME_ENDPOINTS.remove(handle)
+}
+
+mod com_sink {
+    #![allow(
+        clippy::inline_always,
+        clippy::ref_as_ptr,
+        reason = "Generated by windows::core::implement COM vtable macro"
+    )]
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use parking_lot::Mutex;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::{
+        DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl,
+        eCapture, eMultimedia, eRender,
+    };
+    use windows::core::{PCWSTR, implement};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    use super::LegacyEndpointCallback;
+    use crate::events::{EventQueue, ShellEvent};
+
+    #[implement(IMMNotificationClient)]
+    pub(super) struct EndpointNotificationSink {
+        pub(super) disconnected: AtomicBool,
+        pub(super) all_endpoints: bool,
+        pub(super) in_flight: AtomicU32,
+        pub(super) callback_thread: AtomicU32,
+        pub(super) legacy: Mutex<Option<(LegacyEndpointCallback, i64)>>,
+        pub(super) queue: Option<Arc<EventQueue<ShellEvent>>>,
+    }
+
+    impl EndpointNotificationSink {
+        fn dispatch(&self, relevant: bool, flow_tag: i32) {
+            if !relevant || self.disconnected.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(q) = &self.queue {
+                let _ = q.push(ShellEvent::AudioVolumeEndpointsChanged { flow: flow_tag });
+            }
+            let cb_opt = *self.legacy.lock();
+            if let Some((cb, ctx)) = cb_opt {
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                // SAFETY: `GetCurrentThreadId` has no preconditions.
+                let tid = unsafe { GetCurrentThreadId() };
+                let prev = self.callback_thread.swap(tid, Ordering::SeqCst);
+                if !self.disconnected.load(Ordering::SeqCst) {
+                    // SAFETY: Legacy callback invoked outside `legacy` lock.
+                    unsafe {
+                        cb(ctx);
+                    }
+                }
+                self.callback_thread.store(prev, Ordering::SeqCst);
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        pub(super) fn disconnect(&self) {
+            self.disconnected.store(true, Ordering::SeqCst);
+            *self.legacy.lock() = None;
+            // SAFETY: `GetCurrentThreadId` has no preconditions.
+            let self_tid = unsafe { GetCurrentThreadId() };
+            while self.in_flight.load(Ordering::SeqCst) > 0
+                && self.callback_thread.load(Ordering::SeqCst) != self_tid
+            {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    impl IMMNotificationClient_Impl for EndpointNotificationSink_Impl {
+        fn OnDeviceStateChanged(
+            &self,
+            _id: &PCWSTR,
+            _state: DEVICE_STATE,
+        ) -> windows::core::Result<()> {
+            self.dispatch(self.all_endpoints, 2);
+            Ok(())
+        }
+
+        fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+            self.dispatch(self.all_endpoints, 2);
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+            self.dispatch(self.all_endpoints, 2);
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(
+            &self,
+            flow: EDataFlow,
+            role: ERole,
+            _id: &PCWSTR,
+        ) -> windows::core::Result<()> {
+            let relevant = self.all_endpoints || (flow == eRender && role == eMultimedia);
+            let tag = i32::from(flow == eCapture);
+            self.dispatch(relevant, tag);
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(
+            &self,
+            _id: &PCWSTR,
+            _key: &PROPERTYKEY,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+use com_sink::{EndpointNotificationSink, EndpointNotificationSink_Impl};
+
+struct SendEnumerator(IMMDeviceEnumerator);
+// SAFETY: `CoreAudio` MTA COM `IMMDeviceEnumerator` is safe to synchronize across threads.
+unsafe impl Send for SendEnumerator {}
+struct SendClient(IMMNotificationClient);
+// SAFETY: `EndpointNotificationSink` is `Send + Sync` so its COM interface wrapper is `Send`.
+unsafe impl Send for SendClient {}
+
+/// Active `CoreAudio` notification registration handle (used by both `vn_volume_create` and `vn_volume_source_create`).
+pub struct VolumeSource {
+    enumerator: SendEnumerator,
+    client: SendClient,
+    sink_ref: *const EndpointNotificationSink_Impl,
+    default_endpoint_handle: Mutex<Option<i64>>,
+}
+
+// SAFETY: `sink_ref` points to the ref-counted COM object owned by `client` until `Drop` / `Unregister`.
+unsafe impl Send for VolumeSource {}
+// SAFETY: Shared access synchronizes through internal atomics / `Mutex` / COM MTA proxies.
+unsafe impl Sync for VolumeSource {}
+
+static VOLUME_SOURCES: ImmortalRegistry<VolumeSource> = ImmortalRegistry::new();
+
+/// Returns `true` when `handle` identifies a live [`VolumeSource`] in [`VOLUME_SOURCES`].
+#[must_use]
+pub fn is_valid_volume_source(handle: i64) -> bool {
+    VOLUME_SOURCES.acquire(handle).is_some()
+}
+
+/// Creates a `CoreAudio` endpoint notification source registered in [`VOLUME_SOURCES`].
+///
+/// # Errors
+/// Returns `Err((VnCoreError, hresult))` on COM instantiation or registration failure.
+pub fn volume_source_create(
+    all_endpoints: bool,
+    queue: Option<Arc<EventQueue<ShellEvent>>>,
+    legacy: Option<(LegacyEndpointCallback, i64)>,
+) -> Result<i64, (VnCoreError, i32)> {
+    let _com = ComMtaGuard::enter();
+    // SAFETY: `MMDeviceEnumerator` COM instantiation under MTA scope.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|e| {
+            (
+                VnCoreError::Failure("MMDeviceEnumerator failed".to_owned()),
+                e.code().0,
+            )
+        })?;
+    let sink = EndpointNotificationSink {
+        disconnected: AtomicBool::new(false),
+        all_endpoints,
+        in_flight: AtomicU32::new(0),
+        callback_thread: AtomicU32::new(0),
+        legacy: Mutex::new(legacy),
+        queue,
+    };
+    let boxed: windows::core::ComObject<EndpointNotificationSink> = sink.into();
+    let sink_ptr: *const EndpointNotificationSink_Impl = &raw const *boxed;
+    let client: IMMNotificationClient = boxed.to_interface();
+    // SAFETY: Registers valid `IMMNotificationClient` COM pointer.
+    unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }.map_err(|e| {
+        (
+            VnCoreError::Failure("RegisterEndpointNotificationCallback failed".to_owned()),
+            e.code().0,
+        )
+    })?;
+    let id = VOLUME_SOURCES
+        .insert(VolumeSource {
+            enumerator: SendEnumerator(enumerator),
+            client: SendClient(client),
+            sink_ref: sink_ptr,
+            default_endpoint_handle: Mutex::new(None),
+        })
+        .map_err(|e| (e, -2_147_024_882_i32))?;
+    Ok(id)
+}
+
+fn ensure_cached_endpoint(guard: &mut Option<i64>) -> Result<i64, (VnCoreError, i32)> {
+    if let Some(existing) = *guard {
+        Ok(existing)
+    } else {
+        let opened = volume_endpoint_open()?;
+        *guard = Some(opened);
+        Ok(opened)
+    }
+}
+
+/// Gets `(scalar, is_muted)` for the default render endpoint cached under `VolumeSource`.
+///
+/// # Errors
+/// Returns `Err((VnCoreError, hresult))` on invalid handle or COM error.
+pub fn volume_source_get_state(handle: i64) -> Result<(f32, bool), (VnCoreError, i32)> {
+    let lease = VOLUME_SOURCES.acquire(handle).ok_or((
+        VnCoreError::InvalidArg("invalid volume handle"),
+        -2_147_024_809_i32,
+    ))?;
+    let mut ep_guard = lease.default_endpoint_handle.lock();
+    let ep = ensure_cached_endpoint(&mut ep_guard)?;
+    let res = volume_endpoint_get(ep);
+    if res.is_err() {
+        let _ = volume_endpoint_close(ep);
+        *ep_guard = None;
+    }
+    res
+}
+
+/// Sets `(scalar, is_muted)` on the default render endpoint cached under `VolumeSource`.
+///
+/// # Errors
+/// Returns `Err((VnCoreError, hresult))` on invalid handle or COM error.
+pub fn volume_source_set_state(
+    handle: i64,
+    scalar: f32,
+    muted: bool,
+) -> Result<(), (VnCoreError, i32)> {
+    let lease = VOLUME_SOURCES.acquire(handle).ok_or((
+        VnCoreError::InvalidArg("invalid volume handle"),
+        -2_147_024_809_i32,
+    ))?;
+    let mut ep_guard = lease.default_endpoint_handle.lock();
+    let ep = ensure_cached_endpoint(&mut ep_guard)?;
+    if let Err(e) = volume_endpoint_set_volume(ep, scalar) {
+        let _ = volume_endpoint_close(ep);
+        *ep_guard = None;
+        return Err(e);
+    }
+    if let Err(e) = volume_endpoint_set_mute(ep, muted) {
+        let _ = volume_endpoint_close(ep);
+        *ep_guard = None;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Unregisters COM notification callback cleanly and destroys `handle`.
+pub fn volume_source_destroy(handle: i64) -> bool {
+    let Some(lease) = VOLUME_SOURCES.acquire(handle) else {
+        return false;
+    };
+    if let Some(ep) = lease.default_endpoint_handle.lock().take() {
+        let _ = volume_endpoint_close(ep);
+    }
+    // SAFETY: `sink_ref` remains live while `lease.client` holds the COM reference.
+    unsafe {
+        (*lease.sink_ref).disconnect();
+        let _ = lease
+            .enumerator
+            .0
+            .UnregisterEndpointNotificationCallback(&lease.client.0);
+    }
+    VOLUME_SOURCES.remove(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_endpoint_id_z_accepts_511_with_single_nul_and_rejects_512() {
+        assert!(build_endpoint_id_z(&[]).is_none());
+        let id_511 = [u16::from(b'a'); 511];
+        let wide_z = build_endpoint_id_z(&id_511);
+        assert!(wide_z.as_ref().is_some_and(|w| w.len() == 512));
+        if let Some(w) = wide_z {
+            assert_eq!(&w[..511], &id_511[..]);
+            assert_eq!(w[511], 0);
+        }
+
+        let id_512 = [u16::from(b'a'); 512];
+        assert!(build_endpoint_id_z(&id_512).is_none());
+        assert_eq!(
+            set_default_endpoint(&id_512),
+            (-2_147_024_809_i32, -2_147_024_809_i32, -2_147_024_809_i32)
+        );
+    }
+}

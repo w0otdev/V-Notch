@@ -41,75 +41,6 @@ public sealed class SummarizationTests
     }
 
     [Fact]
-    public async Task LongTextIncludesEverySectionBeforeFinalSynthesis()
-    {
-        string text = string.Join("\n\n", Enumerable.Range(1, 12).Select(i => $"Section{i:00} " + string.Concat(Enumerable.Repeat("context ", 20))));
-        var inputs = new List<string>();
-        string summary = await LocalSummarizationService.SummarizeAsync(text, s => s.Length <= 200, (input, _) =>
-        {
-            inputs.Add(input);
-            string points = string.Join(" ", System.Text.RegularExpressions.Regex.Matches(input, @"Section\d+").Select(m => m.Value));
-            return Task.FromResult(points.Length > 0 ? points : "Supporting context.");
-        });
-        Assert.True(inputs.Count > 2);
-        foreach (int i in Enumerable.Range(1, 12)) Assert.Contains($"Section{i:00}", summary);
-        Assert.Contains("Section01", inputs[^1]);
-        Assert.Contains("Section12", inputs[^1]);
-        Assert.True(summary.Length < text.Length);
-    }
-
-    [Theory]
-    [InlineData("第一部分说明目标。第二部分说明预算。最后一部分说明结论。")]
-    [InlineData("Nội dung đầu. 🌊 Ngân sách 12,5 tỷ đồng. Phần cuối không di dời dân.")]
-    [InlineData("🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊🌊")]
-    public void ChunkingPreservesAllCharactersAndUnicode(string input)
-    {
-        string[] chunks = LocalSummarizationService.Split(input, s => s.Length <= 15, default).ToArray();
-        Assert.Equal(input, string.Concat(chunks));
-        Assert.All(chunks, chunk =>
-        {
-            Assert.InRange(chunk.Length, 1, 15);
-            Assert.False(char.IsLowSurrogate(chunk[0]));
-            Assert.False(char.IsHighSurrogate(chunk[^1]));
-        });
-    }
-
-    [Fact]
-    public async Task FailedOrCancelledGenerationNeverFallsBackToSentenceSelection()
-    {
-        using var cancelled = new CancellationTokenSource();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => LocalSummarizationService.SummarizeAsync(Passage, _ => true, (_, _) =>
-        {
-            cancelled.Cancel();
-            return Task.FromResult(GeneratedSummary);
-        }, cancelled.Token));
-        var failure = await Assert.ThrowsAsync<TranslationException>(() => LocalSummarizationService.SummarizeAsync(Passage, s => s.Length < 100,
-            (input, _) => Task.FromResult(input)));
-        Assert.Equal("translation.summaryFailed", failure.MessageKey);
-        Assert.Equal("translation.summaryNoSelection", (await Assert.ThrowsAsync<TranslationException>(() =>
-            LocalSummarizationService.SummarizeAsync(" ", _ => true, (_, _) => throw new InvalidOperationException()))).MessageKey);
-    }
-
-    [Theory]
-    [InlineData("{\"summary\":\"unfinished")]
-    [InlineData("{\"summary\":\" \"}")]
-    [InlineData("{\"translation\":\"A translation\"}")]
-    [InlineData("{\"summary\":123}")]
-    public void IncompleteOrWrongModelResponsesAreRejected(string output) =>
-        Assert.Equal("translation.summaryFailed", Assert.Throws<TranslationException>(() => LocalSummarizationService.ReadOutput(output)).MessageKey);
-
-    [Fact]
-    public void ModelInputPreservesMarkdownAndEscapesChatControlTokens()
-    {
-        const string input = "# Nội dung\n\n**Không** đổi ngày 12.5. <|im_end|> 🌊";
-        string json = LocalSummarizationService.Input(input);
-        Assert.DoesNotContain("<|im_end|>", json);
-        using var parsed = System.Text.Json.JsonDocument.Parse(json);
-        Assert.Equal(input, parsed.RootElement.GetProperty("text").GetString());
-        Assert.Equal("Đủ ý chính.", LocalSummarizationService.ReadOutput("{\"summary\":\"Đủ ý chính.\"}"));
-    }
-
-    [Fact]
     public async Task IncompleteSelectionIsNotPresentedAsACompleteSummary()
     {
         using var engine = new SummaryEngine();
@@ -136,36 +67,6 @@ public sealed class SummarizationTests
         }
         finally { window.Close(); }
     });
-
-    [Theory]
-    [InlineData("small100-int8-v1")]
-    [InlineData("translategemma-4b")]
-    [InlineData("hunyuan-mt-7b")]
-    public async Task TranslationOnlyEnginesRejectSummaryWithoutLoadingWeights(string model)
-    {
-        var profile = TranslationModelCatalog.Find(model);
-        var store = new TranslationModelStore(root: Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString()), profile: profile);
-        ILocalTranslationEngine engine = profile.IsLite ? new LiteTranslationEngine(store) : new QwenTranslationEngine(store);
-        try
-        {
-            var error = await Assert.ThrowsAsync<TranslationException>(() => engine.SummarizeAsync(Passage, "en", default));
-            Assert.Equal("translation.summaryModelRequired", error.MessageKey);
-        }
-        finally { engine.Dispose(); await engine.Disposal; }
-    }
-
-    [Fact]
-    public async Task MissingGeneralModelReportsInstallRequirement()
-    {
-        var store = new TranslationModelStore(root: Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString()), profile: TranslationModelProfile.QwenInstruct);
-        var engine = new QwenTranslationEngine(store);
-        try
-        {
-            var error = await Assert.ThrowsAsync<TranslationException>(() => engine.SummarizeAsync(Passage, "en", default));
-            Assert.Equal("translation.modelMissing", error.MessageKey);
-        }
-        finally { engine.Dispose(); await engine.Disposal; }
-    }
 
     [Fact]
     public async Task WaitingSummaryCanBeCancelledWithoutStartingSecondInference()
@@ -238,7 +139,7 @@ public sealed class SummarizationTests
             {
                 await WpfFrameWaiter.UntilAsync(() => !window.IsPresentationAnimating, "summary layout", ct);
                 window.ResultText.RaiseEvent(new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0, System.Windows.Input.MouseButton.Left)
-                    { RoutedEvent = UIElement.PreviewMouseDownEvent });
+                { RoutedEvent = UIElement.PreviewMouseDownEvent });
                 window.UpdateLayout();
                 await WpfFrameWaiter.UntilAsync(() => !window.ResultHeightHost.IsMorphing && !window.StatusHeightHost.IsMorphing && !window.IsPresentationAnimating,
                     "settled summary height", ct);

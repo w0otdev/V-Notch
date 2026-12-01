@@ -1,11 +1,11 @@
-using System.Runtime.InteropServices;
 using System.Windows.Media;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 
 namespace VNotch.Tests;
 
-public sealed partial class ContrastSearchTests
+public sealed class ContrastSearchTests
 {
     [Fact]
     public void SaturatedChannelsStayAt255WhenLightnessIncreases()
@@ -84,58 +84,68 @@ public sealed partial class ContrastSearchTests
         return best;
     }
 
-    internal static (double H, double S, double L) ToHsl(Color c)
+    internal static unsafe (double H, double S, double L) ToHsl(Color c)
     {
-        vn_dicolor_to_hsl(c.R, c.G, c.B, out double h, out double s, out double l);
-        return (h, s, l);
+        ImagingNative.VnColorRequest req = new()
+        {
+            Op = ImagingNative.ColorOpRgbToHsl,
+            Color1Rgba = ImagingNative.PackRgba(c.R, c.G, c.B),
+        };
+        ImagingNative.VnColorResult res = default;
+        NativeResult.RequireSuccess(ImagingNative.vn_dicolor_eval_v2(&req, &res), nameof(ImagingNative.vn_dicolor_eval_v2));
+        return (res.F0, res.F1, res.F2);
     }
 
-    internal static Color HslToColor(double h, double s, double l)
+    internal static unsafe Color HslToColor(double h, double s, double l)
     {
-        vn_dicolor_hsl_to_color(h, s, l, out byte r, out byte g, out byte b);
-        return Color.FromRgb(r, g, b);
+        ImagingNative.VnColorRequest req = new()
+        {
+            Op = ImagingNative.ColorOpHslToRgb,
+            LeftOrH = h,
+            TopOrS = s,
+            RightOrL = l,
+        };
+        ImagingNative.VnColorResult res = default;
+        NativeResult.RequireSuccess(ImagingNative.vn_dicolor_eval_v2(&req, &res), nameof(ImagingNative.vn_dicolor_eval_v2));
+        return Color.FromRgb(res.R, res.G, res.B);
     }
 
-    internal static double GetRelativeLuminance(Color c)
+    internal static unsafe double GetRelativeLuminance(Color c)
     {
-        vn_dicolor_get_relative_luminance(c.R, c.G, c.B, out double lum);
-        return lum;
+        ImagingNative.VnColorRequest req = new()
+        {
+            Op = ImagingNative.ColorOpRelativeLuminance,
+            Color1Rgba = ImagingNative.PackRgba(c.R, c.G, c.B),
+        };
+        ImagingNative.VnColorResult res = default;
+        NativeResult.RequireSuccess(ImagingNative.vn_dicolor_eval_v2(&req, &res), nameof(ImagingNative.vn_dicolor_eval_v2));
+        return res.F0;
     }
 
-    internal static double GetContrastRatio(Color a, Color b)
+    internal static unsafe double GetContrastRatio(Color a, Color b)
     {
-        vn_dicolor_get_contrast_ratio(a.R, a.G, a.B, b.R, b.G, b.B, out double ratio);
-        return ratio;
+        ImagingNative.VnColorRequest req = new()
+        {
+            Op = ImagingNative.ColorOpContrastRatio,
+            Color1Rgba = ImagingNative.PackRgba(a.R, a.G, a.B),
+            Color2Rgba = ImagingNative.PackRgba(b.R, b.G, b.B),
+        };
+        ImagingNative.VnColorResult res = default;
+        NativeResult.RequireSuccess(ImagingNative.vn_dicolor_eval_v2(&req, &res), nameof(ImagingNative.vn_dicolor_eval_v2));
+        return res.F0;
     }
 
-    internal static Color EnsureContrast(Color sub, Color main, double minRatio)
+    internal static unsafe Color EnsureContrast(Color sub, Color main, double minRatio)
     {
-        vn_dicolor_ensure_contrast(
-            sub.R, sub.G, sub.B,
-            main.R, main.G, main.B,
-            minRatio,
-            out byte r, out byte g, out byte b);
-        return Color.FromRgb(r, g, b);
+        ImagingNative.VnColorRequest req = new()
+        {
+            Op = ImagingNative.ColorOpEnsureContrast,
+            Color1Rgba = ImagingNative.PackRgba(sub.R, sub.G, sub.B),
+            Color2Rgba = ImagingNative.PackRgba(main.R, main.G, main.B),
+            BottomOrRatio = minRatio,
+        };
+        ImagingNative.VnColorResult res = default;
+        NativeResult.RequireSuccess(ImagingNative.vn_dicolor_ensure_contrast_v2(&req, &res), nameof(ImagingNative.vn_dicolor_ensure_contrast_v2));
+        return Color.FromRgb(res.R, res.G, res.B);
     }
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_dicolor_to_hsl(
-        byte r, byte g, byte b, out double out_h, out double out_s, out double out_l);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_dicolor_hsl_to_color(
-        double h, double s, double l, out byte out_r, out byte out_g, out byte out_b);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_dicolor_get_relative_luminance(
-        byte r, byte g, byte b, out double out_lum);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_dicolor_get_contrast_ratio(
-        byte r1, byte g1, byte b1, byte r2, byte g2, byte b2, out double out_ratio);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_dicolor_ensure_contrast(
-        byte sr, byte sg, byte sb, byte mr, byte mg, byte mb, double min_ratio,
-        out byte out_r, out byte out_g, out byte out_b);
 }

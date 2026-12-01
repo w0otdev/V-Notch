@@ -1,32 +1,33 @@
+using VNotch.Interop;
+
 namespace VNotch.Controls;
 
 internal readonly record struct AgentOrbTransition(ThinkingOrbState State, ThinkingOrbState? Previous, double Progress);
 
-/// <summary>A shuffled bag avoids repeats and gives every agent motion a turn.</summary>
-internal sealed class AgentOrbSequence(Random? random = null)
+/// <summary>Thin shell wrapper around the native shuffled-bag orb state sequence.</summary>
+internal sealed class AgentOrbSequence : IDisposable
 {
     internal const double HoldSeconds = 4;
     internal const double TransitionSeconds = .48;
-    private readonly Random _random = random ?? Random.Shared;
-    private readonly ThinkingOrbState[] _bag =
-        [ThinkingOrbState.Searching, ThinkingOrbState.Shaping, ThinkingOrbState.Listening, ThinkingOrbState.Solving];
-    private int _index = 4;
-    private ThinkingOrbState? _last;
 
-    internal ThinkingOrbState Next()
+    private readonly VnOrbSequenceSafeHandle _handle;
+
+    internal AgentOrbSequence(int? seed = null) =>
+        _handle = VnOrbSequenceSafeHandle.Create(seed);
+
+    private AgentOrbSequence(VnOrbSequenceSafeHandle handle) =>
+        _handle = handle;
+
+    internal AgentOrbSequence Clone() => new(_handle.Clone());
+
+    internal ThinkingOrbState Next() => _handle.Next() switch
     {
-        if (_index == _bag.Length)
-        {
-            _random.Shuffle(_bag);
-            if (_bag[0] == _last)
-            {
-                int other = _random.Next(1, _bag.Length);
-                (_bag[0], _bag[other]) = (_bag[other], _bag[0]);
-            }
-            _index = 0;
-        }
-        var state = _bag[_index++];
-        _last = state;
-        return state;
-    }
+        3 => ThinkingOrbState.Searching,
+        4 => ThinkingOrbState.Shaping,
+        5 => ThinkingOrbState.Listening,
+        6 => ThinkingOrbState.Solving,
+        uint state => throw new InvalidOperationException($"Unexpected native orb sequence state: {state}.")
+    };
+
+    public void Dispose() => _handle.Dispose();
 }

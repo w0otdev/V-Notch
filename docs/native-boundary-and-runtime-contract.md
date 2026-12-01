@@ -2,7 +2,9 @@
 
 ## Scope and ownership
 
-The host and DLL ship together using ABI **2.0**. The version descriptor lives in
+The host and DLL ship together using ABI **2.1**. This minor version adds the
+batched application ranker and bounded Markdown reveal scan. The host requires
+these exports. The version descriptor lives in
 `Native/vnotch_abi.h`. ABI 2 retires `vn_backdrop_composite`,
 `vn_translation_compute_character_fades`, and
 `vn_translation_selection_can_preserve_recent_snapshot`. External clients that
@@ -24,15 +26,7 @@ legacy adapters; this guard does not yet cover the whole repository.
 
 ## ABI and errors
 
-The host assembly registers one lazy DLL resolver. Before returning the module
-for **any** of its `VNotch.Native[.dll]` imports, it loads the adjacent library and
-calls `vn_abi_query`. The descriptor is six fixed-width `uint32_t` fields (24
-bytes): descriptor size, major, minor, pointer size, registry-handle encoding
-version, and status-table version. Missing/incompatible descriptors fail before
-a feature call. A failed validation releases the loader reference; a compatible
-module remains loaded for the lifetime of its imports/handles. OS and third-party
-DLLs retain their existing resolution. Tests/tools in other assemblies do not
-inherit the host's resolver.
+The host assembly loads `vnotch_rust.dll` adjacent to the host and queries `vn_abi_query`. The descriptor is six fixed-width `uint32_t` fields (24 bytes): descriptor size, major, minor, pointer size, registry-handle encoding version, and status-table version. Missing/incompatible descriptors fail before a feature call. OS and third-party DLLs retain their existing resolution.
 
 The host requires major version 2. The descriptor layout stays fixed. Additive
 exports increment the minor version. A host that needs a later minor must
@@ -158,8 +152,8 @@ intermediate assembly:
 ```powershell
 dotnet build Tests/VNotch.Tests.csproj -c Release `
   --artifacts-path artifacts/native-boundary/build -warnaserror `
-  -p:RestoreLockedMode=true -p:NativeFastCompile=true `
-  -p:VNotchNativeArtifactPath=D:/CodeShii/V-Notch/artifacts/native-boundary/VNotch.Native.dll
+  -p:RestoreLockedMode=true `
+  -p:VNotchRustArtifactPath=D:/CodeShii/V-Notch/rust/target/release/vnotch_rust.dll
 dotnet test Tests/VNotch.Tests.csproj -c Release `
   --artifacts-path artifacts/native-boundary/build --no-build --no-restore `
   --filter 'FullyQualifiedName~NativeBoundaryTests|FullyQualifiedName~NativeServiceContractTests'

@@ -1,4 +1,3 @@
-using VNotch.Models;
 using System.Buffers;
 using System.IO;
 using System.Net.Http;
@@ -7,6 +6,8 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using VNotch.Interop;
+using VNotch.Models;
 using Windows.Storage.Streams;
 
 namespace VNotch.Services;
@@ -24,33 +25,6 @@ public interface IMediaArtworkService
 
 public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposable
 {
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_memory_trim_working_set();
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_media_artwork_detect_content_bounds(
-        ReadOnlySpan<byte> pixels,
-        int pixelsLen,
-        int stride,
-        int sw,
-        int sh,
-        int width,
-        int height,
-        double scaleX,
-        double scaleY,
-        out int outX,
-        out int outY,
-        out int outW,
-        out int outH);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_media_artwork_compute_square_crop_metrics(
-        int width,
-        int height,
-        out double outAspect,
-        out int outSquareSize,
-        out int outCenterX,
-        out int outCenterY);
 
     private const string ArtworkLogTag = "ARTWORK";
     private const string CropPathLogTag = "CROP-PATH";
@@ -115,7 +89,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         {
             System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(2, GCCollectionMode.Forced, blocking: false, compacting: true);
-            _ = vn_memory_trim_working_set();
+            _ = ImagingNative.TrimWorkingSet();
         }
     }
 
@@ -136,7 +110,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(4000));
 
-            using var response = await _client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+            using var response = await _client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 return null;
@@ -148,32 +122,25 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 return null;
             }
 
-            using var contentStream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
+            using var contentStream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
             using var ms = new MemoryStream();
-            byte[] buffer = ArrayPool<byte>.Shared.Rent(81920);
-            try
+            var buffer = new byte[81920];
+            long totalRead = 0;
+            int bytesRead;
+            while ((bytesRead = await contentStream.ReadAsync(buffer.AsMemory(0, buffer.Length), timeoutCts.Token).ConfigureAwait(false)) > 0)
             {
-                long totalRead = 0;
-                int bytesRead;
-                while ((bytesRead = await contentStream.ReadAsync(buffer.AsMemory(0, buffer.Length), timeoutCts.Token)) > 0)
+                totalRead += bytesRead;
+                if (totalRead > MaxArtworkDownloadSizeBytes)
                 {
-                    totalRead += bytesRead;
-                    if (totalRead > MaxArtworkDownloadSizeBytes)
-                    {
-                        RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync exceeded max allowed size ({MaxArtworkDownloadSizeBytes} bytes) for {url}");
-                        return null;
-                    }
-                    await ms.WriteAsync(buffer.AsMemory(0, bytesRead), timeoutCts.Token).ConfigureAwait(false);
+                    RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync exceeded max allowed size ({MaxArtworkDownloadSizeBytes} bytes) for {url}");
+                    return null;
                 }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
+                await ms.WriteAsync(buffer.AsMemory(0, bytesRead), timeoutCts.Token).ConfigureAwait(false);
             }
 
             if (ms.Length == 0) return null;
 
-            return await DecodeImageAsync(ms.GetBuffer(), timeoutCts.Token, checked((int)ms.Length));
+            return await DecodeImageAsync(ms.GetBuffer(), timeoutCts.Token, checked((int)ms.Length)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -258,7 +225,9 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 height = trimmed.PixelHeight;
             }
 
-            vn_media_artwork_compute_square_crop_metrics(width, height, out _, out int squareSize, out _, out _);
+            double aspect = (double)width / height;
+            double zoom = aspect is >= 0.9 and <= 1.1 ? 1.0 : 0.97;
+            int squareSize = (int)(Math.Min(width, height) * zoom);
 
             Int32Rect rect = DetermineCropRect(workingSource, width, height, squareSize, forceCenterCrop, smartCropEnabled);
 
@@ -511,11 +480,11 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             }
             src.CopyPixels(pixels, stride, 0);
 
-            if (vn_media_artwork_detect_content_bounds(
-                    pixels.AsSpan(0, byteLen), byteLen, stride, sw, sh, width, height, scaleX, scaleY,
-                    out int contentX, out int contentY, out int contentW, out int contentH) == 0)
+            if (M10Native.TryDetectArtworkBounds(
+                    pixels.AsSpan(0, byteLen), stride, sw, sh, width, height, scaleX, scaleY,
+                    out M10Native.VnArtworkBoundsResult bounds))
             {
-                return new Int32Rect(contentX, contentY, contentW, contentH);
+                return new Int32Rect(bounds.X, bounds.Y, bounds.W, bounds.H);
             }
 
             return new Int32Rect(0, 0, width, height);

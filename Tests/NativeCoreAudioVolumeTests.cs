@@ -1,3 +1,4 @@
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 
@@ -11,7 +12,10 @@ public sealed class NativeCoreAudioVolumeTests(Xunit.Abstractions.ITestOutputHel
     {
         using var service = new VolumeService();
         output.WriteLine("available=" + service.IsAvailable);
-        if (!service.IsAvailable) return; // No render endpoint (for example a headless CI agent).
+        if (!service.IsAvailable)
+        {
+            return; // No render endpoint (for example a headless CI agent).
+        }
 
         float volume = service.GetVolume();
         output.WriteLine("volume=" + volume);
@@ -29,5 +33,18 @@ public sealed class NativeCoreAudioVolumeTests(Xunit.Abstractions.ITestOutputHel
         service.Dispose();
         service.Dispose();
         Assert.False(service.IsAvailable);
+    }
+
+    [Fact]
+    public void RepeatedServiceCyclesAndInvalidHandlesDoNotLeakOrCrash()
+    {
+        for (int i = 0; i < 5; i++)
+        {
+            using var service = new VolumeService();
+            _ = service.IsAvailable;
+        }
+
+        Assert.Equal((int)NativeStatus.InvalidArgument, VolumeSourceSafeHandle.DestroyRaw(0));
+        Assert.Equal((int)NativeStatus.InvalidArgument, VolumeSourceSafeHandle.DestroyRaw(-1));
     }
 }

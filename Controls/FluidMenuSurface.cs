@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
@@ -22,25 +23,47 @@ public sealed partial class FluidMenuSurface : Grid
     public static void SetKeepsRowActive(DependencyObject row, bool value) => row.SetValue(KeepsRowActiveProperty, value);
     public static bool GetKeepsRowActive(DependencyObject row) => (bool)row.GetValue(KeepsRowActiveProperty);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct ShapeState
     {
         public double Top, Bottom, TopVelocity, BottomVelocity, WidthScale, WidthVelocity;
     }
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct ShapeVisual { public double Y, ScaleX, ScaleY; }
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct FadeState
     {
         public double Y, YVelocity, Opacity, OpacityVelocity, SelectedOpacity, SelectedVelocity;
     }
 
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_animation_step_menu_highlight")]
-    private static partial int StepShape(ref ShapeState state, double target, double height, double seconds,
-        byte reduced, out ShapeVisual visual, out byte settled);
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_animation_step_nav_hover")]
-    private static partial int StepFade(ref FadeState state, double target, byte visible, byte selected,
-        double seconds, byte reduced, out byte settled);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MenuPillStepRequest
+    {
+        public double TargetY, ItemHeight, ElapsedSeconds;
+        public byte ReducedMotion, Pad0, Pad1, Pad2, Pad3, Pad4, Pad5, Pad6;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FadeStepRequest
+    {
+        public double TargetY, ElapsedSeconds;
+        public byte Visible, Selected, ReducedMotion, Pad0, Pad1, Pad2, Pad3, Pad4;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_menu_highlight_v2")]
+    private static partial int StepShape(
+        ref ShapeState state,
+        in MenuPillStepRequest req,
+        out ShapeVisual visual,
+        out byte settled);
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_nav_hover_v2")]
+    private static partial int StepFade(
+        ref FadeState state,
+        in FadeStepRequest req,
+        out byte settled);
 
     private static readonly Brush NormalFill = AccentTheme.Brush(Color.FromArgb(24, 218, 220, 227));
     private static readonly Brush DangerFill = AccentTheme.Brush(Color.FromArgb(30, 213, 139, 145));
@@ -64,10 +87,15 @@ public sealed partial class FluidMenuSurface : Grid
         Background = Brushes.Transparent;
         Highlight = new Border
         {
-            VerticalAlignment = VerticalAlignment.Top, Height = 32, CornerRadius = new CornerRadius(8),
+            VerticalAlignment = VerticalAlignment.Top,
+            Height = 32,
+            CornerRadius = new CornerRadius(8),
             Background = NormalFill,
-            SnapsToDevicePixels = false, UseLayoutRounding = false,
-            IsHitTestVisible = false, Opacity = 0, RenderTransformOrigin = new Point(.5, .5),
+            SnapsToDevicePixels = false,
+            UseLayoutRounding = false,
+            IsHitTestVisible = false,
+            Opacity = 0,
+            RenderTransformOrigin = new Point(.5, .5),
             RenderTransform = new TransformGroup { Children = { _scale, _translate } }
         };
         Children.Add(Highlight);
@@ -179,8 +207,19 @@ public sealed partial class FluidMenuSurface : Grid
         if (!IsAnimating) return;
         try
         {
-            if (StepShape(ref _shape, _targetY, _height, seconds, 0, out var visual, out byte shapeSettled) != 0 ||
-                StepFade(ref _fade, 0, _visible ? (byte)1 : (byte)0, 0, seconds, 0, out byte fadeSettled) != 0)
+            var shapeReq = new MenuPillStepRequest
+            {
+                TargetY = _targetY,
+                ItemHeight = _height,
+                ElapsedSeconds = seconds
+            };
+            var fadeReq = new FadeStepRequest
+            {
+                ElapsedSeconds = seconds,
+                Visible = _visible ? (byte)1 : (byte)0
+            };
+            if (StepShape(ref _shape, in shapeReq, out var visual, out byte shapeSettled) != 0 ||
+                StepFade(ref _fade, in fadeReq, out byte fadeSettled) != 0)
             { StopMotion(); return; }
             _translate.Y = visual.Y;
             _scale.ScaleX = visual.ScaleX;

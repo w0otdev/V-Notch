@@ -1,0 +1,77 @@
+{
+  "ipPublicPrivateCases": [
+    { "ip": "8.8.8.8", "expectedPublic": true },
+    { "ip": "1.1.1.1", "expectedPublic": true },
+    { "ip": "93.184.216.34", "expectedPublic": true },
+    { "ip": "172.32.0.1", "expectedPublic": true },
+    { "ip": "192.169.1.1", "expectedPublic": true },
+    { "ip": "100.128.0.1", "expectedPublic": true },
+    { "ip": "198.20.0.1", "expectedPublic": true },
+    { "ip": "223.255.255.254", "expectedPublic": true },
+    { "ip": "0.0.0.0", "expectedPublic": false },
+    { "ip": "10.0.0.1", "expectedPublic": false },
+    { "ip": "127.0.0.1", "expectedPublic": false },
+    { "ip": "127.255.255.254", "expectedPublic": false },
+    { "ip": "100.64.0.1", "expectedPublic": false },
+    { "ip": "100.127.255.254", "expectedPublic": false },
+    { "ip": "169.254.169.254", "expectedPublic": false },
+    { "ip": "172.16.0.1", "expectedPublic": false },
+    { "ip": "172.31.255.254", "expectedPublic": false },
+    { "ip": "192.168.1.1", "expectedPublic": false },
+    { "ip": "192.0.2.1", "expectedPublic": false },
+    { "ip": "198.18.0.1", "expectedPublic": false },
+    { "ip": "198.19.255.254", "expectedPublic": false },
+    { "ip": "224.0.0.1", "expectedPublic": false },
+    { "ip": "255.255.255.255", "expectedPublic": false },
+    { "ip": "::ffff:8.8.8.8", "expectedPublic": true },
+    { "ip": "::ffff:127.0.0.1", "expectedPublic": false },
+    { "ip": "::ffff:169.254.169.254", "expectedPublic": false },
+    { "ip": "2606:4700:4700::1111", "expectedPublic": true },
+    { "ip": "::1", "expectedPublic": false },
+    { "ip": "fe80::1", "expectedPublic": false },
+    { "ip": "fc00::1", "expectedPublic": false },
+    { "ip": "fd12:3456:789a::1", "expectedPublic": false },
+    { "ip": "2002::1", "expectedPublic": false },
+    { "ip": "2001::1", "expectedPublic": false },
+    { "ip": "ff02::1", "expectedPublic": false }
+  ],
+  "blockedDevicePathCases": [
+    { "path": "\\\\.\\PhysicalDrive0", "expectedBlocked": true },
+    { "path": "\\\\?\\C:\\temp\\a.txt", "expectedBlocked": true },
+    { "path": "\\??\\C:\\temp\\a.txt", "expectedBlocked": true },
+    { "path": "CON", "expectedBlocked": true },
+    { "path": "C:\\temp\\nul.txt", "expectedBlocked": true },
+    { "path": "C:\\temp\\COM1", "expectedBlocked": true },
+    { "path": "C:\\temp\\LPT9:stream", "expectedBlocked": true },
+    { "path": "CONIN$", "expectedBlocked": true },
+    { "path": "CONOUT$", "expectedBlocked": true },
+    { "path": "prn .", "expectedBlocked": true },
+    { "path": "C:\\Users\\test\\file.txt", "expectedBlocked": false },
+    { "path": "D:\\console\\app.log", "expectedBlocked": false },
+    { "path": "C:\\temp\\com10.txt", "expectedBlocked": false }
+  ],
+  "dropExtractionCases": {
+    "downloadUrl": [
+      { "input": "image/png:photo.png:https://example.com/photo.png", "expectedFound": true, "expectedUrl": "https://example.com/photo.png" },
+      { "input": "text/plain:a.txt:https://example.com/a.txt", "expectedFound": false, "expectedUrl": "" },
+      { "input": "image/png:no-second-colon", "expectedFound": false, "expectedUrl": "" }
+    ],
+    "dataUri": [
+      { "uri": "data:image/png;base64,AAAA", "maxBytes": 1024, "expectedValid": true, "expectedComma": 21 },
+      { "uri": "data:text/plain;base64,AAAA", "maxBytes": 1024, "expectedValid": false, "expectedComma": -1 },
+      { "uri": "data:image/png;base64,AAAAAAAAAAAAAAAA", "maxBytes": 4, "expectedValid": false, "expectedComma": -1 }
+    ],
+    "htmlImgSrc": [
+      { "html": "<img alt=\"x\" src=\"https://cdn.example/pic.png\">", "expectedFound": true, "expectedSrc": "https://cdn.example/pic.png" },
+      { "html": "<img src='/rel/pic.jpg'>", "expectedFound": true, "expectedSrc": "/rel/pic.jpg" },
+      { "html": "<div>no image</div>", "expectedFound": false, "expectedSrc": "" }
+    ],
+    "sourceUrl": [
+      { "html": "Version:0.9\r\nSourceURL:https://example.com/page\r\n<html></html>", "expectedFound": true, "expectedUrl": "https://example.com/page" },
+      { "html": "<html><body>No header</body></html>", "expectedFound": false, "expectedUrl": "" }
+    ],
+    "stripHtmlFragment": [
+      { "html": "<html><!--StartFragment--><b>Hello</b><i>World</i><!--EndFragment--></html>", "expected": " Hello  World " }
+    ]
+  }
+}

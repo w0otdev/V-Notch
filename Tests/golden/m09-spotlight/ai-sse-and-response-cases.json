@@ -1,0 +1,109 @@
+{
+  "sseDataLineCases": [
+    { "line": "data: {\"a\":1}", "isData": true, "isDone": false, "payload": "{\"a\":1}" },
+    { "line": "data:[DONE]", "isData": true, "isDone": true, "payload": "[DONE]" },
+    { "line": "data:   [DONE]", "isData": true, "isDone": true, "payload": "[DONE]" },
+    { "line": "event: message_stop", "isData": false, "isDone": false, "payload": "" },
+    { "line": ": keepalive", "isData": false, "isDone": false, "payload": "" },
+    { "line": "", "isData": false, "isDone": false, "payload": "" }
+  ],
+  "sseStreams": [
+    {
+      "name": "openai_chat_completion",
+      "provider": "OpenAI",
+      "model": "gpt-4o",
+      "rawSse": "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" world!\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"total_tokens\":42}}\n\ndata: [DONE]\n\n",
+      "expectedDeltas": ["Hello", " world!"],
+      "expectedTokens": 42
+    },
+    {
+      "name": "deepseek_chat_completion",
+      "provider": "DeepSeek",
+      "model": "deepseek-chat",
+      "rawSse": "data: {\"choices\":[{\"delta\":{\"content\":\"Deep\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Seek\"}}]}\n\ndata: {\"usage\":{\"total_tokens\":19}}\n\ndata: [DONE]\n\n",
+      "expectedDeltas": ["Deep", "Seek"],
+      "expectedTokens": 19
+    },
+    {
+      "name": "claude_messages_stream",
+      "provider": "Claude",
+      "model": "claude-3-5-sonnet-20241022",
+      "rawSse": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":2}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Claude\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":8}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+      "expectedDeltas": ["Hi ", "Claude"],
+      "expectedTokens": 25
+    },
+    {
+      "name": "gemini_stream_with_thought",
+      "provider": "Gemini",
+      "model": "gemini-2.5-flash",
+      "rawSse": "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"thinking...\",\"thought\":true},{\"text\":\"Answer: \"}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"42\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"totalTokenCount\":77}}\n\n",
+      "expectedDeltas": ["Answer: ", "42"],
+      "expectedTokens": 77
+    }
+  ],
+  "responseExtractorCases": [
+    {
+      "name": "openai_valid",
+      "providerKind": 0,
+      "json": "{\"choices\":[{\"message\":{\"content\":\"Hello OpenAI\"}}]}",
+      "expectedOk": true,
+      "expectedText": "Hello OpenAI"
+    },
+    {
+      "name": "openai_whitespace_rejected",
+      "providerKind": 0,
+      "json": "{\"choices\":[{\"message\":{\"content\":\"   \\n\\t\"}}]}",
+      "expectedOk": false,
+      "expectedText": ""
+    },
+    {
+      "name": "gemini_skips_thought_parts",
+      "providerKind": 1,
+      "json": "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hidden\",\"thought\":true},{\"text\":\"Part1 \"},{\"text\":\"Part2\"}]}}]}",
+      "expectedOk": true,
+      "expectedText": "Part1 Part2"
+    },
+    {
+      "name": "claude_concat_text_blocks",
+      "providerKind": 2,
+      "json": "{\"content\":[{\"type\":\"thinking\",\"thinking\":\"...\"},{\"type\":\"text\",\"text\":\"Hello \"},{\"type\":\"text\",\"text\":\"Claude\"}]}",
+      "expectedOk": true,
+      "expectedText": "Hello Claude"
+    },
+    {
+      "name": "malformed_json",
+      "providerKind": 0,
+      "json": "{not valid json",
+      "expectedOk": false,
+      "expectedText": ""
+    }
+  ],
+  "modelNameCases": [
+    { "model": "gpt-4o-2024-08-06", "provider": "OpenAI", "expected": "GPT-4o" },
+    { "model": "claude-3-5-sonnet-20241022", "provider": "Claude", "expected": "Claude 3.5 Sonnet" },
+    { "model": "gemini-2.5-flash", "provider": "Gemini", "expected": "Gemini 2.5 Flash" },
+    { "model": "deepseek-chat", "provider": "DeepSeek", "expected": "DeepSeek Chat" },
+    { "model": "o3-mini", "provider": "OpenAI", "expected": "o3 Mini" },
+    { "model": "Sol 6.1", "provider": "OpenAI", "expected": "Sol 6.1" },
+    { "model": "   ", "provider": "Gemini", "expected": "Gemini" }
+  ],
+  "providerErrorCases": [
+    { "code": 401, "streaming": false, "expectedKey": "spotlight.ai.authError", "expectedDiag": "HTTP 401" },
+    { "code": 402, "streaming": false, "expectedKey": "spotlight.ai.billingError", "expectedDiag": "HTTP 402" },
+    { "code": 403, "streaming": false, "expectedKey": "spotlight.ai.permissionError", "expectedDiag": "HTTP 403" },
+    { "code": 404, "streaming": false, "expectedKey": "spotlight.ai.modelError", "expectedDiag": "HTTP 404" },
+    { "code": 408, "streaming": false, "expectedKey": "spotlight.ai.requestTimeout", "expectedDiag": "HTTP 408" },
+    { "code": 413, "streaming": false, "expectedKey": "spotlight.ai.contextError", "expectedDiag": "HTTP 413" },
+    { "code": 422, "streaming": false, "expectedKey": "spotlight.ai.requestError", "expectedDiag": "HTTP 422" },
+    { "code": 429, "streaming": true, "expectedKey": "spotlight.ai.rateError", "expectedDiag": "API 429" },
+    { "code": 500, "streaming": false, "expectedKey": "spotlight.ai.serverError", "expectedDiag": "HTTP 500" },
+    { "code": 504, "streaming": true, "expectedKey": "spotlight.ai.requestTimeout", "expectedDiag": "API 504" }
+  ],
+  "streamErrorCases": [
+    { "label": "insufficient_quota", "code": 429, "expectedKey": "spotlight.ai.billingError", "expectedDiag": "API insufficient_quota" },
+    { "label": "context_length_exceeded", "code": 400, "expectedKey": "spotlight.ai.contextError", "expectedDiag": "API context_length_exceeded" },
+    { "label": "RESOURCE_EXHAUSTED", "code": 0, "expectedKey": "spotlight.ai.rateError", "expectedDiag": "API 429" },
+    { "label": "UNAVAILABLE", "code": 0, "expectedKey": "spotlight.ai.serverError", "expectedDiag": "API 503" },
+    { "label": "UNAUTHENTICATED", "code": 0, "expectedKey": "spotlight.ai.authError", "expectedDiag": "API 401" }
+  ]
+}

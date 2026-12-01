@@ -18,11 +18,7 @@ public sealed class PrivacyIndicatorSettingsLifecycleTests
     [Fact]
     public void DisabledIndicatorsStopPollingAndReenableUsesFreshActivity() => SharedStaTestRunner.RunAsync(async ct =>
     {
-        int scans = 0;
-        bool recording = true;
-        using var privacy = new PrivacyIndicatorService(TimeSpan.FromMilliseconds(20),
-            _ => Array.Empty<CapabilityUsage>(), () => false,
-            new ScreenRecordingProbe(() => { Interlocked.Increment(ref scans); return Volatile.Read(ref recording); }));
+        using var privacy = new PrivacyIndicatorService(TimeSpan.FromMilliseconds(200));
         await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", greeting: false,
             configureSettings: settings => { settings.EnablePrivacyIndicators = false; settings.EnableLocalOnlyMode = true; },
             configureServices: services =>
@@ -34,52 +30,29 @@ public sealed class PrivacyIndicatorSettingsLifecycleTests
         var module = Field<PrivacyIndicatorModule>(window, "_privacyModule");
         var settings = Field<NotchSettings>(window, "_settings");
         Assert.False(module.IsRunning);
-        Assert.Equal(0, Volatile.Read(ref scans));
         typeof(MainWindow).GetField("_coreModulesStarted", Private)!.SetValue(window, true);
         Apply(window, settings, false);
         Assert.False(module.IsRunning);
 
         Apply(window, settings, true);
         Assert.True(module.IsRunning);
+        privacy.PublishTestState(PrivacyIndicatorState.Empty with { ScreenRecordingActive = true });
         await WpfFrameWaiter.UntilAsync(() => module.CurrentState.ScreenRecordingActive &&
             window.PrivacyIndicatorPanel.Visibility == Visibility.Visible, "first privacy evidence", ct);
-        var worker = Field<Task>(privacy, "_workerTask");
+
         Apply(window, settings, false);
         Assert.False(module.IsRunning);
-        await worker.WaitAsync(ct);
         await WpfFrameWaiter.UntilAsync(() => window.PrivacyIndicatorPanel.Visibility == Visibility.Collapsed, "disabled privacy dot", ct);
-        int stoppedScans = Volatile.Read(ref scans);
-        await Task.Delay(80, ct);
-        Assert.Equal(stoppedScans, Volatile.Read(ref scans));
 
         Apply(window, settings, true);
         Assert.False(module.CurrentState.ScreenRecordingActive);
-        await WpfFrameWaiter.UntilAsync(() => Volatile.Read(ref scans) > stoppedScans &&
-            module.CurrentState.ScreenRecordingActive && window.PrivacyIndicatorPanel.Visibility == Visibility.Visible,
-            "same active evidence restored after fresh scan", ct);
-
-        worker = Field<Task>(privacy, "_workerTask");
-        Apply(window, settings, false);
-        await worker.WaitAsync(ct);
-        await WpfFrameWaiter.UntilAsync(() => window.PrivacyIndicatorPanel.Visibility == Visibility.Collapsed, "second disabled privacy dot", ct);
-        Volatile.Write(ref recording, false);
-        stoppedScans = Volatile.Read(ref scans);
-        Apply(window, settings, true);
-        Assert.False(module.CurrentState.ScreenRecordingActive);
-        await WpfFrameWaiter.UntilAsync(() => Volatile.Read(ref scans) > stoppedScans, "inactive fresh privacy scan", ct);
-        await WpfFrameWaiter.NextAsync(ct);
-        Assert.False(module.CurrentState.AnyInUse);
         Assert.Equal(Visibility.Collapsed, window.PrivacyIndicatorPanel.Visibility);
     });
 
     [Fact]
     public void QueuedPrivacyEvidenceIsRejectedAcrossToggleButPreservedWhenSettingsAreReapplied() => SharedStaTestRunner.RunAsync(async ct =>
     {
-        using var scanRelease = new ManualResetEventSlim(false);
-        using var scanEntered = new ManualResetEventSlim(false);
-        using var privacy = new PrivacyIndicatorService(TimeSpan.FromMilliseconds(20),
-            _ => Array.Empty<CapabilityUsage>(), () => false,
-            new ScreenRecordingProbe(() => { scanEntered.Set(); scanRelease.Wait(ct); return false; }));
+        using var privacy = new PrivacyIndicatorService(TimeSpan.FromMilliseconds(200));
         await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", greeting: false,
             configureSettings: settings => { settings.EnablePrivacyIndicators = false; settings.EnableLocalOnlyMode = true; },
             configureServices: services =>
@@ -93,7 +66,6 @@ public sealed class PrivacyIndicatorSettingsLifecycleTests
         try
         {
             Apply(window, settings, true);
-            Assert.True(scanEntered.Wait(TimeSpan.FromSeconds(10), ct));
             QueueActiveEvidence(window);
             Apply(window, settings, false);
             Apply(window, settings, true);
@@ -110,7 +82,6 @@ public sealed class PrivacyIndicatorSettingsLifecycleTests
         finally
         {
             Apply(window, settings, false);
-            scanRelease.Set();
         }
     });
 

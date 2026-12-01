@@ -1,29 +1,53 @@
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 using Xunit;
 
 namespace VNotch.Tests;
 
 public sealed partial class NativeMenuMotionTests
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct Shape
     {
         public double Top, Bottom, TopVelocity, BottomVelocity, WidthScale, WidthVelocity;
     }
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct Visual { public double Y, ScaleX, ScaleY; }
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct Surface
     {
         public double ScaleX, ScaleY, X, Y, Opacity;
         public double ScaleXVelocity, ScaleYVelocity, XVelocity, YVelocity, OpacityVelocity;
     }
 
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_animation_step_menu_highlight")]
-    private static partial int StepShape(ref Shape state, double target, double height, double seconds,
-        byte reduced, out Visual visual, out byte settled);
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_animation_step_menu_surface")]
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MenuPillStepRequest
+    {
+        public double TargetY, ItemHeight, ElapsedSeconds;
+        public byte ReducedMotion, Pad0, Pad1, Pad2, Pad3, Pad4, Pad5, Pad6;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_menu_highlight_v2")]
+    private static partial int StepShapeRaw(ref Shape state, in MenuPillStepRequest req,
+        out Visual visual, out byte settled);
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_menu_surface_v2")]
     private static partial int StepSurface(ref Surface state, double seconds, byte reduced, out byte settled);
+
+    private static int StepShape(ref Shape state, double target, double height, double seconds,
+        byte reduced, out Visual visual, out byte settled)
+    {
+        var req = new MenuPillStepRequest
+        {
+            TargetY = target,
+            ItemHeight = height,
+            ElapsedSeconds = seconds,
+            ReducedMotion = reduced
+        };
+        return StepShapeRaw(ref state, in req, out visual, out settled);
+    }
 
     [Theory]
     [InlineData(30)]

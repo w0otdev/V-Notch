@@ -182,21 +182,19 @@ public sealed class ClipboardTrayRegressionTests
         var window = new BackgroundWindow { Content = tray, Width = 780, Height = 300 };
         var slots = tray.ThumbnailSlots;
         await slots.WaitAsync(); // Leave one slot for the real thumbnail request.
-        Task? blocker = null;
         Task? completion = null;
         void BlockQueue() { entered.Set(); if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException(); }
         try
         {
             await store.InitializeAsync();
             var entry = (await store.ImportAsync(new ClipboardCapture { ImagePng = TestImage() })).Entry!;
-            store.Changed += BlockQueue;
-            blocker = store.ImportAsync(new ClipboardCapture { Text = "block image read" });
-            Assert.True(await Task.Run(() => entered.Wait(TimeSpan.FromSeconds(5))));
+            store.PreviewReadHook = BlockQueue;
             tray.Attach(controller);
             tray.CancelPendingQuery();
             tray.ResultCards.Add(new ClipboardCardViewModel(entry));
             window.Show();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Assert.True(await Task.Run(() => entered.Wait(TimeSpan.FromSeconds(5))));
             var loads = tray.ThumbnailLoads;
             var load = Assert.Single(loads.Values);
             var token = load.Cancellation.Token;
@@ -208,8 +206,7 @@ public sealed class ClipboardTrayRegressionTests
             Assert.False(completion.IsCompleted);
             Assert.Equal(0, slots.CurrentCount);
             release.Set();
-            await blocker;
-            store.Changed -= BlockQueue;
+            store.PreviewReadHook = null;
             await completion.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(1, slots.CurrentCount);
             Assert.Empty(loads.Keys.Cast<object>());
@@ -217,8 +214,7 @@ public sealed class ClipboardTrayRegressionTests
         finally
         {
             release.Set(); window.Close(); tray.Dispose();
-            if (blocker != null) await blocker;
-            store.Changed -= BlockQueue;
+            store.PreviewReadHook = null;
             if (completion != null) await completion.WaitAsync(TimeSpan.FromSeconds(5));
             slots.Release();
             controller.Dispose();
@@ -320,21 +316,8 @@ public sealed class ClipboardTrayRegressionTests
             }
     });
 
-    [Theory]
-    [InlineData("12345")]
-    [InlineData("1234567")]
-    [InlineData("12345x")]
-    [InlineData("１２３４５６")]
-    public void InvalidPasscodeDoesNotLeavePartialDigits(string digits)
-    {
-        using var pin = Pin(digits);
-        byte[] output = [255, 255, 255, 255, 255, 255];
-        Assert.False(ClipboardPasscode.TryCopyDigits(pin, output));
-        Assert.All(output, digit => Assert.Equal(0, digit));
-    }
-
     [Fact]
-    public void SecurePinUnlocksVaultWrittenWithTheLegacyStringFormat()
+    public async Task SecurePinUnlocksVaultWrittenWithTheLegacyStringFormat()
     {
         string root = Path.Combine(Path.GetTempPath(), "vnotch-vault-v1-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -350,10 +333,12 @@ public sealed class ClipboardTrayRegressionTests
                 cipher.Encrypt(verification.AsSpan(0, 12), "VNotch.Personal.v1"u8, verification.AsSpan(28), verification.AsSpan(12, 16));
             File.WriteAllText(Path.Combine(root, "personal-key.json"), JsonSerializer.Serialize(new
             { Version = 1, Salt = salt, Pepper = DataProtection.Protect(pepper), Verification = verification }));
-            using var vault = new ClipboardVault(root);
+            using var store = new ClipboardHistoryStore(root);
+            await store.InitializeAsync();
             using var pin = Pin("123456");
-            Assert.True(vault.Unlock(pin, false));
-            Assert.Equal("secret"u8.ToArray(), vault.Open(vault.Seal("secret"u8)));
+            Assert.True(await store.UnlockPersonalAsync(pin, false));
+            var entry = (await store.ImportAsync(new ClipboardCapture { Text = "secret", TargetCategory = "Personal" })).Entry!;
+            Assert.Equal("secret", (await store.GetContentAsync(entry.Id)).Text);
         }
         finally { CryptographicOperations.ZeroMemory(password); CryptographicOperations.ZeroMemory(key); Directory.Delete(root, true); }
     }
@@ -391,7 +376,7 @@ public sealed class ClipboardTrayRegressionTests
             using var store = new ClipboardHistoryStore(root);
             await store.InitializeAsync();
             var entry = (await store.ImportAsync(new ClipboardCapture { Text = "entry lookup" })).Entry!;
-            Assert.Same(entry, store.GetEntry(entry.Id));
+            Assert.Equal(entry, store.GetEntry(entry.Id));
             await store.UpdateAsync(entry.Id, groups: ["Work"], pinned: true);
             var updated = store.GetEntry(entry.Id)!;
             Assert.True(updated.IsPinned);

@@ -1,13 +1,10 @@
-using System;
-using System.Runtime.InteropServices;
 using CommunityToolkit.Mvvm.ComponentModel;
+using VNotch.Interop;
 
 namespace VNotch.ViewModels;
 
 public partial class TimerViewModel : ObservableObject
 {
-    private static readonly TimeSpan Maximum = TimeSpan.FromDays(7);
-
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(Progress))]
     private TimeSpan _duration = TimeSpan.FromMinutes(25);
@@ -20,34 +17,22 @@ public partial class TimerViewModel : ObservableObject
     private bool _isRunning;
 
     private string _displayText = Format(TimeSpan.FromMinutes(25));
+
     public string DisplayText => _displayText;
 
-    public double Progress
-    {
-        get
-        {
-            vn_timer_compute_progress(Duration.Ticks, Remaining.Ticks, out double progress);
-            return progress;
-        }
-    }
+    public double Progress => M05Native.ComputeCountdownProgress(Duration.Ticks, Remaining.Ticks);
 
     partial void OnDurationChanged(TimeSpan value) => UpdateDisplayText();
 
     partial void OnRemainingChanged(TimeSpan value) => UpdateDisplayText();
 
-    private void UpdateDisplayText()
-    {
-        string formatted = Format(Remaining);
-        if (_displayText != formatted)
-        {
-            _displayText = formatted;
-            OnPropertyChanged(nameof(DisplayText));
-        }
-    }
-
     public void Start()
     {
-        if (Remaining <= TimeSpan.Zero) Remaining = Duration;
+        if (Remaining <= TimeSpan.Zero)
+        {
+            Remaining = Duration;
+        }
+
         IsRunning = true;
     }
 
@@ -61,9 +46,17 @@ public partial class TimerViewModel : ObservableObject
 
     public bool Tick(TimeSpan elapsed)
     {
-        if (!IsRunning || elapsed <= TimeSpan.Zero) return false;
+        if (!IsRunning || elapsed <= TimeSpan.Zero)
+        {
+            return false;
+        }
+
         Remaining -= elapsed;
-        if (Remaining > TimeSpan.Zero) return false;
+        if (Remaining > TimeSpan.Zero)
+        {
+            return false;
+        }
+
         Remaining = TimeSpan.Zero;
         IsRunning = false;
         return true;
@@ -71,9 +64,16 @@ public partial class TimerViewModel : ObservableObject
 
     public bool Adjust(int direction)
     {
-        if (IsRunning || direction == 0) return false;
-        vn_timer_compute_adjust_ticks(Duration.Ticks, direction, out long nextTicks, out byte changed);
-        if (changed == 0) return false;
+        if (IsRunning || direction == 0)
+        {
+            return false;
+        }
+
+        if (!M05Native.TryAdjustCountdownTicks(Duration.Ticks, direction, out long nextTicks))
+        {
+            return false;
+        }
+
         var next = TimeSpan.FromTicks(nextTicks);
         Duration = next;
         Remaining = next;
@@ -82,7 +82,7 @@ public partial class TimerViewModel : ObservableObject
 
     public bool SetCustomDuration(TimeSpan time)
     {
-        var clamped = TimeSpan.FromTicks(Math.Clamp(time.Ticks, TimeSpan.FromSeconds(5).Ticks, Maximum.Ticks));
+        var clamped = TimeSpan.FromTicks(M05Native.ClampCountdownTicks(time.Ticks));
         IsRunning = false;
         Duration = clamped;
         Remaining = clamped;
@@ -90,40 +90,35 @@ public partial class TimerViewModel : ObservableObject
     }
 
 #pragma warning disable S2325
-    public unsafe bool TryParseCustomTime(string? input, out TimeSpan result)
+    public bool TryParseCustomTime(string? input, out TimeSpan result)
 #pragma warning restore S2325
     {
-        result = TimeSpan.Zero;
-        if (string.IsNullOrWhiteSpace(input)) return false;
-        fixed (char* ptr = input)
+        if (M05Native.TryParseCountdownDuration(input, out long ticks))
         {
-            vn_timer_parse_custom_time(ptr, input.Length, out long ticks, out byte valid);
-            if (valid == 0 || ticks <= 0) return false;
             result = TimeSpan.FromTicks(ticks);
             return true;
         }
+
+        result = TimeSpan.Zero;
+        return false;
     }
 
-    private static unsafe string Format(TimeSpan value)
+    internal void ApplySnapshot(TimeSpan duration, TimeSpan remaining, bool isRunning)
     {
-        char* buf = stackalloc char[32];
-        vn_timer_format_remaining(value.Ticks, buf, 32, out int len);
-        return len > 0 ? new string(buf, 0, len) : "00:00";
+        Duration = duration;
+        Remaining = remaining;
+        IsRunning = isRunning;
     }
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_timer_parse_custom_time(
-        char* input, int input_len, out long out_ticks, out byte out_valid);
+    private void UpdateDisplayText()
+    {
+        string formatted = Format(Remaining);
+        if (_displayText != formatted)
+        {
+            _displayText = formatted;
+            OnPropertyChanged(nameof(DisplayText));
+        }
+    }
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_timer_format_remaining(
-        long remaining_ticks, char* out_buf, int buf_cap, out int out_len);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_timer_compute_adjust_ticks(
-        long current_duration_ticks, int direction, out long out_next_ticks, out byte out_changed);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_timer_compute_progress(
-        long duration_ticks, long remaining_ticks, out double out_progress);
+    private static string Format(TimeSpan value) => M05Native.FormatCountdownRemaining(value.Ticks);
 }

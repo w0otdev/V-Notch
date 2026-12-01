@@ -1,6 +1,7 @@
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 using Xunit.Abstractions;
@@ -9,30 +10,50 @@ namespace VNotch.Tests;
 
 public sealed class NativeServiceContractTests(ITestOutputHelper output)
 {
-    private static bool IsVNotchNativeLibrary(string? name) =>
-        string.Equals(name, "VNotch.Native.dll", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(name, "VNotch.Native", StringComparison.OrdinalIgnoreCase);
+    private static bool IsVNotchRustLibrary(string? name) =>
+        string.Equals(name, NativeAbi.RustLibraryName, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "vnotch_rust", StringComparison.OrdinalIgnoreCase);
 
     [Fact]
     public void EveryApplicationNativeImportHasAnExportInTheShippedLibrary()
     {
-        const string library = "VNotch.Native.dll";
-        var imports = typeof(ServiceConfigurator).Assembly.GetTypes()
+        var methods = typeof(ServiceConfigurator).Assembly.GetTypes()
             .SelectMany(type => type.GetMethods(BindingFlags.Static | BindingFlags.Instance |
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            .ToArray();
+
+        var legacyDllImports = methods
+            .SelectMany(method =>
+            {
+                if (method.IsDefined(typeof(LibraryImportAttribute), inherit: false) ||
+                    method.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute), inherit: false))
+                {
+                    return Array.Empty<string>();
+                }
+
+                var legacy = method.GetCustomAttribute<DllImportAttribute>();
+                return legacy is not null && IsVNotchRustLibrary(legacy.Value)
+                    ? new[] { $"{method.DeclaringType?.FullName}.{method.Name}" }
+                    : Array.Empty<string>();
+            })
+            .Distinct(StringComparer.Ordinal)
+            .Order()
+            .ToArray();
+        Assert.True(legacyDllImports.Length == 0, "Legacy [DllImport] remains for vnotch_rust: " + string.Join(", ", legacyDllImports));
+
+        var imports = methods
             .SelectMany(method =>
             {
                 var generated = method.GetCustomAttribute<LibraryImportAttribute>();
-                var legacy = method.GetCustomAttribute<DllImportAttribute>();
-                var names = new List<string>();
-                if (generated != null && IsVNotchNativeLibrary(generated.LibraryName))
-                    names.Add(generated.EntryPoint ?? method.Name);
-                if (legacy != null && IsVNotchNativeLibrary(legacy.Value))
-                    names.Add(legacy.EntryPoint ?? method.Name);
-                return names;
-            }).Distinct(StringComparer.Ordinal).Order().ToArray();
+                return generated != null && IsVNotchRustLibrary(generated.LibraryName)
+                    ? new[] { generated.EntryPoint ?? method.Name }
+                    : Array.Empty<string>();
+            })
+            .Distinct(StringComparer.Ordinal)
+            .Order()
+            .ToArray();
         Assert.NotEmpty(imports);
-        nint handle = NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, library));
+        nint handle = NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, NativeAbi.RustLibraryName));
         try
         {
             var missing = imports.Where(name => !NativeLibrary.TryGetExport(handle, name, out _)).ToArray();

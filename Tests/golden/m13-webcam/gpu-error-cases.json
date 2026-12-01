@@ -1,0 +1,57 @@
+{
+  "invalidCreateDimensions": [
+    {
+      "name": "zero_width",
+      "width": 0,
+      "height": 64,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "zero_height",
+      "width": 64,
+      "height": 0,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "negative_width",
+      "width": -1,
+      "height": 64,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "negative_height",
+      "width": 64,
+      "height": -1,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "width_above_8192",
+      "width": 8193,
+      "height": 64,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "height_above_8192",
+      "width": 64,
+      "height": 8193,
+      "expectedHResult": -2147024809
+    }
+  ],
+  "invalidHandles": [
+    {
+      "name": "zero",
+      "handle": 0,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "negative_one",
+      "handle": -1,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "bogus_nonzero",
+      "handle": 140733193388033,
+      "expectedHResult": -2147024809
+    }
+  ]
+}

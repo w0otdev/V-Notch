@@ -1,24 +1,23 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using VNotch.Controls;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 using Xunit.Abstractions;
 
 namespace VNotch.Tests;
 
-public sealed partial class ReleaseFeedIntegrationTests(ITestOutputHelper output)
+public sealed class ReleaseFeedIntegrationTests(ITestOutputHelper output)
 {
-    [LibraryImport("VNotch.Native.dll", EntryPoint = "vn_update_parse_atom", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int ParseReleaseFeed(ReadOnlySpan<byte> data, int size, Span<char> output, int capacity, out int written);
-
     [Theory]
     [InlineData("<feed><entry><id>unclosed")]
     [InlineData("")]
@@ -28,26 +27,20 @@ public sealed partial class ReleaseFeedIntegrationTests(ITestOutputHelper output
     public void ParseAtom_MalformedOrInvalidXml_ReturnsError(string rawInput)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(rawInput);
-        char[] outputBuffer = new char[4096];
-        int status = ParseReleaseFeed(bytes, bytes.Length, outputBuffer, outputBuffer.Length, out int written);
-        Assert.True(status < 0);
-        Assert.Equal(0, written);
+        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(bytes));
     }
 
     [Fact]
     public void ParseAtom_BoundsAndCapacityChecks_ReturnExpectedStatusCodes()
     {
-        char[] outputBuffer = new char[64];
         byte[] oversized = new byte[2 * 1024 * 1024 + 1];
-        Assert.Equal(-1, ParseReleaseFeed(oversized, oversized.Length, outputBuffer, outputBuffer.Length, out _));
-        Assert.Equal(-1, ParseReleaseFeed(oversized, 0, outputBuffer, outputBuffer.Length, out _));
+        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(oversized));
 
         byte[] validXml = Encoding.UTF8.GetBytes(
             "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>tag:github.com,2008:Repository/1/v2.2.2</id><updated>2026-10-31T00:00:00Z</updated><content type=\"html\">Notes</content></entry></feed>");
-        char[] tinyBuffer = new char[4];
-        int status = ParseReleaseFeed(validXml, validXml.Length, tinyBuffer, tinyBuffer.Length, out int required);
-        Assert.Equal(-2, status);
-        Assert.True(required > tinyBuffer.Length);
+        var parsed = UpdaterSafeHandle.ParseAtomReleases(validXml);
+        var entry = Assert.Single(parsed);
+        Assert.Equal("2.2.2", entry.Version);
     }
 
     [Fact]
@@ -79,17 +72,11 @@ public sealed partial class ReleaseFeedIntegrationTests(ITestOutputHelper output
             """;
 
         byte[] bytes = Encoding.UTF8.GetBytes(atomXml);
-        char[] buffer = new char[8192];
-        int status = ParseReleaseFeed(bytes, bytes.Length, buffer, buffer.Length, out int written);
-        Assert.Equal(0, status);
-
-        using var doc = JsonDocument.Parse(new string(buffer, 0, written));
-        Assert.Equal(1, doc.RootElement.GetArrayLength());
-        var entry = doc.RootElement[0];
-        Assert.Equal("v2.2.2", entry.GetProperty("tag_name").GetString());
-        Assert.Equal("2026-10-31T12:00:00Z", entry.GetProperty("published_at").GetString());
-        Assert.Equal("html", entry.GetProperty("body_format").GetString());
-        Assert.Equal("<h3>Valid entry</h3><p>Body text</p>", entry.GetProperty("body").GetString());
+        var entries = UpdaterSafeHandle.ParseAtomReleases(bytes);
+        var entry = Assert.Single(entries);
+        Assert.Equal("2.2.2", entry.Version);
+        Assert.Contains("Valid entry", entry.ReleaseNotes);
+        Assert.Contains("Body text", entry.ReleaseNotes);
     }
 
     [Fact]
@@ -148,15 +135,16 @@ public sealed partial class ReleaseFeedIntegrationTests(ITestOutputHelper output
         Assert.Contains("[release notes](https://example.com/notes)", stableNotes);
         Assert.Contains("[x] Ready", stableNotes);
         Assert.Contains("[ ] Pending", stableNotes);
-        var blocks = VNotch.Controls.MarkdownWpfRenderer.Parse(stableNotes);
-        Assert.Collection(blocks,
-            block => Assert.Equal(2, Assert.IsType<Markdig.Syntax.HeadingBlock>(block).Level),
-            block => Assert.IsType<Markdig.Syntax.ParagraphBlock>(block),
-            block => Assert.True(Assert.IsType<Markdig.Syntax.ListBlock>(block).IsOrdered),
-            block => Assert.False(Assert.IsType<Markdig.Syntax.ListBlock>(block).IsOrdered),
-            block => Assert.IsType<Markdig.Syntax.QuoteBlock>(block),
-            block => Assert.IsAssignableFrom<Markdig.Syntax.CodeBlock>(block),
-            block => Assert.IsType<Markdig.Extensions.Tables.Table>(block));
+        var ops = AiMarkdown.ParseIr(stableNotes);
+        var topLevelBlocks = ExtractTopLevelBlockStarts(ops);
+        Assert.Collection(topLevelBlocks,
+            op => Assert.Equal((MarkdownIrOpKind.StartHeading, (byte)2), (op.Kind, op.Param)),
+            op => Assert.Equal(MarkdownIrOpKind.StartParagraph, op.Kind),
+            op => Assert.True(op.Kind == MarkdownIrOpKind.StartList && op.Param != 0),
+            op => Assert.True(op.Kind == MarkdownIrOpKind.StartList && op.Param == 0),
+            op => Assert.Equal(MarkdownIrOpKind.StartBlockQuote, op.Kind),
+            op => Assert.Equal(MarkdownIrOpKind.StartCodeBlock, op.Kind),
+            op => Assert.Equal(MarkdownIrOpKind.StartTable, op.Kind));
 
         var stableUpdate = await updater.CheckForUpdatesAsync(includePrereleases: false, forceRefresh: true);
         Assert.NotNull(stableUpdate);
@@ -238,6 +226,33 @@ public sealed partial class ReleaseFeedIntegrationTests(ITestOutputHelper output
         var latest = await updater.CheckForUpdatesAsync(forceRefresh: true);
         Assert.NotNull(latest);
         output.WriteLine($"Loaded {releases.Count} live releases. Installed {updater.CurrentVersion}, checked {latest.Version}.");
+    }
+
+    private static List<MarkdownIrOp> ExtractTopLevelBlockStarts(List<MarkdownIrOp> ops)
+    {
+        var blocks = new List<MarkdownIrOp>();
+        int depth = 0;
+        foreach (MarkdownIrOp op in ops)
+        {
+            if (op.Kind <= MarkdownIrOpKind.EndLink)
+            {
+                bool isStart = ((byte)op.Kind & 1) == 0;
+                if (isStart)
+                {
+                    if (depth == 0) blocks.Add(op);
+                    depth++;
+                }
+                else
+                {
+                    depth--;
+                }
+            }
+            else if (depth == 0 && op.Kind == MarkdownIrOpKind.Rule)
+            {
+                blocks.Add(op);
+            }
+        }
+        return blocks;
     }
 
     private sealed class SingleEndpointOutage(bool atomUnavailable) : DelegatingHandler

@@ -1,0 +1,1060 @@
+//! Async HTTP downloads, Frankfurter v2 currency rate cache, `NuPkg` extraction, and GGUF import.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use reqwest::StatusCode;
+use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use vnotch_core::translation::currency::RateWindowInput;
+use vnotch_core::translation::{
+    BUILTIN_GGUF_CATALOG, MAX_RUNTIME_NUPKG_BYTES, PromptKind, VULKAN_ASSETS,
+    VULKAN_NUPKG_PREFIXES, convert_amount, extract_nupkg_assets, is_allowed_model_download_uri,
+    is_allowed_runtime_download_uri, is_split_gguf_file_name, is_supported_currency,
+    is_valid_custom_model_id, try_parse_selected_price, validate_gguf_header, validate_rate_window,
+};
+use vnotch_core::{TranslationError, VnCoreError};
+
+const RATE_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+const RATE_MAX_BODY_BYTES: usize = 16 * 1024;
+const RATE_MAX_VALUE: f64 = 1_000_000_000.0;
+const RATE_ERROR_BACKOFF: Duration = Duration::from_secs(300);
+const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_REDIRECT_HOPS: usize = 5;
+
+fn url_uri_parts(url: &reqwest::Url) -> (&str, i32, bool, &str) {
+    let scheme = url.scheme();
+    let user_len = i32::try_from(url.username().len()).unwrap_or(1);
+    let default_port = url.port().is_none();
+    let host = url.host_str().unwrap_or("");
+    (scheme, user_len, default_port, host)
+}
+
+fn is_allowed_frankfurter_uri(url: &reqwest::Url) -> bool {
+    let (scheme, user_len, default_port, host) = url_uri_parts(url);
+    scheme == "https"
+        && user_len == 0
+        && default_port
+        && host.eq_ignore_ascii_case("api.frankfurter.dev")
+}
+
+fn redirect_target_allowed(initial: &reqwest::Url, target: &reqwest::Url) -> bool {
+    let (is_s, is_u, is_d, is_h) = url_uri_parts(initial);
+    let (ts, tu, td, th) = url_uri_parts(target);
+    if is_allowed_model_download_uri(is_s, is_u, is_d, is_h) {
+        return is_allowed_model_download_uri(ts, tu, td, th);
+    }
+    if is_allowed_runtime_download_uri(is_s, is_u, is_d, is_h) {
+        return is_allowed_runtime_download_uri(ts, tu, td, th);
+    }
+    if is_allowed_frankfurter_uri(initial) {
+        return is_allowed_frankfurter_uri(target);
+    }
+    false
+}
+
+fn is_redirect_hop_allowed(
+    previous_count: usize,
+    initial: &reqwest::Url,
+    target: &reqwest::Url,
+) -> bool {
+    previous_count <= MAX_REDIRECT_HOPS && redirect_target_allowed(initial, target)
+}
+
+/// Builds the hardened M11 HTTP client (`no_proxy`, bounded `<= 5` redirects checked against allowlists).
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] if `reqwest::Client` construction fails.
+pub fn build_m11_http_client() -> Result<reqwest::Client, VnCoreError> {
+    let policy = Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECT_HOPS {
+            return attempt.error("too many redirects");
+        }
+        let initial = attempt.previous().first().unwrap_or(attempt.url());
+        if !is_redirect_hop_allowed(attempt.previous().len(), initial, attempt.url()) {
+            return attempt.error("disallowed redirect target");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(policy)
+        .build()
+        .map_err(|e| VnCoreError::Failure(format!("http client build failed: {e}")))
+}
+
+/// Cached Frankfurter v2 daily currency rate entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedCurrencyRate {
+    /// Base ISO currency (`"USD"`).
+    pub base: String,
+    /// Quote ISO currency (`"VND"`).
+    pub quote: String,
+    /// Rate value (`quote` per 1 `base`).
+    pub rate: f64,
+    /// Rate effective date day number (Unix day number).
+    pub date_day: i32,
+    /// Day number when this rate was checked/fetched.
+    pub checked_day: i32,
+}
+
+/// Result of converting a selected price string.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrencyConversionResult {
+    /// Original parsed decimal amount.
+    pub source_amount: String,
+    /// Resolved source ISO 4217 currency code.
+    pub source_currency: String,
+    /// Converted formatted decimal amount.
+    pub target_amount: String,
+    /// Target ISO 4217 currency code.
+    pub target_currency: String,
+    /// Exchange rate used.
+    pub rate: f64,
+}
+
+/// Custom imported GGUF model profile metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomModelProfile {
+    /// Derived model identifier (`"custom-<slug>"`).
+    pub model_id: String,
+    /// Prompt format family (`"general"`, `"translategemma"`, `"hunyuan"`).
+    pub prompt_kind: String,
+    /// Model filename inside storage.
+    pub file_name: String,
+    /// Lowercase hex SHA-256 digest of the GGUF file.
+    pub sha256: String,
+    /// Byte length of the GGUF file.
+    pub size_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct FrankfurterRateDto {
+    base: Option<String>,
+    quote: Option<String>,
+    rate: Option<f64>,
+    date: Option<String>,
+}
+
+fn unix_day_number_now() -> i32 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    i32::try_from(secs / 86_400).unwrap_or(0)
+}
+
+fn parse_iso_date_day_number(date: &str) -> Option<i32> {
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse (`days_from_civil`).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    i32::try_from(era * 146_097 + doe - 719_468).ok()
+}
+
+fn rate_cache_path(cache_dir: &Path, from: &str, to: &str) -> PathBuf {
+    cache_dir.join(format!("{from}-{to}.json"))
+}
+
+fn read_cached_rate(
+    cache_dir: &Path,
+    from: &str,
+    to: &str,
+    today: i32,
+) -> Option<CachedCurrencyRate> {
+    let path = rate_cache_path(cache_dir, from, to);
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > u64::try_from(RATE_MAX_BODY_BYTES).unwrap_or(16_384) {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let cached: CachedCurrencyRate = serde_json::from_str(&raw).ok()?;
+    let valid = validate_rate_window(&RateWindowInput {
+        rate_base: &cached.base,
+        rate_quote: &cached.quote,
+        source: from,
+        target: to,
+        rate_in_bounds: cached.rate.is_finite()
+            && cached.rate > 0.0
+            && cached.rate <= RATE_MAX_VALUE,
+        rate_date_day_number: cached.date_day,
+        rate_checked_day_number: cached.checked_day,
+        today_day_number: today,
+    });
+    valid.then_some(cached)
+}
+
+fn write_cached_rate(cache_dir: &Path, entry: &CachedCurrencyRate) {
+    if fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let path = rate_cache_path(cache_dir, &entry.base, &entry.quote);
+    let tmp = cache_dir.join(format!("{}-{}.json.tmp", entry.base, entry.quote));
+    if let Ok(json) = serde_json::to_vec(entry)
+        && fs::write(&tmp, json).is_ok()
+        && fs::rename(&tmp, &path).is_err()
+    {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+async fn read_bounded_rate_body(mut resp: reqwest::Response) -> Result<Vec<u8>, VnCoreError> {
+    let max_u64 = u64::try_from(RATE_MAX_BODY_BYTES).unwrap_or(16_384);
+    if resp.content_length().is_some_and(|len| len > max_u64) {
+        return Err(VnCoreError::LimitExceeded(
+            "currency response exceeds 16 KiB",
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(RATE_HTTP_TIMEOUT, resp.chunk())
+        .await
+        .map_err(|_| VnCoreError::Failure("currency HTTP read timeout".to_owned()))?
+        .map_err(|e| VnCoreError::Failure(format!("currency HTTP read error: {e}")))?
+    {
+        if body.len().saturating_add(chunk.len()) > RATE_MAX_BODY_BYTES {
+            return Err(VnCoreError::LimitExceeded(
+                "currency response exceeds 16 KiB",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn parse_frankfurter_rate_body(
+    body: &[u8],
+    from: &str,
+    to: &str,
+    today: i32,
+) -> Result<CachedCurrencyRate, VnCoreError> {
+    let dto: FrankfurterRateDto = serde_json::from_slice(body)
+        .map_err(|e| VnCoreError::Failure(format!("currency JSON error: {e}")))?;
+    let rate = dto
+        .rate
+        .filter(|r| r.is_finite() && *r > 0.0 && *r <= RATE_MAX_VALUE)
+        .ok_or_else(|| VnCoreError::Failure("missing or out-of-bounds currency rate".to_owned()))?;
+    let date_day = dto
+        .date
+        .as_deref()
+        .and_then(parse_iso_date_day_number)
+        .ok_or_else(|| VnCoreError::Failure("missing or invalid currency date".to_owned()))?;
+    let base = dto.base.unwrap_or_default();
+    let quote = dto.quote.unwrap_or_default();
+    if !validate_rate_window(&RateWindowInput {
+        rate_base: &base,
+        rate_quote: &quote,
+        source: from,
+        target: to,
+        rate_in_bounds: true,
+        rate_date_day_number: date_day,
+        rate_checked_day_number: today,
+        today_day_number: today,
+    }) {
+        return Err(VnCoreError::Failure(
+            "currency rate failed validation window".to_owned(),
+        ));
+    }
+    Ok(CachedCurrencyRate {
+        base,
+        quote,
+        rate,
+        date_day,
+        checked_day: today,
+    })
+}
+
+async fn fetch_frankfurter_rate(
+    client: &reqwest::Client,
+    from: &str,
+    to: &str,
+    today: i32,
+) -> Result<CachedCurrencyRate, VnCoreError> {
+    if !is_supported_currency(from) || !is_supported_currency(to) {
+        return Err(VnCoreError::InvalidArg("unsupported currency code"));
+    }
+    let url = format!("https://api.frankfurter.dev/v2/rate/{from}/{to}");
+    let resp = client
+        .get(&url)
+        .timeout(RATE_HTTP_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| VnCoreError::Failure(format!("currency HTTP error: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(VnCoreError::Failure(format!(
+            "currency HTTP status {}",
+            resp.status()
+        )));
+    }
+    let body = read_bounded_rate_body(resp).await?;
+    parse_frankfurter_rate_body(&body, from, to, today)
+}
+
+/// Inputs for [`convert_selected_price_async`].
+pub struct PriceConvertInput<'a> {
+    /// Selected price text.
+    pub text: &'a str,
+    /// Source language code.
+    pub source_lang: &'a str,
+    /// Target ISO 4217 currency code.
+    pub target_currency: &'a str,
+    /// Optional override source currency code.
+    pub override_currency: &'a str,
+}
+
+fn check_cached_or_backoff<S: ::std::hash::BuildHasher>(
+    cache_dir: &Path,
+    pair: (&str, &str),
+    today: i32,
+    retry_after: Option<&HashMap<String, Instant, S>>,
+) -> Result<Option<CachedCurrencyRate>, VnCoreError> {
+    let (from, to) = pair;
+    let cached = read_cached_rate(cache_dir, from, to, today);
+    if let Some(ref c) = cached
+        && c.checked_day == today
+    {
+        return Ok(Some(c.clone()));
+    }
+    let key = format!("{from}-{to}");
+    if retry_after
+        .and_then(|map| map.get(&key))
+        .is_some_and(|until| *until > Instant::now())
+    {
+        return cached
+            .map(Some)
+            .ok_or_else(|| VnCoreError::Failure("translation.currencyUnavailable".to_owned()));
+    }
+    Ok(None)
+}
+
+async fn resolve_currency_rate<S: ::std::hash::BuildHasher>(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    pair: (&str, &str),
+    retry_after: Option<&mut HashMap<String, Instant, S>>,
+) -> Result<CachedCurrencyRate, VnCoreError> {
+    let (from, to) = pair;
+    let today = unix_day_number_now();
+    if from == to {
+        return Ok(CachedCurrencyRate {
+            base: from.to_owned(),
+            quote: to.to_owned(),
+            rate: 1.0,
+            date_day: today,
+            checked_day: today,
+        });
+    }
+    if let Some(hit) = check_cached_or_backoff(cache_dir, pair, today, retry_after.as_deref())? {
+        return Ok(hit);
+    }
+    let cached = read_cached_rate(cache_dir, from, to, today);
+    match fetch_frankfurter_rate(client, from, to, today).await {
+        Ok(fresh) => {
+            write_cached_rate(cache_dir, &fresh);
+            Ok(fresh)
+        }
+        Err(err) => {
+            if let Some(map) = retry_after {
+                map.insert(format!("{from}-{to}"), Instant::now() + RATE_ERROR_BACKOFF);
+            }
+            cached.ok_or(err)
+        }
+    }
+}
+
+/// Converts a selected price string against cached or live Frankfurter v2 exchange rates,
+/// enforcing a 5-minute error backoff across retries.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] for non-price text or [`VnCoreError::Failure`] on HTTP errors.
+pub async fn convert_selected_price_with_backoff<S: ::std::hash::BuildHasher>(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    input: PriceConvertInput<'_>,
+    retry_after: Option<&mut HashMap<String, Instant, S>>,
+) -> Result<CurrencyConversionResult, VnCoreError> {
+    if !is_supported_currency(input.target_currency) {
+        return Err(VnCoreError::InvalidArg("unsupported target currency"));
+    }
+    let parsed =
+        try_parse_selected_price(input.text, input.source_lang, "", input.override_currency)
+            .ok_or(VnCoreError::InvalidArg(
+                "selected text is not a valid price",
+            ))?;
+    if !is_supported_currency(&parsed.currency) {
+        return Err(VnCoreError::InvalidArg("unsupported source currency"));
+    }
+    let entry = resolve_currency_rate(
+        client,
+        cache_dir,
+        (&parsed.currency, input.target_currency),
+        retry_after,
+    )
+    .await?;
+    let rate_str = format!("{:.12}", entry.rate);
+    let converted = convert_amount(&parsed.amount, &rate_str, input.target_currency)
+        .ok_or_else(|| VnCoreError::Failure("currency conversion overflow".to_owned()))?;
+    Ok(CurrencyConversionResult {
+        source_amount: parsed.amount,
+        source_currency: parsed.currency,
+        target_amount: converted,
+        target_currency: input.target_currency.to_owned(),
+        rate: entry.rate,
+    })
+}
+
+/// Converts a selected price string against cached or live Frankfurter v2 exchange rates.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] for non-price text or [`VnCoreError::Failure`] on HTTP errors.
+pub async fn convert_selected_price_async(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    input: PriceConvertInput<'_>,
+) -> Result<CurrencyConversionResult, VnCoreError> {
+    convert_selected_price_with_backoff::<std::collections::hash_map::RandomState>(
+        client, cache_dir, input, None,
+    )
+    .await
+}
+
+fn stream_sha256_file(file: &mut File) -> Result<(String, u64), VnCoreError> {
+    let mut header = [0_u8; 24];
+    let head_len = file.read(&mut header).map_err(|e| {
+        VnCoreError::Translation(TranslationError::ModelInvalid(format!("read failed: {e}")))
+    })?;
+    if !validate_gguf_header(&header[..head_len]) {
+        return Err(VnCoreError::Translation(TranslationError::ModelInvalid(
+            "file does not have a valid GGUF header".to_owned(),
+        )));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&header[..head_len]);
+    let mut total = u64::try_from(head_len).unwrap_or(0);
+    let mut buf = vec![0_u8; 65_536];
+    loop {
+        let count = file.read(&mut buf).map_err(|e| {
+            VnCoreError::Translation(TranslationError::ModelInvalid(format!("read failed: {e}")))
+        })?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buf[..count]);
+        total = total.saturating_add(u64::try_from(count).unwrap_or(0));
+    }
+    let finalized = hasher.finalize();
+    let mut digest = String::with_capacity(64);
+    for byte in finalized.as_slice() {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    Ok((digest, total))
+}
+
+fn hash_and_verify_gguf(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(String, u64), VnCoreError> {
+    let mut file = File::open(path).map_err(|e| {
+        VnCoreError::Translation(TranslationError::ModelInvalid(format!("open failed: {e}")))
+    })?;
+    let (digest, total) = stream_sha256_file(&mut file)?;
+    if let Some(expected) = expected_sha256
+        && !digest.eq_ignore_ascii_case(expected)
+    {
+        return Err(VnCoreError::Translation(TranslationError::ModelInvalid(
+            "SHA-256 verification failed".to_owned(),
+        )));
+    }
+    Ok((digest, total))
+}
+
+fn hash_file_sha256_hex(file: &mut File) -> Result<String, VnCoreError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 65_536];
+    loop {
+        let count = file.read(&mut buf).map_err(|e| {
+            VnCoreError::Translation(TranslationError::ModelInvalid(format!("read failed: {e}")))
+        })?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buf[..count]);
+    }
+    let finalized = hasher.finalize();
+    let mut digest = String::with_capacity(64);
+    for byte in finalized.as_slice() {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    Ok(digest)
+}
+
+fn verify_file_sha256_exact(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), VnCoreError> {
+    let mut file = File::open(path).map_err(|e| {
+        VnCoreError::Translation(TranslationError::ModelInvalid(format!("open failed: {e}")))
+    })?;
+    let actual_len = file
+        .metadata()
+        .map_err(|e| {
+            VnCoreError::Translation(TranslationError::ModelInvalid(format!("stat failed: {e}")))
+        })?
+        .len();
+    if actual_len != expected_size {
+        return Err(VnCoreError::Translation(TranslationError::ModelInvalid(
+            "asset byte length mismatch".to_owned(),
+        )));
+    }
+    let digest = hash_file_sha256_hex(&mut file)?;
+    if !digest.eq_ignore_ascii_case(expected_sha256) {
+        return Err(VnCoreError::Translation(TranslationError::ModelInvalid(
+            "SHA-256 verification failed".to_owned(),
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and imports a user-provided custom GGUF file on disk.
+///
+/// # Errors
+/// Returns `ModelInvalid` if GGUF verification fails, `InvalidArg` on non-`.gguf` or split GGUF names, or `Failure` on copy errors.
+pub fn import_custom_gguf(
+    source_path: &Path,
+    models_root: &Path,
+    prompt_kind: PromptKind,
+) -> Result<CustomModelProfile, VnCoreError> {
+    let is_gguf = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+    let orig_name = source_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(VnCoreError::InvalidArg("invalid GGUF file name"))?;
+    if !is_gguf || is_split_gguf_file_name(orig_name) {
+        return Err(VnCoreError::InvalidArg(
+            "custom model must be a single .gguf file",
+        ));
+    }
+    let (sha256, size_bytes) = hash_and_verify_gguf(source_path, None)?;
+    let model_id = format!("custom-{}", &sha256[..32]);
+    if !is_valid_custom_model_id(&model_id) {
+        return Err(VnCoreError::InvalidArg("derived custom model id invalid"));
+    }
+    let target_dir = models_root.join(&model_id);
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| VnCoreError::Failure(format!("create model dir failed: {e}")))?;
+    let file_name = "model.gguf".to_owned();
+    let dest = target_dir.join(&file_name);
+    if dest != source_path {
+        fs::copy(source_path, &dest)
+            .map_err(|e| VnCoreError::Failure(format!("copy GGUF failed: {e}")))?;
+    }
+    Ok(CustomModelProfile {
+        model_id,
+        prompt_kind: prompt_kind_label(prompt_kind).to_owned(),
+        file_name,
+        sha256,
+        size_bytes,
+    })
+}
+
+const fn prompt_kind_label(kind: PromptKind) -> &'static str {
+    match kind {
+        PromptKind::General => "general",
+        PromptKind::TranslateGemma => "translategemma",
+        PromptKind::Hunyuan => "hunyuan",
+    }
+}
+
+struct DownloadSpec<'a> {
+    url: &'a str,
+    part_path: &'a Path,
+    max_bytes: u64,
+    allow_resume: bool,
+    cancel: &'a AtomicBool,
+}
+
+fn parse_content_range_valid(
+    resp: &reqwest::Response,
+    expected_from: u64,
+    expected_len: u64,
+) -> bool {
+    let Some(hdr) = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    // Format: "bytes <start>-<end>/<total>"
+    let Some(range_spec) = hdr.strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range_part, total_part)) = range_spec.split_once('/') else {
+        return false;
+    };
+    let Some((start_s, _)) = range_part.split_once('-') else {
+        return false;
+    };
+    let Ok(from) = start_s.trim().parse::<u64>() else {
+        return false;
+    };
+    let Ok(total) = total_part.trim().parse::<u64>() else {
+        return false;
+    };
+    from == expected_from && total == expected_len
+}
+
+enum ResumeMode {
+    Fresh,
+    AppendAt(u64),
+}
+
+fn open_part_writer(spec: &DownloadSpec<'_>, mode: &ResumeMode) -> Result<File, VnCoreError> {
+    if let Some(parent) = spec.part_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let file = match mode {
+        ResumeMode::AppendAt(_) => OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(spec.part_path),
+        ResumeMode::Fresh => File::create(spec.part_path),
+    };
+    file.map_err(|e| VnCoreError::Failure(format!("open .part failed: {e}")))
+}
+
+fn validate_stream_total(offset: u64, rem: u64, max_bytes: u64) -> Result<u64, VnCoreError> {
+    if offset.saturating_add(rem) > max_bytes {
+        return Err(VnCoreError::LimitExceeded("download exceeds max bytes"));
+    }
+    Ok(if rem > 0 {
+        offset.saturating_add(rem)
+    } else {
+        max_bytes
+    })
+}
+
+async fn stream_response_to_part(
+    mut resp: reqwest::Response,
+    spec: &DownloadSpec<'_>,
+    mode: ResumeMode,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), VnCoreError> {
+    let mut offset = match mode {
+        ResumeMode::Fresh => 0,
+        ResumeMode::AppendAt(off) => off,
+    };
+    let total = validate_stream_total(offset, resp.content_length().unwrap_or(0), spec.max_bytes)?;
+    let mut out = open_part_writer(spec, &mode)?;
+    while let Some(chunk) = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, resp.chunk())
+        .await
+        .map_err(|_| VnCoreError::Failure("translation.downloadTimeout".to_owned()))?
+        .map_err(|e| VnCoreError::Failure(format!("stream read error: {e}")))?
+    {
+        if spec.cancel.load(Ordering::Acquire) {
+            return Err(VnCoreError::Translation(TranslationError::Cancelled));
+        }
+        offset = offset.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+        if offset > spec.max_bytes {
+            drop(out);
+            let _ = fs::remove_file(spec.part_path);
+            return Err(VnCoreError::LimitExceeded("download stream exceeded limit"));
+        }
+        out.write_all(&chunk)
+            .map_err(|e| VnCoreError::Failure(format!("write .part failed: {e}")))?;
+        on_progress(offset, total);
+    }
+    out.flush()
+        .map_err(|e| VnCoreError::Failure(format!("flush .part failed: {e}")))
+}
+
+async fn send_range_get(
+    client: &reqwest::Client,
+    spec: &DownloadSpec<'_>,
+    offset: &mut u64,
+) -> Result<reqwest::Response, VnCoreError> {
+    let mut attempts = 0_u8;
+    loop {
+        let mut req = client.get(spec.url);
+        if spec.allow_resume && *offset > 0 {
+            req = req.header(RANGE, format!("bytes={offset}-"));
+        }
+        let r = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, req.send())
+            .await
+            .map_err(|_| VnCoreError::Failure("translation.downloadTimeout".to_owned()))?
+            .map_err(|e| VnCoreError::Failure(format!("download HTTP error: {e}")))?;
+        if r.status() == StatusCode::RANGE_NOT_SATISFIABLE && *offset > 0 && attempts == 0 {
+            let _ = fs::remove_file(spec.part_path);
+            *offset = 0;
+            attempts += 1;
+            continue;
+        }
+        return Ok(r);
+    }
+}
+
+async fn download_to_part(
+    client: &reqwest::Client,
+    spec: &DownloadSpec<'_>,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<(), VnCoreError> {
+    let mut offset = if spec.allow_resume {
+        fs::metadata(spec.part_path).map_or(0, |m| m.len())
+    } else {
+        0
+    };
+    if offset > spec.max_bytes {
+        let _ = fs::remove_file(spec.part_path);
+        offset = 0;
+    }
+    if spec.allow_resume && offset == spec.max_bytes {
+        return Ok(());
+    }
+    let resp = send_range_get(client, spec, &mut offset).await?;
+    if !resp.status().is_success() {
+        return Err(VnCoreError::Failure(format!(
+            "download HTTP status {}",
+            resp.status()
+        )));
+    }
+    let mode = if spec.allow_resume && resp.status() == StatusCode::PARTIAL_CONTENT {
+        if !parse_content_range_valid(&resp, offset, spec.max_bytes) {
+            return Err(VnCoreError::Translation(TranslationError::ModelInvalid(
+                "unexpected Content-Range header".to_owned(),
+            )));
+        }
+        ResumeMode::AppendAt(offset)
+    } else {
+        ResumeMode::Fresh
+    };
+    stream_response_to_part(resp, spec, mode, on_progress).await
+}
+
+struct BuiltinAssetPlan {
+    url: String,
+    dest: PathBuf,
+    part: PathBuf,
+    size_bytes: u64,
+    sha256_hex: &'static str,
+}
+
+fn plan_builtin_assets(
+    models_root: &Path,
+    model_id: &str,
+) -> Result<(&'static str, Vec<BuiltinAssetPlan>), VnCoreError> {
+    let profile = BUILTIN_GGUF_CATALOG
+        .iter()
+        .find(|p| p.id == model_id)
+        .ok_or(VnCoreError::InvalidArg("unknown built-in model_id"))?;
+    if profile.assets.is_empty() {
+        return Err(VnCoreError::InvalidArg("model has no downloadable asset"));
+    }
+    let dest_dir = models_root.join(profile.id);
+    let mut plans = Vec::with_capacity(profile.assets.len());
+    for asset in profile.assets {
+        let url = format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            profile.repo_id, profile.revision, asset.repo_path
+        );
+        let parsed =
+            reqwest::Url::parse(&url).map_err(|_| VnCoreError::InvalidArg("invalid model URL"))?;
+        let (scheme, user_len, default_port, host) = url_uri_parts(&parsed);
+        if !is_allowed_model_download_uri(scheme, user_len, default_port, host) {
+            return Err(VnCoreError::Unauthorized("disallowed model download URI"));
+        }
+        plans.push(BuiltinAssetPlan {
+            url,
+            dest: dest_dir.join(asset.name),
+            part: dest_dir.join(format!("{}.part", asset.name)),
+            size_bytes: asset.size_bytes,
+            sha256_hex: asset.sha256_hex,
+        });
+    }
+    Ok((profile.revision, plans))
+}
+
+/// Request parameters for [`download_builtin_model_with_progress`].
+pub struct BuiltinModelDownloadReq<'a> {
+    /// Directory storing downloaded models.
+    pub models_root: &'a Path,
+    /// Catalog model identifier (`"translategemma-4b"`, etc.).
+    pub model_id: &'a str,
+    /// Shared cancellation flag.
+    pub cancel: &'a AtomicBool,
+}
+
+struct BuiltinAssetCtx<'a> {
+    client: &'a reqwest::Client,
+    plan: &'a BuiltinAssetPlan,
+    base_completed: u64,
+    total_bytes: u64,
+    cancel: &'a AtomicBool,
+}
+
+fn is_existing_valid_asset(plan: &BuiltinAssetPlan) -> bool {
+    if !plan.dest.is_file() {
+        return false;
+    }
+    if verify_file_sha256_exact(&plan.dest, plan.size_bytes, plan.sha256_hex).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(&plan.dest);
+    false
+}
+
+fn finalize_verified_part(plan: &BuiltinAssetPlan) -> Result<(), VnCoreError> {
+    if let Err(err) = verify_file_sha256_exact(&plan.part, plan.size_bytes, plan.sha256_hex) {
+        let _ = fs::remove_file(&plan.part);
+        return Err(err);
+    }
+    fs::rename(&plan.part, &plan.dest)
+        .map_err(|e| VnCoreError::Failure(format!("rename model failed: {e}")))
+}
+
+async fn ensure_single_builtin_asset(
+    ctx: BuiltinAssetCtx<'_>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), VnCoreError> {
+    let plan = ctx.plan;
+    let done = ctx.base_completed.saturating_add(plan.size_bytes);
+    if is_existing_valid_asset(plan) {
+        on_progress(done, ctx.total_bytes);
+        return Ok(());
+    }
+    let spec = DownloadSpec {
+        url: &plan.url,
+        part_path: &plan.part,
+        max_bytes: plan.size_bytes,
+        allow_resume: true,
+        cancel: ctx.cancel,
+    };
+    download_to_part(ctx.client, &spec, |asset_offset, _| {
+        on_progress(
+            ctx.base_completed.saturating_add(asset_offset),
+            ctx.total_bytes,
+        );
+    })
+    .await?;
+    finalize_verified_part(plan)?;
+    on_progress(done, ctx.total_bytes);
+    Ok(())
+}
+
+/// Downloads and verifies all parts of a built-in catalog model while emitting byte-progress updates.
+///
+/// # Errors
+/// Returns `InvalidArg` for unknown IDs, `Unauthorized` for untrusted URIs, or `ModelInvalid`/`Failure`.
+pub async fn download_builtin_model_with_progress(
+    client: &reqwest::Client,
+    req: BuiltinModelDownloadReq<'_>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, VnCoreError> {
+    let (revision, plans) = plan_builtin_assets(req.models_root, req.model_id)?;
+    let total_bytes: u64 = plans.iter().map(|p| p.size_bytes).sum();
+    let verified_marker = req.models_root.join(req.model_id).join("verified.txt");
+    let _ = fs::remove_file(&verified_marker);
+
+    let mut completed = 0_u64;
+    for plan in &plans {
+        ensure_single_builtin_asset(
+            BuiltinAssetCtx {
+                client,
+                plan,
+                base_completed: completed,
+                total_bytes,
+                cancel: req.cancel,
+            },
+            &mut on_progress,
+        )
+        .await?;
+        completed = completed.saturating_add(plan.size_bytes);
+    }
+    let _ = fs::write(&verified_marker, revision);
+    Ok(plans[0].dest.clone())
+}
+
+fn write_extracted_runtime(part: &Path, runtime_dir: &Path) -> Result<Vec<String>, VnCoreError> {
+    let file = File::open(part)
+        .map_err(|e| VnCoreError::Failure(format!("open downloaded nupkg failed: {e}")))?;
+    let map = extract_nupkg_assets(
+        file,
+        &VULKAN_NUPKG_PREFIXES,
+        &VULKAN_ASSETS,
+        MAX_RUNTIME_NUPKG_BYTES,
+    )?;
+    fs::create_dir_all(runtime_dir)
+        .map_err(|e| VnCoreError::Failure(format!("create runtime dir failed: {e}")))?;
+    let mut names = Vec::with_capacity(map.len());
+    for (name, bytes) in map {
+        fs::write(runtime_dir.join(&name), bytes)
+            .map_err(|e| VnCoreError::Failure(format!("write runtime asset failed: {e}")))?;
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// Downloads and extracts the Vulkan runtime `NuPkg` (`VULKAN_NUPKG_URL`) into `runtime_dir`.
+///
+/// # Errors
+/// Returns `Unauthorized` for disallowed URLs or `LimitExceeded`/`Failure` on invalid archives.
+pub async fn download_and_extract_runtime_async(
+    client: &reqwest::Client,
+    url: &str,
+    runtime_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, VnCoreError> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| VnCoreError::InvalidArg("invalid runtime URI"))?;
+    let (scheme, user_len, default_port, host) = url_uri_parts(&parsed);
+    if !is_allowed_runtime_download_uri(scheme, user_len, default_port, host) {
+        return Err(VnCoreError::Unauthorized("disallowed runtime URI"));
+    }
+    let part = runtime_dir.join("runtime.nupkg.part");
+    download_to_part(
+        client,
+        &DownloadSpec {
+            url,
+            part_path: &part,
+            max_bytes: MAX_RUNTIME_NUPKG_BYTES,
+            allow_resume: false,
+            cancel,
+        },
+        |_, _| {},
+    )
+    .await?;
+    let res = write_extracted_runtime(&part, runtime_dir);
+    let _ = fs::remove_file(&part);
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_iso_date_matches_unix_days() {
+        assert_eq!(parse_iso_date_day_number("1970-01-01"), Some(0));
+        assert_eq!(parse_iso_date_day_number("1970-01-02"), Some(1));
+        assert_eq!(parse_iso_date_day_number("2026-01-01"), Some(20_454));
+        assert_eq!(parse_iso_date_day_number("bad"), None);
+    }
+
+    #[test]
+    fn redirect_policy_enforces_allowlist_and_frankfurter() {
+        let hf = reqwest::Url::parse("https://huggingface.co/a/b").ok();
+        let hf_cdn = reqwest::Url::parse("https://cas-bridge.xethub.hf.co/obj").ok();
+        let evil = reqwest::Url::parse("https://evil.example.com/payload").ok();
+        let fk = reqwest::Url::parse("https://api.frankfurter.dev/v2/rate/USD/VND").ok();
+        if let (Some(hf), Some(hf_cdn), Some(evil), Some(fk)) = (hf, hf_cdn, evil, fk) {
+            assert!(redirect_target_allowed(&hf, &hf_cdn));
+            assert!(!redirect_target_allowed(&hf, &evil));
+            assert!(!redirect_target_allowed(&fk, &hf_cdn));
+            assert!(redirect_target_allowed(&fk, &fk));
+            assert!(is_redirect_hop_allowed(5, &hf, &hf_cdn));
+            assert!(!is_redirect_hop_allowed(6, &hf, &hf_cdn));
+        }
+    }
+
+    #[test]
+    fn convert_selected_price_rejects_invalid_target_currency() {
+        let rt = tokio::runtime::Builder::new_current_thread().build();
+        let client = build_m11_http_client();
+        assert!(rt.is_ok() && client.is_ok());
+        if let (Ok(rt), Ok(client)) = (rt, client) {
+            let dir = std::env::temp_dir().join("vnotch-m11-cur-validate");
+            let res = rt.block_on(convert_selected_price_async(
+                &client,
+                &dir,
+                PriceConvertInput {
+                    text: "$10.00",
+                    source_lang: "en",
+                    target_currency: "../../evil",
+                    override_currency: "",
+                },
+            ));
+            assert!(matches!(
+                res,
+                Err(VnCoreError::InvalidArg("unsupported target currency"))
+            ));
+        }
+    }
+
+    #[test]
+    fn rate_cache_uses_hyphen_and_caps_oversize_files() {
+        let dir = std::env::temp_dir().join("vnotch-m11-rate-test");
+        let _ = fs::remove_dir_all(&dir);
+        let today = 20_500;
+        let entry = CachedCurrencyRate {
+            base: "USD".to_owned(),
+            quote: "VND".to_owned(),
+            rate: 25_000.0,
+            date_day: today,
+            checked_day: today,
+        };
+        write_cached_rate(&dir, &entry);
+        assert!(dir.join("USD-VND.json").is_file());
+        assert!(read_cached_rate(&dir, "USD", "VND", today).is_some());
+
+        // Oversized (> 16 KiB) disk cache file must be rejected cleanly.
+        let big = vec![b' '; RATE_MAX_BODY_BYTES + 16];
+        let _ = fs::write(dir.join("EUR-USD.json"), big);
+        assert!(read_cached_rate(&dir, "EUR", "USD", today).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_builtin_assets_covers_all_parts_and_gemma31b_size() {
+        let root = Path::new(r"C:\models");
+        let qwen_res = plan_builtin_assets(root, "qwen25-14b");
+        assert!(qwen_res.is_ok());
+        if let Ok((_, qwen_parts)) = qwen_res {
+            assert_eq!(qwen_parts.len(), 3);
+        }
+        let g31_res = plan_builtin_assets(root, "gemma4-31b");
+        assert!(g31_res.is_ok());
+        if let Ok((_, g31)) = g31_res {
+            assert_eq!(g31.len(), 1);
+            assert!(g31[0].size_bytes > 16 * 1024 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn import_custom_gguf_generates_32_hex_id() {
+        let root = std::env::temp_dir().join("vnotch-m11-custom-id-test");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::create_dir_all(&root);
+        let src = root.join("My Cool Model.gguf");
+        let mut gguf = vec![0_u8; 32];
+        gguf[..4].copy_from_slice(b"GGUF");
+        gguf[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        gguf[8..16].copy_from_slice(&1_u64.to_le_bytes());
+        let _ = fs::write(&src, &gguf);
+        let prof = import_custom_gguf(&src, &root, PromptKind::General);
+        assert!(
+            prof.as_ref()
+                .is_ok_and(|p| is_valid_custom_model_id(&p.model_id))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

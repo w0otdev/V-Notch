@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
@@ -14,36 +15,11 @@ internal interface IVolumeEndpointSource : IDisposable
     IVolumeEndpoint OpenDefault();
 }
 
-public sealed partial class VolumeService : IVolumeService
+public sealed class VolumeService : IVolumeService
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_volume_service_clamp_scalar(
-        float volume,
-        out float outClamped);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_volume_source_create(nint callback, long context, out long handle, out int hresult);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_volume_source_destroy(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_volume_endpoint_open(long source, out long handle, out int hresult);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_volume_endpoint_close(long handle);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_volume_endpoint_get(long handle, out float scalar, out byte muted, out int hresult);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_volume_endpoint_set_volume(long handle, float scalar, out int hresult);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_volume_endpoint_set_mute(long handle, byte muted, out int hresult);
     private const string LogCategory = "VOLUME";
+    private const float FallbackVolume = 0.5f;
+
     private readonly object _sync = new();
     private readonly IVolumeEndpointSource _source;
     private IVolumeEndpoint? _endpoint;
@@ -51,15 +27,10 @@ public sealed partial class VolumeService : IVolumeService
     private int _endpointVersion;
     private bool _disposed;
 
-    public bool IsAvailable
+    public VolumeService()
+        : this(new CoreAudioVolumeEndpointSource())
     {
-        get
-        {
-            lock (_sync) return EnsureInitializedLocked();
-        }
     }
-
-    public VolumeService() : this(new CoreAudioVolumeEndpointSource()) { }
 
     internal VolumeService(IVolumeEndpointSource source)
     {
@@ -68,30 +39,22 @@ public sealed partial class VolumeService : IVolumeService
         RefreshDefaultDevice();
     }
 
-    // WASAPI callbacks must not release devices or unregister notifications. Defer
-    // that work until the next volume operation, under the normal service lock.
-    private void OnDefaultDeviceChanged() => Interlocked.Increment(ref _deviceVersion);
+    public bool IsAvailable
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return EnsureInitializedLocked();
+            }
+        }
+    }
 
     public bool RefreshDefaultDevice()
     {
-        lock (_sync) return InitializeLocked();
-    }
-
-    private bool InitializeLocked()
-    {
-        if (_disposed) return false;
-        ReleaseEndpointLocked();
-        int version = Volatile.Read(ref _deviceVersion);
-        try
+        lock (_sync)
         {
-            _endpoint = _source.OpenDefault();
-            _endpointVersion = version;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Log(LogCategory, $"Init error: {ex.Message}");
-            return false;
+            return InitializeLocked();
         }
     }
 
@@ -99,13 +62,20 @@ public sealed partial class VolumeService : IVolumeService
     {
         lock (_sync)
         {
-            if (!EnsureInitializedLocked()) return 0.5f;
-            try { return _endpoint!.Volume; }
+            if (!EnsureInitializedLocked())
+            {
+                return FallbackVolume;
+            }
+
+            try
+            {
+                return _endpoint!.Volume;
+            }
             catch (Exception ex)
             {
                 RuntimeLog.Log(LogCategory, $"GetVolume error: {ex.Message}");
                 ReleaseEndpointLocked();
-                return 0.5f;
+                return FallbackVolume;
             }
         }
     }
@@ -114,12 +84,14 @@ public sealed partial class VolumeService : IVolumeService
     {
         lock (_sync)
         {
-            if (!EnsureInitializedLocked()) return false;
+            if (!EnsureInitializedLocked())
+            {
+                return false;
+            }
+
             try
             {
-                _endpoint!.Volume = vn_volume_service_clamp_scalar(volume, out float clamped) == 0
-                    ? clamped
-                    : Math.Clamp(volume, 0f, 1f);
+                _endpoint!.Volume = float.IsFinite(volume) ? Math.Clamp(volume, 0f, 1f) : 0f;
                 return true;
             }
             catch (Exception ex)
@@ -135,8 +107,15 @@ public sealed partial class VolumeService : IVolumeService
     {
         lock (_sync)
         {
-            if (!EnsureInitializedLocked()) return false;
-            try { return _endpoint!.IsMuted; }
+            if (!EnsureInitializedLocked())
+            {
+                return false;
+            }
+
+            try
+            {
+                return _endpoint!.IsMuted;
+            }
             catch (Exception ex)
             {
                 RuntimeLog.Error("VOLUME-GETMUTE", ex.ToString());
@@ -150,8 +129,15 @@ public sealed partial class VolumeService : IVolumeService
     {
         lock (_sync)
         {
-            if (!EnsureInitializedLocked()) return;
-            try { _endpoint!.IsMuted = mute; }
+            if (!EnsureInitializedLocked())
+            {
+                return;
+            }
+
+            try
+            {
+                _endpoint!.IsMuted = mute;
+            }
             catch (Exception ex)
             {
                 RuntimeLog.Error("VOLUME-SETMUTE", ex.ToString());
@@ -162,14 +148,21 @@ public sealed partial class VolumeService : IVolumeService
 
     public void ToggleMute()
     {
-        lock (_sync) SetMute(!GetMute());
+        lock (_sync)
+        {
+            SetMute(!GetMute());
+        }
     }
 
     public void Dispose()
     {
         lock (_sync)
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                return;
+            }
+
             _disposed = true;
             _source.DefaultDeviceChanged -= OnDefaultDeviceChanged;
             ReleaseEndpointLocked();
@@ -177,82 +170,157 @@ public sealed partial class VolumeService : IVolumeService
         }
     }
 
-    private bool EnsureInitializedLocked() => !_disposed &&
-        ((_endpoint != null && _endpointVersion == Volatile.Read(ref _deviceVersion)) || InitializeLocked());
+    private void OnDefaultDeviceChanged() => Interlocked.Increment(ref _deviceVersion);
+
+    private bool InitializeLocked()
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        ReleaseEndpointLocked();
+        int version = Volatile.Read(ref _deviceVersion);
+        try
+        {
+            _endpoint = _source.OpenDefault();
+            _endpointVersion = version;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Log(LogCategory, $"Init error: {ex.Message}");
+            return false;
+        }
+    }
+
+    private bool EnsureInitializedLocked()
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        if (_source is CoreAudioVolumeEndpointSource nativeSource)
+        {
+            nativeSource.PollEndpointChanges();
+        }
+
+        return (_endpoint != null && _endpointVersion == Volatile.Read(ref _deviceVersion)) || InitializeLocked();
+    }
 
     private void ReleaseEndpointLocked()
     {
-        var endpoint = _endpoint;
+        IVolumeEndpoint? endpoint = _endpoint;
         _endpoint = null;
-        try { endpoint?.Dispose(); }
-        catch (Exception ex) { RuntimeLog.Log(LogCategory, $"Endpoint cleanup error: {ex.Message}"); }
+        if (endpoint is null)
+        {
+            return;
+        }
+
+        try
+        {
+            endpoint.Dispose();
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Log(LogCategory, $"Endpoint cleanup error: {ex.Message}");
+        }
     }
 
-    // Core Audio calls live in Native/Services/CoreAudioVolume.cpp; this wrapper adapts them to the endpoint seam.
-    private sealed unsafe class CoreAudioVolumeEndpointSource : IVolumeEndpointSource
+    private sealed class CoreAudioVolumeEndpointSource : IVolumeEndpointSource
     {
-        private const int EFail = unchecked((int)0x80004005);
-        private long _source;
-        private GCHandle _self;
+        private const string EndpointChangedEventKind = "audioVolumeEndpointsChanged";
+
+        private ShellEventsSafeHandle? _events;
+        private VolumeSourceSafeHandle? _sourceHandle;
+        private bool _disposed;
 
         public event Action? DefaultDeviceChanged;
 
         public IVolumeEndpoint OpenDefault()
         {
-            if (_source == 0)
-            {
-                _self = GCHandle.Alloc(this);
-                delegate* unmanaged[Stdcall]<long, void> callback = &OnDeviceChanged;
-                if (vn_volume_source_create((nint)callback, GCHandle.ToIntPtr(_self), out long source, out int createHr) != 0)
-                {
-                    _self.Free();
-                    Marshal.ThrowExceptionForHR(createHr < 0 ? createHr : EFail);
-                }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _sourceHandle?.Dispose();
+            _sourceHandle = null;
 
-                _source = source;
+            _events ??= ShellEventsSafeHandle.Create(0);
+            if (!VolumeSourceSafeHandle.TryCreate(
+                (long)_events.DangerousGetHandle(),
+                out VolumeSourceSafeHandle? created,
+                out int createHr) || created is null)
+            {
+                Marshal.ThrowExceptionForHR(createHr < 0 ? createHr : M07Native.EFail);
+                throw new COMException("Failed to create volume source.", M07Native.EFail);
             }
 
-            if (vn_volume_endpoint_open(_source, out long endpoint, out int openHr) != 0)
-                Marshal.ThrowExceptionForHR(openHr < 0 ? openHr : EFail);
-            return new CoreAudioVolumeEndpoint(endpoint);
+            if (!created.TryGetState(out _, out _, out int openHr))
+            {
+                created.Dispose();
+                Marshal.ThrowExceptionForHR(openHr < 0 ? openHr : M07Native.EFail);
+            }
+
+            _sourceHandle = created;
+            return new CoreAudioVolumeEndpoint(created);
         }
 
-        // Runs on a Core Audio thread: record the change only, the service re-opens on its next call.
-        [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-        private static void OnDeviceChanged(long context)
+        internal void PollEndpointChanges()
         {
-            try
+            if (_disposed || _events is null || _events.IsClosed || _events.IsInvalid)
             {
-                if (GCHandle.FromIntPtr((IntPtr)context).Target is CoreAudioVolumeEndpointSource source)
-                    source.DefaultDeviceChanged?.Invoke();
+                return;
             }
-            catch (Exception)
+
+            IReadOnlyList<ShellEventsSafeHandle.ShellEventDto> events = _events.PollEvents();
+            for (int i = 0; i < events.Count; i++)
             {
-                // Exceptions must not unwind into the native notification thread.
+                if (string.Equals(events[i].Kind, EndpointChangedEventKind, StringComparison.Ordinal))
+                {
+                    DefaultDeviceChanged?.Invoke();
+                    return;
+                }
             }
         }
 
         public void Dispose()
         {
-            if (_source == 0) return;
-            vn_volume_source_destroy(_source);
-            _source = 0;
-            if (_self.IsAllocated) _self.Free();
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _sourceHandle?.Dispose();
+            _sourceHandle = null;
+            _events?.Dispose();
+            _events = null;
         }
     }
 
-    private sealed class CoreAudioVolumeEndpoint(long handle) : IVolumeEndpoint
+    private sealed class CoreAudioVolumeEndpoint(VolumeSourceSafeHandle source) : IVolumeEndpoint
     {
         public float Volume
         {
             get
             {
-                if (vn_volume_endpoint_get(handle, out float scalar, out _, out int hr) != 0) Marshal.ThrowExceptionForHR(hr);
+                if (!source.TryGetState(out float scalar, out _, out int hr))
+                {
+                    Marshal.ThrowExceptionForHR(hr < 0 ? hr : M07Native.EFail);
+                }
+
                 return scalar;
             }
             set
             {
-                if (vn_volume_endpoint_set_volume(handle, value, out int hr) != 0) Marshal.ThrowExceptionForHR(hr);
+                if (!source.TryGetState(out _, out bool muted, out int getHr))
+                {
+                    Marshal.ThrowExceptionForHR(getHr < 0 ? getHr : M07Native.EFail);
+                }
+
+                if (!source.TrySetState(value, muted, out int setHr))
+                {
+                    Marshal.ThrowExceptionForHR(setHr < 0 ? setHr : M07Native.EFail);
+                }
             }
         }
 
@@ -260,15 +328,30 @@ public sealed partial class VolumeService : IVolumeService
         {
             get
             {
-                if (vn_volume_endpoint_get(handle, out _, out byte muted, out int hr) != 0) Marshal.ThrowExceptionForHR(hr);
-                return muted != 0;
+                if (!source.TryGetState(out _, out bool muted, out int hr))
+                {
+                    Marshal.ThrowExceptionForHR(hr < 0 ? hr : M07Native.EFail);
+                }
+
+                return muted;
             }
             set
             {
-                if (vn_volume_endpoint_set_mute(handle, value ? (byte)1 : (byte)0, out int hr) != 0) Marshal.ThrowExceptionForHR(hr);
+                if (!source.TryGetState(out float scalar, out _, out int getHr))
+                {
+                    Marshal.ThrowExceptionForHR(getHr < 0 ? getHr : M07Native.EFail);
+                }
+
+                if (!source.TrySetState(scalar, value, out int setHr))
+                {
+                    Marshal.ThrowExceptionForHR(setHr < 0 ? setHr : M07Native.EFail);
+                }
             }
         }
 
-        public void Dispose() => vn_volume_endpoint_close(handle);
+        public void Dispose()
+        {
+            // Lifetime of the underlying VolumeSourceSafeHandle is owned by CoreAudioVolumeEndpointSource.
+        }
     }
 }

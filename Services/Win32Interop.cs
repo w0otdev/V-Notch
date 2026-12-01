@@ -1,21 +1,86 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
 /// <summary>
-/// Thin shell over the native Win32 layer (Native/Services/Win32Interop.cpp).
-/// Public names and signatures are kept for UI callers; every call lands in VNotch.Native
+/// Thin shell over the native Win32 layer (Rust vnotch-ffi m04/win32_abi.rs).
+/// Public names and signatures are kept for UI callers; every call lands in vnotch_rust
 /// instead of user32/kernel32/psapi/dwmapi directly.
 /// </summary>
 #pragma warning disable S101, CA1707, CA1708, IDE1006 // Native Win32 API struct and naming conventions
 internal static unsafe partial class Win32Interop
 {
-    private const string NativeDll = "VNotch.Native.dll";
+    private const string NativeDll = NativeAbi.RustLibraryName;
 
-    #region Native exports
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnSetWindowPosRequest
+    {
+        public long Hwnd;
+        public long InsertAfter;
+        public int X;
+        public int Y;
+        public int Cx;
+        public int Cy;
+        public uint Flags;
+        public uint Pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnRegisterHotKeyRequest
+    {
+        public long Hwnd;
+        public int Id;
+        public uint Modifiers;
+        public uint Vk;
+        public uint Pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnCaptureScreenRectRequest
+    {
+        public long DestDc;
+        public long SourceDc;
+        public int Width;
+        public int Height;
+        public int SrcX;
+        public int SrcY;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnRoundedWindowRegionRequest
+    {
+        public long Hwnd;
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+        public int EllipseWidth;
+        public int EllipseHeight;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnWinEventHookInstallRequest
+    {
+        public nuint Callback;
+        public long Context;
+        public uint EventMin;
+        public uint EventMax;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnTwoUtf8SlicesRequest
+    {
+        public byte* FirstUtf8;
+        public byte* SecondUtf8;
+        public uint FirstLen;
+        public uint SecondLen;
+    }
+
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_foreground_window")]
     private static partial int NativeGetForegroundWindow(out long hwnd);
@@ -35,8 +100,8 @@ internal static unsafe partial class Win32Interop
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_set_window_long")]
     private static partial int NativeSetWindowLong(long hwnd, int index, int value, out int previous);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_set_window_pos")]
-    private static partial int NativeSetWindowPos(long hwnd, long insertAfter, int x, int y, int cx, int cy, uint flags);
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_set_window_pos_v2")]
+    private static partial int NativeSetWindowPos(in VnSetWindowPosRequest req);
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_window_rect")]
     private static partial int NativeGetWindowRect(long hwnd, out RECT rect);
@@ -59,8 +124,8 @@ internal static unsafe partial class Win32Interop
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_send_extended_key_tap")]
     private static partial int NativeSendExtendedKeyTap(byte vk);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_register_hotkey")]
-    private static partial int NativeRegisterHotKey(long hwnd, int id, uint modifiers, uint vk, out int lastError);
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_register_hotkey_v2")]
+    private static partial int NativeRegisterHotKey(in VnRegisterHotKeyRequest req, out int lastError);
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_unregister_hotkey")]
     private static partial int NativeUnregisterHotKey(long hwnd, int id);
@@ -77,19 +142,10 @@ internal static unsafe partial class Win32Interop
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_destroy_icon")]
     private static partial int NativeDestroyIcon(long handle);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_display_frequency", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int NativeGetDisplayFrequency(ReadOnlySpan<char> deviceName, int deviceNameLength, out uint hz);
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_display_frequency_utf8")]
+    private static partial int NativeGetDisplayFrequency(ReadOnlySpan<byte> deviceUtf8, uint deviceLen, out uint hz);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_invalidate_desktop_host_cache")]
-    private static partial int NativeInvalidateDesktopHostCache();
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_is_window_directly_above_desktop")]
-    private static partial int NativeIsWindowDirectlyAboveDesktop(long window, out byte isAbove, out long requiredAnchor);
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_desktop_layer_insert_after")]
-    private static partial int NativeGetDesktopLayerInsertAfter(long window, out long insertAfter);
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_keyboard_hook_install")]
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_keyboard_hook_install_v2")]
     private static partial int NativeKeyboardHookInstall(nint callback, long context, out int slot, out int lastError);
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_keyboard_hook_uninstall")]
@@ -110,9 +166,7 @@ internal static unsafe partial class Win32Interop
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_process_memory_info")]
     private static partial int NativeGetProcessMemoryInfo(long process, out PROCESS_MEMORY_COUNTERS_EX counters);
 
-    #endregion
 
-    #region Windows
 
     public static IntPtr GetForegroundWindow() =>
         NativeGetForegroundWindow(out long hwnd) == 0 ? (IntPtr)hwnd : IntPtr.Zero;
@@ -131,8 +185,20 @@ internal static unsafe partial class Win32Interop
     public static int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong) =>
         NativeSetWindowLong(hWnd, nIndex, dwNewLong, out int previous) == 0 ? previous : 0;
 
-    public static bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags) =>
-        NativeSetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags) == 0;
+    public static bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags)
+    {
+        var req = new VnSetWindowPosRequest
+        {
+            Hwnd = hWnd,
+            InsertAfter = hWndInsertAfter,
+            X = X,
+            Y = Y,
+            Cx = cx,
+            Cy = cy,
+            Flags = uFlags
+        };
+        return NativeSetWindowPos(in req) == 0;
+    }
 
     public static bool GetWindowRect(IntPtr hWnd, out RECT lpRect) =>
         NativeGetWindowRect(hWnd, out lpRect) == 0;
@@ -159,7 +225,14 @@ internal static unsafe partial class Win32Interop
 
     public static bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk)
     {
-        if (NativeRegisterHotKey(hWnd, id, fsModifiers, vk, out int lastError) == 0) return true;
+        var req = new VnRegisterHotKeyRequest
+        {
+            Hwnd = hWnd,
+            Id = id,
+            Modifiers = fsModifiers,
+            Vk = vk
+        };
+        if (NativeRegisterHotKey(in req, out int lastError) == 0) return true;
         Marshal.SetLastPInvokeError(lastError);
         return false;
     }
@@ -189,13 +262,26 @@ internal static unsafe partial class Win32Interop
     /// <summary>Current refresh rate of the named display device (null = primary), or null when unknown.</summary>
     public static int? GetDisplayRefreshHz(string? deviceName)
     {
-        ReadOnlySpan<char> name = deviceName.AsSpan();
-        return NativeGetDisplayFrequency(name, name.Length, out uint hz) == 0 && hz > 1 ? (int)hz : null;
+        if (string.IsNullOrEmpty(deviceName))
+        {
+            return NativeGetDisplayFrequency(ReadOnlySpan<byte>.Empty, 0, out uint primaryHz) == 0 && primaryHz > 1
+                ? (int)primaryHz
+                : null;
+        }
+
+        byte[]? rented = null;
+        try
+        {
+            ReadOnlySpan<byte> utf8 = PlatformShellNative.EncodeUtf8(deviceName, stackalloc byte[128], out rented);
+            return NativeGetDisplayFrequency(utf8, (uint)utf8.Length, out uint hz) == 0 && hz > 1 ? (int)hz : null;
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
-    #endregion
 
-    #region Windows (visibility, clipboard listener, DPI, capture-tool detection)
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_is_window_visible")]
     private static partial int NativeIsWindowVisible(long hwnd, out byte visible);
@@ -208,9 +294,6 @@ internal static unsafe partial class Win32Interop
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_remove_clipboard_format_listener")]
     private static partial int NativeRemoveClipboardFormatListener(long hwnd);
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_monitor_dpi_for_window")]
-    private static partial int NativeGetMonitorDpiForWindow(long hwnd, uint monitorFlags, out uint dpiX, out uint dpiY);
 
     public static bool IsWindowVisible(IntPtr hWnd) => NativeIsWindowVisible(hWnd, out byte visible) == 0 && visible != 0;
 
@@ -225,13 +308,7 @@ internal static unsafe partial class Win32Interop
 
     public static bool RemoveClipboardFormatListener(IntPtr hwnd) => NativeRemoveClipboardFormatListener(hwnd) == 0;
 
-    /// <summary>Effective horizontal DPI of the monitor nearest to the window, or 0 when unavailable.</summary>
-    public static uint GetMonitorDpiForWindow(IntPtr hwnd, uint monitorFlags = MONITOR_DEFAULTTONEAREST) =>
-        NativeGetMonitorDpiForWindow(hwnd, monitorFlags, out uint dpiX, out _) == 0 ? dpiX : 0;
 
-    #endregion
-
-    #region Timers, DWM and GDI capture
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_time_begin_period")]
     private static partial int NativeTimeBeginPeriod(uint periodMs, out uint result);
@@ -260,8 +337,8 @@ internal static unsafe partial class Win32Interop
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_release_screen_dc")]
     private static partial int NativeReleaseScreenDc(long dc);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_capture_screen_rect")]
-    private static partial int NativeCaptureScreenRect(long destDc, int width, int height, long sourceDc, int srcX, int srcY);
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_capture_screen_rect_v2")]
+    private static partial int NativeCaptureScreenRect(in VnCaptureScreenRectRequest req);
 
     public const int WAIT_OBJECT_0 = 0;
     public static uint TimeBeginPeriod(uint period)
@@ -322,12 +399,21 @@ internal static unsafe partial class Win32Interop
     public static void ReleaseScreenDc(IntPtr dc) => NativeReleaseScreenDc(dc);
 
     /// <summary>Copies a screen rectangle into <paramref name="destDc"/> and flushes GDI so the DIB is readable.</summary>
-    public static bool CaptureScreenRect(IntPtr destDc, int width, int height, IntPtr sourceDc, int srcX, int srcY) =>
-        NativeCaptureScreenRect(destDc, width, height, sourceDc, srcX, srcY) == 0;
+    public static bool CaptureScreenRect(IntPtr destDc, int width, int height, IntPtr sourceDc, int srcX, int srcY)
+    {
+        var req = new VnCaptureScreenRectRequest
+        {
+            DestDc = destDc,
+            SourceDc = sourceDc,
+            Width = width,
+            Height = height,
+            SrcX = srcX,
+            SrcY = srcY
+        };
+        return NativeCaptureScreenRect(in req) == 0;
+    }
 
-    #endregion
 
-    #region Threads, monitors, window enumeration and text
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_current_thread_id")]
     private static partial int NativeGetCurrentThreadId(out uint threadId);
@@ -356,13 +442,13 @@ internal static unsafe partial class Win32Interop
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_window_text_length")]
     private static partial int NativeGetWindowTextLength(long hwnd, out int length);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_window_text")]
-    private static partial int NativeGetWindowText(long hwnd, char* buffer, int capacity, out int written);
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_window_text_utf8")]
+    private static partial int NativeGetWindowText(long hwnd, out VnOwnedBytes outUtf8);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_class_name")]
-    private static partial int NativeGetClassName(long hwnd, char* buffer, int capacity, out int written);
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_class_name_utf8")]
+    private static partial int NativeGetClassName(long hwnd, out VnOwnedBytes outUtf8);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     public struct MONITORINFO
     {
         public int cbSize;
@@ -416,34 +502,54 @@ internal static unsafe partial class Win32Interop
     public static int GetWindowTextLength(IntPtr hWnd) =>
         NativeGetWindowTextLength(hWnd, out int length) == 0 ? length : 0;
 
-    public static int GetWindowText(IntPtr hWnd, char* lpString, int nMaxCount) =>
-        nMaxCount > 0 && NativeGetWindowText(hWnd, lpString, nMaxCount, out int written) == 0 ? written : 0;
-
-    public static int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount)
+    public static int GetWindowText(IntPtr hWnd, char* lpString, int nMaxCount)
     {
-        if (nMaxCount <= 0) return 0;
-        char* buffer = stackalloc char[Math.Min(nMaxCount, 1024)];
-        if (NativeGetWindowText(hWnd, buffer, Math.Min(nMaxCount, 1024), out int written) != 0 || written <= 0) return 0;
-        lpString.Clear();
-        lpString.Append(buffer, written);
-        return written;
+        if (lpString == null || nMaxCount <= 0) return 0;
+        VnOwnedBytes owned = default;
+        try
+        {
+            if (NativeGetWindowText(hWnd, out owned) != 0 || owned.Len == 0) return 0;
+            string text = Encoding.UTF8.GetString(owned.AsSpan());
+            int copyLen = Math.Min(text.Length, nMaxCount - 1);
+            text.AsSpan(0, copyLen).CopyTo(new Span<char>(lpString, copyLen));
+            lpString[copyLen] = '\0';
+            return copyLen;
+        }
+        finally
+        {
+            owned.Free();
+        }
     }
 
-    public static int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount)
+    public static int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount) =>
+        ReadWindowOwnedString(hWnd, lpString, nMaxCount, isClassName: false);
+
+    public static int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount) =>
+        ReadWindowOwnedString(hWnd, lpClassName, nMaxCount, isClassName: true);
+
+    private static int ReadWindowOwnedString(IntPtr hWnd, StringBuilder target, int nMaxCount, bool isClassName)
     {
         if (nMaxCount <= 0) return 0;
-        char* buffer = stackalloc char[Math.Min(nMaxCount, 1024)];
-        if (NativeGetClassName(hWnd, buffer, Math.Min(nMaxCount, 1024), out int written) != 0 || written <= 0) return 0;
-        lpClassName.Clear();
-        lpClassName.Append(buffer, written);
-        return written;
+        VnOwnedBytes owned = default;
+        try
+        {
+            int status = isClassName ? NativeGetClassName(hWnd, out owned) : NativeGetWindowText(hWnd, out owned);
+            if (status != 0 || owned.Len == 0) return 0;
+            string text = Encoding.UTF8.GetString(owned.AsSpan());
+            int copyLen = Math.Min(text.Length, nMaxCount);
+            target.Clear();
+            target.Append(text, 0, copyLen);
+            return copyLen;
+        }
+        finally
+        {
+            owned.Free();
+        }
     }
 
-    #endregion
 
-    #region GDI DIB surface
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VnDibSurface
     {
         public long MemoryDc;
@@ -466,9 +572,7 @@ internal static unsafe partial class Win32Interop
 
     internal static void DestroyDibSurface(ref VnDibSurface surface) => NativeDestroyDibSurface(ref surface);
 
-    #endregion
 
-    #region Shell, clipboard and files
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_get_clipboard_sequence_number")]
     private static partial int NativeGetClipboardSequenceNumber(out uint sequence);
@@ -479,13 +583,11 @@ internal static unsafe partial class Win32Interop
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_lock_workstation")]
     private static partial int NativeLockWorkStation(out int lastError);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_set_rounded_window_region")]
-    private static partial int NativeSetRoundedWindowRegion(
-        long hwnd, int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight);
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_set_rounded_window_region_v2")]
+    private static partial int NativeSetRoundedWindowRegion(in VnRoundedWindowRegionRequest req);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_create_hard_link", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int NativeCreateHardLink(
-        string destination, int destinationLength, string existing, int existingLength, out int lastError);
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_create_hard_link_utf8")]
+    private static partial int NativeCreateHardLink(in VnTwoUtf8SlicesRequest req, out int lastError);
 
     public static uint GetClipboardSequenceNumber() =>
         NativeGetClipboardSequenceNumber(out uint sequence) == 0 ? sequence : 0;
@@ -501,19 +603,51 @@ internal static unsafe partial class Win32Interop
     }
 
     /// <summary>Clips the window to a rounded rectangle; the window owns the region on success.</summary>
-    public static bool SetRoundedWindowRegion(IntPtr hwnd, int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight) =>
-        NativeSetRoundedWindowRegion(hwnd, left, top, right, bottom, ellipseWidth, ellipseHeight) == 0;
+    public static bool SetRoundedWindowRegion(IntPtr hwnd, int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight)
+    {
+        var req = new VnRoundedWindowRegionRequest
+        {
+            Hwnd = hwnd,
+            Left = left,
+            Top = top,
+            Right = right,
+            Bottom = bottom,
+            EllipseWidth = ellipseWidth,
+            EllipseHeight = ellipseHeight
+        };
+        return NativeSetRoundedWindowRegion(in req) == 0;
+    }
 
     public static bool CreateHardLink(string destination, string existing)
     {
-        if (NativeCreateHardLink(destination, destination.Length, existing, existing.Length, out int lastError) == 0) return true;
-        Marshal.SetLastPInvokeError(lastError);
-        return false;
+        byte[]? rentedDest = null;
+        byte[]? rentedExisting = null;
+        try
+        {
+            ReadOnlySpan<byte> destUtf8 = PlatformShellNative.EncodeUtf8(destination, stackalloc byte[512], out rentedDest);
+            ReadOnlySpan<byte> existingUtf8 = PlatformShellNative.EncodeUtf8(existing, stackalloc byte[512], out rentedExisting);
+            fixed (byte* pDest = destUtf8, pExisting = existingUtf8)
+            {
+                var req = new VnTwoUtf8SlicesRequest
+                {
+                    FirstUtf8 = pDest,
+                    SecondUtf8 = pExisting,
+                    FirstLen = (uint)destUtf8.Length,
+                    SecondLen = (uint)existingUtf8.Length
+                };
+                if (NativeCreateHardLink(in req, out int lastError) == 0) return true;
+                Marshal.SetLastPInvokeError(lastError);
+                return false;
+            }
+        }
+        finally
+        {
+            if (rentedDest is not null) ArrayPool<byte>.Shared.Return(rentedDest);
+            if (rentedExisting is not null) ArrayPool<byte>.Shared.Return(rentedExisting);
+        }
     }
 
-    #endregion
 
-    #region Desktop layer
 
     static Win32Interop()
     {
@@ -527,11 +661,13 @@ internal static unsafe partial class Win32Interop
         }
     }
 
-    public static void InvalidateDesktopHostCache() => NativeInvalidateDesktopHostCache();
+    public static void InvalidateDesktopHostCache() =>
+        _ = VNotch.Interop.PlatformShellNative.vn_win32_invalidate_desktop_host_cache();
 
     public static bool IsWindowDirectlyAboveDesktop(IntPtr window, out IntPtr requiredAnchor)
     {
-        if (NativeIsWindowDirectlyAboveDesktop(window, out byte isAbove, out long anchor) != 0)
+        if (VNotch.Interop.PlatformShellNative.vn_win32_is_window_directly_above_desktop_v2(
+            window, out byte isAbove, out long anchor) != 0)
         {
             requiredAnchor = HWND_NOTOPMOST;
             return false;
@@ -542,13 +678,13 @@ internal static unsafe partial class Win32Interop
     }
 
     public static IntPtr GetDesktopLayerInsertAfter(IntPtr window) =>
-        NativeGetDesktopLayerInsertAfter(window, out long insertAfter) == 0 ? (IntPtr)insertAfter : HWND_NOTOPMOST;
+        VNotch.Interop.PlatformShellNative.vn_win32_get_desktop_layer_insert_after(window, out long insertAfter) == 0
+            ? (IntPtr)insertAfter
+            : HWND_NOTOPMOST;
 
-    #endregion
 
-    #region Low-level keyboard hook
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct KeyboardHookEvent
     {
         public uint VkCode;
@@ -557,6 +693,7 @@ internal static unsafe partial class Win32Interop
         public uint Time;
         public long ExtraInfo;
         public int Message;
+        private int _reserved;
     }
 
     /// <summary>
@@ -565,42 +702,100 @@ internal static unsafe partial class Win32Interop
     /// </summary>
     internal sealed class LowLevelKeyboardHook(Func<KBDLLHOOKSTRUCT, int, bool> handler) : IDisposable
     {
-        private GCHandle _self;
-        private int _slot = -1;
+        private sealed class KeyboardHookHandle : SafeHandle
+        {
+            private GCHandle _callbackRoot;
+
+            internal KeyboardHookHandle(int slot, GCHandle callbackRoot)
+                : base(new IntPtr(-1), true)
+            {
+                SetHandle((nint)slot);
+                _callbackRoot = callbackRoot;
+            }
+
+            public override bool IsInvalid => handle.ToInt64() < 0;
+
+            protected override bool ReleaseHandle()
+            {
+                int slot = (int)handle.ToInt64();
+                if (slot >= 0)
+                {
+                    NativeKeyboardHookUninstall(slot);
+                }
+
+                if (_callbackRoot.IsAllocated)
+                {
+                    _callbackRoot.Free();
+                }
+
+                return true;
+            }
+        }
+
+        private KeyboardHookHandle? _hookHandle;
+        private int _activeCallbackThreadId;
+        private int _disposed;
+        private int _disposeDeferred;
 
         internal int InstallationError { get; private set; }
-        internal bool IsInstalled => Volatile.Read(ref _slot) >= 0;
+        internal bool IsInstalled => Volatile.Read(ref _hookHandle) is { IsInvalid: false, IsClosed: false };
 
         internal bool Install()
         {
-            if (_slot >= 0) return true;
-            _self = GCHandle.Alloc(this);
-            delegate* unmanaged[Stdcall]<long, KeyboardHookEvent*, int> callback = &OnKey;
-            if (NativeKeyboardHookInstall((nint)callback, GCHandle.ToIntPtr(_self), out int slot, out int lastError) != 0)
+            if (Volatile.Read(ref _disposed) != 0)
             {
-                InstallationError = lastError;
-                _self.Free();
                 return false;
             }
 
-            Volatile.Write(ref _slot, slot);
+            if (IsInstalled)
+            {
+                return true;
+            }
+
+            using var pending = new PendingCallbackHandle(this);
+            delegate* unmanaged[Stdcall]<long, KeyboardHookEvent*, int> callback = &OnKey;
+            if (NativeKeyboardHookInstall((nint)callback, pending.Context, out int slot, out int lastError) != 0)
+            {
+                InstallationError = lastError;
+                return false;
+            }
+
+            Volatile.Write(ref _hookHandle, new KeyboardHookHandle(slot, pending.Transfer()));
             return true;
         }
 
         public void Dispose()
         {
-            int slot = Interlocked.Exchange(ref _slot, -1);
-            if (slot < 0) return;
-            NativeKeyboardHookUninstall(slot);
-            if (_self.IsAllocated) _self.Free();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            if (Volatile.Read(ref _activeCallbackThreadId) == Environment.CurrentManagedThreadId)
+            {
+                Volatile.Write(ref _disposeDeferred, 1);
+                return;
+            }
+
+            Interlocked.Exchange(ref _hookHandle, null)?.Dispose();
         }
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
         private static int OnKey(long context, KeyboardHookEvent* data)
         {
+            if (GCHandle.FromIntPtr((IntPtr)context).Target is not LowLevelKeyboardHook hook)
+            {
+                return 0;
+            }
+
+            if (Volatile.Read(ref hook._disposed) != 0)
+            {
+                return 0;
+            }
+
+            Volatile.Write(ref hook._activeCallbackThreadId, Environment.CurrentManagedThreadId);
             try
             {
-                if (GCHandle.FromIntPtr((IntPtr)context).Target is not LowLevelKeyboardHook hook) return 0;
                 var key = new KBDLLHOOKSTRUCT
                 {
                     vkCode = data->VkCode,
@@ -616,13 +811,21 @@ internal static unsafe partial class Win32Interop
                 // Exceptions must never unwind through user32 or delay the keyboard chain.
                 return 0;
             }
+            finally
+            {
+                Volatile.Write(ref hook._activeCallbackThreadId, 0);
+                if (Volatile.Read(ref hook._disposeDeferred) != 0)
+                {
+                    Interlocked.Exchange(ref hook._hookHandle, null)?.Dispose();
+                }
+            }
         }
 
         private bool Handle(KBDLLHOOKSTRUCT key, int message) => handler(key, message);
     }
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_win32_win_event_hook_install")]
-    private static partial int NativeWinEventHookInstall(uint eventMin, uint eventMax, nint callback, long context, out int slot);
+    [LibraryImport(NativeDll, EntryPoint = "vn_win32_win_event_hook_install_v2")]
+    private static partial int NativeWinEventHookInstall(in VnWinEventHookInstallRequest req, out int slot);
 
     [LibraryImport(NativeDll, EntryPoint = "vn_win32_win_event_hook_uninstall")]
     private static partial int NativeWinEventHookUninstall(int slot);
@@ -633,57 +836,124 @@ internal static unsafe partial class Win32Interop
     /// </summary>
     internal sealed class WinEventHook(uint eventMin, uint eventMax, Action<uint, IntPtr> handler) : IDisposable
     {
-        private readonly Action<uint, IntPtr> _handler = handler;
-        private GCHandle _self;
-        private int _slot = -1;
+        private sealed class WinEventHookHandle : SafeHandle
+        {
+            private GCHandle _callbackRoot;
 
-        internal bool IsInstalled => Volatile.Read(ref _slot) >= 0;
+            internal WinEventHookHandle(int slot, GCHandle callbackRoot)
+                : base(new IntPtr(-1), true)
+            {
+                SetHandle((nint)slot);
+                _callbackRoot = callbackRoot;
+            }
+
+            public override bool IsInvalid => handle.ToInt64() < 0;
+
+            protected override bool ReleaseHandle()
+            {
+                int slot = (int)handle.ToInt64();
+                if (slot >= 0)
+                {
+                    NativeWinEventHookUninstall(slot);
+                }
+
+                if (_callbackRoot.IsAllocated)
+                {
+                    _callbackRoot.Free();
+                }
+
+                return true;
+            }
+        }
+
+        private readonly Action<uint, IntPtr> _handler = handler;
+        private WinEventHookHandle? _hookHandle;
+        private int _activeCallbackThreadId;
+        private int _disposed;
+        private int _disposeDeferred;
+
+        internal bool IsInstalled => Volatile.Read(ref _hookHandle) is { IsInvalid: false, IsClosed: false };
 
         internal bool Install()
         {
-            if (_slot >= 0) return true;
-            _self = GCHandle.Alloc(this);
-            delegate* unmanaged[Stdcall]<long, uint, long, void> callback = &OnEvent;
-            if (NativeWinEventHookInstall(eventMin, eventMax, (nint)callback, GCHandle.ToIntPtr(_self), out int slot) != 0)
+            if (Volatile.Read(ref _disposed) != 0)
             {
-                _self.Free();
                 return false;
             }
 
-            Volatile.Write(ref _slot, slot);
+            if (IsInstalled)
+            {
+                return true;
+            }
+
+            using var pending = new PendingCallbackHandle(this);
+            delegate* unmanaged[Stdcall]<long, uint, long, void> callback = &OnEvent;
+            var req = new VnWinEventHookInstallRequest
+            {
+                Callback = (nuint)(nint)callback,
+                Context = pending.Context,
+                EventMin = eventMin,
+                EventMax = eventMax
+            };
+            if (NativeWinEventHookInstall(in req, out int slot) != 0)
+            {
+                return false;
+            }
+
+            Volatile.Write(ref _hookHandle, new WinEventHookHandle(slot, pending.Transfer()));
             return true;
         }
 
         public void Dispose()
         {
-            int slot = Interlocked.Exchange(ref _slot, -1);
-            if (slot < 0) return;
-            if (NativeWinEventHookUninstall(slot) != 0)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
-                Volatile.Write(ref _slot, slot);
                 return;
             }
-            if (_self.IsAllocated) _self.Free();
+
+            if (Volatile.Read(ref _activeCallbackThreadId) == Environment.CurrentManagedThreadId)
+            {
+                Volatile.Write(ref _disposeDeferred, 1);
+                return;
+            }
+
+            Interlocked.Exchange(ref _hookHandle, null)?.Dispose();
         }
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
         private static void OnEvent(long context, uint eventType, long hwnd)
         {
+            if (GCHandle.FromIntPtr((IntPtr)context).Target is not WinEventHook hook)
+            {
+                return;
+            }
+
+            if (Volatile.Read(ref hook._disposed) != 0)
+            {
+                return;
+            }
+
+            Volatile.Write(ref hook._activeCallbackThreadId, Environment.CurrentManagedThreadId);
             try
             {
-                if (GCHandle.FromIntPtr((IntPtr)context).Target is WinEventHook hook)
-                    hook._handler(eventType, (IntPtr)hwnd);
+                hook._handler(eventType, (IntPtr)hwnd);
             }
             catch
             {
                 // Exceptions must never unwind into the native event thunk.
             }
+            finally
+            {
+                Volatile.Write(ref hook._activeCallbackThreadId, 0);
+                if (Volatile.Read(ref hook._disposeDeferred) != 0)
+                {
+                    Interlocked.Exchange(ref hook._hookHandle, null)?.Dispose();
+                }
+            }
         }
     }
 
-    #endregion
 
-    #region Constants
 
     public const int SM_XVIRTUALSCREEN = 76;
     public const int SM_YVIRTUALSCREEN = 77;
@@ -737,9 +1007,7 @@ internal static unsafe partial class Win32Interop
     public const uint VK_SPACE = 0x20;
     public const uint LLKHF_ALTDOWN = 0x20;
 
-    #endregion
 
-    #region Structs
 
     [StructLayout(LayoutKind.Sequential)]
     public struct KBDLLHOOKSTRUCT
@@ -763,14 +1031,14 @@ internal static unsafe partial class Win32Interop
         public uint flags;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     public struct POINT
     {
         public int X;
         public int Y;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     public struct RECT
     {
         public int Left;
@@ -779,11 +1047,9 @@ internal static unsafe partial class Win32Interop
         public int Bottom;
     }
 
-    #endregion
 
-    #region Performance & system metrics
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     public struct FILETIME_METRICS
     {
         public uint dwLowDateTime;
@@ -809,7 +1075,7 @@ internal static unsafe partial class Win32Interop
     public static IntPtr GetCurrentProcess() =>
         NativeGetCurrentProcess(out long handle) == 0 ? (IntPtr)handle : IntPtr.Zero;
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
     public struct PROCESS_MEMORY_COUNTERS_EX
     {
         public uint cb;
@@ -828,5 +1094,4 @@ internal static unsafe partial class Win32Interop
     public static bool GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMORY_COUNTERS_EX counters) =>
         NativeGetProcessMemoryInfo(hProcess, out counters) == 0;
 
-    #endregion
 }

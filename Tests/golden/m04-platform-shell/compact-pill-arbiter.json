@@ -1,0 +1,32 @@
+{
+  "description": "M04 CompactPillArbiter priority preemption, re-acquisition, release, and media-restoration revision sequence golden dataset.",
+  "sequences": [
+    {
+      "name": "PriorityPreemptionAndRevisionLifecycle",
+      "steps": [
+        { "op": "tryAcquire", "slot": "None", "expectedWon": false, "expectedPreempted": "None", "expectedToken": 0, "expectedActiveSlot": "None", "expectedActiveToken": 0, "expectedRevision": 0 },
+        { "op": "tryAcquire", "slot": "Clipboard", "expectedWon": true, "expectedPreempted": "None", "expectedToken": 1, "expectedActiveSlot": "Clipboard", "expectedActiveToken": 1, "expectedRevision": 1 },
+        { "op": "canRestoreMedia", "revision": 1, "expectedCanRestore": false },
+        { "op": "tryAcquire", "slot": "Volume", "expectedWon": true, "expectedPreempted": "Clipboard", "expectedToken": 2, "expectedActiveSlot": "Volume", "expectedActiveToken": 2, "expectedRevision": 2 },
+        { "op": "tryAcquire", "slot": "Clipboard", "expectedWon": false, "expectedPreempted": "Volume", "expectedToken": 0, "expectedActiveSlot": "Volume", "expectedActiveToken": 2, "expectedRevision": 2 },
+        { "op": "tryAcquire", "slot": "Volume", "expectedWon": true, "expectedPreempted": "None", "expectedToken": 3, "expectedActiveSlot": "Volume", "expectedActiveToken": 3, "expectedRevision": 3 },
+        { "op": "release", "token": 2, "expectedActiveSlot": "Volume", "expectedActiveToken": 3, "expectedRevision": 3 },
+        { "op": "release", "token": 0, "expectedActiveSlot": "Volume", "expectedActiveToken": 3, "expectedRevision": 3 },
+        { "op": "tryAcquire", "slot": "Greeting", "expectedWon": true, "expectedPreempted": "Volume", "expectedToken": 4, "expectedActiveSlot": "Greeting", "expectedActiveToken": 4, "expectedRevision": 4 },
+        { "op": "tryAcquire", "slot": "Charging", "expectedWon": false, "expectedPreempted": "Greeting", "expectedToken": 0, "expectedActiveSlot": "Greeting", "expectedActiveToken": 4, "expectedRevision": 4 },
+        { "op": "release", "token": 4, "expectedActiveSlot": "None", "expectedActiveToken": 0, "expectedRevision": 5 },
+        { "op": "canRestoreMedia", "revision": 5, "expectedCanRestore": true },
+        { "op": "canRestoreMedia", "revision": 4, "expectedCanRestore": false }
+      ]
+    },
+    {
+      "name": "ForceClearResetsSlotAndBumpsRevision",
+      "steps": [
+        { "op": "tryAcquire", "slot": "Bluetooth", "expectedWon": true, "expectedPreempted": "None", "expectedToken": 1, "expectedActiveSlot": "Bluetooth", "expectedActiveToken": 1, "expectedRevision": 1 },
+        { "op": "forceClear", "expectedActiveSlot": "None", "expectedActiveToken": 0, "expectedRevision": 2 },
+        { "op": "canRestoreMedia", "revision": 2, "expectedCanRestore": true },
+        { "op": "tryAcquire", "slot": "Clipboard", "expectedWon": true, "expectedPreempted": "None", "expectedToken": 2, "expectedActiveSlot": "Clipboard", "expectedActiveToken": 2, "expectedRevision": 3 }
+      ]
+    }
+  ]
+}

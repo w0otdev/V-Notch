@@ -1,0 +1,22 @@
+{
+  "setCustomDurationClampCases": [
+    { "inputSeconds": 0, "expectedDurationSeconds": 5, "expectedDisplay": "00:05" },
+    { "inputSeconds": 4, "expectedDurationSeconds": 5, "expectedDisplay": "00:05" },
+    { "inputSeconds": 90, "expectedDurationSeconds": 90, "expectedDisplay": "01:30" },
+    { "inputSeconds": 3661, "expectedDurationSeconds": 3661, "expectedDisplay": "01:01:01" },
+    { "inputSeconds": 604800, "expectedDurationSeconds": 604800, "expectedDisplay": "7d 00h" },
+    { "inputSeconds": 700000, "expectedDurationSeconds": 604800, "expectedDisplay": "7d 00h" }
+  ],
+  "trackerLifecycleSequence": {
+    "durationSeconds": 60,
+    "steps": [
+      { "op": "start", "timestampSeconds": 100, "expectedIsRunning": true, "expectedCompleted": false, "expectedRemainingSeconds": 60 },
+      { "op": "advance", "timestampSeconds": 115, "expectedIsRunning": true, "expectedCompleted": false, "expectedRemainingSeconds": 45 },
+      { "op": "pause", "timestampSeconds": 125, "expectedIsRunning": false, "expectedCompleted": false, "expectedRemainingSeconds": 35 },
+      { "op": "advance", "timestampSeconds": 140, "expectedIsRunning": false, "expectedCompleted": false, "expectedRemainingSeconds": 35 },
+      { "op": "start", "timestampSeconds": 200, "expectedIsRunning": true, "expectedCompleted": false, "expectedRemainingSeconds": 35 },
+      { "op": "advance", "timestampSeconds": 235, "expectedIsRunning": false, "expectedCompleted": true, "expectedRemainingSeconds": 0 },
+      { "op": "start", "timestampSeconds": 300, "expectedIsRunning": true, "expectedCompleted": false, "expectedRemainingSeconds": 60 }
+    ]
+  }
+}

@@ -1,9 +1,7 @@
 #pragma warning disable S2325 // Public service methods are invoked on the injected AudioMixerService instance
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Runtime.InteropServices;
 using System.Windows.Media;
+using VNotch.Interop;
+using VNotch.ViewModels;
 
 namespace VNotch.Services;
 
@@ -24,61 +22,22 @@ public sealed class AudioDeviceInfo
     public bool IsDefault { get; set; }
 }
 
-internal readonly record struct CachedSessionMetadata(string DisplayName, string? ExePath, ImageSource? Icon, bool IconResolved = false);
+internal readonly record struct CachedSessionMetadata(
+    string DisplayName,
+    string? ExePath,
+    ImageSource? Icon,
+    bool IconResolved = false);
 
-public sealed partial class AudioMixerService : IDisposable
+public sealed class AudioMixerService : IDisposable
 {
-    // Endpoint and session access lives in Native/Services/AudioDevices.cpp and AudioSessions.cpp.
-    private const string NativeAudioDll = "VNotch.Native.dll";
-    private const int RenderFlow = 0;
-    private const int CaptureFlow = 1;
-    private const int NativeBufferTooSmall = -2;
     private const int MaxMetadataCacheSize = 128;
+    private const float FallbackVolume = 0.5f;
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnAudioSessionState
-    {
-        public uint ProcessId;
-        public float Volume;
-        public byte Muted, SystemSounds;
-        public int NameOffset, NameLength, PathOffset, PathLength, RawOffset, RawLength;
-    }
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnAudioDeviceState
-    {
-        public int IdOffset, IdLength, NameOffset, NameLength;
-        public byte IsDefault;
-    }
-    [LibraryImport(NativeAudioDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_audio_get_sessions_batch(Span<VnAudioSessionState> entries, int capacity,
-        Span<char> text, int textCapacity, out int count, out int textLength, out int hresult);
-    [LibraryImport(NativeAudioDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_audio_enumerate_devices_batch(int flow, Span<VnAudioDeviceState> entries, int capacity,
-        Span<char> text, int textCapacity, out int count, out int textLength, out int hresult);
-    private VnAudioSessionState[] _sessionBuffer = new VnAudioSessionState[64];
-    private char[] _sessionTextBuffer = new char[16384];
-
-    [LibraryImport(NativeAudioDll)]
-    private static partial int vn_audio_set_session_volume(uint processId, float scalar, out int hresult);
-
-    [LibraryImport(NativeAudioDll)]
-    private static partial int vn_audio_toggle_session_mute(uint processId, out byte muted);
-
-    [LibraryImport(NativeAudioDll)]
-    private static partial int vn_audio_invalidate_session_cache();
-
-    [LibraryImport(NativeAudioDll)]
-    private static partial int vn_audio_capture_volume_get(out float scalar);
-
-    [LibraryImport(NativeAudioDll)]
-    private static partial int vn_audio_capture_volume_set(float scalar);
-
-    [LibraryImport(NativeAudioDll)]
-    private static partial int vn_audio_capture_invalidate();
-
+    private readonly AudioMixerHandle _mixer = AudioMixerHandle.Create(0);
     private readonly object _enumLock = new();
-    private readonly Dictionary<(uint Pid, string RawIdentifier), CachedSessionMetadata> _metadataCache = new();
     private readonly object _metadataCacheLock = new();
+    private readonly Dictionary<(uint Pid, string RawIdentifier), CachedSessionMetadata> _metadataCache = new();
+    private int _disposed;
 
     internal int MetadataCacheCount
     {
@@ -89,6 +48,238 @@ public sealed partial class AudioMixerService : IDisposable
                 return _metadataCache.Count;
             }
         }
+    }
+
+    public static List<AudioDeviceInfo> EnumerateOutputDevices()
+    {
+        using AudioMixerHandle mixer = AudioMixerHandle.Create(0);
+        return EnumerateDevicesCore(mixer, M07Native.FlowRender, "AUDIOMIXER-DEVICES");
+    }
+
+    public List<AudioSessionInfo> GetSessions(bool includeIcons) => ReadSessions(includeIcons);
+
+    public bool SetSessionVolume(uint processId, float volume)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+
+        M07Native.VnAudioMixerCommandResultPod res = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
+        {
+            Op = M07Native.MixerOpSetSessionVolume,
+            ProcessId = processId,
+            Scalar = volume,
+        });
+        if (res.HResult >= 0)
+        {
+            return true;
+        }
+
+        RuntimeLog.Log("AUDIOMIXER-SETVOL", $"0x{res.HResult:X8}");
+        return false;
+    }
+
+    public bool ToggleSessionMute(uint processId)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+
+        M07Native.VnAudioMixerCommandResultPod res = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
+        {
+            Op = M07Native.MixerOpToggleSessionMute,
+            ProcessId = processId,
+        });
+        return res.HResult >= 0 && res.Muted != 0;
+    }
+
+    public List<AudioDeviceInfo> GetOutputDevices()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return [];
+        }
+
+        lock (_enumLock)
+        {
+            return EnumerateDevicesCore(_mixer, M07Native.FlowRender, "AUDIOMIXER-DEVICES");
+        }
+    }
+
+    public bool SetDefaultOutputDevice(string deviceId)
+    {
+        if (!SetDefaultEndpointInternal(deviceId))
+        {
+            return false;
+        }
+
+        InvalidateSessionsCache();
+        return true;
+    }
+
+    public float GetCaptureVolume()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return FallbackVolume;
+        }
+
+        M07Native.VnAudioMixerCommandResultPod res = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
+        {
+            Op = M07Native.MixerOpGetCaptureVolume,
+        });
+        return res.HResult >= 0 ? Math.Clamp(res.Scalar, 0f, 1f) : FallbackVolume;
+    }
+
+    public bool SetCaptureVolume(float volume)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+
+        M07Native.VnAudioMixerCommandResultPod res = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
+        {
+            Op = M07Native.MixerOpSetCaptureVolume,
+            Scalar = Math.Clamp(volume, 0f, 1f),
+        });
+        if (res.HResult >= 0)
+        {
+            return true;
+        }
+
+        InvalidateCaptureCache();
+        return false;
+    }
+
+    public List<AudioDeviceInfo> GetInputDevices()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return [];
+        }
+
+        lock (_enumLock)
+        {
+            return EnumerateDevicesCore(_mixer, M07Native.FlowCapture, "AUDIOMIXER-INDEVICES");
+        }
+    }
+
+    public bool SetDefaultInputDevice(string deviceId)
+    {
+        if (!SetDefaultEndpointInternal(deviceId))
+        {
+            return false;
+        }
+
+        InvalidateCaptureCache();
+        return true;
+    }
+
+    public void ReleaseSessionCache()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        InvalidateSessionsCache();
+        InvalidateCaptureCache();
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (!_mixer.IsClosed && !_mixer.IsInvalid)
+        {
+            try
+            {
+                InvalidateSessionsCache();
+                InvalidateCaptureCache();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore if handle was already closed concurrently.
+            }
+        }
+
+        _mixer.Dispose();
+        PruneMetadataCache(ReadOnlySpan<uint>.Empty);
+    }
+
+    internal AudioMixerSnapshot GetSnapshot(bool includeIcons, bool includeDevices, float? masterOverride = null)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return new AudioMixerSnapshot { Master = masterOverride ?? FallbackVolume };
+        }
+
+        lock (_enumLock)
+        {
+            if (!_mixer.TryGetSnapshot(out M07Native.DecodedMixerSnapshot decoded, out int hresult))
+            {
+                RuntimeLog.Log("AUDIOMIXER", $"GetSessions error: 0x{hresult:X8}");
+                return new AudioMixerSnapshot { Master = masterOverride ?? FallbackVolume };
+            }
+
+            List<AudioSessionInfo> sessions = MaterializeSessions(decoded.Sessions, includeIcons);
+            return new AudioMixerSnapshot
+            {
+                Output = includeDevices ? decoded.Output : [],
+                Input = includeDevices ? decoded.Input : [],
+                Sessions = sessions,
+                Master = masterOverride ?? decoded.Master,
+                Capture = decoded.Capture,
+            };
+        }
+    }
+
+    internal List<AudioSessionInfo> ReadSessions(bool includeIcons = true)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return [];
+        }
+
+        lock (_enumLock)
+        {
+            if (!_mixer.TryGetSnapshot(out M07Native.DecodedMixerSnapshot decoded, out int hresult))
+            {
+                RuntimeLog.Log("AUDIOMIXER", $"GetSessions error: 0x{hresult:X8}");
+                return [];
+            }
+
+            return MaterializeSessions(decoded.Sessions, includeIcons);
+        }
+    }
+
+    internal List<AudioSessionInfo> ResolveSessionIcons(IReadOnlyList<AudioSessionInfo> sessions)
+    {
+        var result = new List<AudioSessionInfo>(sessions.Count);
+        foreach (AudioSessionInfo session in sessions)
+        {
+            string? rawId = FindCachedRawIdentifier(session.ProcessId, session.DisplayName);
+            ImageSource? icon = rawId == null
+                ? session.Icon
+                : GetOrResolveSessionMetadata(session.ProcessId, rawId, includeIcons: true).Icon;
+            result.Add(new AudioSessionInfo
+            {
+                ProcessId = session.ProcessId,
+                DisplayName = session.DisplayName,
+                Volume = session.Volume,
+                IsMuted = session.IsMuted,
+                IsSystemSounds = session.IsSystemSounds,
+                Icon = icon,
+            });
+        }
+
+        return result;
     }
 
     internal CachedSessionMetadata GetOrResolveSessionMetadata(
@@ -104,36 +295,19 @@ public sealed partial class AudioMixerService : IDisposable
 
         lock (_metadataCacheLock)
         {
-            bool found = _metadataCache.TryGetValue(key, out var cached);
+            bool found = _metadataCache.TryGetValue(key, out CachedSessionMetadata cached);
             if (found && (!includeIcons || cached.IconResolved))
             {
                 return cached;
             }
 
-            var resolver = nameResolver ?? ResolveDisplayName;
-            var (displayName, exePath) = found ? (cached.DisplayName, cached.ExePath) :
-                nativeMetadata is { } native ? (native.DisplayName, native.ExePath) : resolver(pid, normalizedRawId);
+            (string displayName, string? exePath) = ResolveMetadataTuple(
+                found, cached, nativeMetadata, nameResolver, pid, normalizedRawId);
+            ImageSource? icon = ResolveIcon(includeIcons, iconResolver, exePath, pid);
 
-            ImageSource? icon = null;
-            if (includeIcons && iconResolver != null)
-            {
-                try { icon = iconResolver(exePath ?? string.Empty, pid); }
-                catch (Exception) { /* Icon resolver failed */ }
-            }
-            else if (includeIcons && !string.IsNullOrEmpty(exePath))
-            {
-                try { icon = FileIconProvider.GetAppIcon(exePath, small: true); }
-                catch (Exception) { /* Icon extraction failed */ }
-            }
-
-            // shortcut: cap metadata cache at 128 entries, upgrade to LRU if concurrent session churn exceeds 128
             if (!found && _metadataCache.Count >= MaxMetadataCacheSize)
             {
-                foreach (var existingKey in _metadataCache.Keys)
-                {
-                    _metadataCache.Remove(existingKey);
-                    break;
-                }
+                EvictOneMetadataEntryLocked();
             }
 
             var resolved = new CachedSessionMetadata(displayName, exePath, icon, includeIcons);
@@ -146,7 +320,11 @@ public sealed partial class AudioMixerService : IDisposable
     {
         lock (_metadataCacheLock)
         {
-            if (_metadataCache.Count == 0) return;
+            if (_metadataCache.Count == 0)
+            {
+                return;
+            }
+
             if (activePids.IsEmpty)
             {
                 _metadataCache.Clear();
@@ -154,7 +332,7 @@ public sealed partial class AudioMixerService : IDisposable
             }
 
             var toRemove = new List<(uint Pid, string RawIdentifier)>();
-            foreach (var key in _metadataCache.Keys)
+            foreach ((uint Pid, string RawIdentifier) key in _metadataCache.Keys)
             {
                 if (!ContainsPid(activePids, key.Pid))
                 {
@@ -162,19 +340,137 @@ public sealed partial class AudioMixerService : IDisposable
                 }
             }
 
-            foreach (var key in toRemove)
+            foreach ((uint Pid, string RawIdentifier) key in toRemove)
             {
                 _metadataCache.Remove(key);
             }
 
             while (_metadataCache.Count > MaxMetadataCacheSize)
             {
-                foreach (var existingKey in _metadataCache.Keys)
+                EvictOneMetadataEntryLocked();
+            }
+        }
+    }
+
+    private List<AudioSessionInfo> MaterializeSessions(
+        List<M07Native.DecodedSessionEntry> entries,
+        bool includeIcons)
+    {
+        var results = new List<AudioSessionInfo>(entries.Count);
+        Span<uint> activePids = entries.Count <= 256 ? stackalloc uint[entries.Count] : new uint[entries.Count];
+
+        for (int i = 0; i < entries.Count; i++)
+        {
+            M07Native.DecodedSessionEntry entry = entries[i];
+            activePids[i] = entry.Session.ProcessId;
+            if (entry.Session.IsSystemSounds)
+            {
+                results.Add(entry.Session);
+                continue;
+            }
+
+            CachedSessionMetadata metadata = GetOrResolveSessionMetadata(
+                entry.Session.ProcessId,
+                entry.RawIdentifier,
+                includeIcons: includeIcons,
+                nativeMetadata: new CachedSessionMetadata(entry.Session.DisplayName, entry.ExePath, null));
+
+            results.Add(new AudioSessionInfo
+            {
+                ProcessId = entry.Session.ProcessId,
+                DisplayName = metadata.DisplayName,
+                Volume = entry.Session.Volume,
+                IsMuted = entry.Session.IsMuted,
+                IsSystemSounds = false,
+                Icon = includeIcons ? metadata.Icon : null,
+            });
+        }
+
+        PruneMetadataCache(activePids);
+        return results;
+    }
+
+    private string? FindCachedRawIdentifier(uint processId, string displayName)
+    {
+        lock (_metadataCacheLock)
+        {
+            foreach (KeyValuePair<(uint Pid, string RawIdentifier), CachedSessionMetadata> entry in _metadataCache)
+            {
+                if (entry.Key.Pid == processId && entry.Value.DisplayName == displayName)
                 {
-                    _metadataCache.Remove(existingKey);
-                    break;
+                    return entry.Key.RawIdentifier;
                 }
             }
+        }
+
+        return null;
+    }
+
+    private static (string DisplayName, string? ExePath) ResolveMetadataTuple(
+        bool found,
+        CachedSessionMetadata cached,
+        CachedSessionMetadata? nativeMetadata,
+        Func<uint, string, (string DisplayName, string? ExePath)>? nameResolver,
+        uint pid,
+        string rawId)
+    {
+        if (found)
+        {
+            return (cached.DisplayName, cached.ExePath);
+        }
+
+        if (nativeMetadata is { } native)
+        {
+            return (native.DisplayName, native.ExePath);
+        }
+
+        return nameResolver is not null ? nameResolver(pid, rawId) : (string.Empty, null);
+    }
+
+    private static ImageSource? ResolveIcon(
+        bool includeIcons,
+        Func<string, uint, ImageSource?>? iconResolver,
+        string? exePath,
+        uint pid)
+    {
+        if (!includeIcons)
+        {
+            return null;
+        }
+
+        if (iconResolver is not null)
+        {
+            try
+            {
+                return iconResolver(exePath ?? string.Empty, pid);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        if (string.IsNullOrEmpty(exePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            return FileIconProvider.GetAppIcon(exePath, small: true);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private void EvictOneMetadataEntryLocked()
+    {
+        foreach ((uint Pid, string RawIdentifier) existingKey in _metadataCache.Keys)
+        {
+            _metadataCache.Remove(existingKey);
+            break;
         }
     }
 
@@ -182,203 +478,49 @@ public sealed partial class AudioMixerService : IDisposable
     {
         for (int i = 0; i < pids.Length; i++)
         {
-            if (pids[i] == target) return true;
+            if (pids[i] == target)
+            {
+                return true;
+            }
         }
+
         return false;
     }
 
-    public List<AudioSessionInfo> GetSessions(bool includeIcons) => ReadSessions(includeIcons);
-
-    internal List<AudioSessionInfo> ResolveSessionIcons(IReadOnlyList<AudioSessionInfo> sessions)
+    private static List<AudioDeviceInfo> EnumerateDevicesCore(AudioMixerHandle mixer, int flow, string logTag)
     {
-        var result = new List<AudioSessionInfo>(sessions.Count);
-        foreach (var session in sessions)
+        if (mixer.TryEnumerateDevices(flow, out List<AudioDeviceInfo> devices, out int hresult))
         {
-            string? rawId = null;
-            lock (_metadataCacheLock)
-                foreach (var entry in _metadataCache)
-                    if (entry.Key.Pid == session.ProcessId && entry.Value.DisplayName == session.DisplayName)
-                    { rawId = entry.Key.RawIdentifier; break; }
-            var icon = rawId == null ? session.Icon : GetOrResolveSessionMetadata(session.ProcessId, rawId).Icon;
-            result.Add(new AudioSessionInfo
-            {
-                ProcessId = session.ProcessId,
-                DisplayName = session.DisplayName,
-                Volume = session.Volume,
-                IsMuted = session.IsMuted,
-                IsSystemSounds = session.IsSystemSounds,
-                Icon = icon
-            });
-        }
-        return result;
-    }
-
-    internal List<AudioSessionInfo> ReadSessions(bool includeIcons = true)
-    {
-        var results = new List<AudioSessionInfo>();
-        lock (_enumLock)
-        {
-            int status = vn_audio_get_sessions_batch(_sessionBuffer, _sessionBuffer.Length,
-                _sessionTextBuffer, _sessionTextBuffer.Length, out int count, out int chars, out int hresult);
-            for (int retry = 0; status == NativeBufferTooSmall && retry < 3; retry++)
-            {
-                if (count > _sessionBuffer.Length) Array.Resize(ref _sessionBuffer, count);
-                if (chars > _sessionTextBuffer.Length) Array.Resize(ref _sessionTextBuffer, chars);
-                status = vn_audio_get_sessions_batch(_sessionBuffer, _sessionBuffer.Length,
-                    _sessionTextBuffer, _sessionTextBuffer.Length, out count, out chars, out hresult);
-            }
-            if (status != 0)
-            {
-                RuntimeLog.Log("AUDIOMIXER", $"GetSessions error: 0x{hresult:X8}");
-                return results;
-            }
-            Span<uint> activePids = count <= 256 ? stackalloc uint[count] : new uint[count];
-            for (int i = 0; i < count; i++)
-            {
-                ref readonly var entry = ref _sessionBuffer[i];
-                activePids[i] = entry.ProcessId;
-                string name = new(_sessionTextBuffer, entry.NameOffset, entry.NameLength);
-                ImageSource? icon = null;
-                if (entry.SystemSounds == 0)
-                {
-                    string raw = new(_sessionTextBuffer, entry.RawOffset, entry.RawLength);
-                    string path = new(_sessionTextBuffer, entry.PathOffset, entry.PathLength);
-                    var metadata = GetOrResolveSessionMetadata(entry.ProcessId, raw, includeIcons: includeIcons,
-                        nativeMetadata: new CachedSessionMetadata(name, path, null));
-                    name = metadata.DisplayName;
-                    icon = includeIcons ? metadata.Icon : null;
-                }
-                results.Add(new AudioSessionInfo
-                {
-                    ProcessId = entry.ProcessId,
-                    DisplayName = name,
-                    Volume = entry.Volume,
-                    IsMuted = entry.Muted != 0,
-                    IsSystemSounds = entry.SystemSounds != 0,
-                    Icon = icon
-                });
-            }
-            PruneMetadataCache(activePids);
-        }
-        return results;
-    }
-
-    [LibraryImport(NativeAudioDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_audio_resolve_session_metadata(uint pid, ReadOnlySpan<char> raw, int rawLength,
-        out VnAudioSessionState metadata, Span<char> text, int capacity, out int required);
-
-    private static (string DisplayName, string? ExePath) ResolveDisplayName(uint pid, string rawIdentifier)
-    {
-        Span<char> text = stackalloc char[2048];
-        int status = vn_audio_resolve_session_metadata(pid, rawIdentifier, rawIdentifier.Length, out var metadata, text, text.Length, out int required);
-        if (status == NativeBufferTooSmall)
-        {
-            text = new char[required];
-            status = vn_audio_resolve_session_metadata(pid, rawIdentifier, rawIdentifier.Length, out metadata, text, text.Length, out _);
-        }
-        return status == 0 ? (new string(text.Slice(metadata.NameOffset, metadata.NameLength)),
-            metadata.PathLength == 0 ? null : new string(text.Slice(metadata.PathOffset, metadata.PathLength))) : (string.Empty, null);
-    }
-
-    public bool SetSessionVolume(uint processId, float volume)
-    {
-        if (vn_audio_set_session_volume(processId, volume, out int hresult) == 0) return true;
-        RuntimeLog.Log("AUDIOMIXER-SETVOL", $"0x{hresult:X8}");
-        return false;
-    }
-
-    public bool ToggleSessionMute(uint processId) =>
-        vn_audio_toggle_session_mute(processId, out byte muted) == 0 && muted != 0;
-
-    private static void InvalidateSetCache() => vn_audio_invalidate_session_cache();
-
-    private static List<AudioDeviceInfo> ListDevices(int flow, string logTag)
-    {
-        var devices = new List<AudioDeviceInfo>();
-        Span<VnAudioDeviceState> entries = stackalloc VnAudioDeviceState[32];
-        Span<char> text = stackalloc char[8192];
-        int status = vn_audio_enumerate_devices_batch(flow, entries, entries.Length, text, text.Length, out int count, out int chars, out int hresult);
-        for (int retry = 0; status == NativeBufferTooSmall && retry < 3; retry++)
-        {
-            entries = new VnAudioDeviceState[count];
-            text = new char[chars];
-            status = vn_audio_enumerate_devices_batch(flow, entries, entries.Length, text, text.Length, out count, out chars, out hresult);
-        }
-        if (status != 0)
-        {
-            RuntimeLog.Log(logTag, $"0x{hresult:X8}");
             return devices;
         }
-        foreach (ref readonly var entry in entries[..count])
-            devices.Add(new AudioDeviceInfo
-            {
-                Id = new string(text.Slice(entry.IdOffset, entry.IdLength)),
-                FriendlyName = new string(text.Slice(entry.NameOffset, entry.NameLength)),
-                IsDefault = entry.IsDefault != 0
-            });
-        return devices;
+
+        RuntimeLog.Log(logTag, $"0x{hresult:X8}");
+        return [];
     }
 
-    /// <summary>Active render endpoints without needing a mixer instance (settings pickers).</summary>
-    public static List<AudioDeviceInfo> EnumerateOutputDevices() => ListDevices(RenderFlow, "AUDIOMIXER-DEVICES");
-
-    public List<AudioDeviceInfo> GetOutputDevices()
+    private bool SetDefaultEndpointInternal(string deviceId)
     {
-        lock (_enumLock) return ListDevices(RenderFlow, "AUDIOMIXER-DEVICES");
-    }
-
-    public bool SetDefaultOutputDevice(string deviceId)
-    {
-        if (!SetDefaultEndpointInternal(deviceId))
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(deviceId))
+        {
             return false;
+        }
 
-        InvalidateSetCache();
-        return true;
-    }
-
-    public float GetCaptureVolume() =>
-        vn_audio_capture_volume_get(out float scalar) == 0 ? Math.Clamp(scalar, 0f, 1f) : 0.5f;
-
-    public bool SetCaptureVolume(float volume)
-    {
-        if (vn_audio_capture_volume_set(Math.Clamp(volume, 0f, 1f)) == 0) return true;
-        vn_audio_capture_invalidate();
-        return false;
-    }
-
-    public List<AudioDeviceInfo> GetInputDevices()
-    {
-        lock (_enumLock) return ListDevices(CaptureFlow, "AUDIOMIXER-INDEVICES");
-    }
-
-    public bool SetDefaultInputDevice(string deviceId)
-    {
-        if (!SetDefaultEndpointInternal(deviceId))
-            return false;
-
-        vn_audio_capture_invalidate();
-        return true;
-    }
-    private static bool SetDefaultEndpointInternal(string deviceId)
-    {
-        if (string.IsNullOrWhiteSpace(deviceId)) return false;
         try
         {
-            // The native layer owns the COM call; the per-role HRESULTs come back for logging.
-            _ = vn_audio_set_default_endpoint(deviceId.AsSpan(), deviceId.Length,
-                out int consoleHr, out int multimediaHr, out int communicationsHr);
-
-            if (multimediaHr < 0)
+            bool ok = _mixer.SetDefaultEndpoint(deviceId, out M07Native.VnEndpointRolesHr rolesHr);
+            if (!ok || rolesHr.MultimediaHr < 0)
             {
-                RuntimeLog.Warn("AUDIOMIXER-SETDEFAULT",
-                    $"SetDefaultEndpoint failed: console=0x{consoleHr:X8}, multimedia=0x{multimediaHr:X8}, communications=0x{communicationsHr:X8}");
+                RuntimeLog.Warn(
+                    "AUDIOMIXER-SETDEFAULT",
+                    $"SetDefaultEndpoint failed: console=0x{rolesHr.ConsoleHr:X8}, multimedia=0x{rolesHr.MultimediaHr:X8}, communications=0x{rolesHr.CommunicationsHr:X8}");
                 return false;
             }
 
-            if (consoleHr < 0 || communicationsHr < 0)
+            if (rolesHr.ConsoleHr < 0 || rolesHr.CommunicationsHr < 0)
             {
-                RuntimeLog.Warn("AUDIOMIXER-SETDEFAULT",
-                    $"Default multimedia endpoint changed, but another role failed: console=0x{consoleHr:X8}, communications=0x{communicationsHr:X8}");
+                RuntimeLog.Warn(
+                    "AUDIOMIXER-SETDEFAULT",
+                    $"Default multimedia endpoint changed, but another role failed: console=0x{rolesHr.ConsoleHr:X8}, communications=0x{rolesHr.CommunicationsHr:X8}");
             }
 
             return true;
@@ -390,27 +532,9 @@ public sealed partial class AudioMixerService : IDisposable
         }
     }
 
-    private const string NativeDll = "VNotch.Native.dll";
+    private void InvalidateSessionsCache() =>
+        _ = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateSessions });
 
-    [LibraryImport(NativeDll, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_audio_set_default_endpoint(
-        ReadOnlySpan<char> deviceId,
-        int deviceIdLen,
-        out int outConsoleHr,
-        out int outMultimediaHr,
-        out int outCommunicationsHr);
-
-    private static void ReleaseSessions()
-    {
-        InvalidateSetCache();
-        vn_audio_capture_invalidate();
-    }
-
-    public void Dispose()
-    {
-        ReleaseSessions();
-        PruneMetadataCache(ReadOnlySpan<uint>.Empty);
-    }
-
-    public void ReleaseSessionCache() => ReleaseSessions();
+    private void InvalidateCaptureCache() =>
+        _ = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateCapture });
 }

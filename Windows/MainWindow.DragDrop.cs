@@ -23,7 +23,8 @@ public partial class MainWindow
         _clipboardDragCanDrop = ClipboardDropReader.Supports(e.Data);
         if (e.Data.GetDataPresent(DataFormats.FileDrop))
             _clipboardDragCanDrop = e.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } files
-                && files.All(ClipboardImportPaths.IsLocal) && files.Length <= ClipboardHistoryStore.MaxImportItems;
+                && files.Length <= ClipboardHistoryStore.MaxImportItems
+                && files.All(p => !string.IsNullOrWhiteSpace(p) && !p.StartsWith(@"\\", StringComparison.Ordinal));
         e.Effects = _clipboardDragCanDrop ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true;
         if (!_clipboardDragCanDrop) return;
         SetClipboardDropHover(true);
@@ -78,7 +79,7 @@ public partial class MainWindow
         _clipboardDragAutoExpanded = false;
         if (collapse) CollapseNotch();
     }
-    private async void NotchWrapper_DragDrop(object sender, DragEventArgs e)
+    private void NotchWrapper_DragDrop(object sender, DragEventArgs e)
     {
         CancelDragDropTimers(); _clipboardDragAutoExpanded = false; _clipboardDragCanDrop = false;
         e.Handled = true;
@@ -86,8 +87,12 @@ public partial class MainWindow
         { e.Effects = DragDropEffects.None; return; }
         e.Effects = DragDropEffects.Copy;
         _transitionCoordinator.RequestView(NotchView.Secondary, "ClipboardDrop");
-        if (ClipboardTrayView != null) await ClipboardTrayView.ImportCurrentCategoryDropAsync(e.Data);
-        else await _clipboardHistory.ImportDropAsync(e.Data);
+        ImportClipboardDropAsync(e.Data).SafeFireAndForget("CLIPBOARD-DROP");
     }
+
+    private Task ImportClipboardDropAsync(IDataObject data) =>
+        ClipboardTrayView != null
+            ? ClipboardTrayView.ImportCurrentCategoryDropAsync(data)
+            : _clipboardHistory!.ImportDropAsync(data);
 }
 

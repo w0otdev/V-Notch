@@ -160,7 +160,7 @@ public partial class MainWindow
 
         anim.Completed += (_, _) =>
         {
-            if (version != _compactWidthAnimationVersion) return;
+            if (version != _compactWidthAnimationVersion || _compactPillArbiter.IsDisposed) return;
             if (token == 0 && !_compactPillArbiter.CanRestoreMedia(revision)) return;
 
             // Allow dismiss animations to finish post token release, but prevent
@@ -181,5 +181,6 @@ public partial class MainWindow
         BeginGlassHoverMotion(anim);
     }
 
-    private bool IsCompactSlotStale(int token) => !_compactPillArbiter.IsTokenCurrent(token);
+    private bool IsCompactSlotStale(int token) =>
+        _cleanedUp || _compactPillArbiter.IsDisposed || !_compactPillArbiter.IsTokenCurrent(token);
 }

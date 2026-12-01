@@ -21,7 +21,6 @@ public sealed class ServicePrewarmerTests
         await warmup;
         Assert.DoesNotContain(typeof(PrivacyIndicatorService), provider.Requests);
         Assert.Contains(typeof(IBatteryService), provider.Requests);
-        Assert.Contains(typeof(IWindowTitleScanner), provider.Requests);
         Assert.DoesNotContain(typeof(AudioMixerService), provider.Requests);
     }
 
@@ -50,17 +49,14 @@ public sealed class ServicePrewarmerTests
     [InlineData(true)]
     public async Task PrivacyWorkerRemainsOwnedByItsModuleDuringBackgroundWarmup(bool enabled)
     {
-        int scans = 0;
-        using var privacy = new PrivacyIndicatorService(TimeSpan.FromMilliseconds(20),
-            _ => Array.Empty<CapabilityUsage>(), () => false,
-            new ScreenRecordingProbe(() => { Interlocked.Increment(ref scans); return false; }));
+        using var privacy = new PrivacyIndicatorService(TimeSpan.FromMilliseconds(20));
         var provider = new RecordingProvider(false, new Dictionary<Type, object>
         {
             [typeof(ISettingsService)] = new FakeSettingsService(new() { EnablePrivacyIndicators = enabled, EnableSpotlight = false }),
             [typeof(PrivacyIndicatorService)] = privacy
         });
         await ServicePrewarmer.Prewarm(provider);
-        Assert.Equal(0, Volatile.Read(ref scans));
+        Assert.Equal(PrivacyIndicatorState.Empty, privacy.CurrentState);
         Assert.DoesNotContain(typeof(PrivacyIndicatorService), provider.Requests);
     }
 

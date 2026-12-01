@@ -1,0 +1,68 @@
+{
+  "description": "M04 gesture, notification drag, volume wheel, hotkey, and top-edge hover policy golden dataset.",
+  "gestureMoveCases": [
+    { "startX": 100.0, "startY": 50.0, "currentX": 103.5, "currentY": 53.9, "elapsedMs": 500.0, "expectedDx": 3.5, "expectedDy": 3.9, "expectedKind": 0 },
+    { "startX": 100.0, "startY": 50.0, "currentX": 50.0, "currentY": 55.0, "elapsedMs": 399.0, "expectedDx": -50.0, "expectedDy": 5.0, "expectedKind": 0 },
+    { "startX": 100.0, "startY": 50.0, "currentX": 60.0, "currentY": 55.0, "elapsedMs": 400.0, "expectedDx": -40.0, "expectedDy": 5.0, "expectedKind": 1 },
+    { "startX": 100.0, "startY": 50.0, "currentX": 145.0, "currentY": 55.0, "elapsedMs": 400.0, "expectedDx": 45.0, "expectedDy": 5.0, "expectedKind": 2 },
+    { "startX": 100.0, "startY": 50.0, "currentX": 105.0, "currentY": 85.0, "elapsedMs": 500.0, "expectedDx": 5.0, "expectedDy": 35.0, "expectedKind": 3 },
+    { "startX": 100.0, "startY": 50.0, "currentX": 105.0, "currentY": 10.0, "elapsedMs": 500.0, "expectedDx": 5.0, "expectedDy": -40.0, "expectedKind": 0 },
+    { "startX": 100.0, "startY": 50.0, "currentX": 140.0, "currentY": 85.0, "elapsedMs": 500.0, "expectedDx": 40.0, "expectedDy": 35.0, "expectedKind": 0 }
+  ],
+  "gestureEndCases": [
+    { "startX": 10.0, "startY": 10.0, "endX": 13.0, "endY": 14.0, "elapsedTapMs": 500.0, "expectedIsTap": true, "expectedIsDoubleTap": false },
+    { "startX": 10.0, "startY": 10.0, "endX": 13.0, "endY": 14.0, "elapsedTapMs": 350.0, "expectedIsTap": true, "expectedIsDoubleTap": true },
+    { "startX": 10.0, "startY": 10.0, "endX": 13.0, "endY": 14.0, "elapsedTapMs": 350.1, "expectedIsTap": true, "expectedIsDoubleTap": false },
+    { "startX": 10.0, "startY": 10.0, "endX": 13.0, "endY": 14.0, "elapsedTapMs": -1.0, "expectedIsTap": true, "expectedIsDoubleTap": false },
+    { "startX": 10.0, "startY": 10.0, "endX": 14.0, "endY": 14.0, "elapsedTapMs": 100.0, "expectedIsTap": false, "expectedIsDoubleTap": false }
+  ],
+  "notificationDragSteps": [
+    { "pointX": 104.0, "pointY": 104.0, "originX": 100.0, "originY": 100.0, "timestamp": 100, "expectedMoved": false, "expectedStarted": false, "expectedTx": 0.0, "expectedTy": 0.0, "expectedOpacity": 1.0, "expectedDragging": false },
+    { "pointX": 120.0, "pointY": 150.0, "originX": 100.0, "originY": 100.0, "timestamp": 120, "expectedMoved": true, "expectedStarted": true, "expectedTx": 18.666666666666668, "expectedTy": 6.0, "expectedOpacity": 0.9444444444444444, "expectedDragging": true },
+    { "pointX": 380.0, "pointY": 250.0, "originX": 100.0, "originY": 100.0, "timestamp": 140, "expectedMoved": true, "expectedStarted": false, "expectedTx": 140.0, "expectedTy": 12.0, "expectedOpacity": 0.45, "expectedDragging": true }
+  ],
+  "notificationDragReleases": [
+    { "pointX": 102.0, "originX": 100.0, "lastTimestamp": 100, "timestamp": 120, "velocity": 0.0, "isDragging": false, "expectedDismiss": false, "expectedDir": 1, "expectedIsClick": true },
+    { "pointX": 172.0, "originX": 100.0, "lastTimestamp": 100, "timestamp": 150, "velocity": 0.1, "isDragging": true, "expectedDismiss": true, "expectedDir": 1, "expectedIsClick": false },
+    { "pointX": 28.0, "originX": 100.0, "lastTimestamp": 100, "timestamp": 150, "velocity": -0.1, "isDragging": true, "expectedDismiss": true, "expectedDir": -1, "expectedIsClick": false },
+    { "pointX": 120.0, "originX": 100.0, "lastTimestamp": 100, "timestamp": 150, "velocity": 0.7, "isDragging": true, "expectedDismiss": true, "expectedDir": 1, "expectedIsClick": false },
+    { "pointX": 120.0, "originX": 100.0, "lastTimestamp": 100, "timestamp": 201, "velocity": 0.9, "isDragging": true, "expectedDismiss": false, "expectedDir": 1, "expectedIsClick": false },
+    { "pointX": 120.0, "originX": 100.0, "lastTimestamp": 100, "timestamp": 120, "velocity": -0.9, "isDragging": true, "expectedDismiss": false, "expectedDir": 1, "expectedIsClick": false }
+  ],
+  "volumeWheelSequence": [
+    { "rawDelta": 0, "nowMs": 1000, "suppressUntilMs": 0, "indicatorActive": false, "expectedDelta": 0, "expectedAccepted": false, "expectedSuppressed": false, "expectedWheelActive": false },
+    { "rawDelta": 60, "nowMs": 1000, "suppressUntilMs": 2000, "indicatorActive": false, "expectedDelta": 0, "expectedAccepted": false, "expectedSuppressed": true, "expectedWheelActive": false },
+    { "rawDelta": 80, "nowMs": 2500, "suppressUntilMs": 2000, "indicatorActive": false, "expectedDelta": 0, "expectedAccepted": false, "expectedSuppressed": false, "expectedWheelActive": false },
+    { "rawDelta": 80, "nowMs": 2600, "suppressUntilMs": 2000, "indicatorActive": false, "expectedDelta": 0, "expectedAccepted": false, "expectedSuppressed": false, "expectedWheelActive": false },
+    { "rawDelta": 80, "nowMs": 2700, "suppressUntilMs": 2000, "indicatorActive": false, "expectedDelta": 120, "expectedAccepted": true, "expectedSuppressed": false, "expectedWheelActive": true },
+    { "rawDelta": 30, "nowMs": 2800, "suppressUntilMs": 2000, "indicatorActive": false, "expectedDelta": 30, "expectedAccepted": true, "expectedSuppressed": false, "expectedWheelActive": true },
+    { "rawDelta": -120, "nowMs": 4000, "suppressUntilMs": 2000, "indicatorActive": false, "expectedDelta": -120, "expectedAccepted": true, "expectedSuppressed": false, "expectedWheelActive": true }
+  ],
+  "hotkeyParseCases": [
+    { "text": "Ctrl+Shift+V", "expectedValid": true, "expectedModifiers": 6, "expectedKey": "V" },
+    { "text": " control + alt + Space ", "expectedValid": true, "expectedModifiers": 3, "expectedKey": "Space" },
+    { "text": "Win+1", "expectedValid": true, "expectedModifiers": 8, "expectedKey": "1" },
+    { "text": "Shift+A", "expectedValid": false, "expectedModifiers": 0, "expectedKey": "" },
+    { "text": "Ctrl+Ctrl+A", "expectedValid": false, "expectedModifiers": 0, "expectedKey": "" },
+    { "text": "Ctrl+999999", "expectedValid": false, "expectedModifiers": 0, "expectedKey": "" },
+    { "text": "A", "expectedValid": false, "expectedModifiers": 0, "expectedKey": "" },
+    { "text": "", "expectedValid": false, "expectedModifiers": 0, "expectedKey": "" }
+  ],
+  "hotkeyOsReservedCases": [
+    { "modifiers": 8, "vk": 86, "expectedReserved": true },
+    { "modifiers": 16392, "vk": 86, "expectedReserved": true },
+    { "modifiers": 12, "vk": 83, "expectedReserved": true },
+    { "modifiers": 8, "vk": 9, "expectedReserved": true },
+    { "modifiers": 8, "vk": 44, "expectedReserved": true },
+    { "modifiers": 6, "vk": 86, "expectedReserved": false },
+    { "modifiers": 8, "vk": 65, "expectedReserved": false }
+  ],
+  "hoverTopEdgeCases": [
+    { "notchLeft": 800.0, "notchTop": 0.0, "notchWidth": 200.0, "notchHeight": 32.0, "margin": 50, "px": 900.0, "py": 0.0, "expectedInZone": true },
+    { "notchLeft": 800.0, "notchTop": 0.0, "notchWidth": 200.0, "notchHeight": 32.0, "margin": 50, "px": 750.0, "py": 3.0, "expectedInZone": true },
+    { "notchLeft": 800.0, "notchTop": 0.0, "notchWidth": 200.0, "notchHeight": 32.0, "margin": 50, "px": 1050.0, "py": 3.0, "expectedInZone": true },
+    { "notchLeft": 800.0, "notchTop": 0.0, "notchWidth": 200.0, "notchHeight": 32.0, "margin": 50, "px": 900.0, "py": 3.1, "expectedInZone": false },
+    { "notchLeft": 800.0, "notchTop": 0.0, "notchWidth": 200.0, "notchHeight": 32.0, "margin": 50, "px": 749.9, "py": 1.0, "expectedInZone": false },
+    { "notchLeft": 800.0, "notchTop": 0.0, "notchWidth": 0.0, "notchHeight": 32.0, "margin": 50, "px": 800.0, "py": 1.0, "expectedInZone": false }
+  ]
+}

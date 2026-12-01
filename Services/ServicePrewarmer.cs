@@ -45,7 +45,6 @@ internal static class ServicePrewarmer
         // needed for startup and can enumerate thousands of system files.
         WarmupBattery(provider);
         WarmupVolume(provider);
-        WarmupWindowTitleScanner(provider);
 
         RuntimeLog.Log(LogCategory, "background warmup complete");
 
@@ -105,16 +104,4 @@ internal static class ServicePrewarmer
         }
     }
 
-    private static void WarmupWindowTitleScanner(IServiceProvider provider)
-    {
-        try
-        {
-            var scanner = provider.GetService<IWindowTitleScanner>();
-            _ = scanner?.GetAllWindowTitles(isThrottled: true);
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Error(LogCategory, ex, "WindowTitleScanner warmup failed");
-        }
-    }
 }

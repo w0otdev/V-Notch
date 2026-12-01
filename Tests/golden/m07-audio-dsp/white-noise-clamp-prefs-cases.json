@@ -1,0 +1,108 @@
+{
+  "volumeClampScalar": [
+    {
+      "input": "0",
+      "expected": 0
+    },
+    {
+      "input": "0.3",
+      "expected": 0.3
+    },
+    {
+      "input": "0.5",
+      "expected": 0.5
+    },
+    {
+      "input": "1",
+      "expected": 1
+    },
+    {
+      "input": "-0.001",
+      "expected": 0
+    },
+    {
+      "input": "-10",
+      "expected": 0
+    },
+    {
+      "input": "1.001",
+      "expected": 1
+    },
+    {
+      "input": "42",
+      "expected": 1
+    },
+    {
+      "input": "NaN",
+      "expected": 0
+    },
+    {
+      "input": "Inf",
+      "expected": 0
+    },
+    {
+      "input": "-Inf",
+      "expected": 0
+    }
+  ],
+  "catalog": [
+    {
+      "kind": 0,
+      "locKey": "whitenoise.white"
+    },
+    {
+      "kind": 1,
+      "locKey": "whitenoise.pink"
+    },
+    {
+      "kind": 2,
+      "locKey": "whitenoise.brown"
+    },
+    {
+      "kind": 3,
+      "locKey": "whitenoise.fan"
+    },
+    {
+      "kind": 4,
+      "locKey": "whitenoise.rain"
+    },
+    {
+      "kind": 5,
+      "locKey": "whitenoise.ocean"
+    },
+    {
+      "kind": 6,
+      "locKey": "whitenoise.wind"
+    },
+    {
+      "kind": 7,
+      "locKey": "whitenoise.brook"
+    }
+  ],
+  "preferencesCases": [
+    {
+      "name": "default_like",
+      "content": "sync=0\nvolume=0.3\n",
+      "expectedSync": false,
+      "expectedVolume": 0.3
+    },
+    {
+      "name": "sync_on_mid_vol",
+      "content": "sync=1\nvolume=0.75\n",
+      "expectedSync": true,
+      "expectedVolume": 0.75
+    },
+    {
+      "name": "clamped_high_vol",
+      "content": "sync=1\nvolume=1.8\n",
+      "expectedSync": true,
+      "expectedVolume": 1
+    },
+    {
+      "name": "clamped_neg_vol",
+      "content": "sync=0\nvolume=-0.4\n",
+      "expectedSync": false,
+      "expectedVolume": 0
+    }
+  ]
+}

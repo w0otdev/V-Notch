@@ -283,8 +283,17 @@ internal sealed partial class CubicBezierEase : EasingFunctionBase
     private sealed record Curve((double, double, double, double) Points, double[] X, double[] Y);
     private volatile Curve? _curve;
 
-    [System.Runtime.InteropServices.LibraryImport("VNotch.Native.dll")]
-    private static partial void vn_bezier_samples(double p1, double p2, Span<double> values, int intervals, int capacity);
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct VnBezierSamplesRequest
+    {
+        public double P1;
+        public double P2;
+        public int Intervals;
+        public int Cap;
+    }
+
+    [System.Runtime.InteropServices.LibraryImport(VNotch.Interop.NativeAbi.RustLibraryName)]
+    private static partial int vn_foundation_bezier_samples(in VnBezierSamplesRequest req, Span<double> values);
 
     private static double[] SamplesFor(double p1, double p2)
     {
@@ -293,10 +302,17 @@ internal sealed partial class CubicBezierEase : EasingFunctionBase
         if (Samples.Count >= MaxCachedCurves && !Samples.ContainsKey(key))
             Samples.Clear();
         return Samples.GetOrAdd(key, static pair =>
-    {
-        var samples = new double[Intervals + 1];
-        vn_bezier_samples(pair.Item1, pair.Item2, samples, Intervals, samples.Length);
-        return samples;
+        {
+            var samples = new double[Intervals + 1];
+            var req = new VnBezierSamplesRequest
+            {
+                P1 = pair.Item1,
+                P2 = pair.Item2,
+                Intervals = Intervals,
+                Cap = samples.Length
+            };
+            vn_foundation_bezier_samples(in req, samples);
+            return samples;
         });
     }
 

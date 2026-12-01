@@ -1,0 +1,59 @@
+{
+  "passcodeCases": [
+    { "pin": "000000", "expectedValid": true, "expectedAsciiBytes": [48, 48, 48, 48, 48, 48] },
+    { "pin": "123456", "expectedValid": true, "expectedAsciiBytes": [49, 50, 51, 52, 53, 54] },
+    { "pin": "987654", "expectedValid": true, "expectedAsciiBytes": [57, 56, 55, 54, 53, 52] },
+    { "pin": "", "expectedValid": false, "expectedAsciiBytes": [0, 0, 0, 0, 0, 0] },
+    { "pin": "12345", "expectedValid": false, "expectedAsciiBytes": [0, 0, 0, 0, 0, 0] },
+    { "pin": "1234567", "expectedValid": false, "expectedAsciiBytes": [0, 0, 0, 0, 0, 0] },
+    { "pin": "12345a", "expectedValid": false, "expectedAsciiBytes": [0, 0, 0, 0, 0, 0] },
+    { "pin": "12 345", "expectedValid": false, "expectedAsciiBytes": [0, 0, 0, 0, 0, 0] },
+    { "pin": "١٢٣٤٥٦", "expectedValid": false, "expectedAsciiBytes": [0, 0, 0, 0, 0, 0] }
+  ],
+  "blobNonceAadCases": [
+    {
+      "streamIdHex": "00112233445566778899AABB",
+      "chunkIndex": 0,
+      "plainLen": 65536,
+      "isFinal": false,
+      "expectedNonceHex": "00112233445566778899AABB",
+      "expectedAadHex": "564E50424C4F423100112233445566778899AABB00000000000000000000010000"
+    },
+    {
+      "streamIdHex": "00112233445566778899AABB",
+      "chunkIndex": 1,
+      "plainLen": 1234,
+      "isFinal": true,
+      "expectedNonceHex": "00112233455566778899AABB",
+      "expectedAadHex": "564E50424C4F423100112233445566778899AABB0100000000000000D204000001"
+    },
+    {
+      "streamIdHex": "00112233445566778899AABB",
+      "chunkIndex": 0,
+      "plainLen": 0,
+      "isFinal": true,
+      "expectedNonceHex": "00112233445566778899AABB",
+      "expectedAadHex": "564E50424C4F423100112233445566778899AABB00000000000000000000000001"
+    }
+  ],
+  "blobGeometryCases": [
+    { "fileLen": 0, "expectedTotalChunks": 0, "expectedLastPlainLen": 0, "expectedPlainLength": 0, "expectedErrorKind": 1 },
+    { "fileLen": 35, "expectedTotalChunks": 0, "expectedLastPlainLen": 0, "expectedPlainLength": 0, "expectedErrorKind": 1 },
+    { "fileLen": 36, "expectedTotalChunks": 1, "expectedLastPlainLen": 0, "expectedPlainLength": 0, "expectedErrorKind": 0 },
+    { "fileLen": 37, "expectedTotalChunks": 1, "expectedLastPlainLen": 1, "expectedPlainLength": 1, "expectedErrorKind": 0 },
+    { "fileLen": 65572, "expectedTotalChunks": 1, "expectedLastPlainLen": 65536, "expectedPlainLength": 65536, "expectedErrorKind": 0 },
+    { "fileLen": 65573, "expectedTotalChunks": 0, "expectedLastPlainLen": 0, "expectedPlainLength": 0, "expectedErrorKind": 2 },
+    { "fileLen": 65588, "expectedTotalChunks": 0, "expectedLastPlainLen": 0, "expectedPlainLength": 0, "expectedErrorKind": 2 },
+    { "fileLen": 65589, "expectedTotalChunks": 2, "expectedLastPlainLen": 1, "expectedPlainLength": 65537, "expectedErrorKind": 0 }
+  ],
+  "vaultAttachmentLengthCases": [
+    { "plainLength": 0, "streamLength": 44, "chunkSize": 1048576, "expectedValid": true },
+    { "plainLength": 0, "streamLength": 43, "chunkSize": 1048576, "expectedValid": false },
+    { "plainLength": 1, "streamLength": 45, "chunkSize": 1048576, "expectedValid": true },
+    { "plainLength": 1048576, "streamLength": 1048620, "chunkSize": 1048576, "expectedValid": true },
+    { "plainLength": 1048577, "streamLength": 1048649, "chunkSize": 1048576, "expectedValid": true },
+    { "plainLength": 1048577, "streamLength": 1048621, "chunkSize": 1048576, "expectedValid": false },
+    { "plainLength": -1, "streamLength": 44, "chunkSize": 1048576, "expectedValid": false },
+    { "plainLength": 0, "streamLength": 44, "chunkSize": 0, "expectedValid": false }
+  ]
+}

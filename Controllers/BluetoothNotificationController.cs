@@ -1,5 +1,6 @@
-using System;
+using System.Text.Json;
 using System.Windows.Media;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controllers;
@@ -21,33 +22,43 @@ public sealed class BluetoothNotificationController : IDisposable
     private static readonly Geometry DefaultBluetoothGeometry = CreateFrozenGeometry(
         "M17.71,7.71L12,2h-1v7.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L11,14.41V22h1l5.71-5.71L13.41,12L17.71,7.71z M13,5.83l1.88,1.88L13,9.59V5.83z M14.88,16.29L13,18.17v-3.76L14.88,16.29z");
 
-    private static Geometry CreateFrozenGeometry(string data)
-    {
-        var geometry = Geometry.Parse(data);
-        geometry.Freeze();
-        return geometry;
-    }
-
-    private readonly object _stateGate = new();
-    private readonly Func<double, Action, IDisposable> _scheduleDismiss;
+    private readonly M05SessionChannel _session = new();
+    private readonly PowerBtMonitorHandle _handle;
+    private readonly IDisposable _subscription;
+    private readonly object _gate = new();
+    private ulong _activeGeneration;
     private bool _isVisible;
-    private IDisposable? _dismissTimer;
-    private long _dismissGeneration;
     private bool _disposed;
+    private double _autoDismissMs = 3000;
 
-    public BluetoothNotificationController() : this(ScheduleDismiss) { }
-
-    internal BluetoothNotificationController(Func<double, Action, IDisposable> scheduleDismiss)
+    public BluetoothNotificationController()
     {
-        _scheduleDismiss = scheduleDismiss ?? throw new ArgumentNullException(nameof(scheduleDismiss));
+        _handle = PowerBtMonitorHandle.Create(_session.SessionId);
+        _subscription = _session.Subscribe(OnNativeEvent);
     }
 
     public bool IsVisible
     {
         get
         {
-            lock (_stateGate)
+            lock (_gate)
+            {
                 return _isVisible;
+            }
+        }
+    }
+
+    public double AutoDismissMs
+    {
+        get => _autoDismissMs;
+        set
+        {
+            _autoDismissMs = value;
+            if (!_disposed)
+            {
+                uint ms = checked((uint)Math.Clamp(Math.Round(value), 1, 60_000));
+                _ = _handle.NotificationCommand(M05Native.BtNotifyOpSetAutoDismissMs, 0, ms);
+            }
         }
     }
 
@@ -55,131 +66,151 @@ public sealed class BluetoothNotificationController : IDisposable
 
     public event Action? DismissRequested;
 
-    private readonly Queue<Action> _notifications = new();
-    private bool _delivering;
-
-    // Queue under the state lock so show/dismiss retain their order even when
-    // a subscriber re-enters. Exactly one caller drains outside the lock.
-    private bool QueueNotification(Action notify)
+    public bool TryShow(
+        BluetoothDeviceInfo device,
+        bool connected,
+        bool isNotchVisible,
+        bool isAnimating,
+        bool isExpanded,
+        bool isMusicExpanded)
     {
-        _notifications.Enqueue(notify);
-        if (_delivering) return false;
-        return _delivering = true;
-    }
-
-    private void DeliverNotifications()
-    {
-        while (true)
+        lock (_gate)
         {
-            Action? notify;
-            lock (_stateGate)
+            if (_disposed)
             {
-                if (!_notifications.TryDequeue(out notify)) { _delivering = false; return; }
+                return false;
             }
-            try { notify(); }
-            catch (Exception ex) { VNotch.Services.RuntimeLog.Warn("BLUETOOTH", ex.Message); }
         }
-    }
 
-    public double AutoDismissMs { get; set; } = 3000;
+        uint flags = (connected ? M05Native.BtNotifyFlagConnected : 0u)
+            | (isNotchVisible ? M05Native.BtNotifyFlagNotchVisible : 0u)
+            | (isAnimating ? M05Native.BtNotifyFlagAnimating : 0u)
+            | (isExpanded ? M05Native.BtNotifyFlagExpanded : 0u)
+            | (isMusicExpanded ? M05Native.BtNotifyFlagMusicExpanded : 0u);
 
-    public bool TryShow(BluetoothDeviceInfo device, bool connected,
-        bool isNotchVisible, bool isAnimating, bool isExpanded, bool isMusicExpanded)
-    {
-        if (!isNotchVisible || isAnimating || isExpanded || isMusicExpanded)
-            return false;
-
-        bool deliver;
-        lock (_stateGate)
+        uint ms = checked((uint)Math.Clamp(Math.Round(_autoDismissMs), 1, 60_000));
+        string payload = JsonSerializer.Serialize(new BtNotifyPayload(
+            device.Id,
+            device.Name,
+            (int)device.DeviceType,
+            connected));
+        bool shown = _handle.NotificationCommand(M05Native.BtNotifyOpTryShow, flags, ms, payload);
+        if (shown)
         {
-            if (_disposed) return false;
-            _isVisible = true;
-            StartDismissTimerLocked();
-
-            deliver = QueueNotification(() => ShowRequested?.Invoke(device, connected));
+            _session.DrainEvents();
         }
-        if (deliver) DeliverNotifications();
 
-        return true;
+        return shown;
     }
 
     public void MarkDismissed()
     {
-        lock (_stateGate)
+        lock (_gate)
         {
-            _isVisible = false;
-            StopDismissTimerLocked();
-        }
-    }
-
-    public static Geometry GetIconGeometry(BluetoothDeviceType deviceType)
-    {
-        return deviceType switch
-        {
-            BluetoothDeviceType.Headphones => HeadphonesGeometry,
-            BluetoothDeviceType.Speaker => SpeakerGeometry,
-            BluetoothDeviceType.Keyboard => KeyboardGeometry,
-            BluetoothDeviceType.Mouse => MouseGeometry,
-            BluetoothDeviceType.GameController => GameControllerGeometry,
-            BluetoothDeviceType.Phone => PhoneGeometry,
-            _ => DefaultBluetoothGeometry
-        };
-    }
-
-    private void StartDismissTimerLocked()
-    {
-        StopDismissTimerLocked();
-
-        long generation = ++_dismissGeneration;
-        IDisposable? timer = null;
-        timer = _scheduleDismiss(AutoDismissMs, () =>
-        {
-            bool deliver;
-            lock (_stateGate)
+            if (_disposed)
             {
-                if (_disposed ||
-                    generation != _dismissGeneration ||
-                    !ReferenceEquals(_dismissTimer, timer) ||
-                    !_isVisible)
-                {
-                    return;
-                }
-
-                _dismissTimer = null;
-                ++_dismissGeneration;
-                _isVisible = false;
-                deliver = QueueNotification(() => DismissRequested?.Invoke());
+                return;
             }
-            timer!.Dispose();
-            if (deliver) DeliverNotifications();
-        });
-        _dismissTimer = timer;
+
+            _isVisible = false;
+        }
+
+        _ = _handle.NotificationCommand(M05Native.BtNotifyOpMarkDismissed, 0, 0);
     }
 
-    private static IDisposable ScheduleDismiss(double intervalMs, Action callback)
+    public static Geometry GetIconGeometry(BluetoothDeviceType deviceType) => deviceType switch
     {
-        var timer = new System.Timers.Timer(intervalMs) { AutoReset = false };
-        timer.Elapsed += (_, _) => callback();
-        timer.Start();
-        return timer;
-    }
-
-    private void StopDismissTimerLocked()
-    {
-        ++_dismissGeneration;
-        var timer = _dismissTimer;
-        _dismissTimer = null;
-        timer?.Dispose();
-    }
+        BluetoothDeviceType.Headphones => HeadphonesGeometry,
+        BluetoothDeviceType.Speaker => SpeakerGeometry,
+        BluetoothDeviceType.Keyboard => KeyboardGeometry,
+        BluetoothDeviceType.Mouse => MouseGeometry,
+        BluetoothDeviceType.GameController => GameControllerGeometry,
+        BluetoothDeviceType.Phone => PhoneGeometry,
+        _ => DefaultBluetoothGeometry,
+    };
 
     public void Dispose()
     {
-        lock (_stateGate)
+        lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                return;
+            }
+
             _disposed = true;
             _isVisible = false;
-            StopDismissTimerLocked();
+        }
+
+        _subscription.Dispose();
+        _handle.Dispose();
+        _session.Dispose();
+    }
+
+    private void OnNativeEvent(string kind, JsonElement ev)
+    {
+        if (kind == "btNotificationShow")
+        {
+            HandleNativeShow(ev);
+        }
+        else if (kind == "btNotificationDismiss")
+        {
+            HandleNativeDismiss(ev);
         }
     }
+
+    private void HandleNativeShow(JsonElement ev)
+    {
+        ulong gen = ev.TryGetProperty("generation", out JsonElement g) ? g.GetUInt64() : 0;
+        string json = ev.TryGetProperty("device_json", out JsonElement d) ? d.GetString() ?? "{}" : "{}";
+        BtNotifyPayload? payload = JsonSerializer.Deserialize<BtNotifyPayload>(json);
+        if (payload == null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed || gen < _activeGeneration)
+            {
+                return;
+            }
+
+            _activeGeneration = gen;
+            _isVisible = true;
+        }
+
+        var info = new BluetoothDeviceInfo
+        {
+            Id = payload.Id,
+            Name = payload.Name,
+            DeviceType = (BluetoothDeviceType)payload.DeviceType,
+        };
+        ShowRequested?.Invoke(info, payload.Connected);
+    }
+
+    private void HandleNativeDismiss(JsonElement ev)
+    {
+        ulong gen = ev.TryGetProperty("generation", out JsonElement g) ? g.GetUInt64() : 0;
+        lock (_gate)
+        {
+            if (_disposed || gen != _activeGeneration || !_isVisible)
+            {
+                return;
+            }
+
+            _isVisible = false;
+        }
+
+        DismissRequested?.Invoke();
+    }
+
+    private static Geometry CreateFrozenGeometry(string data)
+    {
+        var geometry = Geometry.Parse(data);
+        geometry.Freeze();
+        return geometry;
+    }
+
+    private sealed record BtNotifyPayload(string Id, string Name, int DeviceType, bool Connected);
 }

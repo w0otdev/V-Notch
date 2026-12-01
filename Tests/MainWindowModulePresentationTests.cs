@@ -61,7 +61,7 @@ public sealed class MainWindowModulePresentationTests
         var window = fixture.Window;
         Field<NotchSettings>(window, "_settings").EnablePrivacyIndicators = true;
         var camera = Field<WebcamCaptureController>(window, "_camera");
-        typeof(WebcamCaptureController).GetField("_isActive", Private)!.SetValue(camera, true);
+        camera.SetTestActiveOverride(true);
         Invoke(window, "UpdatePrivacyIndicators", PrivacyIndicatorState.Empty with { CameraInUse = true, CameraConsumers = new[] { "V-Notch" } });
         Assert.False(Field<PrivacyIndicatorState>(window, "_lastPrivacyState").CameraInUse);
         Assert.Empty(Field<PrivacyIndicatorState>(window, "_lastPrivacyState").CameraConsumers);

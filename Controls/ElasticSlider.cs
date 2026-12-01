@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
@@ -16,50 +17,99 @@ public partial class ElasticSlider : Slider
 {
     private const double TrackEdgePad = 10.0;
 
-    [LibraryImport("VNotch.Native", EntryPoint = "vn_animation_compute_elastic_slider_overscroll")]
-    private static unsafe partial int NativeComputeElasticSliderOverscroll(
-        double overflowPx,
-        double usableWidth,
-        byte reducedMotion,
-        double* outScaleX,
-        double* outScaleY);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderOverscrollRequest
+    {
+        public double OverflowPx;
+        public double UsableWidth;
+        public byte ReducedMotion;
+        private byte _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6;
+    }
 
-    [LibraryImport("VNotch.Native", EntryPoint = "vn_elastic_slider_compute_metrics")]
-    private static unsafe partial int NativeComputeElasticSliderMetrics(
-        double value,
-        double minVal,
-        double maxVal,
-        double tickFreq,
-        double* outFraction,
-        double* outEffectiveStep,
-        int* outTickCount,
-        double* outSnappedValue);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderOverscrollOut
+    {
+        public double ScaleX;
+        public double ScaleY;
+    }
 
-    [LibraryImport("VNotch.Native", EntryPoint = "vn_elastic_slider_compute_indicator_layout")]
-    private static unsafe partial int NativeComputeElasticSliderIndicatorLayout(
-        double value,
-        double minVal,
-        double maxVal,
-        double width,
-        double trackEdgePad,
-        double indicatorWidth,
-        double* outTargetLeft,
-        double* outFillWidth);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderMetricsRequest
+    {
+        public double Value;
+        public double MinVal;
+        public double MaxVal;
+        public double TickFreq;
+    }
 
-    [LibraryImport("VNotch.Native", EntryPoint = "vn_elastic_slider_eval_mouse")]
-    private static unsafe partial int NativeEvalElasticSliderMouse(
-        double mouseX,
-        double width,
-        double trackEdgePad,
-        double minVal,
-        double maxVal,
-        double tickFreq,
-        double* outDragOverflow,
-        double* outClampedFraction,
-        double* outSnappedValue,
-        int* outOverscrollDir);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderMetricsOut
+    {
+        public double Fraction;
+        public double EffectiveStep;
+        public double SnappedValue;
+        public int TickCount;
+        private int _pad0;
+    }
 
-    #region Dependency Properties
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderLayoutRequest
+    {
+        public double Value;
+        public double MinVal;
+        public double MaxVal;
+        public double Width;
+        public double TrackEdgePad;
+        public double IndicatorWidth;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderLayoutOut
+    {
+        public double TargetLeft;
+        public double FillWidth;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_compute_elastic_slider_overscroll_v2")]
+    private static partial int NativeComputeElasticSliderOverscrollV2(
+        in VnElasticSliderOverscrollRequest req,
+        out VnElasticSliderOverscrollOut outScale);
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_elastic_slider_compute_metrics_v2")]
+    private static partial int NativeComputeElasticSliderMetricsV2(
+        in VnElasticSliderMetricsRequest req,
+        out VnElasticSliderMetricsOut outMetrics);
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_elastic_slider_compute_indicator_layout_v2")]
+    private static partial int NativeComputeElasticSliderIndicatorLayoutV2(
+        in VnElasticSliderLayoutRequest req,
+        out VnElasticSliderLayoutOut outLayout);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderEvalRequest
+    {
+        public double MouseX;
+        public double Width;
+        public double TrackEdgePad;
+        public double MinVal;
+        public double MaxVal;
+        public double TickFreq;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnElasticSliderEvalOut
+    {
+        public double DragOverflow;
+        public double ClampedFraction;
+        public double SnappedValue;
+        public int OverscrollDir;
+        private int _pad0;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_elastic_slider_eval_mouse_v2")]
+    private static partial int NativeEvalElasticSliderMouseV2(
+        in VnElasticSliderEvalRequest req,
+        out VnElasticSliderEvalOut outEval);
 
     public static readonly DependencyProperty LabelProperty =
         DependencyProperty.Register(nameof(Label), typeof(string), typeof(ElasticSlider),
@@ -123,8 +173,6 @@ public partial class ElasticSlider : Slider
     {
         if (d is ElasticSlider s) s.UpdateValueText();
     }
-
-    #endregion
 
     private static readonly SolidColorBrush MajorTickBrush = CreateFrozenBrush(52);
     private static readonly SolidColorBrush MinorTickBrush = CreateFrozenBrush(24);
@@ -331,16 +379,22 @@ public partial class ElasticSlider : Slider
         UpdateIndicatorPosition(immediate: true);
     }
 
-    #region Tick Marks & Indicator
-
-    private unsafe double GetNormalizedFraction()
+    private bool TryComputeMetrics(double value, out VnElasticSliderMetricsOut metrics)
     {
-        double f = 0.0, step = 1.0, snapped = Value;
-        int ticks = 1;
-        return NativeComputeElasticSliderMetrics(Value, Minimum, Maximum, TickFrequency, &f, &step, &ticks, &snapped) == 0 ? f : 0.0;
+        var req = new VnElasticSliderMetricsRequest
+        {
+            Value = value,
+            MinVal = Minimum,
+            MaxVal = Maximum,
+            TickFreq = TickFrequency
+        };
+        return NativeComputeElasticSliderMetricsV2(in req, out metrics) == 0;
     }
 
-    private unsafe void DrawTicks()
+    private double GetNormalizedFraction() =>
+        TryComputeMetrics(Value, out var metrics) ? metrics.Fraction : 0.0;
+
+    private void DrawTicks()
     {
         if (_tickCanvas == null || _rootBorder == null) return;
         _tickCanvas.Children.Clear();
@@ -353,10 +407,10 @@ public partial class ElasticSlider : Slider
         double usableWidth = width - TrackEdgePad * 2.0;
         if (usableWidth <= 0) return;
 
-        double currentFraction = 0.0, step = 1.0, snapped = Value;
-        int totalTicks = 1;
-        if (NativeComputeElasticSliderMetrics(Value, Minimum, Maximum, TickFrequency, &currentFraction, &step, &totalTicks, &snapped) != 0)
+        if (!TryComputeMetrics(Value, out var metrics))
             return;
+        double currentFraction = metrics.Fraction;
+        int totalTicks = metrics.TickCount;
 
         for (int i = 0; i <= totalTicks; i++)
         {
@@ -405,7 +459,21 @@ public partial class ElasticSlider : Slider
         }
     }
 
-    private unsafe void UpdateIndicatorPosition(bool immediate = false)
+    private bool TryComputeIndicatorLayout(double width, double indicatorWidth, out VnElasticSliderLayoutOut layout)
+    {
+        var req = new VnElasticSliderLayoutRequest
+        {
+            Value = Value,
+            MinVal = Minimum,
+            MaxVal = Maximum,
+            Width = width,
+            TrackEdgePad = TrackEdgePad,
+            IndicatorWidth = indicatorWidth
+        };
+        return NativeComputeElasticSliderIndicatorLayoutV2(in req, out layout) == 0;
+    }
+
+    private void UpdateIndicatorPosition(bool immediate = false)
     {
         if (_indicator == null || _rootBorder == null) return;
 
@@ -417,9 +485,9 @@ public partial class ElasticSlider : Slider
         double usableWidth = width - TrackEdgePad * 2.0;
         if (usableWidth <= 0) return;
 
-        double targetLeft = 0.0, fill = 0.0;
-        if (NativeComputeElasticSliderIndicatorLayout(Value, Minimum, Maximum, width, TrackEdgePad, _indicator.Width, &targetLeft, &fill) != 0)
+        if (!TryComputeIndicatorLayout(width, _indicator.Width, out var layout))
             return;
+        double targetLeft = layout.TargetLeft;
         double currentLeft = Canvas.GetLeft(_indicator);
 
         Canvas.SetTop(_indicator, (height - _indicator.Height) / 2);
@@ -442,17 +510,10 @@ public partial class ElasticSlider : Slider
         Canvas.SetLeft(_indicator, targetLeft);
     }
 
-    #endregion
-
-    #region Fill
-
-    private unsafe double ComputeTargetFillWidth(double width)
-    {
-        double left = 0.0, fillWidth = 0.0;
-        return NativeComputeElasticSliderIndicatorLayout(Value, Minimum, Maximum, width, TrackEdgePad, _indicator?.Width ?? 0.0, &left, &fillWidth) == 0
-            ? fillWidth
+    private double ComputeTargetFillWidth(double width) =>
+        TryComputeIndicatorLayout(width, _indicator?.Width ?? 0.0, out var layout)
+            ? layout.FillWidth
             : 0.0;
-    }
 
     private void SetFillImmediate()
     {
@@ -514,10 +575,6 @@ public partial class ElasticSlider : Slider
         _fillBorder.Width = targetWidth;
     }
 
-    #endregion
-
-    #region Text
-
     private void UpdateLabelText()
     {
         if (_labelText == null) return;
@@ -543,10 +600,6 @@ public partial class ElasticSlider : Slider
         else
             _valueText.Text = (string.IsNullOrEmpty(ValueFormat) ? val.ToString() : Value.ToString(ValueFormat)) + unit;
     }
-
-    #endregion
-
-    #region Mouse Interaction
 
     protected override void OnPreviewMouseLeftButtonDown(MouseButtonEventArgs e)
     {
@@ -602,12 +655,17 @@ public partial class ElasticSlider : Slider
             AnimateRubberBandRelease();
     }
 
-    private static unsafe (double ScaleX, double ScaleY) ComputeOverscrollScale(double overflowPx, double usableWidth)
+    private static (double ScaleX, double ScaleY) ComputeOverscrollScale(double overflowPx, double usableWidth)
     {
-        double sx = 1.0, sy = 1.0;
         bool reduced = AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation;
-        return NativeComputeElasticSliderOverscroll(overflowPx, usableWidth, reduced ? (byte)1 : (byte)0, &sx, &sy) == 0
-            ? (sx, sy)
+        var req = new VnElasticSliderOverscrollRequest
+        {
+            OverflowPx = overflowPx,
+            UsableWidth = usableWidth,
+            ReducedMotion = reduced ? (byte)1 : (byte)0
+        };
+        return NativeComputeElasticSliderOverscrollV2(in req, out var scale) == 0
+            ? (scale.ScaleX, scale.ScaleY)
             : (1.0, 1.0);
     }
 
@@ -622,14 +680,23 @@ public partial class ElasticSlider : Slider
         double usableWidth = width - TrackEdgePad * 2.0;
         if (usableWidth <= 0) return;
 
-        double dragOverflow = 0.0, clampedFraction = 0.0, snappedValue = Minimum;
-        int overscrollDir = 0;
-        if (NativeEvalElasticSliderMouse(
-            pos.X, width, TrackEdgePad, Minimum, Maximum, TickFrequency,
-            &dragOverflow, &clampedFraction, &snappedValue, &overscrollDir) != 0)
+        var req = new VnElasticSliderEvalRequest
+        {
+            MouseX = pos.X,
+            Width = width,
+            TrackEdgePad = TrackEdgePad,
+            MinVal = Minimum,
+            MaxVal = Maximum,
+            TickFreq = TickFrequency
+        };
+        if (NativeEvalElasticSliderMouseV2(in req, out var eval) != 0)
         {
             return;
         }
+        double dragOverflow = eval.DragOverflow;
+        double clampedFraction = eval.ClampedFraction;
+        double snappedValue = eval.SnappedValue;
+        int overscrollDir = eval.OverscrollDir;
 
         if (overscrollDir < 0)
         {
@@ -660,23 +727,11 @@ public partial class ElasticSlider : Slider
         Value = Math.Max(Minimum, Math.Min(Maximum, snappedValue));
     }
 
-    private unsafe double GetEffectiveTickStep()
-    {
-        double f = 0.0, step = 1.0, snapped = Value;
-        int ticks = 1;
-        return NativeComputeElasticSliderMetrics(Value, Minimum, Maximum, TickFrequency, &f, &step, &ticks, &snapped) == 0 ? step : 1.0;
-    }
+    private double GetEffectiveTickStep() =>
+        TryComputeMetrics(Value, out var metrics) ? metrics.EffectiveStep : 1.0;
 
-    private unsafe double SnapValue(double value)
-    {
-        double f = 0.0, step = 1.0, snapped = value;
-        int ticks = 1;
-        return NativeComputeElasticSliderMetrics(value, Minimum, Maximum, TickFrequency, &f, &step, &ticks, &snapped) == 0 ? snapped : value;
-    }
-
-    #endregion
-
-    #region Scale Animations (rubber-band only)
+    private double SnapValue(double value) =>
+        TryComputeMetrics(value, out var metrics) ? metrics.SnappedValue : value;
 
     private void AnimateScaleImmediate(double scaleX, double scaleY, bool stretchFromLeft)
     {
@@ -706,10 +761,6 @@ public partial class ElasticSlider : Slider
         _rootScale.BeginAnimation(ScaleTransform.ScaleXProperty, ax);
         _rootScale.BeginAnimation(ScaleTransform.ScaleYProperty, ay);
     }
-
-    #endregion
-
-    #region Keyboard Navigation
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
@@ -760,6 +811,4 @@ public partial class ElasticSlider : Slider
         }
         base.OnPreviewKeyDown(e);
     }
-
-    #endregion
 }

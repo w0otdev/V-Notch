@@ -1,0 +1,58 @@
+{
+  "phraseGlossary": [
+    { "text": "yêu xa", "source": "auto", "found": true, "outSource": "vi" },
+    { "text": "  \"YÊU   XA\"! ", "source": "vi", "found": true, "outSource": "vi" },
+    { "text": "ye\u0302u xa", "source": "auto", "found": true, "outSource": "vi" },
+    { "text": "yêu xa", "source": "en", "found": false, "outSource": "" },
+    { "text": "tình yêu", "source": "auto", "found": false, "outSource": "" },
+    { "text": "   ", "source": "auto", "found": false, "outSource": "" }
+  ],
+  "hunyuanSupported": [
+    { "source": "auto", "target": "vi", "expected": true },
+    { "source": "en", "target": "yue", "expected": true },
+    { "source": "zh", "target": "en", "expected": true },
+    { "source": "af", "target": "en", "expected": false },
+    { "source": "en", "target": "af", "expected": false },
+    { "source": "auto", "target": "auto", "expected": false }
+  ],
+  "sanitizeControlTokens": [
+    { "input": "Hello <|endoftext|> world", "expected": "Hello < |endoftext|> world" },
+    { "input": "<start_of_turn>user\nHi<end_of_turn><bos>", "expected": "< start_of_turn >user\nHi< end_of_turn >< bos >" },
+    { "input": "Plain text", "expected": "Plain text" }
+  ],
+  "hasAtLeastLetters": [
+    { "text": "Hello", "min": 5, "expected": true },
+    { "text": "Hello", "min": 6, "expected": false },
+    { "text": "12345\u0660\u0661", "min": 1, "expected": false },
+    { "text": "", "min": 0, "expected": true },
+    { "text": "", "min": 1, "expected": false }
+  ],
+  "detectUnambiguousScript": [
+    { "text": "今日はいい天気です", "expected": "ja" },
+    { "text": "東京", "expected": "" },
+    { "text": "안녕하세요 반갑습니다", "expected": "ko" },
+    { "text": "สวัสดีครับ", "expected": "th" },
+    { "text": "ສະບາຍດີ", "expected": "lo" },
+    { "text": "Καλημέρα κόσμε", "expected": "el" },
+    { "text": "Բարև աշխարհ", "expected": "hy" },
+    { "text": "გამარჯობა", "expected": "ka" },
+    { "text": "Tôi đang ở nhà", "expected": "vi" },
+    { "text": "Tôi đang ở nhà cùng với tất cả mọi người trong gia đình", "expected": "" },
+    { "text": "12345", "expected": "" }
+  ],
+  "splitPassthroughSentences": [
+    { "text": "Hello. World! Next?\nLine", "expected": ["Hello.", "World!", "Next?", "Line"] },
+    { "text": "一。二！三？四", "expected": ["一", "二", "三", "四"] },
+    { "text": "", "expected": [""] }
+  ],
+  "keyboardMash": [
+    { "text": "qwertyuiop", "expected": true },
+    { "text": "  ASDFGHJKL  ", "expected": true },
+    { "text": "zxcvbnm", "expected": true },
+    { "text": "poiuytrewq", "expected": true },
+    { "text": "lkjhgfdsa", "expected": true },
+    { "text": "mnbvcxz", "expected": true },
+    { "text": "hello world", "expected": false },
+    { "text": "qwerty", "expected": false }
+  ]
+}

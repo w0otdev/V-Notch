@@ -82,6 +82,7 @@ public sealed partial class ThinkingOrb : FrameworkElement
     {
         AnimationConfig.ReduceMotionChanged -= OnMotionPreferenceChanged;
         StopClock();
+        DisposeAgentSequence();
     }
 
     private void OnMotionPreferenceChanged()
@@ -130,13 +131,13 @@ public sealed partial class ThinkingOrb : FrameworkElement
     {
         var brushes = new SolidColorBrush[512];
         for (int alpha = 0; alpha < 16; alpha++)
-        for (int gray = 0; gray < 32; gray++)
-        {
-            byte channel = (byte)Math.Round(gray * 255d / 31);
-            var brush = new SolidColorBrush(Color.FromArgb((byte)(alpha * 17), channel, channel, channel));
-            brush.Freeze();
-            brushes[alpha * 32 + gray] = brush;
-        }
+            for (int gray = 0; gray < 32; gray++)
+            {
+                byte channel = (byte)Math.Round(gray * 255d / 31);
+                var brush = new SolidColorBrush(Color.FromArgb((byte)(alpha * 17), channel, channel, channel));
+                brush.Freeze();
+                brushes[alpha * 32 + gray] = brush;
+            }
         return brushes;
     }
 }

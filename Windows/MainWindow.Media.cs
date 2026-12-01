@@ -492,7 +492,7 @@ public partial class MainWindow
 
         inScale.Completed += (s, e) =>
         {
-            if (_thumbnailSwitchGeneration != generation || !_isThumbnailSwitchActive) return;
+            if (_cleanedUp || _compactPillArbiter.IsDisposed || _thumbnailSwitchGeneration != generation || !_isThumbnailSwitchActive) return;
             _isThumbnailSwitchActive = false;
 
             ThumbnailImage.BeginAnimation(OpacityProperty, null);
@@ -688,6 +688,7 @@ public partial class MainWindow
 
     private void ShowMusicVisualizer(bool animate = true, Duration? duration = null)
     {
+        if (_cleanedUp || _compactPillArbiter.IsDisposed) return;
         EnsureCompactPresentationGuard();
         long revision = _compactPillArbiter.Revision;
         if (!_compactPillArbiter.CanRestoreMedia(revision)) return;
@@ -706,6 +707,7 @@ public partial class MainWindow
         var vizFadeIn = MakeAnim(currentOpacity, 1.0, duration ?? _dur200, _easeQuadOut);
         vizFadeIn.Completed += (s, e) =>
         {
+            if (_cleanedUp || _compactPillArbiter.IsDisposed) return;
             if (!_compactPillArbiter.CanRestoreMedia(revision)) return;
             MusicViz.Opacity = 1.0;
             MusicViz.BeginAnimation(OpacityProperty, null);

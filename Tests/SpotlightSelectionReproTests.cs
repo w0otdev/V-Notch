@@ -1,10 +1,10 @@
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Threading;
 using VNotch.Models;
 using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using VNotch.ViewModels;
 using Xunit;
 
@@ -32,12 +32,10 @@ public sealed class SpotlightSelectionReproTests
                     $"app:{i}", SpotlightResultKind.Application, $"App {i}", "Application",
                     $"shell:AppsFolder\\App{i}!App")
             { Score = 900 - i }).ToArray();
-            var service = new SpotlightSearchService(new ISpotlightProvider[]
-            {
-                new InstantProvider(apps)
-            });
+            var backend = new InstantBackend(apps);
             var usagePath = Path.Combine(Path.GetTempPath(), $"vnotch-repro-{Guid.NewGuid():N}.json");
-            var viewModel = new SpotlightViewModel(service, new SpotlightUsageStore(usagePath, () => DateTime.UtcNow));
+            using var usage = new SpotlightUsageStore(usagePath);
+            using var viewModel = new SpotlightViewModel(backend, usage);
 
             var list = new ListBox { DataContext = viewModel };
             list.SetBinding(ListBox.ItemsSourceProperty, new Binding(nameof(viewModel.Results)));
@@ -53,7 +51,6 @@ public sealed class SpotlightSelectionReproTests
             Assert.Equal("app:0", (list.SelectedItem as SpotlightSearchItem)?.Id);
             Assert.Equal(0, list.SelectedIndex);
 
-            // Arrow Down — exactly what MoveSelection does.
             int count = viewModel.Results.Count;
             int next = (list.SelectedIndex + 1 + count) % count;
             list.SelectedIndex = next;
@@ -62,18 +59,15 @@ public sealed class SpotlightSelectionReproTests
             Assert.Equal(1, list.SelectedIndex);
             Assert.Equal("app:1", viewModel.SelectedResult?.Id);
 
-            // Let the deferred phase publish (identical merge) and verify the
-            // user's selection is not snapped back to the first row.
             PumpUntil(() => search.IsCompleted, "search never completed");
             Assert.Equal(1, list.SelectedIndex);
             Assert.Equal("app:1", viewModel.SelectedResult?.Id);
 
-            // A second arrow press keeps working after the merge publish.
             list.SelectedIndex = 2;
             PumpUntil(() => viewModel.SelectedResult?.Id == "app:2", "selection was not transferred to ViewModel");
             Assert.Equal(2, list.SelectedIndex);
             Assert.Equal("app:2", viewModel.SelectedResult?.Id);
-            File.Delete(usagePath);
+            if (File.Exists(usagePath)) File.Delete(usagePath);
         });
     }
 
@@ -105,14 +99,23 @@ public sealed class SpotlightSelectionReproTests
         if (failure != null) throw failure;
     }
 
-    private sealed class InstantProvider(IReadOnlyList<SpotlightSearchItem> items) : ISpotlightProvider
+    private sealed class InstantBackend(IReadOnlyList<SpotlightSearchItem> items) : ISpotlightSearchBackend
     {
-        public bool IsAvailable => true;
-        public bool IsInstant => true;
+        public bool IsWindowsSearchAvailable => true;
 
-        public Task<IReadOnlyList<SpotlightSearchItem>> SearchAsync(
-            string query, int limit, CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<SpotlightSearchItem>>(
-                items.Where(item => item.Score > 0).Take(limit).ToArray());
+        public async IAsyncEnumerable<SearchUpdate> SearchUpdatesAsync(
+            string query,
+            int limit,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            IReadOnlyList<SpotlightSearchItem> batch = items.Where(item => item.Score > 0).Take(limit).ToArray();
+            yield return new SearchUpdate(batch, false, true);
+            await Task.Yield();
+            yield return new SearchUpdate(batch, true, true);
+        }
+
+        public IReadOnlyList<SpotlightSearchItem> GetPinnedApps(int limit) => [];
+        public void CancelQuery() { }
+        public void UpdateLocale() { }
     }
 }

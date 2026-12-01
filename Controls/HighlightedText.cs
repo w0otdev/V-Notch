@@ -1,8 +1,10 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using VNotch.Interop;
 
 namespace VNotch.Controls;
 
@@ -96,27 +98,58 @@ public static partial class HighlightedText
         return mask;
     }
 
-    private static bool FillMatchMask(ReadOnlySpan<char> text, ReadOnlySpan<char> query, Span<bool> mask)
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct VnHighlightMaskRequest
     {
-        Span<byte> byteMask = MemoryMarshal.AsBytes(mask);
-        int rc = vn_highlighted_text_fill_mask(
-            text,
-            text.Length,
-            query,
-            query.Length,
-            byteMask,
-            byteMask.Length,
-            out byte matched);
-        return rc == 0 && matched != 0;
+        internal byte* Text;
+        internal byte* Query;
+        internal uint TextLen;
+        internal uint QueryLen;
+        internal uint MaskCap;
+        internal uint Pad0;
     }
 
-    [LibraryImport("VNotch.Native", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_highlighted_text_fill_mask(
-        ReadOnlySpan<char> text_ptr,
-        int text_len,
-        ReadOnlySpan<char> query_ptr,
-        int query_len,
-        Span<byte> out_mask,
-        int mask_cap,
-        out byte out_matched);
+    private static unsafe bool FillMatchMask(ReadOnlySpan<char> text, ReadOnlySpan<char> query, Span<bool> mask)
+    {
+        const int stackUtf8Bytes = 512;
+        Span<byte> byteMask = MemoryMarshal.AsBytes(mask);
+        int textMax = Encoding.UTF8.GetMaxByteCount(text.Length);
+        int queryMax = Encoding.UTF8.GetMaxByteCount(query.Length);
+
+        byte[]? rentedText = textMax > stackUtf8Bytes ? ArrayPool<byte>.Shared.Rent(textMax) : null;
+        byte[]? rentedQuery = queryMax > stackUtf8Bytes ? ArrayPool<byte>.Shared.Rent(queryMax) : null;
+        Span<byte> textBuf = rentedText is null ? stackalloc byte[stackUtf8Bytes] : rentedText;
+        Span<byte> queryBuf = rentedQuery is null ? stackalloc byte[stackUtf8Bytes] : rentedQuery;
+
+        try
+        {
+            int textLen = Encoding.UTF8.GetBytes(text, textBuf);
+            int queryLen = Encoding.UTF8.GetBytes(query, queryBuf);
+            fixed (byte* pText = textBuf, pQuery = queryBuf)
+            {
+                var req = new VnHighlightMaskRequest
+                {
+                    Text = pText,
+                    Query = pQuery,
+                    TextLen = (uint)textLen,
+                    QueryLen = (uint)queryLen,
+                    MaskCap = (uint)byteMask.Length
+                };
+                int rc = vn_highlighted_text_fill_mask_utf8(in req, byteMask, out byte matched, out _);
+                return rc == (int)NativeStatus.Ok && matched != 0;
+            }
+        }
+        finally
+        {
+            if (rentedText is not null) ArrayPool<byte>.Shared.Return(rentedText);
+            if (rentedQuery is not null) ArrayPool<byte>.Shared.Return(rentedQuery);
+        }
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_highlighted_text_fill_mask_utf8(
+        in VnHighlightMaskRequest req,
+        Span<byte> outMask,
+        out byte outMatched,
+        out uint outWritten);
 }

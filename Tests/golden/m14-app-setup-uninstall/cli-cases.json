@@ -1,0 +1,40 @@
+{
+  "isSetupOrUninstallCases": [
+    { "args": [], "processPath": null, "expected": false },
+    { "args": ["--restart"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": false },
+    { "args": ["--preview-quota", "codex"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": false },
+    { "args": ["--setup"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": true },
+    { "args": ["--SETUP"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": true },
+    { "args": ["--update"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": true },
+    { "args": ["--Update"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": true },
+    { "args": ["--uninstall"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": true },
+    { "args": ["--UNINSTALL", "/S"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": true },
+    { "args": ["--setup-source", "C:\\Temp\\pkg"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": true },
+    { "args": ["--setup-source=C:\\Temp\\pkg"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": true },
+    { "args": ["--SETUP-SOURCE=D:\\pkg"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": true },
+    { "args": ["--setup-source"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": false },
+    { "args": ["--setup-source", "   "], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": false },
+    { "args": ["--setup-source="], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": false },
+    { "args": ["--uninstall-other"], "processPath": "C:\\Apps\\V-Notch\\V-Notch.exe", "expected": false },
+    { "args": [], "processPath": "C:\\Temp\\V-Notch-Setup.exe", "expected": true },
+    { "args": [], "processPath": "C:\\Temp\\my-setup-helper.exe", "expected": true },
+    { "args": [], "processPath": "C:\\Temp\\SETUP.EXE", "expected": true }
+  ],
+  "silentFlagCases": [
+    { "arg": "/S", "expected": true },
+    { "arg": "/s", "expected": true },
+    { "arg": "/silent", "expected": true },
+    { "arg": "/SILENT", "expected": true },
+    { "arg": "--silent", "expected": true },
+    { "arg": "--SiLeNt", "expected": true },
+    { "arg": "/quiet", "expected": true },
+    { "arg": "/QUIET", "expected": true },
+    { "arg": "--quiet", "expected": true },
+    { "arg": "--QUIET", "expected": true },
+    { "arg": "-s", "expected": false },
+    { "arg": "--s", "expected": false },
+    { "arg": "/q", "expected": false },
+    { "arg": "silent", "expected": false },
+    { "arg": "", "expected": false }
+  ]
+}

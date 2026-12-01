@@ -14,57 +14,49 @@ public sealed class SpotlightChatStoreRecoveryTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void CorruptHistoryIsPreservedAndNewChatsCanBeSaved(bool validEncryption)
+    public async Task CorruptLegacyHistoryDoesNotPreventSavingNewChats(bool validEncryption)
     {
         Directory.CreateDirectory(_directory);
         string original = validEncryption ? DataProtection.Protect("{invalid JSON") : "enc:invalid base64";
         File.WriteAllText(ChatPath, original);
-        var store = new SpotlightChatStore(ChatPath);
+        using var store = new SpotlightChatStore(ChatPath);
 
-        Assert.Empty(store.Load());
-        Assert.False(File.Exists(ChatPath));
-        string recovery = Assert.Single(Directory.GetFiles(_directory, "chats.enc.*.corrupt"));
-        Assert.Equal(original, File.ReadAllText(recovery));
-        Assert.True(store.Save([new SpotlightSavedChat { Draft = "new conversation" }]));
-        Assert.Equal("new conversation", Assert.Single(new SpotlightChatStore(ChatPath).Load()).Draft);
-        Assert.Equal(original, File.ReadAllText(recovery));
+        Assert.Empty((await store.ListAsync(0, 40)).Items);
+        var saved = new SpotlightSavedChat { Draft = "new conversation" };
+        await store.SaveChatAsync(saved);
+        await store.FlushAsync();
+
+        using var reloaded = new SpotlightChatStore(ChatPath);
+        ChatSummary summary = Assert.Single((await reloaded.ListAsync(0, 40)).Items);
+        Assert.Equal("new conversation", (await reloaded.LoadAsync(summary.Id))!.Draft);
     }
 
     [Fact]
-    public void FailedQuarantinePreservesTheEncryptedOriginalUntilARetrySucceeds()
+    public async Task MultipleChatsPersistAndDeleteAcrossStoreInstances()
     {
         Directory.CreateDirectory(_directory);
-        const string original = "enc:invalid base64";
-        File.WriteAllText(ChatPath, original);
-        var store = new SpotlightChatStore(ChatPath);
-        using (var handle = new FileStream(ChatPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            Assert.Empty(store.Load());
-            Assert.False(store.Save([new SpotlightSavedChat { Draft = "must not overwrite" }]));
-            Assert.Equal(original, File.ReadAllText(ChatPath));
-            Assert.Empty(Directory.GetFiles(_directory, "*.corrupt"));
-        }
-        Assert.Empty(store.Load());
-        Assert.Equal(original, File.ReadAllText(Assert.Single(Directory.GetFiles(_directory, "*.corrupt"))));
-        Assert.True(store.Save([new SpotlightSavedChat { Draft = "new history" }]));
-    }
+        var first = new SpotlightSavedChat { Draft = "first chat" };
+        var second = new SpotlightSavedChat { Draft = "second chat" };
 
-    [Fact]
-    public void TemporarilyLockedHistoryIsNotQuarantinedOrOverwritten()
-    {
-        var store = new SpotlightChatStore(ChatPath);
-        Assert.True(store.Save([new SpotlightSavedChat { Draft = "existing conversation" }]));
-        string original = File.ReadAllText(ChatPath);
-        using (var handle = new FileStream(ChatPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        using (var store = new SpotlightChatStore(ChatPath))
         {
-            Assert.Empty(store.Load());
-            Assert.False(store.Save([new SpotlightSavedChat { Draft = "must not overwrite" }]));
-            Assert.Empty(Directory.GetFiles(_directory, "*.corrupt"));
+            await store.SaveChatAsync(first);
+            await store.SaveChatAsync(second);
+            await store.FlushAsync();
         }
-        Assert.Equal(original, File.ReadAllText(ChatPath));
-        Assert.Equal("existing conversation", Assert.Single(store.Load()).Draft);
-        Assert.True(store.Save([new SpotlightSavedChat { Draft = "after retry" }]));
-        Assert.Equal("after retry", Assert.Single(store.Load()).Draft);
+
+        using (var reopened = new SpotlightChatStore(ChatPath))
+        {
+            ChatPage page = await reopened.ListAsync(0, 40);
+            Assert.Equal(2, page.TotalCount);
+            await reopened.DeleteAsync(first.Id);
+            await reopened.FlushAsync();
+        }
+
+        using var finalReader = new SpotlightChatStore(ChatPath);
+        ChatSummary remaining = Assert.Single((await finalReader.ListAsync(0, 40)).Items);
+        Assert.Equal(second.Id, remaining.Id);
+        Assert.Equal("second chat", (await finalReader.LoadAsync(remaining.Id))!.Draft);
     }
 
     public void Dispose()

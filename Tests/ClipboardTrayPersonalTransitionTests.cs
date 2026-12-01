@@ -193,7 +193,7 @@ public sealed class ClipboardTrayPersonalTransitionTests
     [Fact]
     public void CategoryPillNativeKinematicsComputesLiquidStretchAndSquash()
     {
-        int rc = ClipboardTray.vn_animation_compute_category_pill_motion(0, 64, 240, 80, 0, out var motion);
+        int rc = ClipboardTray.ComputeCategoryPillMotion(0, 64, 240, 80, 0, out var motion);
         Assert.Equal(0, rc);
         Assert.Equal(0.8, motion.StartScaleX, 3);
         Assert.True(motion.PeakScaleX > 1.0);
@@ -204,13 +204,13 @@ public sealed class ClipboardTrayPersonalTransitionTests
         Assert.InRange(motion.GlowPeakOpacity, 0.55, 0.95);
         Assert.Equal(280, motion.DurationMs);
 
-        int reducedRc = ClipboardTray.vn_animation_compute_category_pill_motion(0, 64, 240, 80, 1, out var reduced);
+        int reducedRc = ClipboardTray.ComputeCategoryPillMotion(0, 64, 240, 80, 1, out var reduced);
         Assert.Equal(0, reducedRc);
         Assert.Equal(1.0, reduced.PeakScaleX, 3);
         Assert.Equal(1.0, reduced.DipScaleY, 3);
         Assert.Equal(0, reduced.DurationMs);
 
-        int invalidRc = ClipboardTray.vn_animation_compute_category_pill_motion(0, 64, 240, 0, 0, out _);
+        int invalidRc = ClipboardTray.ComputeCategoryPillMotion(0, 64, 240, 0, 0, out _);
         Assert.True(invalidRc < 0);
     }
 

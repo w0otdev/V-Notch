@@ -1,11 +1,11 @@
 using System.Buffers;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services.Clipboard;
 using VNotch.ViewModels;
@@ -14,44 +14,6 @@ namespace VNotch.Controls;
 
 public sealed partial class ClipboardTray
 {
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_selection_scroll_speed(
-        double x,
-        double width,
-        out double outSpeed);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_selection_compute_lasso_range(
-        int cardCount,
-        int refIndex,
-        double containerWidth,
-        double marginLeft,
-        double marginRight,
-        double originX,
-        double originY,
-        double containerHeight,
-        double scrollOffset,
-        double rectLeft,
-        double rectTop,
-        double rectRight,
-        double rectBottom,
-        double rowTop,
-        double rowBottom,
-        byte swept,
-        out int outFirst,
-        out int outLast,
-        out byte outHitsRow,
-        out byte outExpandVertical);
-
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_selection_filter_ordered_indices(
-        ReadOnlySpan<int> selectedIndices,
-        int selectedCount,
-        int cardCount,
-        Span<byte> scratchMask,
-        Span<int> outOrderedIndices,
-        out int outCount);
-
     private (string Category, string Query)? _pendingSelectAll;
 
     private bool SelectAllTrayItems(DependencyObject? source)
@@ -255,8 +217,8 @@ public sealed partial class ClipboardTray
 
     internal static double SelectionScrollSpeed(double x, double width)
     {
-        _ = vn_clipboard_selection_scroll_speed(x, width, out double speed);
-        return speed;
+        var req = new M08Native.VnClipboardSelectionReq { Op = 2, X = x, Width = width };
+        return M08Native.EvalSelection(ref req).ScrollSpeed;
     }
 
     private void ScrollSelection(double seconds)
@@ -297,27 +259,31 @@ public sealed partial class ClipboardTray
             if (index < 0 || !SelectionSurface.IsAncestorOf(container)) continue;
             foundContainer = true;
             var origin = container.TranslatePoint(new Point(), SelectionSurface);
-            _ = vn_clipboard_selection_compute_lasso_range(
-                _cards.Count,
-                index,
-                container.ActualWidth,
-                container.Margin.Left,
-                container.Margin.Right,
-                origin.X,
-                origin.Y,
-                container.ActualHeight,
-                offset,
-                rectangle.Left,
-                rectangle.Top,
-                rectangle.Right,
-                rectangle.Bottom,
-                row.Top,
-                row.Bottom,
-                swept ? (byte)1 : (byte)0,
-                out int first,
-                out int last,
-                out byte hitsRowByte,
-                out byte expandVerticalByte);
+            var lassoReq = new M08Native.VnClipboardSelectionReq
+            {
+                Op = 3,
+                ItemCount = _cards.Count,
+                RefIndex = index,
+                Flags = swept ? 16u : 0u,
+                Width = container.ActualWidth,
+                MarginLeft = container.Margin.Left,
+                MarginRight = container.Margin.Right,
+                OriginX = origin.X,
+                OriginY = origin.Y,
+                ContainerHeight = container.ActualHeight,
+                ScrollOffset = offset,
+                RectLeft = rectangle.Left,
+                RectTop = rectangle.Top,
+                RectRight = rectangle.Right,
+                RectBottom = rectangle.Bottom,
+                RowTop = row.Top,
+                RowBottom = row.Bottom,
+            };
+            var lassoResp = M08Native.EvalSelection(ref lassoReq);
+            int first = lassoResp.StartOrFirst;
+            int last = lassoResp.EndOrLast;
+            byte hitsRowByte = lassoResp.HitsRow;
+            byte expandVerticalByte = lassoResp.ExpandVertical;
             bool hitsRow = hitsRowByte != 0;
             if (expandVerticalByte != 0)
             {
@@ -433,10 +399,8 @@ public sealed partial class ClipboardTray
         }
 
         int[]? rentedSel = selCount > 512 ? ArrayPool<int>.Shared.Rent(selCount) : null;
-        byte[]? rentedMask = cardCount > 1024 ? ArrayPool<byte>.Shared.Rent(cardCount) : null;
         int[]? rentedOrdered = cardCount > 512 ? ArrayPool<int>.Shared.Rent(cardCount) : null;
         Span<int> selIndices = rentedSel != null ? rentedSel.AsSpan(0, selCount) : stackalloc int[selCount];
-        Span<byte> scratchMask = rentedMask != null ? rentedMask.AsSpan(0, cardCount) : stackalloc byte[cardCount];
         Span<int> orderedIndices = rentedOrdered != null ? rentedOrdered.AsSpan(0, cardCount) : stackalloc int[cardCount];
 
         try
@@ -452,8 +416,24 @@ public sealed partial class ClipboardTray
                     selIndices[idxCount++] = slot;
             }
 
-            _ = vn_clipboard_selection_filter_ordered_indices(
-                selIndices[..idxCount], idxCount, cardCount, scratchMask, orderedIndices, out int outCount);
+            int outCount;
+            unsafe
+            {
+                fixed (int* inPtr = selIndices)
+                fixed (int* outPtr = orderedIndices)
+                {
+                    var req = new M08Native.VnClipboardSelectionReq
+                    {
+                        Op = 4,
+                        ItemCount = cardCount,
+                        IndicesPtr = idxCount == 0 ? null : inPtr,
+                        IndicesLen = (uint)idxCount,
+                        OutIndicesPtr = outPtr,
+                        OutIndicesCap = (uint)orderedIndices.Length,
+                    };
+                    outCount = M08Native.EvalSelection(ref req).WrittenCount;
+                }
+            }
             if (outCount <= 0) return [];
             var result = new ClipboardCardViewModel[outCount];
             for (int i = 0; i < outCount; i++)
@@ -463,7 +443,6 @@ public sealed partial class ClipboardTray
         finally
         {
             if (rentedSel != null) ArrayPool<int>.Shared.Return(rentedSel);
-            if (rentedMask != null) ArrayPool<byte>.Shared.Return(rentedMask);
             if (rentedOrdered != null) ArrayPool<int>.Shared.Return(rentedOrdered);
         }
     }

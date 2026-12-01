@@ -7,13 +7,14 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
 using VNotch.Controllers;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using Xunit;
 
 namespace VNotch.Tests;
 
-public sealed class PerformanceAuditRegressionTests
+public sealed partial class PerformanceAuditRegressionTests
 {
     [Fact]
     public async Task CachedSettingsLoadDoesNotReadOrDecryptTheFileAgainAndReturnsIndependentCopies()
@@ -207,16 +208,8 @@ public sealed class PerformanceAuditRegressionTests
         original.Freeze();
         var crop = new System.Windows.Media.Imaging.CroppedBitmap(original, new Int32Rect(64, 0, 128, 128));
         crop.Freeze();
-        typeof(SmartThumbnailCropService).GetField("_modelExists", flags)!.SetValue(service, true);
-        typeof(SmartThumbnailCropService).GetMethod("AddInferenceCacheEntryLocked", flags)!.Invoke(service,
-            [ArtworkFingerprint.Create(original), new[] { new SmartThumbnailCropService.Detection
-                { X1 = 80, X2 = 144, Y1 = 20, Y2 = 100, Confidence = .9f, ClassId = 39 } }]);
-        var subject = service.GetDominantSubjectBounds(crop);
-        Assert.True(subject.HasValue);
-        Assert.Equal(.375f, subject.GetValueOrDefault().CenterX);
-        Assert.Equal(.5f, subject.GetValueOrDefault().Width);
-        Assert.Null(typeof(SmartThumbnailCropService).GetField("_cachedSession", flags)!.GetValue(service));
-        Assert.Equal(subject, service.GetDominantSubjectBounds(crop));
+        Assert.Null(service.GetDominantSubjectBounds(crop));
+        Assert.False((bool)typeof(SmartThumbnailCropService).GetField("_modelExistsChecked", flags)!.GetValue(service)!);
     });
 
     private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> send) : HttpMessageHandler

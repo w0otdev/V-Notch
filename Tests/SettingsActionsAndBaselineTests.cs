@@ -23,7 +23,6 @@ public sealed class SettingsActionsAndBaselineTests
         SharedStaTestRunner.Run(() =>
         {
             LogLevel prevLogLevel = RuntimeLog.MinimumLevel;
-            bool prevInspection = WindowTitleScanner.IsBrowserUrlInspectionAllowed();
             try
             {
                 var initial = new NotchSettings
@@ -132,7 +131,6 @@ public sealed class SettingsActionsAndBaselineTests
             {
                 Loc.SetLanguage("en");
                 RuntimeLog.MinimumLevel = prevLogLevel;
-                WindowTitleScanner.UpdateInspectionAllowed(prevInspection);
                 ProcessPriorityPolicy.Apply(ProcessPriorityPolicy.Normal);
             }
         });
@@ -187,11 +185,10 @@ public sealed class SettingsActionsAndBaselineTests
         });
 
     [Fact]
-    public void RevertLivePreviewIfNeeded_RestoresProcessPriorityUrlInspectionLogLevelAnimationFpsAndLanguage() =>
+    public void RevertLivePreviewIfNeeded_RestoresProcessPriorityLogLevelAnimationFpsAndLanguage() =>
         SharedStaTestRunner.Run(() =>
         {
             LogLevel prevLogLevel = RuntimeLog.MinimumLevel;
-            bool prevInspection = WindowTitleScanner.IsBrowserUrlInspectionAllowed();
             try
             {
                 var baseline = new NotchSettings
@@ -207,7 +204,6 @@ public sealed class SettingsActionsAndBaselineTests
                 };
 
                 Loc.SetLanguage("vi");
-                WindowTitleScanner.UpdateInspectionAllowed(true);
                 RuntimeLog.MinimumLevel = LogLevel.Info;
                 AnimationConfig.Configure(120, false);
                 ProcessPriorityPolicy.Apply(ProcessPriorityPolicy.Normal);
@@ -222,7 +218,6 @@ public sealed class SettingsActionsAndBaselineTests
                     // Simulate unapplied live preview mutations across subsystems
                     Loc.SetLanguage("en");
                     ProcessPriorityPolicy.Apply(ProcessPriorityPolicy.High);
-                    WindowTitleScanner.UpdateInspectionAllowed(false);
                     RuntimeLog.MinimumLevel = LogLevel.Debug;
                     AnimationConfig.Configure(60, false);
 
@@ -235,14 +230,12 @@ public sealed class SettingsActionsAndBaselineTests
                     window.ApplyPreview(mutated);
 
                     Assert.Equal("en", Loc.CurrentLanguage);
-                    Assert.False(WindowTitleScanner.IsBrowserUrlInspectionAllowed());
                     Assert.Equal(LogLevel.Debug, RuntimeLog.MinimumLevel);
                     Assert.Equal(60, AnimationConfig.TargetFps);
 
                     typeof(SettingsWindow).GetMethod("RevertLivePreviewIfNeeded", PrivateFlags)!.Invoke(window, null);
 
                     Assert.Equal("vi", Loc.CurrentLanguage);
-                    Assert.True(WindowTitleScanner.IsBrowserUrlInspectionAllowed());
                     Assert.Equal(LogLevel.Info, RuntimeLog.MinimumLevel);
                     Assert.Equal(120, AnimationConfig.TargetFps);
                     Assert.Equal(ProcessPriorityClass.Normal, Process.GetCurrentProcess().PriorityClass);
@@ -256,11 +249,36 @@ public sealed class SettingsActionsAndBaselineTests
             {
                 Loc.SetLanguage("en");
                 RuntimeLog.MinimumLevel = prevLogLevel;
-                WindowTitleScanner.UpdateInspectionAllowed(prevInspection);
                 AnimationConfig.Configure(AnimationConfig.MaxFps, true);
                 ProcessPriorityPolicy.Apply(ProcessPriorityPolicy.Normal);
             }
         });
+
+    [Fact]
+    public void SettingsAsyncEventHandlersAvoidAsyncVoid()
+    {
+        string[] handlerNames =
+        [
+            "Apply_Click",
+            "Save_Click",
+            "BatteryDeviceCombo_DropDownOpened",
+            "AiUsageRefresh_Click",
+            "ViewChangelog_Click",
+            "ClearLog_Click",
+            "TranslationDownload_Click",
+            "TranslationImport_Click",
+            "TranslationRemove_Click",
+            "ImportSettings_Click",
+            "PerformancePresetRow_Click",
+            "TranslationCustomImport_Click"
+        ];
+
+        foreach (string name in handlerNames)
+        {
+            var method = typeof(SettingsWindow).GetMethod(name, PrivateFlags)!;
+            Assert.Null(method.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>());
+        }
+    }
 
     private sealed class RecordingService : ISettingsApplicationService
     {

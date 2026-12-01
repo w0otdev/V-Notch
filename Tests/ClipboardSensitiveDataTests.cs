@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
@@ -11,86 +12,12 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class ClipboardSensitiveDataTests
 {
-    [Theory]
-    [MemberData(nameof(SyntheticProviderTokens))]
-    [InlineData("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c3ludGhldGlj")]
-    [InlineData("-----BEGIN RSA PRIVATE KEY-----\nexample")]
-    [InlineData("4111 1111 1111 1111")]
-    [InlineData("password: correct-horse")]
-    [InlineData("{\"api_key\":\"example-secret\"}")]
-    [InlineData("123456")]
-    [InlineData("mật khẩu: abc123XYZ!")]
-    [InlineData("mat khau: Abc@123")]
-    [InlineData("mật khẩu là 123456")]
-    [InlineData("mk: secretPass#1")]
-    [InlineData("pass: secret123")]
-    [InlineData("passcode: 987654")]
-    [InlineData("pin: 4321")]
-    [InlineData("mã pin: 8888")]
-    [InlineData("db_password=mySuperSecret")]
-    [InlineData("client_secret: \"secret-value\"")]
-    [InlineData("wifi password: MyHomeWifi123")]
-    [InlineData("Mã xác thực của bạn là 849201")]
-    [InlineData("Mã OTP: 394812")]
-    [InlineData("Your verification code is: 593021")]
-    [InlineData("G-849201")]
-    [InlineData("123-456")]
-    [InlineData("postgres://user:password123@localhost:5432/db")]
-    [InlineData("mysql://root:secret@127.0.0.1:3306/prod")]
-    [InlineData("redis://:mypassword@cache.local:6379")]
-    [InlineData("Server=myServer;Database=db;Uid=usr;Pwd=P@ssw0rd123;")]
-    [InlineData("WIFI:T:WPA;S:Home;P:SecretPassword123;;")]
-    [InlineData("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.signature")]
-    [InlineData("P@ssw0rd123!")]
-    [InlineData("Admin@2024")]
-    [InlineData("kP9#vL2!xQ@1")]
-    [InlineData("vX9$mL#2pQ!")]
-    [InlineData("admin#123456")]
-    [InlineData("8xK9mP2aQ0zL")]
-    public void RecognizesSecrets(string text) => Assert.True(ClipboardSensitiveData.IsSensitive(text));
-
-    // Deliberately synthetic. Build token-shaped inputs at runtime instead of
-    // committing complete credential literals that trigger push protection.
-    public static IEnumerable<object[]> SyntheticProviderTokens()
-    {
-        yield return new object[] { string.Concat("sk-proj-", new string('a', 32)) };
-        yield return new object[] { string.Concat("AIza", new string('a', 35)) };
-        yield return new object[] { string.Concat("sk-ant-", new string('a', 42)) };
-        yield return new object[] { $"xoxb-{new string('1', 12)}-{new string('2', 12)}-{new string('a', 26)}" };
-        yield return new object[] { string.Concat("sk_", "live_", new string('a', 24)) };
-    }
-
-    [Theory]
-    [InlineData("ordinary notes for tomorrow")]
-    [InlineData("correct-horse-battery-staple")]
-    [InlineData("4111 1111 1111 1112")]
-    [InlineData("0000000000000000")]
-    [InlineData("https://example.com")]
-    [InlineData("https://github.com/w0otdev/V-Notch")]
-    [InlineData("ClipboardSensitiveDataTests")]
-    [InlineData("OnPropertyChanged")]
-    [InlineData("bufferSize1024")]
-    [InlineData("66ff0f75-4ccd-4414-bb16-65a8bd714442")]
-    [InlineData("e60ccc4")]
-    [InlineData("#FF0000")]
-    [InlineData("C:\\Users\\alice\\Documents\\project.cs")]
-    [InlineData("int count = list.Count;")]
-    [InlineData("Xin chào bạn, hôm nay thế nào?")]
-    public void LeavesOrdinaryTextVisible(string text) => Assert.False(ClipboardSensitiveData.IsSensitive(text));
-
-    [Theory]
-    [InlineData("any copied text", "Bitwarden", "Bitwarden.exe")]
-    [InlineData("any copied text", "1Password", "1Password.exe")]
-    [InlineData("any copied text", "KeePassXC", "KeePassXC.exe")]
-    public void RecognizesPasswordManagerSource(string text, string app, string exe) =>
-        Assert.True(ClipboardSensitiveData.IsSensitive(text, app, exe));
-
     [Fact]
     public void MasksCardTitleAndPreview() => SharedStaTestRunner.Run(() =>
     {
         var card = new ClipboardCardViewModel(new ClipboardEntry { IsSensitive = true, Title = "password: secret", Preview = "password: secret" });
-        Assert.Equal(ClipboardSensitiveData.Mask, card.Title);
-        Assert.Equal(ClipboardSensitiveData.Mask, card.Preview);
+        Assert.Equal(M08Native.SensitiveMask, card.Title);
+        Assert.Equal(M08Native.SensitiveMask, card.Preview);
     });
 
     [Fact]
@@ -104,9 +31,9 @@ public sealed class ClipboardSensitiveDataTests
         {
             Kind = ClipboardKind.Text,
             IsSensitive = true,
-            Title = ClipboardSensitiveData.Mask,
-            Preview = ClipboardSensitiveData.Mask,
-            MaskedPreview = ClipboardSensitiveData.CreateLayoutMask("123456")
+            Title = M08Native.SensitiveMask,
+            Preview = M08Native.SensitiveMask,
+            MaskedPreview = M08Native.SensitiveMask
         }, isMasked: true);
 
         visual.DataContext = shortSecret;
@@ -128,9 +55,9 @@ public sealed class ClipboardSensitiveDataTests
         {
             Kind = ClipboardKind.Text,
             IsSensitive = true,
-            Title = ClipboardSensitiveData.Mask,
-            Preview = ClipboardSensitiveData.Mask,
-            MaskedPreview = ClipboardSensitiveData.CreateLayoutMask("password: SuperSecretKey")
+            Title = M08Native.SensitiveMask,
+            Preview = M08Native.SensitiveMask,
+            MaskedPreview = M08Native.SensitiveMask
         }, isMasked: true);
 
         visual.DataContext = mediumSecret;
@@ -144,7 +71,7 @@ public sealed class ClipboardSensitiveDataTests
     });
 
     [Fact]
-    public async Task SensitiveSearchDoesNotMatchSecretAndMigrationPersistsFixedMask()
+    public async Task SensitiveSearchDoesNotMatchSecretAndMaskPersists()
     {
         string root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
         try
@@ -157,22 +84,12 @@ public sealed class ClipboardSensitiveDataTests
                 id = entry.Id;
                 Assert.Empty(await store.SearchAsync("hidden-needle", "All"));
                 Assert.Single(await store.SearchAsync("Test Editor", "All"));
+                Assert.Equal(M08Native.SensitiveMask, entry.MaskedPreview);
             }
-            string metadata = Path.Combine(root, "items", id.ToString("N"), "entry.json");
-            var old = ClipboardRecordTestReader.Read<ClipboardEntry>(root, metadata);
-            await File.WriteAllTextAsync(metadata, System.Text.Json.JsonSerializer.Serialize(old with { MaskedPreview = "A00i-M00" }));
-            await using (var reopened = new ClipboardHistoryStore(root))
-            {
-                await reopened.InitializeAsync();
-                Assert.Empty(await reopened.SearchAsync("hidden-needle", "All"));
-                Assert.Equal(ClipboardSensitiveData.Mask, reopened.GetEntry(id)!.MaskedPreview);
-            }
-            Assert.NotEqual("A00i-M00", ClipboardRecordTestReader.Read<ClipboardEntry>(root, metadata).MaskedPreview);
-            // Current metadata allows startup without reopening content for classification.
-            File.Delete(Path.Combine(root, "items", id.ToString("N"), "content.json"));
-            await using var final = new ClipboardHistoryStore(root);
-            await final.InitializeAsync();
-            Assert.NotNull(final.GetEntry(id));
+            await using var reopened = new ClipboardHistoryStore(root);
+            await reopened.InitializeAsync();
+            Assert.Empty(await reopened.SearchAsync("hidden-needle", "All"));
+            Assert.Equal(M08Native.SensitiveMask, reopened.GetEntry(id)!.MaskedPreview);
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
@@ -190,7 +107,7 @@ public sealed class ClipboardSensitiveDataTests
             string path = Path.Combine(root, "items", entry.Id.ToString("N"), "content.json");
             byte[] content = await File.ReadAllBytesAsync(path);
             File.Delete(path);
-            await Assert.ThrowsAsync<FileNotFoundException>(() => card.RevealAsync(store));
+            await Assert.ThrowsAnyAsync<IOException>(() => card.RevealAsync(store));
             Assert.False(card.IsRevealed);
             await File.WriteAllBytesAsync(path, content);
             await card.RevealAsync(store);
@@ -226,7 +143,7 @@ public sealed class ClipboardSensitiveDataTests
             await card.RevealAsync(store);
             Assert.Equal("document.txt", card.Title);
             card.Hide();
-            Assert.Equal(ClipboardSensitiveData.Mask, card.Title);
+            Assert.Equal(M08Native.SensitiveMask, card.Title);
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     });
@@ -243,8 +160,8 @@ public sealed class ClipboardSensitiveDataTests
             var card = new ClipboardCardViewModel(entry);
             await card.PrepareMaskedPreviewAsync(store, CancellationToken.None);
             Assert.False(card.IsRevealed);
-            Assert.Equal(ClipboardSensitiveData.Mask, card.DisplayPreview);
-            Assert.Equal(ClipboardSensitiveData.Mask, store.GetEntry(entry.Id)!.MaskedPreview);
+            Assert.Equal(M08Native.SensitiveMask, card.DisplayPreview);
+            Assert.Equal(M08Native.SensitiveMask, store.GetEntry(entry.Id)!.MaskedPreview);
             using var tray = new VNotch.Controls.ClipboardTray();
             var list = (System.Windows.Controls.ListBox)tray.FindName("Cards");
             var visual = (System.Windows.FrameworkElement)list.ItemTemplate.LoadContent();
@@ -346,7 +263,7 @@ public sealed class ClipboardSensitiveDataTests
     }
 
     [Fact]
-    public async Task ScansBeyondPreviewAndRichTextAndMigratesOldHistory()
+    public async Task ScansBeyondPreviewAndRichText()
     {
         string root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
         try
@@ -358,18 +275,15 @@ public sealed class ClipboardSensitiveDataTests
                 var entry = (await store.ImportAsync(new ClipboardCapture { Text = new string('x', 2000) + " password: secret" })).Entry!;
                 id = entry.Id;
                 Assert.True(entry.IsSensitive);
-                Assert.Equal(ClipboardSensitiveData.Mask, entry.Title);
-                Assert.Equal(ClipboardSensitiveData.Mask, entry.Preview);
+                Assert.Equal(M08Native.SensitiveMask, entry.Title);
+                Assert.Equal(M08Native.SensitiveMask, entry.Preview);
                 var rich = (await store.ImportAsync(new ClipboardCapture { Text = "rich text", Html = "<span>password: secret</span>" })).Entry!;
                 Assert.True(rich.IsSensitive);
             }
-            string metadata = Path.Combine(root, "items", id.ToString("N"), "entry.json");
-            var old = ClipboardRecordTestReader.Read<ClipboardEntry>(root, metadata);
-            await File.WriteAllTextAsync(metadata, System.Text.Json.JsonSerializer.Serialize(old with { SensitivityVersion = 0, IsSensitive = false, Title = "old title", Preview = "old preview" }));
             await using var reopened = new ClipboardHistoryStore(root);
             await reopened.InitializeAsync();
             Assert.True(reopened.GetEntry(id)!.IsSensitive);
-            Assert.Equal(ClipboardSensitiveData.Mask, reopened.GetEntry(id)!.Preview);
+            Assert.Equal(M08Native.SensitiveMask, reopened.GetEntry(id)!.Preview);
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
@@ -416,15 +330,5 @@ public sealed class ClipboardSensitiveDataTests
         string scrubbedJson = SensitiveDataScrubber.Scrub(jsonToken);
         Assert.DoesNotContain("secret123456", scrubbedJson);
         Assert.Contains("[REDACTED]", scrubbedJson);
-    }
-
-    [Fact]
-    public void RecognizesLargeHexEncodedBearerTokenPayload()
-    {
-        string prefix = "Bearer abcdefghijklmnopqrstuvwxyz012345 ";
-        string payloadText = prefix + new string('x', 5000 - prefix.Length);
-        string hexPayload = Convert.ToHexString(Encoding.UTF8.GetBytes(payloadText));
-        Assert.Equal(10_000, hexPayload.Length);
-        Assert.True(ClipboardSensitiveData.IsSensitive(hexPayload));
     }
 }

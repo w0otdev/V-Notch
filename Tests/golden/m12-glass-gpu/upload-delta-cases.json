@@ -1,0 +1,43 @@
+{
+  "cases": [
+    {
+      "name": "identical_6x4",
+      "rowBytes": 16,
+      "srcStride": 16,
+      "dstStride": 16,
+      "height": 6,
+      "status": 0,
+      "expectedTop": 0,
+      "expectedBottom": 0,
+      "srcBase64": "AwoRGB8mLTQ7QklQV15lbCIpMDc+RUxTWmFob3Z9hItBSE9WXWRrcnmAh46VnKOqYGdudXyDipGYn6attLvCyX+GjZSboqmwt77FzNPa4eiepayzusHIz9bd5Ovy+QAH",
+      "dstBeforeBase64": "AwoRGB8mLTQ7QklQV15lbCIpMDc+RUxTWmFob3Z9hItBSE9WXWRrcnmAh46VnKOqYGdudXyDipGYn6attLvCyX+GjZSboqmwt77FzNPa4eiepayzusHIz9bd5Ovy+QAH",
+      "dstAfterBase64": "AwoRGB8mLTQ7QklQV15lbCIpMDc+RUxTWmFob3Z9hItBSE9WXWRrcnmAh46VnKOqYGdudXyDipGYn6attLvCyX+GjZSboqmwt77FzNPa4eiepayzusHIz9bd5Ovy+QAH"
+    },
+    {
+      "name": "single_middle_row_2_of_6",
+      "rowBytes": 16,
+      "srcStride": 16,
+      "dstStride": 16,
+      "height": 6,
+      "status": 0,
+      "expectedTop": 2,
+      "expectedBottom": 3,
+      "srcBase64": "AwoRGB8mLTQ7QklQV15lbCIpMDc+RUxTWmFob3Z9hItBSE9WomRrcnmAh46VnKOqYGdudXyDipGYn6attLvCyX+GjZSboqmwt77FzNPa4eiepayzusHIz9bd5Ovy+QAH",
+      "dstBeforeBase64": "AwoRGB8mLTQ7QklQV15lbCIpMDc+RUxTWmFob3Z9hItBSE9WXWRrcnmAh46VnKOqYGdudXyDipGYn6attLvCyX+GjZSboqmwt77FzNPa4eiepayzusHIz9bd5Ovy+QAH",
+      "dstAfterBase64": "AwoRGB8mLTQ7QklQV15lbCIpMDc+RUxTWmFob3Z9hItBSE9WomRrcnmAh46VnKOqYGdudXyDipGYn6attLvCyX+GjZSboqmwt77FzNPa4eiepayzusHIz9bd5Ovy+QAH"
+    },
+    {
+      "name": "strided_span_1_to_5",
+      "rowBytes": 12,
+      "srcStride": 20,
+      "dstStride": 24,
+      "height": 6,
+      "status": 0,
+      "expectedTop": 1,
+      "expectedBottom": 5,
+      "srcBase64": "AwoRGB8mLTQ7QklQqqqqqqqqqqoiKTA3wUVMU1phaG+qqqqqqqqqqkFIT1ZdZGtyeYCHjqqqqqqqqqqqYGdudXyDipGYn6atqqqqqqqqqqp/ho2UZKKpsLe+xcyqqqqqqqqqqp6lrLO6wcjP1t3k66qqqqqqqqqq",
+      "dstBeforeBase64": "AwoRGB8mLTQ7QklQVVVVVVVVVVVVVVVVIikwNz5FTFNaYWhvVVVVVVVVVVVVVVVVQUhPVl1ka3J5gIeOVVVVVVVVVVVVVVVVYGdudXyDipGYn6atVVVVVVVVVVVVVVVVf4aNlJuiqbC3vsXMVVVVVVVVVVVVVVVVnqWss7rByM/W3eTrVVVVVVVVVVVVVVVV",
+      "dstAfterBase64": "AwoRGB8mLTQ7QklQVVVVVVVVVVVVVVVVIikwN8FFTFNaYWhvVVVVVVVVVVVVVVVVQUhPVl1ka3J5gIeOVVVVVVVVVVVVVVVVYGdudXyDipGYn6atVVVVVVVVVVVVVVVVf4aNlGSiqbC3vsXMVVVVVVVVVVVVVVVVnqWss7rByM/W3eTrVVVVVVVVVVVVVVVV"
+    }
+  ]
+}

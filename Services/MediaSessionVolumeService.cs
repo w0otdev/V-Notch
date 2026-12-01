@@ -1,41 +1,9 @@
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
-public sealed partial class MediaSessionVolumeService : IDisposable
+public sealed class MediaSessionVolumeService : IDisposable
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_media_session_volume_matches_source(
-        ReadOnlySpan<char> displayPtr, int displayLen,
-        ReadOnlySpan<char> sessionIdPtr, int sessionIdLen,
-        ReadOnlySpan<char> instanceIdPtr, int instanceIdLen,
-        ReadOnlySpan<char> sourceAppPtr, int sourceAppLen,
-        out byte outMatches);
-
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_media_session_volume_compute_score(
-        byte matchedByProcess,
-        byte matchedByMetadata,
-        byte sourceMatchesLast,
-        uint processId,
-        uint lastProcessId,
-        byte sessionIdMatchesLast,
-        int state,
-        out double outScore);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_media_session_volume_get_process_ids(
-        ReadOnlySpan<char> source, int sourceLength, Span<uint> processIds, int capacity, out int count);
-
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_media_session_volume_extract_candidates(
-        ReadOnlySpan<char> sourceAppPtr,
-        int sourceAppLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
 
     private readonly Func<MediaAudioSessions> _getAudioSessions;
     private readonly Func<string, HashSet<uint>> _getProcessIds;
@@ -267,15 +235,17 @@ public sealed partial class MediaSessionVolumeService : IDisposable
 
         bool sourceMatchesLast = string.Equals(sourceAppId, lastMatchedSourceAppId, StringComparison.OrdinalIgnoreCase);
         bool sessionIdMatchesLast = string.Equals(session.GetSessionIdentifier, lastMatchedSessionId, StringComparison.OrdinalIgnoreCase);
-        vn_media_session_volume_compute_score(
-            matchedByProcess ? (byte)1 : (byte)0,
-            matchedByMetadata ? (byte)1 : (byte)0,
-            sourceMatchesLast ? (byte)1 : (byte)0,
-            processId,
-            lastMatchedProcessId,
-            sessionIdMatchesLast ? (byte)1 : (byte)0,
-            session.State,
-            out double score);
+        var req = new M10Native.VnVolumeSessionScoreReq
+        {
+            Pid = processId,
+            LastPid = lastMatchedProcessId,
+            State = session.State,
+            ProcessMatch = matchedByProcess ? (byte)1 : (byte)0,
+            MetadataMatch = matchedByMetadata ? (byte)1 : (byte)0,
+            SameSource = sourceMatchesLast ? (byte)1 : (byte)0,
+            SameSession = sessionIdMatchesLast ? (byte)1 : (byte)0,
+        };
+        double score = M10Native.ComputeVolumeSessionScore(in req);
 
         try
         {
@@ -289,33 +259,8 @@ public sealed partial class MediaSessionVolumeService : IDisposable
         return score;
     }
 
-    internal static HashSet<string> GetProcessNameCandidates(string sourceAppId)
-    {
-        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(sourceAppId))
-            return candidates;
-
-        ReadOnlySpan<char> srcSpan = sourceAppId.AsSpan();
-        Span<char> buf = stackalloc char[512];
-        if (vn_media_session_volume_extract_candidates(srcSpan, srcSpan.Length, buf, buf.Length, out int outLen) == 0 && outLen > 0)
-        {
-            ReadOnlySpan<char> list = buf[..outLen];
-            int start = 0;
-            while (start < list.Length)
-            {
-                int sep = list[start..].IndexOf(';');
-                ReadOnlySpan<char> item = sep < 0 ? list[start..] : list.Slice(start, sep);
-                if (!item.IsEmpty)
-                {
-                    candidates.Add(new string(item));
-                }
-                if (sep < 0) break;
-                start += sep + 1;
-            }
-        }
-
-        return candidates;
-    }
+    internal static HashSet<string> GetProcessNameCandidates(string sourceAppId) =>
+        M10Native.GetVolumeProcessNameCandidates(sourceAppId);
 
     internal HashSet<uint> GetCachedProcessIdsForSourceApp(string sourceAppId)
     {
@@ -346,33 +291,13 @@ public sealed partial class MediaSessionVolumeService : IDisposable
         }
     }
 
-    internal static HashSet<uint> GetProcessIds(string sourceAppId)
-    {
-        Span<uint> processIds = stackalloc uint[256];
-        int status = vn_media_session_volume_get_process_ids(sourceAppId, sourceAppId.Length, processIds, processIds.Length, out int count);
-        if (status == -2 && count > processIds.Length)
-        {
-            uint[] larger = new uint[count];
-            status = vn_media_session_volume_get_process_ids(sourceAppId, sourceAppId.Length, larger, larger.Length, out count);
-            return status == 0 ? new HashSet<uint>(larger.AsSpan(0, count).ToArray()) : [];
-        }
-        return status == 0 ? new HashSet<uint>(processIds[..count].ToArray()) : [];
-    }
+    internal static HashSet<uint> GetProcessIds(string sourceAppId) =>
+        M10Native.GetVolumeProcessIds(sourceAppId);
 
-    private static bool SessionMatchesSourceAppId(MediaAudioSessionSnapshot session, string sourceAppId)
-    {
-        if (string.IsNullOrWhiteSpace(sourceAppId))
-            return false;
-
-        ReadOnlySpan<char> disp = (session.DisplayName ?? string.Empty).AsSpan();
-        ReadOnlySpan<char> sid = (session.GetSessionIdentifier ?? string.Empty).AsSpan();
-        ReadOnlySpan<char> iid = (session.GetSessionInstanceIdentifier ?? string.Empty).AsSpan();
-        ReadOnlySpan<char> src = sourceAppId.AsSpan();
-        return vn_media_session_volume_matches_source(
-            disp, disp.Length,
-            sid, sid.Length,
-            iid, iid.Length,
-            src, src.Length,
-            out byte matches) == 0 && matches != 0;
-    }
+    private static bool SessionMatchesSourceAppId(MediaAudioSessionSnapshot session, string sourceAppId) =>
+        M10Native.VolumeSessionMatchesSource(
+            session.DisplayName,
+            session.GetSessionIdentifier,
+            session.GetSessionInstanceIdentifier,
+            sourceAppId);
 }

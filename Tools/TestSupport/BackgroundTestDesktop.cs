@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 namespace VNotch.TestSupport;
 
 // Linked into test/benchmark executables only, never into the shipped application.
-internal static class BackgroundTestDesktop
+internal static partial class BackgroundTestDesktop
 {
     internal static string Name { get; } = $"VNotchTests-{Environment.ProcessId}-{Guid.NewGuid():N}";
     private static readonly Lazy<DesktopHandle> Desktop = new(CreateDesktop);
@@ -43,21 +43,21 @@ internal static class BackgroundTestDesktop
         return desktop;
     }
 
-    private sealed class DesktopHandle : SafeHandleZeroOrMinusOneIsInvalid
+    private sealed partial class DesktopHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
         public DesktopHandle() : base(ownsHandle: true) { }
         protected override bool ReleaseHandle() => CloseDesktop(handle);
 
-        [DllImport("user32.dll", SetLastError = true)]
+        [LibraryImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool CloseDesktop(IntPtr desktop);
+        private static partial bool CloseDesktop(IntPtr desktop);
     }
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern DesktopHandle CreateDesktopW(string name, IntPtr device, IntPtr deviceMode,
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial DesktopHandle CreateDesktopW(string name, IntPtr device, IntPtr deviceMode,
         uint flags, uint access, IntPtr securityAttributes);
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetThreadDesktop(DesktopHandle desktop);
+    private static partial bool SetThreadDesktop(DesktopHandle desktop);
 }

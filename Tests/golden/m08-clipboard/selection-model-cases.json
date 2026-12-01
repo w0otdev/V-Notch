@@ -1,0 +1,77 @@
+{
+  "clampRangeCases": [
+    { "itemCount": 5, "first": -2, "last": 10, "expectedStart": 0, "expectedEnd": 4 },
+    { "itemCount": 0, "first": 0, "last": 0, "expectedStart": 0, "expectedEnd": -1 },
+    { "itemCount": 5, "first": 3, "last": 1, "expectedStart": 3, "expectedEnd": 1 },
+    { "itemCount": 5, "first": 1, "last": 3, "expectedStart": 1, "expectedEnd": 3 }
+  ],
+  "resolveActionCases": [
+    { "shift": true, "hasAnchor": true, "anchorIndex": 4, "itemIndex": 1, "control": false, "alreadyInTargets": false, "expectedAction": 1, "expectedStart": 1, "expectedEnd": 4 },
+    { "shift": true, "hasAnchor": false, "anchorIndex": -1, "itemIndex": 2, "control": false, "alreadyInTargets": false, "expectedAction": 3, "expectedStart": 0, "expectedEnd": -1 },
+    { "shift": false, "hasAnchor": true, "anchorIndex": 1, "itemIndex": 2, "control": true, "alreadyInTargets": true, "expectedAction": 2, "expectedStart": 0, "expectedEnd": -1 },
+    { "shift": false, "hasAnchor": true, "anchorIndex": 1, "itemIndex": 2, "control": false, "alreadyInTargets": false, "expectedAction": 3, "expectedStart": 0, "expectedEnd": -1 },
+    { "shift": false, "hasAnchor": true, "anchorIndex": 1, "itemIndex": 2, "control": false, "alreadyInTargets": true, "expectedAction": 0, "expectedStart": 0, "expectedEnd": -1 }
+  ],
+  "scrollSpeedCases": [
+    { "x": 0.0, "width": 0.0, "expectedSpeed": 0.0 },
+    { "x": 0.0, "width": 200.0, "expectedSpeed": -720.0 },
+    { "x": 24.0, "width": 200.0, "expectedSpeed": -180.0 },
+    { "x": 100.0, "width": 200.0, "expectedSpeed": 0.0 },
+    { "x": 176.0, "width": 200.0, "expectedSpeed": 180.0 },
+    { "x": 200.0, "width": 200.0, "expectedSpeed": 720.0 }
+  ],
+  "lassoRangeCases": [
+    {
+      "name": "cards_1_to_3_hit_row",
+      "cardCount": 6,
+      "refIndex": 0,
+      "containerWidth": 100.0,
+      "marginLeft": 5.0,
+      "marginRight": 5.0,
+      "originX": 0.0,
+      "originY": 10.0,
+      "containerHeight": 150.0,
+      "scrollOffset": 0.0,
+      "rectLeft": 115.0,
+      "rectTop": 20.0,
+      "rectRight": 350.0,
+      "rectBottom": 80.0,
+      "rowTop": 10.0,
+      "rowBottom": 160.0,
+      "swept": true,
+      "expectedFirst": 1,
+      "expectedLast": 3,
+      "expectedHitsRow": true,
+      "expectedExpandVertical": false
+    },
+    {
+      "name": "empty_cards",
+      "cardCount": 0,
+      "refIndex": 0,
+      "containerWidth": 100.0,
+      "marginLeft": 5.0,
+      "marginRight": 5.0,
+      "originX": 0.0,
+      "originY": 10.0,
+      "containerHeight": 150.0,
+      "scrollOffset": 0.0,
+      "rectLeft": 0.0,
+      "rectTop": 20.0,
+      "rectRight": 200.0,
+      "rectBottom": 80.0,
+      "rowTop": 10.0,
+      "rowBottom": 160.0,
+      "swept": true,
+      "expectedFirst": 0,
+      "expectedLast": -1,
+      "expectedHitsRow": false,
+      "expectedExpandVertical": false
+    }
+  ],
+  "filterOrderedCases": [
+    { "selectedIndices": [4, -1, 1, 4, 99, 2], "cardCount": 5, "expected": [1, 2, 4] }
+  ],
+  "mergeOptimisticCases": [
+    { "desiredCount": 5, "optimisticToDesired": [3, -1, 1, 3, 9], "expected": [3, 1, 0, 2, 4] }
+  ]
+}

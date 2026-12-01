@@ -1,6 +1,6 @@
-using System.Collections.Frozen;
 using System.IO;
 using System.Xml.Linq;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 
@@ -55,19 +55,44 @@ public sealed class SettingsSearchMatcherTests
     [Fact]
     public void NativeLocaleOverlayAndReverseLookupPreserveKeyAndLanguageOrder()
     {
-        var a = new Dictionary<string, string>(StringComparer.Ordinal);
-        var b = new Dictionary<string, string>(StringComparer.Ordinal);
-        Loc.MergeLocaleJson(a, """{"z":"Same","a":"SAME","blank":"","_meta":"ignored"}"""u8);
-        Loc.MergeLocaleJson(a, """{"z":" ","a":"a"}"""u8);
-        Assert.Throws<ArgumentException>(() => Loc.MergeLocaleJson(a, """{"a":"broken","z":}"""u8));
-        Loc.MergeLocaleJson(b, """{"a":"first","z":"last"}"""u8);
-        var frozenA = a.ToFrozenDictionary(StringComparer.Ordinal);
-        var frozenB = b.ToFrozenDictionary(StringComparer.Ordinal);
-        var index = Loc.BuildTranslationIndex([frozenA, frozenB]);
-        Assert.Equal(new[] { "SAME", "first", "last" }, Loc.FindTranslations(index, "same"));
-        Assert.Equal("", frozenA["blank"]);
-        Assert.False(frozenA.ContainsKey("_meta"));
-        Assert.Equal(new[] { "unknown" }, Loc.FindTranslations(index, "unknown"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"vnotch-locale-overlay-{Guid.NewGuid():N}");
+        string dirA = Path.Combine(tempRoot, "a");
+        string dirB = Path.Combine(tempRoot, "b");
+        string dirMalformed = Path.Combine(tempRoot, "malformed");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+        Directory.CreateDirectory(dirMalformed);
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(dirA, "en.json"),
+                """{"_metadata":{"name":"English","culture":"en-US"},"test.overlay.z":"SameTokenM02","test.overlay.a":"SAMETOKENM02","test.dedup.z":"IsoSameM02","test.dedup.a":"ISOSAMEM02","test.overlay.blank":"","_meta":"ignored"}""");
+            File.WriteAllText(
+                Path.Combine(dirB, "en.json"),
+                """{"_metadata":{"name":"English","culture":"en-US"},"test.overlay.z":"   ","test.overlay.a":"a_val"}""");
+            File.WriteAllText(
+                Path.Combine(dirB, "vi.json"),
+                """{"_metadata":{"name":"Tiếng Việt","culture":"vi-VN"},"test.overlay.a":"first","test.overlay.z":"last","test.dedup.a":"first","test.dedup.z":"last"}""");
+            File.WriteAllText(
+                Path.Combine(dirMalformed, "en.json"),
+                """{"test.overlay.a":"broken","z":}""");
+
+            using var locale = LocaleSafeHandle.Create([dirA, dirB]);
+            locale.DiscoverDirectory(dirMalformed);
+
+            Assert.Equal("SameTokenM02", locale.Get("test.overlay.z"));
+            Assert.Equal(string.Empty, locale.Get("test.overlay.blank"));
+            Assert.Equal("_meta", locale.Get("_meta"));
+            Assert.Equal("a_val", locale.Get("test.overlay.a"));
+
+            Assert.Equal(["ISOSAMEM02", "first", "last"], locale.FindTranslations("isosamem02"));
+            Assert.Equal(["SameTokenM02", "last"], locale.FindTranslations("sametokenm02"));
+            Assert.Equal(["unmatched-m02-token"], locale.FindTranslations("unmatched-m02-token"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
     }
 
     [Fact]

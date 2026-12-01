@@ -1,134 +1,274 @@
-using System;
 using System.Buffers;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows;
 using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using Markdig.Syntax;
-using Markdig.Syntax.Inlines;
-using MdInline = Markdig.Syntax.Inlines.Inline;
+using VNotch.Interop;
 
 namespace VNotch.Controls;
 
 internal static partial class AiMarkdown
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_ai_markdown_close_stream_spans(
-        ReadOnlySpan<char> md,
-        int len,
-        in VnMarkdownBoundarySummary summary,
-        out int outInsertPos,
-        Span<char> outCloser,
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct VnMarkdownStreamStepRequest
+    {
+        internal byte* TailMd;
+        internal uint TailLen;
+        internal uint RevealWords;
+        internal uint Flags;
+        internal uint Pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnMarkdownStreamStepOut
+    {
+        internal uint RevealedBytes;
+        internal uint CommitBytes;
+        internal VnOwnedBytes PostcardIr;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct VnMarkdownCloseSpansRequest
+    {
+        public char* Md;
+        public int Len;
+        public VnMarkdownBoundarySummaryV2 Summary;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnMarkdownCloseSpansOut
+    {
+        public int InsertPos;
+        public int WrittenLen;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int vn_markdown_reveal_prefix(ReadOnlySpan<char> text, int length, int words, out int end);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_ai_markdown_close_stream_spans_v2(
+        in VnMarkdownCloseSpansRequest req,
+        char* outCloser,
         int cap,
-        out int outLen);
+        out VnMarkdownCloseSpansOut outRes);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_markdown_stream_step_utf8(
+        in VnMarkdownStreamStepRequest req,
+        out VnMarkdownStreamStepOut outStep);
+
+    internal static int RevealPrefixLength(ReadOnlySpan<char> text, int words)
+    {
+        if (text.IsEmpty || words >= text.Length) return text.Length;
+        NativeResult.RequireSuccess(vn_markdown_reveal_prefix(text, text.Length, Math.Max(1, words), out int end),
+            nameof(vn_markdown_reveal_prefix));
+        return end;
+    }
+
+    internal static unsafe string CloseSpans(string markdown)
+    {
+        if (string.IsNullOrEmpty(markdown)) return markdown;
+
+        var summary = ScanSpanBoundariesV2(markdown);
+        Span<char> closer = stackalloc char[264];
+        fixed (char* pMd = markdown)
+        fixed (char* pCloser = closer)
+        {
+            var req = new VnMarkdownCloseSpansRequest
+            {
+                Md = pMd,
+                Len = markdown.Length,
+                Summary = summary
+            };
+            if (vn_ai_markdown_close_stream_spans_v2(in req, pCloser, closer.Length, out var res) != 0 ||
+                res.WrittenLen <= 0)
+            {
+                return markdown;
+            }
+
+            return res.InsertPos == markdown.Length
+                ? string.Concat(markdown, closer[..res.WrittenLen])
+                : string.Concat(markdown.AsSpan(0, res.InsertPos), closer[..res.WrittenLen], markdown.AsSpan(res.InsertPos));
+        }
+    }
+
+    private sealed record StreamInlineNode(
+        MarkdownIrOpKind Kind,
+        string Text,
+        List<StreamInlineNode>? Children);
+
     internal sealed class StreamRenderer(bool uniformBold = false)
     {
-        internal FlowDocument Document { get; } = Render("", uniformBold: uniformBold);
-        private int _revealed, _committed, _stableBlocks;
-        private Paragraph? _paragraph;
-        private readonly List<(MdInline Source, Span View)> _inlines = [];
+        internal FlowDocument Document { get; } = Render(string.Empty, uniformBold: uniformBold);
 
-        internal bool Advance(string markdown, int words, double fadeMilliseconds)
+        private int _revealedChars;
+        private int _committedBytes;
+        private int _stableBlocks;
+        private Paragraph? _paragraph;
+        private readonly List<(StreamInlineNode Source, Span View)> _inlines = [];
+
+        internal unsafe bool Advance(string markdown, int words, double fadeMilliseconds)
         {
-            int previous = _revealed, remaining = Math.Max(1, words);
-            ReadOnlySpan<char> unrevealed = markdown.AsSpan(previous);
-            if (!unrevealed.IsEmpty)
+            int previous = _revealedChars;
+            _revealedChars += RevealPrefixLength(markdown.AsSpan(previous), words);
+            if (_revealedChars == previous) return _revealedChars == markdown.Length;
+
+            ReadOnlySpan<char> revealedSpan = markdown.AsSpan(0, _revealedChars);
+            int maxBytes = Encoding.UTF8.GetMaxByteCount(revealedSpan.Length);
+            byte[]? rented = maxBytes > 2048 ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
+            Span<byte> utf8 = rented is null ? stackalloc byte[2048] : rented;
+
+            try
             {
-                Span<VnMarkdownWordSlice> stackSlices = stackalloc VnMarkdownWordSlice[128];
-                _ = vn_markdown_scan_word_spans(unrevealed, unrevealed.Length, stackSlices, stackSlices.Length, out int totalWords);
-                if (totalWords <= remaining)
+                int totalBytes = Encoding.UTF8.GetBytes(revealedSpan, utf8);
+                int tailStart = Math.Clamp(_committedBytes, 0, totalBytes);
+                ReadOnlySpan<byte> tailUtf8 = utf8.Slice(tailStart, totalBytes - tailStart);
+
+                VnMarkdownStreamStepOut step = default;
+                List<MarkdownIrOp> ops;
+                fixed (byte* pTail = tailUtf8)
                 {
-                    _revealed = markdown.Length;
-                }
-                else if (remaining <= stackSlices.Length)
-                {
-                    var target = stackSlices[remaining - 1];
-                    _revealed = previous + target.Start + target.Length;
-                }
-                else
-                {
-                    var rented = ArrayPool<VnMarkdownWordSlice>.Shared.Rent(remaining);
+                    var req = new VnMarkdownStreamStepRequest
+                    {
+                        TailMd = pTail,
+                        TailLen = (uint)tailUtf8.Length,
+                        RevealWords = uint.MaxValue,
+                        Flags = StreamCloseSpansFlag
+                    };
                     try
                     {
-                        _ = vn_markdown_scan_word_spans(unrevealed, unrevealed.Length, rented, remaining, out _);
-                        var target = rented[remaining - 1];
-                        _revealed = previous + target.Start + target.Length;
+                        NativeResult.RequireSuccess(
+                            vn_markdown_stream_step_utf8(in req, out step),
+                            nameof(vn_markdown_stream_step_utf8));
+                        ops = MarkdownIrReader.Decode(step.PostcardIr.AsSpan());
                     }
                     finally
                     {
-                        ArrayPool<VnMarkdownWordSlice>.Shared.Return(rented);
+                        step.PostcardIr.Free();
                     }
                 }
+
+                int topBlocks = CountTopLevelBlocks(ops);
+                if (topBlocks == 1 && TryExtractSimpleParagraph(ops, out var nodes) && UpdateParagraph(nodes, fadeMilliseconds))
+                {
+                    return _revealedChars == markdown.Length;
+                }
+
+                ApplyBlockRender(ops, topBlocks, (int)step.CommitBytes, fadeMilliseconds);
+                return _revealedChars == markdown.Length;
             }
-            if (_revealed == previous) return _revealed == markdown.Length;
-            string tail = markdown[_committed.._revealed];
-            string balanced = CloseSpans(tail);
-            var parsed = GetOrParseDocument(balanced);
-            // Only the final Markdown block can still change as more words arrive.
-            // Preserve completed paragraphs, lists, tables and code blocks in WPF.
-            int stable = Math.Max(0, parsed.Count - 1);
-            int commit = stable > 0 ? Math.Min(tail.Length, parsed[stable - 1].Span.End + 1) : 0;
-            if (parsed.Count == 1 && parsed[0] is ParagraphBlock { Inline: { } inlines } && UpdateParagraph(inlines, fadeMilliseconds))
-                return _revealed == markdown.Length;
+            finally
+            {
+                if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
+        private void ApplyBlockRender(
+            List<MarkdownIrOp> ops,
+            int topBlocks,
+            int commitBytes,
+            double fadeMilliseconds)
+        {
             _paragraph = null;
             _inlines.Clear();
-            var rendered = Render(balanced, uniformBold: uniformBold);
-            if (rendered.Blocks.LastBlock is { } last) FadeLastWord(last.ContentStart, last.ContentEnd, fadeMilliseconds);
-            while (Document.Blocks.Count > _stableBlocks) Document.Blocks.Remove(Document.Blocks.LastBlock);
-            while (rendered.Blocks.FirstBlock is { } block)
+
+            MarkdownFlowOptions options = ResolveFlowOptions(null, normalBody: false, uniformBold);
+            List<System.Windows.Documents.Block> rendered = MarkdownWpfRenderer.RenderFlowBlocksFromIr(ops, options);
+            if (rendered.Count > 0)
             {
-                rendered.Blocks.Remove(block);
+                System.Windows.Documents.Block last = rendered[^1];
+                FadeLastWord(last.ContentStart, last.ContentEnd, fadeMilliseconds);
+            }
+
+            while (Document.Blocks.Count > _stableBlocks)
+            {
+                Document.Blocks.Remove(Document.Blocks.LastBlock);
+            }
+            foreach (System.Windows.Documents.Block block in rendered)
+            {
                 Document.Blocks.Add(block);
             }
-            _stableBlocks += stable;
-            _committed += commit;
-            return _revealed == markdown.Length;
+
+            if (commitBytes > 0 && topBlocks > 1)
+            {
+                _stableBlocks += topBlocks - 1;
+                _committedBytes += commitBytes;
+            }
         }
-        // A closing delimiter may reinterpret earlier tokens. Reuse the WPF
-        // prefix while its parsed text and formatting still match.
-        private bool UpdateParagraph(ContainerInline content, double fade)
+
+        private bool UpdateParagraph(List<StreamInlineNode> nodes, double fade)
         {
-            foreach (var node in content)
-                if (node is not LiteralInline && !(node is EmphasisInline em && em.All(child => child is LiteralInline))) return false;
             if (_paragraph == null)
             {
-                while (Document.Blocks.Count > _stableBlocks) Document.Blocks.Remove(Document.Blocks.LastBlock);
-                _paragraph = new Paragraph { Margin = new System.Windows.Thickness(0, 0, 0, 8) };
+                while (Document.Blocks.Count > _stableBlocks)
+                {
+                    Document.Blocks.Remove(Document.Blocks.LastBlock);
+                }
+                _paragraph = new Paragraph { Margin = new Thickness(0, 0, 0, 8) };
                 Document.Blocks.Add(_paragraph);
             }
+
             int index = 0;
             bool changed = false;
-            foreach (var node in content)
+            foreach (StreamInlineNode node in nodes)
             {
                 if (index < _inlines.Count && SameInline(_inlines[index].Source, node))
                 {
-                    // Keep only the current parse tree. Old inline nodes also own
-                    // their parent document and its entire source string.
                     _inlines[index] = (node, _inlines[index].View);
                     index++;
                     continue;
                 }
-                if (index == _inlines.Count - 1 && node is LiteralInline next &&
-                    _inlines[index].Source is LiteralInline old && next.Content.AsSpan().StartsWith(old.Content.AsSpan(), StringComparison.Ordinal))
+
+                if (index == _inlines.Count - 1 &&
+                    node.Kind == MarkdownIrOpKind.Text &&
+                    _inlines[index].Source.Kind == MarkdownIrOpKind.Text &&
+                    node.Text.StartsWith(_inlines[index].Source.Text, StringComparison.Ordinal))
                 {
-                    var view = _inlines[index].View;
-                    view.Inlines.Add(new Run(next.Content.AsSpan()[old.Content.Length..].ToString()));
-                    _inlines[index++] = (next, view);
+                    Span view = _inlines[index].View;
+                    view.Inlines.Add(new Run(node.Text[_inlines[index].Source.Text.Length..]));
+                    _inlines[index++] = (node, view);
                 }
                 else
                 {
                     RemoveSuffix(index);
                     var view = new Span();
-                    MarkdownWpfRenderer.AddStreamInline(view.Inlines, node, uniformBold ? CachedBoldOptions : CachedMediumOptions);
+                    AppendStreamInlineNode(view.Inlines, node);
                     _paragraph.Inlines.Add(view);
                     _inlines.Add((node, view));
                     index++;
                 }
                 changed = true;
             }
+
             RemoveSuffix(index);
             if (changed) FadeLastWord(_paragraph.ContentStart, _paragraph.ContentEnd, fade);
             return true;
+        }
+
+        private static void AppendStreamInlineNode(InlineCollection target, StreamInlineNode node)
+        {
+            if (node.Kind == MarkdownIrOpKind.Text)
+            {
+                target.Add(new Run(node.Text));
+                return;
+            }
+
+            Span span = node.Kind switch
+            {
+                MarkdownIrOpKind.StartStrong => new Bold { FontWeight = FontWeights.Bold },
+                MarkdownIrOpKind.StartEmphasis => new Italic { FontStyle = FontStyles.Italic },
+                _ => new Span { TextDecorations = TextDecorations.Strikethrough }
+            };
+            if (node.Children != null)
+            {
+                foreach (StreamInlineNode child in node.Children)
+                {
+                    AppendStreamInlineNode(span.Inlines, child);
+                }
+            }
+            target.Add(span);
         }
 
         private void RemoveSuffix(int keep)
@@ -140,16 +280,131 @@ internal static partial class AiMarkdown
             }
         }
 
-        private static bool SameInline(MdInline previous, MdInline next)
+        private static bool SameInline(StreamInlineNode previous, StreamInlineNode next)
         {
-            if (previous is LiteralInline a && next is LiteralInline b) return a.Content.AsSpan().SequenceEqual(b.Content.AsSpan());
-            if (previous is not EmphasisInline left || next is not EmphasisInline right ||
-                left.DelimiterChar != right.DelimiterChar || left.DelimiterCount != right.DelimiterCount) return false;
-            var x = left.FirstChild;
-            var y = right.FirstChild;
-            while (x != null && y != null && SameInline(x, y)) { x = x.NextSibling; y = y.NextSibling; }
-            return x == null && y == null;
+            if (previous.Kind != next.Kind) return false;
+            if (previous.Kind == MarkdownIrOpKind.Text)
+            {
+                return string.Equals(previous.Text, next.Text, StringComparison.Ordinal);
+            }
+
+            if (previous.Children == null || next.Children == null || previous.Children.Count != next.Children.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < previous.Children.Count; i++)
+            {
+                if (!SameInline(previous.Children[i], next.Children[i])) return false;
+            }
+            return true;
         }
+
+        private static int CountTopLevelBlocks(List<MarkdownIrOp> ops)
+        {
+            int depth = 0;
+            int topBlocks = 0;
+            foreach (MarkdownIrOp op in ops)
+            {
+                if (IsBlockStart(op.Kind))
+                {
+                    depth++;
+                }
+                else if (IsBlockEnd(op.Kind))
+                {
+                    if (depth > 0) depth--;
+                    if (depth == 0) topBlocks++;
+                }
+                else if (op.Kind == MarkdownIrOpKind.Rule && depth == 0)
+                {
+                    topBlocks++;
+                }
+            }
+            return topBlocks;
+        }
+
+        private static bool TryExtractSimpleParagraph(List<MarkdownIrOp> ops, out List<StreamInlineNode> nodes)
+        {
+            nodes = [];
+            if (ops.Count < 2 || ops[0].Kind != MarkdownIrOpKind.StartParagraph || ops[^1].Kind != MarkdownIrOpKind.EndParagraph)
+            {
+                return false;
+            }
+
+            int index = 1;
+            int end = ops.Count - 1;
+            while (index < end)
+            {
+                if (!TryReadSimpleInline(ops, ref index, end, allowWrapper: true, out var node))
+                {
+                    return false;
+                }
+                nodes.Add(node);
+            }
+            return true;
+        }
+
+        private static bool TryReadSimpleInline(
+            List<MarkdownIrOp> ops,
+            ref int index,
+            int end,
+            bool allowWrapper,
+            out StreamInlineNode node)
+        {
+            MarkdownIrOp op = ops[index++];
+            if (op.Kind == MarkdownIrOpKind.Text)
+            {
+                node = new StreamInlineNode(MarkdownIrOpKind.Text, op.Text ?? string.Empty, null);
+                return true;
+            }
+
+            if (!allowWrapper || op.Kind is not (MarkdownIrOpKind.StartStrong or MarkdownIrOpKind.StartEmphasis or MarkdownIrOpKind.StartStrikethrough))
+            {
+                node = null!;
+                return false;
+            }
+
+            MarkdownIrOpKind endKind = op.Kind switch
+            {
+                MarkdownIrOpKind.StartStrong => MarkdownIrOpKind.EndStrong,
+                MarkdownIrOpKind.StartEmphasis => MarkdownIrOpKind.EndEmphasis,
+                _ => MarkdownIrOpKind.EndStrikethrough
+            };
+
+            var children = new List<StreamInlineNode>();
+            while (index < end && ops[index].Kind != endKind)
+            {
+                if (!TryReadSimpleInline(ops, ref index, end, allowWrapper: false, out var child))
+                {
+                    node = null!;
+                    return false;
+                }
+                children.Add(child);
+            }
+
+            if (index >= end || ops[index].Kind != endKind)
+            {
+                node = null!;
+                return false;
+            }
+            index++;
+            node = new StreamInlineNode(op.Kind, string.Empty, children);
+            return true;
+        }
+
+        private static bool IsBlockStart(MarkdownIrOpKind kind) => kind is
+            MarkdownIrOpKind.StartParagraph or MarkdownIrOpKind.StartHeading or
+            MarkdownIrOpKind.StartBlockQuote or MarkdownIrOpKind.StartCodeBlock or
+            MarkdownIrOpKind.StartList or MarkdownIrOpKind.StartItem or
+            MarkdownIrOpKind.StartTable or MarkdownIrOpKind.StartTableHead or
+            MarkdownIrOpKind.StartTableRow or MarkdownIrOpKind.StartTableCell;
+
+        private static bool IsBlockEnd(MarkdownIrOpKind kind) => kind is
+            MarkdownIrOpKind.EndParagraph or MarkdownIrOpKind.EndHeading or
+            MarkdownIrOpKind.EndBlockQuote or MarkdownIrOpKind.EndCodeBlock or
+            MarkdownIrOpKind.EndList or MarkdownIrOpKind.EndItem or
+            MarkdownIrOpKind.EndTable or MarkdownIrOpKind.EndTableHead or
+            MarkdownIrOpKind.EndTableRow or MarkdownIrOpKind.EndTableCell;
 
         private static void FadeLastWord(TextPointer start, TextPointer end, double milliseconds)
         {
@@ -166,28 +421,9 @@ internal static partial class AiMarkdown
                 var ink = ((p.Parent as TextElement)?.Foreground as SolidColorBrush ?? SpotlightChatPalette.Primary).Clone();
                 _ = new Span(p.GetPositionAtOffset(first - text.Length), p.GetPositionAtOffset(last - text.Length)) { Foreground = ink };
                 ink.BeginAnimation(Brush.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(milliseconds))
-                    { FillBehavior = FillBehavior.Stop });
+                { FillBehavior = FillBehavior.Stop });
                 return;
             }
         }
-    }
-
-    internal static string CloseSpans(string markdown)
-    {
-        if (string.IsNullOrEmpty(markdown)) return markdown;
-
-        var summary = ScanSpanBoundaries(markdown);
-        Span<char> closer = stackalloc char[264];
-        if (vn_ai_markdown_close_stream_spans(
-                markdown, markdown.Length, in summary,
-                out int insertPos, closer, closer.Length, out int closerLen) != 0 ||
-            closerLen <= 0)
-        {
-            return markdown;
-        }
-
-        return insertPos == markdown.Length
-            ? string.Concat(markdown, closer[..closerLen])
-            : string.Concat(markdown.AsSpan(0, insertPos), closer[..closerLen], markdown.AsSpan(insertPos));
     }
 }

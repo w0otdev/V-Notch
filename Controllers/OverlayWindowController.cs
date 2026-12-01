@@ -1,8 +1,9 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
-using VNotch.Services;
+using VNotch.Interop;
 using VNotch.Models;
+using VNotch.Services;
 using static VNotch.Services.Win32Interop;
 
 namespace VNotch.Controllers;
@@ -147,7 +148,10 @@ public sealed class OverlayWindowController : IDisposable
     public void ResizeHeight(double heightDip)
     {
         if (!double.IsFinite(heightDip) || heightDip <= 0) throw new ArgumentOutOfRangeException(nameof(heightDip));
-        _state.WindowHeight = (int)Math.Round(heightDip * GetDpiScale());
+        NativeResult.RequireSuccess(
+            PlatformShellNative.vn_shell_calc_scaled_pixels_v2(heightDip, GetDpiScale(), out int scaledHeight),
+            nameof(PlatformShellNative.vn_shell_calc_scaled_pixels_v2));
+        _state.WindowHeight = scaledHeight;
         if (_state.Hwnd == IntPtr.Zero || !_state.HasFixedBounds) _window.Height = heightDip;
         ReassertBounds();
     }
@@ -245,22 +249,32 @@ public sealed class OverlayWindowController : IDisposable
             windowTop, notchWidth, notchHeight, cornerRadius);
     }
 
-    internal static (int X, int Width, int Height) CalculateCenteredBounds(
+    internal static unsafe (int X, int Width, int Height) CalculateCenteredBounds(
         int screenLeft, int screenWidth, double widthDip, double heightDip, double dpiScale)
     {
-        int width = (int)Math.Round(widthDip * dpiScale);
-        int height = (int)Math.Round(heightDip * dpiScale);
-        return (screenLeft + (screenWidth - width) / 2, width, height);
+        var req = new PlatformShellNative.VnCenteredBoundsRequest
+        {
+            WidthDip = widthDip,
+            HeightDip = heightDip,
+            DpiScale = dpiScale,
+            ScreenLeft = screenLeft,
+            ScreenWidth = screenWidth
+        };
+        PlatformShellNative.VnCenteredBoundsOut bounds;
+        NativeResult.RequireSuccess(
+            PlatformShellNative.vn_shell_calc_centered_bounds_v2(&req, &bounds),
+            nameof(PlatformShellNative.vn_shell_calc_centered_bounds_v2));
+        return (bounds.X, bounds.Width, bounds.Height);
     }
 
     private double GetDpiScale()
     {
         if (_state.Hwnd != IntPtr.Zero)
         {
-            uint dpiX = GetMonitorDpiForWindow(_state.Hwnd);
-            if (dpiX > 0)
+            double scale = MonitorSelection.GetScale(System.Windows.Forms.Screen.FromHandle(_state.Hwnd));
+            if (scale > 0)
             {
-                return dpiX / 96.0;
+                return scale;
             }
         }
 

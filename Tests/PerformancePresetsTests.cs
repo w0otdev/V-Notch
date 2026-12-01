@@ -3,29 +3,62 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using Xunit;
 
 namespace VNotch.Tests;
 
-public sealed class PerformancePresetsTests
+public sealed partial class PerformancePresetsTests
 {
-    [Fact]
-    public void StructLayout_MatchesPackedNativeAbi()
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnPerformancePresetStateV2
     {
-        Assert.Equal(25, Marshal.SizeOf<VnPerformancePresetState>());
-        Assert.Equal(VNotchNative.VN_PERF_PRESET_COUNT, PerformancePresetCatalog.All.Count);
+        public byte AutoAnimationFps;
+        private byte _pad0;
+        private byte _pad1;
+        private byte _pad2;
+        public int AnimationFps;
+        public byte EnableBlurEffects;
+        public byte EnableSubjectBlur;
+        public byte EnableSmartCrop;
+        public byte ShowMediaArtBackground;
+        public byte EnableShadow;
+        public byte IsLiquidGlass;
+        public byte UseGpuRefraction;
+        public byte UseUltimateGpu;
+        public int GlassTargetFps;
+        public int GpuPreference;
+        public int ProcessPriority;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_perf_preset_apply_v2(
+        int presetId,
+        in VnPerformancePresetStateV2 currentState,
+        out VnPerformancePresetStateV2 outState);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_perf_preset_match_v2(
+        in VnPerformancePresetStateV2 state,
+        out int outPresetId);
+
+    [Fact]
+    public void StructLayout_MatchesNaturalNativeAbi()
+    {
+        Assert.Equal(28, Marshal.SizeOf<VnPerformancePresetStateV2>());
+        Assert.Equal(PerformancePresetCatalog.PresetCount, PerformancePresetCatalog.All.Count);
     }
 
     [Theory]
-    [InlineData(VNotchNative.VN_PERF_PRESET_ECO, 0)]
-    [InlineData(VNotchNative.VN_PERF_PRESET_EVERYDAY, 0)]
-    [InlineData(VNotchNative.VN_PERF_PRESET_BALANCED, 1)]
-    [InlineData(VNotchNative.VN_PERF_PRESET_HIGH_END, 1)]
+    [InlineData(PerformancePresetCatalog.PresetEco, 0)]
+    [InlineData(PerformancePresetCatalog.PresetEveryday, 0)]
+    [InlineData(PerformancePresetCatalog.PresetBalanced, 1)]
+    [InlineData(PerformancePresetCatalog.PresetHighEnd, 1)]
     public void ApplyAndMatch_RoundTripsAllHardwareTiers(int presetId, byte expectedLiquidGlassWhenEnabled)
     {
-        var initial = new VnPerformancePresetState
+        var initial = new VnPerformancePresetStateV2
         {
             AutoAnimationFps = 1,
             AnimationFps = 165,
@@ -42,12 +75,12 @@ public sealed class PerformancePresetsTests
             ProcessPriority = 0,
         };
 
-        int applyStatus = VNotchNative.vn_perf_preset_apply(presetId, in initial, out VnPerformancePresetState applied);
-        Assert.Equal(VNotchNative.VN_OK, applyStatus);
+        int applyStatus = vn_perf_preset_apply_v2(presetId, in initial, out VnPerformancePresetStateV2 applied);
+        Assert.Equal((int)NativeStatus.Ok, applyStatus);
         Assert.Equal(expectedLiquidGlassWhenEnabled, applied.IsLiquidGlass);
 
-        int matchStatus = VNotchNative.vn_perf_preset_match(in applied, out int matchedId);
-        Assert.Equal(VNotchNative.VN_OK, matchStatus);
+        int matchStatus = vn_perf_preset_match_v2(in applied, out int matchedId);
+        Assert.Equal((int)NativeStatus.Ok, matchStatus);
         Assert.Equal(presetId, matchedId);
     }
 
@@ -78,11 +111,11 @@ public sealed class PerformancePresetsTests
                 SpotlightOpenAIApiKey = "sk-live-secret",
             };
 
-            Assert.Equal(VNotchNative.VN_PERF_SELECTION_CUSTOM, session.ResolveActiveSelection(userCustom));
+            Assert.Equal(PerformancePresetCatalog.SelectionCustom, session.ResolveActiveSelection(userCustom));
 
             // 1. Selecting Eco backs up userCustom immediately and writes .vns file.
             Assert.True(session.TryPreparePresetSelection(
-                VNotchNative.VN_PERF_PRESET_ECO,
+                PerformancePresetCatalog.PresetEco,
                 stubAppService,
                 userCustom,
                 out NotchSettings ecoSnapshot,
@@ -92,13 +125,13 @@ public sealed class PerformancePresetsTests
             Assert.True(capturedFirst);
             Assert.True(session.HasUserBackup);
             Assert.True(File.Exists(backupPath));
-            Assert.Equal(VNotchNative.VN_PERF_PRESET_ECO, session.ResolveActiveSelection(ecoSnapshot));
+            Assert.Equal(PerformancePresetCatalog.PresetEco, session.ResolveActiveSelection(ecoSnapshot));
             Assert.Equal(60, ecoSnapshot.AnimationFps);
             Assert.False(ecoSnapshot.EnableBlurEffects);
 
             // 2. Switching directly to HighEnd keeps original userCustom backup intact.
             Assert.True(session.TryPreparePresetSelection(
-                VNotchNative.VN_PERF_PRESET_HIGH_END,
+                PerformancePresetCatalog.PresetHighEnd,
                 stubAppService,
                 ecoSnapshot,
                 out NotchSettings highSnapshot,
@@ -106,7 +139,7 @@ public sealed class PerformancePresetsTests
             session.CommitPresetApplied(highSnapshot);
 
             Assert.False(capturedSecond);
-            Assert.Equal(VNotchNative.VN_PERF_PRESET_HIGH_END, session.ResolveActiveSelection(highSnapshot));
+            Assert.Equal(PerformancePresetCatalog.PresetHighEnd, session.ResolveActiveSelection(highSnapshot));
 
             // 3. Reopening a fresh session loads the .vns backup automatically and rolls back while keeping live API keys.
             var reopenedSession = new PerformancePresetSession { BackupFilePathOverride = backupPath };
@@ -119,7 +152,7 @@ public sealed class PerformancePresetsTests
             Assert.Equal(144, restored.AnimationFps);
             Assert.Equal("liquid-glass", restored.NotchStyle);
             Assert.Equal("sk-live-secret", restored.SpotlightOpenAIApiKey);
-            Assert.Equal(VNotchNative.VN_PERF_SELECTION_BACKUP, reopenedSession.ResolveActiveSelection(restored));
+            Assert.Equal(PerformancePresetCatalog.SelectionBackup, reopenedSession.ResolveActiveSelection(restored));
         }
         finally
         {
@@ -134,7 +167,7 @@ public sealed class PerformancePresetsTests
     public void RecommendHardwareTier_ReturnsValidPresetIndex()
     {
         int tier = PerformancePresetCatalog.QueryRecommendedHardwareTier();
-        Assert.InRange(tier, 0, VNotchNative.VN_PERF_PRESET_COUNT - 1);
+        Assert.InRange(tier, 0, PerformancePresetCatalog.PresetCount - 1);
     }
 
     private sealed class StubSettingsApplicationService : ISettingsApplicationService

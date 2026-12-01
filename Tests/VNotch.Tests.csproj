@@ -41,4 +41,8 @@
     <None Update="Fixtures\agent-orb-details-golden.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <Target Name="CopyVNotchRustArtifact" AfterTargets="Build" Condition="Exists('$(MSBuildThisFileDirectory)..\rust\target\release\vnotch_rust.dll')">
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)..\rust\target\release\vnotch_rust.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+
 </Project>

@@ -6,7 +6,12 @@ internal enum NativeStatus
     Ok = 0,
     InvalidArgument = -1,
     BufferTooSmall = -2,
-    Failure = -3
+    Failure = -3,
+    LimitExceeded = -4,
+    Panic = -5,
+    Cancelled = -6,
+    Unauthorized = -7,
+    TimedOut = -8
 }
 
 internal static class NativeResult

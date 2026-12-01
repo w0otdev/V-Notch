@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.ViewModels;
@@ -55,14 +56,8 @@ public partial class AudioMixerViewModel : ObservableObject
         UpdateIcon(CurrentVolume, IsMuted);
     }
 
-    private void UpdateIcon(float volume, bool muted)
-    {
-        vn_audio_mixer_select_icon_glyph(volume, muted ? (byte)1 : (byte)0, out int codepoint);
-        IconText = ((char)codepoint).ToString();
-    }
-
-    [System.Runtime.InteropServices.LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_audio_mixer_select_icon_glyph(float volume, byte muted, out int out_codepoint);
+    private void UpdateIcon(float volume, bool muted) =>
+        IconText = M07Native.SelectMixerIconGlyph(volume, muted);
 
     public void CacheSessionVolume(uint processId, float volume)
     {

@@ -1,0 +1,437 @@
+//! Exact BGRA8 sliding-window horizontal and vertical box blur kernels.
+
+#[cfg_attr(
+    miri,
+    allow(
+        unused_imports,
+        reason = "rayon parallel stripes run sequentially under Miri"
+    )
+)]
+use rayon::prelude::*;
+
+use crate::error::VnCoreError;
+
+/// Maximum sliding-window width (`2 * radius + 1`) where `f32` division is exact for `u8` averages.
+pub const MAX_FLOAT_WINDOW: i32 = 4097;
+/// Maximum supported blur radius (`2^20`).
+pub const MAX_RADIUS: i32 = 1 << 20;
+/// Maximum supported image dimension (`2^24`).
+pub const MAX_DIMENSION: i32 = 1 << 24;
+const HORIZ_PAR_THRESHOLD_ROWS: usize = 64;
+const HORIZ_PAR_STRIPE_ROWS: usize = 16;
+
+/// Horizontal blur region parameters (`[y0, y1)` rows across width `w` BGRA8 frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HorizontalBlurRegion {
+    /// Image width in pixels (`1..=MAX_DIMENSION`).
+    pub w: i32,
+    /// Blur radius in pixels (`0..=MAX_RADIUS`).
+    pub radius: i32,
+    /// Inclusive start row index (`0 <= y0 <= y1`).
+    pub y0: i32,
+    /// Exclusive end row index.
+    pub y1: i32,
+}
+
+/// Vertical blur region parameters (`[x0, x1)` columns across `w x h` BGRA8 frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerticalBlurRegion {
+    /// Image width in pixels (`1..=MAX_DIMENSION`).
+    pub w: i32,
+    /// Image height in pixels (`1..=MAX_DIMENSION`).
+    pub h: i32,
+    /// Blur radius in pixels (`0..=MAX_RADIUS`).
+    pub radius: i32,
+    /// Inclusive start pixel column (`0 <= x0 <= x1 <= w`).
+    pub x0: i32,
+    /// Exclusive end pixel column.
+    pub x1: i32,
+}
+
+/// Exact reciprocal-multiplication byte divider (`sum / divisor`) for `0 <= sum <= 255 * divisor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactByteAverage {
+    divisor: u32,
+    reciprocal: u64,
+}
+
+impl ExactByteAverage {
+    /// Returns `(divisor, reciprocal)` for SIMD reciprocal multiplication kernels.
+    #[must_use]
+    pub const fn raw_parts(&self) -> (u32, u64) {
+        (self.divisor, self.reciprocal)
+    }
+
+    /// Creates an exact byte divider for window width `d >= 1`.
+    #[must_use]
+    pub const fn new(d: i32) -> Self {
+        let clamped = if d < 1 { 1 } else { d.cast_unsigned() };
+        let divisor_u64 = clamped as u64;
+        let reciprocal = (1u64 << 32).div_ceil(divisor_u64);
+        Self {
+            divisor: clamped,
+            reciprocal,
+        }
+    }
+
+    /// Divides `sum` by the configured window width and returns the truncated byte quotient.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "quotient q <= 255 for valid BGRA window sums"
+    )]
+    pub const fn divide(&self, sum: i32) -> u8 {
+        let u = if sum <= 0 { 0 } else { sum.cast_unsigned() };
+        let mut q = ((u as u64).wrapping_mul(self.reciprocal) >> 32) as u32;
+        if q.wrapping_mul(self.divisor) > u {
+            q -= 1;
+        }
+        q as u8
+    }
+}
+
+struct ValidHorizBounds {
+    width: usize,
+    row_bytes: usize,
+    y_start: usize,
+    y_end: usize,
+    rad: usize,
+    divisor: ExactByteAverage,
+}
+
+fn validate_horiz_args(
+    src_len: usize,
+    dst_len: usize,
+    region: HorizontalBlurRegion,
+) -> Result<ValidHorizBounds, VnCoreError> {
+    if region.w <= 0
+        || region.w > MAX_DIMENSION
+        || !(0..=MAX_RADIUS).contains(&region.radius)
+        || region.y0 < 0
+        || region.y1 < region.y0
+    {
+        return Err(VnCoreError::InvalidArg(
+            "invalid horizontal blur dimensions",
+        ));
+    }
+    let width = usize::try_from(region.w).map_err(|_| VnCoreError::InvalidArg("width overflow"))?;
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or(VnCoreError::InvalidArg("row byte overflow"))?;
+    let y_start = usize::try_from(region.y0).unwrap_or(0);
+    let y_end = usize::try_from(region.y1).unwrap_or(0);
+    let min_bytes = y_end
+        .checked_mul(row_bytes)
+        .ok_or(VnCoreError::InvalidArg("buffer byte overflow"))?;
+    if src_len < min_bytes || dst_len < min_bytes {
+        return Err(VnCoreError::InvalidArg(
+            "blur buffer smaller than y1 * w * 4",
+        ));
+    }
+    Ok(ValidHorizBounds {
+        width,
+        row_bytes,
+        y_start,
+        y_end,
+        rad: usize::try_from(region.radius).unwrap_or(0),
+        divisor: ExactByteAverage::new(2 * region.radius + 1),
+    })
+}
+
+fn init_row_sums(src_row: &[u8], width: usize, rad: usize) -> [i32; 4] {
+    let w_i32 = i32::try_from(width).unwrap_or(MAX_DIMENSION);
+    let r_i32 = i32::try_from(rad).unwrap_or(MAX_RADIUS);
+    let mut sums = [0i32; 4];
+    for dx in -r_i32..=r_i32 {
+        let clamped_x = usize::try_from(dx.clamp(0, w_i32 - 1)).unwrap_or(0);
+        let px = &src_row[clamped_x * 4..clamped_x * 4 + 4];
+        for ch in 0..4 {
+            sums[ch] += i32::from(px[ch]);
+        }
+    }
+    sums
+}
+
+#[inline]
+fn write_px(dst: &mut [u8], divisor: ExactByteAverage, sums: [i32; 4]) {
+    dst[0] = divisor.divide(sums[0]);
+    dst[1] = divisor.divide(sums[1]);
+    dst[2] = divisor.divide(sums[2]);
+    dst[3] = divisor.divide(sums[3]);
+}
+
+#[inline]
+fn slide_sum_4(out_px: &[u8], in_px: &[u8], sums: &mut [i32; 4]) {
+    for ch in 0..4 {
+        sums[ch] += i32::from(in_px[ch]) - i32::from(out_px[ch]);
+    }
+}
+
+fn blur_single_row(src_row: &[u8], dst_row: &mut [u8], bounds: &ValidHorizBounds) {
+    let width = bounds.width;
+    let rad = bounds.rad;
+    let divisor = bounds.divisor;
+    let mut sums = init_row_sums(src_row, width, rad);
+
+    let left_end = width.min(rad);
+    let right_start = left_end.max(width.saturating_sub(rad + 1));
+    for x in 0..left_end {
+        write_px(&mut dst_row[x * 4..x * 4 + 4], divisor, sums);
+        let in_x = (width - 1).min(x + 1 + rad);
+        slide_sum_4(&src_row[..4], &src_row[in_x * 4..in_x * 4 + 4], &mut sums);
+    }
+    for x in left_end..right_start {
+        write_px(&mut dst_row[x * 4..x * 4 + 4], divisor, sums);
+        let out_o = (x - rad) * 4;
+        let in_o = (x + rad + 1) * 4;
+        slide_sum_4(
+            &src_row[out_o..out_o + 4],
+            &src_row[in_o..in_o + 4],
+            &mut sums,
+        );
+    }
+    let last_o = (width - 1) * 4;
+    for x in right_start..width {
+        write_px(&mut dst_row[x * 4..x * 4 + 4], divisor, sums);
+        let out_o = x.saturating_sub(rad) * 4;
+        slide_sum_4(
+            &src_row[out_o..out_o + 4],
+            &src_row[last_o..last_o + 4],
+            &mut sums,
+        );
+    }
+}
+
+/// Applies horizontal sliding-window box blur on BGRA8 rows `[y0, y1)`.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` when dimensions, radius, or slice bounds are invalid.
+pub fn box_blur_horizontal(
+    src: &[u8],
+    dst: &mut [u8],
+    region: HorizontalBlurRegion,
+) -> Result<(), VnCoreError> {
+    let bounds = validate_horiz_args(src.len(), dst.len(), region)?;
+    for y in bounds.y_start..bounds.y_end {
+        let base = y * bounds.row_bytes;
+        blur_single_row(
+            &src[base..base + bounds.row_bytes],
+            &mut dst[base..base + bounds.row_bytes],
+            &bounds,
+        );
+    }
+    Ok(())
+}
+
+/// Applies horizontal sliding-window box blur, using `rayon` 16-row stripes when `y1 - y0 >= 64`.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` when dimensions, radius, or slice bounds are invalid.
+pub fn box_blur_horizontal_parallel(
+    src: &[u8],
+    dst: &mut [u8],
+    region: HorizontalBlurRegion,
+) -> Result<(), VnCoreError> {
+    let bounds = validate_horiz_args(src.len(), dst.len(), region)?;
+    let rows = bounds.y_end - bounds.y_start;
+    if rows == 0 {
+        return Ok(());
+    }
+    #[cfg(not(miri))]
+    if rows >= HORIZ_PAR_THRESHOLD_ROWS {
+        let start_byte = bounds.y_start * bounds.row_bytes;
+        let end_byte = bounds.y_end * bounds.row_bytes;
+        let stripe_bytes = HORIZ_PAR_STRIPE_ROWS * bounds.row_bytes;
+        dst[start_byte..end_byte]
+            .par_chunks_mut(stripe_bytes)
+            .enumerate()
+            .for_each(|(stripe_idx, dst_stripe)| {
+                let src_offset = start_byte + stripe_idx * stripe_bytes;
+                let src_stripe = &src[src_offset..src_offset + dst_stripe.len()];
+                for (src_row, dst_row) in src_stripe
+                    .chunks_exact(bounds.row_bytes)
+                    .zip(dst_stripe.chunks_exact_mut(bounds.row_bytes))
+                {
+                    blur_single_row(src_row, dst_row, &bounds);
+                }
+            });
+        return Ok(());
+    }
+    let _ = (HORIZ_PAR_THRESHOLD_ROWS, HORIZ_PAR_STRIPE_ROWS);
+    box_blur_horizontal(src, dst, region)
+}
+
+struct ValidVertBounds {
+    height: usize,
+    stride: usize,
+    radius: i32,
+    col_start: usize,
+    col_end: usize,
+    divisor: ExactByteAverage,
+}
+
+fn validate_vert_args(
+    src_len: usize,
+    dst_len: usize,
+    region: VerticalBlurRegion,
+) -> Result<ValidVertBounds, VnCoreError> {
+    if region.w <= 0
+        || region.w > MAX_DIMENSION
+        || region.h <= 0
+        || region.h > MAX_DIMENSION
+        || !(0..=MAX_RADIUS).contains(&region.radius)
+        || region.x0 < 0
+        || region.x1 < region.x0
+        || region.x1 > region.w
+    {
+        return Err(VnCoreError::InvalidArg("invalid vertical blur dimensions"));
+    }
+    let width = usize::try_from(region.w).map_err(|_| VnCoreError::InvalidArg("width overflow"))?;
+    let height =
+        usize::try_from(region.h).map_err(|_| VnCoreError::InvalidArg("height overflow"))?;
+    let stride = width
+        .checked_mul(4)
+        .ok_or(VnCoreError::InvalidArg("stride overflow"))?;
+    let total_bytes = height
+        .checked_mul(stride)
+        .ok_or(VnCoreError::InvalidArg("frame byte overflow"))?;
+    if src_len < total_bytes || dst_len < total_bytes {
+        return Err(VnCoreError::InvalidArg(
+            "blur buffer smaller than h * w * 4",
+        ));
+    }
+    Ok(ValidVertBounds {
+        height,
+        stride,
+        radius: region.radius,
+        col_start: usize::try_from(region.x0).unwrap_or(0) * 4,
+        col_end: usize::try_from(region.x1).unwrap_or(0) * 4,
+        divisor: ExactByteAverage::new(2 * region.radius + 1),
+    })
+}
+
+/// Applies vertical sliding-window box blur on BGRA8 pixel columns `[x0, x1)`.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` when dimensions, radius, or slice bounds are invalid.
+pub fn box_blur_vertical(
+    src: &[u8],
+    dst: &mut [u8],
+    region: VerticalBlurRegion,
+) -> Result<(), VnCoreError> {
+    let b = validate_vert_args(src.len(), dst.len(), region)?;
+    let col_len = b.col_end - b.col_start;
+    if col_len == 0 {
+        return Ok(());
+    }
+    let h_i32 = i32::try_from(b.height).unwrap_or(MAX_DIMENSION);
+    let rad = usize::try_from(b.radius).unwrap_or(0);
+    let mut col_sums = vec![0i32; col_len];
+    for dy in -b.radius..=b.radius {
+        let sy = usize::try_from(dy.clamp(0, h_i32 - 1)).unwrap_or(0);
+        let row = &src[sy * b.stride + b.col_start..sy * b.stride + b.col_end];
+        for (sum, &px) in col_sums.iter_mut().zip(row.iter()) {
+            *sum += i32::from(px);
+        }
+    }
+    for y in 0..b.height {
+        let dst_row = &mut dst[y * b.stride + b.col_start..y * b.stride + b.col_end];
+        for (d, &sum) in dst_row.iter_mut().zip(col_sums.iter()) {
+            *d = b.divisor.divide(sum);
+        }
+        let in_y = (b.height - 1).min(y + rad + 1);
+        let out_y = y.saturating_sub(rad);
+        let in_row = &src[in_y * b.stride + b.col_start..in_y * b.stride + b.col_end];
+        let out_row = &src[out_y * b.stride + b.col_start..out_y * b.stride + b.col_end];
+        for ((sum, &inp), &outp) in col_sums.iter_mut().zip(in_row).zip(out_row) {
+            *sum += i32::from(inp) - i32::from(outp);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::glass::miri_safe_proptest_config;
+
+    #[test]
+    fn exact_byte_average_matches_integer_division_across_boundary_windows() {
+        for window in [1, 3, 17, 4097] {
+            let avg = ExactByteAverage::new(window);
+            let mut sum = 0;
+            while sum <= 255 * window {
+                let expected = u8::try_from(sum / window).unwrap();
+                assert_eq!(avg.divide(sum), expected, "window={window} sum={sum}");
+                sum += 17;
+            }
+        }
+    }
+
+    #[test]
+    fn blur_validates_bounds_and_empty_stripes() {
+        let px = [10u8; 16];
+        let mut out = [0u8; 16];
+        let h_empty = HorizontalBlurRegion {
+            w: 2,
+            radius: 1,
+            y0: 1,
+            y1: 1,
+        };
+        let v_empty = VerticalBlurRegion {
+            w: 2,
+            h: 2,
+            radius: 1,
+            x0: 1,
+            x1: 1,
+        };
+        assert!(box_blur_horizontal(&px, &mut out, h_empty).is_ok());
+        assert!(box_blur_vertical(&px, &mut out, v_empty).is_ok());
+        let bad_h = [
+            (0, 1, 0, 2),
+            (2, -1, 0, 2),
+            (2, MAX_RADIUS + 1, 0, 2),
+            (2, 1, 2, 1),
+        ];
+        for (w, radius, y0, y1) in bad_h {
+            let region = HorizontalBlurRegion { w, radius, y0, y1 };
+            assert!(box_blur_horizontal(&px, &mut out, region).is_err());
+        }
+        let bad_v = VerticalBlurRegion {
+            w: 2,
+            h: 2,
+            radius: 1,
+            x0: 0,
+            x1: 3,
+        };
+        assert!(box_blur_vertical(&px, &mut out, bad_v).is_err());
+    }
+
+    proptest! {
+        #![proptest_config(miri_safe_proptest_config())]
+
+        #[test]
+        fn uniform_image_blur_is_identity(
+            b in any::<u8>(),
+            g in any::<u8>(),
+            r in any::<u8>(),
+            a in any::<u8>(),
+            w in 1i32..=12,
+            h in 1i32..=8,
+            radius in 0i32..=6,
+        ) {
+            let n = usize::try_from(w * h).unwrap();
+            let mut src = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                src.extend_from_slice(&[b, g, r, a]);
+            }
+            let mut mid = vec![0u8; n * 4];
+            let mut dst = vec![0u8; n * 4];
+            box_blur_horizontal(&src, &mut mid, HorizontalBlurRegion { w, radius, y0: 0, y1: h }).unwrap();
+            box_blur_vertical(&mid, &mut dst, VerticalBlurRegion { w, h, radius, x0: 0, x1: w }).unwrap();
+            prop_assert_eq!(dst, src);
+        }
+    }
+}

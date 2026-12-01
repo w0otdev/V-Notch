@@ -1,0 +1,114 @@
+{
+  "normalizationCases": [
+    { "input": "", "expected": "" },
+    { "input": "   \t\r\n  ", "expected": "" },
+    { "input": "---!!!***", "expected": "" },
+    { "input": "Liquid Glass — Blur & Opacity!", "expected": "liquid glass blur opacity" },
+    { "input": "Độ mờ Kính Lỏng", "expected": "do mo kinh long" },
+    { "input": "ĐƯỜNG DẪN TIẾNG VIỆT", "expected": "duong dan tieng viet" },
+    { "input": "ﬁle café 240Hz", "expected": "file cafe 240hz" },
+    { "input": "  GPU_Preference::High-End (v2)  ", "expected": "gpu preference high end v2" }
+  ],
+  "matchCases": [
+    {
+      "name": "exact-title-match",
+      "title": "Animation FPS",
+      "content": "Target frame rate for notch transitions",
+      "section": "Performance",
+      "query": "animation fps",
+      "expectedMatch": true,
+      "allowFuzzy": false
+    },
+    {
+      "name": "prefix-match-single-char",
+      "title": "Audio Mixer",
+      "content": "Control per-app volume",
+      "section": "Audio",
+      "query": "au",
+      "expectedMatch": true,
+      "allowFuzzy": false
+    },
+    {
+      "name": "midword-compound-match",
+      "title": "Hide on Fullscreen",
+      "content": "Automatically hide notch during fullscreen apps",
+      "section": "Behavior",
+      "query": "screen",
+      "expectedMatch": true,
+      "allowFuzzy": false
+    },
+    {
+      "name": "acronym-initials-match",
+      "title": "Liquid Glass Blur",
+      "content": "Adjust shader blur amount",
+      "section": "Appearance",
+      "query": "lgb",
+      "expectedMatch": true,
+      "allowFuzzy": false
+    },
+    {
+      "name": "semantic-synonym-match",
+      "title": "Clipboard Hotkey",
+      "content": "Global keyboard trigger",
+      "section": "Clipboard",
+      "query": "shortcut",
+      "expectedMatch": true,
+      "allowFuzzy": false
+    },
+    {
+      "name": "vietnamese-diacritic-insensitive",
+      "title": "Độ mờ Kính Lỏng",
+      "content": "Điều chỉnh độ trong suốt",
+      "section": "Giao diện",
+      "query": "do mo kinh long",
+      "expectedMatch": true,
+      "allowFuzzy": false
+    },
+    {
+      "name": "fuzzy-transposition-match",
+      "title": "Notch Opacity",
+      "content": "Adjust transparency",
+      "section": "Appearance",
+      "query": "opactiy",
+      "expectedMatch": true,
+      "allowFuzzy": true
+    },
+    {
+      "name": "fuzzy-disabled-rejects-typo",
+      "title": "Notch Opacity",
+      "content": "Adjust transparency",
+      "section": "Appearance",
+      "query": "opactiy",
+      "expectedMatch": false,
+      "allowFuzzy": false
+    },
+    {
+      "name": "unsegmented-cjk-match",
+      "title": "アニメーション速度",
+      "content": "ノッチの動作速度を設定します",
+      "section": "一般",
+      "query": "速度",
+      "expectedMatch": true,
+      "allowFuzzy": false
+    },
+    {
+      "name": "unrelated-query-no-match",
+      "title": "Weather City",
+      "content": "Manual city override",
+      "section": "Widgets",
+      "query": "bluetooth",
+      "expectedMatch": false,
+      "allowFuzzy": true
+    }
+  ],
+  "batchOrderCase": {
+    "query": "blur",
+    "rows": [
+      { "title": "Enable Shadow", "content": "Soft drop shadow behind the notch", "section": "Appearance" },
+      { "title": "Media Blur Brightness", "content": "Adjust brightness behind blur", "section": "Appearance" },
+      { "title": "Blur", "content": "Master blur toggle", "section": "Appearance" },
+      { "title": "Enable Subject Blur", "content": "Portrait background blur", "section": "Media" }
+    ],
+    "expectedRowIndices": [2, 1, 3, 0]
+  }
+}

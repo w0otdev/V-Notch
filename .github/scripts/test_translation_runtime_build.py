@@ -16,9 +16,9 @@ INPUTS = (
     "scripts/Build-TranslationRuntime.ps1",
     "Tools/TranslationRuntime/CMakeLists.txt",
     "Tools/TranslationRuntime/sentencepiece.json",
-    "Native/Services/Translation/LiteTranslationRuntime.cpp",
-    "Native/Services/Translation/LiteTranslationAbi.h",
-    "Native/Services/Translation/LiteTranslationChunks.h",
+    "Tools/TranslationRuntime/LiteTranslationRuntime.cpp",
+    "Tools/TranslationRuntime/LiteTranslationAbi.h",
+    "Tools/TranslationRuntime/LiteTranslationChunks.h",
 )
 RUNTIME_FILES = (
     "VNotch.Translation.dll", "ctranslate2.dll", "libiomp5md.dll",
@@ -41,7 +41,7 @@ class TranslationRuntimeBuildTests(unittest.TestCase):
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, target)
-            output = root / "Native/out/translation"
+            output = root / "Tools/TranslationRuntime/out"
             output.mkdir(parents=True)
             signature = ":".join(hashlib.sha256((root / name).read_bytes()).hexdigest().upper()
                                  for name in INPUTS)

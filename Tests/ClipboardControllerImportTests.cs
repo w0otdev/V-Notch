@@ -50,7 +50,7 @@ public sealed class ClipboardControllerImportTests
             await using var controller = new ClipboardHistoryController(Dispatcher.CurrentDispatcher, new ClipboardHistoryStore(root));
             string? status = null;
             controller.StatusChanged += value => status = value;
-            await controller.ImportDropPayloadAsync(new(new ClipboardCapture(), new Uri(url)));
+            await controller.ImportDropPayloadAsync(new ClipboardDropReader.Payload { ImageUrl = url });
             await WpfFrameWaiter.UntilAsync(() => status != null, "invalid drop status", ct);
             Assert.Equal(Loc.Get("clipboard.readError"), status);
             Assert.Empty(await controller.Store.SearchAsync("", "All"));

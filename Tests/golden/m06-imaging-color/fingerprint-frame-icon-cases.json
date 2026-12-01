@@ -1,0 +1,124 @@
+{
+  "fnv1a": {
+    "offsetBasis": "14695981039346656037",
+    "prime": "1099511628211",
+    "cases": [
+      { "name": "empty_zero_dims", "sourceWidth": 0, "sourceHeight": 0, "sampledWidth": 0, "sampledHeight": 0, "bytes": [] },
+      { "name": "single_pixel_bgra", "sourceWidth": 512, "sourceHeight": 512, "sampledWidth": 64, "sampledHeight": 64, "bytes": [10, 20, 30, 255] },
+      { "name": "sequential_16_bytes", "sourceWidth": 320, "sourceHeight": 180, "sampledWidth": 64, "sampledHeight": 36, "bytes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] }
+    ]
+  },
+  "frameDetection": [
+    {
+      "name": "white_mat_100x100_to_200x200",
+      "pattern": "white_mat",
+      "w": 100,
+      "h": 100,
+      "width": 200,
+      "height": 200,
+      "margin": 15,
+      "expectedWhiteFound": 1,
+      "expectedWhiteRect": [32, 32, 136, 136],
+      "expectedAnyFound": 1,
+      "expectedAnyRect": [32, 32, 136, 136]
+    },
+    {
+      "name": "dark_border_100x100_to_200x200",
+      "pattern": "dark_border",
+      "w": 100,
+      "h": 100,
+      "width": 200,
+      "height": 200,
+      "margin": 20,
+      "expectedWhiteFound": 0,
+      "expectedWhiteRect": [0, 0, 0, 0],
+      "expectedAnyFound": 1,
+      "expectedAnyRect": [42, 42, 108, 108]
+    },
+    {
+      "name": "solid_mid_color_100x100",
+      "pattern": "solid",
+      "w": 100,
+      "h": 100,
+      "width": 200,
+      "height": 200,
+      "bgra": [120, 80, 40, 255],
+      "expectedWhiteFound": 0,
+      "expectedWhiteRect": [0, 0, 0, 0],
+      "expectedAnyFound": 0,
+      "expectedAnyRect": [0, 0, 0, 0]
+    },
+    {
+      "name": "solid_white_100x100",
+      "pattern": "solid",
+      "w": 100,
+      "h": 100,
+      "width": 200,
+      "height": 200,
+      "bgra": [255, 255, 255, 255],
+      "expectedWhiteFound": 0,
+      "expectedWhiteRect": [0, 0, 0, 0],
+      "expectedAnyFound": 0,
+      "expectedAnyRect": [0, 0, 0, 0]
+    },
+    {
+      "name": "solid_dark_100x100",
+      "pattern": "solid",
+      "w": 100,
+      "h": 100,
+      "width": 200,
+      "height": 200,
+      "bgra": [10, 10, 10, 255],
+      "expectedWhiteFound": 0,
+      "expectedWhiteRect": [0, 0, 0, 0],
+      "expectedAnyFound": 0,
+      "expectedAnyRect": [0, 0, 0, 0]
+    }
+  ],
+  "iconCrop": [
+    {
+      "name": "centered_10x10_in_32x32",
+      "width": 32,
+      "height": 32,
+      "stride": 128,
+      "alphaThreshold": 10,
+      "opaqueRect": [11, 11, 10, 10],
+      "expectedHasOpaque": 1,
+      "expectedShouldCrop": 1,
+      "expectedCrop": [10, 10, 12, 12]
+    },
+    {
+      "name": "full_opaque_16x16",
+      "width": 16,
+      "height": 16,
+      "stride": 64,
+      "alphaThreshold": 0,
+      "opaqueRect": [0, 0, 16, 16],
+      "expectedHasOpaque": 1,
+      "expectedShouldCrop": 0,
+      "expectedCrop": [0, 0, 16, 16]
+    },
+    {
+      "name": "all_below_threshold_16x16",
+      "width": 16,
+      "height": 16,
+      "stride": 64,
+      "alphaThreshold": 10,
+      "opaqueRect": [0, 0, 0, 0],
+      "expectedHasOpaque": 0,
+      "expectedShouldCrop": 0,
+      "expectedCrop": [0, 0, 0, 0]
+    },
+    {
+      "name": "padded_stride_16x16",
+      "width": 16,
+      "height": 16,
+      "stride": 80,
+      "alphaThreshold": 128,
+      "opaqueRect": [4, 4, 8, 8],
+      "expectedHasOpaque": 1,
+      "expectedShouldCrop": 1,
+      "expectedCrop": [3, 3, 10, 10]
+    }
+  ]
+}

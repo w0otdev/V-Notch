@@ -1,0 +1,51 @@
+{
+  "resolveMeasureWidthCases": [
+    { "actualWidth": 640.0, "configuredWidth": 800.0, "expected": 640.0 },
+    { "actualWidth": 0.0, "configuredWidth": 800.0, "expected": 800.0 },
+    { "actualWidth": -5.0, "configuredWidth": 0.0, "expected": 768.0 },
+    { "actualWidth": null, "configuredWidth": null, "expected": 768.0 }
+  ],
+  "entranceSizeCases": [
+    {
+      "measureWidth": 768.0, "desiredHeight": 420.0, "actualHeight": 300.0,
+      "left": 16.0, "top": 12.0, "right": 16.0, "bottom": 12.0,
+      "expectedWidth": 736.0, "expectedHeight": 396.0
+    },
+    {
+      "measureWidth": 20.0, "desiredHeight": 10.0, "actualHeight": 200.0,
+      "left": 16.0, "top": 12.0, "right": 16.0, "bottom": 12.0,
+      "expectedWidth": 1.0, "expectedHeight": 200.0
+    },
+    {
+      "measureWidth": 100.0, "desiredHeight": 10.0, "actualHeight": 0.0,
+      "left": 10.0, "top": 12.0, "right": 10.0, "bottom": 12.0,
+      "expectedWidth": 80.0, "expectedHeight": 1.0
+    }
+  ],
+  "prefsScoreCases": [
+    { "baseScore": 0.0, "query": "", "alias": "term", "pinned": true, "expected": 1150.0 },
+    { "baseScore": 0.0, "query": "", "alias": "term", "pinned": false, "expected": 0.0 },
+    { "baseScore": 500.0, "query": "term", "alias": "term", "pinned": false, "expected": 2000.0 },
+    { "baseScore": 500.0, "query": "ter", "alias": "term", "pinned": false, "expected": 1100.0 },
+    { "baseScore": 500.0, "query": "ter", "alias": "term", "pinned": true, "expected": 1250.0 },
+    { "baseScore": 1400.0, "query": "note", "alias": "nt", "pinned": true, "expected": 1550.0 }
+  ],
+  "folderSyntaxCases": [
+    { "folder": "C:\\Users\\Alice\\Docs", "expected": true },
+    { "folder": "", "expected": false },
+    { "folder": "C:\\Bad|Path", "expected": false },
+    { "folder": "C:\\Bad*Path", "expected": false },
+    { "folder": "C:\\Bad?Path", "expected": false },
+    { "folder": "C:\\Bad<Path>", "expected": false },
+    { "folder": "C:\\Bad\"Path", "expected": false },
+    { "folder": "C:\\Bad\nPath", "expected": false }
+  ],
+  "pathUnderFolderCases": [
+    { "path": "C:\\Apps\\tool.exe", "folder": "C:\\Apps", "expected": true },
+    { "path": "C:\\Apps", "folder": "C:\\Apps", "expected": true },
+    { "path": "C:\\Apps2\\tool.exe", "folder": "C:\\Apps", "expected": false },
+    { "path": "c:/apps/Sub/a.txt", "folder": "C:\\Apps\\", "expected": false },
+    { "path": "C:\\apps\\Sub\\a.txt", "folder": "C:\\Apps\\", "expected": true },
+    { "path": "", "folder": "C:\\Apps", "expected": false }
+  ]
+}

@@ -1,10 +1,10 @@
-using VNotch.Models;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using VNotch.Interop;
+using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
 using VNotch.ViewModels;
@@ -13,15 +13,6 @@ namespace VNotch.Controls;
 
 public sealed partial class ClipboardTray
 {
-    [LibraryImport(NativeDll)]
-    private static partial int vn_clipboard_selection_merge_optimistic_order(
-        int desiredCount,
-        ReadOnlySpan<int> optimisticToDesiredIndex,
-        int optimisticCount,
-        Span<byte> scratchTakenMask,
-        Span<int> outMergedDesiredIndices,
-        out int outMergedCount);
-
     private int _labelEditorVersion;
     private bool _labelEditorOpen;
     private void SynchronizeLabels()
@@ -50,9 +41,23 @@ public sealed partial class ClipboardTray
             {
                 optToDesired[i] = IndexOfCategoryName(storeOrder, optimistic[i]);
             }
-            Span<byte> scratchTaken = desiredCount <= 256 ? stackalloc byte[desiredCount] : new byte[desiredCount];
-            _ = vn_clipboard_selection_merge_optimistic_order(
-                desiredCount, optToDesired, optCount, scratchTaken, mergedIndices, out mergedCount);
+            unsafe
+            {
+                fixed (int* inPtr = optToDesired)
+                fixed (int* outPtr = mergedIndices)
+                {
+                    var req = new M08Native.VnClipboardSelectionReq
+                    {
+                        Op = 5,
+                        ItemCount = desiredCount,
+                        IndicesPtr = inPtr,
+                        IndicesLen = (uint)optCount,
+                        OutIndicesPtr = outPtr,
+                        OutIndicesCap = (uint)mergedIndices.Length,
+                    };
+                    mergedCount = M08Native.EvalSelection(ref req).WrittenCount;
+                }
+            }
         }
         else
         {
@@ -160,7 +165,8 @@ public sealed partial class ClipboardTray
     }
 
     private void SelectAll_Click(object sender, RoutedEventArgs e) => SelectAllTrayItems(null);
-    internal async void DeleteSelected_Click(object sender, RoutedEventArgs e) => await SafeAsync(() => ConfirmDeleteAsync(SelectedCards()));
+    internal void DeleteSelected_Click(object sender, RoutedEventArgs e)
+        => SafeAsync(() => ConfirmDeleteAsync(SelectedCards())).SafeFireAndForget("CLIPBOARD-UI");
 
     private void AddLabel_Click(object sender, RoutedEventArgs e)
     {
@@ -299,12 +305,13 @@ public sealed partial class ClipboardTray
     }
 
     private void CancelLabel_Click(object sender, RoutedEventArgs e) => CloseLabelEditor();
-    private async void SaveLabel_Click(object sender, RoutedEventArgs e) => await SaveLabelAsync();
-    private async void LabelName_KeyDown(object sender, KeyEventArgs e)
+    private void SaveLabel_Click(object sender, RoutedEventArgs e)
+        => SaveLabelAsync().SafeFireAndForget("CLIPBOARD-UI");
+    private void LabelName_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key != Key.Enter) return;
         e.Handled = true;
-        await SaveLabelAsync();
+        SaveLabelAsync().SafeFireAndForget("CLIPBOARD-UI");
     }
 
     private async Task SaveLabelAsync()

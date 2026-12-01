@@ -10,11 +10,11 @@ using Xunit;
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed class LiquidGlassCapturePolicyTests
+public sealed partial class LiquidGlassCapturePolicyTests
 {
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
+    private static partial bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
 
     [Theory]
     [InlineData(false, false, false)]
@@ -28,9 +28,9 @@ public sealed class LiquidGlassCapturePolicyTests
     public void GhostModeAloneControlsCaptureAcrossRenderers(bool gpu, bool ghost, bool legacyHide)
         => SharedStaTestRunner.RunAsync(async () =>
     {
-        using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", greeting: false);
-        var window = fixture.Window;
+        var window = new Window { ShowInTaskbar = false, ShowActivated = false, Opacity = 0 };
         var hwnd = new WindowInteropHelper(window).EnsureHandle();
+        WindowAnimationPolicy.Attach(window);
         using var controller = new LiquidGlassController(new Image(), () => hwnd, () => null);
         Set(controller, "_gpuMode", gpu);
         controller.HideFromScreenCapture = legacyHide;
@@ -54,7 +54,11 @@ public sealed class LiquidGlassCapturePolicyTests
             await Task.Run(() => ApplyCapturePolicy(controller));
             Assert.False(Get<bool>(controller, "_exactBitBltCapture"));
         }
-        finally { WindowAnimationPolicy.SetInvisibleMode(false); }
+        finally
+        {
+            WindowAnimationPolicy.SetInvisibleMode(false);
+            window.Close();
+        }
     });
 
     [Theory]

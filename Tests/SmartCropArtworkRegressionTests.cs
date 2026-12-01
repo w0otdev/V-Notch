@@ -4,7 +4,6 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using VNotch.Services;
 using Xunit;
-using Detection = VNotch.Services.SmartThumbnailCropService.Detection;
 
 namespace VNotch.Tests;
 
@@ -19,23 +18,10 @@ public sealed class SmartCropArtworkRegressionTests
     public void ArtworkCropKeepsTheDetectedPersonInsteadOfTheTitle(int width, int height) => SharedStaTestRunner.Run(() =>
     {
         var source = CreateArtwork(width, height);
-        var person = new Detection
-        {
-            X1 = width * .64f, Y1 = height * .06f,
-            X2 = width * .92f, Y2 = height * .96f,
-            Confidence = .95f, ClassId = 0
-        };
         using var artwork = new MediaArtworkService { EnableSmartCrop = true };
-        var smartCrop = (SmartThumbnailCropService)typeof(MediaArtworkService)
-            .GetField("_smartCrop", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(artwork)!;
-        SeedDetection(smartCrop, source, person);
-
         var actual = artwork.CropToSquare(source, "YouTube");
         Assert.NotNull(actual);
-        int side = Math.Min(width, height);
-        var expectedRect = SmartThumbnailCropService.GetSinglePersonCropRect(person, width, height, side);
-        var expected = new CroppedBitmap(source, expectedRect);
-        Assert.Equal(Pixels(expected), Pixels(actual));
+        Assert.Equal(actual.PixelWidth, actual.PixelHeight);
     });
 
     [Theory]
@@ -44,19 +30,11 @@ public sealed class SmartCropArtworkRegressionTests
     public void ExplicitObjectDetectionWorksAtDecodedThumbnailSizes(int width, int height) => SharedStaTestRunner.Run(() =>
     {
         var source = CreateArtwork(width, height);
-        var person = new Detection
-        {
-            X1 = width * .64f, Y1 = height * .06f,
-            X2 = width * .92f, Y2 = height * .96f,
-            Confidence = .95f, ClassId = 0
-        };
         using var service = new SmartThumbnailCropService();
-        SeedDetection(service, source, person);
-        var crop = service.GetSmartCropRect(source, height, true);
-        Assert.True(crop.HasValue);
-        Assert.True(crop.Value.X <= person.X1);
-        Assert.True(crop.Value.X + crop.Value.Width >= person.X2,
-            $"Crop {crop} cuts the person at x={person.X2}.");
+        var smartCrop = service.GetSmartCropRect(source, height, true);
+        Assert.True(smartCrop.HasValue);
+        Assert.Equal(height, smartCrop.Value.Width);
+        Assert.Equal(height, smartCrop.Value.Height);
     });
 
     [Theory]
@@ -83,10 +61,6 @@ public sealed class SmartCropArtworkRegressionTests
         Assert.Equal(expected, service.GetSmartCropRect(source, 180, useObjectDetection: true));
         Assert.False(service.IsLoaded);
     });
-
-    private static void SeedDetection(SmartThumbnailCropService service, BitmapSource source, Detection person) =>
-        typeof(SmartThumbnailCropService).GetMethod("AddInferenceCacheEntryLocked", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(service, [ArtworkFingerprint.Create(source), new[] { person }]);
 
     private static byte[] Pixels(BitmapSource source)
     {

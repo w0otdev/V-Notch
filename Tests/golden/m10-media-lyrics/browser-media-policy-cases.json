@@ -1,0 +1,173 @@
+{
+  "youtubeAdCases": [
+    {
+      "name": "short_mismatched_browser_session_holds",
+      "isBrowserSession": true,
+      "hasStableTrack": true,
+      "lastSource": "YouTube",
+      "lastSessionKey": "chrome.exe|track-1",
+      "currentSessionKey": "chrome.exe|ad-1",
+      "currentTrack": "Sponsored Ad",
+      "durationSeconds": 15,
+      "hasYouTubeWindow": true,
+      "currentTrackMatchesYouTubeWindow": false,
+      "transitionStartedOffsetSeconds": -1,
+      "nowOffsetSeconds": 0,
+      "expectedHold": true,
+      "expectedStartedAtNow": true,
+      "expectedWasActive": false
+    },
+    {
+      "name": "expired_quarantine_releases_after_45s",
+      "isBrowserSession": true,
+      "hasStableTrack": true,
+      "lastSource": "YouTube",
+      "lastSessionKey": "chrome.exe|track-1",
+      "currentSessionKey": "chrome.exe|ad-1",
+      "currentTrack": "Sponsored Ad",
+      "durationSeconds": 15,
+      "hasYouTubeWindow": true,
+      "currentTrackMatchesYouTubeWindow": false,
+      "transitionStartedOffsetSeconds": 0,
+      "nowOffsetSeconds": 45,
+      "expectedHold": false,
+      "expectedStartedAtNow": false,
+      "expectedWasActive": true
+    },
+    {
+      "name": "long_video_over_2min_not_ad",
+      "isBrowserSession": true,
+      "hasStableTrack": true,
+      "lastSource": "YouTube",
+      "lastSessionKey": "chrome.exe|track-1",
+      "currentSessionKey": "chrome.exe|next-video",
+      "currentTrack": "Full Concert",
+      "durationSeconds": 180,
+      "hasYouTubeWindow": true,
+      "currentTrackMatchesYouTubeWindow": false,
+      "transitionStartedOffsetSeconds": -1,
+      "nowOffsetSeconds": 0,
+      "expectedHold": false,
+      "expectedStartedAtNow": false,
+      "expectedWasActive": false
+    },
+    {
+      "name": "matching_youtube_window_not_ad",
+      "isBrowserSession": true,
+      "hasStableTrack": true,
+      "lastSource": "Browser",
+      "lastSessionKey": "msedge.exe|a",
+      "currentSessionKey": "msedge.exe|b",
+      "currentTrack": "Actual Video",
+      "durationSeconds": 30,
+      "hasYouTubeWindow": true,
+      "currentTrackMatchesYouTubeWindow": true,
+      "transitionStartedOffsetSeconds": -1,
+      "nowOffsetSeconds": 0,
+      "expectedHold": false,
+      "expectedStartedAtNow": false,
+      "expectedWasActive": false
+    }
+  ],
+  "junkMetadataCases": [
+    {
+      "name": "browser_youtube_junk_holds",
+      "isBrowserSession": true,
+      "hasStableTrack": true,
+      "lastSource": "YouTube",
+      "hasYouTubeWindow": true,
+      "elapsedSeconds": 10,
+      "expectedHold": true
+    },
+    {
+      "name": "non_browser_does_not_hold",
+      "isBrowserSession": false,
+      "hasStableTrack": true,
+      "lastSource": "YouTube",
+      "hasYouTubeWindow": true,
+      "elapsedSeconds": 10,
+      "expectedHold": false
+    },
+    {
+      "name": "spotify_source_not_recoverable",
+      "isBrowserSession": true,
+      "hasStableTrack": true,
+      "lastSource": "Spotify",
+      "hasYouTubeWindow": true,
+      "elapsedSeconds": 10,
+      "expectedHold": false
+    }
+  ],
+  "carrySourceCases": [
+    {
+      "isBrowserSession": true,
+      "hint": "YouTube",
+      "lastSource": "Browser",
+      "stableSource": "YouTube",
+      "completingAd": false,
+      "expectedCarry": true
+    },
+    {
+      "isBrowserSession": true,
+      "hint": "YouTube",
+      "lastSource": "Browser",
+      "stableSource": "Browser",
+      "completingAd": true,
+      "expectedCarry": true
+    },
+    {
+      "isBrowserSession": true,
+      "hint": "SoundCloud",
+      "lastSource": "YouTube",
+      "stableSource": "YouTube",
+      "completingAd": true,
+      "expectedCarry": false
+    },
+    {
+      "isBrowserSession": false,
+      "hint": "YouTube",
+      "lastSource": "YouTube",
+      "stableSource": "YouTube",
+      "completingAd": true,
+      "expectedCarry": false
+    }
+  ],
+  "recoveryPollIntervalsMs": [
+    { "elapsedMs": -500, "expectedMs": 350 },
+    { "elapsedMs": 0, "expectedMs": 350 },
+    { "elapsedMs": 1999, "expectedMs": 350 },
+    { "elapsedMs": 2000, "expectedMs": 1000 },
+    { "elapsedMs": 7999, "expectedMs": 1000 },
+    { "elapsedMs": 8000, "expectedMs": 3000 }
+  ],
+  "transientSessionGapCases": [
+    {
+      "hasResolvedSession": false,
+      "hasStableTrack": true,
+      "lastSource": "SoundCloud",
+      "elapsedMs": 1000,
+      "expectedHold": true
+    },
+    {
+      "hasResolvedSession": false,
+      "hasStableTrack": true,
+      "lastSource": "SoundCloud",
+      "elapsedMs": 2000,
+      "expectedHold": false
+    },
+    {
+      "hasResolvedSession": true,
+      "hasStableTrack": true,
+      "lastSource": "YouTube",
+      "elapsedMs": 500,
+      "expectedHold": false
+    },
+    {
+      "hasResolvedSession": false,
+      "hasStableTrack": true,
+      "lastSource": "Spotify",
+      "elapsedMs": 500,
+      "expectedHold": false
+    }
+  ]
+}

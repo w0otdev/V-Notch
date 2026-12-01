@@ -34,3 +34,85 @@ condition = "AND"
 paths = ['(^|[\\/])Assets[\\/]MediaProtocols\.json$']
 regexTarget = "secret"
 regexes = ['^Mzc2MTM2Mzg3NTM4NDU5ODkzODgzMzEyMzEwOTExOTkyODQ3MTEyNDQ4ODk0NDEwMjEwNTExMjk3MTA4$']
+
+[[allowlists]]
+description = "Synthetic clipboard benchmark tokens"
+condition = "AND"
+paths = ['(^|/)rust/crates/vnotch-bench/benches/m08_clipboard\.rs$']
+regexTarget = "secret"
+regexes = [
+  '^(?:eyJ)hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\\n$',
+  '^(?:sk_live)_0123456789abcdefghijklmnop$',
+]
+
+[[allowlists]]
+description = "Synthetic YouTube catalog extraction test fixture"
+condition = "AND"
+paths = ['(^|/)rust/crates/vnotch-core/src/foundation/catalog\.rs$']
+regexTarget = "secret"
+regexes = ['^(?:AIza)SyTest_Key-0123456789$']
+
+[[allowlists]]
+description = "Synthetic crash reporter scrubber test fixture"
+condition = "AND"
+paths = ['(^|/)rust/crates/vnotch-core/src/log/crash_reporter\.rs$']
+regexTarget = "secret"
+regexes = ['^(?:sk-proj)-TestKey123456$']
+
+[[allowlists]]
+description = "Synthetic settings secret scrubber test fixture"
+condition = "AND"
+paths = ['(^|/)rust/crates/vnotch-core/src/settings/store\.rs$']
+regexTarget = "secret"
+regexes = ['^(?:sk)-1234567890abcdef1234567890$']
+
+[[allowlists]]
+description = "Synthetic M02 FFI scrubber test fixture"
+condition = "AND"
+paths = ['(^|/)rust/crates/vnotch-ffi/src/exports/m02\.rs$']
+regexTarget = "secret"
+regexes = ['^(?:sk-proj)-TestSecret123456$']
+
+[[allowlists]]
+description = "Synthetic M09 Spotlight AI test fixture"
+condition = "AND"
+paths = ['(^|/)rust/crates/vnotch-ffi/src/exports/m09/tests\.rs$']
+regexTarget = "secret"
+regexes = ['^(?:sk-test)-valid-key-1234$']
+
+[[allowlists]]
+description = "Synthetic M02 baseline scrubber and DPAPI test fixtures"
+condition = "AND"
+paths = ['(^|/)Tests/MigrationBaseline/M02_SecurityI18nLogBaselineTests\.cs$']
+regexTarget = "secret"
+regexes = [
+  '^(?:eyJ)hbGciOiJIUzI1NiJ9\.eyJzdWIiOiJ1c2VyIn0\.c2lnbmF0dXJl$',
+  '^m02-dual-dpapi-secret$',
+]
+
+[[allowlists]]
+description = "Synthetic M02 golden scrubber test fixtures"
+condition = "AND"
+paths = ['(^|/)Tests/golden/m02-security-i18n-log/scrubber-cases\.json$']
+regexTarget = "secret"
+regexes = [
+  '^(?:sk)-TestShortKey123456$',
+  '^(?:sk_live)_1234567890abcd$',
+]
+
+[[allowlists]]
+description = "Synthetic M08 golden clipboard sensitivity test fixtures"
+condition = "AND"
+paths = ['(^|/)Tests/golden/m08-clipboard/sensitive-jwt-cases\.json$']
+regexTarget = "secret"
+regexes = [
+  '^(?:AIza)SyA0123456789abcdefghijklmnopqrstuv$',
+  '^(?:sk_live)_0123456789abcdefghijklmnop$',
+  '^(?:eyJ)hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c$',
+  '^(?:eyJ)hbGciOiJub25lIn0\.eyJhIjoxfQ\.c2ln$',
+  '^(?:eyJ)hbGciOiIifQ\.eyJhIjoxfQ\.c2ln$',
+  '^(?:eyJ)0eXAiOiJKV1QifQ\.eyJhIjoxfQ\.c2ln$',
+  '^(?:eyJ)ub3Rqc29u\.eyJhIjoxfQ\.c2ln$',
+  '^(?:eyJ)hbGciOiJIUzI1NiJ9\.eyJhIjoxfQ\.$',
+  '^(?:eyJ)hbGciOiJIUzI1NiJ9\.eyJhIjoxfQ\.a$',
+]

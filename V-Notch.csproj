@@ -9,13 +9,14 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <DisableImplicitNuGetFallbackFolder>true</DisableImplicitNuGetFallbackFolder>
     <!-- Audit snapshots are not application source, XAML pages, or resources. -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);artifacts\**\*;.cache\**\*;Tests\**\*;Tools\**\*;Uninstall\**\*</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);artifacts\**\*;.cache\**\*;Tests\**\*;Tools\**\*;rust\**\*</DefaultItemExcludes>
 
     <CETCompat>false</CETCompat>
 
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>V-Notch</AssemblyName>
-    <VNotchNativeArtifactPath Condition="'$(VNotchNativeArtifactPath)' == ''">$(MSBuildThisFileDirectory)Native\out\VNotch.Native.dll</VNotchNativeArtifactPath>
+    <VNotchRustArtifactPath Condition="'$(VNotchRustArtifactPath)' == ''">$(MSBuildThisFileDirectory)rust\target\release\vnotch_rust.dll</VNotchRustArtifactPath>
+    <VNotchUninstallArtifactPath Condition="'$(VNotchUninstallArtifactPath)' == ''">$(MSBuildThisFileDirectory)rust\target\release\vnotch-uninstall.exe</VNotchUninstallArtifactPath>
     <RootNamespace>VNotch</RootNamespace>
 
     <PublishSingleFile>true</PublishSingleFile>
@@ -67,11 +68,7 @@
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
     <PackageReference Include="Hardcodet.NotifyIcon.Wpf" Version="2.0.1" />
-    <PackageReference Include="LanguageDetection.Ai" Version="1.1.0" />
-    <PackageReference Include="LLamaSharp" Version="0.27.0" />
     <PackageReference Include="LLamaSharp.Backend.Cpu" Version="0.27.0" />
-    <PackageReference Include="Markdig" Version="0.41.3" />
-    <PackageReference Include="ReverseMarkdown" Version="6.3.0" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />
     <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" GeneratePathProperty="true" ExcludeAssets="compile;runtime" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4078.44" />
@@ -92,14 +89,12 @@
     <EmbeddedResource Remove="Projects\**\*" />
     <None Remove="Projects\**\*" />
     <Compile Remove="Tools\**\*.cs" />
-    <Compile Remove="Uninstall\**\*.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="VNotch.Tests" />
     <ProjectReference Include="Projects/Core/VNotch.Core.csproj" />
     <ProjectReference Include="Projects/Application/VNotch.Application.csproj" />
-    <ProjectReference Include="Projects/Infrastructure.Windows/VNotch.Infrastructure.Windows.csproj" />
     <EmbeddedResource Include="Security\update-public-key.pem" LogicalName="VNotch.UpdatePublicKey.pem" />
     <EmbeddedResource Include="Assets\MediaProtocols.json" LogicalName="VNotch.MediaProtocols.json" />
     <EmbeddedResource Include="docs\TERMS_OF_SERVICE.md" LogicalName="VNotch.TERMS_OF_SERVICE.md" />
@@ -243,7 +238,8 @@ public sealed class MinifyLocaleJsonTask : Task
   <ItemGroup>
     <None Remove="Fonts\SF-Pro-Display-*.otf" />
     <Content Include="Fonts\SF-Pro-Display-*.otf" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
-    <Content Include="$(VNotchNativeArtifactPath)" Link="VNotch.Native.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="$(VNotchRustArtifactPath)" Link="vnotch_rust.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" Condition="Exists('$(VNotchRustArtifactPath)')" />
+    <Content Include="$(VNotchUninstallArtifactPath)" Link="uninstall.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" Condition="Exists('$(VNotchUninstallArtifactPath)')" />
     <Resource Include="Fonts\segmdl2.ttf" />
     <Resource Include="Assets\logo.png" />
     <Resource Include="Assets\TrayIcons\*.png" />
@@ -297,109 +293,19 @@ public sealed class MinifyLocaleJsonTask : Task
     <Exec Condition="'$(_UseFxc)' == 'true'" Command="&quot;$(FxcPath)&quot; /nologo /T ps_3_0 /O3 /E main /Fo &quot;$(_LiquidGlassShaderOutput)&quot; &quot;$(_LiquidGlassShaderSource)&quot;" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true">
       <Output TaskParameter="ExitCode" PropertyName="_ShaderCompileExitCode" />
     </Exec>
-    <Message Condition="'$(_UseFxc)' != 'true'" Importance="high" Text="fxc.exe not found (set FxcPath to override). Falling back to Tools\ShaderCompiler." />
-    <Exec Condition="'$(_UseFxc)' != 'true'" Command="dotnet run --project &quot;$(MSBuildThisFileDirectory)Tools\ShaderCompiler\ShaderCompiler.csproj&quot; -- &quot;$(_LiquidGlassShaderSource)&quot; &quot;$(_LiquidGlassShaderOutput)&quot;" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true">
-      <Output TaskParameter="ExitCode" PropertyName="_ShaderCompileExitCode" />
-    </Exec>
-    <Warning Condition="'$(_ShaderCompileExitCode)' != '0'" Code="VNOTCH001" Text="LiquidGlass shader compile failed with exit code $(_ShaderCompileExitCode). The committed Shaders\LiquidGlassRefraction.ps was kept and may be stale." />
+    <Message Condition="'$(_UseFxc)' != 'true'" Importance="low" Text="fxc.exe not found (set FxcPath to override); using committed Shaders\LiquidGlassRefraction.ps." />
+    <Warning Condition="'$(_UseFxc)' == 'true' And '$(_ShaderCompileExitCode)' != '0'" Code="VNOTCH001" Text="LiquidGlass shader compile failed with exit code $(_ShaderCompileExitCode). The committed Shaders\LiquidGlassRefraction.ps was kept and may be stale." />
   </Target>
 
-  <PropertyGroup>
-    <_VNotchNativeDll>$(VNotchNativeArtifactPath)</_VNotchNativeDll>
-    <_VNotchNativeObjDir>$(MSBuildThisFileDirectory)obj\native</_VNotchNativeObjDir>
-  </PropertyGroup>
-  <ItemGroup>
-    <_VNotchGpuShaderInputs Include="$(MSBuildThisFileDirectory)Shaders\GlassGpu.hlsl;$(MSBuildThisFileDirectory)Shaders\LiquidGlassRefraction.hlsl;$(MSBuildThisFileDirectory)scripts\Generate-GlassShaders.ps1" />
-    <_VNotchNativeHeaders Include="$(MSBuildThisFileDirectory)Native\**\*.h" />
-    <_VNotchNativeHeaders Include="$(PkgMicrosoft_ML_OnnxRuntime_DirectML)\build\native\include\*.h" />
-    <_VNotchNativeSources Include="$(MSBuildThisFileDirectory)Native\**\*.cpp" Exclude="$(MSBuildThisFileDirectory)Native\Services\Translation\LiteTranslationRuntime.cpp" />
-    <_VNotchNativeAvx2Sources Include="$(MSBuildThisFileDirectory)Native\**\*.avx2.cpp" />
-    <_VNotchNativeHotBaselineSources Include="
-      $(MSBuildThisFileDirectory)Native\Controllers\GpuGlass.cpp;
-      $(MSBuildThisFileDirectory)Native\Controllers\GlassBoxBlur.cpp;
-      $(MSBuildThisFileDirectory)Native\Controllers\GlassFrameFingerprint.cpp;
-      $(MSBuildThisFileDirectory)Native\Controllers\MagnifierCapture.cpp;
-      $(MSBuildThisFileDirectory)Native\Controllers\BackdropComposite.cpp;
-      $(MSBuildThisFileDirectory)Native\Controllers\WebcamPixelConverter.cpp;
-      $(MSBuildThisFileDirectory)Native\Services\VisualizerDsp.cpp;
-      $(MSBuildThisFileDirectory)Native\Services\LoopbackCapture.cpp;
-      $(MSBuildThisFileDirectory)Native\Services\DynamicIslandColorExtractor.cpp;
-      $(MSBuildThisFileDirectory)Native\Services\SmartCropInference.cpp;
-      $(MSBuildThisFileDirectory)Native\Services\AnimationMath.cpp;
-      $(MSBuildThisFileDirectory)Native\Controls\UiMotionAndParticles.cpp;
-      $(MSBuildThisFileDirectory)Native\Services\Clipboard\ClipboardSensitiveData.cpp;
-      $(MSBuildThisFileDirectory)Native\Services\Clipboard\ClipboardJwtValidation.cpp" />
-    <_VNotchNativeColdBaselineSources Include="$(MSBuildThisFileDirectory)Native\**\*.cpp" Exclude="$(MSBuildThisFileDirectory)Native\**\*.avx2.cpp;$(MSBuildThisFileDirectory)Native\Services\Translation\LiteTranslationRuntime.cpp" />
-    <_VNotchNativeColdBaselineSources Remove="@(_VNotchNativeHotBaselineSources)" />
-  </ItemGroup>
-  <Target Name="GenerateVNotchGlassShaders" BeforeTargets="CompileVNotchNative" Condition="'$(SkipNativeCompile)' != 'true' And '$(DesignTimeBuild)' != 'true' And !$(MSBuildProjectName.EndsWith('_wpftmp'))" Inputs="@(_VNotchGpuShaderInputs)" Outputs="$(_VNotchNativeObjDir)\GlassShaders.g.h">
-    <MakeDir Directories="$(_VNotchNativeObjDir)" />
-    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)scripts\Generate-GlassShaders.ps1&quot; -Root &quot;$(MSBuildProjectDirectory)&quot; -Output &quot;$(_VNotchNativeObjDir)\GlassShaders.g.h&quot;" />
-  </Target>
-  <Target Name="CompileVNotchNative" BeforeTargets="BeforeBuild" DependsOnTargets="GenerateVNotchGlassShaders" Condition="'$(SkipNativeCompile)' != 'true' And '$(DesignTimeBuild)' != 'true' And !$(MSBuildProjectName.EndsWith('_wpftmp'))" Inputs="@(_VNotchNativeSources);@(_VNotchNativeHeaders);@(_VNotchGpuShaderInputs);$(MSBuildThisFileFullPath)" Outputs="$(_VNotchNativeDll)">
-    <PropertyGroup Condition="'$(VcVars64Path)' == ''">
-      <_VcVarsCacheFile>$(_VNotchNativeObjDir)\vcvars64.cache</_VcVarsCacheFile>
-      <VcVars64Path Condition="Exists('$(_VcVarsCacheFile)')">$([System.IO.File]::ReadAllText('$(_VcVarsCacheFile)').Trim())</VcVars64Path>
-    </PropertyGroup>
-    <PropertyGroup Condition="'$(VcVars64Path)' == '' Or !Exists('$(VcVars64Path)')">
-      <_VcVarsFallback1>C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat</_VcVarsFallback1>
-      <_VcVarsFallback2>C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat</_VcVarsFallback2>
-      <_VcVarsFallback3>C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat</_VcVarsFallback3>
-      <_VcVarsFallback4>C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat</_VcVarsFallback4>
-      <VcVars64Path Condition="Exists('$(_VcVarsFallback1)')">$(_VcVarsFallback1)</VcVars64Path>
-      <VcVars64Path Condition="'$(VcVars64Path)' == '' And Exists('$(_VcVarsFallback2)')">$(_VcVarsFallback2)</VcVars64Path>
-      <VcVars64Path Condition="'$(VcVars64Path)' == '' And Exists('$(_VcVarsFallback3)')">$(_VcVarsFallback3)</VcVars64Path>
-      <VcVars64Path Condition="'$(VcVars64Path)' == '' And Exists('$(_VcVarsFallback4)')">$(_VcVarsFallback4)</VcVars64Path>
-      <_VsWherePath>$(MSBuildProgramFiles32)\Microsoft Visual Studio\Installer\vswhere.exe</_VsWherePath>
-    </PropertyGroup>
-    <Exec Condition="('$(VcVars64Path)' == '' Or !Exists('$(VcVars64Path)')) And Exists('$(_VsWherePath)')" Command="&quot;$(_VsWherePath)&quot; -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find **\vcvars64.bat" ConsoleToMSBuild="true" EchoOff="true" StandardOutputImportance="Low" IgnoreExitCode="true">
-      <Output TaskParameter="ConsoleOutput" PropertyName="_VcVarsFromVsWhere" />
-    </Exec>
-    <PropertyGroup Condition="('$(VcVars64Path)' == '' Or !Exists('$(VcVars64Path)')) And '$(_VcVarsFromVsWhere)' != ''">
-      <VcVars64Path>$([System.String]::Copy('$(_VcVarsFromVsWhere)').Split(';')[0].Trim())</VcVars64Path>
-    </PropertyGroup>
-    <Error Condition="'$(VcVars64Path)' == '' Or !Exists('$(VcVars64Path)')" Text="vcvars64.bat was not found. Install the Visual Studio C++ x64 build tools or pass -p:VcVars64Path=..." />
-    <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(_VNotchNativeDll)'));$(_VNotchNativeObjDir);$(_VNotchNativeObjDir)\hot;$(_VNotchNativeObjDir)\cold;$(_VNotchNativeObjDir)\avx2" />
-    <WriteLinesToFile Condition="'$(_VcVarsCacheFile)' != '' And !Exists('$(_VcVarsCacheFile)')" File="$(_VcVarsCacheFile)" Lines="$(VcVars64Path)" Overwrite="true" />
-    <!--
-      Baseline x64 (SSE2) for everything except *.avx2.cpp: hot render/audio/capture/inference TUs keep /O2 /Ot,
-      cold Win32/parser/settings TUs use /O1 (/Os) for compact code size. The AVX2 kernels are compiled with
-      /arch:AVX2 and WITHOUT /GL so LTCG never hoists AVX2 instructions above Native\vnotch_cpu.h CPUID guards.
-    -->
-    <PropertyGroup>
-      <_OnnxRuntimePkgRoot>$(PkgMicrosoft_ML_OnnxRuntime_DirectML)</_OnnxRuntimePkgRoot>
-      <_OnnxRuntimePkgRoot Condition="'$(_OnnxRuntimePkgRoot)' == '' And '$(NuGetPackageRoot)' != ''">$(NuGetPackageRoot)microsoft.ml.onnxruntime.directml\1.24.4</_OnnxRuntimePkgRoot>
-      <_OnnxRuntimePkgRoot Condition="'$(_OnnxRuntimePkgRoot)' == '' And '$(NUGET_PACKAGES)' != ''">$(NUGET_PACKAGES)\microsoft.ml.onnxruntime.directml\1.24.4</_OnnxRuntimePkgRoot>
-      <_OnnxRuntimePkgRoot Condition="'$(_OnnxRuntimePkgRoot)' == '' And '$(USERPROFILE)' != ''">$(USERPROFILE)\.nuget\packages\microsoft.ml.onnxruntime.directml\1.24.4</_OnnxRuntimePkgRoot>
-      <_OnnxRuntimeIncludeDir>$(_OnnxRuntimePkgRoot)\build\native\include</_OnnxRuntimeIncludeDir>
-      <_NativeHotOptFlags Condition="'$(NativeFastCompile)' == 'true'">/O2 /Oi /Ot /Gy /Gw</_NativeHotOptFlags>
-      <_NativeHotOptFlags Condition="'$(NativeFastCompile)' != 'true'">/O2 /Oi /Ot /Gy /Gw /GL</_NativeHotOptFlags>
-      <_NativeColdOptFlags Condition="'$(NativeFastCompile)' == 'true'">/O1 /Oi /Gy /Gw</_NativeColdOptFlags>
-      <_NativeColdOptFlags Condition="'$(NativeFastCompile)' != 'true'">/O1 /Oi /Gy /Gw /GL</_NativeColdOptFlags>
-      <_NativeLinkOptFlags Condition="'$(NativeFastCompile)' == 'true'">/OPT:REF /OPT:ICF</_NativeLinkOptFlags>
-      <_NativeLinkOptFlags Condition="'$(NativeFastCompile)' != 'true'">/LTCG /OPT:REF /OPT:ICF</_NativeLinkOptFlags>
-    </PropertyGroup>
-    <WriteLinesToFile File="$(_VNotchNativeObjDir)\all-hot.rsp" Lines="@(_VNotchNativeHotBaselineSources -> '&quot;%(FullPath)&quot;')" Overwrite="true" />
-    <WriteLinesToFile File="$(_VNotchNativeObjDir)\all-cold.rsp" Lines="@(_VNotchNativeColdBaselineSources -> '&quot;%(FullPath)&quot;')" Overwrite="true" />
-    <WriteLinesToFile File="$(_VNotchNativeObjDir)\all-avx2.rsp" Lines="@(_VNotchNativeAvx2Sources -> '&quot;%(FullPath)&quot;')" Overwrite="true" />
-    <WriteLinesToFile File="$(_VNotchNativeObjDir)\all-deps.rsp" Lines="@(_VNotchNativeHeaders -> '&quot;%(FullPath)&quot;');@(_VNotchGpuShaderInputs -> '&quot;%(FullPath)&quot;');&quot;$(MSBuildThisFileFullPath)&quot;" Overwrite="true" />
-    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)scripts\Prepare-VNotchNative.ps1&quot; -ObjDir &quot;$(_VNotchNativeObjDir)&quot; -FlagsSignature &quot;$(_NativeHotOptFlags)|$(_NativeColdOptFlags)|$(_NativeLinkOptFlags)|$(VcVars64Path)&quot; -VcVars64Path &quot;$(VcVars64Path)&quot; -RequestedJobs &quot;$(NativeCompileJobs)&quot;" ConsoleToMSBuild="true" EchoOff="true" StandardOutputImportance="Low">
-      <Output TaskParameter="ConsoleOutput" PropertyName="_NativeMpFlag" />
-    </Exec>
-    <Exec Condition="!Exists('$(_OnnxRuntimeIncludeDir)\onnxruntime_cxx_api.h')" Command="dotnet restore &quot;$(MSBuildThisFileFullPath)&quot; --locked-mode -nologo -v:q" />
-    <Exec Command="call &quot;$(_VNotchNativeObjDir)\vcvars64.env.cmd&quot; &amp;&amp; ver &gt;nul &amp;&amp; (for %%R in (&quot;$(_VNotchNativeObjDir)\baseline-hot.rsp&quot;) do if %%~zR gtr 0 cl.exe /nologo /c /std:c++latest $(_NativeHotOptFlags) /GR- /MT /EHsc $(_NativeMpFlag) /W4 /utf-8 /I&quot;$(MSBuildThisFileDirectory)Native&quot; /I&quot;$(_VNotchNativeObjDir)&quot; /I&quot;$(_OnnxRuntimeIncludeDir)&quot; /Fo&quot;$(_VNotchNativeObjDir)\hot\\&quot; @&quot;%%~R&quot;) &amp;&amp; (for %%R in (&quot;$(_VNotchNativeObjDir)\baseline-cold.rsp&quot;) do if %%~zR gtr 0 cl.exe /nologo /c /std:c++latest $(_NativeColdOptFlags) /GR- /MT /EHsc $(_NativeMpFlag) /W4 /utf-8 /I&quot;$(MSBuildThisFileDirectory)Native&quot; /I&quot;$(_VNotchNativeObjDir)&quot; /I&quot;$(_OnnxRuntimeIncludeDir)&quot; /Fo&quot;$(_VNotchNativeObjDir)\cold\\&quot; @&quot;%%~R&quot;) &amp;&amp; (for %%R in (&quot;$(_VNotchNativeObjDir)\avx2.rsp&quot;) do if %%~zR gtr 0 cl.exe /nologo /c /std:c++latest /O2 /Oi /Ot /Gy /Gw /GR- /arch:AVX2 /MT /EHsc $(_NativeMpFlag) /W4 /utf-8 /I&quot;$(MSBuildThisFileDirectory)Native&quot; /Fo&quot;$(_VNotchNativeObjDir)\avx2\\&quot; @&quot;%%~R&quot;) &amp;&amp; link.exe /nologo /DLL $(_NativeLinkOptFlags) /BREPRO /NOCOFFGRPINFO /MERGE:.fptable=.rdata /NODEFAULTLIB:libucrt.lib /DEFAULTLIB:ucrt.lib /CETCOMPAT /OUT:&quot;$(_VNotchNativeDll)&quot; /IMPLIB:&quot;$(_VNotchNativeObjDir)\VNotch.Native.lib&quot; @&quot;$(_VNotchNativeObjDir)\link.rsp&quot;" IgnoreStandardErrorWarningFormat="true" />
-  </Target>
-  <Target Name="BuildNativeDll" DependsOnTargets="CompileVNotchNative" />
-
-  <!-- Pinned CPU translation runtime; the model itself is downloaded only on user request. -->
+  <!-- Pinned CPU translation runtime; built on demand with -p:BuildTranslationRuntime=true. -->
   <Target Name="BuildTranslationRuntime" BeforeTargets="PrepareForBuild"
-          Condition="'$(SkipNativeCompile)' != 'true' And '$(SkipTranslationRuntime)' != 'true' And '$(DesignTimeBuild)' != 'true' And !$(MSBuildProjectName.EndsWith('_wpftmp'))">
+          Condition="'$(BuildTranslationRuntime)' == 'true' And '$(SkipTranslationRuntime)' != 'true' And '$(DesignTimeBuild)' != 'true' And !$(MSBuildProjectName.EndsWith('_wpftmp'))">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)scripts\Build-TranslationRuntime.ps1&quot; -Root &quot;$(MSBuildProjectDirectory)&quot;" />
   </Target>
   <!-- Evaluate after runtime compilation so clean builds also copy the generated DLLs. -->
   <Target Name="IncludeTranslationRuntime" BeforeTargets="AssignTargetPaths" DependsOnTargets="BuildTranslationRuntime">
     <ItemGroup>
-      <_TranslationRuntimeFile Include="Native\out\translation\**\*.dll;Native\out\translation\**\*.txt" />
+      <_TranslationRuntimeFile Include="Tools\TranslationRuntime\out\**\*.dll;Tools\TranslationRuntime\out\**\*.txt" />
       <Content Include="@(_TranslationRuntimeFile)"
                Link="translation\%(_TranslationRuntimeFile.RecursiveDir)%(_TranslationRuntimeFile.Filename)%(_TranslationRuntimeFile.Extension)"
                CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />

@@ -11,12 +11,22 @@ internal readonly struct SpotlightResultPresentation(SpotlightSearchItem item)
         get
         {
             var entry = SpotlightSystemCatalog.Find(item.Target);
-            if (entry?.Kind == item.Kind) return ResolveSystemLabel($"spotlight.system.{entry.Key}", entry.Keywords);
-            if (item.Kind is not (SpotlightResultKind.Application or SpotlightResultKind.File)) return item.Title;
+            if (entry?.Kind == item.Kind)
+            {
+                return ResolveSystemLabel($"spotlight.system.{entry.Key}", entry.Keywords);
+            }
+
+            if (item.Kind is not (SpotlightResultKind.Application or SpotlightResultKind.File))
+            {
+                return item.Title;
+            }
+
             string extension = Path.GetExtension(item.Target);
-            return extension.Length > 0 && item.Title.Length > extension.Length
+            return extension.Length > 0
+                && item.Title.Length > extension.Length
                 && item.Title.EndsWith(extension, StringComparison.OrdinalIgnoreCase)
-                ? item.Title[..^extension.Length] : item.Title;
+                ? item.Title[..^extension.Length]
+                : item.Title;
         }
     }
 
@@ -34,35 +44,45 @@ internal readonly struct SpotlightResultPresentation(SpotlightSearchItem item)
                     _ => ResolveSystemLabel("spotlight.system.tools", "Windows tools")
                 };
             }
-            if (!Path.IsPathFullyQualified(item.Subtitle)) return item.Subtitle;
-            return item.Kind == SpotlightResultKind.Application ? Loc.Get("spotlight.kind.application")
+
+            if (item.Subtitle.StartsWith("spotlight.", StringComparison.Ordinal))
+            {
+                return Loc.Get(item.Subtitle);
+            }
+
+            if (!Path.IsPathFullyQualified(item.Subtitle))
+            {
+                return item.Subtitle;
+            }
+
+            return item.Kind == SpotlightResultKind.Application
+                ? Loc.Get("spotlight.kind.application")
                 : Path.GetDirectoryName(item.Target) ?? item.Subtitle;
         }
-    }
-
-    private static string ResolveSystemLabel(string key, string fallbackKeywords)
-    {
-        string text = Loc.Get(key);
-        if (!string.IsNullOrWhiteSpace(text) && text != key) return text;
-        int sep = fallbackKeywords.IndexOf(';');
-        return sep >= 0 ? fallbackKeywords[..sep] : fallbackKeywords;
     }
 
     public string SectionTitle
     {
         get
         {
-            if (item.IsPinned) return Loc.Get("spotlight.section.pinned");
-            return item.IsRecent
-                ? Loc.Get("spotlight.section.recents")
-                : Loc.Get(item.Kind switch
-                {
-                    SpotlightResultKind.Application => "spotlight.section.apps",
-                    SpotlightResultKind.Calculation => "spotlight.section.calculator",
-                    SpotlightResultKind.Settings => "spotlight.system.settings",
-                    SpotlightResultKind.SystemAction => "spotlight.system.actions",
-                    _ => "spotlight.section.files"
-                });
+            if (item.IsPinned)
+            {
+                return Loc.Get("spotlight.section.pinned");
+            }
+
+            if (item.IsRecent)
+            {
+                return Loc.Get("spotlight.section.recents");
+            }
+
+            return Loc.Get(item.Kind switch
+            {
+                SpotlightResultKind.Application => "spotlight.section.apps",
+                SpotlightResultKind.Calculation => "spotlight.section.calculator",
+                SpotlightResultKind.Settings => "spotlight.system.settings",
+                SpotlightResultKind.SystemAction => "spotlight.system.actions",
+                _ => "spotlight.section.files"
+            });
         }
     }
 
@@ -75,4 +95,16 @@ internal readonly struct SpotlightResultPresentation(SpotlightSearchItem item)
         SpotlightResultKind.Calculation => "\uE8EF",
         _ => "\uE8A5"
     });
+
+    private static string ResolveSystemLabel(string key, string fallbackKeywords)
+    {
+        string text = Loc.Get(key);
+        if (!string.IsNullOrWhiteSpace(text) && text != key)
+        {
+            return text;
+        }
+
+        int sep = fallbackKeywords.IndexOf(';');
+        return sep >= 0 ? fallbackKeywords[..sep] : fallbackKeywords;
+    }
 }

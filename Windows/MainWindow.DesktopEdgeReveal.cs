@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Services;
 using static VNotch.Services.Win32Interop;
 
@@ -244,16 +245,15 @@ public partial class MainWindow
             : Task.Run(() => ProbeNotchObscuredByAnyWindow(notchHwnd));
     }
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static partial int vn_desktop_edge_probe_notch_obscured(
-        IntPtr selfHwnd,
-        out byte outObscured);
-
     internal static bool ProbeNotchObscuredByAnyWindow(IntPtr notchHwnd)
     {
         if (notchHwnd == IntPtr.Zero)
+        {
             return false;
-        return vn_desktop_edge_probe_notch_obscured(notchHwnd, out byte obscured) == 0 && obscured != 0;
+        }
+
+        return PlatformShellNative.vn_desktop_edge_probe_notch_obscured(notchHwnd, out byte obscured) == (int)NativeStatus.Ok
+            && obscured != 0;
     }
 
     private void PromoteFromDesktopLayer()

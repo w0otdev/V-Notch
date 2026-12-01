@@ -91,7 +91,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
     {
         try
         {
-            var frame = _progressEngine.GetUiFrame();
+            var frame = GetCurrentProgressFrame();
             bool isConsecutive = (DateTime.UtcNow - _lastPrevRewindClickTime).TotalSeconds < 3.0;
 
             if (!isConsecutive && frame.Duration.TotalSeconds > 0 && frame.Position.TotalSeconds > 3.0)
@@ -132,7 +132,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         try
         {
             _lastPrevRewindClickTime = DateTime.MinValue;
-            var frame = _progressEngine.GetUiFrame();
+            var frame = GetCurrentProgressFrame();
             _progressEngine.NotifyUserSeek(frame.Position, isPlaying: false);
             _suppressExternalSeekDetectionUntil = DateTime.UtcNow.AddSeconds(3);
         }
@@ -143,9 +143,15 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
     }
 
 
-    internal async void PlayPauseButton_Click(object sender, MouseButtonEventArgs e)
+    internal void PlayPauseButton_Click(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
+        if (_disposed || _viewModel == null) return;
+        ExecutePlayPauseAsync().SafeFireAndForget("MEDIA-CTRL");
+    }
+
+    private async Task ExecutePlayPauseAsync()
+    {
         if (_disposed || _viewModel == null) return;
         try
         {
@@ -158,9 +164,15 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         catch (Exception ex) { RuntimeLog.Error("MEDIA-CTRL", ex, "PlayPause failed"); }
     }
 
-    internal async void NextButton_Click(object sender, MouseButtonEventArgs e)
+    internal void NextButton_Click(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
+        if (_disposed || _viewModel == null) return;
+        ExecuteNextTrackAsync().SafeFireAndForget("MEDIA-CTRL");
+    }
+
+    private async Task ExecuteNextTrackAsync()
+    {
         if (_disposed || _viewModel == null) return;
         try
         {
@@ -172,9 +184,15 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         catch (Exception ex) { RuntimeLog.Error("MEDIA-CTRL", ex, "NextTrack failed"); }
     }
 
-    internal async void PrevButton_Click(object sender, MouseButtonEventArgs e)
+    internal void PrevButton_Click(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
+        if (_disposed || _viewModel == null) return;
+        ExecutePreviousTrackAsync().SafeFireAndForget("MEDIA-CTRL");
+    }
+
+    private async Task ExecutePreviousTrackAsync()
+    {
         if (_disposed || _viewModel == null) return;
         try
         {
@@ -898,8 +916,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             return _progressSourceIsBrowser;
         _progressSourceAppId = _currentMediaInfo.SourceAppId;
         _progressSourcePlatform = _currentMediaInfo.Platform;
-        _progressSourceIsBrowser = _currentMediaInfo.Platform is MediaPlatform.Browser or MediaPlatform.YouTube or MediaPlatform.SoundCloud ||
-                                   PlatformDetector.IsBrowserApp(_currentMediaInfo.SourceAppId);
+        _progressSourceIsBrowser = MediaProgressHelpers.IsLikelyBrowserProgressSource(_currentMediaInfo);
         return _progressSourceIsBrowser;
     }
 
@@ -925,7 +942,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         }
 
         DateTime renderNow = DateTime.UtcNow;
-        var frame = _progressEngine.GetUiFrame();
+        var frame = GetCurrentProgressFrame();
         if (frame.ShowIndeterminate || IndeterminateProgress.Visibility == Visibility.Visible)
             PresentTimelineMode(frame.ShowIndeterminate, frame.State == ProgressState.Playing);
 
@@ -1276,7 +1293,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _mouseDownPoint = e.GetPosition(ProgressBarContainer);
         ProgressBarContainer.CaptureMouse();
 
-        var duration = _progressEngine.GetUiFrame().Duration;
+        var duration = GetCurrentProgressFrame().Duration;
         if (duration.TotalSeconds <= 0) return;
 
         double ratio = _mouseDownPoint.X / ProgressBarContainer.ActualWidth;
@@ -1328,7 +1345,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         }
     }
 
-    private async void ProgressBar_MouseUp(object sender, MouseButtonEventArgs e)
+    private void ProgressBar_MouseUp(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
 
@@ -1342,22 +1359,23 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
         ProgressBarContainer.ReleaseMouseCapture();
 
-        _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, (System.Action)(() =>
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, (System.Action)(() =>
         {
-
             if (prevExpanded && !ProgressBarContainer.IsMouseOver)
             {
-
                 _isProgressBarExpanded = false;
                 AnimateProgressBarHover(false);
             }
-
         }));
 
         if (wasDragging || wasClickSeek)
-        {
-            await SeekToPosition(_dragSeekPosition);
-        }
+            SeekToPositionSafeAsync(_dragSeekPosition).SafeFireAndForget("MEDIA-SEEK");
+    }
+
+    private async Task SeekToPositionSafeAsync(TimeSpan position)
+    {
+        try { await SeekToPosition(position); }
+        catch (Exception ex) { RuntimeLog.Error("MEDIA-SEEK", ex, "Progress bar seek failed"); }
     }
 
     private void ProgressBar_LostMouseCapture(object sender, MouseEventArgs e)
@@ -1377,7 +1395,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
     private void UpdateProgressFromMouse(MouseEventArgs e)
     {
         if (_currentMediaInfo?.CanSeekTimeline != true) return;
-        var duration = _progressEngine.GetUiFrame().Duration;
+        var duration = GetCurrentProgressFrame().Duration;
         if (duration.TotalSeconds <= 0) return;
 
         var position = e.GetPosition(ProgressBarContainer);
@@ -1428,7 +1446,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
     internal TimeSpan GetPositionForRatio(double ratio)
     {
-        var frame = _progressEngine.GetUiFrame();
+        var frame = GetCurrentProgressFrame();
         var duration = frame.Duration;
         if (frame.ShowIndeterminate || duration.TotalSeconds <= 0) return TimeSpan.Zero;
         return TimeSpan.FromSeconds(Math.Clamp(ratio, 0, 1) * duration.TotalSeconds);
@@ -1436,7 +1454,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
     internal async Task SeekToPosition(TimeSpan newPos)
     {
-        var frame = _progressEngine.GetUiFrame();
+        var frame = GetCurrentProgressFrame();
         var duration = frame.Duration;
         if (_currentMediaInfo?.CanSeekTimeline != true || frame.ShowIndeterminate || duration.TotalSeconds <= 0) return;
 
@@ -1448,6 +1466,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             _blockBackwardAfterSeekUntil = DateTime.UtcNow.AddSeconds(3.5);
             _suppressExternalSeekDetectionUntil = DateTime.UtcNow.AddSeconds(3);
             _progressEngine.NotifyUserSeek(newPos, isPlaying: _currentMediaInfo?.IsPlaying);
+            _mediaService.NotifySeek(newPos, DateTime.UtcNow);
 
             double targetRatio = newPos.TotalSeconds / duration.TotalSeconds;
             targetRatio = Math.Clamp(targetRatio, 0, 1);
@@ -1484,11 +1503,26 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
     #region Progress Bar Animation on Expand
 
+    internal UiProgressFrame GetCurrentProgressFrame()
+    {
+        if (_mediaService != null &&
+            _mediaService.TryGetProgressTick(DateTime.UtcNow, out UiProgressFrame frame))
+        {
+            return frame;
+        }
+
+        return _progressEngine.GetUiFrame();
+    }
+
     internal void UpdateProgressTimerState()
     {
         bool springActive = _isSeekSpringActive || (_springRenderer != null && Spring.IsActive);
+        bool engineNeedsUpdates = _mediaService != null &&
+            _mediaService.TryGetProgressTick(DateTime.UtcNow, out UiProgressFrame frame)
+            ? !frame.ShowIndeterminate && frame.State is ProgressState.Playing or ProgressState.Seeking
+            : _progressEngine.RequiresPositionUpdates;
         bool shouldRender = !_disposed && IsVisible && _currentMediaInfo?.HasTimeline == true &&
-            (_progressEngine.RequiresPositionUpdates || springActive || _isRewindAnimating || _isCatchUpAnimating);
+            (engineNeedsUpdates || springActive || _isRewindAnimating || _isCatchUpAnimating);
         SetProgressRenderingEnabled(shouldRender);
     }
 
@@ -1502,7 +1536,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
     {
         if (_currentMediaInfo == null) return;
 
-        var frame = _progressEngine.GetUiFrame();
+        var frame = GetCurrentProgressFrame();
         if (frame.ShowIndeterminate || frame.Duration.TotalSeconds <= 0) return;
 
         double targetRatio = frame.Position.TotalSeconds / frame.Duration.TotalSeconds;

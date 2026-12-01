@@ -18,7 +18,6 @@ Push-Location $repoRoot
 
 try {
     $testProject = Join-Path $repoRoot "Tests\VNotch.Tests.csproj"
-    $nativeDll = Join-Path $repoRoot "bin\$Configuration\net10.0-windows10.0.19041.0\win-x64\VNotch.Native.dll"
 
     $changedFiles = @(
         git -c core.safecrlf=false diff --name-only HEAD
@@ -26,29 +25,6 @@ try {
         git ls-files --others --exclude-standard
         if ($LASTEXITCODE -ne 0) { throw "Could not list untracked files." }
     ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
-
-    $nativeDirty = $false
-    foreach ($f in $changedFiles) {
-        if ($f -match '^Native[/\\]') {
-            $nativeDirty = $true
-            break
-        }
-    }
-
-    $nativeBinDll = if (Test-Path -LiteralPath $nativeDll) { Get-Item -LiteralPath $nativeDll } else { $null }
-    if (($null -ne $nativeBinDll) -and (-not $nativeDirty)) {
-        $nativeSources = @(Get-ChildItem -Path (Join-Path $repoRoot "Native") -Recurse -File -Include *.cpp,*.h -ErrorAction SilentlyContinue)
-        $mainCsproj = Join-Path $repoRoot "V-Notch.csproj"
-        if (Test-Path -LiteralPath $mainCsproj) {
-            $nativeSources += Get-Item -LiteralPath $mainCsproj
-        }
-        foreach ($src in $nativeSources) {
-            if ($src.LastWriteTimeUtc -gt $nativeBinDll.LastWriteTimeUtc) {
-                $nativeDirty = $true
-                break
-            }
-        }
-    }
 
     if (-not $NoBuild) {
         $swBuild = [System.Diagnostics.Stopwatch]::StartNew()
@@ -59,13 +35,9 @@ try {
             "-v", "minimal",
             "--nologo",
             "-p:RunAnalyzers=false",
-            "-p:EnforceCodeStyleInBuild=false"
+            "-p:EnforceCodeStyleInBuild=false",
+            "-p:SkipShaderCompile=true"
         )
-
-        if (($null -ne $nativeBinDll) -and (-not $nativeDirty)) {
-            $buildArgs += "-p:SkipNativeCompile=true"
-            $buildArgs += "-p:SkipShaderCompile=true"
-        }
 
         Write-Host "[t] Incremental build..." -ForegroundColor Cyan
         & dotnet @buildArgs

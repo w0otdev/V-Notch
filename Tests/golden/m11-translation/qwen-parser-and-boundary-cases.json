@@ -1,0 +1,54 @@
+{
+  "qwenTryReadOutput": [
+    { "json": "{\"translation\":\"Xin chào\"}", "ok": true, "output": "Xin chào" },
+    { "json": "  { \n \"translation\" : \"Hello \\\"world\\\" \\u0041\" \r\n }  ", "ok": true, "output": "Hello \"world\" A" },
+    { "json": "{\"translation\":\"  trimmed  \"}", "ok": true, "output": "trimmed" },
+    { "json": "{\"translation\":\"   \"}", "ok": true, "output": "" },
+    { "json": "{\"text\":\"hi\"}", "ok": false, "output": "" },
+    { "json": "{\"translation\":\"hi\",\"extra\":1}", "ok": false, "output": "" },
+    { "json": "{\"translation\":123}", "ok": false, "output": "" },
+    { "json": "[\"hi\"]", "ok": false, "output": "" },
+    { "json": "{\"translation\":\"unterminated", "ok": false, "output": "" },
+    { "json": "{}", "ok": false, "output": "" },
+    { "json": "", "ok": false, "output": "" }
+  ],
+  "jsonBoundary": [
+    {
+      "chunks": ["{\"trans", "lation\":\"", "Hello {world} \\\"quoted\\\" \\\\", "\"} trailing"],
+      "completedAtChunk": 3
+    },
+    {
+      "chunks": ["  {", "\"a\":", "{\"b\":1}", "}", "ignored"],
+      "completedAtChunk": 3
+    },
+    {
+      "chunks": ["{\"translation\":\"unfinished\""],
+      "completedAtChunk": -1
+    }
+  ],
+  "requiresNewContext": [
+    { "bThreads": 4, "aThreads": 4, "bBatchThreads": 4, "aBatchThreads": 4, "bCtx": 2048, "aCtx": 2048, "bBatch": 512, "aBatch": 512, "expected": false },
+    { "bThreads": 4, "aThreads": 8, "bBatchThreads": 4, "aBatchThreads": 4, "bCtx": 2048, "aCtx": 2048, "bBatch": 512, "aBatch": 512, "expected": true },
+    { "bThreads": 4, "aThreads": 4, "bBatchThreads": 4, "aBatchThreads": 2, "bCtx": 2048, "aCtx": 2048, "bBatch": 512, "aBatch": 512, "expected": true },
+    { "bThreads": 4, "aThreads": 4, "bBatchThreads": 4, "aBatchThreads": 4, "bCtx": 2048, "aCtx": 4096, "bBatch": 512, "aBatch": 512, "expected": true },
+    { "bThreads": 4, "aThreads": 4, "bBatchThreads": 4, "aBatchThreads": 4, "bCtx": 2048, "aCtx": 2048, "bBatch": 512, "aBatch": 256, "expected": true }
+  ],
+  "computeOutputBudget": [
+    { "ctx": 2048, "used": 200, "reserve": 128, "input": 50, "maxOut": 768, "ok": true, "budget": 296 },
+    { "ctx": 2048, "used": 200, "reserve": 128, "input": 1, "maxOut": 768, "ok": true, "budget": 128 },
+    { "ctx": 2048, "used": 200, "reserve": 128, "input": 1, "maxOut": 64, "ok": true, "budget": 64 },
+    { "ctx": 2048, "used": 200, "reserve": 128, "input": 500, "maxOut": 768, "ok": true, "budget": 768 },
+    { "ctx": 512, "used": 400, "reserve": 32, "input": 50, "maxOut": 768, "ok": true, "budget": 80 },
+    { "ctx": 512, "used": 480, "reserve": 20, "input": 10, "maxOut": 768, "ok": false, "budget": 0 },
+    { "ctx": 0, "used": 0, "reserve": 0, "input": 10, "maxOut": 128, "ok": false, "budget": 0 }
+  ],
+  "trimStopSequenceEnd": [
+    { "output": "Xin chào<end_of_turn>extra", "expected": "Xin chào" },
+    { "output": "Xin chào<|endoftext|>extra", "expected": "Xin chào" },
+    { "output": "Xin chào<|extra_1|>extra", "expected": "Xin chào" },
+    { "output": "Xin chào<end_of_", "expected": "Xin chào" },
+    { "output": "Xin chào<|", "expected": "Xin chào" },
+    { "output": "Xin chào", "expected": "Xin chào" },
+    { "output": "", "expected": "" }
+  ]
+}

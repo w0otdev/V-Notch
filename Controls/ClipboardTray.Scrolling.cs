@@ -1,47 +1,15 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using VNotch.Interop;
 using VNotch.Services;
 
 namespace VNotch.Controls;
 
 public sealed partial class ClipboardTray
 {
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_scroll_category_drop_speed(
-        double x, double width, out double outSpeed);
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_scroll_category_overscroll(
-        double excess, byte reduceMotion, out double outElasticX);
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_scroll_step_category_frame(
-        double scrollTarget,
-        double scrollableWidth,
-        double currentOffset,
-        double currentElasticX,
-        double seconds,
-        byte reduceMotion,
-        out double outClampedTarget,
-        out double outNextOffset,
-        out double outNextElasticX,
-        out byte outStop);
-
-    [LibraryImport("VNotch.Native")]
-    private static partial int vn_clipboard_scroll_step_cards_frame(
-        double scrollTarget,
-        double scrollableWidth,
-        double currentPos,
-        double seconds,
-        byte reduceMotion,
-        out double outClampedTarget,
-        out double outNextPos,
-        out byte outStop);
-
     private readonly UiScheduledTimer _categoryDropTimer = new() { Interval = TimeSpan.FromMilliseconds(30) };
     private double _categoryDropSpeed;
     private long _categoryDropLastSeen;
@@ -60,8 +28,8 @@ public sealed partial class ClipboardTray
 
     internal static double CategoryDropSpeed(double x, double width)
     {
-        _ = vn_clipboard_scroll_category_drop_speed(x, width, out double speed);
-        return speed;
+        var req = new M08Native.VnClipboardScrollReq { Op = 0, XOrExcessOrTarget = x, WidthOrScrollable = width };
+        return M08Native.EvalScroll(ref req).NextOffsetOrSpeed;
     }
 
     private void CategoryDrop_Tick(object? sender, EventArgs e)
@@ -91,11 +59,13 @@ public sealed partial class ClipboardTray
     private void SetCategoryOverscroll(double excess)
     {
         // A bounded resistance curve keeps repeated wheel input within 20 DIPs.
-        _ = vn_clipboard_scroll_category_overscroll(
-            excess,
-            AnimationConfig.ReduceMotion ? (byte)1 : (byte)0,
-            out double elasticX);
-        _categoryElasticTransform.X = elasticX;
+        var req = new M08Native.VnClipboardScrollReq
+        {
+            Op = 1,
+            XOrExcessOrTarget = excess,
+            ReduceMotion = AnimationConfig.ReduceMotion ? (byte)1 : (byte)0,
+        };
+        _categoryElasticTransform.X = M08Native.EvalScroll(ref req).NextOffsetOrSpeed;
     }
 
     private void InitializeCategoryScrolling()
@@ -163,17 +133,21 @@ public sealed partial class ClipboardTray
 
         // Smooth critically-damped relaxation of any drag overscroll back to 0
         // (pure exponential decay: never oscillates or rebounds past zero)
-        _ = vn_clipboard_scroll_step_category_frame(
-            _categoryScrollTarget,
-            CategoryScroll.ScrollableWidth,
-            CategoryScroll.HorizontalOffset,
-            _categoryElasticTransform.X,
-            seconds,
-            AnimationConfig.ReduceMotion ? (byte)1 : (byte)0,
-            out _categoryScrollTarget,
-            out double nextOffset,
-            out double nextElasticX,
-            out byte stop);
+        var req = new M08Native.VnClipboardScrollReq
+        {
+            Op = 2,
+            XOrExcessOrTarget = _categoryScrollTarget,
+            WidthOrScrollable = CategoryScroll.ScrollableWidth,
+            CurrentOffset = CategoryScroll.HorizontalOffset,
+            CurrentElasticX = _categoryElasticTransform.X,
+            Seconds = seconds,
+            ReduceMotion = AnimationConfig.ReduceMotion ? (byte)1 : (byte)0,
+        };
+        var resp = M08Native.EvalScroll(ref req);
+        _categoryScrollTarget = resp.ClampedTarget;
+        double nextOffset = resp.NextOffsetOrSpeed;
+        double nextElasticX = resp.NextElasticX;
+        byte stop = resp.Stop;
         _categoryElasticTransform.X = nextElasticX;
 
         if (stop != 0)
@@ -344,15 +318,19 @@ public sealed partial class ClipboardTray
 
         // Layout may round the applied offset. Feeding it back into the easing
         // loses subpixel movement and can stall the tail at high refresh rates.
-        _ = vn_clipboard_scroll_step_cards_frame(
-            _cardsScrollTarget,
-            scroll.ScrollableWidth,
-            _cardsScrollPosition,
-            seconds,
-            AnimationConfig.ReduceMotion ? (byte)1 : (byte)0,
-            out _cardsScrollTarget,
-            out double nextPos,
-            out byte stop);
+        var req = new M08Native.VnClipboardScrollReq
+        {
+            Op = 3,
+            XOrExcessOrTarget = _cardsScrollTarget,
+            WidthOrScrollable = scroll.ScrollableWidth,
+            CurrentOffset = _cardsScrollPosition,
+            Seconds = seconds,
+            ReduceMotion = AnimationConfig.ReduceMotion ? (byte)1 : (byte)0,
+        };
+        var resp = M08Native.EvalScroll(ref req);
+        _cardsScrollTarget = resp.ClampedTarget;
+        double nextPos = resp.NextOffsetOrSpeed;
+        byte stop = resp.Stop;
 
         if (stop != 0)
         {

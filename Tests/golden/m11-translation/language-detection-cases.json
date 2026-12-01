@@ -1,0 +1,485 @@
+{
+  "detectCases": [
+    { "id": "empty", "category": "empty-and-noise", "text": "", "expected": null },
+    { "id": "whitespace", "category": "empty-and-noise", "text": "   \t\r\n  ", "expected": null },
+    { "id": "punctuation-only", "category": "empty-and-noise", "text": "?!... --- ;;; ()[]", "expected": null },
+    { "id": "digits-only", "category": "empty-and-noise", "text": "12345678901234567890", "expected": null },
+    { "id": "emoji-only", "category": "empty-and-noise", "text": "😀🎉🚀🔥✨❤️", "expected": null },
+    { "id": "emoji-short-latin", "category": "empty-and-noise", "text": "Hello 😀🎉", "expected": null },
+
+    { "id": "glossary-vi-lower", "category": "glossary", "text": "yêu xa", "expected": "vi", "checkFormD": true },
+    { "id": "glossary-vi-punct", "category": "glossary", "text": "  \"YÊU   XA\"! ", "expected": "vi" },
+    { "id": "glossary-vi-formd", "category": "glossary", "text": "ye\u0302u xa", "expected": "vi" },
+
+    { "id": "ambig-shared-ro", "category": "ambiguous", "text": "fără", "expected": null },
+    { "id": "ambig-shared-vi-word", "category": "ambiguous", "text": "đi", "expected": null },
+    { "id": "ambig-shared-hr", "category": "ambiguous", "text": "đak", "expected": null },
+    { "id": "ambig-shared-yo-short", "category": "ambiguous", "text": "ọmọ", "expected": null },
+    { "id": "ambig-shared-yo-greet", "category": "ambiguous", "text": "ẹ káàrọ̀", "expected": null },
+    { "id": "ambig-shared-ig", "category": "ambiguous", "text": "ịhụnanya", "expected": null },
+    { "id": "ambig-han-tokyo", "category": "ambiguous", "text": "東京", "expected": null },
+    { "id": "ambig-han-shipping", "category": "ambiguous", "text": "商品発送", "expected": null },
+
+    { "id": "en-short-lt12", "category": "latin", "text": "Hello world", "expected": null },
+    { "id": "en-short-ge12", "category": "latin", "text": "Please send now.", "expected": "en" },
+    { "id": "en-medium", "category": "latin", "text": "Please send the updated invoice before Friday afternoon.", "expected": "en" },
+    { "id": "en-long", "category": "latin", "text": "The translation pipeline preserves formatting, numbers, and dates while automatically detecting the source language across multiple sentences.", "expected": "en" },
+
+    { "id": "vi-diac-short-lt12-nonuniq", "category": "latin", "text": "Xin chào bạn", "expected": null },
+    { "id": "vi-diac-short-lt12-script", "category": "latin", "text": "cảm ơn", "expected": "vi", "checkFormD": true },
+    { "id": "vi-diac-med-script-18", "category": "latin", "text": "Tôi đang ở nhà bạn", "expected": "vi", "checkFormD": true },
+    { "id": "vi-diac-long", "category": "latin", "text": "Đây là một đoạn văn tiếng Việt đủ dài để kiểm tra việc nhận diện ngôn ngữ tự động.", "expected": "vi", "checkFormD": true },
+    { "id": "vi-nodiac-short-lt12", "category": "latin", "text": "xin chao", "expected": null },
+    { "id": "vi-nodiac-medium-misclassified", "category": "latin", "text": "toi la nguoi viet nam", "expected": "ca" },
+    { "id": "vi-nodiac-long", "category": "latin", "text": "toi khong hieu tai sao chuong trinh nay lai khong hoat dong dung nhu mong doi", "expected": "vi" },
+
+    { "id": "fr-short-lt12", "category": "latin", "text": "Bonjour ami", "expected": null },
+    { "id": "fr-medium", "category": "latin", "text": "Merci beaucoup pour votre aide précieuse aujourd'hui.", "expected": "fr", "checkFormD": true },
+    { "id": "fr-long", "category": "latin", "text": "Le système de traduction locale analyse automatiquement la langue du texte sélectionné avant de lancer le modèle neuronal.", "expected": "fr" },
+
+    { "id": "de-short-lt12", "category": "latin", "text": "Guten Morgen!", "expected": null },
+    { "id": "de-medium", "category": "latin", "text": "Vielen Dank für Ihre schnelle Antwort auf meine Anfrage.", "expected": "de" },
+    { "id": "de-long", "category": "latin", "text": "Die automatische Spracherkennung prüft zuerst die Schriftzeichen und verwendet anschließend ein statistisches Modell für lange Sätze.", "expected": "de" },
+
+    { "id": "es-short-lt12", "category": "latin", "text": "Buenos días!", "expected": null },
+    { "id": "es-short-ge12", "category": "latin", "text": "Buenos dias amigo", "expected": "pt" },
+    { "id": "es-medium", "category": "latin", "text": "Muchas gracias por enviarme el documento actualizado con todos los detalles necesarios para la reunión de mañana.", "expected": "es" },
+    { "id": "es-long", "category": "latin", "text": "El sistema de traducción local detecta automáticamente el idioma del texto seleccionado y conserva los números y las fechas importantes.", "expected": "es" },
+
+    { "id": "it-short-lt12", "category": "latin", "text": "Buongiorno!", "expected": null },
+    { "id": "it-medium", "category": "latin", "text": "Grazie mille per il tuo aiuto con questo progetto importante, ci sentiamo domani mattina per discutere i dettagli.", "expected": "it" },
+    { "id": "it-long", "category": "latin", "text": "Il sistema di traduzione locale rileva automaticamente la lingua del testo selezionato e conserva tutti i numeri e le date.", "expected": "it" },
+
+    { "id": "pt-short-lt12", "category": "latin", "text": "Bom dia!", "expected": null },
+    { "id": "pt-short-ge12", "category": "latin", "text": "Bom dia amigos!", "expected": "pt" },
+    { "id": "pt-medium", "category": "latin", "text": "Muito obrigado pela sua ajuda rápida com este documento importante hoje de manhã, vamos revisar tudo depois.", "expected": "pt" },
+    { "id": "pt-long", "category": "latin", "text": "O sistema de tradução local detecta automaticamente o idioma do texto selecionado e preserva todos os números e as datas importantes.", "expected": "pt" },
+
+    { "id": "nl-short-lt12", "category": "latin", "text": "Goedemorgen!", "expected": null },
+    { "id": "nl-medium", "category": "latin", "text": "Hartelijk dank voor uw snelle reactie en vriendelijke hulp bij het voorbereiden van dit belangrijke verslag vandaag.", "expected": "nl" },
+    { "id": "nl-long", "category": "latin", "text": "Het lokale vertaalsysteem herkent automatisch de taal van de geselecteerde tekst en behoudt alle getallen en datums.", "expected": "nl" },
+
+    { "id": "pl-short-lt12", "category": "latin", "text": "Dzień dobry!", "expected": null },
+    { "id": "pl-short-ge12", "category": "latin", "text": "Dzień dobry pan", "expected": "pl" },
+    { "id": "pl-medium", "category": "latin", "text": "Bardzo dziękuję za szybką odpowiedź i pomoc w tej sprawie.", "expected": "pl" },
+    { "id": "pl-long", "category": "latin", "text": "Automatyczne wykrywanie języka analizuje tekst przed tłumaczeniem i sprawdza poziom pewności dla każdego zdania.", "expected": "pl" },
+
+    { "id": "ru-short-lt12", "category": "cyrillic", "text": "Привет, друг!", "expected": null },
+    { "id": "ru-medium", "category": "cyrillic", "text": "Большое спасибо за вашу быструю помощь с этим проектом.", "expected": "ru" },
+    { "id": "ru-long", "category": "cyrillic", "text": "Система автоматического определения языка анализирует текст перед запуском локальной модели перевода на устройстве.", "expected": "ru" },
+
+    { "id": "uk-short-lt12", "category": "cyrillic", "text": "Привіт, друже!", "expected": null },
+    { "id": "uk-short-ge12", "category": "cyrillic", "text": "Привіт друзі мої", "expected": "uk" },
+    { "id": "uk-medium", "category": "cyrillic", "text": "Щиро дякую вам за швидку допомогу з цим важливим документом сьогодні вранці.", "expected": "uk" },
+    { "id": "uk-long", "category": "cyrillic", "text": "Система автоматичного визначення мови ретельно аналізує український текст перед запуском локального перекладу на вашому комп'ютері.", "expected": "uk" },
+
+    { "id": "ja-short", "category": "cjk", "text": "こんにちは世界", "expected": "ja" },
+    { "id": "ja-medium", "category": "cjk", "text": "今日はとてもいい天気ですので、公園を散歩しましょう。", "expected": "ja" },
+    { "id": "ja-long", "category": "cjk", "text": "ローカル翻訳エンジンは、選択されたテキストの言語を自動的に判別し、数値や日付を正確に保持したまま翻訳を行います。", "expected": "ja" },
+
+    { "id": "ko-short", "category": "cjk", "text": "안녕하세요", "expected": "ko", "checkFormD": true },
+    { "id": "ko-medium", "category": "cjk", "text": "오늘 날씨가 정말 좋아서 공원에서 산책하고 싶습니다.", "expected": "ko" },
+    { "id": "ko-long", "category": "cjk", "text": "로컬 번역 엔진은 선택된 텍스트의 언어를 자동으로 감지하고 숫자와 날짜 정보를 정확하게 유지하면서 번역합니다.", "expected": "ko" },
+
+    { "id": "zh-short-lt12", "category": "cjk", "text": "今天天气非常好我们", "expected": null },
+    { "id": "zh-short-ge12", "category": "cjk", "text": "今天天气非常好我们一起去吧", "expected": "zh" },
+    { "id": "zh-medium", "category": "cjk", "text": "您好，这批货物总价为两千元，明天下午三点准时发货。", "expected": "zh" },
+    { "id": "zh-long", "category": "cjk", "text": "本地翻译引擎会自动识别所选文本的语言，并在保留重要数字和日期格式的同时生成自然流畅的译文。", "expected": "zh" },
+
+    { "id": "ar-short-lt12", "category": "arabic", "text": "مرحبا صديقي", "expected": null },
+    { "id": "ar-short-ge12", "category": "arabic", "text": "مرحبا بكم اليوم", "expected": "ar" },
+    { "id": "ar-medium", "category": "arabic", "text": "شكرا جزيلا على مساعدتك السريعة في هذا المشروع المهم اليوم.", "expected": "ar" },
+    { "id": "ar-long", "category": "arabic", "text": "يقوم نظام الترجمة المحلي باكتشاف لغة النص المحدد تلقائيا مع الحفاظ على الأرقام والتواريخ بدقة عالية.", "expected": "ar" },
+
+    { "id": "th-short", "category": "se-asian", "text": "สวัสดีครับ", "expected": "th" },
+    { "id": "th-medium", "category": "se-asian", "text": "ขอบคุณมากสำหรับความช่วยเหลืออย่างรวดเร็วของคุณในวันนี้", "expected": "th" },
+    { "id": "lo-short", "category": "se-asian", "text": "ສະບາຍດີເພື່ອນ", "expected": "lo" },
+    { "id": "id-medium", "category": "se-asian", "text": "Terima kasih banyak atas bantuan cepat Anda dalam proyek penting ini hari ini.", "expected": "id" },
+    { "id": "tl-medium", "category": "se-asian", "text": "Maraming salamat sa iyong mabilis na tulong sa proyektong ito ngayon.", "expected": "tl" },
+
+    { "id": "el-medium", "category": "other-scripts", "text": "Ευχαριστώ πολύ για τη γρήγορη βοήθειά σας σε αυτό το έργο σήμερα.", "expected": "el" },
+    { "id": "hy-short", "category": "other-scripts", "text": "Բարև աշխարհ", "expected": "hy" },
+    { "id": "ka-short", "category": "other-scripts", "text": "გამარჯობა", "expected": "ka" }
+  ],
+  "analyzeCases": [
+    {
+      "id": "empty-lt12-null",
+      "text": "",
+      "expectedDetected": null,
+      "expectConfidence": "null",
+      "expectedPassthrough": null,
+      "checkTextPreserved": true
+    },
+    {
+      "id": "short-latin-lt12-null",
+      "text": "Hello world",
+      "expectedDetected": null,
+      "expectConfidence": "null",
+      "expectedPassthrough": null,
+      "checkTextPreserved": true
+    },
+    {
+      "id": "glossary-lt12-formd",
+      "text": "ye\u0302u xa",
+      "expectedDetected": "vi",
+      "expectConfidence": "null",
+      "expectedPassthrough": null,
+      "checkTextPreserved": true
+    },
+    {
+      "id": "script-lt12-ja",
+      "text": "こんにちは世界",
+      "expectedDetected": "ja",
+      "expectConfidence": "null",
+      "expectedPassthrough": null,
+      "checkTextPreserved": true
+    },
+    {
+      "id": "script-lt12-ko",
+      "text": "안녕하세요",
+      "expectedDetected": "ko",
+      "expectConfidence": "null",
+      "expectedPassthrough": null,
+      "checkTextPreserved": true
+    },
+    {
+      "id": "script-ge12-detector-mismatch-vi",
+      "text": "Tôi ăn cơm rồi.",
+      "expectedDetected": "vi",
+      "expectConfidence": "null",
+      "expectedPassthrough": null,
+      "checkTextPreserved": true
+    },
+    {
+      "id": "script-ge12-detector-match-vi",
+      "text": "Tôi đang ở nhà bạn",
+      "expectedDetected": "vi",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "vi",
+      "checkTextPreserved": true
+    },
+    {
+      "id": "below-threshold-vi-nodiac",
+      "text": "xin chao tat ca moi nguoi hom nay troi rat dep",
+      "allowedDetected": ["vi", "pt", "tl", "ro", "id", "it"],
+      "expectConfidence": "belowThreshold",
+      "expectedPassthrough": null,
+      "checkTextPreserved": true
+    },
+    {
+      "id": "below-threshold-ja-script-override",
+      "text": "今日はいい天気ですね。明日もきっと晴れると思います。",
+      "expectedDetected": "ja",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "ja",
+      "checkTextPreserved": true
+    },
+    {
+      "id": "above-threshold-en",
+      "text": "Please send the updated invoice before Friday afternoon.",
+      "expectedDetected": "en",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "en",
+      "checkTextPreserved": true
+    },
+    {
+      "id": "above-threshold-vi-formd",
+      "text": "Đây là một đoạn văn tiếng Việt đủ dài để kiểm tra việc nhận diện ngôn ngữ tự động.",
+      "expectedDetected": "vi",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "vi",
+      "checkTextPreserved": true,
+      "alsoTestFormD": true
+    },
+    {
+      "id": "above-threshold-fr",
+      "text": "Le système de traduction locale analyse automatiquement la langue du texte sélectionné avant de lancer le modèle neuronal.",
+      "expectedDetected": "fr",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "fr",
+      "checkTextPreserved": true
+    },
+    {
+      "id": "above-threshold-ru",
+      "text": "Система автоматического определения языка анализирует текст перед запуском локальной модели перевода на устройстве.",
+      "expectedDetected": "ru",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "ru",
+      "checkTextPreserved": true
+    },
+    {
+      "id": "above-threshold-zh",
+      "text": "本地翻译引擎会自动识别所选文本的语言，并在保留重要数字和日期格式的同时生成自然流畅的译文。",
+      "expectedDetected": "zh",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "zh",
+      "checkTextPreserved": true
+    },
+    {
+      "id": "above-threshold-ar",
+      "text": "يقوم نظام الترجمة المحلي باكتشاف لغة النص المحدد تلقائيا مع الحفاظ على الأرقام والتواريخ بدقة عالية.",
+      "expectedDetected": "ar",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "ar",
+      "checkTextPreserved": true
+    },
+    {
+      "id": "above-threshold-th",
+      "text": "ขอบคุณมากสำหรับความช่วยเหลืออย่างรวดเร็วของคุณในวันนี้",
+      "expectedDetected": "th",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": "th",
+      "checkTextPreserved": true
+    },
+    {
+      "id": "above-threshold-mixed-rejects-passthrough",
+      "text": "Đây là một đoạn văn tiếng Việt đủ dài và rất rõ ràng để kiểm tra việc nhận diện ngôn ngữ tự động. Chúng tôi đang kiểm tra bộ phân tích từng câu một.\nPlease send the invoice.",
+      "expectedDetected": "vi",
+      "expectConfidence": "aboveThreshold",
+      "expectedPassthrough": null,
+      "checkTextPreserved": true
+    }
+  ],
+  "passthroughCases": [
+    {
+      "id": "lt12-empty",
+      "text": "",
+      "expectedPassthrough": null,
+      "matchingTarget": "en",
+      "nonMatchingTarget": "vi",
+      "expectSameLanguageOnMatch": false
+    },
+    {
+      "id": "lt12-glossary-vi",
+      "text": "yêu xa",
+      "expectedPassthrough": null,
+      "matchingTarget": "vi",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": false
+    },
+    {
+      "id": "lt12-script-ja",
+      "text": "こんにちは世界",
+      "expectedPassthrough": null,
+      "matchingTarget": "ja",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": false
+    },
+    {
+      "id": "below-threshold-vi-12",
+      "text": "Tôi ăn cơm rồi.",
+      "expectedPassthrough": null,
+      "matchingTarget": "vi",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": false
+    },
+    {
+      "id": "below-threshold-ja-12",
+      "text": "こんにちは、お元気ですか。",
+      "expectedPassthrough": null,
+      "matchingTarget": "ja",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": false
+    },
+    {
+      "id": "below-threshold-mixed-4lang",
+      "text": "The morning meeting starts at nine. Die Besprechung beginnt heute. La réunion commence demain. La reunión empieza pronto.",
+      "expectedPassthrough": null,
+      "matchingTarget": "en",
+      "nonMatchingTarget": "fr",
+      "expectSameLanguageOnMatch": false
+    },
+    {
+      "id": "ge995-en",
+      "text": "Please send the updated invoice before Friday afternoon.",
+      "expectedPassthrough": "en",
+      "matchingTarget": "en",
+      "nonMatchingTarget": "vi",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-vi",
+      "text": "Đây là một đoạn văn tiếng Việt đủ dài để kiểm tra việc nhận diện ngôn ngữ tự động.",
+      "expectedPassthrough": "vi",
+      "matchingTarget": "vi",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-fr",
+      "text": "Le système de traduction locale analyse automatiquement la langue du texte sélectionné avant de lancer le modèle neuronal.",
+      "expectedPassthrough": "fr",
+      "matchingTarget": "fr",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-de",
+      "text": "Die automatische Spracherkennung prüft zuerst die Schriftzeichen und verwendet anschließend ein statistisches Modell für lange Sätze.",
+      "expectedPassthrough": "de",
+      "matchingTarget": "de",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-es",
+      "text": "El sistema de traducción local detecta automáticamente el idioma del texto seleccionado y conserva los números y las fechas importantes.",
+      "expectedPassthrough": "es",
+      "matchingTarget": "es",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-it",
+      "text": "Il sistema di traduzione locale rileva automaticamente la lingua del testo selezionato e conserva tutti i numeri e le date.",
+      "expectedPassthrough": "it",
+      "matchingTarget": "it",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-pt",
+      "text": "O sistema de tradução local detecta automaticamente o idioma do texto selecionado e preserva todos os números e as datas importantes.",
+      "expectedPassthrough": "pt",
+      "matchingTarget": "pt",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-nl",
+      "text": "Het lokale vertaalsysteem herkent automatisch de taal van de geselecteerde tekst en behoudt alle getallen en datums.",
+      "expectedPassthrough": "nl",
+      "matchingTarget": "nl",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-pl",
+      "text": "Automatyczne wykrywanie języka analizuje tekst przed tłumaczeniem i sprawdza poziom pewności dla każdego zdania.",
+      "expectedPassthrough": "pl",
+      "matchingTarget": "pl",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-ru",
+      "text": "Система автоматического определения языка анализирует текст перед запуском локальной модели перевода на устройстве.",
+      "expectedPassthrough": "ru",
+      "matchingTarget": "ru",
+      "nonMatchingTarget": "uk",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-uk",
+      "text": "Система автоматичного визначення мови ретельно аналізує український текст перед запуском локального перекладу на вашому комп'ютері.",
+      "expectedPassthrough": "uk",
+      "matchingTarget": "uk",
+      "nonMatchingTarget": "ru",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-ko",
+      "text": "로컬 번역 엔진은 선택된 텍스트의 언어를 자동으로 감지하고 숫자와 날짜 정보를 정확하게 유지하면서 번역합니다.",
+      "expectedPassthrough": "ko",
+      "matchingTarget": "ko",
+      "nonMatchingTarget": "ja",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-zh",
+      "text": "本地翻译引擎会自动识别所选文本的语言，并在保留重要数字和日期格式的同时生成自然流畅的译文。",
+      "expectedPassthrough": "zh",
+      "matchingTarget": "zh",
+      "nonMatchingTarget": "ja",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-ar",
+      "text": "يقوم نظام الترجمة المحلي باكتشاف لغة النص المحدد تلقائيا مع الحفاظ على الأرقام والتواريخ بدقة عالية.",
+      "expectedPassthrough": "ar",
+      "matchingTarget": "ar",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "ge995-th",
+      "text": "ขอบคุณมากสำหรับความช่วยเหลืออย่างรวดเร็วของคุณในวันนี้",
+      "expectedPassthrough": "th",
+      "matchingTarget": "th",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "multi-uniform-en",
+      "text": "This is a clearly English paragraph for testing. Please send the updated report before tomorrow afternoon.",
+      "expectedPassthrough": "en",
+      "matchingTarget": "en",
+      "nonMatchingTarget": "vi",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "multi-uniform-vi",
+      "text": "Đây là một đoạn văn tiếng Việt đủ dài để kiểm tra việc nhận diện ngôn ngữ tự động. Câu thứ hai cũng hoàn toàn là tiếng Việt chuẩn xác và rõ ràng.",
+      "expectedPassthrough": "vi",
+      "matchingTarget": "vi",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "multi-uniform-ja",
+      "text": "きょうはとてもいいお天気ですので、これからともだちと大きな公園へ出かけましょう。毎日あさ七時に起きて、おいしいコーヒーを飲みながら新聞を読みます。",
+      "expectedPassthrough": "ja",
+      "matchingTarget": "ja",
+      "nonMatchingTarget": "zh",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "multi-uniform-zh",
+      "text": "本地翻译引擎会自动识别所选文本的语言，并保留重要的数字和日期格式。下一句也是完整且清晰的中文句子，因此可以直接保留原文。",
+      "expectedPassthrough": "zh",
+      "matchingTarget": "zh",
+      "nonMatchingTarget": "ja",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "multi-en-with-short-lt12-segment",
+      "text": "This is a clearly English paragraph for testing. OK.",
+      "expectedPassthrough": "en",
+      "matchingTarget": "en",
+      "nonMatchingTarget": "vi",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "multi-en-with-uncertain-heading-lt40",
+      "text": "This is a clearly English paragraph for testing the language detector thoroughly. Overview of item details.",
+      "expectedPassthrough": "en",
+      "matchingTarget": "en",
+      "nonMatchingTarget": "vi",
+      "expectSameLanguageOnMatch": true
+    },
+    {
+      "id": "multi-en-with-uncertain-prose-ge40",
+      "text": "This is a clearly English paragraph for testing the language detector thoroughly. Lorem ipsum dolor sit amet consectetur adipiscing elit.",
+      "expectedPassthrough": null,
+      "matchingTarget": "en",
+      "nonMatchingTarget": "vi",
+      "expectSameLanguageOnMatch": false
+    },
+    {
+      "id": "multi-mixed-vi-en",
+      "text": "Đây là một đoạn văn tiếng Việt đủ dài để kiểm tra việc nhận diện ngôn ngữ.\nPlease send the invoice tomorrow afternoon.",
+      "expectedPassthrough": null,
+      "matchingTarget": "vi",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": false
+    },
+    {
+      "id": "multi-mixed-en-fr",
+      "text": "This is a clearly English paragraph for testing. Ceci est une phrase française très claire pour vérifier.",
+      "expectedPassthrough": null,
+      "matchingTarget": "fr",
+      "nonMatchingTarget": "en",
+      "expectSameLanguageOnMatch": false
+    }
+  ]
+}

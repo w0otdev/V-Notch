@@ -1,8 +1,10 @@
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using VNotch.Interop;
 
 namespace VNotch.Services.AiUsage;
 
@@ -16,13 +18,11 @@ internal readonly record struct ClaudeBridgeSetupStatus(
 
 internal sealed partial class ClaudeUsageBridge
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_claude_bridge_build_command(
-        ReadOnlySpan<char> scriptPtr,
-        int scriptLen,
-        Span<char> outBuf,
-        int outCap,
-        out int outLen);
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_claude_bridge_build_command_v2(
+        ReadOnlySpan<byte> scriptUtf8,
+        uint scriptLen,
+        out VnOwnedBytes outUtf8);
 
     private readonly string _directory;
     private readonly string _settingsPath;
@@ -41,17 +41,28 @@ internal sealed partial class ClaudeUsageBridge
         get
         {
             string script = Path.Combine(_directory, "claude-statusline.ps1");
-            ReadOnlySpan<char> scriptSpan = script.AsSpan();
-            Span<char> stackBuf = stackalloc char[512];
-            int rc = vn_claude_bridge_build_command(scriptSpan, scriptSpan.Length, stackBuf, stackBuf.Length, out int written);
-            if (rc == 0) return new string(stackBuf[..written]);
-            if (rc == -2 && written > 0)
+            int maxBytes = Encoding.UTF8.GetMaxByteCount(script.Length);
+            byte[]? rented = maxBytes > 1024 ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
+            Span<byte> utf8 = rented is null ? stackalloc byte[1024] : rented;
+            VnOwnedBytes owned = default;
+            try
             {
-                char[] heapBuf = new char[written];
-                if (vn_claude_bridge_build_command(scriptSpan, scriptSpan.Length, heapBuf, heapBuf.Length, out written) == 0)
-                    return new string(heapBuf, 0, written);
+                int len = Encoding.UTF8.GetBytes(script, utf8);
+                if (vn_claude_bridge_build_command_v2(utf8[..len], (uint)len, out owned) != 0)
+                {
+                    return string.Empty;
+                }
+
+                return Encoding.UTF8.GetString(owned.AsSpan());
             }
-            return string.Empty;
+            finally
+            {
+                owned.Free();
+                if (rented is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
         }
     }
 

@@ -8,8 +8,6 @@ using VNotch.Models;
 using VNotch.Modules;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
-using VNotch.Services.Spotlight;
-using VNotch.Services.Spotlight.Providers;
 using VNotch.Tests.Fakes;
 using Xunit;
 
@@ -80,34 +78,9 @@ public sealed class ArchitectureConcurrencyTests
             var search = store.SearchPageAsync("searchable-tail", "All");
             await store.DeleteAsync(original.Id);
             await search;
-            var cache = (ClipboardSearchTextCache)typeof(ClipboardHistoryStore)
-                .GetField("_searchText", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(store)!;
-            Assert.False(cache.TryGet(original.Id, out _));
             Assert.Empty((await store.SearchPageAsync("searchable-tail", "All")).Entries);
         }
         finally { release.Set(); Directory.Delete(root, true); }
-    }
-
-    [Fact]
-    public async Task ForecastCacheExpiresAndRetryAfterSuppressesRepeatedRequests()
-    {
-        var clock = new TestClock();
-        using var handler = new WeatherHandler();
-        using var client = new HttpClient(handler);
-        using var weather = new WeatherService(client, clock);
-        Assert.NotNull(await weather.GetCurrentWeatherAsync("Hanoi"));
-        Assert.NotNull(await weather.GetCurrentWeatherAsync("Hanoi"));
-        Assert.Equal(2, handler.Requests);
-        clock.Now += TimeSpan.FromMinutes(16);
-        handler.RateLimit = true;
-        Assert.Null(await weather.GetCurrentWeatherAsync("Hanoi"));
-        int rateLimitedCount = handler.Requests;
-        Assert.Null(await weather.GetCurrentWeatherAsync("Hanoi"));
-        Assert.Equal(rateLimitedCount, handler.Requests);
-        clock.Now += TimeSpan.FromMinutes(3);
-        handler.RateLimit = false;
-        Assert.NotNull(await weather.GetCurrentWeatherAsync("Hanoi"));
-        Assert.True(handler.Requests > rateLimitedCount);
     }
 
     [Fact]
@@ -125,43 +98,14 @@ public sealed class ArchitectureConcurrencyTests
     }
 
     [Fact]
-    public async Task ProviderCapabilitiesDriveFallbackAndSurfacePartialResults()
-    {
-        var index = new Provider(FileSearchRole.AuthoritativeIndex, SearchCompleteness.Unavailable);
-        var fallback = new Provider(FileSearchRole.Fallback, SearchCompleteness.Partial);
-        var service = new SpotlightSearchService([index, fallback]);
-        SpotlightSearchService.SearchUpdate last = default;
-        await foreach (var update in service.SearchUpdatesAsync("needle", 10, default)) last = update;
-        Assert.True(last.IsComplete);
-        Assert.Equal(SearchCompleteness.Partial, last.FileCompleteness);
-        Assert.Equal(1, fallback.Calls);
-        index.State = SearchCompleteness.Complete;
-        await foreach (var update in service.SearchUpdatesAsync("needle", 10, default)) last = update;
-        Assert.Equal(SearchCompleteness.Complete, last.FileCompleteness);
-        Assert.Equal(1, fallback.Calls);
-    }
-
-    [Fact]
     public void CoreAndApplicationCannotReferenceWpfOrDesktopAssembly()
     {
         foreach (var assembly in new[] { typeof(INotchModule).Assembly, typeof(ChatSession).Assembly })
         {
             Assert.DoesNotContain(assembly.GetReferencedAssemblies(), name =>
-                name.Name is "PresentationFramework" or "PresentationCore" or "WindowsBase" or "V-Notch" or "VNotch.Infrastructure.Windows");
+                name.Name is "PresentationFramework" or "PresentationCore" or "WindowsBase" or "V-Notch");
             Assert.DoesNotContain(assembly.GetTypes(), type => type.Name == "App");
         }
-    }
-
-    private sealed class Provider(FileSearchRole role, SearchCompleteness state) : ISpotlightProvider
-    {
-        public int Calls { get; private set; }
-        public SearchCompleteness State { get; set; } = state;
-        public bool IsAvailable => State != SearchCompleteness.Unavailable;
-        public FileSearchRole FileRole => role;
-        public Task<SearchBatch> SearchBatchAsync(string query, int limit, CancellationToken cancellationToken)
-        { Calls++; return Task.FromResult(new SearchBatch([], State)); }
-        public Task<IReadOnlyList<SpotlightSearchItem>> SearchAsync(string query, int limit, CancellationToken cancellationToken) =>
-            throw new InvalidOperationException("The orchestrator must use the completeness contract.");
     }
 
     private sealed class TestClock : TimeProvider

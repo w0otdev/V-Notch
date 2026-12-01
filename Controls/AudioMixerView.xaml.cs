@@ -479,14 +479,9 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
 
     private AudioMixerSnapshot ReadAudioSnapshot(bool includeIcons, bool includeDevices = true)
     {
-        return new AudioMixerSnapshot
-        {
-            Output = includeDevices ? SafeCall(() => AudioMixer.GetOutputDevices()) ?? new() : new(),
-            Input = includeDevices ? SafeCall(() => AudioMixer.GetInputDevices()) ?? new() : new(),
-            Sessions = SafeCall(() => AudioMixer.GetSessions(includeIcons)) ?? new(),
-            Master = SafeCall(() => MasterVolume.IsAvailable ? MasterVolume.GetVolume() : 0.5f),
-            Capture = SafeCall(() => AudioMixer.GetCaptureVolume())
-        };
+        float master = SafeCall(() => MasterVolume.IsAvailable ? MasterVolume.GetVolume() : 0.5f);
+        return SafeCall(() => AudioMixer.GetSnapshot(includeIcons, includeDevices, master))
+            ?? new AudioMixerSnapshot { Master = master };
     }
 
     public void Refresh(Action? afterBuild = null)
@@ -586,9 +581,11 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
 
         System.Threading.Tasks.Task.Run(() =>
         {
-            var sessions = SafeCall(() => AudioMixer.GetSessions(includeIcons: false)) ?? new();
-            float capture = SafeCall(() => AudioMixer.GetCaptureVolume());
             float master = SafeCall(() => MasterVolume.IsAvailable ? MasterVolume.GetVolume() : 0.5f);
+            AudioMixerSnapshot snap = SafeCall(() => AudioMixer.GetSnapshot(includeIcons: false, includeDevices: false, master))
+                ?? new AudioMixerSnapshot { Master = master };
+            List<AudioSessionInfo> sessions = snap.Sessions;
+            float capture = snap.Capture;
 
             try
             {

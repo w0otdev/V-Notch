@@ -1,0 +1,117 @@
+{
+  "cases": [
+    {
+      "name": "bgra8_premultiplied_contiguous_8x2",
+      "pixelFormat": "Bgra8",
+      "alphaMode": 0,
+      "width": 8,
+      "height": 2,
+      "pitch": 32,
+      "expectedHResult": 0,
+      "srcBase64": "7SJXjNQJPnO78CVaotcMQYm+8yhwpdoPV4zB9j5zqN0lWo/EDEF2q/MoXZLaD0R5wfYrYKjdEkePxPkudqvgFQ==",
+      "expectedTargetBase64": "7SJXjNQJPnO78CVaotcMQYm+8yhwpdoPV4zB9j5zqN0lWo/EDEF2q/MoXZLaD0R5wfYrYKjdEkePxPkudqvgFQ=="
+    },
+    {
+      "name": "bgra8_straight_pitched_10x3",
+      "pixelFormat": "Bgra8",
+      "alphaMode": 1,
+      "width": 10,
+      "height": 3,
+      "pitch": 48,
+      "expectedHResult": 0,
+      "srcBase64": "Ekd8sfkuY5jgFUp/x/wxZq7jGE2Vyv80fLHmG2OYzQJKf7TpMWab0BhNgrf/NGme5htQhc0CN2y06R5Tm9AFOoK37CFpntMIUIW67zdsodYeU4i9BTpvpOwhVovTCD1yuu8kWaHWC0CIvfInb6TZDlaLwPU9cqfc",
+      "expectedTargetBase64": "DDFWsZQbO5hwCiV/UGUUZjVFB00eKTQ0DRMYGwEBAgJEdKTpKFN+0MzMzMzMzMzMETddt54gQZ54DiqFVwEXbDtMClMjLwE6ERgfIQMFBwhLfa7vLluH1szMzMzMzMzMFj5lvQMlR6SBEi+LXgQbckFTDVkoNgNAFR0lJwYJDA5Thrj1NWKQ3MzMzMzMzMzM"
+    },
+    {
+      "name": "rgba8_ignore_pitched_9x2",
+      "pixelFormat": "Rgba8",
+      "alphaMode": 2,
+      "width": 9,
+      "height": 2,
+      "pitch": 44,
+      "expectedHResult": 0,
+      "srcBase64": "N2yh1h5TiL0FOm+k7CFWi9MIPXK67yRZodYLQIi98idvpNkOVovA9T1yp9wkWY7DC0B1qvInXJHZDkN4wPUqX6fcEUaOw/gt",
+      "expectedTargetBase64": "oWw3/4hTHv9vOgX/ViHs/z0I0/8k77r/C9ah//K9iP/ZpG//zMzMzMzMzMzAi1b/p3I9/45ZJP91QAv/XCfy/0MO2f8q9cD/Edyn//jDjv/MzMzMzMzMzA=="
+    },
+    {
+      "name": "gray8_contiguous_16x2",
+      "pixelFormat": "Gray8",
+      "alphaMode": 2,
+      "width": 16,
+      "height": 2,
+      "pitch": 64,
+      "expectedHResult": 0,
+      "srcBase64": "XJHG+0N4reIqX5TJEUZ7sPgtYpffFEl+xvswZa3iF0w=",
+      "expectedTargetBase64": "XFxc/5GRkf/Gxsb/+/v7/0NDQ/94eHj/ra2t/+Li4v8qKir/X19f/5SUlP/Jycn/ERER/0ZGRv97e3v/sLCw//j4+P8tLS3/YmJi/5eXl//f39//FBQU/0lJSf9+fn7/xsbG//v7+/8wMDD/ZWVl/62trf/i4uL/FxcX/0xMTP8="
+    },
+    {
+      "name": "gray8_pitched_11x3",
+      "pixelFormat": "Gray8",
+      "alphaMode": 2,
+      "width": 11,
+      "height": 3,
+      "pitch": 52,
+      "expectedHResult": 0,
+      "srcBase64": "gbbrIGid0gdPhLnuNmug1R1Sh7wEOW6j6yBVitIHPHG5",
+      "expectedTargetBase64": "gYGB/7a2tv/r6+v/ICAg/2hoaP+dnZ3/0tLS/wcHB/9PT0//hISE/7m5uf/MzMzMzMzMzO7u7v82Njb/a2tr/6CgoP/V1dX/HR0d/1JSUv+Hh4f/vLy8/wQEBP85OTn/zMzMzMzMzMxubm7/o6Oj/+vr6/8gICD/VVVV/4qKiv/S0tL/BwcH/zw8PP9xcXH/ubm5/8zMzMzMzMzM"
+    }
+  ],
+  "invalidArgs": [
+    {
+      "name": "zero_width",
+      "width": 0,
+      "height": 4,
+      "pitch": 16,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "zero_height",
+      "width": 4,
+      "height": 0,
+      "pitch": 16,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "negative_width",
+      "width": -4,
+      "height": 4,
+      "pitch": 16,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "negative_height",
+      "width": 4,
+      "height": -4,
+      "pitch": 16,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "width_overflow",
+      "width": 536870912,
+      "height": 1,
+      "pitch": 2147483647,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "pitch_too_small",
+      "width": 4,
+      "height": 4,
+      "pitch": 15,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "pitch_zero",
+      "width": 4,
+      "height": 4,
+      "pitch": 0,
+      "expectedHResult": -2147024809
+    },
+    {
+      "name": "pitch_negative",
+      "width": 4,
+      "height": 4,
+      "pitch": -16,
+      "expectedHResult": -2147024809
+    }
+  ]
+}

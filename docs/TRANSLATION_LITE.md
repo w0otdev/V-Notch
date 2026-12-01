@@ -55,8 +55,7 @@ builds reuse `.cache/opus-runtime` and an input signature. `-p:SkipTranslationRu
 The runtime is a separate `translation/` folder containing `VNotch.Translation.dll`, CTranslate2,
 OpenMP, the MSVC runtime and third-party license files. MSBuild includes it in both build and publish
 outputs, including single-file deployments. Models are never included in the app package.
-`LiteTranslationRuntime.cpp` is excluded from the main native compile; its small C ABI loader remains
-inside `VNotch.Native.dll` and resolves the runtime from the adjacent folder.
+`LiteTranslationRuntime.cpp` is built separately from the Rust native library (`vnotch_rust.dll`), which resolves the translation runtime from the adjacent `translation/` folder.
 
 ## Validation
 
@@ -66,7 +65,7 @@ Run native inference and cancellation/bounds/formatting checks against locally a
 pwsh -NoProfile -File Tools/TranslationRuntime/Test-Runtime.ps1 -ModelDirectory <model-folder> -AllLanguages -CheckIdle
 ```
 
-Use `-Facade -RuntimeDll <path-to-VNotch.Native.dll>` without `-CheckIdle` to check the main DLL loader.
+Use `-Facade -RuntimeDll <path-to-vnotch_rust.dll>` without `-CheckIdle` to check the main DLL loader.
 Add `-Fast` to exercise greedy mode. `Compare-Fluency.ps1` records translations and latency for a
 small multilingual conversation/idiom set; it supports the same `-Fast` switch. Its output needs
 human review and is not an automatic quality score. The native `VNotchTranslationChunkTests` CMake

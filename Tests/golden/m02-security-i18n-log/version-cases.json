@@ -1,0 +1,38 @@
+{
+  "description": "M02 AppVersion resolution and release version parsing/comparison golden dataset.",
+  "resolveCases": [
+    { "hasVersion": true, "major": 2, "minor": 4, "build": 2, "revision": 0, "informational": "2.4.2-beta.1+build.123.sha.abc", "expected": "2.4.2-beta.1" },
+    { "hasVersion": true, "major": 2, "minor": 4, "build": 2, "revision": 0, "informational": "v2.4.2+sha.deadbeef", "expected": "2.4.2" },
+    { "hasVersion": true, "major": 2, "minor": 4, "build": 2, "revision": 0, "informational": "V2.5.0-rc.1+meta", "expected": "2.5.0-rc.1" },
+    { "hasVersion": true, "major": 2, "minor": 4, "build": 2, "revision": 0, "informational": null, "expected": "2.4.2" },
+    { "hasVersion": true, "major": 2, "minor": 4, "build": 2, "revision": 5, "informational": "not-a-version", "expected": "2.4.2.5" },
+    { "hasVersion": true, "major": 1, "minor": 2, "build": -1, "revision": -1, "informational": null, "expected": "1.2.0" },
+    { "hasVersion": false, "major": 0, "minor": 0, "build": 0, "revision": 0, "informational": null, "expected": "0.0.0" },
+    { "hasVersion": false, "major": 0, "minor": 0, "build": 0, "revision": 0, "informational": "invalid", "expected": "0.0.0" }
+  ],
+  "compareCases": [
+    { "left": "2.0.0", "right": "2.0.0", "expected": 0 },
+    { "left": "v2.0.0", "right": "2.0.0", "expected": 0 },
+    { "left": "2.0.0+build.1", "right": "2.0.0+build.2", "expected": 0 },
+    { "left": "2.0.0", "right": "2.0.1", "expected": -1 },
+    { "left": "2.1.0", "right": "2.0.9", "expected": 1 },
+    { "left": "3.0.0", "right": "2.9.9.9", "expected": 1 },
+    { "left": "2.0.0.1", "right": "2.0.0", "expected": 1 },
+    { "left": "2.0.0-beta.1", "right": "2.0.0", "expected": -1 },
+    { "left": "2.0.0", "right": "2.0.0-rc.1", "expected": 1 },
+    { "left": "2.0.0-alpha.1", "right": "2.0.0-beta.1", "expected": -1 },
+    { "left": "2.0.0-beta.2", "right": "2.0.0-beta.10", "expected": -1 },
+    { "left": "2.0.0-1", "right": "2.0.0-alpha", "expected": -1 },
+    { "left": "2.0.0-beta", "right": "2.0.0-beta.1", "expected": -1 },
+    { "left": "invalid", "right": "2.0.0", "expected": 0 },
+    { "left": "", "right": "2.0.0", "expected": 0 }
+  ],
+  "parseCases": [
+    { "input": "v2.4.2-beta.1+build.9", "valid": true, "version": "2.4.2.0", "prerelease": ["beta", "1"] },
+    { "input": "2.4", "valid": true, "version": "2.4.0.0", "prerelease": [] },
+    { "input": "1.2.3.4", "valid": true, "version": "1.2.3.4", "prerelease": [] },
+    { "input": "2.0.0-01", "valid": false, "version": null, "prerelease": [] },
+    { "input": "2", "valid": false, "version": null, "prerelease": [] },
+    { "input": "", "valid": false, "version": null, "prerelease": [] }
+  ]
+}

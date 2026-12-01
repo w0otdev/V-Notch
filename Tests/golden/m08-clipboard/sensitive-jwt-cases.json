@@ -1,0 +1,95 @@
+{
+  "sensitiveAnalyzeCases": [
+    { "name": "empty", "text": "", "sourceApp": "", "sourceExe": "", "expectedReason": 0, "expectedConfidence": 0, "expectedMask": false },
+    { "name": "normal_sentence", "text": "Just a regular note about lunch", "sourceApp": "Notepad", "sourceExe": "notepad.exe", "expectedReason": 0, "expectedConfidence": 0, "expectedMask": false },
+    { "name": "password_manager_exe", "text": "anything", "sourceApp": "App", "sourceExe": "C:\\Program Files\\Bitwarden\\Bitwarden.exe", "expectedReason": 1, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "password_manager_app", "text": "anything", "sourceApp": "1Password", "sourceExe": "", "expectedReason": 1, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "openai_sk_proj", "text": "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "github_pat", "text": "ghp_0123456789abcdefghijKLMN", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "github_fine_grained", "text": "github_pat_0123456789abcdefghijKLMN", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "aws_akia", "text": "AKIAIOSFODNN7EXAMPLE", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "google_aiza", "text": "AIzaSyA0123456789abcdefghijklmnopqrstuv", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "slack_xoxb", "text": "xoxb-123456789012", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "stripe_sk_live", "text": "sk_live_0123456789abcdefghijklmnop", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "sendgrid_token", "text": "SG.0123456789abcdefghijkl.0123456789abcdefghijklmnopqrstuvwxyzABCDEFG", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "discord_token", "text": "MTIzNDU2Nzg5MDEyMzQ1Njc4OQ.AbCdEf.0123456789abcdefghijklmnopq", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "bearer_token", "text": "Bearer AbCdEfGhIjKlMnOpQrStUvWxYz", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "url_with_creds", "text": "https://admin:s3cr3tPass@db.internal.local/v1", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "pem_private_key", "text": "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "wifi_password", "text": "WIFI:S:OfficeNet;T:WPA;P:SuperWifiPass;;", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "email_colon_password", "text": "alice@example.com:hunter2!", "sourceApp": "", "sourceExe": "", "expectedReason": 2, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "label_password_eq", "text": "password=MySecret123", "sourceApp": "", "sourceExe": "", "expectedReason": 3, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "label_api_key_colon", "text": "api_key: \"key_987654321\"", "sourceApp": "", "sourceExe": "", "expectedReason": 3, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "label_vn_mat_khau", "text": "mat khau: BiMat1234", "sourceApp": "", "sourceExe": "", "expectedReason": 3, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "label_nonvalue_null", "text": "password=null", "sourceApp": "", "sourceExe": "", "expectedReason": 7, "expectedConfidence": 1, "expectedMask": false },
+    { "name": "label_nonvalue_redacted", "text": "password=redacted", "sourceApp": "", "sourceExe": "", "expectedReason": 7, "expectedConfidence": 1, "expectedMask": false },
+    { "name": "label_nonvalue_env", "text": "password=$DB_PASSWORD", "sourceApp": "", "sourceExe": "", "expectedReason": 7, "expectedConfidence": 1, "expectedMask": false },
+    { "name": "label_nonvalue_masked", "text": "password=******", "sourceApp": "", "sourceExe": "", "expectedReason": 7, "expectedConfidence": 1, "expectedMask": false },
+    { "name": "hex_encoded_label_secret", "text": "70617373776f72643d5375706572536563726574313233", "sourceApp": "", "sourceExe": "", "expectedReason": 3, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "contextual_otp", "text": "Your verification code is 482910", "sourceApp": "", "sourceExe": "", "expectedReason": 3, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "standalone_otp_6digit", "text": "482910", "sourceApp": "", "sourceExe": "", "expectedReason": 4, "expectedConfidence": 2, "expectedMask": true },
+    { "name": "standalone_otp_dashed", "text": "123-456", "sourceApp": "", "sourceExe": "", "expectedReason": 4, "expectedConfidence": 2, "expectedMask": true },
+    { "name": "standalone_otp_google", "text": "G-749201", "sourceApp": "", "sourceExe": "", "expectedReason": 4, "expectedConfidence": 2, "expectedMask": true },
+    { "name": "luhn_valid_card", "text": "Card 4111-1111-1111-1111", "sourceApp": "", "sourceExe": "", "expectedReason": 5, "expectedConfidence": 3, "expectedMask": true },
+    { "name": "luhn_invalid_card", "text": "Card 4111-1111-1111-1112", "sourceApp": "", "sourceExe": "", "expectedReason": 0, "expectedConfidence": 0, "expectedMask": false },
+    { "name": "luhn_repeated_zeros", "text": "0000-0000-0000-0000", "sourceApp": "", "sourceExe": "", "expectedReason": 7, "expectedConfidence": 1, "expectedMask": false },
+    { "name": "standalone_decorated_pw", "text": "Tr0ub4dor&3", "sourceApp": "", "sourceExe": "", "expectedReason": 6, "expectedConfidence": 2, "expectedMask": true },
+    { "name": "standalone_generated_pw", "text": "aB3cD4eF5gH6", "sourceApp": "", "sourceExe": "", "expectedReason": 6, "expectedConfidence": 2, "expectedMask": true },
+    { "name": "guid_not_sensitive", "text": "550e8400-e29b-41d4-a716-446655440000", "sourceApp": "", "sourceExe": "", "expectedReason": 0, "expectedConfidence": 0, "expectedMask": false },
+    { "name": "email_not_sensitive", "text": "developer@example.com", "sourceApp": "", "sourceExe": "", "expectedReason": 0, "expectedConfidence": 0, "expectedMask": false },
+    { "name": "semver_not_sensitive", "text": "v2.4.2-beta.1", "sourceApp": "", "sourceExe": "", "expectedReason": 0, "expectedConfidence": 0, "expectedMask": false },
+    { "name": "sha256_hex_not_sensitive", "text": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sourceApp": "", "sourceExe": "", "expectedReason": 0, "expectedConfidence": 0, "expectedMask": false },
+    { "name": "ambiguous_equality", "text": "foo==bar123", "sourceApp": "", "sourceExe": "", "expectedReason": 7, "expectedConfidence": 1, "expectedMask": false }
+  ],
+  "jwtCases": [
+    {
+      "name": "valid_hs256_jwt",
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+      "expectedReason": 2,
+      "expectedConfidence": 3,
+      "expectedMask": true
+    },
+    {
+      "name": "valid_alg_none_nonempty",
+      "token": "eyJhbGciOiJub25lIn0.eyJhIjoxfQ.c2ln",
+      "expectedReason": 2,
+      "expectedConfidence": 3,
+      "expectedMask": true
+    },
+    {
+      "name": "invalid_empty_alg",
+      "token": "eyJhbGciOiIifQ.eyJhIjoxfQ.c2ln",
+      "expectedReason": 7,
+      "expectedConfidence": 1,
+      "expectedMask": false
+    },
+    {
+      "name": "invalid_missing_alg",
+      "token": "eyJ0eXAiOiJKV1QifQ.eyJhIjoxfQ.c2ln",
+      "expectedReason": 7,
+      "expectedConfidence": 1,
+      "expectedMask": false
+    },
+    {
+      "name": "invalid_non_json_header",
+      "token": "eyJub3Rqc29u.eyJhIjoxfQ.c2ln",
+      "expectedReason": 7,
+      "expectedConfidence": 1,
+      "expectedMask": false
+    },
+    {
+      "name": "invalid_empty_signature",
+      "token": "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.",
+      "expectedReason": 7,
+      "expectedConfidence": 1,
+      "expectedMask": false
+    },
+    {
+      "name": "invalid_1char_base64url_sig",
+      "token": "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.a",
+      "expectedReason": 7,
+      "expectedConfidence": 1,
+      "expectedMask": false
+    }
+  ]
+}

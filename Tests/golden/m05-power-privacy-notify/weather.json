@@ -1,0 +1,95 @@
+{
+  "cleanCityCases": [
+    { "input": null, "expectedHasValue": false, "expected": null },
+    { "input": "", "expectedHasValue": false, "expected": null },
+    { "input": "   \t\r\n  ", "expectedHasValue": false, "expected": null },
+    { "input": "  Tokyo  ", "expectedHasValue": true, "expected": "Tokyo" },
+    { "input": "Ho\u0007 Chi\u001F Minh\u007F City\u0085", "expectedHasValue": true, "expected": "Ho Chi Minh City" },
+    { "input": "  Hà Nội  ", "expectedHasValue": true, "expected": "Hà Nội" },
+    { "input": "São Paulo", "expectedHasValue": true, "expected": "São Paulo" }
+  ],
+  "wmoCodeCases": [
+    { "code": 0, "expectedDescription": "Clear", "expectedLocKey": "weather.condition.clear" },
+    { "code": 1, "expectedDescription": "Mainly clear", "expectedLocKey": "weather.condition.mainlyClear" },
+    { "code": 2, "expectedDescription": "Partly cloudy", "expectedLocKey": "weather.condition.partlyCloudy" },
+    { "code": 3, "expectedDescription": "Cloudy", "expectedLocKey": "weather.condition.cloudy" },
+    { "code": 45, "expectedDescription": "Fog", "expectedLocKey": "weather.condition.fog" },
+    { "code": 48, "expectedDescription": "Fog", "expectedLocKey": "weather.condition.fog" },
+    { "code": 51, "expectedDescription": "Drizzle", "expectedLocKey": "weather.condition.drizzle" },
+    { "code": 53, "expectedDescription": "Drizzle", "expectedLocKey": "weather.condition.drizzle" },
+    { "code": 55, "expectedDescription": "Drizzle", "expectedLocKey": "weather.condition.drizzle" },
+    { "code": 56, "expectedDescription": "Freezing drizzle", "expectedLocKey": "weather.condition.freezingDrizzle" },
+    { "code": 57, "expectedDescription": "Freezing drizzle", "expectedLocKey": "weather.condition.freezingDrizzle" },
+    { "code": 61, "expectedDescription": "Rain", "expectedLocKey": "weather.condition.rain" },
+    { "code": 63, "expectedDescription": "Rain", "expectedLocKey": "weather.condition.rain" },
+    { "code": 65, "expectedDescription": "Rain", "expectedLocKey": "weather.condition.rain" },
+    { "code": 66, "expectedDescription": "Freezing rain", "expectedLocKey": "weather.condition.freezingRain" },
+    { "code": 67, "expectedDescription": "Freezing rain", "expectedLocKey": "weather.condition.freezingRain" },
+    { "code": 71, "expectedDescription": "Snow", "expectedLocKey": "weather.condition.snow" },
+    { "code": 73, "expectedDescription": "Snow", "expectedLocKey": "weather.condition.snow" },
+    { "code": 75, "expectedDescription": "Snow", "expectedLocKey": "weather.condition.snow" },
+    { "code": 77, "expectedDescription": "Snow grains", "expectedLocKey": "weather.condition.snowGrains" },
+    { "code": 80, "expectedDescription": "Rain showers", "expectedLocKey": "weather.condition.rainShowers" },
+    { "code": 81, "expectedDescription": "Rain showers", "expectedLocKey": "weather.condition.rainShowers" },
+    { "code": 82, "expectedDescription": "Rain showers", "expectedLocKey": "weather.condition.rainShowers" },
+    { "code": 85, "expectedDescription": "Snow showers", "expectedLocKey": "weather.condition.snowShowers" },
+    { "code": 86, "expectedDescription": "Snow showers", "expectedLocKey": "weather.condition.snowShowers" },
+    { "code": 95, "expectedDescription": "Thunderstorm", "expectedLocKey": "weather.condition.thunderstorm" },
+    { "code": 96, "expectedDescription": "Thunderstorm", "expectedLocKey": "weather.condition.thunderstorm" },
+    { "code": 99, "expectedDescription": "Thunderstorm", "expectedLocKey": "weather.condition.thunderstorm" },
+    { "code": -1, "expectedDescription": "—", "expectedLocKey": "weather.condition.unknown" },
+    { "code": 4, "expectedDescription": "—", "expectedLocKey": "weather.condition.unknown" },
+    { "code": 100, "expectedDescription": "—", "expectedLocKey": "weather.condition.unknown" }
+  ],
+  "roundTemperatureCases": [
+    { "value": 0.0, "expected": 0 },
+    { "value": 23.4, "expected": 23 },
+    { "value": 23.5, "expected": 24 },
+    { "value": -2.4, "expected": -2 },
+    { "value": -2.5, "expected": -3 },
+    { "value": 1500.0, "expected": 1000 },
+    { "value": -1500.0, "expected": -1000 }
+  ],
+  "weatherSettingsDecisionCases": [
+    {
+      "name": "disabled-was-running-clears",
+      "prevEnable": 1, "prevLocalOnly": 0, "prevAllowOnline": 1,
+      "enable": 0, "localOnly": 0, "allowOnline": 1,
+      "isRunning": 1, "isFetching": 0,
+      "prevCity": "Hanoi", "newCity": "Hanoi",
+      "expectedAction": 1, "expectedShouldClear": 1
+    },
+    {
+      "name": "local-only-blocks-without-running-no-clear",
+      "prevEnable": 0, "prevLocalOnly": 0, "prevAllowOnline": 1,
+      "enable": 1, "localOnly": 1, "allowOnline": 1,
+      "isRunning": 0, "isFetching": 0,
+      "prevCity": "", "newCity": "",
+      "expectedAction": 1, "expectedShouldClear": 0
+    },
+    {
+      "name": "enabled-not-running-starts",
+      "prevEnable": 0, "prevLocalOnly": 0, "prevAllowOnline": 1,
+      "enable": 1, "localOnly": 0, "allowOnline": 1,
+      "isRunning": 0, "isFetching": 0,
+      "prevCity": "", "newCity": "",
+      "expectedAction": 2, "expectedShouldClear": 0
+    },
+    {
+      "name": "running-same-city-trimmed-case-insensitive-no-op",
+      "prevEnable": 1, "prevLocalOnly": 0, "prevAllowOnline": 1,
+      "enable": 1, "localOnly": 0, "allowOnline": 1,
+      "isRunning": 1, "isFetching": 0,
+      "prevCity": "  hanoi ", "newCity": "HANOI",
+      "expectedAction": 0, "expectedShouldClear": 0
+    },
+    {
+      "name": "running-city-changed-refreshes",
+      "prevEnable": 1, "prevLocalOnly": 0, "prevAllowOnline": 1,
+      "enable": 1, "localOnly": 0, "allowOnline": 1,
+      "isRunning": 1, "isFetching": 0,
+      "prevCity": "Hanoi", "newCity": "Tokyo",
+      "expectedAction": 3, "expectedShouldClear": 0
+    }
+  ]
+}

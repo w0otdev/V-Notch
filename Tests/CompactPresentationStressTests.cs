@@ -10,7 +10,7 @@ public class CompactPresentationStressTests
     [Fact]
     public void VolumePauseVolume_RejectsPreviousRestoreEvenAfterNewVolumeEnds()
     {
-        var arbiter = new CompactPillArbiter();
+        using var arbiter = new CompactPillArbiter();
         int volume = arbiter.TryAcquire(CompactPillSlot.Volume).Token;
         arbiter.Release(volume); // Middle-click dismisses volume before showing playback.
         long pauseRestore = arbiter.Revision;
@@ -29,7 +29,7 @@ public class CompactPresentationStressTests
     public void RapidInteractionsAndDelayedCallbacks_OnlyCurrentOwnerCanCommit(int seed)
     {
         var random = new Random(seed);
-        var arbiter = new CompactPillArbiter();
+        using var arbiter = new CompactPillArbiter();
         var callbacks = new List<(int Token, long Revision)>();
         for (int i = 0; i < 10000; i++)
         {

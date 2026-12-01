@@ -1,78 +1,187 @@
+using System.Buffers;
 using System.Globalization;
-using System.Text.RegularExpressions;
+using System.Runtime.InteropServices;
+using System.Text;
+using VNotch.Interop;
 
 namespace VNotch.Controls;
 
-// Stable place-value keys keep the units column attached when 99 becomes 100.
+/// <summary>Thin interop facade over native <c>NumberFlow</c> tokenization and wheel target math.</summary>
 internal static partial class NumberFlowValue
 {
+    private const int StackUtf8Bytes = 512;
+    private const int StackPartCapacity = 64;
+
     internal readonly record struct Part(string Key, int Index, char Character, int Digit, int Trend, int Radix = 10);
 
-    [GeneratedRegex(@"^[0-9]{1,3}[:\n][0-9]{2}(?::[0-9]{2})?$")]
-    private static partial Regex Clock();
-
-    [GeneratedRegex(@"[\p{Nd}]+(?:[.,\u066b\u066c][\p{Nd}]+)*")]
-    private static partial Regex Numbers();
-
-    internal static Part[] Split(string text, string previous)
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnNumberFlowPartPod
     {
-        var parts = new Part[text.Length];
-        for (int i = 0; i < text.Length; i++) parts[i] = new($"s:{i}", i, text[i], -1, 0);
-        var old = Numbers().Matches(previous);
-        var current = Numbers().Matches(text);
-        bool clock = Clock().IsMatch(text) && Clock().IsMatch(previous);
-        static long ClockValue(string value) => value.Replace('\n', ':').Split(':').Aggregate(0L, (total, part) => total * 60 + long.Parse(part, CultureInfo.InvariantCulture));
-        int clockTrend = clock ? ClockValue(text).CompareTo(ClockValue(previous)) : 0;
-        int end = 0;
-        for (int group = 0; group < current.Count; group++)
+        internal byte Kind;
+        internal byte Radix;
+        internal sbyte Digit;
+        internal sbyte Trend;
+        internal ushort Group;
+        internal ushort Slot;
+        internal int CharIndex;
+        internal uint Codepoint;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct VnNumberFlowSplitRequest
+    {
+        internal byte* Text;
+        internal byte* Prev;
+        internal uint TextLen;
+        internal uint PrevLen;
+        internal uint DecimalSepCodepoint;
+        internal uint Pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnNumberFlowDestRequest
+    {
+        internal double Current;
+        internal int Digit;
+        internal int Trend;
+        internal int Radix;
+        internal int Pad0;
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_number_flow_split_utf8(
+        in VnNumberFlowSplitRequest req,
+        VnNumberFlowPartPod* outParts,
+        uint cap,
+        out uint outCount);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_number_flow_destination(
+        in VnNumberFlowDestRequest req,
+        out double outTarget);
+
+    internal static unsafe Part[] Split(string text, string previous)
+    {
+        if (string.IsNullOrEmpty(text))
         {
-            var match = current[group];
-            for (int i = end; i < match.Index; i++)
-                parts[i] = parts[i] with { Key = $"s:{group}:{i - end}" };
-            int trend = group < old.Count ? Compare(match.Value, old[group].Value) : 0;
-            if (clock) trend = clockTrend;
-            // A minus belongs to the number, whereas colons/slashes delimit independent values.
-            if (match.Index > 0 && text[match.Index - 1] is '-' or '\u2212') trend = -trend;
-            int decimalAt = DecimalIndex(match.Value);
-            int integerDigits = match.Value.Take(decimalAt < 0 ? match.Length : decimalAt).Count(char.IsDigit);
-            int integer = 0, fraction = 0, separator = 0;
-            for (int j = 0; j < match.Length; j++)
-            {
-                int digit = CharUnicodeInfo.GetDecimalDigitValue(match.Value[j]);
-                string key = digit < 0 ? $"n:{group}:s:{separator++}" : decimalAt >= 0 && j > decimalAt
-                    ? $"n:{group}:f:{fraction++}" : $"n:{group}:i:{integerDigits - ++integer}";
-                int radix = clock && group > 0 && j == 0 ? 6 : 10;
-                parts[match.Index + j] = new(key, match.Index + j, match.Value[j], digit, trend, radix);
-            }
-            end = match.Index + match.Length;
+            return [];
         }
-        for (int i = end; i < text.Length; i++) parts[i] = parts[i] with { Key = $"s:{current.Count}:{i - end}" };
-        return parts;
-    }
 
-    private static int DecimalIndex(string value)
-    {
-        string separator = CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator;
-        int index = value.LastIndexOf(separator, StringComparison.Ordinal);
-        return index >= 0 ? index : value.LastIndexOf('\u066b');
-    }
+        previous ??= string.Empty;
+        int textMaxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
+        int prevMaxBytes = Encoding.UTF8.GetMaxByteCount(previous.Length);
 
-    private static int Compare(string value, string previous)
-    {
-        if (decimal.TryParse(value, NumberStyles.Number, CultureInfo.CurrentCulture, out var a) &&
-            decimal.TryParse(previous, NumberStyles.Number, CultureInfo.CurrentCulture, out var b)) return a.CompareTo(b);
-        string left = string.Concat(value.Where(char.IsDigit)).TrimStart('0');
-        string right = string.Concat(previous.Where(char.IsDigit)).TrimStart('0');
-        return left.Length != right.Length ? left.Length.CompareTo(right.Length) : Math.Sign(string.CompareOrdinal(left, right));
+        byte[]? rentedText = textMaxBytes > StackUtf8Bytes ? ArrayPool<byte>.Shared.Rent(textMaxBytes) : null;
+        byte[]? rentedPrev = prevMaxBytes > StackUtf8Bytes ? ArrayPool<byte>.Shared.Rent(prevMaxBytes) : null;
+        Span<byte> textBuf = rentedText is null ? stackalloc byte[StackUtf8Bytes] : rentedText;
+        Span<byte> prevBuf = rentedPrev is null ? stackalloc byte[StackUtf8Bytes] : rentedPrev;
+
+        try
+        {
+            int textLen = Encoding.UTF8.GetBytes(text, textBuf);
+            int prevLen = Encoding.UTF8.GetBytes(previous, prevBuf);
+            uint sep = GetDecimalSeparatorCodepoint();
+
+            fixed (byte* pText = textBuf, pPrev = prevBuf)
+            {
+                var req = new VnNumberFlowSplitRequest
+                {
+                    Text = pText,
+                    Prev = pPrev,
+                    TextLen = (uint)textLen,
+                    PrevLen = (uint)prevLen,
+                    DecimalSepCodepoint = sep
+                };
+                return SplitWithRequest(in req);
+            }
+        }
+        finally
+        {
+            if (rentedText is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedText);
+            }
+            if (rentedPrev is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedPrev);
+            }
+        }
     }
 
     internal static double Destination(double current, int digit, int trend, int radix = 10)
     {
-        double cycle = Math.Floor(current / radix) * radix;
-        double target = cycle + digit;
-        if (trend > 0 && target < current - .001) target += radix;
-        else if (trend < 0 && target > current + .001) target -= radix;
-        else if (trend == 0) target += Math.Round((current - target) / radix) * radix;
+        var req = new VnNumberFlowDestRequest
+        {
+            Current = current,
+            Digit = digit,
+            Trend = trend,
+            Radix = radix
+        };
+        NativeResult.RequireSuccess(vn_number_flow_destination(in req, out double target), nameof(vn_number_flow_destination));
         return target;
+    }
+
+    private static unsafe Part[] SplitWithRequest(in VnNumberFlowSplitRequest req)
+    {
+        VnNumberFlowPartPod* stackParts = stackalloc VnNumberFlowPartPod[StackPartCapacity];
+        int status = vn_number_flow_split_utf8(in req, stackParts, StackPartCapacity, out uint count);
+        if (status == (int)NativeStatus.Ok)
+        {
+            return MaterializeParts(new ReadOnlySpan<VnNumberFlowPartPod>(stackParts, checked((int)count)));
+        }
+
+        if (status != (int)NativeStatus.BufferTooSmall)
+        {
+            NativeResult.RequireSuccess(status, nameof(vn_number_flow_split_utf8));
+        }
+
+        int needed = checked((int)count);
+        VnNumberFlowPartPod[] rented = ArrayPool<VnNumberFlowPartPod>.Shared.Rent(needed);
+        try
+        {
+            fixed (VnNumberFlowPartPod* pRented = rented)
+            {
+                NativeResult.RequireSuccess(
+                    vn_number_flow_split_utf8(in req, pRented, (uint)needed, out uint actual),
+                    nameof(vn_number_flow_split_utf8));
+                return MaterializeParts(new ReadOnlySpan<VnNumberFlowPartPod>(pRented, checked((int)actual)));
+            }
+        }
+        finally
+        {
+            ArrayPool<VnNumberFlowPartPod>.Shared.Return(rented);
+        }
+    }
+
+    private static Part[] MaterializeParts(ReadOnlySpan<VnNumberFlowPartPod> pods)
+    {
+        var parts = new Part[pods.Length];
+        for (int i = 0; i < pods.Length; i++)
+        {
+            ref readonly VnNumberFlowPartPod pod = ref pods[i];
+            parts[i] = new Part(FormatKey(in pod), pod.CharIndex, (char)pod.Codepoint, pod.Digit, pod.Trend, pod.Radix);
+        }
+        return parts;
+    }
+
+    private static string FormatKey(in VnNumberFlowPartPod pod) => pod.Kind switch
+    {
+        1 => $"n:{pod.Group}:i:{pod.Slot}",
+        2 => $"n:{pod.Group}:f:{pod.Slot}",
+        3 => $"n:{pod.Group}:s:{pod.Slot}",
+        _ => $"s:{pod.Group}:{pod.Slot}"
+    };
+
+    private static uint GetDecimalSeparatorCodepoint()
+    {
+        string sep = CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator;
+        if (string.IsNullOrEmpty(sep))
+        {
+            return '.';
+        }
+
+        return Rune.DecodeFromUtf16(sep, out Rune rune, out _) == OperationStatus.Done
+            ? (uint)rune.Value
+            : sep[0];
     }
 }

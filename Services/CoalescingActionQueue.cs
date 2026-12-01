@@ -1,13 +1,12 @@
 using System.Runtime.InteropServices;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
 /// <summary>Serializes blocking device writes, retaining only the latest pending value per control.</summary>
 internal sealed partial class CoalescingActionQueue : IDisposable
 {
-    private const string NativeDll = "VNotch.Native.dll";
-
-    [LibraryImport(NativeDll, EntryPoint = "vn_coalescing_action_queue_evaluate_post")]
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_coalescing_action_queue_evaluate_post_v2")]
     private static partial int NativeEvaluatePost(
         byte keyAlreadyPending,
         byte isRunning,

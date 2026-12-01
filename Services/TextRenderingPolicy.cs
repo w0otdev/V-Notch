@@ -4,29 +4,36 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Media;
+using VNotch.Interop;
 
 namespace VNotch.Services;
 
 internal static partial class TextRenderingPolicy
 {
-    private const string NativeDll = "VNotch.Native.dll";
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnTextRenderingPolicyV2
+    {
+        public int FormattingMode;
+        public int RenderingMode;
+        public int HintingMode;
+        public byte UseLayoutRounding;
+        public byte SnapsToDevicePixels;
+        private byte _pad0;
+        private byte _pad1;
+    }
 
-    [LibraryImport(NativeDll)]
-    private static partial int vn_text_snap_bundled_weight(
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_text_snap_bundled_weight_v2(
         int requestedWeight,
         byte isBundledSfPro,
         out int outWeight);
 
-    [LibraryImport(NativeDll)]
-    private static partial int vn_text_resolve_rendering_policy(
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_text_resolve_rendering_policy_v2(
         int elementRole,
         byte hasExplicitRenderingMode,
         int currentRenderingMode,
-        out int outFormattingMode,
-        out int outRenderingMode,
-        out int outHintingMode,
-        out byte outUseLayoutRounding,
-        out byte outSnapsToDevicePixels);
+        out VnTextRenderingPolicyV2 outPolicy);
 
     static TextRenderingPolicy()
     {
@@ -88,21 +95,17 @@ internal static partial class TextRenderingPolicy
     {
         try
         {
-            if (vn_text_resolve_rendering_policy(
+            if (vn_text_resolve_rendering_policy_v2(
                     role,
                     hasExplicitRenderingMode ? (byte)1 : (byte)0,
                     (int)currentRenderingMode,
-                    out int fmt,
-                    out int rnd,
-                    out int hint,
-                    out byte round,
-                    out byte snap) == 0)
+                    out VnTextRenderingPolicyV2 policy) == 0)
             {
-                formattingMode = (TextFormattingMode)fmt;
-                renderingMode = (TextRenderingMode)rnd;
-                hintingMode = (TextHintingMode)hint;
-                useLayoutRounding = round != 0;
-                snapsToDevicePixels = snap != 0;
+                formattingMode = (TextFormattingMode)policy.FormattingMode;
+                renderingMode = (TextRenderingMode)policy.RenderingMode;
+                hintingMode = (TextHintingMode)policy.HintingMode;
+                useLayoutRounding = policy.UseLayoutRounding != 0;
+                snapsToDevicePixels = policy.SnapsToDevicePixels != 0;
                 return;
             }
         }
@@ -138,7 +141,7 @@ internal static partial class TextRenderingPolicy
         int requested = weight.ToOpenTypeWeight();
         try
         {
-            if (vn_text_snap_bundled_weight(requested, 1, out int snapped) == 0 && snapped != requested)
+            if (vn_text_snap_bundled_weight_v2(requested, 1, out int snapped) == 0 && snapped != requested)
                 return FontWeight.FromOpenTypeWeight(snapped);
         }
         catch (DllNotFoundException)
@@ -165,26 +168,26 @@ internal static partial class TextRenderingPolicy
         switch (root)
         {
             case TextBlock textBlock:
-            {
-                FontWeight snapped = SnapBundledWeight(textBlock.FontWeight, textBlock.FontFamily);
-                if (snapped != textBlock.FontWeight)
-                    textBlock.SetCurrentValue(TextBlock.FontWeightProperty, snapped);
-                break;
-            }
+                {
+                    FontWeight snapped = SnapBundledWeight(textBlock.FontWeight, textBlock.FontFamily);
+                    if (snapped != textBlock.FontWeight)
+                        textBlock.SetCurrentValue(TextBlock.FontWeightProperty, snapped);
+                    break;
+                }
             case AccessText accessText:
-            {
-                FontWeight snapped = SnapBundledWeight(accessText.FontWeight, accessText.FontFamily);
-                if (snapped != accessText.FontWeight)
-                    accessText.SetCurrentValue(AccessText.FontWeightProperty, snapped);
-                break;
-            }
+                {
+                    FontWeight snapped = SnapBundledWeight(accessText.FontWeight, accessText.FontFamily);
+                    if (snapped != accessText.FontWeight)
+                        accessText.SetCurrentValue(AccessText.FontWeightProperty, snapped);
+                    break;
+                }
             case Control control:
-            {
-                FontWeight snapped = SnapBundledWeight(control.FontWeight, control.FontFamily);
-                if (snapped != control.FontWeight)
-                    control.SetCurrentValue(Control.FontWeightProperty, snapped);
-                break;
-            }
+                {
+                    FontWeight snapped = SnapBundledWeight(control.FontWeight, control.FontFamily);
+                    if (snapped != control.FontWeight)
+                        control.SetCurrentValue(Control.FontWeightProperty, snapped);
+                    break;
+                }
         }
     }
 

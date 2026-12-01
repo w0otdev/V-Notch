@@ -73,6 +73,9 @@ public partial class SettingsWindow
     {
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
+            if (_isClosing || _perfPresetSession.IsDisposed)
+                return;
+
             SyncPerformancePresetSelectionIndicator(_perfPresetSession.ResolveActiveSelection(_settings), animate: false);
         });
     }
@@ -83,6 +86,9 @@ public partial class SettingsWindow
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
+                if (_isClosing || _perfPresetSession.IsDisposed)
+                    return;
+
                 SyncPerformancePresetSelectionIndicator(_perfPresetSession.ResolveActiveSelection(_settings), animate: false);
             });
         }
@@ -94,7 +100,7 @@ public partial class SettingsWindow
             return;
 
         _recommendedPerfPresetStarted = true;
-        _ = DetectRecommendedPerformancePresetAsync();
+        DetectRecommendedPerformancePresetAsync().SafeFireAndForget("SETTINGS-PERF-DETECT");
     }
 
     private async Task DetectRecommendedPerformancePresetAsync()
@@ -109,7 +115,7 @@ public partial class SettingsWindow
             return;
         }
 
-        if (_isClosing || Dispatcher.HasShutdownStarted || !PerformancePresetCatalog.IsValidPresetId(recommended))
+        if (_isClosing || _perfPresetSession.IsDisposed || Dispatcher.HasShutdownStarted || !PerformancePresetCatalog.IsValidPresetId(recommended))
             return;
 
         if (_perfPresetSession.RecommendedPresetId == recommended)
@@ -121,7 +127,7 @@ public partial class SettingsWindow
 
     internal void RefreshPerformancePresetSelectionUi(NotchSettings snapshot)
     {
-        if (_isLoadingSettings || _isApplyingPerformancePreset || PerformancePresetListPanel == null)
+        if (_isClosing || _perfPresetSession.IsDisposed || _isLoadingSettings || _isApplyingPerformancePreset || PerformancePresetListPanel == null)
             return;
 
         _perfPresetSession.NotifyExternalSettingsChanged(snapshot);
@@ -133,7 +139,7 @@ public partial class SettingsWindow
         bool animateSelection = false,
         bool forceRebuild = false)
     {
-        if (PerformancePresetListPanel == null)
+        if (_isClosing || _perfPresetSession.IsDisposed || PerformancePresetListPanel == null)
             return;
 
         if (!IsDeferringBackgroundInitialization)
@@ -156,7 +162,7 @@ public partial class SettingsWindow
 
         if (!forceRebuild && _perfPresetRows.Count > 0 && !_perfPresetHasBackupRow && hasBackup)
         {
-            var backupHandle = BuildUserBackupRowHandle(activeSelection == VNotchNative.VN_PERF_SELECTION_BACKUP);
+            var backupHandle = BuildUserBackupRowHandle(activeSelection == PerformancePresetCatalog.SelectionBackup);
             var divider = new Border
             {
                 Height = 1,
@@ -177,6 +183,9 @@ public partial class SettingsWindow
             UpdateAllPerformancePresetRowsInPlace(activeSelection, shouldAnimate);
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
+                if (_isClosing || _perfPresetSession.IsDisposed)
+                    return;
+
                 SyncPerformancePresetSelectionIndicator(activeSelection, shouldAnimate);
             });
             return;
@@ -188,7 +197,7 @@ public partial class SettingsWindow
 
         if (hasBackup)
         {
-            var backupHandle = BuildUserBackupRowHandle(activeSelection == VNotchNative.VN_PERF_SELECTION_BACKUP);
+            var backupHandle = BuildUserBackupRowHandle(activeSelection == PerformancePresetCatalog.SelectionBackup);
             PerformancePresetListPanel.Children.Add(backupHandle.Button);
             PerformancePresetListPanel.Children.Add(new Border
             {
@@ -208,6 +217,9 @@ public partial class SettingsWindow
 
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
+            if (_isClosing || _perfPresetSession.IsDisposed)
+                return;
+
             SyncPerformancePresetSelectionIndicator(activeSelection, animate: false);
         });
     }
@@ -224,7 +236,7 @@ public partial class SettingsWindow
                     row,
                     Loc.Get("settings.performance.preset.backup"),
                     Loc.Get("settings.performance.preset.backup.desc", timeText),
-                    activeSelection == VNotchNative.VN_PERF_SELECTION_BACKUP,
+                    activeSelection == PerformancePresetCatalog.SelectionBackup,
                     animate);
                 continue;
             }
@@ -269,7 +281,7 @@ public partial class SettingsWindow
 
     private PerfPresetRowHandle BuildUserBackupRowHandle(bool isActive) =>
         CreatePerformancePresetRowHandle(
-            selectionId: VNotchNative.VN_PERF_SELECTION_BACKUP,
+            selectionId: PerformancePresetCatalog.SelectionBackup,
             isBackupRow: true,
             title: Loc.Get("settings.performance.preset.backup"),
             description: Loc.Get("settings.performance.preset.backup.desc", ResolveBackupTimeText()),
@@ -552,17 +564,18 @@ public partial class SettingsWindow
         target.BeginAnimation(property, anim);
     }
 
-    private async void PerformancePresetRow_Click(object sender, RoutedEventArgs e)
+    private void PerformancePresetRow_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: int selectionId })
             return;
 
-        await SelectPerformancePresetItemAsync(selectionId, _translationDownload?.Token ?? CancellationToken.None);
+        SelectPerformancePresetItemAsync(selectionId, _translationDownload?.Token ?? CancellationToken.None)
+            .SafeFireAndForget("SETTINGS-PERF-PRESET");
     }
 
     internal Task<bool> SelectPerformancePresetItemAsync(int selectionId, CancellationToken ct = default)
     {
-        if (selectionId == VNotchNative.VN_PERF_SELECTION_BACKUP)
+        if (selectionId == PerformancePresetCatalog.SelectionBackup)
             return RollbackPerformanceUserBackupAsync(ct);
 
         return ApplyHardwarePerformancePresetAsync(selectionId, ct);

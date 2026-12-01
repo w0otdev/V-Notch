@@ -1,0 +1,268 @@
+{
+  "schemaCurrentVersion": 15,
+  "cases": [
+    {
+      "name": "v0-full-chain",
+      "startVersion": 0,
+      "input": {
+        "SettingsVersion": 0,
+        "Width": 230,
+        "PaxSenixApiKey": "legacy-pax-key",
+        "NavTabOrder": "Media,Timer",
+        "VisibleNavTabs": "Media,Secondary",
+        "EnableSpotifyCanvas": true,
+        "AllowOnlineCanvas": true,
+        "SpotifyCanvasConsentVersion": 1
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "NotchStyle": "default",
+        "HoverZoneMargin": 60,
+        "MediaBlurBrightnessBoost": 1.4,
+        "DynamicIslandWidth": 260,
+        "DynamicIslandHeight": 40,
+        "EnableBlurEffects": true,
+        "AnimationFps": 550,
+        "ReopenLastViewOnExpand": false,
+        "EnableWeather": false,
+        "ManualCity": "",
+        "EnableSpotlight": true,
+        "EnableLocalOnlyMode": false,
+        "EnableSpotifyCanvas": false,
+        "AllowOnlineCanvas": false,
+        "SpotifyCanvasConsentVersion": 0,
+        "NavTabOrder": "Media,Timer,AiUsage",
+        "VisibleNavTabs": "Media,Secondary,AiUsage",
+        "HasPaxSenixExtensionRemoved": true
+      }
+    },
+    {
+      "name": "v1-passthrough",
+      "startVersion": 1,
+      "input": {
+        "SettingsVersion": 1,
+        "NotchStyle": "liquid-glass",
+        "Width": 200
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "NotchStyle": "liquid-glass",
+        "MediaBlurBrightnessBoost": 1.4,
+        "DynamicIslandWidth": 220,
+        "DynamicIslandHeight": 40
+      }
+    },
+    {
+      "name": "v2-adds-media-blur-boost",
+      "startVersion": 2,
+      "input": {
+        "SettingsVersion": 2,
+        "Width": 250
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "MediaBlurBrightnessBoost": 1.4,
+        "DynamicIslandWidth": 280
+      }
+    },
+    {
+      "name": "v3-computes-dynamic-island-width-bankers-rounding",
+      "startVersion": 3,
+      "input": {
+        "SettingsVersion": 3,
+        "Width": 225,
+        "MediaBlurBrightnessBoost": 1.75
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "MediaBlurBrightnessBoost": 1.75,
+        "DynamicIslandWidth": 250
+      }
+    },
+    {
+      "name": "v4-adds-blur-and-fps",
+      "startVersion": 4,
+      "input": {
+        "SettingsVersion": 4,
+        "DynamicIslandWidth": 240
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "DynamicIslandWidth": 240,
+        "EnableBlurEffects": true,
+        "AnimationFps": 550
+      }
+    },
+    {
+      "name": "v5-adds-dynamic-island-height",
+      "startVersion": 5,
+      "input": {
+        "SettingsVersion": 5,
+        "AnimationFps": 120
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "DynamicIslandHeight": 40,
+        "AnimationFps": 120
+      }
+    },
+    {
+      "name": "v6-adds-reopen-last-view",
+      "startVersion": 6,
+      "input": {
+        "SettingsVersion": 6
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "ReopenLastViewOnExpand": false
+      }
+    },
+    {
+      "name": "v7-adds-weather-defaults",
+      "startVersion": 7,
+      "input": {
+        "SettingsVersion": 7
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "EnableWeather": false,
+        "ManualCity": ""
+      }
+    },
+    {
+      "name": "v8-noop-preserves-values",
+      "startVersion": 8,
+      "input": {
+        "SettingsVersion": 8,
+        "EnableWeather": true,
+        "ManualCity": "Tokyo"
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "EnableWeather": true,
+        "ManualCity": "Tokyo"
+      }
+    },
+    {
+      "name": "v9-removes-paxsenix-key",
+      "startVersion": 9,
+      "input": {
+        "SettingsVersion": 9,
+        "PaxSenixApiKey": "secret-should-be-removed"
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "HasPaxSenixExtensionRemoved": true
+      }
+    },
+    {
+      "name": "v10-clamps-low-animation-fps",
+      "startVersion": 10,
+      "input": {
+        "SettingsVersion": 10,
+        "AnimationFps": 5
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "AnimationFps": 30
+      }
+    },
+    {
+      "name": "v11-adds-spotlight",
+      "startVersion": 11,
+      "input": {
+        "SettingsVersion": 11,
+        "AnimationFps": 144
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "EnableSpotlight": true,
+        "AnimationFps": 144
+      }
+    },
+    {
+      "name": "v12-adds-privacy-and-update-flags",
+      "startVersion": 12,
+      "input": {
+        "SettingsVersion": 12,
+        "EnableSpotlight": false
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "EnableSpotlight": false,
+        "EnableLocalOnlyMode": false,
+        "AutoCheckUpdates": true,
+        "EnableOnlineArtworkLookup": true,
+        "EnableOnlineLyrics": true,
+        "EnableBrowserUrlInspection": true,
+        "EnablePrivacyIndicators": true,
+        "EnableDiagnosticLogging": true,
+        "EnableSpotlightHistory": true
+      }
+    },
+    {
+      "name": "v13-revokes-legacy-canvas-consent",
+      "startVersion": 13,
+      "input": {
+        "SettingsVersion": 13,
+        "EnableSpotifyCanvas": true,
+        "AllowOnlineCanvas": true,
+        "SpotifyCanvasConsentVersion": 1
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "EnableSpotifyCanvas": false,
+        "AllowOnlineCanvas": false,
+        "SpotifyCanvasConsentVersion": 0
+      }
+    },
+    {
+      "name": "v14-appends-aiusage-tab-if-missing",
+      "startVersion": 14,
+      "input": {
+        "SettingsVersion": 14,
+        "NavTabOrder": "Media,Timer,Camera",
+        "VisibleNavTabs": "Media,AIUSAGE"
+      },
+      "expected": {
+        "SettingsVersion": 15,
+        "Migrated": true,
+        "NavTabOrder": "Media,Timer,Camera,AiUsage",
+        "VisibleNavTabs": "Media,AIUSAGE"
+      }
+    },
+    {
+      "name": "v99-forward-compatible-unmodified",
+      "startVersion": 99,
+      "input": {
+        "SettingsVersion": 99,
+        "FutureFlag": "preserve-me",
+        "EnableSpotifyCanvas": true,
+        "AllowOnlineCanvas": true,
+        "SpotifyCanvasConsentVersion": 1
+      },
+      "expected": {
+        "SettingsVersion": 99,
+        "Migrated": false,
+        "EnableSpotifyCanvas": true,
+        "AllowOnlineCanvas": true,
+        "SpotifyCanvasConsentVersion": 1,
+        "PreservesUnknownExtensionData": true
+      }
+    }
+  ]
+}

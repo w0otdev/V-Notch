@@ -58,7 +58,7 @@ public partial class MainWindow
         => PresentAppNotificationBanner(notification, isQuotaAlert: false);
 
     private void PresentAppNotificationBanner(AppNotificationInfo? notification, bool isQuotaAlert,
-        System.Collections.Generic.IReadOnlyList<VNotch.Services.AiUsage.AiQuotaAlert>? quotaAlerts = null)
+        System.Collections.Generic.IReadOnlyList<VNotch.Models.AiQuotaAlert>? quotaAlerts = null)
     {
         if (notification == null || _cleanedUp || (!isQuotaAlert && !_settings.ShowSystemNotifications)) return;
         if (!_isNotchVisible || _isGreetingActive || _isExpanded || _isAnimating || IsCountdownCompletionVisualActive) return;

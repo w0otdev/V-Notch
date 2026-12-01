@@ -1,22 +1,12 @@
-using System;
-using System.Globalization;
+using System.IO;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Navigation;
-using Markdig;
-using Markdig.Extensions.Tables;
-using Markdig.Extensions.TaskLists;
-using Markdig.Parsers.Inlines;
-using Markdig.Syntax;
-using Markdig.Syntax.Inlines;
 using VNotch.Services;
 using VNotch.Services.Translation;
-using MdTable = Markdig.Extensions.Tables.Table;
-using MdTableCell = Markdig.Extensions.Tables.TableCell;
-using MdTableRow = Markdig.Extensions.Tables.TableRow;
 using WpfBlock = System.Windows.Documents.Block;
 using WpfInline = System.Windows.Documents.Inline;
 using WpfTable = System.Windows.Documents.Table;
@@ -106,7 +96,6 @@ internal sealed class MarkdownPanelOptions
     public FontWeight BodyFontWeight { get; init; } = FontWeights.Normal;
     public Thickness ParagraphMargin { get; init; } = new(0, 4, 0, 4);
     public bool SoftBreakAsSpace { get; init; }
-    public bool LinkImages { get; init; }
 
     public Brush BodyForeground { get; init; } = DefaultBodyBrush;
     public Brush HeadingForeground { get; init; } = DefaultHeadingBrush;
@@ -145,6 +134,7 @@ internal sealed class MarkdownPanelOptions
     public Brush LinkForeground { get; init; } = DefaultBulletBrush;
     public bool UnderlineLinks { get; init; }
     public bool HttpsOnlyLinks { get; init; }
+    public bool LinkImages { get; init; }
 
     private static SolidColorBrush Freeze(Color color)
     {
@@ -154,35 +144,19 @@ internal sealed class MarkdownPanelOptions
     }
 }
 
-internal static class MarkdownWpfRenderer
+internal static partial class MarkdownWpfRenderer
 {
-    internal static readonly MarkdownPipeline Pipeline = CreatePipeline(bracketedLinks: true);
-    private static readonly MarkdownPipeline PipelineWithoutBracketedLinks = CreatePipeline(bracketedLinks: false);
+    internal const int MaxIrNestingDepth = 128;
 
-    private static MarkdownPipeline CreatePipeline(bool bracketedLinks)
+    private static void EnsureIrDepth(int depth)
     {
-        var builder = new MarkdownPipelineBuilder().UsePipeTables().UseEmphasisExtras();
-        if (bracketedLinks)
-            builder.UseTaskLists();
-        else
-            builder.InlineParsers.TryRemove<LinkInlineParser>();
-
-        return builder.UseAutoLinks().Build();
+        if (depth > MaxIrNestingDepth)
+        {
+            throw new InvalidDataException($"Markdown IR nesting depth exceeded {MaxIrNestingDepth}.");
+        }
     }
 
-    internal static MarkdownDocument Parse(string markdown)
-    {
-        markdown ??= string.Empty;
-        // Without a closing bracket, every link opener is literal. Let the literal
-        // parser consume them together before Markdig builds a nested delimiter tree.
-        var pipeline = markdown.Contains('[') && !markdown.Contains(']') ? PipelineWithoutBracketedLinks : Pipeline;
-        return Markdown.Parse(markdown, pipeline);
-    }
-
-    internal static FlowDocument RenderFlowDocument(string markdown, MarkdownFlowOptions? options = null) =>
-        RenderFlowDocument(Parse(markdown), options);
-
-    internal static FlowDocument RenderFlowDocument(MarkdownDocument document, MarkdownFlowOptions? options = null)
+    internal static FlowDocument RenderFlowDocument(string markdown, MarkdownFlowOptions? options = null)
     {
         var opt = options ?? MarkdownFlowOptions.Default;
         var doc = new FlowDocument
@@ -197,12 +171,37 @@ internal static class MarkdownWpfRenderer
         };
         TextRenderingPolicy.ApplyDocumentDefaults(doc);
 
-        foreach (var block in document)
+        if (string.IsNullOrEmpty(markdown))
         {
-            doc.Blocks.Add(RenderFlowBlock(block, opt));
+            return doc;
+        }
+
+        List<MarkdownIrOp> ops = AiMarkdown.ParseIr(markdown, opt.HttpsOnlyLinks, opt.SoftBreakAsSpace);
+        int index = 0;
+        while (index < ops.Count)
+        {
+            if (TryReadFlowBlock(ops, ref index, opt, out var block))
+            {
+                doc.Blocks.Add(block);
+            }
         }
 
         return doc;
+    }
+
+    internal static List<WpfBlock> RenderFlowBlocksFromIr(IReadOnlyList<MarkdownIrOp> ops, MarkdownFlowOptions opt)
+    {
+        var blocks = new List<WpfBlock>();
+        int index = 0;
+        while (index < ops.Count)
+        {
+            if (TryReadFlowBlock(ops, ref index, opt, out var block))
+            {
+                blocks.Add(block);
+            }
+        }
+
+        return blocks;
     }
 
     internal static void RenderToPanel(Panel targetPanel, string markdown, MarkdownPanelOptions? options = null)
@@ -226,17 +225,27 @@ internal static class MarkdownWpfRenderer
         var opt = options ?? MarkdownPanelOptions.Default;
         try
         {
-            var document = Parse(markdown);
-            foreach (var block in document)
-            {
-                AppendBlockToPanel(targetPanel, block, opt, 0);
-            }
+            List<MarkdownIrOp> ops = AiMarkdown.ParseIr(markdown, opt.HttpsOnlyLinks, opt.SoftBreakAsSpace, linkImages: opt.LinkImages);
+            AppendIrBlocksToPanel(targetPanel, ops, opt);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not InvalidDataException)
         {
             var fallback = CreatePanelTextBlock(opt, opt.BodyForeground, opt.ParagraphMargin);
             fallback.Text = markdown;
             targetPanel.Children.Add(fallback);
+        }
+    }
+
+    internal static void AppendIrBlocksToPanel(
+        Panel targetPanel,
+        IReadOnlyList<MarkdownIrOp> ops,
+        MarkdownPanelOptions? options = null)
+    {
+        var opt = options ?? MarkdownPanelOptions.Default;
+        int index = 0;
+        while (index < ops.Count)
+        {
+            AppendIrBlockToPanel(targetPanel, ops, ref index, opt, listDepth: 0, irDepth: 0);
         }
     }
 
@@ -260,157 +269,270 @@ internal static class MarkdownWpfRenderer
         int initialCount = target.Count;
         try
         {
-            var doc = Parse(text);
-            AppendDocumentInlines(target, doc, opt);
+            List<MarkdownIrOp> ops = AiMarkdown.ParseIr(text, opt.HttpsOnlyLinks, opt.SoftBreakAsSpace, linkImages: opt.LinkImages);
+            AppendIrDocumentInlines(target, ops, opt);
+
             if (target.Count == initialCount)
             {
                 target.Add(CreatePanelRun(text, opt));
             }
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not InvalidDataException)
         {
             if (clearFirst)
             {
                 target.Clear();
             }
+
             target.Add(CreatePanelRun(text, opt));
         }
     }
 
-    private static void AppendDocumentInlines(InlineCollection target, ContainerBlock container, MarkdownPanelOptions opt)
+    internal static void AddFlowInlineOp(
+        InlineCollection target,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownFlowOptions opt,
+        int irDepth = 0)
     {
-        bool firstBlock = true;
-        foreach (var block in container)
+        EnsureIrDepth(irDepth);
+        MarkdownIrOp op = ops[index++];
+        switch (op.Kind)
         {
-            if (!firstBlock && target.Count > 0)
-            {
-                target.Add(opt.SoftBreakAsSpace ? CreatePanelRun(" ", opt) : new LineBreak());
-            }
+            case MarkdownIrOpKind.Text:
+                target.Add(new Run(op.Text ?? string.Empty));
+                break;
 
-            if (block is LeafBlock leaf && leaf.Inline != null)
-            {
-                AddPanelInlines(target, leaf.Inline, opt, skipLeadingTaskList: false);
-                firstBlock = false;
-            }
-            else if (block is ContainerBlock nested)
-            {
-                AppendDocumentInlines(target, nested, opt);
-                firstBlock = false;
-            }
+            case MarkdownIrOpKind.CodeInline:
+                target.Add(new Run(op.Text ?? string.Empty)
+                {
+                    FontFamily = opt.CodeFont,
+                    FontSize = 12,
+                    Foreground = opt.InlineCodeForeground,
+                    Background = opt.InlineCodeBackground
+                });
+                break;
+
+            case MarkdownIrOpKind.SoftBreak:
+                target.Add(opt.SoftBreakAsSpace ? new Run(" ") : new LineBreak());
+                break;
+
+            case MarkdownIrOpKind.HardBreak:
+                target.Add(new LineBreak());
+                break;
+
+            case MarkdownIrOpKind.TaskCheck:
+                target.Add(new Run(op.Param != 0 ? "☑ " : "☐ "));
+                break;
+
+            case MarkdownIrOpKind.StartEmphasis:
+                var italic = new Italic { FontStyle = FontStyles.Italic };
+                ReadFlowInlinesUntil(italic.Inlines, ops, ref index, MarkdownIrOpKind.EndEmphasis, opt, irDepth + 1);
+                target.Add(italic);
+                break;
+
+            case MarkdownIrOpKind.StartStrong:
+                var bold = new Bold { FontWeight = FontWeights.Bold };
+                ReadFlowInlinesUntil(bold.Inlines, ops, ref index, MarkdownIrOpKind.EndStrong, opt, irDepth + 1);
+                target.Add(bold);
+                break;
+
+            case MarkdownIrOpKind.StartStrikethrough:
+                var strike = new Span { TextDecorations = TextDecorations.Strikethrough };
+                ReadFlowInlinesUntil(strike.Inlines, ops, ref index, MarkdownIrOpKind.EndStrikethrough, opt, irDepth + 1);
+                target.Add(strike);
+                break;
+
+            case MarkdownIrOpKind.StartLink:
+                target.Add(RenderFlowIrLink(op.Text, ops, ref index, opt, irDepth + 1));
+                break;
         }
     }
 
-    private static WpfBlock RenderFlowBlock(Markdig.Syntax.Block block, MarkdownFlowOptions opt)
+    private static bool TryReadFlowBlock(
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownFlowOptions opt,
+        out WpfBlock block,
+        int irDepth = 0)
     {
-        switch (block)
+        EnsureIrDepth(irDepth);
+        MarkdownIrOp op = ops[index++];
+        switch (op.Kind)
         {
-            case CodeBlock code:
-                return new Paragraph(new Run(code.Lines.ToString()))
-                {
-                    FontFamily = opt.CodeFont,
-                    FontSize = 12.5,
-                    FontWeight = opt.CodeFontWeight,
-                    Foreground = opt.CodeForeground,
-                    Background = opt.CodeBackground,
-                    BorderBrush = opt.CodeBorder,
-                    BorderThickness = new Thickness(1),
-                    Padding = new Thickness(12, 10, 12, 10),
-                    Margin = new Thickness(0, 6, 0, 10)
-                };
+            case MarkdownIrOpKind.StartCodeBlock:
+                block = CreateFlowCodeParagraph(ReadCodeBlockText(ops, ref index), opt);
+                return true;
 
-            case ListBlock list:
-                return RenderFlowList(list, opt);
+            case MarkdownIrOpKind.StartList:
+                block = ReadFlowList(op.Param != 0, op.Start, ops, ref index, opt, irDepth + 1);
+                return true;
 
-            case MdTable table:
-                return RenderFlowTable(table, opt);
+            case MarkdownIrOpKind.StartTable:
+                block = ReadFlowTable(op.Alignments ?? [], ops, ref index, opt, irDepth + 1);
+                return true;
 
-            case ThematicBreakBlock:
-                return new Paragraph
+            case MarkdownIrOpKind.Rule:
+                block = new Paragraph
                 {
                     BorderBrush = opt.CodeBorder,
                     BorderThickness = new Thickness(0, 0, 0, 1),
                     Margin = new Thickness(0, 8, 0, 8)
                 };
+                return true;
 
-            case ContainerBlock container:
-                var section = new Section { FontFamily = opt.BodyFont, FontWeight = opt.BodyFontWeight };
-                if (block is QuoteBlock)
+            case MarkdownIrOpKind.StartBlockQuote:
+                var section = new Section
                 {
-                    section.BorderBrush = opt.QuoteBorder;
-                    section.BorderThickness = new Thickness(3, 0, 0, 0);
-                    section.Padding = new Thickness(12, 4, 4, 4);
-                    section.Foreground = opt.QuoteForeground;
-                }
-                foreach (var child in container)
+                    FontFamily = opt.BodyFont,
+                    FontWeight = opt.BodyFontWeight,
+                    BorderBrush = opt.QuoteBorder,
+                    BorderThickness = new Thickness(3, 0, 0, 0),
+                    Padding = new Thickness(12, 4, 4, 4),
+                    Foreground = opt.QuoteForeground
+                };
+                while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndBlockQuote)
                 {
-                    section.Blocks.Add(RenderFlowBlock(child, opt));
+                    if (TryReadFlowBlock(ops, ref index, opt, out var child, irDepth + 1))
+                    {
+                        section.Blocks.Add(child);
+                    }
                 }
-                return section;
+                if (index < ops.Count) index++;
+                block = section;
+                return true;
+
+            case MarkdownIrOpKind.StartHeading:
+                var heading = new Paragraph
+                {
+                    FontSize = Math.Max(14, 20 - (Math.Max((byte)1, op.Param) - 1) * 2),
+                    FontWeight = FontWeights.Bold,
+                    Foreground = opt.BodyForeground,
+                    FontFamily = opt.BodyFont,
+                    Margin = new Thickness(0, 10, 0, 4)
+                };
+                ReadFlowInlinesUntil(heading.Inlines, ops, ref index, MarkdownIrOpKind.EndHeading, opt, irDepth + 1);
+                block = heading;
+                return true;
+
+            case MarkdownIrOpKind.StartParagraph:
+                var para = new Paragraph
+                {
+                    Margin = new Thickness(0, 0, 0, 8),
+                    FontFamily = opt.BodyFont,
+                    FontWeight = opt.BodyFontWeight
+                };
+                ReadFlowInlinesUntil(para.Inlines, ops, ref index, MarkdownIrOpKind.EndParagraph, opt, irDepth + 1);
+                block = para;
+                return true;
+
+            default:
+                block = null!;
+                return false;
         }
-
-        var paragraph = new Paragraph
-        {
-            Margin = new Thickness(0, 0, 0, 8),
-            FontFamily = opt.BodyFont,
-            FontWeight = opt.BodyFontWeight
-        };
-
-        if (block is HeadingBlock heading)
-        {
-            paragraph.FontSize = Math.Max(14, 20 - (heading.Level - 1) * 2);
-            paragraph.FontWeight = FontWeights.Bold;
-            paragraph.Foreground = opt.BodyForeground;
-            paragraph.Margin = new Thickness(0, 10, 0, 4);
-        }
-
-        if (block is LeafBlock leaf)
-        {
-            if (leaf.Inline != null)
-            {
-                AddFlowInlines(paragraph.Inlines, leaf.Inline, opt);
-            }
-            else if (leaf.Lines.Count > 0)
-            {
-                paragraph.Inlines.Add(new Run(leaf.Lines.ToString().TrimEnd('\r', '\n')));
-            }
-        }
-
-        return paragraph;
     }
 
-    private static System.Windows.Documents.List RenderFlowList(ListBlock list, MarkdownFlowOptions opt)
+    private static Paragraph CreateFlowCodeParagraph(string text, MarkdownFlowOptions opt) =>
+        new(new Run(text))
+        {
+            FontFamily = opt.CodeFont,
+            FontSize = 12.5,
+            FontWeight = opt.CodeFontWeight,
+            Foreground = opt.CodeForeground,
+            Background = opt.CodeBackground,
+            BorderBrush = opt.CodeBorder,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 10, 12, 10),
+            Margin = new Thickness(0, 6, 0, 10)
+        };
+
+    private static System.Windows.Documents.List ReadFlowList(
+        bool ordered,
+        ulong start,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownFlowOptions opt,
+        int irDepth)
     {
+        EnsureIrDepth(irDepth);
         var result = new System.Windows.Documents.List
         {
             FontFamily = opt.BodyFont,
             FontWeight = opt.BodyFontWeight,
-            MarkerStyle = list.IsOrdered ? TextMarkerStyle.Decimal : TextMarkerStyle.Disc,
+            MarkerStyle = ordered ? TextMarkerStyle.Decimal : TextMarkerStyle.Disc,
             Margin = new Thickness(0, 4, 0, 8),
             Padding = new Thickness(22, 0, 0, 0)
         };
-        if (list.IsOrdered &&
-            ushort.TryParse(list.OrderedStart, NumberStyles.None, CultureInfo.InvariantCulture, out ushort orderedNumber) &&
-            orderedNumber > 0)
+        if (ordered && start > 0)
         {
-            result.StartIndex = orderedNumber;
+            result.StartIndex = (int)Math.Min(start, int.MaxValue);
         }
 
-        for (int i = 0; i < list.Count; i++)
+        while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndList)
         {
-            if (list[i] is not ListItemBlock item) continue;
-            var li = new ListItem { FontFamily = opt.BodyFont, FontWeight = opt.BodyFontWeight };
-            foreach (var child in item)
+            if (ops[index].Kind != MarkdownIrOpKind.StartItem)
             {
-                li.Blocks.Add(RenderFlowBlock(child, opt));
+                index++;
+                continue;
             }
-            result.ListItems.Add(li);
+            index++;
+            result.ListItems.Add(ReadFlowListItem(ops, ref index, opt, irDepth + 1));
         }
+
+        if (index < ops.Count) index++;
         return result;
     }
 
-    private static WpfTable RenderFlowTable(MdTable table, MarkdownFlowOptions opt)
+    private static ListItem ReadFlowListItem(
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownFlowOptions opt,
+        int irDepth)
     {
-        var result = new WpfTable
+        EnsureIrDepth(irDepth);
+        var li = new ListItem { FontFamily = opt.BodyFont, FontWeight = opt.BodyFontWeight };
+        Paragraph? looseInlines = null;
+
+        while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndItem)
+        {
+            if (IsInlineOp(ops[index].Kind))
+            {
+                looseInlines ??= new Paragraph
+                {
+                    Margin = new Thickness(0, 0, 0, 8),
+                    FontFamily = opt.BodyFont,
+                    FontWeight = opt.BodyFontWeight
+                };
+                AddFlowInlineOp(looseInlines.Inlines, ops, ref index, opt, irDepth + 1);
+                continue;
+            }
+
+            if (looseInlines != null)
+            {
+                li.Blocks.Add(looseInlines);
+                looseInlines = null;
+            }
+
+            if (TryReadFlowBlock(ops, ref index, opt, out var child, irDepth + 1))
+            {
+                li.Blocks.Add(child);
+            }
+        }
+
+        if (looseInlines != null) li.Blocks.Add(looseInlines);
+        if (index < ops.Count) index++;
+        return li;
+    }
+
+    private static WpfTable ReadFlowTable(
+        byte[] alignments,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownFlowOptions opt,
+        int irDepth)
+    {
+        EnsureIrDepth(irDepth);
+        var table = new WpfTable
         {
             FontFamily = opt.BodyFont,
             FontWeight = opt.BodyFontWeight,
@@ -418,155 +540,106 @@ internal static class MarkdownWpfRenderer
             Margin = new Thickness(0, 6, 0, 10)
         };
         var rows = new TableRowGroup();
-        result.RowGroups.Add(rows);
-        for (int r = 0; r < table.Count; r++)
+        table.RowGroups.Add(rows);
+
+        while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndTable)
         {
-            if (table[r] is not MdTableRow row) continue;
-            var rendered = new WpfTableRow();
-            for (int c = 0; c < row.Count; c++)
+            MarkdownIrOpKind rowKind = ops[index].Kind;
+            if (rowKind is not (MarkdownIrOpKind.StartTableHead or MarkdownIrOpKind.StartTableRow))
             {
-                if (row[c] is not MdTableCell cell) continue;
-                var target = new WpfTableCell
-                {
-                    FontFamily = opt.BodyFont,
-                    Padding = new Thickness(6),
-                    BorderBrush = opt.TableCellBorder,
-                    BorderThickness = new Thickness(0.5),
-                    FontWeight = row.IsHeader ? FontWeights.Bold : opt.BodyFontWeight,
-                    TextAlignment = ResolveColumnAlignment(table, c)
-                };
-                foreach (var child in cell)
-                {
-                    target.Blocks.Add(RenderFlowBlock(child, opt));
-                }
-                rendered.Cells.Add(target);
-            }
-            rows.Rows.Add(rendered);
-        }
-        return result;
-    }
-
-    private static string TrimLeadingTaskSpace(LiteralInline literal)
-    {
-        var slice = literal.Content;
-        if (slice.Length <= 0 || slice.Text == null) return string.Empty;
-        if (slice.Text[slice.Start] == ' ')
-            return slice.Length == 1 ? string.Empty : slice.Text.Substring(slice.Start + 1, slice.Length - 1);
-        return slice.ToString();
-    }
-
-    internal static void AddStreamInline(InlineCollection target, Markdig.Syntax.Inlines.Inline inline, MarkdownFlowOptions opt)
-    {
-        if (inline is LiteralInline literal) target.Add(new Run(literal.Content.ToString()));
-        else if (inline is EmphasisInline emphasis) target.Add(RenderEmphasis(emphasis, opt));
-    }
-
-    private static WpfInline RenderEmphasis(EmphasisInline emphasis, MarkdownFlowOptions opt)
-    {
-        var span = CreateEmphasisSpan(emphasis, out var leaf);
-        ApplyEmphasisStyle(span, emphasis, boldForeground: null, italicForeground: null);
-        AddFlowInlines(leaf.Inlines, emphasis, opt);
-        return span;
-    }
-
-    private static void AddFlowInlines(InlineCollection target, ContainerInline container, MarkdownFlowOptions opt)
-    {
-        bool trimNextSpace = false;
-        for (var inline = container.FirstChild; inline != null; inline = inline.NextSibling)
-        {
-            if (trimNextSpace && inline is LiteralInline trimmedLiteral)
-            {
-                trimNextSpace = false;
-                string s = TrimLeadingTaskSpace(trimmedLiteral);
-                if (s.Length > 0)
-                {
-                    target.Add(new Run(s));
-                }
+                index++;
                 continue;
             }
-            trimNextSpace = false;
 
-            switch (inline)
-            {
-                case LiteralInline literal:
-                    target.Add(new Run(ReadAdjacentLiteralText(literal, out var lastLiteral)));
-                    inline = lastLiteral;
-                    break;
-
-                case HtmlEntityInline entity:
-                    target.Add(new Run(entity.Transcoded.ToString()));
-                    break;
-
-                case HtmlInline html:
-                    target.Add(new Run(html.Tag));
-                    break;
-
-                case TaskList task:
-                    target.Add(new Run(task.Checked ? "☑ " : "☐ "));
-                    trimNextSpace = true;
-                    break;
-
-                case AutolinkInline autolink:
-                    if (!autolink.IsEmail &&
-                        opt.LinkMode == MarkdownLinkMode.SafeHyperlink &&
-                        TryResolveSafeUri(autolink.Url, opt.HttpsOnlyLinks, out var autoUri))
-                    {
-                        target.Add(CreateSafeHyperlink(new Run(autolink.Url), autoUri, opt.LinkForeground, underline: true));
-                    }
-                    else
-                    {
-                        target.Add(new Run(autolink.Url));
-                    }
-                    break;
-
-                case CodeInline code:
-                    target.Add(new Run(code.Content)
-                    {
-                        FontFamily = opt.CodeFont,
-                        FontSize = 12,
-                        Foreground = opt.InlineCodeForeground,
-                        Background = opt.InlineCodeBackground
-                    });
-                    break;
-
-                case LineBreakInline lineBreak:
-                    target.Add(!lineBreak.IsHard && opt.SoftBreakAsSpace ? new Run(" ") : new LineBreak());
-                    break;
-
-                case EmphasisInline emphasis:
-                    target.Add(RenderEmphasis(emphasis, opt));
-                    break;
-
-                case LinkInline link:
-                    target.Add(RenderFlowLinkInline(link, opt));
-                    break;
-
-                case ContainerInline nested:
-                    AddFlowInlines(target, nested, opt);
-                    break;
-            }
+            bool isHeader = rowKind == MarkdownIrOpKind.StartTableHead;
+            MarkdownIrOpKind endRow = isHeader ? MarkdownIrOpKind.EndTableHead : MarkdownIrOpKind.EndTableRow;
+            index++;
+            rows.Rows.Add(ReadFlowTableRow(alignments, isHeader, endRow, ops, ref index, opt, irDepth + 1));
         }
+
+        if (index < ops.Count) index++;
+        return table;
     }
 
-    private static WpfInline RenderFlowLinkInline(LinkInline link, MarkdownFlowOptions opt)
+    private static WpfTableRow ReadFlowTableRow(
+        byte[] alignments,
+        bool isHeader,
+        MarkdownIrOpKind endRow,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownFlowOptions opt,
+        int irDepth)
     {
-        if (link.IsImage || opt.LinkMode == MarkdownLinkMode.LabelWithUrlSuffix)
+        EnsureIrDepth(irDepth);
+        var row = new WpfTableRow();
+        int col = 0;
+        while (index < ops.Count && ops[index].Kind != endRow)
+        {
+            if (ops[index].Kind != MarkdownIrOpKind.StartTableCell)
+            {
+                index++;
+                continue;
+            }
+
+            index++;
+            var cell = new WpfTableCell
+            {
+                FontFamily = opt.BodyFont,
+                Padding = new Thickness(6),
+                BorderBrush = opt.TableCellBorder,
+                BorderThickness = new Thickness(0.5),
+                FontWeight = isHeader ? FontWeights.Bold : opt.BodyFontWeight,
+                TextAlignment = ResolveColumnAlignment(alignments, col++)
+            };
+            var para = new Paragraph { Margin = new Thickness(0), FontFamily = opt.BodyFont, FontWeight = cell.FontWeight };
+            ReadFlowInlinesUntil(para.Inlines, ops, ref index, MarkdownIrOpKind.EndTableCell, opt, irDepth + 1);
+            cell.Blocks.Add(para);
+            row.Cells.Add(cell);
+        }
+
+        if (index < ops.Count) index++;
+        return row;
+    }
+
+    private static void ReadFlowInlinesUntil(
+        InlineCollection target,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownIrOpKind endKind,
+        MarkdownFlowOptions opt,
+        int irDepth)
+    {
+        while (index < ops.Count && ops[index].Kind != endKind)
+        {
+            AddFlowInlineOp(target, ops, ref index, opt, irDepth);
+        }
+        if (index < ops.Count) index++;
+    }
+
+    private static WpfInline RenderFlowIrLink(
+        string? url,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownFlowOptions opt,
+        int irDepth)
+    {
+        if (opt.LinkMode == MarkdownLinkMode.LabelWithUrlSuffix)
         {
             var label = new Span { Foreground = opt.BodyForeground };
-            AddFlowInlines(label.Inlines, link, opt);
-            if (!link.IsImage &&
-                !string.IsNullOrEmpty(link.Url) &&
-                !TranslationStructuredText.IsSocialIcon(link))
+            int start = index;
+            ReadFlowInlinesUntil(label.Inlines, ops, ref index, MarkdownIrOpKind.EndLink, opt, irDepth);
+            string plainText = CollectPlainText(ops, start, index - 1);
+            if (!string.IsNullOrEmpty(url) && !TranslationStructuredText.IsSocialIcon(url, plainText))
             {
-                label.Inlines.Add(new Run(" (" + link.Url + ")"));
+                label.Inlines.Add(new Run(" (" + url + ")"));
             }
             return label;
         }
 
-        if (TryResolveSafeUri(link.Url, opt.HttpsOnlyLinks, out var safeUri))
+        if (TryResolveSafeUri(url, opt.HttpsOnlyLinks, out var safeUri))
         {
             var hyperlink = CreateSafeHyperlink(inlineChild: null, safeUri, opt.LinkForeground, underline: true);
-            AddFlowInlines(hyperlink.Inlines, link, opt);
+            ReadFlowInlinesUntil(hyperlink.Inlines, ops, ref index, MarkdownIrOpKind.EndLink, opt, irDepth);
             if (hyperlink.Inlines.Count == 0)
             {
                 hyperlink.Inlines.Add(new Run(safeUri.AbsoluteUri));
@@ -575,19 +648,65 @@ internal static class MarkdownWpfRenderer
         }
 
         var plain = new Span { Foreground = opt.BodyForeground };
-        AddFlowInlines(plain.Inlines, link, opt);
+        ReadFlowInlinesUntil(plain.Inlines, ops, ref index, MarkdownIrOpKind.EndLink, opt, irDepth);
         return plain;
     }
 
-    private static void AppendBlockToPanel(Panel targetPanel, Markdig.Syntax.Block block, MarkdownPanelOptions opt, int listDepth)
+    private static void AppendIrDocumentInlines(
+        InlineCollection target,
+        IReadOnlyList<MarkdownIrOp> ops,
+        MarkdownPanelOptions opt)
     {
-        switch (block)
+        bool firstBlock = true;
+        int index = 0;
+        while (index < ops.Count)
         {
-            case HeadingBlock heading:
-                AppendHeadingToPanel(targetPanel, heading, opt, listDepth);
+            MarkdownIrOp op = ops[index];
+            if (op.Kind is MarkdownIrOpKind.StartParagraph or MarkdownIrOpKind.StartHeading)
+            {
+                if (!firstBlock && target.Count > 0)
+                {
+                    target.Add(opt.SoftBreakAsSpace ? CreatePanelRun(" ", opt) : new LineBreak());
+                }
+                MarkdownIrOpKind endKind = op.Kind == MarkdownIrOpKind.StartHeading
+                    ? MarkdownIrOpKind.EndHeading
+                    : MarkdownIrOpKind.EndParagraph;
+                index++;
+                ReadPanelInlinesUntil(target, ops, ref index, endKind, opt, irDepth: 1);
+                firstBlock = false;
+                continue;
+            }
+
+            if (IsInlineOp(op.Kind))
+            {
+                AddPanelInlineOp(target, ops, ref index, opt, irDepth: 0);
+                firstBlock = false;
+                continue;
+            }
+
+            index++;
+        }
+    }
+
+    private static void AppendIrBlockToPanel(
+        Panel targetPanel,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownPanelOptions opt,
+        int listDepth,
+        int irDepth = 0)
+    {
+        EnsureIrDepth(irDepth);
+        MarkdownIrOp op = ops[index++];
+        switch (op.Kind)
+        {
+            case MarkdownIrOpKind.StartHeading:
+                var headingTb = CreatePanelHeadingTextBlock(Math.Max(1, (int)op.Param), opt, listDepth);
+                ReadPanelInlinesUntil(headingTb.Inlines, ops, ref index, MarkdownIrOpKind.EndHeading, opt, irDepth + 1);
+                targetPanel.Children.Add(headingTb);
                 return;
 
-            case ThematicBreakBlock:
+            case MarkdownIrOpKind.Rule:
                 targetPanel.Children.Add(new Border
                 {
                     Height = 1,
@@ -596,55 +715,373 @@ internal static class MarkdownWpfRenderer
                 });
                 return;
 
-            case CodeBlock code:
-                AppendCodeBlockToPanel(targetPanel, code, opt, listDepth);
+            case MarkdownIrOpKind.StartCodeBlock:
+                AppendCodeBlockTextToPanel(targetPanel, ReadCodeBlockText(ops, ref index), opt, listDepth);
                 return;
 
-            case ListBlock list:
-                AppendListToPanel(targetPanel, list, opt, listDepth);
+            case MarkdownIrOpKind.StartList:
+                AppendIrListToPanel(targetPanel, op.Param != 0, op.Start, ops, ref index, opt, listDepth, irDepth + 1);
                 return;
 
-            case QuoteBlock quote:
-                AppendQuoteToPanel(targetPanel, quote, opt, listDepth);
+            case MarkdownIrOpKind.StartBlockQuote:
+                AppendIrQuoteToPanel(targetPanel, ops, ref index, opt, listDepth, irDepth + 1);
                 return;
 
-            case MdTable table:
-                if (CreatePanelTable(table, opt, listDepth) is { } tableElement)
+            case MarkdownIrOpKind.StartTable:
+                if (CreateIrPanelTable(op.Alignments ?? [], ops, ref index, opt, listDepth, irDepth + 1) is { } tableEl)
                 {
-                    targetPanel.Children.Add(tableElement);
+                    targetPanel.Children.Add(tableEl);
                 }
                 return;
 
-            case ParagraphBlock paragraph:
+            case MarkdownIrOpKind.StartParagraph:
                 var tb = CreatePanelTextBlock(opt, opt.BodyForeground, IndentMargin(opt.ParagraphMargin, listDepth));
-                if (paragraph.Inline != null)
-                {
-                    AddPanelInlines(tb.Inlines, paragraph.Inline, opt, skipLeadingTaskList: false);
-                }
-                if (tb.Inlines.Count > 0)
-                {
-                    targetPanel.Children.Add(tb);
-                }
-                return;
-
-            case ContainerBlock container:
-                foreach (var child in container)
-                {
-                    AppendBlockToPanel(targetPanel, child, opt, listDepth);
-                }
-                return;
-
-            case LeafBlock leaf:
-                AppendLeafBlockToPanel(targetPanel, leaf, opt, listDepth);
+                ReadPanelInlinesUntil(tb.Inlines, ops, ref index, MarkdownIrOpKind.EndParagraph, opt, irDepth + 1);
+                if (tb.Inlines.Count > 0) targetPanel.Children.Add(tb);
                 return;
         }
     }
 
-    private static void AppendHeadingToPanel(Panel targetPanel, HeadingBlock heading, MarkdownPanelOptions opt, int listDepth)
+    private static void AppendIrQuoteToPanel(
+        Panel targetPanel,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownPanelOptions opt,
+        int listDepth,
+        int irDepth)
+    {
+        EnsureIrDepth(irDepth);
+        var quoteStack = new StackPanel();
+        while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndBlockQuote)
+        {
+            AppendIrBlockToPanel(quoteStack, ops, ref index, opt, 0, irDepth + 1);
+        }
+        if (index < ops.Count) index++;
+
+        UIElement child = quoteStack;
+        if (quoteStack.Children.Count == 1 && quoteStack.Children[0] is TextBlock singleTb)
+        {
+            quoteStack.Children.Clear();
+            singleTb.Foreground = opt.QuoteForeground;
+            singleTb.Margin = new Thickness(0);
+            child = singleTb;
+        }
+        targetPanel.Children.Add(WrapPanelQuoteBorder(child, opt, listDepth));
+    }
+
+    private static void AppendIrListToPanel(
+        Panel targetPanel,
+        bool ordered,
+        ulong start,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownPanelOptions opt,
+        int depth,
+        int irDepth)
+    {
+        EnsureIrDepth(irDepth);
+        int currentNumber = ordered && start > 0 ? (int)Math.Min(start, int.MaxValue) : 1;
+        while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndList)
+        {
+            if (ops[index].Kind != MarkdownIrOpKind.StartItem)
+            {
+                index++;
+                continue;
+            }
+            index++;
+            AppendIrListItemToPanel(targetPanel, ordered, currentNumber++, ops, ref index, opt, depth, irDepth + 1);
+        }
+        if (index < ops.Count) index++;
+    }
+
+    private static void AppendIrListItemToPanel(
+        Panel targetPanel,
+        bool ordered,
+        int currentNumber,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownPanelOptions opt,
+        int depth,
+        int irDepth)
+    {
+        EnsureIrDepth(irDepth);
+        bool hasLeadingTask = TryPeekLeadingTaskCheck(ops, index, out bool taskChecked);
+        var (markerText, markerBrush, colWidth, isBullet) = ResolveListMarker(
+            hasLeadingTask, taskChecked, ordered, currentNumber, '.', opt);
+        var rowGrid = CreateListRowGrid(markerText, markerBrush, colWidth, isBullet, opt, depth);
+
+        if (index < ops.Count && (ops[index].Kind == MarkdownIrOpKind.StartParagraph || IsInlineOp(ops[index].Kind)))
+        {
+            var itemText = CreatePanelTextBlock(opt, opt.ListTextForeground, new Thickness(0));
+            bool skippedTask = false;
+            if (ops[index].Kind == MarkdownIrOpKind.StartParagraph)
+            {
+                index++;
+                ReadPanelItemInlinesUntil(itemText.Inlines, ops, ref index, MarkdownIrOpKind.EndParagraph, opt, hasLeadingTask, ref skippedTask, irDepth + 1);
+            }
+            else
+            {
+                while (index < ops.Count && IsInlineOp(ops[index].Kind))
+                {
+                    if (hasLeadingTask && !skippedTask && ops[index].Kind == MarkdownIrOpKind.TaskCheck)
+                    {
+                        skippedTask = true;
+                        index++;
+                        continue;
+                    }
+                    AddPanelInlineOp(itemText.Inlines, ops, ref index, opt, irDepth + 1);
+                }
+            }
+            Grid.SetColumn(itemText, 1);
+            rowGrid.Children.Add(itemText);
+            targetPanel.Children.Add(rowGrid);
+
+            while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndItem)
+            {
+                AppendIrBlockToPanel(targetPanel, ops, ref index, opt, depth + 1, irDepth + 1);
+            }
+        }
+        else
+        {
+            var itemStack = new StackPanel();
+            while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndItem)
+            {
+                AppendIrBlockToPanel(itemStack, ops, ref index, opt, 0, irDepth + 1);
+            }
+            Grid.SetColumn(itemStack, 1);
+            rowGrid.Children.Add(itemStack);
+            targetPanel.Children.Add(rowGrid);
+        }
+
+        if (index < ops.Count) index++;
+    }
+
+    private static bool TryPeekLeadingTaskCheck(IReadOnlyList<MarkdownIrOp> ops, int index, out bool isChecked)
+    {
+        int probe = index;
+        if (probe < ops.Count && ops[probe].Kind == MarkdownIrOpKind.StartParagraph)
+        {
+            probe++;
+        }
+        if (probe < ops.Count && ops[probe].Kind == MarkdownIrOpKind.TaskCheck)
+        {
+            isChecked = ops[probe].Param != 0;
+            return true;
+        }
+        isChecked = false;
+        return false;
+    }
+
+    private static UIElement? CreateIrPanelTable(
+        byte[] alignments,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownPanelOptions opt,
+        int listDepth,
+        int irDepth)
+    {
+        EnsureIrDepth(irDepth);
+        var parsedRows = new List<(bool IsHeader, List<(int Start, int End)> Cells)>();
+        int colCount = alignments.Length;
+        while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndTable)
+        {
+            MarkdownIrOpKind rowKind = ops[index].Kind;
+            if (rowKind is not (MarkdownIrOpKind.StartTableHead or MarkdownIrOpKind.StartTableRow))
+            {
+                index++;
+                continue;
+            }
+            bool isHeader = rowKind == MarkdownIrOpKind.StartTableHead;
+            MarkdownIrOpKind endRow = isHeader ? MarkdownIrOpKind.EndTableHead : MarkdownIrOpKind.EndTableRow;
+            index++;
+            var cells = ReadIrTableCells(endRow, ops, ref index);
+            colCount = Math.Max(colCount, cells.Count);
+            parsedRows.Add((isHeader, cells));
+        }
+        if (index < ops.Count) index++;
+        if (colCount == 0 || parsedRows.Count == 0) return null;
+
+        var grid = CreatePanelTableGrid(colCount);
+        for (int r = 0; r < parsedRows.Count; r++)
+        {
+            var (isHeader, cells) = parsedRows[r];
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            for (int c = 0; c < colCount; c++)
+            {
+                var cellText = CreatePanelTableCellTextBlock(isHeader, ResolveColumnAlignment(alignments, c), opt);
+                if (c < cells.Count)
+                {
+                    int ci = cells[c].Start;
+                    while (ci < cells[c].End) AddPanelInlineOp(cellText.Inlines, ops, ref ci, opt, irDepth + 1);
+                }
+                AddPanelTableCellBorder(grid, cellText, isHeader, r, c, colCount, opt);
+            }
+        }
+        return WrapPanelTableBorder(grid, opt, listDepth);
+    }
+
+    private static List<(int Start, int End)> ReadIrTableCells(
+        MarkdownIrOpKind endRow,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index)
+    {
+        var cells = new List<(int, int)>();
+        while (index < ops.Count && ops[index].Kind != endRow)
+        {
+            if (ops[index].Kind != MarkdownIrOpKind.StartTableCell)
+            {
+                index++;
+                continue;
+            }
+            int cellStart = ++index;
+            while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndTableCell) index++;
+            cells.Add((cellStart, index));
+            if (index < ops.Count) index++;
+        }
+        if (index < ops.Count) index++;
+        return cells;
+    }
+
+    private static void ReadPanelInlinesUntil(
+        InlineCollection target,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownIrOpKind endKind,
+        MarkdownPanelOptions opt,
+        int irDepth)
+    {
+        bool ignored = true;
+        ReadPanelItemInlinesUntil(target, ops, ref index, endKind, opt, skipLeadingTask: false, ref ignored, irDepth);
+    }
+
+    private static void ReadPanelItemInlinesUntil(
+        InlineCollection target,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownIrOpKind endKind,
+        MarkdownPanelOptions opt,
+        bool skipLeadingTask,
+        ref bool skippedTask,
+        int irDepth)
+    {
+        while (index < ops.Count && ops[index].Kind != endKind)
+        {
+            if (skipLeadingTask && !skippedTask && ops[index].Kind == MarkdownIrOpKind.TaskCheck)
+            {
+                skippedTask = true;
+                index++;
+                continue;
+            }
+            AddPanelInlineOp(target, ops, ref index, opt, irDepth);
+        }
+        if (index < ops.Count) index++;
+    }
+
+    private static void AddPanelInlineOp(
+        InlineCollection target,
+        IReadOnlyList<MarkdownIrOp> ops,
+        ref int index,
+        MarkdownPanelOptions opt,
+        int irDepth = 0)
+    {
+        EnsureIrDepth(irDepth);
+        MarkdownIrOp op = ops[index++];
+        switch (op.Kind)
+        {
+            case MarkdownIrOpKind.Text:
+                target.Add(CreatePanelRun(op.Text ?? string.Empty, opt));
+                break;
+
+            case MarkdownIrOpKind.CodeInline:
+                target.Add(CreatePanelInlineCodeRun(op.Text ?? string.Empty, opt));
+                break;
+
+            case MarkdownIrOpKind.SoftBreak:
+                target.Add(opt.SoftBreakAsSpace ? CreatePanelRun(" ", opt) : new LineBreak());
+                break;
+
+            case MarkdownIrOpKind.HardBreak:
+                target.Add(new LineBreak());
+                break;
+
+            case MarkdownIrOpKind.TaskCheck:
+                target.Add(CreatePanelTaskRun(op.Param != 0, opt));
+                break;
+
+            case MarkdownIrOpKind.StartEmphasis:
+                var italic = new Italic { FontStyle = FontStyles.Italic };
+                if (opt.ItalicForeground != null) italic.Foreground = opt.ItalicForeground;
+                ReadPanelInlinesUntil(italic.Inlines, ops, ref index, MarkdownIrOpKind.EndEmphasis, opt, irDepth + 1);
+                target.Add(italic);
+                break;
+
+            case MarkdownIrOpKind.StartStrong:
+                var bold = new Bold { FontWeight = FontWeights.Bold };
+                if (opt.BoldForeground != null) bold.Foreground = opt.BoldForeground;
+                ReadPanelInlinesUntil(bold.Inlines, ops, ref index, MarkdownIrOpKind.EndStrong, opt, irDepth + 1);
+                target.Add(bold);
+                break;
+
+            case MarkdownIrOpKind.StartStrikethrough:
+                var strike = new Span { TextDecorations = TextDecorations.Strikethrough };
+                ReadPanelInlinesUntil(strike.Inlines, ops, ref index, MarkdownIrOpKind.EndStrikethrough, opt, irDepth + 1);
+                target.Add(strike);
+                break;
+
+            case MarkdownIrOpKind.StartLink:
+                if (TryResolveSafeUri(op.Text, opt.HttpsOnlyLinks, out var safeUri))
+                {
+                    var hl = CreateSafeHyperlink(inlineChild: null, safeUri, opt.LinkForeground, opt.UnderlineLinks);
+                    ReadPanelInlinesUntil(hl.Inlines, ops, ref index, MarkdownIrOpKind.EndLink, opt, irDepth + 1);
+                    if (hl.Inlines.Count == 0) hl.Inlines.Add(CreatePanelRun(safeUri.AbsoluteUri, opt));
+                    target.Add(hl);
+                }
+                else
+                {
+                    var plain = new Span();
+                    ReadPanelInlinesUntil(plain.Inlines, ops, ref index, MarkdownIrOpKind.EndLink, opt, irDepth + 1);
+                    target.Add(plain);
+                }
+                break;
+        }
+    }
+
+    private static string ReadCodeBlockText(IReadOnlyList<MarkdownIrOp> ops, ref int index)
+    {
+        var sb = new StringBuilder();
+        while (index < ops.Count && ops[index].Kind != MarkdownIrOpKind.EndCodeBlock)
+        {
+            MarkdownIrOp op = ops[index++];
+            if (op.Kind == MarkdownIrOpKind.Text && op.Text != null) sb.Append(op.Text);
+            else if (op.Kind is MarkdownIrOpKind.SoftBreak or MarkdownIrOpKind.HardBreak) sb.Append('\n');
+        }
+        if (index < ops.Count) index++;
+        return sb.ToString().TrimEnd('\r', '\n');
+    }
+
+    private static string CollectPlainText(IReadOnlyList<MarkdownIrOp> ops, int start, int endExclusive)
+    {
+        var sb = new StringBuilder();
+        for (int i = start; i < endExclusive && i < ops.Count; i++)
+        {
+            if (ops[i].Kind == MarkdownIrOpKind.Text && ops[i].Text != null) sb.Append(ops[i].Text);
+        }
+        return sb.ToString();
+    }
+
+    private static bool IsInlineOp(MarkdownIrOpKind kind) => kind is
+        MarkdownIrOpKind.Text or MarkdownIrOpKind.CodeInline or
+        MarkdownIrOpKind.SoftBreak or MarkdownIrOpKind.HardBreak or MarkdownIrOpKind.TaskCheck or
+        MarkdownIrOpKind.StartEmphasis or MarkdownIrOpKind.EndEmphasis or
+        MarkdownIrOpKind.StartStrong or MarkdownIrOpKind.EndStrong or
+        MarkdownIrOpKind.StartStrikethrough or MarkdownIrOpKind.EndStrikethrough or
+        MarkdownIrOpKind.StartLink or MarkdownIrOpKind.EndLink;
+
+    private static TextBlock CreatePanelHeadingTextBlock(int level, MarkdownPanelOptions opt, int listDepth)
     {
         var (size, weight, margin) = opt.ResolveHeadingStyle != null
-            ? opt.ResolveHeadingStyle(heading.Level)
-            : DefaultHeadingStyle(heading.Level);
+            ? opt.ResolveHeadingStyle(level)
+            : DefaultHeadingStyle(level);
         var tb = new TextBlock
         {
             FontSize = size,
@@ -653,22 +1090,15 @@ internal static class MarkdownWpfRenderer
             TextWrapping = TextWrapping.Wrap,
             Margin = IndentMargin(margin, listDepth)
         };
-        if (opt.BodyFont != null)
-        {
-            tb.FontFamily = opt.BodyFont;
-        }
-        if (heading.Inline != null)
-        {
-            AddPanelInlines(tb.Inlines, heading.Inline, opt, skipLeadingTaskList: false);
-        }
-        targetPanel.Children.Add(tb);
+        if (opt.BodyFont != null) tb.FontFamily = opt.BodyFont;
+        return tb;
     }
 
-    private static void AppendCodeBlockToPanel(Panel targetPanel, CodeBlock code, MarkdownPanelOptions opt, int listDepth)
+    private static void AppendCodeBlockTextToPanel(Panel targetPanel, string text, MarkdownPanelOptions opt, int listDepth)
     {
         var codeText = new TextBlock
         {
-            Text = code.Lines.ToString().TrimEnd('\r', '\n'),
+            Text = text,
             FontFamily = opt.CodeBlockFont,
             FontSize = 12.5,
             FontWeight = opt.CodeBlockFontWeight,
@@ -687,238 +1117,91 @@ internal static class MarkdownWpfRenderer
         });
     }
 
-    private static void AppendQuoteToPanel(Panel targetPanel, QuoteBlock quote, MarkdownPanelOptions opt, int listDepth)
-    {
-        UIElement childElement;
-        if (quote.Count == 1 && quote[0] is ParagraphBlock singlePara)
-        {
-            var tb = CreatePanelTextBlock(opt, opt.QuoteForeground, new Thickness(0));
-            if (singlePara.Inline != null)
-            {
-                AddPanelInlines(tb.Inlines, singlePara.Inline, opt, skipLeadingTaskList: false);
-            }
-            childElement = tb;
-        }
-        else
-        {
-            var quoteStack = new StackPanel();
-            foreach (var child in quote)
-            {
-                AppendBlockToPanel(quoteStack, child, opt, 0);
-            }
-            childElement = quoteStack;
-        }
-
-        targetPanel.Children.Add(new Border
+    private static Border WrapPanelQuoteBorder(UIElement child, MarkdownPanelOptions opt, int listDepth) =>
+        new()
         {
             BorderBrush = opt.QuoteBorderBrush,
             BorderThickness = new Thickness(3, 0, 0, 0),
             Padding = opt.QuotePadding,
             Margin = IndentMargin(opt.QuoteMargin, listDepth),
-            Child = childElement
-        });
+            Child = child
+        };
+
+    private static (string Marker, Brush Brush, double ColWidth, bool IsBullet) ResolveListMarker(
+        bool isTask, bool taskChecked, bool isOrdered, int currentNumber, char orderedDelim, MarkdownPanelOptions opt)
+    {
+        if (isTask)
+            return (taskChecked ? "☑" : "☐", taskChecked ? opt.CheckedTaskForeground : opt.UncheckedTaskForeground, opt.MarkerColumnWidth, false);
+        if (isOrdered)
+            return ($"{currentNumber}{orderedDelim}", opt.OrderedMarkerForeground, opt.MarkerColumnWidth, false);
+        return ("•", opt.BulletForeground, opt.BulletColumnWidth, true);
     }
 
-    private static void AppendLeafBlockToPanel(Panel targetPanel, LeafBlock leaf, MarkdownPanelOptions opt, int listDepth)
+    private static Grid CreateListRowGrid(
+        string markerText, Brush markerBrush, double colWidth, bool isBullet, MarkdownPanelOptions opt, int depth)
     {
-        string raw = leaf.Lines.ToString().TrimEnd('\r', '\n');
-        if (string.IsNullOrWhiteSpace(raw) && leaf.Inline == null)
+        var rowGrid = new Grid { Margin = IndentMargin(opt.ListItemMargin, depth) };
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = colWidth > 0 ? new GridLength(colWidth) : GridLength.Auto });
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var markerBlock = new TextBlock
         {
-            return;
-        }
-        var tb = CreatePanelTextBlock(opt, opt.BodyForeground, IndentMargin(opt.ParagraphMargin, listDepth));
-        if (leaf.Inline != null)
-        {
-            AddPanelInlines(tb.Inlines, leaf.Inline, opt, skipLeadingTaskList: false);
-        }
-        else
-        {
-            tb.Inlines.Add(CreatePanelRun(raw, opt));
-        }
-        targetPanel.Children.Add(tb);
+            Text = markerText,
+            FontSize = isBullet && opt.BulletColumnWidth > 0 ? 14 : opt.BodyFontSize,
+            FontWeight = opt.BodyFontWeight,
+            Foreground = markerBrush,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = colWidth > 0
+                ? (isBullet ? new Thickness(0, -1, 0, 0) : new Thickness(0))
+                : new Thickness(0, 0, 8, 0)
+        };
+        if (opt.BodyFont != null) markerBlock.FontFamily = opt.BodyFont;
+        Grid.SetColumn(markerBlock, 0);
+        rowGrid.Children.Add(markerBlock);
+        return rowGrid;
     }
 
-    private static void AppendListToPanel(Panel targetPanel, ListBlock list, MarkdownPanelOptions opt, int depth)
+    private static Grid CreatePanelTableGrid(int colCount)
     {
-        int currentNumber = 1;
-        if (list.IsOrdered &&
-            !string.IsNullOrEmpty(list.OrderedStart) &&
-            int.TryParse(list.OrderedStart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedStart) &&
-            parsedStart > 0)
-        {
-            currentNumber = parsedStart;
-        }
-
-        char orderedDelim = list.OrderedDelimiter != '\0' ? list.OrderedDelimiter : '.';
-
-        for (int i = 0; i < list.Count; i++)
-        {
-            if (list[i] is not ListItemBlock item) continue;
-
-            ParagraphBlock? firstPara = item.Count > 0 ? item[0] as ParagraphBlock : null;
-            TaskList? taskInline = firstPara?.Inline?.FirstChild as TaskList;
-
-            string markerText;
-            Brush markerBrush;
-            double colWidth;
-            bool isBullet = false;
-
-            if (taskInline != null)
-            {
-                markerText = taskInline.Checked ? "☑" : "☐";
-                markerBrush = taskInline.Checked ? opt.CheckedTaskForeground : opt.UncheckedTaskForeground;
-                colWidth = opt.MarkerColumnWidth;
-            }
-            else if (list.IsOrdered)
-            {
-                markerText = $"{currentNumber}{orderedDelim}";
-                markerBrush = opt.OrderedMarkerForeground;
-                colWidth = opt.MarkerColumnWidth;
-            }
-            else
-            {
-                markerText = "•";
-                markerBrush = opt.BulletForeground;
-                colWidth = opt.BulletColumnWidth;
-                isBullet = true;
-            }
-
-            var rowGrid = new Grid
-            {
-                Margin = IndentMargin(opt.ListItemMargin, depth)
-            };
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition
-            {
-                Width = colWidth > 0 ? new GridLength(colWidth) : GridLength.Auto
-            });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition
-            {
-                Width = new GridLength(1, GridUnitType.Star)
-            });
-
-            var markerBlock = new TextBlock
-            {
-                Text = markerText,
-                FontSize = isBullet && opt.BulletColumnWidth > 0 ? 14 : opt.BodyFontSize,
-                FontWeight = opt.BodyFontWeight,
-                Foreground = markerBrush,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = colWidth > 0
-                    ? (isBullet ? new Thickness(0, -1, 0, 0) : new Thickness(0))
-                    : new Thickness(0, 0, 8, 0)
-            };
-            if (opt.BodyFont != null)
-            {
-                markerBlock.FontFamily = opt.BodyFont;
-            }
-            Grid.SetColumn(markerBlock, 0);
-            rowGrid.Children.Add(markerBlock);
-
-            if (firstPara != null)
-            {
-                var itemText = CreatePanelTextBlock(opt, opt.ListTextForeground, new Thickness(0));
-                if (firstPara.Inline != null)
-                {
-                    AddPanelInlines(itemText.Inlines, firstPara.Inline, opt, skipLeadingTaskList: taskInline != null);
-                }
-                Grid.SetColumn(itemText, 1);
-                rowGrid.Children.Add(itemText);
-                targetPanel.Children.Add(rowGrid);
-
-                for (int c = 1; c < item.Count; c++)
-                {
-                    AppendBlockToPanel(targetPanel, item[c], opt, depth + 1);
-                }
-            }
-            else
-            {
-                var itemStack = new StackPanel();
-                foreach (var child in item)
-                {
-                    AppendBlockToPanel(itemStack, child, opt, 0);
-                }
-                Grid.SetColumn(itemStack, 1);
-                rowGrid.Children.Add(itemStack);
-                targetPanel.Children.Add(rowGrid);
-            }
-
-            currentNumber++;
-        }
-    }
-
-    private static UIElement? CreatePanelTable(MdTable table, MarkdownPanelOptions opt, int listDepth)
-    {
-        int colCount = 0;
-        for (int r = 0; r < table.Count; r++)
-        {
-            if (table[r] is MdTableRow row && row.Count > colCount)
-            {
-                colCount = row.Count;
-            }
-        }
-        if (colCount == 0)
-        {
-            return null;
-        }
-
         var grid = new Grid();
         for (int c = 0; c < colCount; c++)
-        {
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        }
+        return grid;
+    }
 
-        int renderedRowIndex = 0;
-        for (int r = 0; r < table.Count; r++)
+    private static TextBlock CreatePanelTableCellTextBlock(bool isHeader, TextAlignment alignment, MarkdownPanelOptions opt)
+    {
+        var cellText = new TextBlock
         {
-            if (table[r] is not MdTableRow row) continue;
-            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            FontSize = 12.5,
+            FontWeight = isHeader ? FontWeights.Bold : opt.BodyFontWeight,
+            LineHeight = Math.Max(18, opt.BodyLineHeight - 2),
+            Foreground = isHeader ? opt.TableHeaderForeground : opt.TableCellForeground,
+            TextAlignment = alignment,
+            TextWrapping = TextWrapping.Wrap
+        };
+        if (opt.BodyFont != null) cellText.FontFamily = opt.BodyFont;
+        return cellText;
+    }
 
-            for (int c = 0; c < colCount; c++)
-            {
-                var cell = c < row.Count ? row[c] as MdTableCell : null;
-                var cellText = new TextBlock
-                {
-                    FontSize = 12.5,
-                    FontWeight = row.IsHeader ? FontWeights.Bold : opt.BodyFontWeight,
-                    LineHeight = Math.Max(18, opt.BodyLineHeight - 2),
-                    Foreground = row.IsHeader ? opt.TableHeaderForeground : opt.TableCellForeground,
-                    TextAlignment = ResolveColumnAlignment(table, c),
-                    TextWrapping = TextWrapping.Wrap
-                };
-                if (opt.BodyFont != null)
-                {
-                    cellText.FontFamily = opt.BodyFont;
-                }
-                if (cell != null)
-                {
-                    AppendDocumentInlines(cellText.Inlines, cell, opt);
-                }
-
-                var cellBorder = new Border
-                {
-                    Background = row.IsHeader ? opt.TableHeaderBackground : Brushes.Transparent,
-                    BorderBrush = opt.TableBorderBrush,
-                    BorderThickness = new Thickness(
-                        0,
-                        renderedRowIndex == 0 ? 0 : 1,
-                        c == colCount - 1 ? 0 : 1,
-                        0),
-                    Padding = new Thickness(8, 6, 8, 6),
-                    Child = cellText
-                };
-                Grid.SetRow(cellBorder, renderedRowIndex);
-                Grid.SetColumn(cellBorder, c);
-                grid.Children.Add(cellBorder);
-            }
-            renderedRowIndex++;
-        }
-
-        if (renderedRowIndex == 0)
+    private static void AddPanelTableCellBorder(
+        Grid grid, TextBlock cellText, bool isHeader, int rowIndex, int colIndex, int colCount, MarkdownPanelOptions opt)
+    {
+        var border = new Border
         {
-            return null;
-        }
+            Background = isHeader ? opt.TableHeaderBackground : Brushes.Transparent,
+            BorderBrush = opt.TableBorderBrush,
+            BorderThickness = new Thickness(0, rowIndex == 0 ? 0 : 1, colIndex == colCount - 1 ? 0 : 1, 0),
+            Padding = new Thickness(8, 6, 8, 6),
+            Child = cellText
+        };
+        Grid.SetRow(border, rowIndex);
+        Grid.SetColumn(border, colIndex);
+        grid.Children.Add(border);
+    }
 
-        return new Border
+    private static Border WrapPanelTableBorder(Grid grid, MarkdownPanelOptions opt, int listDepth) =>
+        new()
         {
             BorderBrush = opt.TableBorderBrush,
             BorderThickness = new Thickness(1),
@@ -926,207 +1209,24 @@ internal static class MarkdownWpfRenderer
             Margin = IndentMargin(new Thickness(0, 4, 0, 10), listDepth),
             Child = grid
         };
-    }
 
-    private static void AddPanelInlines(
-        InlineCollection target,
-        ContainerInline container,
-        MarkdownPanelOptions opt,
-        bool skipLeadingTaskList)
+    private static Run CreatePanelTaskRun(bool isChecked, MarkdownPanelOptions opt) =>
+        new(isChecked ? "☑ " : "☐ ")
+        {
+            FontWeight = opt.BodyFontWeight,
+            Foreground = isChecked ? opt.CheckedTaskForeground : opt.UncheckedTaskForeground
+        };
+
+    private static Run CreatePanelInlineCodeRun(string code, MarkdownPanelOptions opt)
     {
-        bool trimNextSpace = false;
-        for (var inline = container.FirstChild; inline != null; inline = inline.NextSibling)
+        var run = new Run(code)
         {
-            if (inline is TaskList task)
-            {
-                if (!skipLeadingTaskList)
-                {
-                    target.Add(new Run(task.Checked ? "☑ " : "☐ ")
-                    {
-                        FontWeight = opt.BodyFontWeight,
-                        Foreground = task.Checked ? opt.CheckedTaskForeground : opt.UncheckedTaskForeground
-                    });
-                }
-                skipLeadingTaskList = false;
-                trimNextSpace = true;
-                continue;
-            }
-
-            if (trimNextSpace && inline is LiteralInline trimmedLiteral)
-            {
-                trimNextSpace = false;
-                string s = TrimLeadingTaskSpace(trimmedLiteral);
-                if (s.Length > 0)
-                {
-                    target.Add(CreatePanelRun(s, opt));
-                }
-                continue;
-            }
-            trimNextSpace = false;
-
-            switch (inline)
-            {
-                case LiteralInline literal:
-                    target.Add(CreatePanelRun(ReadAdjacentLiteralText(literal, out var lastLiteral), opt));
-                    inline = lastLiteral;
-                    break;
-
-                case HtmlEntityInline entity:
-                    target.Add(CreatePanelRun(entity.Transcoded.ToString(), opt));
-                    break;
-
-                case HtmlInline html:
-                    target.Add(CreatePanelRun(html.Tag, opt));
-                    break;
-
-                case AutolinkInline autolink:
-                    if (!autolink.IsEmail && TryResolveSafeUri(autolink.Url, opt.HttpsOnlyLinks, out var autoUri))
-                    {
-                        target.Add(CreateSafeHyperlink(
-                            CreatePanelRun(autolink.Url, opt),
-                            autoUri,
-                            opt.LinkForeground,
-                            opt.UnderlineLinks));
-                    }
-                    else
-                    {
-                        target.Add(CreatePanelRun(autolink.Url, opt));
-                    }
-                    break;
-
-                case CodeInline code:
-                    {
-                        var run = new Run(code.Content)
-                        {
-                            FontFamily = opt.InlineCodeFont,
-                            FontWeight = opt.BodyFontWeight,
-                            Foreground = opt.InlineCodeForeground
-                        };
-                        if (opt.InlineCodeBackground != null)
-                        {
-                            run.Background = opt.InlineCodeBackground;
-                        }
-                        target.Add(run);
-                        break;
-                    }
-
-                case LineBreakInline lineBreak:
-                    if (!lineBreak.IsHard && opt.SoftBreakAsSpace)
-                    {
-                        target.Add(CreatePanelRun(" ", opt));
-                    }
-                    else
-                    {
-                        target.Add(new LineBreak());
-                    }
-                    break;
-
-                case EmphasisInline emphasis:
-                    var span = CreateEmphasisSpan(emphasis, out var leaf);
-                    ApplyEmphasisStyle(span, emphasis, opt.BoldForeground, opt.ItalicForeground);
-                    AddPanelInlines(leaf.Inlines, emphasis, opt, skipLeadingTaskList: false);
-                    target.Add(span);
-                    break;
-
-                case LinkInline link:
-                    bool linkImage = opt.LinkImages && link.Parent?.ContainsParentOfType<LinkInline>() != true;
-                    if ((!link.IsImage || linkImage) && TryResolveSafeUri(link.Url, opt.HttpsOnlyLinks, out var safeUri))
-                    {
-                        var hyperlink = CreateSafeHyperlink(inlineChild: null, safeUri, opt.LinkForeground, opt.UnderlineLinks);
-                        AddPanelInlines(hyperlink.Inlines, link, opt, skipLeadingTaskList: false);
-                        if (hyperlink.Inlines.Count == 0)
-                        {
-                            hyperlink.Inlines.Add(CreatePanelRun(safeUri.AbsoluteUri, opt));
-                        }
-                        target.Add(hyperlink);
-                    }
-                    else
-                    {
-                        var plain = new Span();
-                        AddPanelInlines(plain.Inlines, link, opt, skipLeadingTaskList: false);
-                        target.Add(plain);
-                    }
-                    break;
-
-                case ContainerInline nested:
-                    AddPanelInlines(target, nested, opt, skipLeadingTaskList: false);
-                    break;
-            }
-        }
-    }
-
-    private static string ReadAdjacentLiteralText(LiteralInline first, out LiteralInline last)
-    {
-        last = first;
-        if (first.NextSibling is not LiteralInline)
-            return first.Content.ToString();
-
-        // Unmatched Markdown delimiters can produce thousands of adjacent literals.
-        // Batch them before creating WPF text elements; appending to Run.Text instead
-        // would repeatedly copy the growing string and invalidate the text container.
-        var text = new StringBuilder(first.Content.ToString());
-        while (last.NextSibling is LiteralInline next)
-        {
-            text.Append(next.Content.Text, next.Content.Start, next.Content.Length);
-            last = next;
-        }
-        return text.ToString();
-    }
-
-    // Bold/Italic subclasses keep the document semantic for copy and tests.
-    private static Span CreateEmphasisSpan(EmphasisInline emphasis, out Span leaf)
-    {
-        if (emphasis.DelimiterChar is not ('*' or '_'))
-        {
-            leaf = new Span();
-            return leaf;
-        }
-
-        if (emphasis.DelimiterCount == 1)
-        {
-            leaf = new Italic();
-            return leaf;
-        }
-
-        var bold = new Bold();
-        leaf = bold;
-        if (emphasis.DelimiterCount >= 3)
-        {
-            leaf = new Italic();
-            bold.Inlines.Add(leaf);
-        }
-        return bold;
-    }
-
-    private static void ApplyEmphasisStyle(
-        Span span,
-        EmphasisInline emphasis,
-        Brush? boldForeground,
-        Brush? italicForeground)
-    {
-        if (emphasis.DelimiterChar == '~')
-        {
-            span.TextDecorations = TextDecorations.Strikethrough;
-            return;
-        }
-
-        if (emphasis.DelimiterCount >= 2)
-        {
-            span.FontWeight = FontWeights.Bold;
-            if (boldForeground != null)
-            {
-                span.Foreground = boldForeground;
-            }
-        }
-
-        if (emphasis.DelimiterCount is 1 or 3)
-        {
-            span.FontStyle = FontStyles.Italic;
-            if (emphasis.DelimiterCount == 1 && italicForeground != null)
-            {
-                span.Foreground = italicForeground;
-            }
-        }
+            FontFamily = opt.InlineCodeFont,
+            FontWeight = opt.BodyFontWeight,
+            Foreground = opt.InlineCodeForeground
+        };
+        if (opt.InlineCodeBackground != null) run.Background = opt.InlineCodeBackground;
+        return run;
     }
 
     private static TextBlock CreatePanelTextBlock(MarkdownPanelOptions opt, Brush foreground, Thickness margin)
@@ -1140,19 +1240,14 @@ internal static class MarkdownWpfRenderer
             TextWrapping = TextWrapping.Wrap,
             Margin = margin
         };
-        if (opt.BodyFont != null)
-        {
-            tb.FontFamily = opt.BodyFont;
-        }
+        if (opt.BodyFont != null) tb.FontFamily = opt.BodyFont;
         return tb;
     }
 
-    private static Run CreatePanelRun(string text, MarkdownPanelOptions opt)
-    {
-        return opt.BodyFontWeight != FontWeights.Normal
+    private static Run CreatePanelRun(string text, MarkdownPanelOptions opt) =>
+        opt.BodyFontWeight != FontWeights.Normal
             ? new Run(text) { FontWeight = opt.BodyFontWeight }
             : new Run(text);
-    }
 
     private static Thickness IndentMargin(Thickness baseMargin, int depth) =>
         depth <= 0
@@ -1168,17 +1263,17 @@ internal static class MarkdownWpfRenderer
             _ => (14.5, FontWeights.SemiBold, new Thickness(0, 12, 0, 8))
         };
 
-    private static TextAlignment ResolveColumnAlignment(MdTable table, int columnIndex)
+    private static TextAlignment ResolveColumnAlignment(byte[] alignments, int columnIndex)
     {
-        if (columnIndex < 0 || columnIndex >= table.ColumnDefinitions.Count)
+        if (columnIndex < 0 || columnIndex >= alignments.Length)
         {
             return TextAlignment.Left;
         }
 
-        return table.ColumnDefinitions[columnIndex].Alignment switch
+        return alignments[columnIndex] switch
         {
-            TableColumnAlign.Center => TextAlignment.Center,
-            TableColumnAlign.Right => TextAlignment.Right,
+            2 => TextAlignment.Center,
+            3 => TextAlignment.Right,
             _ => TextAlignment.Left
         };
     }
@@ -1199,7 +1294,7 @@ internal static class MarkdownWpfRenderer
     }
 
     private static Hyperlink CreateSafeHyperlink(
-        System.Windows.Documents.Inline? inlineChild,
+        WpfInline? inlineChild,
         Uri safeUri,
         Brush foreground,
         bool underline)
@@ -1208,20 +1303,14 @@ internal static class MarkdownWpfRenderer
         link.NavigateUri = safeUri;
         link.Foreground = foreground;
         link.ToolTip = safeUri.AbsoluteUri;
-        if (!underline)
-        {
-            link.TextDecorations = null;
-        }
+        if (!underline) link.TextDecorations = null;
         link.RequestNavigate += OnSafeHyperlinkNavigate;
         return link;
     }
 
     private static void OnSafeHyperlinkNavigate(object sender, RequestNavigateEventArgs e)
     {
-        if (e.Uri != null)
-        {
-            SafeLauncher.TryOpenUrl(e.Uri);
-        }
+        if (e.Uri != null) SafeLauncher.TryOpenUrl(e.Uri);
         e.Handled = true;
     }
 }

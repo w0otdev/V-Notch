@@ -1,136 +1,280 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Text.Json;
+using VNotch.Interop;
 
 namespace VNotch.Services.Spotlight;
 
-internal sealed class SpotlightChatStore : IChatRepository
+internal sealed class SpotlightChatStore : IChatRepository, IDisposable
 {
-    private readonly string _path;
     private readonly object _gate = new();
-    private bool _canSave = true;
-    private readonly object _saveGate = new();
-    private List<SpotlightSavedChat>? _pendingChats;
-    private Task<bool> _saveTask = Task.FromResult(true);
-    private bool _saving;
-    private readonly VNotch.Infrastructure.Windows.EncryptedChatRepository _repository;
+    private readonly SpotlightSessionChannel _channel;
+    private readonly bool _ownsChannel;
+    private readonly string _storeDir;
+    private readonly string _legacyPath;
+    private readonly ConcurrentDictionary<string, List<TaskCompletionSource>> _saveWaiters = new(StringComparer.Ordinal);
+    private readonly IDisposable _subscription;
+    private ChatRepoHandle? _repo;
+    private bool _disposed;
+
     internal SpotlightChatStore(string? path = null)
+        : this(path, new SpotlightSessionChannel(), ownsChannel: true)
     {
-        _path = path ?? Path.Combine(AppPaths.LocalAppDataRoot, "spotlight-chats.enc");
-        _repository = new(_path + ".store", DataProtection.Protect, DataProtection.Unprotect, () =>
+    }
+
+    internal SpotlightChatStore(SpotlightSessionChannel channel, string? path = null)
+        : this(path, channel, ownsChannel: false)
+    {
+    }
+
+    private SpotlightChatStore(string? path, SpotlightSessionChannel channel, bool ownsChannel)
+    {
+        _channel = channel ?? throw new ArgumentNullException(nameof(channel));
+        _ownsChannel = ownsChannel;
+        _legacyPath = path ?? Path.Combine(AppPaths.LocalAppDataRoot, "spotlight-chats.enc");
+        _storeDir = _legacyPath + ".store";
+        _subscription = _channel.Subscribe(OnChannelEvent);
+    }
+
+    public Task<ChatPage> ListAsync(int offset, int count, CancellationToken cancellation = default) =>
+        Task.Run(() =>
         {
-            var chats = Load();
-            if (!_canSave) throw new IOException("Saved chats are temporarily unavailable; migration was not committed.");
-            return chats;
+            cancellation.ThrowIfCancellationRequested();
+            int status = EnsureRepo().TryList(offset, count, out ChatPage page);
+            ThrowOnError(status, nameof(ChatRepoHandle.TryList));
+            return page;
+        }, cancellation);
+
+    public Task<SpotlightSavedChat?> LoadAsync(
+        string id,
+        int before = int.MaxValue,
+        int count = 32,
+        CancellationToken cancellation = default) =>
+        Task.Run(() =>
+        {
+            cancellation.ThrowIfCancellationRequested();
+            int status = EnsureRepo().TryLoad(id, before, count, out SpotlightSavedChat? chat);
+            ThrowOnError(status, nameof(ChatRepoHandle.TryLoad));
+            return chat;
+        }, cancellation);
+
+    public Task<ChatSummary?> LatestAsync(
+        string provider,
+        string model,
+        CancellationToken cancellation = default) =>
+        Task.Run(() =>
+        {
+            cancellation.ThrowIfCancellationRequested();
+            int status = EnsureRepo().TryLatest(provider, model, out ChatSummary? summary);
+            ThrowOnError(status, nameof(ChatRepoHandle.TryLatest));
+            return summary;
+        }, cancellation);
+
+    public async Task SaveChatAsync(SpotlightSavedChat chat, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(chat);
+        cancellation.ThrowIfCancellationRequested();
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        List<TaskCompletionSource> waiters = _saveWaiters.GetOrAdd(chat.Id, static _ => []);
+        lock (waiters)
+        {
+            waiters.Add(tcs);
+        }
+
+        string json = SerializeChat(chat);
+        using IDisposable activity = _channel.BeginActivity();
+        try
+        {
+            int status = await Task.Run(() =>
+            {
+                int rc = EnsureRepo().TrySave(json, out bool queued);
+                return rc == (int)NativeStatus.Ok && !queued ? (int)NativeStatus.Failure : rc;
+            }, cancellation).ConfigureAwait(false);
+            ThrowOnError(status, nameof(ChatRepoHandle.TrySave));
+            await tcs.Task.WaitAsync(cancellation).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (waiters)
+            {
+                waiters.Remove(tcs);
+            }
+
+            throw;
+        }
+    }
+
+    public Task DeleteAsync(string id, CancellationToken cancellation = default) =>
+        Task.Run(() =>
+        {
+            cancellation.ThrowIfCancellationRequested();
+            int status = EnsureRepo().TryDelete(id);
+            ThrowOnError(status, nameof(ChatRepoHandle.TryDelete));
+        }, cancellation);
+
+    public Task FlushAsync() =>
+        Task.Run(() =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            ChatRepoHandle? repo;
+            lock (_gate)
+            {
+                repo = _repo;
+            }
+
+            if (repo == null)
+            {
+                return;
+            }
+
+            int status = repo.TryFlush();
+            ThrowOnError(status, nameof(ChatRepoHandle.TryFlush));
         });
+
+    public void Dispose()
+    {
+        ChatRepoHandle? repo;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            repo = _repo;
+            _repo = null;
+        }
+
+        _subscription.Dispose();
+        foreach (KeyValuePair<string, List<TaskCompletionSource>> pair in _saveWaiters)
+        {
+            lock (pair.Value)
+            {
+                foreach (TaskCompletionSource tcs in pair.Value)
+                {
+                    tcs.TrySetCanceled();
+                }
+
+                pair.Value.Clear();
+            }
+        }
+
+        _saveWaiters.Clear();
+        repo?.Dispose();
+        if (_ownsChannel)
+        {
+            _channel.Dispose();
+        }
     }
 
-    public Task<ChatPage> ListAsync(int offset, int count, CancellationToken cancellation = default) => _repository.ListAsync(offset, count, cancellation);
-    public Task<SpotlightSavedChat?> LoadAsync(string id, int before = int.MaxValue, int count = 32, CancellationToken cancellation = default) => _repository.LoadAsync(id, before, count, cancellation);
-    public Task<ChatSummary?> LatestAsync(string provider, string model, CancellationToken cancellation = default) => _repository.LatestAsync(provider, model, cancellation);
-    public Task SaveChatAsync(SpotlightSavedChat chat, CancellationToken cancellation = default) => _repository.SaveChatAsync(chat, cancellation);
-    public Task DeleteAsync(string id, CancellationToken cancellation = default) => _repository.DeleteAsync(id, cancellation);
-
-    internal List<SpotlightSavedChat> Load()
+    private ChatRepoHandle EnsureRepo()
     {
         lock (_gate)
         {
-            if (!File.Exists(_path)) { _canSave = true; return new(); }
-            try
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_repo != null)
             {
-                var chats = JsonSerializer.Deserialize<List<SpotlightSavedChat>>(DataProtection.Unprotect(File.ReadAllText(_path)))
-                    ?? throw new JsonException("Chat history must contain a list.");
-                if (chats.Any(chat => chat == null || chat.Messages == null || chat.Messages.Contains(null!)))
-                    throw new JsonException("Invalid chat history.");
-                _canSave = true;
-                return chats;
+                return _repo;
             }
-            catch (Exception ex) when (ex is JsonException or System.Security.Cryptography.CryptographicException)
+
+            int status = ChatRepoHandle.TryCreate(_channel.SessionId, _storeDir, _legacyPath, out ChatRepoHandle? created);
+            if (status != (int)NativeStatus.Ok && TryQuarantineCorruptLegacy())
             {
-                // Keep the original encrypted bytes for recovery before allowing a new history.
-                try
-                {
-                    File.Move(_path, _path + "." + Guid.NewGuid().ToString("N") + ".corrupt");
-                    _canSave = true;
-                    RuntimeLog.Warn("SPOTLIGHT-CHAT", "Unreadable saved chats were quarantined; a new history can be saved.");
-                }
-                catch (Exception moveError) when (moveError is IOException or UnauthorizedAccessException)
-                {
-                    _canSave = false;
-                    RuntimeLog.Warn("SPOTLIGHT-CHAT", "Saved chats could not be quarantined; preserving the original file.");
-                }
-                return new();
+                status = ChatRepoHandle.TryCreate(_channel.SessionId, _storeDir, _legacyPath, out created);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                _canSave = false;
-                RuntimeLog.Warn("SPOTLIGHT-CHAT", "Saved chats could not be read; preserving the original file until a retry succeeds.");
-                return new();
-            }
+
+            ThrowOnError(status, nameof(ChatRepoHandle.TryCreate));
+            _repo = created!;
+            return _repo;
         }
     }
-    internal bool Save(List<SpotlightSavedChat> chats)
+
+    private bool TryQuarantineCorruptLegacy()
     {
-        lock (_gate)
+        if (File.Exists(Path.Combine(_storeDir, "ready")) || !File.Exists(_legacyPath))
         {
-            if (!_canSave) return false;
-            string tempPath = _path + ".tmp";
-            try
+            return false;
+        }
+
+        string corruptPath = $"{_legacyPath}.{DateTime.UtcNow:yyyyMMddHHmmssfff}.corrupt";
+        File.Move(_legacyPath, corruptPath);
+        RuntimeLog.Warn("SPOTLIGHT-CHAT", $"Quarantined corrupt legacy chat store to '{corruptPath}'.");
+        return true;
+    }
+
+    private void OnChannelEvent(string kind, JsonElement ev)
+    {
+        if (!string.Equals(kind, "chatSaved", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        string? chatId = ev.TryGetProperty("chat_id", out JsonElement idProp) ? idProp.GetString() : null;
+        if (string.IsNullOrEmpty(chatId) || !_saveWaiters.TryGetValue(chatId, out List<TaskCompletionSource>? waiters))
+        {
+            return;
+        }
+
+        bool ok = ev.TryGetProperty("ok", out JsonElement okProp) && okProp.GetBoolean();
+        string? error = ev.TryGetProperty("error", out JsonElement errProp) && errProp.ValueKind == JsonValueKind.String
+            ? errProp.GetString()
+            : null;
+
+        TaskCompletionSource[] pending;
+        lock (waiters)
+        {
+            pending = [.. waiters];
+            waiters.Clear();
+        }
+
+        foreach (TaskCompletionSource tcs in pending)
+        {
+            if (ok)
             {
-                string encrypted = DataProtection.Protect(JsonSerializer.Serialize(chats));
-                Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-                File.WriteAllText(tempPath, encrypted);
-                File.Move(tempPath, _path, true);
-                return true;
+                tcs.TrySetResult();
             }
-            catch
+            else
             {
-                try { File.Delete(tempPath); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Best-effort cleanup of temporary chat file. */ }
-                RuntimeLog.Warn("SPOTLIGHT-CHAT", "Could not save chat history.");
-                return false;
+                tcs.TrySetException(new IOException(error ?? "Chat persistence failed."));
             }
         }
     }
 
-    internal Task<bool> SaveAsync(List<SpotlightSavedChat> chats)
-    {
-        var snapshot = new List<SpotlightSavedChat>(chats.Count);
-        for (int i = 0; i < chats.Count; i++)
+    private static string SerializeChat(SpotlightSavedChat chat) =>
+        JsonSerializer.Serialize(new
         {
-            var chat = chats[i];
-            snapshot.Add(new SpotlightSavedChat
-            {
-                Id = chat.Id,
-                Provider = chat.Provider,
-                Model = chat.Model,
-                Draft = chat.Draft,
-                UpdatedUtc = chat.UpdatedUtc,
-                Messages = new List<SpotlightAiMessage>(chat.Messages)
-            });
-        }
-        lock (_saveGate)
-        {
-            _pendingChats = snapshot;
-            if (_saving) return _saveTask;
-            _saving = true;
-            _saveTask = Task.Run(() =>
-            {
-                bool result = true;
-                while (true)
-                {
-                    List<SpotlightSavedChat> pending;
-                    lock (_saveGate)
-                    {
-                        if (_pendingChats == null) { _saving = false; return result; }
-                        pending = _pendingChats;
-                        _pendingChats = null;
-                    }
-                    result = Save(pending);
-                }
-            });
-            return _saveTask;
-        }
-    }
+            chat.Id,
+            chat.Provider,
+            chat.Model,
+            chat.Draft,
+            UpdatedUtcTicks = chat.UpdatedUtc.ToUniversalTime().Ticks,
+            chat.Messages,
+            chat.MessageOffset,
+            chat.TotalMessages,
+        });
 
-    public Task FlushAsync() { lock (_saveGate) return Task.WhenAll(_saveTask, _repository.FlushAsync()); }
+    private static void ThrowOnError(int status, string operation)
+    {
+        if (status == (int)NativeStatus.Ok)
+        {
+            return;
+        }
+
+        if (status == (int)NativeStatus.LimitExceeded)
+        {
+            throw new IOException("Chat persistence queue is full; retry saving.");
+        }
+
+        if (status == (int)NativeStatus.Failure)
+        {
+            throw new IOException($"{operation} failed in native chat store.");
+        }
+
+        NativeResult.RequireSuccess(status, operation);
+    }
 }

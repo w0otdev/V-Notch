@@ -7,7 +7,7 @@ using Xunit;
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed class NativeMediaVolumeIdentityTests
+public sealed partial class NativeMediaVolumeIdentityTests
 {
     [Fact]
     public void OpaqueWindowAppIdsResolveTheOwningExecutable() => SharedStaTestRunner.RunAsync(ct =>
@@ -15,7 +15,9 @@ public sealed class NativeMediaVolumeIdentityTests
         var window = new Window { ShowInTaskbar = false, ShowActivated = false };
         nint hwnd = new WindowInteropHelper(window).EnsureHandle();
         Guid iid = typeof(IPropertyStore).GUID;
-        Marshal.ThrowExceptionForHR(SHGetPropertyStoreForWindow(hwnd, ref iid, out var store));
+        Marshal.ThrowExceptionForHR(SHGetPropertyStoreForWindow(hwnd, in iid, out nint storePtr));
+        var store = (IPropertyStore)Marshal.GetObjectForIUnknown(storePtr);
+        Marshal.Release(storePtr);
         var key = new PropertyKey { Format = new("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 };
         const string source = "VNotch.VolumeTest.7594D76B";
         var value = new PropVariant { Type = 31, Pointer = Marshal.StringToCoTaskMemUni(source) };
@@ -36,8 +38,8 @@ public sealed class NativeMediaVolumeIdentityTests
         return Task.CompletedTask;
     });
 
-    [DllImport("shell32.dll", PreserveSig = true)]
-    private static extern int SHGetPropertyStoreForWindow(nint hwnd, ref Guid iid, out IPropertyStore store);
+    [LibraryImport("shell32.dll")]
+    private static partial int SHGetPropertyStoreForWindow(nint hwnd, in Guid iid, out nint store);
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct PropertyKey { public Guid Format; public uint Id; }

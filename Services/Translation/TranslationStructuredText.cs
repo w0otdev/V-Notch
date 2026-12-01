@@ -1,45 +1,138 @@
-using System;
-using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
-using System.Runtime.InteropServices;
-using System.Threading;
-using System.Threading.Tasks;
-using Markdig;
-using Markdig.Syntax;
-using Markdig.Syntax.Inlines;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using VNotch.Controls;
+using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
-internal static partial class TranslationStructuredText
+internal static class TranslationStructuredText
 {
-    private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
-        .UsePipeTables().UseEmphasisExtras().UseTaskLists().UsePreciseSourceLocation().Build();
+    private sealed record SubSliceDto(
+        [property: JsonPropertyName("offset")] int Offset,
+        [property: JsonPropertyName("length")] int Length);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct VnSubTextSlice
+    internal static bool HasMarkdown(string text)
     {
-        public int offset;
-        public int length;
-    }
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
 
-    internal static bool HasMarkdown(string text) => Markdown.Parse(text, Pipeline).Descendants().Any(node =>
-        node is not (ParagraphBlock or LiteralInline or ContainerInline or LineBreakInline) ||
-        node is EmphasisInline or LinkInline);
+        List<MarkdownIrOp> ops = AiMarkdown.ParseIr(text, linkImages: true);
+        for (int i = 0; i < ops.Count; i++)
+        {
+            if (ops[i].Kind is not (
+                MarkdownIrOpKind.StartParagraph or
+                MarkdownIrOpKind.EndParagraph or
+                MarkdownIrOpKind.Text or
+                MarkdownIrOpKind.SoftBreak or
+                MarkdownIrOpKind.HardBreak))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     internal static bool IsEmoji(string element) => ContainsEmoji(element.AsSpan());
 
-    private static unsafe bool ContainsEmoji(ReadOnlySpan<char> element)
+    internal static bool IsOnlyIcons(string text) => ContainsOnlyIcons(text, allowWhitespace: true);
+
+    internal static unsafe string NormalizeSocialIcons(string text)
     {
-        if (element.IsEmpty) return false;
-        fixed (char* ptr = element)
+        if (string.IsNullOrEmpty(text))
         {
-            vn_translation_structured_contains_emoji(ptr, element.Length, out byte contains);
-            return contains != 0;
+            return text;
         }
+
+        return M11Native.WithUtf8(text, utf8 =>
+        {
+            VnOwnedBytes owned = default;
+            fixed (byte* p = utf8)
+            {
+                if (M11Native.vn_translation_structured_normalize_social_icons_v2(p, (uint)utf8.Length, &owned) != 0)
+                {
+                    owned.Free();
+                    return text;
+                }
+            }
+
+            return M11Native.CopyOwnedUtf8AndFree(ref owned);
+        });
     }
 
-    internal static bool IsOnlyIcons(string text) => ContainsOnlyIcons(text, allowWhitespace: true);
+    internal static bool IsSocialIcon(string? url, string label)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            uri.Scheme != "https" ||
+            !(uri.Host.Equals("fbcdn.net", StringComparison.OrdinalIgnoreCase) ||
+              uri.Host.EndsWith(".fbcdn.net", StringComparison.OrdinalIgnoreCase)) ||
+            !uri.AbsolutePath.StartsWith("/images/emoji.php/", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return ContainsOnlyIcons(label, allowWhitespace: false);
+    }
+
+    internal static async Task<string> TranslateAsync(
+        string text,
+        Func<string, CancellationToken, Task<string>> translate,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        string[]? sourceSignature = SourceSignature(text);
+        if (sourceSignature == null)
+        {
+            return text;
+        }
+
+        string translated = await translate(text, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (!sourceSignature.SequenceEqual(Signature(translated)))
+        {
+            throw new TranslationException("translation.literalsChanged");
+        }
+
+        return translated;
+    }
+
+    private static unsafe bool ContainsEmoji(ReadOnlySpan<char> element)
+    {
+        if (element.IsEmpty)
+        {
+            return false;
+        }
+
+        Span<byte> utf8Buf = stackalloc byte[64];
+        byte[]? rented = null;
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(element.Length);
+        Span<byte> target = maxBytes > utf8Buf.Length
+            ? (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(maxBytes))
+            : utf8Buf;
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(element, target);
+            byte contains = 0;
+            fixed (byte* p = target[..written])
+            {
+                _ = M11Native.vn_translation_structured_contains_emoji_v2(p, (uint)written, &contains);
+            }
+
+            return contains != 0;
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
 
     private static bool ContainsOnlyIcons(string text, bool allowWhitespace)
     {
@@ -47,135 +140,229 @@ internal static partial class TranslationStructuredText
         for (int index = 0; index < text.Length;)
         {
             int length = StringInfo.GetNextTextElementLength(text, index);
-            var element = text.AsSpan(index, length);
+            ReadOnlySpan<char> element = text.AsSpan(index, length);
             index += length;
-            if (allowWhitespace && element.IsWhiteSpace()) continue;
-            if (!ContainsEmoji(element)) return false;
+            if (allowWhitespace && element.IsWhiteSpace())
+            {
+                continue;
+            }
+
+            if (!ContainsEmoji(element))
+            {
+                return false;
+            }
+
             any = true;
         }
+
         return any;
     }
 
-    internal static string NormalizeSocialIcons(string text) => NormalizeSocialIcons(text, null);
-
-    private static string NormalizeSocialIcons(string text, MarkdownDocument? document)
+    private static string? ReadTextOnlyLinkLabel(List<MarkdownIrOp> ops, ref int index)
     {
-        if (!text.Contains("fbcdn.net", StringComparison.OrdinalIgnoreCase)) return text;
-        var edits = (document ?? Markdown.Parse(text, Pipeline)).Descendants<LinkInline>()
-            .Where(link => link.Span.Start >= 0 && IsSocialIcon(link))
-            .OrderByDescending(link => link.Span.Start);
-        foreach (var link in edits)
+        var sb = new StringBuilder();
+        bool valid = true;
+        while (++index < ops.Count)
         {
-            string label = string.Concat(link.OfType<LiteralInline>().Select(l => l.Content.ToString()));
-            text = text.Remove(link.Span.Start, link.Span.Length).Insert(link.Span.Start, label);
+            MarkdownIrOp child = ops[index];
+            if (child.Kind == MarkdownIrOpKind.EndLink)
+            {
+                return valid ? sb.ToString() : null;
+            }
+
+            if (child.Kind == MarkdownIrOpKind.Text)
+            {
+                sb.Append(child.Text);
+            }
+            else
+            {
+                valid = false;
+            }
         }
-        return text;
-    }
 
-    internal static bool IsSocialIcon(LinkInline link)
-    {
-        if (!Uri.TryCreate(link.Url, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
-            !(uri.Host.Equals("fbcdn.net", StringComparison.OrdinalIgnoreCase) ||
-              uri.Host.EndsWith(".fbcdn.net", StringComparison.OrdinalIgnoreCase)) ||
-            !uri.AbsolutePath.StartsWith("/images/emoji.php/", StringComparison.Ordinal)) return false;
-        if (link.Any(child => child is not LiteralInline)) return false;
-        string label = string.Concat(link.OfType<LiteralInline>().Select(l => l.Content.ToString()));
-        return ContainsOnlyIcons(label, allowWhitespace: false);
-    }
-
-    internal static async Task<string> TranslateAsync(string text, Func<string, CancellationToken, Task<string>> translate, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        var sourceSignature = SourceSignature(text);
-        if (sourceSignature == null) return text;
-        string translated = await translate(text, ct).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        if (!sourceSignature.SequenceEqual(Signature(translated)))
-            throw new TranslationException("translation.literalsChanged");
-        return translated;
+        return null;
     }
 
     private static string[]? SourceSignature(string text)
     {
-        var document = Markdown.Parse(text, Pipeline);
-        bool hasProse = document.Descendants<LiteralInline>().Any(l =>
-            l.Parent is not LinkInline { IsAutoLink: true } &&
-            HasLetterOutsideShortcodes(l.Content.ToString().AsSpan()));
-        return hasProse ? Signature(text, document) : null;
+        List<MarkdownIrOp> ops = AiMarkdown.ParseIr(text, linkImages: true);
+        if (!HasProseOutsideCodeAndAutolinks(ops))
+        {
+            return null;
+        }
+
+        return Signature(text);
     }
 
-    private static bool HasLetterOutsideShortcodes(ReadOnlySpan<char> text)
+    private static bool HasProseOutsideCodeAndAutolinks(List<MarkdownIrOp> ops)
     {
-        if (text.IsEmpty) return false;
-        return vn_translation_structured_has_letter_outside_shortcodes(text, text.Length, out byte has) == 0 && has != 0;
-    }
+        bool inCodeBlock = false;
+        for (int i = 0; i < ops.Count; i++)
+        {
+            MarkdownIrOp op = ops[i];
+            if (op.Kind == MarkdownIrOpKind.StartCodeBlock) { inCodeBlock = true; continue; }
+            if (op.Kind == MarkdownIrOpKind.EndCodeBlock) { inCodeBlock = false; continue; }
+            if (inCodeBlock) continue;
 
-    private static string[] Signature(string text, MarkdownDocument? document = null)
-    {
-        string normalized = NormalizeSocialIcons(text, document);
-        if (normalized != text) document = null;
-        text = normalized;
-        var parts = new List<string>();
-        foreach (var node in (document ?? Markdown.Parse(text, Pipeline)).Descendants())
-        {
-            string? value = node switch
+            if (op.Kind == MarkdownIrOpKind.StartLink)
             {
-                CodeInline code => "code:" + code.Content,
-                CodeBlock code => "block:" + code.Lines.ToString(),
-                LinkInline link => "link:" + link.IsImage + ":" + link.Url + ":" + link.Title,
-                EmphasisInline emphasis => "emphasis:" + emphasis.DelimiterCount,
-                HeadingBlock heading => "heading:" + heading.Level,
-                ListBlock or ListItemBlock or HtmlEntityInline => null,
-                ParagraphBlock or LiteralInline or ContainerInline or LineBreakInline => null,
-                _ => node.GetType().Name
-            };
-            if (value != null) parts.Add(value);
-        }
-        string decoded = System.Net.WebUtility.HtmlDecode(text);
-        for (int index = 0; index < decoded.Length;)
-        {
-            int length = StringInfo.GetNextTextElementLength(decoded, index);
-            var element = decoded.AsSpan(index, length);
-            if (ContainsEmoji(element)) parts.Add(string.Concat("emoji:".AsSpan(), element));
-            index += length;
-        }
-        ReadOnlySpan<char> textSpan = text.AsSpan();
-        Span<VnSubTextSlice> stackSlices = stackalloc VnSubTextSlice[16];
-        VnSubTextSlice[]? heapSlices = null;
-        int rc = vn_translation_structured_find_shortcodes(textSpan, textSpan.Length, stackSlices, stackSlices.Length, out int count);
-        if (rc == -2 && count > stackSlices.Length)
-        {
-            heapSlices = new VnSubTextSlice[count];
-            rc = vn_translation_structured_find_shortcodes(textSpan, textSpan.Length, heapSlices, heapSlices.Length, out count);
-        }
-        if (rc == 0 && count > 0)
-        {
-            ReadOnlySpan<VnSubTextSlice> slices = heapSlices != null ? heapSlices.AsSpan(0, count) : stackSlices[..count];
-            for (int i = 0; i < slices.Length; i++)
+                if (HasLinkProse(ops, ref i, op.Text)) return true;
+                continue;
+            }
+
+            if (op.Kind == MarkdownIrOpKind.Text && HasLetterOutsideShortcodes(op.Text ?? string.Empty))
             {
-                VnSubTextSlice s = slices[i];
-                parts.Add(string.Concat("shortcode:".AsSpan(), textSpan.Slice(s.offset, s.length)));
+                return true;
             }
         }
+
+        return false;
+    }
+
+    private static bool HasLinkProse(List<MarkdownIrOp> ops, ref int index, string? url)
+    {
+        string? textOnly = ReadTextOnlyLinkLabel(ops, ref index);
+        if (textOnly == null)
+        {
+            return true;
+        }
+
+        return !string.Equals(textOnly, url, StringComparison.Ordinal) &&
+               HasLetterOutsideShortcodes(textOnly);
+    }
+
+    private static unsafe bool HasLetterOutsideShortcodes(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        return M11Native.WithUtf8(text, static utf8 =>
+        {
+            byte has = 0;
+            fixed (byte* p = utf8)
+            {
+                return M11Native.vn_translation_structured_has_letter_outside_shortcodes_v2(
+                    p, (uint)utf8.Length, &has) == 0 && has != 0;
+            }
+        });
+    }
+
+    private static string[] Signature(string text)
+    {
+        text = NormalizeSocialIcons(text);
+        List<MarkdownIrOp> ops = AiMarkdown.ParseIr(text, linkImages: true);
+        var parts = new List<string>();
+        CollectStructuralParts(ops, parts);
+        CollectEmojis(text, parts);
+        CollectShortcodes(text, parts);
         parts.Sort(StringComparer.Ordinal);
         return parts.ToArray();
     }
 
-    [LibraryImport("VNotch.Native.dll")]
-    private static unsafe partial int vn_translation_structured_contains_emoji(
-        char* elem_ptr, int elem_len, out byte out_contains);
+    private static void CollectStructuralParts(List<MarkdownIrOp> ops, List<string> parts)
+    {
+        bool inCodeBlock = false;
+        var codeBlock = new StringBuilder();
+        for (int i = 0; i < ops.Count; i++)
+        {
+            MarkdownIrOp op = ops[i];
+            if (op.Kind == MarkdownIrOpKind.StartCodeBlock)
+            {
+                inCodeBlock = true;
+                codeBlock.Clear();
+                continue;
+            }
 
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_translation_structured_find_shortcodes(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        Span<VnSubTextSlice> outSlices,
-        int sliceCap,
-        out int outCount);
+            if (op.Kind == MarkdownIrOpKind.EndCodeBlock)
+            {
+                inCodeBlock = false;
+                parts.Add("block:" + codeBlock);
+                continue;
+            }
 
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_translation_structured_has_letter_outside_shortcodes(
-        ReadOnlySpan<char> textPtr,
-        int textLen,
-        out byte outHasLetter);
+            if (inCodeBlock)
+            {
+                if (op.Kind == MarkdownIrOpKind.Text) codeBlock.Append(op.Text);
+                continue;
+            }
+
+            string? marker = MapStructuralOp(op);
+            if (marker != null)
+            {
+                parts.Add(marker);
+            }
+        }
+    }
+
+    private static string? MapStructuralOp(MarkdownIrOp op) => op.Kind switch
+    {
+        MarkdownIrOpKind.CodeInline => "code:" + op.Text,
+        MarkdownIrOpKind.StartLink => $"link:{op.Text}:{op.SecondaryText}",
+        MarkdownIrOpKind.StartEmphasis => "emphasis:1",
+        MarkdownIrOpKind.StartStrong => "emphasis:2",
+        MarkdownIrOpKind.StartHeading => "heading:" + op.Param,
+        MarkdownIrOpKind.StartBlockQuote => "quote",
+        MarkdownIrOpKind.StartTable => "table",
+        MarkdownIrOpKind.StartTableHead => "thead",
+        MarkdownIrOpKind.StartTableRow => "trow",
+        MarkdownIrOpKind.StartTableCell => "tcell",
+        MarkdownIrOpKind.StartStrikethrough => "strike",
+        MarkdownIrOpKind.Rule => "rule",
+        MarkdownIrOpKind.TaskCheck => "task:" + op.Param,
+        _ => null,
+    };
+
+    private static void CollectEmojis(string text, List<string> parts)
+    {
+        string decoded = WebUtility.HtmlDecode(text);
+        for (int index = 0; index < decoded.Length;)
+        {
+            int length = StringInfo.GetNextTextElementLength(decoded, index);
+            ReadOnlySpan<char> element = decoded.AsSpan(index, length);
+            if (ContainsEmoji(element))
+            {
+                parts.Add(string.Concat("emoji:".AsSpan(), element));
+            }
+
+            index += length;
+        }
+    }
+
+    private static unsafe void CollectShortcodes(string text, List<string> parts) =>
+        M11Native.WithUtf8(text, utf8 =>
+        {
+            VnOwnedBytes owned = default;
+            fixed (byte* p = utf8)
+            {
+                if (M11Native.vn_translation_structured_find_shortcodes_v2(p, (uint)utf8.Length, &owned) != 0)
+                {
+                    owned.Free();
+                    return true;
+                }
+            }
+
+            string json = M11Native.CopyOwnedUtf8AndFree(ref owned);
+            if (string.IsNullOrEmpty(json) || json == "[]")
+            {
+                return true;
+            }
+
+            SubSliceDto[]? slices = JsonSerializer.Deserialize<SubSliceDto[]>(json);
+            if (slices is null)
+            {
+                return true;
+            }
+
+            foreach (SubSliceDto slice in slices)
+            {
+                if (slice.Offset >= 0 && slice.Length > 0 && slice.Offset + slice.Length <= utf8.Length)
+                {
+                    parts.Add("shortcode:" + Encoding.UTF8.GetString(utf8.Slice(slice.Offset, slice.Length)));
+                }
+            }
+
+            return true;
+        });
 }

@@ -1,28 +1,16 @@
 using System.Globalization;
 using System.IO;
 using System.Net.Http;
-using System.Runtime.InteropServices;
 using System.Text.Json;
+using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
 internal sealed record CurrencyRate(string Base, string Quote, decimal Rate, DateOnly Date, DateOnly Checked);
 internal sealed record CurrencyConversion(SelectedPrice Price, string Target, decimal Amount, CurrencyRate? Rate, bool Cached);
 
-internal sealed partial class CurrencyRateService
+internal sealed class CurrencyRateService
 {
-    [LibraryImport("VNotch.Native.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int vn_currency_rate_validate(
-        ReadOnlySpan<char> basePtr, int baseLen,
-        ReadOnlySpan<char> quotePtr, int quoteLen,
-        ReadOnlySpan<char> srcPtr, int srcLen,
-        ReadOnlySpan<char> tgtPtr, int tgtLen,
-        byte rateInBounds,
-        int rateDateDayNumber,
-        int rateCheckedDayNumber,
-        int todayDayNumber,
-        out byte outValid);
-
     private static readonly HttpClient Client = new(NetworkPrivacy.Handler(NetworkFeature.CurrencyRates))
     { Timeout = TimeSpan.FromSeconds(8), MaxResponseContentBufferSize = 16384 };
     internal static CurrencyRateService Shared { get; } = new();
@@ -92,20 +80,41 @@ internal sealed partial class CurrencyRateService
         finally { _gate.Release(); }
     }
 
-    private static bool Valid(CurrencyRate rate, string source, string target, DateOnly today)
+    private static unsafe bool Valid(CurrencyRate rate, string source, string target, DateOnly today)
     {
-        if (string.IsNullOrEmpty(rate.Base) || string.IsNullOrEmpty(rate.Quote)) return false;
+        if (string.IsNullOrEmpty(rate.Base) || string.IsNullOrEmpty(rate.Quote))
+        {
+            return false;
+        }
+
         byte inBounds = rate.Rate > 0 && rate.Rate <= 1_000_000_000m ? (byte)1 : (byte)0;
-        return vn_currency_rate_validate(
-            rate.Base.AsSpan(), rate.Base.Length,
-            rate.Quote.AsSpan(), rate.Quote.Length,
-            source.AsSpan(), source.Length,
-            target.AsSpan(), target.Length,
-            inBounds,
-            rate.Date.DayNumber,
-            rate.Checked.DayNumber,
-            today.DayNumber,
-            out byte valid) == 0 && valid != 0;
+        int dateDay = rate.Date.DayNumber;
+        int checkedDay = rate.Checked.DayNumber;
+        int todayDay = today.DayNumber;
+        var quad = new M11Native.Utf8Quad(rate.Base, rate.Quote, source, target);
+        return M11Native.WithUtf8Quad(in quad, (b, q, s, t) =>
+        {
+            byte valid = 0;
+            fixed (byte* pB = b, pQ = q, pS = s, pT = t)
+            {
+                var req = new M11Native.VnCurrencyRateValidateReq
+                {
+                    BaseUtf8 = (nint)pB,
+                    QuoteUtf8 = (nint)pQ,
+                    SourceUtf8 = (nint)pS,
+                    TargetUtf8 = (nint)pT,
+                    BaseLen = (uint)b.Length,
+                    QuoteLen = (uint)q.Length,
+                    SourceLen = (uint)s.Length,
+                    TargetLen = (uint)t.Length,
+                    RateDateDayNumber = dateDay,
+                    RateCheckedDayNumber = checkedDay,
+                    TodayDayNumber = todayDay,
+                    RateInBounds = inBounds,
+                };
+                return M11Native.vn_currency_rate_validate_v2(&req, &valid) == 0 && valid != 0;
+            }
+        });
     }
 
     private static CurrencyConversion Convert(SelectedPrice price, string target, CurrencyRate rate, bool cached) =>
