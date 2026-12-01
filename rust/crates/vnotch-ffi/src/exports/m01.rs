@@ -2009,7 +2009,7 @@ mod tests {
     }
 
     #[test]
-    fn promoted_and_v2_slider_exports_roundtrip_under_miri() {
+    fn v2_slider_overscroll_and_metrics_roundtrip_under_miri() {
         let over_req = VnElasticSliderOverscrollRequest {
             overflow_px: 12.0,
             usable_width: 100.0,
@@ -2039,7 +2039,10 @@ mod tests {
             unsafe { vn_elastic_slider_compute_metrics_v2(&raw const met_req, &raw mut met_out) };
         assert_eq!(rc_m, 0);
         assert!((met_out.fraction - 0.5).abs() < 1e-12 && met_out.tick_count == 10);
+    }
 
+    #[test]
+    fn v2_slider_layout_roundtrip_under_miri() {
         let lay_req = VnElasticSliderLayoutRequest {
             value: 50.0,
             min_val: 0.0,
