@@ -1,7 +1,5 @@
 //! Timeline position solver, progress prediction engine, and transport seek helpers.
 
-use core::time::Duration;
-
 /// Windows `TimeSpan` / `.NET` ticks per millisecond (`10_000`).
 pub const TICKS_PER_MILLISECOND: i64 = 10_000;
 /// Windows `TimeSpan` / `.NET` ticks per second (`10_000_000`).
@@ -26,7 +24,6 @@ const DURATION_CHANGE_SEEK_TICKS: i64 = 650 * TICKS_PER_MILLISECOND;
 const USER_SEEK_DEBOUNCE_TICKS: i64 = 2_500 * TICKS_PER_MILLISECOND;
 const USER_SEEK_PAUSE_GRACE_TICKS: i64 = 3_200 * TICKS_PER_MILLISECOND;
 const PAUSE_CONFIRMATION_TICKS: i64 = 700 * TICKS_PER_MILLISECOND;
-const PREVIOUS_TRACK_REQUEST_TICKS: i64 = 5 * TICKS_PER_SECOND;
 const LARGE_SNAP_DEBOUNCE_TICKS: i64 = 600 * TICKS_PER_MILLISECOND;
 
 /// Playback timeline state matching `VNotch.Services.ProgressState` and `VnProgressState`.
@@ -888,14 +885,6 @@ impl ProgressEngine {
         *self = Self::new();
     }
 
-    /// Returns `true` when 60Hz tick updates should be emitted to UI.
-    #[must_use]
-    pub const fn requires_position_updates(&self) -> bool {
-        !self.is_indeterminate
-            && ((self.is_playing && matches!(self.state, ProgressState::Playing))
-                || matches!(self.state, ProgressState::Seeking))
-    }
-
     /// Processes a new SMTC/browser progress snapshot at `now_utc_ticks`.
     pub fn on_media_snapshot(&mut self, snapshot: ProgressSnapshot, now_utc_ticks: i64) {
         let snap_ts = snapshot.timestamp_utc_ticks;
@@ -947,30 +936,6 @@ impl ProgressEngine {
         self.seek_debounce_end_utc_ticks = now_utc_ticks.saturating_add(USER_SEEK_DEBOUNCE_TICKS);
         self.seek_pause_grace_until_utc_ticks =
             now_utc_ticks.saturating_add(USER_SEEK_PAUSE_GRACE_TICKS);
-        self.pending_pause_confirmation = false;
-        self.pending_pause_started_utc_ticks = 0;
-    }
-
-    /// Arms acceptance of a backward/zero jump after a user previous-track action.
-    pub fn notify_previous_track_requested(&mut self, now_utc_ticks: i64) {
-        self.previous_track_request_until_utc_ticks =
-            now_utc_ticks.saturating_add(PREVIOUS_TRACK_REQUEST_TICKS);
-    }
-
-    /// Updates optimistic play/pause state from user control commands.
-    pub fn notify_user_play_pause(&mut self, is_playing: bool, now_utc_ticks: i64) {
-        if !is_playing && self.is_playing {
-            self.base_position_ticks = self.clamp_pos(self.predict_pos(now_utc_ticks));
-            self.base_time_utc_ticks = now_utc_ticks;
-            self.is_playing = false;
-            self.state = ProgressState::Paused;
-        } else if is_playing && !self.is_playing {
-            self.base_time_utc_ticks = now_utc_ticks;
-            self.is_playing = true;
-            self.state = ProgressState::Playing;
-        } else {
-            return;
-        }
         self.pending_pause_confirmation = false;
         self.pending_pause_started_utc_ticks = 0;
     }
@@ -1352,12 +1317,6 @@ impl MediaTransportLogic {
     #[must_use]
     pub const fn clamp_seek_target(target_ticks: i64, duration_ticks: i64) -> i64 {
         clamp_position(target_ticks, duration_ticks)
-    }
-
-    /// Converts a [`Duration`] to `.NET` ticks saturating at `i64::MAX`.
-    #[must_use]
-    pub fn duration_to_ticks(duration: Duration) -> i64 {
-        i64::try_from(duration.as_nanos() / 100).unwrap_or(i64::MAX)
     }
 }
 

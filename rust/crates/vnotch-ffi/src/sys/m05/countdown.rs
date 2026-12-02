@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::task::AbortHandle;
-use vnotch_core::power::{CalendarDayTicker, CountdownEngine, CountdownTickPod, TICKS_PER_SECOND};
+use vnotch_core::power::{CalendarDayTicker, CountdownEngine, CountdownTickPod};
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
@@ -207,17 +207,6 @@ impl CountdownHost {
         }
     }
 
-    /// Evaluates one local date key rollover (`yyyymmdd`) on the shared [`CalendarDayTicker`].
-    pub fn check_day_rollover(&self, date_key: i32) -> bool {
-        if !self.inner.calendar_day_tick_enabled.load(Ordering::Acquire) || date_key <= 0 {
-            return false;
-        }
-        let year = date_key / 10_000;
-        let month = u8::try_from((date_key / 100) % 100).unwrap_or(1);
-        let day = u8::try_from(date_key % 100).unwrap_or(1);
-        self.inner.day_ticker.lock().tick(year, month, day)
-    }
-
     /// Schedules a cancel-safe 100 ms countdown + 30 s calendar day-rollover actor loop.
     pub fn try_schedule_restart(&self) {
         let mut guard = self.tick_abort.lock();
@@ -256,10 +245,4 @@ async fn run_countdown_actor(inner: Arc<CountdownInner>, cancel: Arc<ActorCancel
             }
         }
     }
-}
-
-/// Converts whole seconds to 100ns ticks.
-#[must_use]
-pub const fn seconds_to_ticks(secs: i64) -> i64 {
-    secs.saturating_mul(TICKS_PER_SECOND)
 }

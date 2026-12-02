@@ -7,7 +7,6 @@
 
 use core::ffi::c_void;
 use parking_lot::Mutex;
-use vnotch_core::glass::score_d3d9_adapter;
 use windows::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_FAILED,
 };
@@ -490,44 +489,10 @@ pub extern "system" fn vn_glass_gpu_diagnostics(
     })
 }
 
-/// Stops and joins the background `BackdropComposite` worker cleanly (`vn_backdrop_shutdown`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_backdrop_shutdown() -> i32 {
+/// Stops and joins the background `BackdropComposite` worker cleanly (`vn_backdrop_shutdown_v2` helper).
+pub(super) fn backdrop_shutdown() -> i32 {
     ffi_guard(|| {
         backdrop_composite::shutdown();
-        Ok(())
-    })
-}
-
-/// ABI 2.2 UTF-8 adapter scoring export (`vn_glass_score_d3d9_adapter_utf8`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_glass_score_d3d9_adapter_utf8(
-    description: *const u8,
-    len: i32,
-    vendor_id: u32,
-    out_score: *mut i64,
-) -> i32 {
-    ffi_guard(|| {
-        let Ok(len_u) = usize::try_from(len) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        if !valid_mut_ptr(out_score) || (len_u > 0 && description.is_null()) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let text = if len_u == 0 {
-            ""
-        } else {
-            // SAFETY: caller guarantees `description` points to `len_u` readable UTF-8 bytes.
-            let bytes = unsafe { core::slice::from_raw_parts(description, len_u) };
-            let Ok(s) = core::str::from_utf8(bytes) else {
-                return Err(VnStatus::InvalidArg);
-            };
-            s
-        };
-        // SAFETY: `out_score` is non-null and writable.
-        unsafe {
-            *out_score = score_d3d9_adapter(text, vendor_id);
-        }
         Ok(())
     })
 }

@@ -95,10 +95,6 @@ impl PackageCache {
             },
         );
     }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-    }
 }
 
 /// Case-insensitive ASCII substring check matching `VnPrivProcContainsConsumer`.
@@ -555,11 +551,6 @@ impl PrivacyConsumersHost {
             .map(str::to_owned)
     }
 
-    /// Clears the bounded package cache.
-    pub fn clear_package_cache(&self) {
-        self.pkg_cache.lock().clear();
-    }
-
     /// Resolves a UWP package display name using cache first, falling back to WinRT `PackageManager`.
     #[must_use]
     pub fn resolve_package_display(&self, family: &str, now_sec: i64) -> String {
@@ -572,21 +563,6 @@ impl PrivacyConsumersHost {
         });
         self.cache_package(family, &resolved, now_sec);
         resolved
-    }
-
-    /// Checks if any service `ImagePath` or running process matches `consumer_name`.
-    #[must_use]
-    pub fn contains_consumer(&self, consumer_name: &str) -> bool {
-        let procs = take_process_snapshot();
-        if procs
-            .iter()
-            .any(|p| contains_consumer_icase(&p.exe_name, consumer_name))
-        {
-            return true;
-        }
-        cached_service_image_paths()
-            .iter()
-            .any(|path| contains_consumer_icase(path, consumer_name))
     }
 }
 
@@ -877,13 +853,6 @@ impl ObsIncrementalLog {
     pub const fn is_active(&self) -> bool {
         self.tailer.is_active()
     }
-}
-
-/// Polls OBS log tail, Bandicam output lock, `FFmpeg` process command lines, and overlay windows.
-#[must_use]
-pub fn poll_screen_recorders(obs_log: &mut ObsIncrementalLog) -> RecorderPollResult {
-    let procs = take_process_snapshot();
-    poll_screen_recorders_with_procs(&procs, obs_log)
 }
 
 fn poll_screen_recorders_with_procs(

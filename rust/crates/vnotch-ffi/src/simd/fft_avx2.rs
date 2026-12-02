@@ -11,33 +11,7 @@ use vnotch_core::VnCoreError;
 use vnotch_core::audio::dsp::fft_forward;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use vnotch_core::audio::dsp::fft_twiddles;
-use vnotch_core::audio::{ComplexF32, hamming_window, is_valid_fft_length};
-
-/// Computes Hamming-windowed forward FFT (scaled by `1/N`), using AVX2+FMA when supported.
-///
-/// # Errors
-/// Returns [`VnCoreError::InvalidArg`] if `samples.len()` is invalid or `out_fft.len() < samples.len()`.
-pub fn windowed_fft_fast(samples: &[f32], out_fft: &mut [ComplexF32]) -> Result<(), VnCoreError> {
-    let n = samples.len();
-    if !is_valid_fft_length(n) || out_fft.len() < n {
-        return Err(VnCoreError::InvalidArg(
-            "invalid FFT input or output length",
-        ));
-    }
-    let window = hamming_window(n)?;
-    for ((dst, &sample), &win) in out_fft[..n].iter_mut().zip(samples).zip(window) {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "Parity with C++ `static_cast<float>(samples[i] * window[i])`"
-        )]
-        let windowed = (f64::from(sample) * win) as f32;
-        *dst = ComplexF32 {
-            x: windowed,
-            y: 0.0,
-        };
-    }
-    fft_forward_fast(&mut out_fft[..n])
-}
+use vnotch_core::audio::{ComplexF32, is_valid_fft_length};
 
 /// Computes an in-place forward FFT (scaled by `1/N`), dispatching to AVX2+FMA on capable CPUs.
 ///
@@ -316,19 +290,20 @@ mod tests {
     fn simd_fft_matches_scalar_core_across_all_valid_sizes() {
         for shift in 2..=12 {
             let n = 1usize << shift;
-            let samples: Vec<f32> = (0..n)
+            let samples: Vec<ComplexF32> = (0..n)
                 .map(|i| {
                     #[allow(clippy::cast_precision_loss, reason = "i <= 4096")]
                     let fi = i as f32;
-                    0.7 * (fi * 0.13).sin() - 0.25 * (fi * 0.41).cos()
+                    ComplexF32 {
+                        x: 0.7 * (fi * 0.13).sin() - 0.25 * (fi * 0.41).cos(),
+                        y: 0.0,
+                    }
                 })
                 .collect();
-            let mut scalar = vec![ComplexF32::default(); n];
-            let mut fast = vec![ComplexF32::default(); n];
-            vnotch_core::audio::FftEngine::global()
-                .windowed_fft(&samples, &mut scalar)
-                .unwrap();
-            windowed_fft_fast(&samples, &mut fast).unwrap();
+            let mut scalar = samples.clone();
+            let mut fast = samples;
+            fft_forward(&mut scalar).unwrap();
+            fft_forward_fast(&mut fast).unwrap();
             for (s, f) in scalar.iter().zip(&fast) {
                 assert!((s.x - f.x).abs() <= 1e-6);
                 assert!((s.y - f.y).abs() <= 1e-6);

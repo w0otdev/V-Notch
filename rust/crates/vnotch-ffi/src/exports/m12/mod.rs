@@ -28,18 +28,6 @@ mod tests {
     }
 
     #[test]
-    fn policy_adapter_scoring_and_interaction_round_trip() {
-        let mut score = 0i64;
-        let utf8 = b"NVIDIA GeForce RTX 4090";
-        let utf8_len = i32::try_from(utf8.len()).unwrap_or(0);
-        assert_eq!(
-            vn_glass_score_d3d9_adapter_utf8(utf8.as_ptr(), utf8_len, 0x10DE, &raw mut score),
-            VnStatus::Ok as i32
-        );
-        assert!(score > 0);
-    }
-
-    #[test]
     fn presenter_abi_invalid_arg_guards() {
         let mut out_res = VnGlassPresenterOpenResult::default();
         assert_eq!(
@@ -62,7 +50,7 @@ mod tests {
             vn_glass_presenter_destroy(999_999),
             VnStatus::InvalidArg as i32
         );
-        assert_eq!(vn_backdrop_shutdown(), VnStatus::Ok as i32);
+        assert_eq!(vn_backdrop_shutdown_v2(), VnStatus::Ok as i32);
     }
 
     #[repr(C, align(16))]
@@ -295,19 +283,6 @@ mod tests {
             0
         );
         assert!(amp > 0.0 && margin >= 12);
-    }
-
-    #[test]
-    fn abi_v2_gpu_frame_prep_roundtrip() {
-        let mut frame = VnGpuFrame {
-            width: 100,
-            height: 60,
-            ..Default::default()
-        };
-        frame.lens[0][0] = 100.0;
-        frame.lens[1][0] = 60.0;
-        assert_eq!(vn_glass_prepare_gpu_frame_v2(&raw mut frame), 0);
-        assert!((frame.lens[0][1] - 0.01).abs() < 1e-6);
     }
 
     #[test]

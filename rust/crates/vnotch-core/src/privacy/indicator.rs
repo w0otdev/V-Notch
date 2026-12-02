@@ -138,27 +138,6 @@ pub fn normalize_app_name_slice_utf8(raw: &str) -> (usize, usize) {
     (0, raw.len())
 }
 
-/// Returns `(start_u16, len_u16)` for UTF-16 `ConsentStore` key slices (ABI 2.1 parity).
-#[must_use]
-pub fn normalize_app_name_slice_utf16(raw: &[u16]) -> (usize, usize) {
-    let is_ws_u16 = |c: u16| char::from_u32(u32::from(c)).is_some_and(is_unicode_ws);
-    if raw.iter().all(|&c| is_ws_u16(c)) {
-        return (0, raw.len());
-    }
-    if let Some(last_hash) = raw.iter().rposition(|&c| c == u16::from(b'#')) {
-        let part = &raw[last_hash + 1..];
-        if !part.iter().all(|&c| is_ws_u16(c)) {
-            return (last_hash + 1, part.len());
-        }
-    }
-    if let Some(underscore) = raw.iter().position(|&c| c == u16::from(b'_'))
-        && underscore > 0
-    {
-        return (0, underscore);
-    }
-    (0, raw.len())
-}
-
 /// Inputs for [`evaluate_mic_gate`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MicGateInput {

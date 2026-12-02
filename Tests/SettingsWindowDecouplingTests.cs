@@ -405,7 +405,6 @@ public class SettingsWindowDecouplingTests
             ApplyCount++;
             if (CompleteApply != null) await CompleteApply();
             AppliedSettings = settings;
-            SettingsApplied?.Invoke(this, settings);
         }
 
         public Task<(NotchSettings Settings, bool RequiresRestart)> ImportAsync(string filePath, NotchSettings? currentSettings = null, CancellationToken ct = default)
@@ -418,7 +417,5 @@ public class SettingsWindowDecouplingTests
         }
 
         public bool IsAutoStartEnabled() => false;
-
-        public event EventHandler<NotchSettings>? SettingsApplied;
     }
 }

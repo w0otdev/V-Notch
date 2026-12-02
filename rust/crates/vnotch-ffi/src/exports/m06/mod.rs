@@ -26,8 +26,6 @@ mod tests {
         assert_eq!(size_of::<SubjectBounds>(), 24);
         assert_eq!(size_of::<SmtcThumbnailInputs>(), 20);
         assert_eq!(size_of::<VnSmartCropEngineConfig>(), 40);
-        assert_eq!(size_of::<VnSmartCropSessionCreateReq>(), 32);
-        assert_eq!(size_of::<VnSmartCropInferReq>(), 40);
         assert_eq!(size_of::<VnSmartCropAnalyzeReq>(), 64);
         assert_eq!(size_of::<VnSmartCropRequest>(), 72);
         assert_eq!(size_of::<VnColorRequest>(), 88);
@@ -109,13 +107,8 @@ mod tests {
     }
 
     #[test]
-    fn engine_and_session_handles_reject_invalid_and_destroy_safely() {
-        assert_eq!(vn_smartcrop_session_destroy(0), VnStatus::Ok as i32);
+    fn engine_handles_reject_invalid_and_destroy_safely() {
         assert_eq!(vn_smartcrop_engine_destroy(0), VnStatus::Ok as i32);
-        assert_eq!(
-            vn_smartcrop_session_cancel(999_999),
-            VnStatus::InvalidArg as i32
-        );
         assert_eq!(
             vn_smartcrop_engine_unload(999_999, 0),
             VnStatus::InvalidArg as i32
@@ -233,21 +226,6 @@ mod tests {
         assert_eq!(
             pods::ensure_disjoint_slices(&[(px_ptr, 64), (det_ptr.cast::<u8>(), det_bytes)]),
             Err(VnStatus::InvalidArg)
-        );
-        let req = VnSmartCropInferReq {
-            pixels: px_ptr,
-            length: 64,
-            width: 4,
-            height: 4,
-            stride: 16,
-            capacity: 3549,
-            _pad: 0,
-            detections: det_ptr,
-        };
-        let (mut count, mut dml) = (0i32, 0u8);
-        assert_eq!(
-            vn_smartcrop_session_infer_req(0, &raw const req, &raw mut count, &raw mut dml),
-            VnStatus::InvalidArg as i32
         );
     }
 

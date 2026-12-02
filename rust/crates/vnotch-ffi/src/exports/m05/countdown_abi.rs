@@ -117,18 +117,6 @@ pub extern "system" fn vn_countdown_parse_duration(
     })
 }
 
-/// Enables or pauses the 30s calendar day-rollover tick flag on a `CountdownHandle` (`vn_calendar_set_day_tick_enabled`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_calendar_set_day_tick_enabled(countdown_handle: i64, enabled: u8) -> i32 {
-    ffi_guard(|| {
-        let host = COUNTDOWN_HOSTS
-            .acquire(countdown_handle)
-            .ok_or(VnStatus::InvalidArg)?;
-        host.set_day_tick_enabled(enabled != 0);
-        Ok(())
-    })
-}
-
 /// Writes canonical calendar strip geometry (`vn_calendar_get_geometry_v2`).
 #[unsafe(no_mangle)]
 #[allow(

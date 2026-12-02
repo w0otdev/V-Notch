@@ -5,10 +5,8 @@ mod pods;
 
 pub use abi_v2::*;
 pub use pods::{
-    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLyricLinePod, VnLyricWordPod,
-    VnLyricsParseRequest, VnParsedLyricsWire, VnProgressTickPod, VnSubtitleFetchRequest,
-    VnTogglePinRequest, VnTotpRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq,
-    VnVolumeUtf8PairReq,
+    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnProgressTickPod, VnSubtitleFetchRequest,
+    VnTogglePinRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq,
 };
 
 #[cfg(test)]
@@ -16,7 +14,6 @@ mod tests {
     use std::mem::{align_of, size_of};
     use std::ptr::{null, null_mut};
 
-    use vnotch_core::lyrics::LyricFormatKind;
     use vnotch_core::media::artwork::detect_content_bounds;
 
     use super::*;
@@ -26,14 +23,10 @@ mod tests {
     fn abi_v2_pods_match_natural_sizes_and_alignment() {
         assert_eq!(size_of::<VnProgressTickPod>(), 24);
         assert_eq!(align_of::<VnProgressTickPod>(), 8);
-        assert_eq!(size_of::<VnLyricWordPod>(), 24);
-        assert_eq!(size_of::<VnLyricLinePod>(), 24);
         assert_eq!(size_of::<VnTogglePinRequest>(), 16);
         assert_eq!(size_of::<VnArtworkBoundsRequest>(), 48);
         assert_eq!(size_of::<VnArtworkBoundsResult>(), 16);
         assert_eq!(size_of::<VnSubtitleFetchRequest>(), 16);
-        assert_eq!(size_of::<VnLyricsParseRequest>(), 24);
-        assert_eq!(size_of::<VnTotpRequest>(), 24);
     }
 
     #[test]
@@ -100,62 +93,13 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_session_parse_blob_and_krc_roundtrip() {
+    fn lyrics_session_create_and_destroy_roundtrip() {
         let mut lyrics_h: i64 = 0;
         assert_eq!(
             vn_lyrics_session_create(0, 64, &raw mut lyrics_h),
             VnStatus::Ok as i32
         );
-        let lrc = b"[00:01.00]Hello\n[00:02.50]World\n";
-        let req = VnLyricsParseRequest {
-            bytes: lrc.as_ptr(),
-            len: u32::try_from(lrc.len()).unwrap_or(0),
-            kind: LyricFormatKind::Lrc as i32,
-            encoding: 0,
-            reserved: 0,
-        };
-        let mut out = VnOwnedBytes::empty();
-        assert_eq!(
-            vn_lyrics_parse_blob(&raw const req, &raw mut out),
-            VnStatus::Ok as i32
-        );
-        // SAFETY: `vn_lyrics_parse_blob` guarantees `out.ptr` points to `out.len` valid bytes.
-        let slice = unsafe { std::slice::from_raw_parts(out.ptr, out.len as usize) };
-        let decoded = postcard::from_bytes::<VnParsedLyricsWire>(slice);
-        assert!(decoded.is_ok());
-        if let Ok(wire) = decoded {
-            assert_eq!(wire.lines.len(), 2);
-            assert!(wire.text_utf8.contains("Hello"));
-        }
-        assert_eq!(vn_free_bytes(out.ptr, out.len), VnStatus::Ok as i32);
         assert_eq!(vn_lyrics_session_destroy(lyrics_h), VnStatus::Ok as i32);
-        assert_eq!(
-            vn_lyrics_decode_krc(null(), 4, &raw mut out),
-            VnStatus::InvalidArg as i32
-        );
-    }
-
-    #[test]
-    fn spotify_totp_abi_v2_roundtrip() {
-        let secret = b"12345678901234567890";
-        let req = VnTotpRequest {
-            secret: secret.as_ptr(),
-            timestamp_ms: 59_000,
-            secret_len: u32::try_from(secret.len()).unwrap_or(0),
-            reserved: 0,
-        };
-        let mut digits = [0u8; 6];
-        let mut out_len = 0u32;
-        assert_eq!(
-            vn_spotify_totp_generate(&raw const req, digits.as_mut_ptr(), 4, &raw mut out_len),
-            VnStatus::BufferTooSmall as i32
-        );
-        assert_eq!(out_len, 6);
-        assert_eq!(
-            vn_spotify_totp_generate(&raw const req, digits.as_mut_ptr(), 6, &raw mut out_len),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(&digits, b"287082");
     }
 
     fn make_4x4_box_bgra() -> Vec<u8> {
@@ -282,13 +226,6 @@ mod tests {
         .into_owned();
         assert_eq!(id, "dQw4w9WgXcQ");
         assert_eq!(vn_free_bytes(vid.ptr, vid.len), 0);
-
-        let mut aliases = VnOwnedBytes::empty();
-        assert_eq!(
-            vn_media_session_volume_process_aliases_v2(&raw mut aliases),
-            0
-        );
-        assert!(aliases.len > 10 && vn_free_bytes(aliases.ptr, aliases.len) == 0);
     }
 
     #[test]
@@ -337,33 +274,6 @@ mod tests {
         let mut matched = 0u8;
         assert_eq!(
             vn_media_session_volume_matches_source_v2(&raw const m_req, &raw mut matched),
-            0
-        );
-        assert_eq!(matched, 1);
-    }
-
-    #[test]
-    fn miri_safe_m10_abi_v2_volume_exe_and_token_helpers() {
-        let mut matched = 0u8;
-        let pair = VnVolumeUtf8PairReq {
-            first_utf8: b"path\\Spotify.exe|0".as_ptr(),
-            second_utf8: b"Spotify".as_ptr(),
-            first_len: 18,
-            second_len: 7,
-        };
-        assert_eq!(
-            vn_media_session_volume_matches_executable_v2(&raw const pair, &raw mut matched),
-            0
-        );
-        assert_eq!(matched, 1);
-        let tok_pair = VnVolumeUtf8PairReq {
-            first_utf8: b"Spotify Music".as_ptr(),
-            second_utf8: b"Spotify".as_ptr(),
-            first_len: 13,
-            second_len: 7,
-        };
-        assert_eq!(
-            vn_media_session_volume_contains_source_token_v2(&raw const tok_pair, &raw mut matched),
             0
         );
         assert_eq!(matched, 1);

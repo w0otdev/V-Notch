@@ -12,8 +12,8 @@ use vnotch_core::glass::{
     box_blur_horizontal, box_blur_horizontal_parallel, build_refraction_lut, build_refraction_rows,
     build_refraction_rows_parallel, clamp_capture_origin, compute_capture_interval_ms,
     compute_cpu_rim_opacities, compute_rim_width, compute_sampling_margin, compute_squircle_lut,
-    edge_bend_gain, frame_fingerprint_fnv1a, gaussian_box_radii, prepare_lens_constants,
-    refraction_amplitude, sample_backdrop_optics, should_submit_frame, step_dynamic_fresnel,
+    edge_bend_gain, frame_fingerprint_fnv1a, gaussian_box_radii, refraction_amplitude,
+    sample_backdrop_optics, should_submit_frame, step_dynamic_fresnel,
 };
 
 use super::pods::{
@@ -22,7 +22,7 @@ use super::pods::{
     VnGlassBackdropOpticsOutV2, VnGlassBoxBlurReq, VnGlassClampOriginReq, VnGlassFrameCheckReq,
     VnGlassFrameHistoryState, VnGlassGaussianRadiiReq, VnGlassHash128, VnGlassInteractionStateV2,
     VnGlassMapParamsV2, VnGlassRefractRenderReq, VnGlassRefractionAmpReq, VnGlassRefractionLutReq,
-    VnGlassSamplingMarginReq, VnGlassSubmitFrameReq, VnGpuFrame,
+    VnGlassSamplingMarginReq, VnGlassSubmitFrameReq,
 };
 use crate::abi::{VnStatus, ffi_guard};
 use crate::exports::m07::ensure_disjoint_slices;
@@ -969,15 +969,5 @@ pub extern "system" fn vn_glass_compute_sampling_margin_v2(
             edge_bend: r.edge_bend,
         });
         write_mut(out_margin, margin)
-    })
-}
-
-/// Precomputes derived shader lens constants in `VnGpuFrame` (`vn_glass_prepare_gpu_frame_v2`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_glass_prepare_gpu_frame_v2(inout_frame: *mut VnGpuFrame) -> i32 {
-    ffi_guard(|| {
-        let mut frame = read_req(inout_frame)?;
-        prepare_lens_constants(&mut frame.lens);
-        write_mut(inout_frame, frame)
     })
 }

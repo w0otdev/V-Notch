@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using VNotch.Controllers;
 using VNotch.Models;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 
@@ -15,7 +16,7 @@ public sealed class SecurityAuditTests
     public void SensitiveDataScrubber_RedactsSpotifyCookie()
     {
         string input = "User logged in with cookie: sp_dc=AQB_secret_token_12345ABCDE in session";
-        string scrubbed = SensitiveDataScrubber.Scrub(input);
+        string scrubbed = SecurityNative.ScrubSensitiveText(input);
 
         Assert.DoesNotContain("AQB_secret_token_12345ABCDE", scrubbed);
         Assert.Contains("sp_dc=[REDACTED]", scrubbed);
@@ -25,7 +26,7 @@ public sealed class SecurityAuditTests
     public void SensitiveDataScrubber_RedactsGoogleApiKey() //example key lol
     {
         string input = "Calling YouTube API with key=AIzaSyD_abc1234567890XYZ_abcdef12345678";
-        string scrubbed = SensitiveDataScrubber.Scrub(input);
+        string scrubbed = SecurityNative.ScrubSensitiveText(input);
 
         Assert.DoesNotContain("AIzaSyD_abc1234567890XYZ_abcdef12345678", scrubbed);
         Assert.Contains("AIza[REDACTED]", scrubbed);
@@ -35,7 +36,7 @@ public sealed class SecurityAuditTests
     public void SensitiveDataScrubber_RedactsDpapiCiphertext()
     {
         string input = "Saved encrypted value enc:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA12345678 to disk";
-        string scrubbed = SensitiveDataScrubber.Scrub(input);
+        string scrubbed = SecurityNative.ScrubSensitiveText(input);
 
         Assert.DoesNotContain("AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA12345678", scrubbed);
         Assert.Contains("enc:[REDACTED]", scrubbed);
@@ -45,7 +46,7 @@ public sealed class SecurityAuditTests
     public void SensitiveDataScrubber_RedactsBearerToken()
     {
         string input = "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.t-ID";
-        string scrubbed = SensitiveDataScrubber.Scrub(input);
+        string scrubbed = SecurityNative.ScrubSensitiveText(input);
 
         Assert.DoesNotContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", scrubbed);
         Assert.Contains("Bearer [REDACTED]", scrubbed);
@@ -55,7 +56,7 @@ public sealed class SecurityAuditTests
     public void SensitiveDataScrubber_RedactsSensitiveUrlQueryParameters()
     {
         string input = "https://api.example.com/v1?api_key=secret_value_123&client_secret=secret_xyz";
-        string scrubbed = SensitiveDataScrubber.Scrub(input);
+        string scrubbed = SecurityNative.ScrubSensitiveText(input);
 
         Assert.DoesNotContain("secret_value_123", scrubbed);
         Assert.DoesNotContain("secret_xyz", scrubbed);

@@ -1,64 +1,14 @@
-using System.Diagnostics;
 using System.IO;
 using Microsoft.Win32;
 using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed class NativePipelineOptimizationTests(ITestOutputHelper output)
+public sealed class NativePipelineOptimizationTests
 {
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void NativeYoloxRunsWithCpuOrPreferredDirectMlWithoutManagedTensorAllocations(bool preferDml)
-    {
-        string directory = AppContext.BaseDirectory, model = Path.Combine(directory, "Models", "yolox_nano.onnx");
-        TraceYolox(preferDml, $"create started; runtime={Environment.Version}; os={Environment.OSVersion}; cores={Environment.ProcessorCount}; modelExists={File.Exists(model)}");
-        (SmartCropSessionSafeHandle session, bool backend) = SmartCropSessionSafeHandle.Create(model, directory, preferDml);
-        TraceYolox(preferDml, $"create completed; backend={backend}");
-        using (session)
-        {
-            if (!preferDml) Assert.False(backend);
-            byte[] pixels = new byte[64 * 64 * 4];
-            var detections = new ImagingNative.VnCoreDetection[SmartCropSessionSafeHandle.MinDetectionCapacity];
-            TraceYolox(preferDml, "warmup started");
-            _ = session.Infer(pixels, 64, 64, 256, detections, out _);
-            TraceYolox(preferDml, "measured inference started");
-            var stopwatch = Stopwatch.StartNew();
-            long allocated = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < 5; ++i)
-                _ = session.Infer(pixels, 64, 64, 256, detections, out backend);
-            long delta = GC.GetAllocatedBytesForCurrentThread() - allocated;
-            stopwatch.Stop();
-            TraceYolox(preferDml, $"measured inference completed; backend={backend}; allocated={delta}");
-            Assert.Equal(0, delta);
-            output.WriteLine($"YOLOX backend={(backend ? "DirectML" : "CPU")}, mean={stopwatch.Elapsed.TotalMilliseconds / 5:F2} ms, managed tensor allocations={delta} bytes");
-        }
-    }
-
-    private void TraceYolox(bool preferDml, string stage)
-    {
-        string message = $"{DateTime.UtcNow:O} preferDml={preferDml}: {stage}";
-        output.WriteLine(message);
-        // xUnit's buffered output can disappear with testhost. Flush each native
-        // phase to a separate artifact, outside the allocation measurement.
-        string? directory = Environment.GetEnvironmentVariable("VNOTCH_TEST_DIAGNOSTICS_DIRECTORY");
-        if (string.IsNullOrWhiteSpace(directory)) return;
-        try
-        {
-            Directory.CreateDirectory(directory);
-            File.AppendAllText(Path.Combine(directory, $"native-yolox-{Environment.ProcessId}-{preferDml}.log"), message + Environment.NewLine);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            output.WriteLine($"Could not persist YOLOX diagnostic: {ex.Message}");
-        }
-    }
-
     [Theory]
     [InlineData(140, 140, 20)]
     [InlineData(220, 30, 80)]

@@ -8,8 +8,7 @@ use vnotch_core::foundation::controls::{
     WordClockInput, analog_clock_calculate_face_radius, analog_clock_compute_hand_angles,
     analog_clock_compute_ticks, elastic_slider_compute_indicator_layout,
     elastic_slider_compute_metrics, elastic_slider_eval_mouse, highlighted_text_fill_mask_utf8,
-    progress_format_time, progress_interpolate_ticks, timer_format_remaining,
-    timer_parse_custom_time, word_clock_format_time,
+    progress_format_time, progress_interpolate_ticks, word_clock_format_time,
 };
 use vnotch_core::foundation::math::{
     CategoryPillMotionInput, ClipboardReflowInput, MenuNavStepInput, MenuSurfaceMotionState,
@@ -1757,54 +1756,6 @@ pub unsafe extern "system" fn vn_progress_format_time_utf8(
     out_len: *mut u32,
 ) -> i32 {
     ffi_guard(|| write_utf8_exact(&progress_format_time(time_ticks), out_utf8, cap, out_len))
-}
-
-/// Parses a custom timer string as UTF-8 (`vn_timer_parse_custom_time_utf8`).
-///
-/// # Safety
-/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn vn_timer_parse_custom_time_utf8(
-    input: *const u8,
-    input_len: u32,
-    out_ticks: *mut i64,
-    out_valid: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if out_ticks.is_null() || out_valid.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: UTF-8 slice validated by `read_utf8`.
-        let text = unsafe { read_utf8(input, input_len) }?;
-        let parsed = timer_parse_custom_time(text);
-        // SAFETY: Output pointers checked non-null above.
-        unsafe {
-            ptr::write(out_ticks, parsed.unwrap_or(0));
-            ptr::write(out_valid, u8::from(parsed.is_some()));
-        }
-        Ok(())
-    })
-}
-
-/// Formats remaining timer duration as UTF-8 (`vn_timer_format_remaining_utf8`).
-///
-/// # Safety
-/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn vn_timer_format_remaining_utf8(
-    remaining_ticks: i64,
-    out_utf8: *mut u8,
-    cap: u32,
-    out_len: *mut u32,
-) -> i32 {
-    ffi_guard(|| {
-        write_utf8_exact(
-            &timer_format_remaining(remaining_ticks),
-            out_utf8,
-            cap,
-            out_len,
-        )
-    })
 }
 
 /// Computes naturally aligned 60 analog clock tick segments (`vn_analog_clock_compute_ticks_v2`).

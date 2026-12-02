@@ -107,26 +107,3 @@ pub struct VnWebcamGpuCreateRequest {
     pub height: i32,
 }
 const _: () = assert!(size_of::<VnWebcamGpuCreateRequest>() == 16);
-
-/// Request payload for `vn_webcam_validate_and_copy_plane` (`56` bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VnWebcamPlaneCopyRequest {
-    /// Source plane byte buffer pointer.
-    pub src: *const u8,
-    /// Source plane layout descriptor.
-    pub desc: VnWebcamPlaneDesc,
-    /// Byte length of the readable source buffer (`>= desc.buffer_capacity`).
-    pub src_cap: u32,
-    /// Pixel format (`VnWebcamPixelFormat`: `0=Bgra8..6=Bgr24`).
-    pub format: u32,
-    /// Alpha interpretation (`0=Premultiplied, 1=Straight, 2=Ignore`).
-    pub alpha_mode: i32,
-    /// Destination `BGRA8` byte buffer pointer.
-    pub dst: *mut u8,
-    /// Destination row pitch in bytes (`>= desc.width * 4`).
-    pub dst_pitch: i32,
-    /// Explicit tail padding (`0`).
-    pub reserved: u32,
-}
-const _: () = assert!(size_of::<VnWebcamPlaneCopyRequest>() == 56);

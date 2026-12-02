@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Windows;
 using System.Windows.Automation.Peers;
 using System.Windows.Threading;
@@ -123,10 +122,8 @@ public partial class SettingsWindow
     {
         if (!IsVisible || _firstShowState != FirstShowState.ReadyForRealShow) return;
         _firstShowState = FirstShowState.Shown;
-        var firstOpenProbe = Stopwatch.StartNew();
         PlayEntranceAnimation();
         ShowCpp26BannerIfNeeded();
-        FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings entrance {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
         Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () =>
         {
             if (_isClosing || Dispatcher.HasShutdownStarted) return;

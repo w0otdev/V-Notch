@@ -97,25 +97,6 @@ pub struct VnDialogModelRequest {
 }
 const _: () = assert!(size_of::<VnDialogModelRequest>() == 16);
 
-/// Request struct for `vn_setup_show_message_utf8` (`32` bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VnShowMessageRequest {
-    /// UTF-8 dialog message text.
-    pub text_utf8: *const u8,
-    /// UTF-8 dialog caption title.
-    pub title_utf8: *const u8,
-    /// Byte length of `text_utf8`.
-    pub text_len: u32,
-    /// Byte length of `title_utf8`.
-    pub title_len: u32,
-    /// Dialog mode (`0=YesNoWarning, 1=OkInfo, 2=OkWarning`).
-    pub mode: i32,
-    /// Reserved zero padding.
-    pub reserved: u32,
-}
-const _: () = assert!(size_of::<VnShowMessageRequest>() == 32);
-
 pub(crate) fn to_status(err: &VnCoreError) -> VnStatus {
     VnStatus::from(err)
 }

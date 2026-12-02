@@ -241,9 +241,6 @@ internal static unsafe partial class M05Native
     internal static partial int vn_power_bt_extract_name_from_id(byte* idUtf8, uint idLen, VnOwnedBytes* outNameUtf8);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    internal static partial int vn_power_bt_parse_percentage(byte* buf, uint len, int* outPercentage);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_power_apply_system_power_status_v2(
         VnSystemPowerStatusPod* input,
         VnBatterySnapshotPod* ioSnap);
@@ -480,19 +477,6 @@ internal static unsafe partial class M05Native
 
             return CopyOwnedUtf8AndFree(ref owned);
         });
-
-    internal static int ParseBtBatteryPercentage(ReadOnlySpan<byte> value)
-    {
-        int pct = -1;
-        fixed (byte* p = value)
-        {
-            NativeResult.RequireSuccess(
-                vn_power_bt_parse_percentage(p, (uint)value.Length, &pct),
-                nameof(vn_power_bt_parse_percentage));
-        }
-
-        return pct;
-    }
 
     internal static void ApplySystemPowerStatus(in VnSystemPowerStatusPod status, ref VnBatterySnapshotPod snap)
     {

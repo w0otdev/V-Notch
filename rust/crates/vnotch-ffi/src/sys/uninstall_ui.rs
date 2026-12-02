@@ -37,43 +37,6 @@ impl Drop for LoadedLibrary {
     }
 }
 
-/// Displays a native Win32 `MessageBoxW` from UTF-16 slices (`mode`: `0=YesNo`, `1=OkInfo`, `2=OkWarn`).
-///
-/// # Errors
-/// Returns [`VnCoreError::InvalidArg`] on out-of-range length/mode or interior NUL, or
-/// [`VnCoreError::Failure`] if `MessageBoxW` returns `0`.
-pub fn show_message_utf16(text: &[u16], title: &[u16], mode: i32) -> Result<i32, VnCoreError> {
-    if text.len() > MAX_DIALOG_TEXT_LEN
-        || title.len() > MAX_DIALOG_TEXT_LEN
-        || !(0..=2).contains(&mode)
-    {
-        return Err(VnCoreError::InvalidArg("invalid dialog arguments"));
-    }
-    let mut text_z = Vec::with_capacity(text.len() + 1);
-    text_z.extend_from_slice(text);
-    text_z.push(0);
-    let mut title_z = Vec::with_capacity(title.len() + 1);
-    title_z.extend_from_slice(title);
-    title_z.push(0);
-    show_message_wide_z(&text_z, &title_z, mode)
-}
-
-/// Displays a native Win32 `MessageBoxW` from UTF-8 strings.
-///
-/// # Errors
-/// Returns [`VnCoreError`] on invalid arguments or `MessageBoxW` failure.
-pub fn show_message_utf8(text: &str, title: &str, mode: i32) -> Result<i32, VnCoreError> {
-    if !(0..=2).contains(&mode) {
-        return Err(VnCoreError::InvalidArg("invalid message mode"));
-    }
-    let text_z = to_wide_null(text)?;
-    let title_z = to_wide_null(title)?;
-    if text_z.len() - 1 > MAX_DIALOG_TEXT_LEN || title_z.len() - 1 > MAX_DIALOG_TEXT_LEN {
-        return Err(VnCoreError::InvalidArg("dialog text exceeds 32768 units"));
-    }
-    show_message_wide_z(&text_z, &title_z, mode)
-}
-
 fn show_message_wide_z(text_z: &[u16], title_z: &[u16], mode: i32) -> Result<i32, VnCoreError> {
     let buttons = match mode {
         0 => MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,

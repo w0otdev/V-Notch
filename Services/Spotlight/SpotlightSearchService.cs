@@ -158,8 +158,6 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
         engine?.UpdatePrefs(BuildLocaleJson());
     }
 
-    internal Task WarmupAsync() => EnsureWarmedUpAsync(CancellationToken.None);
-
     public void Dispose()
     {
         SpotlightEngineHandle? engine;

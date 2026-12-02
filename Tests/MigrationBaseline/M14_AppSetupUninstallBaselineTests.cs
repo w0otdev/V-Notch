@@ -195,29 +195,6 @@ public sealed class M14_AppSetupUninstallBaselineTests : IDisposable
         Assert.Empty(failures);
     }
 
-    [Fact]
-    public unsafe void NativeSetupDialogs_InvalidArguments_ReturnVnErrInvalidArgWithoutShowingDialog()
-    {
-        int result = 123;
-        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_show_message_utf8(null, null));
-
-        byte[] textUtf8 = "Confirm uninstall?"u8.ToArray();
-        byte[] titleUtf8 = "V-Notch"u8.ToArray();
-        fixed (byte* pText = textUtf8, pTitle = titleUtf8)
-        {
-            var badMode = new M14Native.VnShowMessageRequest
-            {
-                TextUtf8 = pText,
-                TextLen = (uint)textUtf8.Length,
-                TitleUtf8 = pTitle,
-                TitleLen = (uint)titleUtf8.Length,
-                Mode = 9,
-            };
-            Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_show_message_utf8(&badMode, &result));
-            Assert.Equal(0, result);
-        }
-    }
-
     // =========================================================================
     // InstallDirectoryCleanup: Directory & Install Validation
     // =========================================================================
@@ -920,11 +897,9 @@ public sealed class M14_AppSetupUninstallBaselineTests : IDisposable
     {
         Assert.Equal(16, sizeof(M14Native.VnSessionInitPod));
         Assert.Equal(8, sizeof(M14Native.VnCliDecision));
-        Assert.Equal(12, sizeof(M14Native.VnSetupProgressPod));
         Assert.Equal(24, sizeof(M14Native.VnCliParseRequest));
         Assert.Equal(24, sizeof(M14Native.VnManifestEntryRef));
         Assert.Equal(16, sizeof(M14Native.VnDialogModelRequest));
-        Assert.Equal(32, sizeof(M14Native.VnShowMessageRequest));
 
         Assert.Equal(VnErrInvalidArg, M14Native.vn_session_create(null, null, 0, null));
         Assert.Equal(VnErrInvalidArg, M14Native.vn_events_drain(0, null, 0, null));
@@ -938,7 +913,6 @@ public sealed class M14_AppSetupUninstallBaselineTests : IDisposable
         Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_cancel_install(0, 1));
         Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_execute_uninstall_steps(null, 0, null, null));
         Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_build_dialog_model(0, null, null));
-        Assert.Equal(VnErrInvalidArg, M14Native.vn_setup_show_message_utf8(null, null));
 
         Assert.Equal(VnOk, VNotchSessionHandle.DestroyRaw(0));
         Assert.Equal(VnOk, VNotchSessionHandle.DestroyRaw(-1));

@@ -7,13 +7,12 @@
 
 use vnotch_core::translation::currency::{
     RateWindowInput, currency_for_language, decimal_places, has_conflicting_currency,
-    is_supported_currency, normalize_amount, resolve_currency_token_owned,
-    try_parse_selected_price, validate_rate_window,
+    is_supported_currency, try_parse_selected_price, validate_rate_window,
 };
 
 use super::pods::{
-    VnCurrencyRateValidateReq, VnSelectedPriceParseOut, VnUtf8PairReq, VnUtf8QuadReq,
-    ensure_out_ptr, ensure_out_u8, read_req, read_utf8_opt, to_status, write_out, write_out_bool,
+    VnCurrencyRateValidateReq, VnSelectedPriceParseOut, VnUtf8QuadReq, ensure_out_ptr,
+    ensure_out_u8, read_req, read_utf8_opt, to_status, write_out, write_out_bool,
     write_owned_str_or_empty,
 };
 use crate::abi::{VnOwnedBytes, ffi_guard};
@@ -56,42 +55,6 @@ pub extern "system" fn vn_currency_for_language_v2(
     ffi_guard(|| {
         let lang = read_utf8_opt(lang_utf8, lang_len, true)?;
         write_owned_str_or_empty(out_utf8, currency_for_language(lang).unwrap_or(""))
-    })
-}
-
-/// Resolves currency token/symbol (`s0 = token`, `s1 = source`, `s2 = local_dollar`) (`vn_currency_resolve_token_v2`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_currency_resolve_token_v2(
-    req: *const VnUtf8QuadReq,
-    out_utf8: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        let r = read_req(req)?;
-        let token = read_utf8_opt(r.s0_utf8, r.s0_len, true)?;
-        let source = read_utf8_opt(r.s1_utf8, r.s1_len, true)?;
-        let local_dollar = read_utf8_opt(r.s2_utf8, r.s2_len, true)?;
-        let resolved =
-            resolve_currency_token_owned(token, source, local_dollar).unwrap_or_default();
-        write_owned_str_or_empty(out_utf8, &resolved)
-    })
-}
-
-/// Normalizes amount string (`first = value`, `second = currency`) (`vn_currency_normalize_amount_v2`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_currency_normalize_amount_v2(
-    req: *const VnUtf8PairReq,
-    out_valid: *mut u8,
-    out_utf8: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_u8(out_valid)?;
-        ensure_out_ptr(out_utf8)?;
-        let r = read_req(req)?;
-        let value = read_utf8_opt(r.first_utf8, r.first_len, true)?;
-        let currency = read_utf8_opt(r.second_utf8, r.second_len, true)?;
-        let normalized = normalize_amount(value, currency);
-        write_out_bool(out_valid, normalized.is_some())?;
-        write_owned_str_or_empty(out_utf8, &normalized.unwrap_or_default())
     })
 }
 

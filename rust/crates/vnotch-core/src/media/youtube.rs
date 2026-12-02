@@ -1526,17 +1526,6 @@ impl YoutubeQuotaCooldown {
     }
 }
 
-/// Computes `date + 1d + 8h` in `.NET` ticks matching `YouTubeQuotaCooldown.cpp:66-69`.
-#[must_use]
-pub const fn next_quota_reset_ticks(now_ticks: i64) -> i64 {
-    const TICKS_PER_DAY: i64 = 86_400 * TICKS_PER_SECOND;
-    const TICKS_PER_8H: i64 = 8 * 3_600 * TICKS_PER_SECOND;
-    let date_ticks = now_ticks - (now_ticks % TICKS_PER_DAY);
-    date_ticks
-        .saturating_add(TICKS_PER_DAY)
-        .saturating_add(TICKS_PER_8H)
-}
-
 /// Computes `date + 1d + 8h` in Unix seconds matching `YouTubeQuotaCooldown.cpp:66-69`.
 #[must_use]
 pub const fn next_quota_reset_unix_sec(now_unix_sec: i64) -> i64 {

@@ -32,7 +32,7 @@ use super::backdrop_layers::{
     LayerEnumState, MAX_WINDOWS, OverlayCheck, WindowLayer, collect_layers,
     is_unredirected_tool_overlay,
 };
-use super::window_backdrop::{DEBUG_INFO, DEBUG_TARGET, WindowCaptureCache};
+use super::window_backdrop::{DEBUG_INFO, WindowCaptureCache};
 
 const PW_RENDERFULLCONTENT: u32 = 2;
 const MISMATCH_THRESHOLD: i32 = 40;
@@ -348,14 +348,6 @@ fn engine() -> &'static CompositorEngine {
         done: Condvar::new(),
         epoch: Instant::now(),
     })
-}
-
-/// Writes debug counters and updates `DEBUG_TARGET` (`vn_backdrop_freshness_debug`).
-pub fn freshness_debug(hwnd: isize, out_values: &mut [i32; 28]) {
-    DEBUG_TARGET.store(hwnd, Ordering::Relaxed);
-    for (dst, src) in out_values.iter_mut().zip(DEBUG_INFO.iter()) {
-        *dst = src.load(Ordering::Relaxed);
-    }
 }
 
 /// Composes `width x height` desktop BGRA pixels at `(x, y)` excluding own process windows.

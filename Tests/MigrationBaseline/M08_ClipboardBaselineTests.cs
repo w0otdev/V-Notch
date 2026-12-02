@@ -272,7 +272,7 @@ public sealed class M08_ClipboardBaselineTests : IDisposable
     }
 
     [Fact]
-    public async Task DirectoryImportSafety_And_NativeBufferStream_WorkOffline()
+    public async Task DirectoryImportSafety_WorksOffline()
     {
         string scanRoot = CreateSubDir("scan");
         string f1 = Path.Combine(scanRoot, "a.txt");
@@ -284,19 +284,6 @@ public sealed class M08_ClipboardBaselineTests : IDisposable
         await Assert.ThrowsAsync<IOException>(() => store.ImportAsync(new ClipboardCapture { FilePaths = [@"\??\C:\file.txt"] }));
         var okImport = await store.ImportAsync(new ClipboardCapture { FilePaths = [f1] });
         Assert.NotNull(okImport.Entry);
-
-        byte[] largeBytes = new byte[150_000];
-        for (int i = 0; i < largeBytes.Length; i++) largeBytes[i] = (byte)(i % 251);
-
-        using var dst = new NativeBufferStream();
-        dst.Write(largeBytes, 0, largeBytes.Length);
-        Assert.Equal(largeBytes, dst.ReadBuffered(static b => b.ToArray()));
-        dst.SetLength(10);
-        Assert.Equal(10, dst.Length);
-        dst.Seek(-4, SeekOrigin.End);
-        byte[] tail = new byte[4];
-        Assert.Equal(4, dst.Read(tail, 0, 4));
-        Assert.Equal(largeBytes[6..10], tail);
     }
 
     [Fact]
@@ -554,9 +541,21 @@ public sealed class M08_ClipboardBaselineTests : IDisposable
         Assert.NotEqual(VnOk, M08Native.vn_clipboard_store_open(0, null, out _));
         Assert.Equal(VnErrInvalidArg, M08Native.vn_clipboard_store_close(0));
         Assert.Equal(VnErrInvalidArg, M08Native.vn_clipboard_store_close(-1));
-        Assert.Throws<ArgumentException>(() => ClipboardStoreSafeHandle.Open("", M08Native.VnClipboardPolicyPod.CreateDefault()));
-
-        var policy = M08Native.VnClipboardPolicyPod.CreateDefault();
+        var policy = new M08Native.VnClipboardPolicyPod
+        {
+            MaxUnpinnedEntries = M08Native.DefaultMaxUnpinnedEntries,
+            RetentionDays = M08Native.DefaultRetentionDays,
+            SensitiveTtlSeconds = M08Native.DefaultSensitiveTtlSeconds,
+            MaxImportItems = M08Native.DefaultMaxImportItems,
+            MaxImportContents = M08Native.DefaultMaxImportContents,
+            AutoDeleteSensitive = 1,
+            AllowNetworkArtwork = 0,
+            MaxUnpinnedBytes = M08Native.DefaultMaxUnpinnedBytes,
+            ApprovalThresholdBytes = M08Native.DefaultApprovalThresholdBytes,
+            MaxArchiveExtractBytes = M08Native.DefaultMaxArchiveExtractBytes,
+            MaxDropImageBytes = M08Native.DefaultMaxDropImageBytes,
+        };
+        Assert.Throws<ArgumentException>(() => ClipboardStoreSafeHandle.Open("", policy));
         using var pin = MakePin("135790");
         string leakRoot = CreateSubDir("abi22-leak");
         for (int cycle = 0; cycle < 20; cycle++)

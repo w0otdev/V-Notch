@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using VNotch.Controls;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.Tests.Fixtures;
 using Xunit;
@@ -199,14 +200,14 @@ public sealed class HotPathRegressionTests(ITestOutputHelper output)
     [InlineData("https://example.com?token=sk-abcdefghijk&x=1", "https://example.com?token=[REDACTED]&x=1")]
     [InlineData("x-goog-api-key: secret; Authorization: Bearer abc.def", "x-goog-api-key: [REDACTED]; Authorization: Bearer [REDACTED]")]
     public void ScrubberRedactsWholeValuesIncludingNestedTokenFormats(string input, string expected)
-        => Assert.Equal(expected, SensitiveDataScrubber.Scrub(input));
+        => Assert.Equal(expected, SecurityNative.ScrubSensitiveText(input));
 
     [Fact]
     public void ScrubberBoundsPathologicalInput()
     {
         var input = new string('a', 200_000) + "! api_key=private-value";
         var timer = Stopwatch.StartNew();
-        var result = SensitiveDataScrubber.Scrub(input);
+        var result = SecurityNative.ScrubSensitiveText(input);
         Assert.DoesNotContain("private-value", result);
         Assert.True(timer.Elapsed < TimeSpan.FromSeconds(3), $"Scrubbing took {timer.Elapsed}.");
     }
@@ -231,7 +232,7 @@ public sealed class HotPathRegressionTests(ITestOutputHelper output)
         HighlightedText.SetQuery(block, "hello world");
         Measure("matched-query title", 1000, () => HighlightedText.SetText(block, ++index % 2 == 0 ? "Hello world" : "Hello there"));
         string input = "sp_dc=cookie123; api_key=my-private-key Authorization: Bearer abc.def password=pass";
-        Measure("scrub mixed secrets", 1000, () => SensitiveDataScrubber.Scrub(input));
+        Measure("scrub mixed secrets", 1000, () => SecurityNative.ScrubSensitiveText(input));
     });
 
     private double MeasureMorph(FrameworkElement icon, Action<DrawingContext> render,

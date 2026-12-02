@@ -20,14 +20,6 @@ internal sealed record TranslationOptions
     internal int TimeoutSeconds { get; init; } = 90;
     internal bool EnableHumanizer { get; init; } = true;
 
-    internal unsafe bool CanReuseCachedResults(TranslationOptions previous)
-    {
-        M11Native.VnTranslationOptionsV2 cur = ToNative();
-        M11Native.VnTranslationOptionsV2 prev = previous.ToNative();
-        byte canReuse = 0;
-        return M11Native.vn_transoptions_can_reuse_cached_v2(&cur, &prev, &canReuse) == 0 && canReuse != 0;
-    }
-
     internal static TranslationOptions From(NotchSettings settings) => new()
     {
         ModelIdleMinutes = settings.TranslationModelIdleMinutes,

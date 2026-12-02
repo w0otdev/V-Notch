@@ -97,57 +97,8 @@ internal static unsafe partial class M13Native
         internal int Height;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct VnWebcamPlaneCopyRequest
-    {
-        internal byte* Src;
-        internal VnWebcamPlaneDesc Desc;
-        internal uint SrcCap;
-        internal uint Format;
-        internal int AlphaMode;
-        internal byte* Dst;
-        internal int DstPitch;
-        internal uint Reserved;
-    }
-
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_webcam_enumerate_devices(VnOwnedBytes* outJson);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_webcam_validate_and_copy_plane(VnWebcamPlaneCopyRequest* req);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_webcam_convert_rgb_in_place(
-        byte* pixels,
-        int length,
-        byte isRgba,
-        int alphaMode);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_webcam_convert_gray8_to_bgra8(
-        byte* src,
-        int pixelCount,
-        byte* dst);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_webcam_convert_nv12_to_bgra8(
-        byte* src,
-        int width,
-        int height,
-        byte* dst);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_webcam_convert_yuy2_to_bgra8(
-        byte* src,
-        int pixelCount,
-        byte* dst);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_webcam_convert_rgb24_to_bgra8(
-        byte* src,
-        int pixelCount,
-        byte isBgr,
-        byte* dst);
 
     internal static IReadOnlyList<WebcamDeviceDto> EnumerateColorDevices()
     {
@@ -168,60 +119,6 @@ internal static unsafe partial class M13Native
         finally
         {
             owned.Free();
-        }
-    }
-
-    internal static int ValidateAndCopyPlane(in VnWebcamPlaneCopyRequest req)
-    {
-        VnWebcamPlaneCopyRequest local = req;
-        return vn_webcam_validate_and_copy_plane(&local);
-    }
-
-    internal static int ConvertRgbInPlace(Span<byte> pixels, bool isRgba, int alphaMode)
-    {
-        fixed (byte* pPixels = pixels)
-        {
-            return vn_webcam_convert_rgb_in_place(
-                pPixels,
-                pixels.Length,
-                isRgba ? (byte)1 : (byte)0,
-                alphaMode);
-        }
-    }
-
-    internal static int ConvertGray8ToBgra8(ReadOnlySpan<byte> src, int pixelCount, Span<byte> dst)
-    {
-        fixed (byte* pSrc = src)
-        fixed (byte* pDst = dst)
-        {
-            return vn_webcam_convert_gray8_to_bgra8(pSrc, pixelCount, pDst);
-        }
-    }
-
-    internal static int ConvertNv12ToBgra8(ReadOnlySpan<byte> src, int width, int height, Span<byte> dst)
-    {
-        fixed (byte* pSrc = src)
-        fixed (byte* pDst = dst)
-        {
-            return vn_webcam_convert_nv12_to_bgra8(pSrc, width, height, pDst);
-        }
-    }
-
-    internal static int ConvertYuy2ToBgra8(ReadOnlySpan<byte> src, int pixelCount, Span<byte> dst)
-    {
-        fixed (byte* pSrc = src)
-        fixed (byte* pDst = dst)
-        {
-            return vn_webcam_convert_yuy2_to_bgra8(pSrc, pixelCount, pDst);
-        }
-    }
-
-    internal static int ConvertRgb24ToBgra8(ReadOnlySpan<byte> src, int pixelCount, bool isBgr, Span<byte> dst)
-    {
-        fixed (byte* pSrc = src)
-        fixed (byte* pDst = dst)
-        {
-            return vn_webcam_convert_rgb24_to_bgra8(pSrc, pixelCount, isBgr ? (byte)1 : (byte)0, pDst);
         }
     }
 }

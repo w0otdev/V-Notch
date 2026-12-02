@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr;
 
 use serde::Serialize;
-use vnotch_core::perf::{PerfPresetState, PerfSampleInput, PerfSnapshot, PerfTimestamp};
+use vnotch_core::perf::{PerfSampleInput, PerfSnapshot, PerfTimestamp};
 use vnotch_core::settings::SearchRowSpan;
 
 use crate::abi::{VnOwnedBytes, VnStatus};
@@ -257,64 +257,6 @@ pub struct VnPerfLogPushRequest {
     pub pad0: u32,
 }
 
-/// Naturally aligned ABI 2.2 preset state (`sizeof == 28`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnPerformancePresetState {
-    /// Auto-match animation FPS to monitor Hz (`0`/`1`).
-    pub auto_animation_fps: u8,
-    /// Alignment padding (`0`).
-    pub pad0: [u8; 3],
-    /// Target animation FPS.
-    pub animation_fps: i32,
-    /// Enable blur effects (`0`/`1`).
-    pub enable_blur_effects: u8,
-    /// Enable subject blur (`0`/`1`).
-    pub enable_subject_blur: u8,
-    /// Enable Smart Crop (`0`/`1`).
-    pub enable_smart_crop: u8,
-    /// Show media art background (`0`/`1`).
-    pub show_media_art_background: u8,
-    /// Enable drop shadow (`0`/`1`).
-    pub enable_shadow: u8,
-    /// Whether notch style is liquid-glass (`0`/`1`).
-    pub is_liquid_glass: u8,
-    /// Use GPU refraction (`0`/`1`).
-    pub use_gpu_refraction: u8,
-    /// Use ultimate GPU pacing (`0`/`1`).
-    pub use_ultimate_gpu: u8,
-    /// Liquid Glass target FPS.
-    pub glass_target_fps: i32,
-    /// GPU preference (`0..=2`).
-    pub gpu_preference: i32,
-    /// Process priority (`0` = Normal, `1` = High).
-    pub process_priority: i32,
-}
-
-/// Request struct for `vn_perf_preset_decide_selection_v2` (`sizeof == 16`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VnPresetSelectionRequest {
-    /// Current preset state pointer.
-    pub current: *const VnPerformancePresetState,
-    /// Preferred selection ID (`-2`, `-1`, or `0..=3`).
-    pub preferred_selection: i32,
-    /// Bitflags (`bit0=has_backup`, `bit1=matches_backup`, `bit2=matches_last_preset`).
-    pub flags: u32,
-}
-
-/// Output struct for `vn_perf_preset_decide_selection_v2` (`sizeof == 8`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnPresetSelectionOut {
-    /// Active selection ID (`-2`, `-1`, or `0..=3`).
-    pub active_item: i32,
-    /// Non-zero if a user backup should be captured prior to applying preset.
-    pub should_backup: u8,
-    /// Reserved alignment bytes.
-    pub reserved: [u8; 3],
-}
-
 /// Request struct for `vn_updater_verify_manifest` (`sizeof == 48`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -526,9 +468,6 @@ const _: () = assert!(size_of::<VnPerfSampleInputPod>() == 72);
 const _: () = assert!(size_of::<VnPerfSampleInputsPod>() == 168);
 const _: () = assert!(size_of::<VnPerfSnapshotPod>() == 184);
 const _: () = assert!(size_of::<VnPerfLogPushRequest>() == 32);
-const _: () = assert!(size_of::<VnPerformancePresetState>() == 28);
-const _: () = assert!(size_of::<VnPresetSelectionRequest>() == 16);
-const _: () = assert!(size_of::<VnPresetSelectionOut>() == 8);
 const _: () = assert!(size_of::<VnManifestVerifyRequest>() == 48);
 const _: () = assert!(size_of::<VnAuthenticodeVerifyRequest>() == 24);
 const _: () = assert!(size_of::<VnVersionCompareRequest>() == 24);
@@ -568,25 +507,6 @@ pub unsafe fn read_utf8_slice<'a>(ptr: *const u8, len: u32) -> Result<&'a str, V
     // SAFETY: Propagated caller precondition on `(ptr, len)`.
     let bytes = unsafe { read_byte_slice(ptr, len)? };
     std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
-}
-
-/// Reads a caller-provided UTF-16 slice `(ptr, len)` when `len >= 0`.
-///
-/// # Errors
-/// Returns [`VnStatus::InvalidArg`] if `len < 0` or `len > 0` with a null pointer.
-///
-/// # Safety
-/// Caller must ensure `ptr` (when `len > 0`) points to `len` readable `u16` elements for `'a`.
-pub unsafe fn read_utf16_slice<'a>(ptr: *const u16, len: i32) -> Result<&'a [u16], VnStatus> {
-    if len < 0 || (len > 0 && ptr.is_null()) {
-        return Err(VnStatus::InvalidArg);
-    }
-    let count = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
-    if count == 0 {
-        return Ok(&[]);
-    }
-    // SAFETY: Caller guarantees `ptr` is valid for `count` UTF-16 code units.
-    Ok(unsafe { std::slice::from_raw_parts(ptr, count) })
 }
 
 /// Writes `VnOwnedBytes` into non-null `out`.
@@ -637,47 +557,6 @@ pub fn to_core_row_span(span: &VnSettingsSearchRowSpan) -> Result<SearchRowSpan,
         combined_offset: usize::try_from(span.combined_offset).map_err(|_| VnStatus::InvalidArg)?,
         combined_len: usize::try_from(span.combined_len).map_err(|_| VnStatus::InvalidArg)?,
     })
-}
-
-/// Converts [`VnPerformancePresetState`] into [`PerfPresetState`].
-#[must_use]
-pub const fn to_core_preset_state(s: &VnPerformancePresetState) -> PerfPresetState {
-    PerfPresetState {
-        auto_animation_fps: s.auto_animation_fps != 0,
-        animation_fps: s.animation_fps,
-        enable_blur_effects: s.enable_blur_effects != 0,
-        enable_subject_blur: s.enable_subject_blur != 0,
-        enable_smart_crop: s.enable_smart_crop != 0,
-        show_media_art_background: s.show_media_art_background != 0,
-        enable_shadow: s.enable_shadow != 0,
-        is_liquid_glass: s.is_liquid_glass != 0,
-        use_gpu_refraction: s.use_gpu_refraction != 0,
-        use_ultimate_gpu: s.use_ultimate_gpu != 0,
-        glass_target_fps: s.glass_target_fps,
-        gpu_preference: s.gpu_preference,
-        process_priority: s.process_priority,
-    }
-}
-
-/// Converts [`PerfPresetState`] into [`VnPerformancePresetState`].
-#[must_use]
-pub const fn from_core_preset_state(s: PerfPresetState) -> VnPerformancePresetState {
-    VnPerformancePresetState {
-        auto_animation_fps: s.auto_animation_fps as u8,
-        pad0: [0; 3],
-        animation_fps: s.animation_fps,
-        enable_blur_effects: s.enable_blur_effects as u8,
-        enable_subject_blur: s.enable_subject_blur as u8,
-        enable_smart_crop: s.enable_smart_crop as u8,
-        show_media_art_background: s.show_media_art_background as u8,
-        enable_shadow: s.enable_shadow as u8,
-        is_liquid_glass: s.is_liquid_glass as u8,
-        use_gpu_refraction: s.use_gpu_refraction as u8,
-        use_ultimate_gpu: s.use_ultimate_gpu as u8,
-        glass_target_fps: s.glass_target_fps,
-        gpu_preference: s.gpu_preference,
-        process_priority: s.process_priority,
-    }
 }
 
 /// Converts [`VnPerfSampleInputPod`] into [`PerfSampleInput`].

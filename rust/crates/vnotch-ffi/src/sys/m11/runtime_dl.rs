@@ -307,7 +307,7 @@ async fn fetch_frankfurter_rate(
     parse_frankfurter_rate_body(&body, from, to, today)
 }
 
-/// Inputs for [`convert_selected_price_async`].
+/// Inputs for [`convert_selected_price_with_backoff`].
 pub struct PriceConvertInput<'a> {
     /// Selected price text.
     pub text: &'a str,
@@ -418,21 +418,6 @@ pub async fn convert_selected_price_with_backoff<S: ::std::hash::BuildHasher>(
         target_currency: input.target_currency.to_owned(),
         rate: entry.rate,
     })
-}
-
-/// Converts a selected price string against cached or live Frankfurter v2 exchange rates.
-///
-/// # Errors
-/// Returns [`VnCoreError::InvalidArg`] for non-price text or [`VnCoreError::Failure`] on HTTP errors.
-pub async fn convert_selected_price_async(
-    client: &reqwest::Client,
-    cache_dir: &Path,
-    input: PriceConvertInput<'_>,
-) -> Result<CurrencyConversionResult, VnCoreError> {
-    convert_selected_price_with_backoff::<std::collections::hash_map::RandomState>(
-        client, cache_dir, input, None,
-    )
-    .await
 }
 
 fn stream_sha256_file(file: &mut File) -> Result<(String, u64), VnCoreError> {
@@ -983,7 +968,9 @@ mod tests {
         assert!(rt.is_ok() && client.is_ok());
         if let (Ok(rt), Ok(client)) = (rt, client) {
             let dir = std::env::temp_dir().join("vnotch-m11-cur-validate");
-            let res = rt.block_on(convert_selected_price_async(
+            let res = rt.block_on(convert_selected_price_with_backoff::<
+                std::collections::hash_map::RandomState,
+            >(
                 &client,
                 &dir,
                 PriceConvertInput {
@@ -992,6 +979,7 @@ mod tests {
                     target_currency: "../../evil",
                     override_currency: "",
                 },
+                None,
             ));
             assert!(matches!(
                 res,

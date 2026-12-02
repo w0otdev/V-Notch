@@ -114,60 +114,6 @@ pub trait SecretProtector: Send + Sync {
     }
 }
 
-/// System clipboard I/O seam for safe reading/writing of UTF-8 text snapshots.
-pub trait ClipboardBackend: Send + Sync {
-    /// Reads current UTF-8 text from the clipboard, returning `None` if no text is present.
-    ///
-    /// # Errors
-    /// Returns `VnCoreError::Failure` if the clipboard cannot be opened.
-    fn read_text(&self) -> Result<Option<String>, VnCoreError>;
-
-    /// Writes UTF-8 text to the clipboard.
-    ///
-    /// # Errors
-    /// Returns `VnCoreError::Failure` if the clipboard cannot be updated.
-    fn write_text(&self, text: &str) -> Result<(), VnCoreError>;
-}
-
-/// Master audio endpoint control seam (WASAPI in `vnotch-ffi`).
-pub trait AudioHardware: Send + Sync {
-    /// Reads current master scalar volume in `[0.0, 1.0]` and mute state.
-    ///
-    /// # Errors
-    /// Returns `VnCoreError::Failure` if the audio endpoint is unavailable.
-    fn get_master_volume(&self) -> Result<(f32, bool), VnCoreError>;
-
-    /// Sets master scalar volume in `[0.0, 1.0]` and mute state.
-    ///
-    /// # Errors
-    /// Returns `VnCoreError::InvalidArg` if `scalar` is out of range or non-finite.
-    fn set_master_volume(&self, scalar: f32, muted: bool) -> Result<(), VnCoreError>;
-}
-
-/// GPU glass capture/presentation seam (WGC/D3D11/D3D9Ex in `vnotch-ffi`).
-pub trait GpuGlassBackend: Send + Sync {
-    /// Signals whether the GPU glass backend is initialized and ready for frame submission.
-    fn is_ready(&self) -> bool;
-
-    /// Presents the latest prepared glass frame if available.
-    ///
-    /// # Errors
-    /// Returns `VnCoreError::Failure` on device loss or presentation failure.
-    fn present(&self) -> Result<(), VnCoreError>;
-}
-
-/// Dynamic ML inference engine seam (`onnxruntime.dll`, `VNotch.Translation.dll`, `llama.dll`).
-pub trait MlInferenceEngine: Send + Sync {
-    /// Reports whether the external native runtime is loaded and ready.
-    fn is_runtime_loaded(&self) -> bool;
-
-    /// Executes an opaque byte-framed inference request and returns the response bytes.
-    ///
-    /// # Errors
-    /// Returns `VnCoreError::Translation` or `VnCoreError::Failure` on inference errors.
-    fn infer(&self, input: &[u8]) -> Result<Vec<u8>, VnCoreError>;
-}
-
 /// OS-backed Unicode NFKD decomposition + invariant lowercasing seam (`NormalizeString` + `LCMapStringEx`).
 pub trait UnicodeNormalizer: Send + Sync {
     /// Applies NFKD decomposition and invariant lowercasing to `input`.
@@ -266,21 +212,6 @@ mod tests {
         }
     }
 
-    struct FakeAudio;
-
-    impl AudioHardware for FakeAudio {
-        fn get_master_volume(&self) -> Result<(f32, bool), VnCoreError> {
-            Ok((0.5, false))
-        }
-
-        fn set_master_volume(&self, scalar: f32, _muted: bool) -> Result<(), VnCoreError> {
-            if !scalar.is_finite() || !(0.0..=1.0).contains(&scalar) {
-                return Err(VnCoreError::InvalidArg("scalar must be within [0.0, 1.0]"));
-            }
-            Ok(())
-        }
-    }
-
     #[test]
     fn seam_traits_work_across_trait_objects() {
         let clock: Box<dyn Clock> = Box::new(FakeClock {
@@ -289,11 +220,6 @@ mod tests {
         });
         assert_eq!(clock.monotonic_ms(), 1_250);
         assert_eq!(clock.utc_ticks(), 638_000_000_000_000_000);
-
-        let audio = FakeAudio;
-        assert_eq!(audio.get_master_volume().unwrap(), (0.5, false));
-        assert!(audio.set_master_volume(1.2, false).is_err());
-        assert!(audio.set_master_volume(f32::NAN, false).is_err());
     }
 
     fn miri_safe_proptest_config() -> ProptestConfig {

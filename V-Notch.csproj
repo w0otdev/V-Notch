@@ -96,7 +96,6 @@
     <ProjectReference Include="Projects/Core/VNotch.Core.csproj" />
     <ProjectReference Include="Projects/Application/VNotch.Application.csproj" />
     <EmbeddedResource Include="Security\update-public-key.pem" LogicalName="VNotch.UpdatePublicKey.pem" />
-    <EmbeddedResource Include="Assets\MediaProtocols.json" LogicalName="VNotch.MediaProtocols.json" />
     <EmbeddedResource Include="docs\TERMS_OF_SERVICE.md" LogicalName="VNotch.TERMS_OF_SERVICE.md" />
     <EmbeddedResource Include="docs\TERMS_OF_SERVICE_VI.md" LogicalName="VNotch.TERMS_OF_SERVICE_VI.md" />
     <EmbeddedResource Include="Services\AiUsage\claude-statusline.ps1" LogicalName="VNotch.ClaudeUsageBridge.ps1" />

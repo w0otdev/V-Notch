@@ -342,13 +342,6 @@ pub extern "system" fn vn_free_bytes(ptr: *mut u8, len: u32) -> i32 {
     })
 }
 
-/// Compatibility alias for freeing a Rust-allocated UTF-8 string (`vn_free_string`).
-#[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_free_string(ptr: *mut u8, len: u32) -> i32 {
-    vn_free_bytes(ptr, len)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,7 +465,7 @@ mod tests {
         assert_eq!(caps.abi_minor, 2);
 
         let buf = VnOwnedBytes::from_string("hello".to_owned()).unwrap();
-        assert_eq!(vn_free_string(buf.ptr, buf.len), VnStatus::Ok as i32);
+        assert_eq!(vn_free_bytes(buf.ptr, buf.len), VnStatus::Ok as i32);
     }
 
     #[cfg(feature = "ffi-exports")]

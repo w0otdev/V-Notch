@@ -1,9 +1,7 @@
 using System;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using Xunit;
@@ -12,78 +10,6 @@ namespace VNotch.Tests;
 
 public sealed partial class PerformancePresetsTests
 {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct VnPerformancePresetStateV2
-    {
-        public byte AutoAnimationFps;
-        private byte _pad0;
-        private byte _pad1;
-        private byte _pad2;
-        public int AnimationFps;
-        public byte EnableBlurEffects;
-        public byte EnableSubjectBlur;
-        public byte EnableSmartCrop;
-        public byte ShowMediaArtBackground;
-        public byte EnableShadow;
-        public byte IsLiquidGlass;
-        public byte UseGpuRefraction;
-        public byte UseUltimateGpu;
-        public int GlassTargetFps;
-        public int GpuPreference;
-        public int ProcessPriority;
-    }
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_perf_preset_apply_v2(
-        int presetId,
-        in VnPerformancePresetStateV2 currentState,
-        out VnPerformancePresetStateV2 outState);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_perf_preset_match_v2(
-        in VnPerformancePresetStateV2 state,
-        out int outPresetId);
-
-    [Fact]
-    public void StructLayout_MatchesNaturalNativeAbi()
-    {
-        Assert.Equal(28, Marshal.SizeOf<VnPerformancePresetStateV2>());
-        Assert.Equal(PerformancePresetCatalog.PresetCount, PerformancePresetCatalog.All.Count);
-    }
-
-    [Theory]
-    [InlineData(PerformancePresetCatalog.PresetEco, 0)]
-    [InlineData(PerformancePresetCatalog.PresetEveryday, 0)]
-    [InlineData(PerformancePresetCatalog.PresetBalanced, 1)]
-    [InlineData(PerformancePresetCatalog.PresetHighEnd, 1)]
-    public void ApplyAndMatch_RoundTripsAllHardwareTiers(int presetId, byte expectedLiquidGlassWhenEnabled)
-    {
-        var initial = new VnPerformancePresetStateV2
-        {
-            AutoAnimationFps = 1,
-            AnimationFps = 165,
-            EnableBlurEffects = 1,
-            EnableSubjectBlur = 1,
-            EnableSmartCrop = 1,
-            ShowMediaArtBackground = 1,
-            EnableShadow = 1,
-            IsLiquidGlass = 1,
-            UseGpuRefraction = 1,
-            UseUltimateGpu = 0,
-            GlassTargetFps = 60,
-            GpuPreference = 0,
-            ProcessPriority = 0,
-        };
-
-        int applyStatus = vn_perf_preset_apply_v2(presetId, in initial, out VnPerformancePresetStateV2 applied);
-        Assert.Equal((int)NativeStatus.Ok, applyStatus);
-        Assert.Equal(expectedLiquidGlassWhenEnabled, applied.IsLiquidGlass);
-
-        int matchStatus = vn_perf_preset_match_v2(in applied, out int matchedId);
-        Assert.Equal((int)NativeStatus.Ok, matchStatus);
-        Assert.Equal(presetId, matchedId);
-    }
-
     [Fact]
     public void Session_CapturesBackupOncePreservesAcrossPresetsAndRestoresWithoutManualLoad()
     {
@@ -172,13 +98,10 @@ public sealed partial class PerformancePresetsTests
 
     private sealed class StubSettingsApplicationService : ISettingsApplicationService
     {
-        public event EventHandler<NotchSettings>? SettingsApplied;
-
         public NotchSettings Load() => new();
 
         public Task ApplyAsync(NotchSettings settings, CancellationToken ct = default)
         {
-            SettingsApplied?.Invoke(this, settings.Clone());
             return Task.CompletedTask;
         }
 

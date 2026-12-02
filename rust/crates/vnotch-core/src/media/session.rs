@@ -270,12 +270,6 @@ impl MediaSessionStateStore {
         }
     }
 
-    /// Number of tracked sessions.
-    #[must_use]
-    pub fn session_count(&self) -> usize {
-        self.playing.len()
-    }
-
     /// Updates playing state for `session_key`.
     pub fn set_playing_state(&mut self, session_key: &str, is_playing: bool) {
         self.playing.insert(session_key.to_owned(), is_playing);
@@ -333,12 +327,6 @@ const PROCESS_ALIASES: [(&str, &str); 20] = [
     ("applemusic", "AppleMusic"),
     ("apple music", "AppleMusic"),
 ];
-
-/// Returns static `(token, process_name)` alias pairs used for WASAPI volume session matching.
-#[must_use]
-pub const fn process_aliases() -> &'static [(&'static str, &'static str)] {
-    &PROCESS_ALIASES
-}
 
 /// Extracts semicolon-separated executable name candidates from an SMTC `source_app_id`.
 #[must_use]
@@ -406,9 +394,7 @@ fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
-/// Checks token-boundary case-insensitive substring containment (`ContainsSourceToken`).
-#[must_use]
-pub fn contains_source_token(left: &str, right: &str) -> bool {
+fn contains_source_token(left: &str, right: &str) -> bool {
     let l = left.trim();
     let r = right.trim();
     if l.is_empty() || r.is_empty() {
@@ -434,9 +420,7 @@ pub fn contains_source_token(left: &str, right: &str) -> bool {
     false
 }
 
-/// Checks whether a Core Audio session identifier matches an executable candidate list.
-#[must_use]
-pub fn matches_executable(metadata: &str, candidates: &str) -> bool {
+fn matches_executable(metadata: &str, candidates: &str) -> bool {
     let mb = metadata.as_bytes();
     for name in candidates.split(';') {
         if name.is_empty() {

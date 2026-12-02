@@ -101,45 +101,6 @@ internal sealed partial class PerfMonitorSafeHandle : VNotchSafeHandle
         internal uint Pad0;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct VnPerformancePresetStateV2
-    {
-        internal byte AutoAnimationFps;
-        internal byte Pad0;
-        internal byte Pad1;
-        internal byte Pad2;
-        internal int AnimationFps;
-        internal byte EnableBlurEffects;
-        internal byte EnableSubjectBlur;
-        internal byte EnableSmartCrop;
-        internal byte ShowMediaArtBackground;
-        internal byte EnableShadow;
-        internal byte IsLiquidGlass;
-        internal byte UseGpuRefraction;
-        internal byte UseUltimateGpu;
-        internal int GlassTargetFps;
-        internal int GpuPreference;
-        internal int ProcessPriority;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct VnPresetSelectionRequest
-    {
-        internal nint Current;
-        internal int PreferredSelection;
-        internal uint Flags;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct VnPresetSelectionOut
-    {
-        internal int ActiveItem;
-        internal byte ShouldBackup;
-        internal byte Reserved0;
-        internal byte Reserved1;
-        internal byte Reserved2;
-    }
-
     private PerfMonitorSafeHandle()
     {
     }
@@ -203,22 +164,6 @@ internal sealed partial class PerfMonitorSafeHandle : VNotchSafeHandle
     private static partial int vn_gpu_monitor_find_best_adapter_utf8(
         out VnOwnedBytes outNameUtf8,
         out ulong outDedicatedVram);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_perf_preset_apply_v2(
-        int presetId,
-        VnPerformancePresetStateV2* current,
-        VnPerformancePresetStateV2* outNext);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_perf_preset_match_v2(
-        VnPerformancePresetStateV2* state,
-        out int outPresetId);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_perf_preset_decide_selection_v2(
-        VnPresetSelectionRequest* req,
-        VnPresetSelectionOut* outResult);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_perf_preset_recommend_hardware_tier(out int outPresetId);
@@ -450,42 +395,6 @@ internal sealed partial class PerfMonitorSafeHandle : VNotchSafeHandle
         {
             nameBytes.Free();
         }
-    }
-
-    internal static unsafe int ApplyPresetV2(int presetId, in VnPerformancePresetStateV2 current, out VnPerformancePresetStateV2 next)
-    {
-        VnPerformancePresetStateV2 cur = current;
-        VnPerformancePresetStateV2 dst = default;
-        int rc = vn_perf_preset_apply_v2(presetId, &cur, &dst);
-        next = dst;
-        return rc;
-    }
-
-    internal static unsafe int MatchPresetV2(in VnPerformancePresetStateV2 state, out int presetId)
-    {
-        VnPerformancePresetStateV2 copy = state;
-        return vn_perf_preset_match_v2(&copy, out presetId);
-    }
-
-    internal static unsafe int DecideSelectionV2(
-        in VnPerformancePresetStateV2 current,
-        uint flags,
-        int preferredSelection,
-        out int activeItem,
-        out bool shouldBackup)
-    {
-        VnPerformancePresetStateV2 cur = current;
-        var req = new VnPresetSelectionRequest
-        {
-            Current = (nint)(&cur),
-            PreferredSelection = preferredSelection,
-            Flags = flags
-        };
-        VnPresetSelectionOut output = default;
-        int rc = vn_perf_preset_decide_selection_v2(&req, &output);
-        activeItem = output.ActiveItem;
-        shouldBackup = output.ShouldBackup != 0;
-        return rc;
     }
 
     internal static int RecommendHardwareTier(out int presetId) =>

@@ -255,22 +255,6 @@ impl ClipboardStoreHost {
             .map_err(|e| VnCoreError::Failure(format!("postcard content: {e}")))
     }
 
-    /// Reads an entry's hydrated JSON content (internal convenience wrapper).
-    ///
-    /// # Errors
-    /// Returns [`VnCoreError`] if the entry does not exist or personal vault is locked.
-    pub fn get_content(&self, id: EntryId, want_preview: bool) -> Result<Vec<u8>, VnCoreError> {
-        let guard = self.store.read();
-        if want_preview {
-            return guard
-                .read_preview_image_shared(id)?
-                .ok_or(VnCoreError::InvalidArg("preview image not found"));
-        }
-        let content: ClipboardContent = guard.read_content(id)?;
-        serde_json::to_vec(&content)
-            .map_err(|e| VnCoreError::Failure(format!("serialize clipboard content: {e}")))
-    }
-
     /// Unlocks or initializes the personal vault with a 6-digit passcode (PBKDF2 runs lock-free).
     ///
     /// # Errors
@@ -1303,10 +1287,4 @@ fn encode_or_validate_drop_image(req: &DropResolveInput<'_>) -> Result<Vec<u8>, 
         );
     }
     reencode_to_png(req.raw_image_bytes, MAX_DROP_PIXELS, max_bytes)
-}
-
-/// Validates and sweeps orphaned temp export artifacts under `dir` (re-exported helper for tests).
-pub fn cleanup_export_staging(dir: &Path) {
-    let _ = fs::create_dir_all(dir);
-    sweep_stale_export_leases(dir);
 }

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use parking_lot::Mutex;
@@ -133,7 +133,6 @@ pub struct NoiseSession {
 }
 
 static NOISE_SESSIONS: ImmortalRegistry<NoiseSession> = ImmortalRegistry::new();
-static LEGACY_DEFAULT_SESSION: OnceLock<Arc<NoiseSession>> = OnceLock::new();
 
 fn create_session_inner(
     prefs_dir: Option<PathBuf>,
@@ -366,49 +365,6 @@ fn stop_playback_on(session: &NoiseSession, fade_seconds: f32) {
     };
     drop(ctrl);
     session.wake_event.signal();
-}
-
-fn legacy_session() -> Option<&'static Arc<NoiseSession>> {
-    if LEGACY_DEFAULT_SESSION.get().is_none()
-        && let Ok(s) = create_session_inner(None, None)
-    {
-        let _ = LEGACY_DEFAULT_SESSION.set(Arc::new(s));
-    }
-    LEGACY_DEFAULT_SESSION.get()
-}
-
-/// Legacy ABI 2.1 play entry point (`vn_noise_play`).
-///
-/// # Errors
-/// Returns [`VnCoreError::InvalidArg`] if `kind` is out of range `0..=7`.
-pub fn legacy_noise_play(kind: i32, volume: f32) -> Result<(), VnCoreError> {
-    let k = NoiseKind::try_from(kind)?;
-    let Some(s) = legacy_session() else {
-        return Err(VnCoreError::Failure("noise session init failed".to_owned()));
-    };
-    start_playback_on(s, k, volume);
-    Ok(())
-}
-
-/// Legacy ABI 2.1 volume entry point (`vn_noise_set_volume`).
-pub fn legacy_noise_set_volume(volume: f32) {
-    if let Some(s) = legacy_session() {
-        set_playback_volume_on(s, volume);
-    }
-}
-
-/// Legacy ABI 2.1 fade-stop entry point (`vn_noise_stop_fade`).
-pub fn legacy_noise_stop_fade(fade_seconds: f32) {
-    if let Some(s) = legacy_session() {
-        stop_playback_on(s, fade_seconds);
-    }
-}
-
-/// Legacy ABI 2.1 failure callback setter (`vn_noise_set_failure_callback`).
-pub fn legacy_noise_set_failure_callback(cb: Option<LegacyFailureCallback>) {
-    if let Some(s) = legacy_session() {
-        *s.legacy_cb.lock() = cb;
-    }
 }
 
 struct NoiseAudioDevice {

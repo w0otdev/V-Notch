@@ -60,19 +60,6 @@ internal sealed class TranslationSelectionService : IDisposable
     internal bool IsManualRequestCurrent(long version) =>
         !_disposed && version == Interlocked.Read(ref _manualRequestVersion);
 
-    internal void RequestManualTranslation()
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        SelectionReaderSafeHandle handle = EnsureReaderCreated();
-        ulong version = handle.RequestManual();
-        Interlocked.Exchange(ref _manualRequestVersion, checked((long)version));
-        EnsureDrainLoopLocked(handle);
-    }
-
     internal void SetAutomaticWatching(bool enabled)
     {
         if (_disposed || _automaticWatching == enabled)

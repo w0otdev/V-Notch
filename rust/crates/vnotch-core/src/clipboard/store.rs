@@ -203,16 +203,6 @@ impl PreviewLruCache {
         self.entries.get(&(id, personal)).map(Vec::as_slice)
     }
 
-    fn get(&mut self, id: EntryId, personal: bool) -> Option<&[u8]> {
-        let key = (id, personal);
-        if !self.entries.contains_key(&key) {
-            return None;
-        }
-        self.order.retain(|&k| k != key);
-        self.order.push_back(key);
-        self.entries.get(&key).map(Vec::as_slice)
-    }
-
     fn insert(&mut self, id: EntryId, personal: bool, bytes: Vec<u8>) {
         self.remove(id, personal);
         if bytes.len() > self.max_bytes || self.max_items == 0 {
@@ -337,12 +327,6 @@ impl ClipboardStore {
         self.load_entries_dir(&self.public_dir(), false);
         let _ = self.purge_expired()?;
         Ok(())
-    }
-
-    /// Returns `true` if a personal vault PIN has been configured.
-    #[must_use]
-    pub fn is_vault_configured(&self) -> bool {
-        self.vault.is_configured()
     }
 
     /// Returns `true` if the personal vault is currently unlocked.
@@ -1354,19 +1338,6 @@ impl ClipboardStore {
         Ok(deleted)
     }
 
-    /// Deletes all unpinned, non-archived public entries and returns deleted count.
-    ///
-    /// # Errors
-    /// Returns [`VnCoreError`] on deletion failure.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "entry count fits in i32"
-    )]
-    pub fn clear_unpinned_public(&mut self) -> Result<i32, VnCoreError> {
-        Ok(self.clear_unpinned_public_ids()?.len() as i32)
-    }
-
     /// Moves a public entry into the unlocked Personal encrypted vault (`VNC1` + `image.png.enc`).
     ///
     /// # Errors
@@ -1572,25 +1543,6 @@ impl ClipboardStore {
         };
         serde_json::from_slice(&plain)
             .map_err(|e| VnCoreError::Failure(format!("parse content.json: {e}")))
-    }
-
-    /// Reads PNG preview bytes for `id` (cached in the bounded 4 MiB / 24-item LRU).
-    ///
-    /// # Errors
-    /// Returns [`VnCoreError`] if personal vault is locked or decryption fails.
-    pub fn read_preview_image(&mut self, id: EntryId) -> Result<Option<Vec<u8>>, VnCoreError> {
-        let Some(entry) = self.index.get(id) else {
-            return Ok(None);
-        };
-        let personal = entry.is_personal;
-        if let Some(hit) = self.preview_cache.get(id, personal) {
-            return Ok(Some(hit.to_vec()));
-        }
-        let Some(bytes) = self.read_preview_image_shared(id)? else {
-            return Ok(None);
-        };
-        self.preview_cache.insert(id, personal, bytes.clone());
-        Ok(Some(bytes))
     }
 
     /// Reads PNG preview bytes for `id` under a shared `&self` borrow (no cache mutation).

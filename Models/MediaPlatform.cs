@@ -22,26 +22,6 @@ public enum MediaPlatform
 
 public static class MediaPlatformExtensions
 {
-    public static string ToDisplayString(this MediaPlatform platform) => platform switch
-    {
-        MediaPlatform.Spotify => "Spotify",
-        MediaPlatform.YouTube => "YouTube",
-        MediaPlatform.SoundCloud => "SoundCloud",
-        MediaPlatform.AppleMusic => "Apple Music",
-        MediaPlatform.Browser => "Browser",
-        MediaPlatform.Instagram => "Instagram",
-        MediaPlatform.Twitter => "Twitter",
-        MediaPlatform.Twitch => "Twitch",
-        MediaPlatform.Discord => "Discord",
-        MediaPlatform.Netflix => "Netflix",
-        MediaPlatform.Tidal => "TIDAL",
-        MediaPlatform.Deezer => "Deezer",
-        MediaPlatform.Bandcamp => "Bandcamp",
-        MediaPlatform.Bilibili => "Bilibili",
-        MediaPlatform.Vimeo => "Vimeo",
-        _ => string.Empty,
-    };
-
     public static MediaPlatform ParsePlatform(string? value)
     {
         if (string.IsNullOrEmpty(value))

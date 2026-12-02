@@ -133,11 +133,6 @@ pub fn register_ai_preview_hwnd_v2(hwnd: isize) -> Option<u32> {
     Some(msg_id)
 }
 
-/// Registers the WPF/Win32 target window handle for AI quota preview notifications.
-pub fn register_ai_preview_hwnd(hwnd: isize) {
-    let _ = register_ai_preview_hwnd_v2(hwnd);
-}
-
 /// Unregisters the AI quota preview window handle if it matches `hwnd` (or unconditionally if `0`).
 pub fn unregister_ai_preview_hwnd(hwnd: isize) {
     if hwnd == 0 {

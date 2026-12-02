@@ -300,9 +300,6 @@ internal static class M08Postcard
             _buffer.Advance(i);
         }
 
-        public void WriteZigZagInt32(int value)
-            => WriteVarint32((uint)((value << 1) ^ (value >> 31)));
-
         public void WriteZigZagInt64(long value)
             => WriteVarint64((ulong)((value << 1) ^ (value >> 63)));
 

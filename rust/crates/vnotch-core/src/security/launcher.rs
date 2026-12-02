@@ -29,18 +29,6 @@ pub fn classify_url_prefix(url: &str) -> UrlPrefixClass {
     UrlPrefixClass::CheckStandardScheme
 }
 
-/// Checks whether a parsed URI scheme (or original `ms-settings:` URI) is allowlisted.
-#[must_use]
-pub fn is_allowed_scheme(scheme: &str, original_string: &str) -> bool {
-    if scheme.eq_ignore_ascii_case("https")
-        || scheme.eq_ignore_ascii_case("http")
-        || scheme.eq_ignore_ascii_case("mailto")
-    {
-        return true;
-    }
-    !original_string.is_empty() && original_string.eq_ignore_ascii_case("ms-settings:batterysaver")
-}
-
 /// Validates a raw UTF-8 URL string end-to-end without spawning a browser process.
 #[must_use]
 pub fn validate_url(url: &str) -> (bool, UrlPrefixClass) {

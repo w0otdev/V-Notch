@@ -42,12 +42,6 @@ internal static partial class RepoAnnouncementsNative
         uint reqLen,
         out uint outCount);
 
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_announcements_parse_pinned_utf8(
-        byte* htmlUtf8,
-        uint htmlLen,
-        out VnOwnedBytes outJson);
-
     internal static unsafe FetchAnnouncementsResponseDto FetchUnseen(
         string cachePath,
         string? url = null,
@@ -107,32 +101,5 @@ internal static partial class RepoAnnouncementsNative
 
         NativeResult.RequireSuccess(status, nameof(vn_announcements_mark_seen_utf8));
         return count;
-    }
-
-    internal static unsafe IReadOnlyList<PinnedAnnouncementDto> ParsePinnedHtml(string html)
-    {
-        byte[] htmlBytes = Encoding.UTF8.GetBytes(html ?? string.Empty);
-        VnOwnedBytes owned = default;
-        try
-        {
-            int status;
-            fixed (byte* ptr = htmlBytes)
-            {
-                status = vn_announcements_parse_pinned_utf8(ptr, checked((uint)htmlBytes.Length), out owned);
-            }
-
-            NativeResult.RequireSuccess(status, nameof(vn_announcements_parse_pinned_utf8));
-            ReadOnlySpan<byte> span = owned.AsSpan();
-            if (span.IsEmpty)
-            {
-                return [];
-            }
-
-            return JsonSerializer.Deserialize<List<PinnedAnnouncementDto>>(span, JsonOptions) ?? [];
-        }
-        finally
-        {
-            owned.Free();
-        }
     }
 }

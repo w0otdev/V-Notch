@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::platform::{MediaPlatform, contains_icase, is_browser_app, is_known_browser_process};
+use super::platform::{contains_icase, is_browser_app};
 use crate::foundation::catalog_match::normalize_for_loose_match;
 use crate::lyrics::BoundedLruCache;
 
@@ -134,54 +134,10 @@ pub struct PublishedTrackQuery<'a> {
     pub session_key: &'a str,
 }
 
-/// Checks whether an incoming snapshot matches the last published track (`PublishedTrackMatcher`).
-#[must_use]
-pub fn is_same_published_track(
-    last: &PublishedTrackSnapshot,
-    query: PublishedTrackQuery<'_>,
-) -> bool {
-    if !query.session_key.is_empty() && last.session_key != query.session_key {
-        return false;
-    }
-    if !query.app_id.is_empty() && !last.app_id.eq_ignore_ascii_case(query.app_id) {
-        return false;
-    }
-    let exp_id = build_track_identity(query.track, query.artist);
-    if last.track_identity == exp_id {
-        return true;
-    }
-    if query.artist.is_empty() {
-        return last.track_only_identity == build_track_identity(query.track, "");
-    }
-    false
-}
-
-/// Returns `true` when `cur_track` differs from `last_track_only_identity` for thumbnail refresh.
-#[must_use]
-pub fn is_new_track_for_thumbnail(last_track_only_identity: &str, cur_track: &str) -> bool {
-    !cur_track.is_empty() && build_track_identity(cur_track, "") != last_track_only_identity
-}
-
-/// Resolves source cache capacity (`capacity` if `> 0`, else `default_capacity`).
-#[must_use]
-pub const fn resolve_source_cache_capacity(capacity: i32, default_capacity: i32) -> i32 {
-    if capacity > 0 {
-        capacity
-    } else {
-        default_capacity
-    }
-}
-
 /// Returns `true` if a source cache entry matches `expected_source` (ASCII case-insensitive).
 #[must_use]
 pub fn source_cache_matches_source(cached_source: &str, expected_source: &str) -> bool {
     cached_source.eq_ignore_ascii_case(expected_source)
-}
-
-/// Returns `true` when the cache should evict the oldest entry.
-#[must_use]
-pub const fn source_cache_should_evict(current_count: i32, capacity: i32, has_last: bool) -> bool {
-    current_count > capacity && has_last
 }
 
 /// Bounded O(1) LRU track->platform source cache with JSON serialization (`MediaSourceCache`).
@@ -251,25 +207,6 @@ impl MediaSourceCacheStore {
         self.lru.clear();
     }
 
-    /// Serializes the cache as JSON ordered least-recently-used to most-recently-used.
-    #[must_use]
-    pub fn to_json(&self) -> String {
-        use core::fmt::Write as _;
-        let mut entries: Vec<(&String, &String)> = self.lru.iter().collect();
-        entries.reverse();
-        let mut json = String::from("{");
-        for (idx, (k, v)) in entries.into_iter().enumerate() {
-            if idx > 0 {
-                json.push(',');
-            }
-            let ek = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned());
-            let ev = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_owned());
-            let _ = write!(&mut json, "{ek}:{ev}");
-        }
-        json.push('}');
-        json
-    }
-
     /// Loads entries from JSON while preserving entry order in the LRU cache.
     pub fn load_json(&mut self, json: &str) {
         self.lru.clear();
@@ -333,175 +270,6 @@ pub fn activator_normalize_media_title(value: &str, source: &str) -> String {
         }
     }
     title
-}
-
-/// Inputs for scoring a browser UIA tab item (`MediaWindowActivator.ScoreTabItem`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TabItemScoreInputs<'a> {
-    /// Tab title (`UIA_Name`).
-    pub tab_title: &'a str,
-    /// Tab help/tooltip text (`UIA_HelpText`).
-    pub tab_help: &'a str,
-    /// Current track title.
-    pub current_track: &'a str,
-    /// Current artist name.
-    pub current_artist: &'a str,
-    /// Resolved `YouTube` video title.
-    pub youtube_title: &'a str,
-    /// Resolved `YouTube` 11-char video ID.
-    pub youtube_video_id: &'a str,
-    /// Media source name.
-    pub media_source: &'a str,
-    /// Platform discriminant.
-    pub platform: MediaPlatform,
-}
-
-/// Scores a browser tab item for window activation matching.
-#[must_use]
-pub fn score_tab_item(input: &TabItemScoreInputs<'_>) -> i32 {
-    if input.tab_title.trim().is_empty() && input.tab_help.trim().is_empty() {
-        return 0;
-    }
-    let mut score = 0i32;
-    let title_lower = activator_normalize_title(input.tab_title);
-    let help_lower = input.tab_help.to_lowercase();
-    let track = activator_normalize_media_title(input.current_track, input.media_source);
-    let artist = activator_normalize_title(input.current_artist);
-    let yt_title = activator_normalize_media_title(input.youtube_title, input.media_source);
-    let video_id = input.youtube_video_id.trim().to_lowercase();
-
-    if !video_id.is_empty() && (help_lower.contains(&video_id) || title_lower.contains(&video_id)) {
-        score += 200;
-    }
-    if !yt_title.is_empty()
-        && yt_title.encode_utf16().count() > 2
-        && title_lower.contains(&yt_title)
-    {
-        score += 150;
-    }
-    if !track.is_empty() && track.encode_utf16().count() > 2 && title_lower.contains(&track) {
-        score += 140;
-    }
-    if !artist.is_empty()
-        && artist.encode_utf16().count() > 2
-        && !matches!(
-            artist.as_str(),
-            "youtube" | "browser" | "spotify" | "soundcloud"
-        )
-        && title_lower.contains(&artist)
-    {
-        score += 70;
-    }
-    score + score_tab_platform_keywords(&title_lower, &help_lower, input.platform)
-}
-
-fn score_tab_platform_keywords(
-    title_lower: &str,
-    help_lower: &str,
-    platform: MediaPlatform,
-) -> i32 {
-    let matches_tok = |tok: &str| title_lower.contains(tok) || help_lower.contains(tok);
-    let hit = match platform {
-        MediaPlatform::YouTube => matches_tok("youtube"),
-        MediaPlatform::Twitch => matches_tok("twitch"),
-        MediaPlatform::Discord => matches_tok("discord") || title_lower.contains("vesktop"),
-        MediaPlatform::SoundCloud => matches_tok("soundcloud"),
-        MediaPlatform::Spotify => matches_tok("spotify"),
-        MediaPlatform::Tidal => matches_tok("tidal"),
-        MediaPlatform::Deezer => matches_tok("deezer"),
-        MediaPlatform::Bandcamp => matches_tok("bandcamp"),
-        MediaPlatform::Netflix => matches_tok("netflix"),
-        MediaPlatform::Bilibili => {
-            title_lower.contains("bilibili") || title_lower.contains("哔哩哔哩")
-        }
-        MediaPlatform::Vimeo => matches_tok("vimeo"),
-        MediaPlatform::Instagram => matches_tok("instagram"),
-        MediaPlatform::Twitter => {
-            title_lower.contains("twitter")
-                || title_lower.contains("x.com")
-                || title_lower.contains(" / x")
-                || title_lower.starts_with("/ x")
-        }
-        _ => false,
-    };
-    if hit { 50 } else { 0 }
-}
-
-/// Inputs for scoring a top-level window for activation (`MediaWindowActivator.ScoreWindow`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WindowScoreInputs<'a> {
-    /// Window title.
-    pub title: &'a str,
-    /// Process stem or executable name.
-    pub process_name: &'a str,
-    /// Current track title.
-    pub current_track: &'a str,
-    /// Current artist name.
-    pub current_artist: &'a str,
-    /// Media source name.
-    pub media_source: &'a str,
-    /// Platform discriminant.
-    pub platform: MediaPlatform,
-    /// Whether the platform is a video streaming source.
-    pub is_video_source: bool,
-    /// Whether the window title matches a Picture-in-Picture caption.
-    pub is_pip_title: bool,
-}
-
-/// Scores a candidate top-level window for media focus activation.
-#[must_use]
-pub fn score_window(input: &WindowScoreInputs<'_>) -> i32 {
-    let mut score = 0i32;
-    let track = activator_normalize_media_title(input.current_track, input.media_source);
-    let artist = activator_normalize_title(input.current_artist);
-    let window = activator_normalize_title(input.title);
-
-    if !input.media_source.trim().is_empty() && contains_icase(input.title, input.media_source) {
-        score += 80;
-    }
-    if !track.is_empty() && contains_icase(&window, &track) {
-        score += 140;
-    }
-    if !artist.is_empty()
-        && !matches!(
-            artist.as_str(),
-            "youtube" | "browser" | "spotify" | "soundcloud"
-        )
-        && contains_icase(&window, &artist)
-    {
-        score += 70;
-    }
-    if input.is_pip_title {
-        score += 220;
-    }
-    score += score_window_platform(input.title, input.platform);
-    if (input.is_video_source || input.platform == MediaPlatform::SoundCloud)
-        && is_known_browser_process(input.process_name)
-    {
-        score += 25;
-    }
-    score
-}
-
-fn score_window_platform(title: &str, platform: MediaPlatform) -> i32 {
-    let hit = match platform {
-        MediaPlatform::YouTube => contains_icase(title, "YouTube"),
-        MediaPlatform::Twitch => contains_icase(title, "Twitch"),
-        MediaPlatform::Discord => {
-            contains_icase(title, "Discord") || contains_icase(title, "Vesktop")
-        }
-        MediaPlatform::SoundCloud => contains_icase(title, "SoundCloud"),
-        MediaPlatform::Tidal => contains_icase(title, "TIDAL"),
-        MediaPlatform::Deezer => contains_icase(title, "Deezer"),
-        MediaPlatform::Bandcamp => contains_icase(title, "Bandcamp"),
-        MediaPlatform::Netflix => contains_icase(title, "Netflix"),
-        MediaPlatform::Bilibili => contains_icase(title, "bilibili") || title.contains("哔哩哔哩"),
-        MediaPlatform::Vimeo => contains_icase(title, "Vimeo"),
-        MediaPlatform::Instagram => contains_icase(title, "Instagram"),
-        MediaPlatform::Twitter => contains_icase(title, "Twitter") || contains_icase(title, " / X"),
-        _ => false,
-    };
-    if hit { 90 } else { 0 }
 }
 
 /// Inputs for `ThumbnailFetchPlanner::classify_sources`.

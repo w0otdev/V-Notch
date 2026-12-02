@@ -79,62 +79,10 @@ public sealed class M10_MediaLyricsBaselineTests : IDisposable
     }
 
     [Fact]
-    public void Golden_LyricsParsing_LrcEnhancedTtmlAndTimedJson_MatchExpectedOutputs()
+    public void Golden_LyricsProviderOrder_MatchExpectedOutputs()
     {
         using var doc = LoadGoldenJson("lyrics-parsing-cases.json");
         var root = doc.RootElement;
-
-        foreach (var lrcCase in root.GetProperty("lrcCases").EnumerateArray())
-        {
-            string lrc = lrcCase.GetProperty("lrc").GetString()!;
-            var lines = M10Native.ParseLyricsText(lrc, M10Native.LyricKindLrc);
-            var expected = lrcCase.GetProperty("expectedLines").EnumerateArray().ToArray();
-            Assert.Equal(expected.Length, lines.Count);
-            for (int i = 0; i < expected.Length; i++)
-            {
-                Assert.Equal(expected[i].GetProperty("timeMs").GetInt64(), (long)lines[i].Time.TotalMilliseconds);
-                Assert.Equal(expected[i].GetProperty("text").GetString(), lines[i].Text);
-                if (expected[i].TryGetProperty("words", out var wordsProp))
-                {
-                    var expWords = wordsProp.EnumerateArray().ToArray();
-                    Assert.NotNull(lines[i].Words);
-                    Assert.Equal(expWords.Length, lines[i].Words!.Length);
-                    for (int w = 0; w < expWords.Length; w++)
-                    {
-                        Assert.Equal(expWords[w].GetProperty("startMs").GetInt64(), (long)lines[i].Words![w].Start.TotalMilliseconds);
-                        Assert.Equal(expWords[w].GetProperty("endMs").GetInt64(), (long)lines[i].Words![w].End.TotalMilliseconds);
-                        Assert.Equal(expWords[w].GetProperty("offset").GetInt32(), lines[i].Words![w].Offset);
-                        Assert.Equal(expWords[w].GetProperty("length").GetInt32(), lines[i].Words![w].Length);
-                    }
-                }
-            }
-        }
-
-        foreach (var ttmlCase in root.GetProperty("ttmlCases").EnumerateArray())
-        {
-            byte[] xmlBytes = Encoding.UTF8.GetBytes(ttmlCase.GetProperty("xml").GetString()!);
-            var lines = M10Native.ParseLyricsBlob(xmlBytes, M10Native.LyricKindTtml);
-            var expLines = ttmlCase.GetProperty("expectedLines").EnumerateArray().ToArray();
-            Assert.Equal(expLines.Length, lines.Count);
-            Assert.Equal(expLines[0].GetProperty("text").GetString(), lines[0].Text);
-            Assert.NotNull(lines[0].Words);
-            Assert.Equal(expLines[0].GetProperty("words").GetArrayLength(), lines[0].Words!.Length);
-        }
-
-        foreach (var jsonCase in root.GetProperty("timedJsonCases").EnumerateArray())
-        {
-            int kind = jsonCase.GetProperty("kind").GetInt32();
-            string json = jsonCase.GetProperty("json").GetString()!;
-            byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
-            var lines = M10Native.ParseLyricsBlob(jsonBytes, kind);
-            var expLines = jsonCase.GetProperty("expectedLines").EnumerateArray().ToArray();
-            Assert.Equal(expLines.Length, lines.Count);
-            for (int i = 0; i < expLines.Length; i++)
-            {
-                Assert.Equal(expLines[i].GetProperty("timeMs").GetInt64(), (long)lines[i].Time.TotalMilliseconds);
-                Assert.Equal(expLines[i].GetProperty("text").GetString(), lines[i].Text);
-            }
-        }
 
         foreach (var orderCase in root.GetProperty("providerOrderCases").EnumerateArray())
         {
@@ -143,48 +91,6 @@ public sealed class M10_MediaLyricsBaselineTests : IDisposable
             string[] expected = orderCase.GetProperty("expected").EnumerateArray().Select(e => e.GetString()!).ToArray();
             Assert.Equal(expected, LyricsProviderOrder.Normalize(raw));
         }
-    }
-
-    [Fact]
-    public void NativeLyrics_KrcDecodeYrcWordMapAndConcurrent_BehaveDeterministically()
-    {
-        const string krcText = "[1000,1500]<0,500,0>Hel<500,1000,0>lo\n[0,100]作词：Test";
-        byte[] compressed;
-        using (var ms = new MemoryStream())
-        {
-            using (var zs = new ZLibStream(ms, CompressionLevel.Fastest, leaveOpen: true))
-            {
-                byte[] utf8 = Encoding.UTF8.GetBytes(krcText);
-                zs.Write(utf8, 0, utf8.Length);
-            }
-            compressed = ms.ToArray();
-        }
-        byte[] krcKey = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105];
-        byte[] rawKrc = new byte[4 + compressed.Length];
-        Encoding.ASCII.GetBytes("krc1", rawKrc);
-        for (int i = 0; i < compressed.Length; i++)
-        {
-            rawKrc[4 + i] = (byte)(compressed[i] ^ krcKey[i & 15]);
-        }
-
-        string decodedText = M10Native.DecodeKrc(rawKrc);
-        var krcLines = M10Native.ParseLyricsText(decodedText, M10Native.LyricKindKugouKrc);
-        Assert.Single(krcLines);
-        Assert.Equal("Hello", krcLines[0].Text);
-        Assert.Equal(2, krcLines[0].Words!.Length);
-
-        const string wordMapJson = "{\"lines\":[{\"id\":0,\"start\":1000,\"text\":\"Hi all\"}],\"wordMap\":[[{\"start\":1000,\"end\":1300,\"text\":\"Hi\"},{\"start\":1300,\"end\":1800,\"text\":\"all\"}]]}";
-        var mappedLines = M10Native.ParseLyricsBlob(Encoding.UTF8.GetBytes(wordMapJson), M10Native.LyricKindTimedJsonStartEnd);
-        Assert.Single(mappedLines);
-        Assert.Equal(2, mappedLines[0].Words!.Length);
-
-        Parallel.For(0, 32, i =>
-        {
-            string payload = $"[00:01.00]Parallel line {i}\n[00:02.50]Second {i}";
-            var parsed = M10Native.ParseLyricsText(payload, M10Native.LyricKindLrc);
-            Assert.Equal(2, parsed.Count);
-            Assert.Equal($"Parallel line {i}", parsed[0].Text);
-        });
     }
 
     [Fact]
@@ -198,7 +104,7 @@ public sealed class M10_MediaLyricsBaselineTests : IDisposable
     }
 
     [Fact]
-    public void Golden_YouTubeVideoIdAndSpotifyTotp_MatchExpectedOutputs()
+    public void Golden_YouTubeVideoId_MatchExpectedOutputs()
     {
         using var doc = LoadGoldenJson("platform-link-metadata-cases.json");
         var root = doc.RootElement;
@@ -217,11 +123,6 @@ public sealed class M10_MediaLyricsBaselineTests : IDisposable
                 Assert.Null(actualId);
             }
         }
-
-        var sp = root.GetProperty("spotifyMatching");
-        byte[] secret = Convert.FromHexString(sp.GetProperty("totpTestSecretHex").GetString()!);
-        long tsMs = sp.GetProperty("totpTestTimestampMs").GetInt64();
-        Assert.Equal(sp.GetProperty("expectedRfcTotp6").GetString(), M10Native.GenerateSpotifyTotp(secret, tsMs));
     }
 
     [Fact]
@@ -405,29 +306,15 @@ public sealed class M10_MediaLyricsBaselineTests : IDisposable
         Assert.Throws<ObjectDisposedException>(() => disposedEngine.GetSnapshotJson());
         Assert.Throws<ObjectDisposedException>(() => disposedEngine.ProgressTick(0));
 
-        Assert.Throws<InvalidOperationException>(() => M10Native.ParseLyricsBlob("[]"u8, kind: 99));
-        Assert.Throws<InvalidOperationException>(() => M10Native.DecodeKrc("bad01234"u8));
-        Assert.Throws<InvalidOperationException>(() => M10Native.GenerateSpotifyTotp(ReadOnlySpan<byte>.Empty, 0));
-
         byte[] invalidPixels = [0, 1, 2, 3];
         Assert.False(M10Native.TryDetectArtworkBounds(invalidPixels, stride: -4, sw: 8, sh: 8, width: 8, height: 8, scaleX: 1.0, scaleY: 1.0, out _));
         Assert.False(M10Native.TryDetectArtworkBounds(invalidPixels, stride: 32, sw: 8, sh: 8, width: 8, height: 8, scaleX: 0.0, scaleY: 1.0, out _));
 
-        const string emojiTtml = "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><p begin=\"1s\" end=\"3s\" xml:space=\"preserve\"><span begin=\"1s\" end=\"2s\">🎵</span> <span begin=\"2s\" end=\"3s\">Đây</span></p></body></tt>";
-        var parsedEmoji = M10Native.ParseLyricsText(emojiTtml, M10Native.LyricKindTtml);
-        Assert.Single(parsedEmoji);
-        Assert.Equal("🎵 Đây", parsedEmoji[0].Text);
-        Assert.Equal(new[] { 0, 3 }, parsedEmoji[0].Words!.Select(w => w.Offset));
-        Assert.Equal(new[] { 2, 3 }, parsedEmoji[0].Words!.Select(w => w.Length));
         Assert.Equal("1:05:09", M10Native.FormatProgressTime(new TimeSpan(1, 5, 9)));
 
         Assert.Equal("dQw4w9WgXcQ", M10Native.ExtractYouTubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
         Assert.Null(M10Native.ExtractYouTubeVideoId("not a youtube id"));
 
-        var aliases = M10Native.GetVolumeProcessAliases();
-        Assert.Contains(aliases, a => string.Equals(a.Token, "spotify", StringComparison.OrdinalIgnoreCase));
-        Assert.True(M10Native.VolumeContainsSourceToken("Spotify Free", "spotify"));
-        Assert.True(M10Native.VolumeMatchesExecutable(@"C:\App\msedge.exe", "msedge;chrome"));
         Assert.True(M10Native.VolumeSessionMatchesSource("Spotify", "", "", "Spotify.exe"));
         var scoreReq = new M10Native.VnVolumeSessionScoreReq { Pid = 10, LastPid = 10, State = 1, ProcessMatch = 1, SameSource = 1 };
         Assert.True(M10Native.ComputeVolumeSessionScore(in scoreReq) > 10_000.0);

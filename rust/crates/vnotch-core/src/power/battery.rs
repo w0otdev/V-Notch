@@ -274,16 +274,6 @@ pub fn select_battery_source(
     }
 }
 
-/// Parses a single-byte Bluetooth GATT battery percentage (`-1` if invalid or out of range).
-#[must_use]
-pub const fn parse_bluetooth_battery_percentage(bytes: &[u8]) -> i32 {
-    if bytes.len() == 1 && bytes[0] <= 100 {
-        bytes[0] as i32
-    } else {
-        -1
-    }
-}
-
 /// Bluetooth peripheral category matching `BluetoothDeviceType` in C#.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,14 +402,6 @@ pub fn detect_bluetooth_device_type(name: &str) -> BluetoothDeviceType {
 #[must_use]
 pub fn extract_bluetooth_name_start_utf8(id: &str) -> usize {
     id.rfind(['#', '\\']).map_or(0, |idx| idx + 1)
-}
-
-/// Returns the UTF-16 code-unit index immediately following the last `'#'` or `'\\'` in `id`.
-#[must_use]
-pub fn extract_bluetooth_name_start_utf16(id: &[u16]) -> usize {
-    id.iter()
-        .rposition(|&ch| ch == u16::from(b'#') || ch == u16::from(b'\\'))
-        .map_or(0, |idx| idx + 1)
 }
 
 /// Computes exponential restart backoff delay in milliseconds for `attempt`.
@@ -905,16 +887,6 @@ mod tests {
 
     proptest! {
         #![proptest_config(miri_safe_proptest_config())]
-
-        #[test]
-        fn parse_bt_percentage_only_accepts_single_byte_0_to_100(bytes in proptest::collection::vec(any::<u8>(), 0..8)) {
-            let pct = parse_bluetooth_battery_percentage(&bytes);
-            if bytes.len() == 1 && bytes[0] <= 100 {
-                prop_assert_eq!(pct, i32::from(bytes[0]));
-            } else {
-                prop_assert_eq!(pct, -1);
-            }
-        }
 
         #[test]
         fn extract_name_start_is_in_bounds(s in "\\PC*") {

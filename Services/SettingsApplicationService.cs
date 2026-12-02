@@ -19,8 +19,6 @@ public sealed partial class SettingsApplicationService : ISettingsApplicationSer
             ? System.IO.Path.Combine(appFolder, "Presets")
             : null;
 
-    public event EventHandler<NotchSettings>? SettingsApplied;
-
     public SettingsApplicationService(ISettingsService settingsService, IStartupManager? startupManager = null)
     {
         _settingsService = settingsService ?? throw new ArgumentNullException(nameof(settingsService));
@@ -48,7 +46,6 @@ public sealed partial class SettingsApplicationService : ISettingsApplicationSer
                 catch (Exception rollbackError) { throw new AggregateException(saveError, rollbackError); }
                 throw;
             }
-            SettingsApplied?.Invoke(this, snapshot);
         }
         finally { _applyGate.Release(); }
     }

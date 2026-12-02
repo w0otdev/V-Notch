@@ -35,13 +35,6 @@ internal static unsafe partial class Win32Interop
         uint expectedLen,
         out byte equal);
 
-    [LibraryImport(NativeDll, EntryPoint = "vn_process_app_user_model_id_equals_utf8")]
-    private static partial int NativeProcessAppUserModelIdEquals(
-        long processHandle,
-        ReadOnlySpan<byte> expectedUtf8,
-        uint expectedLen,
-        out byte equal);
-
     [LibraryImport(NativeDll, EntryPoint = "vn_file_create_delete_on_close_utf8")]
     private static partial int NativeFileCreateDeleteOnClose(
         ReadOnlySpan<byte> pathUtf8,
@@ -83,20 +76,6 @@ internal static unsafe partial class Win32Interop
         {
             ReadOnlySpan<byte> utf8 = PlatformShellNative.EncodeUtf8(expectedPath, stackalloc byte[512], out rented);
             return NativeProcessImagePathEquals(processId, utf8, (uint)utf8.Length, out byte equal) == 0 && equal != 0;
-        }
-        finally
-        {
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
-
-    internal static bool ProcessAppUserModelIdEquals(IntPtr processHandle, string expected)
-    {
-        byte[]? rented = null;
-        try
-        {
-            ReadOnlySpan<byte> utf8 = PlatformShellNative.EncodeUtf8(expected, stackalloc byte[256], out rented);
-            return NativeProcessAppUserModelIdEquals(processHandle, utf8, (uint)utf8.Length, out byte equal) == 0 && equal != 0;
         }
         finally
         {

@@ -5,9 +5,8 @@ use std::ptr;
 use serde::{Deserialize, Serialize};
 use vnotch_core::updater::{
     ChangelogMergeRequest, ManifestVerifyContext, ManifestVerifyInput, ReleaseAsset, ReleaseInfo,
-    UpdateSecurityPolicy, compare_versions, hashes_match_constant_time, html_to_markdown,
-    is_approved_update, normalize_thumbprint, parse_atom_releases, parse_github_releases_json,
-    select_release_assets, try_parse_release_version, verify_signed_manifest,
+    UpdateSecurityPolicy, compare_versions, hashes_match_constant_time, is_approved_update,
+    normalize_thumbprint, select_release_assets, try_parse_release_version, verify_signed_manifest,
 };
 
 use super::pods::{
@@ -395,16 +394,6 @@ pub extern "system" fn vn_updater_get_latest_cached(
     })
 }
 
-/// Resets accumulated changelog pages on `updater` (`vn_updater_reset_changelog`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_updater_reset_changelog(updater: i64) -> i32 {
-    ffi_guard(|| {
-        let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
-        host.reset_changelog();
-        Ok(())
-    })
-}
-
 /// Normalizes an X.509 certificate thumbprint to uppercase without spaces (`vn_updater_normalize_thumbprint_utf8`).
 #[unsafe(no_mangle)]
 #[allow(
@@ -425,75 +414,6 @@ pub extern "system" fn vn_updater_normalize_thumbprint_utf8(
         let norm = normalize_thumbprint(raw);
         // SAFETY: `out_utf8` verified non-null.
         unsafe { write_owned_bytes(out_utf8, norm.into_bytes()) }
-    })
-}
-
-/// Parses GitHub Atom XML into normalized `ReleaseInfo` JSON with Markdown bodies (`vn_updater_parse_atom_releases_utf8`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "C ABI validates `xml_utf8` and `out_releases_json` inside ffi_guard"
-)]
-pub extern "system" fn vn_updater_parse_atom_releases_utf8(
-    xml_utf8: *const u8,
-    xml_len: u32,
-    out_releases_json: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        if out_releases_json.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Caller passes XML bytes `(xml_utf8, xml_len)`.
-        let xml_bytes = unsafe { read_byte_slice(xml_utf8, xml_len)? };
-        let releases = parse_atom_releases(xml_bytes).map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_releases_json` verified non-null.
-        unsafe { write_owned_json(out_releases_json, &releases) }
-    })
-}
-
-/// Parses GitHub Releases API JSON into normalized `ReleaseInfo` JSON (`vn_updater_parse_github_releases_utf8`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "C ABI validates `json_utf8` and `out_releases_json` inside ffi_guard"
-)]
-pub extern "system" fn vn_updater_parse_github_releases_utf8(
-    json_utf8: *const u8,
-    json_len: u32,
-    out_releases_json: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        if out_releases_json.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Caller passes JSON bytes `(json_utf8, json_len)`.
-        let json_bytes = unsafe { read_byte_slice(json_utf8, json_len)? };
-        let releases = parse_github_releases_json(json_bytes).map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_releases_json` verified non-null.
-        unsafe { write_owned_json(out_releases_json, &releases) }
-    })
-}
-
-/// Converts GitHub release HTML fragment to Markdown (`vn_updater_html_to_markdown_utf8`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "C ABI validates `html_utf8` and `out_md_utf8` inside ffi_guard"
-)]
-pub extern "system" fn vn_updater_html_to_markdown_utf8(
-    html_utf8: *const u8,
-    html_len: u32,
-    out_md_utf8: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        if out_md_utf8.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Caller passes UTF-8 HTML slice `(html_utf8, html_len)`.
-        let html = unsafe { read_utf8_slice(html_utf8, html_len)? };
-        let md = html_to_markdown(html);
-        // SAFETY: `out_md_utf8` verified non-null.
-        unsafe { write_owned_bytes(out_md_utf8, md.into_bytes()) }
     })
 }
 
@@ -657,29 +577,6 @@ pub extern "system" fn vn_updater_is_approved_update_utf8(
     })
 }
 
-/// Blocks up to `timeout_ms` waiting for updater events (`out_has_events` = 1 if ready, 0 on timeout).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "C ABI validates `out_has_events` non-null inside ffi_guard"
-)]
-pub extern "system" fn vn_updater_wait_events(
-    updater: i64,
-    timeout_ms: u32,
-    out_has_events: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if out_has_events.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
-        let ready = u8::from(host.wait_events(timeout_ms));
-        // SAFETY: `out_has_events` verified non-null.
-        unsafe { ptr::write(out_has_events, ready) };
-        Ok(())
-    })
-}
-
 /// Returns a Win32 auto-reset event `HANDLE` signalled on updater pushes (`vn_updater_get_wake_handle`).
 #[unsafe(no_mangle)]
 #[allow(
@@ -695,16 +592,6 @@ pub extern "system" fn vn_updater_get_wake_handle(updater: i64, out_handle: *mut
         let handle = host.ensure_wake_handle().map_err(|e| VnStatus::from(&e))?;
         // SAFETY: `out_handle` verified non-null.
         unsafe { ptr::write(out_handle, handle) };
-        Ok(())
-    })
-}
-
-/// Updates the optional Win32 `PostMessageW` target HWND on an `UpdaterHandle` (`vn_updater_set_wake_hwnd`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_updater_set_wake_hwnd(updater: i64, hwnd: isize) -> i32 {
-    ffi_guard(|| {
-        let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
-        host.set_target_hwnd(hwnd);
         Ok(())
     })
 }

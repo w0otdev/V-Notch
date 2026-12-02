@@ -28,9 +28,6 @@ public sealed partial class M00_RustAbiHandshakeTests
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_free_bytes(nint ptr, uint len);
 
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_free_string(nint ptr, uint len);
-
     [Fact]
     public unsafe void RustAbiQuery_ReturnsAbi22AndRejectsInvalidBuffers()
     {
@@ -71,8 +68,6 @@ public sealed partial class M00_RustAbiHandshakeTests
         Assert.Equal(ExpectedOwnedBytesSize, sizeof(VnOwnedBytes));
         Assert.Equal(VnOk, vn_free_bytes(0, 0));
         Assert.Equal(VnErrInvalidArg, vn_free_bytes(0, 1));
-        Assert.Equal(VnOk, vn_free_string(0, 0));
-        Assert.Equal(VnErrInvalidArg, vn_free_string(0, 1));
 
         byte dummy = 0;
         Assert.Equal(VnErrInvalidArg, vn_free_bytes((nint)(&dummy), 0));

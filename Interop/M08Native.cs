@@ -36,21 +36,6 @@ internal static unsafe partial class M08Native
         public long ApprovalThresholdBytes;
         public long MaxArchiveExtractBytes;
         public long MaxDropImageBytes;
-
-        public static VnClipboardPolicyPod CreateDefault() => new()
-        {
-            MaxUnpinnedEntries = DefaultMaxUnpinnedEntries,
-            RetentionDays = DefaultRetentionDays,
-            SensitiveTtlSeconds = DefaultSensitiveTtlSeconds,
-            MaxImportItems = DefaultMaxImportItems,
-            MaxImportContents = DefaultMaxImportContents,
-            AutoDeleteSensitive = 1,
-            AllowNetworkArtwork = 0,
-            MaxUnpinnedBytes = DefaultMaxUnpinnedBytes,
-            ApprovalThresholdBytes = DefaultApprovalThresholdBytes,
-            MaxArchiveExtractBytes = DefaultMaxArchiveExtractBytes,
-            MaxDropImageBytes = DefaultMaxDropImageBytes,
-        };
     }
 
     [StructLayout(LayoutKind.Sequential)]

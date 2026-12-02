@@ -55,9 +55,6 @@ mod tests {
         assert_eq!(size_of::<VnPerfSampleInputsPod>(), 168);
         assert_eq!(size_of::<VnPerfSnapshotPod>(), 184);
         assert_eq!(size_of::<VnPerfLogPushRequest>(), 32);
-        assert_eq!(size_of::<VnPerformancePresetState>(), 28);
-        assert_eq!(size_of::<VnPresetSelectionRequest>(), 16);
-        assert_eq!(size_of::<VnPresetSelectionOut>(), 8);
         assert_eq!(size_of::<VnManifestVerifyRequest>(), 48);
         assert_eq!(size_of::<VnAuthenticodeVerifyRequest>(), 24);
         assert_eq!(size_of::<VnVersionCompareRequest>(), 24);
@@ -84,64 +81,6 @@ mod tests {
         assert_eq!({ info.major }, 2);
         assert_eq!({ info.minor }, 2);
         assert_eq!(vn_abi_query(info_sz, null_mut()), VN_ERR_INVALID_ARG);
-    }
-
-    #[test]
-    fn perf_presets_v2_apply_and_match() {
-        let cur = VnPerformancePresetState::default();
-        let mut next = VnPerformancePresetState::default();
-        assert_eq!(
-            vn_perf_preset_apply_v2(0, &raw const cur, &raw mut next),
-            VN_OK
-        );
-        assert_eq!(next.enable_blur_effects, 0);
-        assert_eq!(
-            vn_perf_preset_apply_v2(99, &raw const cur, &raw mut next),
-            VN_ERR_INVALID_ARG
-        );
-        assert_eq!(
-            vn_perf_preset_apply_v2(0, null(), &raw mut next),
-            VN_ERR_INVALID_ARG
-        );
-        let mut matched = -1i32;
-        assert_eq!(
-            vn_perf_preset_match_v2(&raw const next, &raw mut matched),
-            VN_OK
-        );
-        assert_eq!(matched, 0);
-    }
-
-    #[test]
-    fn perf_presets_v2_selection_flags() {
-        let (cur, mut next) = (
-            VnPerformancePresetState::default(),
-            VnPerformancePresetState::default(),
-        );
-        assert_eq!(
-            vn_perf_preset_apply_v2(0, &raw const cur, &raw mut next),
-            VN_OK
-        );
-        let mut out_sel = VnPresetSelectionOut::default();
-        let req1 = VnPresetSelectionRequest {
-            current: &raw const next,
-            preferred_selection: 0,
-            flags: 0b101,
-        };
-        assert_eq!(
-            vn_perf_preset_decide_selection_v2(&raw const req1, &raw mut out_sel),
-            VN_OK
-        );
-        assert_eq!((out_sel.active_item, out_sel.should_backup), (0, 0));
-        let req2 = VnPresetSelectionRequest {
-            current: &raw const next,
-            preferred_selection: 0,
-            flags: 0b001,
-        };
-        assert_eq!(
-            vn_perf_preset_decide_selection_v2(&raw const req2, &raw mut out_sel),
-            VN_OK
-        );
-        assert_eq!((out_sel.active_item, out_sel.should_backup), (0, 1));
     }
 
     #[test]
@@ -718,15 +657,20 @@ mod tests {
     }
 
     fn wait_and_poll_updater(updater: i64) -> serde_json::Value {
-        let mut ready = 0u8;
-        assert_eq!(
-            vn_updater_wait_events(updater, 5_000, &raw mut ready),
-            VN_OK
-        );
-        assert_eq!(ready, 1);
-        let mut ev_bytes = VnOwnedBytes::empty();
-        assert_eq!(vn_updater_poll_events(updater, 8, &raw mut ev_bytes), VN_OK);
-        from_owned_json(&mut ev_bytes)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut ev_bytes = VnOwnedBytes::empty();
+            assert_eq!(vn_updater_poll_events(updater, 8, &raw mut ev_bytes), VN_OK);
+            let val = from_owned_json(&mut ev_bytes);
+            if val.as_array().is_some_and(|a| !a.is_empty()) {
+                return val;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for updater events"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     fn setup_updater_with_hook(hook_ctx: &mut HookCtxData) -> i64 {

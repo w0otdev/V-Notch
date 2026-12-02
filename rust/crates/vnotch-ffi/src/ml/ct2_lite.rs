@@ -92,77 +92,6 @@ pub(crate) extern "system" fn atomic_cancel_trampoline(state: isize) -> u8 {
     u8::from(flag.load(Ordering::Acquire))
 }
 
-/// Invokes raw `vn_lite_open` through the lazily loaded sibling runtime DLL.
-///
-/// # Safety
-/// `root` and `handle` must adhere to the C ABI contract in `LiteTranslationAbi.h`.
-#[must_use]
-pub unsafe fn raw_open(root: *const u16, len: i32, threads: i32, handle: *mut i64) -> i32 {
-    let Ok(api) = acquire_runtime() else {
-        return VN_TRANSLATION_RUNTIME_CODE;
-    };
-    (api.open)(root, len, threads, handle)
-}
-
-/// Invokes raw `vn_lite_translate` through the lazily loaded sibling runtime DLL.
-///
-/// # Safety
-/// Pointers and buffer capacities must adhere to `LiteTranslationAbi.h`.
-#[must_use]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Direct wrapper forwarding frozen LiteTranslationAbi.h 10-parameter export"
-)]
-pub unsafe fn raw_translate(
-    handle: i64,
-    text: *const u16,
-    len: i32,
-    target: *const u16,
-    target_len: i32,
-    cancel: Option<LiteCancelCallback>,
-    state: isize,
-    output: *mut u16,
-    capacity: i32,
-    written: *mut i32,
-) -> i32 {
-    let Ok(api) = acquire_runtime() else {
-        return VN_TRANSLATION_RUNTIME_CODE;
-    };
-    (api.translate)(
-        handle, text, len, target, target_len, cancel, state, output, capacity, written,
-    )
-}
-
-/// Invokes raw `vn_lite_close` through the lazily loaded sibling runtime DLL.
-#[must_use]
-pub fn raw_close(handle: i64) -> i32 {
-    let Ok(api) = acquire_runtime() else {
-        return VN_TRANSLATION_RUNTIME_CODE;
-    };
-    (api.close)(handle)
-}
-
-/// Invokes raw `vn_lite_set_natural` through the lazily loaded sibling runtime DLL.
-#[must_use]
-pub fn raw_set_natural(handle: i64, enabled: u8) -> i32 {
-    let Ok(api) = acquire_runtime() else {
-        return VN_TRANSLATION_RUNTIME_CODE;
-    };
-    (api.set_natural)(handle, enabled)
-}
-
-/// Invokes raw `vn_lite_release_idle` through the lazily loaded sibling runtime DLL.
-///
-/// # Safety
-/// `released` must be a valid writable non-null pointer.
-#[must_use]
-pub unsafe fn raw_release_idle(handle: i64, idle_ms: i64, released: *mut u8) -> i32 {
-    let Ok(api) = acquire_runtime() else {
-        return VN_TRANSLATION_RUNTIME_CODE;
-    };
-    (api.release_idle)(handle, idle_ms, released)
-}
-
 fn map_lite_code(code: i32) -> VnCoreError {
     match code {
         c if c == VnStatus::TranslationCancelled as i32 => {
@@ -321,7 +250,6 @@ mod tests {
                 )
             });
         assert_eq!(err, Some(true));
-        assert_eq!(raw_close(123), VN_TRANSLATION_RUNTIME_CODE);
     }
 
     #[test]

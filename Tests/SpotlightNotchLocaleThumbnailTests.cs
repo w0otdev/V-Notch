@@ -39,7 +39,7 @@ public sealed class SpotlightNotchLocaleThumbnailTests
     }
 
     [Fact]
-    public void NotchManager_UpdatePosition_ComputesGeometryOnceAndFiresSafeAreaChanged()
+    public void NotchManager_UpdatePosition_ComputesGeometryOnce()
     {
         var settings = new NotchSettings
         {
@@ -48,20 +48,10 @@ public sealed class SpotlightNotchLocaleThumbnailTests
         };
 
         using var manager = new NotchManager(settings);
-        Rect? observedSafeArea = null;
-        int safeAreaEvents = 0;
-        manager.SafeAreaChanged += (_, rect) =>
-        {
-            safeAreaEvents++;
-            observedSafeArea = rect;
-        };
 
         manager.UpdatePosition();
 
         Assert.Equal(1, manager.GeometryComputeCount);
-        Assert.Equal(1, safeAreaEvents);
-        Assert.True(observedSafeArea.HasValue);
-        Assert.Equal(manager.SafeArea, observedSafeArea.Value);
         Assert.True(manager.SafeArea.Width > 0);
         Assert.True(manager.SafeArea.Height > 0);
     }

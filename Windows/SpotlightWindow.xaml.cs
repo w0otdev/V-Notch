@@ -322,8 +322,6 @@ public partial class SpotlightWindow : Window
 
     private bool _sfxCleanupHooked;
 
-    private static void DisposeSpotlightSfxOutput() => SpotlightSfxPlayer.Stop();
-
     private void EnsureSfxCleanupHooked()
     {
         if (_sfxCleanupHooked) return;

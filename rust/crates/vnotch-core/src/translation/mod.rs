@@ -17,8 +17,7 @@ pub mod unicode;
 
 pub use cache::{
     CacheEligibilityInput, CacheInsertValue, CachedTranslation, TranslationCacheKey,
-    TranslationLruCache, TranslationOptions, can_reuse_cached_results, is_cache_entry_expired,
-    should_cache_result,
+    TranslationLruCache, TranslationOptions, is_cache_entry_expired, should_cache_result,
 };
 pub use chunking::find_chunk_end;
 pub use currency::{

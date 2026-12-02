@@ -68,15 +68,6 @@ internal static unsafe partial class M11Native
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct VnUtf8PairReq
-    {
-        internal nint FirstUtf8;
-        internal nint SecondUtf8;
-        internal uint FirstLen;
-        internal uint SecondLen;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     internal struct VnUtf8QuadReq
     {
         internal nint S0Utf8;
@@ -292,12 +283,6 @@ internal static unsafe partial class M11Native
         VnOwnedBytes* outUtf8);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    internal static partial int vn_transoptions_can_reuse_cached_v2(
-        VnTranslationOptionsV2* current,
-        VnTranslationOptionsV2* previous,
-        byte* outCanReuse);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_custom_translation_models_is_valid_id_v2(
         byte* idUtf8,
         uint idLen,
@@ -385,12 +370,6 @@ internal static unsafe partial class M11Native
         byte* textUtf8,
         uint textLen,
         VnOwnedBytes* outJsonUtf8);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    internal static partial int vn_translation_lang_detect_unambiguous_script_v2(
-        byte* textUtf8,
-        uint textLen,
-        VnOwnedBytes* outUtf8);
 
     internal delegate T Utf8Func<out T>(ReadOnlySpan<byte> utf8);
 

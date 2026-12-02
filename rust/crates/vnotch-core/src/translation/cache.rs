@@ -59,22 +59,6 @@ impl Default for TranslationOptions {
     }
 }
 
-/// Returns `true` if cached translation results remain valid across an options update.
-#[must_use]
-pub const fn can_reuse_cached_results(
-    current: &TranslationOptions,
-    previous: &TranslationOptions,
-) -> bool {
-    current.cache_minutes == previous.cache_minutes
-        && current.cache_entries == previous.cache_entries
-        && current.context_size == previous.context_size
-        && current.output_tokens == previous.output_tokens
-        && current.temperature_percent == previous.temperature_percent
-        && current.top_p_percent == previous.top_p_percent
-        && current.top_k == previous.top_k
-        && current.enable_humanizer == previous.enable_humanizer
-}
-
 /// Inputs for [`should_cache_result`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheEligibilityInput {
@@ -155,13 +139,6 @@ impl TranslationLruCache {
             map: HashMap::with_capacity(cap.min(256)),
             order: VecDeque::with_capacity(cap.min(256)),
         }
-    }
-
-    /// Clears all entries and updates capacity/TTL.
-    pub fn reconfigure(&mut self, max_entries: i32, ttl_minutes: i32) {
-        self.clear();
-        self.max_entries = usize::try_from(max_entries.max(0)).unwrap_or(0);
-        self.ttl_ticks = i64::from(ttl_minutes.max(0)).saturating_mul(Self::TICKS_PER_MINUTE);
     }
 
     /// Removes all cached entries.

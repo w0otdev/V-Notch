@@ -90,66 +90,6 @@ pub struct CatalogSelection {
     pub score: i32,
 }
 
-/// Coarse JSON request DTO for ABI 2.2 `vn_foundation_catalog_select_utf8`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct CatalogSelectJsonRequest<'a> {
-    /// Schema kind `0..=7`.
-    pub kind: i32,
-    /// Raw catalog JSON payload as UTF-8 string.
-    #[serde(borrow)]
-    pub json: Cow<'a, str>,
-    /// Expected track title.
-    #[serde(default, borrow)]
-    pub title: Cow<'a, str>,
-    /// Expected artist name.
-    #[serde(default, borrow)]
-    pub artist: Cow<'a, str>,
-    /// Expected album name.
-    #[serde(default, borrow)]
-    pub album: Cow<'a, str>,
-    /// Target track duration in milliseconds.
-    #[serde(default)]
-    pub target_ms: i64,
-    /// Optional context JSON string.
-    #[serde(default, borrow)]
-    pub context_json: Cow<'a, str>,
-    /// Context entry ID.
-    #[serde(default)]
-    pub context_id: i64,
-}
-
-/// Parses a coarse JSON [`CatalogSelectJsonRequest`] DTO and serializes [`CatalogSelection`] JSON.
-///
-/// # Errors
-/// Returns `VnCoreError::InvalidArg` on empty/oversized/invalid UTF-8 inputs or unknown `kind`,
-/// and `VnCoreError::Failure` on malformed JSON.
-pub fn catalog_select_json_bytes(req_json: &[u8]) -> Result<Vec<u8>, VnCoreError> {
-    if req_json.is_empty() || req_json.len() > MAX_CATALOG_JSON_BYTES {
-        return Err(VnCoreError::InvalidArg(
-            "request JSON empty or exceeds 2 MiB",
-        ));
-    }
-    let req_str = std::str::from_utf8(req_json)
-        .map_err(|_| VnCoreError::InvalidArg("request JSON is not valid UTF-8"))?;
-    let req: CatalogSelectJsonRequest<'_> = serde_json::from_str(req_str)
-        .map_err(|e| VnCoreError::Failure(format!("invalid catalog request JSON: {e}")))?;
-    let kind = CatalogKind::try_from(req.kind)?;
-    let sel = catalog_select(
-        req.json.as_bytes(),
-        kind,
-        &CatalogQuery {
-            title: &req.title,
-            artist: &req.artist,
-            album: &req.album,
-            target_ms: req.target_ms,
-            context_bytes: req.context_json.as_bytes(),
-            context_id: req.context_id,
-        },
-    )?;
-    serde_json::to_vec(&sel)
-        .map_err(|e| VnCoreError::Failure(format!("failed to serialize catalog result: {e}")))
-}
-
 /// Selects the highest-scoring track/artist/cover match from a catalog JSON response.
 ///
 /// # Errors

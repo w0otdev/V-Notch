@@ -73,7 +73,6 @@ use super::window_backdrop::{
     TextureRegion, WindowCaptureCache, configure_capture_session, ensure_mta,
     request_borderless_once,
 };
-use crate::handles::ImmortalRegistry;
 
 type ShaderLensConstants = [[f32; 4]; 32];
 type AdapterCache = Mutex<Vec<(LUID, Weak<GlassDevice>)>>;
@@ -1539,12 +1538,6 @@ impl GpuGlass {
         }
     }
 
-    /// Returns the last capture `HRESULT`.
-    #[must_use]
-    pub const fn capture_status(&self) -> i32 {
-        self.track.capture_result
-    }
-
     /// Returns active capture backend (`0 = waiting`, `1 = DXGI`, `2 = WGC`).
     #[must_use]
     pub const fn capture_backend(&self) -> i32 {
@@ -1558,27 +1551,10 @@ impl GpuGlass {
         }
     }
 
-    /// Returns borderless capture capability `HRESULT`.
-    #[must_use]
-    pub const fn borderless_status(&self) -> i32 {
-        self.track.borderless_result
-    }
-
-    /// Returns `ID3D11Fence` creation `HRESULT`.
-    #[must_use]
-    pub const fn fence_status(&self) -> i32 {
-        self.fence_result
-    }
-
     /// Returns total consumer stall count.
     #[must_use]
     pub const fn consumer_stalls(&self) -> u64 {
         self.track.consumer_stalls
-    }
-
-    /// Takes and clears the captured frame counter since last poll.
-    pub fn take_capture_count(&mut self) -> u64 {
-        core::mem::take(&mut self.track.capture_frames)
     }
 
     fn reset_capture(&mut self) {
@@ -3422,6 +3398,3 @@ fn now_ms() -> u64 {
         unsafe { GetTickCount64() }
     }
 }
-
-/// Global registry holding legacy ABI 2.1 `GpuGlass` pipeline handles.
-pub static PIPELINES: ImmortalRegistry<Mutex<GpuGlass>> = ImmortalRegistry::new();

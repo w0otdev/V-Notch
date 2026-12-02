@@ -246,35 +246,6 @@ mod tests {
     }
 
     #[test]
-    fn two_call_u16_query_returns_buffer_too_small_for_null_zero_cap() {
-        let mut out_len = -1i32;
-        assert_eq!(
-            write_u16_two_call(ptr::null_mut(), 0, &raw mut out_len, &[65, 66]),
-            Err(VnStatus::BufferTooSmall)
-        );
-        assert_eq!(out_len, 2);
-
-        let mut small = [0u16; 1];
-        assert_eq!(
-            write_u16_two_call(small.as_mut_ptr(), 1, &raw mut out_len, &[65, 66]),
-            Err(VnStatus::BufferTooSmall)
-        );
-        assert_eq!(out_len, 2);
-
-        let mut exact = [0u16; 2];
-        assert_eq!(
-            write_u16_two_call(exact.as_mut_ptr(), 2, &raw mut out_len, &[65, 66]),
-            Ok(())
-        );
-        assert_eq!(exact, [65, 66]);
-        assert_eq!(
-            write_u16_two_call(ptr::null_mut(), 0, &raw mut out_len, &[]),
-            Ok(())
-        );
-        assert_eq!(out_len, 0);
-    }
-
-    #[test]
     fn abi_v2_visualizer_hashes_validate_and_roundtrip() {
         let (ok, invalid) = (VnStatus::Ok as i32, VnStatus::InvalidArg as i32);
         let mut hashes = VnVisualizerHashesPod::default();

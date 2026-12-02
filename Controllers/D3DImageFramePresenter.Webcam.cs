@@ -19,9 +19,6 @@ internal sealed partial class D3DImageFramePresenter
 
     internal event Action<int, int, int>? WebcamFallbackRequested;
 
-    internal bool FitsWebcam(int width, int height, int token) =>
-        width == _surfaceWidth && height == _surfaceHeight && token == _sessionGeneration;
-
     internal void RequestWebcamAcquire(WebcamCaptureController capture, int token)
     {
         ArgumentNullException.ThrowIfNull(capture);

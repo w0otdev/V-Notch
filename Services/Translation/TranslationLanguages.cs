@@ -143,31 +143,6 @@ internal static unsafe class TranslationLanguages
         return detected.Length > 0 ? detected : null;
     }
 
-    internal static string? DetectUnambiguousScript(string text)
-    {
-        if (string.IsNullOrEmpty(text))
-        {
-            return null;
-        }
-
-        string detected = M11Native.WithUtf8(text, static utf8 =>
-        {
-            VnOwnedBytes owned = default;
-            fixed (byte* p = utf8)
-            {
-                if (M11Native.vn_translation_lang_detect_unambiguous_script_v2(p, (uint)utf8.Length, &owned) != 0)
-                {
-                    owned.Free();
-                    return string.Empty;
-                }
-            }
-
-            return M11Native.CopyOwnedUtf8AndFree(ref owned);
-        });
-
-        return detected.Length > 0 ? detected : null;
-    }
-
     private static string FormatName(string code)
     {
         try

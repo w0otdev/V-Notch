@@ -372,8 +372,6 @@ public sealed class M11_TranslationBaselineTests : IDisposable
         {
             ownedRec.Free();
         }
-
-        Assert.Equal(VnErrInvalidArg, M11Native.vn_transoptions_can_reuse_cached_v2(null, null, null));
     }
 
     [Fact]

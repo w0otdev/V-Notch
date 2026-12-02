@@ -19,8 +19,7 @@ use vnotch_core::power::{
     WeatherActiveFlags, WeatherSettingsInput, apply_nt_battery_state, apply_system_power_status,
     clean_city, decide_weather_settings_change, describe_weather_code,
     detect_bluetooth_device_type, extract_bluetooth_name_start_utf8, format_remaining_ticks,
-    parse_bluetooth_battery_percentage, round_temperature, select_battery_source,
-    weather_localization_key,
+    round_temperature, select_battery_source, weather_localization_key,
 };
 use vnotch_core::privacy::{
     ActiveAppItem, MICROPHONE_HOLD_TICKS, MICROPHONE_SIGNAL_THRESHOLD, MicGatePresence,
@@ -220,16 +219,6 @@ fn check_select_source(root: &Value) -> TestResult {
 }
 
 fn check_bluetooth_helpers(root: &Value) -> TestResult {
-    for item in jarr(root, "btParsePercentageCases")? {
-        let bytes: Vec<u8> = jarr(item, "bytes")?
-            .iter()
-            .map(|e| -> TestResult<u8> { Ok(u8::try_from(e.as_u64().ok_or("byte u64")?)?) })
-            .collect::<TestResult<Vec<u8>>>()?;
-        assert_eq!(
-            parse_bluetooth_battery_percentage(&bytes),
-            ji32(item, "expected")?
-        );
-    }
     for item in jarr(root, "btDeviceTypeCases")? {
         assert_eq!(
             i64::from(detect_bluetooth_device_type(jstr(item, "name")?) as i32),

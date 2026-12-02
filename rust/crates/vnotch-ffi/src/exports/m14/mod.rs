@@ -31,7 +31,7 @@ use vnotch_core::setup::{APP_NAME, PROCESS_EXIT_TIMEOUT_MS};
 
 pub use pods::{
     VnCliDecision, VnCliParseRequest, VnDialogModelRequest, VnManifestEntryRef, VnSessionInitPod,
-    VnSetupProgressPod, VnShowMessageRequest,
+    VnSetupProgressPod,
 };
 use pods::{ensure_out_ptr, read_opt_utf8, read_req, read_utf8, to_status, write_out};
 
@@ -45,7 +45,6 @@ use crate::sys::setup_reg::{
     remove_startup_registration, remove_uninstall_registration, select_default_install_dir,
 };
 use crate::sys::setup_shell::{remove_shortcuts, stop_running_vnotch_instances};
-use crate::sys::uninstall_ui::show_message_utf8;
 
 const MAX_DRAIN_EVENTS: usize = 512;
 
@@ -401,23 +400,6 @@ pub extern "system" fn vn_setup_build_dialog_model(
             out_model_json,
             VnOwnedBytes::from_string(json).map_err(|ref e| to_status(e))?,
         )
-    })
-}
-
-/// Displays a native Win32 `MessageBoxW` from UTF-8 inputs (`vn_setup_show_message_utf8`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_setup_show_message_utf8(
-    req: *const VnShowMessageRequest,
-    out_result: *mut i32,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_result)?;
-        write_out(out_result, 0)?;
-        let parsed = read_req(req)?;
-        let text = read_utf8(parsed.text_utf8, parsed.text_len)?;
-        let title = read_utf8(parsed.title_utf8, parsed.title_len)?;
-        let button = show_message_utf8(text, title, parsed.mode).map_err(|ref e| to_status(e))?;
-        write_out(out_result, button)
     })
 }
 

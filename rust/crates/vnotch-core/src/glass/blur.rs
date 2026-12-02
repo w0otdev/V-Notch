@@ -11,8 +11,6 @@ use rayon::prelude::*;
 
 use crate::error::VnCoreError;
 
-/// Maximum sliding-window width (`2 * radius + 1`) where `f32` division is exact for `u8` averages.
-pub const MAX_FLOAT_WINDOW: i32 = 4097;
 /// Maximum supported blur radius (`2^20`).
 pub const MAX_RADIUS: i32 = 1 << 20;
 /// Maximum supported image dimension (`2^24`).

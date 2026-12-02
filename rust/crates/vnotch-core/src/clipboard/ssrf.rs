@@ -1,6 +1,6 @@
 //! SSRF public-IP filter, Windows device/local path checks, and drop payload extraction.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -14,15 +14,6 @@ use super::classifier::is_regex_word_char;
 #[must_use]
 pub const fn is_cloud_placeholder_tag(tag: u32) -> bool {
     (tag & 0xFFFF_0FFF) == 0x9000_001A || tag == 0x8000_0021 || tag == 0x8000_0015
-}
-
-/// Evaluates whether `ip` is a publicly routable Internet address (SSRF guard).
-#[must_use]
-pub const fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4.octets()),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
 }
 
 /// Evaluates raw 4-byte IPv4 or 16-byte IPv6 / IPv4-mapped IPv6 address bytes.
@@ -74,22 +65,6 @@ const fn is_public_ipv4(b: [u8; 4]) -> bool {
         && !(b[0] == 172 && b[1] >= 16 && b[1] <= 31)
         && !(b[0] == 192 && (b[1] == 168 || b[1] == 0))
         && !(b[0] == 198 && (b[1] == 18 || b[1] == 19))
-}
-
-/// Converts a raw 4-byte or 16-byte slice into `Ipv4Addr`/`IpAddr` for formatting.
-#[must_use]
-pub fn ip_from_bytes(addr: &[u8]) -> Option<IpAddr> {
-    match addr.len() {
-        4 => Some(IpAddr::V4(Ipv4Addr::new(
-            addr[0], addr[1], addr[2], addr[3],
-        ))),
-        16 => {
-            let mut b = [0u8; 16];
-            b.copy_from_slice(addr);
-            Some(IpAddr::V6(Ipv6Addr::from(b)))
-        }
-        _ => None,
-    }
 }
 
 /// Returns `true` if `path` targets a Win32/NT device namespace or reserved DOS device name.

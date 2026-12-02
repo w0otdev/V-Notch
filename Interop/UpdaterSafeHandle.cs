@@ -280,31 +280,10 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
         out VnOwnedBytes outJson);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_updater_reset_changelog(long updater);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_updater_normalize_thumbprint_utf8(
         byte* thumbprintUtf8,
         uint len,
         out VnOwnedBytes outUtf8);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_updater_parse_atom_releases_utf8(
-        byte* xmlUtf8,
-        uint xmlLen,
-        out VnOwnedBytes outReleasesJson);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_updater_parse_github_releases_utf8(
-        byte* jsonUtf8,
-        uint jsonLen,
-        out VnOwnedBytes outReleasesJson);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_updater_html_to_markdown_utf8(
-        byte* htmlUtf8,
-        uint htmlLen,
-        out VnOwnedBytes outMdUtf8);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_updater_try_parse_version_utf8(
@@ -580,26 +559,6 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
         }
     }
 
-    internal void ResetChangelog()
-    {
-        ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
-        bool addedRef = false;
-        try
-        {
-            DangerousAddRef(ref addedRef);
-            NativeResult.RequireSuccess(
-                vn_updater_reset_changelog((long)DangerousGetHandle()),
-                nameof(vn_updater_reset_changelog));
-        }
-        finally
-        {
-            if (addedRef)
-            {
-                DangerousRelease();
-            }
-        }
-    }
-
     internal unsafe ulong StartDownloadAndVerifyAsync(
         UpdateInfo updateInfo,
         string destinationPath,
@@ -662,83 +621,6 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
             fixed (byte* pIn = utf8)
             {
                 int rc = vn_updater_normalize_thumbprint_utf8(pIn, (uint)utf8.Length, out owned);
-                return rc == (int)NativeStatus.Ok && owned.Len > 0
-                    ? Encoding.UTF8.GetString(owned.AsSpan())
-                    : string.Empty;
-            }
-        }
-        finally
-        {
-            owned.Free();
-        }
-    }
-
-    internal static unsafe List<UpdateInfo> ParseAtomReleases(ReadOnlySpan<byte> xmlUtf8)
-    {
-        VnOwnedBytes owned = default;
-        try
-        {
-            fixed (byte* pXml = xmlUtf8)
-            {
-                int rc = vn_updater_parse_atom_releases_utf8(
-                    xmlUtf8.IsEmpty ? null : pXml,
-                    (uint)xmlUtf8.Length,
-                    out owned);
-                if (rc != (int)NativeStatus.Ok)
-                {
-                    throw new InvalidDataException("Invalid release feed.");
-                }
-
-                List<ReleaseInfoDto> dtos = JsonSerializer.Deserialize<List<ReleaseInfoDto>>(owned.AsSpan(), JsonOptions) ?? [];
-                return MapReleaseDtos(dtos);
-            }
-        }
-        finally
-        {
-            owned.Free();
-        }
-    }
-
-    internal static unsafe List<UpdateInfo> ParseGitHubReleases(ReadOnlySpan<byte> jsonUtf8)
-    {
-        VnOwnedBytes owned = default;
-        try
-        {
-            fixed (byte* pJson = jsonUtf8)
-            {
-                int rc = vn_updater_parse_github_releases_utf8(
-                    jsonUtf8.IsEmpty ? null : pJson,
-                    (uint)jsonUtf8.Length,
-                    out owned);
-                if (rc != (int)NativeStatus.Ok)
-                {
-                    throw new InvalidDataException("Invalid release list JSON.");
-                }
-
-                List<ReleaseInfoDto> dtos = JsonSerializer.Deserialize<List<ReleaseInfoDto>>(owned.AsSpan(), JsonOptions) ?? [];
-                return MapReleaseDtos(dtos);
-            }
-        }
-        finally
-        {
-            owned.Free();
-        }
-    }
-
-    internal static unsafe string HtmlToMarkdown(string? html)
-    {
-        if (string.IsNullOrEmpty(html))
-        {
-            return string.Empty;
-        }
-
-        byte[] utf8 = Encoding.UTF8.GetBytes(html);
-        VnOwnedBytes owned = default;
-        try
-        {
-            fixed (byte* pHtml = utf8)
-            {
-                int rc = vn_updater_html_to_markdown_utf8(pHtml, (uint)utf8.Length, out owned);
                 return rc == (int)NativeStatus.Ok && owned.Len > 0
                     ? Encoding.UTF8.GetString(owned.AsSpan())
                     : string.Empty;

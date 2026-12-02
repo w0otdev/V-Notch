@@ -1161,12 +1161,6 @@ public partial class MainWindow
 
     private static bool IsSystemTransparencyEnabled() => LiquidGlassSurfaceBinder.ReadSystemTransparencySetting();
 
-#pragma warning disable S1144 // Invoked via reflection in MainWindowGlassPresentationTests
-    private void UpdateDynamicGlassTint()
-    {
-        if (GlassDarkOverlay != null) GlassDarkOverlay.Opacity = 0;
-    }
-
     private double _lastActualHeight = -1;
     private double _lastDynamicTopCornerR = -1;
     private double _lastDynamicBottomCornerR = -1;

@@ -16,6 +16,4 @@ public interface ISettingsApplicationService
     void Export(string filePath, NotchSettings settings);
 
     bool IsAutoStartEnabled();
-
-    event EventHandler<NotchSettings>? SettingsApplied;
 }

@@ -136,15 +136,6 @@ pub fn should_submit_frame(q: FrameSubmitQuery) -> bool {
     elapsed_ms + 0.25 >= q.active_interval_ms * 0.94
 }
 
-fn contains_icase_ascii_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
 fn contains_icase_ascii_u16(haystack: &[u16], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -179,35 +170,6 @@ const fn score_from_kind(kind: AdapterKind) -> i64 {
         AdapterKind::AmdIntegrated => 1100,
         AdapterKind::Other => 100,
     }
-}
-
-/// Scores a D3D9 adapter by UTF-8 description and PCI vendor ID.
-#[must_use]
-pub fn score_d3d9_adapter(description: &str, vendor_id: u32) -> i64 {
-    let bytes = description.as_bytes();
-    let kind = if contains_icase_ascii_bytes(bytes, b"Microsoft Basic")
-        || contains_icase_ascii_bytes(bytes, b"WARP")
-    {
-        AdapterKind::Software
-    } else if vendor_id == 0x10DE
-        || contains_icase_ascii_bytes(bytes, b"NVIDIA")
-        || contains_icase_ascii_bytes(bytes, b"GeForce")
-        || contains_icase_ascii_bytes(bytes, b"RTX")
-        || contains_icase_ascii_bytes(bytes, b"GTX")
-        || contains_icase_ascii_bytes(bytes, b"Quadro")
-    {
-        AdapterKind::Nvidia
-    } else if contains_icase_ascii_bytes(bytes, b"Radeon RX")
-        || contains_icase_ascii_bytes(bytes, b"Radeon Pro")
-        || contains_icase_ascii_bytes(bytes, b"Intel(R) Arc")
-    {
-        AdapterKind::DiscreteAmdOrArc
-    } else if vendor_id == 0x1002 || vendor_id == 0x1022 {
-        AdapterKind::AmdIntegrated
-    } else {
-        AdapterKind::Other
-    };
-    score_from_kind(kind)
 }
 
 /// Scores a D3D9 adapter by UTF-16 description and PCI vendor ID.

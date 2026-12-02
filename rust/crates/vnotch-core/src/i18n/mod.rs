@@ -261,13 +261,6 @@ impl LocaleService {
         resolve_culture_in(&guard.discovered.metadata, &next)
     }
 
-    /// Resolves the active culture string from `_metadata.culture` or default table.
-    #[must_use]
-    pub fn current_culture(&self) -> String {
-        let guard = self.state.read();
-        resolve_culture_in(&guard.discovered.metadata, &guard.catalog.active_code)
-    }
-
     /// Looks up `key` in the active language, falling back to `"en"`, then `key` itself.
     #[must_use]
     pub fn get(&self, key: &str) -> String {
@@ -324,26 +317,6 @@ impl LocaleService {
         }
         let index = self.get_or_build_reverse_index();
         find_translations_in_index(&index, text)
-    }
-
-    /// Prewarms the cross-language reverse index if `generation` has not changed.
-    pub fn prewarm_translation_index(&self) {
-        let gen_before = self.state.read().generation;
-        if self.state.read().reverse_index.is_some() {
-            return;
-        }
-        let built = Arc::new(self.build_full_translation_index());
-        let mut guard = self.state.write();
-        if guard.generation == gen_before && guard.reverse_index.is_none() {
-            guard.reverse_index = Some(built);
-        }
-    }
-
-    /// Releases the cross-language reverse index to reclaim memory.
-    pub fn release_translation_index(&self) {
-        let mut guard = self.state.write();
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.reverse_index = None;
     }
 
     fn get_or_build_reverse_index(&self) -> Arc<HashMap<String, Vec<String>>> {

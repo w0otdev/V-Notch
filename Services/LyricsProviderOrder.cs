@@ -12,7 +12,6 @@ internal static class LyricsProviderOrder
     internal const string Lrclib = "LRCLIB";
     internal const string LrcMux = "lrc mux";
     internal const string Default = "AMLL TTML DB,NetEase,Kugou,QQ Music,LRCLIB,lrc mux";
-    internal const string Legacy = "LRCLIB,lrc mux";
 
     private static readonly string[] CanonicalNames =
     [

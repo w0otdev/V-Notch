@@ -8,8 +8,6 @@ namespace VNotch.Tests;
 
 internal static class WebcamTestSurfaceHelper
 {
-    private const int AlphaModeIgnore = 2;
-
     internal static unsafe bool UploadBgra8(
         D3DImageFramePresenter presenter,
         byte[] pixels,
@@ -46,27 +44,16 @@ internal static class WebcamTestSurfaceHelper
             {
                 fixed (byte* pSrc = pixels)
                 {
-                    var req = new M13Native.VnWebcamPlaneCopyRequest
+                    int rowBytes = checked(width * 4);
+                    byte* dst = (byte*)locked.DataPointer;
+                    for (int y = 0; y < height; y++)
                     {
-                        Src = pSrc,
-                        Desc = new M13Native.VnWebcamPlaneDesc
-                        {
-                            Width = width,
-                            Height = height,
-                            StartIndex = 0,
-                            Stride = checked(width * 4),
-                            BufferCapacity = (uint)pixels.Length,
-                        },
-                        SrcCap = (uint)pixels.Length,
-                        Format = M13Native.PixelFormatBgra8,
-                        AlphaMode = AlphaModeIgnore,
-                        Dst = (byte*)locked.DataPointer,
-                        DstPitch = locked.Pitch,
-                        Reserved = 0,
-                    };
-                    NativeResult.RequireSuccess(
-                        M13Native.ValidateAndCopyPlane(in req),
-                        nameof(M13Native.ValidateAndCopyPlane));
+                        Buffer.MemoryCopy(
+                            pSrc + (y * rowBytes),
+                            dst + (y * locked.Pitch),
+                            locked.Pitch,
+                            rowBytes);
+                    }
                 }
             }
             finally

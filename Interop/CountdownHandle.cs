@@ -29,9 +29,6 @@ internal sealed unsafe partial class CountdownHandle : VNotchSafeHandle
         long arg,
         M05Native.VnCountdownSnapshotPod* outSnapshot);
 
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_calendar_set_day_tick_enabled(long countdownHandle, byte enabled);
-
     internal static int DestroyRaw(long handle) => vn_countdown_destroy(handle);
 
     internal static CountdownHandle Create(long session = 0)
@@ -54,26 +51,6 @@ internal sealed unsafe partial class CountdownHandle : VNotchSafeHandle
                 vn_countdown_command((long)DangerousGetHandle(), op, arg, &snap),
                 nameof(vn_countdown_command));
             return snap;
-        }
-        finally
-        {
-            if (addedRef)
-            {
-                DangerousRelease();
-            }
-        }
-    }
-
-    internal void SetCalendarDayTickEnabled(bool enabled)
-    {
-        ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
-        bool addedRef = false;
-        try
-        {
-            DangerousAddRef(ref addedRef);
-            NativeResult.RequireSuccess(
-                vn_calendar_set_day_tick_enabled((long)DangerousGetHandle(), enabled ? (byte)1 : (byte)0),
-                nameof(vn_calendar_set_day_tick_enabled));
         }
         finally
         {
