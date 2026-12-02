@@ -979,45 +979,6 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     // ───────────────────────────────────────────────────────────────────────────
 
     [Fact]
-    public void PerformancePresets_ApplyAndMatch_CoverAllPresetsAndCustomFallback()
-    {
-        Assert.Equal(4, PerformancePresetCatalog.All.Count);
-
-        var glassStart = new PerfMonitorSafeHandle.VnPerformancePresetStateV2
-        {
-            IsLiquidGlass = 1,
-            UseGpuRefraction = 1,
-            UseUltimateGpu = 0,
-            GlassTargetFps = 60,
-            AnimationFps = 144
-        };
-
-        for (int presetId = 0; presetId < VnPerfPresetCount; presetId++)
-        {
-            Assert.Equal(VnOk, PerfMonitorSafeHandle.ApplyPresetV2(presetId, in glassStart, out var applied));
-            Assert.Equal(VnOk, PerfMonitorSafeHandle.MatchPresetV2(in applied, out int matched));
-            Assert.Equal(presetId, matched);
-
-            if (presetId is VnPerfPresetEco or VnPerfPresetEveryday)
-            {
-                Assert.Equal((byte)0, applied.IsLiquidGlass);
-                Assert.Equal((byte)0, applied.UseGpuRefraction);
-                Assert.Equal((byte)0, applied.UseUltimateGpu);
-            }
-            else
-            {
-                Assert.Equal((byte)1, applied.IsLiquidGlass);
-                Assert.Equal((byte)1, applied.UseGpuRefraction);
-            }
-        }
-
-        var custom = glassStart;
-        custom.AnimationFps = 165;
-        Assert.Equal(VnOk, PerfMonitorSafeHandle.MatchPresetV2(in custom, out int customMatch));
-        Assert.Equal(VnPerfSelectionCustom, customMatch);
-    }
-
-    [Fact]
     public void PerformancePresets_RecommendHardwareTier_ReturnsValidPresetId()
     {
         int tier = PerformancePresetCatalog.QueryRecommendedHardwareTier();
@@ -1085,11 +1046,6 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     [Fact]
     public void PerformancePresets_NativeExports_RejectNullPointersAndInvalidIds()
     {
-        var state = new PerfMonitorSafeHandle.VnPerformancePresetStateV2();
-        Assert.Equal(VnErrInvalidArg, PerfMonitorSafeHandle.ApplyPresetV2(-1, in state, out _));
-        Assert.Equal(VnErrInvalidArg, PerfMonitorSafeHandle.ApplyPresetV2(99, in state, out _));
-        Assert.Equal(VnOk, PerfMonitorSafeHandle.DecideSelectionV2(in state, 0, -1, out int activeItem, out _));
-        Assert.True(activeItem == -1 || PerformancePresetCatalog.IsValidPresetId(activeItem));
         Assert.Equal(VnOk, PerfMonitorSafeHandle.RecommendHardwareTier(out int tier));
         Assert.True(PerformancePresetCatalog.IsValidPresetId(tier));
     }
@@ -1224,24 +1180,6 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
     public void UpdateService_CompareVersions_EnforcesSemVerPrecedence(string left, string right, int expectedSign)
     {
         Assert.Equal(expectedSign, Math.Sign(UpdateService.CompareVersions(left, right)));
-    }
-
-    [Fact]
-    public void UpdateReleaseFeed_GoldenAtomXmlAndEdgeCases_ParseAndRejectDtdAndInvalidArgs()
-    {
-        byte[] xmlBytes = File.ReadAllBytes(ResolveGoldenPath("release-feed-atom.xml"));
-        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(ReadOnlySpan<byte>.Empty));
-        byte[] oversized = new byte[(2 * 1024 * 1024) + 1];
-        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(oversized));
-
-        var entries = UpdaterSafeHandle.ParseAtomReleases(xmlBytes);
-        Assert.Equal(3, entries.Count); // 4th entry missing <updated> is skipped
-        Assert.Equal("v99.5.0-beta.2", entries[0].ReleaseTag);
-        Assert.Equal("v99.4.0", entries[1].ReleaseTag);
-        Assert.Equal("v99.3.0", entries[2].ReleaseTag);
-
-        byte[] dtdXml = "<!DOCTYPE feed [<!ENTITY x \"y\">]><feed></feed>"u8.ToArray();
-        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(dtdXml));
     }
 
     [Fact]

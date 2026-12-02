@@ -41,16 +41,6 @@ impl AiUsagePollPolicy {
     }
 }
 
-/// Provider discriminator matching `AiQuotaNotifications.cpp`.
-#[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AiProviderKind {
-    /// `OpenAI` Codex CLI.
-    Codex = 0,
-    /// Anthropic Claude Code bridge.
-    Claude = 1,
-}
-
 #[derive(Debug, Clone)]
 struct QuotaEntry {
     provider: i32,

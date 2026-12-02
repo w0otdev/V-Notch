@@ -843,13 +843,6 @@ internal static unsafe partial class PlatformShellNative
         VnShellIconHeader* outHeader,
         VnOwnedBytes* outBgra8);
 
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    internal static partial int vn_win32_send_unicode_text_utf8(
-        byte* textUtf8,
-        uint textLen,
-        out int outSent,
-        out int outExpected);
-
     internal static string? GetMonitorDeviceId(string deviceName)
     {
         if (string.IsNullOrEmpty(deviceName))

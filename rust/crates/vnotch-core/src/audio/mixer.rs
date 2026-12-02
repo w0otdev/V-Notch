@@ -94,27 +94,6 @@ impl AudioMixerSnapshot {
         )
     }
 
-    /// Returns the default output friendly name, falling back to the first device or `fallback`.
-    #[must_use]
-    pub fn default_output_name<'a>(&'a self, fallback: &'a str) -> &'a str {
-        Self::default_device_name(&self.output, fallback)
-    }
-
-    /// Returns the default input friendly name, falling back to the first device or `fallback`.
-    #[must_use]
-    pub fn default_input_name<'a>(&'a self, fallback: &'a str) -> &'a str {
-        Self::default_device_name(&self.input, fallback)
-    }
-
-    fn default_device_name<'a>(devices: &'a [AudioDeviceInfo], fallback: &'a str) -> &'a str {
-        if let Some(dev) = Self::find_default_device(devices) {
-            return dev.friendly_name.as_str();
-        }
-        devices
-            .first()
-            .map_or(fallback, |d| d.friendly_name.as_str())
-    }
-
     fn find_default_device(devices: &[AudioDeviceInfo]) -> Option<&AudioDeviceInfo> {
         devices.iter().find(|d| d.is_default)
     }

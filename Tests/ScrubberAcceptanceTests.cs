@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 
@@ -11,7 +12,7 @@ public sealed class ScrubberAcceptanceTests
     [InlineData(null)]
     [InlineData("")]
     public void NullAndEmptyInputReturnEmptyText(string? input)
-        => Assert.Equal(string.Empty, SensitiveDataScrubber.Scrub(input));
+        => Assert.Equal(string.Empty, SecurityNative.ScrubSensitiveText(input));
 
     [Theory]
     [InlineData("password: anh yeu em 123", "password: [REDACTED]")]
@@ -27,8 +28,8 @@ public sealed class ScrubberAcceptanceTests
     [InlineData("-PASSWORD: secret words\nrequest=42", "-PASSWORD: [REDACTED]\nrequest=42")]
     public void WholePasswordValueIsRedactedAndDelimitedContextSurvives(string input, string expected)
     {
-        Assert.Equal(expected, SensitiveDataScrubber.Scrub(input));
-        Assert.Equal(expected, SensitiveDataScrubber.Scrub(expected));
+        Assert.Equal(expected, SecurityNative.ScrubSensitiveText(input));
+        Assert.Equal(expected, SecurityNative.ScrubSensitiveText(expected));
     }
 
     [Theory]
@@ -40,7 +41,7 @@ public sealed class ScrubberAcceptanceTests
     [InlineData("{\"password\": {\"secret\": [\"nested, value\", null]}, \"status\": 401}")]
     public void JsonPasswordIncludingEmptyAndNullBecomesRedactedString(string input)
     {
-        string output = SensitiveDataScrubber.Scrub(input);
+        string output = SecurityNative.ScrubSensitiveText(input);
         using var document = JsonDocument.Parse(output);
         var password = document.RootElement.EnumerateObject().First(p => p.Name.Equals("password", StringComparison.OrdinalIgnoreCase));
         Assert.Equal("[REDACTED]", password.Value.GetString());
@@ -58,7 +59,7 @@ public sealed class ScrubberAcceptanceTests
     {
         string token = new string('A', 10_000);
         string input = "WARN 日本語 🌸 " + prefix + token + "; request=42";
-        string output = SensitiveDataScrubber.Scrub(input);
+        string output = SecurityNative.ScrubSensitiveText(input);
         Assert.DoesNotContain(new string('A', 32), output);
         Assert.Contains("WARN 日本語 🌸", output);
         Assert.Contains("request=42", output);
@@ -71,7 +72,7 @@ public sealed class ScrubberAcceptanceTests
         string input = "ERROR request=42 日本語 🌸\npassword: two secret words\n"
             + "{\"password\":null,\"status\":401}\nAuthorization: Bearer private-token\n"
             + noise + "\n at App.Authenticate()";
-        string result = SensitiveDataScrubber.Scrub(input);
+        string result = SecurityNative.ScrubSensitiveText(input);
         Assert.Contains("ERROR request=42 日本語 🌸", result);
         Assert.Contains("\"status\":401", result);
         Assert.Contains(" at App.Authenticate()", result);
@@ -84,7 +85,7 @@ public sealed class ScrubberAcceptanceTests
     {
         string input = string.Concat(Enumerable.Repeat("a-", 100_000)) + "!\napi_key=private-key; request=42";
         var timer = Stopwatch.StartNew();
-        string result = SensitiveDataScrubber.Scrub(input);
+        string result = SecurityNative.ScrubSensitiveText(input);
         Assert.DoesNotContain("private-key", result);
         Assert.Contains("request=42", result);
         Assert.True(timer.Elapsed < TimeSpan.FromSeconds(3), $"Linear scan took {timer.Elapsed}.");
@@ -93,8 +94,8 @@ public sealed class ScrubberAcceptanceTests
     [Fact]
     public void QuotedPrefixBeforeTokenOrFieldDelimiterDoesNotUnderflowOrOverRedact()
     {
-        Assert.Equal("token=\"[REDACTED]\"-1234567890", SensitiveDataScrubber.Scrub("token=\"sk\"-1234567890"));
-        Assert.Equal("token=\"[REDACTED]\":1234567890123456", SensitiveDataScrubber.Scrub("token=\"enc\":1234567890123456"));
-        Assert.Equal("token=\"[REDACTED]\":keep_this_value", SensitiveDataScrubber.Scrub("token=\"password\":keep_this_value"));
+        Assert.Equal("token=\"[REDACTED]\"-1234567890", SecurityNative.ScrubSensitiveText("token=\"sk\"-1234567890"));
+        Assert.Equal("token=\"[REDACTED]\":1234567890123456", SecurityNative.ScrubSensitiveText("token=\"enc\":1234567890123456"));
+        Assert.Equal("token=\"[REDACTED]\":keep_this_value", SecurityNative.ScrubSensitiveText("token=\"password\":keep_this_value"));
     }
 }

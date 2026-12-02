@@ -634,17 +634,6 @@ impl ClipboardVault {
         open_vault_bytes(cipher, &sealed)
     }
 
-    /// Decrypts a sealed `image.png.enc` file into memory (`Zeroizing<Vec<u8>>`).
-    ///
-    /// # Errors
-    /// Returns [`VnCoreError`] if locked, I/O fails, or authentication fails.
-    pub fn read_sealed_image(&self, path: &Path) -> Result<Zeroizing<Vec<u8>>, VnCoreError> {
-        let cipher = self.cipher()?;
-        let sealed =
-            fs::read(path).map_err(|e| VnCoreError::Failure(format!("read sealed image: {e}")))?;
-        open_vault_bytes(cipher, &sealed)
-    }
-
     fn cipher(&self) -> Result<&Aes256Gcm, VnCoreError> {
         match &self.state {
             VaultState::Unlocked { cipher, .. } => Ok(cipher),

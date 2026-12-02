@@ -578,17 +578,6 @@ pub struct ClipboardLabel {
     pub name: String,
 }
 
-impl ClipboardLabel {
-    /// Returns `true` if `id` is a custom `label:<32-hex-guid>` identifier.
-    #[must_use]
-    pub fn is_custom_id(id: &str) -> bool {
-        let Some(rest) = id.strip_prefix("label:") else {
-            return false;
-        };
-        rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit())
-    }
-}
-
 /// Card presentation unit for byte size formatting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[repr(u8)]

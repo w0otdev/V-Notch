@@ -1352,25 +1352,3 @@ pub struct VnWin32MonitorInfo {
     pub flags: u32,
 }
 const _: () = assert!(size_of::<VnWin32MonitorInfo>() == 40);
-
-/// ABI 2.2 low-level keyboard hook event payload (`32` bytes, natural 8-byte alignment).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnKeyboardHookEventV2 {
-    /// Virtual-key code.
-    pub vk_code: u32,
-    /// Hardware scan code.
-    pub scan_code: u32,
-    /// Hook flags (`LLKHF_*`).
-    pub flags: u32,
-    /// Event timestamp in milliseconds.
-    pub time: u32,
-    /// Extra message info (`KBDLLHOOKSTRUCT.dwExtraInfo`).
-    pub extra_info: i64,
-    /// Window message (`WM_KEYDOWN`, `WM_KEYUP`, `WM_SYSKEYDOWN`, `WM_SYSKEYUP`).
-    pub message: i32,
-    /// Natural trailing alignment padding.
-    pub reserved: i32,
-}
-const _: () =
-    assert!(size_of::<VnKeyboardHookEventV2>() == 32 && align_of::<VnKeyboardHookEventV2>() == 8);

@@ -125,16 +125,3 @@ pub(super) fn arb_unicode_string(
     let cap = max_len;
     proptest::collection::vec(any::<char>(), 0..=cap).prop_map(|cs| cs.into_iter().collect())
 }
-
-/// Role of a file search provider in Spotlight orchestration (`FileSearchRole`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileSearchRole {
-    /// Non-file provider (calculator, apps, system commands).
-    None,
-    /// Authoritative fast index (Everything); if `Complete`, skips `Fallback`.
-    AuthoritativeIndex,
-    /// Supplemental OS index (Windows Search).
-    Supplemental,
-    /// Disk walk fallback (`LocalFileSearchProvider`).
-    Fallback,
-}

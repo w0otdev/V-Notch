@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using VNotch.Interop;
 using VNotch.Services;
 using Xunit;
 using Xunit.Abstractions;
@@ -22,11 +23,11 @@ public sealed class ScrubberPerformanceTests(ITestOutputHelper output)
         ];
         foreach (string log in logs)
         {
-            for (int i = 0; i < 1000; i++) SensitiveDataScrubber.Scrub(log);
+            for (int i = 0; i < 1000; i++) SecurityNative.ScrubSensitiveText(log);
             long before = GC.GetAllocatedBytesForCurrentThread();
             long started = Stopwatch.GetTimestamp();
             string result = log;
-            for (int i = 0; i < 100_000; i++) result = SensitiveDataScrubber.Scrub(log);
+            for (int i = 0; i < 100_000; i++) result = SecurityNative.ScrubSensitiveText(log);
             var elapsed = Stopwatch.GetElapsedTime(started);
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             output.WriteLine($"normal {log.Length} chars: {elapsed.TotalMilliseconds:F2} ms / 100000 calls; {allocated} bytes");
@@ -44,9 +45,9 @@ public sealed class ScrubberPerformanceTests(ITestOutputHelper output)
         string filler = dense ? string.Concat(Enumerable.Repeat("api_key=private-key; ", 1_048_576)) : new string('x', 20 * 1024 * 1024);
         string input = "request=42\npassword='secret with spaces'\n" + filler
             + "\nAuthorization: Basic YWRtaW46MTIz\n at App.Authenticate() status=401";
-        SensitiveDataScrubber.Scrub("password=warmup");
+        SecurityNative.ScrubSensitiveText("password=warmup");
         var timer = Stopwatch.StartNew();
-        string result = SensitiveDataScrubber.Scrub(input);
+        string result = SecurityNative.ScrubSensitiveText(input);
         timer.Stop();
         output.WriteLine($"20 MiB dump dense={dense}: {timer.Elapsed.TotalMilliseconds:F2} ms");
         Assert.DoesNotContain("secret with spaces", result);

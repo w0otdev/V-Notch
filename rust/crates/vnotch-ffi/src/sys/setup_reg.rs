@@ -6,7 +6,7 @@ use std::ptr::{null, null_mut};
 use vnotch_core::VnCoreError;
 use vnotch_core::setup::paths::select_install_directory;
 use vnotch_core::setup::{
-    APP_EXE_NAME, APP_NAME, APP_REGISTRY_PATH, APP_URL, LEGACY_INNO_UNINSTALL_KEY, PUBLISHER,
+    APP_NAME, APP_REGISTRY_PATH, APP_URL, LEGACY_INNO_UNINSTALL_KEY, PUBLISHER,
     STARTUP_REGISTRY_PATH, UNINSTALL_REGISTRY_PATH, UNINSTALLER_EXE_NAME,
 };
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -159,18 +159,6 @@ pub fn select_default_install_dir() -> String {
         .to_string_lossy()
         .into_owned();
     select_install_directory(&refs, &fallback, &Win32ReparseInspector, &is_network_drive)
-}
-
-/// Returns `true` if `install_dir` has no `V-Notch.exe` yet or `HKCU\...\Run` `"V-Notch"` is set.
-#[must_use]
-pub fn get_initial_startup_preference(install_dir: &str) -> bool {
-    if !Path::new(install_dir).join(APP_EXE_NAME).is_file() {
-        return true;
-    }
-    let Some(key) = open_subkey(HKEY_CURRENT_USER, STARTUP_REGISTRY_PATH, KEY_QUERY_VALUE) else {
-        return false;
-    };
-    query_string_value(key.0, APP_NAME).is_some_and(|v| !v.trim().is_empty())
 }
 
 /// Adds or removes `HKCU\...\Run` `"V-Notch"` pointing to `"<installed_exe>"`.

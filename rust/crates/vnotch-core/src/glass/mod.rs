@@ -35,8 +35,7 @@ pub use policy::{
     compute_capture_interval_ms, compute_next_frame_deadline, compute_rim_width,
     compute_sampling_margin, directional_lens_width, edge_bend_gain, gaussian_box_radii,
     gpu_frame_equals, grow_pixel_buffer_capacity, is_gpu_geometry_valid, lens_profile,
-    prepare_lens_constants, refraction_amplitude, score_d3d9_adapter, score_d3d9_adapter_u16,
-    should_submit_frame,
+    prepare_lens_constants, refraction_amplitude, score_d3d9_adapter_u16, should_submit_frame,
 };
 pub use refraction::{
     GlassEdge, GlassMapParams, RefractGatherConfig, RefractionLutParams, RoundedRectQuery,

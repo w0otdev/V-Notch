@@ -404,5 +404,5 @@ pub extern "system" fn vn_backdrop_composite_frame_v2(
 /// Stops and joins the background `BackdropComposite` worker cleanly (`vn_backdrop_shutdown_v2`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_backdrop_shutdown_v2() -> i32 {
-    super::presenter_abi::vn_backdrop_shutdown()
+    super::presenter_abi::backdrop_shutdown()
 }

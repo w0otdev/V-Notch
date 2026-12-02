@@ -9,7 +9,6 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use parking_lot::Mutex;
-use vnotch_core::foundation::catalog::catalog_select_json_bytes;
 use vnotch_core::foundation::markdown::{
     MarkdownBoundarySummary, MarkdownOptions, MarkdownWordSlice, markdown_build_ir,
     markdown_close_stream_spans_utf16, markdown_plain_preview, markdown_reveal_prefix_utf16,
@@ -1054,30 +1053,6 @@ pub unsafe extern "system" fn vn_ai_markdown_close_stream_spans_v2(
     })
 }
 
-/// Selects best catalog match from coarse UTF-8 JSON DTO (`vn_foundation_catalog_select_utf8`).
-///
-/// # Safety
-/// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn vn_foundation_catalog_select_utf8(
-    req_json: *const u8,
-    req_len: u32,
-    out_result_json: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        if out_result_json.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Validated inside `read_slice_u32`.
-        let bytes = unsafe { read_slice_u32(req_json, req_len) }?;
-        let result_json = catalog_select_json_bytes(bytes).map_err(|e| VnStatus::from(&e))?;
-        let owned = VnOwnedBytes::from_vec(result_json).map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_result_json` checked non-null above.
-        unsafe { ptr::write(out_result_json, owned) };
-        Ok(())
-    })
-}
-
 /// Reads an optional `f64` input slice when `ptr` is non-null.
 ///
 /// # Safety
@@ -1282,10 +1257,6 @@ mod tests {
                 vn_markdown_parse_ir_utf8(invalid_utf8.as_ptr(), 2, 0, &raw mut owned),
                 VnStatus::InvalidArg as i32
             );
-            assert_eq!(
-                vn_foundation_catalog_select_utf8(ptr::null(), 0, &raw mut owned),
-                VnStatus::InvalidArg as i32
-            );
         }
     }
 
@@ -1336,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_bytes_stream_step_and_catalog_select_roundtrip() {
+    fn owned_bytes_stream_step_roundtrip() {
         let step_md = b"First.\n\nSecond **open";
         let req = VnMarkdownStreamStepRequest {
             tail_md: step_md.as_ptr(),
@@ -1356,23 +1327,6 @@ mod tests {
         assert!(step_out.revealed_bytes > 0);
         let ir = step_out.postcard_ir;
         assert_eq!(vn_free_bytes(ir.ptr, ir.len), VnStatus::Ok as i32);
-
-        let cat_req = br#"{"kind":0,"json":"{\"uri\":\"spotify:track:4cOdK2wGLETKBW3PvgPWqT\",\"name\":\"Never Gonna Give You Up\",\"artists\":[{\"name\":\"Rick Astley\"}],\"durationMs\":213000}","title":"Never Gonna Give You Up","artist":"Rick Astley","target_ms":213000}"#;
-        let mut cat_out = VnOwnedBytes::empty();
-        let cat_len = u32::try_from(cat_req.len()).unwrap();
-        // SAFETY: Valid UTF-8 catalog request JSON and `cat_out`.
-        let cat_rc = unsafe {
-            vn_foundation_catalog_select_utf8(cat_req.as_ptr(), cat_len, &raw mut cat_out)
-        };
-        assert_eq!(cat_rc, VnStatus::Ok as i32);
-        // SAFETY: `cat_out` holds valid UTF-8 JSON bytes.
-        let cat_slice = unsafe { slice::from_raw_parts(cat_out.ptr, cat_out.len as usize) };
-        assert!(
-            std::str::from_utf8(cat_slice)
-                .unwrap()
-                .contains("4cOdK2wGLETKBW3PvgPWqT")
-        );
-        assert_eq!(vn_free_bytes(cat_out.ptr, cat_out.len), VnStatus::Ok as i32);
     }
 
     #[test]

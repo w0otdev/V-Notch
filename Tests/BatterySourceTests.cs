@@ -87,24 +87,6 @@ public sealed class BatterySourceTests
         Assert.False(info.IsCharging);
     }
 
-    [Theory]
-    [InlineData(0, true)]
-    [InlineData(100, true)]
-    [InlineData(101, false)]
-    [InlineData(255, false)]
-    public void WindowsBatteryPropertiesRejectUnknownAndInvalidPercentages(int level, bool valid)
-    {
-        int actual = M05Native.ParseBtBatteryPercentage(new[] { (byte)level });
-        Assert.Equal(valid ? level : -1, actual);
-    }
-
-    [Fact]
-    public void MissingOrMalformedBatteryPropertyIsNotAReading()
-    {
-        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage(Array.Empty<byte>()));
-        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage(new byte[] { 50, 0 }));
-    }
-
     [Fact]
     public void BatteryModule_EmitUpdate_AvoidsAsyncVoid()
     {

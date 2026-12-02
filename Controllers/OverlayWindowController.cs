@@ -163,11 +163,6 @@ public sealed class OverlayWindowController : IDisposable
         ApplyFixedBounds();
     }
 
-    public void ResetToCenteredTop(double widthDip, double heightDip)
-    {
-        PositionAtTop(Math.Max(600, widthDip - HorizontalPadding), Math.Max(200, heightDip - VerticalPadding));
-    }
-
     public void ReassertBounds()
     {
         if (!_state.HasFixedBounds || _state.WindowWidth <= 0 || _state.WindowHeight <= 0)

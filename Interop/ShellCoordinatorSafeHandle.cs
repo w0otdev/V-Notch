@@ -65,9 +65,6 @@ internal sealed unsafe partial class ShellCoordinatorSafeHandle : VNotchSafeHand
 
     internal static int DestroyRaw(long coord) => vn_shell_coordinator_destroy(coord);
 
-    internal static int ConfigureHoverRaw(long coord, PlatformShellNative.VnHoverConfigureRequest req) =>
-        vn_shell_hover_configure(coord, &req);
-
     internal static ShellCoordinatorSafeHandle Create(long session = 0)
     {
         NativeResult.RequireSuccess(

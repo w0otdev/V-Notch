@@ -291,40 +291,6 @@ pub fn create_attachment_preview_png(
     Ok(out)
 }
 
-/// Computes `vn_clipboard_hash_pixels` SHA-256 over `[width_le32, height_le32] || rows(width*4)`.
-///
-/// # Errors
-/// Returns [`VnCoreError::InvalidArg`] if dimensions or stride are invalid.
-pub fn hash_pixels_sha256(
-    pixels: &[u8],
-    width: i32,
-    height: i32,
-    stride: usize,
-) -> Result<[u8; 32], VnCoreError> {
-    if width <= 0 || height <= 0 || width > i32::MAX / 4 {
-        return Err(VnCoreError::InvalidArg("invalid pixel dimensions"));
-    }
-    let w = usize::try_from(width).map_err(|_| VnCoreError::InvalidArg("negative width"))?;
-    let h = usize::try_from(height).map_err(|_| VnCoreError::InvalidArg("negative height"))?;
-    let row_bytes = w * 4;
-    let total = stride
-        .checked_mul(h)
-        .ok_or(VnCoreError::InvalidArg("pixel buffer overflow"))?;
-    if stride < row_bytes || pixels.len() < total {
-        return Err(VnCoreError::InvalidArg(
-            "pixel slice smaller than stride * height",
-        ));
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(width.to_le_bytes());
-    hasher.update(height.to_le_bytes());
-    for y in 0..h {
-        let start = y * stride;
-        hasher.update(&pixels[start..start + row_bytes]);
-    }
-    Ok(hasher.finalize().into())
-}
-
 /// Computes `vn_clipboard_hash_image` (`[w_le, h_le] || PBGRA32 pixels`) SHA-256 from encoded bytes.
 ///
 /// # Errors

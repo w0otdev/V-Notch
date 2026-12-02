@@ -10,11 +10,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
-use vnotch_core::VnCoreError;
 use vnotch_core::notify::{
-    BannerMetrics, BannerMetricsInput, BgraImageView, IconCropResult, NotificationEvalInput,
-    NotificationEvalResult, NotificationEvalScratch, SeenNotificationRing, compute_banner_metrics,
-    compute_icon_crop_bounds, extract_initials,
+    BannerMetrics, BannerMetricsInput, NotificationEvalInput, NotificationEvalResult,
+    NotificationEvalScratch, SeenNotificationRing, compute_banner_metrics, extract_initials,
 };
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
@@ -544,15 +542,4 @@ pub fn resolve_app_icon_source(app_id: &str, app_name: &str, title: &str) -> App
         mode: 0,
         value: extract_initials(title, app_name),
     }
-}
-
-/// Computes icon crop bounds for a BGRA8 image buffer via [`compute_icon_crop_bounds`].
-///
-/// # Errors
-/// Returns [`VnCoreError::InvalidArg`] on invalid dimensions, stride, or slice bounds.
-pub fn crop_icon_bounds(
-    view: BgraImageView<'_>,
-    alpha_threshold: u8,
-) -> Result<IconCropResult, VnCoreError> {
-    compute_icon_crop_bounds(view, alpha_threshold)
 }

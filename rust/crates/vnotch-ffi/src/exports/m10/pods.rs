@@ -8,7 +8,6 @@
 use std::mem::{align_of, size_of};
 use std::slice;
 
-use serde::{Deserialize, Serialize};
 use vnotch_core::VnCoreError;
 
 use crate::abi::{VnOwnedBytes, VnStatus};
@@ -41,49 +40,6 @@ pub struct VnProgressTickPod {
     pub reserved: u16,
 }
 const _: () = assert!(size_of::<VnProgressTickPod>() == 24);
-
-/// Parsed lyric word timing POD using UTF-8 byte offsets (`24` bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VnLyricWordPod {
-    /// Word start time in `.NET` ticks.
-    pub start_ticks: i64,
-    /// Word end time in `.NET` ticks.
-    pub end_ticks: i64,
-    /// UTF-8 byte offset within the parent line text.
-    pub utf8_offset: i32,
-    /// UTF-8 byte length of the word span.
-    pub utf8_len: i32,
-}
-const _: () = assert!(size_of::<VnLyricWordPod>() == 24);
-
-/// Parsed lyric line POD using UTF-8 byte offsets (`24` bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VnLyricLinePod {
-    /// Line start time in `.NET` ticks.
-    pub start_ticks: i64,
-    /// UTF-8 byte offset within the concatenated text arena.
-    pub utf8_offset: i32,
-    /// UTF-8 byte length of the line text.
-    pub utf8_len: i32,
-    /// Starting index inside the flat word array.
-    pub word_offset: i32,
-    /// Word count for this line.
-    pub word_count: i32,
-}
-const _: () = assert!(size_of::<VnLyricLinePod>() == 24);
-
-/// Postcard-serialized parsed lyrics payload returned by `vn_lyrics_parse_blob`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VnParsedLyricsWire {
-    /// Line descriptors.
-    pub lines: Vec<VnLyricLinePod>,
-    /// Flat word descriptors referenced by `lines`.
-    pub words: Vec<VnLyricWordPod>,
-    /// Concatenated UTF-8 line text buffer.
-    pub text_utf8: String,
-}
 
 /// Request struct for `vn_media_engine_toggle_pin` (`16` bytes).
 #[repr(C)]
@@ -154,38 +110,6 @@ pub struct VnSubtitleFetchRequest {
     pub reserved: [u8; 3],
 }
 const _: () = assert!(size_of::<VnSubtitleFetchRequest>() == 16);
-
-/// Request struct for `vn_lyrics_parse_blob` (`24` bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VnLyricsParseRequest {
-    /// Input lyrics bytes pointer.
-    pub bytes: *const u8,
-    /// Input byte length.
-    pub len: u32,
-    /// Format discriminant (`0 = TTML .. 7 = NetEaseJson, 8 = KugouKrcRaw`).
-    pub kind: i32,
-    /// Text encoding (`0 = UTF-8 / BOM`, `1 = UTF-16LE`).
-    pub encoding: i32,
-    /// Reserved padding (`0`).
-    pub reserved: u32,
-}
-const _: () = assert!(size_of::<VnLyricsParseRequest>() == 24);
-
-/// Request struct for `vn_spotify_totp_generate` (`24` bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VnTotpRequest {
-    /// HMAC-SHA1 secret bytes pointer.
-    pub secret: *const u8,
-    /// Server UTC timestamp in milliseconds.
-    pub timestamp_ms: i64,
-    /// Secret byte length.
-    pub secret_len: u32,
-    /// Reserved padding (`0`).
-    pub reserved: u32,
-}
-const _: () = assert!(size_of::<VnTotpRequest>() == 24);
 
 /// Reads an aligned `Copy` struct from `ptr`, rejecting null or misaligned pointers.
 ///
@@ -306,19 +230,3 @@ pub struct VnVolumeSessionMatchReq {
 }
 const _: () = assert!(size_of::<VnVolumeSessionMatchReq>() == 48);
 const _: () = assert!(align_of::<VnVolumeSessionMatchReq>() == 8);
-
-/// Naturally aligned two-string UTF-8 request POD for M10 helpers (`24` bytes, `align = 8`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VnVolumeUtf8PairReq {
-    /// First UTF-8 string pointer.
-    pub first_utf8: *const u8,
-    /// Second UTF-8 string pointer.
-    pub second_utf8: *const u8,
-    /// Byte length of `first_utf8`.
-    pub first_len: u32,
-    /// Byte length of `second_utf8`.
-    pub second_len: u32,
-}
-const _: () = assert!(size_of::<VnVolumeUtf8PairReq>() == 24);
-const _: () = assert!(align_of::<VnVolumeUtf8PairReq>() == 8);

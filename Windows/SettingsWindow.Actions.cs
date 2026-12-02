@@ -328,8 +328,6 @@ public partial class SettingsWindow
         _isClosing = true;
         _navPill.Settle();
 
-        AnimatedClosing?.Invoke(this, EventArgs.Empty);
-
         var easeIn = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 6 };
         var easeInStrong = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 7 };
         int fps = VNotch.Services.AnimationConfig.TargetFps;

@@ -269,51 +269,6 @@ pub fn session_get_basic_info(handle: i64, index: usize) -> Result<(u32, bool), 
     Ok((sess.process_id, sess.is_system_sounds))
 }
 
-/// Reads `(process_id, volume, muted, is_system_sounds)` for session `index`.
-///
-/// # Errors
-/// Returns `Err((VnCoreError, hresult))` if handle/index is invalid or COM volume query fails.
-pub fn session_get_info(
-    handle: i64,
-    index: usize,
-) -> Result<(u32, f32, bool, bool), (VnCoreError, i32)> {
-    let lease = SESSION_SNAPSHOTS.acquire(handle).ok_or((
-        VnCoreError::InvalidArg("invalid session snapshot handle"),
-        -2_147_024_809_i32,
-    ))?;
-    let sess = lease.sessions.get(index).ok_or((
-        VnCoreError::InvalidArg("session index out of range"),
-        -2_147_024_809_i32,
-    ))?;
-    let Some(vol) = &sess.volume else {
-        return Err((
-            VnCoreError::Failure("no ISimpleAudioVolume".to_owned()),
-            -2_147_467_262_i32,
-        ));
-    };
-    let _com = ComMtaGuard::enter();
-    // SAFETY: Valid COM volume queries on `ISimpleAudioVolume`.
-    let scalar = unsafe { vol.GetMasterVolume() }.map_err(|e| {
-        (
-            VnCoreError::Failure("GetMasterVolume failed".to_owned()),
-            e.code().0,
-        )
-    })?;
-    // SAFETY: See above.
-    let muted = unsafe { vol.GetMute() }.map_err(|e| {
-        (
-            VnCoreError::Failure("GetMute failed".to_owned()),
-            e.code().0,
-        )
-    })?;
-    Ok((
-        sess.process_id,
-        scalar,
-        muted.as_bool(),
-        sess.is_system_sounds,
-    ))
-}
-
 /// Reads a session UTF-16 string (`0 = display_name`, `1 = identifier`, `2 = instance_identifier`).
 ///
 /// # Errors

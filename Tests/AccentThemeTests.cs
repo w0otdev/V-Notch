@@ -275,13 +275,11 @@ public sealed class AccentThemeTests
         public Task ApplyAsync(NotchSettings settings, CancellationToken ct = default)
         {
             Applied = settings.Clone();
-            SettingsApplied?.Invoke(this, Applied);
             return Task.CompletedTask;
         }
         public Task<(NotchSettings Settings, bool RequiresRestart)> ImportAsync(string filePath, NotchSettings? currentSettings = null, CancellationToken ct = default) =>
             Task.FromResult((new NotchSettings(), false));
         public void Export(string filePath, NotchSettings settings) { }
         public bool IsAutoStartEnabled() => false;
-        public event EventHandler<NotchSettings>? SettingsApplied;
     }
 }

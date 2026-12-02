@@ -121,30 +121,6 @@ public sealed class M06_ImagingColorBaselineTests : IDisposable
     {
         using var doc = LoadGolden("color-and-palette-cases.json");
 
-        foreach (var c in doc.RootElement.GetProperty("clampedCropRect").EnumerateArray())
-        {
-            var req = new ImagingNative.VnColorRequest
-            {
-                Op = ImagingNative.ColorOpClampCrop,
-                LeftOrH = c.GetProperty("left").ValueKind == JsonValueKind.Null ? double.NaN : c.GetProperty("left").GetDouble(),
-                TopOrS = c.GetProperty("top").GetDouble(),
-                RightOrL = c.GetProperty("right").GetDouble(),
-                BottomOrRatio = c.GetProperty("bottom").GetDouble(),
-                IsEmpty = c.GetProperty("isEmpty").GetBoolean() ? (byte)1 : (byte)0,
-                Width = c.GetProperty("pixelWidth").GetInt32(),
-                Height = c.GetProperty("pixelHeight").GetInt32(),
-            };
-
-            ImagingNative.VnCoreRect outRect = default;
-            byte valid = 99;
-            Assert.Equal(VnOk, ImagingNative.vn_dicolor_clamp_crop_v2(&req, &outRect, &valid));
-            Assert.Equal(c.GetProperty("expectedValid").GetBoolean() ? (byte)1 : (byte)0, valid);
-            Assert.Equal(c.GetProperty("expectedX").GetInt32(), outRect.X);
-            Assert.Equal(c.GetProperty("expectedY").GetInt32(), outRect.Y);
-            Assert.Equal(c.GetProperty("expectedW").GetInt32(), outRect.Width);
-            Assert.Equal(c.GetProperty("expectedH").GetInt32(), outRect.Height);
-        }
-
         foreach (var c in doc.RootElement.GetProperty("adaptiveBlurOpacity").EnumerateArray())
         {
             double lum = c.GetProperty("luminance").ValueKind == JsonValueKind.Null ? double.NaN : c.GetProperty("luminance").GetDouble();
@@ -754,35 +730,7 @@ public sealed class M06_ImagingColorBaselineTests : IDisposable
             };
             int decision = ImagingNative.DecideSmtcThumbnail(in inputs);
             Assert.Equal(c.GetProperty("expected").GetInt32(), decision);
-
-            var managedDecision = ThumbnailHeuristics.DecideSmtcThumbnail(new ThumbnailHeuristics.SmtcThumbnailInputs
-            {
-                IsYouTubeLikeSource = inputs.IsYouTubeLikeSource != 0,
-                IsSoundCloudSource = inputs.IsSoundCloudSource != 0,
-                IsBrowserOrYouTubePlatform = inputs.IsBrowserOrYouTubePlatform != 0,
-                IsBrowserSession = inputs.IsBrowserSession != 0,
-                TrackChanged = inputs.TrackChanged != 0,
-                BrowserSessionChanged = inputs.BrowserSessionChanged != 0,
-                HasVerifiedYouTubeThumb = inputs.HasVerifiedYouTubeThumb != 0,
-                HasVerifiedSoundCloudThumb = inputs.HasVerifiedSoundCloudThumb != 0,
-                LikelySoundCloudArtwork = inputs.LikelySoundCloudArtwork != 0,
-                RecentTrackChange = inputs.RecentTrackChange != 0,
-                CachedThumbnailIsNull = inputs.CachedThumbnailIsNull != 0,
-                PixelWidth = inputs.PixelWidth,
-                PixelHeight = inputs.PixelHeight,
-            });
-            Assert.Equal((ThumbnailHeuristics.SmtcThumbnailDecision)decision, managedDecision);
         }
-
-        // Managed bitmap heuristics
-        Assert.True(ThumbnailHeuristics.IsLikelyPlaceholderThumbnail(null));
-        Assert.False(ThumbnailHeuristics.IsLikelyArtworkCandidate(null));
-        var nonSquare = CreateFrozenBitmap(160, 90, CreateSolidBgra(160, 90, 640, 230, 230, 230, 255), 640);
-        Assert.False(ThumbnailHeuristics.IsLikelyPlaceholderThumbnail(nonSquare));
-        Assert.False(ThumbnailHeuristics.IsLikelyArtworkCandidate(nonSquare));
-        var flatLightSquare = CreateFrozenBitmap(200, 200, CreateSolidBgra(200, 200, 800, 230, 230, 230, 255), 800);
-        Assert.True(ThumbnailHeuristics.IsLikelyPlaceholderThumbnail(flatLightSquare));
-        Assert.True(ThumbnailHeuristics.HasLowEntropyMonochromeProfile(flatLightSquare));
     }
 
     [Fact]
@@ -956,7 +904,6 @@ public sealed class M06_ImagingColorBaselineTests : IDisposable
         int dec = 0;
         byte flag = 0;
         Assert.Equal(VnErrInvalidArg, ImagingNative.vn_dicolor_extract_palette_v2(null, &pal));
-        Assert.Equal(VnErrInvalidArg, ImagingNative.vn_dicolor_clamp_crop_v2(null, &rect, &flag));
         Assert.Equal(VnErrInvalidArg, ImagingNative.vn_dicolor_ensure_contrast_v2(null, &col));
         Assert.Equal(VnErrInvalidArg, ImagingNative.vn_dicolor_eval_v2(null, &col));
         Assert.Equal(VnErrInvalidArg, ImagingNative.vn_blur_process_bgra32_v2(null));
@@ -969,8 +916,6 @@ public sealed class M06_ImagingColorBaselineTests : IDisposable
         // Raw destroy error-path checks
         Assert.Equal(VnOk, SmartCropEngineSafeHandle.DestroyRaw(0));
         Assert.Equal(VnOk, SmartCropEngineSafeHandle.DestroyRaw(-1));
-        Assert.Equal(VnOk, SmartCropSessionSafeHandle.DestroyRaw(0));
-        Assert.Equal(VnOk, SmartCropSessionSafeHandle.DestroyRaw(-1));
 
         // Repeated SmartCropEngineSafeHandle create/use/dispose leak check
         string validDir = AppContext.BaseDirectory;
@@ -1014,29 +959,5 @@ public sealed class M06_ImagingColorBaselineTests : IDisposable
         Assert.Throws<ObjectDisposedException>(() => disposedEngine.Unload(true));
         Assert.Throws<ObjectDisposedException>(() => disposedEngine.AnalyzeBgra32(default, out _));
         Assert.Throws<ObjectDisposedException>(() => disposedEngine.CropBgra32(default, out _));
-
-        // SmartCropSessionSafeHandle create/infer/cancel/dispose check when model + ORT exist
-        bool hasOrt = File.Exists(Path.Combine(validDir, "onnxruntime.dll")) ||
-                      File.Exists(Path.Combine(validDir, "runtimes", "win-x64", "native", "onnxruntime.dll"));
-        if (File.Exists(modelPath) && hasOrt)
-        {
-            var dets = new ImagingNative.VnCoreDetection[SmartCropSessionSafeHandle.MinDetectionCapacity];
-            for (int cycle = 0; cycle < 4; cycle++)
-            {
-                var (session, usedDml) = SmartCropSessionSafeHandle.Create(modelPath, validDir, preferDml: false);
-                using (session)
-                {
-                    Assert.False(session.IsInvalid);
-                    Assert.False(usedDml);
-                    session.Cancel();
-                    int count = session.Infer(sampleImg, 160, 96, 160 * 4, dets, out bool inferDml);
-                    Assert.InRange(count, 0, dets.Length);
-                    Assert.False(inferDml);
-                }
-
-                Assert.Throws<ObjectDisposedException>(() => session.Cancel());
-                Assert.Throws<ObjectDisposedException>(() => session.Infer(sampleImg, 160, 96, 160 * 4, dets, out _));
-            }
-        }
     }
 }

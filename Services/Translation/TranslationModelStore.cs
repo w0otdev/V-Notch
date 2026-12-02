@@ -34,8 +34,6 @@ internal sealed class TranslationModelStore
     internal SemaphoreSlim Gate { get; } = new(1, 1);
     internal string Root { get; }
     internal event Action? Changed;
-    // Called under Gate before removing files; engine releases its file handles synchronously.
-    internal event Action? Replacing;
 
     private string AssetPath(Asset asset) => Path.IsPathFullyQualified(asset.Name)
         ? asset.Name
@@ -106,7 +104,6 @@ internal sealed class TranslationModelStore
             Directory.CreateDirectory(Root);
             using var _ = AppFileCleanupService.Protect(Root);
             _verifiedState = null;
-            Replacing?.Invoke();
             File.Delete(Path.Combine(Root, "verified.txt"));
             if (ReferenceEquals(_client, Client) && RustTranslationEngine.SupportsBuiltinDownload(Profile.Id))
             {
@@ -321,7 +318,6 @@ internal sealed class TranslationModelStore
 
             await File.WriteAllTextAsync(stagedMarker, Profile.Revision, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            Replacing?.Invoke();
             _verifiedState = null;
             File.Delete(marker);
             foreach (var file in staged)
@@ -371,7 +367,6 @@ internal sealed class TranslationModelStore
         try
         {
             _verifiedState = null;
-            Replacing?.Invoke();
             if (Directory.Exists(Root))
             {
                 File.Delete(Path.Combine(Root, "verified.txt"));

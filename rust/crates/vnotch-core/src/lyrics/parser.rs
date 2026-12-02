@@ -1,7 +1,5 @@
 //! Multi-format synced and word-timed lyrics parser (TTML, XML, YRC, KRC, LRC, timed JSON).
 
-use std::cmp::Ordering;
-
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, ResolveResult};
@@ -1472,12 +1470,6 @@ pub fn clamp_youtube_xml_timestamp(
     let max_ms = MAX_CLAMP_TICKS / TICKS_PER_MS;
     let min_ms = MIN_CLAMP_TICKS / TICKS_PER_MS;
     Some(raw_ms.clamp(min_ms, max_ms) * TICKS_PER_MS)
-}
-
-/// Utility helper comparing two optional byte slices for stable ordering tests.
-#[must_use]
-pub fn cmp_ticks(a: &ParsedLyricLine, b: &ParsedLyricLine) -> Ordering {
-    a.start_ticks.cmp(&b.start_ticks)
 }
 
 #[cfg(test)]

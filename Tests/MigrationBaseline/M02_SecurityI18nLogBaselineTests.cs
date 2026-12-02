@@ -352,7 +352,7 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
     [InlineData("")]
     public void SensitiveDataScrubber_NullOrEmpty_ReturnsEmpty(string? input)
     {
-        Assert.Equal(string.Empty, SensitiveDataScrubber.Scrub(input));
+        Assert.Equal(string.Empty, SecurityNative.ScrubSensitiveText(input));
     }
 
     [Fact]
@@ -365,9 +365,9 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
             string input = item.GetProperty("input").GetString()!;
             string expected = item.GetProperty("expected").GetString()!;
 
-            string actual = SensitiveDataScrubber.Scrub(input);
+            string actual = SecurityNative.ScrubSensitiveText(input);
             Assert.Equal(expected, actual);
-            Assert.Equal(actual, SensitiveDataScrubber.Scrub(actual));
+            Assert.Equal(actual, SecurityNative.ScrubSensitiveText(actual));
 
             foreach (JsonElement secret in item.GetProperty("secrets").EnumerateArray())
             {
@@ -378,7 +378,7 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
         foreach (JsonElement benign in doc.RootElement.GetProperty("unchanged").EnumerateArray())
         {
             string input = benign.GetString()!;
-            Assert.Same(input, SensitiveDataScrubber.Scrub(input));
+            Assert.Same(input, SecurityNative.ScrubSensitiveText(input));
         }
     }
 
@@ -393,7 +393,7 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
 
         Assert.True(hugePayload.Length > 1_000_000);
 
-        string scrubbed = SensitiveDataScrubber.Scrub(hugePayload);
+        string scrubbed = SecurityNative.ScrubSensitiveText(hugePayload);
         Assert.DoesNotContain("StartSecret123456", scrubbed, StringComparison.Ordinal);
         Assert.DoesNotContain("MidSecretValue", scrubbed, StringComparison.Ordinal);
         Assert.DoesNotContain("eyJhbGciOiJIUzI1NiJ9", scrubbed, StringComparison.Ordinal);
@@ -402,7 +402,7 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
         Parallel.For(0, 24, i =>
         {
             string line = $"worker={i} api_key=key_{i}_secret999 ghp_abcdef1234567890abcdef";
-            string outLine = SensitiveDataScrubber.Scrub(line);
+            string outLine = SecurityNative.ScrubSensitiveText(line);
             Assert.Equal($"worker={i} api_key=[REDACTED] [REDACTED]", outLine);
         });
     }
@@ -498,34 +498,8 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
     }
 
     // =========================================================================
-    // DiagnosticLogCapturePolicy & RuntimeLog
+    // RuntimeLog
     // =========================================================================
-
-    [Fact]
-    public void DiagnosticLogCapturePolicy_EnforcesPerSecondCapAndConcurrentSafety()
-    {
-        var policy = new DiagnosticLogCapturePolicy();
-        for (int i = 0; i < DiagnosticLogCapturePolicy.MaxEntriesPerSecond; i++)
-        {
-            Assert.True(policy.TryCapture(10_000 + i));
-        }
-
-        Assert.False(policy.TryCapture(10_999));
-
-        // Next 1000ms window resets the counter.
-        Assert.True(policy.TryCapture(11_000));
-
-        var concurrentPolicy = new DiagnosticLogCapturePolicy();
-        int captured = 0;
-        Parallel.For(0, 128, _ =>
-        {
-            if (concurrentPolicy.TryCapture(50_000))
-            {
-                Interlocked.Increment(ref captured);
-            }
-        });
-        Assert.InRange(captured, 1, DiagnosticLogCapturePolicy.MaxEntriesPerSecond);
-    }
 
     [Fact]
     public async Task RuntimeLog_SessionLifecycleScrubbingConcurrencyAndRotation_WorkInIsolatedTempDir()
@@ -612,26 +586,6 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
             RuntimeLog.IsDiskCaptureEnabled = prevDisk;
             CrashReporter.CrashLogPath = prevCrashPath;
         }
-    }
-
-    [Fact]
-    public async Task RuntimeLog_AsyncLogWriter_TruncatesOversizedEntryAndStopsCleanly()
-    {
-        string dir = CreateSubDir("async-writer");
-        string path = Path.Combine(dir, "writer.log");
-
-        var writer = new RuntimeLog.AsyncLogWriter(path);
-        string hugeLine = new string('Z', 70_000);
-        Assert.True(writer.TryEnqueue(hugeLine, LogLevel.Info));
-        await writer.EnqueueFlush();
-
-        writer.RequestStop();
-        Assert.False(writer.TryEnqueue("after-stop", LogLevel.Error));
-        await writer.Completion.WaitAsync(TimeSpan.FromSeconds(5));
-
-        string content = await File.ReadAllTextAsync(path);
-        Assert.Contains("[truncated]", content, StringComparison.Ordinal);
-        Assert.DoesNotContain("after-stop", content, StringComparison.Ordinal);
     }
 
     // =========================================================================

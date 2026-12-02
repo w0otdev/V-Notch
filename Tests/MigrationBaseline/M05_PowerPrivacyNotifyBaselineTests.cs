@@ -202,13 +202,6 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             Assert.Equal(item.GetProperty("expectedIsBatterySaver").GetBoolean(), selected.IsBatterySaver);
         }
 
-        // Bluetooth battery percentage parsing (M05 ABI 2.2)
-        foreach (var item in root.GetProperty("btParsePercentageCases").EnumerateArray())
-        {
-            byte[] bytes = item.GetProperty("bytes").EnumerateArray().Select(e => e.GetByte()).ToArray();
-            Assert.Equal(item.GetProperty("expected").GetInt32(), M05Native.ParseBtBatteryPercentage(bytes));
-        }
-
         // BluetoothMonitorService.DetectDeviceType & ExtractNameStart
         foreach (var item in root.GetProperty("btDeviceTypeCases").EnumerateArray())
         {
@@ -280,22 +273,10 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
         Assert.Equal(0.0, state.PowerWatts);
 
         // Bluetooth ABI 2.2 invalid args
-        int outVal = 0;
         VnOwnedBytes ownedName = default;
         Assert.Equal(VnErrInvalidArg, M05Native.vn_power_bt_detect_device_type(null, 0, null));
         Assert.Equal(VnErrInvalidArg, M05Native.vn_power_bt_extract_name_from_id(null, 0, null));
         Assert.Equal(VnErrInvalidArg, M05Native.vn_power_bt_extract_name_from_id(null, 1, &ownedName));
-        Assert.Equal(VnErrInvalidArg, M05Native.vn_power_bt_parse_percentage(null, 0, null));
-        Assert.Equal(VnErrInvalidArg, M05Native.vn_power_bt_parse_percentage(null, 1, &outVal));
-
-        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage(ReadOnlySpan<byte>.Empty));
-        Assert.Equal(0, M05Native.ParseBtBatteryPercentage([0]));
-        Assert.Equal(100, M05Native.ParseBtBatteryPercentage([100]));
-        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage([101]));
-        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage([50, 0]));
-        byte[] hugeBytes = new byte[256];
-        hugeBytes[0] = 75;
-        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage(hugeBytes));
 
         Assert.Equal((int)BluetoothDeviceType.Unknown, M05Native.DetectBtDeviceType(null));
         Assert.Equal((int)BluetoothDeviceType.Unknown, M05Native.DetectBtDeviceType(string.Empty));
@@ -941,7 +922,6 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
                 });
                 Assert.Equal(i % 101, info.Percentage);
                 Assert.Equal(BluetoothDeviceType.Headphones, BluetoothMonitorService.DetectDeviceType($"Sony WH-{i}"));
-                Assert.Equal(i % 101, M05Native.ParseBtBatteryPercentage([(byte)(i % 101)]));
 
                 // Privacy handle per thread
                 using (var privacy = PrivacyMonitorHandle.Create(0, 1000))

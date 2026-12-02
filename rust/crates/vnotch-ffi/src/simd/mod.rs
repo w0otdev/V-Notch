@@ -10,7 +10,7 @@ pub mod webcam;
 #[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
 pub mod webcam_avx2;
 
-pub use fft_avx2::{fft_forward_fast, windowed_fft_fast};
+pub use fft_avx2::fft_forward_fast;
 use vnotch_core::imaging::PaletteResult;
 use vnotch_core::imaging::palette::extract_advanced_palette;
 

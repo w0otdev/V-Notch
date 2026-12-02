@@ -6,7 +6,7 @@ use std::ptr;
 use std::slice;
 
 use vnotch_core::VnCoreError;
-use vnotch_core::imaging::{CoreDetection, SmtcThumbnailInputs};
+use vnotch_core::imaging::SmtcThumbnailInputs;
 
 use crate::abi::VnStatus;
 
@@ -40,53 +40,6 @@ pub struct VnSmartCropEngineConfig {
     pub _reserved: [u8; 3],
 }
 const _: () = assert!(size_of::<VnSmartCropEngineConfig>() == 40);
-
-/// UTF-8 session creation request for `vn_smartcrop_session_create_req` (`32` bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VnSmartCropSessionCreateReq {
-    /// UTF-8 model file path.
-    pub model_utf8: *const u8,
-    /// Byte length of `model_utf8`.
-    pub model_len: u32,
-    /// Explicit alignment padding.
-    #[allow(clippy::pub_underscore_fields, reason = "Explicit ABI alignment field")]
-    pub _pad0: u32,
-    /// UTF-8 directory containing `onnxruntime.dll`.
-    pub directory_utf8: *const u8,
-    /// Byte length of `directory_utf8`.
-    pub directory_len: u32,
-    /// Non-zero to prefer DirectML execution provider.
-    pub prefer_dml: u8,
-    /// Explicit reserved alignment padding.
-    #[allow(clippy::pub_underscore_fields, reason = "Explicit ABI alignment field")]
-    pub _reserved: [u8; 3],
-}
-const _: () = assert!(size_of::<VnSmartCropSessionCreateReq>() == 32);
-
-/// Direct inference request for `vn_smartcrop_session_infer_req` (`40` bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VnSmartCropInferReq {
-    /// Source BGRA32 pixel buffer.
-    pub pixels: *const u8,
-    /// Byte length of `pixels`.
-    pub length: i32,
-    /// Source width in pixels.
-    pub width: i32,
-    /// Source height in pixels.
-    pub height: i32,
-    /// Source row stride in bytes.
-    pub stride: i32,
-    /// Output detection slice (`>= 3549` elements).
-    pub detections: *mut CoreDetection,
-    /// Output capacity in `CoreDetection` elements.
-    pub capacity: i32,
-    /// Explicit tail alignment padding.
-    #[allow(clippy::pub_underscore_fields, reason = "Explicit ABI alignment field")]
-    pub _pad: i32,
-}
-const _: () = assert!(size_of::<VnSmartCropInferReq>() == 40);
 
 /// Subject-bounds analysis request for `vn_smartcrop_engine_analyze_bgra32` (`64` bytes).
 #[repr(C)]

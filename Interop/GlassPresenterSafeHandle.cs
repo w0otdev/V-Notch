@@ -6,7 +6,7 @@ namespace VNotch.Interop;
 
 /// <summary>
 /// SafeHandle owning a native M12 <c>D3D9Presenter</c> handle in <c>vnotch_rust.dll</c>.
-/// Borrowed COM pointers (<see cref="Surface9Ptr"/>, <see cref="GetD3D9Device"/>) remain valid only
+/// Borrowed COM pointers (<see cref="Surface9Ptr"/>) remain valid only
 /// until <see cref="Recreate"/> or <see cref="SafeHandle.Dispose"/>.
 /// </summary>
 internal sealed unsafe partial class GlassPresenterSafeHandle : VNotchSafeHandle
@@ -46,9 +46,6 @@ internal sealed unsafe partial class GlassPresenterSafeHandle : VNotchSafeHandle
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_glass_presenter_set_interval(long handle, double intervalMs);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_glass_presenter_get_d3d9_device(long handle, nint* outDevice9Ptr);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_glass_gpu_render_v2(
@@ -209,23 +206,6 @@ internal sealed unsafe partial class GlassPresenterSafeHandle : VNotchSafeHandle
             NativeResult.RequireSuccess(
                 vn_glass_presenter_set_interval(rawHandle, intervalMs),
                 nameof(vn_glass_presenter_set_interval));
-        }
-        finally
-        {
-            ReleaseRawHandle(addedRef);
-        }
-    }
-
-    internal nint GetD3D9Device()
-    {
-        long rawHandle = AcquireRawHandle(out bool addedRef);
-        try
-        {
-            nint devicePtr = 0;
-            NativeResult.RequireSuccess(
-                vn_glass_presenter_get_d3d9_device(rawHandle, &devicePtr),
-                nameof(vn_glass_presenter_get_d3d9_device));
-            return devicePtr;
         }
         finally
         {

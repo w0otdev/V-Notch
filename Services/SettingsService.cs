@@ -30,7 +30,6 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
         [property: JsonPropertyName("rawJson")] string RawJson,
         [property: JsonPropertyName("current")] NotchSettings? Current);
     private sealed record ImportResponseDto(NotchSettings Settings, bool RequiresRestart);
-    private sealed record NormalizeResponseDto(NotchSettings Settings, bool Changed);
 
     private readonly string _settingsPath;
     private readonly string _appFolder;
@@ -337,56 +336,6 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
 
     internal static bool IsGeneratedSettingsBackup(string path) =>
         SettingsStoreSafeHandle.IsGeneratedBackupName(path);
-
-    private static bool NormalizeSettings(NotchSettings settings)
-    {
-        NotchSettings before = settings.Clone();
-        SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(settings);
-        byte[] payloadUtf8 = JsonSerializer.SerializeToUtf8Bytes(settings, SettingsStoreSafeHandle.FfiJsonOptions);
-        int rc = SettingsStoreSafeHandle.TryExecuteStatelessCommand(
-            SettingsStoreSafeHandle.OpNormalize,
-            payloadUtf8,
-            out string respJson);
-        NativeResult.RequireSuccess(rc, nameof(SettingsStoreSafeHandle.OpNormalize));
-        NormalizeResponseDto resp = JsonSerializer.Deserialize<NormalizeResponseDto>(
-            respJson,
-            SettingsStoreSafeHandle.FfiJsonOptions)
-            ?? throw new InvalidOperationException("Normalize returned null response.");
-        ApplyNormalizedFields(settings, resp.Settings);
-        return resp.Changed || !before.ValueEquals(settings);
-    }
-
-    private static void ApplyNormalizedFields(NotchSettings target, NotchSettings source)
-    {
-        target.Width = source.Width;
-        target.Height = source.Height;
-        target.CornerRadius = source.CornerRadius;
-        target.DynamicIslandWidth = source.DynamicIslandWidth;
-        target.DynamicIslandHeight = source.DynamicIslandHeight;
-        target.NotificationDuration = source.NotificationDuration;
-        target.AnimationFps = source.AnimationFps;
-        target.SpotifyCanvasBrightness = source.SpotifyCanvasBrightness;
-        target.Opacity = source.Opacity;
-        target.AnimationSpeed = source.AnimationSpeed;
-        target.HoverExpandDelay = source.HoverExpandDelay;
-        target.HoverCollapseDelay = source.HoverCollapseDelay;
-        target.HoverZoneMargin = source.HoverZoneMargin;
-        target.IdleAutoHideDelay = source.IdleAutoHideDelay;
-        target.MediaBlurBrightnessBoost = source.MediaBlurBrightnessBoost;
-        target.MediaBlurDarkOverlay = source.MediaBlurDarkOverlay;
-        target.CompactExpandMultiplier = source.CompactExpandMultiplier;
-        target.MediumExpandMultiplier = source.MediumExpandMultiplier;
-        target.LargeExpandMultiplier = source.LargeExpandMultiplier;
-        target.SpotlightAiWordsPerSecond = source.SpotlightAiWordsPerSecond;
-        target.GpuPreference = source.GpuPreference;
-        target.ProcessPriority = source.ProcessPriority;
-        target.Language = source.Language;
-        target.ManualCity = source.ManualCity;
-        target.DebugWindowX = source.DebugWindowX;
-        target.DebugWindowY = source.DebugWindowY;
-        target.LiquidGlass = source.LiquidGlass;
-        target.LiquidGlassCustom = source.LiquidGlassCustom;
-    }
 
     private void ThrowIfDisposed() =>
         ObjectDisposedException.ThrowIf(_disposed, this);

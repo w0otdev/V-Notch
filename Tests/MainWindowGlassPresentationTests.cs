@@ -177,9 +177,6 @@ public sealed class MainWindowGlassPresentationTests
             Assert.InRange(shadow.Opacity, 0.3, 0.55);
             Assert.InRange(shadow.BlurRadius, 12, 29);
             if (reducedMotion) Assert.Equal(12, shadow.BlurRadius);
-            window.GlassDarkOverlay.Opacity = 0.9;
-            Invoke(window, "UpdateDynamicGlassTint");
-            Assert.Equal(0, window.GlassDarkOverlay.Opacity);
             settings.LiquidGlass.Noise = 0;
             settings.LiquidGlass.Opacity = 5;
             settings.LiquidGlass.ShadowOpacity = -1;

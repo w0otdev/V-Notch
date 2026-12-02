@@ -1,7 +1,6 @@
 //! Notch transition coordinator, Z-order policies, hover hysteresis, idle/fullscreen auto-hide, and unified `ShellCoordinator`.
 
 use crate::platform::arbiter::CompactPillArbiter;
-use crate::platform::input_policies::{TopEdgeZoneInput, is_in_top_edge_reveal_zone};
 use crate::platform::rules::{
     FullscreenHidePolicy, FullscreenType, should_hide_for_fullscreen_type,
 };
@@ -607,15 +606,6 @@ impl HoverState {
         }
     }
 
-    /// Returns whether hover is currently settled active.
-    #[must_use]
-    pub const fn is_hovering(&self) -> bool {
-        matches!(
-            self.phase,
-            HoverPhase::Hovering | HoverPhase::PendingLeave(_)
-        )
-    }
-
     /// Updates the notch screen bounds (`left, top, width, height`).
     pub fn update_bounds(&mut self, bounds: (f64, f64, f64, f64)) {
         (
@@ -637,20 +627,6 @@ impl HoverState {
             && px <= self.notch_left + self.notch_width + margin
             && py >= self.notch_top
             && py <= self.notch_top + self.notch_height + margin
-    }
-
-    /// Returns whether `(px, py)` falls inside the 3px top-edge reveal strip.
-    #[must_use]
-    pub fn is_in_top_edge_reveal(&self, px: f64, py: f64) -> bool {
-        is_in_top_edge_reveal_zone(TopEdgeZoneInput {
-            notch_left: self.notch_left,
-            notch_top: self.notch_top,
-            notch_width: self.notch_width,
-            notch_height: self.notch_height,
-            hover_zone_margin: self.hover_zone_margin,
-            px,
-            py,
-        })
     }
 
     /// Resets hover and pending hysteresis timers.

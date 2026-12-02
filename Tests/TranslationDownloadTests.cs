@@ -148,8 +148,6 @@ public sealed class TranslationDownloadTests
             await File.WriteAllBytesAsync(source, DownloadFixture.Payload);
             await fixture.Store.ImportAsync(folder, default);
             File.SetAttributes(fixture.Final, FileAttributes.ReadOnly);
-            int replacements = 0;
-            fixture.Store.Replacing += () => replacements++;
 
             await File.WriteAllBytesAsync(source, [1, 2, 3]);
             await Assert.ThrowsAsync<TranslationException>(() => fixture.Store.ImportAsync(folder, default));
@@ -159,7 +157,6 @@ public sealed class TranslationDownloadTests
             await File.WriteAllBytesAsync(source, DownloadFixture.Payload);
             await fixture.Store.ImportAsync(folder, default);
             Assert.True(fixture.Store.IsInstalled);
-            Assert.Equal(0, replacements);
             Assert.Equal(DownloadFixture.Payload, await File.ReadAllBytesAsync(fixture.Final));
         }
         finally

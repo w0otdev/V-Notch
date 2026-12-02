@@ -779,22 +779,12 @@ mod tests {
         vn_free_bytes(spec.ptr, spec.len);
 
         let invalid = VnStatus::InvalidArg as i32;
-        let (mut buf, mut written, mut slot, mut err) = ([0i64; 2], 0i32, 99i32, 99i32);
+        let (mut buf, mut written, mut slot) = ([0i64; 2], 0i32, 99i32);
         assert_eq!(
             vn_win32_enum_top_level_windows(buf.as_mut_ptr(), 0, &raw mut written),
             invalid
         );
-        assert_eq!(
-            vn_win32_enum_child_windows(0, buf.as_mut_ptr(), 0, &raw mut written),
-            invalid
-        );
-        assert_eq!(
-            vn_win32_keyboard_hook_install_v2(0, 0, &raw mut slot, &raw mut err),
-            invalid
-        );
-        assert_eq!((slot, err), (-1, 0));
 
-        slot = 99;
         let wreq = VnWinEventHookInstallRequest {
             event_min: 3,
             event_max: 3,
@@ -815,15 +805,6 @@ mod tests {
         let mut eq_out = 99u8;
         assert_eq!(
             vn_process_image_path_equals_utf8(
-                1234,
-                nul_path.as_ptr(),
-                u32::try_from(nul_path.len()).unwrap_or(0),
-                &raw mut eq_out,
-            ),
-            invalid
-        );
-        assert_eq!(
-            vn_process_app_user_model_id_equals_utf8(
                 1234,
                 nul_path.as_ptr(),
                 u32::try_from(nul_path.len()).unwrap_or(0),
@@ -860,12 +841,6 @@ mod tests {
             0
         );
         assert!(hz > 0);
-
-        let (mut children, mut written) = ([0i64; 4], 0i32);
-        assert_eq!(
-            vn_win32_enum_child_windows(0, children.as_mut_ptr(), 4, &raw mut written),
-            0
-        );
 
         let (mut timer, mut wait_res) = (0i64, 0i32);
         assert_eq!(vn_win32_create_high_resolution_timer(&raw mut timer), 0);

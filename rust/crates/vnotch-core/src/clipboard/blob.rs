@@ -25,10 +25,8 @@ pub const AES_GCM_TAG_SIZE: usize = 16;
 pub const AES_GCM_NONCE_SIZE: usize = 12;
 const PUBLIC_BLOB_DISK_CHUNK_SIZE: usize = PUBLIC_BLOB_CHUNK_SIZE + AES_GCM_TAG_SIZE;
 
-/// Magic prefix for Personal vault streaming attachments (`VNC1` and legacy `VCF1`).
+/// Magic prefix for Personal vault streaming attachments (`VNC1`).
 pub const VAULT_STREAM_MAGIC: [u8; 4] = *b"VNC1";
-/// Legacy vault stream magic (`VCF1`).
-pub const VAULT_STREAM_LEGACY_MAGIC: [u8; 4] = *b"VCF1";
 /// Vault chunk plaintext size (`1 MiB`).
 pub const VAULT_CHUNK_SIZE: usize = 1024 * 1024;
 const VAULT_HEADER_SIZE: usize = 16;
@@ -843,59 +841,6 @@ pub fn decrypt_vnc1_stream(
         .flush()
         .map_err(|e| VnCoreError::Failure(format!("flush VNC1 plaintext: {e}")))?;
     Ok(total)
-}
-
-/// Decrypts an entire `VNC1` stream using a raw 256-bit AES-GCM key.
-///
-/// # Errors
-/// Returns [`VnCoreError`] on invalid key, I/O, corrupt header/length, or AEAD failure.
-pub fn decrypt_vnc1_stream_with_key(
-    key: &[u8; 32],
-    input: &mut dyn Read,
-    stream_len: u64,
-    output: &mut dyn Write,
-) -> Result<u64, VnCoreError> {
-    let cipher = <Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(key)
-        .map_err(|_| VnCoreError::InvalidArg("invalid VNC1 AES-256 key"))?;
-    decrypt_vnc1_stream(&cipher, input, stream_len, output)
-}
-
-/// Decrypts either a `VNC1` chunked stream or a legacy AES-256-GCM `[nonce12|tag16|ct]` image file.
-///
-/// # Errors
-/// Returns [`VnCoreError`] on invalid length, key, I/O error, or AEAD verification failure.
-pub fn decrypt_vault_image_bytes(
-    key: &[u8; 32],
-    input: &mut (impl Read + Seek),
-    stream_len: u64,
-) -> Result<Zeroizing<Vec<u8>>, VnCoreError> {
-    let min_envelope = (AES_GCM_NONCE_SIZE + AES_GCM_TAG_SIZE) as u64;
-    if stream_len < min_envelope || stream_len > i32::MAX as u64 {
-        return Err(VnCoreError::Unauthorized("invalid vault image length"));
-    }
-    let cipher = <Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(key)
-        .map_err(|_| VnCoreError::InvalidArg("invalid vault AES-256 key"))?;
-    if stream_len >= VAULT_HEADER_SIZE as u64 {
-        let mut magic = [0u8; 4];
-        input
-            .read_exact(&mut magic)
-            .map_err(|e| VnCoreError::Failure(format!("read vault image magic: {e}")))?;
-        input
-            .seek(SeekFrom::Start(0))
-            .map_err(|e| VnCoreError::Failure(format!("rewind vault image: {e}")))?;
-        if magic == VAULT_STREAM_MAGIC {
-            let mut plain = Zeroizing::new(Vec::new());
-            decrypt_vnc1_stream(&cipher, input, stream_len, &mut *plain)?;
-            return Ok(plain);
-        }
-    }
-    let len = usize::try_from(stream_len)
-        .map_err(|_| VnCoreError::LimitExceeded("vault image exceeds usize"))?;
-    let mut sealed = Zeroizing::new(vec![0u8; len]);
-    input
-        .read_exact(&mut sealed)
-        .map_err(|e| VnCoreError::Failure(format!("read vault image bytes: {e}")))?;
-    open_vault_bytes(&cipher, &sealed)
 }
 
 struct Vnc1StreamReader<'a> {

@@ -18,67 +18,6 @@ namespace VNotch.Tests;
 
 public sealed class ReleaseFeedIntegrationTests(ITestOutputHelper output)
 {
-    [Theory]
-    [InlineData("<feed><entry><id>unclosed")]
-    [InlineData("")]
-    [InlineData("   \r\n\t  ")]
-    [InlineData("{{{not-xml-garbage!@#$")]
-    [InlineData("<?xml version=\"1.0\"?><!DOCTYPE feed [<!ENTITY xxe \"boom\">]><feed/>")]
-    public void ParseAtom_MalformedOrInvalidXml_ReturnsError(string rawInput)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(rawInput);
-        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(bytes));
-    }
-
-    [Fact]
-    public void ParseAtom_BoundsAndCapacityChecks_ReturnExpectedStatusCodes()
-    {
-        byte[] oversized = new byte[2 * 1024 * 1024 + 1];
-        Assert.Throws<InvalidDataException>(() => UpdaterSafeHandle.ParseAtomReleases(oversized));
-
-        byte[] validXml = Encoding.UTF8.GetBytes(
-            "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>tag:github.com,2008:Repository/1/v2.2.2</id><updated>2026-10-31T00:00:00Z</updated><content type=\"html\">Notes</content></entry></feed>");
-        var parsed = UpdaterSafeHandle.ParseAtomReleases(validXml);
-        var entry = Assert.Single(parsed);
-        Assert.Equal("2.2.2", entry.Version);
-    }
-
-    [Fact]
-    public void ParseAtom_EntriesMissingIdOrUpdatedOrWithEmptyTag_AreSkipped()
-    {
-        const string atomXml = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <feed xmlns="http://www.w3.org/2005/Atom">
-              <entry>
-                <updated>2026-10-30T10:00:00Z</updated>
-                <content type="html">&lt;p&gt;Missing id&lt;/p&gt;</content>
-              </entry>
-              <entry>
-                <id>tag:github.com,2008:Repository/100/v2.1.0</id>
-                <link rel="alternate" type="text/html" href="https://github.com/w0otdev/V-Notch/releases/tag/v2.1.0"/>
-                <content type="html">&lt;p&gt;Missing updated timestamp&lt;/p&gt;</content>
-              </entry>
-              <entry>
-                <id>tag:github.com,2008:Repository/100/</id>
-                <updated>2026-10-30T11:00:00Z</updated>
-                <content type="html">&lt;p&gt;Empty tag after slash&lt;/p&gt;</content>
-              </entry>
-              <entry>
-                <id>tag:github.com,2008:Repository/100/v2.2.2</id>
-                <updated>2026-10-31T12:00:00Z</updated>
-                <content type="html">&lt;h3&gt;Valid entry&lt;/h3&gt;&lt;p&gt;Body text&lt;/p&gt;</content>
-              </entry>
-            </feed>
-            """;
-
-        byte[] bytes = Encoding.UTF8.GetBytes(atomXml);
-        var entries = UpdaterSafeHandle.ParseAtomReleases(bytes);
-        var entry = Assert.Single(entries);
-        Assert.Equal("2.2.2", entry.Version);
-        Assert.Contains("Valid entry", entry.ReleaseNotes);
-        Assert.Contains("Body text", entry.ReleaseNotes);
-    }
-
     [Fact]
     public async Task MultiEntryAtomFeed_ParsesStableAndPrereleaseTagsReleaseNotesAndMatchesAssets()
     {

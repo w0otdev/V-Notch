@@ -161,8 +161,8 @@ Write-Host "  $gVert" -ForegroundColor DarkCyan
 
 $publishDir = "release"
 
-# Step 1: Clean previous publish
-Write-TreeStep "1/4" "Prepare Release Directory"
+# Step 1: Clean previous publish & build Rust release binaries (unless prebuilt by CI)
+Write-TreeStep "1/4" "Prepare Release Directory & Rust Native"
 if (Test-Path $publishDir) {
     $resolvedPublish = (Resolve-Path -LiteralPath $publishDir).Path
     $expectedPublish = [IO.Path]::GetFullPath((Join-Path $repoRoot 'release'))
@@ -171,6 +171,51 @@ if (Test-Path $publishDir) {
     Write-TreeItem "Cleaned previous '$publishDir' directory." -State "Success"
 } else {
     Write-TreeItem "No previous '$publishDir' directory found." -State "Info"
+}
+
+if (-not $TestedNativeArtifactDirectory) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Write-TreeItem "'cargo' is not on PATH; cannot build Rust release binaries." -State "Error"
+        Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
+        exit 1
+    }
+    $rustRoot = Join-Path $repoRoot 'rust'
+    $rustSw = [System.Diagnostics.Stopwatch]::StartNew()
+    Push-Location -LiteralPath $rustRoot
+    try {
+        $rustOut = Invoke-CapturedNative { & cargo build --release -p vnotch-ffi -p vnotch-uninstall }
+        $rustExit = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    $rustSw.Stop()
+    if ($rustExit -ne 0) {
+        foreach ($l in @($rustOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) {
+            Write-TreeItem $l.Trim() -State "Error"
+        }
+        Write-TreeItem ("Rust release build failed in {0:N1}s!" -f $rustSw.Elapsed.TotalSeconds) -State "Error"
+        Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
+        exit $rustExit
+    }
+    $rustReleaseDir = Join-Path $rustRoot 'target\release'
+    $rustTripleReleaseDir = Join-Path $rustRoot 'target\x86_64-pc-windows-msvc\release'
+    foreach ($artifact in @('vnotch_rust.dll', 'vnotch-uninstall.exe')) {
+        $dst = Join-Path $rustReleaseDir $artifact
+        $src = Join-Path $rustTripleReleaseDir $artifact
+        if ([IO.File]::Exists($src) -and
+            ((-not [IO.File]::Exists($dst)) -or ([IO.File]::GetLastWriteTimeUtc($src).Ticks -gt [IO.File]::GetLastWriteTimeUtc($dst).Ticks))) {
+            if (-not (Test-Path -LiteralPath $rustReleaseDir)) {
+                $null = New-Item -ItemType Directory -Path $rustReleaseDir -Force
+            }
+            [IO.File]::Copy($src, $dst, $true)
+        }
+        if (-not [IO.File]::Exists($dst)) {
+            throw "Rust release artifact is missing after cargo build: $dst"
+        }
+    }
+    Write-TreeItem ("Built Rust release binaries (vnotch_rust.dll & vnotch-uninstall.exe) in {0:N1}s." -f $rustSw.Elapsed.TotalSeconds) -State "Success"
+} else {
+    Write-TreeItem "Using prebuilt tested Rust binaries from '$TestedNativeArtifactDirectory'." -State "Info"
 }
 
 # Step 2: Publish to release folder. `dotnet publish` already builds the app.

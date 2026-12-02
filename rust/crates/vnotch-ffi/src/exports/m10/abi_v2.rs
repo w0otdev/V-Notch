@@ -5,23 +5,17 @@
     reason = "Every ABI 2.2 export validates nullness, lengths, alignment, and UTF-8 inside ffi_guard"
 )]
 
-use serde::Serialize;
-use vnotch_core::lyrics::{LyricFormatKind, decode_krc_to_utf8, parse_lyrics};
 use vnotch_core::media::artwork::{ArtworkBoundsInput, detect_content_bounds_checked};
 use vnotch_core::media::session::{
-    VolumeSessionScoreInput, compute_volume_session_score, contains_source_token,
-    extract_process_name_candidates, matches_executable, process_aliases,
+    VolumeSessionScoreInput, compute_volume_session_score, extract_process_name_candidates,
     volume_session_matches_source,
 };
-use vnotch_core::media::spotify::{DEFAULT_TOTP_DIGITS, DEFAULT_TOTP_PERIOD_SECS, generate_totp};
 use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
 
 use super::pods::{
-    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLyricLinePod, VnLyricWordPod,
-    VnLyricsParseRequest, VnParsedLyricsWire, VnProgressTickPod, VnSubtitleFetchRequest,
-    VnTogglePinRequest, VnTotpRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq,
-    VnVolumeUtf8PairReq, ensure_out_ptr, read_bytes, read_req, read_utf8, to_status, write_out,
-    write_owned_bytes,
+    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnProgressTickPod, VnSubtitleFetchRequest,
+    VnTogglePinRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq, ensure_out_ptr,
+    read_bytes, read_req, read_utf8, to_status, write_out, write_owned_bytes,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::{HandleRegistry, ImmortalRegistry};
@@ -34,8 +28,6 @@ use crate::sys::m10::{
 static MEDIA_ENGINES: ImmortalRegistry<MediaEngineHost> = ImmortalRegistry::new();
 static LYRICS_SESSIONS: HandleRegistry<LyricsSessionHost> = HandleRegistry::new();
 static SPOTIFY_CANVASES: HandleRegistry<SpotifyCanvasHost> = HandleRegistry::new();
-
-const MAX_KRC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // 0. M10 EventQueue Session Helpers (optional direct queue for Media/Lyrics)
@@ -357,71 +349,6 @@ pub extern "system" fn vn_lyrics_configure_subtitles(
     })
 }
 
-/// Parses lyrics bytes (`TTML`/`XML`/`JSON`/`YRC`/`KRC`/`LRC`/`KRC_RAW`) into postcard bytes (`vn_lyrics_parse_blob`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_lyrics_parse_blob(
-    req: *const VnLyricsParseRequest,
-    out_postcard: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_postcard)?;
-        let r = read_req(req)?;
-        let kind = LyricFormatKind::try_from(r.kind).map_err(|_| VnStatus::InvalidArg)?;
-        if !matches!(r.encoding, 0 | 1) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let bytes = read_bytes(r.bytes, r.len)?;
-        let parsed = parse_lyrics(bytes, r.encoding == 1, kind).map_err(to_status)?;
-        let wire = build_parsed_lyrics_wire(parsed);
-        let encoded = postcard::to_allocvec(&wire).map_err(|_| VnStatus::Fail)?;
-        write_owned_bytes(out_postcard, encoded)
-    })
-}
-
-fn build_parsed_lyrics_wire(parsed: vnotch_core::lyrics::ParsedLyrics) -> VnParsedLyricsWire {
-    let lines = parsed
-        .lines
-        .iter()
-        .map(|l| VnLyricLinePod {
-            start_ticks: l.start_ticks,
-            utf8_offset: i32::try_from(l.utf8_offset).unwrap_or(0),
-            utf8_len: i32::try_from(l.utf8_len).unwrap_or(0),
-            word_offset: i32::try_from(l.word_offset).unwrap_or(0),
-            word_count: i32::try_from(l.word_count).unwrap_or(0),
-        })
-        .collect();
-    let words = parsed
-        .words
-        .iter()
-        .map(|w| VnLyricWordPod {
-            start_ticks: w.start_ticks,
-            end_ticks: w.end_ticks,
-            utf8_offset: i32::try_from(w.utf8_offset).unwrap_or(0),
-            utf8_len: i32::try_from(w.utf8_len).unwrap_or(0),
-        })
-        .collect();
-    VnParsedLyricsWire {
-        lines,
-        words,
-        text_utf8: parsed.text,
-    }
-}
-
-/// Decodes raw `"krc1"` XOR+zlib bytes into UTF-8 text (`vn_lyrics_decode_krc`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_lyrics_decode_krc(
-    krc_bytes: *const u8,
-    krc_len: u32,
-    out_utf8_text: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_utf8_text)?;
-        let bytes = read_bytes(krc_bytes, krc_len)?;
-        let utf8 = decode_krc_to_utf8(bytes, MAX_KRC_OUTPUT_BYTES).map_err(to_status)?;
-        write_owned_bytes(out_utf8_text, utf8.into_bytes())
-    })
-}
-
 // ---------------------------------------------------------------------------
 // 3. Spotify Canvas & TOTP
 // ---------------------------------------------------------------------------
@@ -485,54 +412,9 @@ pub extern "system" fn vn_spotify_canvas_clear_cache(canvas: i64) -> i32 {
     })
 }
 
-/// Generates a 6-digit RFC 6238 HMAC-SHA1 Spotify TOTP code (`vn_spotify_totp_generate`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_spotify_totp_generate(
-    req: *const VnTotpRequest,
-    out_digits6: *mut u8,
-    cap: u32,
-    out_len: *mut u32,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_len)?;
-        let r = read_req(req)?;
-        let secret = read_bytes(r.secret, r.secret_len)?;
-        if secret.is_empty() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let code = generate_totp(
-            secret,
-            r.timestamp_ms,
-            DEFAULT_TOTP_PERIOD_SECS,
-            DEFAULT_TOTP_DIGITS,
-        )
-        .map_err(to_status)?;
-        let len_u32 = u32::try_from(code.len()).unwrap_or(6);
-        write_out(out_len, len_u32)?;
-        if cap < len_u32 {
-            return Err(VnStatus::BufferTooSmall);
-        }
-        if out_digits6.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `out_digits6` is non-null with verified capacity `>= code.len()`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(code.as_ptr(), out_digits6, code.len());
-        }
-        Ok(())
-    })
-}
-
 // ---------------------------------------------------------------------------
 // 4. Wake Attachment, Browser URL Inspection, YouTube ID & Volume Session ABI 2.2
 // ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProcessAliasDto<'a> {
-    token: &'a str,
-    process_name: &'a str,
-}
 
 /// Attaches or clears the `WM_VNOTCH_WAKE` (`0x8101`) target HWND on an existing M10 event queue (`vn_media_events_set_wake_hwnd`).
 #[unsafe(no_mangle)]
@@ -569,25 +451,6 @@ pub extern "system" fn vn_media_try_get_youtube_video_id_v2(
             Some(id) if !id.is_empty() => write_owned_bytes(out_utf8, id.into_bytes()),
             _ => write_out(out_utf8, VnOwnedBytes::empty()),
         }
-    })
-}
-
-/// Returns JSON array of built-in `(token, processName)` audio session aliases (`vn_media_session_volume_process_aliases_v2`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_media_session_volume_process_aliases_v2(
-    out_json_utf8: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_json_utf8)?;
-        let dtos: Vec<ProcessAliasDto<'_>> = process_aliases()
-            .iter()
-            .map(|&(token, process_name)| ProcessAliasDto {
-                token,
-                process_name,
-            })
-            .collect();
-        let json = serde_json::to_vec(&dtos).map_err(|_| VnStatus::Fail)?;
-        write_owned_bytes(out_json_utf8, json)
     })
 }
 
@@ -648,39 +511,6 @@ pub extern "system" fn vn_media_session_volume_matches_source_v2(
         write_out(
             out_matches,
             u8::from(volume_session_matches_source(disp, sid, iid, src)),
-        )
-    })
-}
-
-/// Checks token-boundary case-insensitive substring containment (`vn_media_session_volume_contains_source_token_v2`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_media_session_volume_contains_source_token_v2(
-    req: *const VnVolumeUtf8PairReq,
-    out_contains: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_contains)?;
-        let r = read_req(req)?;
-        let left = read_utf8(r.first_utf8, r.first_len)?;
-        let right = read_utf8(r.second_utf8, r.second_len)?;
-        write_out(out_contains, u8::from(contains_source_token(left, right)))
-    })
-}
-
-/// Checks whether `metadata` (`first`) matches any semicolon-delimited `candidates` (`second`) `.exe` (`vn_media_session_volume_matches_executable_v2`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_media_session_volume_matches_executable_v2(
-    req: *const VnVolumeUtf8PairReq,
-    out_matches: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_matches)?;
-        let r = read_req(req)?;
-        let metadata = read_utf8(r.first_utf8, r.first_len)?;
-        let candidates = read_utf8(r.second_utf8, r.second_len)?;
-        write_out(
-            out_matches,
-            u8::from(matches_executable(metadata, candidates)),
         )
     })
 }

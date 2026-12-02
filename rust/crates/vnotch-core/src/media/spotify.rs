@@ -5,9 +5,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 
 use crate::error::VnCoreError;
-use crate::foundation::catalog_match::{
-    normalize_for_loose_match, spotify_extract_track_id, spotify_match_normalized_score,
-};
+use crate::foundation::catalog_match::{normalize_for_loose_match, spotify_extract_track_id};
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -396,113 +394,6 @@ fn pick_pathfinder_cover_url(data: &serde_json::Value) -> String {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string()
-}
-
-/// Parses a Spotify Web API `/v1/search?type=track` JSON response and picks the best track.
-#[must_use]
-pub fn select_best_search_track(
-    json: &str,
-    target_title: &str,
-    target_artist: &str,
-    target_duration_ms: i64,
-) -> Option<SpotifyTrackCandidate> {
-    let root: serde_json::Value = serde_json::from_str(json).ok()?;
-    let items = root.get("tracks")?.get("items")?.as_array()?;
-    let mut best: Option<(i32, SpotifyTrackCandidate)> = None;
-    for item in items {
-        let Some(cand) = parse_spotify_track_item(item) else {
-            continue;
-        };
-        let dur_delta = if target_duration_ms > 0 && cand.duration_ms > 0 {
-            target_duration_ms.abs_diff(cand.duration_ms)
-        } else {
-            0
-        };
-        let dur_penalty = i32::try_from(dur_delta / 1_000).unwrap_or(50).min(50);
-        let title_artist_score = spotify_match_normalized_score(
-            &format!("{} {}", cand.title, cand.artist),
-            &format!("{target_title} {target_artist}"),
-            70,
-            45,
-        );
-        let total = title_artist_score.saturating_sub(dur_penalty);
-        if best.as_ref().is_none_or(|(b, _)| total > *b) {
-            best = Some((total, cand));
-        }
-    }
-    best.and_then(|(score, cand)| if score >= 40 { Some(cand) } else { None })
-}
-
-fn parse_spotify_track_item(item: &serde_json::Value) -> Option<SpotifyTrackCandidate> {
-    let track_id = item.get("id")?.as_str()?.to_string();
-    let title = item.get("name")?.as_str()?.to_string();
-    let artist = item
-        .get("artists")
-        .and_then(serde_json::Value::as_array)
-        .map_or_else(String::new, |arr| {
-            arr.iter()
-                .filter_map(|a| a.get("name").and_then(serde_json::Value::as_str))
-                .collect::<Vec<_>>()
-                .join(", ")
-        });
-    let artwork_url = item
-        .get("album")
-        .and_then(|a| a.get("images"))
-        .and_then(serde_json::Value::as_array)
-        .and_then(|imgs| imgs.first())
-        .and_then(|img| img.get("url"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let duration_ms = item
-        .get("duration_ms")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(0);
-    Some(SpotifyTrackCandidate {
-        track_id,
-        title,
-        artist,
-        artwork_url,
-        duration_ms,
-    })
-}
-
-/// Extracts Spotify track metadata from embedded `<script id="__NEXT_DATA__">` HTML/JSON.
-#[must_use]
-pub fn extract_track_from_next_data(html: &str) -> Option<SpotifyTrackCandidate> {
-    let marker = "__NEXT_DATA__";
-    let idx = html.find(marker)?;
-    let rest = &html[idx + marker.len()..];
-    let json_start = rest.find('>')? + 1;
-    let body = &rest[json_start..];
-    let json_end = body.find("</script>")?;
-    let val: serde_json::Value = serde_json::from_str(body[..json_end].trim()).ok()?;
-    let entity = val.pointer("/props/pageProps/state/data/entity")?;
-    let uri = entity
-        .get("uri")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let track_id = spotify_extract_track_id(uri).unwrap_or_default().to_owned();
-    let title = entity
-        .get("name")
-        .or_else(|| entity.get("title"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if title.is_empty() {
-        return None;
-    }
-    let duration_ms = entity
-        .get("duration")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(0);
-    Some(SpotifyTrackCandidate {
-        track_id,
-        title,
-        artist: String::new(),
-        artwork_url: String::new(),
-        duration_ms,
-    })
 }
 
 /// Musixmatch track candidate parsed from matcher / track search responses.

@@ -2,16 +2,12 @@
 
 use std::ptr;
 
-use vnotch_core::perf::{
-    PerfHealthLevel, RuntimeLogInput, SelectionMatchFlags, SystemMonitorState, apply_preset,
-    decide_selection, match_preset,
-};
+use vnotch_core::perf::{PerfHealthLevel, RuntimeLogInput, SystemMonitorState};
 
 use super::pods::{
     VnPerfLogPushRequest, VnPerfSampleInputPod, VnPerfSampleInputsPod, VnPerfSnapshotPod,
-    VnPerformancePresetState, VnPresetSelectionOut, VnPresetSelectionRequest, VnSystemMemoryV2,
-    VnSystemMonitorStateV2, from_core_preset_state, from_core_snapshot, read_utf8_slice,
-    to_core_deterministic_sample, to_core_preset_state, to_core_sample_input, write_owned_bytes,
+    VnSystemMemoryV2, VnSystemMonitorStateV2, from_core_snapshot, read_utf8_slice,
+    to_core_deterministic_sample, to_core_sample_input, write_owned_bytes,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -287,98 +283,6 @@ pub extern "system" fn vn_gpu_monitor_find_best_adapter_utf8(
         unsafe {
             ptr::write(out_dedicated_vram, vram);
             write_owned_bytes(out_name_utf8, name.into_bytes())?;
-        }
-        Ok(())
-    })
-}
-
-/// Applies performance preset `preset_id` to `current` (`vn_perf_preset_apply_v2`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "C ABI validates `current` and `out_next` non-null inside ffi_guard"
-)]
-pub extern "system" fn vn_perf_preset_apply_v2(
-    preset_id: i32,
-    current: *const VnPerformancePresetState,
-    out_next: *mut VnPerformancePresetState,
-) -> i32 {
-    ffi_guard(|| {
-        if current.is_null() || out_next.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Both `current` and `out_next` were checked non-null.
-        let cur = unsafe { ptr::read(current) };
-        let next =
-            apply_preset(preset_id, to_core_preset_state(&cur)).map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_next` is non-null writable `VnPerformancePresetState`.
-        unsafe {
-            ptr::write(out_next, from_core_preset_state(next));
-        }
-        Ok(())
-    })
-}
-
-/// Matches a `VnPerformancePresetState` against the 4 canonical presets (`vn_perf_preset_match_v2`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "C ABI validates `state` and `out_preset_id` non-null inside ffi_guard"
-)]
-pub extern "system" fn vn_perf_preset_match_v2(
-    state: *const VnPerformancePresetState,
-    out_preset_id: *mut i32,
-) -> i32 {
-    ffi_guard(|| {
-        if state.is_null() || out_preset_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `state` verified non-null.
-        let s = unsafe { ptr::read(state) };
-        let matched = match_preset(to_core_preset_state(&s));
-        // SAFETY: `out_preset_id` verified non-null.
-        unsafe {
-            ptr::write(out_preset_id, matched);
-        }
-        Ok(())
-    })
-}
-
-/// Evaluates active preset selection & backup decision (`vn_perf_preset_decide_selection_v2`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "C ABI validates `req`, `req.current`, and `out_result` non-null inside ffi_guard"
-)]
-pub extern "system" fn vn_perf_preset_decide_selection_v2(
-    req: *const VnPresetSelectionRequest,
-    out_result: *mut VnPresetSelectionOut,
-) -> i32 {
-    ffi_guard(|| {
-        if req.is_null() || out_result.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
-        if r.current.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `r.current` verified non-null.
-        let cur = unsafe { ptr::read(r.current) };
-        let flags = SelectionMatchFlags {
-            has_backup: (r.flags & 1) != 0,
-            matches_backup_full: (r.flags & 2) != 0,
-            matches_last_preset_full: (r.flags & 4) != 0,
-        };
-        let dec = decide_selection(to_core_preset_state(&cur), flags, r.preferred_selection);
-        let out = VnPresetSelectionOut {
-            active_item: dec.active_item,
-            should_backup: u8::from(dec.should_backup_on_preset_select),
-            reserved: [0; 3],
-        };
-        // SAFETY: `out_result` verified non-null.
-        unsafe {
-            ptr::write(out_result, out);
         }
         Ok(())
     })

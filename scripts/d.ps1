@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Portable repository cleanup script for V-Notch.
 
@@ -193,7 +193,6 @@ try {
         'Tests\artifacts',
         'Tests\.artifacts',
         '.github\scripts\__pycache__',
-        'Native\out',
         'result',
         'changes'
     )

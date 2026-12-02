@@ -457,9 +457,6 @@ public sealed partial class M01_FoundationBaselineTests
     private static unsafe partial int vn_ai_markdown_close_stream_spans_v2(VnMarkdownCloseSpansRequest* req, char* outCloser, int cap, VnMarkdownCloseSpansOut* outRes);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_foundation_catalog_select_utf8(byte* reqJson, uint reqLen, VnOwnedBytes* outResultJson);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_orb_sequence_create(byte hasSeed, int seed, out long outHandle);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
@@ -1336,100 +1333,6 @@ public sealed partial class M01_FoundationBaselineTests
     }
 
     [Fact]
-    public unsafe void CatalogParser_CharacterizesAllKindsInvalidArgs()
-    {
-        using var doc = LoadGolden("orb-and-catalog-cases.json");
-
-        VnOwnedBytes outOwned = default;
-        Assert.Equal(VnErrInvalidArg, vn_foundation_catalog_select_utf8(null, 0, &outOwned));
-        Assert.Equal(VnErrInvalidArg, vn_foundation_catalog_select_utf8(null, 10, &outOwned));
-        byte[] unknownKindJson = "{\"kind\":8,\"json\":\"{}\"}"u8.ToArray();
-        fixed (byte* pUnknown = unknownKindJson)
-        {
-            Assert.Equal(VnErrInvalidArg, vn_foundation_catalog_select_utf8(pUnknown, (uint)unknownKindJson.Length, &outOwned));
-        }
-
-        Assert.Equal(default, SelectCatalogViaNative(ReadOnlySpan<byte>.Empty, 0, "A", "B"));
-        byte[] oversized = new byte[2 * 1024 * 1024 + 1];
-        Array.Fill(oversized, (byte)' ');
-        Assert.Equal(default, SelectCatalogViaNative(oversized, 0, "A", "B"));
-
-        foreach (var item in doc.RootElement.GetProperty("catalogSelect").EnumerateArray())
-        {
-            var sel = SelectCatalogViaNative(
-                Encoding.UTF8.GetBytes(item.GetProperty("json").GetString()!),
-                item.GetProperty("kind").GetInt32(),
-                item.GetProperty("title").GetString()!,
-                item.GetProperty("artist").GetString()!,
-                item.GetProperty("milliseconds").GetInt64(),
-                item.GetProperty("album").GetString());
-
-            if (item.TryGetProperty("expectedText", out var expText))
-                Assert.Equal(expText.GetString(), sel.Text);
-            if (item.TryGetProperty("expectedKey", out var expKey))
-                Assert.Equal(expKey.GetString(), sel.Key);
-            if (item.TryGetProperty("expectedId", out var expId))
-                Assert.Equal(expId.GetInt64(), sel.Id);
-            if (item.TryGetProperty("expectedApiCode", out var expCode))
-                Assert.Equal(expCode.GetInt32(), sel.ApiCode);
-        }
-    }
-
-    private readonly record struct NativeCatalogSelection(string? Text, string? Key, long Id, int ApiCode);
-
-    private static unsafe NativeCatalogSelection SelectCatalogViaNative(
-        ReadOnlySpan<byte> bytes,
-        int kind,
-        string title,
-        string artist,
-        long targetMs = 0,
-        string? album = null)
-    {
-        if (bytes.IsEmpty || bytes.Length > 2 * 1024 * 1024)
-            return default;
-
-        byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            kind,
-            json = Encoding.UTF8.GetString(bytes),
-            title,
-            artist,
-            album = album ?? string.Empty,
-            target_ms = targetMs,
-        });
-        if (reqBytes.Length > 2 * 1024 * 1024)
-            return default;
-
-        VnOwnedBytes owned = default;
-        fixed (byte* pReq = reqBytes)
-        {
-            int status = vn_foundation_catalog_select_utf8(pReq, (uint)reqBytes.Length, &owned);
-            if (status != VnOk)
-            {
-                owned.Free();
-                return default;
-            }
-        }
-
-        try
-        {
-            using var resDoc = JsonDocument.Parse(owned.AsSpan().ToArray());
-            var root = resDoc.RootElement;
-            string? text = root.GetProperty("text").GetString();
-            string? key = root.GetProperty("key").GetString();
-            return new NativeCatalogSelection(
-                string.IsNullOrEmpty(text) ? null : text,
-                string.IsNullOrEmpty(key) ? null : key,
-                root.GetProperty("id").GetInt64(),
-                root.GetProperty("api_code").GetInt32());
-        }
-        finally
-        {
-            owned.Free();
-        }
-    }
-
-    [Fact]
     public unsafe void ConcurrentCalls_AreThreadSafeAcrossNativeAndManagedComponents()
     {
         var previousCulture = CultureInfo.CurrentCulture;
@@ -1469,11 +1372,6 @@ public sealed partial class M01_FoundationBaselineTests
 
                 var parts = NumberFlowValue.Split($"{100 + i}", $"{99 + i}");
                 Assert.Equal("n:0:i:0", parts[^1].Key);
-
-                var sel = SelectCatalogViaNative(
-                    "{\"candidates\":[{\"id\":\"998877\",\"accesskey\":\"KEY\",\"song\":\"Yellow\",\"singer\":\"Coldplay\",\"duration\":266773}]}"u8,
-                    4, "Yellow", "Coldplay", 266773);
-                Assert.Equal("998877", sel.Text);
             });
         }
         finally

@@ -159,12 +159,6 @@ impl CompactPillArbiter {
         self.active_slot as i32 == slot as i32
     }
 
-    /// Returns whether `token` matches the currently active non-zero lease token.
-    #[must_use]
-    pub const fn is_token_current(&self, token: i32) -> bool {
-        token != 0 && token == self.active_token
-    }
-
     /// Returns whether `revision` matches the current revision and no pill is active.
     #[must_use]
     pub const fn can_restore_media(&self, revision: i64) -> bool {

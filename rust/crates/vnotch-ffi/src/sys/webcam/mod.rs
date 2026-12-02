@@ -4,7 +4,6 @@ pub mod capture;
 pub mod devices;
 pub mod gpu;
 pub mod presenter_seam;
-pub mod surface;
 
 pub use capture::{
     AcquiredFrame, CaptureStartConfig, WebcamCaptureEngine, WebcamEventSink, WebcamSessionEvent,
@@ -16,4 +15,3 @@ pub use presenter_seam::{
     D3D9UploadTarget, PresenterResolverFn, WebcamPresenterSeam, register_presenter_resolver,
     resolve_presenter, stretch_upload_to_render_target, upload_cpu_bgra8_to_d3d9,
 };
-pub use surface::{SurfaceWriteTarget, write_surface};

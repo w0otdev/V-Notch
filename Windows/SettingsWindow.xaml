@@ -53,8 +53,6 @@
         <SolidColorBrush x:Key="TrackBg" Color="#262626"/>
         <SolidColorBrush x:Key="SurfaceBrush" Color="#141414"/>
         <SolidColorBrush x:Key="SurfaceBrushHover" Color="#1B1B1B"/>
-        <SolidColorBrush x:Key="NavItemBg" Color="Transparent"/>
-        <SolidColorBrush x:Key="NavItemActiveBg" Color="#1EFFFFFF"/>
         <Style x:Key="AccentSwatchStyle" TargetType="RadioButton">
             <Setter Property="Width" Value="40"/>
             <Setter Property="Height" Value="40"/>
@@ -235,10 +233,6 @@
             <Setter Property="Foreground" Value="{StaticResource SettingsTextBrush}"/>
             <Setter Property="FontSize" Value="{StaticResource SettingsLabelFontSize}"/>
             <Setter Property="FontWeight" Value="Bold"/>
-        </Style>
-
-        <Style x:Key="SliderLabelGrid" TargetType="Grid">
-            <Setter Property="Margin" Value="0,0,0,2"/>
         </Style>
 
         <Style x:Key="SettingRowBorder" TargetType="Border">

@@ -27,7 +27,6 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 use crate::events::{EventQueue, ShellEvent};
 use crate::handles::ImmortalRegistry;
-use crate::sys::m03::to_wide_null;
 
 use super::ComMtaGuard;
 use super::seqlock::{AudioLevelsSeqLock, AudioLevelsSnapshot};
@@ -105,9 +104,6 @@ impl Drop for OwnedWin32Event {
 
 /// Active WASAPI loopback capture session handle target.
 pub struct LoopbackSession {
-    format: LoopbackFormat,
-    device_id: String,
-    device: Mutex<SendCom<IMMDevice>>,
     seqlock: Arc<AudioLevelsSeqLock>,
     stop_flag: Arc<AtomicBool>,
     stop_event: Arc<OwnedWin32Event>,
@@ -615,7 +611,6 @@ fn open_activated_capture(
 struct LoopbackLaunch {
     device_id_utf16: Vec<u16>,
     resolved_id: String,
-    device: IMMDevice,
     activated: ActivatedClient,
     queue: Option<Arc<EventQueue<ShellEvent>>>,
     legacy: LegacyCallbacks,
@@ -658,9 +653,6 @@ fn launch_loopback(
     .map_err(|hr| (VnCoreError::Failure("worker spawn failed".to_owned()), hr))?;
     let id = LOOPBACKS
         .insert(LoopbackSession {
-            format,
-            device_id: launch.resolved_id,
-            device: Mutex::new(SendCom(launch.device)),
             seqlock,
             stop_flag,
             stop_event,
@@ -686,11 +678,10 @@ pub fn start_loopback(
     );
     let data_event = OwnedWin32Event::create(false)
         .map_err(|hr| (VnCoreError::Failure("CreateEventW failed".to_owned()), hr))?;
-    let (resolved_id, device, activated) = open_activated_capture(device_id_utf16, &data_event)?;
+    let (resolved_id, _device, activated) = open_activated_capture(device_id_utf16, &data_event)?;
     let launch = LoopbackLaunch {
         device_id_utf16: device_id_utf16.unwrap_or(&[]).to_vec(),
         resolved_id,
-        device,
         activated,
         queue,
         legacy,
@@ -723,47 +714,6 @@ pub fn stop_loopback(handle: i64) -> bool {
     lease.stop_event.signal();
     join_or_detach_worker(&lease.worker);
     LOOPBACKS.remove(handle)
-}
-
-/// Queries `(device_id_utf16, is_device_active)` for a live loopback handle.
-#[must_use]
-pub fn get_loopback_device_status(handle: i64) -> Option<(Vec<u16>, bool)> {
-    let lease = LOOPBACKS.acquire(handle)?;
-    let _com = ComMtaGuard::enter();
-    let dev = lease.device.lock();
-    // SAFETY: `IMMDevice::GetState` is a valid MTA COM query on live `lease.device`.
-    let active = unsafe { dev.0.GetState() }.is_ok_and(|s| s == DEVICE_STATE_ACTIVE);
-    Some((lease.device_id.encode_utf16().collect(), active))
-}
-
-/// Resolves the active render device ID (validating `requested` or falling back to default render endpoint).
-///
-/// # Errors
-/// Returns an `Err(hresult)` if `CoreAudio` enumeration fails.
-pub fn resolve_loopback_device_id(requested: Option<&[u16]>) -> Result<Vec<u16>, i32> {
-    let _com = ComMtaGuard::enter();
-    // SAFETY: `MMDeviceEnumerator` COM instantiation under MTA scope.
-    let enumerator: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-            .map_err(|e| e.code().0)?;
-    let device = resolve_target_device(&enumerator, requested).map_err(|e| e.code().0)?;
-    Ok(read_device_id(&device).encode_utf16().collect())
-}
-
-/// Returns the mix format of an open loopback handle (used by legacy helpers if needed).
-#[must_use]
-pub fn get_loopback_format(handle: i64) -> Option<LoopbackFormat> {
-    LOOPBACKS.acquire(handle).map(|l| l.format)
-}
-
-/// Encodes UTF-8 device ID into UTF-16 without embedded NULs for `VnLoopbackCreateReq`.
-///
-/// # Errors
-/// Returns [`VnCoreError::InvalidArg`] on interior NULs.
-pub fn device_id_utf8_to_u16(s: &str) -> Result<Vec<u16>, VnCoreError> {
-    let mut wide = to_wide_null(s)?;
-    wide.pop();
-    Ok(wide)
 }
 
 #[cfg(test)]

@@ -434,13 +434,6 @@ internal static unsafe partial class M12Native
     }
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_glass_score_d3d9_adapter_utf8(
-        byte* description,
-        int len,
-        uint vendorId,
-        long* outScore);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_glass_should_submit_frame_v2(
         VnGlassSubmitFrameReq* req,
         byte* outShouldSubmit);
@@ -581,9 +574,6 @@ internal static unsafe partial class M12Native
         int* outMargin);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_glass_prepare_gpu_frame_v2(VnGpuFrame* inoutFrame);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_magcap_is_complete_frame_v2(
         VnMagcapCompleteFrameReq* req,
         byte* outComplete);
@@ -601,38 +591,6 @@ internal static unsafe partial class M12Native
         VnLiquidGlassScalarsV2* a,
         VnLiquidGlassScalarsV2* b,
         byte* outEqual);
-
-    internal static bool TryScoreD3D9Adapter(string? description, uint vendorId, out long score)
-    {
-        long localScore = 0;
-        if (string.IsNullOrEmpty(description))
-        {
-            bool ok = vn_glass_score_d3d9_adapter_utf8(null, 0, vendorId, &localScore) == (int)NativeStatus.Ok;
-            score = localScore;
-            return ok;
-        }
-
-        int maxBytes = Encoding.UTF8.GetMaxByteCount(description.Length);
-        byte[]? rented = maxBytes > Utf8StackThreshold ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
-        Span<byte> buf = rented ?? stackalloc byte[Utf8StackThreshold];
-        try
-        {
-            int written = Encoding.UTF8.GetBytes(description, buf);
-            fixed (byte* p = buf)
-            {
-                bool ok = vn_glass_score_d3d9_adapter_utf8(p, written, vendorId, &localScore) == (int)NativeStatus.Ok;
-                score = localScore;
-                return ok;
-            }
-        }
-        finally
-        {
-            if (rented is not null)
-            {
-                ArrayPool<byte>.Shared.Return(rented);
-            }
-        }
-    }
 
     internal static bool ShouldSubmitFrame(
         long nowTicks,
@@ -876,16 +834,6 @@ internal static unsafe partial class M12Native
         int margin = 12;
         _ = vn_glass_compute_sampling_margin_v2(&req, &margin);
         return margin;
-    }
-
-    internal static void PrepareGpuFrame(ref VnGpuFrame frame)
-    {
-        fixed (VnGpuFrame* pFrame = &frame)
-        {
-            NativeResult.RequireSuccess(
-                vn_glass_prepare_gpu_frame_v2(pFrame),
-                nameof(vn_glass_prepare_gpu_frame_v2));
-        }
     }
 
     internal static bool TryAnalyzeBackdropSamples(

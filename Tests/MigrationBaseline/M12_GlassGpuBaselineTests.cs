@@ -152,13 +152,6 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         byte* outShouldSubmit);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_glass_score_d3d9_adapter_utf8(
-        byte* description,
-        int len,
-        uint vendorId,
-        long* outScore);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_glass_display_cadence_get_refresh_rate_v2(
         nint hwnd,
         byte* outHasValue,
@@ -874,29 +867,6 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
         };
         Assert.Equal(VnErrInvalidArg, vn_glass_should_submit_frame_v2(&submitReq, null));
 
-        foreach (JsonElement ai in doc.RootElement.GetProperty("adapterScores").EnumerateArray())
-        {
-            string desc = ai.GetProperty("description").GetString()!;
-            uint vendorId = ai.GetProperty("vendorId").GetUInt32();
-            long score = 0;
-            byte[] utf8 = Encoding.UTF8.GetBytes(desc);
-            fixed (byte* dPtr = utf8)
-            {
-                int rc = vn_glass_score_d3d9_adapter_utf8(dPtr, utf8.Length, vendorId, &score);
-                Assert.Equal(ai.GetProperty("status").GetInt32(), rc);
-            }
-
-            Assert.Equal(ai.GetProperty("score").GetInt64(), score);
-        }
-
-        long dummyScore = 0;
-        Assert.Equal(VnErrInvalidArg, vn_glass_score_d3d9_adapter_utf8(null, 0, 0, null));
-        Assert.Equal(VnErrInvalidArg, vn_glass_score_d3d9_adapter_utf8(null, 3, 0, &dummyScore));
-        byte zeroByte = 0;
-        Assert.Equal(VnErrInvalidArg, vn_glass_score_d3d9_adapter_utf8(&zeroByte, -1, 0, &dummyScore));
-        Assert.Equal(VnOk, vn_glass_score_d3d9_adapter_utf8(&zeroByte, 0, 0, &dummyScore));
-        Assert.Equal(100L, dummyScore);
-
         byte hasVal = 1;
         int outHz = 99;
         Assert.Equal(VnErrInvalidArg, vn_glass_display_cadence_get_refresh_rate_v2(IntPtr.Zero, null, &outHz));
@@ -1338,14 +1308,6 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
 
         Assert.Equal((int)NativeStatus.Ok, MagnifierCaptureSafeHandle.DestroyRaw(999_999_999));
 
-        var preparedFrame = new M12Native.VnGpuFrame { Width = 32, Height = 32, Blur = 0.25f };
-        preparedFrame.Lens[0] = 64f;
-        preparedFrame.Lens[4] = 64f;
-        preparedFrame.Lens[8] = 32f;
-        preparedFrame.Lens[12] = 32f;
-        M12Native.PrepareGpuFrame(ref preparedFrame);
-        Assert.True(preparedFrame.Lens[1] > 0f);
-
         SharedStaTestRunner.Run(() =>
         {
             var window = new Window { Width = 64, Height = 64, ShowActivated = false, ShowInTaskbar = false };
@@ -1379,7 +1341,6 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
                         Assert.True(handle.CheckDevice(hwnd));
                         handle.SetInterval(16.0);
                         handle.Reset();
-                        Assert.NotEqual(0, handle.GetD3D9Device());
                         var diag = handle.GetDiagnostics();
                         Assert.Equal(0UL, diag.CaptureFramesDelta);
                         Assert.Throws<InvalidOperationException>(() => handle.WaitReady(9));

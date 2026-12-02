@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use super::oklab::{NUM_HUE_BUCKETS, hue_bucket_36};
-use super::{CoreRect, PaletteResult};
+use super::PaletteResult;
 
 const MAX_IMAGE_DIM: i32 = 16_384;
 
@@ -52,66 +52,6 @@ impl BucketAccumulators {
             peak_chroma: [0.0; NUM_HUE_BUCKETS],
             peak_pixel: [[0; 4]; NUM_HUE_BUCKETS],
         }
-    }
-}
-
-/// Clamps floating-point crop bounds `[left, top, right, bottom]` to integer pixel coordinates.
-#[must_use]
-pub fn get_clamped_crop_rect(
-    bounds: [f64; 4],
-    is_empty: bool,
-    pixel_width: i32,
-    pixel_height: i32,
-) -> Option<CoreRect> {
-    let [left, top, right, bottom] = bounds;
-    if pixel_width <= 0
-        || pixel_height <= 0
-        || is_empty
-        || !left.is_finite()
-        || !top.is_finite()
-        || !right.is_finite()
-        || !bottom.is_finite()
-    {
-        return None;
-    }
-
-    let i_left = left.max(0.0);
-    let i_top = top.max(0.0);
-    let i_right = right.min(f64::from(pixel_width));
-    let i_bottom = bottom.min(f64::from(pixel_height));
-    if i_right <= i_left || i_bottom <= i_top {
-        return None;
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "Clamped to positive i32 pixel bounds"
-    )]
-    Some(clamp_positive_rect(
-        [i_left, i_top, i_right, i_bottom],
-        pixel_width,
-        pixel_height,
-    ))
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Clamped to positive i32 pixel bounds"
-)]
-fn clamp_positive_rect(bounds: [f64; 4], pixel_width: i32, pixel_height: i32) -> CoreRect {
-    let cl_left = bounds[0].floor().clamp(0.0, f64::from(pixel_width - 1)) as i32;
-    let cl_top = bounds[1].floor().clamp(0.0, f64::from(pixel_height - 1)) as i32;
-    let cl_right = bounds[2]
-        .ceil()
-        .clamp(f64::from(cl_left + 1), f64::from(pixel_width)) as i32;
-    let cl_bottom = bounds[3]
-        .ceil()
-        .clamp(f64::from(cl_top + 1), f64::from(pixel_height)) as i32;
-    CoreRect {
-        x: cl_left,
-        y: cl_top,
-        width: cl_right - cl_left,
-        height: cl_bottom - cl_top,
     }
 }
 
@@ -979,27 +919,6 @@ mod tests {
         {
             ProptestConfig::default()
         }
-    }
-
-    #[test]
-    fn clamped_crop_rect_handles_invalid_and_normal_bounds() {
-        assert_eq!(
-            get_clamped_crop_rect([10.2, 20.8, 90.3, 80.1], false, 100, 100),
-            Some(CoreRect {
-                x: 10,
-                y: 20,
-                width: 81,
-                height: 61
-            })
-        );
-        assert_eq!(
-            get_clamped_crop_rect([0.0, 0.0, 50.0, 50.0], true, 100, 100),
-            None
-        );
-        assert_eq!(
-            get_clamped_crop_rect([f64::NAN, 0.0, 50.0, 50.0], false, 100, 100),
-            None
-        );
     }
 
     #[test]

@@ -11,8 +11,7 @@ use vnotch_core::glass::{
     box_blur_horizontal_parallel, box_blur_vertical, build_refraction_lut, build_refraction_rows,
     compute_capture_interval_ms, compute_cpu_rim_opacities, compute_squircle_lut,
     copy_changed_rows, frame_fingerprint_fnv1a, frame_hash_128, gaussian_box_radii, refract_gather,
-    refract_gather_parallel, sample_backdrop_optics, score_d3d9_adapter, should_submit_frame,
-    step_dynamic_fresnel,
+    refract_gather_parallel, sample_backdrop_optics, should_submit_frame, step_dynamic_fresnel,
 };
 use vnotch_core::settings::base64::decode_base64;
 
@@ -44,13 +43,6 @@ fn ji64(val: &Value, key: &str) -> Result<i64, String> {
 
 fn ji32(val: &Value, key: &str) -> Result<i32, String> {
     ji64(val, key).and_then(|v| i32::try_from(v).map_err(|_| format!("out-of-range i32 '{key}'")))
-}
-
-fn ju32(val: &Value, key: &str) -> Result<u32, String> {
-    val[key]
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| format!("missing u32 key '{key}'"))
 }
 
 fn ju8(val: &Value, key: &str) -> Result<u8, String> {
@@ -538,12 +530,6 @@ fn golden_render_policy_and_cadence_cases() -> TestResult {
             force_present: ju8(si, "force")? != 0,
         });
         assert_eq!(u8::from(submit), ju8(si, "shouldSubmit")?);
-    }
-    for ai in jarr(&doc, "adapterScores")? {
-        assert_eq!(
-            score_d3d9_adapter(jstr(ai, "description")?, ju32(ai, "vendorId")?),
-            ji64(ai, "score")?
-        );
     }
     let margin = vnotch_core::glass::compute_sampling_margin(SamplingMarginParams {
         rim_width: 23.0,

@@ -199,10 +199,8 @@ fn parse_discussion_href(href: &str) -> Option<(String, u64)> {
     let clean = href.trim().split(['?', '#']).next()?;
     let rel = if let Some(after_origin) = strip_github_origin(clean) {
         after_origin
-    } else if let Some(after_slash) = clean.strip_prefix('/') {
-        after_slash
     } else {
-        return None;
+        clean.strip_prefix('/')?
     };
     let after_repo = strip_official_repo_prefix(rel)?;
     if !starts_with_ignore_ascii_case(after_repo, "discussions/") {

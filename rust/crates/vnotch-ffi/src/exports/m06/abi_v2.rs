@@ -16,24 +16,22 @@ use vnotch_core::imaging::blur::{
 };
 use vnotch_core::imaging::palette::{
     brighten_lyrics_in_place, compute_brightness_dim, ensure_contrast, ensure_text_on_dark_bg,
-    get_adaptive_blur_opacity, get_clamped_crop_rect, get_contrast_ratio, get_relative_luminance,
-    hsl_to_color, to_hsl,
+    get_adaptive_blur_opacity, get_contrast_ratio, get_relative_luminance, hsl_to_color, to_hsl,
 };
 use vnotch_core::imaging::smartcrop::cache::{CropRequestParams, ParentCropInfo};
-use vnotch_core::imaging::{CoreDetection, CoreRect, PaletteResult, SubjectBounds};
+use vnotch_core::imaging::{CoreRect, PaletteResult, SubjectBounds};
 
 use crate::abi::{VnStatus, ffi_guard};
 use crate::exports::m06::pods::{
     VnArtworkDetectRequest, VnBlurRequest, VnColorRequest, VnColorResult, VnSmartCropAnalyzeReq,
-    VnSmartCropEngineConfig, VnSmartCropInferReq, VnSmartCropRequest, VnSmartCropSessionCreateReq,
-    VnThumbnailEvalRequest, core_err, ensure_disjoint_slices, mut_slice_from_raw, pos_usize,
-    read_aligned, slice_from_raw, utf8_path_from_raw, validate_aligned_out, write_aligned,
+    VnSmartCropEngineConfig, VnSmartCropRequest, VnThumbnailEvalRequest, core_err,
+    ensure_disjoint_slices, mut_slice_from_raw, pos_usize, read_aligned, slice_from_raw,
+    utf8_path_from_raw, validate_aligned_out, write_aligned,
 };
 use crate::handles::ImmortalRegistry;
-use crate::ml::ort_dml::{SmartCropEngine, SmartCropEngineConfig, SmartCropSession};
+use crate::ml::ort_dml::{SmartCropEngine, SmartCropEngineConfig};
 use crate::sys::memory::trim_working_set;
 
-pub(crate) static SMARTCROP_SESSIONS: ImmortalRegistry<SmartCropSession> = ImmortalRegistry::new();
 pub(crate) static SMARTCROP_ENGINES: ImmortalRegistry<SmartCropEngine> = ImmortalRegistry::new();
 
 // ---------------------------------------------------------------------------
@@ -209,114 +207,6 @@ fn parse_parent_crop(r: &VnSmartCropAnalyzeReq) -> Option<ParentCropInfo> {
 }
 
 // ---------------------------------------------------------------------------
-// SmartCropSession ABI 2.2 Exports
-// ---------------------------------------------------------------------------
-
-/// Creates an ONNX Runtime `SmartCropSession` from UTF-8 paths (`<= 4` parameters).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Validates aligned non-null request and output pointers inside ffi_guard"
-)]
-pub extern "system" fn vn_smartcrop_session_create_req(
-    req: *const VnSmartCropSessionCreateReq,
-    out_handle: *mut i64,
-    out_dml: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if out_dml.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Caller output pointers validated before zero-init and session creation.
-        unsafe {
-            validate_aligned_out(out_handle)?;
-            write_aligned(out_handle, 0)?;
-            ptr::write(out_dml, 0);
-            let r = read_aligned(req)?;
-            let model = utf8_path_from_raw(r.model_utf8, r.model_len)?;
-            let dir = utf8_path_from_raw(r.directory_utf8, r.directory_len)?;
-            let (sess, is_dml) = SmartCropSession::create(&model, Some(&dir), r.prefer_dml != 0)
-                .map_err(core_err)?;
-            let handle = SMARTCROP_SESSIONS.insert(sess).map_err(core_err)?;
-            write_aligned(out_handle, handle)?;
-            ptr::write(out_dml, u8::from(is_dml));
-            Ok(())
-        }
-    })
-}
-
-/// Destroys a `SmartCropSession` handle (`0` or unknown handles are safe no-ops).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_smartcrop_session_destroy(handle: i64) -> i32 {
-    ffi_guard(|| {
-        let _ = SMARTCROP_SESSIONS.remove(handle);
-        Ok(())
-    })
-}
-
-/// Requests non-blocking cancellation of an active `OrtApi::Run` call on `handle`.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_smartcrop_session_cancel(handle: i64) -> i32 {
-    ffi_guard(|| {
-        let Some(sess) = SMARTCROP_SESSIONS.acquire(handle) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        let _ = sess.cancel();
-        Ok(())
-    })
-}
-
-/// Runs inference + YOLOX decode + NMS through an aligned ABI 2.2 request struct.
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Validates aligned non-null request and output pointers inside ffi_guard"
-)]
-pub extern "system" fn vn_smartcrop_session_infer_req(
-    handle: i64,
-    req: *const VnSmartCropInferReq,
-    out_count: *mut i32,
-    out_dml: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if out_dml.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Output pointers and request pointer validated for alignment/non-nullness.
-        unsafe {
-            validate_aligned_out(out_count)?;
-            write_aligned(out_count, 0)?;
-            ptr::write(out_dml, 0);
-            let r = read_aligned(req)?;
-            let len = pos_usize(r.length)?;
-            let cap = pos_usize(r.capacity)?;
-            if cap < 3549 {
-                return Err(VnStatus::InvalidArg);
-            }
-            let det_bytes = cap
-                .checked_mul(std::mem::size_of::<CoreDetection>())
-                .ok_or(VnStatus::InvalidArg)?;
-            ensure_disjoint_slices(&[
-                (r.pixels, len),
-                (r.detections.cast::<u8>().cast_const(), det_bytes),
-            ])?;
-            let sess = SMARTCROP_SESSIONS
-                .acquire(handle)
-                .ok_or(VnStatus::InvalidArg)?;
-            let pixels = slice_from_raw(r.pixels, len)?;
-            let detections = mut_slice_from_raw(r.detections, cap)?;
-            let (count, is_dml) = sess
-                .infer(pixels, [r.width, r.height, r.stride], detections)
-                .map_err(core_err)?;
-            let count_i32 = i32::try_from(count).map_err(|_| VnStatus::Fail)?;
-            write_aligned(out_count, count_i32)?;
-            ptr::write(out_dml, u8::from(is_dml));
-            Ok(())
-        }
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Stateless ABI 2.2 Color, Blur, Artwork, Thumbnail & Memory Exports
 // ---------------------------------------------------------------------------
 
@@ -355,42 +245,6 @@ pub extern "system" fn vn_dicolor_extract_palette_v2(
                 extract_palette_fast(pixels, r.width, r.height, r.stride)
             };
             write_aligned(out_res, res)
-        }
-    })
-}
-
-/// Clamps floating-point artwork crop coordinates to integer pixel bounds.
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Validates aligned non-null request and output pointers inside ffi_guard"
-)]
-pub extern "system" fn vn_dicolor_clamp_crop_v2(
-    req: *const VnColorRequest,
-    out_rect: *mut CoreRect,
-    out_valid: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if out_valid.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: Request and aligned output pointers verified before write.
-        unsafe {
-            validate_aligned_out(out_rect)?;
-            let r = read_aligned(req)?;
-            if let Some(rect) = get_clamped_crop_rect(
-                [r.left_or_h, r.top_or_s, r.right_or_l, r.bottom_or_ratio],
-                r.is_empty != 0,
-                r.width,
-                r.height,
-            ) {
-                write_aligned(out_rect, rect)?;
-                ptr::write(out_valid, 1);
-            } else {
-                write_aligned(out_rect, CoreRect::default())?;
-                ptr::write(out_valid, 0);
-            }
-            Ok(())
         }
     })
 }

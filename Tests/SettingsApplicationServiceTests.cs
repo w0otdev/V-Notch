@@ -41,7 +41,7 @@ public sealed class SettingsApplicationServiceTests
     }
 
     [Fact]
-    public async Task ApplyAsync_PersistsSettings_UpdatesAutoStart_AndFiresSettingsApplied()
+    public async Task ApplyAsync_PersistsSettings_AndUpdatesAutoStart()
     {
         var fakeService = new FakeSettingsService();
         var fakeStartup = new FakeStartupManager();
@@ -54,20 +54,10 @@ public sealed class SettingsApplicationServiceTests
             AutoStart = true
         };
 
-        NotchSettings? eventArgs = null;
-        object? eventSender = null;
-        appService.SettingsApplied += (sender, args) =>
-        {
-            eventSender = sender;
-            eventArgs = args;
-        };
-
         await appService.ApplyAsync(settings);
 
         Assert.True(settings.ValueEquals(fakeService.LastSaved));
         Assert.True(fakeStartup.AutoStartEnabled);
-        Assert.Same(appService, eventSender);
-        Assert.True(settings.ValueEquals(eventArgs));
     }
 
     [Fact]
@@ -84,21 +74,17 @@ public sealed class SettingsApplicationServiceTests
     }
 
     [Fact]
-    public async Task ApplyAsync_WhenSaveThrows_DoesNotUpdateAutoStartOrFireEvent()
+    public async Task ApplyAsync_WhenSaveThrows_DoesNotUpdateAutoStart()
     {
         var failingService = new ThrowingSaveSettingsService(new IOException("Disk full"));
         var fakeStartup = new FakeStartupManager();
         var appService = new SettingsApplicationService(failingService, fakeStartup);
-
-        bool eventFired = false;
-        appService.SettingsApplied += (_, _) => eventFired = true;
 
         var settings = new NotchSettings { AutoStart = true };
         await Assert.ThrowsAsync<IOException>(() => appService.ApplyAsync(settings));
 
         Assert.True(fakeStartup.SetAutoStartCalled);
         Assert.False(fakeStartup.AutoStartEnabled);
-        Assert.False(eventFired);
     }
 
     [Fact]
@@ -119,15 +105,12 @@ public sealed class SettingsApplicationServiceTests
     }
 
     [Fact]
-    public async Task FailedStartupRegistrationDoesNotPublishSettingsAsApplied()
+    public async Task FailedStartupRegistrationDoesNotPersistSettings()
     {
         var startup = new FakeStartupManager { SetFailure = new System.ComponentModel.Win32Exception(5) };
         var settings = new FakeSettingsService();
         var service = new SettingsApplicationService(settings, startup);
-        bool published = false;
-        service.SettingsApplied += (_, _) => published = true;
         await Assert.ThrowsAsync<System.ComponentModel.Win32Exception>(() => service.ApplyAsync(new NotchSettings { AutoStart = true }));
-        Assert.False(published);
         Assert.Null(settings.LastSaved);
     }
 
@@ -139,16 +122,12 @@ public sealed class SettingsApplicationServiceTests
         var fakeStartup = new FakeStartupManager();
         var appService = new SettingsApplicationService(fakeService, fakeStartup);
 
-        NotchSettings? eventArgs = null;
-        appService.SettingsApplied += (_, args) => eventArgs = args;
-
         var result = await appService.ImportAsync("dummy_path.vns");
 
         Assert.Same(importedSettings, result.Settings);
         Assert.True(result.RequiresRestart);
         Assert.True(importedSettings.ValueEquals(fakeService.LastSaved));
         Assert.True(fakeStartup.AutoStartEnabled);
-        Assert.True(importedSettings.ValueEquals(eventArgs));
     }
 
     [Fact]

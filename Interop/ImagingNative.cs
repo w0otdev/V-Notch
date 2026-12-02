@@ -294,12 +294,6 @@ internal static unsafe partial class ImagingNative
         VnPaletteResult* outRes);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    internal static partial int vn_dicolor_clamp_crop_v2(
-        VnColorRequest* req,
-        VnCoreRect* outRect,
-        byte* outValid);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_dicolor_ensure_contrast_v2(
         VnColorRequest* req,
         VnColorResult* outRes);

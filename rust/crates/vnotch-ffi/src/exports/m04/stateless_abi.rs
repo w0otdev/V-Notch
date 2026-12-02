@@ -34,7 +34,6 @@ use vnotch_core::setup::cleanup::{
 };
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
-use crate::sys::m03::to_wide_null;
 use crate::sys::m04::desktop_probe::{
     desktop_edge_probe_notch_obscured, fullscreen_detect_type, fullscreen_get_window_monitor,
     fullscreen_is_blocked_class, fullscreen_should_hide, get_desktop_layer_insert_after,
@@ -46,7 +45,6 @@ use crate::sys::m04::process_startup::{
     startup_set_enabled_u16,
 };
 use crate::sys::m04::shell_icons::extract_icon_or_thumbnail_bgra8;
-use crate::sys::m04::win32_misc::send_unicode_text_u16;
 
 use super::pods::{
     VnAppNotifyDragStateV2, VnCenteredBoundsOut, VnCenteredBoundsRequest,
@@ -1191,42 +1189,6 @@ pub extern "system" fn vn_shell_get_icon_or_thumbnail_utf8(
         )?;
         write_out(out_bgra8, owned)?;
         Ok(())
-    })
-}
-
-/// Injects UTF-8 text via Win32 `SendInput` `KEYEVENTF_UNICODE` key down/up pairs.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_send_unicode_text_utf8(
-    text_utf8: *const u8,
-    text_len: u32,
-    out_sent: *mut i32,
-    out_expected: *mut i32,
-) -> i32 {
-    ffi_guard(|| {
-        let s = read_utf8(text_utf8, text_len)?;
-        if s.is_empty()
-            || out_sent.is_null()
-            || !out_sent.is_aligned()
-            || out_expected.is_null()
-            || !out_expected.is_aligned()
-        {
-            return Err(VnStatus::InvalidArg);
-        }
-        let mut units = to_wide_null(s).map_err(to_status)?;
-        let _ = units.pop();
-        write_out(out_sent, 0)?;
-        write_out(out_expected, 0)?;
-        match send_unicode_text_u16(&units) {
-            Ok((sent, expected)) => {
-                write_out(out_sent, sent)?;
-                write_out(out_expected, expected)
-            }
-            Err((err, sent, expected)) => {
-                write_out(out_sent, sent)?;
-                write_out(out_expected, expected)?;
-                Err(to_status(err))
-            }
-        }
     })
 }
 

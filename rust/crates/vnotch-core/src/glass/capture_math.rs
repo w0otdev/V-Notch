@@ -73,12 +73,6 @@ impl CaptureRect {
             bottom: self.bottom.max(other.bottom),
         }
     }
-
-    /// Returns pixel area as `i64`.
-    #[must_use]
-    pub fn pixel_area(self) -> i64 {
-        i64::from(self.width()) * i64::from(self.height())
-    }
 }
 
 /// Metrics passed to [`is_complete_frame`].

@@ -1938,16 +1938,13 @@ public sealed class SettingsWindowControlTests
             window.Top = 20;
             window.Left = 20;
             window.NavigateToSection(section);
-            int closing = 0;
             bool closed = false;
-            window.AnimatedClosing += (_, _) => closing++;
             window.Closed += (_, _) => closed = true;
             window.WidthSlider.Value = 400;
             window.Save_Click(window, new RoutedEventArgs());
             window.CloseWithAnimation();
             await WpfFrameWaiter.UntilAsync(() => closed && fixture.Service.Applied != null, "settings save and close", ct);
             Assert.Equal(400, fixture.Service.Applied!.Width);
-            Assert.Equal(1, closing);
             Assert.Equal(0, window.Opacity);
         }
         finally { AnimationConfig.SetReduceMotion(previousReducedMotion); }
@@ -1961,16 +1958,13 @@ public sealed class SettingsWindowControlTests
         window.Top = 20;
         window.Left = 20;
         window.PlayEntranceAnimation();
-        int closing = 0;
         bool closed = false;
-        window.AnimatedClosing += (_, _) => closing++;
         window.Closed += (_, _) => closed = true;
         window.WidthSlider.Value = 380;
         window.Apply_Click(window, new RoutedEventArgs());
         window.CloseWithAnimation();
         await WpfFrameWaiter.UntilAsync(() => closed && fixture.Service.Applied != null, "settings apply and close", ct);
         Assert.Equal(380, fixture.Service.Applied!.Width);
-        Assert.Equal(1, closing);
         Assert.Equal(0, window.Opacity);
     });
 
@@ -2359,13 +2353,11 @@ public sealed class SettingsWindowControlTests
         public Task ApplyAsync(NotchSettings settings, CancellationToken ct = default)
         {
             Applied = settings.Clone();
-            SettingsApplied?.Invoke(this, Applied);
             return Task.CompletedTask;
         }
         public Task<(NotchSettings Settings, bool RequiresRestart)> ImportAsync(string filePath, NotchSettings? currentSettings = null, CancellationToken ct = default) =>
             Task.FromResult((new NotchSettings(), false));
         public void Export(string filePath, NotchSettings settings) { }
         public bool IsAutoStartEnabled() => false;
-        public event EventHandler<NotchSettings>? SettingsApplied;
     }
 }

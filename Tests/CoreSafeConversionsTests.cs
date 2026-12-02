@@ -117,11 +117,5 @@ public sealed class CoreSafeConversionsTests
         Assert.False(FileIconProvider.CanProbeLocalFilesystemPath(@"\\server\share\console.msc"));
         Assert.False(FileIconProvider.CanProbeLocalFilesystemPath("https://example.com/console.msc"));
         Assert.False(FileIconProvider.CanProbeLocalFilesystemPath("relative\\console.msc"));
-
-        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage(ReadOnlySpan<byte>.Empty));
-        Assert.Equal(0, M05Native.ParseBtBatteryPercentage([0]));
-        Assert.Equal(100, M05Native.ParseBtBatteryPercentage([100]));
-        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage([101]));
-        Assert.Equal(-1, M05Native.ParseBtBatteryPercentage([50, 0]));
     }
 }

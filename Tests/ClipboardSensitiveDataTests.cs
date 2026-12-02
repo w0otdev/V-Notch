@@ -319,15 +319,15 @@ public sealed class ClipboardSensitiveDataTests
         string ghPat = string.Concat("ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
         string jsonToken = "{ \"my_access_token\": \"secret123456\" }";
 
-        string scrubbedAws = SensitiveDataScrubber.Scrub(awsKey);
+        string scrubbedAws = SecurityNative.ScrubSensitiveText(awsKey);
         Assert.DoesNotContain("IOSFODNN7EXAMPLE", scrubbedAws);
         Assert.Contains("[REDACTED]", scrubbedAws);
 
-        string scrubbedGh = SensitiveDataScrubber.Scrub(ghPat);
+        string scrubbedGh = SecurityNative.ScrubSensitiveText(ghPat);
         Assert.DoesNotContain("1234567890abcdefghijklmnopqrstuvwxyz", scrubbedGh);
         Assert.Contains("[REDACTED]", scrubbedGh);
 
-        string scrubbedJson = SensitiveDataScrubber.Scrub(jsonToken);
+        string scrubbedJson = SecurityNative.ScrubSensitiveText(jsonToken);
         Assert.DoesNotContain("secret123456", scrubbedJson);
         Assert.Contains("[REDACTED]", scrubbedJson);
     }

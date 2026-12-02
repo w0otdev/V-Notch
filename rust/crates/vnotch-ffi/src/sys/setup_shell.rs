@@ -2,7 +2,7 @@
 
 use std::mem::{size_of, zeroed};
 use std::path::Path;
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 
 use vnotch_core::VnCoreError;
 use vnotch_core::security::paths::{SafeDeleteMode, safe_delete_path};
@@ -18,9 +18,8 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, GetCurrentProcessId, OpenProcess,
     PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW, WaitForSingleObject,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
+    EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
 };
 use windows_sys::core::BOOL;
 
@@ -192,32 +191,6 @@ pub fn remove_shortcuts() -> Result<(), VnCoreError> {
         )?;
     }
     Ok(())
-}
-
-/// Launches `V-Notch.exe` inside `install_dir` via `ShellExecuteW`.
-pub fn launch_installed_app(install_dir: &str) {
-    let exe = Path::new(install_dir).join(APP_EXE_NAME);
-    if !exe.is_file() {
-        return;
-    }
-    let (Ok(exe_w), Ok(dir_w), Ok(open_w)) = (
-        to_wide_null(&exe.to_string_lossy()),
-        to_wide_null(install_dir),
-        to_wide_null("open"),
-    ) else {
-        return;
-    };
-    // SAFETY: All string pointers are NUL-terminated UTF-16LE.
-    unsafe {
-        let _ = ShellExecuteW(
-            null_mut(),
-            open_w.as_ptr(),
-            exe_w.as_ptr(),
-            null(),
-            dir_w.as_ptr(),
-            SW_SHOWNORMAL,
-        );
-    }
 }
 
 /// Spawns detached temp cleanup worker `<worker_exe> --cleanup-worker --pid <pid> --dir <dir>`.

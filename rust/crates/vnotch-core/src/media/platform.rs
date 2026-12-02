@@ -97,29 +97,6 @@ impl MediaPlatform {
             .find(|(name, _)| val.eq_ignore_ascii_case(name))
             .map_or(Self::Unknown, |(_, plat)| *plat)
     }
-
-    /// Converts raw numeric platform ID (`6`/`7` map to `Unknown`).
-    #[must_use]
-    pub const fn from_raw_id(id: i32) -> Self {
-        match id {
-            1 => Self::Spotify,
-            2 => Self::YouTube,
-            3 => Self::SoundCloud,
-            4 => Self::AppleMusic,
-            5 => Self::Browser,
-            8 => Self::Instagram,
-            9 => Self::Twitter,
-            10 => Self::Twitch,
-            11 => Self::Discord,
-            12 => Self::Netflix,
-            13 => Self::Tidal,
-            14 => Self::Deezer,
-            15 => Self::Bandcamp,
-            16 => Self::Bilibili,
-            17 => Self::Vimeo,
-            _ => Self::Unknown,
-        }
-    }
 }
 
 const BROWSER_APP_PATTERNS: [&str; 23] = [
@@ -440,19 +417,6 @@ fn matches_meta_token(title: &str, artist: &str, album: &str, token: &str) -> bo
     title.contains(token)
 }
 
-/// Detects `(immediate_platform, fallback_platform)` from a single browser window title.
-#[must_use]
-pub fn detect_single_window_title(window_title: &str) -> (MediaPlatform, MediaPlatform) {
-    let lv = window_title.to_lowercase();
-    if lv.contains("youtube") && !lv.starts_with("youtube -") && lv != "youtube" {
-        return (MediaPlatform::YouTube, MediaPlatform::Unknown);
-    }
-    if lv.contains("twitch") && !lv.starts_with("twitch -") && lv != "twitch" {
-        return (MediaPlatform::Twitch, MediaPlatform::Unknown);
-    }
-    (MediaPlatform::Unknown, match_fallback_platform_lower(&lv))
-}
-
 const FALLBACK_WINDOW_TABLE: [(&str, MediaPlatform); 6] = [
     ("soundcloud", MediaPlatform::SoundCloud),
     ("deezer", MediaPlatform::Deezer),
@@ -559,21 +523,6 @@ fn strip_leading_notification_count(s: &str) -> &str {
         return s;
     };
     after_paren.trim_start()
-}
-
-/// Parses an extracted Spotify window caption (`"Artist - Track"`) into `(artist, track)`.
-#[must_use]
-pub fn parse_spotify_title(title: &str) -> (String, String) {
-    if let Some(first_sep) = title.find(" - ")
-        && first_sep > 0
-    {
-        let artist = title[..first_sep].trim();
-        let track = title[first_sep + 3..].trim();
-        if !track.is_empty() {
-            return (artist.to_owned(), track.to_owned());
-        }
-    }
-    ("Spotify".to_owned(), title.trim().to_owned())
 }
 
 const JUNK_TITLES: [&str; 17] = [
@@ -929,28 +878,6 @@ pub fn parse_spotify_window_title(window_title: &str) -> Option<(String, String)
         return None;
     }
     Some((a.to_owned(), t.to_owned()))
-}
-
-/// Splits an extracted `YouTube` window title into `(track, artist)`.
-#[must_use]
-pub fn parse_youtube_window_title(extracted_title: &str) -> (String, String) {
-    let Some(last_sep) = extracted_title.rfind(" - ") else {
-        return (extracted_title.to_owned(), "YouTube".to_owned());
-    };
-    let first_part = extracted_title[..last_sep].trim();
-    let second_part = extracted_title[last_sep + 3..].trim();
-    let first_words = first_part.split(' ').filter(|w| !w.is_empty()).count();
-    let second_words = second_part.split(' ').filter(|w| !w.is_empty()).count();
-    let likely_track_first = (first_words <= 3 && second_words > first_words)
-        || second_part
-            .get(..3)
-            .is_some_and(|p| p.eq_ignore_ascii_case("by "))
-        || contains_icase(second_part, " by ");
-    if likely_track_first {
-        (first_part.to_owned(), second_part.to_owned())
-    } else {
-        (second_part.to_owned(), first_part.to_owned())
-    }
 }
 
 /// Parameters for [`detect_from_window_title`].

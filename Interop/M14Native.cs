@@ -26,10 +26,6 @@ internal static unsafe partial class M14Native
 
     internal const uint DialogKindSetupWizard = 0;
 
-    internal const int MessageModeYesNoWarning = 0;
-    internal const int MessageModeOkInfo = 1;
-    internal const int MessageModeOkWarning = 2;
-
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         PropertyNameCaseInsensitive = true
@@ -58,16 +54,6 @@ internal static unsafe partial class M14Native
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct VnSetupProgressPod
-    {
-        internal uint CurrentStep;
-        internal uint TotalSteps;
-        internal byte IsIndeterminate;
-        internal byte StageCode;
-        internal ushort Reserved;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     internal struct VnCliParseRequest
     {
         internal byte* ArgvJsonUtf8;
@@ -91,17 +77,6 @@ internal static unsafe partial class M14Native
         internal byte* ContextJsonUtf8;
         internal uint ContextLen;
         internal uint DialogKind;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct VnShowMessageRequest
-    {
-        internal byte* TextUtf8;
-        internal byte* TitleUtf8;
-        internal uint TextLen;
-        internal uint TitleLen;
-        internal int Mode;
-        internal uint Reserved;
     }
 
     internal sealed record CliParsedArgsDto(
@@ -217,11 +192,6 @@ internal static unsafe partial class M14Native
         long session,
         VnDialogModelRequest* req,
         VnOwnedBytes* outModelJson);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    internal static partial int vn_setup_show_message_utf8(
-        VnShowMessageRequest* req,
-        int* outResult);
 
     internal static CliParseOutcome ParseCli(string[] args, string? processPath)
     {
@@ -447,34 +417,6 @@ internal static unsafe partial class M14Native
 
         return JsonSerializer.Deserialize<SetupWizardModelDto>(modelJson, JsonOptions)
             ?? throw new InvalidOperationException("Invalid setup wizard model response.");
-    }
-
-    internal static int ShowMessageUtf8(string text, string title, int mode)
-    {
-        ArgumentNullException.ThrowIfNull(text);
-        ArgumentNullException.ThrowIfNull(title);
-        return WithUtf8Pair(text, title, (textUtf8, titleUtf8) =>
-        {
-            int result = 0;
-            byte dummy = 0;
-            fixed (byte* pText = textUtf8)
-            fixed (byte* pTitle = titleUtf8)
-            {
-                var req = new VnShowMessageRequest
-                {
-                    TextUtf8 = textUtf8.IsEmpty ? &dummy : pText,
-                    TitleUtf8 = titleUtf8.IsEmpty ? &dummy : pTitle,
-                    TextLen = (uint)textUtf8.Length,
-                    TitleLen = (uint)titleUtf8.Length,
-                    Mode = mode,
-                };
-                NativeResult.RequireSuccess(
-                    vn_setup_show_message_utf8(&req, &result),
-                    nameof(vn_setup_show_message_utf8));
-            }
-
-            return result;
-        });
     }
 
     internal static string CopyOwnedUtf8AndFree(ref VnOwnedBytes owned)

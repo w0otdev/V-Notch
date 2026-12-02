@@ -1124,11 +1124,6 @@ public sealed partial class M04_PlatformShellBaselineTests : IDisposable
             Assert.Equal(0, surface.MemoryDc);
             Assert.Equal(0, surface.Bitmap);
         }
-
-        // LowLevelKeyboardHook disposed before install refuses installation cleanly
-        var hook = new Win32Interop.LowLevelKeyboardHook((_, _) => false);
-        hook.Dispose();
-        Assert.False(hook.Install());
     }
 
     [Fact]
@@ -1258,14 +1253,9 @@ public sealed partial class M04_PlatformShellBaselineTests : IDisposable
 
                     // Managed NotchManager with synthetic anchor
                     using var notchMgr = new NotchManager(new NotchSettings { Width = 220, Height = 32 });
-                    int posUpdated = 0, safeChanged = 0;
-                    notchMgr.PositionUpdated += (_, _) => posUpdated++;
-                    notchMgr.SafeAreaChanged += (_, _) => safeChanged++;
                     notchMgr.GetAnchor = () => new DrawingPoint(500, 10);
                     notchMgr.UpdatePosition();
                     Assert.Equal(1, notchMgr.GeometryComputeCount);
-                    Assert.Equal(1, posUpdated);
-                    Assert.Equal(1, safeChanged);
                     Assert.Equal(10.0, notchMgr.SafeArea.Top, 6);
                 }
 
@@ -1382,8 +1372,7 @@ public sealed partial class M04_PlatformShellBaselineTests : IDisposable
                 "vn_startup_greeting_policy_utf8",
                 "vn_file_icon_classify_extension_utf8",
                 "vn_file_icon_parse_msc_icon_xml_utf8",
-                "vn_shell_get_icon_or_thumbnail_utf8",
-                "vn_win32_send_unicode_text_utf8"
+                "vn_shell_get_icon_or_thumbnail_utf8"
             ];
             foreach (string export in abi22Exports)
             {
@@ -1570,7 +1559,6 @@ public sealed partial class M04_PlatformShellBaselineTests : IDisposable
         Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_file_icon_classify_extension_utf8(null, 0, null));
         Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_file_icon_parse_msc_icon_xml_utf8(null, 0, null));
         Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_get_icon_or_thumbnail_utf8(null, null, null));
-        Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_win32_send_unicode_text_utf8(null, 0, out _, out _));
         Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_calc_centered_bounds_v2(null, null));
         Assert.Equal(VnErrInvalidArg, PlatformShellNative.vn_shell_calc_scaled_pixels_v2(double.NaN, 1.0, out _));
         Assert.Equal(VnOk, PlatformShellNative.vn_shell_calc_scaled_pixels_v2(100.0, 1.5, out int scaledPx));
@@ -1602,8 +1590,6 @@ public sealed partial class M04_PlatformShellBaselineTests : IDisposable
         Assert.Equal(0, probeEmpty);
         Assert.Equal(VnOk, PlatformShellNative.vn_file_icon_compute_evict_count_v2(63, 64, out int evictZero));
         Assert.Equal(0, evictZero);
-        Assert.Equal(VnErrInvalidArg, InputHookSafeHandle.SetRawMouseExcludedHwndRaw(0, 0));
-        Assert.Equal(VnErrInvalidArg, ShellCoordinatorSafeHandle.ConfigureHoverRaw(0, default));
     }
 
     [Fact]

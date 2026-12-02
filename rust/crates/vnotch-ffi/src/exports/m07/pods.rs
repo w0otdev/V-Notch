@@ -96,17 +96,6 @@ pub fn read_slice_strict<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T], Vn
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
-/// Validates and borrows a mutable aligned slice of `count` elements (always rejects null/misaligned/negative).
-///
-/// # Errors
-/// Returns [`VnStatus::InvalidArg`] on null, unaligned pointer, negative count, or byte-size overflow.
-pub fn write_slice_mut_strict<'a, T>(ptr: *mut T, count: i32) -> Result<&'a mut [T], VnStatus> {
-    check_slice_rw(ptr, count)?;
-    let len = usize::try_from(count).map_err(|_| VnStatus::InvalidArg)?;
-    // SAFETY: Verified non-null, aligned for `T`, and `bytes <= isize::MAX`.
-    Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
-}
-
 /// Validates an optional UTF-8 byte pointer (`null` + `len == 0` -> `Ok(None)`; `null` + `len > 0` -> `Err`).
 ///
 /// # Errors
@@ -124,61 +113,6 @@ pub fn read_opt_utf8<'a>(ptr: *const u8, len: u32) -> Result<Option<&'a str>, Vn
     }
     let s = read_utf8(ptr, len)?;
     Ok((!s.is_empty()).then_some(s))
-}
-
-/// Validates an optional UTF-16 slice (`null` + `len == 0` -> `Ok(None)`; `null` + `len != 0` -> `Err`).
-///
-/// # Errors
-/// Returns [`VnStatus::InvalidArg`] on negative length, misalignment, or null with nonzero length.
-pub fn read_opt_u16<'a>(ptr: *const u16, len: i32) -> Result<Option<&'a [u16]>, VnStatus> {
-    if len < 0 {
-        return Err(VnStatus::InvalidArg);
-    }
-    if ptr.is_null() {
-        return if len == 0 {
-            Ok(None)
-        } else {
-            Err(VnStatus::InvalidArg)
-        };
-    }
-    let units = read_u16_strict(ptr, len)?;
-    Ok((!units.is_empty()).then_some(units))
-}
-
-/// Writes UTF-16 code units with two-step query semantics: always writes `*out_len = units.len()`
-/// and returns [`VnStatus::BufferTooSmall`] when `out_buf` is null or `out_cap < units.len()`.
-///
-/// # Errors
-/// Returns [`VnStatus::InvalidArg`] on bad pointers/capacity, or [`VnStatus::BufferTooSmall`] if too small.
-pub fn write_u16_two_call(
-    out_buf: *mut u16,
-    out_cap: i32,
-    out_len: *mut i32,
-    units: &[u16],
-) -> Result<(), VnStatus> {
-    if out_len.is_null() || !out_len.is_aligned() || out_cap < 0 {
-        return Err(VnStatus::InvalidArg);
-    }
-    if (out_buf.is_null() && out_cap > 0) || (!out_buf.is_null() && !out_buf.is_aligned()) {
-        return Err(VnStatus::InvalidArg);
-    }
-    let cap = usize::try_from(out_cap).map_err(|_| VnStatus::InvalidArg)?;
-    ensure_all_disjoint(&[
-        (out_buf.addr(), cap.saturating_mul(size_of::<u16>())),
-        (out_len.addr(), size_of::<i32>()),
-    ])?;
-    let needed = i32::try_from(units.len()).map_err(|_| VnStatus::InvalidArg)?;
-    write_out(out_len, needed)?;
-    if cap < units.len() || (out_buf.is_null() && !units.is_empty()) {
-        return Err(VnStatus::BufferTooSmall);
-    }
-    if !units.is_empty() {
-        // SAFETY: Checked non-null, aligned, disjoint from `out_len`, and `cap >= units.len()`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(units.as_ptr(), out_buf, units.len());
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -22,7 +22,6 @@ internal static unsafe partial class M10Native
     internal const int LyricKindNetEaseJson = 7;
     internal const int LyricKindKugouKrcRaw = 8;
 
-    internal const int LyricEncodingUtf8 = 0;
     internal const int LyricEncodingUtf16Le = 1;
 
     internal const int TransportToggle = 0;
@@ -34,7 +33,6 @@ internal static unsafe partial class M10Native
     internal const uint BrowserTabNavigateBack = 1;
 
     private const int Utf8StackThreshold = 256;
-    private const int TotpBufferCapacity = 8;
     private const int TimeBufferCapacity = 32;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -113,25 +111,6 @@ internal static unsafe partial class M10Native
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct VnLyricsParseRequest
-    {
-        public byte* Bytes;
-        public uint Len;
-        public int Kind;
-        public int Encoding;
-        public uint Reserved;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct VnTotpRequest
-    {
-        public byte* Secret;
-        public long TimestampMs;
-        public uint SecretLen;
-        public uint Reserved;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     internal struct VnVolumeSessionScoreReq
     {
         public uint Pid;
@@ -156,37 +135,10 @@ internal static unsafe partial class M10Native
         public uint SourceLen;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct VnVolumeUtf8PairReq
-    {
-        public byte* FirstUtf8;
-        public byte* SecondUtf8;
-        public uint FirstLen;
-        public uint SecondLen;
-    }
-
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_media_artwork_detect_bounds(
         VnArtworkBoundsRequest* req,
         VnArtworkBoundsResult* outBounds);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_lyrics_parse_blob(
-        VnLyricsParseRequest* req,
-        VnOwnedBytes* outPostcard);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_lyrics_decode_krc(
-        byte* krcBytes,
-        uint krcLen,
-        VnOwnedBytes* outUtf8Text);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_spotify_totp_generate(
-        VnTotpRequest* req,
-        byte* outDigits6,
-        uint cap,
-        uint* outLen);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_progress_format_time_utf8(
@@ -203,10 +155,6 @@ internal static unsafe partial class M10Native
         VnOwnedBytes* outUtf8);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_media_session_volume_process_aliases_v2(
-        VnOwnedBytes* outJsonUtf8);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_media_session_volume_compute_score_v2(
         VnVolumeSessionScoreReq* req,
         double* outScore);
@@ -220,16 +168,6 @@ internal static unsafe partial class M10Native
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_media_session_volume_matches_source_v2(
         VnVolumeSessionMatchReq* req,
-        byte* outMatches);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_media_session_volume_contains_source_token_v2(
-        VnVolumeUtf8PairReq* req,
-        byte* outContains);
-
-    [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_media_session_volume_matches_executable_v2(
-        VnVolumeUtf8PairReq* req,
         byte* outMatches);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
@@ -323,107 +261,6 @@ internal static unsafe partial class M10Native
         }
     }
 
-    internal static VnArtworkBoundsResult DetectArtworkBoundsRaw(
-        byte* bgraPixels,
-        int pixelsLen,
-        int stride,
-        int sw,
-        int sh,
-        int width,
-        int height,
-        double scaleX,
-        double scaleY)
-    {
-        var req = new VnArtworkBoundsRequest
-        {
-            BgraPixels = bgraPixels,
-            ScaleX = scaleX,
-            ScaleY = scaleY,
-            PixelsLen = pixelsLen,
-            Stride = stride,
-            Sw = sw,
-            Sh = sh,
-            Width = width,
-            Height = height,
-        };
-        VnArtworkBoundsResult res = default;
-        NativeResult.RequireSuccess(
-            vn_media_artwork_detect_bounds(&req, &res),
-            nameof(vn_media_artwork_detect_bounds));
-        return res;
-    }
-
-    internal static List<LyricLine> ParseLyricsBlob(
-        ReadOnlySpan<byte> bytes,
-        int kind,
-        int encoding = LyricEncodingUtf8)
-    {
-        if (bytes.IsEmpty)
-        {
-            return [];
-        }
-
-        VnOwnedBytes owned = default;
-        try
-        {
-            fixed (byte* pBytes = bytes)
-            {
-                var req = new VnLyricsParseRequest
-                {
-                    Bytes = pBytes,
-                    Len = (uint)bytes.Length,
-                    Kind = kind,
-                    Encoding = encoding,
-                };
-                NativeResult.RequireSuccess(
-                    vn_lyrics_parse_blob(&req, &owned),
-                    nameof(vn_lyrics_parse_blob));
-            }
-
-            return DecodeParsedLyricsPostcard(owned.AsSpan());
-        }
-        finally
-        {
-            owned.Free();
-        }
-    }
-
-    internal static List<LyricLine> ParseLyricsText(string? text, int kind) =>
-        WithUtf8(text, utf8 => ParseLyricsBlob(utf8, kind, LyricEncodingUtf8));
-
-    internal static string DecodeKrc(ReadOnlySpan<byte> krcBytes)
-    {
-        VnOwnedBytes owned = default;
-        fixed (byte* pBytes = krcBytes)
-        {
-            NativeResult.RequireSuccess(
-                vn_lyrics_decode_krc(pBytes, (uint)krcBytes.Length, &owned),
-                nameof(vn_lyrics_decode_krc));
-        }
-
-        return CopyOwnedUtf8AndFree(ref owned);
-    }
-
-    internal static string GenerateSpotifyTotp(ReadOnlySpan<byte> secret, long timestampMs)
-    {
-        byte* buf = stackalloc byte[TotpBufferCapacity];
-        uint outLen = 0;
-        fixed (byte* pSecret = secret)
-        {
-            var req = new VnTotpRequest
-            {
-                Secret = pSecret,
-                TimestampMs = timestampMs,
-                SecretLen = (uint)secret.Length,
-            };
-            NativeResult.RequireSuccess(
-                vn_spotify_totp_generate(&req, buf, TotpBufferCapacity, &outLen),
-                nameof(vn_spotify_totp_generate));
-        }
-
-        return Encoding.ASCII.GetString(new ReadOnlySpan<byte>(buf, (int)outLen));
-    }
-
     internal static string FormatProgressTime(TimeSpan time)
     {
         byte* buf = stackalloc byte[TimeBufferCapacity];
@@ -499,46 +336,6 @@ internal static unsafe partial class M10Native
         return words;
     }
 
-    private static List<LyricLine> DecodeParsedLyricsPostcard(ReadOnlySpan<byte> payload)
-    {
-        if (payload.IsEmpty)
-        {
-            return [];
-        }
-
-        int pos = 0;
-        int lineCount = checked((int)ReadVarUInt64(payload, ref pos));
-        var lines = new VnLyricLinePod[lineCount];
-        for (int i = 0; i < lineCount; i++)
-        {
-            lines[i] = new VnLyricLinePod
-            {
-                StartTicks = ReadZigZag64(payload, ref pos),
-                Utf8Offset = ReadZigZag32(payload, ref pos),
-                Utf8Len = ReadZigZag32(payload, ref pos),
-                WordOffset = ReadZigZag32(payload, ref pos),
-                WordCount = ReadZigZag32(payload, ref pos),
-            };
-        }
-
-        int wordCount = checked((int)ReadVarUInt64(payload, ref pos));
-        var words = new VnLyricWordPod[wordCount];
-        for (int i = 0; i < wordCount; i++)
-        {
-            words[i] = new VnLyricWordPod
-            {
-                StartTicks = ReadZigZag64(payload, ref pos),
-                EndTicks = ReadZigZag64(payload, ref pos),
-                Utf8Offset = ReadZigZag32(payload, ref pos),
-                Utf8Len = ReadZigZag32(payload, ref pos),
-            };
-        }
-
-        int textLen = checked((int)ReadVarUInt64(payload, ref pos));
-        ReadOnlySpan<byte> textUtf8 = payload.Slice(pos, textLen);
-        return BuildLyricLines(lines, words, textUtf8);
-    }
-
     private static List<LyricLine> BuildLyricLines(
         VnLyricLinePod[] lines,
         VnLyricWordPod[] words,
@@ -595,37 +392,6 @@ internal static unsafe partial class M10Native
         return result;
     }
 
-    private static ulong ReadVarUInt64(ReadOnlySpan<byte> data, ref int pos)
-    {
-        ulong value = 0;
-        int shift = 0;
-        while (pos < data.Length)
-        {
-            byte b = data[pos++];
-            value |= (ulong)(b & 0x7F) << shift;
-            if ((b & 0x80) == 0)
-            {
-                return value;
-            }
-
-            shift += 7;
-        }
-
-        throw new InvalidDataException("Truncated postcard varint payload.");
-    }
-
-    private static long ReadZigZag64(ReadOnlySpan<byte> data, ref int pos)
-    {
-        ulong raw = ReadVarUInt64(data, ref pos);
-        return (long)(raw >> 1) ^ -(long)(raw & 1UL);
-    }
-
-    private static int ReadZigZag32(ReadOnlySpan<byte> data, ref int pos)
-    {
-        uint raw = unchecked((uint)ReadVarUInt64(data, ref pos));
-        return (int)(raw >> 1) ^ -(int)(raw & 1U);
-    }
-
     internal static string? ExtractYouTubeVideoId(string? input, int mode = 2)
     {
         if (string.IsNullOrWhiteSpace(input))
@@ -646,42 +412,6 @@ internal static unsafe partial class M10Native
             return CopyOwnedUtf8AndFree(ref owned);
         });
         return string.IsNullOrEmpty(id) ? null : id;
-    }
-
-    internal static List<(string Token, string ProcessName)> GetVolumeProcessAliases()
-    {
-        VnOwnedBytes owned = default;
-        try
-        {
-            NativeResult.RequireSuccess(
-                vn_media_session_volume_process_aliases_v2(&owned),
-                nameof(vn_media_session_volume_process_aliases_v2));
-            ReadOnlySpan<byte> span = owned.AsSpan();
-            if (span.IsEmpty)
-            {
-                return [];
-            }
-
-            using JsonDocument doc = JsonDocument.Parse(span.ToArray());
-            if (doc.RootElement.ValueKind != JsonValueKind.Array)
-            {
-                return [];
-            }
-
-            var result = new List<(string Token, string ProcessName)>(doc.RootElement.GetArrayLength());
-            foreach (JsonElement item in doc.RootElement.EnumerateArray())
-            {
-                string token = item.TryGetProperty("token", out JsonElement tok) ? tok.GetString() ?? string.Empty : string.Empty;
-                string proc = item.TryGetProperty("processName", out JsonElement prc) ? prc.GetString() ?? string.Empty : string.Empty;
-                result.Add((token, proc));
-            }
-
-            return result;
-        }
-        finally
-        {
-            owned.Free();
-        }
     }
 
     internal static double ComputeVolumeSessionScore(in VnVolumeSessionScoreReq req)
@@ -781,45 +511,6 @@ internal static unsafe partial class M10Native
         }
 
         return matches != 0;
-    }
-
-    internal static bool VolumeContainsSourceToken(string? first, string? second) =>
-        EvalVolumePair(first, second, &vn_media_session_volume_contains_source_token_v2, nameof(vn_media_session_volume_contains_source_token_v2));
-
-    internal static bool VolumeMatchesExecutable(string? metadata, string? candidates) =>
-        EvalVolumePair(metadata, candidates, &vn_media_session_volume_matches_executable_v2, nameof(vn_media_session_volume_matches_executable_v2));
-
-    private static bool EvalVolumePair(
-        string? first,
-        string? second,
-        delegate* managed<VnVolumeUtf8PairReq*, byte*, int> fn,
-        string opName)
-    {
-        byte[]? r1 = null, r2 = null;
-        try
-        {
-            Span<byte> u1 = AllocateUtf8Buf(first, ref r1, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> u2 = AllocateUtf8Buf(second, ref r2, stackalloc byte[Utf8StackThreshold]);
-            byte outBool = 0;
-            fixed (byte* p1 = u1, p2 = u2)
-            {
-                var req = new VnVolumeUtf8PairReq
-                {
-                    FirstUtf8 = p1,
-                    SecondUtf8 = p2,
-                    FirstLen = (uint)u1.Length,
-                    SecondLen = (uint)u2.Length,
-                };
-                NativeResult.RequireSuccess(fn(&req, &outBool), opName);
-            }
-
-            return outBool != 0;
-        }
-        finally
-        {
-            ReturnRented(r1);
-            ReturnRented(r2);
-        }
     }
 
     private static void ReturnRented(byte[]? rented)

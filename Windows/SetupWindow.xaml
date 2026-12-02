@@ -38,9 +38,6 @@
             <Setter Property="TextOptions.TextHintingMode" Value="Animated"/>
             <Setter Property="TextWrapping" Value="Wrap"/>
         </Style>
-        <!-- Apple-like easing -->
-        <KeySpline x:Key="AppleEase">0.16,1 0.3,1</KeySpline>
-        
         <!-- Storyboard for window entrance -->
         <Storyboard x:Key="WindowEntranceStoryboard">
             <!-- Window scale and opacity -->
@@ -146,18 +143,6 @@
                            Duration="0:0:0.4">
                 <DoubleAnimation.EasingFunction>
                     <ExponentialEase EasingMode="EaseOut" Exponent="6"/>
-                </DoubleAnimation.EasingFunction>
-            </DoubleAnimation>
-        </Storyboard>
-        
-        <!-- Page transition storyboard -->
-        <Storyboard x:Key="PageTransitionStoryboard">
-            <DoubleAnimation Storyboard.TargetName="ContentPresenter"
-                           Storyboard.TargetProperty="Opacity"
-                           From="0" To="1"
-                           Duration="0:0:0.3">
-                <DoubleAnimation.EasingFunction>
-                    <ExponentialEase EasingMode="EaseOut" Exponent="4"/>
                 </DoubleAnimation.EasingFunction>
             </DoubleAnimation>
         </Storyboard>

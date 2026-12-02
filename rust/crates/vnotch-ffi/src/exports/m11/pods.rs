@@ -113,44 +113,6 @@ pub struct VnSelectionReplaceRequest {
 const _: () = assert!(size_of::<VnSelectionReplaceRequest>() == 24);
 const _: () = assert!(align_of::<VnSelectionReplaceRequest>() == 8);
 
-/// Naturally aligned translation options POD (`56` bytes, `align = 4`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VnTranslationOptionsV2 {
-    /// Idle minutes before unloading model.
-    pub model_idle_minutes: i32,
-    /// Result cache TTL in minutes.
-    pub cache_minutes: i32,
-    /// Maximum cached entry count.
-    pub cache_entries: i32,
-    /// GPU layers to offload.
-    pub gpu_layers: i32,
-    /// Inference CPU threads.
-    pub threads: i32,
-    /// Prompt batch CPU threads.
-    pub batch_threads: i32,
-    /// KV cache context size.
-    pub context_size: i32,
-    /// Batch size.
-    pub batch_size: i32,
-    /// Maximum output tokens.
-    pub output_tokens: i32,
-    /// Temperature * 100.
-    pub temperature_percent: i32,
-    /// Top-p * 100.
-    pub top_p_percent: i32,
-    /// Top-k.
-    pub top_k: i32,
-    /// Request timeout in seconds.
-    pub timeout_seconds: i32,
-    /// Non-zero if natural phrasing humanizer is enabled.
-    pub enable_humanizer: u8,
-    /// Explicit trailing padding (`[0; 3]`).
-    pub reserved: [u8; 3],
-}
-const _: () = assert!(size_of::<VnTranslationOptionsV2>() == 56);
-const _: () = assert!(align_of::<VnTranslationOptionsV2>() == 4);
-
 /// Naturally aligned two-string UTF-8 request POD (`24` bytes, `align = 8`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

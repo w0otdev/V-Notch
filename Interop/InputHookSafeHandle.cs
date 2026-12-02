@@ -49,17 +49,6 @@ internal sealed partial class InputHookSafeHandle : VNotchSafeHandle
 
     internal static int DestroyRaw(long hookHandle) => vn_input_hook_destroy(hookHandle);
 
-    internal static InputHookSafeHandle CreateKeyboard(long session, bool captureSpotlight, out int win32Error)
-    {
-        int rc = vn_input_hook_create_keyboard(
-            session,
-            captureSpotlight ? (byte)1 : (byte)0,
-            out long rawHandle,
-            out win32Error);
-        NativeResult.RequireSuccess(rc, nameof(vn_input_hook_create_keyboard));
-        return new InputHookSafeHandle(checked((nint)rawHandle));
-    }
-
     internal static bool TryCreateKeyboard(
         long session,
         bool captureSpotlight,
@@ -81,13 +70,6 @@ internal sealed partial class InputHookSafeHandle : VNotchSafeHandle
         return false;
     }
 
-    internal static InputHookSafeHandle CreateRawMouse(long session, out int win32Error)
-    {
-        int rc = vn_input_hook_create_raw_mouse(session, out long rawHandle, out win32Error);
-        NativeResult.RequireSuccess(rc, nameof(vn_input_hook_create_raw_mouse));
-        return new InputHookSafeHandle(checked((nint)rawHandle));
-    }
-
     internal static bool TryCreateRawMouse(
         long session,
         out InputHookSafeHandle? handle,
@@ -102,13 +84,6 @@ internal sealed partial class InputHookSafeHandle : VNotchSafeHandle
 
         handle = null;
         return false;
-    }
-
-    internal static InputHookSafeHandle CreateForeground(long session, nint notchHwnd, uint hideFlags)
-    {
-        int rc = vn_input_hook_create_foreground(session, notchHwnd, hideFlags, out long rawHandle);
-        NativeResult.RequireSuccess(rc, nameof(vn_input_hook_create_foreground));
-        return new InputHookSafeHandle(checked((nint)rawHandle));
     }
 
     internal static bool TryCreateForeground(
@@ -146,9 +121,6 @@ internal sealed partial class InputHookSafeHandle : VNotchSafeHandle
             }
         }
     }
-
-    internal static int SetRawMouseExcludedHwndRaw(long hookHandle, nint excludedHwnd) =>
-        vn_input_hook_set_raw_mouse_excluded_hwnd(hookHandle, excludedHwnd);
 
     internal void SetRawMouseExcludedHwnd(nint excludedHwnd)
     {

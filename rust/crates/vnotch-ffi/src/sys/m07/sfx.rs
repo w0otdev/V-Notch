@@ -1,6 +1,6 @@
 //! Unified SFX engine (`InteractionSounds` pre-synthesized PCM + `MediaFoundation` `SpotlightSfx`).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 use vnotch_core::VnCoreError;
@@ -140,7 +140,6 @@ impl Default for SfxEngine {
 }
 
 static SFX_ENGINES: ImmortalRegistry<SfxEngine> = ImmortalRegistry::new();
-static LEGACY_SFX: OnceLock<Arc<SfxEngine>> = OnceLock::new();
 static MF_INIT: OnceLock<i32> = OnceLock::new();
 
 fn ensure_mf_started() -> i32 {
@@ -614,62 +613,6 @@ pub fn sfx_spotlight_stop(handle: i64) -> Result<(), VnCoreError> {
     let mut st = lease.spotlight.lock();
     st.stop();
     Ok(())
-}
-
-fn legacy_engine() -> &'static Arc<SfxEngine> {
-    LEGACY_SFX.get_or_init(|| Arc::new(SfxEngine::default()))
-}
-
-/// Legacy ABI 2.1 `vn_interaction_play` direct voice adapter (honors explicit `variant` and `burst_count` ducking without mutating `InteractionGate`).
-///
-/// # Errors
-/// Returns [`VnCoreError`] on out-of-range cue/variant or `WinMM` error.
-pub fn legacy_interaction_play(
-    cue: i32,
-    variant: i32,
-    volume: f32,
-    burst_count: i32,
-) -> Result<(), VnCoreError> {
-    if !(0..10).contains(&cue) || !(0..6).contains(&variant) || !volume.is_finite() {
-        return Err(VnCoreError::InvalidArg(
-            "invalid interaction cue, variant, or volume",
-        ));
-    }
-    let gain = volume.clamp(0.0, 1.0) * interaction_duck_factor(burst_count);
-    let mut st = legacy_engine().interaction.lock();
-    play_interaction_pcm(&mut st, cue, variant, gain)
-}
-
-/// Legacy ABI 2.1 `vn_interaction_stop` adapter.
-pub fn legacy_interaction_stop() {
-    legacy_engine().interaction.lock().stop();
-}
-
-/// Legacy ABI 2.1 `vn_spotlight_sfx_load` adapter.
-///
-/// # Errors
-/// Returns `Err(hresult)` on decode failure.
-pub fn legacy_spotlight_load(path_utf16: &[u16]) -> Result<(), i32> {
-    load_spotlight_on(legacy_engine(), path_utf16)
-}
-
-/// Legacy ABI 2.1 `vn_spotlight_sfx_play` adapter.
-///
-/// # Errors
-/// Returns [`VnCoreError`] on `WinMM` failure.
-pub fn legacy_spotlight_play(volume: f32) -> Result<(), VnCoreError> {
-    play_spotlight_on(legacy_engine(), volume)
-}
-
-/// Legacy ABI 2.1 `vn_spotlight_sfx_stop` adapter.
-pub fn legacy_spotlight_stop() {
-    legacy_engine().spotlight.lock().stop();
-}
-
-/// Legacy ABI 2.1 `vn_spotlight_sfx_is_loaded` adapter.
-#[must_use]
-pub fn legacy_spotlight_is_loaded() -> bool {
-    legacy_engine().spotlight.lock().loaded
 }
 
 #[cfg(test)]

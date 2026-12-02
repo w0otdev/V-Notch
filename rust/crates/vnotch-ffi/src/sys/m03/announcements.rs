@@ -79,7 +79,7 @@ pub fn fetch_unseen_announcements(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let mut cache = cache_path.map(load_cache).unwrap_or_default();
+    let mut cache = cache_path.map_or_default(load_cache);
     let now_s = current_unix_seconds();
     if !req.force_refresh && cache.is_fresh(now_s, ANNOUNCEMENTS_CACHE_TTL_SECS) {
         return Ok(build_response(&cache, true));
@@ -262,7 +262,6 @@ fn save_cache(path: &str, cache: &AnnouncementsCache) -> Result<(), VnCoreError>
 fn current_unix_seconds() -> i64 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     i64::try_from(secs).unwrap_or(i64::MAX)
 }

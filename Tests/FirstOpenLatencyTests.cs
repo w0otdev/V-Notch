@@ -27,8 +27,6 @@ public sealed class FirstOpenLatencyTests(ITestOutputHelper output)
             "post-entrance settings preparation finishes", ct);
 
         var pauses = new List<double>();
-        void Capture(string message) => output.WriteLine(message);
-        SettingsWindow.FirstOpenProbe += Capture;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             var watch = Stopwatch.StartNew();
@@ -64,7 +62,6 @@ public sealed class FirstOpenLatencyTests(ITestOutputHelper output)
             output.WriteLine($"Settings open {attempt + 1}: longest input timer delay {longestPause:F1} ms");
             await WpfFrameWaiter.UntilAsync(() => !Animating(window), "settings return settles", ct);
         }
-        SettingsWindow.FirstOpenProbe -= Capture;
         Assert.True(pauses[0] < 100, $"First Settings click delayed the input timer by {pauses[0]:F1} ms (second: {pauses[1]:F1} ms).");
     });
 
@@ -111,87 +108,6 @@ public sealed class FirstOpenLatencyTests(ITestOutputHelper output)
             await WpfFrameWaiter.UntilAsync(() => !Animating(window) && coordinator.CurrentView == NotchView.Compact, "notch collapse completes", ct);
         }
         Assert.True(pauses[0] < 100, $"First notch click delayed the input timer by {pauses[0]:F1} ms (second: {pauses[1]:F1} ms).");
-    });
-
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public void SettingsPreparationYieldsToAnimationAndHonorsCancellation(bool pauseAfterConstruction, bool cancel) => SharedStaTestRunner.RunAsync(async ct =>
-    {
-        await using var fixture = Create();
-        var window = fixture.Window;
-        window.Show();
-        await WpfFrameWaiter.UntilAsync(() => !Animating(window), "notch startup settles", ct);
-        void Capture(string message)
-        {
-            if (pauseAfterConstruction && message.Contains("Settings snapshot", StringComparison.Ordinal))
-                window.IsAnimating = true;
-        }
-        SettingsWindow.FirstOpenProbe += Capture;
-        window.IsAnimating = !pauseAfterConstruction;
-        Task? preparation = null;
-        try
-        {
-            preparation = window.SettingsPreparation.PrepareAsync(0);
-            await window.Dispatcher.InvokeAsync(static () => { }, DispatcherPriority.ContextIdle);
-            Assert.False(preparation.IsCompleted);
-            if (pauseAfterConstruction)
-                Assert.False(Assert.IsType<SettingsWindow>(window.SettingsPreparation.Prepared).IsLoaded);
-            else
-                Assert.Null(window.SettingsPreparation.Prepared);
-
-            if (cancel)
-                window.SettingsPreparation.Close();
-            window.IsAnimating = false;
-            await preparation.WaitAsync(ct);
-
-            if (cancel)
-                Assert.Null(window.SettingsPreparation.Prepared);
-            else
-                Assert.True(window.SettingsPreparation.Prepared is SettingsWindow { IsLoaded: true, IsVisible: false });
-        }
-        finally
-        {
-            SettingsWindow.FirstOpenProbe -= Capture;
-            window.IsAnimating = false;
-            if (preparation != null) await preparation.WaitAsync(ct);
-        }
-    });
-
-    [Fact]
-    public void SettingsPreparationWaitsForUserIntentAndTheNotchEntrance() => SharedStaTestRunner.RunAsync(async ct =>
-    {
-        await using var fixture = Create();
-        var window = fixture.Window;
-        bool? afterEntrance = null;
-        void Capture(string message)
-        {
-            if (message.Contains("Settings XAML", StringComparison.Ordinal))
-                afterEntrance = window.PostAppearInitializationStarted;
-        }
-        SettingsWindow.FirstOpenProbe += Capture;
-        try
-        {
-            window.Show();
-            await WpfFrameWaiter.UntilAsync(() => !Animating(window) &&
-                window.CoreModulesStarted,
-                "compact services start", ct);
-            await window.Dispatcher.InvokeAsync(static () => { }, DispatcherPriority.ApplicationIdle);
-            Assert.Null(window.SettingsPreparation.Prepared);
-            Assert.Null(afterEntrance);
-            window.TrayIcon.ContextMenu.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.ContextMenu.OpenedEvent));
-            await window.Dispatcher.InvokeAsync(static () => { }, DispatcherPriority.ApplicationIdle);
-            Assert.Null(afterEntrance);
-            window.MenuSettings.RaiseEvent(new System.Windows.Input.MouseEventArgs(
-                System.Windows.Input.Mouse.PrimaryDevice, Environment.TickCount) { RoutedEvent = UIElement.MouseEnterEvent });
-            await WpfFrameWaiter.UntilAsync(() =>
-                window.SettingsPreparation.Prepared is SettingsWindow { IsLoaded: true, IsVisible: false },
-                "deferred settings preparation completes", ct);
-            Assert.True(afterEntrance);
-        }
-        finally { SettingsWindow.FirstOpenProbe -= Capture; }
     });
 
     [Fact]

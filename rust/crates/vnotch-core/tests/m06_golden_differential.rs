@@ -21,7 +21,7 @@ use vnotch_core::imaging::blur::{
 };
 use vnotch_core::imaging::palette::{
     brighten_lyrics_in_place, compute_brightness_dim, ensure_contrast, ensure_text_on_dark_bg,
-    extract_advanced_palette, get_adaptive_blur_opacity, get_clamped_crop_rect, get_contrast_ratio,
+    extract_advanced_palette, get_adaptive_blur_opacity, get_contrast_ratio,
     get_relative_luminance, hsl_to_color, to_hsl,
 };
 use vnotch_core::imaging::smartcrop::{
@@ -69,28 +69,10 @@ fn solid_bgra(w: usize, h: usize, stride: usize, bgra: [u8; 4]) -> Vec<u8> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ColorPaletteDataset {
-    clamped_crop_rect: Vec<ClampedCropCase>,
     adaptive_blur_opacity: Vec<AdaptiveOpacityCase>,
     brightness_dim: Vec<BrightnessDimCase>,
     hsl_and_luminance: Vec<HslLuminanceCase>,
     palette_extraction: Vec<PaletteCase>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClampedCropCase {
-    left: Option<f64>,
-    top: f64,
-    right: f64,
-    bottom: f64,
-    is_empty: bool,
-    pixel_width: i32,
-    pixel_height: i32,
-    expected_x: i32,
-    expected_y: i32,
-    expected_w: i32,
-    expected_h: i32,
-    expected_valid: bool,
 }
 
 #[derive(Deserialize)]
@@ -150,20 +132,6 @@ fn color_and_palette_golden_parity() {
 }
 
 fn verify_clamped_crop_and_opacity(ds: &ColorPaletteDataset) {
-    for c in &ds.clamped_crop_rect {
-        let got = get_clamped_crop_rect(
-            [c.left.unwrap_or(f64::NAN), c.top, c.right, c.bottom],
-            c.is_empty,
-            c.pixel_width,
-            c.pixel_height,
-        );
-        assert_eq!(got.is_some(), c.expected_valid);
-        let r = got.unwrap_or_default();
-        assert_eq!(
-            (r.x, r.y, r.width, r.height),
-            (c.expected_x, c.expected_y, c.expected_w, c.expected_h)
-        );
-    }
     for c in &ds.adaptive_blur_opacity {
         let op =
             get_adaptive_blur_opacity(c.luminance.unwrap_or(f64::NAN), c.boost.unwrap_or(f64::NAN));

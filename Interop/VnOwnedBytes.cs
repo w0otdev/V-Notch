@@ -15,8 +15,6 @@ internal partial struct VnOwnedBytes
     [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_free_bytes")]
     private static partial int FreeBytesNative(nint ptr, uint len);
 
-    internal static int FreeRaw(nint ptr, uint len) => FreeBytesNative(ptr, len);
-
     internal readonly unsafe ReadOnlySpan<byte> AsSpan()
     {
         if (Ptr == 0 || Len == 0)

@@ -190,18 +190,6 @@ impl LocalFileSearchSession {
         outcome
     }
 
-    /// Returns whether the last completed scan was partial.
-    #[must_use]
-    pub fn is_partial(&self) -> bool {
-        self.state.read().partial
-    }
-
-    /// Copies the latest result snapshot.
-    #[must_use]
-    pub fn results_snapshot(&self) -> Vec<SpotlightSearchItem> {
-        self.state.read().results.clone()
-    }
-
     fn set_results(&self, items: Vec<SpotlightSearchItem>, partial: bool) {
         let mut guard = self.state.write();
         guard.results = items;

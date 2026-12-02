@@ -178,38 +178,6 @@ pub fn extract_track_urls_from_search_html(html: &str, max_results: usize) -> Ve
     out
 }
 
-/// Extracts and ranks `SoundCloud` track URLs from search HTML against `(target_title, target_artist)`.
-#[must_use]
-pub fn extract_ranked_track_urls_from_search_html(
-    html: &str,
-    target_title: &str,
-    target_artist: &str,
-    max_results: usize,
-) -> Vec<String> {
-    let urls = extract_track_urls_from_search_html(html, 0);
-    let norm_title = normalize_for_loose_match(&sanitize_search_text(target_title));
-    let norm_artist = normalize_for_loose_match(target_artist);
-    let mut scored: Vec<(i32, usize, String)> = urls
-        .into_iter()
-        .enumerate()
-        .map(|(idx, url)| {
-            let (user, slug) = split_user_slug(&url);
-            let s = score_user_slug_against_target(user, slug, &norm_title, &norm_artist);
-            (s, idx, url)
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let limit = if max_results == 0 { 10 } else { max_results };
-    scored.into_iter().take(limit).map(|(_, _, u)| u).collect()
-}
-
-fn split_user_slug(canonical_url: &str) -> (&str, &str) {
-    let rest = canonical_url
-        .strip_prefix("https://soundcloud.com/")
-        .unwrap_or(canonical_url);
-    rest.split_once('/').unwrap_or(("", ""))
-}
-
 /// Sanitizes `SoundCloud` search titles matching `SoundCloudMatching.cpp` (`sc_sanitize_search_text_impl`).
 #[must_use]
 pub fn sanitize_search_text(value: &str) -> String {

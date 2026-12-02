@@ -139,7 +139,6 @@ mod tests {
         assert_eq!(vn_countdown_command(handle, 6, ticks, &raw mut snap), VN_OK);
         assert_eq!(snap.duration_ticks, 900_000_000);
         assert_eq!(vn_countdown_command(handle, 7, 0, &raw mut snap), VN_OK);
-        assert_eq!(vn_calendar_set_day_tick_enabled(handle, 0), VN_OK);
         assert_eq!(vn_countdown_destroy(handle), VN_OK);
         assert_eq!(vn_countdown_destroy(handle), VN_ERR_INVALID_ARG);
     }
@@ -156,7 +155,6 @@ mod tests {
         );
         assert_eq!(vn_countdown_command(handle, 1, 0, &raw mut snap), VN_OK);
         assert_eq!(snap.is_running, 1);
-        assert_eq!(vn_calendar_set_day_tick_enabled(handle, 1), VN_OK);
         assert_eq!(vn_countdown_destroy(handle), VN_OK);
     }
 

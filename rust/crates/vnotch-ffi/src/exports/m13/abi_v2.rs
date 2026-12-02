@@ -8,25 +8,18 @@
 use std::slice;
 
 use vnotch_core::VnCoreError;
-use vnotch_core::webcam::{
-    MAX_PIXELS, PlaneCopyParams, PlaneDesc, WebcamPixelFormat, validate_surface_write_args,
-};
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::events::acquire_shell_event_session;
 use crate::exports::m04::{read_req, to_status, write_out};
-use crate::simd::webcam::{
-    convert_gray8_to_bgra8_fast, convert_nv12_to_bgra8_fast, convert_rgb_in_place_fast,
-    convert_rgb24_to_bgra8_fast, convert_yuy2_to_bgra8_fast, copy_validated_plane_fast,
-};
 use crate::sys::webcam::{
     CaptureStartConfig, WebcamEventSink, capture_acquire, capture_create, capture_destroy,
     enumerate_devices_json, gpu_create, gpu_destroy, gpu_present, gpu_submit,
 };
 
 use super::pods::{
-    VnWebcamAcquireRequest, VnWebcamFramePod, VnWebcamGpuCreateRequest, VnWebcamPlaneCopyRequest,
-    VnWebcamStartRequest, VnWebcamStatePod,
+    VnWebcamAcquireRequest, VnWebcamFramePod, VnWebcamGpuCreateRequest, VnWebcamStartRequest,
+    VnWebcamStatePod,
 };
 
 const E_INVALIDARG_HR: i32 = -2_147_024_809;
@@ -310,179 +303,6 @@ pub extern "system" fn vn_webcam_gpu_destroy_v2(handle: i64) -> i32 {
         } else {
             Err(VnStatus::InvalidArg)
         }
-    })
-}
-
-fn validate_plane_copy_request(
-    r: &VnWebcamPlaneCopyRequest,
-) -> Result<(PlaneCopyParams, usize, usize), VnStatus> {
-    if r.src.is_null() || r.dst.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    let format = WebcamPixelFormat::try_from(r.format).map_err(to_status)?;
-    validate_surface_write_args(r.desc.width, r.desc.height, r.dst_pitch).map_err(to_status)?;
-    if r.src_cap < r.desc.buffer_capacity {
-        return Err(VnStatus::InvalidArg);
-    }
-    let src_len = usize::try_from(r.src_cap).map_err(|_| VnStatus::InvalidArg)?;
-    let h = usize::try_from(r.desc.height).map_err(|_| VnStatus::InvalidArg)?;
-    let dst_pitch = usize::try_from(r.dst_pitch).map_err(|_| VnStatus::InvalidArg)?;
-    let dst_len = dst_pitch.checked_mul(h).ok_or(VnStatus::InvalidArg)?;
-    let max_slice = usize::try_from(isize::MAX).unwrap_or(usize::MAX);
-    if src_len > max_slice || dst_len > max_slice {
-        return Err(VnStatus::InvalidArg);
-    }
-    let params = PlaneCopyParams {
-        desc: PlaneDesc {
-            width: r.desc.width,
-            height: r.desc.height,
-            start_index: r.desc.start_index,
-            stride: r.desc.stride,
-            buffer_capacity: r.desc.buffer_capacity,
-        },
-        format,
-        alpha_mode: r.alpha_mode,
-        dst_pitch: r.dst_pitch,
-    };
-    Ok((params, src_len, dst_len))
-}
-
-/// Validates source plane geometry (`VnWebcamPlaneCopyRequest`) and copies/converts into strided `BGRA8`.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_webcam_validate_and_copy_plane(
-    req: *const VnWebcamPlaneCopyRequest,
-) -> i32 {
-    ffi_guard(|| {
-        let r = read_req(req)?;
-        let (params, src_len, dst_len) = validate_plane_copy_request(&r)?;
-        // SAFETY: `src` and `dst` are non-null and validated for surface bounds and capacities above.
-        let (src, dst) = unsafe {
-            (
-                slice::from_raw_parts(r.src, src_len),
-                slice::from_raw_parts_mut(r.dst, dst_len),
-            )
-        };
-        copy_validated_plane_fast(src, &params, dst).map_err(to_status)
-    })
-}
-
-/// Converts RGBA/BGRA pixels in place (`is_rgba != 0`, `alpha_mode: 0=Premul, 1=Straight, 2=Ignore`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_webcam_convert_rgb_in_place(
-    pixels: *mut u8,
-    length: i32,
-    is_rgba: u8,
-    alpha_mode: i32,
-) -> i32 {
-    ffi_guard(|| {
-        if pixels.is_null() || length < 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        let len = usize::try_from(length).map_err(|_| VnStatus::InvalidArg)?;
-        // SAFETY: Caller supplies non-null writable `pixels` buffer of at least `len` bytes.
-        let slice = unsafe { slice::from_raw_parts_mut(pixels, len) };
-        convert_rgb_in_place_fast(slice, is_rgba != 0, alpha_mode).map_err(to_status)
-    })
-}
-
-/// Expands `pixel_count` `Gray8` pixels into `BGRA8`.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_webcam_convert_gray8_to_bgra8(
-    src: *const u8,
-    pixel_count: i32,
-    dst: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if src.is_null() || dst.is_null() || !(0..=MAX_PIXELS).contains(&pixel_count) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let count = usize::try_from(pixel_count).map_err(|_| VnStatus::InvalidArg)?;
-        // SAFETY: `count <= MAX_PIXELS` guarantees `count * 4 <= i32::MAX` and valid non-null slices.
-        let (src_slice, dst_slice) = unsafe {
-            (
-                slice::from_raw_parts(src, count),
-                slice::from_raw_parts_mut(dst, count * 4),
-            )
-        };
-        convert_gray8_to_bgra8_fast(src_slice, count, dst_slice).map_err(to_status)
-    })
-}
-
-/// Converts a contiguous `NV12` frame (even `width`/`height`) into `BGRA8`.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_webcam_convert_nv12_to_bgra8(
-    src: *const u8,
-    width: i32,
-    height: i32,
-    dst: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if src.is_null() || dst.is_null() || width <= 0 || height <= 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        if (width & 1) != 0 || (height & 1) != 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        let total = i64::from(width) * i64::from(height);
-        if total > i64::from(MAX_PIXELS) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let pixels = usize::try_from(total).map_err(|_| VnStatus::InvalidArg)?;
-        // SAFETY: `pixels <= MAX_PIXELS` guarantees `pixels + pixels / 2` and `pixels * 4` fit in `usize`.
-        let (src_slice, dst_slice) = unsafe {
-            (
-                slice::from_raw_parts(src, pixels + pixels / 2),
-                slice::from_raw_parts_mut(dst, pixels * 4),
-            )
-        };
-        convert_nv12_to_bgra8_fast(src_slice, width, height, dst_slice).map_err(to_status)
-    })
-}
-
-/// Converts `pixel_count` packed `YUY2` pixels into `BGRA8`.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_webcam_convert_yuy2_to_bgra8(
-    src: *const u8,
-    pixel_count: i32,
-    dst: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if src.is_null() || dst.is_null() || !(0..=MAX_PIXELS).contains(&pixel_count) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let count = usize::try_from(pixel_count).map_err(|_| VnStatus::InvalidArg)?;
-        // SAFETY: `count <= MAX_PIXELS` ensures `count * 2` and `count * 4` do not overflow.
-        let (src_slice, dst_slice) = unsafe {
-            (
-                slice::from_raw_parts(src, count * 2),
-                slice::from_raw_parts_mut(dst, count * 4),
-            )
-        };
-        convert_yuy2_to_bgra8_fast(src_slice, count, dst_slice).map_err(to_status)
-    })
-}
-
-/// Converts `pixel_count` packed 24-bit `RGB24` (`is_bgr == 0`) or `BGR24` (`is_bgr != 0`) into `BGRA8`.
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_webcam_convert_rgb24_to_bgra8(
-    src: *const u8,
-    pixel_count: i32,
-    is_bgr: u8,
-    dst: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        if src.is_null() || dst.is_null() || !(0..=MAX_PIXELS).contains(&pixel_count) {
-            return Err(VnStatus::InvalidArg);
-        }
-        let count = usize::try_from(pixel_count).map_err(|_| VnStatus::InvalidArg)?;
-        // SAFETY: `count <= MAX_PIXELS` guarantees `count * 3` and `count * 4` fit in `usize`.
-        let (src_slice, dst_slice) = unsafe {
-            (
-                slice::from_raw_parts(src, count * 3),
-                slice::from_raw_parts_mut(dst, count * 4),
-            )
-        };
-        convert_rgb24_to_bgra8_fast(src_slice, count, is_bgr != 0, dst_slice).map_err(to_status)
     })
 }
 

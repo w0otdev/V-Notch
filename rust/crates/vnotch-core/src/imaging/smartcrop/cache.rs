@@ -17,9 +17,6 @@ use super::saliency::{
     compute_saliency_crop_rect, compute_saliency_subject_bounds, try_detect_text_crop_rect,
 };
 
-/// Default maximum entry capacity matching `SmartThumbnailCropService.MaxInferenceCacheEntries`.
-pub const DEFAULT_CACHE_CAPACITY: usize = 24;
-
 /// Optional parent crop metadata when analyzing a cropped bitmap view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParentCropInfo {

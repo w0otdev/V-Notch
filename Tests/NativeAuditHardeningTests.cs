@@ -252,7 +252,21 @@ public sealed partial class NativeAuditHardeningTests
             Assert.False(SecurityNative.PathsOverlap(@"C:\Temp\dir", @"C:\Temp\dir2\file.txt"));
             Assert.True(SecurityNative.PathsOverlap(@"C:\Temp\dir", @"C:\Temp\dir\file.txt"));
 
-            using var store = ClipboardStoreSafeHandle.Open(tempRoot, M08Native.VnClipboardPolicyPod.CreateDefault());
+            var policy = new M08Native.VnClipboardPolicyPod
+            {
+                MaxUnpinnedEntries = M08Native.DefaultMaxUnpinnedEntries,
+                RetentionDays = M08Native.DefaultRetentionDays,
+                SensitiveTtlSeconds = M08Native.DefaultSensitiveTtlSeconds,
+                MaxImportItems = M08Native.DefaultMaxImportItems,
+                MaxImportContents = M08Native.DefaultMaxImportContents,
+                AutoDeleteSensitive = 1,
+                AllowNetworkArtwork = 0,
+                MaxUnpinnedBytes = M08Native.DefaultMaxUnpinnedBytes,
+                ApprovalThresholdBytes = M08Native.DefaultApprovalThresholdBytes,
+                MaxArchiveExtractBytes = M08Native.DefaultMaxArchiveExtractBytes,
+                MaxDropImageBytes = M08Native.DefaultMaxDropImageBytes,
+            };
+            using var store = ClipboardStoreSafeHandle.Open(tempRoot, policy);
             string outsidePath = Path.Combine(Path.GetDirectoryName(tempRoot)!, "dir2", "escape.txt");
             Assert.Empty(store.Export(1, ReadOnlySpan<Guid>.Empty, [outsidePath]));
             Assert.False(File.Exists(outsidePath));
@@ -386,16 +400,6 @@ public sealed partial class NativeAuditHardeningTests
     }
 
     [Fact]
-    public void Finding06_WebcamConvertNv12ToBgra8_OddDimensions_ReturnsInvalidArg()
-    {
-        Span<byte> src = stackalloc byte[64];
-        Span<byte> dst = stackalloc byte[128];
-
-        Assert.Equal(VnErrInvalidArg, M13Native.ConvertNv12ToBgra8(src, width: 3, height: 2, dst));
-        Assert.Equal(VnErrInvalidArg, M13Native.ConvertNv12ToBgra8(src, width: 2, height: 3, dst));
-    }
-
-    [Fact]
     public void Finding07_SpotlightEngine_SequentialQueries_DoNotAccumulateStaleState()
     {
         using var session = SpotlightEventSessionHandle.Create();
@@ -471,23 +475,7 @@ public sealed partial class NativeAuditHardeningTests
         Span<byte> pixels = stackalloc byte[4 * 4 * 4];
         fixed (byte* p = pixels)
         {
-            var req = new ImagingNative.VnColorRequest
-            {
-                Width = -1,
-                Height = 4,
-                Stride = 16,
-                ByteLen = pixels.Length,
-                Pixels = (nint)p,
-                LeftOrH = 0,
-                TopOrS = 0,
-                RightOrL = 1,
-                BottomOrRatio = 1,
-            };
             ImagingNative.VnCoreRect rect = default;
-            byte valid = 1;
-            Assert.Equal(VnOk, ImagingNative.vn_dicolor_clamp_crop_v2(&req, &rect, &valid));
-            Assert.Equal(0, valid);
-
             var frameReq = new ImagingNative.VnArtworkDetectRequest
             {
                 Pixels = (nint)p,

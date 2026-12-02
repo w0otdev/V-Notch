@@ -3,7 +3,6 @@
 use vnotch_core::power::{
     BatterySnapshot, NtBatteryStateInput, SystemPowerStatusInput, apply_nt_battery_state,
     apply_system_power_status, detect_bluetooth_device_type, extract_bluetooth_name_start_utf8,
-    parse_bluetooth_battery_percentage,
 };
 
 use super::pods::{
@@ -185,33 +184,6 @@ pub extern "system" fn vn_power_bt_extract_name_from_id(
         let slice = id.get(start..).unwrap_or(id);
         // SAFETY: `write_owned_string` validates non-null and natural alignment on `out_name_utf8`.
         unsafe { write_owned_string(out_name_utf8, slice.to_owned()) }
-    })
-}
-
-/// Parses a single-byte Bluetooth GATT battery percentage (`vn_power_bt_parse_percentage`).
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "FFI entry validates input byte slice and aligned output pointer inside ffi_guard"
-)]
-pub extern "system" fn vn_power_bt_parse_percentage(
-    buf: *const u8,
-    len: u32,
-    out_percentage: *mut i32,
-) -> i32 {
-    ffi_guard(|| {
-        if (len > 0 && buf.is_null()) || out_percentage.is_null() || !out_percentage.is_aligned() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let slice = if len == 0 {
-            &[]
-        } else {
-            // SAFETY: `buf` is non-null and readable for `len` bytes.
-            unsafe { std::slice::from_raw_parts(buf, len as usize) }
-        };
-        let pct = parse_bluetooth_battery_percentage(slice);
-        // SAFETY: `write_aligned_pod` validates alignment and non-null.
-        unsafe { write_aligned_pod(out_percentage, pct) }
     })
 }
 

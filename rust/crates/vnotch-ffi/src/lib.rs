@@ -17,7 +17,7 @@ pub mod simd;
 pub mod sys;
 
 #[cfg(feature = "ffi-exports")]
-pub use abi::{vn_abi_capabilities, vn_abi_query, vn_free_bytes, vn_free_string};
+pub use abi::{vn_abi_capabilities, vn_abi_query, vn_free_bytes};
 #[cfg(feature = "ffi-exports")]
 pub use exports::m01::*;
 #[cfg(feature = "ffi-exports")]

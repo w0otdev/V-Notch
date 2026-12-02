@@ -98,9 +98,7 @@ public partial class SettingsWindow : Window
     private int _lastAppliedFps;
 
     public event EventHandler<NotchSettings>? SettingsChanged;
-    public event EventHandler? AnimatedClosing;
     public event EventHandler<UpdateInfo?>? UpdateDetected;
-    internal static event Action<string>? FirstOpenProbe;
 
     public SettingsWindow(
         NotchSettings settings,
@@ -115,18 +113,13 @@ public partial class SettingsWindow : Window
         _invisibleHotkeyRegistered = invisibleHotkeyRegistered;
         _firstShowState = prepareForFirstShow ? FirstShowState.StandbyPrewarm : FirstShowState.ReadyForRealShow;
         IsVisibleChanged += OnFirstShowVisibilityChanged;
-        var firstOpenProbe = System.Diagnostics.Stopwatch.StartNew();
         AccentTheme.Apply(settings.AccentColor);
         InitializeComponent();
         Changelog.RevealRequested += RevealSettingsContent;
         ContentHost.AddHandler(Expander.ExpandedEvent, new RoutedEventHandler(SettingsGroup_Expanded));
         AddHandler(Mouse.MouseUpEvent, new MouseButtonEventHandler(LivePreview_MouseUp), handledEventsToo: true);
         AddHandler(Keyboard.KeyUpEvent, new KeyEventHandler(LivePreview_KeyUp), handledEventsToo: true);
-        FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings XAML {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
-        firstOpenProbe.Restart();
         AnimationPrimitives.ApplyFpsToTree(this);
-        FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings FPS tree {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
-        firstOpenProbe.Restart();
 
         _settings = settings.Clone();
         _editSession = new SettingsEditSession(settings);
@@ -140,33 +133,14 @@ public partial class SettingsWindow : Window
         _updatePresenter.UpdateDetected += (s, update) => UpdateDetected?.Invoke(this, update);
 
         InitializeNavigation();
-        FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings navigation {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
-        firstOpenProbe.Restart();
         LoadSettings();
-        FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings load {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
-        firstOpenProbe.Restart();
         InitializeTrayBadges();
-        FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings badges {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
-        firstOpenProbe.Restart();
         if (!IsDeferringBackgroundInitialization)
         {
             SubscribeDisplaySettingsChanged();
         }
         _editSession.Preview(ReadSettingsFromUi());
         _settings = _editSession.Applied;
-        FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings snapshot {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
-        firstOpenProbe.Restart();
-        SourceInitialized += (_, _) =>
-        {
-            FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings source initialized {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
-            firstOpenProbe.Restart();
-        };
-        Loaded += (_, _) =>
-        {
-            FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings source-to-loaded {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
-            firstOpenProbe.Restart();
-        };
-        ContentRendered += (_, _) => FirstOpenProbe?.Invoke($"DEBUG-FIRST-OPEN Settings loaded-to-rendered {firstOpenProbe.Elapsed.TotalMilliseconds:F1} ms");
         SettingsSearchBox.GotKeyboardFocus += (_, _) => Loc.PrewarmTranslationIndex();
         EnsureBackgroundInitializationStarted();
     }

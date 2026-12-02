@@ -29,9 +29,6 @@ pub const RUNTIME_LOG_FILE_NAMES: [&str; 4] = [
     "vnotch-crash.log.old",
 ];
 
-/// Wildcard runtime log patterns cleaned during uninstall.
-pub const RUNTIME_LOG_PATTERNS: [&str; 2] = ["vnotch-debug.log*", "vnotch-crash.log*"];
-
 /// Temporary installer executables and manifest/signature sidecars cleaned from `%TEMP%`.
 pub const TEMP_INSTALLER_ARTIFACT_NAMES: [&str; 6] = [
     "V-Notch-Setup.exe",

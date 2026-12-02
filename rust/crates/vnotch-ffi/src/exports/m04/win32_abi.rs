@@ -8,24 +8,19 @@
 use vnotch_core::VnCoreError;
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
-use crate::sys::m04::process_startup::{
-    process_app_user_model_id_equals_u16, process_image_path_equals_u16,
-};
+use crate::sys::m04::process_startup::process_image_path_equals_u16;
 use crate::sys::m04::win32_misc::{
     DibSurfaceHandles, SendMessageTimeoutArgs, WindowPosArgs, add_clipboard_format_listener,
     attach_thread_input, bring_window_to_top, cancel_waitable_timer, capture_screen_rect,
     create_delete_on_close_file, create_dib_surface, create_hard_link, create_high_res_timer,
-    delete_gdi_object, destroy_dib_surface, destroy_icon, dwm_flush, dwm_set_window_attribute_int,
-    enum_child_windows, enum_top_level_windows, find_window_by_class, get_ancestor,
-    get_async_key_state, get_class_name_u16, get_clipboard_owner, get_clipboard_sequence_number,
-    get_current_process, get_current_thread_id, get_current_thread_times, get_cursor_pos,
-    get_display_frequency, get_dpi_for_monitor, get_dpi_for_window, get_foreground_window,
-    get_gui_thread_focus, get_monitor_info, get_process_memory_info, get_process_times,
-    get_screen_dc, get_system_metrics, get_system_times, get_window, get_window_long,
-    get_window_rect, get_window_text_length, get_window_text_u16, get_window_thread_process_id,
-    is_child, is_iconic, is_window_visible, keyboard_hook_install, keyboard_hook_uninstall,
-    lock_workstation, monitor_from_point, register_hotkey, release_screen_dc,
-    remove_clipboard_format_listener, send_extended_key_tap, send_message_timeout,
+    destroy_dib_surface, destroy_icon, dwm_flush, dwm_set_window_attribute_int,
+    enum_top_level_windows, find_window_by_class, get_async_key_state, get_class_name_u16,
+    get_clipboard_owner, get_clipboard_sequence_number, get_current_process, get_current_thread_id,
+    get_current_thread_times, get_cursor_pos, get_display_frequency, get_dpi_for_monitor,
+    get_dpi_for_window, get_foreground_window, get_monitor_info, get_process_memory_info,
+    get_process_times, get_screen_dc, get_system_metrics, get_system_times, get_window,
+    get_window_long, get_window_rect, get_window_text_length, get_window_text_u16,
+    get_window_thread_process_id, monitor_from_point, register_hotkey, release_screen_dc, remove_clipboard_format_listener, send_message_timeout,
     set_foreground_window, set_rounded_window_region, set_waitable_timer,
     set_window_display_affinity, set_window_long, set_window_pos, show_window, time_begin_period,
     time_end_period, unregister_hotkey, wait_for_any_of_two, win_event_hook_install,
@@ -70,11 +65,6 @@ fn write_opt_i32(ptr: *mut i32, value: i32) -> Result<(), VnStatus> {
 fn write_out_lazy<T: Copy>(out: *mut T, f: impl FnOnce() -> T) -> Result<(), VnStatus> {
     ensure_out_ptr(out)?;
     write_out(out, f())
-}
-
-fn write_out_bool_lazy(out: *mut u8, f: impl FnOnce() -> bool) -> Result<(), VnStatus> {
-    ensure_out_u8(out)?;
-    write_out_bool(out, f())
 }
 
 // ---------------------------------------------------------------------------
@@ -243,15 +233,6 @@ pub extern "system" fn vn_win32_get_async_key_state(vk: i32, out_state: *mut i16
     ffi_guard(|| write_out_lazy(out_state, || get_async_key_state(vk)))
 }
 
-/// Presses and releases an extended virtual key (`vn_win32_send_extended_key_tap`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_send_extended_key_tap(vk: u8) -> i32 {
-    ffi_guard(|| {
-        send_extended_key_tap(vk);
-        Ok(())
-    })
-}
-
 /// Registers a global hotkey (`vn_win32_register_hotkey_v2`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_win32_register_hotkey_v2(
@@ -327,19 +308,6 @@ pub extern "system" fn vn_win32_dwm_flush(out_hresult: *mut i32) -> i32 {
     })
 }
 
-/// Deletes a GDI object (`vn_win32_delete_gdi_object`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_delete_gdi_object(handle: i64) -> i32 {
-    ffi_guard(|| {
-        let h = isize::try_from(handle).map_err(|_| VnStatus::InvalidArg)?;
-        if delete_gdi_object(h) {
-            Ok(())
-        } else {
-            Err(VnStatus::Fail)
-        }
-    })
-}
-
 /// Destroys a Win32 `HICON` (`vn_win32_destroy_icon`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_win32_destroy_icon(handle: i64) -> i32 {
@@ -375,41 +343,6 @@ pub extern "system" fn vn_win32_get_display_frequency_utf8(
         };
         let hz = get_display_frequency(opt).map_err(to_status)?;
         write_out(out_hz, hz)
-    })
-}
-
-/// Queries `IsWindowVisible` (`vn_win32_is_window_visible`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_is_window_visible(hwnd: i64, out_visible: *mut u8) -> i32 {
-    ffi_guard(|| write_out_bool_lazy(out_visible, || is_window_visible(hwnd)))
-}
-
-/// Queries `IsIconic` (`vn_win32_is_iconic`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_is_iconic(hwnd: i64, out_iconic: *mut u8) -> i32 {
-    ffi_guard(|| write_out_bool_lazy(out_iconic, || is_iconic(hwnd)))
-}
-
-/// Queries `IsChild` (`vn_win32_is_child`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_is_child(parent: i64, child: i64, out_is_child: *mut u8) -> i32 {
-    ffi_guard(|| write_out_bool_lazy(out_is_child, || is_child(parent, child)))
-}
-
-/// Queries `GetAncestor` (`vn_win32_get_ancestor`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_get_ancestor(hwnd: i64, flags: u32, out_ancestor: *mut i64) -> i32 {
-    ffi_guard(|| write_out_lazy(out_ancestor, || get_ancestor(hwnd, flags)))
-}
-
-/// Queries `GetGUIThreadInfo` focus window (`vn_win32_get_gui_thread_focus`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_get_gui_thread_focus(thread_id: u32, out_focus: *mut i64) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_focus)?;
-        write_out(out_focus, 0)?;
-        let focus = get_gui_thread_focus(thread_id).map_err(to_status)?;
-        write_out(out_focus, focus)
     })
 }
 
@@ -493,21 +426,6 @@ pub extern "system" fn vn_win32_get_clipboard_sequence_number(out_sequence: *mut
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_win32_get_clipboard_owner(out_hwnd: *mut i64) -> i32 {
     ffi_guard(|| write_out_lazy(out_hwnd, get_clipboard_owner))
-}
-
-/// Locks the workstation (`vn_win32_lock_workstation`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_lock_workstation(out_last_error: *mut i32) -> i32 {
-    ffi_guard(|| {
-        write_opt_i32(out_last_error, 0)?;
-        match lock_workstation() {
-            Ok(()) => Ok(()),
-            Err((err, win32)) => {
-                write_opt_i32(out_last_error, win32)?;
-                Err(to_status(err))
-            }
-        }
-    })
 }
 
 /// Calls `timeBeginPeriod` (`vn_win32_time_begin_period`).
@@ -597,35 +515,6 @@ pub extern "system" fn vn_win32_enum_top_level_windows(
         dest[..n].copy_from_slice(&list[..n]);
         write_out(out_written, i32::try_from(n).unwrap_or(i32::MAX))
     })
-}
-
-/// Enumerates child windows (`vn_win32_enum_child_windows`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_enum_child_windows(
-    parent: i64,
-    buffer: *mut i64,
-    capacity: i32,
-    out_written: *mut i32,
-) -> i32 {
-    ffi_guard(|| {
-        if buffer.is_null() || !buffer.is_aligned() || capacity <= 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        ensure_out_ptr(out_written)?;
-        let list = enum_child_windows(parent);
-        let cap = usize::try_from(capacity).map_err(|_| VnStatus::InvalidArg)?;
-        let n = list.len().min(cap);
-        // SAFETY: `buffer` is non-null, 8-byte aligned, and writable for `cap` elements.
-        let dest = unsafe { std::slice::from_raw_parts_mut(buffer, cap) };
-        dest[..n].copy_from_slice(&list[..n]);
-        write_out(out_written, i32::try_from(n).unwrap_or(i32::MAX))
-    })
-}
-
-/// Queries `GetWindowTextLengthW` (`vn_win32_get_window_text_length`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_get_window_text_length(hwnd: i64, out_length: *mut i32) -> i32 {
-    ffi_guard(|| write_out_lazy(out_length, || get_window_text_length(hwnd)))
 }
 
 /// Reads window text as UTF-8 `VnOwnedBytes` (`vn_win32_get_window_text_utf8`).
@@ -934,54 +823,6 @@ pub extern "system" fn vn_gdi_destroy_dib_surface(surface: *mut VnDibSurface) ->
     })
 }
 
-fn install_kbd_common(
-    callback: usize,
-    context: i64,
-    out_slot: *mut i32,
-    out_last_error: *mut i32,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_slot)?;
-        write_out(out_slot, -1)?;
-        write_opt_i32(out_last_error, 0)?;
-        match keyboard_hook_install(callback, context) {
-            Ok(slot) => write_out(out_slot, slot),
-            Err((err, win32)) => {
-                write_opt_i32(out_last_error, win32)?;
-                Err(to_status(err))
-            }
-        }
-    })
-}
-
-/// Installs a `WH_KEYBOARD_LL` hook slot (`vn_win32_keyboard_hook_install`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_keyboard_hook_install(
-    callback: usize,
-    context: i64,
-    out_slot: *mut i32,
-    out_last_error: *mut i32,
-) -> i32 {
-    install_kbd_common(callback, context, out_slot, out_last_error)
-}
-
-/// Installs a `WH_KEYBOARD_LL` hook slot passing natural [`super::pods::VnKeyboardHookEventV2`] (`vn_win32_keyboard_hook_install_v2`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_keyboard_hook_install_v2(
-    callback: usize,
-    context: i64,
-    out_slot: *mut i32,
-    out_last_error: *mut i32,
-) -> i32 {
-    install_kbd_common(callback, context, out_slot, out_last_error)
-}
-
-/// Uninstalls a `WH_KEYBOARD_LL` hook slot (`vn_win32_keyboard_hook_uninstall`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_win32_keyboard_hook_uninstall(slot_index: i32) -> i32 {
-    ffi_guard(|| keyboard_hook_uninstall(slot_index).map_err(to_status))
-}
-
 /// Installs an out-of-context `WinEvent` hook slot (`vn_win32_win_event_hook_install_v2`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_win32_win_event_hook_install_v2(
@@ -1044,29 +885,6 @@ pub extern "system" fn vn_process_image_path_equals_utf8(
         let wide: Vec<u16> = expected.encode_utf16().collect();
         let eq = process_image_path_equals_u16(process_id, &wide).map_err(to_status)?;
         write_out_bool(out_equal, eq)
-    })
-}
-
-/// Compares process AUMID against UTF-8 `expected` (`vn_process_app_user_model_id_equals_utf8`).
-#[unsafe(no_mangle)]
-pub extern "system" fn vn_process_app_user_model_id_equals_utf8(
-    process_handle: i64,
-    expected_utf8: *const u8,
-    expected_len: u32,
-    out_equal: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_u8(out_equal)?;
-        if process_handle == 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        let expected = read_utf8(expected_utf8, expected_len)?;
-        if expected.is_empty() || expected.contains('\0') {
-            return Err(VnStatus::InvalidArg);
-        }
-        let wide: Vec<u16> = expected.encode_utf16().collect();
-        let h = isize::try_from(process_handle).map_err(|_| VnStatus::InvalidArg)?;
-        write_out_bool(out_equal, process_app_user_model_id_equals_u16(h, &wide))
     })
 }
 

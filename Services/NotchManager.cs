@@ -24,10 +24,6 @@ public sealed unsafe class NotchManager : IDisposable
 
     public Rect SafeArea => _safeArea;
 
-    public event EventHandler<Rect>? SafeAreaChanged;
-
-    public event EventHandler? PositionUpdated;
-
     public NotchManager(Window window, NotchSettings settings)
     {
         _settings = settings;
@@ -58,7 +54,6 @@ public sealed unsafe class NotchManager : IDisposable
         AnimationConfig.Refresh(_currentScreen.DeviceName);
         ComputeGeometry(_currentScreen, out _geometry);
         RefreshAnchor();
-        PositionUpdated?.Invoke(this, EventArgs.Empty);
     }
 
     internal void RefreshAnchor()
@@ -113,7 +108,6 @@ public sealed unsafe class NotchManager : IDisposable
     private void ApplySafeArea(in PlatformShellNative.VnNotchGeometryV2 geom)
     {
         _safeArea = new Rect(geom.SafeLeft, geom.SafeTop, geom.SafeWidth, geom.SafeHeight);
-        SafeAreaChanged?.Invoke(this, _safeArea);
     }
 
     private Screen GetTargetScreen() => MonitorSelection.Resolve(_settings);

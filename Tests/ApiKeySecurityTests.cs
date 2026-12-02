@@ -1,4 +1,5 @@
 using VNotch.Models;
+using VNotch.Interop;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
 using Xunit;
@@ -23,10 +24,10 @@ public sealed class ApiKeySecurityTests
     [InlineData("token='private-session'; status=401", "token='[REDACTED]'; status=401", "private-session")]
     public void RealLogPayloadsPreserveStructureAndNeverExposeTheSecret(string input, string expected, string secret)
     {
-        string result = SensitiveDataScrubber.Scrub(input);
+        string result = SecurityNative.ScrubSensitiveText(input);
         Assert.Equal(expected, result);
         Assert.DoesNotContain(secret, result);
-        Assert.Equal(result, SensitiveDataScrubber.Scrub(result));
+        Assert.Equal(result, SecurityNative.ScrubSensitiveText(result));
     }
 
     [Theory]
@@ -36,7 +37,7 @@ public sealed class ApiKeySecurityTests
     [InlineData("eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..aXY.Y2lwaGVy.dGFn")]
     public void StandaloneJwtIsRedactedIncludingUnsignedAndEncryptedForms(string token)
     {
-        string result = SensitiveDataScrubber.Scrub("WARN token dump: \"" + token + "\"; request=42");
+        string result = SecurityNative.ScrubSensitiveText("WARN token dump: \"" + token + "\"; request=42");
         Assert.Equal("WARN token dump: \"[REDACTED]\"; request=42", result);
         Assert.DoesNotContain(token, result);
     }
@@ -46,13 +47,13 @@ public sealed class ApiKeySecurityTests
     [InlineData("version=1.2.3; host=example.com; password control visible")]
     [InlineData("ordinary_token=visible; mysession=visible; label=secret")]
     public void OrdinaryWordsAndVersionsKeepTheirOriginalString(string input)
-        => Assert.Same(input, SensitiveDataScrubber.Scrub(input));
+        => Assert.Same(input, SecurityNative.ScrubSensitiveText(input));
 
     [Fact]
     public void JsonStructureSurvivesEscapedPasswordValues()
     {
         const string input = "{\"password\":\"quotes \\\" and backslash \\\\ and 日本語 🌸\",\"status\":401}";
-        string result = SensitiveDataScrubber.Scrub(input);
+        string result = SecurityNative.ScrubSensitiveText(input);
         using var json = System.Text.Json.JsonDocument.Parse(result);
         Assert.Equal("[REDACTED]", json.RootElement.GetProperty("password").GetString());
         Assert.Equal(401, json.RootElement.GetProperty("status").GetInt32());
@@ -68,7 +69,7 @@ public sealed class ApiKeySecurityTests
     public void UnicodeEscapedJsonFieldNamesCannotBypassRedaction(string name)
     {
         string encodedName = string.Concat(name.Select(c => $"\\u{(int)c:x4}"));
-        string result = SensitiveDataScrubber.Scrub("{\"" + encodedName + "\"\n : \"private-secret\",\"status\":401}");
+        string result = SecurityNative.ScrubSensitiveText("{\"" + encodedName + "\"\n : \"private-secret\",\"status\":401}");
         using var json = System.Text.Json.JsonDocument.Parse(result);
         Assert.Equal("[REDACTED]", json.RootElement.GetProperty(name).GetString());
         Assert.Equal(401, json.RootElement.GetProperty("status").GetInt32());
@@ -79,7 +80,7 @@ public sealed class ApiKeySecurityTests
     public void LongEscapedProviderKeyNameKeepsTheSensitiveSuffix()
     {
         string name = new string('x', 10_000) + "\\u0041piKey";
-        string result = SensitiveDataScrubber.Scrub("{\"" + name + "\":\"private-secret\",\"status\":401}");
+        string result = SecurityNative.ScrubSensitiveText("{\"" + name + "\":\"private-secret\",\"status\":401}");
         using var json = System.Text.Json.JsonDocument.Parse(result);
         Assert.Equal("[REDACTED]", json.RootElement.GetProperty(new string('x', 10_000) + "ApiKey").GetString());
         Assert.Equal(401, json.RootElement.GetProperty("status").GetInt32());
@@ -93,7 +94,7 @@ public sealed class ApiKeySecurityTests
     [InlineData("provider rejected sk-proj-arbitrary-secret")]
     public void DiagnosticsRedactKeys(string input)
     {
-        Assert.DoesNotContain("arbitrary-secret", SensitiveDataScrubber.Scrub(input));
+        Assert.DoesNotContain("arbitrary-secret", SecurityNative.ScrubSensitiveText(input));
     }
 
     [Theory]
