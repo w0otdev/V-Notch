@@ -5,4 +5,6 @@
 176edcfcb8628d6af9d719f9d14a7905e4e51f25:Services/YouTubeSubtitleService.cs:gcp-api-key:34
 4a886045b2ffda4b7f5914fff22683871c4cd5f0:Assets/MediaProtocols.json:gcp-api-key:7
 4a886045b2ffda4b7f5914fff22683871c4cd5f0:Assets/MediaProtocols.json:generic-api-key:4
+bd171fc91536901017c12afac0c59b2a45e19c16:Assets/MediaProtocols.json:gcp-api-key:7
+bd171fc91536901017c12afac0c59b2a45e19c16:Assets/MediaProtocols.json:generic-api-key:4
 3ca5c3d3319460b24db9f01a6732050d9bf19ab5:Tests/SettingsActionsAndBaselineTests.cs:generic-api-key:39
