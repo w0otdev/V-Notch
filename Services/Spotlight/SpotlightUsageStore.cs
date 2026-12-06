@@ -254,10 +254,32 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
         }
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
-        Dispose();
-        return ValueTask.CompletedTask;
+        if (Interlocked.Exchange(ref _disposeRequested, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await _ioGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                FlushAndCloseEngineInsideIoGate();
+            }
+            finally
+            {
+                _ioGate.Release();
+            }
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            RuntimeLog.Warn("SPOTLIGHT-USAGE", $"Could not flush launch history: {ex.Message}");
+        }
+
+        _ioGate.Dispose();
+        Preferences.Dispose();
     }
 
     public void Dispose()

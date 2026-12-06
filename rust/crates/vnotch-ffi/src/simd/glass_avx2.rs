@@ -203,6 +203,52 @@ pub unsafe fn accum_vert_init_row_avx2(col_sums: &mut [i32], row: &[u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure CPUID reported `avx2`, `col_sums.len() == row.len()`, and no `i32` overflow.
+#[target_feature(enable = "avx2")]
+pub unsafe fn init_vert_edge_row_avx2(col_sums: &mut [i32], row: &[u8], weight: i32) {
+    let w_vec = _mm256_set1_epi32(weight);
+    let mut c = 0usize;
+    while c + 8 <= col_sums.len() {
+        // SAFETY: `c + 8 <= col_sums.len() == row.len()`.
+        unsafe {
+            let sums_ptr = col_sums.as_mut_ptr().add(c).cast::<__m256i>();
+            let px = _mm256_cvtepu8_epi32(_mm_loadl_epi64(row.as_ptr().add(c).cast()));
+            _mm256_storeu_si256(sums_ptr, _mm256_mullo_epi32(px, w_vec));
+        }
+        c += 8;
+    }
+    while c < col_sums.len() {
+        col_sums[c] = i32::from(row[c]) * weight;
+        c += 1;
+    }
+}
+
+/// # Safety
+/// Caller must ensure CPUID reported `avx2`, `col_sums.len() == row.len()`, and no `i32` overflow.
+#[target_feature(enable = "avx2")]
+pub unsafe fn add_vert_edge_row_avx2(col_sums: &mut [i32], row: &[u8], weight: i32) {
+    let w_vec = _mm256_set1_epi32(weight);
+    let mut c = 0usize;
+    while c + 8 <= col_sums.len() {
+        // SAFETY: `c + 8 <= col_sums.len() == row.len()`.
+        unsafe {
+            let sums_ptr = col_sums.as_mut_ptr().add(c).cast::<__m256i>();
+            let sums = _mm256_loadu_si256(sums_ptr);
+            let px = _mm256_cvtepu8_epi32(_mm_loadl_epi64(row.as_ptr().add(c).cast()));
+            _mm256_storeu_si256(
+                sums_ptr,
+                _mm256_add_epi32(sums, _mm256_mullo_epi32(px, w_vec)),
+            );
+        }
+        c += 8;
+    }
+    while c < col_sums.len() {
+        col_sums[c] += i32::from(row[c]) * weight;
+        c += 1;
+    }
+}
+
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn quantize_adjust_8_lanes(vals: __m256, sat: __m256, offsets: __m256) -> [i32; 8] {

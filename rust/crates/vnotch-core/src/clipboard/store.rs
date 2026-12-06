@@ -29,7 +29,8 @@ use super::classifier::{
 use super::index::{
     CategoryFilter, ClipboardIndex, PruneCandidate, SearchEvalInput, SearchMatchOutcome,
     SearchTextCache, SensitiveExpiryAction, SensitiveExpiryInput, evaluate_entry_search,
-    evaluate_sensitive_expiry, matches_category, parse_category_filter, plan_prune, tokenize_query,
+    evaluate_sensitive_expiry, matches_entry_category, parse_category_filter, plan_prune,
+    tokenize_query,
 };
 use super::model::{
     ClipboardCapture, ClipboardContent, ClipboardEntry, ClipboardFile, ClipboardImportResult,
@@ -159,6 +160,13 @@ struct PersistedEntryOutcome {
 enum WrittenEntryOutcome {
     Persisted(Box<PersistedEntryOutcome>),
     AllAttachmentsFailed { failed_count: i32 },
+}
+
+fn is_safe_attachment_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.split_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) && (ext == "bin" || ext == "zip")
 }
 
 /// Metadata for materializing an attachment via [`ClipboardStore::materialize_attachment_to`].
@@ -332,7 +340,7 @@ impl ClipboardStore {
     /// Returns `true` if the personal vault is currently unlocked.
     #[must_use]
     pub fn is_vault_unlocked(&self) -> bool {
-        self.vault.clone_cipher().is_ok()
+        self.vault.is_unlocked()
     }
 
     /// Captures vault config and rate-limit state so PBKDF2 can run outside store locks.
@@ -444,9 +452,6 @@ impl ClipboardStore {
             return Ok((page, Vec::new()));
         }
         let tokens = tokenize_query(&req.query);
-        let offset = usize::try_from(req.offset.max(0)).unwrap_or(0);
-        let limit = usize::try_from(if req.limit <= 0 { 120 } else { req.limit }).unwrap_or(120);
-        let candidates = self.collect_ordered_candidates(req, personal);
         let ctx = SearchContext {
             category: &req.category,
             filter,
@@ -454,11 +459,8 @@ impl ClipboardStore {
             tokens: &tokens,
         };
         let mut backfill = Vec::new();
-        let (cards, has_more, next_offset) = self.collect_search_cards_shared(
-            (req.now_ticks, &ctx),
-            (&candidates, offset, limit),
-            (&mut should_cancel, &mut backfill),
-        )?;
+        let (cards, has_more, next_offset) =
+            self.collect_search_cards_shared(req, &ctx, (&mut should_cancel, &mut backfill))?;
         let category_counts = self.index.category_counts();
         Ok((
             ClipboardSearchPage {
@@ -471,19 +473,15 @@ impl ClipboardStore {
         ))
     }
 
-    fn collect_ordered_candidates(
-        &self,
-        req: &SearchPageRequest,
-        personal: bool,
-    ) -> Vec<ClipboardEntry> {
-        self.index
-            .iter_ordered()
-            .filter(|e| {
-                e.is_personal == personal
-                    && matches_category(e, &req.category, req.include_archived)
-            })
-            .cloned()
-            .collect()
+    fn ordered_category_matches<'a>(
+        &'a self,
+        req: &'a SearchPageRequest,
+        ctx: &'a SearchContext<'_>,
+    ) -> impl Iterator<Item = &'a ClipboardEntry> {
+        self.index.iter_ordered().filter(|e| {
+            e.is_personal == ctx.personal
+                && matches_entry_category(e, ctx.filter, &req.category, req.include_archived)
+        })
     }
 
     #[allow(
@@ -493,21 +491,22 @@ impl ClipboardStore {
     )]
     fn collect_search_cards_shared<F>(
         &self,
-        query_ctx: (i64, &SearchContext<'_>),
-        slice_page: (&[ClipboardEntry], usize, usize),
-        cancel_and_backfill: (&mut F, &mut Vec<(EntryId, String)>),
+        req: &SearchPageRequest,
+        ctx: &SearchContext<'_>,
+        (should_cancel, backfill): (&mut F, &mut Vec<(EntryId, String)>),
     ) -> Result<(Vec<ClipboardSearchCard>, bool, i32), VnCoreError>
     where
         F: FnMut() -> bool,
     {
         const PREEMPT_BATCH: usize = 32;
-        let (now_ticks, ctx) = query_ctx;
-        let (candidates, offset, limit) = slice_page;
-        let (should_cancel, backfill) = cancel_and_backfill;
-        let mut cards = Vec::with_capacity(limit.min(candidates.len()));
-        let mut matched_idx = 0usize;
-        let mut has_more = false;
-        for (idx, entry) in candidates.iter().enumerate() {
+        let offset = usize::try_from(req.offset.max(0)).unwrap_or(0);
+        let limit = usize::try_from(if req.limit <= 0 { 120 } else { req.limit }).unwrap_or(120);
+        let (mut cards, mut matched_idx, mut has_more) = (
+            Vec::with_capacity(limit.min(self.index.len())),
+            0usize,
+            false,
+        );
+        for (idx, entry) in self.ordered_category_matches(req, ctx).enumerate() {
             if idx % PREEMPT_BATCH == 0 && should_cancel() {
                 return Err(VnCoreError::Cancelled);
             }
@@ -523,16 +522,12 @@ impl ClipboardStore {
                 break;
             }
             cards.push(ClipboardSearchCard {
-                presentation: compute_card_presentation(entry, now_ticks),
+                presentation: compute_card_presentation(entry, req.now_ticks),
                 entry: entry.clone(),
             });
             matched_idx += 1;
         }
-        let next_offset = if has_more {
-            (offset + cards.len()) as i32
-        } else {
-            -1
-        };
+        let next_offset = if has_more { (offset + cards.len()) as i32 } else { -1 };
         Ok((cards, has_more, next_offset))
     }
 
@@ -1623,13 +1618,7 @@ impl ClipboardStore {
         let Some(entry) = self.index.get(lookup.id) else {
             return Err(VnCoreError::InvalidArg("entry not found"));
         };
-        let entry_dir = self.entry_dir(lookup.id, entry.is_personal);
-        let disk_name = if entry.is_personal {
-            format!("{}.enc", lookup.stored_name)
-        } else {
-            lookup.stored_name.to_owned()
-        };
-        let src = entry_dir.join(disk_name);
+        let src = self.resolve_attachment_source(lookup, entry)?;
         let max_items = self.policy.max_import_contents.max(1);
         let max_bytes = self.policy.max_archive_extract_bytes.max(0);
         if entry.is_personal {
@@ -1648,6 +1637,23 @@ impl ClipboardStore {
                 copy_public_blob_to_plain_file(&src, dest_path, key.as_deref()).map(|_| ())
             }
         }
+    }
+
+    fn resolve_attachment_source(
+        &self,
+        lookup: &AttachmentLookup<'_>,
+        entry: &ClipboardEntry,
+    ) -> Result<PathBuf, VnCoreError> {
+        if !is_safe_attachment_name(lookup.stored_name) {
+            return Err(VnCoreError::InvalidArg("invalid attachment name"));
+        }
+        let entry_dir = self.entry_dir(lookup.id, entry.is_personal);
+        let disk_name = if entry.is_personal {
+            format!("{}.enc", lookup.stored_name)
+        } else {
+            lookup.stored_name.to_owned()
+        };
+        Ok(entry_dir.join(disk_name))
     }
 
     /// Enforces sensitive TTL expiry, retention days, max count, and max total byte budget.

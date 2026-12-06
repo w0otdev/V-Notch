@@ -1745,7 +1745,7 @@ async fn run_download_raw_task(ctx: DownloadTaskCtx<'_>, req: DownloadRawRequest
             drop(file);
             UpdaterEvent::DownloadFinished {
                 job_id: ctx.job_id,
-                verified: true,
+                verified: false,
                 path: Some(req.destination_path),
                 cancelled: false,
                 error_code: None,
@@ -2075,11 +2075,35 @@ fn invoke_signature_hook(guard: &HookGuard<SignatureTestHook>, path: &str) -> bo
 }
 
 fn is_https_probe_url(url: &str) -> bool {
-    !url.contains('\0')
-        && url
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-        && url.len() > 8
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) || url.contains('\\') {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.scheme().eq_ignore_ascii_case("https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        let octets: &[u8] = match &ip {
+            std::net::IpAddr::V4(v4) => &v4.octets(),
+            std::net::IpAddr::V6(v6) => &v6.octets(),
+        };
+        return vnotch_core::clipboard::ssrf::is_public_ip_bytes(octets).unwrap_or(false);
+    }
+    let lower = bare.to_ascii_lowercase();
+    let blocked_tld = lower
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| tld == "local" || tld == "internal");
+    !lower.is_empty() && lower != "localhost" && !blocked_tld
 }
 
 async fn execute_https_probe(
@@ -3235,7 +3259,10 @@ mod tests {
         });
         assert!(matches!(
             drain_until_event(&host),
-            Some(UpdaterEvent::DownloadFinished { verified: true, .. })
+            Some(UpdaterEvent::DownloadFinished {
+                verified: false,
+                ..
+            })
         ));
         assert!(std::fs::remove_file(&dst).is_ok());
         let _ = std::fs::remove_dir_all(&dir);

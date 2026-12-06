@@ -1229,17 +1229,20 @@ unsafe extern "system" fn scaling_trampoline(
     _clipped: RECT,
     _dirty: *mut c_void,
 ) -> i32 {
-    let ptr = CURRENT_SOURCE.get();
-    if ptr.is_null() {
-        return FALSE;
-    }
-    // SAFETY: `CURRENT_SOURCE` points to `&self` on this pump thread for the lifetime of `pump_main`.
-    let src = unsafe { &*ptr };
-    if src.on_scaling(srcdata, srcheader) {
-        TRUE
-    } else {
-        FALSE
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ptr = CURRENT_SOURCE.get();
+        if ptr.is_null() {
+            return FALSE;
+        }
+        // SAFETY: `CURRENT_SOURCE` points to `&self` on this pump thread for `pump_main`.
+        let src = unsafe { &*ptr };
+        if src.on_scaling(srcdata, srcheader) {
+            TRUE
+        } else {
+            FALSE
+        }
+    }))
+    .unwrap_or(FALSE)
 }
 
 unsafe extern "system" fn reap_worker(param: *mut c_void) -> u32 {

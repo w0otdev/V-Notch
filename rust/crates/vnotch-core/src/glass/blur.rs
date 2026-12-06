@@ -136,15 +136,29 @@ fn validate_horiz_args(
     })
 }
 
+const VERT_STACK_SUMS: usize = 1024;
+
 fn init_row_sums(src_row: &[u8], width: usize, rad: usize) -> [i32; 4] {
-    let w_i32 = i32::try_from(width).unwrap_or(MAX_DIMENSION);
-    let r_i32 = i32::try_from(rad).unwrap_or(MAX_RADIUS);
-    let mut sums = [0i32; 4];
-    for dx in -r_i32..=r_i32 {
-        let clamped_x = usize::try_from(dx.clamp(0, w_i32 - 1)).unwrap_or(0);
-        let px = &src_row[clamped_x * 4..clamped_x * 4 + 4];
+    let left_weight = i32::try_from(rad + 1).unwrap_or(MAX_RADIUS + 1);
+    let p0 = &src_row[..4];
+    let mut sums = [
+        i32::from(p0[0]) * left_weight,
+        i32::from(p0[1]) * left_weight,
+        i32::from(p0[2]) * left_weight,
+        i32::from(p0[3]) * left_weight,
+    ];
+    let interior_end = rad.min(width - 1);
+    for dx in 1..=interior_end {
+        let px = &src_row[dx * 4..dx * 4 + 4];
         for ch in 0..4 {
             sums[ch] += i32::from(px[ch]);
+        }
+    }
+    if rad >= width {
+        let right_weight = i32::try_from(rad - (width - 1)).unwrap_or(MAX_RADIUS);
+        let pn = &src_row[(width - 1) * 4..(width - 1) * 4 + 4];
+        for ch in 0..4 {
+            sums[ch] += i32::from(pn[ch]) * right_weight;
         }
     }
     sums
@@ -322,30 +336,59 @@ pub fn box_blur_vertical(
     if col_len == 0 {
         return Ok(());
     }
-    let h_i32 = i32::try_from(b.height).unwrap_or(MAX_DIMENSION);
+    let mut stack_buf = [0i32; VERT_STACK_SUMS];
+    let mut heap_buf = Vec::new();
+    let col_sums = if col_len <= VERT_STACK_SUMS {
+        &mut stack_buf[..col_len]
+    } else {
+        heap_buf.resize(col_len, 0);
+        &mut heap_buf[..]
+    };
+    init_vert_col_sums(src, &b, col_sums);
+    run_vert_rows(src, dst, &b, col_sums);
+    Ok(())
+}
+
+fn init_vert_col_sums(src: &[u8], b: &ValidVertBounds, col_sums: &mut [i32]) {
     let rad = usize::try_from(b.radius).unwrap_or(0);
-    let mut col_sums = vec![0i32; col_len];
-    for dy in -b.radius..=b.radius {
-        let sy = usize::try_from(dy.clamp(0, h_i32 - 1)).unwrap_or(0);
+    let top_weight = i32::try_from(rad + 1).unwrap_or(MAX_RADIUS + 1);
+    let row0 = &src[b.col_start..b.col_end];
+    for (sum, &px) in col_sums.iter_mut().zip(row0) {
+        *sum = i32::from(px) * top_weight;
+    }
+    for sy in 1..=rad.min(b.height - 1) {
         let row = &src[sy * b.stride + b.col_start..sy * b.stride + b.col_end];
-        for (sum, &px) in col_sums.iter_mut().zip(row.iter()) {
+        for (sum, &px) in col_sums.iter_mut().zip(row) {
             *sum += i32::from(px);
         }
     }
+    if rad >= b.height {
+        let bottom_weight = i32::try_from(rad - (b.height - 1)).unwrap_or(MAX_RADIUS);
+        let last = &src[(b.height - 1) * b.stride + b.col_start..(b.height - 1) * b.stride + b.col_end];
+        for (sum, &px) in col_sums.iter_mut().zip(last) {
+            *sum += i32::from(px) * bottom_weight;
+        }
+    }
+}
+
+fn run_vert_rows(src: &[u8], dst: &mut [u8], b: &ValidVertBounds, col_sums: &mut [i32]) {
+    let rad = usize::try_from(b.radius).unwrap_or(0);
     for y in 0..b.height {
         let dst_row = &mut dst[y * b.stride + b.col_start..y * b.stride + b.col_end];
-        for (d, &sum) in dst_row.iter_mut().zip(col_sums.iter()) {
-            *d = b.divisor.divide(sum);
-        }
         let in_y = (b.height - 1).min(y + rad + 1);
         let out_y = y.saturating_sub(rad);
         let in_row = &src[in_y * b.stride + b.col_start..in_y * b.stride + b.col_end];
         let out_row = &src[out_y * b.stride + b.col_start..out_y * b.stride + b.col_end];
-        for ((sum, &inp), &outp) in col_sums.iter_mut().zip(in_row).zip(out_row) {
+        for (((d, sum), &inp), &outp) in dst_row
+            .iter_mut()
+            .zip(col_sums.iter_mut())
+            .zip(in_row)
+            .zip(out_row)
+        {
+            *d = b.divisor.divide(*sum);
             *sum += i32::from(inp) - i32::from(outp);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

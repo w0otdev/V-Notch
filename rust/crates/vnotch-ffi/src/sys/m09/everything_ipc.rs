@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -53,12 +53,14 @@ impl Drop for PendingClearGuard<'_> {
 
 struct ReceiverState {
     pending: Mutex<PendingReply>,
+    reclaimed: AtomicBool,
 }
 
 impl ReceiverState {
     fn new() -> Self {
         Self {
             pending: Mutex::new(None),
+            reclaimed: AtomicBool::new(false),
         }
     }
 
@@ -380,8 +382,8 @@ fn receiver_thread_main(
         let _ = ready_tx.send(Err("RegisterClassExW failed".to_owned()));
         return;
     }
-    let state_ptr = Arc::into_raw(state);
-    // SAFETY: Creates a message-only window (`HWND_MESSAGE`) transferring `state_ptr` via `lpParam`.
+    let raw_ptr = Arc::into_raw(Arc::clone(&state));
+    // SAFETY: Creates a message-only window (`HWND_MESSAGE`) transferring `raw_ptr` via `lpParam`.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -395,15 +397,22 @@ fn receiver_thread_main(
             HWND_MESSAGE,
             null_mut(),
             hinst,
-            state_ptr.cast::<c_void>(),
+            raw_ptr.cast::<c_void>(),
         )
     };
     if hwnd.is_null() {
-        // SAFETY: Window creation failed before `WM_NCCREATE`/`WM_DESTROY`; reclaim `state_ptr`.
-        unsafe { drop(Arc::from_raw(state_ptr)) };
+        if !state.reclaimed.swap(true, Ordering::AcqRel) {
+            // SAFETY: Neither `WM_DESTROY` nor another path reclaimed `raw_ptr`.
+            unsafe { drop(Arc::from_raw(raw_ptr)) };
+        }
+        // SAFETY: Unregisters the class created above for this failed window startup.
+        unsafe {
+            let _ = UnregisterClassW(class_utf16.as_ptr(), hinst);
+        }
         let _ = ready_tx.send(Err("CreateWindowExW failed".to_owned()));
         return;
     }
+    drop(state);
     let _ = ready_tx.send(Ok(hwnd as isize));
     run_message_loop();
 }
@@ -449,6 +458,14 @@ unsafe extern "system" fn receiver_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        receiver_wndproc_inner(hwnd, msg, wparam, lparam)
+    }))
+    // SAFETY: Fallback when Rust code unwinds inside a Win32 window procedure.
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+}
+
+fn receiver_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_NCCREATE => {
             let cs = lparam as *const CREATESTRUCTW;
@@ -478,8 +495,13 @@ unsafe extern "system" fn receiver_wndproc(
             // SAFETY: Reads and clears `GWLP_USERDATA` once before reclaiming `Arc<ReceiverState>`.
             let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             if raw != 0 {
-                // SAFETY: Reclaims the single `Arc::into_raw` reference stashed during window creation.
-                unsafe { drop(Arc::from_raw(raw as *const ReceiverState)) };
+                let ptr = raw as *const ReceiverState;
+                // SAFETY: `ptr` stays valid while this single window-owned `Arc` ref is live.
+                let already = unsafe { (*ptr).reclaimed.swap(true, Ordering::AcqRel) };
+                if !already {
+                    // SAFETY: Reclaims the single `Arc::into_raw` reference stashed at creation.
+                    unsafe { drop(Arc::from_raw(ptr)) };
+                }
             }
             // SAFETY: Terminates `GetMessageW` loop on this thread.
             unsafe { PostQuitMessage(0) };

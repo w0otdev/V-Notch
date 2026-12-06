@@ -123,7 +123,20 @@ pub const fn matches_parsed_category(input: CategoryMatchInput) -> i32 {
 /// Evaluates whether `entry` belongs to `category`.
 #[must_use]
 pub fn matches_category(entry: &ClipboardEntry, category: &str, include_archived: bool) -> bool {
-    let filter = parse_category_filter(category);
+    matches_entry_category(
+        entry,
+        parse_category_filter(category),
+        category,
+        include_archived,
+    )
+}
+
+pub(crate) fn matches_entry_category(
+    entry: &ClipboardEntry,
+    filter: CategoryFilter,
+    category: &str,
+    include_archived: bool,
+) -> bool {
     let res = matches_parsed_category(CategoryMatchInput {
         is_personal: entry.is_personal,
         is_archived: entry.is_archived,
@@ -638,14 +651,20 @@ impl ClipboardIndex {
 }
 
 fn inc_count(map: &mut HashMap<String, i32>, key: &str) {
-    *map.entry(key.to_owned()).or_insert(0) += 1;
+    if let Some(v) = map.get_mut(key) {
+        *v += 1;
+    } else {
+        map.insert(key.to_owned(), 1);
+    }
 }
 
 fn inc_count_icase(map: &mut HashMap<String, i32>, key: &str) {
-    if let Some(existing) = map.keys().find(|k| equals_icase(k, key)).cloned() {
-        if let Some(v) = map.get_mut(&existing) {
-            *v += 1;
-        }
+    if let Some(v) = map.get_mut(key) {
+        *v += 1;
+        return;
+    }
+    if let Some((_, v)) = map.iter_mut().find(|(k, _)| equals_icase(k, key)) {
+        *v += 1;
     } else {
         map.insert(key.to_owned(), 1);
     }

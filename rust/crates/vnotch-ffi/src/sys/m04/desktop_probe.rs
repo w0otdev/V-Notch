@@ -324,6 +324,16 @@ fn is_candidate_obscuring_window(hwnd: HWND, ctx: &DesktopProbeCtx) -> bool {
 }
 
 unsafe extern "system" fn enum_obscuring_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        enum_obscuring_windows_proc_inner(hwnd, lparam)
+    }))
+    .unwrap_or(0)
+}
+
+fn enum_obscuring_windows_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if lparam == 0 {
+        return 0;
+    }
     // SAFETY: `lparam` points to stack-pinned `DesktopProbeCtx` for the duration of `EnumWindows`.
     let ctx = unsafe { &mut *(lparam as *mut DesktopProbeCtx) };
     if !is_candidate_obscuring_window(hwnd, ctx)

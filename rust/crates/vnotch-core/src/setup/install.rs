@@ -480,6 +480,7 @@ fn write_new_manifest(
     state: &mut InstallRecoveryState,
 ) -> Result<HashSet<String>, VnCoreError> {
     let manifest_path = install_dir.join(MANIFEST_FILE_NAME);
+    ensure_not_reparse_file(&manifest_path, inspector)?;
     if !state.originals.iter().any(|(p, _)| p == &manifest_path) {
         let saved = if manifest_path.is_file() {
             let s = state.backup_dir.join("manifest");
@@ -504,8 +505,33 @@ fn write_new_manifest(
     }
     let doc = InstallManifest { version: 2, files };
     let json = serde_json::to_string(&doc).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-    fs::write(&manifest_path, json).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    write_manifest_atomic(install_dir, &manifest_path, &json)?;
     Ok(owned)
+}
+
+fn write_manifest_atomic(
+    install_dir: &Path,
+    manifest_path: &Path,
+    json: &str,
+) -> Result<(), VnCoreError> {
+    let tmp = install_dir.join(format!("{MANIFEST_FILE_NAME}.tmp"));
+    let write_res = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+        f.sync_all()
+            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+        fs::rename(&tmp, manifest_path).map_err(|e| VnCoreError::Failure(e.to_string()))
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 fn prune_stale_files(

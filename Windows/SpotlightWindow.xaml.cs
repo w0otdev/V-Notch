@@ -666,24 +666,26 @@ public partial class SpotlightWindow : Window
 
         string currentText = SearchBox.Text;
 
-        if (string.IsNullOrEmpty(currentText))
-        {
-            _searchDebounceCts = null;
-            _searchInputPending = false;
-            await _viewModel.SearchAsync(currentText);
-            ScheduleStatusRefresh();
-            return;
-        }
-
-        // Keep the current rows at full opacity while the replacement query
-        // runs. Dimming and restoring on every keystroke creates a flash.
-
-        var cts = new CancellationTokenSource();
-        _searchDebounceCts = cts;
-        CancellationToken token = cts.Token;
-
+        CancellationTokenSource? cts = null;
         try
         {
+            if (string.IsNullOrEmpty(currentText))
+            {
+                _searchDebounceCts = null;
+                _searchInputPending = false;
+                await _viewModel.SearchAsync(currentText);
+                if (!_isClosing && !_allowClose)
+                    ScheduleStatusRefresh();
+                return;
+            }
+
+            // Keep the current rows at full opacity while the replacement query
+            // runs. Dimming and restoring on every keystroke creates a flash.
+
+            cts = new CancellationTokenSource();
+            _searchDebounceCts = cts;
+            CancellationToken token = cts.Token;
+
             // The service debounces IPC and disk providers independently; cached
             // application results can start as soon as the input changes.
             if (token.IsCancellationRequested || _isClosing || _allowClose ||
@@ -704,8 +706,11 @@ public partial class SpotlightWindow : Window
         }
         finally
         {
-            if (ReferenceEquals(_searchDebounceCts, cts)) _searchDebounceCts = null;
-            cts.Dispose();
+            if (cts != null)
+            {
+                if (ReferenceEquals(_searchDebounceCts, cts)) _searchDebounceCts = null;
+                cts.Dispose();
+            }
         }
     }
 

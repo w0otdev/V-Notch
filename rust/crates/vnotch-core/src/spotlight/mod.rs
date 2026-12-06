@@ -70,8 +70,8 @@ pub use presentation::{
 };
 pub use ranker::{
     AppRankMatch, AppSearchIndex, MAX_SEARCH_QUERY_LEN, MAX_SEARCH_RESULTS, PreparedRankKeys,
-    RankerInput, SearchSortKey, SpotlightSearchItem, compare_search_keys, compare_search_keys_with,
-    executable_bonus, is_executable_extension, merge_provider_batches,
+    PreparedSpotlightQuery, RankerInput, SearchSortKey, SpotlightSearchItem, compare_search_keys,
+    compare_search_keys_with, executable_bonus, is_executable_extension, merge_provider_batches,
     merge_provider_batches_with_cmp, prepare_rank_keys, score_item_with_presentation,
     score_prepared_keys, score_search_item, try_normalize_search_input,
 };

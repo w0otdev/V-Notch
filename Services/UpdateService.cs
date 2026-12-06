@@ -11,7 +11,7 @@ using VNotch.Interop;
 
 namespace VNotch.Services;
 
-public sealed class UpdateService : IUpdateService, IDisposable
+public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposable
 {
     private const string LogCategory = "UPDATER";
     private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(30);
@@ -108,20 +108,45 @@ public sealed class UpdateService : IUpdateService, IDisposable
 
     public void Dispose()
     {
-        lock (_disposeGate)
+        if (!TryBeginDispose())
         {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            _disposeCts.Cancel();
+            return;
         }
 
         _wakeRegistration.Unregister(_waitUnregistered);
         _waitUnregistered.WaitOne(TimeSpan.FromSeconds(2));
+        CompleteDisposalCleanup();
+    }
 
+    public async ValueTask DisposeAsync()
+    {
+        if (!TryBeginDispose())
+        {
+            return;
+        }
+
+        _wakeRegistration.Unregister(_waitUnregistered);
+        await WaitForHandleAsync(_waitUnregistered, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        CompleteDisposalCleanup();
+    }
+
+    private bool TryBeginDispose()
+    {
+        lock (_disposeGate)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            _disposed = true;
+            _disposeCts.Cancel();
+            return true;
+        }
+    }
+
+    private void CompleteDisposalCleanup()
+    {
         lock (_dispatchLock)
         {
             foreach (KeyValuePair<ulong, JobSubscription> pair in _jobMailboxes)
@@ -136,6 +161,32 @@ public sealed class UpdateService : IUpdateService, IDisposable
         _waitUnregistered.Dispose();
         _wakeWaitHandle.Dispose();
         _disposeCts.Dispose();
+    }
+
+    private static Task WaitForHandleAsync(WaitHandle waitHandle, TimeSpan timeout)
+    {
+        if (waitHandle.WaitOne(0))
+        {
+            return Task.CompletedTask;
+        }
+
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        RegisteredWaitHandle? registration = null;
+        registration = ThreadPool.RegisterWaitForSingleObject(
+            waitHandle,
+            (state, _) =>
+            {
+                ((TaskCompletionSource)state!).TrySetResult();
+            },
+            tcs,
+            timeout,
+            executeOnlyOnce: true);
+
+        return tcs.Task.ContinueWith(
+            _ => registration.Unregister(null),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     public async Task<UpdateInfo?> CheckForUpdatesAsync(bool includePrereleases = false, bool forceRefresh = false)
@@ -408,7 +459,9 @@ public sealed class UpdateService : IUpdateService, IDisposable
             throw new OperationCanceledException(token);
         }
 
-        if (!finished.Verified)
+        if (!string.IsNullOrEmpty(finished.ErrorCode) ||
+            !string.IsNullOrEmpty(finished.Error) ||
+            string.IsNullOrEmpty(finished.Path))
         {
             ThrowRawDownloadFailure(finished.ErrorCode, finished.Error, token);
         }

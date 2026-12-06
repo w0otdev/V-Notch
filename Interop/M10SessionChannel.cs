@@ -1,4 +1,5 @@
 using System.Text.Json;
+using VNotch.Services;
 
 namespace VNotch.Interop;
 
@@ -16,7 +17,6 @@ internal sealed class M10SessionChannel : IDisposable
     private readonly object _deliverGate = new();
     private readonly MediaEventsSafeHandle _session;
     private readonly List<Action<string, JsonElement>> _subscribers = [];
-    private PeriodicTimer? _pollTimer;
     private CancellationTokenSource? _pollCts;
     private nint _wakeHwnd;
     private bool _disposed;
@@ -51,7 +51,6 @@ internal sealed class M10SessionChannel : IDisposable
 
     internal void AttachWakeHwnd(nint hwnd)
     {
-        PeriodicTimer? stopTimer = null;
         CancellationTokenSource? stopCts = null;
         bool shouldDrain = false;
 
@@ -67,9 +66,7 @@ internal sealed class M10SessionChannel : IDisposable
 
             if (hwnd != 0)
             {
-                stopTimer = _pollTimer;
                 stopCts = _pollCts;
-                _pollTimer = null;
                 _pollCts = null;
                 shouldDrain = _subscribers.Count > 0;
             }
@@ -80,8 +77,6 @@ internal sealed class M10SessionChannel : IDisposable
         }
 
         stopCts?.Cancel();
-        stopTimer?.Dispose();
-        stopCts?.Dispose();
 
         if (shouldDrain)
         {
@@ -153,7 +148,14 @@ internal sealed class M10SessionChannel : IDisposable
             {
                 foreach (Action<string, JsonElement> subscriber in snapshot)
                 {
-                    subscriber(kind, root);
+                    try
+                    {
+                        subscriber(kind, root);
+                    }
+                    catch (Exception ex)
+                    {
+                        RuntimeLog.Error("M10-CHANNEL", ex, $"Subscriber failed handling M10 event '{kind}'");
+                    }
                 }
             }
         }
@@ -161,7 +163,6 @@ internal sealed class M10SessionChannel : IDisposable
 
     public void Dispose()
     {
-        PeriodicTimer? timer;
         CancellationTokenSource? cts;
         lock (_sync)
         {
@@ -172,9 +173,7 @@ internal sealed class M10SessionChannel : IDisposable
 
             _disposed = true;
             _subscribers.Clear();
-            timer = _pollTimer;
             cts = _pollCts;
-            _pollTimer = null;
             _pollCts = null;
             if (_wakeHwnd != 0)
             {
@@ -184,41 +183,37 @@ internal sealed class M10SessionChannel : IDisposable
         }
 
         cts?.Cancel();
-        timer?.Dispose();
-        cts?.Dispose();
         _session.Dispose();
     }
 
     private void EnsurePumpStartedLocked()
     {
-        if (_pollTimer is not null)
+        if (_pollCts is not null)
         {
             return;
         }
 
-        _pollCts = new CancellationTokenSource();
-        _pollTimer = new PeriodicTimer(TimeSpan.FromMilliseconds(HeadlessPollIntervalMs));
-        _ = RunPumpAsync(_pollTimer, _pollCts.Token);
+        var cts = new CancellationTokenSource();
+        var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(HeadlessPollIntervalMs));
+        _pollCts = cts;
+        _ = RunPumpAsync(timer, cts);
     }
 
-    private void StopPumpIfEmptyLocked()
+    private CancellationTokenSource? DetachPumpIfEmptyLocked()
     {
-        if (_subscribers.Count > 0 || _pollTimer is null)
+        if (_subscribers.Count > 0 || _pollCts is null)
         {
-            return;
+            return null;
         }
 
-        CancellationTokenSource? cts = _pollCts;
-        PeriodicTimer timer = _pollTimer;
+        CancellationTokenSource cts = _pollCts;
         _pollCts = null;
-        _pollTimer = null;
-        cts?.Cancel();
-        timer.Dispose();
-        cts?.Dispose();
+        return cts;
     }
 
-    private async Task RunPumpAsync(PeriodicTimer timer, CancellationToken ct)
+    private async Task RunPumpAsync(PeriodicTimer timer, CancellationTokenSource cts)
     {
+        CancellationToken ct = cts.Token;
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
@@ -232,15 +227,23 @@ internal sealed class M10SessionChannel : IDisposable
         catch (ObjectDisposedException)
         {
         }
+        finally
+        {
+            timer.Dispose();
+            cts.Dispose();
+        }
     }
 
     private void Unsubscribe(Action<string, JsonElement> handler)
     {
+        CancellationTokenSource? stopCts;
         lock (_sync)
         {
             _subscribers.Remove(handler);
-            StopPumpIfEmptyLocked();
+            stopCts = DetachPumpIfEmptyLocked();
         }
+
+        stopCts?.Cancel();
     }
 
     private sealed class Subscription(M10SessionChannel owner, Action<string, JsonElement> handler) : IDisposable

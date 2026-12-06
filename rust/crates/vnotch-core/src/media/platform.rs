@@ -661,7 +661,7 @@ pub fn parse_soundcloud_title(extracted: &str) -> (String, String) {
         return ("SoundCloud".to_owned(), "SoundCloud".to_owned());
     }
     let mut cleaned = extracted.trim();
-    if cleaned.len() > 7 && cleaned[..7].eq_ignore_ascii_case("Stream ") {
+    if cleaned.len() > 7 && cleaned.as_bytes()[..7].eq_ignore_ascii_case(b"Stream ") {
         cleaned = cleaned[7..].trim();
     }
     let mut by_artist = None;

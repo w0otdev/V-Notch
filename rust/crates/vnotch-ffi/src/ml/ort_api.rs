@@ -779,16 +779,13 @@ fn load_onnxruntime_from_dirs(_dir_hint: Option<&Path>) -> Result<(usize, OrtVta
 
 #[cfg(windows)]
 fn push_candidate_paths(base_dir: &Path, out: &mut Vec<PathBuf>) {
-    let abs = if base_dir.is_absolute() {
-        base_dir.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(base_dir)
-    } else {
-        base_dir.to_path_buf()
-    };
-    out.push(abs.join("onnxruntime.dll"));
+    if !base_dir.is_absolute() {
+        return;
+    }
+    out.push(base_dir.join("onnxruntime.dll"));
     out.push(
-        abs.join("runtimes")
+        base_dir
+            .join("runtimes")
             .join("win-x64")
             .join("native")
             .join("onnxruntime.dll"),

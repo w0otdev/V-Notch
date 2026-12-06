@@ -207,7 +207,9 @@ thread_local! {
 
 fn evaluate_keyboard_ctx(evt: SpotlightKeyEvent) -> Option<isize> {
     KEYBOARD_CTX.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return None;
+        };
         let ctx = guard.as_ref()?;
         let flags = ctx.spotlight_flags.load(Ordering::Acquire);
         let config = SpotlightKeyboardConfig {
@@ -216,7 +218,10 @@ fn evaluate_keyboard_ctx(evt: SpotlightKeyEvent) -> Option<isize> {
             open: (flags & 4) != 0,
             escape_session: ctx.escape_session,
         };
-        let act = ctx.state.borrow_mut().process(config, evt);
+        let Ok(mut state) = ctx.state.try_borrow_mut() else {
+            return None;
+        };
+        let act = state.process(config, evt);
         match act {
             SpotlightKeyboardAction::Toggle | SpotlightKeyboardAction::Escape => {
                 let _ = ctx
@@ -231,6 +236,14 @@ fn evaluate_keyboard_ctx(evt: SpotlightKeyEvent) -> Option<isize> {
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ll_keyboard_proc_inner(code, wparam, lparam)
+    }))
+    // SAFETY: Forwarding to `CallNextHookEx` completes the hook chain if Rust unwinds.
+    .unwrap_or_else(|_| unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) })
+}
+
+fn ll_keyboard_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         // SAFETY: When `code >= 0`, Win32 passes a valid `KBDLLHOOKSTRUCT` pointer in `lparam`.
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
@@ -247,9 +260,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         }
     }
     let hhook = KEYBOARD_CTX.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |x| x.hhook)
+        c.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|x| x.hhook))
+            .unwrap_or(std::ptr::null_mut())
     });
     // SAFETY: Forwarding to `CallNextHookEx` completes the Windows low-level hook chain contract.
     unsafe { CallNextHookEx(hhook, code, wparam, lparam) }
@@ -321,9 +335,11 @@ unsafe extern "system" fn raw_mouse_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_INPUT && lparam != 0 {
-        handle_raw_input_packet(lparam);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if msg == WM_INPUT && lparam != 0 {
+            handle_raw_input_packet(lparam);
+        }
+    }));
     // SAFETY: Standard default message handler fallback for our message-only window.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
@@ -337,9 +353,16 @@ unsafe extern "system" fn foreground_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    let hwnd_val = hwnd as isize;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        foreground_event_proc_inner(event, hwnd as isize);
+    }));
+}
+
+fn foreground_event_proc_inner(event: u32, hwnd_val: isize) {
     FOREGROUND_CTX.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return;
+        };
         let Some(ctx) = guard.as_ref() else {
             return;
         };

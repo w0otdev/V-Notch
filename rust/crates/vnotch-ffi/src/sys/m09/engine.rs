@@ -1,6 +1,7 @@
 //! Persistent `SpotlightSearchEngine` orchestrating `LatestQuery` single-flight generation,
 //! immediate + 75 ms deferred/fallback providers, preferences, and launch usage boosts.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,14 +15,14 @@ use vnotch_core::VnCoreError;
 use vnotch_core::seam::Clock as _;
 use vnotch_core::settings::normalize;
 use vnotch_core::spotlight::{
-    AppSearchIndex, HistoryFilterContext, LocaleNumberFormat, SYSTEM_CATALOG_ENTRIES,
-    SearchCompleteness, SpotlightPreferencesModel, SpotlightResultKind, SpotlightSearchItem,
-    SpotlightUsageModel, VisibilityFlags, build_everything_query, build_windows_scope,
-    classify_everything_item_kind, compute_everything_final_score,
+    AppSearchIndex, HistoryFilterContext, LocaleNumberFormat, PreparedSpotlightQuery,
+    SYSTEM_CATALOG_ENTRIES, SearchCompleteness, SpotlightPreferencesModel, SpotlightResultKind,
+    SpotlightSearchItem, SpotlightUsageModel, VisibilityFlags, build_everything_query,
+    build_windows_scope, classify_everything_item_kind, compute_everything_final_score,
     compute_everything_search_params, compute_preference_score, get_extension, get_file_name,
     is_explicit_path, is_unc_path, merge_provider_batches_with_cmp, normalize_wsearch_result_path,
-    score_item_with_presentation, score_system_command_entry, should_include, should_search,
-    try_evaluate_calculator, try_normalize_search_input,
+    score_system_command_entry, should_include, should_search, try_evaluate_calculator,
+    try_normalize_search_input,
 };
 
 const SPOTLIGHT_DEFER_DELAY_MS: u64 = 75;
@@ -117,6 +118,7 @@ struct EngineState {
     hidden_roots: Vec<String>,
     start_menu_root: String,
     common_start_menu_root: String,
+    system_targets: Vec<String>,
 }
 
 struct ParsedEngineConfig {
@@ -262,39 +264,48 @@ impl SpotlightSearchEngine {
         self.cancel_query();
         let query_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let Some((norm_q, cap)) = try_normalize_search_input(query, limit) else {
-            let _ = self.queue.push(SpotlightEvent::SpotlightUpdate {
-                generation: query_gen,
-                is_final: true,
-                items: Vec::new(),
-            });
+            self.emit_update(query_gen, true, Vec::new());
             return Ok(query_gen);
         };
-        let norm_owned = norm_q.to_owned();
-        let raw_owned = query.to_owned();
+        let (norm_owned, raw_owned) = (norm_q.to_owned(), query.to_owned());
+        let immediate = self.run_immediate_providers(&raw_owned, &norm_owned, cap);
+        let needs_deferred = should_search(&raw_owned);
+        if needs_deferred {
+            self.emit_update(query_gen, false, immediate.clone());
+            self.schedule_deferred(query_gen, (raw_owned, norm_owned), (cap, immediate))?;
+        } else {
+            self.emit_update(query_gen, true, immediate);
+        }
+        Ok(query_gen)
+    }
+
+    fn emit_update(&self, generation: u64, is_final: bool, items: Vec<SpotlightSearchItem>) {
+        let _ = self.queue.push(SpotlightEvent::SpotlightUpdate {
+            generation,
+            is_final,
+            items,
+        });
+    }
+
+    fn schedule_deferred(
+        self: &Arc<Self>,
+        generation: u64,
+        (raw_query, norm_query): (String, String),
+        (cap, immediate): (usize, Vec<SpotlightSearchItem>),
+    ) -> Result<(), VnCoreError> {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (watch_tx, watch_rx) = watch::channel(false);
         *self.active_cancel.lock() = Some(Arc::clone(&cancel_flag));
         *self.active_watch.lock() = Some(watch_tx);
-
-        let immediate = self.run_immediate_providers(&raw_owned, &norm_owned, cap);
-        let needs_deferred = should_search(&raw_owned);
-        let _ = self.queue.push(SpotlightEvent::SpotlightUpdate {
-            generation: query_gen,
-            is_final: !needs_deferred,
-            items: immediate.clone(),
-        });
-        if needs_deferred {
-            self.spawn_deferred_phase(DeferredParams {
-                generation: query_gen,
-                raw_query: raw_owned,
-                norm_query: norm_owned,
-                cap,
-                immediate,
-                cancel_flag,
-                watch_rx,
-            })?;
-        }
-        Ok(query_gen)
+        self.spawn_deferred_phase(DeferredParams {
+            generation,
+            raw_query,
+            norm_query,
+            cap,
+            immediate,
+            cancel_flag,
+            watch_rx,
+        })
     }
 
     /// Executes or reveals `target` and returns its [`vnotch_core::spotlight::SystemActionKind`].
@@ -422,7 +433,7 @@ impl SpotlightSearchEngine {
             item.score = 1100.0;
             batches.push(vec![item]);
         }
-        batches.push(score_system_commands(norm_query));
+        batches.push(score_system_commands(norm_query, &state.system_targets));
         let index = self.app_index.read().clone();
         if let Some(idx) = index {
             batches.push(idx.search_with_cmp(raw_query, cap, compare_strings_linguistic_icase));
@@ -454,7 +465,11 @@ impl SpotlightSearchEngine {
             batch.retain(|item| !state.prefs.is_excluded(&item.target));
             for item in batch.iter_mut() {
                 let alias = state.prefs.get_alias(&item.target);
-                let norm_alias = normalize(alias, None);
+                let norm_alias = if alias.is_empty() {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Owned(normalize(alias, None))
+                };
                 let pinned = state.prefs.is_pinned(&item.target);
                 item.is_pinned = pinned;
                 item.score = compute_preference_score(item.score, norm_query, &norm_alias, pinned);
@@ -552,6 +567,7 @@ fn build_initial_state(prefs_json: &str) -> Result<ParsedEngineConfig, VnCoreErr
             hidden_roots: merge_hidden_roots(dto.hidden_roots),
             start_menu_root,
             common_start_menu_root,
+            system_targets: resolve_system_targets(),
         },
         has_preferences: dto.preferences.is_some(),
         has_usage: dto.usage.is_some(),
@@ -581,20 +597,26 @@ fn default_hidden_roots() -> Vec<String> {
     out
 }
 
-fn score_system_commands(norm_query: &str) -> Vec<SpotlightSearchItem> {
+fn resolve_system_targets() -> Vec<String> {
     let win_dir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
     let sys32_dir = format!("{win_dir}\\System32");
+    SYSTEM_CATALOG_ENTRIES
+        .iter()
+        .map(|entry| entry.resolve_target(&win_dir, &sys32_dir))
+        .collect()
+}
+
+fn score_system_commands(norm_query: &str, targets: &[String]) -> Vec<SpotlightSearchItem> {
     let mut out = Vec::new();
-    for entry in SYSTEM_CATALOG_ENTRIES {
-        let target = entry.resolve_target(&win_dir, &sys32_dir);
-        let file_name = get_file_name(&target);
+    for (entry, target) in SYSTEM_CATALOG_ENTRIES.iter().zip(targets.iter()) {
+        let file_name = get_file_name(target);
         let score = score_system_command_entry(entry.keywords, "", file_name, norm_query);
         if score > 0.0 {
             let mut item = SpotlightSearchItem::new(
                 format!("sys:{}", entry.key),
                 entry.kind,
                 format!("spotlight.system.{}", entry.key),
-                target,
+                target.clone(),
             )
             .with_subtitle("spotlight.kind.system");
             item.score = score;
@@ -610,6 +632,7 @@ fn collect_everything_items(
     hidden_roots: &[String],
     out: &mut Vec<SpotlightSearchItem>,
 ) {
+    let prepared = PreparedSpotlightQuery::new(query);
     let mut seen = HashSet::new();
     for row in rows {
         let target = if row.parent.is_empty() {
@@ -635,7 +658,9 @@ fn collect_everything_items(
         let kind = classify_everything_item_kind(row.is_folder, ext);
         let mut item = SpotlightSearchItem::new(format!("file:{target}"), kind, &row.name, &target)
             .with_subtitle(&row.parent);
-        let ranker_score = score_item_with_presentation(&item, query);
+        let ranker_score = prepared
+            .as_ref()
+            .map_or(0.0, |p| p.score_item_with_presentation(&item));
         let title_len = i32::try_from(row.name.len()).unwrap_or(i32::MAX);
         item.score = compute_everything_final_score(ranker_score, title_len);
         if item.score > 0.0 {
@@ -650,6 +675,7 @@ fn collect_wsearch_items(
     hidden_roots: &[String],
     out: &mut Vec<SpotlightSearchItem>,
 ) {
+    let prepared = PreparedSpotlightQuery::new(query);
     for row in rows {
         let target = normalize_wsearch_result_path(&row.path);
         if target.is_empty() || is_unc_path(&target) {
@@ -673,7 +699,9 @@ fn collect_wsearch_items(
         };
         let mut item = SpotlightSearchItem::new(format!("file:{target}"), kind, &row.name, &target)
             .with_subtitle(&target);
-        item.score = score_item_with_presentation(&item, query);
+        item.score = prepared
+            .as_ref()
+            .map_or(0.0, |p| p.score_item_with_presentation(&item));
         if item.score > 0.0 {
             out.push(item);
         }

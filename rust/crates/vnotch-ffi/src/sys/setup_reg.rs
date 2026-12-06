@@ -9,7 +9,7 @@ use vnotch_core::setup::{
     APP_NAME, APP_REGISTRY_PATH, APP_URL, LEGACY_INNO_UNINSTALL_KEY, PUBLISHER,
     STARTUP_REGISTRY_PATH, UNINSTALL_REGISTRY_PATH, UNINSTALLER_EXE_NAME,
 };
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
     KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW,
@@ -247,24 +247,40 @@ pub fn register_uninstall(
     Ok(())
 }
 
-/// Best-effort removal of ARP, app, and legacy Inno registry trees across HKCU/HKLM 64/32 views.
-pub fn remove_uninstall_registration() {
-    delete_tree_best_effort(HKEY_CURRENT_USER, UNINSTALL_REGISTRY_PATH);
-    delete_tree_best_effort(HKEY_LOCAL_MACHINE, UNINSTALL_REGISTRY_PATH);
-    delete_tree_best_effort(HKEY_CURRENT_USER, APP_REGISTRY_PATH);
-    delete_tree_best_effort(HKEY_CURRENT_USER, LEGACY_INNO_UNINSTALL_KEY);
-    delete_tree_best_effort(HKEY_LOCAL_MACHINE, LEGACY_INNO_UNINSTALL_KEY);
-
+/// Removes ARP, app, and legacy Inno registry trees across HKCU/HKLM 64/32 views.
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] if any existing registry key cannot be deleted.
+pub fn remove_uninstall_registration() -> Result<(), VnCoreError> {
+    let mut first_err: Option<VnCoreError> = None;
+    for (hive, subkey) in [
+        (HKEY_CURRENT_USER, UNINSTALL_REGISTRY_PATH),
+        (HKEY_LOCAL_MACHINE, UNINSTALL_REGISTRY_PATH),
+        (HKEY_CURRENT_USER, APP_REGISTRY_PATH),
+        (HKEY_CURRENT_USER, LEGACY_INNO_UNINSTALL_KEY),
+        (HKEY_LOCAL_MACHINE, LEGACY_INNO_UNINSTALL_KEY),
+    ] {
+        capture_first_err(&mut first_err, delete_tree_checked(hive, subkey));
+    }
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
             if let Some(root) = open_view_root(hive, view) {
-                delete_tree_best_effort(root.0, UNINSTALL_REGISTRY_PATH);
-                delete_tree_best_effort(root.0, LEGACY_INNO_UNINSTALL_KEY);
+                capture_first_err(&mut first_err, delete_tree_checked(root.0, UNINSTALL_REGISTRY_PATH));
+                capture_first_err(&mut first_err, delete_tree_checked(root.0, LEGACY_INNO_UNINSTALL_KEY));
                 if hive == HKEY_CURRENT_USER {
-                    delete_tree_best_effort(root.0, APP_REGISTRY_PATH);
+                    capture_first_err(&mut first_err, delete_tree_checked(root.0, APP_REGISTRY_PATH));
                 }
             }
         }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+fn capture_first_err(first: &mut Option<VnCoreError>, res: Result<(), VnCoreError>) {
+    if first.is_none()
+        && let Err(err) = res
+    {
+        *first = Some(err);
     }
 }
 
@@ -288,11 +304,15 @@ fn open_view_root(hive: HKEY, view: u32) -> Option<OwnedRegKey> {
     }
 }
 
-fn delete_tree_best_effort(root: HKEY, subkey: &str) {
-    if let Ok(wide) = to_wide_null(subkey) {
-        // SAFETY: `root` is a valid HKEY and `wide` is NUL-terminated.
-        unsafe {
-            let _ = RegDeleteTreeW(root, wide.as_ptr());
-        }
+fn delete_tree_checked(root: HKEY, subkey: &str) -> Result<(), VnCoreError> {
+    let wide = to_wide_null(subkey)?;
+    // SAFETY: `root` is a valid HKEY and `wide` is NUL-terminated.
+    let rc = unsafe { RegDeleteTreeW(root, wide.as_ptr()) };
+    if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(VnCoreError::Failure(format!(
+            "RegDeleteTreeW failed (win32={rc})"
+        )))
     }
 }

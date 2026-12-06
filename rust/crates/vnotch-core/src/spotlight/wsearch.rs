@@ -92,6 +92,7 @@ struct ScopeParserState {
     in_quote: bool,
     paren_depth: i32,
     prev_non_space: char,
+    ident: String,
 }
 
 fn validate_and_scope(scope: &str) -> Result<String, VnCoreError> {
@@ -103,6 +104,7 @@ fn validate_and_scope(scope: &str) -> Result<String, VnCoreError> {
         in_quote: false,
         paren_depth: 0,
         prev_non_space: '\0',
+        ident: String::new(),
     };
     let mut chars = scope.char_indices().peekable();
 
@@ -113,10 +115,28 @@ fn validate_and_scope(scope: &str) -> Result<String, VnCoreError> {
             step_unquoted_scope(ch, &mut out, &mut state)?;
         }
     }
+    validate_scope_ident(&mut state.ident, state.paren_depth)?;
     if state.in_quote || state.paren_depth != 0 {
         return Err(VnCoreError::InvalidArg("unclosed quote or paren in scope"));
     }
     Ok(out)
+}
+
+fn validate_scope_ident(ident: &mut String, paren_depth: i32) -> Result<(), VnCoreError> {
+    const BLOCKED: &[&str] = &[
+        "UNION", "SELECT", "FROM", "WHERE", "HAVING", "GROUP", "ORDER", "DROP", "INSERT",
+        "UPDATE", "DELETE",
+    ];
+    if ident.is_empty() {
+        return Ok(());
+    }
+    let bad = BLOCKED.iter().any(|kw| ident.eq_ignore_ascii_case(kw))
+        || (paren_depth == 0 && ident.eq_ignore_ascii_case("OR"));
+    ident.clear();
+    if bad {
+        return Err(VnCoreError::InvalidArg("disallowed SQL keyword in scope"));
+    }
+    Ok(())
 }
 
 fn step_quoted_scope(
@@ -149,20 +169,24 @@ fn step_unquoted_scope(
     out: &mut String,
     state: &mut ScopeParserState,
 ) -> Result<(), VnCoreError> {
+    let is_ident_digit = ch.is_ascii_digit()
+        && (state.prev_non_space.is_ascii_alphanumeric() || state.prev_non_space == '_');
+    if ch.is_ascii_alphabetic() || matches!(ch, '.' | '_') || is_ident_digit {
+        state.ident.push(ch);
+        state.prev_non_space = ch;
+        out.push(ch);
+        return Ok(());
+    }
+    validate_scope_ident(&mut state.ident, state.paren_depth)?;
     match ch {
         ' ' => out.push(' '),
-        '(' => {
-            state.paren_depth += 1;
-            state.prev_non_space = '(';
-            out.push('(');
-        }
-        ')' => {
-            state.paren_depth -= 1;
+        '(' | ')' => {
+            state.paren_depth += if ch == '(' { 1 } else { -1 };
             if state.paren_depth < 0 {
                 return Err(VnCoreError::InvalidArg("unmatched ')' in scope"));
             }
-            state.prev_non_space = ')';
-            out.push(')');
+            state.prev_non_space = ch;
+            out.push(ch);
         }
         '\'' => {
             if !matches!(state.prev_non_space, '=' | '>' | 'E' | 'e') {
@@ -171,15 +195,9 @@ fn step_unquoted_scope(
             state.in_quote = true;
             out.push('\'');
         }
-        c if c.is_ascii_alphabetic() || matches!(c, '.' | '_' | '=' | '<' | '>') => {
-            state.prev_non_space = c;
-            out.push(c);
-        }
-        c if c.is_ascii_digit()
-            && (state.prev_non_space.is_ascii_alphanumeric() || state.prev_non_space == '_') =>
-        {
-            state.prev_non_space = c;
-            out.push(c);
+        '=' | '<' | '>' => {
+            state.prev_non_space = ch;
+            out.push(ch);
         }
         _ => return Err(VnCoreError::InvalidArg("disallowed token in scope")),
     }
@@ -428,7 +446,17 @@ mod tests {
             build_wsearch_query_sql(WSearchSqlRequest {
                 sanitized: "notes",
                 original: "notes",
-                scope: "http://example.com",
+                scope: "AND SCOPE='file:' OR System.ItemNameDisplay LIKE '%'",
+                is_explicit_path: false,
+                fetch: 10,
+            })
+            .is_err()
+        );
+        assert!(
+            build_wsearch_query_sql(WSearchSqlRequest {
+                sanitized: "notes",
+                original: "notes",
+                scope: "AND SCOPE='file:' UNION SELECT 1",
                 is_explicit_path: false,
                 fetch: 10,
             })

@@ -370,17 +370,19 @@ fn stop_playback_on(session: &NoiseSession, fade_seconds: f32) {
 struct NoiseAudioDevice {
     wave_out: WaveOutGuard,
     done_event: SharedEvent,
-    headers: [WAVEHDR; BUFFER_COUNT],
+    headers: Box<[WAVEHDR; BUFFER_COUNT]>,
     pcms: Vec<Vec<i16>>,
 }
 
-fn prepare_noise_buffers(hwo: HWAVEOUT) -> Result<([WAVEHDR; BUFFER_COUNT], Vec<Vec<i16>>), u32> {
+type PreparedNoiseBuffers = (Box<[WAVEHDR; BUFFER_COUNT]>, Vec<Vec<i16>>);
+
+fn prepare_noise_buffers(hwo: HWAVEOUT) -> Result<PreparedNoiseBuffers, u32> {
     let hdr_size = u32::try_from(size_of::<WAVEHDR>()).unwrap_or(0);
     let byte_len = u32::try_from(NOISE_FRAMES_PER_BUFFER * 4).unwrap_or(0);
     let mut pcms: Vec<Vec<i16>> = (0..BUFFER_COUNT)
         .map(|_| vec![0_i16; NOISE_FRAMES_PER_BUFFER * 2])
         .collect();
-    let mut headers = [WAVEHDR::default(); BUFFER_COUNT];
+    let mut headers = Box::new([WAVEHDR::default(); BUFFER_COUNT]);
     for idx in 0..BUFFER_COUNT {
         headers[idx].lpData = pcms[idx].as_mut_ptr().cast::<u8>();
         headers[idx].dwBufferLength = byte_len;
@@ -439,19 +441,29 @@ impl NoiseAudioDevice {
         })
     }
 
-    fn cleanup(mut self) {
+    fn cleanup(&mut self) {
+        if self.wave_out.0.is_null() {
+            return;
+        }
         // SAFETY: Reset stops WinMM playback before unpreparing headers and closing handle.
         unsafe {
             let _ = waveOutReset(self.wave_out.0);
-            for hdr in &mut self.headers {
+            for hdr in &mut *self.headers {
                 let _ = waveOutUnprepareHeader(
                     self.wave_out.0,
                     &raw mut *hdr,
                     u32::try_from(size_of::<WAVEHDR>()).unwrap_or(0),
                 );
             }
+            let _ = waveOutClose(self.wave_out.0);
         }
-        drop(self.wave_out);
+        self.wave_out.0 = std::ptr::null_mut();
+    }
+}
+
+impl Drop for NoiseAudioDevice {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 
@@ -547,7 +559,9 @@ fn refill_completed_buffers(
     let shutting_down = shutdown.load(Ordering::Acquire);
     let mut all_faded = true;
     for idx in 0..BUFFER_COUNT {
-        let buf_idle = !stream.submitted[idx] || (dev.headers[idx].dwFlags & 1) != 0;
+        // SAFETY: `dev.headers[idx]` stays heap-pinned; volatile read observes WinMM's asynchronous `WHDR_DONE`.
+        let flags = unsafe { std::ptr::read_volatile(&raw const dev.headers[idx].dwFlags) };
+        let buf_idle = !stream.submitted[idx] || (flags & 1) != 0;
         if !buf_idle {
             all_faded = false;
             continue;

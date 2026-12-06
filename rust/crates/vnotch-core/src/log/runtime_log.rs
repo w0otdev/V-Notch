@@ -122,7 +122,6 @@ enum LogCommand {
         crash_path: Option<PathBuf>,
         ack: Sender<()>,
     },
-    Shutdown(Sender<()>),
 }
 
 struct SharedState {
@@ -137,6 +136,8 @@ struct SharedState {
 /// Asynchronous bounded runtime log engine backed by a dedicated `"vnotch-log-writer"` thread.
 pub struct RuntimeLogEngine {
     tx: Sender<LogCommand>,
+    stop_tx: Sender<()>,
+    done_rx: Receiver<()>,
     shared: Arc<SharedState>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -152,18 +153,11 @@ impl RuntimeLogEngine {
         min_level: LogLevel,
         force_rotate: bool,
     ) -> Result<Self, VnCoreError> {
-        if log_path.as_os_str().is_empty() {
-            return Err(VnCoreError::InvalidArg("log_path cannot be empty"));
-        }
-        if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-        }
-        rotate_if_needed(log_path, force_rotate, 0);
-        let session_header = format!("[{}] [SYSTEM] New session started\r\n", format_utc_now());
-        fs::write(log_path, session_header.as_bytes())
-            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+        prepare_log_file(log_path, force_rotate)?;
 
         let (tx, rx) = bounded(CRITICAL_QUEUE_CAPACITY);
+        let (stop_tx, stop_rx) = bounded(1);
+        let (done_tx, done_rx) = bounded(0);
         let shared = Arc::new(SharedState {
             min_level: AtomicI32::new(min_level as i32),
             disk_enabled: AtomicBool::new(min_level != LogLevel::None),
@@ -176,11 +170,17 @@ impl RuntimeLogEngine {
         let path_owned = log_path.to_path_buf();
         let handle = thread::Builder::new()
             .name("vnotch-log-writer".to_owned())
-            .spawn(move || writer_loop(&path_owned, &rx, &worker_shared))
+            .spawn(move || {
+                let _done_tx = done_tx;
+                writer_loop(&path_owned, &rx, &stop_rx, &worker_shared);
+                drop(rx);
+            })
             .map_err(|e| VnCoreError::Failure(e.to_string()))?;
 
         Ok(Self {
             tx,
+            stop_tx,
+            done_rx,
             shared,
             worker: Mutex::new(Some(handle)),
         })
@@ -282,12 +282,12 @@ impl RuntimeLogEngine {
         }
         let (ack_tx, ack_rx) = bounded(1);
         let timeout = Duration::from_millis(u64::from(timeout_ms));
+        let deadline = Instant::now() + timeout;
         self.tx
             .send_timeout(LogCommand::Flush(ack_tx), timeout)
             .map_err(|_| VnCoreError::Failure("log flush enqueue timed out".to_owned()))?;
-        ack_rx
-            .recv_timeout(timeout)
-            .map_err(|_| VnCoreError::Failure("log flush wait timed out".to_owned()))
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.wait_sync_ack(&ack_rx, remaining, "log flush wait timed out")
     }
 
     /// Clears runtime log, `.old` backup, and optional crash log files safely on the writer thread.
@@ -300,6 +300,7 @@ impl RuntimeLogEngine {
         }
         let (ack_tx, ack_rx) = bounded(1);
         let timeout = Duration::from_millis(u64::from(DEFAULT_SHUTDOWN_TIMEOUT_MS));
+        let deadline = Instant::now() + timeout;
         self.tx
             .send_timeout(
                 LogCommand::Clear {
@@ -311,9 +312,8 @@ impl RuntimeLogEngine {
                 timeout,
             )
             .map_err(|_| VnCoreError::Failure("log clear enqueue timed out".to_owned()))?;
-        ack_rx
-            .recv_timeout(timeout)
-            .map_err(|_| VnCoreError::Failure("log clear wait timed out".to_owned()))
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.wait_sync_ack(&ack_rx, remaining, "log clear wait timed out")
     }
 
     /// Drains pending entries and stops the writer thread within `timeout_ms`.
@@ -325,18 +325,11 @@ impl RuntimeLogEngine {
         if self.shared.stop_requested.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let (ack_tx, ack_rx) = bounded(1);
+        let _ = self.stop_tx.try_send(());
         let timeout = Duration::from_millis(u64::from(timeout_ms));
-        let deadline = Instant::now() + timeout;
-        match self.tx.send_timeout(LogCommand::Shutdown(ack_tx), timeout) {
-            Ok(()) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if ack_rx.recv_timeout(remaining).is_err() {
-                    return Err(VnCoreError::Failure("log shutdown timed out".to_owned()));
-                }
-            }
-            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {}
-            Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+        match self.done_rx.recv_timeout(timeout) {
+            Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 return Err(VnCoreError::Failure("log shutdown timed out".to_owned()));
             }
         }
@@ -344,6 +337,25 @@ impl RuntimeLogEngine {
             let _ = handle.join();
         }
         Ok(())
+    }
+
+    fn wait_sync_ack(
+        &self,
+        ack_rx: &Receiver<()>,
+        timeout: Duration,
+        err_msg: &str,
+    ) -> Result<(), VnCoreError> {
+        crossbeam_channel::select! {
+            recv(ack_rx) -> res => res.map_err(|_| VnCoreError::Failure(err_msg.to_owned())),
+            recv(self.done_rx) -> _ => {
+                if self.shared.stop_requested.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(VnCoreError::Failure(err_msg.to_owned()))
+                }
+            }
+            default(timeout) => Err(VnCoreError::Failure(err_msg.to_owned())),
+        }
     }
 }
 
@@ -353,12 +365,22 @@ impl Drop for RuntimeLogEngine {
     }
 }
 
+fn prepare_log_file(log_path: &Path, force_rotate: bool) -> Result<(), VnCoreError> {
+    if log_path.as_os_str().is_empty() {
+        return Err(VnCoreError::InvalidArg("log_path cannot be empty"));
+    }
+    if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    }
+    rotate_if_needed(log_path, force_rotate, 0);
+    write_session_header(log_path, force_rotate)
+}
+
 struct WriterBatch {
     text: String,
     entries: usize,
     flushes: Vec<Sender<()>>,
     clears: Vec<(Option<PathBuf>, Sender<()>)>,
-    shutdown_ack: Option<Sender<()>>,
 }
 
 impl WriterBatch {
@@ -368,7 +390,6 @@ impl WriterBatch {
             entries: 0,
             flushes: Vec::new(),
             clears: Vec::new(),
-            shutdown_ack: None,
         }
     }
 
@@ -381,27 +402,26 @@ impl WriterBatch {
             }
             LogCommand::Flush(ack) => self.flushes.push(ack),
             LogCommand::Clear { crash_path, ack } => self.clears.push((crash_path, ack)),
-            LogCommand::Shutdown(ack) => {
-                if self.shutdown_ack.is_none() {
-                    self.shutdown_ack = Some(ack);
-                }
-            }
         }
     }
 
     fn has_sync_barrier(&self) -> bool {
-        self.shutdown_ack.is_some() || !self.flushes.is_empty() || !self.clears.is_empty()
+        !self.flushes.is_empty() || !self.clears.is_empty()
     }
 }
 
-fn writer_loop(path: &Path, rx: &Receiver<LogCommand>, shared: &SharedState) {
+fn writer_loop(
+    path: &Path,
+    rx: &Receiver<LogCommand>,
+    stop_rx: &Receiver<()>,
+    shared: &SharedState,
+) {
     let mut batch = WriterBatch::new();
-    loop {
-        let Ok(first) = rx.recv() else { break };
-        batch.push(first, shared);
-        collect_batch_window(&mut batch, rx, shared);
-        let stopping =
-            batch.shutdown_ack.is_some() || shared.stop_requested.load(Ordering::Acquire);
+    while let Some(mut stopping) = wait_next_or_stop(&mut batch, rx, stop_rx, shared) {
+        if !stopping {
+            collect_batch_window(&mut batch, rx, stop_rx, shared);
+            stopping = shared.stop_requested.load(Ordering::Acquire);
+        }
         if stopping {
             while let Ok(cmd) = rx.try_recv() {
                 batch.push(cmd, shared);
@@ -415,9 +435,6 @@ fn writer_loop(path: &Path, rx: &Receiver<LogCommand>, shared: &SharedState) {
             best_effort_clear_files(path, crash_path.as_deref());
             let _ = ack.send(());
         }
-        if let Some(ack) = batch.shutdown_ack.take() {
-            let _ = ack.send(());
-        }
         if stopping {
             break;
         }
@@ -425,7 +442,30 @@ fn writer_loop(path: &Path, rx: &Receiver<LogCommand>, shared: &SharedState) {
     }
 }
 
-fn collect_batch_window(batch: &mut WriterBatch, rx: &Receiver<LogCommand>, shared: &SharedState) {
+fn wait_next_or_stop(
+    batch: &mut WriterBatch,
+    rx: &Receiver<LogCommand>,
+    stop_rx: &Receiver<()>,
+    shared: &SharedState,
+) -> Option<bool> {
+    crossbeam_channel::select! {
+        recv(rx) -> msg => match msg {
+            Ok(cmd) => {
+                batch.push(cmd, shared);
+                Some(false)
+            }
+            Err(_) => None,
+        },
+        recv(stop_rx) -> _ => Some(true),
+    }
+}
+
+fn collect_batch_window(
+    batch: &mut WriterBatch,
+    rx: &Receiver<LogCommand>,
+    stop_rx: &Receiver<()>,
+    shared: &SharedState,
+) {
     if batch.has_sync_barrier() || shared.stop_requested.load(Ordering::Acquire) {
         return;
     }
@@ -438,12 +478,16 @@ fn collect_batch_window(batch: &mut WriterBatch, rx: &Receiver<LogCommand>, shar
         if remaining.is_zero() {
             break;
         }
-        let Ok(cmd) = rx.recv_timeout(remaining) else {
-            break;
-        };
-        batch.push(cmd, shared);
-        if batch.has_sync_barrier() {
-            break;
+        crossbeam_channel::select! {
+            recv(rx) -> msg => {
+                let Ok(cmd) = msg else { break };
+                batch.push(cmd, shared);
+                if batch.has_sync_barrier() {
+                    break;
+                }
+            }
+            recv(stop_rx) -> _ => break,
+            default(remaining) => break,
         }
     }
 }
@@ -478,6 +522,19 @@ fn best_effort_clear_files(log_path: &Path, crash_path: Option<&Path>) {
         let _ = fs::remove_file(crash);
         let _ = fs::remove_file(backup_path_for(crash));
     }
+}
+
+fn write_session_header(log_path: &Path, force_rotate: bool) -> Result<(), VnCoreError> {
+    let header = format!("[{}] [SYSTEM] New session started\r\n", format_utc_now());
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(!force_rotate)
+        .write(true)
+        .truncate(force_rotate)
+        .open(log_path)
+        .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    file.write_all(header.as_bytes())
+        .map_err(|e| VnCoreError::Failure(e.to_string()))
 }
 
 fn rotate_if_needed(path: &Path, force_session_rotation: bool, incoming_bytes: i32) -> bool {
@@ -656,18 +713,21 @@ mod tests {
     #[test]
     fn shutdown_completes_when_channel_is_full() {
         let dir = std::env::temp_dir().join("vnotch-core-runtime-log-full-shutdown-test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let log_path = dir.join("runtime.log");
+        for iter in 0..16 {
+            let iter_dir = dir.join(format!("iter-{iter}"));
+            let _ = fs::remove_dir_all(&iter_dir);
+            fs::create_dir_all(&iter_dir).unwrap();
+            let log_path = iter_dir.join("runtime.log");
 
-        let engine = RuntimeLogEngine::create(&log_path, LogLevel::Info, true).unwrap();
-        while engine
-            .tx
-            .try_send(LogCommand::Line("saturated line\n".to_owned()))
-            .is_ok()
-        {}
-        engine.shutdown(5_000).unwrap();
-        assert!(engine.worker.lock().is_none());
+            let engine = RuntimeLogEngine::create(&log_path, LogLevel::Info, true).unwrap();
+            while engine
+                .tx
+                .try_send(LogCommand::Line("saturated line\n".to_owned()))
+                .is_ok()
+            {}
+            engine.shutdown(5_000).unwrap();
+            assert!(engine.worker.lock().is_none());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

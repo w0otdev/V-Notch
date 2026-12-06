@@ -115,6 +115,7 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
         [property: JsonPropertyName("error")] string? Error = null);
 
     private const int MaxHookBodyBytes = 20 * 1024 * 1024;
+    private readonly object _hookGate = new();
     private GCHandle _httpHookHandle;
     private GCHandle _signatureHookHandle;
 
@@ -852,7 +853,7 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
         }
         finally
         {
-            reasonBytes.Free();
+            reasonBytes.FreeBestEffort();
         }
     }
 
@@ -862,23 +863,27 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
         ArgumentNullException.ThrowIfNull(httpClient);
 
         GCHandle nextHandle = GCHandle.Alloc(new HttpHookContext(httpClient, cancellationToken));
-        GCHandle oldHandle = _httpHookHandle;
+        GCHandle oldHandle = default;
         bool installed = false;
         bool addedRef = false;
         try
         {
-            DangerousAddRef(ref addedRef);
-            var hook = new VnUpdaterHttpHook
+            lock (_hookGate)
             {
-                FetchFn = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, uint, VnOwnedBytes*, int>)&OnHttpHookFetch,
-                FreeFn = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, uint, int>)&OnHttpHookFree,
-                Ctx = GCHandle.ToIntPtr(nextHandle)
-            };
-            NativeResult.RequireSuccess(
-                vn_updater_set_http_hook((long)DangerousGetHandle(), &hook),
-                nameof(vn_updater_set_http_hook));
-            _httpHookHandle = nextHandle;
-            installed = true;
+                DangerousAddRef(ref addedRef);
+                oldHandle = _httpHookHandle;
+                var hook = new VnUpdaterHttpHook
+                {
+                    FetchFn = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, uint, VnOwnedBytes*, int>)&OnHttpHookFetch,
+                    FreeFn = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, uint, int>)&OnHttpHookFree,
+                    Ctx = GCHandle.ToIntPtr(nextHandle)
+                };
+                NativeResult.RequireSuccess(
+                    vn_updater_set_http_hook((long)DangerousGetHandle(), &hook),
+                    nameof(vn_updater_set_http_hook));
+                _httpHookHandle = nextHandle;
+                installed = true;
+            }
         }
         finally
         {
@@ -1070,22 +1075,26 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
         ArgumentNullException.ThrowIfNull(validator);
 
         GCHandle nextHandle = GCHandle.Alloc(validator);
-        GCHandle oldHandle = _signatureHookHandle;
+        GCHandle oldHandle = default;
         bool installed = false;
         bool addedRef = false;
         try
         {
-            DangerousAddRef(ref addedRef);
-            var hook = new VnUpdaterSignatureHook
+            lock (_hookGate)
             {
-                VerifyFn = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, uint, int>)&OnSignatureHookVerify,
-                Ctx = GCHandle.ToIntPtr(nextHandle)
-            };
-            NativeResult.RequireSuccess(
-                vn_updater_set_signature_hook((long)DangerousGetHandle(), &hook),
-                nameof(vn_updater_set_signature_hook));
-            _signatureHookHandle = nextHandle;
-            installed = true;
+                DangerousAddRef(ref addedRef);
+                oldHandle = _signatureHookHandle;
+                var hook = new VnUpdaterSignatureHook
+                {
+                    VerifyFn = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, uint, int>)&OnSignatureHookVerify,
+                    Ctx = GCHandle.ToIntPtr(nextHandle)
+                };
+                NativeResult.RequireSuccess(
+                    vn_updater_set_signature_hook((long)DangerousGetHandle(), &hook),
+                    nameof(vn_updater_set_signature_hook));
+                _signatureHookHandle = nextHandle;
+                installed = true;
+            }
         }
         finally
         {
@@ -1108,14 +1117,18 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static unsafe int OnSignatureHookVerify(nint ctxPtr, byte* pathUtf8, uint pathLen)
     {
-        if (ctxPtr == 0)
-        {
-            return 0;
-        }
-
         try
         {
-            var validator = (Func<string, bool>)GCHandle.FromIntPtr(ctxPtr).Target!;
+            if (ctxPtr == 0)
+            {
+                return 0;
+            }
+
+            if (GCHandle.FromIntPtr(ctxPtr).Target is not Func<string, bool> validator)
+            {
+                return 0;
+            }
+
             string path = pathUtf8 is null || pathLen == 0
                 ? string.Empty
                 : Encoding.UTF8.GetString(new ReadOnlySpan<byte>(pathUtf8, checked((int)pathLen)));
@@ -1134,56 +1147,73 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
         uint reqLen,
         VnOwnedBytes* outRespJson)
     {
-        if (outRespJson is null || ctxPtr == 0)
+        try
+        {
+            if (outRespJson is null || ctxPtr == 0)
+            {
+                return (int)NativeStatus.InvalidArgument;
+            }
+
+            *outRespJson = default;
+            HookHttpResponseDto dto;
+            try
+            {
+                if (reqJsonPtr is null || reqLen == 0 || reqLen > 1_048_576)
+                {
+                    dto = new HookHttpResponseDto(0, Error: "Invalid HTTP hook request payload.");
+                }
+                else if (GCHandle.FromIntPtr(ctxPtr).Target is not HttpHookContext ctx)
+                {
+                    dto = new HookHttpResponseDto(0, Error: "HTTP hook context released.");
+                }
+                else
+                {
+                    HookHttpRequestDto? req = JsonSerializer.Deserialize<HookHttpRequestDto>(
+                        new ReadOnlySpan<byte>(reqJsonPtr, checked((int)reqLen)),
+                        JsonOptions);
+                    dto = req is null || string.IsNullOrEmpty(req.Url)
+                        ? new HookHttpResponseDto(0, Error: "HTTP hook request missing URL.")
+                        : ExecuteHttpHookRequest(ctx, req);
+                }
+            }
+            catch (Exception ex)
+            {
+                dto = new HookHttpResponseDto(0, Error: ex.Message);
+            }
+
+            byte[] respUtf8 = JsonSerializer.SerializeToUtf8Bytes(dto);
+            nint unmanaged = Marshal.AllocHGlobal(respUtf8.Length);
+            Marshal.Copy(respUtf8, 0, unmanaged, respUtf8.Length);
+            *outRespJson = new VnOwnedBytes
+            {
+                Ptr = unmanaged,
+                Len = checked((uint)respUtf8.Length),
+                Reserved = 0
+            };
+            return (int)NativeStatus.Ok;
+        }
+        catch
         {
             return (int)NativeStatus.InvalidArgument;
         }
-
-        *outRespJson = default;
-        HookHttpResponseDto dto;
-        try
-        {
-            if (reqJsonPtr is null || reqLen == 0 || reqLen > 1_048_576)
-            {
-                dto = new HookHttpResponseDto(0, Error: "Invalid HTTP hook request payload.");
-            }
-            else
-            {
-                var ctx = (HttpHookContext)GCHandle.FromIntPtr(ctxPtr).Target!;
-                HookHttpRequestDto? req = JsonSerializer.Deserialize<HookHttpRequestDto>(
-                    new ReadOnlySpan<byte>(reqJsonPtr, checked((int)reqLen)),
-                    JsonOptions);
-                dto = req is null || string.IsNullOrEmpty(req.Url)
-                    ? new HookHttpResponseDto(0, Error: "HTTP hook request missing URL.")
-                    : ExecuteHttpHookRequest(ctx, req);
-            }
-        }
-        catch (Exception ex)
-        {
-            dto = new HookHttpResponseDto(0, Error: ex.Message);
-        }
-
-        byte[] respUtf8 = JsonSerializer.SerializeToUtf8Bytes(dto);
-        nint unmanaged = Marshal.AllocHGlobal(respUtf8.Length);
-        Marshal.Copy(respUtf8, 0, unmanaged, respUtf8.Length);
-        *outRespJson = new VnOwnedBytes
-        {
-            Ptr = unmanaged,
-            Len = checked((uint)respUtf8.Length),
-            Reserved = 0
-        };
-        return (int)NativeStatus.Ok;
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static unsafe int OnHttpHookFree(nint ctxPtr, byte* ptr, uint len)
     {
-        if (ptr is not null)
+        try
         {
-            Marshal.FreeHGlobal((nint)ptr);
-        }
+            if (ptr is not null)
+            {
+                Marshal.FreeHGlobal((nint)ptr);
+            }
 
-        return (int)NativeStatus.Ok;
+            return (int)NativeStatus.Ok;
+        }
+        catch
+        {
+            return (int)NativeStatus.Ok;
+        }
     }
 
     private static HookHttpResponseDto ExecuteHttpHookRequest(HttpHookContext ctx, HookHttpRequestDto req)
@@ -1302,14 +1332,24 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
     protected override bool ReleaseHandle()
     {
         int rc = vn_updater_destroy((long)handle);
-        if (_httpHookHandle.IsAllocated)
+        GCHandle httpHook;
+        GCHandle sigHook;
+        lock (_hookGate)
         {
-            _httpHookHandle.Free();
+            httpHook = _httpHookHandle;
+            _httpHookHandle = default;
+            sigHook = _signatureHookHandle;
+            _signatureHookHandle = default;
         }
 
-        if (_signatureHookHandle.IsAllocated)
+        if (httpHook.IsAllocated)
         {
-            _signatureHookHandle.Free();
+            httpHook.Free();
+        }
+
+        if (sigHook.IsAllocated)
+        {
+            sigHook.Free();
         }
 
         return rc == (int)NativeStatus.Ok;

@@ -11,7 +11,7 @@ use crate::seam::FileReplacer;
 use crate::settings::search::normalize;
 
 use super::catalog::{SpotlightResultKind, is_known_system_target};
-use super::ranker::{SpotlightSearchItem, score_item_with_presentation};
+use super::ranker::{PreparedSpotlightQuery, SpotlightSearchItem};
 use super::visibility::{
     HIDDEN_EXTENSIONS, VisibilityFlags, equals_icase, get_extension, is_path_fully_qualified,
     is_unc_path, normalize_slashes, should_include, starts_with_icase,
@@ -198,7 +198,6 @@ impl SpotlightPreferencesModel {
     {
         let mut parsed: SpotlightPreferencesState = serde_json::from_str(json)
             .map_err(|_| VnCoreError::InvalidArg("malformed preferences JSON"))?;
-        let _ = parsed.apps.iter().len();
         parsed.apps.retain(|a| !a.target.trim().is_empty());
         let mut pinned_count = 0usize;
         for app in &mut parsed.apps {
@@ -222,7 +221,6 @@ impl SpotlightPreferencesModel {
             }
         }
         parsed.excluded_folders = cleaned_folders;
-        let _ = serde_json::to_string(&parsed);
         Ok(Self { state: parsed })
     }
 
@@ -383,36 +381,53 @@ impl SpotlightPreferencesModel {
         if self.state.apps.is_empty() {
             return Vec::new();
         }
-        let norm_q = normalize(query, None);
+        let prepared = PreparedSpotlightQuery::new(query);
         let mut results = Vec::new();
         for app in &self.state.apps {
-            let mut item = SpotlightSearchItem::new(
-                app.id.clone(),
-                SpotlightResultKind::Application,
-                app.title.clone(),
-                app.target.clone(),
-            )
-            .with_subtitle("spotlight.kind.application");
-            item.icon_path.clone_from(&app.icon_path);
-            item.is_pinned = app.pinned;
-
-            let norm_alias = normalize(&app.alias, None);
-            let base = if norm_q.is_empty() {
-                0.0
-            } else {
-                score_item_with_presentation(&item, query)
-            };
-            let score = compute_preference_score(base, &norm_q, &norm_alias, app.pinned);
-            if score > 0.0
-                && !self.is_excluded(&item.target)
-                && !is_unc_path(&item.target)
-                && target_exists(&item.target)
-            {
-                item.score = score;
+            if let Some(item) = self.score_pref_app(app, prepared.as_ref(), &target_exists) {
                 results.push(item);
             }
         }
         results
+    }
+
+    fn score_pref_app<F>(
+        &self,
+        app: &AppPreference,
+        prepared: Option<&PreparedSpotlightQuery>,
+        target_exists: &F,
+    ) -> Option<SpotlightSearchItem>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let norm_q = prepared.map_or("", PreparedSpotlightQuery::norm_query);
+        let mut item = SpotlightSearchItem::new(
+            app.id.clone(),
+            SpotlightResultKind::Application,
+            app.title.clone(),
+            app.target.clone(),
+        )
+        .with_subtitle("spotlight.kind.application");
+        item.icon_path.clone_from(&app.icon_path);
+        item.is_pinned = app.pinned;
+
+        let norm_alias = if app.alias.is_empty() {
+            String::new()
+        } else {
+            normalize(&app.alias, None)
+        };
+        let base = prepared.map_or(0.0, |q| q.score_item_with_presentation(&item));
+        let score = compute_preference_score(base, norm_q, &norm_alias, app.pinned);
+        if score > 0.0
+            && !self.is_excluded(&item.target)
+            && !is_unc_path(&item.target)
+            && target_exists(&item.target)
+        {
+            item.score = score;
+            Some(item)
+        } else {
+            None
+        }
     }
 
     /// Serializes and atomically writes preferences JSON to `path`.
@@ -667,13 +682,13 @@ impl SpotlightUsageModel {
         if !self.enabled || query.trim().is_empty() {
             return Vec::new();
         }
-        let norm_q = normalize(query, None);
-        if norm_q.is_empty() {
+        let Some(prepared) = PreparedSpotlightQuery::new(query) else {
             return Vec::new();
-        }
+        };
+        let norm_q = prepared.norm_query();
         let mut out = Vec::new();
         for (id, entry) in &self.entries {
-            if !entry.queries.iter().any(|q| q == &norm_q) {
+            if !entry.queries.iter().any(|q| q == norm_q) {
                 continue;
             }
             let mut item = SpotlightSearchItem::new(
@@ -684,7 +699,7 @@ impl SpotlightUsageModel {
             )
             .with_subtitle(entry.subtitle.clone());
             item.icon_path.clone_from(&entry.icon_path);
-            item.score = score_item_with_presentation(&item, query).max(1500.0);
+            item.score = prepared.score_item_with_presentation(&item).max(1500.0);
             if !prefs.is_excluded(&item.target)
                 && (ctx.is_valid_target)(&item)
                 && should_show_history_item(&item, query, prefs, ctx)

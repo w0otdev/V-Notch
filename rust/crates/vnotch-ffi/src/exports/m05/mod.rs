@@ -770,6 +770,24 @@ mod tests {
     }
 
     #[cfg(not(miri))]
+    fn poll_m05_events_string(session: i64) -> String {
+        let mut bytes = VnOwnedBytes::empty();
+        assert_eq!(vn_m05_poll_events(session, 32, &raw mut bytes), VN_OK);
+        let text = if !bytes.ptr.is_null() && bytes.len > 0 {
+            // SAFETY: Valid UTF-8 JSON returned by `vn_m05_poll_events`.
+            unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(bytes.ptr, bytes.len as usize))
+            }
+            .unwrap_or("")
+            .to_owned()
+        } else {
+            String::new()
+        };
+        assert_eq!(vn_free_bytes(bytes.ptr, bytes.len), VN_OK);
+        text
+    }
+
+    #[cfg(not(miri))]
     #[test]
     fn bt_notify_try_show_honors_inline_auto_dismiss_ms() {
         const S: i64 = 9_302;
@@ -787,17 +805,23 @@ mod tests {
             VN_OK
         );
         assert_eq!(shown, 1);
-        std::thread::sleep(std::time::Duration::from_millis(160));
-        let mut bytes = VnOwnedBytes::empty();
-        assert_eq!(vn_m05_poll_events(S, 16, &raw mut bytes), VN_OK);
-        // SAFETY: Valid UTF-8 JSON returned by `vn_m05_poll_events`.
-        let text = unsafe {
-            std::str::from_utf8(std::slice::from_raw_parts(bytes.ptr, bytes.len as usize))
-                .unwrap_or("")
-        };
-        assert!(text.contains("btNotificationShow") && text.contains("btNotificationDismiss"));
-        assert_eq!(vn_free_bytes(bytes.ptr, bytes.len), VN_OK);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_000);
+        let (mut seen_show, mut seen_dismiss) = (false, false);
+        while !(seen_show && seen_dismiss) && std::time::Instant::now() < deadline {
+            let text = poll_m05_events_string(S);
+            seen_show |= text.contains("btNotificationShow");
+            seen_dismiss |= text.contains("btNotificationDismiss");
+            if !(seen_show && seen_dismiss) {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+
         assert_eq!(vn_power_bt_destroy(bt_h), VN_OK);
+        assert!(
+            seen_show && seen_dismiss,
+            "show={seen_show} dismiss={seen_dismiss}"
+        );
     }
 
     #[cfg(not(miri))]

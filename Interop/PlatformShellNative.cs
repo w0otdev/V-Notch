@@ -893,8 +893,8 @@ internal static unsafe partial class PlatformShellNative
         }
         finally
         {
-            info.NameUtf8.Free();
-            info.ExecUtf8.Free();
+            info.NameUtf8.FreeBestEffort();
+            info.ExecUtf8.FreeBestEffort();
         }
     }
 

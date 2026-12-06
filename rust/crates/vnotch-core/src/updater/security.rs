@@ -271,11 +271,20 @@ pub fn is_official_release_url(url: &str) -> bool {
     let Some((host, path)) = parse_https_host_and_path(url) else {
         return false;
     };
-    if !host.eq_ignore_ascii_case("github.com") {
+    if !host.eq_ignore_ascii_case("github.com") || has_unsafe_url_path(path) {
         return false;
     }
     starts_with_ascii_icase(path, "/w0otdev/V-Notch/releases/download/")
         || starts_with_ascii_icase(path, "/rainaku/V-Notch/releases/download/")
+}
+
+fn has_unsafe_url_path(path: &str) -> bool {
+    path.contains('\\')
+        || path.contains("..")
+        || path
+            .as_bytes()
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"%2e"))
 }
 
 /// Returns `true` when `url` is an official release URL or trusted GitHub release CDN redirect.
@@ -332,15 +341,19 @@ fn parse_https_host_and_path(url: &str) -> Option<(&str, &str)> {
 }
 
 fn strip_ascii_icase_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        s.get(pb.len()..)
     } else {
         None
     }
 }
 
 fn starts_with_ascii_icase(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
 }
 
 /// Constant-time comparison of two 64-character SHA-256 hex digests.

@@ -39,4 +39,16 @@ internal partial struct VnOwnedBytes
 
         NativeResult.RequireSuccess(FreeBytesNative(ptr, len), "vn_free_bytes");
     }
+
+    internal void FreeBestEffort()
+    {
+        try
+        {
+            Free();
+        }
+        catch
+        {
+            // Best-effort native cleanup inside finally blocks must not drop subsequent frees or mask exceptions.
+        }
+    }
 }

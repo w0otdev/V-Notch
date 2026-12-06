@@ -3,9 +3,11 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{Sender, bounded};
+#[cfg(test)]
+use crossbeam_channel::unbounded;
 use parking_lot::Mutex;
 use vnotch_core::webcam::validate_gpu_dimensions;
 use windows::Foundation::IClosable;
@@ -42,7 +44,7 @@ static REAPER_TX: OnceLock<Option<Sender<FrameLease>>> = OnceLock::new();
 fn reap_sender() -> Option<&'static Sender<FrameLease>> {
     REAPER_TX
         .get_or_init(|| {
-            let (tx, rx) = unbounded::<FrameLease>();
+            let (tx, rx) = bounded::<FrameLease>(64);
             std::thread::Builder::new()
                 .name("vnotch-webcam-reap".to_owned())
                 .spawn(move || {
@@ -64,8 +66,9 @@ fn dispatch_reap_or_drain<T>(
     drain_inline: impl FnOnce(&mut T),
 ) {
     if let Some(tx) = sender {
-        if let Err(mut err) = tx.send(item) {
-            drain_inline(&mut err.0);
+        if let Err(err) = tx.try_send(item) {
+            let mut returned = err.into_inner();
+            drain_inline(&mut returned);
         }
     } else {
         let mut inline = item;
@@ -114,7 +117,10 @@ impl FrameLease {
         if !self.queued {
             return;
         }
-        while self.poll() == S_FALSE.0 {
+        // SAFETY: `self.context` is a valid deferred/immediate D3D11 device context.
+        unsafe { self.context.Flush() };
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while self.poll() == S_FALSE.0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         if let Some(owner) = self.owner.take() {

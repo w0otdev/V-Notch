@@ -141,7 +141,10 @@ internal sealed partial class ProgressSpringRenderer
         _state.PlaybackRate = _getPlaybackRate();
         _state.ElapsedMs = _stopwatch.Elapsed.TotalMilliseconds;
         if (vn_progress_spring_step_v2(ref _state, _state.TargetRatio, frameSeconds, out byte active) != 0)
+        {
+            Stop();
             return;
+        }
 
         if (active == 0)
         {

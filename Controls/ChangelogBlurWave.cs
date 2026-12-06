@@ -32,6 +32,7 @@ public sealed class ChangelogBlurWave : FrameworkElement
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.Linear);
         IsVisibleChanged += (_, _) => { if (!IsVisible) Stop(); };
         IsEnabledChanged += (_, _) => { if (!IsEnabled) Stop(); };
+        Unloaded += (_, _) => Stop();
     }
 
     internal void Capture(FrameworkElement viewport, Orientation axis, bool forward)
@@ -96,6 +97,7 @@ public sealed class ChangelogBlurWave : FrameworkElement
         clock.Completed += (_, _) => { if (ReferenceEquals(_clock, clock)) Stop(); };
         _clock = clock;
         Visibility = Visibility.Visible;
+        AnimationConfig.ReduceMotionChanged -= OnReduceMotionChanged;
         AnimationConfig.ReduceMotionChanged += OnReduceMotionChanged;
         _travel.ApplyAnimationClock(_axis, clock);
     }
@@ -135,7 +137,12 @@ public sealed class ChangelogBlurWave : FrameworkElement
         Visibility = Visibility.Hidden;
     }
 
-    private void OnReduceMotionChanged() { if (AnimationConfig.ReduceMotion) Stop(); }
+    private void OnReduceMotionChanged()
+    {
+        if (Dispatcher.HasShutdownStarted) return;
+        if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(OnReduceMotionChanged); return; }
+        if (AnimationConfig.ReduceMotion) Stop();
+    }
     protected override void OnRender(DrawingContext dc) => dc.DrawDrawing(_drawing);
     protected override void OnRenderSizeChanged(SizeChangedInfo info)
     {

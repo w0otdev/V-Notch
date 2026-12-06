@@ -22,8 +22,8 @@ use vnotch_core::{TranslationError, VnCoreError};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+    GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
 pub(crate) fn runtime_missing(detail: impl Into<String>) -> VnCoreError {
@@ -84,7 +84,7 @@ impl Drop for OwnedModule {
     }
 }
 
-/// Loads a DLL with restricted `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`.
+/// Loads a DLL with restricted `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`.
 pub(crate) fn load_library_restricted(path_wide_null: &[u16]) -> Result<OwnedModule, VnCoreError> {
     if path_wide_null.is_empty() || *path_wide_null.last().unwrap_or(&1) != 0 {
         return Err(runtime_missing("invalid runtime path"));
@@ -94,7 +94,7 @@ pub(crate) fn load_library_restricted(path_wide_null: &[u16]) -> Result<OwnedMod
         LoadLibraryExW(
             path_wide_null.as_ptr(),
             std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     };
     if module.is_null() {

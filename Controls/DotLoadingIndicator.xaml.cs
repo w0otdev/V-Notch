@@ -79,7 +79,12 @@ public partial class DotLoadingIndicator : UserControl
         _motion.Children.Add(wave);
     }
 
-    private void OnReduceMotionChanged() => RefreshMotion();
+    private void OnReduceMotionChanged()
+    {
+        if (Dispatcher.HasShutdownStarted) return;
+        if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(OnReduceMotionChanged); return; }
+        RefreshMotion();
+    }
     private void RefreshMotion()
     {
         bool animate = IsActive && IsLoaded && IsVisible && !AnimationConfig.ReduceMotion && SystemParameters.ClientAreaAnimation;

@@ -1041,10 +1041,29 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 fn normalize_export_path(path: &Path) -> PathBuf {
-    path.canonicalize().map_or_else(
-        |_| strip_verbatim_prefix(path),
-        |p| strip_verbatim_prefix(&p),
-    )
+    if has_parent_dir_component(path) {
+        return strip_verbatim_prefix(path);
+    }
+    if let Ok(canon) = path.canonicalize() {
+        return strip_verbatim_prefix(&canon);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon) = parent.canonicalize() {
+            let mut resolved = strip_verbatim_prefix(&canon);
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    strip_verbatim_prefix(path)
 }
 
 fn is_n_hex_uuid(s: &str) -> bool {
@@ -1052,12 +1071,10 @@ fn is_n_hex_uuid(s: &str) -> bool {
 }
 
 fn resolve_export_lease_dir(canon_root: &Path, raw_path: &Path) -> Option<PathBuf> {
-    let candidate = if raw_path.exists() {
-        normalize_export_path(raw_path)
-    } else {
-        let parent = raw_path.parent()?;
-        normalize_export_path(parent).join(raw_path.file_name()?)
-    };
+    if has_parent_dir_component(raw_path) {
+        return None;
+    }
+    let candidate = normalize_export_path(raw_path);
     let rel = candidate.strip_prefix(canon_root).ok()?;
     let mut comps = rel.components();
     let Component::Normal(scope_os) = comps.next()? else {
@@ -1287,4 +1304,39 @@ fn encode_or_validate_drop_image(req: &DropResolveInput<'_>) -> Result<Vec<u8>, 
         );
     }
     reencode_to_png(req.raw_image_bytes, MAX_DROP_PIXELS, max_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_export_lease_dir_canonicalizes_ancestors_across_missing_dirs() {
+        let Ok(uid) = EntryId::new_random() else {
+            return;
+        };
+        let uuid_hex = uid.to_n_string();
+        let root = std::env::temp_dir().join(format!("vnotch_norm_export_{uuid_hex}"));
+        let _ = fs::remove_dir_all(&root);
+        assert!(fs::create_dir_all(&root).is_ok());
+        let canon_exports = normalize_export_path(&root).join("exports");
+
+        let alt_root = PathBuf::from(root.to_string_lossy().to_ascii_lowercase());
+        let missing_personal = alt_root
+            .join("exports")
+            .join("personal")
+            .join(&uuid_hex)
+            .join("missing.txt");
+        let resolved = resolve_export_lease_dir(&canon_exports, &missing_personal);
+        assert_eq!(resolved, Some(canon_exports.join("personal").join(&uuid_hex)));
+
+        let traversal = root
+            .join("exports")
+            .join("personal")
+            .join(&uuid_hex)
+            .join("..")
+            .join("missing.txt");
+        assert_eq!(resolve_export_lease_dir(&canon_exports, &traversal), None);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

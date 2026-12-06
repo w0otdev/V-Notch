@@ -738,32 +738,35 @@ internal static unsafe partial class Win32Interop
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
         private static void OnEvent(long context, uint eventType, long hwnd)
         {
-            if (GCHandle.FromIntPtr((IntPtr)context).Target is not WinEventHook hook)
-            {
-                return;
-            }
-
-            if (Volatile.Read(ref hook._disposed) != 0)
-            {
-                return;
-            }
-
-            Volatile.Write(ref hook._activeCallbackThreadId, Environment.CurrentManagedThreadId);
             try
             {
-                hook._handler(eventType, (IntPtr)hwnd);
+                if (context == 0 || GCHandle.FromIntPtr((IntPtr)context).Target is not WinEventHook hook)
+                {
+                    return;
+                }
+
+                if (Volatile.Read(ref hook._disposed) != 0)
+                {
+                    return;
+                }
+
+                Volatile.Write(ref hook._activeCallbackThreadId, Environment.CurrentManagedThreadId);
+                try
+                {
+                    hook._handler(eventType, (IntPtr)hwnd);
+                }
+                finally
+                {
+                    Volatile.Write(ref hook._activeCallbackThreadId, 0);
+                    if (Volatile.Read(ref hook._disposeDeferred) != 0)
+                    {
+                        Interlocked.Exchange(ref hook._hookHandle, null)?.Dispose();
+                    }
+                }
             }
             catch
             {
                 // Exceptions must never unwind into the native event thunk.
-            }
-            finally
-            {
-                Volatile.Write(ref hook._activeCallbackThreadId, 0);
-                if (Volatile.Read(ref hook._disposeDeferred) != 0)
-                {
-                    Interlocked.Exchange(ref hook._hookHandle, null)?.Dispose();
-                }
             }
         }
     }

@@ -246,6 +246,14 @@ impl ClipboardVault {
                 retry_after_utc: UtcTicks(retry_after_utc_ticks),
             };
         }
+        if prepared.new_config_json.is_some()
+            && (self.epoch() != prepared.expected_epoch || self.is_configured())
+        {
+            return ClipboardUnlockResult {
+                status: ClipboardUnlockStatus::InvalidPin,
+                retry_after_utc: UtcTicks(0),
+            };
+        }
         if self.epoch() != prepared.expected_epoch {
             return self.handle_stale_epoch_unlock(prepared.outcome.is_ok(), now_ticks);
         }
