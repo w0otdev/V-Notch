@@ -29,10 +29,7 @@ public partial class SpotlightWindow
     private Size _lastClipSize;
     private CornerRadius _lastClipCornerRadius;
     private double _lastClipPowerFactor = double.NaN;
-    private bool? _cachedSystemTransparency;
-    private long _lastTransparencyCheckTicks;
     private UiScheduledTimer? _glassResourceExpiry;
-    private readonly Func<bool>? _systemTransparencyOverride;
 
     private void RetainGlassForReopen()
     {
@@ -161,24 +158,6 @@ public partial class SpotlightWindow
 
         if (IsLiquidGlassEnabled)
         {
-            bool sysTrans = IsSystemTransparencyEnabled();
-            if (!sysTrans)
-            {
-                Shell.Background = (Brush)FindResource("ShellBrush");
-                CompositionTarget.Rendering -= OnLiquidGlassFrameUpdate;
-                GlassMaterialClipHost.Visibility = Visibility.Collapsed;
-                GlassBackdropHost.Visibility = Visibility.Collapsed;
-                GlassBackdropHost.Background = null;
-                GlassTintOverlay.Visibility = Visibility.Collapsed;
-                SetOpticalRimVisibility(Visibility.Collapsed);
-                if (GlassDarkOverlay != null) GlassDarkOverlay.Visibility = Visibility.Collapsed;
-
-                _liquidGlass?.Stop();
-                DetachGpuRefraction();
-                CompositionTarget.Rendering -= OnLiquidGlassFrameUpdate;
-                return;
-            }
-
             Shell.Background = Brushes.Transparent;
             Shell.BorderThickness = new Thickness(0);
             GlassBackdropHost.Background = _glassBaseFill;
@@ -900,20 +879,6 @@ public partial class SpotlightWindow
         {
             return 1.0;
         }
-    }
-
-    private bool IsSystemTransparencyEnabled()
-    {
-        if (_systemTransparencyOverride != null) return _systemTransparencyOverride();
-
-        long now = Environment.TickCount64;
-        if (_cachedSystemTransparency.HasValue && now - _lastTransparencyCheckTicks < 5000)
-            return _cachedSystemTransparency.Value;
-
-        _lastTransparencyCheckTicks = now;
-        bool enabled = LiquidGlassSurfaceBinder.ReadSystemTransparencySetting();
-        _cachedSystemTransparency = enabled;
-        return enabled;
     }
 
     private static SolidColorBrush CreateFrozenBrush(byte a, byte r, byte g, byte b)

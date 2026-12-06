@@ -198,15 +198,15 @@
           "Microsoft.Extensions.DependencyInjection": "[8.0.1, )",
           "Microsoft.ML.OnnxRuntime.DirectML": "[1.24.4, )",
           "Microsoft.Web.WebView2": "[1.0.4078.44, )",
-          "VNotch.Application": "[2.5.0, )",
-          "VNotch.Core": "[2.5.0, )",
+          "VNotch.Application": "[2.5.1, )",
+          "VNotch.Core": "[2.5.1, )",
           "Vortice.Direct3D9": "[3.8.3, )"
         }
       },
       "vnotch.application": {
         "type": "Project",
         "dependencies": {
-          "VNotch.Core": "[2.5.0, )"
+          "VNotch.Core": "[2.5.1, )"
         }
       },
       "vnotch.core": {

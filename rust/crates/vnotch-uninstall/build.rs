@@ -28,7 +28,7 @@ const UNINSTALLER_KEYS: &[&str] = &[
 
 const UNINSTALL_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="2.5.0.0" processorArchitecture="amd64" name="VNotch.Uninstall" type="win32"/>
+  <assemblyIdentity version="2.5.1.0" processorArchitecture="amd64" name="VNotch.Uninstall" type="win32"/>
   <description>V-Notch Uninstaller</description>
   <dependency>
     <dependentAssembly>
