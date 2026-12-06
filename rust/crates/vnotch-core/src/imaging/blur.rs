@@ -111,20 +111,27 @@ pub fn darken_pixels_in_place(pixels: &mut [u8], factor: f32) -> Result<(), VnCo
         return Err(VnCoreError::InvalidArg("darken factor must be finite"));
     }
     let clamped = factor.clamp(0.0, 1.0);
-    for chunk in pixels.chunks_mut(4) {
-        if chunk.len() < 3 {
-            break;
-        }
+    if clamped.to_bits() == 1.0_f32.to_bits() {
+        return Ok(());
+    }
+    let mut lut = [0u8; 256];
+    for v in 0u8..=255 {
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "clamped is in [0.0, 1.0]; product fits in u8"
         )]
         {
-            chunk[0] = (f32::from(chunk[0]) * clamped) as u8;
-            chunk[1] = (f32::from(chunk[1]) * clamped) as u8;
-            chunk[2] = (f32::from(chunk[2]) * clamped) as u8;
+            lut[usize::from(v)] = (f32::from(v) * clamped) as u8;
         }
+    }
+    for chunk in pixels.chunks_mut(4) {
+        if chunk.len() < 3 {
+            break;
+        }
+        chunk[0] = lut[usize::from(chunk[0])];
+        chunk[1] = lut[usize::from(chunk[1])];
+        chunk[2] = lut[usize::from(chunk[2])];
     }
     Ok(())
 }
@@ -136,20 +143,27 @@ pub fn brighten_bgra_in_place(pixels: &mut [u8], factor: f32) {
     } else {
         1.0
     };
-    for chunk in pixels.chunks_mut(4) {
-        if chunk.len() < 3 {
-            break;
-        }
+    if safe_factor.to_bits() == 1.0_f32.to_bits() {
+        return;
+    }
+    let mut lut = [0u8; 256];
+    for v in 0u8..=255 {
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "Product is clamped to [0.0, 255.0]"
         )]
         {
-            chunk[0] = (f32::from(chunk[0]) * safe_factor).min(255.0) as u8;
-            chunk[1] = (f32::from(chunk[1]) * safe_factor).min(255.0) as u8;
-            chunk[2] = (f32::from(chunk[2]) * safe_factor).min(255.0) as u8;
+            lut[usize::from(v)] = (f32::from(v) * safe_factor).min(255.0) as u8;
         }
+    }
+    for chunk in pixels.chunks_mut(4) {
+        if chunk.len() < 3 {
+            break;
+        }
+        chunk[0] = lut[usize::from(chunk[0])];
+        chunk[1] = lut[usize::from(chunk[1])];
+        chunk[2] = lut[usize::from(chunk[2])];
     }
 }
 
@@ -808,6 +822,32 @@ mod tests {
         let center_idx = (h / 2) * stride + (w / 2) * 4;
         assert_eq!(&bg[center_idx..center_idx + 4], &[150, 150, 150, 255]);
         assert_eq!(&bg[0..4], &[50, 50, 50, 255]);
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "test verifies exact f32-to-u8 truncation parity"
+    )]
+    fn darken_and_brighten_lut_match_direct_f32_math() {
+        let base: Vec<u8> = (0u8..=255).flat_map(|v| [v, v, v, 0xCA]).collect();
+        for factor in [0.0f32, 0.5, 1.0] {
+            let mut buf = base.clone();
+            darken_pixels_in_place(&mut buf, factor).unwrap();
+            for (v, chunk) in buf.as_chunks::<4>().0.iter().enumerate() {
+                let expected = (f32::from(u8::try_from(v).unwrap()) * factor) as u8;
+                assert_eq!(chunk, &[expected, expected, expected, 0xCA]);
+            }
+        }
+        for factor in [0.0f32, 1.0, 1.35] {
+            let mut buf = base.clone();
+            brighten_bgra_in_place(&mut buf, factor);
+            for (v, chunk) in buf.as_chunks::<4>().0.iter().enumerate() {
+                let expected = (f32::from(u8::try_from(v).unwrap()) * factor).min(255.0) as u8;
+                assert_eq!(chunk, &[expected, expected, expected, 0xCA]);
+            }
+        }
     }
 
     proptest! {

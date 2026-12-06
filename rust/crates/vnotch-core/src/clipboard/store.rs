@@ -29,7 +29,8 @@ use super::classifier::{
 use super::index::{
     CategoryFilter, ClipboardIndex, PruneCandidate, SearchEvalInput, SearchMatchOutcome,
     SearchTextCache, SensitiveExpiryAction, SensitiveExpiryInput, evaluate_entry_search,
-    evaluate_sensitive_expiry, matches_category, parse_category_filter, plan_prune, tokenize_query,
+    evaluate_sensitive_expiry, matches_entry_category, parse_category_filter, plan_prune,
+    tokenize_query,
 };
 use super::model::{
     ClipboardCapture, ClipboardContent, ClipboardEntry, ClipboardFile, ClipboardImportResult,
@@ -444,9 +445,6 @@ impl ClipboardStore {
             return Ok((page, Vec::new()));
         }
         let tokens = tokenize_query(&req.query);
-        let offset = usize::try_from(req.offset.max(0)).unwrap_or(0);
-        let limit = usize::try_from(if req.limit <= 0 { 120 } else { req.limit }).unwrap_or(120);
-        let candidates = self.collect_ordered_candidates(req, personal);
         let ctx = SearchContext {
             category: &req.category,
             filter,
@@ -454,11 +452,8 @@ impl ClipboardStore {
             tokens: &tokens,
         };
         let mut backfill = Vec::new();
-        let (cards, has_more, next_offset) = self.collect_search_cards_shared(
-            (req.now_ticks, &ctx),
-            (&candidates, offset, limit),
-            (&mut should_cancel, &mut backfill),
-        )?;
+        let (cards, has_more, next_offset) =
+            self.collect_search_cards_shared(req, &ctx, (&mut should_cancel, &mut backfill))?;
         let category_counts = self.index.category_counts();
         Ok((
             ClipboardSearchPage {
@@ -471,19 +466,15 @@ impl ClipboardStore {
         ))
     }
 
-    fn collect_ordered_candidates(
-        &self,
-        req: &SearchPageRequest,
-        personal: bool,
-    ) -> Vec<ClipboardEntry> {
-        self.index
-            .iter_ordered()
-            .filter(|e| {
-                e.is_personal == personal
-                    && matches_category(e, &req.category, req.include_archived)
-            })
-            .cloned()
-            .collect()
+    fn ordered_category_matches<'a>(
+        &'a self,
+        req: &'a SearchPageRequest,
+        ctx: &'a SearchContext<'_>,
+    ) -> impl Iterator<Item = &'a ClipboardEntry> {
+        self.index.iter_ordered().filter(|e| {
+            e.is_personal == ctx.personal
+                && matches_entry_category(e, ctx.filter, &req.category, req.include_archived)
+        })
     }
 
     #[allow(
@@ -493,21 +484,22 @@ impl ClipboardStore {
     )]
     fn collect_search_cards_shared<F>(
         &self,
-        query_ctx: (i64, &SearchContext<'_>),
-        slice_page: (&[ClipboardEntry], usize, usize),
-        cancel_and_backfill: (&mut F, &mut Vec<(EntryId, String)>),
+        req: &SearchPageRequest,
+        ctx: &SearchContext<'_>,
+        (should_cancel, backfill): (&mut F, &mut Vec<(EntryId, String)>),
     ) -> Result<(Vec<ClipboardSearchCard>, bool, i32), VnCoreError>
     where
         F: FnMut() -> bool,
     {
         const PREEMPT_BATCH: usize = 32;
-        let (now_ticks, ctx) = query_ctx;
-        let (candidates, offset, limit) = slice_page;
-        let (should_cancel, backfill) = cancel_and_backfill;
-        let mut cards = Vec::with_capacity(limit.min(candidates.len()));
-        let mut matched_idx = 0usize;
-        let mut has_more = false;
-        for (idx, entry) in candidates.iter().enumerate() {
+        let offset = usize::try_from(req.offset.max(0)).unwrap_or(0);
+        let limit = usize::try_from(if req.limit <= 0 { 120 } else { req.limit }).unwrap_or(120);
+        let (mut cards, mut matched_idx, mut has_more) = (
+            Vec::with_capacity(limit.min(self.index.len())),
+            0usize,
+            false,
+        );
+        for (idx, entry) in self.ordered_category_matches(req, ctx).enumerate() {
             if idx % PREEMPT_BATCH == 0 && should_cancel() {
                 return Err(VnCoreError::Cancelled);
             }
@@ -523,16 +515,12 @@ impl ClipboardStore {
                 break;
             }
             cards.push(ClipboardSearchCard {
-                presentation: compute_card_presentation(entry, now_ticks),
+                presentation: compute_card_presentation(entry, req.now_ticks),
                 entry: entry.clone(),
             });
             matched_idx += 1;
         }
-        let next_offset = if has_more {
-            (offset + cards.len()) as i32
-        } else {
-            -1
-        };
+        let next_offset = if has_more { (offset + cards.len()) as i32 } else { -1 };
         Ok((cards, has_more, next_offset))
     }
 

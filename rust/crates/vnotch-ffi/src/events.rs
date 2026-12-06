@@ -1,6 +1,6 @@
 //! Bounded `crossbeam-channel` event queue with coalesced `PostMessageW` UI wakeups.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ pub struct EventQueue<E> {
     target_hwnd: AtomicIsize,
     wake_msg: u32,
     wake_event: AtomicIsize,
+    waiters: AtomicUsize,
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
     #[cfg(test)]
@@ -59,6 +60,7 @@ impl<E> EventQueue<E> {
             target_hwnd: AtomicIsize::new(target_hwnd),
             wake_msg,
             wake_event: AtomicIsize::new(0),
+            waiters: AtomicUsize::new(0),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
             #[cfg(test)]
@@ -77,6 +79,7 @@ impl<E> EventQueue<E> {
             target_hwnd: AtomicIsize::new(target_hwnd),
             wake_msg,
             wake_event: AtomicIsize::new(0),
+            waiters: AtomicUsize::new(0),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
             wake_hook: Some(hook),
@@ -153,6 +156,7 @@ impl<E> EventQueue<E> {
         if timeout.is_zero() {
             return false;
         }
+        let _waiter = WaiterGuard::enter(&self.waiters);
         let deadline = Instant::now() + timeout;
         let mut guard = self
             .wake_lock
@@ -212,12 +216,14 @@ impl<E> EventQueue<E> {
     }
 
     fn notify_wake(&self) {
-        let guard = self
-            .wake_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.wake_cv.notify_all();
-        drop(guard);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let guard = self
+                .wake_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.wake_cv.notify_all();
+            drop(guard);
+        }
 
         let event_handle = self.wake_event.load(Ordering::Acquire);
         if event_handle != 0 {
@@ -273,6 +279,21 @@ impl<E> EventQueue<E> {
                 LPARAM::default(),
             )
         }
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -511,5 +532,16 @@ mod tests {
         // SAFETY: `handle` is an active Win32 auto-reset event owned by `queue`.
         let wait_rc = unsafe { WaitForSingleObject(handle as HANDLE, 1000) };
         assert_eq!(wait_rc, 0);
+    }
+
+    #[test]
+    fn push_and_drain_without_waiters_keeps_waiters_zero() {
+        let queue = EventQueue::new(4, 0, WM_VNOTCH_WAKE);
+        assert_eq!(queue.waiters.load(Ordering::Relaxed), 0);
+        assert!(queue.push(11_u32).is_ok());
+        assert_eq!(queue.waiters.load(Ordering::Relaxed), 0);
+        let mut out = Vec::new();
+        assert_eq!(queue.drain_into(&mut out, 4), 1);
+        assert_eq!(out, vec![11]);
     }
 }

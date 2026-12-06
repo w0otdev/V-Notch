@@ -93,11 +93,18 @@ impl Drop for StaScope {
     }
 }
 
-/// Compares `lhs` and `rhs` using Windows `CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE)`.
-#[must_use]
-pub fn compare_strings_linguistic_icase(lhs: &str, rhs: &str) -> Ordering {
-    let lhs_u16: Vec<u16> = lhs.encode_utf16().collect();
-    let rhs_u16: Vec<u16> = rhs.encode_utf16().collect();
+const STACK_COMPARE_BYTES: usize = 128;
+
+fn encode_utf16_stack<'a>(s: &str, buf: &'a mut [u16; STACK_COMPARE_BYTES]) -> &'a [u16] {
+    let mut len = 0usize;
+    for (slot, unit) in buf.iter_mut().zip(s.encode_utf16()) {
+        *slot = unit;
+        len += 1;
+    }
+    &buf[..len]
+}
+
+fn compare_utf16_linguistic(lhs_u16: &[u16], rhs_u16: &[u16], lhs: &str, rhs: &str) -> Ordering {
     let Ok(lhs_len) = i32::try_from(lhs_u16.len()) else {
         return lhs.cmp(rhs);
     };
@@ -124,6 +131,24 @@ pub fn compare_strings_linguistic_icase(lhs: &str, rhs: &str) -> Ordering {
         3 => Ordering::Greater,
         _ => lhs.to_lowercase().cmp(&rhs.to_lowercase()),
     }
+}
+
+/// Compares `lhs` and `rhs` using Windows `CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE)`.
+#[must_use]
+pub fn compare_strings_linguistic_icase(lhs: &str, rhs: &str) -> Ordering {
+    if lhs == rhs {
+        return Ordering::Equal;
+    }
+    if lhs.len() <= STACK_COMPARE_BYTES && rhs.len() <= STACK_COMPARE_BYTES {
+        let mut lhs_buf = [0u16; STACK_COMPARE_BYTES];
+        let mut rhs_buf = [0u16; STACK_COMPARE_BYTES];
+        let lhs_u16 = encode_utf16_stack(lhs, &mut lhs_buf);
+        let rhs_u16 = encode_utf16_stack(rhs, &mut rhs_buf);
+        return compare_utf16_linguistic(lhs_u16, rhs_u16, lhs, rhs);
+    }
+    let lhs_u16: Vec<u16> = lhs.encode_utf16().collect();
+    let rhs_u16: Vec<u16> = rhs.encode_utf16().collect();
+    compare_utf16_linguistic(&lhs_u16, &rhs_u16, lhs, rhs)
 }
 
 /// Reveals `target` inside Windows Explorer using `SHParseDisplayName` + `SHOpenFolderAndSelectItems`.
@@ -674,5 +699,29 @@ fn read_app_user_model_id(item: &IShellItem) -> Option<String> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_strings_linguistic_icase_handles_equal_stack_and_heap() {
+        assert_eq!(
+            compare_strings_linguistic_icase("Alpha", "Alpha"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_strings_linguistic_icase("alpha", "ALPHA"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_strings_linguistic_icase("alpha", "beta"),
+            Ordering::Less
+        );
+        let long_a = format!("{}a", "x".repeat(140));
+        let long_b = format!("{}B", "X".repeat(140));
+        assert_eq!(compare_strings_linguistic_icase(&long_a, &long_b), Ordering::Less);
     }
 }

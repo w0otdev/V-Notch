@@ -19,6 +19,8 @@ const VERT_PAR_THRESHOLD_COLS: i32 = 64;
 #[cfg(not(miri))]
 const VERT_PAR_BAND_COLS: i32 = 64;
 #[cfg(not(miri))]
+const VERT_STACK_SUMS: usize = 1024;
+#[cfg(not(miri))]
 const GATHER_PAR_THRESHOLD_PIXELS: usize = 40_000;
 #[cfg(not(miri))]
 const GATHER_PAR_CHUNK_PIXELS: usize = 4_096;
@@ -87,6 +89,19 @@ struct SyncMutSlice<'a>(*mut u8, PhantomData<&'a mut [u8]>);
 unsafe impl Sync for SyncMutSlice<'_> {}
 
 #[cfg(not(miri))]
+fn use_avx2_for_len(len: usize) -> bool {
+    #[cfg(all(target_arch = "x86_64", feature = "ffi-exports"))]
+    {
+        len >= 16 && is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "ffi-exports")))]
+    {
+        let _ = len;
+        false
+    }
+}
+
+#[cfg(not(miri))]
 fn box_blur_vertical_band(
     src: &[u8],
     dst_sync: &SyncMutSlice<'_>,
@@ -99,7 +114,10 @@ fn box_blur_vertical_band(
     }
     let rad = usize::try_from(radius).unwrap_or(0);
     let divisor = ExactByteAverage::new(2 * radius + 1);
-    let mut col_sums = init_band_sums(src, b, (col_start, col_end), radius);
+    let use_avx2 = use_avx2_for_len(col_len);
+    let mut col_sums_buf = [0i32; (VERT_PAR_BAND_COLS as usize) * 4];
+    let col_sums = &mut col_sums_buf[..col_len];
+    init_vert_sums(src, b, (col_start, col_end, radius, use_avx2), col_sums);
     for y in 0..b.height {
         let in_row = &src[(b.height - 1).min(y + rad + 1) * b.stride + col_start
             ..(b.height - 1).min(y + rad + 1) * b.stride + col_end];
@@ -109,52 +127,84 @@ fn box_blur_vertical_band(
         // SAFETY: `offset..offset + col_len` belongs exclusively to this `[col_start..col_end)` band
         // within the uniquely borrowed `dst` slice, and `dst_sync.0` is never used to construct a full-slice `&mut`.
         let dst_row = unsafe { core::slice::from_raw_parts_mut(dst_sync.0.add(offset), col_len) };
-        divide_and_slide_vert_row_dispatch(dst_row, &mut col_sums, (in_row, out_row), divisor);
+        divide_and_slide_vert_row(dst_row, col_sums, (in_row, out_row), (divisor, use_avx2));
     }
 }
 
 #[cfg(not(miri))]
-fn init_band_sums(
+fn init_vert_sums(
     src: &[u8],
     b: &VertBlurBounds,
-    (col_start, col_end): (usize, usize),
-    radius: i32,
-) -> Vec<i32> {
-    let h_i32 = i32::try_from(b.height).unwrap_or(MAX_DIMENSION);
-    let mut col_sums = vec![0i32; col_end - col_start];
-    for dy in -radius..=radius {
-        let sy = usize::try_from(dy.clamp(0, h_i32 - 1)).unwrap_or(0);
-        accum_vert_init_row_dispatch(
-            &mut col_sums,
-            &src[sy * b.stride + col_start..sy * b.stride + col_end],
-        );
+    (col_start, col_end, radius, use_avx2): (usize, usize, i32, bool),
+    col_sums: &mut [i32],
+) {
+    let rad = usize::try_from(radius).unwrap_or(0);
+    let top_weight = i32::try_from(rad + 1).unwrap_or(MAX_RADIUS + 1);
+    let row0 = &src[col_start..col_end];
+    init_edge_row_dispatch(col_sums, row0, top_weight, use_avx2);
+    for sy in 1..=rad.min(b.height - 1) {
+        let row = &src[sy * b.stride + col_start..sy * b.stride + col_end];
+        accum_vert_init_row_dispatch(col_sums, row, use_avx2);
     }
-    col_sums
+    if rad >= b.height {
+        let bottom_weight = i32::try_from(rad - (b.height - 1)).unwrap_or(MAX_RADIUS);
+        let last = &src[(b.height - 1) * b.stride + col_start..(b.height - 1) * b.stride + col_end];
+        add_edge_row_dispatch(col_sums, last, bottom_weight, use_avx2);
+    }
 }
 
 #[cfg(not(miri))]
-fn accum_vert_init_row_dispatch(col_sums: &mut [i32], row: &[u8]) {
+fn init_edge_row_dispatch(col_sums: &mut [i32], row: &[u8], weight: i32, use_avx2: bool) {
     #[cfg(all(target_arch = "x86_64", feature = "ffi-exports"))]
-    if row.len() >= 16 && is_x86_feature_detected!("avx2") {
-        // SAFETY: Runtime CPUID verified AVX2; `col_sums.len() == row.len()`.
+    if use_avx2 {
+        // SAFETY: Caller verified `use_avx2_for_len` (AVX2 CPUID + len >= 16); slice lengths match.
+        unsafe { super::glass_avx2::init_vert_edge_row_avx2(col_sums, row, weight) };
+        return;
+    }
+    let _ = use_avx2;
+    for (sum, &px) in col_sums.iter_mut().zip(row) {
+        *sum = i32::from(px) * weight;
+    }
+}
+
+#[cfg(not(miri))]
+fn add_edge_row_dispatch(col_sums: &mut [i32], row: &[u8], weight: i32, use_avx2: bool) {
+    #[cfg(all(target_arch = "x86_64", feature = "ffi-exports"))]
+    if use_avx2 {
+        // SAFETY: Caller verified `use_avx2_for_len` (AVX2 CPUID + len >= 16); slice lengths match.
+        unsafe { super::glass_avx2::add_vert_edge_row_avx2(col_sums, row, weight) };
+        return;
+    }
+    let _ = use_avx2;
+    for (sum, &px) in col_sums.iter_mut().zip(row) {
+        *sum += i32::from(px) * weight;
+    }
+}
+
+#[cfg(not(miri))]
+fn accum_vert_init_row_dispatch(col_sums: &mut [i32], row: &[u8], use_avx2: bool) {
+    #[cfg(all(target_arch = "x86_64", feature = "ffi-exports"))]
+    if use_avx2 {
+        // SAFETY: Caller verified `use_avx2_for_len` (AVX2 CPUID + len >= 16); `col_sums.len() == row.len()`.
         unsafe { super::glass_avx2::accum_vert_init_row_avx2(col_sums, row) };
         return;
     }
+    let _ = use_avx2;
     for (sum, &px) in col_sums.iter_mut().zip(row.iter()) {
         *sum += i32::from(px);
     }
 }
 
 #[cfg(not(miri))]
-fn divide_and_slide_vert_row_dispatch(
+fn divide_and_slide_vert_row(
     dst_row: &mut [u8],
     col_sums: &mut [i32],
     (in_row, out_row): (&[u8], &[u8]),
-    divisor: ExactByteAverage,
+    (divisor, use_avx2): (ExactByteAverage, bool),
 ) {
     #[cfg(all(target_arch = "x86_64", feature = "ffi-exports"))]
-    if dst_row.len() >= 16 && is_x86_feature_detected!("avx2") {
-        // SAFETY: Runtime CPUID verified AVX2; all slice lengths match.
+    if use_avx2 {
+        // SAFETY: Caller verified `use_avx2_for_len` (AVX2 CPUID + len >= 16); all slice lengths match.
         unsafe {
             super::glass_avx2::divide_and_slide_vert_row_avx2(
                 dst_row,
@@ -165,10 +215,14 @@ fn divide_and_slide_vert_row_dispatch(
         }
         return;
     }
-    for (d, &sum) in dst_row.iter_mut().zip(col_sums.iter()) {
-        *d = divisor.divide(sum);
-    }
-    for ((sum, &inp), &outp) in col_sums.iter_mut().zip(in_row).zip(out_row) {
+    let _ = use_avx2;
+    for (((d, sum), &inp), &outp) in dst_row
+        .iter_mut()
+        .zip(col_sums.iter_mut())
+        .zip(in_row)
+        .zip(out_row)
+    {
+        *d = divisor.divide(*sum);
         *sum += i32::from(inp) - i32::from(outp);
     }
 }
@@ -233,13 +287,15 @@ fn box_blur_vertical_avx2_or_scalar(
     }
     let rad = usize::try_from(region.radius).unwrap_or(0);
     let divisor = ExactByteAverage::new(2 * region.radius + 1);
-    let mut col_sums = vec![0i32; col_len];
-    for dy in -region.radius..=region.radius {
-        let sy = usize::try_from(dy.clamp(0, region.h - 1)).unwrap_or(0);
-        let row = &src[sy * b.stride + b.col_start..sy * b.stride + b.col_end];
-        // SAFETY: Runtime CPUID verified AVX2; `col_sums.len() == row.len()`.
-        unsafe { super::glass_avx2::accum_vert_init_row_avx2(&mut col_sums, row) };
-    }
+    let mut stack_buf = [0i32; VERT_STACK_SUMS];
+    let mut heap_buf = Vec::new();
+    let col_sums = if col_len <= VERT_STACK_SUMS {
+        &mut stack_buf[..col_len]
+    } else {
+        heap_buf.resize(col_len, 0);
+        &mut heap_buf[..]
+    };
+    init_vert_sums(src, &b, (b.col_start, b.col_end, region.radius, true), col_sums);
     for y in 0..b.height {
         let in_y = (b.height - 1).min(y + rad + 1);
         let out_y = y.saturating_sub(rad);
@@ -250,7 +306,7 @@ fn box_blur_vertical_avx2_or_scalar(
         unsafe {
             super::glass_avx2::divide_and_slide_vert_row_avx2(
                 dst_row,
-                &mut col_sums,
+                col_sums,
                 (in_row, out_row),
                 divisor,
             );
@@ -532,6 +588,29 @@ mod tests {
         };
         box_blur_vertical_parallel_fast(&src, &mut dst_par, reg).unwrap();
         box_blur_vertical(&src, &mut dst_scalar, reg).unwrap();
+        assert_eq!(dst_par, dst_scalar);
+    }
+
+    #[test]
+    fn box_blur_vertical_radius_exceeding_height_matches_scalar() {
+        let (w, h) = (80i32, 16i32);
+        let bytes = usize::try_from(w * h * 4).unwrap_or(0);
+        let src: Vec<u8> = (0..bytes)
+            .map(|i| u8::try_from((i.wrapping_mul(41) ^ 0x1D) & 0xFF).unwrap_or(0))
+            .collect();
+        let (mut dst_fast, mut dst_par, mut dst_scalar) =
+            (vec![0u8; bytes], vec![0u8; bytes], vec![0u8; bytes]);
+        let reg = VerticalBlurRegion {
+            w,
+            h,
+            radius: 24,
+            x0: 0,
+            x1: w,
+        };
+        box_blur_vertical_fast(&src, &mut dst_fast, reg).unwrap();
+        box_blur_vertical_parallel_fast(&src, &mut dst_par, reg).unwrap();
+        box_blur_vertical(&src, &mut dst_scalar, reg).unwrap();
+        assert_eq!(dst_fast, dst_scalar);
         assert_eq!(dst_par, dst_scalar);
     }
 

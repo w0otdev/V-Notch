@@ -7,12 +7,12 @@ use std::collections::{BinaryHeap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::search::{
-    QueryContext, normalize, prepare_query_words, score_with_query_words,
+    EMPTY_QUERY_WORD, QueryContext, normalize, prepare_query_words_into, score_with_query_words,
 };
 
 use super::catalog::SpotlightResultKind;
 use super::presentation::{PresentationFlags, resolve_presentation};
-use super::visibility::{equals_icase, get_extension, get_file_name, is_path_fully_qualified};
+use super::visibility::{get_extension, get_file_name, is_path_fully_qualified};
 
 /// Maximum normalized query length in UTF-16/char units (`SpotlightSearchService.cpp`).
 pub const MAX_SEARCH_QUERY_LEN: usize = 256;
@@ -20,195 +20,195 @@ pub const MAX_SEARCH_QUERY_LEN: usize = 256;
 pub const MAX_SEARCH_RESULTS: usize = 50;
 
 const POPULAR_EXECUTABLES: &[&str] = &[
-    "cmd",
-    "cmd.exe",
-    "powershell",
-    "powershell.exe",
-    "pwsh",
-    "pwsh.exe",
-    "wt",
-    "wt.exe",
-    "bash",
-    "bash.exe",
-    "wsl",
-    "wsl.exe",
-    "calc",
-    "calc.exe",
-    "notepad",
-    "notepad.exe",
-    "explorer",
-    "explorer.exe",
-    "taskmgr",
-    "taskmgr.exe",
-    "regedit",
-    "regedit.exe",
-    "control",
-    "control.exe",
-    "mstsc",
-    "mstsc.exe",
-    "mspaint",
-    "mspaint.exe",
-    "paint",
-    "paint.exe",
-    "snippingtool",
-    "snippingtool.exe",
-    "cleanmgr",
-    "cleanmgr.exe",
-    "dxdiag",
-    "dxdiag.exe",
-    "msconfig",
-    "msconfig.exe",
-    "resmon",
-    "resmon.exe",
-    "perfmon",
-    "perfmon.exe",
-    "cmdkey",
-    "cmdkey.exe",
-    "ping",
-    "ping.exe",
-    "ipconfig",
-    "ipconfig.exe",
-    "systeminfo",
-    "systeminfo.exe",
-    "taskkill",
-    "taskkill.exe",
-    "services",
-    "services.msc",
-    "ncpa",
-    "ncpa.cpl",
-    "sysdm",
-    "sysdm.cpl",
-    "appwiz",
-    "appwiz.cpl",
-    "devmgmt",
-    "devmgmt.msc",
-    "diskmgmt",
-    "diskmgmt.msc",
-    "compmgmt",
-    "compmgmt.msc",
-    "eventvwr",
-    "eventvwr.msc",
-    "main.cpl",
-    "powercfg.cpl",
-    "firewall.cpl",
-    "chrome",
-    "chrome.exe",
-    "msedge",
-    "msedge.exe",
-    "firefox",
-    "firefox.exe",
-    "brave",
-    "brave.exe",
-    "opera",
-    "opera.exe",
-    "code",
-    "code.exe",
-    "devenv",
-    "devenv.exe",
-    "rider",
-    "rider64",
-    "rider64.exe",
-    "datagrip",
-    "datagrip64",
-    "datagrip64.exe",
-    "pycharm",
-    "pycharm64",
-    "pycharm64.exe",
-    "idea",
-    "idea64",
-    "idea64.exe",
-    "discord",
-    "discord.exe",
-    "spotify",
-    "spotify.exe",
-    "vlc",
-    "vlc.exe",
-    "steam",
-    "steam.exe",
-    "everything",
-    "everything.exe",
-    "putty",
-    "putty.exe",
-    "winscp",
-    "winscp.exe",
     "7z",
     "7z.exe",
     "7zfm",
     "7zfm.exe",
-    "python",
-    "python.exe",
-    "node",
-    "node.exe",
-    "git",
-    "git.exe",
+    "appwiz",
+    "appwiz.cpl",
+    "bash",
+    "bash.exe",
+    "brave",
+    "brave.exe",
+    "calc",
+    "calc.exe",
+    "chrome",
+    "chrome.exe",
+    "cleanmgr",
+    "cleanmgr.exe",
+    "cmd",
+    "cmd.exe",
+    "cmdkey",
+    "cmdkey.exe",
+    "code",
+    "code.exe",
+    "compmgmt",
+    "compmgmt.msc",
+    "control",
+    "control.exe",
+    "datagrip",
+    "datagrip64",
+    "datagrip64.exe",
+    "devenv",
+    "devenv.exe",
+    "devmgmt",
+    "devmgmt.msc",
+    "discord",
+    "discord.exe",
+    "diskmgmt",
+    "diskmgmt.msc",
     "docker",
     "docker.exe",
-    "word",
-    "winword",
-    "winword.exe",
+    "dxdiag",
+    "dxdiag.exe",
+    "eventvwr",
+    "eventvwr.msc",
+    "everything",
+    "everything.exe",
     "excel",
     "excel.exe",
+    "explorer",
+    "explorer.exe",
+    "firefox",
+    "firefox.exe",
+    "firewall.cpl",
+    "git",
+    "git.exe",
+    "idea",
+    "idea64",
+    "idea64.exe",
+    "ipconfig",
+    "ipconfig.exe",
+    "main.cpl",
+    "msconfig",
+    "msconfig.exe",
+    "msedge",
+    "msedge.exe",
+    "mspaint",
+    "mspaint.exe",
+    "mstsc",
+    "mstsc.exe",
+    "ncpa",
+    "ncpa.cpl",
+    "node",
+    "node.exe",
+    "notepad",
+    "notepad.exe",
+    "opera",
+    "opera.exe",
+    "paint",
+    "paint.exe",
+    "perfmon",
+    "perfmon.exe",
+    "ping",
+    "ping.exe",
+    "powercfg.cpl",
     "powerpnt",
     "powerpnt.exe",
+    "powershell",
+    "powershell.exe",
+    "putty",
+    "putty.exe",
+    "pwsh",
+    "pwsh.exe",
+    "pycharm",
+    "pycharm64",
+    "pycharm64.exe",
+    "python",
+    "python.exe",
+    "regedit",
+    "regedit.exe",
+    "resmon",
+    "resmon.exe",
+    "rider",
+    "rider64",
+    "rider64.exe",
+    "services",
+    "services.msc",
+    "snippingtool",
+    "snippingtool.exe",
+    "spotify",
+    "spotify.exe",
+    "steam",
+    "steam.exe",
+    "sysdm",
+    "sysdm.cpl",
+    "systeminfo",
+    "systeminfo.exe",
+    "taskkill",
+    "taskkill.exe",
+    "taskmgr",
+    "taskmgr.exe",
+    "vlc",
+    "vlc.exe",
+    "winscp",
+    "winscp.exe",
+    "winword",
+    "winword.exe",
+    "word",
+    "wsl",
+    "wsl.exe",
+    "wt",
+    "wt.exe",
 ];
 
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
-    ".exe",
-    ".cmd",
-    ".bat",
-    ".msc",
-    ".cpl",
-    ".com",
-    ".ps1",
     ".appref-ms",
+    ".bat",
+    ".cmd",
+    ".com",
+    ".cpl",
+    ".exe",
     ".lnk",
+    ".msc",
+    ".ps1",
 ];
 
 const ASSET_JUNK_EXTENSIONS: &[&str] = &[
-    ".dds",
+    ".a",
+    ".ai",
+    ".asset",
+    ".ax",
+    ".bak",
     ".bmp",
-    ".png",
-    ".jpg",
-    ".jpeg",
+    ".cache",
+    ".chk",
+    ".dat",
+    ".dds",
+    ".dll",
+    ".dmp",
+    ".drv",
+    ".dylib",
+    ".exp",
     ".gif",
-    ".svg",
     ".ico",
-    ".webp",
+    ".ilk",
+    ".jpeg",
+    ".jpg",
+    ".lib",
+    ".log",
+    ".manifest",
+    ".mat",
+    ".meta",
+    ".nfo",
+    ".o",
+    ".obj",
+    ".ocx",
+    ".pdb",
+    ".png",
+    ".prefab",
+    ".psd",
+    ".so",
+    ".svg",
+    ".swp",
+    ".sys",
+    ".temp",
     ".tga",
     ".tif",
     ".tiff",
-    ".psd",
-    ".ai",
-    ".dll",
-    ".sys",
-    ".drv",
-    ".ocx",
-    ".ax",
-    ".so",
-    ".dylib",
-    ".lib",
-    ".a",
-    ".o",
-    ".obj",
-    ".exp",
-    ".ilk",
-    ".pdb",
-    ".dat",
     ".tmp",
-    ".temp",
-    ".log",
-    ".cache",
-    ".bak",
-    ".chk",
-    ".dmp",
-    ".swp",
-    ".meta",
-    ".asset",
-    ".mat",
-    ".prefab",
     ".unity",
-    ".nfo",
-    ".manifest",
+    ".webp",
 ];
 
 /// Canonical Spotlight search item carried between core, providers, and `postcard` snapshots.
@@ -430,10 +430,12 @@ pub fn prepare_rank_keys(
 /// Scores normalized keys against normalized `query`.
 #[must_use]
 pub fn score_prepared_keys(keys: &PreparedRankKeys, norm_query: &str) -> f64 {
-    let words = prepare_query_words(norm_query);
+    let mut stack = [EMPTY_QUERY_WORD; 8];
+    let mut heap = Vec::new();
+    let words = prepare_query_words_into(norm_query, &mut stack, &mut heap);
     let q_ctx = QueryContext {
         norm_query,
-        words: &words,
+        words,
         allow_fuzzy: true,
     };
     let mut scratch = Vec::with_capacity(32);
@@ -454,6 +456,9 @@ fn score_prepared_slices_ctx<'a>(
     let (title, subtitle) = primary;
     let (stem, filename) = secondary;
     let mut score = calculate_lexical_score_ctx(title, subtitle, q_ctx, scratch);
+    if score >= 1000.0 {
+        return score;
+    }
     if !filename.is_empty() {
         score = score.max(calculate_lexical_score_ctx(filename, "", q_ctx, scratch));
     }
@@ -463,6 +468,37 @@ fn score_prepared_slices_ctx<'a>(
     score
 }
 
+/// Pre-normalized Spotlight query reused across batch item scoring calls.
+#[derive(Debug, Clone)]
+pub struct PreparedSpotlightQuery {
+    norm_query: String,
+}
+
+impl PreparedSpotlightQuery {
+    /// Normalizes `query`, returning `None` if it normalizes to an empty string.
+    #[must_use]
+    pub fn new(query: &str) -> Option<Self> {
+        let norm_query = normalize(query, None);
+        if norm_query.is_empty() {
+            None
+        } else {
+            Some(Self { norm_query })
+        }
+    }
+
+    /// Returns the normalized query string.
+    #[must_use]
+    pub fn norm_query(&self) -> &str {
+        &self.norm_query
+    }
+
+    /// Scores `item` using resolved presentation title/subtitle against this normalized query.
+    #[must_use]
+    pub fn score_item_with_presentation(&self, item: &SpotlightSearchItem) -> f64 {
+        score_item_with_norm_query(item, &self.norm_query)
+    }
+}
+
 /// Computes the Spotlight ranker score for an item and raw query (`SpotlightRanker.cpp`).
 #[must_use]
 pub fn score_search_item(input: RankerInput<'_>, query: &str) -> f64 {
@@ -470,13 +506,17 @@ pub fn score_search_item(input: RankerInput<'_>, query: &str) -> f64 {
     if norm_q.is_empty() {
         return 0.0;
     }
+    score_search_item_normalized(input, &norm_q)
+}
+
+fn score_search_item_normalized(input: RankerInput<'_>, norm_q: &str) -> f64 {
     let sub = if input.subtitle.starts_with("spotlight.") {
         input.display_subtitle
     } else {
         input.subtitle
     };
     let keys = prepare_rank_keys(input.display_title, sub, input.target, input.kind);
-    let mut score = score_prepared_keys(&keys, &norm_q);
+    let mut score = score_prepared_keys(&keys, norm_q);
     if score <= 0.0 {
         return 0.0;
     }
@@ -493,6 +533,14 @@ pub fn score_search_item(input: RankerInput<'_>, query: &str) -> f64 {
 /// Scores a [`SpotlightSearchItem`] using resolved presentation title/subtitle.
 #[must_use]
 pub fn score_item_with_presentation(item: &SpotlightSearchItem, query: &str) -> f64 {
+    let norm_q = normalize(query, None);
+    if norm_q.is_empty() {
+        return 0.0;
+    }
+    score_item_with_norm_query(item, &norm_q)
+}
+
+fn score_item_with_norm_query(item: &SpotlightSearchItem, norm_q: &str) -> f64 {
     let pres = resolve_presentation(
         super::presentation::PresentationInput {
             kind: item.kind,
@@ -502,7 +550,7 @@ pub fn score_item_with_presentation(item: &SpotlightSearchItem, query: &str) -> 
         },
         PresentationFlags::default(),
     );
-    score_search_item(
+    score_search_item_normalized(
         RankerInput {
             display_title: &pres.display_title,
             raw_title: &item.title,
@@ -511,7 +559,7 @@ pub fn score_item_with_presentation(item: &SpotlightSearchItem, query: &str) -> 
             target: &item.target,
             kind: item.kind,
         },
-        query,
+        norm_q,
     )
 }
 
@@ -622,8 +670,22 @@ fn is_popular_executable(raw_title: &str, target: &str) -> bool {
     false
 }
 
+fn cmp_ascii_icase(lhs_lower: &str, rhs: &str) -> Ordering {
+    for (&a, &b) in lhs_lower.as_bytes().iter().zip(rhs.as_bytes().iter()) {
+        let ord = a.cmp(&b.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    lhs_lower.len().cmp(&rhs.len())
+}
+
 fn in_set_icase(value: &str, set: &[&str]) -> bool {
-    !value.is_empty() && set.iter().any(|&item| equals_icase(value, item))
+    !value.is_empty()
+        && value.is_ascii()
+        && set
+            .binary_search_by(|&item| cmp_ascii_icase(item, value))
+            .is_ok()
 }
 
 fn get_title_without_any_extension(title: &str) -> &str {
@@ -817,10 +879,12 @@ impl AppSearchIndex {
         if cap == 0 || norm_q.is_empty() {
             return Vec::new();
         }
-        let words = prepare_query_words(&norm_q);
+        let mut stack = [EMPTY_QUERY_WORD; 8];
+        let mut heap = Vec::new();
+        let words = prepare_query_words_into(&norm_q, &mut stack, &mut heap);
         let q_ctx = QueryContext {
             norm_query: &norm_q,
-            words: &words,
+            words,
             allow_fuzzy: true,
         };
         self.score_arena_rows_top_k(cap, &q_ctx, &cmp)
@@ -844,11 +908,15 @@ impl AppSearchIndex {
             if lexical <= 0.0 {
                 continue;
             }
+            let candidate_score = lexical + f64::from(row.bonus);
+            if heap.len() == cap && heap.peek().is_some_and(|w| candidate_score < w.score) {
+                continue;
+            }
             push_top_k(
                 &mut heap,
                 cap,
                 HeapMatch {
-                    score: lexical + f64::from(row.bonus),
+                    score: candidate_score,
                     raw_title: row.raw_title(&self.arena),
                     index: idx,
                     cmp,
@@ -1067,6 +1135,24 @@ mod tests {
         assert_eq!(merged[0].id, "a:high");
         assert_eq!(merged[1].id, "b:1");
         assert_eq!(merge_provider_batches(&[vec![]], 0), Vec::new());
+    }
+
+    #[test]
+    fn static_lookup_tables_are_strictly_sorted_ascii_lowercase() {
+        for table in [
+            POPULAR_EXECUTABLES,
+            EXECUTABLE_EXTENSIONS,
+            ASSET_JUNK_EXTENSIONS,
+        ] {
+            for pair in table.windows(2) {
+                assert!(pair[0].is_ascii() && pair[0].bytes().all(|b| !b.is_ascii_uppercase()));
+                assert!(pair[0] < pair[1], "unsorted pair: {pair:?}");
+            }
+        }
+        assert!(in_set_icase("PWSH.EXE", POPULAR_EXECUTABLES));
+        assert!(in_set_icase(".Exe", EXECUTABLE_EXTENSIONS));
+        assert!(in_set_icase(".PNG", ASSET_JUNK_EXTENSIONS));
+        assert!(!in_set_icase("pwsh\u{00E9}", POPULAR_EXECUTABLES));
     }
 
     proptest! {

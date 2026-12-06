@@ -164,14 +164,16 @@ pub fn get_normalized_score(norm_source: &str, norm_query: &str, allow_fuzzy: bo
     if norm_source.is_empty() || norm_query.is_empty() {
         return 0;
     }
-    let query_words = prepare_query_words(norm_query);
+    let mut stack = [EMPTY_QUERY_WORD; 8];
+    let mut heap = Vec::new();
+    let query_words = prepare_query_words_into(norm_query, &mut stack, &mut heap);
     if query_words.is_empty() {
         return 0;
     }
     let mut source_words = Vec::with_capacity(32);
     let q_ctx = QueryContext {
         norm_query,
-        words: &query_words,
+        words: query_words,
         allow_fuzzy,
     };
     score_with_query_words(norm_source, &q_ctx, &mut source_words)
@@ -183,14 +185,16 @@ pub fn score_row(row: NormalizedRow<'_>, norm_query: &str, allow_fuzzy: bool) ->
     if norm_query.is_empty() {
         return 0;
     }
-    let query_words = prepare_query_words(norm_query);
+    let mut stack = [EMPTY_QUERY_WORD; 8];
+    let mut heap = Vec::new();
+    let query_words = prepare_query_words_into(norm_query, &mut stack, &mut heap);
     if query_words.is_empty() {
         return 0;
     }
     let mut scratch = Vec::with_capacity(32);
     let q_ctx = QueryContext {
         norm_query,
-        words: &query_words,
+        words: query_words,
         allow_fuzzy,
     };
     score_row_with_query_words(row, &q_ctx, &mut scratch)
@@ -268,7 +272,7 @@ fn evaluate_with_normalized_query(
     }
 }
 
-const EMPTY_QUERY_WORD: PreparedQueryWord<'static> = PreparedQueryWord {
+pub(crate) const EMPTY_QUERY_WORD: PreparedQueryWord<'static> = PreparedQueryWord {
     word: "",
     char_len: 0,
     unsegmented: false,
@@ -278,7 +282,7 @@ const EMPTY_QUERY_WORD: PreparedQueryWord<'static> = PreparedQueryWord {
     synonym_len_mask: 0,
 };
 
-fn prepare_query_words_into<'a, 's>(
+pub(crate) fn prepare_query_words_into<'a, 's>(
     norm_query: &'a str,
     stack: &'s mut [PreparedQueryWord<'a>; 8],
     heap: &'s mut Vec<PreparedQueryWord<'a>>,
@@ -330,12 +334,6 @@ fn build_prepared_word(word: &str) -> PreparedQueryWord<'_> {
         synonym_first_bytes,
         synonym_len_mask,
     }
-}
-
-pub(crate) fn prepare_query_words(norm_query: &str) -> Vec<PreparedQueryWord<'_>> {
-    let mut raw_words = Vec::with_capacity(8);
-    split_spaces(norm_query, &mut raw_words, true);
-    raw_words.into_iter().map(build_prepared_word).collect()
 }
 
 fn compute_synonym_mask(query_word: &str, q_len: usize) -> u16 {
@@ -599,22 +597,6 @@ fn score_word_slice(norm_source: &str, source_words: &[&str], q_ctx: &QueryConte
     weakest + ((total_score / q_count) / 2) + ((60 * exact_matches) / q_count) + phrase_bonus
 }
 
-fn split_spaces<'a>(text: &'a str, out: &mut Vec<&'a str>, deduplicate: bool) {
-    out.clear();
-    for word in text.split(' ') {
-        if word.is_empty() {
-            continue;
-        }
-        if deduplicate && out.contains(&word) {
-            continue;
-        }
-        out.push(word);
-        if out.len() >= MAX_WORDS {
-            break;
-        }
-    }
-}
-
 fn word_match_score(
     source_words: &[&str],
     qw: PreparedQueryWord<'_>,
@@ -637,23 +619,31 @@ fn word_match_score(
 }
 
 fn word_contains_fast(haystack: &str, needle: &str) -> bool {
-    if needle.is_ascii() {
-        let nb = needle.as_bytes();
-        let hb = haystack.as_bytes();
-        if hb.len() < nb.len() {
-            return false;
-        }
-        let first = nb[0];
-        let limit = hb.len() - nb.len() + 1;
-        for (i, &b) in hb[..limit].iter().enumerate() {
-            if b == first && hb[i..i + nb.len()] == *nb {
-                return true;
-            }
-        }
-        false
-    } else {
-        haystack.contains(needle)
+    if !needle.is_ascii() {
+        return haystack.contains(needle);
     }
+    let nb = needle.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first = nb[0];
+    if nb.len() == 1 {
+        return memchr::memchr(first, hb).is_some();
+    }
+    let limit = hb.len() - nb.len() + 1;
+    let mut pos = 0usize;
+    while let Some(rel) = memchr::memchr(first, &hb[pos..limit]) {
+        let start = pos + rel;
+        if hb[start..start + nb.len()] == *nb {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
 }
 
 fn best_direct_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> i32 {
