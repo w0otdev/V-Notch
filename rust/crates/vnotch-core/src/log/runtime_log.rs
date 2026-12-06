@@ -159,9 +159,7 @@ impl RuntimeLogEngine {
             fs::create_dir_all(parent).map_err(|e| VnCoreError::Failure(e.to_string()))?;
         }
         rotate_if_needed(log_path, force_rotate, 0);
-        let session_header = format!("[{}] [SYSTEM] New session started\r\n", format_utc_now());
-        fs::write(log_path, session_header.as_bytes())
-            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+        write_session_header(log_path, force_rotate)?;
 
         let (tx, rx) = bounded(CRITICAL_QUEUE_CAPACITY);
         let shared = Arc::new(SharedState {
@@ -478,6 +476,19 @@ fn best_effort_clear_files(log_path: &Path, crash_path: Option<&Path>) {
         let _ = fs::remove_file(crash);
         let _ = fs::remove_file(backup_path_for(crash));
     }
+}
+
+fn write_session_header(log_path: &Path, force_rotate: bool) -> Result<(), VnCoreError> {
+    let header = format!("[{}] [SYSTEM] New session started\r\n", format_utc_now());
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(!force_rotate)
+        .write(true)
+        .truncate(force_rotate)
+        .open(log_path)
+        .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    file.write_all(header.as_bytes())
+        .map_err(|e| VnCoreError::Failure(e.to_string()))
 }
 
 fn rotate_if_needed(path: &Path, force_session_rotation: bool, incoming_bytes: i32) -> bool {

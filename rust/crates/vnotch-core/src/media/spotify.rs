@@ -285,15 +285,17 @@ pub fn is_valid_canvas_url(url: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix("https://") else {
         return false;
     };
-    let host = rest
-        .split(['/', '?'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    if rest.contains(['\\', '@', '#']) || rest.chars().any(char::is_control) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
     let trusted_host =
         host.ends_with(".scdn.co") || host.ends_with(".spotifycdn.com") || host == "canvaz.scdn.co";
     let path_without_query = trimmed.split('?').next().unwrap_or("");
-    trusted_host && path_without_query.to_ascii_lowercase().ends_with(".mp4")
+    trusted_host
+        && !path_without_query.contains("..")
+        && path_without_query.to_ascii_lowercase().ends_with(".mp4")
 }
 
 /// Spotify Canvas privacy consent policy gate.

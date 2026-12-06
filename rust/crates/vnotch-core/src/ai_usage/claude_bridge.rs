@@ -108,6 +108,14 @@ impl Base64Utf16Encoder {
     }
 }
 
+const fn is_ps_single_quote_char(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+const fn is_ps_single_quote_u16(unit: u16) -> bool {
+    matches!(unit, 0x0027 | 0x2018 | 0x2019 | 0x201A | 0x201B)
+}
+
 fn encode_script_u16_le<F>(enc: &mut Base64Utf16Encoder, script: &str, emit: &mut F)
 where
     F: FnMut(&[u8]),
@@ -123,11 +131,12 @@ where
     }
     let mut buf = [0u16; 2];
     for ch in script.chars() {
-        if ch == '\'' {
-            enc.push_u16_le(u16::from(b'\''), emit);
-            enc.push_u16_le(u16::from(b'\''), emit);
-        } else {
-            for unit in ch.encode_utf16(&mut buf).iter().copied() {
+        let units = ch.encode_utf16(&mut buf);
+        for &unit in units.iter() {
+            enc.push_u16_le(unit, emit);
+        }
+        if is_ps_single_quote_char(ch) {
+            for &unit in units.iter() {
                 enc.push_u16_le(unit, emit);
             }
         }
@@ -142,7 +151,11 @@ pub fn build_claude_bridge_command_utf8(script: &str) -> String {
         invoke_u16_len += script.len() + memchr::memchr_iter(b'\'', script.as_bytes()).count();
     } else {
         for ch in script.chars() {
-            invoke_u16_len += if ch == '\'' { 2 } else { ch.len_utf16() };
+            invoke_u16_len += if is_ps_single_quote_char(ch) {
+                2
+            } else {
+                ch.len_utf16()
+            };
         }
     }
     let b64_len = (invoke_u16_len * 2).div_ceil(3) * 4;
@@ -170,7 +183,7 @@ pub fn build_claude_bridge_command_utf16_into(
 ) -> Result<usize, usize> {
     let mut invoke_u16_len = 4usize;
     for &unit in script {
-        invoke_u16_len += if unit == u16::from(b'\'') { 2 } else { 1 };
+        invoke_u16_len += if is_ps_single_quote_u16(unit) { 2 } else { 1 };
     }
     let b64_len = (invoke_u16_len * 2).div_ceil(3) * 4;
     let total_len = CMD_PREFIX.len() + b64_len;
@@ -193,10 +206,8 @@ pub fn build_claude_bridge_command_utf16_into(
         enc.push_u16_le(unit, &mut emit);
     }
     for &unit in script {
-        if unit == u16::from(b'\'') {
-            enc.push_u16_le(u16::from(b'\''), &mut emit);
-            enc.push_u16_le(u16::from(b'\''), &mut emit);
-        } else {
+        enc.push_u16_le(unit, &mut emit);
+        if is_ps_single_quote_u16(unit) {
             enc.push_u16_le(unit, &mut emit);
         }
     }

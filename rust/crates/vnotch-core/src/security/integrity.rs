@@ -62,6 +62,13 @@ pub fn is_official_release_url(parts: &UriParts<'_>) -> bool {
         || has_embedded_null(parts)
         || !parts.scheme.eq_ignore_ascii_case("https")
         || !parts.host.eq_ignore_ascii_case("github.com")
+        || parts.abs_path.contains('\\')
+        || parts.abs_path.contains("..")
+        || parts
+            .abs_path
+            .as_bytes()
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"%2e"))
     {
         return false;
     }

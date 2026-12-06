@@ -86,12 +86,14 @@ impl RecordLog {
         };
         let root_str = abs_root.to_string_lossy();
         let target_str = abs_target.to_string_lossy();
-        if target_str.len() <= root_str.len()
-            || !target_str[..root_str.len()].eq_ignore_ascii_case(&root_str)
+        let root_bytes = root_str.as_bytes();
+        let target_bytes = target_str.as_bytes();
+        if target_bytes.len() <= root_bytes.len()
+            || !target_bytes[..root_bytes.len()].eq_ignore_ascii_case(root_bytes)
         {
             return Err(VnCoreError::InvalidArg("record path escapes store root"));
         }
-        let next = target_str.as_bytes()[root_str.len()];
+        let next = target_bytes[root_bytes.len()];
         if !root_str.ends_with(['\\', '/']) && next != b'\\' && next != b'/' {
             return Err(VnCoreError::InvalidArg("record path escapes store root"));
         }
@@ -141,39 +143,14 @@ impl RecordLog {
     ) -> Result<RecordReadStatus, VnCoreError> {
         let (prefix_len, size) = prefix_and_size;
         let header = parse_header(&scratch[..prefix_len], size)?;
-        let commit = latest_commit(&header, size)?;
-        let commit_size = usize::try_from(commit.size)
-            .map_err(|_| VnCoreError::LimitExceeded("commit too large"))?;
-        if commit_size <= RECORD_HEADER_BYTES
-            || commit_size - RECORD_HEADER_BYTES > RECORD_MAX_PAYLOAD
-        {
-            return Err(VnCoreError::Failure(
-                "invalid record payload length".to_owned(),
-            ));
-        }
-        if scratch.len() < commit_size {
-            scratch.resize(commit_size, 0);
-        }
-        file.seek(SeekFrom::Start(commit.offset))
-            .and_then(|_| file.read_exact(&mut scratch[..commit_size]))
-            .map_err(|e| VnCoreError::Failure(format!("read record commit: {e}")))?;
+        let candidates = ordered_commits(&header, size)?;
         if let Some(cipher) = self.cipher.as_ref() {
-            return Ok(RecordReadStatus::Authenticated(decrypt_record_slice(
-                cipher,
-                &header,
-                &commit,
-                &mut scratch[..commit_size],
-            )?));
+            return read_first_valid_commit(file, scratch, cipher, (&header, candidates));
         }
         let secret = self.load_or_create_key_bytes(&self.root.join(".history-key.dpapi"), false)?;
         let cipher = Aes256Gcm::new_from_slice(&*secret)
             .map_err(|_| VnCoreError::Failure("invalid AES-256 history key".to_owned()))?;
-        Ok(RecordReadStatus::Authenticated(decrypt_record_slice(
-            &cipher,
-            &header,
-            &commit,
-            &mut scratch[..commit_size],
-        )?))
+        read_first_valid_commit(file, scratch, &cipher, (&header, candidates))
     }
 
     /// Reads and authenticates a record into `out_plain` (reusing caller buffer).
@@ -244,32 +221,13 @@ impl RecordLog {
         let (prefix_len, size) = prefix_and_size;
         self.encrypted_seen = true;
         let header = parse_header(&self.scratch[..prefix_len], size)?;
-        let commit = latest_commit(&header, size)?;
-        let payload_len = usize::try_from(commit.size)
-            .map_err(|_| VnCoreError::Failure("commit size overflow".to_owned()))?
-            .checked_sub(RECORD_HEADER_BYTES)
-            .ok_or_else(|| VnCoreError::Failure("invalid commit size".to_owned()))?;
-        if payload_len == 0 || payload_len > RECORD_MAX_PAYLOAD {
-            return Err(VnCoreError::Failure(
-                "invalid record payload length".to_owned(),
-            ));
-        }
+        let candidates = ordered_commits(&header, size)?;
         self.ensure_cipher(false)?;
-        let commit_size = usize::try_from(commit.size)
-            .map_err(|_| VnCoreError::LimitExceeded("commit too large"))?;
-        if self.scratch.len() < commit_size {
-            self.scratch.resize(commit_size, 0);
-        }
-        file.seek(SeekFrom::Start(commit.offset))
-            .and_then(|_| file.read_exact(&mut self.scratch[..commit_size]))
-            .map_err(|e| VnCoreError::Failure(format!("read record commit: {e}")))?;
         let cipher = self
             .cipher
             .as_ref()
             .ok_or_else(|| VnCoreError::Failure("cipher uninitialized".to_owned()))?;
-        let plain =
-            decrypt_record_slice(cipher, &header, &commit, &mut self.scratch[..commit_size])?;
-        Ok(RecordReadStatus::Authenticated(plain))
+        read_first_valid_commit(&mut file, &mut self.scratch, cipher, (&header, candidates))
     }
 
     /// Appends or replaces an encrypted `VNCLOG1` record with `plain`.
@@ -310,12 +268,12 @@ impl RecordLog {
             return self.replace_file(&full, plain);
         }
 
-        self.append_existing_encrypted(&mut file, (&full, size), plain)
+        self.append_existing_encrypted(file, (&full, size), plain)
     }
 
     fn append_existing_encrypted(
         &mut self,
-        file: &mut File,
+        mut file: File,
         path_and_size: (&Path, u64),
         plain: &[u8],
     ) -> Result<(), VnCoreError> {
@@ -329,14 +287,15 @@ impl RecordLog {
         }
         let header = parse_header(&self.scratch[..RECORD_HEADER_SIZE], size)?;
         let commit = latest_commit(&header, size)?;
-        self.verify_existing_commit(file, &header, &commit)?;
+        self.verify_existing_commit(&mut file, &header, &commit)?;
 
         let compact_limit =
             COMPACT_MIN_SIZE.max((plain.len() as u64) * 4 + (RECORD_HEADER_SIZE as u64));
         if size > compact_limit {
+            drop(file);
             return self.replace_file(full, plain);
         }
-        self.append_commit_to_file(file, (&header, &commit), plain)
+        self.append_commit_to_file(&mut file, (&header, &commit), plain)
     }
 
     /// Migrates a legacy plaintext JSON record to `VNCLOG1` in place if needed.
@@ -736,24 +695,61 @@ fn parse_header(pages: &[u8], file_size: u64) -> Result<Header, VnCoreError> {
     Ok(Header { file_id, commits })
 }
 
-fn latest_commit(header: &Header, file_size: u64) -> Result<Commit, VnCoreError> {
-    let mut best = Commit::default();
-    for candidate in header.commits {
-        if candidate.generation > best.generation {
-            best = candidate;
-        }
+fn is_valid_commit_bounds(c: &Commit, file_size: u64) -> bool {
+    c.generation > 0
+        && c.offset >= RECORD_HEADER_SIZE as u64
+        && (c.size as usize) > RECORD_HEADER_BYTES
+        && (c.size as usize) - RECORD_HEADER_BYTES <= RECORD_MAX_PAYLOAD
+        && c.offset <= file_size
+        && u64::from(c.size) <= file_size - c.offset
+}
+
+fn ordered_commits(header: &Header, file_size: u64) -> Result<[Option<Commit>; 2], VnCoreError> {
+    let mut list = header.commits;
+    if list[1].generation > list[0].generation {
+        list.swap(0, 1);
     }
-    if best.generation == 0
-        || best.offset < RECORD_HEADER_SIZE as u64
-        || (best.size as usize) < RECORD_HEADER_BYTES
-        || best.offset > file_size
-        || u64::from(best.size) > file_size - best.offset
-    {
+    let first = is_valid_commit_bounds(&list[0], file_size).then_some(list[0]);
+    let second = is_valid_commit_bounds(&list[1], file_size).then_some(list[1]);
+    if first.is_none() && second.is_none() {
         return Err(VnCoreError::Failure(
             "no valid VNCLOG1 commit slot".to_owned(),
         ));
     }
-    Ok(best)
+    Ok([first, second])
+}
+
+fn latest_commit(header: &Header, file_size: u64) -> Result<Commit, VnCoreError> {
+    let [first, second] = ordered_commits(header, file_size)?;
+    first
+        .or(second)
+        .ok_or_else(|| VnCoreError::Failure("no valid VNCLOG1 commit slot".to_owned()))
+}
+
+fn read_first_valid_commit(
+    file: &mut File,
+    scratch: &mut Zeroizing<Vec<u8>>,
+    cipher: &Aes256Gcm,
+    (header, candidates): (&Header, [Option<Commit>; 2]),
+) -> Result<RecordReadStatus, VnCoreError> {
+    let commit = candidates
+        .into_iter()
+        .flatten()
+        .next()
+        .ok_or_else(|| VnCoreError::Failure("no valid VNCLOG1 commit slot".to_owned()))?;
+    let commit_size = commit.size as usize;
+    if scratch.len() < commit_size {
+        scratch.resize(commit_size, 0);
+    }
+    file.seek(SeekFrom::Start(commit.offset))
+        .and_then(|_| file.read_exact(&mut scratch[..commit_size]))
+        .map_err(|e| VnCoreError::Failure(format!("read record commit: {e}")))?;
+    Ok(RecordReadStatus::Authenticated(decrypt_record_slice(
+        cipher,
+        header,
+        &commit,
+        &mut scratch[..commit_size],
+    )?))
 }
 
 fn decrypt_record_slice(

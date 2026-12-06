@@ -10,19 +10,22 @@ use std::thread;
 use std::time::Duration;
 
 use vnotch_core::VnCoreError;
+use vnotch_core::seam::FileReparseInspector;
 use vnotch_core::security::paths::{is_blocked_reparse_tag, is_reparse_point_attr};
 use vnotch_core::setup::cleanup::AtomicVerifyDeleter;
 use vnotch_core::setup::manifest::hash_reader_sha256_upper;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND,
-    ERROR_SHARING_VIOLATION, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, MAX_PATH,
 };
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CopyFileW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FileAttributeTagInfo,
+    CopyFileW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
     FileDispositionInfo, GetDriveTypeW, GetFileInformationByHandleEx, OPEN_EXISTING,
     SetFileAttributesW, SetFileInformationByHandle,
 };
@@ -82,20 +85,29 @@ impl AtomicVerifyDeleter for Win32AtomicVerifyDeleter {
     }
 }
 
-fn open_for_verify_delete(wide: &[u16]) -> Result<Option<OwnedHandle>, VnCoreError> {
-    // SAFETY: `wide` is NUL-terminated; requests `DELETE | GENERIC_READ` with `FILE_SHARE_READ`
-    // and `FILE_FLAG_OPEN_REPARSE_POINT` so links cannot be traversed silently.
-    let raw = unsafe {
+fn open_raw_verify_handle(wide: &[u16], access: u32) -> HANDLE {
+    // SAFETY: `wide` is NUL-terminated; opens with `FILE_SHARE_READ | FILE_FLAG_OPEN_REPARSE_POINT`.
+    unsafe {
         CreateFileW(
             wide.as_ptr(),
-            DELETE | GENERIC_READ,
+            access,
             FILE_SHARE_READ,
             null(),
             OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT,
             null_mut(),
         )
-    };
+    }
+}
+
+fn open_for_verify_delete(wide: &[u16]) -> Result<Option<OwnedHandle>, VnCoreError> {
+    let mut raw = open_raw_verify_handle(wide, DELETE | GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+    if (raw == INVALID_HANDLE_VALUE || raw.is_null())
+        // SAFETY: Reads thread-local Win32 error code immediately after `CreateFileW`.
+        && unsafe { GetLastError() } == ERROR_ACCESS_DENIED
+    {
+        raw = open_raw_verify_handle(wide, DELETE | GENERIC_READ);
+    }
     if raw == INVALID_HANDLE_VALUE || raw.is_null() {
         // SAFETY: Reads thread-local Win32 error code immediately after `CreateFileW`.
         let code = unsafe { GetLastError() };
@@ -142,20 +154,59 @@ fn hash_open_handle_upper(handle: HANDLE) -> Result<String, VnCoreError> {
     hash_reader_sha256_upper(&mut *file)
 }
 
+fn clear_readonly_on_handle(handle: HANDLE) -> bool {
+    // SAFETY: `FILE_BASIC_INFO` is plain POD safe to zero-initialize.
+    let mut basic: FILE_BASIC_INFO = unsafe { zeroed() };
+    let size = u32::try_from(size_of::<FILE_BASIC_INFO>()).unwrap_or(40);
+    // SAFETY: `handle` is open and `basic` has `size` writable bytes.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&raw mut basic).cast::<c_void>(),
+            size,
+        )
+    } == 0
+        || (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) == 0
+    {
+        return false;
+    }
+    let next_attrs = basic.FileAttributes & !FILE_ATTRIBUTE_READONLY;
+    basic.FileAttributes = if next_attrs == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        next_attrs
+    };
+    // SAFETY: `handle` and `basic` are valid for `SetFileInformationByHandle(FileBasicInfo)`.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileBasicInfo,
+            (&raw const basic).cast::<c_void>(),
+            size,
+        ) != 0
+    }
+}
+
 fn mark_handle_for_deletion(handle: HANDLE) -> Result<(), VnCoreError> {
     let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
     let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(1);
-    // SAFETY: `handle` was opened with `DELETE` access and `disp` is a valid `FILE_DISPOSITION_INFO`.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            handle,
-            FileDispositionInfo,
-            (&raw const disp).cast::<c_void>(),
-            size,
-        )
+    // SAFETY: `handle` was opened with `DELETE` access and `disp` is valid `FILE_DISPOSITION_INFO`.
+    let mut ok = unsafe {
+        SetFileInformationByHandle(handle, FileDispositionInfo, (&raw const disp).cast(), size)
     };
-    if ok == 0 {
+    if ok == 0
         // SAFETY: Reads thread-local Win32 error code immediately after `SetFileInformationByHandle`.
+        && unsafe { GetLastError() } == ERROR_ACCESS_DENIED
+        && clear_readonly_on_handle(handle)
+    {
+        // SAFETY: Read-only bit cleared on `handle`; retrying `FileDispositionInfo`.
+        ok = unsafe {
+            SetFileInformationByHandle(handle, FileDispositionInfo, (&raw const disp).cast(), size)
+        };
+    }
+    if ok == 0 {
+        // SAFETY: Reads thread-local Win32 error code immediately after failure.
         let code = unsafe { GetLastError() };
         return Err(VnCoreError::Failure(format!(
             "Cannot delete verified installed file (win32={code})."
@@ -310,8 +361,13 @@ pub fn copy_file_with_retry(src: &Path, dst: &Path, max_retries: usize) -> Resul
 pub fn restore_backup_clear_readonly(saved: &Path, target: &Path) -> Result<(), VnCoreError> {
     let saved_w = to_wide_null(&saved.to_string_lossy())?;
     let target_w = to_wide_null(&target.to_string_lossy())?;
-    if target.exists() {
-        // SAFETY: `target_w` is NUL-terminated; resets read-only bit before overwrite.
+    if let Some(meta) = crate::sys::fs::Win32ReparseInspector.inspect_entry(target)? {
+        if is_reparse_point_attr(meta.attributes) {
+            return Err(VnCoreError::Failure(
+                "Refusing to restore backup over a reparse point.".to_owned(),
+            ));
+        }
+        // SAFETY: `target_w` is NUL-terminated and verified non-reparse; resets read-only bit.
         unsafe {
             let _ = SetFileAttributesW(target_w.as_ptr(), FILE_ATTRIBUTE_NORMAL);
         }

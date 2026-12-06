@@ -879,6 +879,37 @@ pub async fn download_builtin_model_with_progress(
     Ok(plans[0].dest.clone())
 }
 
+fn validate_runtime_asset_name(name: &str) -> Result<(), VnCoreError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(VnCoreError::InvalidArg("invalid runtime asset filename"));
+    }
+    Ok(())
+}
+
+fn write_asset_atomic(runtime_dir: &Path, name: &str, bytes: &[u8]) -> Result<(), VnCoreError> {
+    use std::io::Write;
+    validate_runtime_asset_name(name)?;
+    let dst = runtime_dir.join(name);
+    let tmp = runtime_dir.join(format!("{name}.tmp"));
+    let mut out = File::create(&tmp)
+        .map_err(|e| VnCoreError::Failure(format!("create runtime tmp asset failed: {e}")))?;
+    if let Err(e) = out.write_all(bytes).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = fs::remove_file(&tmp);
+        return Err(VnCoreError::Failure(format!("write runtime asset failed: {e}")));
+    }
+    drop(out);
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(VnCoreError::Failure(format!("rename runtime asset failed: {e}")));
+    }
+    Ok(())
+}
+
 fn write_extracted_runtime(part: &Path, runtime_dir: &Path) -> Result<Vec<String>, VnCoreError> {
     let file = File::open(part)
         .map_err(|e| VnCoreError::Failure(format!("open downloaded nupkg failed: {e}")))?;
@@ -892,8 +923,7 @@ fn write_extracted_runtime(part: &Path, runtime_dir: &Path) -> Result<Vec<String
         .map_err(|e| VnCoreError::Failure(format!("create runtime dir failed: {e}")))?;
     let mut names = Vec::with_capacity(map.len());
     for (name, bytes) in map {
-        fs::write(runtime_dir.join(&name), bytes)
-            .map_err(|e| VnCoreError::Failure(format!("write runtime asset failed: {e}")))?;
+        write_asset_atomic(runtime_dir, &name, &bytes)?;
         names.push(name);
     }
     Ok(names)

@@ -20,7 +20,7 @@ pub fn classify_url_prefix(url: &str) -> UrlPrefixClass {
     if url.trim().is_empty() {
         return UrlPrefixClass::Reject;
     }
-    if url.len() >= 12 && url[..12].eq_ignore_ascii_case("ms-settings:") {
+    if url.len() >= 12 && url.as_bytes()[..12].eq_ignore_ascii_case(b"ms-settings:") {
         if url.eq_ignore_ascii_case("ms-settings:batterysaver") {
             return UrlPrefixClass::AllowedMsSettings;
         }

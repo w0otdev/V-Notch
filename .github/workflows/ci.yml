@@ -142,11 +142,29 @@ jobs:
         run: cmake --build artifacts/chunk-tests --config Release --target VNotchTranslationChunkTests
       - name: Run translation chunk tests
         run: ctest --test-dir artifacts/chunk-tests -C Release --output-on-failure --no-tests=error
-      - name: Build Rust native library & uninstaller
+      - name: Verify & build Rust native library & uninstaller
         shell: pwsh
         run: |
+          cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Rust clippy failed.' }
+          cargo test --manifest-path rust/Cargo.toml -p vnotch-core --lib
+          if ($LASTEXITCODE -ne 0) { throw 'vnotch-core unit tests failed.' }
+          cargo test --manifest-path rust/Cargo.toml -p vnotch-core --tests
+          if ($LASTEXITCODE -ne 0) { throw 'vnotch-core golden tests failed.' }
+          cargo test --manifest-path rust/Cargo.toml -p vnotch-ffi --lib
+          if ($LASTEXITCODE -ne 0) { throw 'vnotch-ffi unit tests failed.' }
+          cargo test --manifest-path rust/Cargo.toml -p vnotch-uninstall
+          if ($LASTEXITCODE -ne 0) { throw 'vnotch-uninstall tests failed.' }
           cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi -p vnotch-uninstall
           if ($LASTEXITCODE -ne 0) { throw 'Failed to compile Rust native artifacts.' }
+          foreach ($artifact in @('vnotch_rust.dll', 'vnotch-uninstall.exe')) {
+            $dst = "rust/target/release/$artifact"
+            $src = "rust/target/x86_64-pc-windows-msvc/release/$artifact"
+            if (-not (Test-Path -LiteralPath $dst) -and (Test-Path -LiteralPath $src)) {
+              New-Item -ItemType Directory -Path 'rust/target/release' -Force | Out-Null
+              Copy-Item $src $dst -Force
+            }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tested-native

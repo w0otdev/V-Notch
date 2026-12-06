@@ -1,4 +1,5 @@
 using System.Text.Json;
+using VNotch.Services;
 
 namespace VNotch.Interop;
 
@@ -73,7 +74,6 @@ internal sealed class M05SessionChannel : IDisposable
         }
 
         stopCts?.Cancel();
-        stopCts?.Dispose();
         if (shouldDrain)
         {
             DrainEvents();
@@ -116,7 +116,14 @@ internal sealed class M05SessionChannel : IDisposable
             string kind = kindProp.GetString() ?? string.Empty;
             foreach (Action<string, JsonElement> handler in snapshot)
             {
-                handler(kind, ev);
+                try
+                {
+                    handler(kind, ev);
+                }
+                catch (Exception ex)
+                {
+                    RuntimeLog.Error("M05-CHANNEL", ex, $"Subscriber failed handling M05 event '{kind}'");
+                }
             }
         }
     }
@@ -144,7 +151,6 @@ internal sealed class M05SessionChannel : IDisposable
         }
 
         cts?.Cancel();
-        cts?.Dispose();
     }
 
     private void Unsubscribe(Action<string, JsonElement> handler)
@@ -162,7 +168,6 @@ internal sealed class M05SessionChannel : IDisposable
         }
 
         stopCts?.Cancel();
-        stopCts?.Dispose();
     }
 
     private void EnsurePumpLocked()
@@ -174,11 +179,12 @@ internal sealed class M05SessionChannel : IDisposable
 
         var cts = new CancellationTokenSource();
         _pumpCts = cts;
-        _pumpTask = Task.Run(() => PumpLoopAsync(cts.Token));
+        _pumpTask = Task.Run(() => PumpLoopAsync(cts));
     }
 
-    private async Task PumpLoopAsync(CancellationToken token)
+    private async Task PumpLoopAsync(CancellationTokenSource cts)
     {
+        CancellationToken token = cts.Token;
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(HeadlessPollIntervalMs));
@@ -190,6 +196,10 @@ internal sealed class M05SessionChannel : IDisposable
         catch (OperationCanceledException)
         {
             // Normal shutdown when disposed or wake HWND attaches.
+        }
+        finally
+        {
+            cts.Dispose();
         }
     }
 

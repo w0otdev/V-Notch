@@ -54,7 +54,11 @@ public sealed class AiQuotaBanner : UserControl
         Content = _rows;
         Focusable = false;
         IsHitTestVisible = false;
-        Loaded += (_, _) => AnimationConfig.ReduceMotionChanged += OnReduceMotionChanged;
+        Loaded += (_, _) =>
+        {
+            AnimationConfig.ReduceMotionChanged -= OnReduceMotionChanged;
+            AnimationConfig.ReduceMotionChanged += OnReduceMotionChanged;
+        };
         Unloaded += (_, _) =>
         {
             AnimationConfig.ReduceMotionChanged -= OnReduceMotionChanged;

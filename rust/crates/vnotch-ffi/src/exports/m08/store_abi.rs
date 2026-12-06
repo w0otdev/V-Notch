@@ -545,8 +545,23 @@ const fn lasso_from_pod(pod: &VnClipboardSelectionReq) -> LassoRangeInput {
     }
 }
 
+fn slices_disjoint(a: &[i32], b: &[i32]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let a_start = a.as_ptr() as usize;
+    let a_end = a_start.saturating_add(std::mem::size_of_val(a));
+    let b_start = b.as_ptr() as usize;
+    let b_end = b_start.saturating_add(std::mem::size_of_val(b));
+    a_end <= b_start || b_end <= a_start
+}
+
 fn eval_selection_index_op(pod: &VnClipboardSelectionReq) -> Result<i32, VnStatus> {
+    const MAX_SELECTION_ITEMS: usize = 100_000;
     let count = usize::try_from(pod.item_count).map_err(|_| VnStatus::InvalidArg)?;
+    if count > MAX_SELECTION_ITEMS || (pod.indices_len as usize) > MAX_SELECTION_ITEMS {
+        return Err(VnStatus::LimitExceeded);
+    }
     let in_slice = if pod.indices_len == 0 {
         &[][..]
     } else if pod.indices_ptr.is_null() || !pod.indices_ptr.is_aligned() {
@@ -563,6 +578,9 @@ fn eval_selection_index_op(pod: &VnClipboardSelectionReq) -> Result<i32, VnStatu
         // SAFETY: Caller passed non-null, 4-byte aligned `out_indices_ptr` valid for `out_indices_cap` mutable `i32` items.
         unsafe { slice::from_raw_parts_mut(pod.out_indices_ptr, pod.out_indices_cap as usize) }
     };
+    if !slices_disjoint(in_slice, out_slice) {
+        return Err(VnStatus::InvalidArg);
+    }
     if out_slice.len() < count {
         return Err(VnStatus::BufferTooSmall);
     }

@@ -9,7 +9,7 @@
  *       1. Pipeline gates, Gitleaks 8.30.1 secret scan, CI scope & locale validation (Python + Gitleaks)
  *       2. Model asset provenance, license & checksum assertion
  *       3. NuGet dependency restore (--locked-mode)
- *       4. Native C++26 DLL & Release build with -warnaserror
+ *       4. Rust native verification/build & .NET Release build with -warnaserror
  *       5. Unit tests (--blame-hang-timeout 60s)
  *       6. Release security gates & runner regression tests
  *       7. Update compatibility (1.9.3 client & beta-to-stable promotion)
@@ -308,6 +308,34 @@ if ($startStep -le 3) {
 
 if ($startStep -le 4) {
     Write-TreeStep "4/8" "Release Build (-warnaserror)"
+    if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
+        $rustSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $rustCmd = Invoke-CapturedNative {
+            & cargo clippy --manifest-path "$repository/rust/Cargo.toml" --workspace --all-targets -- -D warnings
+            if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-core --lib }
+            if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-core --tests }
+            if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-ffi --lib }
+            if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-uninstall }
+            if ($LASTEXITCODE -eq 0) { & cargo build --manifest-path "$repository/rust/Cargo.toml" --release -p vnotch-ffi -p vnotch-uninstall }
+        }
+        $rustSw.Stop()
+        if ($LASTEXITCODE -ne 0) {
+            foreach ($l in @($rustCmd | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
+            throw "Rust clippy/test/release build failed."
+        }
+        $rustReleaseDir = Join-Path $repository 'rust\target\release'
+        $rustTripleDir = Join-Path $repository 'rust\target\x86_64-pc-windows-msvc\release'
+        foreach ($artifact in @('vnotch_rust.dll', 'vnotch-uninstall.exe')) {
+            $dst = Join-Path $rustReleaseDir $artifact
+            $src = Join-Path $rustTripleDir $artifact
+            if ([IO.File]::Exists($src) -and
+                ((-not [IO.File]::Exists($dst)) -or ([IO.File]::GetLastWriteTimeUtc($src).Ticks -gt [IO.File]::GetLastWriteTimeUtc($dst).Ticks))) {
+                if (-not (Test-Path -LiteralPath $rustReleaseDir)) { New-Item -ItemType Directory -Path $rustReleaseDir -Force | Out-Null }
+                [IO.File]::Copy($src, $dst, $true)
+            }
+        }
+        Write-TreeItem ("Rust clippy, tests & release binaries passed in {0:N1}s." -f $rustSw.Elapsed.TotalSeconds) -State "Success"
+    }
     if ($FixFormat) {
         Write-TreeItem "Auto-formatting with 'dotnet format whitespace' (-FixFormat)..." -State "Info"
         Invoke-CapturedNative { & dotnet format whitespace "$repository/V-Notch.sln" --no-restore } | Out-Null

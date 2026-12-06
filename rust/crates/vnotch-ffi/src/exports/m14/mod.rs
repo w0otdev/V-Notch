@@ -425,8 +425,7 @@ impl UninstallStepHost for Win32UninstallStepsHost {
     }
 
     fn remove_uninstall_registry(&mut self) -> Result<(), VnCoreError> {
-        remove_uninstall_registration();
-        Ok(())
+        remove_uninstall_registration()
     }
 
     fn remove_shortcuts(&mut self) -> Result<(), VnCoreError> {
@@ -435,31 +434,22 @@ impl UninstallStepHost for Win32UninstallStepsHost {
 
     fn remove_app_data(&mut self, install_dir: &str) -> Result<(), VnCoreError> {
         let folders = query_known_setup_folders();
-        remove_app_data_trees(install_dir, &folders);
-        let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(
-            || Path::new(&folders.user_profile).join(".claude"),
-            PathBuf::from,
+        let mut first_err: Option<VnCoreError> = None;
+        capture_first_err(&mut first_err, remove_app_data_trees(install_dir, &folders));
+        capture_first_err(&mut first_err, remove_claude_bridge_m14(&folders));
+        capture_first_err(
+            &mut first_err,
+            remove_runtime_logs(
+                Path::new(install_dir),
+                &Win32ReparseInspector,
+                &is_network_drive,
+            ),
         );
-        let allowed_unc = [
-            folders.local_app_data.clone(),
-            folders.roaming_app_data.clone(),
-            folders.user_profile.clone(),
-            claude_dir.to_string_lossy().into_owned(),
-        ];
-        let _ = remove_claude_usage_bridge(
-            &Path::new(&folders.local_app_data)
-                .join(APP_NAME)
-                .join("ai-usage"),
-            &claude_dir.join("settings.json"),
-            &allowed_unc,
-            &Win32ReparseInspector,
+        capture_first_err(
+            &mut first_err,
+            remove_temp_installer_artifacts(Path::new(&folders.temp_dir), &Win32ReparseInspector),
         );
-        let _ = remove_runtime_logs(
-            Path::new(install_dir),
-            &Win32ReparseInspector,
-            &is_network_drive,
-        );
-        remove_temp_installer_artifacts(Path::new(&folders.temp_dir), &Win32ReparseInspector)
+        first_err.map_or(Ok(()), Err)
     }
 
     fn schedule_directory_cleanup(&mut self, install_dir: &str) -> Result<(), VnCoreError> {
@@ -470,7 +460,45 @@ impl UninstallStepHost for Win32UninstallStepsHost {
     }
 }
 
-fn remove_app_data_trees(install_dir: &str, folders: &crate::sys::setup_fs::KnownSetupFolders) {
+fn capture_first_err(first: &mut Option<VnCoreError>, res: Result<(), VnCoreError>) {
+    if first.is_none()
+        && let Err(err) = res
+    {
+        *first = Some(err);
+    }
+}
+
+fn remove_claude_bridge_m14(
+    folders: &crate::sys::setup_fs::KnownSetupFolders,
+) -> Result<(), VnCoreError> {
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(
+        || Path::new(&folders.user_profile).join(".claude"),
+        PathBuf::from,
+    );
+    let claude_str = claude_dir.to_string_lossy();
+    if claude_str.starts_with("\\\\") || claude_str.starts_with("//") {
+        return Ok(());
+    }
+    let allowed_unc = [
+        folders.local_app_data.clone(),
+        folders.roaming_app_data.clone(),
+        folders.user_profile.clone(),
+    ];
+    remove_claude_usage_bridge(
+        &Path::new(&folders.local_app_data)
+            .join(APP_NAME)
+            .join("ai-usage"),
+        &claude_dir.join("settings.json"),
+        &allowed_unc,
+        &Win32ReparseInspector,
+    )
+    .map(|_| ())
+}
+
+fn remove_app_data_trees(
+    install_dir: &str,
+    folders: &crate::sys::setup_fs::KnownSetupFolders,
+) -> Result<(), VnCoreError> {
     let allowed_unc = [
         folders.roaming_app_data.clone(),
         folders.local_app_data.clone(),
@@ -479,6 +507,7 @@ fn remove_app_data_trees(install_dir: &str, folders: &crate::sys::setup_fs::Know
             .to_string_lossy()
             .into_owned(),
     ];
+    let mut first_err: Option<VnCoreError> = None;
     for dir in [
         Path::new(&folders.roaming_app_data).join(APP_NAME),
         Path::new(&folders.local_app_data).join(APP_NAME),
@@ -486,14 +515,18 @@ fn remove_app_data_trees(install_dir: &str, folders: &crate::sys::setup_fs::Know
     ] {
         let dir_str = dir.to_string_lossy();
         if !paths_overlap(&dir_str, install_dir) {
-            let _ = safe_delete_path(
-                &dir,
-                SafeDeleteMode::Directory,
-                &allowed_unc,
-                &Win32ReparseInspector,
+            capture_first_err(
+                &mut first_err,
+                safe_delete_path(
+                    &dir,
+                    SafeDeleteMode::Directory,
+                    &allowed_unc,
+                    &Win32ReparseInspector,
+                ),
             );
         }
     }
+    first_err.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

@@ -31,15 +31,13 @@ public partial class ChangelogView : UserControl
         _selectionMotion = new SettingsSelectionMotion(SelectionMark, SelectionReveal, MarkScale, MarkOffset);
         IsVisibleChanged += (_, _) =>
         {
+            AnimationConfig.ReduceMotionChanged -= OnReduceMotionChanged;
             if (IsVisible) AnimationConfig.ReduceMotionChanged += OnReduceMotionChanged;
-            else
-            {
-                AnimationConfig.ReduceMotionChanged -= OnReduceMotionChanged;
-                _selectionMotion.Settle();
-            }
+            else _selectionMotion.Settle();
         };
         Unloaded += (_, _) =>
         {
+            AnimationConfig.ReduceMotionChanged -= OnReduceMotionChanged;
             _updater?.Dispose();
             _updater = null;
         };
@@ -47,6 +45,8 @@ public partial class ChangelogView : UserControl
 
     private void OnReduceMotionChanged()
     {
+        if (Dispatcher.HasShutdownStarted) return;
+        if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(OnReduceMotionChanged); return; }
         if (!AnimationConfig.ReduceMotion) return;
         _selectionMotion.Settle();
         RevealRequested?.Invoke(Array.Empty<UIElement>(), null);

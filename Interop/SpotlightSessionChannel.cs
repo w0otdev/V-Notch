@@ -1,4 +1,5 @@
 using System.Text.Json;
+using VNotch.Services;
 
 namespace VNotch.Interop;
 
@@ -126,7 +127,6 @@ internal sealed class SpotlightSessionChannel : IDisposable
         }
 
         cts?.Cancel();
-        cts?.Dispose();
         _session.Dispose();
     }
 
@@ -154,7 +154,14 @@ internal sealed class SpotlightSessionChannel : IDisposable
             string kind = kindProp.GetString() ?? string.Empty;
             foreach (Action<string, JsonElement> handler in snapshot)
             {
-                handler(kind, ev);
+                try
+                {
+                    handler(kind, ev);
+                }
+                catch (Exception ex)
+                {
+                    RuntimeLog.Error("SPOTLIGHT-CHANNEL", ex, $"Subscriber failed handling Spotlight event '{kind}'");
+                }
             }
         }
     }
@@ -178,7 +185,6 @@ internal sealed class SpotlightSessionChannel : IDisposable
         }
 
         stopCts?.Cancel();
-        stopCts?.Dispose();
     }
 
     private void Unsubscribe(Action<string, JsonElement> handler)
@@ -198,11 +204,12 @@ internal sealed class SpotlightSessionChannel : IDisposable
 
         var cts = new CancellationTokenSource();
         _pumpCts = cts;
-        _ = Task.Run(() => PumpLoopAsync(cts.Token));
+        _ = Task.Run(() => PumpLoopAsync(cts));
     }
 
-    private async Task PumpLoopAsync(CancellationToken token)
+    private async Task PumpLoopAsync(CancellationTokenSource cts)
     {
+        CancellationToken token = cts.Token;
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(PollIntervalMs));
@@ -214,6 +221,10 @@ internal sealed class SpotlightSessionChannel : IDisposable
         catch (OperationCanceledException)
         {
             // Expected when active operations finish or channel disposes.
+        }
+        finally
+        {
+            cts.Dispose();
         }
     }
 

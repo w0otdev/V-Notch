@@ -122,8 +122,9 @@ fn extract_executable_stem(path: &str) -> &str {
         Some(idx) => &path[idx + 1..],
         None => path,
     };
-    if base.len() >= 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &base[..base.len() - 4]
+    let bb = base.as_bytes();
+    if bb.len() >= 4 && bb[bb.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &base[..bb.len() - 4]
     } else {
         base
     }

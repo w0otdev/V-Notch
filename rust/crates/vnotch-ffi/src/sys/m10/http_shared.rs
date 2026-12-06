@@ -129,13 +129,18 @@ pub async fn read_limited_bytes(mut resp: Response, max_bytes: usize) -> Option<
         .and_then(|n| usize::try_from(n).ok())
         .map_or(4096, |n| n.min(max_bytes));
     let mut buf = Vec::with_capacity(cap);
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return None;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Some(buf),
+            Err(_) => return None,
         }
-        buf.extend_from_slice(&chunk);
     }
-    Some(buf)
 }
 
 /// Registers an M10 [`EventQueue<MediaEvent>`] session bound to `target_hwnd`.

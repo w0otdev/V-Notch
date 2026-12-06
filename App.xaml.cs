@@ -47,6 +47,8 @@ public partial class App : Application
                 disposable.Dispose();
             _servicesDisposed = true;
             VNotch.Interop.M12Native.ShutdownBackdrop();
+            VNotch.Interop.M05SessionChannel.Shared.Dispose();
+            VNotch.Interop.M10SessionChannel.Shared.Dispose();
             await GpuMonitorService.DisposeSharedAsync();
             if (_session is not null)
             {
@@ -424,6 +426,8 @@ public partial class App : Application
             _session = null;
             VNotch.Controllers.MagnifierCaptureSource.ShutdownShared();
             VNotch.Interop.M12Native.ShutdownBackdrop();
+            VNotch.Interop.M05SessionChannel.Shared.Dispose();
+            VNotch.Interop.M10SessionChannel.Shared.Dispose();
             if (!_servicesDisposed) RuntimeLog.Log("SYSTEM", "Application exit");
             base.OnExit(e);
         }

@@ -162,6 +162,13 @@ enum WrittenEntryOutcome {
     AllAttachmentsFailed { failed_count: i32 },
 }
 
+fn is_safe_attachment_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.split_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) && (ext == "bin" || ext == "zip")
+}
+
 /// Metadata for materializing an attachment via [`ClipboardStore::materialize_attachment_to`].
 #[derive(Debug, Clone, Copy)]
 pub struct AttachmentLookup<'a> {
@@ -333,7 +340,7 @@ impl ClipboardStore {
     /// Returns `true` if the personal vault is currently unlocked.
     #[must_use]
     pub fn is_vault_unlocked(&self) -> bool {
-        self.vault.clone_cipher().is_ok()
+        self.vault.is_unlocked()
     }
 
     /// Captures vault config and rate-limit state so PBKDF2 can run outside store locks.
@@ -1611,13 +1618,7 @@ impl ClipboardStore {
         let Some(entry) = self.index.get(lookup.id) else {
             return Err(VnCoreError::InvalidArg("entry not found"));
         };
-        let entry_dir = self.entry_dir(lookup.id, entry.is_personal);
-        let disk_name = if entry.is_personal {
-            format!("{}.enc", lookup.stored_name)
-        } else {
-            lookup.stored_name.to_owned()
-        };
-        let src = entry_dir.join(disk_name);
+        let src = self.resolve_attachment_source(lookup, entry)?;
         let max_items = self.policy.max_import_contents.max(1);
         let max_bytes = self.policy.max_archive_extract_bytes.max(0);
         if entry.is_personal {
@@ -1636,6 +1637,23 @@ impl ClipboardStore {
                 copy_public_blob_to_plain_file(&src, dest_path, key.as_deref()).map(|_| ())
             }
         }
+    }
+
+    fn resolve_attachment_source(
+        &self,
+        lookup: &AttachmentLookup<'_>,
+        entry: &ClipboardEntry,
+    ) -> Result<PathBuf, VnCoreError> {
+        if !is_safe_attachment_name(lookup.stored_name) {
+            return Err(VnCoreError::InvalidArg("invalid attachment name"));
+        }
+        let entry_dir = self.entry_dir(lookup.id, entry.is_personal);
+        let disk_name = if entry.is_personal {
+            format!("{}.enc", lookup.stored_name)
+        } else {
+            lookup.stored_name.to_owned()
+        };
+        Ok(entry_dir.join(disk_name))
     }
 
     /// Enforces sensitive TTL expiry, retention days, max count, and max total byte budget.

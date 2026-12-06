@@ -1,7 +1,8 @@
 //! Miscellaneous Win32 OS wrappers for M04 (`Win32Interop` & legacy parity).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use vnotch_core::VnCoreError;
@@ -709,10 +710,28 @@ struct HookSlotBinding {
     ctx: i64,
 }
 
+thread_local! {
+    static WIN_EVENT_CB_MASK: Cell<u8> = const { Cell::new(0) };
+}
+
+struct HookCallbackGuard<'a> {
+    slot: &'a HookSlot,
+    prev_mask: u8,
+}
+
+impl Drop for HookCallbackGuard<'_> {
+    fn drop(&mut self) {
+        WIN_EVENT_CB_MASK.with(|m| m.set(self.prev_mask));
+        if self.slot.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self.slot.drain_lock.lock();
+            self.slot.drain_cv.notify_all();
+        }
+    }
+}
+
 struct HookSlot {
     binding: RwLock<HookSlotBinding>,
     in_flight: AtomicI32,
-    active_thread: AtomicU32,
     drain_lock: Mutex<()>,
     drain_cv: Condvar,
 }
@@ -726,40 +745,39 @@ impl HookSlot {
                 ctx: 0,
             }),
             in_flight: AtomicI32::new(0),
-            active_thread: AtomicU32::new(0),
             drain_lock: Mutex::new(()),
             drain_cv: Condvar::new(),
         }
     }
 
-    fn enter_callback(&self) -> (isize, Option<(usize, i64, u32)>) {
+    fn enter_callback(&self, slot_idx: usize) -> Option<(usize, i64, HookCallbackGuard<'_>)> {
         let guard = self.binding.read();
-        let next_hook = guard.hook;
         if guard.cb == 0 {
-            return (next_hook, None);
+            return None;
         }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
-        // SAFETY: `GetCurrentThreadId` takes no args and returns current OS thread ID.
-        let tid = unsafe { GetCurrentThreadId() };
-        let prev = self.active_thread.swap(tid, Ordering::AcqRel);
-        (next_hook, Some((guard.cb, guard.ctx, prev)))
+        let prev_mask = WIN_EVENT_CB_MASK.with(|m| {
+            let prev = m.get();
+            m.set(prev | (1u8 << slot_idx.min(7)));
+            prev
+        });
+        Some((
+            guard.cb,
+            guard.ctx,
+            HookCallbackGuard {
+                slot: self,
+                prev_mask,
+            },
+        ))
     }
 
-    fn exit_callback(&self, prev_tid: u32) {
-        self.active_thread.store(prev_tid, Ordering::Release);
-        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _guard = self.drain_lock.lock();
-            self.drain_cv.notify_all();
+    fn wait_drain(&self, slot_idx: usize) {
+        let bit = 1u8 << slot_idx.min(7);
+        if WIN_EVENT_CB_MASK.with(|m| (m.get() & bit) != 0) {
+            return;
         }
-    }
-
-    fn wait_drain(&self) {
-        // SAFETY: `GetCurrentThreadId` takes no args and returns current OS thread ID.
-        let self_tid = unsafe { GetCurrentThreadId() };
         let mut guard = self.drain_lock.lock();
-        while self.in_flight.load(Ordering::Acquire) != 0
-            && self.active_thread.load(Ordering::Acquire) != self_tid
-        {
+        while self.in_flight.load(Ordering::Acquire) != 0 {
             self.drain_cv.wait(&mut guard);
         }
     }
@@ -801,13 +819,13 @@ static WIN_EVENT_SLOTS: [HookSlot; WIN_EVENT_SLOT_COUNT] = [
 
 unsafe fn dispatch_win_event_slot(slot_idx: usize, event: u32, hwnd: HWND) {
     let slot = &WIN_EVENT_SLOTS[slot_idx];
-    let (_, entered) = slot.enter_callback();
-    if let Some((cb_raw, ctx, prev_tid)) = entered {
+    if let Some((cb_raw, ctx, _guard)) = slot.enter_callback(slot_idx) {
         // SAFETY: `cb_raw` is a validated caller callback pointer installed in this slot.
         let cb: WinEventHookCallback = unsafe { std::mem::transmute(cb_raw) };
-        // SAFETY: Invokes `WinEventHookCallback(context, event_type, hwnd)`.
-        unsafe { cb(ctx, event, hwnd as isize as i64) };
-        slot.exit_callback(prev_tid);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Invokes `WinEventHookCallback(context, event_type, hwnd)`.
+            unsafe { cb(ctx, event, hwnd as isize as i64) };
+        }));
     }
 }
 
@@ -918,7 +936,7 @@ pub fn win_event_hook_uninstall(slot_index: i32) -> Result<(), VnCoreError> {
         }
         res
     };
-    slot.wait_drain();
+    slot.wait_drain(idx);
     if ok {
         Ok(())
     } else {

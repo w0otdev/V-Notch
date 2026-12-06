@@ -90,17 +90,18 @@ fn run_protect_hook(
             &raw mut out_len,
         )
     };
-    let copied = copy_hook_output(out_ptr, out_len);
+    let copied = if status == 0 {
+        copy_hook_output(out_ptr, out_len)
+    } else {
+        Err(VnCoreError::Unauthorized(
+            "DPAPI transform hook rejected secret",
+        ))
+    };
     if !out_ptr.is_null()
         && let Some(free) = hook.free_fn
     {
         // SAFETY: `(out_ptr, out_len)` was returned by `hook.transform_fn` with `hook.ctx`.
         unsafe { free(hook.ctx, out_ptr, out_len) };
-    }
-    if status != 0 {
-        return Err(VnCoreError::Unauthorized(
-            "DPAPI transform hook rejected secret",
-        ));
     }
     copied
 }

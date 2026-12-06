@@ -4,7 +4,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -24,7 +25,7 @@ use vnotch_core::setup::cli::is_silent_arg;
 use vnotch_core::setup::paths::{requires_admin_for_install_path, validate_directory};
 use vnotch_core::setup::{
     APP_NAME, CLEANUP_RETRY_ATTEMPTS, CLEANUP_RETRY_DELAY_MS, CLEANUP_WORKER_WAIT_PARENT_MS,
-    PROCESS_EXIT_TIMEOUT_MS,
+    PROCESS_EXIT_TIMEOUT_MS, random_token_hex_128,
 };
 use vnotch_rust::sys::cli_instance::current_exe_and_dir;
 use vnotch_rust::sys::fs::Win32ReparseInspector;
@@ -249,7 +250,11 @@ fn run_best_effort_cleanup(
         loc.get("uninstall.action.removeStartup"),
         remove_startup_registration(),
     );
-    remove_uninstall_registration();
+    record_err(
+        errors,
+        loc.get("uninstall.action.removeRegistry"),
+        remove_uninstall_registration(),
+    );
     record_err(
         errors,
         loc.get("uninstall.action.removeShortcuts"),
@@ -272,11 +277,14 @@ fn remove_claude_bridge_best_effort(
         || Path::new(&folders.user_profile).join(".claude"),
         PathBuf::from,
     );
+    let claude_str = claude_dir.to_string_lossy();
+    if claude_str.starts_with("\\\\") || claude_str.starts_with("//") {
+        return;
+    }
     let claude_allowed_unc = [
         folders.local_app_data.clone(),
         folders.roaming_app_data.clone(),
         folders.user_profile.clone(),
-        claude_dir.to_string_lossy().into_owned(),
     ];
     record_err(
         errors,
@@ -346,6 +354,40 @@ fn retry_delete_dir(dir: &Path, allowed_unc: &[String]) -> Result<(), VnCoreErro
     Ok(())
 }
 
+fn resolve_worker_temp_root(folders: &KnownSetupFolders) -> PathBuf {
+    let base = if is_running_as_administrator() {
+        if folders.windows.is_empty() {
+            PathBuf::from(r"C:\Windows\Temp")
+        } else {
+            Path::new(&folders.windows).join("Temp")
+        }
+    } else {
+        PathBuf::from(&folders.temp_dir)
+    };
+    base.join(APP_NAME)
+}
+
+fn write_unique_worker_binary(current_exe: &Path, worker_exe: &Path) -> Result<File, VnCoreError> {
+    const SHARE_READ: u32 = 1;
+    let mut src = File::open(current_exe).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(SHARE_READ)
+        .open(worker_exe)
+        .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    std::io::copy(&mut src, &mut dst)
+        .and_then(|_| dst.sync_all())
+        .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    drop(dst);
+    // Hold shared-read handle across `spawn_cleanup_worker` so attacker cannot swap before CreateProcessW.
+    OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(worker_exe)
+        .map_err(|e| VnCoreError::Failure(e.to_string()))
+}
+
 fn schedule_worker_cleanup(
     current_exe: &Path,
     install_dir: &str,
@@ -356,7 +398,7 @@ fn schedule_worker_cleanup(
         &Win32ReparseInspector,
         &is_network_drive,
     );
-    let temp_root = Path::new(&folders.temp_dir).join(APP_NAME);
+    let temp_root = resolve_worker_temp_root(folders);
     fs::create_dir_all(&temp_root).map_err(|e| VnCoreError::Failure(e.to_string()))?;
     if let Ok(Some(meta)) =
         vnotch_core::seam::FileReparseInspector::inspect_entry(&Win32ReparseInspector, &temp_root)
@@ -367,8 +409,9 @@ fn schedule_worker_cleanup(
         ));
     }
     let pid = std::process::id();
-    let worker_exe = temp_root.join(format!("uninst-{pid}.exe"));
-    fs::copy(current_exe, &worker_exe).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let tok = random_token_hex_128()?;
+    let worker_exe = temp_root.join(format!("uninst-{pid}-{tok}.exe"));
+    let _pin = write_unique_worker_binary(current_exe, &worker_exe)?;
     spawn_cleanup_worker(&worker_exe, pid, install_dir)
 }
 

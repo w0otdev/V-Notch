@@ -1,6 +1,9 @@
 //! Win32 clock, DPAPI, NLS normalization, named mutex, atomic file replacement, and Authenticode seams.
 
 use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
 
 use vnotch_core::VnCoreError;
@@ -20,18 +23,23 @@ use windows_sys::Win32::Globalization::{
 };
 use windows_sys::Win32::Security::Cryptography::{
     CERT_CHAIN_PARA, CERT_CHAIN_POLICY_AUTHENTICODE, CERT_CHAIN_POLICY_PARA,
-    CERT_CHAIN_POLICY_STATUS, CERT_CONTEXT, CERT_NAME_SIMPLE_DISPLAY_TYPE,
-    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-    CERT_QUERY_OBJECT_FILE, CERT_SHA1_HASH_PROP_ID, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
-    CertFreeCertificateChain, CertFreeCertificateContext, CertGetCertificateChain,
-    CertGetCertificateContextProperty, CertGetNameStringW, CertVerifyCertificateChainPolicy,
-    CryptMsgClose, CryptProtectData, CryptQueryObject, CryptUnprotectData,
+    CERT_CHAIN_POLICY_STATUS, CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO,
+    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_SHA1_HASH_PROP_ID,
+    CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    CertCloseStore, CertFindCertificateInStore, CertFreeCertificateChain,
+    CertFreeCertificateContext, CertGetCertificateChain, CertGetCertificateContextProperty,
+    CertGetNameStringW, CertVerifyCertificateChainPolicy, CryptMsgClose, CryptMsgGetParam,
+    CryptProtectData, CryptQueryObject, CryptUnprotectData, HCERTSTORE, PKCS_7_ASN_ENCODING,
+    X509_ASN_ENCODING,
 };
 use windows_sys::Win32::Security::WinTrust::{
     WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN,
     WTD_STATEACTION_IGNORE, WTD_UI_NONE, WinVerifyTrust,
 };
-use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_SHARE_READ, REPLACEFILE_WRITE_THROUGH, ReplaceFileW,
+};
 use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows_sys::core::GUID;
@@ -398,8 +406,18 @@ pub struct Win32AuthenticodeVerifier;
 impl AuthenticodeVerifier for Win32AuthenticodeVerifier {
     fn inspect_signature(&self, installer_path: &str) -> Result<AuthenticodeDetails, VnCoreError> {
         let path_w = to_wide_null(installer_path)?;
-        let is_valid_signature = win_verify_trust_file(&path_w);
+        // Hold a shared-read handle across both trust check and signer extraction to block swaps.
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(installer_path)
+            .ok();
+        let h_file = file
+            .as_ref()
+            .map_or(null_mut(), |f| f.as_raw_handle().cast::<c_void>());
+        let is_valid_signature = win_verify_trust_with_handle(&path_w, h_file);
         let (thumbprint, publisher, is_chain_valid) = extract_signer_details(&path_w);
+        drop(file);
         Ok(AuthenticodeDetails {
             is_valid_signature,
             thumbprint,
@@ -412,10 +430,14 @@ impl AuthenticodeVerifier for Win32AuthenticodeVerifier {
 /// Performs synchronous Win32 `WinVerifyTrust` Authenticode validation on a UTF-16 path.
 #[must_use]
 pub fn win_verify_trust_file(path_w: &[u16]) -> bool {
+    win_verify_trust_with_handle(path_w, null_mut())
+}
+
+fn win_verify_trust_with_handle(path_w: &[u16], h_file: HANDLE) -> bool {
     let mut file = WINTRUST_FILE_INFO {
         cbStruct: u32::try_from(size_of::<WINTRUST_FILE_INFO>()).unwrap_or(0),
         pcwszFilePath: path_w.as_ptr(),
-        hFile: null_mut(),
+        hFile: h_file,
         pgKnownSubject: null_mut(),
     };
     let mut data = WINTRUST_DATA {
@@ -446,10 +468,49 @@ pub fn win_verify_trust_file(path_w: &[u16]) -> bool {
     }
 }
 
-fn extract_signer_details(path_w: &[u16]) -> (String, String, bool) {
-    let mut cert_ptr: *const CERT_CONTEXT = null();
+struct OwnedCertStore(HCERTSTORE);
+
+impl Drop for OwnedCertStore {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `HCERTSTORE` was returned by `CryptQueryObject` and is closed once.
+            unsafe {
+                let _ = CertCloseStore(self.0, 0);
+            }
+        }
+    }
+}
+
+struct OwnedCryptMsg(*mut c_void);
+
+impl Drop for OwnedCryptMsg {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `HCRYPTMSG` was returned by `CryptQueryObject` and is closed once.
+            unsafe {
+                let _ = CryptMsgClose(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedCertContext(*const CERT_CONTEXT);
+
+impl Drop for OwnedCertContext {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `CERT_CONTEXT` was returned by CryptoAPI and is freed once.
+            unsafe {
+                let _ = CertFreeCertificateContext(self.0);
+            }
+        }
+    }
+}
+
+fn query_embedded_msg_and_store(path_w: &[u16]) -> Option<(OwnedCertStore, OwnedCryptMsg)> {
+    let mut store: HCERTSTORE = null_mut();
     let mut msg: *mut c_void = null_mut();
-    // SAFETY: Querying embedded Authenticode signer context from NUL-terminated `path_w`.
+    // SAFETY: Querying embedded PKCS#7 store and message handle from NUL-terminated `path_w`.
     let ok = unsafe {
         CryptQueryObject(
             CERT_QUERY_OBJECT_FILE,
@@ -460,23 +521,79 @@ fn extract_signer_details(path_w: &[u16]) -> (String, String, bool) {
             null_mut(),
             null_mut(),
             null_mut(),
-            null_mut(),
+            &raw mut store,
             &raw mut msg,
-            (&raw mut cert_ptr).cast::<*mut c_void>(),
+            null_mut(),
         )
     };
-    if ok == 0 || cert_ptr.is_null() {
+    let store_guard = OwnedCertStore(store);
+    let msg_guard = OwnedCryptMsg(msg);
+    if ok == 0 || store_guard.0.is_null() || msg_guard.0.is_null() {
+        return None;
+    }
+    Some((store_guard, msg_guard))
+}
+
+fn query_signer_info_bytes(msg: *mut c_void) -> Option<Vec<u8>> {
+    let mut info_len: u32 = 0;
+    // SAFETY: `msg` is an active PKCS#7 `HCRYPTMSG` handle; probing byte length first.
+    let ok = unsafe {
+        CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            null_mut(),
+            &raw mut info_len,
+        )
+    };
+    let len = info_len as usize;
+    if ok == 0 || len < size_of::<CMSG_SIGNER_INFO>() || len > 64 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` has capacity `info_len` bytes returned by the first `CryptMsgGetParam` call.
+    let fill_ok = unsafe {
+        CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &raw mut info_len,
+        )
+    };
+    (fill_ok != 0 && (info_len as usize) >= size_of::<CMSG_SIGNER_INFO>()).then_some(buf)
+}
+
+fn find_primary_signer_cert(store: HCERTSTORE, msg: *mut c_void) -> Option<OwnedCertContext> {
+    let buf = query_signer_info_bytes(msg)?;
+    // SAFETY: `query_signer_info_bytes` verified `buf.len() >= size_of::<CMSG_SIGNER_INFO>()`.
+    let signer = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<CMSG_SIGNER_INFO>()) };
+    // SAFETY: `CERT_INFO` is plain C POD; Issuer/SerialNumber come from embedded `signer`.
+    let mut cert_info: CERT_INFO = unsafe { std::mem::zeroed() };
+    cert_info.Issuer = signer.Issuer;
+    cert_info.SerialNumber = signer.SerialNumber;
+    // SAFETY: `store` and `cert_info` live for the call duration; result is wrapped in RAII guard.
+    let cert_ctx = unsafe {
+        CertFindCertificateInStore(
+            store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            (&raw const cert_info).cast::<c_void>(),
+            null(),
+        )
+    };
+    (!cert_ctx.is_null()).then_some(OwnedCertContext(cert_ctx))
+}
+
+fn extract_signer_details(path_w: &[u16]) -> (String, String, bool) {
+    let Some((store, msg)) = query_embedded_msg_and_store(path_w) else {
         return (String::new(), String::new(), false);
-    }
-    let details = inspect_cert_context(cert_ptr);
-    // SAFETY: `cert_ptr` and `msg` were returned by `CryptQueryObject` when `ok != 0`.
-    unsafe {
-        let _ = CertFreeCertificateContext(cert_ptr);
-        if !msg.is_null() {
-            let _ = CryptMsgClose(msg);
-        }
-    }
-    details
+    };
+    let Some(cert) = find_primary_signer_cert(store.0, msg.0) else {
+        return (String::new(), String::new(), false);
+    };
+    inspect_cert_context(cert.0)
 }
 
 fn inspect_cert_context(cert: *const CERT_CONTEXT) -> (String, String, bool) {
@@ -565,4 +682,46 @@ fn verify_cert_chain_authenticode(cert: *const CERT_CONTEXT) -> bool {
     // SAFETY: `chain_ctx` was allocated by `CertGetCertificateChain`.
     unsafe { CertFreeCertificateChain(chain_ctx) };
     policy_ok != 0 && status.dwError == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn unsigned_file_reports_invalid_and_empty_signer_details() {
+        let tmp = std::env::temp_dir().join(format!("vnotch-win32-auth-{}.bin", std::process::id()));
+        let write_res = std::fs::write(&tmp, b"MZ\x00\x00unsigned");
+        assert!(write_res.is_ok());
+        let res = Win32AuthenticodeVerifier.inspect_signature(&tmp.to_string_lossy());
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_ok());
+        if let Ok(details) = res {
+            assert!(!details.is_valid_signature);
+            assert_eq!(details.thumbprint, "");
+            assert_eq!(details.publisher, "");
+            assert!(!details.is_chain_valid);
+        }
+    }
+
+    #[test]
+    fn embedded_signed_binary_yields_thumbprint_and_publisher_if_present() {
+        let candidate = r"C:\Program Files\dotnet\dotnet.exe";
+        if !Path::new(candidate).exists() {
+            return;
+        }
+        let Ok(path_w) = to_wide_null(candidate) else {
+            return;
+        };
+        if query_embedded_msg_and_store(&path_w).is_none() {
+            return;
+        }
+        let Ok(details) = Win32AuthenticodeVerifier.inspect_signature(candidate) else {
+            return;
+        };
+        assert_eq!(details.thumbprint.len(), 40);
+        assert_ne!(details.publisher, "");
+    }
 }

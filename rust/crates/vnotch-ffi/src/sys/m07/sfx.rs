@@ -33,11 +33,20 @@ const SPOTLIGHT_MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 const WHDR_DONE_FLAG: u32 = 0x0000_0001;
 const WHDR_PREPARED_FLAG: u32 = 0x0000_0002;
 
-#[derive(Default)]
 struct VoiceSlot {
-    header: WAVEHDR,
+    header: Box<WAVEHDR>,
     pcm: Vec<i16>,
     prepared: bool,
+}
+
+impl Default for VoiceSlot {
+    fn default() -> Self {
+        Self {
+            header: Box::new(WAVEHDR::default()),
+            pcm: Vec::new(),
+            prepared: false,
+        }
+    }
 }
 
 // SAFETY: `VoiceSlot` is exclusively accessed while holding its owning `Mutex`, and buffers are
@@ -195,11 +204,13 @@ fn stop_wave_out(wave_out: &mut SendWaveOut, slots: &mut [VoiceSlot]) {
     unsafe {
         let _ = waveOutReset(wave_out.0);
         for slot in slots {
-            if slot.prepared || (slot.header.dwFlags & WHDR_PREPARED_FLAG) != 0 {
-                let _ = waveOutUnprepareHeader(wave_out.0, &raw mut slot.header, hdr_size);
+            // SAFETY: Volatile read observes WinMM's async flag updates on heap-pinned `WAVEHDR`.
+            let flags = std::ptr::read_volatile(&raw const slot.header.dwFlags);
+            if slot.prepared || (flags & WHDR_PREPARED_FLAG) != 0 {
+                let _ = waveOutUnprepareHeader(wave_out.0, &raw mut *slot.header, hdr_size);
                 slot.prepared = false;
             }
-            slot.header = WAVEHDR::default();
+            *slot.header = WAVEHDR::default();
             slot.pcm.clear();
         }
         let _ = waveOutClose(wave_out.0);
@@ -211,13 +222,13 @@ fn prepare_and_write_slot(hwo: HWAVEOUT, slot: &mut VoiceSlot) -> Result<(), VnC
     let hdr_size = u32::try_from(size_of::<WAVEHDR>()).unwrap_or(0);
     let byte_len = u32::try_from(slot.pcm.len() * 2)
         .map_err(|_| VnCoreError::InvalidArg("PCM buffer exceeds u32 bytes"))?;
-    slot.header = WAVEHDR {
+    *slot.header = WAVEHDR {
         lpData: slot.pcm.as_mut_ptr().cast::<u8>(),
         dwBufferLength: byte_len,
         ..WAVEHDR::default()
     };
-    // SAFETY: `slot.header` and `slot.pcm` stay untouched until `WHDR_DONE` or `waveOutReset`.
-    let prep = unsafe { waveOutPrepareHeader(hwo, &raw mut slot.header, hdr_size) };
+    // SAFETY: Heap-pinned `slot.header` and `slot.pcm` stay untouched until `WHDR_DONE` or `waveOutReset`.
+    let prep = unsafe { waveOutPrepareHeader(hwo, &raw mut *slot.header, hdr_size) };
     if prep != 0 {
         return Err(VnCoreError::Failure(format!(
             "waveOutPrepareHeader failed ({prep})"
@@ -225,12 +236,40 @@ fn prepare_and_write_slot(hwo: HWAVEOUT, slot: &mut VoiceSlot) -> Result<(), VnC
     }
     slot.prepared = true;
     // SAFETY: Header is prepared with matching `slot.pcm` pointer and length.
-    let write_mm = unsafe { waveOutWrite(hwo, &raw mut slot.header, hdr_size) };
+    let write_mm = unsafe { waveOutWrite(hwo, &raw mut *slot.header, hdr_size) };
     if write_mm != 0 {
+        // SAFETY: Unprepare header immediately after `waveOutWrite` fails so WinMM keeps no dangling ref.
+        unsafe {
+            let _ = waveOutUnprepareHeader(hwo, &raw mut *slot.header, hdr_size);
+        }
+        slot.prepared = false;
         return Err(VnCoreError::Failure(format!(
             "waveOutWrite failed ({write_mm})"
         )));
     }
+    Ok(())
+}
+
+fn unprepare_voice_slot(hwo: HWAVEOUT, slot: &mut VoiceSlot) -> Result<(), VnCoreError> {
+    if !slot.prepared {
+        return Ok(());
+    }
+    let hdr_size = u32::try_from(size_of::<WAVEHDR>()).unwrap_or(0);
+    // SAFETY: `slot.header` is heap-pinned and prepared for `hwo`.
+    let mut rc = unsafe { waveOutUnprepareHeader(hwo, &raw mut *slot.header, hdr_size) };
+    if rc != 0 {
+        // SAFETY: Buffer may still be queued; reset `hwo` and retry unprepare before mutating `pcm`.
+        rc = unsafe {
+            let _ = waveOutReset(hwo);
+            waveOutUnprepareHeader(hwo, &raw mut *slot.header, hdr_size)
+        };
+    }
+    if rc != 0 {
+        return Err(VnCoreError::Failure(format!(
+            "waveOutUnprepareHeader failed ({rc})"
+        )));
+    }
+    slot.prepared = false;
     Ok(())
 }
 
@@ -243,14 +282,7 @@ fn submit_pcm_slot(
     if hwo.is_null() || source_pcm.is_empty() {
         return Ok(());
     }
-    let hdr_size = u32::try_from(size_of::<WAVEHDR>()).unwrap_or(0);
-    if slot.prepared {
-        // SAFETY: Caller already waited for `WHDR_DONE` or reset active voices with `waveOutReset`.
-        unsafe {
-            let _ = waveOutUnprepareHeader(hwo, &raw mut slot.header, hdr_size);
-        }
-        slot.prepared = false;
-    }
+    unprepare_voice_slot(hwo, slot)?;
     slot.pcm.resize(source_pcm.len(), 0);
     let gain_f64 = f64::from(gain.clamp(0.0, 1.0));
     for (dst, &src) in slot.pcm.iter_mut().zip(source_pcm) {
@@ -268,7 +300,9 @@ fn select_interaction_voice_slot(slots: &[VoiceSlot], next_slot: &mut usize) -> 
     for attempt in 0..slots.len() {
         let idx = (*next_slot + attempt) % slots.len();
         let slot = &slots[idx];
-        if !slot.prepared || (slot.header.dwFlags & WHDR_DONE_FLAG) != 0 {
+        // SAFETY: Heap-pinned `WAVEHDR`; volatile read observes WinMM's asynchronous `WHDR_DONE`.
+        let flags = unsafe { std::ptr::read_volatile(&raw const slot.header.dwFlags) };
+        if !slot.prepared || (flags & WHDR_DONE_FLAG) != 0 {
             *next_slot = (idx + 1) % slots.len();
             return (idx, false);
         }
@@ -520,7 +554,11 @@ fn play_spotlight_on(engine: &SfxEngine, volume: f32) -> Result<(), VnCoreError>
     if st
         .slots
         .iter()
-        .any(|s| s.prepared && (s.header.dwFlags & WHDR_DONE_FLAG) == 0)
+        .any(|s| {
+            // SAFETY: Heap-pinned `WAVEHDR`; volatile read observes WinMM's asynchronous `WHDR_DONE`.
+            let flags = unsafe { std::ptr::read_volatile(&raw const s.header.dwFlags) };
+            s.prepared && (flags & WHDR_DONE_FLAG) == 0
+        })
     {
         // SAFETY: SpotlightSfx replaces any active voice immediately on replay.
         unsafe {

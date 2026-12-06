@@ -281,7 +281,6 @@ pub struct EncryptedChatStore<P: SecretProtector, R: FileReplacer> {
     recovery_issues: HashMap<String, ChatRecoveryIssue>,
     catalog_dirty: bool,
     initialized: bool,
-    nonce_counter: u64,
 }
 
 impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
@@ -296,7 +295,6 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
             recovery_issues: HashMap::new(),
             catalog_dirty: false,
             initialized: false,
-            nonce_counter: 1,
         }
     }
 
@@ -401,7 +399,7 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
             );
             return Ok(());
         };
-        let corrupt_name = format!("index.enc.{}.corrupt", self.next_hex_token());
+        let corrupt_name = format!("index.enc.{}.corrupt", Self::next_hex_token()?);
         if let Some(parent) = index_path.parent() {
             let _ = fs::copy(index_path, parent.join(corrupt_name));
         }
@@ -628,7 +626,7 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
                 .map_err(|_| VnCoreError::Failure("chunk UTF-8 error".to_owned()))?,
         );
         let encrypted = protect_string(&json_str, &self.protector)?;
-        let file_name = format!("{}.enc", self.next_hex_token());
+        let file_name = format!("{}.enc", Self::next_hex_token()?);
         self.write_atomic(&dir.join(&file_name), &encrypted, false)?;
         Ok(ChunkMeta {
             file: file_name,
@@ -646,7 +644,7 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         self.invalidate_catalog()?;
         let dir = self.root.join(id);
         if dir.exists() {
-            let token = self.next_hex_token();
+            let token = Self::next_hex_token()?;
             let tombstone = self.root.join(format!("{id}.{token}.deleted"));
             fs::rename(&dir, &tombstone)
                 .map_err(|e| VnCoreError::Failure(format!("delete rename failed: {e}")))?;
@@ -737,7 +735,7 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         let tmp = path.with_file_name(format!(
             "{}.{}.tmp",
             path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-            self.next_hex_token()
+            Self::next_hex_token()?
         ));
         let write_res = (|| {
             fs::write(&tmp, content.as_bytes())
@@ -761,10 +759,17 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         write_res
     }
 
-    fn next_hex_token(&mut self) -> String {
-        let n = self.nonce_counter;
-        self.nonce_counter = self.nonce_counter.wrapping_add(1);
-        format!("{n:032x}")
+    fn next_hex_token() -> Result<String, VnCoreError> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| VnCoreError::Failure(format!("random token failed: {e}")))?;
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+        }
+        Ok(out)
     }
 }
 
@@ -1219,6 +1224,28 @@ mod tests {
         let list = store2.list(0, 10).unwrap();
         assert_eq!(list.total_count, 1);
         assert!(list.recovery_issues[0].recovered_from_backup);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn encrypted_chat_store_restart_preserves_chunk0() {
+        let root = std::env::temp_dir().join(format!("vnotch-chat-restart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let chat_id = "fedcba9876543210fedcba9876543210";
+        let mut s1 = EncryptedChatStore::new(root.clone(), TestProtector, TestReplacer);
+        s1.ensure_initialized(&[]).unwrap();
+        s1.save_chat(&make_sample_chat(chat_id, 0..32, 0)).unwrap();
+        drop(s1);
+
+        let mut s2 = EncryptedChatStore::new(root.clone(), TestProtector, TestReplacer);
+        s2.ensure_initialized(&[]).unwrap();
+        s2.save_chat(&make_sample_chat(chat_id, 32..35, 32))
+            .unwrap();
+        let page = s2.load(chat_id, 35, 40).unwrap().unwrap();
+        assert_eq!(page.total_messages, 35);
+        assert_eq!(page.messages[0].content, "msg-0");
+        assert_eq!(page.messages[34].content, "msg-34");
         let _ = fs::remove_dir_all(&root);
     }
 

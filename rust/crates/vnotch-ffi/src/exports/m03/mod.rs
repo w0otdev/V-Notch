@@ -958,7 +958,10 @@ mod tests {
             ),
             VN_OK
         );
-        assert_eq!(wait_for_download_finished(updater)["verified"], true);
+        let ev = wait_for_download_finished(updater);
+        assert_eq!(ev["verified"], false);
+        assert!(ev["errorCode"].is_null());
+        assert!(ev["path"].is_string());
         assert_eq!(vn_updater_destroy(updater), VN_OK);
         let _ = std::fs::remove_dir_all(&dir);
     }

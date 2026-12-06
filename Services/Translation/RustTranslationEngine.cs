@@ -112,6 +112,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
     private readonly string _runtimeDir;
     private readonly string _cacheDir;
     private readonly object _gate = new();
+    private readonly object _drainGate = new();
     private readonly ConcurrentDictionary<ulong, PendingJob> _pendingJobs = new();
     private readonly TaskCompletionSource _disposeTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly M11WakeListener? _wakeListener;
@@ -481,13 +482,16 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         {
             handle = _handle;
             _handle = null;
+        }
+
+        lock (_drainGate)
+        {
             drainCts = _drainCts;
             _drainCts = null;
         }
 
         CancelPendingOnDispose(handle, drainCts);
         handle?.Dispose();
-        drainCts?.Dispose();
         _wakeListener?.Dispose();
         _disposeTcs.TrySetResult();
     }
@@ -687,17 +691,16 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             return;
         }
 
-        lock (_gate)
+        lock (_drainGate)
         {
             if (_disposed || _drainTask is { IsCompleted: false })
             {
                 return;
             }
 
-            _drainCts?.Dispose();
-            _drainCts = new CancellationTokenSource();
-            CancellationToken drainToken = _drainCts.Token;
-            _drainTask = Task.Run(() => DrainLoopAsync(handle, drainToken), CancellationToken.None);
+            var cts = new CancellationTokenSource();
+            _drainCts = cts;
+            _drainTask = Task.Run(() => DrainLoopAsync(handle, cts), CancellationToken.None);
         }
     }
 
@@ -733,24 +736,56 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         }
     }
 
-    private async Task DrainLoopAsync(TranslationEngineSafeHandle handle, CancellationToken ct)
+    private async Task DrainLoopAsync(TranslationEngineSafeHandle handle, CancellationTokenSource cts)
     {
-        while (!ct.IsCancellationRequested && !_disposed && !handle.IsClosed && !handle.IsInvalid)
+        CancellationToken ct = cts.Token;
+        try
         {
-            DrainHandleEvents(handle);
-
-            if (_pendingJobs.IsEmpty)
+            while (!ct.IsCancellationRequested && !_disposed && !handle.IsClosed && !handle.IsInvalid)
             {
-                await Task.Delay(EventDrainIntervalMs, ct).ConfigureAwait(false);
+                DrainHandleEvents(handle);
+
                 if (_pendingJobs.IsEmpty)
                 {
-                    break;
+                    await Task.Delay(EventDrainIntervalMs, ct).ConfigureAwait(false);
+                    lock (_drainGate)
+                    {
+                        if (_pendingJobs.IsEmpty)
+                        {
+                            if (ReferenceEquals(_drainCts, cts))
+                            {
+                                _drainCts = null;
+                                _drainTask = null;
+                            }
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    await Task.Delay(EventDrainIntervalMs, ct).ConfigureAwait(false);
                 }
             }
-            else
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Error("TRANSLATION-DRAIN", ex, "Translation event drain loop failed");
+        }
+        finally
+        {
+            lock (_drainGate)
             {
-                await Task.Delay(EventDrainIntervalMs, ct).ConfigureAwait(false);
+                if (ReferenceEquals(_drainCts, cts))
+                {
+                    _drainCts = null;
+                    _drainTask = null;
+                }
             }
+
+            cts.Dispose();
         }
     }
 

@@ -30,13 +30,15 @@ pub const RUNTIME_LOG_FILE_NAMES: [&str; 4] = [
 ];
 
 /// Temporary installer executables and manifest/signature sidecars cleaned from `%TEMP%`.
-pub const TEMP_INSTALLER_ARTIFACT_NAMES: [&str; 6] = [
+pub const TEMP_INSTALLER_ARTIFACT_NAMES: [&str; 8] = [
     "V-Notch-Setup.exe",
     "V-Notch-Setup-SelfContained.exe",
     "V-Notch-Setup.exe.manifest.json",
     "V-Notch-Setup.exe.sig",
+    "V-Notch-Setup.exe.manifest.sig",
     "V-Notch-Setup-SelfContained.exe.manifest.json",
     "V-Notch-Setup-SelfContained.exe.sig",
+    "V-Notch-Setup-SelfContained.exe.manifest.sig",
 ];
 
 /// Current-user/machine Add/Remove Programs uninstall registry key.
@@ -61,6 +63,21 @@ pub const CLEANUP_WORKER_WAIT_PARENT_MS: u32 = 120_000;
 pub const CLEANUP_RETRY_ATTEMPTS: usize = 10;
 /// Delay (ms) between cleanup retry attempts.
 pub const CLEANUP_RETRY_DELAY_MS: u64 = 500;
+
+/// Generates a 128-bit cryptographic random lowercase hex token (32 chars).
+///
+/// # Errors
+/// Returns [`crate::VnCoreError::Failure`] if OS CSPRNG fills fail.
+pub fn random_token_hex_128() -> Result<String, crate::VnCoreError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| crate::VnCoreError::Failure("CSPRNG failed".into()))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
 
 #[cfg(test)]
 pub(super) fn miri_safe_proptest_config() -> proptest::test_runner::Config {

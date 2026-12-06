@@ -63,7 +63,7 @@ const fn is_public_ipv4(b: [u8; 4]) -> bool {
         && !(b[0] == 100 && b[1] >= 64 && b[1] <= 127)
         && !(b[0] == 169 && b[1] == 254)
         && !(b[0] == 172 && b[1] >= 16 && b[1] <= 31)
-        && !(b[0] == 192 && (b[1] == 168 || b[1] == 0))
+        && !(b[0] == 192 && (b[1] == 168 || (b[1] == 0 && (b[2] == 0 || b[2] == 2))))
         && !(b[0] == 198 && (b[1] == 18 || b[1] == 19))
 }
 
@@ -174,7 +174,8 @@ const fn is_sep_byte(b: u8) -> bool {
 /// Extracts the URL part of an `image/<mime>:<name>:<url>` `DownloadURL` payload.
 #[must_use]
 pub fn extract_download_url_image(download: &str) -> Option<&str> {
-    if download.len() < 6 || !download[..6].eq_ignore_ascii_case("image/") {
+    let db = download.as_bytes();
+    if db.len() < 6 || !db[..6].eq_ignore_ascii_case(b"image/") {
         return None;
     }
     let first = download.find(':')?;
@@ -190,9 +191,10 @@ pub fn validate_data_uri_image(value: &str, max_image_bytes: i32) -> Option<usiz
     }
     let comma = value.find(',')?;
     let header = &value[..comma];
-    if header.len() < "data:image/;base64".len()
-        || !header[..11].eq_ignore_ascii_case("data:image/")
-        || !header[header.len() - 7..].eq_ignore_ascii_case(";base64")
+    let hb = header.as_bytes();
+    if hb.len() < "data:image/;base64".len()
+        || !hb[..11].eq_ignore_ascii_case(b"data:image/")
+        || !hb[hb.len() - 7..].eq_ignore_ascii_case(b";base64")
     {
         return None;
     }
@@ -287,7 +289,8 @@ pub fn extract_source_url(html: &str) -> Option<(usize, usize)> {
     let mut line_start = 0usize;
     while line_start < html.len() {
         let line_rem = &html[line_start..];
-        if line_rem.len() > PREFIX.len() && line_rem[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        let lb = line_rem.as_bytes();
+        if lb.len() > PREFIX.len() && lb[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes()) {
             let val_start = line_start + PREFIX.len();
             let val_len = html[val_start..]
                 .find(['\r', '\n'])
@@ -346,7 +349,8 @@ pub fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp..];
-        if let Some(semi) = after[..after.len().min(16)].find(';')
+        let scan_end = after.len().min(16);
+        if let Some(semi) = after.as_bytes()[..scan_end].iter().position(|&b| b == b';')
             && let Some(decoded) = decode_single_entity(&after[1..semi])
         {
             out.push(decoded);
@@ -419,5 +423,10 @@ mod tests {
             ),
             " Hello  World "
         );
+        assert!(is_public_ip_bytes(&[192, 0, 78, 24]).unwrap());
+        assert!(!is_public_ip_bytes(&[192, 0, 2, 1]).unwrap());
+        assert!(!local_path_is_unc(r"C:\Việt\a.png"));
+        assert!(local_path_is_unc(r" \\attacker\share\x"));
+        assert_eq!(decode_html_entities("&éééééééé"), "&éééééééé");
     }
 }

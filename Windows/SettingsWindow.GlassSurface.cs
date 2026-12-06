@@ -145,6 +145,7 @@ public partial class SettingsWindow
         CancelRepoAnnouncementsFetch();
         Loc.ReleaseTranslationIndex();
         _monitorChoicesClosed = true;
+        AnimationConfig.ReduceMotionChanged -= OnSettingsRevealMotionChanged;
         UnsubscribeDisplaySettingsChanged();
         base.OnClosed(e);
         DetachGpuRefraction();

@@ -60,10 +60,10 @@ public partial class SettingsWindow
         _navPill = new SettingsSelectionMotion(NavActiveIndicator, NavItemsStack, NavActiveIndicatorScale, NavActiveIndicatorTranslate);
         IsVisibleChanged += (_, _) =>
         {
+            AnimationConfig.ReduceMotionChanged -= OnSettingsRevealMotionChanged;
             if (IsVisible) AnimationConfig.ReduceMotionChanged += OnSettingsRevealMotionChanged;
             else
             {
-                AnimationConfig.ReduceMotionChanged -= OnSettingsRevealMotionChanged;
                 ResetProgressiveBlurElements(isMenuList: false);
                 ResetProgressiveBlurElements(isMenuList: true);
                 _navPill.Settle();
@@ -404,6 +404,8 @@ public partial class SettingsWindow
 
     private void OnSettingsRevealMotionChanged()
     {
+        if (Dispatcher.HasShutdownStarted) return;
+        if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(OnSettingsRevealMotionChanged); return; }
         if (!AnimationConfig.ReduceMotion) return;
         ResetProgressiveBlurElements(isMenuList: false);
         ResetProgressiveBlurElements(isMenuList: true);

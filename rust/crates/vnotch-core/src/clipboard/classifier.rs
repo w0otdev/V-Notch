@@ -360,8 +360,10 @@ fn parse_hue_degrees(s: &str) -> Option<f64> {
 }
 
 fn strip_ascii_suffix_icase<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-        Some(&s[..s.len() - suffix.len()])
+    let sb = s.as_bytes();
+    let suf = suffix.as_bytes();
+    if sb.len() >= suf.len() && sb[sb.len() - suf.len()..].eq_ignore_ascii_case(suf) {
+        s.get(..sb.len() - suf.len())
     } else {
         None
     }

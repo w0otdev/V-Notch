@@ -1,7 +1,9 @@
 //! Win32 process shutdown, detached cleanup worker/self-reap spawning, and Shell shortcuts.
 
 use std::mem::{size_of, zeroed};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
 use std::ptr::null;
 
 use vnotch_core::VnCoreError;
@@ -203,26 +205,37 @@ pub fn spawn_cleanup_worker(
     install_dir: &str,
 ) -> Result<(), VnCoreError> {
     let worker_str = worker_exe.to_string_lossy();
-    let escaped_dir = install_dir.replace('"', "");
+    let sanitized = install_dir.replace('"', "");
+    let trimmed = sanitized.trim_end_matches('\\');
+    // Avoid trailing backslash escaping the closing quote in Windows `CommandLineToArgvW`.
+    let escaped_dir = if trimmed.ends_with(':') {
+        format!("{trimmed}\\.")
+    } else {
+        trimmed.to_owned()
+    };
     let cmdline =
         format!("\"{worker_str}\" --cleanup-worker --pid {parent_pid} --dir \"{escaped_dir}\"");
     let sys_dir = system32_dir();
     spawn_detached_process(Some(worker_exe), &cmdline, &sys_dir)
 }
 
-/// Spawns a bounded detached `cmd.exe` loop to delete `worker_exe` and empty `temp_dir` after exit.
+/// Spawns detached `cmd.exe /d /v:on /c ...` passing paths only via environment variables.
 ///
 /// # Errors
-/// Returns [`VnCoreError::Failure`] if `CreateProcessW` fails.
+/// Returns [`VnCoreError::Failure`] if `Command::spawn` fails.
 pub fn spawn_self_delete_cmd(worker_exe: &Path, temp_dir: &Path) -> Result<(), VnCoreError> {
-    let w_str = worker_exe.to_string_lossy().replace('"', "");
-    let t_str = temp_dir.to_string_lossy().replace('"', "");
-    let cmd_exe = Path::new(&system32_dir()).join("cmd.exe");
-    let cmdline = format!(
-        "\"{}\" /d /c \"for /L %i in (1,1,10) do @(del /f /q \"{w_str}\" >nul 2>&1 & if not exist \"{w_str}\" (rmdir \"{t_str}\" >nul 2>&1 & exit /b 0) & ping -n 2 127.0.0.1 >nul)\"",
-        cmd_exe.display()
-    );
-    spawn_detached_process(Some(&cmd_exe), &cmdline, &system32_dir())
+    let sys_dir = system32_dir();
+    let cmd_exe = Path::new(&sys_dir).join("cmd.exe");
+    let script = r#"for /L %i in (1,1,10) do @(del /f /q "!VNOTCH_DEL_EXE!" >nul 2>&1 & if not exist "!VNOTCH_DEL_EXE!" (rmdir "!VNOTCH_DEL_DIR!" >nul 2>&1 & exit /b 0) & ping -n 2 127.0.0.1 >nul)"#;
+    Command::new(&cmd_exe)
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .current_dir(&sys_dir)
+        .env("VNOTCH_DEL_EXE", worker_exe)
+        .env("VNOTCH_DEL_DIR", temp_dir)
+        .raw_arg(format!("/d /v:on /c \"{script}\""))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| VnCoreError::Failure(format!("spawn self-delete cmd failed: {e}")))
 }
 
 fn system32_dir() -> String {

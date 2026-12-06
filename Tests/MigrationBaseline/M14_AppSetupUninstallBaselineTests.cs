@@ -215,8 +215,10 @@ public sealed class M14_AppSetupUninstallBaselineTests : IDisposable
                 "V-Notch-Setup-SelfContained.exe",
                 "V-Notch-Setup.exe.manifest.json",
                 "V-Notch-Setup.exe.sig",
+                "V-Notch-Setup.exe.manifest.sig",
                 "V-Notch-Setup-SelfContained.exe.manifest.json",
-                "V-Notch-Setup-SelfContained.exe.sig"
+                "V-Notch-Setup-SelfContained.exe.sig",
+                "V-Notch-Setup-SelfContained.exe.manifest.sig"
             ],
             InstallDirectoryCleanup.TempInstallerArtifactNames);
     }

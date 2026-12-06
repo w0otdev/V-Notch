@@ -120,7 +120,7 @@ pub fn is_official_discussion_url(url: &str) -> bool {
     if trimmed.contains('@') || trimmed.contains('?') || trimmed.contains('#') {
         return false;
     }
-    parse_discussion_href(trimmed).is_some()
+    strip_github_origin(trimmed).is_some() && parse_discussion_href(trimmed).is_some()
 }
 
 /// Parses pinned announcements from a GitHub Discussions HTML document.
@@ -352,9 +352,16 @@ fn is_ignored_link_title(title: &str) -> bool {
 }
 
 fn surrounding_card_window(slice: &str, tag_start: usize, tag_end: usize) -> &str {
-    let start = floor_char_boundary(slice, tag_start.saturating_sub(512));
-    let end = floor_char_boundary(slice, tag_end.saturating_add(1024));
-    slice.get(start..end).unwrap_or("")
+    let max_end = floor_char_boundary(slice, tag_end.saturating_add(1024));
+    let mut end = max_end;
+    if let Some(after) = slice.get(tag_end..max_end) {
+        for marker in ["pinned-item", "Box-row"] {
+            if let Some(rel) = find_ascii_ci(after, marker) {
+                end = end.min(tag_end + rel);
+            }
+        }
+    }
+    slice.get(tag_start..end).unwrap_or("")
 }
 
 fn extract_nearby_category(window: &str) -> String {

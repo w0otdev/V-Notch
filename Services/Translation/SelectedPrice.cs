@@ -167,8 +167,8 @@ internal static unsafe class TranslationCurrencies
             }
             finally
             {
-                output.AmountUtf8.Free();
-                output.CurrencyUtf8.Free();
+                output.AmountUtf8.FreeBestEffort();
+                output.CurrencyUtf8.FreeBestEffort();
             }
         });
 

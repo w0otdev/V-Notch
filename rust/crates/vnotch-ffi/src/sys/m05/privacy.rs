@@ -1134,6 +1134,13 @@ fn detect_capture_overlay_window(procs: &[ProcessSnapshotItem]) -> bool {
 }
 
 unsafe extern "system" fn enum_overlay_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        enum_overlay_proc_inner(hwnd, lparam)
+    }))
+    .unwrap_or(0)
+}
+
+fn enum_overlay_proc_inner(hwnd: HWND, lparam: LPARAM) -> i32 {
     if lparam == 0 {
         return 0;
     }

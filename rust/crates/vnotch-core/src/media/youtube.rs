@@ -343,6 +343,9 @@ pub fn is_allowed_caption_base_url(base_url: &str) -> bool {
     else {
         return false;
     };
+    if rest.contains('\\') || rest.chars().any(char::is_control) {
+        return false;
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return false;

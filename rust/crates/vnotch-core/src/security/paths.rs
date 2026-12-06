@@ -82,10 +82,10 @@ fn is_unc_impl(path: &str, treat_file_localhost_as_unc: bool) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if path.starts_with(r"\\") || path.starts_with("//") {
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return true;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
         let rest = &trimmed[7..];
         if rest.starts_with("//") || rest.starts_with(r"\\") {
             return true;
@@ -96,8 +96,8 @@ fn is_unc_impl(path: &str, treat_file_localhost_as_unc: bool) -> bool {
                 && bytes[0].is_ascii_alphabetic()
                 && matches!(bytes[1], b':' | b'|');
             let is_localhost = !treat_file_localhost_as_unc
-                && rest.len() >= 10
-                && rest[..10].eq_ignore_ascii_case("localhost/");
+                && bytes.len() >= 10
+                && bytes[..10].eq_ignore_ascii_case(b"localhost/");
             return !is_drive && !is_localhost;
         }
     }
@@ -125,10 +125,12 @@ fn normalize_win_path_key(raw: &str) -> String {
 }
 
 fn is_ancestor_of(parent: &str, child: &str) -> bool {
-    if child.len() <= parent.len() || !child[..parent.len()].eq_ignore_ascii_case(parent) {
+    let pb = parent.as_bytes();
+    let cb = child.as_bytes();
+    if cb.len() <= pb.len() || !cb[..pb.len()].eq_ignore_ascii_case(pb) {
         return false;
     }
-    parent.ends_with('\\') || child.as_bytes().get(parent.len()) == Some(&b'\\')
+    parent.ends_with('\\') || cb.get(pb.len()) == Some(&b'\\')
 }
 
 /// Checks whether a Windows path string is fully qualified (drive root or UNC).

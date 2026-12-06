@@ -320,11 +320,21 @@ impl LocaleService {
     }
 
     fn get_or_build_reverse_index(&self) -> Arc<HashMap<String, Vec<String>>> {
-        if let Some(existing) = self.state.read().reverse_index.as_ref() {
-            return Arc::clone(existing);
-        }
+        let epoch = {
+            let guard = self.state.read();
+            if let Some(existing) = guard.reverse_index.as_ref() {
+                return Arc::clone(existing);
+            }
+            guard.generation
+        };
         let built = Arc::new(self.build_full_translation_index());
         let mut guard = self.state.write();
+        if guard.generation != epoch {
+            return guard
+                .reverse_index
+                .as_ref()
+                .map_or_else(|| Arc::clone(&built), Arc::clone);
+        }
         Arc::clone(guard.reverse_index.get_or_insert(built))
     }
 
