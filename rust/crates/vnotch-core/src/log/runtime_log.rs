@@ -329,8 +329,11 @@ impl RuntimeLogEngine {
         match self.tx.send_timeout(LogCommand::Shutdown(ack_tx), timeout) {
             Ok(()) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if ack_rx.recv_timeout(remaining).is_err() {
-                    return Err(VnCoreError::Failure("log shutdown timed out".to_owned()));
+                match ack_rx.recv_timeout(remaining) {
+                    Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        return Err(VnCoreError::Failure("log shutdown timed out".to_owned()));
+                    }
                 }
             }
             Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {}
@@ -417,9 +420,21 @@ fn writer_loop(path: &Path, rx: &Receiver<LogCommand>, shared: &SharedState) {
             let _ = ack.send(());
         }
         if stopping {
+            drain_late_sync_acks(rx);
             break;
         }
         batch.entries = 0;
+    }
+}
+
+fn drain_late_sync_acks(rx: &Receiver<LogCommand>) {
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            LogCommand::Line(_) => {}
+            LogCommand::Flush(ack) | LogCommand::Shutdown(ack) | LogCommand::Clear { ack, .. } => {
+                let _ = ack.send(());
+            }
+        }
     }
 }
 
@@ -667,18 +682,21 @@ mod tests {
     #[test]
     fn shutdown_completes_when_channel_is_full() {
         let dir = std::env::temp_dir().join("vnotch-core-runtime-log-full-shutdown-test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let log_path = dir.join("runtime.log");
+        for iter in 0..16 {
+            let iter_dir = dir.join(format!("iter-{iter}"));
+            let _ = fs::remove_dir_all(&iter_dir);
+            fs::create_dir_all(&iter_dir).unwrap();
+            let log_path = iter_dir.join("runtime.log");
 
-        let engine = RuntimeLogEngine::create(&log_path, LogLevel::Info, true).unwrap();
-        while engine
-            .tx
-            .try_send(LogCommand::Line("saturated line\n".to_owned()))
-            .is_ok()
-        {}
-        engine.shutdown(5_000).unwrap();
-        assert!(engine.worker.lock().is_none());
+            let engine = RuntimeLogEngine::create(&log_path, LogLevel::Info, true).unwrap();
+            while engine
+                .tx
+                .try_send(LogCommand::Line("saturated line\n".to_owned()))
+                .is_ok()
+            {}
+            engine.shutdown(5_000).unwrap();
+            assert!(engine.worker.lock().is_none());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
