@@ -101,10 +101,8 @@ public partial class SpotlightWindow : Window
     internal event EventHandler? OpenStateChanged;
 
     internal SpotlightWindow(SpotlightViewModel viewModel, SpotlightLauncher launcher, NotchSettings? settings = null,
-        SpotlightAiService? aiService = null, IChatRepository? chatStore = null,
-        Func<bool>? systemTransparencyOverride = null)
+        SpotlightAiService? aiService = null, IChatRepository? chatStore = null)
     {
-        _systemTransparencyOverride = systemTransparencyOverride;
         _ownsAiService = aiService == null;
         _ownsChatStore = chatStore == null;
         _aiService = aiService ?? new SpotlightAiService();

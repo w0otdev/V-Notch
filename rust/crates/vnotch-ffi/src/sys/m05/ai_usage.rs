@@ -714,7 +714,7 @@ async fn exchange_codex_rpc<R: AsyncBufRead + Unpin>(
     total_read: &mut usize,
     now_unix_sec: i64,
 ) -> Option<AiAccountUsage> {
-    const INIT: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"V-Notch\",\"version\":\"2.5.0\"}}}\n";
+    const INIT: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"V-Notch\",\"version\":\"2.5.1\"}}}\n";
     const INITED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
     const ACCT: &[u8] =
         b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/read\",\"params\":{}}\n";

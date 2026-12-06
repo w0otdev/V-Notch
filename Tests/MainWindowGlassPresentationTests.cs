@@ -292,6 +292,29 @@ public sealed class MainWindowGlassPresentationTests
         Assert.Equal(1, window.CompactThumbnailBorder.Opacity);
     });
 
+    [Fact]
+    public void ApplyLiquidGlassSkinActivatesEvenWhenSystemTransparencyIsDisabled() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var settings = Field<NotchSettings>(window, "_settings");
+        settings.NotchStyle = "liquidglass";
+        settings.LiquidGlass.UseGpuRefraction = false;
+
+        try
+        {
+            Invoke(window, "ApplyLiquidGlassSkin");
+            Assert.Equal(Visibility.Visible, window.GlassMaterialClipHost.Visibility);
+            Assert.Equal(Visibility.Visible, window.GlassBackdropHost.Visibility);
+            Assert.Equal(0, window.NotchBackground.Opacity);
+            Assert.NotNull(Field<LiquidGlassController?>(window, "_liquidGlass"));
+        }
+        finally
+        {
+            Invoke(window, "PerformCleanup");
+        }
+    });
+
     private static GreetingAcceptanceTests.MainWindowFixture CreateFixture() => new("en", greeting: false,
         configureSettings: settings => settings.EnableLocalOnlyMode = true,
         configureServices: services => services.AddSingleton<IMediaDetectionService>(new FakeMediaDetectionService()));

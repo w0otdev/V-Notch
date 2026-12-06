@@ -48,40 +48,6 @@ public partial class MainWindow
             // Opaque dark base behind the live glass image. The refraction image is
             GlassBackdropHost.Background = _glassBaseFill;
 
-            bool sysTrans = IsSystemTransparencyEnabled();
-            if (!sysTrans)
-            {
-                GlassMaterialClipHost.Visibility = Visibility.Collapsed;
-                _glassInitialFramePending = false;
-                StopLiquidGlass();
-
-                ApplyGlassContentShadow(false);
-                ApplyGlassToTimerBar(false);
-                ApplyGlassToTimerFinishedView(false);
-                ApplyGlassPanelMaterial(false);
-
-                GlassBackdropHost.Visibility = Visibility.Collapsed;
-                GlassBackdropHost.Background = null;
-                GlassTintOverlay.Visibility = Visibility.Collapsed;
-                if (GlassGrainOverlay != null)
-                {
-                    GlassGrainOverlay.Visibility = Visibility.Collapsed;
-                    GlassGrainOverlay.Opacity = 0;
-                }
-                SetOpticalRimVisibility(Visibility.Collapsed);
-                if (GlassDarkOverlay != null)
-                {
-                    GlassDarkOverlay.Visibility = Visibility.Collapsed;
-                    GlassDarkOverlay.Opacity = 0;
-                }
-
-                NotchBackground.Opacity = 1;
-                ExpandedContent.Background = (System.Windows.Media.Brush)FindResource("NotchGradient");
-                RestoreNotchShadowDefaults();
-                UpdateEarVisibility();
-                return;
-            }
-
             if (needsInitialFrame)
                 GlassBackdropHost.Opacity = 0;
             GlassMaterialClipHost.Visibility = Visibility.Visible;
@@ -364,7 +330,7 @@ public partial class MainWindow
     {
         _glassGpuRetryTimer?.Stop();
         if (_cleanedUp || _liquidGlass?.IsActive != true || !IsLiquidGlassEnabled ||
-            !(_settings.LiquidGlass?.UseGpuRefraction ?? true) || !IsSystemTransparencyEnabled()) return;
+            !(_settings.LiquidGlass?.UseGpuRefraction ?? true)) return;
         _gpuRefractionFailed = false;
         ConfigureGpuRefraction();
         if (!_gpuRefractionFailed)
@@ -1158,8 +1124,6 @@ public partial class MainWindow
             ApplyLiquidGlassSkin();
         }));
     }
-
-    private static bool IsSystemTransparencyEnabled() => LiquidGlassSurfaceBinder.ReadSystemTransparencySetting();
 
     private double _lastActualHeight = -1;
     private double _lastDynamicTopCornerR = -1;
