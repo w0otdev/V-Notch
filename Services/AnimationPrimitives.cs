@@ -96,6 +96,8 @@ internal static class AnimationPrimitives
         return timeline;
     }
 
+    private static int _lastAppliedAppResourcesFps = -1;
+
     public static void ApplyFpsToTree(DependencyObject root)
     {
         var styles = new HashSet<Style>();
@@ -125,7 +127,12 @@ internal static class AnimationPrimitives
                 Visit(VisualTreeHelper.GetChild(node, i));
         }
 
-        ApplyFpsToResources(Application.Current?.Resources, styles, templates, resources);
+        int targetFps = AnimationConfig.TargetFps;
+        if (_lastAppliedAppResourcesFps != targetFps)
+        {
+            ApplyFpsToResources(Application.Current?.Resources, styles, templates, resources);
+            _lastAppliedAppResourcesFps = targetFps;
+        }
         Visit(root);
     }
 

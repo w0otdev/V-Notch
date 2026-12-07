@@ -1632,7 +1632,7 @@ public partial class SettingsWindow
 
     private void PushLivePreview()
     {
-        if (_isLoadingSettings) return;
+        if (_isLoadingSettings || _isClosing) return;
         if (!IsLoaded) return;
 
         if (_livePreviewDebounce == null)

@@ -19,6 +19,9 @@ public partial class SettingsWindow
     internal bool HasCompletedFirstShow => _firstShowState == FirstShowState.Shown;
     private FirstShowState _firstShowState;
     private bool _backgroundInitializationStarted;
+    private bool _visualizerAudioDevicesStarted;
+    private bool _postEntranceWorkScheduled;
+    private bool _monitorChoicesRefreshDeferred;
 
     private bool IsDeferringBackgroundInitialization => _firstShowState == FirstShowState.StandbyPrewarm;
 
@@ -86,10 +89,9 @@ public partial class SettingsWindow
         else
         {
             SetSpotlightHotkeyStatus(isHotkeyRegistered);
-            RefreshMonitorChoices(preserveSelection: true);
+            _monitorChoicesRefreshDeferred = true;
         }
 
-        SubscribeDisplaySettingsChanged();
         _firstShowState = FirstShowState.ReadyForRealShow;
         if (IsVisible) CompleteFirstRealShow();
     }
@@ -123,18 +125,42 @@ public partial class SettingsWindow
         if (!IsVisible || _firstShowState != FirstShowState.ReadyForRealShow) return;
         _firstShowState = FirstShowState.Shown;
         PlayEntranceAnimation();
-        ShowCpp26BannerIfNeeded();
-        Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () =>
+    }
+
+    private void SchedulePostEntranceWork()
+    {
+        if (_postEntranceWorkScheduled || _isClosing || Dispatcher.HasShutdownStarted) return;
+        _postEntranceWorkScheduled = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
         {
             if (_isClosing || Dispatcher.HasShutdownStarted) return;
-            EnsureBackgroundInitializationStarted();
-            LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-AUDIO-DEVICES");
-            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+            SubscribeDisplaySettingsChanged();
+            ShowCpp26BannerIfNeeded();
+            if (_monitorChoicesRefreshDeferred)
             {
-                if (_isClosing || Dispatcher.HasShutdownStarted || _isSearchMode || _searchRows.Count > 0) return;
-                IndexSearchRows();
-            });
+                _monitorChoicesRefreshDeferred = false;
+                RefreshMonitorChoices(preserveSelection: true);
+            }
+            EnsureBackgroundInitializationStarted();
+            EnsureVisualizerAudioDevicesLoaded();
+            if (!_isSearchMode && _searchRows.Count == 0)
+            {
+                // Prewarm the locale reverse-index off the UI thread before building search rows.
+                Task.Run(static () => { try { _ = Loc.GetAllTranslations("a"); } catch { } })
+                    .ContinueWith(_ => Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+                    {
+                        if (_isClosing || Dispatcher.HasShutdownStarted || _isSearchMode || _searchRows.Count > 0) return;
+                        IndexSearchRows();
+                    }), TaskScheduler.Default);
+            }
         });
+    }
+
+    private void EnsureVisualizerAudioDevicesLoaded()
+    {
+        if (_visualizerAudioDevicesStarted || _isClosing) return;
+        _visualizerAudioDevicesStarted = true;
+        LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-AUDIO-DEVICES");
     }
 
     private void EnsureBackgroundInitializationStarted()

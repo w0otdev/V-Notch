@@ -47,6 +47,9 @@ public partial class SettingsWindow
             rawDevices = new List<(string, string)>();
         }
 
+        if (_isClosing || Dispatcher.HasShutdownStarted)
+            return;
+
         var devices = new List<AudioDeviceItem>
         {
             new() { Id = "", Name = Loc.Get("settings.visualizerAudio.default") }
@@ -67,11 +70,17 @@ public partial class SettingsWindow
             });
         }
 
-        VisualizerAudioCombo.ItemsSource = devices;
-        VisualizerAudioCombo.DisplayMemberPath = "Name";
+        bool wasLoading = _isLoadingSettings;
+        _isLoadingSettings = true;
+        try
+        {
+            VisualizerAudioCombo.ItemsSource = devices;
+            VisualizerAudioCombo.DisplayMemberPath = "Name";
 
-        var selectedIdx = devices.FindIndex(d => d.Id == _settings.VisualizerAudioDeviceId);
-        VisualizerAudioCombo.SelectedIndex = selectedIdx >= 0 ? selectedIdx : 0;
+            var selectedIdx = devices.FindIndex(d => d.Id == _settings.VisualizerAudioDeviceId);
+            VisualizerAudioCombo.SelectedIndex = selectedIdx >= 0 ? selectedIdx : 0;
+        }
+        finally { _isLoadingSettings = wasLoading; }
     }
 
     private void VisualizerAudioCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)

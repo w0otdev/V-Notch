@@ -915,7 +915,7 @@
                 CornerRadius="{Binding CornerRadius, ElementName=MainShell}"
                 Background="{StaticResource WindowGlow}"
                 Opacity="{Binding Opacity, ElementName=MainShell}"
-                Visibility="{Binding Visibility, ElementName=MainShell}"
+                Visibility="Collapsed"
                 RenderTransformOrigin="{Binding RenderTransformOrigin, ElementName=MainShell}"
                 IsHitTestVisible="False"
                 SnapsToDevicePixels="False"

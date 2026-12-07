@@ -142,7 +142,6 @@ public partial class SettingsWindow : Window
         _editSession.Preview(ReadSettingsFromUi());
         _settings = _editSession.Applied;
         SettingsSearchBox.GotKeyboardFocus += (_, _) => Loc.PrewarmTranslationIndex();
-        EnsureBackgroundInitializationStarted();
     }
 
     public SettingsWindow(
@@ -235,9 +234,6 @@ public partial class SettingsWindow : Window
         _isLoadingSettings = true;
         LoadAccentColor();
 
-        // Apply tooltips to UI elements
-        ApplyTooltips();
-
         WidthSlider.Value = _settings.Width;
         DynamicIslandWidthSlider.Value = _settings.DynamicIslandWidth;
         DynamicIslandHeightSlider.Value = _settings.DynamicIslandHeight;
@@ -291,8 +287,6 @@ public partial class SettingsWindow : Window
 
         RefreshMonitorChoices(preserveSelection: false);
 
-        if (!IsDeferringBackgroundInitialization)
-            LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
         SetVisualizerAudioDevicePlaceholder();
 
         AutoStartCheck.IsChecked = _settingsAppService.IsAutoStartEnabled();
@@ -361,7 +355,6 @@ public partial class SettingsWindow : Window
         _settings.ProcessPriority = ProcessPriorityPolicy.Normalize(_settings.ProcessPriority);
         ProcessPriorityCombo.SelectedItem = ProcessPriorityCombo.Items.OfType<System.Windows.Controls.ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == _settings.ProcessPriority) ?? ProcessPriorityCombo.Items[0];
         GpuPreferenceCombo.SelectedItem = GpuPreferenceCombo.Items.OfType<System.Windows.Controls.ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == _settings.GpuPreference.ToString()) ?? GpuPreferenceCombo.Items[0];
-        LoadPerformancePresetsUi();
 
         LocalOnlyModeCheck.IsChecked = _settings.EnableLocalOnlyMode;
         AutoCheckUpdatesCheck.IsChecked = _settings.AutoCheckUpdates;
@@ -377,7 +370,7 @@ public partial class SettingsWindow : Window
 
         ApplyLiquidGlassSkin();
         _isLoadingSettings = false;
-        ApplyLocalization();
+        ApplyLocalizationCore(fromLoad: true);
     }
 
     private static string GetAppVersion() => AppVersion.Current;
@@ -469,24 +462,26 @@ public partial class SettingsWindow : Window
         TooltipHelper.SetLocalizedTooltip(GlassPresetCombo, "tooltip.glassPresetCombo");
     }
 
-    internal void ApplyLocalization()
+    internal void ApplyLocalization() => ApplyLocalizationCore(fromLoad: false);
+
+    private void ApplyLocalizationCore(bool fromLoad)
     {
         InvalidateSearchIndex();
-        PopulateBatterySources();
+        if (!fromLoad) PopulateBatterySources();
         LocalizeAccentColor();
         LocalizeTrayAdvanced();
         LocalizedPresentation.Apply(this);
 
-        ApplyLocalizationHeadersAndNav();
+        ApplyLocalizationHeadersAndNav(fromLoad);
         ApplyLocalizationPrivacySection();
-        ApplyLocalizationAppearanceAndMediaSection();
-        ApplyLocalizationBehaviorUpdatesAndDevicesSection();
+        ApplyLocalizationAppearanceAndMediaSection(fromLoad);
+        ApplyLocalizationBehaviorUpdatesAndDevicesSection(fromLoad);
         ApplyLocalizationSystemPerformanceAndDonatingSection();
 
-        ApplySupplementalLocalization();
+        ApplySupplementalLocalization(fromLoad);
     }
 
-    private void ApplyLocalizationHeadersAndNav()
+    private void ApplyLocalizationHeadersAndNav(bool fromLoad)
     {
         HideCameraCheck.Content = Loc.Get("settings.hideCamera");
         HideCameraHint.Text = Loc.Get("settings.hideCamera.hint");
@@ -508,7 +503,7 @@ public partial class SettingsWindow : Window
         EnableSpotlightHint.Text = Loc.Get("settings.enableSpotlight.hint");
         LocalizeSpotlightAiSettings();
         LocalizeAiUsageSettings();
-        LocalizeTranslationSettings();
+        LocalizeTranslationSettings(fromLoad);
         if (TranslationModelProgress != null)
         {
             System.Windows.Automation.AutomationProperties.SetName(
@@ -565,7 +560,7 @@ public partial class SettingsWindow : Window
         ClearLogButton.Content = Loc.Get("settings.privacy.clearLog");
     }
 
-    private void ApplyLocalizationAppearanceAndMediaSection()
+    private void ApplyLocalizationAppearanceAndMediaSection(bool fromLoad)
     {
         NavTabsLabel.Text = Loc.Get("settings.navTabs");
         NavTabsHint.Text = Loc.Get("settings.navTabs.hint");
@@ -574,9 +569,12 @@ public partial class SettingsWindow : Window
         ExpandedWidgetHint.Text = Loc.Get("settings.expandedWidget.hint");
         ClockPageStyleLabel.Text = Loc.Get("settings.clockPageStyle");
         ClockPageStyleHint.Text = Loc.Get("settings.clockPageStyle.hint");
-        RepopulateWidgetComboPreservingSelection();
-        RepopulateClockPageStyleComboPreservingSelection();
-        PopulateNavTabsSettings();
+        if (!fromLoad)
+        {
+            RepopulateWidgetComboPreservingSelection();
+            RepopulateClockPageStyleComboPreservingSelection();
+            PopulateNavTabsSettings();
+        }
         WidthLabel.Text = Loc.Get(LocKeyWidth);
         WidthSlider.Label = Loc.Get(LocKeyWidth);
         WidthSlider.Description = Loc.Get("settings.width.hint");
@@ -628,7 +626,7 @@ public partial class SettingsWindow : Window
         SpotifyCanvasAccountHint.Text = Loc.Get("settings.spotifyCanvasAccount.hint");
         SpotifyConnectButton.Content = Loc.Get("settings.spotifyCanvas.connect");
         SpotifyDisconnectButton.Content = Loc.Get("settings.spotifyCanvas.disconnect");
-        UpdateSpotifyCanvasConnectionStatus();
+        if (!fromLoad) UpdateSpotifyCanvasConnectionStatus();
         EnableYouTubeSubtitlesLabel.Text = Loc.Get("settings.enableYouTubeSubtitles");
         if (YouTubeSubtitlesExperimentalBadge != null) YouTubeSubtitlesExperimentalBadge.Text = Loc.Get(LocKeyBadgeExperimental);
         EnableYouTubeSubtitlesHint.Text = Loc.Get("settings.enableYouTubeSubtitles.hint");
@@ -637,7 +635,7 @@ public partial class SettingsWindow : Window
 
         SubtitlePriorityLabel.Text = Loc.Get("settings.subtitlePriority");
         SubtitlePriorityHint.Text = Loc.Get("settings.subtitlePriority.hint");
-        LoadSubtitlePriority();
+        if (!fromLoad) LoadSubtitlePriority();
 
         DynamicIslandModeCheck.Content = Loc.Get("settings.dynamicIslandMode");
         DynamicIslandModeHint.Text = Loc.Get("settings.dynamicIslandMode.hint");
@@ -645,7 +643,7 @@ public partial class SettingsWindow : Window
         EnableShadowHint.Text = Loc.Get("settings.enableShadow.hint");
     }
 
-    private void ApplyLocalizationBehaviorUpdatesAndDevicesSection()
+    private void ApplyLocalizationBehaviorUpdatesAndDevicesSection(bool fromLoad)
     {
         HoverExpandCheck.Content = Loc.Get("settings.hoverExpand");
         HoverExpandHint.Text = Loc.Get("settings.hoverExpand.hint");
@@ -683,7 +681,7 @@ public partial class SettingsWindow : Window
 
         MonitorLabel.Text = Loc.Get("settings.activeMonitor");
         MonitorHint.Text = Loc.Get("settings.activeMonitor.hint");
-        RefreshMonitorChoices();
+        if (!fromLoad) RefreshMonitorChoices();
 
         CameraLabel.Text = Loc.Get("settings.camera");
         CameraHint.Text = Loc.Get("settings.camera.hint");
@@ -691,7 +689,7 @@ public partial class SettingsWindow : Window
         VisualizerAudioHint.Text = Loc.Get("settings.visualizerAudio.hint");
         if (IsLoaded)
             Dispatcher.BeginInvoke(new Action(() => LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-VIS-AUDIO")), DispatcherPriority.Background);
-        else
+        else if (!fromLoad)
             SetVisualizerAudioDevicePlaceholder();
 
         ResetButton.Content = Loc.Get("settings.btn.reset");
@@ -1154,9 +1152,8 @@ public partial class SettingsWindow : Window
         button.BeginAnimation(OpacityProperty, fadeOut);
     }
 
-    private void ApplySupplementalLocalization()
+    private void ApplySupplementalLocalization(bool fromLoad)
     {
-        Language = System.Windows.Markup.XmlLanguage.GetLanguage(Loc.GetCulture().IetfLanguageTag);
         Title = Loc.Get("settings.windowTitle");
         ApplyTooltips();
 
@@ -1175,7 +1172,7 @@ public partial class SettingsWindow : Window
         ApplyBackupSectionLocalization();
         ApplyRestartBannerLocalization();
 
-        UpdateYouTubeApiKeyStatus();
+        if (!fromLoad) UpdateYouTubeApiKeyStatus();
     }
 
     private void ApplyGpuAndProcessLocalization()

@@ -23,7 +23,7 @@ public partial class MainWindow
         _updateService, prepareForFirstShow,
         clipboardHotkeyError: () => ClipboardHotkeyRegistrationError,
         invisibleHotkeyRegistered: () => IsInvisibleHotkeyRegistered)
-    { Owner = this };
+    { Owner = this, Topmost = Topmost };
 
     private void PrepareFirstOpenUi()
     {

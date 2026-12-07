@@ -85,7 +85,7 @@ public partial class SettingsWindow
         if (!_isLoadingSettings && _translationInitialized) PushLivePreview();
     }
 
-    private void LocalizeTranslationSettings()
+    private void LocalizeTranslationSettings(bool fromLoad = false)
     {
         LocalizeTranslationAdvanced();
         NavTranslationText.Text = Loc.Get("translation.title");
@@ -106,8 +106,12 @@ public partial class SettingsWindow
         CurrencyConversionCheck.Content = Loc.Get("translation.currencyEnable");
         TranslationCurrencyLabel.Text = Loc.Get("translation.currencyTarget");
         TranslationCurrencyHint.Text = Loc.Get("translation.currencyHint");
-        LoadTranslationCurrencies(TranslationCurrencyCombo.SelectedValue as string ?? _settings.TranslationTargetCurrency);
-        RefreshTranslationModelDetails();
+        if (!fromLoad)
+        {
+            LoadTranslationCurrencies(TranslationCurrencyCombo.SelectedValue as string ?? _settings.TranslationTargetCurrency);
+            PopulateTranslationModelChoices(_translationStore.Profile.Id);
+        }
+        RefreshTranslationModelDetailsCore(refreshChoices: false);
         TranslationDownloadPrivacy.Text = Loc.Get("translation.downloadPrivacy");
         TranslationDownloadButton.Content = Loc.Get(_translationDownload != null ? "translation.cancel" : "translation.download");
         TranslationImportButton.Content = Loc.Get("translation.import");
@@ -120,7 +124,7 @@ public partial class SettingsWindow
         TranslationUsageSelection.Text = Loc.Get("translation.usageSelection");
         TranslationUsageActions.Text = Loc.Get("translation.usageActions");
         RefreshTranslationReadyUsage();
-        if (_translationDownload == null) RefreshTranslationModelStatus();
+        if (_translationDownload == null && PanelTranslation.IsVisible) RefreshTranslationModelStatus();
     }
 
     internal void TranslationModelChanged()

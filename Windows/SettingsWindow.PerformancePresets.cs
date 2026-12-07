@@ -66,7 +66,8 @@ public partial class SettingsWindow
         if (PerformancePresetsHint != null)
             PerformancePresetsHint.Text = Loc.Get("settings.performance.presets.hint");
 
-        RebuildPerformancePresetRows(forceRebuild: true);
+        if (_perfPresetRows.Count > 0)
+            RebuildPerformancePresetRows(forceRebuild: true);
     }
 
     private void PerformancePresetListPanel_Loaded(object sender, RoutedEventArgs e)
@@ -84,6 +85,9 @@ public partial class SettingsWindow
     {
         if (e.NewValue is true)
         {
+            if (_perfPresetRows.Count == 0)
+                LoadPerformancePresetsUi();
+
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
                 if (_isClosing || _perfPresetSession.IsDisposed)

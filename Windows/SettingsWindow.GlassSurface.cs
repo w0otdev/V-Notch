@@ -126,10 +126,12 @@ public partial class SettingsWindow
 
     protected override void OnClosed(EventArgs e)
     {
+        _isClosing = true;
         _navPill.Settle();
         NavHover.Settle();
         CompositionTarget.Rendering -= SmoothScroll_Tick;
         _isScrollAnimating = false;
+        _livePreviewDebounce?.Stop();
         _livePreviewDebounce?.Dispose();
         _searchDebounce?.Dispose();
         DetachSearchObservers();

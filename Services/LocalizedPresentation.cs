@@ -47,8 +47,16 @@ internal static class LocalizedPresentation
     internal static void Apply(FrameworkElement element)
     {
         CultureInfo culture = Loc.GetCulture();
-        element.SetCurrentValue(FrameworkElement.LanguageProperty, XmlLanguage.GetLanguage(culture.IetfLanguageTag));
+        string tag = culture.IetfLanguageTag;
+        if (!string.Equals(element.Language?.IetfLanguageTag, tag, StringComparison.OrdinalIgnoreCase))
+        {
+            element.SetCurrentValue(FrameworkElement.LanguageProperty, XmlLanguage.GetLanguage(tag));
+        }
+
         FlowDirection flowDir = culture.TextInfo.IsRightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
-        element.SetCurrentValue(FrameworkElement.FlowDirectionProperty, flowDir);
+        if (element.FlowDirection != flowDir)
+        {
+            element.SetCurrentValue(FrameworkElement.FlowDirectionProperty, flowDir);
+        }
     }
 }

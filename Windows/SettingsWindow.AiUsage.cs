@@ -76,7 +76,7 @@ public partial class SettingsWindow
         AiUsageAdvancedTitle.Text = Loc.Get("aiUsage.advanced");
         LocalizeAiUsageCustomization();
         AiUsageSettingsPreview.Present();
-        UpdateAiUsageStatusSummary();
+        if (PanelAiUsage.IsVisible) UpdateAiUsageStatusSummary();
     }
 
     private void UpdateAiUsageStatusSummary()
