@@ -206,6 +206,81 @@ pub fn has_placeholder_profile(
             && bright_ratio >= 0.02)
 }
 
+/// Detects browser AUMID/favicon fallback thumbnails (transparent-corner squircles, tiny icons,
+/// or flat 2-tone vector logos like Helium/Chrome/Edge) so SMTC track transitions never lock onto
+/// the browser logo while waiting for real album artwork.
+#[must_use]
+pub fn is_likely_browser_icon_bgra(pixels: &[u8], (orig_w, orig_h): (i32, i32)) -> bool {
+    let (chunks, _) = pixels.as_chunks::<4>();
+    if chunks.is_empty() {
+        return true;
+    }
+    if orig_w > 0 && orig_h > 0 && orig_w.max(orig_h) <= 96 {
+        return true;
+    }
+    if has_transparent_icon_corners(chunks) {
+        return true;
+    }
+    let is_small_square = orig_w > 0 && orig_h > 0 && (orig_w - orig_h).abs() <= 4 && orig_w <= 300;
+    if !is_small_square {
+        return false;
+    }
+    let count = i32::try_from(chunks.len()).unwrap_or(i32::MAX);
+    has_placeholder_profile(pixels, count, true) || has_flat_two_tone_palette(chunks)
+}
+
+fn has_transparent_icon_corners(chunks: &[[u8; 4]]) -> bool {
+    let total = chunks.len();
+    let transparent = chunks.iter().filter(|px| px[3] < 200).count();
+    if transparent.saturating_mul(50) >= total {
+        return true;
+    }
+    if total < 64 {
+        return false;
+    }
+    let mut side = 1usize;
+    while (side + 1).saturating_mul(side + 1) <= total {
+        side += 1;
+    }
+    if side * side != total {
+        return false;
+    }
+    let corners = [0, side - 1, total - side, total - 1];
+    corners.into_iter().all(|idx| chunks[idx][3] < 64)
+}
+
+fn has_flat_two_tone_palette(chunks: &[[u8; 4]]) -> bool {
+    let mut coarse = [0u32; 64];
+    let mut fine = [0u64; 8];
+    let mut opaque = 0u32;
+    for px in chunks {
+        if px[3] < 200 {
+            continue;
+        }
+        opaque += 1;
+        let c_idx =
+            (((px[2] >> 6) as usize) << 4) | (((px[1] >> 6) as usize) << 2) | ((px[0] >> 6) as usize);
+        coarse[c_idx] += 1;
+        let f_idx =
+            (((px[2] >> 5) as usize) << 6) | (((px[1] >> 5) as usize) << 3) | ((px[0] >> 5) as usize);
+        fine[f_idx >> 6] |= 1u64 << (f_idx & 63);
+    }
+    if opaque == 0 {
+        return true;
+    }
+    let (mut top1, mut top2) = (0u32, 0u32);
+    for &cnt in &coarse {
+        if cnt >= top1 {
+            top2 = top1;
+            top1 = cnt;
+        } else if cnt > top2 {
+            top2 = cnt;
+        }
+    }
+    let unique_fine: u32 = fine.iter().map(|w| w.count_ones()).sum();
+    (top1 + top2).saturating_mul(100) >= opaque.saturating_mul(82) && unique_fine <= 28
+}
+
 fn collect_profile_stats(pixels: &[u8]) -> ProfileStats {
     let mut stats = ProfileStats::default();
     let (chunks, _) = pixels.as_chunks::<4>();
@@ -701,6 +776,47 @@ mod tests {
                 height: 10
             }
         );
+    }
+
+    #[test]
+    fn detects_browser_app_icons_and_keeps_opaque_album_art() {
+        let mut helium_rounded = vec![0u8; 32 * 32 * 4];
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let i = (y * 32 + x) * 4;
+                let corner = !(3..29).contains(&x) && !(3..29).contains(&y);
+                if corner {
+                    helium_rounded[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else if x == 15 || x == 16 || y == 15 || y == 16 || x == y || x + y == 31 {
+                    helium_rounded[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    helium_rounded[i..i + 4].copy_from_slice(&[226, 99, 65, 255]);
+                }
+            }
+        }
+        assert!(is_likely_browser_icon_bgra(&helium_rounded, (256, 256)));
+
+        let mut helium_opaque = helium_rounded.clone();
+        for px in helium_opaque.as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                *px = [226, 99, 65, 255];
+            }
+        }
+        assert!(is_likely_browser_icon_bgra(&helium_opaque, (256, 256)));
+
+        let mut photo_cover = vec![0u8; 32 * 32 * 4];
+        for y in 0..32u8 {
+            for x in 0..32u8 {
+                let i = (usize::from(y) * 32 + usize::from(x)) * 4;
+                photo_cover[i..i + 4].copy_from_slice(&[
+                    x.wrapping_mul(7),
+                    y.wrapping_mul(8),
+                    x.wrapping_add(y).wrapping_mul(4),
+                    255,
+                ]);
+            }
+        }
+        assert!(!is_likely_browser_icon_bgra(&photo_cover, (500, 500)));
     }
 
     proptest! {

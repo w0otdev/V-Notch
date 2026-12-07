@@ -2917,17 +2917,13 @@ fn finish_wb_validation(
             ctx3.Flush1(D3D11_CONTEXT_TYPE_ALL, Some(wb.validation_done.0));
             let _ = WaitForSingleObject(wb.validation_done.0, 1);
         }
-        !wb.complete_validation(changed).is_err()
+        wb.complete_validation(changed).is_ok()
     } else {
         // SAFETY: flushes D3D11 commands.
         unsafe {
             context.Flush();
         }
-        if !wb.valid {
-            !wb.complete_validation(changed).is_err()
-        } else {
-            true
-        }
+        wb.valid || wb.complete_validation(changed).is_ok()
     }
 }
 

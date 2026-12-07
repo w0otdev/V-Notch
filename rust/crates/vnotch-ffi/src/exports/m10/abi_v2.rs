@@ -465,6 +465,23 @@ pub extern "system" fn vn_media_engine_set_browser_url_inspection(engine: i64, e
     })
 }
 
+/// Resolves a fallback HTTPS artwork URL (`YouTube` or `SoundCloud` oEmbed) when SMTC omits real cover art.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_engine_resolve_artwork_url(
+    engine: i64,
+    req_json: *const u8,
+    req_len: u32,
+    out_url: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_url)?;
+        let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
+        let payload = read_bytes(req_json, req_len)?;
+        let url = host.resolve_fallback_artwork_url(payload).map_err(to_status)?;
+        write_owned_bytes(out_url, url.into_bytes())
+    })
+}
+
 /// Extracts a normalized 11-char `YouTube` video ID from UTF-8 URL or title text (`vn_media_try_get_youtube_video_id_v2`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_media_try_get_youtube_video_id_v2(

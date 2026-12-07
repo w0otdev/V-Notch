@@ -605,6 +605,35 @@ internal static unsafe partial class ImagingNative
         }
     }
 
+    internal static bool IsBrowserPlaceholderThumbnail(
+        ReadOnlySpan<byte> pixels,
+        int pixelCount,
+        int origWidth,
+        int origHeight)
+    {
+        fixed (byte* pPixels = pixels)
+        {
+            VnThumbnailEvalRequest req = new()
+            {
+                Pixels = pixels.IsEmpty ? 0 : (nint)pPixels,
+                BufLen = pixels.Length,
+                PixelCount = pixelCount,
+                RejectSimpleColorIcons = 2,
+                Smtc = new VnSmtcThumbnailInputs
+                {
+                    PixelWidth = origWidth,
+                    PixelHeight = origHeight,
+                },
+            };
+            int decision = 0;
+            byte hasProfile = 0;
+            NativeResult.RequireSuccess(
+                vn_smtc_thumbnail_crop_v2(&req, &decision, &hasProfile),
+                nameof(vn_smtc_thumbnail_crop_v2));
+            return hasProfile != 0;
+        }
+    }
+
     internal static int DecideSmtcThumbnail(in VnSmtcThumbnailInputs smtc)
     {
         VnThumbnailEvalRequest req = new()

@@ -178,6 +178,47 @@ pub fn rounded_rect_edge(q: RoundedRectQuery) -> GlassEdge {
     rounded_rect_edge_superellipse(q, 2.0)
 }
 
+#[inline]
+fn normalize_power_factor(power_factor: f64) -> f64 {
+    if power_factor.is_finite() && power_factor > 0.1 {
+        power_factor
+    } else {
+        2.0
+    }
+}
+
+#[inline]
+fn superellipse_corner_edge(
+    r: f64,
+    (qx, qy): (f64, f64),
+    (nx, ny): (f64, f64),
+    power_factor: f64,
+) -> GlassEdge {
+    let n = normalize_power_factor(power_factor);
+    if (n - 2.0).abs() < 0.01 {
+        let length = (qx * qx + qy * qy).sqrt();
+        return GlassEdge {
+            inside: r - length,
+            inward_x: nx * qx / length,
+            inward_y: ny * qy / length,
+        };
+    }
+    let (len_n, dx, dy) = if (n - 3.0).abs() < 0.01 {
+        let len3 = (qx * qx * qx + qy * qy * qy).max(1e-4).cbrt();
+        (len3, qx * qx, qy * qy)
+    } else {
+        let (clamped_x, clamped_y) = (qx.max(1e-4), qy.max(1e-4));
+        let len_p = (clamped_x.powf(n) + clamped_y.powf(n)).powf(1.0 / n);
+        (len_p, clamped_x.powf(n - 1.0), clamped_y.powf(n - 1.0))
+    };
+    let d_len = (dx * dx + dy * dy).sqrt().max(1e-9);
+    GlassEdge {
+        inside: r - len_n,
+        inward_x: nx * dx / d_len,
+        inward_y: ny * dy / d_len,
+    }
+}
+
 /// Evaluates signed distance and inward normal to a superellipse rounded rectangle centered at `(0, 0)`.
 #[must_use]
 pub fn rounded_rect_edge_superellipse(q: RoundedRectQuery, power_factor: f64) -> GlassEdge {
@@ -191,43 +232,7 @@ pub fn rounded_rect_edge_superellipse(q: RoundedRectQuery, power_factor: f64) ->
     let nx = if q.px < 0.0 { 1.0 } else { -1.0 };
     let ny = if q.py < 0.0 { 1.0 } else { -1.0 };
     if qx > 0.0 && qy > 0.0 {
-        let n = if power_factor.is_finite() && power_factor > 0.1 {
-            power_factor
-        } else {
-            2.0
-        };
-        if (n - 2.0).abs() < 0.01 {
-            let length = (qx * qx + qy * qy).sqrt();
-            GlassEdge {
-                inside: r - length,
-                inward_x: nx * qx / length,
-                inward_y: ny * qy / length,
-            }
-        } else if (n - 3.0).abs() < 0.01 {
-            let qx3 = qx * qx * qx;
-            let qy3 = qy * qy * qy;
-            let len_n = (qx3 + qy3).max(1e-4).cbrt();
-            let dx = qx * qx;
-            let dy = qy * qy;
-            let d_len = (dx * dx + dy * dy).sqrt().max(1e-9);
-            GlassEdge {
-                inside: r - len_n,
-                inward_x: nx * dx / d_len,
-                inward_y: ny * dy / d_len,
-            }
-        } else {
-            let qx_c = qx.max(1e-4);
-            let qy_c = qy.max(1e-4);
-            let len_n = (qx_c.powf(n) + qy_c.powf(n)).powf(1.0 / n);
-            let dx = qx_c.powf(n - 1.0);
-            let dy = qy_c.powf(n - 1.0);
-            let d_len = (dx * dx + dy * dy).sqrt().max(1e-9);
-            GlassEdge {
-                inside: r - len_n,
-                inward_x: nx * dx / d_len,
-                inward_y: ny * dy / d_len,
-            }
-        }
+        superellipse_corner_edge(r, (qx, qy), (nx, ny), power_factor)
     } else if qx > qy {
         GlassEdge {
             inside: r - qx,
@@ -550,11 +555,7 @@ impl RowBuildCtx {
             inv_half_x: 1.0 / half_x.max(0.5),
             inv_half_y: 1.0 / half_y.max(0.5),
             lut_scale,
-            power_factor: if ext.power_factor.is_finite() && ext.power_factor > 0.1 {
-                ext.power_factor
-            } else {
-                2.0
-            },
+            power_factor: normalize_power_factor(ext.power_factor),
             anchor_top_center_distortion: ext.anchor_top_center_distortion,
         }
     }
@@ -703,8 +704,7 @@ pub fn build_refraction_rows(
     out_map: &mut [i32],
 ) -> Result<(), VnCoreError> {
     build_refraction_rows_with_ext(
-        params,
-        GlassMapOpticsExt::default(),
+        (params, GlassMapOpticsExt::default()),
         lut,
         y_range,
         out_map,
@@ -716,8 +716,7 @@ pub fn build_refraction_rows(
 /// # Errors
 /// Returns `VnCoreError::InvalidArg` on invalid dimensions, non-finite floats, or short slices.
 pub fn build_refraction_rows_with_ext(
-    params: &GlassMapParams,
-    ext: GlassMapOpticsExt,
+    (params, ext): (&GlassMapParams, GlassMapOpticsExt),
     lut: &[f64],
     y_range: (i32, i32),
     out_map: &mut [i32],
@@ -790,7 +789,7 @@ pub fn build_refraction_rows_parallel_with_ext(
         return Ok(());
     }
     let _ = (MAP_PAR_THRESHOLD_ROWS, MAP_PAR_STRIPE_ROWS);
-    build_refraction_rows_with_ext(params, ext, lut, (0, params.out_h), out_map)
+    build_refraction_rows_with_ext((params, ext), lut, (0, params.out_h), out_map)
 }
 
 #[inline]

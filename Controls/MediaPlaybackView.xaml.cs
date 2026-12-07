@@ -620,6 +620,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
     private string _lastProgressTimelineKey = "";
     private DateTimeOffset _lastProgressTimelineUpdated = DateTimeOffset.MinValue;
     private bool _lastProgressIsPlaying;
+    private bool _hasRenderedVisibleTrackFrame;
     private long _trackChangeSequence = 0;
     private Action? _renderProgressBarAction;
 
@@ -789,6 +790,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _progressSnapshotSequence = 0;
         _lastProgressTimelineUpdated = DateTimeOffset.MinValue;
         _lastProgressIsPlaying = false;
+        _hasRenderedVisibleTrackFrame = false;
         StopSpringRenderLoop();
 
         DisplayRatio = fromRatio;
@@ -848,6 +850,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _progressEngine.Reset();
         _lastProgressTimelineKey = "";
         _lastProgressTimelineUpdated = DateTimeOffset.MinValue;
+        _hasRenderedVisibleTrackFrame = false;
 
         double fromRatio = Math.Clamp(ProgressBarScale.ScaleX, 0, 1);
         if (fromRatio <= 0.005) fromRatio = Math.Clamp(DisplayRatio, 0, 1);
@@ -1000,6 +1003,11 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         {
             ResetZeroTimelineBar(frame.ShowIndeterminate);
             return;
+        }
+
+        if (IsVisible)
+        {
+            _hasRenderedVisibleTrackFrame = true;
         }
 
         double engineRatio = frame.Duration.TotalSeconds > 0
@@ -1667,8 +1675,9 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
         double fromRatio = Math.Clamp(DisplayRatio, 0, 1);
 
-        if (Math.Abs(fromRatio - targetRatio) < 0.005)
+        if (!_hasRenderedVisibleTrackFrame || Math.Abs(fromRatio - targetRatio) < 0.005)
         {
+            _hasRenderedVisibleTrackFrame = true;
             _isCatchUpAnimating = false;
             ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
             ProgressBarScale.ScaleX = targetRatio;

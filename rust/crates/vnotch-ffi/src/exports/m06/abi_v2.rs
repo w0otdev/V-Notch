@@ -7,7 +7,7 @@ use crate::simd::extract_palette_fast;
 use vnotch_core::VnCoreError;
 use vnotch_core::imaging::artwork::{
     artwork_fingerprint_fnv1a, decide_smtc_thumbnail, detect_any_frame, detect_white_frame,
-    has_placeholder_profile, icon_crop_bounds,
+    has_placeholder_profile, icon_crop_bounds, is_likely_browser_icon_bgra,
 };
 use vnotch_core::imaging::blur::{
     FastBlurParams, SubjectBlurParams, SubjectCompositeParams, box_blur_horizontal,
@@ -654,20 +654,36 @@ pub extern "system" fn vn_smtc_thumbnail_crop_v2(
             let r = read_aligned(req)?;
             let decision = decide_smtc_thumbnail(&r.smtc) as i32;
             write_aligned(out_decision, decision)?;
-            let has_profile = if r.pixels.is_null() {
-                if r.buf_len > 0 {
-                    return Err(VnStatus::InvalidArg);
-                }
-                false
-            } else {
-                let len = usize::try_from(r.buf_len).map_err(|_| VnStatus::InvalidArg)?;
-                let px = slice_from_raw(r.pixels, len)?;
-                has_placeholder_profile(px, r.pixel_count, r.reject_simple_color_icons != 0)
-            };
+            let has_profile = eval_thumbnail_profile(&r)?;
             ptr::write(out_has_profile, u8::from(has_profile));
             Ok(())
         }
     })
+}
+
+unsafe fn eval_thumbnail_profile(r: &VnThumbnailEvalRequest) -> Result<bool, VnStatus> {
+    if r.pixels.is_null() {
+        return if r.buf_len > 0 {
+            Err(VnStatus::InvalidArg)
+        } else {
+            Ok(false)
+        };
+    }
+    let len = usize::try_from(r.buf_len).map_err(|_| VnStatus::InvalidArg)?;
+    // SAFETY: Caller inside `vn_smtc_thumbnail_crop_v2` validated `r` and non-null `r.pixels`.
+    let px = unsafe { slice_from_raw(r.pixels, len)? };
+    if r.reject_simple_color_icons == 2 {
+        Ok(is_likely_browser_icon_bgra(
+            px,
+            (r.smtc.pixel_width, r.smtc.pixel_height),
+        ))
+    } else {
+        Ok(has_placeholder_profile(
+            px,
+            r.pixel_count,
+            r.reject_simple_color_icons != 0,
+        ))
+    }
 }
 
 /// Advises Windows to trim the current process working set after large imaging allocations.

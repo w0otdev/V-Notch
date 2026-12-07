@@ -218,12 +218,16 @@ pub(crate) fn build_refraction_rows_inner(
     y_range: Option<(i32, i32)>,
     out_map: *mut i32,
 ) -> Result<(), VnStatus> {
-    build_refraction_rows_inner_ext(params, GlassMapOpticsExt::default(), (lut, lut_len), y_range, out_map)
+    build_refraction_rows_inner_ext(
+        (params, GlassMapOpticsExt::default()),
+        (lut, lut_len),
+        y_range,
+        out_map,
+    )
 }
 
 pub(crate) fn build_refraction_rows_inner_ext(
-    params: &GlassMapParams,
-    ext: GlassMapOpticsExt,
+    (params, ext): (&GlassMapParams, GlassMapOpticsExt),
     (lut, lut_len): (*const f64, i32),
     y_range: Option<(i32, i32)>,
     out_map: *mut i32,
@@ -249,7 +253,7 @@ pub(crate) fn build_refraction_rows_inner_ext(
         )
     };
     match y_range {
-        Some(r) => build_refraction_rows_with_ext(params, ext, lut_s, r, map_s),
+        Some(r) => build_refraction_rows_with_ext((params, ext), lut_s, r, map_s),
         None => build_refraction_rows_parallel_with_ext(params, ext, lut_s, map_s),
     }
     .map_err(|ref e| map_core_err(e))
@@ -561,7 +565,7 @@ pub extern "system" fn vn_glass_build_refraction_map_v3(
             power_factor,
             anchor_top_center_distortion: anchor_top_center != 0,
         };
-        build_refraction_rows_inner_ext(&p, ext, (lut, lut_len), None, out_map)
+        build_refraction_rows_inner_ext((&p, ext), (lut, lut_len), None, out_map)
     })
 }
 

@@ -628,16 +628,18 @@ mod winrt_impl {
         let pos = tl.Position().map_or(0, |t| t.Duration);
         let start = tl.StartTime().map_or(0, |t| t.Duration);
         let end = tl.EndTime().map_or(0, |t| t.Duration);
+        let min_seek = tl.MinSeekTime().map_or(0, |t| t.Duration);
         let max_seek = tl.MaxSeekTime().map_or(0, |t| t.Duration);
         let duration = if end > start {
             end - start
         } else {
             max_seek.max(0)
         };
+        let seek_window_start = (min_seek - start).max(0);
         let updated = tl.LastUpdatedTime().map_or(0, |dt| {
             dt.UniversalTime.saturating_add(FILETIME_TO_DOTNET_TICKS)
         });
-        ((pos - start).max(0), duration, start.max(0), updated)
+        ((pos - start).max(0), duration, seek_window_start, updated)
     }
 
     async fn read_media_properties(session: &SmtcSession) -> (String, String, String, bool) {

@@ -425,6 +425,11 @@ impl MediaTimelineClassifier {
         Self::default()
     }
 
+    /// Resets cached identity and live growth counters.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// Evaluates the next timeline observation and returns `true` when classified live.
     pub fn classify(&mut self, identity: &str, step_and_playing: (f64, f64, f64, bool)) -> bool {
         let (end_seconds, seek_start, offset_seconds, is_playing) = step_and_playing;
@@ -950,6 +955,12 @@ impl ProgressEngine {
         }
     }
 
+    /// Evaluates the current clamped playback position at `now_utc_ticks` without consuming edge flags.
+    #[must_use]
+    pub fn current_position_ticks(&self, now_utc_ticks: i64) -> i64 {
+        self.clamp_pos(self.predict_pos(now_utc_ticks))
+    }
+
     /// Computes the current [`UiProgressFrame`] and clears the edge-triggered duration flag.
     pub fn ui_frame(&mut self, now_utc_ticks: i64) -> UiProgressFrame {
         if self.pending_pause_confirmation
@@ -1025,6 +1036,18 @@ impl ProgressEngine {
                 < 100 * TICKS_PER_MILLISECOND as u64
     }
 
+    fn is_fresh_player_stamp(&self, snap_ts: i64, now_utc_ticks: i64) -> bool {
+        snap_ts > self.last_snapshot_ts_utc_ticks.saturating_add(TICKS_PER_SECOND)
+            && now_utc_ticks.saturating_sub(snap_ts).abs() <= 2 * TICKS_PER_SECOND
+    }
+
+    fn is_likely_duration_switch(&self, new_duration_ticks: i64) -> bool {
+        let dur_delta = new_duration_ticks.abs_diff(self.duration_ticks);
+        let min_switch_ticks = u64::try_from(5 * TICKS_PER_SECOND).unwrap_or(50_000_000);
+        let scaled_switch_ticks = u64::try_from((self.duration_ticks.max(0)) / 10).unwrap_or(0);
+        new_duration_ticks > 0 && dur_delta > scaled_switch_ticks.max(min_switch_ticks)
+    }
+
     fn is_anomalous_backward_jump(
         &self,
         snapshot: ProgressSnapshot,
@@ -1042,16 +1065,14 @@ impl ProgressEngine {
         let predicted = self.predict_pos(now_utc_ticks);
         let backward_diff = predicted - effective_pos;
         let expected_prev = now_utc_ticks < self.previous_track_request_until_utc_ticks;
-        let is_false_zero = effective_pos < TICKS_PER_SECOND && predicted > 15 * TICKS_PER_SECOND;
+        let is_false_zero = !self.is_fresh_player_stamp(snapshot.timestamp_utc_ticks, now_utc_ticks)
+            && effective_pos < TICKS_PER_SECOND
+            && predicted > 15 * TICKS_PER_SECOND;
         let near_end = predicted >= self.duration_ticks - 2 * TICKS_PER_SECOND;
         if is_false_zero && !near_end && !expected_prev && self.state != ProgressState::Seeking {
             return true;
         }
-        let dur_delta = snapshot.duration_ticks.abs_diff(self.duration_ticks);
-        let min_switch_ticks = u64::try_from(5 * TICKS_PER_SECOND).unwrap_or(50_000_000);
-        let scaled_switch_ticks = u64::try_from((self.duration_ticks.max(0)) / 10).unwrap_or(0);
-        let session_switch_threshold = scaled_switch_ticks.max(min_switch_ticks);
-        let likely_switch = snapshot.duration_ticks > 0 && dur_delta > session_switch_threshold;
+        let likely_switch = self.is_likely_duration_switch(snapshot.duration_ticks);
         let likely_seek_back =
             backward_diff > 5 * TICKS_PER_SECOND || self.state == ProgressState::Seeking;
         let threshold = if snapshot.is_youtube {

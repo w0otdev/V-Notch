@@ -72,6 +72,13 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
         long engine,
         byte enabled);
 
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_engine_resolve_artwork_url(
+        long engine,
+        byte* reqJson,
+        uint reqLen,
+        VnOwnedBytes* outUrl);
+
     internal static int DestroyRaw(long engine) => vn_media_engine_destroy(engine);
 
     internal static MediaEngineSafeHandle Create(
@@ -293,6 +300,45 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
         }
         finally
         {
+            if (addedRef)
+            {
+                DangerousRelease();
+            }
+        }
+    }
+
+    internal string ResolveFallbackArtworkUrl(string track, string artist, string? youtubeVideoId)
+    {
+        if (IsClosed || IsInvalid)
+        {
+            return string.Empty;
+        }
+
+        byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            track,
+            artist,
+            youtubeVideoId = youtubeVideoId ?? string.Empty,
+        });
+
+        bool addedRef = false;
+        VnOwnedBytes owned = default;
+        try
+        {
+            DangerousAddRef(ref addedRef);
+            fixed (byte* pReq = reqBytes)
+            {
+                int rc = vn_media_engine_resolve_artwork_url(
+                    (long)DangerousGetHandle(),
+                    pReq,
+                    (uint)reqBytes.Length,
+                    &owned);
+                return rc == (int)NativeStatus.Ok ? M10Native.CopyOwnedUtf8AndFree(ref owned) : string.Empty;
+            }
+        }
+        finally
+        {
+            owned.Free();
             if (addedRef)
             {
                 DangerousRelease();

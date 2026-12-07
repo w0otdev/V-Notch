@@ -23,7 +23,7 @@ pub const FLAG_IS_WEBCAM: u32 = 1 << 1;
 
 #[derive(Clone, Copy)]
 enum PresenterKind {
-    Desktop { ultimate_gpu: bool },
+    Desktop,
     Webcam { ultimate_gpu: bool },
 }
 
@@ -33,7 +33,7 @@ impl PresenterKind {
         if (flags & FLAG_IS_WEBCAM) != 0 {
             Self::Webcam { ultimate_gpu }
         } else {
-            Self::Desktop { ultimate_gpu }
+            Self::Desktop
         }
     }
 }
@@ -250,7 +250,7 @@ fn create_device9(
     // Desktop glass stays on the monitor's display adapter (NotchSettings.UseUltimateGpu contract)
     // to avoid waking a muxless discrete GPU and allocating cross-adapter system-RAM staging.
     let preferred = match kind {
-        PresenterKind::Desktop { .. } => find_d3d9_adapter(Some(direct9), hwnd),
+        PresenterKind::Desktop => find_d3d9_adapter(Some(direct9), hwnd),
         PresenterKind::Webcam { ultimate_gpu: true } => select_best_hardware_adapter(direct9),
         PresenterKind::Webcam {
             ultimate_gpu: false,

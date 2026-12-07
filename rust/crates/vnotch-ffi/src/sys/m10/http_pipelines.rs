@@ -27,7 +27,8 @@ use vnotch_core::media::policy::{
 };
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::progress::{
-    MediaTimelineClassifier, ProgressSnapshot, TICKS_PER_SECOND, normalize_playback_rate,
+    MediaTimelineClassifier, MediaTimelinePolicy, ProgressSnapshot, TICKS_PER_SECOND,
+    normalize_playback_rate,
 };
 use vnotch_core::media::progress::{ProgressEngine, UiProgressFrame};
 #[cfg(all(windows, not(miri)))]
@@ -106,6 +107,12 @@ pub struct MediaSnapshot {
     pub is_timeline_pending: bool,
     /// Whether track metadata is still settling/pending.
     pub is_metadata_pending: bool,
+    /// Whether the OS SMTC session currently reports a non-null thumbnail stream.
+    pub has_thumbnail: bool,
+    /// Whether the active session originates from a web browser.
+    pub is_browser_session: bool,
+    /// Monotonic counter incremented on every OS `MediaPropertiesChanged` event.
+    pub media_props_seq: u64,
 }
 
 #[derive(Debug, Default)]
@@ -153,6 +160,7 @@ struct ReconcileState {
     last_url_key: String,
     last_url_title: String,
     last_youtube_id: String,
+    media_props_seq: u64,
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -286,6 +294,20 @@ impl MediaEngineHost {
     #[must_use]
     pub fn browser_url_inspection_enabled(&self) -> bool {
         self.enable_browser_url_inspection.load(Ordering::Acquire)
+    }
+
+    /// Resolves a fallback HTTPS artwork URL (`YouTube` or `SoundCloud` oEmbed) from UTF-8 JSON request.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::InvalidArg`] if `req_json` is malformed JSON.
+    pub fn resolve_fallback_artwork_url(&self, req_json: &[u8]) -> Result<String, VnCoreError> {
+        let req: super::artwork_fallback::ArtworkResolveRequest = serde_json::from_slice(req_json)
+            .map_err(|_| VnCoreError::InvalidArg("invalid artwork resolve request JSON"))?;
+        Ok(super::artwork_fallback::resolve_fallback_url_blocking(
+            &self.uia,
+            self.browser_url_inspection_enabled(),
+            &req,
+        ))
     }
 
     /// Serializes the latest published [`MediaSnapshot`] into JSON bytes.
@@ -451,7 +473,7 @@ impl MediaEngineHost {
             if *shutdown.borrow() {
                 break;
             }
-            if self.dirty.take_all() != 0
+            if self.take_dirty_and_bump_props_seq()
                 && let Ok(sessions) = adapter.collect_sessions().await
             {
                 self.reconcile_sessions(&sessions);
@@ -479,6 +501,16 @@ impl MediaEngineHost {
                 _ = shutdown.changed() => break,
             }
         }
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    fn take_dirty_and_bump_props_seq(&self) -> bool {
+        let dirty = self.dirty.take_all();
+        if (dirty & super::smtc::DIRTY_MEDIA_PROPS) != 0 {
+            let mut rec = self.reconcile.lock();
+            rec.media_props_seq = rec.media_props_seq.wrapping_add(1);
+        }
+        dirty != 0
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -571,10 +603,14 @@ impl MediaEngineHost {
             return;
         }
         let track_changed = self.has_track_or_session_changed(winner, &clean_title, &clean_artist);
+        let same_session_switch = track_changed && self.is_same_session_key(&winner.session_key);
         let (is_indeterminate, is_timeline_pending) =
-            self.classify_and_init_sync(winner, (plat, track_changed), now_ticks);
-        let preserved_seek_pos =
-            self.sync_progress_for_winner(winner, (plat, track_changed, is_indeterminate), now_ticks);
+            self.classify_and_init_sync(winner, (plat, &clean_title, track_changed), now_ticks);
+        let solved_pos = self.sync_progress_for_winner(
+            winner,
+            (plat, track_changed, same_session_switch, is_indeterminate),
+            now_ticks,
+        );
         let is_pinned = self.update_pin_on_winner(winner, &clean_title);
         let yt_id = self.resolve_youtube_video_id(winner, (plat, &clean_title), windows);
         let is_pip = windows.iter().any(|w| is_pip_title(&w.title));
@@ -584,9 +620,8 @@ impl MediaEngineHost {
             (clean_title, clean_artist, yt_id),
             ((is_pinned, is_pip), (is_indeterminate, is_timeline_pending)),
         );
-        if let Some(pos) = preserved_seek_pos {
-            snap.position_ticks = pos;
-        }
+        snap.media_props_seq = self.reconcile.lock().media_props_seq;
+        snap.position_ticks = solved_pos;
         self.publish_snapshot_if_changed(snap, now_ticks);
     }
 
@@ -605,24 +640,42 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
+    fn is_same_session_key(&self, session_key: &str) -> bool {
+        self.snapshot.read().session_key == session_key
+    }
+
+    #[cfg(all(windows, not(miri)))]
     fn sync_progress_for_winner(
         &self,
         winner: &SmtcRawSession,
-        (plat, track_changed, is_indeterminate): (MediaPlatform, bool, bool),
+        (plat, track_changed, same_session_switch, is_indeterminate): (
+            MediaPlatform,
+            bool,
+            bool,
+            bool,
+        ),
         now_ticks: i64,
-    ) -> Option<i64> {
+    ) -> i64 {
         let mut prog = self.progress.lock();
         if track_changed {
             prog.reset();
         }
-        prog.on_media_snapshot(
-            build_progress_snapshot(winner, plat, is_indeterminate),
-            now_ticks,
-        );
+        let mut ps = build_progress_snapshot(winner, plat, is_indeterminate);
+        if same_session_switch
+            && ps.is_youtube
+            && ps.timestamp_utc_ticks > 0
+            && ps.timestamp_utc_ticks < now_ticks.saturating_sub(2 * TICKS_PER_SECOND)
+        {
+            // Browser updated Title/Artist before resetting TimelineProperties from the prior song.
+            ps.position_ticks = 0;
+            ps.timestamp_utc_ticks = now_ticks;
+        }
+        prog.on_media_snapshot(ps, now_ticks);
         (!track_changed)
             .then(|| prog.seeking_position_ticks())
             .flatten()
             .filter(|&pos| pos > winner.position_ticks)
+            .unwrap_or_else(|| prog.current_position_ticks(now_ticks))
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -657,11 +710,9 @@ impl MediaEngineHost {
     fn classify_and_init_sync(
         &self,
         winner: &SmtcRawSession,
-        (plat, track_changed): (MediaPlatform, bool),
+        (plat, clean_title, track_changed): (MediaPlatform, &str, bool),
         now_ticks: i64,
     ) -> (bool, bool) {
-        let dur_sec = ticks_to_secs(winner.duration_ticks);
-        let seek_start_sec = ticks_to_secs(winner.seek_start_ticks);
         let mut rec = self.reconcile.lock();
         if rec.startup_sync_until_utc == 0 {
             rec.startup_sync_until_utc = now_ticks.saturating_add(5 * TICKS_PER_SECOND);
@@ -670,17 +721,23 @@ impl MediaEngineHost {
             rec.last_track_change_utc = now_ticks;
         }
         if !can_platform_be_live(plat) {
-            let missing_dur = winner.duration_ticks <= 0;
+            rec.classifier.reset();
+            let missing_dur = !MediaTimelinePolicy::has_finite_duration(winner.duration_ticks);
             return (missing_dur, missing_dur);
         }
-        let classified_live = rec.classifier.classify(
-            &winner.session_key,
-            (dur_sec, seek_start_sec, 0.0, winner.is_playing),
-        );
-        if winner.duration_ticks <= 0 {
-            let pending = now_ticks.saturating_sub(rec.last_track_change_utc) < 4 * TICKS_PER_SECOND;
+        if !MediaTimelinePolicy::has_finite_duration(winner.duration_ticks) {
+            rec.classifier.reset();
+            let pending = winner.duration_ticks <= 0
+                && now_ticks.saturating_sub(rec.last_track_change_utc) < 6 * TICKS_PER_SECOND;
             return (true, pending);
         }
+        let identity = format!("{}|{}", winner.session_key, clean_title);
+        let dur_sec = ticks_to_secs(winner.duration_ticks);
+        let seek_start_sec = ticks_to_secs(winner.seek_start_ticks);
+        let now_sec = ticks_to_secs(now_ticks);
+        let classified_live = rec
+            .classifier
+            .classify(&identity, (dur_sec, seek_start_sec, now_sec, winner.is_playing));
         (classified_live, false)
     }
 
@@ -699,7 +756,7 @@ impl MediaEngineHost {
                 || prev.is_timeline_pending != snap.is_timeline_pending
                 || prev.is_metadata_pending != snap.is_metadata_pending
                 || (prev.playback_rate - snap.playback_rate).abs() > 1e-6,
-            thumbnail_changed: false,
+            thumbnail_changed: (prev.has_thumbnail, prev.media_props_seq) != (snap.has_thumbnail, snap.media_props_seq),
             playback_changed: prev.is_playing != snap.is_playing,
             timeline_changed: prev.duration_ticks != snap.duration_ticks,
             source_changed: prev.media_source != snap.media_source,
@@ -860,10 +917,7 @@ fn refine_winner_platform(
 const fn can_platform_be_live(plat: MediaPlatform) -> bool {
     matches!(
         plat,
-        MediaPlatform::YouTube
-            | MediaPlatform::Browser
-            | MediaPlatform::Twitch
-            | MediaPlatform::SoundCloud
+        MediaPlatform::YouTube | MediaPlatform::Browser | MediaPlatform::Twitch
     )
 }
 
@@ -1078,11 +1132,16 @@ fn build_progress_snapshot(
     plat: MediaPlatform,
     is_live: bool,
 ) -> ProgressSnapshot {
+    let is_web_timeline = is_browser_app(&winner.source_app_id)
+        || matches!(
+            plat,
+            MediaPlatform::YouTube | MediaPlatform::Browser | MediaPlatform::SoundCloud
+        );
     ProgressSnapshot {
         position_ticks: winner.position_ticks,
         duration_ticks: winner.duration_ticks,
         is_playing: winner.is_playing,
-        is_youtube: matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser),
+        is_youtube: is_web_timeline,
         playback_rate: winner.playback_rate,
         is_seek_enabled: winner.is_seek_enabled,
         is_indeterminate: winner.duration_ticks <= 0 || is_live,
@@ -1122,6 +1181,8 @@ fn build_winner_snapshot(
     ),
 ) -> MediaSnapshot {
     let is_yt_or_browser = matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser);
+    let is_browser_session =
+        is_browser_app(&winner.source_app_id) || plat == MediaPlatform::Browser;
     let playback_rate = normalize_playback_rate(winner.playback_rate, is_yt_or_browser);
     let is_metadata_pending = track.trim().is_empty() && artist.trim().is_empty();
     MediaSnapshot {
@@ -1142,6 +1203,9 @@ fn build_winner_snapshot(
         is_indeterminate,
         is_timeline_pending,
         is_metadata_pending,
+        has_thumbnail: winner.has_thumbnail,
+        is_browser_session,
+        media_props_seq: 0,
     }
 }
 
@@ -1181,20 +1245,70 @@ mod tests {
             live.source_app_id = "chrome.exe".into();
             let now = 638_700_000_000_000_000_i64;
             assert_eq!(
-                h.classify_and_init_sync(&vod, (MediaPlatform::Browser, true), now),
+                h.classify_and_init_sync(&vod, (MediaPlatform::Browser, &vod.title, true), now),
                 (false, false)
             );
             assert_eq!(
-                h.classify_and_init_sync(&live, (MediaPlatform::Browser, true), now),
+                h.classify_and_init_sync(&live, (MediaPlatform::Browser, &live.title, true), now),
                 (true, false)
             );
 
             let spotify_no_dur = mk_raw("Spotify.exe|1", 0, 0, 0);
             assert_eq!(
-                h.classify_and_init_sync(&spotify_no_dur, (MediaPlatform::Spotify, true), now),
+                h.classify_and_init_sync(
+                    &spotify_no_dur,
+                    (MediaPlatform::Spotify, &spotify_no_dur.title, true),
+                    now
+                ),
                 (true, true)
             );
         }
+    }
+
+    #[test]
+    fn track_skip_and_boot_compensation_avoid_false_live_and_stale_jumps() {
+        let Ok(host) = MediaEngineHost::new(0, &[]) else {
+            return;
+        };
+        let t0 = 638_700_000_000_000_000_i64;
+
+        // Booting 80s into an active browser/SoundCloud track must publish the compensated 90s
+        // position immediately so UI snapshot and ProgressTick match on frame 0.
+        let mut sc = mk_raw("Helium|1", 10, 180, 0);
+        sc.source_app_id = "Helium".into();
+        sc.title = "Track 1".into();
+        sc.last_updated_utc_ticks = t0 - 80 * TICKS_PER_SECOND;
+        host.apply_winner_snapshot(&sc, &[], t0);
+        assert_eq!(host.snapshot.read().position_ticks, 90 * TICKS_PER_SECOND);
+        assert!(!host.snapshot.read().is_indeterminate);
+
+        // Skipping to a new track that briefly reports duration=0 and stale LastUpdatedTime
+        // must stay pending (--:--) rather than locking into LIVE or jumping to 90s.
+        let t1 = t0 + 5 * TICKS_PER_SECOND;
+        let mut skip_pending = mk_raw("Helium|1", 0, 0, 0);
+        skip_pending.source_app_id = "Helium".into();
+        skip_pending.title = "Track 2".into();
+        skip_pending.last_updated_utc_ticks = sc.last_updated_utc_ticks;
+        host.apply_winner_snapshot(&skip_pending, &[], t1);
+        assert!(host.snapshot.read().is_indeterminate);
+        assert!(host.snapshot.read().is_timeline_pending);
+        assert_eq!(host.snapshot.read().position_ticks, 0);
+
+        // Once finite duration arrives (even longer than Track 1, twice in a row), it must exit indeterminate.
+        let mut track2_ready = mk_raw("Helium|1", 0, 240, 0);
+        track2_ready.source_app_id = "Helium".into();
+        track2_ready.title = "Track 2".into();
+        track2_ready.last_updated_utc_ticks = t1;
+        host.apply_winner_snapshot(&track2_ready, &[], t1 + TICKS_PER_SECOND);
+        assert!(!host.snapshot.read().is_indeterminate);
+        assert!(!host.snapshot.read().is_timeline_pending);
+
+        let mut track3_longer = mk_raw("Helium|1", 0, 320, 0);
+        track3_longer.source_app_id = "Helium".into();
+        track3_longer.title = "Track 3".into();
+        track3_longer.last_updated_utc_ticks = t1 + 10 * TICKS_PER_SECOND;
+        host.apply_winner_snapshot(&track3_longer, &[], t1 + 10 * TICKS_PER_SECOND);
+        assert!(!host.snapshot.read().is_indeterminate);
     }
 
     #[test]
