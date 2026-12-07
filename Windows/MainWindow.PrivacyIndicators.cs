@@ -29,9 +29,11 @@ public partial class MainWindow
         bool isAudioView,
         bool isVolumeIndicatorActive,
         bool isBluetoothNotificationVisible,
-        bool isClipboardPeekActive)
+        bool isClipboardPeekActive,
+        bool isChargingNotificationVisible = false)
         => !isCompactPill || isAudioView || isVolumeIndicatorActive ||
-           isBluetoothNotificationVisible || isClipboardPeekActive;
+           isBluetoothNotificationVisible || isClipboardPeekActive ||
+           isChargingNotificationVisible;
 
     private bool IsCompactPillForPrivacyIndicator =>
         _transitionCoordinator.ShapeState == VNotch.Models.NotchShapeState.Collapsed &&
@@ -44,7 +46,8 @@ public partial class MainWindow
         _isAudioView,
         _isVolumeIndicatorActive,
         _isBluetoothNotificationVisible,
-        _isClipboardPeekActive);
+        _isClipboardPeekActive,
+        _isChargingNotificationVisible);
 
     private void SyncPrivacyDotVisibilityForCurrentView()
     {

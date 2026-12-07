@@ -97,14 +97,39 @@ public partial class MainWindow
             _aiUsageView.DesiredSize.Height + AiUsageContent.Margin.Top + AiUsageContent.Margin.Bottom));
     }
 
-    private void FitAiUsageView()
+    private void FitAiUsageView(bool animate = true)
     {
         double height = MeasureAiUsageViewHeight();
         AiUsageContent.Width = AiUsageViewWidth - AiUsageContent.Margin.Left - AiUsageContent.Margin.Right;
         AiUsageContent.Height = Math.Max(0, height - AiUsageContent.Margin.Top - AiUsageContent.Margin.Bottom);
         ResizeHostWindowHeight(height);
+
+        double currentHeight = NotchBorder.ActualHeight > 0 ? NotchBorder.ActualHeight : NotchBorder.Height;
+        if (!animate || AnimationConfig.ReduceMotion || !double.IsFinite(currentHeight) ||
+            currentHeight <= 0 || Math.Abs(currentHeight - height) < 0.5)
+        {
+            NotchBorder.BeginAnimation(HeightProperty, null);
+            NotchBorder.Height = height;
+            return;
+        }
+
         NotchBorder.BeginAnimation(HeightProperty, null);
-        NotchBorder.Height = height;
+        NotchBorder.Height = currentHeight;
+        var heightAnim = new System.Windows.Media.Animation.DoubleAnimation(
+            currentHeight, height, TimeSpan.FromMilliseconds(240))
+        {
+            EasingFunction = AnimationPrimitives._easeExpOut6
+        };
+        System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(heightAnim, AnimationConfig.TargetFps);
+        heightAnim.Completed += (_, _) =>
+        {
+            if (_isAiUsageView && !_isAnimating)
+            {
+                NotchBorder.BeginAnimation(HeightProperty, null);
+                NotchBorder.Height = height;
+            }
+        };
+        NotchBorder.BeginAnimation(HeightProperty, heightAnim, System.Windows.Media.Animation.HandoffBehavior.SnapshotAndReplace);
     }
 
     private void ScheduleAiUsageLayout()
@@ -114,7 +139,7 @@ public partial class MainWindow
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
             _aiUsageLayoutQueued = false;
-            if (!_cleanedUp && _isExpanded && _isAiUsageView && !_isAnimating) FitAiUsageView();
+            if (!_cleanedUp && _isExpanded && _isAiUsageView && !_isAnimating) FitAiUsageView(animate: true);
         });
     }
 }

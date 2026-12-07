@@ -8,6 +8,7 @@ namespace VNotch.Services;
 public sealed unsafe class NotchManager : IDisposable
 {
     private const double SafeAreaMarginDip = 4.0;
+    private const double DynamicIslandTopMarginDip = 8.0;
 
     private NotchSettings _settings;
     private readonly HoverDetectionService? _hoverService;
@@ -88,10 +89,17 @@ public sealed unsafe class NotchManager : IDisposable
     {
         GeometryComputeCount++;
         var bounds = screen.Bounds;
+        bool islandMode = _settings.EnableDynamicIslandMode;
+        double settingsWidth = islandMode ? _settings.DynamicIslandWidth : _settings.Width;
+        // Include the 8-DIP Dynamic Island top gap in height while keeping NotchTop at
+        // screen.Bounds.Top so the 3px screen top-edge reveal strip stays anchored at the top edge.
+        double settingsHeight = islandMode
+            ? _settings.DynamicIslandHeight + DynamicIslandTopMarginDip
+            : _settings.Height;
         var req = new PlatformShellNative.VnNotchGeometryRequest
         {
-            SettingsWidth = _settings.Width,
-            SettingsHeight = _settings.Height,
+            SettingsWidth = settingsWidth,
+            SettingsHeight = settingsHeight,
             Scale = MonitorSelection.GetScale(screen),
             Margin = SafeAreaMarginDip,
             ScreenLeft = bounds.Left,

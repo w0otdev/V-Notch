@@ -100,6 +100,15 @@ public partial class MainWindow
         activeGrid.Visibility = Visibility.Visible;
         activeGrid.Opacity = 0;
 
+        activeGrid.Measure(new Size(double.PositiveInfinity, _collapsedHeight));
+        double desiredWidth = Math.Ceiling(activeGrid.DesiredSize.Width) + 28;
+        double maxWidth = Math.Max(_collapsedWidth + 96, 320);
+        double targetWidth = Math.Clamp(Math.Max(_collapsedWidth, desiredWidth), _collapsedWidth, maxWidth);
+        if (targetWidth > _collapsedWidth + 0.5)
+        {
+            AnimateCompactWidth(targetWidth, TimeSpan.FromMilliseconds(460), _easeSoftSpring, token);
+        }
+
         PlayBluetoothBounce();
 
         CollapsedContent.BeginAnimation(OpacityProperty, null);
@@ -130,6 +139,8 @@ public partial class MainWindow
         var activeGrid = ActiveBluetoothGrid;
         var activeTranslate = ActiveBluetoothTranslate;
         int token = _bluetoothNotificationToken;
+
+        AnimateCompactWidth(_collapsedWidth, TimeSpan.FromMilliseconds(400), _easeExpOut6, token);
 
         var fadeOut = MakeCompactNotificationExit(1, 0);
         fadeOut.Completed += (s, e) =>
@@ -190,12 +201,13 @@ public partial class MainWindow
     {
         if (_isExpanded || _isAnimating) return;
 
+        double restX = CompactRestScaleX;
         var durPeak = TimeSpan.FromMilliseconds(140);
         var durEnd = TimeSpan.FromMilliseconds(700);
 
         var bounceX = new DoubleAnimationUsingKeyFrames();
-        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(1.08, KeyTime.FromTimeSpan(durPeak), _easeQuadOut));
-        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(durEnd), _easeSoftSpring));
+        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX + 0.08, KeyTime.FromTimeSpan(durPeak), _easeQuadOut));
+        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX, KeyTime.FromTimeSpan(durEnd), _easeSoftSpring));
         Timeline.SetDesiredFrameRate(bounceX, VNotch.Services.AnimationConfig.TargetFps);
 
         var bounceY = new DoubleAnimationUsingKeyFrames();

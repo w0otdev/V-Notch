@@ -342,7 +342,8 @@ public partial class MainWindow
             PrepareGreetingPathsIfNeeded();
         }
 
-        NotchBorder.Opacity = 0;
+        NotchContainer.BeginAnimation(OpacityProperty, null);
+        NotchContainer.Opacity = 0;
 
         var opacityAnim = new DoubleAnimation
         {
@@ -352,24 +353,27 @@ public partial class MainWindow
             EasingFunction = _easeQuadOut
         };
 
-        if (showGreeting)
+        opacityAnim.Completed += (s, e) =>
         {
-            opacityAnim.Completed += (s, e) =>
+            NotchContainer.BeginAnimation(OpacityProperty, null);
+            NotchContainer.Opacity = 1;
+            if (showGreeting)
             {
                 PlayGreetingAnimation();
-            };
-        }
-        else
-        {
-            SchedulePostAppearInitialization();
-            opacityAnim.Completed += (s, e) =>
+            }
+            else
             {
                 StartStartupHold(TimeSpan.FromSeconds(3));
-            };
+            }
+        };
+
+        if (!showGreeting)
+        {
+            SchedulePostAppearInitialization();
         }
 
         System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(opacityAnim, VNotch.Services.AnimationConfig.TargetFps);
-        NotchBorder.BeginAnimation(OpacityProperty, opacityAnim);
+        NotchContainer.BeginAnimation(OpacityProperty, opacityAnim);
     }
 
     public static readonly DependencyProperty CurrentCornerRadiusProperty =
@@ -654,10 +658,14 @@ public partial class MainWindow
     private void AnimateCornerRadius(double targetRadius, TimeSpan duration)
     {
         double startRadius = NotchBorder.CornerRadius.BottomLeft;
-        if (Math.Abs(targetRadius - startRadius) < 0.5)
+        if (VNotch.Services.AnimationConfig.ReduceMotion || duration <= TimeSpan.Zero || Math.Abs(targetRadius - startRadius) < 0.5)
         {
-            CurrentCornerRadius = targetRadius;
             this.BeginAnimation(CurrentCornerRadiusProperty, null);
+            CurrentCornerRadius = targetRadius;
+            var cr = MakeNotchCornerRadius(targetRadius);
+            SyncShellCornerRadius(cr);
+            _glassMaterialPresenter.SyncCornerRadius(cr);
+            UpdateNotchClip();
             return;
         }
 
@@ -679,6 +687,9 @@ public partial class MainWindow
         this.BeginAnimation(CurrentThumbnailAnimationRadiusProperty, anim);
     }
 
+    private double CompactRestScaleX =>
+        !_isGreetingActive && !_isVolumeIndicatorActive && NotchWrapper.IsMouseOver ? NotchHoverScaleX : 1.0;
+
     public void PlayTrackChangeBounce()
     {
         if (_isExpanded || _isAnimating) return;
@@ -688,7 +699,7 @@ public partial class MainWindow
 
         // While hovered the pill rests at the hover scale, not 1.0 — ending the
         // bounce there would leave it visibly shrunken until the next hover cycle.
-        double restX = !_isGreetingActive && !_isVolumeIndicatorActive && NotchWrapper.IsMouseOver ? NotchHoverScaleX : 1.0;
+        double restX = CompactRestScaleX;
 
         var bounceX = new DoubleAnimationUsingKeyFrames();
         bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX + 0.12, KeyTime.FromTimeSpan(durPeak), _easeQuadOut));
@@ -721,7 +732,10 @@ public partial class MainWindow
         bool chromeVisible = NavIconsPanel.Visibility == Visibility.Visible && NavIconsPanel.Opacity > 0.01;
         var targetView = _navigationVisualTarget ?? _transitionCoordinator.CurrentView;
         bool showBattery = show && _settings.ShowBatteryIndicator
-            && targetView != VNotch.Models.NotchView.AiUsage;
+            && targetView != VNotch.Models.NotchView.AiUsage
+            && targetView != VNotch.Models.NotchView.Secondary;
+        bool showUpdate = show && _isUpdateAvailable
+            && targetView != VNotch.Models.NotchView.Secondary;
         bool showBackground = show && targetView is VNotch.Models.NotchView.Secondary
             or VNotch.Models.NotchView.Timer or VNotch.Models.NotchView.AudioMixer;
         double restY = _settings.EnableDynamicIslandMode ? 5 : 0;
@@ -729,15 +743,26 @@ public partial class MainWindow
         var duration = new Duration(TimeSpan.FromMilliseconds(show ? 340 : 220));
         var settingsDelay = show ? TimeSpan.FromMilliseconds(56) : TimeSpan.Zero;
 
+        if (!show || !showUpdate)
+        {
+            HideUpdateInlineTooltip();
+        }
+
         SettingsButton.IsHitTestVisible = show;
         SettingsButton.Focusable = show;
         BatterySection.IsHitTestVisible = showBattery;
         NavIconsBackground.IsHitTestVisible = showBackground;
+        if (ExpandedStatusBarHost != null)
+        {
+            ExpandedStatusBarHost.IsHitTestVisible = showBattery || showUpdate;
+            if (showBattery || showUpdate)
+                ExpandedStatusBarHost.Visibility = Visibility.Visible;
+        }
         if (show)
         {
             PlaceSharedStatusBar(targetView);
             bool movedSettingsHost = PlaceSharedSettingsButton(targetView);
-            BatterySection.Visibility = showBattery ? Visibility.Visible : Visibility.Collapsed;
+            if (showBattery) BatterySection.Visibility = Visibility.Visible;
             NavIconsPanel.Visibility = Visibility.Visible;
             NavIconsBackground.Visibility = Visibility.Visible;
             SettingsButton.Visibility = Visibility.Visible;
@@ -761,12 +786,28 @@ public partial class MainWindow
             }
         }
 
-        RetargetChromeValue(BatterySection, OpacityProperty, showBattery ? 1 : 0, duration, animate);
+        RetargetChromeValue(BatterySection, OpacityProperty, showBattery ? 1 : 0, duration, animate, () =>
+        {
+            if (version == _statusBarRevealVersion && !showBattery)
+            {
+                BatterySection.Visibility = Visibility.Collapsed;
+                if (!showUpdate && ExpandedStatusBarHost != null)
+                    ExpandedStatusBarHost.Visibility = Visibility.Collapsed;
+            }
+        });
         RetargetChromeValue(BatteryTranslate, TranslateTransform.YProperty, showBattery ? restY : -6, duration, animate);
-        RetargetChromeValue(NavIconsPanel, OpacityProperty, show ? 1 : 0, duration, animate);
+        RetargetChromeValue(NavIconsPanel, OpacityProperty, show ? 1 : 0, duration, animate, () =>
+        {
+            if (version == _statusBarRevealVersion && !show)
+                NavIconsPanel.Visibility = Visibility.Collapsed;
+        });
         RetargetChromeValue(NavIconsTranslate, TranslateTransform.YProperty, show ? restY : -6, duration, animate);
         RetargetChromeValue(NavIconsBackground, OpacityProperty, showBackground ? 1 : 0,
-            new Duration(TimeSpan.FromMilliseconds(show ? 340 : 120)), animate);
+            new Duration(TimeSpan.FromMilliseconds(show ? 340 : 120)), animate, () =>
+            {
+                if (version == _statusBarRevealVersion && !showBackground)
+                    NavIconsBackground.Visibility = Visibility.Collapsed;
+            });
         RetargetChromeValue(SettingsTranslate, TranslateTransform.YProperty, show ? settingsY : -6, duration, animate,
             easing: _easeBackOut022, beginTime: settingsDelay);
         var settingsScaleDuration = new Duration(TimeSpan.FromMilliseconds(show ? 460 : 200));
@@ -782,7 +823,6 @@ public partial class MainWindow
         }, beginTime: settingsDelay);
 
         if (UpdateNotificationButton == null) return;
-        bool showUpdate = show && _isUpdateAvailable;
         UpdateNotificationButton.IsHitTestVisible = showUpdate;
         if (showUpdate)
         {
@@ -803,8 +843,15 @@ public partial class MainWindow
         var updateDelay = show ? TimeSpan.FromMilliseconds(30) : TimeSpan.Zero;
         RetargetChromeValue(UpdateNotificationTranslate, TranslateTransform.YProperty, showUpdate ? restY : -4, duration, animate,
             beginTime: updateDelay);
-        RetargetChromeValue(UpdateNotificationButton, OpacityProperty, showUpdate ? 1 : 0, duration, animate,
-            beginTime: updateDelay);
+        RetargetChromeValue(UpdateNotificationButton, OpacityProperty, showUpdate ? 1 : 0, duration, animate, () =>
+        {
+            if (version == _statusBarRevealVersion && !showUpdate)
+            {
+                UpdateNotificationButton.Visibility = Visibility.Collapsed;
+                if (!showBattery && ExpandedStatusBarHost != null)
+                    ExpandedStatusBarHost.Visibility = Visibility.Collapsed;
+            }
+        }, beginTime: updateDelay);
     }
 
     private void PlaceSharedStatusBar(VNotch.Models.NotchView targetView)
@@ -822,7 +869,7 @@ public partial class MainWindow
         }
         if (StatusBarTranslate != null)
         {
-            StatusBarTranslate.Y = inAiUsage ? 0 : -ExpandedContentRestY;
+            StatusBarTranslate.Y = 0;
         }
     }
 

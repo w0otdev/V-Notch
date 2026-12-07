@@ -109,8 +109,34 @@ public partial class MainWindow
         {
             CancelCompactSlotImmediate(result.Preempted);
         }
+        ExitCompactThumbnailHoverForSlot();
         EnforceCompactPresentationOwner();
         return true;
+    }
+
+    private void ExitCompactThumbnailHoverForSlot()
+    {
+        bool hadHoverExpansion = _isCompactThumbnailHovered || CompactHoverInfo.Visibility == Visibility.Visible;
+        _hoverThumbnailDelayTimer.Stop();
+        _compactThumbnailHoverLeaveTimer.Stop();
+        _isCompactThumbnailHovered = false;
+
+        if (!hadHoverExpansion)
+            return;
+
+        CompactHoverInfo.BeginAnimation(OpacityProperty, null);
+        CompactHoverInfo.Opacity = 0;
+        CompactHoverInfo.Visibility = Visibility.Collapsed;
+        CompactHoverInfo.OpacityMask = null;
+
+        CompactThumbnailScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        CompactThumbnailScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        CompactThumbnailScale.ScaleX = 1.0;
+        CompactThumbnailScale.ScaleY = 1.0;
+
+        NotchBorder.BeginAnimation(HeightProperty, null);
+        NotchBorder.Height = _collapsedHeight;
+        AnimateCornerRadius(_cornerRadiusCollapsed, TimeSpan.FromMilliseconds(220));
     }
 
     private void CancelCompactSlotImmediate(CompactPillSlot slot)

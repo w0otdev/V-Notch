@@ -118,19 +118,34 @@ public partial class MainWindow
         bool wasVisible = UpdateNotificationButton.Visibility == Visibility.Visible;
         double iconRestY = _settings.EnableDynamicIslandMode ? 5 : 0;
 
+        UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-");
+        SetUpdateInlineTooltipContent(
+            Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-"),
+            Loc.Get(LocKeyUpdateClickToInstall));
+
+        // Do not reveal the status-bar update badge onto the collapsed pill or clipboard toolbar;
+        // AnimateStatusBarReveal(true) will present it cleanly when an eligible expanded view opens.
+        if (!_isExpanded || _isSecondaryView)
+        {
+            StopUpdatePulseAnimation();
+            return;
+        }
+
+        if (ExpandedStatusBarHost != null)
+        {
+            ExpandedStatusBarHost.Visibility = Visibility.Visible;
+            ExpandedStatusBarHost.IsHitTestVisible = true;
+        }
+
         // A visible button may actually be halfway through a stale fade-out.
         // Remove that clock before restoring its visible base state.
         UpdateNotificationButton.BeginAnimation(OpacityProperty, null);
         UpdateNotificationTranslate.BeginAnimation(TranslateTransform.YProperty, null);
         UpdateNotificationButton.Visibility = Visibility.Visible;
         UpdateNotificationButton.IsHitTestVisible = true;
-        UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-");
         UpdateNotificationButton.Cursor = Cursors.Hand;
         UpdateNotificationButton.Opacity = 1.0;
         UpdateNotificationTranslate.Y = iconRestY;
-        SetUpdateInlineTooltipContent(
-            Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-"),
-            Loc.Get(LocKeyUpdateClickToInstall));
 
         if (wasVisible)
         {
@@ -224,7 +239,10 @@ public partial class MainWindow
         if (_cleanedUp || UpdateIconBrush == null ||
             !_isUpdateAvailable ||
             _isUpdateInstalling ||
-            UpdateNotificationButton.Visibility != Visibility.Visible)
+            !_isExpanded ||
+            AnimationConfig.ReduceMotion ||
+            UpdateNotificationButton.Visibility != Visibility.Visible ||
+            !UpdateNotificationButton.IsVisible)
         {
             return;
         }
@@ -244,7 +262,8 @@ public partial class MainWindow
     private void UpdatePulseTimer_Tick(object? sender, EventArgs e)
     {
         if (_cleanedUp || UpdateIconBrush == null) { StopUpdatePulseAnimationCore(); return; }
-        if (!_isUpdateAvailable || UpdateNotificationButton.Visibility != Visibility.Visible)
+        if (!_isUpdateAvailable || !_isExpanded || AnimationConfig.ReduceMotion ||
+            UpdateNotificationButton.Visibility != Visibility.Visible || !UpdateNotificationButton.IsVisible)
         {
             StopUpdatePulseAnimation();
             return;

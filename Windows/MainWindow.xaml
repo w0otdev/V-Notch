@@ -393,6 +393,7 @@
             </Grid.RenderTransform>
 
             <Grid x:Name="NotchShadowWrapper"
+                  FlowDirection="LeftToRight"
                   HorizontalAlignment="Center"
                   VerticalAlignment="Top"
                   Margin="0,-0.5,0,0"
@@ -425,9 +426,10 @@
                       Margin="0,0,-1,0"
                       VerticalAlignment="Top"/>
 
-                <Border x:Name="NotchBorderShadow"
+                <ctrl:GlassContourBorder x:Name="NotchBorderShadow"
                         Grid.Column="1"
                         Background="Black"
+                        PowerFactor="2"
                         CornerRadius="{Binding CornerRadius, ElementName=NotchBorder}"
                         Width="{Binding Width, ElementName=NotchBorder}"
                         Height="{Binding Height, ElementName=NotchBorder}"/>
@@ -441,6 +443,7 @@
             </Grid>
 
             <Grid x:Name="NotchWrapper"
+                  FlowDirection="LeftToRight"
                   HorizontalAlignment="Center"
                   VerticalAlignment="Top"
                   RenderTransformOrigin="0.5,0"
@@ -517,11 +520,13 @@
                         <!-- Final rounded clip for material stack; kept outside blurred children
                              so post-effects cannot spread Touch Light into rectangular corners. -->
                         <ctrl:GlassClipGrid x:Name="GlassMaterialClipHost"
+                              FlowDirection="LeftToRight"
                               Visibility="Collapsed"
                               IsHitTestVisible="False"
                               SizeChanged="GlassMaterialClipHost_SizeChanged">
-                        <Border x:Name="GlassBackdropHost"
+                        <ctrl:GlassContourBorder x:Name="GlassBackdropHost"
                                 IsHitTestVisible="False"
+                                ClipToBounds="True"
                                 Visibility="Collapsed"
                                 CornerRadius="0,0,20,20">
 
@@ -533,52 +538,52 @@
                                    Margin="0"
                                    RenderOptions.BitmapScalingMode="HighQuality"/>
                             </Canvas>
-                        </Border>
+                        </ctrl:GlassContourBorder>
 
-                        <Border x:Name="GlassGrainOverlay"
+                        <ctrl:GlassContourBorder x:Name="GlassGrainOverlay"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
                                 CornerRadius="0,0,20,20"/>
 
-                        <Border x:Name="GlassTintOverlay"
+                        <ctrl:GlassContourBorder x:Name="GlassTintOverlay"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 CornerRadius="0,0,20,20">
-                            <Border.Background>
+                            <ctrl:GlassContourBorder.Background>
                                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
                                     <GradientStop Color="#0CFFFFFF" Offset="0"/>
                                     <GradientStop Color="#06FFFFFF" Offset="0.5"/>
                                     <GradientStop Color="#160A0E14" Offset="1"/>
                                 </LinearGradientBrush>
-                            </Border.Background>
-                        </Border>
+                            </ctrl:GlassContourBorder.Background>
+                        </ctrl:GlassContourBorder>
 
                         <!-- Optical rim stack: depth, spectral split, Fresnel,
                              broken edge reflection and a focused specular glint. -->
-                        <Border x:Name="GlassDepthRimBorder"
+                        <ctrl:GlassContourBorder x:Name="GlassDepthRimBorder"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
                                 BorderThickness="1.2"
                                 CornerRadius="0,0,20,20">
-                            <Border.BorderBrush>
+                            <ctrl:GlassContourBorder.BorderBrush>
                                 <LinearGradientBrush StartPoint="0,0" EndPoint="1,1" po:Freeze="True">
                                     <GradientStop Color="#00000000" Offset="0"/>
                                     <GradientStop Color="#08000000" Offset="0.42"/>
                                     <GradientStop Color="#B8000000" Offset="0.78"/>
                                     <GradientStop Color="#54000000" Offset="1"/>
                                 </LinearGradientBrush>
-                            </Border.BorderBrush>
-                        </Border>
+                            </ctrl:GlassContourBorder.BorderBrush>
+                        </ctrl:GlassContourBorder>
 
-                        <Border x:Name="GlassCoolRimBorder"
+                        <ctrl:GlassContourBorder x:Name="GlassCoolRimBorder"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
                                 BorderThickness="1.8"
                                 CornerRadius="0,0,20,20">
-                            <Border.BorderBrush>
+                            <ctrl:GlassContourBorder.BorderBrush>
                                 <RadialGradientBrush Center="0.14,0.72"
                                                        GradientOrigin="0.14,0.72"
                                                        RadiusX="0.68" RadiusY="0.82"
@@ -588,16 +593,16 @@
                                     <GradientStop Color="#247BDFFF" Offset="0.58"/>
                                     <GradientStop Color="#007BDFFF" Offset="1"/>
                                 </RadialGradientBrush>
-                            </Border.BorderBrush>
-                        </Border>
+                            </ctrl:GlassContourBorder.BorderBrush>
+                        </ctrl:GlassContourBorder>
 
-                        <Border x:Name="GlassWarmRimBorder"
+                        <ctrl:GlassContourBorder x:Name="GlassWarmRimBorder"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
                                 BorderThickness="1.65"
                                 CornerRadius="0,0,20,20">
-                            <Border.BorderBrush>
+                            <ctrl:GlassContourBorder.BorderBrush>
                                 <RadialGradientBrush Center="0.9,0.2"
                                                        GradientOrigin="0.9,0.2"
                                                        RadiusX="0.58" RadiusY="0.76"
@@ -607,24 +612,24 @@
                                     <GradientStop Color="#18FF9348" Offset="0.64"/>
                                     <GradientStop Color="#00FF9348" Offset="1"/>
                                 </RadialGradientBrush>
-                            </Border.BorderBrush>
-                        </Border>
+                            </ctrl:GlassContourBorder.BorderBrush>
+                        </ctrl:GlassContourBorder>
 
-                        <Border x:Name="GlassFresnelBloomBorder"
+                        <ctrl:GlassContourBorder x:Name="GlassFresnelBloomBorder"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
                                 BorderThickness="3.2"
                                 CornerRadius="0,0,20,20"
                                 BorderBrush="Transparent">
-                            <Border.Effect>
+                            <ctrl:GlassContourBorder.Effect>
                                 <BlurEffect Radius="3.2"
                                             KernelType="Gaussian"
                                             RenderingBias="Quality"/>
-                            </Border.Effect>
-                        </Border>
+                            </ctrl:GlassContourBorder.Effect>
+                        </ctrl:GlassContourBorder>
 
-                        <Border x:Name="GlassFresnelBorder"
+                        <ctrl:GlassContourBorder x:Name="GlassFresnelBorder"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
@@ -632,7 +637,7 @@
                                 CornerRadius="0,0,20,20"
                                 BorderBrush="Transparent"/>
 
-                        <Border x:Name="GlassInnerFresnelBorder"
+                        <ctrl:GlassContourBorder x:Name="GlassInnerFresnelBorder"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
@@ -641,20 +646,20 @@
                                 CornerRadius="0,0,19,19"
                                 BorderBrush="Transparent"/>
 
-                        <Border x:Name="GlassDarkOverlay"
+                        <ctrl:GlassContourBorder x:Name="GlassDarkOverlay"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
                                 CornerRadius="0,0,20,20"
                                 Background="#90000000"/>
 
-                        <Border x:Name="GlassRimBorder"
+                        <ctrl:GlassContourBorder x:Name="GlassRimBorder"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
                                 BorderThickness="0.75"
                                 CornerRadius="0,0,20,20">
-                            <Border.BorderBrush>
+                            <ctrl:GlassContourBorder.BorderBrush>
                                 <LinearGradientBrush StartPoint="0.04,0" EndPoint="0.96,1" po:Freeze="True">
                                     <GradientStop Color="#FFFFFFFF" Offset="0"/>
                                     <GradientStop Color="#B8E9F7FF" Offset="0.16"/>
@@ -664,16 +669,16 @@
                                     <GradientStop Color="#48FFFFFF" Offset="0.91"/>
                                     <GradientStop Color="#D8FFFFFF" Offset="1"/>
                                 </LinearGradientBrush>
-                            </Border.BorderBrush>
-                        </Border>
+                            </ctrl:GlassContourBorder.BorderBrush>
+                        </ctrl:GlassContourBorder>
 
-                        <Border x:Name="GlassSpecularBorder"
+                        <ctrl:GlassContourBorder x:Name="GlassSpecularBorder"
                                 IsHitTestVisible="False"
                                 Visibility="Collapsed"
                                 Opacity="0"
                                 BorderThickness="1.15"
                                 CornerRadius="0,0,20,20">
-                            <Border.BorderBrush>
+                            <ctrl:GlassContourBorder.BorderBrush>
                                 <RadialGradientBrush Center="0.22,0.08"
                                                        GradientOrigin="0.18,0.02"
                                                        RadiusX="0.38" RadiusY="0.62"
@@ -684,8 +689,8 @@
                                     <GradientStop Color="#10FFFFFF" Offset="0.68"/>
                                     <GradientStop Color="#00FFFFFF" Offset="1"/>
                                 </RadialGradientBrush>
-                            </Border.BorderBrush>
-                        </Border>
+                            </ctrl:GlassContourBorder.BorderBrush>
+                        </ctrl:GlassContourBorder>
                         </ctrl:GlassClipGrid>
 
                         <!-- Add live widgets inside this group; startup greetings hide the group. -->
@@ -885,7 +890,7 @@
                             </Grid>
                         </Border>
 
-                        <Grid x:Name="SpotlightReturnContentHost">
+                        <Grid x:Name="SpotlightReturnContentHost" FlowDirection="{Binding FlowDirection, RelativeSource={RelativeSource AncestorType=Window}}">
                         <ctrl:GlassClipGrid x:Name="NotchContent" Margin="0" SizeChanged="NotchContent_SizeChanged" RenderOptions.ClearTypeHint="Enabled" UseLayoutRounding="False" SnapsToDevicePixels="False">
 
 
@@ -933,6 +938,152 @@
                     </ctrl:ActionBorder>
                     </ContentControl>
 
+                    <ContentControl x:Name="ExpandedStatusBarHost"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top"
+                                    Margin="0,2,13,0" Panel.ZIndex="200"
+                                    Visibility="Collapsed"
+                                    IsHitTestVisible="False"
+                                    HorizontalContentAlignment="Right" VerticalContentAlignment="Top">
+                        <Grid x:Name="StatusBar" HorizontalAlignment="Right" VerticalAlignment="Top">
+                            <Grid.RenderTransform>
+                                <TranslateTransform x:Name="StatusBarTranslate" Y="0"/>
+                            </Grid.RenderTransform>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <ctrl:ActionBorder x:Name="BatterySection" Grid.Column="0" AutomationProperties.Name="Battery"
+                                    Cursor="Hand"
+                                    Background="Transparent"
+                                    Click="Battery_Click"
+                                    MouseEnter="BatterySection_MouseEnter"
+                                    MouseLeave="BatterySection_MouseLeave"
+                                    RenderTransformOrigin="0.5,0.5"
+                                    Opacity="0">
+                                <Border.RenderTransform>
+                                    <TransformGroup>
+                                        <ScaleTransform x:Name="BatterySectionScale" ScaleX="1" ScaleY="1"/>
+                                        <TranslateTransform x:Name="BatteryTranslate" Y="-4"/>
+                                    </TransformGroup>
+                                </Border.RenderTransform>
+                                <StackPanel Orientation="Horizontal">
+                                    <Viewbox x:Name="LinkedDeviceBatteryIconView"
+                                             Width="13" Height="13"
+                                             Margin="0,1.5,4,0"
+                                             VerticalAlignment="Center"
+                                             Visibility="Collapsed">
+                                        <Canvas Width="24" Height="24">
+                                            <Path x:Name="LinkedDeviceBatteryIcon"
+                                                  Fill="#CCFFFFFF"
+                                                  Data="M17.71,7.71L12,2h-1v7.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L11,14.41V22h1l5.71-5.71L13.41,12L17.71,7.71z M13,5.83l1.88,1.88L13,9.59V5.83z M14.88,16.29L13,18.17v-3.76L14.88,16.29z"/>
+                                        </Canvas>
+                                    </Viewbox>
+                                    <flow:NumberFlowText x:Name="BatteryPercent"
+                                               Text="{Binding Secondary.BatteryPercentText}"
+                                               Style="{StaticResource SubtitleText}"
+                                               FontSize="12"
+                                               Foreground="#CCFFFFFF"
+                                               FontWeight="Bold"
+                                               Margin="0,1,0,0"
+                                               TextOptions.TextHintingMode="Animated"
+                                               VerticalAlignment="Center"/>
+                                    <!-- Reserve the battery terminal plus the same 4-DIP inset as adjacent action glyphs. -->
+                                    <Grid Margin="4.51,0,6.71,0">
+
+                                        <Border x:Name="BatteryIcon"
+                                                Width="27.08" Height="14.44"
+                                                BorderBrush="#666666"
+                                                BorderThickness="1.36"
+                                                CornerRadius="4.07"
+                                                Panel.ZIndex="1">
+                                            <Grid>
+                                                <Border x:Name="BatteryFill"
+                                                        Background="White"
+                                                        CornerRadius="2.71"
+                                                        Margin="0.78,1.08,0.78,1.08">
+                                                    <Border.RenderTransform>
+                                                        <ScaleTransform x:Name="BatteryFillScale" ScaleX="1" ScaleY="1"/>
+                                                    </Border.RenderTransform>
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+
+                                        <Border Width="2.71" Height="7.22"
+                                                Background="#666666"
+                                                CornerRadius="0,2.26,2.26,0"
+                                                HorizontalAlignment="Right"
+                                                Margin="0,0,-2.71,0"
+                                                Panel.ZIndex="1"/>
+
+                                        <Viewbox x:Name="ChargingBolt"
+                                                 Width="13.3" Height="17.1"
+                                                 HorizontalAlignment="Center"
+                                                 VerticalAlignment="Center"
+                                                 Margin="1,0,0,0"
+                                                 Opacity="0"
+                                                 RenderTransformOrigin="0.5,0.5"
+                                                 Panel.ZIndex="10">
+                                            <Viewbox.RenderTransform>
+                                                <ScaleTransform x:Name="ChargingBoltScale" ScaleX="0.95" ScaleY="0.95"/>
+                                            </Viewbox.RenderTransform>
+                                            <Grid>
+
+                                                <Path Data="M 13 2 L 3 14 L 8 14 L 7 22 L 17 10 L 12 10 L 13 2 Z"
+                                                      Fill="Black"
+                                                      Stroke="Black"
+                                                      StrokeThickness="5.5"
+                                                      StrokeLineJoin="Round"
+                                                      Stretch="Uniform"/>
+
+                                                <Path Data="M 13 2 L 3 14 L 8 14 L 7 22 L 17 10 L 12 10 L 13 2 Z"
+                                                      Fill="{x:Static svc:UiPalette.PrimaryBrush}"
+                                                      Stretch="Uniform"/>
+                                            </Grid>
+                                        </Viewbox>
+                                    </Grid>
+                                </StackPanel>
+                            </ctrl:ActionBorder>
+
+                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="1" AutomationProperties.Name="Update Available"
+                                    Width="24" Height="24"
+                                    Background="Transparent"
+                                    Cursor="Hand"
+                                    Margin="4,0,0,0"
+                                    ToolTipService.IsEnabled="False"
+                                    Click="UpdateNotification_Click"
+                                    MouseEnter="UpdateNotification_MouseEnter"
+                                    MouseLeave="UpdateNotification_MouseLeave"
+                                    RenderTransformOrigin="0.5,0.5"
+                                    Opacity="0"
+                                    Visibility="Collapsed"
+                                    IsHitTestVisible="True"
+                                    Tag="1.0.0">
+                                <Border.RenderTransform>
+                                    <TransformGroup>
+                                        <ScaleTransform x:Name="UpdateNotificationScale" ScaleX="1" ScaleY="1"/>
+                                        <TranslateTransform x:Name="UpdateNotificationTranslate" Y="-4"/>
+                                    </TransformGroup>
+                                </Border.RenderTransform>
+                                <Viewbox Width="16" Height="16" Stretch="Uniform">
+                                    <Canvas Width="512" Height="512">
+
+                                        <Path x:Name="UpdateIconPath"
+                                              Data="M503.58,126.2a16.85,16.85,0,0,0-27.07-4.55L425.36,172.8a11.15,11.15,0,0,1-15.66,0l-22.48-22.48a11.17,11.17,0,0,1,0-15.67L438.1,83.76a16.85,16.85,0,0,0-5.27-27.4c-39.71-17-89.08-7.45-120,23.29-26.81,26.61-34.83,68-22,113.7a11,11,0,0,1-3.16,11.1L114.77,365.1a56.76,56.76,0,1,0,80.14,80.18L357,272.08a11,11,0,0,1,10.9-3.17c45,12,86,4,112.43-22,15.2-15,25.81-36.17,29.89-59.71C514.05,165,511.63,142.76,503.58,126.2Z M437.33,378.41c-13.94-11.59-43.72-38.4-74.07-66.22L297.19,382.8c28.24,30,53.8,57.85,65,70.88l.07.08A30,30,0,0,0,383.72,464l1.1,0a30.11,30.11,0,0,0,21-8.62l.07-.07,33.43-33.37a29.46,29.46,0,0,0-2-43.53Z M118.54,214.55a20.48,20.48,0,0,0-3-10.76,2.76,2.76,0,0,1,2.62-4.22h.06c.84.09,5.33.74,11.7,4.61,4.73,2.87,18.23,12.08,41.73,35.54a34.23,34.23,0,0,0,7.22,22.12l66.23-61.55a33.73,33.73,0,0,0-21.6-9.2,2.65,2.65,0,0,1-.21-.26l-.65-.69L198.1,156.3a28.45,28.45,0,0,1-4-26.11,35.23,35.23,0,0,1,11.78-16.35c5.69-4.41,18.53-9.72,29.44-10.62a52.92,52.92,0,0,1,15.19.94,65.57,65.57,0,0,1,7.06,2.13,15.46,15.46,0,0,0,2.15.63,16,16,0,0,0,16.38-25.06c-.26-.35-1.32-1.79-2.89-3.73a91.85,91.85,0,0,0-9.6-10.36c-8.15-7.36-29.27-19.77-57-19.77a123.13,123.13,0,0,0-46.3,9C121.94,72.45,96.84,93.58,85.3,104.79l-.09.09A222.14,222.14,0,0,0,63.7,129.5,27,27,0,0,0,59,141.27a7.33,7.33,0,0,1-7.71,6.17c-.36,0-.73,0-1.09,0a20.65,20.65,0,0,0-14.59,5.9L6.16,182.05l-.32.32a20.89,20.89,0,0,0-.24,28.72c.19.2.37.39.57.58L53.67,258A21,21,0,0,0,68.32,264a20.65,20.65,0,0,0,14.59-5.9l29.46-28.79A20.51,20.51,0,0,0,118.54,214.55Z">
+                                            <Path.Fill>
+                                                <SolidColorBrush x:Name="UpdateIconBrush" Color="#30D158"/>
+                                            </Path.Fill>
+                                        </Path>
+                                    </Canvas>
+                                </Viewbox>
+                            </ctrl:ActionBorder>
+
+                            <!-- Reserve the shared 24-DIP Settings action with the same 4-DIP gap. -->
+                            <Border Grid.Column="2" Width="28" Height="24" IsHitTestVisible="False"/>
+                        </Grid>
+                    </ContentControl>
+
                     <Border x:Name="NavIconsBackground"
                             HorizontalAlignment="Left" VerticalAlignment="Top"
                             Margin="8,-2,0,0" Panel.ZIndex="199"
@@ -955,17 +1106,14 @@
                         <StackPanel x:Name="NavTabsStackPanel"
                                     Orientation="Horizontal"
                                     HorizontalAlignment="Left" VerticalAlignment="Top"
-                                    Margin="14,3,0,0"
+                                    Margin="12,1,0,0"
                                     Background="Transparent">
-                            <StackPanel.CacheMode>
-                                <BitmapCache SnapsToDevicePixels="True"/>
-                            </StackPanel.CacheMode>
                             <ctrl:ActionBorder x:Name="HomeIconButton" AutomationProperties.Name="Home"
                                     Tag="Media"
-                                    Width="22" Height="22"
+                                    Width="26" Height="26"
                                     Background="Transparent"
                                     Cursor="Hand"
-                                    Margin="0,0,4,0"
+                                    Margin="0"
                                     Opacity="1.0"
                                     RenderTransformOrigin="0.5,0.5"
                                     PreviewMouseLeftButtonDown="NavIcon_PreviewMouseLeftButtonDown"
@@ -990,11 +1138,11 @@
                             </ctrl:ActionBorder>
                             <ctrl:ActionBorder x:Name="ClipboardIconButton" AutomationProperties.Name="Clipboard"
                                     Tag="Secondary"
-                                    Width="22" Height="22"
+                                    Width="26" Height="26"
                                     Background="Transparent"
                                     Cursor="Hand"
                                     Opacity="0.45"
-                                    Margin="0,0,4,0"
+                                    Margin="0"
                                     RenderTransformOrigin="0.5,0.5"
                                     PreviewMouseLeftButtonDown="NavIcon_PreviewMouseLeftButtonDown"
                                     PreviewMouseMove="NavIcon_PreviewMouseMove"
@@ -1018,10 +1166,10 @@
                             </ctrl:ActionBorder>
                             <ctrl:ActionBorder x:Name="TimerIconButton" AutomationProperties.Name="Timer"
                                     Tag="Timer"
-                                    Width="22" Height="22"
+                                    Width="26" Height="26"
                                     Background="Transparent"
                                     Cursor="Hand"
-                                    Margin="0,0,4,0"
+                                    Margin="0"
                                     Opacity="0.45"
                                     RenderTransformOrigin="0.5,0.5"
                                     PreviewMouseLeftButtonDown="NavIcon_PreviewMouseLeftButtonDown"
@@ -1046,10 +1194,10 @@
                             </ctrl:ActionBorder>
                             <ctrl:ActionBorder x:Name="AudioIconButton" AutomationProperties.Name="Audio Mixer"
                                     Tag="AudioMixer"
-                                    Width="22" Height="22"
+                                    Width="26" Height="26"
                                     Background="Transparent"
                                     Cursor="Hand"
-                                    Margin="0,0,4,0"
+                                    Margin="0"
                                     Opacity="0.45"
                                     RenderTransformOrigin="0.5,0.5"
                                     PreviewMouseLeftButtonDown="NavIcon_PreviewMouseLeftButtonDown"
@@ -1074,10 +1222,10 @@
                             </ctrl:ActionBorder>
                             <ctrl:ActionBorder x:Name="CameraIconButton" AutomationProperties.Name="Camera"
                                     Tag="Camera"
-                                    Width="22" Height="22"
+                                    Width="26" Height="26"
                                     Background="Transparent"
                                     Cursor="Hand"
-                                    Margin="0,0,4,0"
+                                    Margin="0"
                                     Opacity="0.45"
                                     RenderTransformOrigin="0.5,0.5"
                                     PreviewMouseLeftButtonDown="NavIcon_PreviewMouseLeftButtonDown"
@@ -1102,10 +1250,10 @@
                             </ctrl:ActionBorder>
                             <ctrl:ActionBorder x:Name="AiUsageIconButton" AutomationProperties.Name="AI Usage"
                                     Tag="AiUsage"
-                                    Width="22" Height="22"
+                                    Width="26" Height="26"
                                     Background="Transparent"
                                     Cursor="Hand"
-                                    Margin="0,0,4,0"
+                                    Margin="0"
                                     Opacity="0.45"
                                     RenderTransformOrigin="0.5,0.5"
                                     PreviewMouseLeftButtonDown="NavIcon_PreviewMouseLeftButtonDown"
@@ -1169,11 +1317,16 @@
                         <Grid.RenderTransform>
                             <TranslateTransform x:Name="BluetoothNotificationTranslate" Y="0"/>
                         </Grid.RenderTransform>
-                        <StackPanel Orientation="Horizontal"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Margin="0,0,0,6">
-                            <Viewbox Width="14" Height="14" Margin="0,1,6,0"
+                        <Grid HorizontalAlignment="Center"
+                              VerticalAlignment="Center"
+                              Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Viewbox Grid.Column="0" Width="14" Height="14" Margin="0,1,6,0"
                                      VerticalAlignment="Center"
                                      RenderTransformOrigin="0.5,0.5">
                                 <Viewbox.RenderTransform>
@@ -1186,12 +1339,13 @@
                                 </Canvas>
                             </Viewbox>
                             <Border x:Name="BluetoothStatusIndicator"
+                                    Grid.Column="1"
                                     Width="5" Height="5"
                                     CornerRadius="2.5"
                                     Background="#30D158"
                                     Margin="0,1,5,0"
                                     VerticalAlignment="Center"/>
-                            <TextBlock ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothDeviceName"
+                            <TextBlock Grid.Column="2" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothDeviceName"
                                        Text=""
                                        Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
                                        FontSize="11"
@@ -1199,17 +1353,16 @@
                                        FontFamily="{StaticResource MainSystemFont}"
                                        VerticalAlignment="Center"
                                        Margin="0,2,0,0"
-                                       MaxWidth="140"
                                        TextTrimming="CharacterEllipsis"/>
-                            <TextBlock TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothStatusText"
+                            <TextBlock Grid.Column="3" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothStatusText"
                                        Text=""
-                                       Foreground="#80FFFFFF"
+                                       Foreground="#B0FFFFFF"
                                        FontSize="11"
                                        FontWeight="Normal"
                                        FontFamily="{StaticResource MainSystemFont}"
                                        VerticalAlignment="Center"
                                        Margin="5,2,0,0"/>
-                        </StackPanel>
+                        </Grid>
                     </Grid>
 
                     <Grid x:Name="BluetoothDisconnectNotification"
@@ -1221,11 +1374,16 @@
                         <Grid.RenderTransform>
                             <TranslateTransform x:Name="BluetoothDisconnectNotificationTranslate" Y="0"/>
                         </Grid.RenderTransform>
-                        <StackPanel Orientation="Horizontal"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Margin="0,0,0,6">
-                            <Viewbox Width="14" Height="14" Margin="0,1,6,0"
+                        <Grid HorizontalAlignment="Center"
+                              VerticalAlignment="Center"
+                              Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Viewbox Grid.Column="0" Width="14" Height="14" Margin="0,1,6,0"
                                      VerticalAlignment="Center"
                                      RenderTransformOrigin="0.5,0.5">
                                 <Viewbox.RenderTransform>
@@ -1238,12 +1396,13 @@
                                 </Canvas>
                             </Viewbox>
                             <Border x:Name="BluetoothDisconnectStatusIndicator"
+                                    Grid.Column="1"
                                     Width="5" Height="5"
                                     CornerRadius="2.5"
                                     Background="#FF453A"
                                     Margin="0,4,5,0"
                                     VerticalAlignment="Center"/>
-                            <TextBlock ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothDisconnectDeviceName"
+                            <TextBlock Grid.Column="2" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothDisconnectDeviceName"
                                        Text=""
                                        Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
                                        FontSize="11"
@@ -1251,17 +1410,16 @@
                                        FontFamily="{StaticResource MainSystemFont}"
                                        VerticalAlignment="Center"
                                        Margin="0,2,0,0"
-                                       MaxWidth="140"
                                        TextTrimming="CharacterEllipsis"/>
-                            <TextBlock TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothDisconnectStatusText"
+                            <TextBlock Grid.Column="3" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothDisconnectStatusText"
                                        Text=""
-                                       Foreground="#80FFFFFF"
+                                       Foreground="#B0FFFFFF"
                                        FontSize="11"
                                        FontWeight="Normal"
                                        FontFamily="{StaticResource MainSystemFont}"
                                        VerticalAlignment="Center"
                                        Margin="5,2,0,0"/>
-                        </StackPanel>
+                        </Grid>
                     </Grid>
 
                     <Grid x:Name="ChargingNotification"
@@ -1366,7 +1524,7 @@
                           Opacity="0"
                           Visibility="Collapsed"
                           HorizontalAlignment="Center"
-                          VerticalAlignment="Center"
+                          VerticalAlignment="Top"
                           Background="Transparent"
                           Cursor="Hand"
                           Focusable="True"
@@ -1495,7 +1653,7 @@
                                     <flow:NumberFlowText x:Name="AppNotificationTimeText"
                                                Grid.Column="1"
                                                Text="now"
-                                               Foreground="#8A8A92"
+                                               Foreground="#A8A8B2"
                                                FontFamily="{StaticResource SFProDisplay}"
                                                FontSize="11.5"
                                                FontWeight="Bold"
@@ -1535,8 +1693,6 @@
                         <ctrl:AiQuotaBanner x:Name="AiQuotaBannerContent" Visibility="Collapsed"/>
                         <Canvas IsHitTestVisible="False" Panel.ZIndex="1">
                             <Image x:Name="AppNotificationBlurCover"
-                                   Width="{Binding ActualWidth, ElementName=AppNotificationContent}"
-                                   Height="{Binding ActualHeight, ElementName=AppNotificationContent}"
                                    Stretch="Fill" Opacity="0" Visibility="Collapsed"
                                    IsHitTestVisible="False" RenderOptions.BitmapScalingMode="HighQuality">
                                 <Image.Effect>
@@ -1592,6 +1748,7 @@
                                         <RectangleGeometry x:Name="CompactThumbnailClip" RadiusX="6" RadiusY="6" Rect="0,0,22,22"/>
                                     </Grid.Clip>
                                     <Image x:Name="CompactThumbnail"
+                                           FlowDirection="LeftToRight"
                                            Width="22"
                                            Height="22"
                                            Stretch="UniformToFill"
@@ -1606,6 +1763,7 @@
                                         </ctrl:BlurDefinition></ctrl:ActiveBlur.Blur>
                                     </Image>
                                     <Image x:Name="CompactThumbnailNext"
+                                           FlowDirection="LeftToRight"
                                            Width="22"
                                            Height="22"
                                            Stretch="UniformToFill"
@@ -1745,152 +1903,8 @@
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
 
-                        <ContentControl x:Name="ExpandedStatusBarHost" Grid.Column="0" Grid.ColumnSpan="3"
-                                        HorizontalAlignment="Right" VerticalAlignment="Top"
-                                        Margin="0,0,5,0" Panel.ZIndex="100"
-                                        HorizontalContentAlignment="Right" VerticalContentAlignment="Top">
-                        <Grid x:Name="StatusBar" HorizontalAlignment="Right" VerticalAlignment="Top">
-                            <Grid.RenderTransform>
-
-                                <TranslateTransform x:Name="StatusBarTranslate" Y="0"/>
-                            </Grid.RenderTransform>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-
-                            <ctrl:ActionBorder x:Name="BatterySection" Grid.Column="0" AutomationProperties.Name="Battery"
-                                    Cursor="Hand"
-                                    Background="Transparent"
-                                    Click="Battery_Click"
-                                    MouseEnter="BatterySection_MouseEnter"
-                                    MouseLeave="BatterySection_MouseLeave"
-                                    RenderTransformOrigin="0.5,0.5"
-                                    Opacity="0">
-                                <Border.RenderTransform>
-                                    <TransformGroup>
-                                        <ScaleTransform x:Name="BatterySectionScale" ScaleX="1" ScaleY="1"/>
-                                        <TranslateTransform x:Name="BatteryTranslate" Y="-4"/>
-                                    </TransformGroup>
-                                </Border.RenderTransform>
-                                <StackPanel Orientation="Horizontal">
-                                    <Viewbox x:Name="LinkedDeviceBatteryIconView"
-                                             Width="13" Height="13"
-                                             Margin="0,1.5,4,0"
-                                             VerticalAlignment="Center"
-                                             Visibility="Collapsed">
-                                        <Canvas Width="24" Height="24">
-                                            <Path x:Name="LinkedDeviceBatteryIcon"
-                                                  Fill="#CCFFFFFF"
-                                                  Data="M17.71,7.71L12,2h-1v7.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L11,14.41V22h1l5.71-5.71L13.41,12L17.71,7.71z M13,5.83l1.88,1.88L13,9.59V5.83z M14.88,16.29L13,18.17v-3.76L14.88,16.29z"/>
-                                        </Canvas>
-                                    </Viewbox>
-                                    <flow:NumberFlowText x:Name="BatteryPercent"
-                                               Text="{Binding Secondary.BatteryPercentText}"
-                                               Style="{StaticResource SubtitleText}"
-                                               FontSize="12"
-                                               Foreground="#CCFFFFFF"
-                                               FontWeight="Bold"
-                                               Margin="0,1,0,0"
-                                               TextOptions.TextHintingMode="Animated"
-                                               VerticalAlignment="Center"/>
-                                    <!-- Reserve the battery terminal plus the same 4-DIP inset as adjacent action glyphs. -->
-                                    <Grid Margin="4.51,0,6.71,0">
-
-                                        <Border x:Name="BatteryIcon"
-                                                Width="27.08" Height="14.44"
-                                                BorderBrush="#666666"
-                                                BorderThickness="1.36"
-                                                CornerRadius="4.07"
-                                                Panel.ZIndex="1">
-                                            <Grid>
-                                                <Border x:Name="BatteryFill"
-                                                        Background="White"
-                                                        CornerRadius="2.71"
-                                                        Margin="0.78,1.08,0.78,1.08">
-                                                    <Border.RenderTransform>
-                                                        <ScaleTransform x:Name="BatteryFillScale" ScaleX="1" ScaleY="1"/>
-                                                    </Border.RenderTransform>
-                                                </Border>
-                                            </Grid>
-                                        </Border>
-
-                                        <Border Width="2.71" Height="7.22"
-                                                Background="#666666"
-                                                CornerRadius="0,2.26,2.26,0"
-                                                HorizontalAlignment="Right"
-                                                Margin="0,0,-2.71,0"
-                                                Panel.ZIndex="1"/>
-
-                                        <Viewbox x:Name="ChargingBolt"
-                                                 Width="13.3" Height="17.1"
-                                                 HorizontalAlignment="Center"
-                                                 VerticalAlignment="Center"
-                                                 Margin="1,0,0,0"
-                                                 Opacity="0"
-                                                 RenderTransformOrigin="0.5,0.5"
-                                                 Panel.ZIndex="10">
-                                            <Viewbox.RenderTransform>
-                                                <ScaleTransform x:Name="ChargingBoltScale" ScaleX="0.95" ScaleY="0.95"/>
-                                            </Viewbox.RenderTransform>
-                                            <Grid>
-
-                                                <Path Data="M 13 2 L 3 14 L 8 14 L 7 22 L 17 10 L 12 10 L 13 2 Z"
-                                                      Fill="Black"
-                                                      Stroke="Black"
-                                                      StrokeThickness="5.5"
-                                                      StrokeLineJoin="Round"
-                                                      Stretch="Uniform"/>
-
-                                                <Path Data="M 13 2 L 3 14 L 8 14 L 7 22 L 17 10 L 12 10 L 13 2 Z"
-                                                      Fill="{x:Static svc:UiPalette.PrimaryBrush}"
-                                                      Stretch="Uniform"/>
-                                            </Grid>
-                                        </Viewbox>
-                                    </Grid>
-                                </StackPanel>
-                            </ctrl:ActionBorder>
-
-                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="1" AutomationProperties.Name="Update Available"
-                                    Width="24" Height="24"
-                                    Background="Transparent"
-                                    Cursor="Hand"
-                                    Margin="4,0,0,0"
-                                    ToolTipService.IsEnabled="False"
-                                    Click="UpdateNotification_Click"
-                                    MouseEnter="UpdateNotification_MouseEnter"
-                                    MouseLeave="UpdateNotification_MouseLeave"
-                                    RenderTransformOrigin="0.5,0.5"
-                                    Opacity="0"
-                                    Visibility="Collapsed"
-                                    IsHitTestVisible="True"
-                                    Tag="1.0.0">
-                                <Border.RenderTransform>
-                                    <TransformGroup>
-                                        <ScaleTransform x:Name="UpdateNotificationScale" ScaleX="1" ScaleY="1"/>
-                                        <TranslateTransform x:Name="UpdateNotificationTranslate" Y="-4"/>
-                                    </TransformGroup>
-                                </Border.RenderTransform>
-                                <Viewbox Width="16" Height="16" Stretch="Uniform">
-                                    <Canvas Width="512" Height="512">
-
-                                        <Path x:Name="UpdateIconPath"
-                                              Data="M503.58,126.2a16.85,16.85,0,0,0-27.07-4.55L425.36,172.8a11.15,11.15,0,0,1-15.66,0l-22.48-22.48a11.17,11.17,0,0,1,0-15.67L438.1,83.76a16.85,16.85,0,0,0-5.27-27.4c-39.71-17-89.08-7.45-120,23.29-26.81,26.61-34.83,68-22,113.7a11,11,0,0,1-3.16,11.1L114.77,365.1a56.76,56.76,0,1,0,80.14,80.18L357,272.08a11,11,0,0,1,10.9-3.17c45,12,86,4,112.43-22,15.2-15,25.81-36.17,29.89-59.71C514.05,165,511.63,142.76,503.58,126.2Z M437.33,378.41c-13.94-11.59-43.72-38.4-74.07-66.22L297.19,382.8c28.24,30,53.8,57.85,65,70.88l.07.08A30,30,0,0,0,383.72,464l1.1,0a30.11,30.11,0,0,0,21-8.62l.07-.07,33.43-33.37a29.46,29.46,0,0,0-2-43.53Z M118.54,214.55a20.48,20.48,0,0,0-3-10.76,2.76,2.76,0,0,1,2.62-4.22h.06c.84.09,5.33.74,11.7,4.61,4.73,2.87,18.23,12.08,41.73,35.54a34.23,34.23,0,0,0,7.22,22.12l66.23-61.55a33.73,33.73,0,0,0-21.6-9.2,2.65,2.65,0,0,1-.21-.26l-.65-.69L198.1,156.3a28.45,28.45,0,0,1-4-26.11,35.23,35.23,0,0,1,11.78-16.35c5.69-4.41,18.53-9.72,29.44-10.62a52.92,52.92,0,0,1,15.19.94,65.57,65.57,0,0,1,7.06,2.13,15.46,15.46,0,0,0,2.15.63,16,16,0,0,0,16.38-25.06c-.26-.35-1.32-1.79-2.89-3.73a91.85,91.85,0,0,0-9.6-10.36c-8.15-7.36-29.27-19.77-57-19.77a123.13,123.13,0,0,0-46.3,9C121.94,72.45,96.84,93.58,85.3,104.79l-.09.09A222.14,222.14,0,0,0,63.7,129.5,27,27,0,0,0,59,141.27a7.33,7.33,0,0,1-7.71,6.17c-.36,0-.73,0-1.09,0a20.65,20.65,0,0,0-14.59,5.9L6.16,182.05l-.32.32a20.89,20.89,0,0,0-.24,28.72c.19.2.37.39.57.58L53.67,258A21,21,0,0,0,68.32,264a20.65,20.65,0,0,0,14.59-5.9l29.46-28.79A20.51,20.51,0,0,0,118.54,214.55Z">
-                                            <Path.Fill>
-                                                <SolidColorBrush x:Name="UpdateIconBrush" Color="#30D158"/>
-                                            </Path.Fill>
-                                        </Path>
-                                    </Canvas>
-                                </Viewbox>
-                            </ctrl:ActionBorder>
-
-                            <!-- Reserve the shared 24-DIP Settings action with the same 4-DIP gap. -->
-                            <Border Grid.Column="2" Width="28" Height="24" IsHitTestVisible="False"/>
-                        </Grid>
-                        </ContentControl>
-
                         <Border x:Name="MediaBackground"
+                                FlowDirection="LeftToRight"
                                 Grid.ColumnSpan="3"
                                 HorizontalAlignment="Left"
                                 VerticalAlignment="Stretch"
@@ -1917,6 +1931,7 @@
                         </Border>
 
                         <Border x:Name="MediaBackground2"
+                                FlowDirection="LeftToRight"
                                 Grid.ColumnSpan="3"
                                 HorizontalAlignment="Left"
                                 VerticalAlignment="Stretch"
@@ -1940,6 +1955,7 @@
                         </Border>
 
                          <Border x:Name="LyricsBlurBackground"
+                                FlowDirection="LeftToRight"
                                 Grid.Column="2"
                                 HorizontalAlignment="Stretch"
                                 VerticalAlignment="Stretch"
@@ -1948,6 +1964,9 @@
                                 Panel.ZIndex="0"
                                 Visibility="Collapsed"
                                 IsHitTestVisible="False">
+                            <Border.Effect>
+                                <BlurEffect Radius="28" RenderingBias="Performance"/>
+                            </Border.Effect>
                             <Border.OpacityMask>
                                 <RadialGradientBrush GradientOrigin="0.75,0.6" Center="0.75,0.6" RadiusX="0.55" RadiusY="0.6">
                                     <GradientStop Color="#BBFFFFFF" Offset="0"/>
@@ -1957,12 +1976,13 @@
                                 </RadialGradientBrush>
                             </Border.OpacityMask>
                             <Grid>
-                                <Image x:Name="LyricsBlurImage" Stretch="Uniform" Opacity="1.0"/>
-                                <Image x:Name="LyricsBlurImageNext" Stretch="Uniform" Opacity="0"/>
+                                <Image x:Name="LyricsBlurImage" Stretch="UniformToFill" Opacity="1.0"/>
+                                <Image x:Name="LyricsBlurImageNext" Stretch="UniformToFill" Opacity="0"/>
                              </Grid>
                          </Border>
 
                         <Border x:Name="LyricsCanvasBackground"
+                                FlowDirection="LeftToRight"
                                 Grid.Column="2"
                                 HorizontalAlignment="Stretch"
                                 VerticalAlignment="Stretch"
@@ -2434,8 +2454,9 @@
                                                         Style="{StaticResource TitleText}"
                                                         FontSize="17"
                                                         FontWeight="Bold"
-                                                        LineHeight="21"
-                                                        LineStackingStrategy="BlockLineHeight"
+                                                        LineHeight="23"
+                                                        LineStackingStrategy="MaxHeight"
+                                                        Padding="0,1,0,1"
                                                         Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
                                                         TextWrapping="NoWrap"
                                                         HorizontalAlignment="Left"
@@ -2458,8 +2479,8 @@
                                                            FontFamily="{StaticResource MainSystemFont}"
                                                            FontSize="48"
                                                            FontWeight="Heavy"
-                                                           LineHeight="40"
-                                                           LineStackingStrategy="BlockLineHeight"
+                                                           LineHeight="48"
+                                                           LineStackingStrategy="MaxHeight"
                                                            Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
                                                            TextWrapping="NoWrap"
                                                            HorizontalAlignment="Center"
@@ -2708,7 +2729,7 @@
                                                    Padding="1,1,2,1"
                                                    FontSize="9"
                                                    FontWeight="Medium"
-                                                   Foreground="#70FFFFFF"
+                                                   Foreground="#A6FFFFFF"
                                                    TextTrimming="CharacterEllipsis"
                                                    LineHeight="13"
                                                    LineStackingStrategy="MaxHeight"
@@ -2822,6 +2843,7 @@
                             <Grid>
 
                                 <Image x:Name="CameraPreviewImage"
+                                       FlowDirection="LeftToRight"
                                        Stretch="UniformToFill"
                                        Opacity="0"
                                        RenderTransformOrigin="0.5,0.5">
@@ -2904,7 +2926,8 @@
                                     <ctrl:WordClock x:Name="ClockViewWordClock"
                                                     FontFamily="{StaticResource MainSystemFont}"
                                                     FontSize="30" FontWeight="Bold"
-                                                    LineHeight="34" LineStackingStrategy="BlockLineHeight"
+                                                    LineHeight="38" LineStackingStrategy="MaxHeight"
+                                                    Padding="0,1,0,1"
                                                     Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
                                                     TextAlignment="Center" TextWrapping="NoWrap"
                                                     Visibility="Collapsed"
@@ -2983,7 +3006,7 @@
                           Background="Transparent"
                           MouseEnter="CountdownCompleteOverlay_MouseEnter"
                           MouseLeave="CountdownCompleteOverlay_MouseLeave"
-                          Panel.ZIndex="200">
+                          Panel.ZIndex="202">
                         <Border x:Name="CountdownCompleteSurface"
                                 Background="Black"
                                 CornerRadius="{Binding CornerRadius, ElementName=NotchBorder}"
@@ -3362,6 +3385,7 @@
         </Border>
 
             <Border x:Name="UpdateInlineTooltip"
+                    FlowDirection="{Binding FlowDirection, RelativeSource={RelativeSource AncestorType=Window}}"
                     Grid.Column="1"
                     HorizontalAlignment="Right"
                     VerticalAlignment="Top"

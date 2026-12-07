@@ -234,6 +234,10 @@ public partial class MainWindow
             if (gen != _clockViewUnfoldGeneration) return;
             ClockViewHeader.BeginAnimation(OpacityProperty, null);
             ClockViewHeader.Opacity = 1;
+        };
+        headerDrop.Completed += (_, _) =>
+        {
+            if (gen != _clockViewUnfoldGeneration) return;
             if (ReferenceEquals(ClockViewHeader.RenderTransform, headerTranslate))
             {
                 headerTranslate.BeginAnimation(TranslateTransform.YProperty, null);
@@ -291,6 +295,10 @@ public partial class MainWindow
             if (gen != _clockViewUnfoldGeneration) return;
             CountdownWidget.TimerControlBar.BeginAnimation(OpacityProperty, null);
             CountdownWidget.TimerControlBar.Opacity = 1;
+        };
+        barRise.Completed += (_, _) =>
+        {
+            if (gen != _clockViewUnfoldGeneration) return;
             if (ReferenceEquals(CountdownWidget.TimerControlBar.RenderTransform, barTranslate))
             {
                 barTranslate.BeginAnimation(TranslateTransform.YProperty, null);
@@ -319,6 +327,10 @@ public partial class MainWindow
             if (gen != _clockViewUnfoldGeneration) return;
             WhiteNoiseWidget.BeginAnimation(OpacityProperty, null);
             WhiteNoiseWidget.Opacity = 1;
+        };
+        noiseRise.Completed += (_, _) =>
+        {
+            if (gen != _clockViewUnfoldGeneration) return;
             if (ReferenceEquals(WhiteNoiseWidget.RenderTransform, noiseTranslate))
             {
                 noiseTranslate.BeginAnimation(TranslateTransform.YProperty, null);
@@ -567,13 +579,20 @@ public partial class MainWindow
         if (_isSecondaryView)
         {
             _isSecondaryView = false;
-            StopCameraPreviewForViewExit();
             DisableKeyboardInput();
+        }
+
+        if (_isCameraView || IsCameraPreviewLifecycleActive)
+        {
+            _isCameraView = false;
+            StopCameraPreviewForViewExit();
         }
 
         _isTimerView = false;
         _isSecondaryView = false;
         _isAudioView = false;
+        _isCameraView = false;
+        _isAiUsageView = false;
         _isAnimating = true;
         _isScrollSessionLocked = true;
         NotchBorder.IsHitTestVisible = false;
@@ -584,8 +603,12 @@ public partial class MainWindow
         var exitDuration = new Duration(TimeSpan.FromMilliseconds(220));
         var resizeDuration = new Duration(TimeSpan.FromMilliseconds(420));
 
-        AnimateCountdownCompletionContentOut(ExpandedContent, exitDuration);
+        AnimateStatusBarReveal(false);
+        AnimateCountdownCompletionContentOut(ExpandedContent, exitDuration, GetCurrentExpandedContentTranslationY());
         AnimateCountdownCompletionContentOut(SecondaryContent, exitDuration);
+        AnimateCountdownCompletionContentOut(CameraContent, exitDuration);
+        if (AiUsageContent != null)
+            AnimateCountdownCompletionContentOut(AiUsageContent, exitDuration);
         AnimateCountdownCompletionContentOut(AudioContent, exitDuration);
         if (AudioScrollViewer != null)
         {
@@ -670,7 +693,7 @@ public partial class MainWindow
         }
     }
 
-    private static void AnimateCountdownCompletionContentOut(FrameworkElement? element, Duration duration)
+    private static void AnimateCountdownCompletionContentOut(FrameworkElement? element, Duration duration, double startY = 0.0)
     {
         if (element == null) return;
 
@@ -693,14 +716,14 @@ public partial class MainWindow
 
         var group = new TransformGroup();
         var scale = new ScaleTransform(1, 1);
-        var translate = new TranslateTransform(0, 0);
+        var translate = new TranslateTransform(0, startY);
         group.Children.Add(scale);
         group.Children.Add(translate);
         element.RenderTransform = group;
         element.RenderTransformOrigin = new Point(0.5, 0.5);
 
         var fade = MakeAnim(currentOpacity, 0.0, duration, _easeQuadIn);
-        var slide = MakeAnim(0.0, -14.0, duration, _easeQuadIn);
+        var slide = MakeAnim(startY, startY - 14.0, duration, _easeQuadIn);
         var scaleAnim = MakeAnim(1.0, 0.96, duration, _easeQuadIn);
         Timeline.SetDesiredFrameRate(fade, VNotch.Services.AnimationConfig.TargetFps);
         Timeline.SetDesiredFrameRate(slide, VNotch.Services.AnimationConfig.TargetFps);
@@ -763,6 +786,19 @@ public partial class MainWindow
         ExpandedContent.Visibility = Visibility.Collapsed;
         TimerContent.Visibility = Visibility.Collapsed;
         SecondaryContent.Visibility = Visibility.Collapsed;
+        CameraContent.Visibility = Visibility.Collapsed;
+        CameraContent.Opacity = 0;
+        if (AiUsageContent != null)
+        {
+            AiUsageContent.Visibility = Visibility.Collapsed;
+            AiUsageContent.Opacity = 0;
+        }
+        HideSharedSettingsButton();
+        if (ExpandedStatusBarHost != null)
+        {
+            ExpandedStatusBarHost.IsHitTestVisible = false;
+            ExpandedStatusBarHost.Visibility = Visibility.Collapsed;
+        }
         AudioContent.Visibility = Visibility.Collapsed;
         AudioContent.Opacity = 0;
         if (AudioScrollViewer != null)
@@ -1187,7 +1223,6 @@ public partial class MainWindow
         _transitionCoordinator.NextGeneration();
         _transitionCoordinator.ForceState(VNotch.Models.NotchView.Compact, VNotch.Models.NotchShapeState.Collapsed, "CountdownDismiss");
         long transitionId = _transitionCoordinator.ActiveTransitionId;
-        AnimateCountdownCompleteOverlayOut();
         _viewModel.Timer.Remaining = _countdownDuration;
         CountdownWidget.SetCountdownStartVisual(false);
         AnimateCountdownDismissCollapse(transitionId);
@@ -1197,14 +1232,12 @@ public partial class MainWindow
     {
         _isTimerView = false;
         _isSecondaryView = false;
+        _isCameraView = false;
+        _isAiUsageView = false;
 
         _isAnimating = true;
-        var durCollapse = new Duration(TimeSpan.FromMilliseconds(400));
-        var widthAnim = MakeAnim(_collapsedWidth, durCollapse, _easeExpOut6, VNotch.Services.AnimationConfig.TargetFps);
-        var heightAnim = MakeAnim(_collapsedHeight, durCollapse, _easeExpOut6, VNotch.Services.AnimationConfig.TargetFps);
-        AnimateCornerRadius(_cornerRadiusCollapsed, TimeSpan.FromMilliseconds(360));
 
-        heightAnim.Completed += (s, ev) =>
+        void CompleteDismiss()
         {
             if (transitionId != _transitionCoordinator.ActiveTransitionId) return;
             _transitionCoordinator.CompleteTransition(transitionId);
@@ -1226,6 +1259,17 @@ public partial class MainWindow
             SecondaryContent.Visibility = Visibility.Collapsed;
             SecondaryContent.Opacity = 0;
             SecondaryContent.RenderTransform = null;
+            CameraContent.BeginAnimation(OpacityProperty, null);
+            CameraContent.Visibility = Visibility.Collapsed;
+            CameraContent.Opacity = 0;
+            CameraContent.RenderTransform = null;
+            if (AiUsageContent != null)
+            {
+                AiUsageContent.BeginAnimation(OpacityProperty, null);
+                AiUsageContent.Visibility = Visibility.Collapsed;
+                AiUsageContent.Opacity = 0;
+                AiUsageContent.RenderTransform = null;
+            }
             CollapseNavIconsImmediate();
             DisableKeyboardInput();
 
@@ -1240,7 +1284,33 @@ public partial class MainWindow
                 CollapsedContent.Opacity = 0;
                 AnimateCountdownCollapsedContentIn(CollapsedContent);
             }
-        };
+        }
+
+        double currentWidth = NotchBorder.ActualWidth > 0 ? NotchBorder.ActualWidth : NotchBorder.Width;
+        double currentHeight = NotchBorder.ActualHeight > 0 ? NotchBorder.ActualHeight : NotchBorder.Height;
+        bool needsResize = !double.IsFinite(currentWidth) || !double.IsFinite(currentHeight) ||
+            Math.Abs(currentWidth - _collapsedWidth) >= 0.5 ||
+            Math.Abs(currentHeight - _collapsedHeight) >= 0.5;
+
+        if (!needsResize)
+        {
+            NotchBorder.BeginAnimation(WidthProperty, null);
+            NotchBorder.BeginAnimation(HeightProperty, null);
+            NotchBorder.Width = _collapsedWidth;
+            NotchBorder.Height = _collapsedHeight;
+            AnimateCornerRadius(_cornerRadiusCollapsed, TimeSpan.Zero);
+            AnimateCountdownCompleteOverlayOut(CompleteDismiss);
+            CountdownWidget.SetCountdownStartVisual(false);
+            return;
+        }
+
+        AnimateCountdownCompleteOverlayOut();
+        var durCollapse = new Duration(TimeSpan.FromMilliseconds(400));
+        var widthAnim = MakeAnim(_collapsedWidth, durCollapse, _easeExpOut6, VNotch.Services.AnimationConfig.TargetFps);
+        var heightAnim = MakeAnim(_collapsedHeight, durCollapse, _easeExpOut6, VNotch.Services.AnimationConfig.TargetFps);
+        AnimateCornerRadius(_cornerRadiusCollapsed, TimeSpan.FromMilliseconds(360));
+
+        heightAnim.Completed += (s, ev) => CompleteDismiss();
 
         NotchBorder.BeginAnimation(WidthProperty, widthAnim);
         NotchBorder.BeginAnimation(HeightProperty, heightAnim);
@@ -1248,7 +1318,7 @@ public partial class MainWindow
         CountdownWidget.SetCountdownStartVisual(false);
     }
 
-    private void AnimateCountdownCompleteOverlayOut()
+    private void AnimateCountdownCompleteOverlayOut(Action? onCompleted = null)
     {
         _isCountdownCompleteVisible = false;
         AnimateCountdownCompleteHover(false);
@@ -1258,8 +1328,8 @@ public partial class MainWindow
         var overlayTranslate = CountdownCompleteOverlay.RenderTransform as TranslateTransform ?? new TranslateTransform(0, 0);
         CountdownCompleteOverlay.RenderTransform = overlayTranslate;
 
-        var duration = new Duration(TimeSpan.FromMilliseconds(220));
-        var overlayDelay = TimeSpan.FromMilliseconds(80);
+        var duration = new Duration(TimeSpan.FromMilliseconds(180));
+        var overlayDelay = TimeSpan.FromMilliseconds(40);
         var fade = MakeAnim(CountdownCompleteOverlay.Opacity, 0.0, duration, _easeQuadIn, overlayDelay);
         var slide = MakeAnim(overlayTranslate.Y, 18.0, duration, _easeQuadIn, overlayDelay);
         Timeline.SetDesiredFrameRate(fade, VNotch.Services.AnimationConfig.TargetFps);
@@ -1269,6 +1339,7 @@ public partial class MainWindow
         {
             DismissCountdownCompletion();
             CountdownCompleteOverlay.RenderTransform = null;
+            onCompleted?.Invoke();
         };
 
         CountdownCompleteOverlay.BeginAnimation(OpacityProperty, fade);

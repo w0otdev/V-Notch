@@ -167,7 +167,7 @@ public partial class MainWindow : Window
 
     private int _viewTransitionGeneration => (int)_transitionCoordinator.ActiveTransitionId;
 
-    private static readonly TimeSpan LyricsUpdateInterval = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan LyricsUpdateInterval = TimeSpan.FromMilliseconds(33);
     private static readonly TimeSpan VolumeSyncInterval = TimeSpan.FromMilliseconds(500);
 
     private readonly UiScheduledTimer _lyricsTimer;
@@ -386,7 +386,7 @@ public partial class MainWindow : Window
         // Size the layered HWND before Show allocates its first rendering surface.
         _overlayWindow.SetInitialSize(OverlaySurfaceWidth, _expandedHeight);
 
-        _lyricsTimer = new UiScheduledTimer(DispatcherPriority.Background)
+        _lyricsTimer = new UiScheduledTimer(DispatcherPriority.Normal)
         {
             Interval = LyricsUpdateInterval
         };
@@ -860,7 +860,7 @@ public partial class MainWindow : Window
         if (args.TargetView != VNotch.Models.NotchView.Secondary &&
             _clipboardHistory?.Store.IsPersonalUnlocked == true)
             _clipboardHistory.LockPersonalAsync().SafeFireAndForget("CLIPBOARD-LOCK");
-        NavTabsStackPanel.Margin = new Thickness(14, 3, 0, 0);
+        NavTabsStackPanel.Margin = new Thickness(12, 1, 0, 0);
         // Direct view switches do not always start another presenter animation.
         // Detach its old clocks first so HoldEnd cannot override the new view.
         _notchShellPresenter?.CancelCurrentAnimation();
@@ -1416,13 +1416,6 @@ public partial class MainWindow : Window
         if (AnimationConfig.ReduceMotion || duration <= TimeSpan.Zero)
             return;
 
-        _spotlightReturnContentBlur = new BlurEffect
-        {
-            Radius = 0,
-            KernelType = KernelType.Gaussian,
-            RenderingBias = RenderingBias.Performance
-        };
-        SpotlightReturnContentHost.Effect = null;
         SpotlightReturnContentHost.Opacity = 1;
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         // Make content readable as soon as ownership returns; keep the longer
@@ -1432,15 +1425,42 @@ public partial class MainWindow : Window
         {
             EasingFunction = ease
         };
-        var contentSharpen = new DoubleAnimation(14, 0, duration)
-        {
-            EasingFunction = ease
-        };
         Timeline.SetDesiredFrameRate(contentFade, AnimationConfig.TargetFps);
-        Timeline.SetDesiredFrameRate(contentSharpen, AnimationConfig.TargetFps);
-
         SpotlightReturnContentHost.BeginAnimation(OpacityProperty, contentFade);
-        SpotlightReturnContentHost.Effect = null;
+
+        if (_settings.EnableBlurEffects)
+        {
+            var blur = new BlurEffect
+            {
+                Radius = 14,
+                KernelType = KernelType.Gaussian,
+                RenderingBias = RenderingBias.Performance
+            };
+            _spotlightReturnContentBlur = blur;
+            VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost,
+                new VNotch.Controls.BlurDefinition { Effect = blur });
+            var contentSharpen = new DoubleAnimation(14, 0, duration)
+            {
+                EasingFunction = ease
+            };
+            Timeline.SetDesiredFrameRate(contentSharpen, AnimationConfig.TargetFps);
+            contentSharpen.Completed += (_, _) =>
+            {
+                if (!ReferenceEquals(_spotlightReturnContentBlur, blur)) return;
+                blur.BeginAnimation(BlurEffect.RadiusProperty, null);
+                blur.Radius = 0;
+                VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost, null);
+                SpotlightReturnContentHost.Effect = null;
+                _spotlightReturnContentBlur = null;
+            };
+            blur.BeginAnimation(BlurEffect.RadiusProperty, contentSharpen);
+        }
+        else
+        {
+            VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost, null);
+            SpotlightReturnContentHost.Effect = null;
+            _spotlightReturnContentBlur = null;
+        }
     }
 
     private void CompleteSpotlightReturnScaleHandoff()
@@ -1449,10 +1469,11 @@ public partial class MainWindow : Window
 
         SpotlightReturnContentHost.Opacity = 1;
         SpotlightReturnContentHost.BeginAnimation(OpacityProperty, null);
+        VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost, null);
         if (_spotlightReturnContentBlur != null)
         {
-            _spotlightReturnContentBlur.Radius = 0;
             _spotlightReturnContentBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+            _spotlightReturnContentBlur.Radius = 0;
             if (ReferenceEquals(SpotlightReturnContentHost.Effect, _spotlightReturnContentBlur))
                 SpotlightReturnContentHost.Effect = null;
             _spotlightReturnContentBlur = null;
@@ -1570,6 +1591,13 @@ public partial class MainWindow : Window
         ResetBlur(ThumbnailNextBlur);
         GreetingSection.Effect = null;
         ResetBlur(CameraPreviewBlur);
+        VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost, null);
+        if (_spotlightReturnContentBlur != null)
+        {
+            ResetBlur(_spotlightReturnContentBlur);
+            _spotlightReturnContentBlur = null;
+        }
+        SpotlightReturnContentHost.Effect = null;
         MediaPlayback.ResetHoverBlur();
 
         MediaPlayback.MediaControls.Effect = null;
@@ -1701,7 +1729,7 @@ public partial class MainWindow : Window
     {
         if (StatusBarTranslate != null)
         {
-            StatusBarTranslate.Y = -ExpandedContentRestY;
+            StatusBarTranslate.Y = 0;
         }
 
         if (MusicCompactContent != null)
