@@ -1,6 +1,6 @@
 //! Stateful M08 clipboard store host: bounded writer worker, preemptible search, HTTP drop resolve, and Win32 seams.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, TrySendError, bounded};
+use crossbeam_channel::{SendTimeoutError, Sender, bounded};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -19,18 +19,18 @@ use vnotch_core::clipboard::model::{
     ClipboardSearchPage, ClipboardUnlockResult, DEFAULT_MAX_DROP_IMAGE_BYTES, EntryId, UtcTicks,
 };
 use vnotch_core::clipboard::preview::{
-    BgraImageDims, MAX_DROP_PIXELS, PreviewDecodeOptions, decode_preview_bgra,
-    encode_bgra32_to_png, reencode_to_png,
+    BgraImageDims, MAX_DROP_PIXELS, PREVIEW_EDGE, PreviewDecodeOptions,
+    decode_card_thumbnail_frame, decode_preview_bgra, encode_bgra32_to_png, reencode_to_png,
 };
 use vnotch_core::clipboard::ssrf::{
     decode_data_uri_image, decode_html_entities, extract_download_url_image, extract_html_img_src,
     extract_source_url, is_local_import_path, strip_html_fragment_tags,
 };
 use vnotch_core::clipboard::store::{
-    AttachmentLookup, ClipboardStore, ClipboardStoreDeps, SearchPageRequest,
+    AttachmentLookup, BatchEntryUpdate, ClipboardStore, ClipboardStoreDeps, SearchPageRequest,
 };
 use vnotch_core::clipboard::vault::ClipboardVault;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::fs_win32::{
     ExportLeaseGuard, available_disk_bytes, sweep_stale_export_leases,
@@ -42,10 +42,14 @@ use crate::sys::dpapi::Win32DpapiProtector;
 use crate::sys::fs::Win32ReparseInspector;
 use crate::sys::m03::win32::{Win32Clock, Win32FileReplacer};
 
-const WRITER_QUEUE_CAP: usize = 64;
+const WRITER_QUEUE_CAP: usize = 256;
 const EVENT_QUEUE_CAP: usize = 256;
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITER_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_FREE_DISK_MARGIN: u64 = 1024 * 1024;
+const MAX_THUMB_CACHE_ITEMS: usize = 16;
+const MAX_THUMB_CACHE_BYTES: usize = 2 * 1024 * 1024 + 512 * 1024;
+const MAX_RAW_PREVIEW_ABSORB_BYTES: usize = 512 * 1024;
 
 /// Coalesced clipboard store event POD queued via `EventQueue<VnClipboardEventPod>` (24 bytes).
 #[repr(C)]
@@ -92,6 +96,105 @@ struct ExportRegistry {
     by_entry: HashMap<EntryId, HashSet<PathBuf>>,
 }
 
+type ThumbKey = (EntryId, bool, i32, i32);
+
+#[derive(Default)]
+struct ThumbFrameCache {
+    current_bytes: usize,
+    entries: HashMap<ThumbKey, Zeroizing<Vec<u8>>>,
+    order: VecDeque<ThumbKey>,
+}
+
+impl ThumbFrameCache {
+    fn get(&mut self, key: &ThumbKey) -> Option<Vec<u8>> {
+        let bytes = self.entries.get(key)?.as_slice().to_vec();
+        if self.order.back() != Some(key) {
+            self.order.retain(|k| k != key);
+            self.order.push_back(*key);
+        }
+        Some(bytes)
+    }
+
+    fn insert(&mut self, key: ThumbKey, bytes: Vec<u8>) {
+        self.remove_key(&key);
+        if bytes.len() > MAX_THUMB_CACHE_BYTES {
+            return;
+        }
+        self.evict_until(
+            MAX_THUMB_CACHE_ITEMS.saturating_sub(1),
+            MAX_THUMB_CACHE_BYTES - bytes.len(),
+        );
+        self.current_bytes += bytes.len();
+        self.order.push_back(key);
+        self.entries.insert(key, Zeroizing::new(bytes));
+    }
+
+    fn remove_key(&mut self, key: &ThumbKey) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.current_bytes = self.current_bytes.saturating_sub(removed.len());
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    fn remove_entries(&mut self, ids: &[EntryId]) {
+        if ids.is_empty() || self.entries.is_empty() {
+            return;
+        }
+        let keys: Vec<ThumbKey> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|(id, _, _, _)| ids.contains(id))
+            .collect();
+        for k in keys {
+            self.remove_key(&k);
+        }
+    }
+
+    fn clear_personal(&mut self) {
+        let keys: Vec<ThumbKey> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|&(_, personal, _, _)| personal)
+            .collect();
+        for k in keys {
+            self.remove_key(&k);
+        }
+    }
+
+    fn evict_to(&mut self, keep_items: usize, keep_bytes: usize) {
+        self.evict_until(keep_items, keep_bytes);
+        if self.entries.len() <= 4 {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
+    }
+
+    fn evict_until(&mut self, max_items: usize, max_bytes: usize) {
+        while (self.entries.len() > max_items || self.current_bytes > max_bytes)
+            && let Some(oldest) = self.order.front().copied()
+        {
+            self.remove_key(&oldest);
+        }
+    }
+}
+
+const fn quantize_thumb_dim(dim: i32) -> i32 {
+    let max_edge = PREVIEW_EDGE.cast_signed();
+    if dim <= 0 {
+        return max_edge;
+    }
+    let rounded = ((dim.saturating_add(15)) / 16) * 16;
+    if rounded > max_edge {
+        max_edge
+    } else if rounded < 16 {
+        16
+    } else {
+        rounded
+    }
+}
+
 /// Thread-safe host owning a [`ClipboardStore`], bounded writer worker, HTTP fetcher, and Win32 seams.
 pub struct ClipboardStoreHost {
     store: Arc<RwLock<ClipboardStore>>,
@@ -103,6 +206,7 @@ pub struct ClipboardStoreHost {
     allow_network_artwork: AtomicBool,
     export_lease_dir: PathBuf,
     export_state: Mutex<ExportRegistry>,
+    thumb_cache: Mutex<ThumbFrameCache>,
 }
 
 impl ClipboardStoreHost {
@@ -138,6 +242,7 @@ impl ClipboardStoreHost {
             allow_network_artwork: AtomicBool::new(allow_network_artwork),
             export_lease_dir,
             export_state: Mutex::new(ExportRegistry::default()),
+            thumb_cache: Mutex::new(ThumbFrameCache::default()),
         })
     }
 
@@ -167,14 +272,14 @@ impl ClipboardStoreHost {
             let guard = self.writer.lock();
             guard.tx.clone().ok_or(VnCoreError::Cancelled)?
         };
-        match tx.try_send(job) {
+        match tx.send_timeout(job, WRITER_SEND_TIMEOUT) {
             Ok(()) => resp_rx.recv().map_err(|_| {
                 VnCoreError::Failure("writer worker exited unexpectedly".to_owned())
             })?,
-            Err(TrySendError::Full(_)) => Err(VnCoreError::LimitExceeded(
-                "clipboard writer queue capacity (64) exceeded",
+            Err(SendTimeoutError::Timeout(_)) => Err(VnCoreError::LimitExceeded(
+                "clipboard writer queue capacity (256) timed out",
             )),
-            Err(TrySendError::Disconnected(_)) => Err(VnCoreError::Cancelled),
+            Err(SendTimeoutError::Disconnected(_)) => Err(VnCoreError::Cancelled),
         }
     }
 
@@ -198,6 +303,7 @@ impl ClipboardStoreHost {
         let (res, evicted_ids) =
             self.run_write(move |store| store.import_with_evictions(&capture, approved))?;
         if !evicted_ids.is_empty() {
+            self.thumb_cache.lock().remove_entries(&evicted_ids);
             self.release_entry_exports(&evicted_ids);
             self.emit_event(4, false, None);
         }
@@ -243,16 +349,77 @@ impl ClipboardStoreHost {
         flags: u32,
         target_size: (i32, i32),
     ) -> Result<Vec<u8>, VnCoreError> {
-        let guard = self.store.read();
+        if (flags & 6) == 6 && target_size.0 > 0 && target_size.1 > 0 {
+            return self.read_scaled_thumb_frame(id, target_size);
+        }
         if (flags & 2) != 0 {
-            let png = guard
-                .read_preview_image_shared(id)?
-                .ok_or(VnCoreError::InvalidArg("preview image not found"))?;
+            let (png, is_personal) = {
+                let guard = self.store.read();
+                let personal = guard.get_entry(id).is_some_and(|e| e.is_personal);
+                let bytes = guard
+                    .read_preview_image_shared(id)?
+                    .ok_or(VnCoreError::InvalidArg("preview image not found"))?;
+                (bytes, personal)
+            };
+            if target_size.0 <= 0 && target_size.1 <= 0 && png.len() <= MAX_RAW_PREVIEW_ABSORB_BYTES
+                && let Some(mut wg) = self.store.try_write()
+            {
+                wg.absorb_preview_cache(id, is_personal, png.clone());
+            }
             return decode_optional_scaled_preview(&png, target_size);
         }
+        let guard = self.store.read();
         let content: ClipboardContent = guard.read_content(id)?;
         postcard::to_allocvec(&content)
             .map_err(|e| VnCoreError::Failure(format!("postcard content: {e}")))
+    }
+
+    fn read_scaled_thumb_frame(
+        &self,
+        id: EntryId,
+        target_size: (i32, i32),
+    ) -> Result<Vec<u8>, VnCoreError> {
+        let qw = quantize_thumb_dim(target_size.0);
+        let qh = quantize_thumb_dim(target_size.1);
+        let is_personal = self
+            .store
+            .read()
+            .get_entry(id)
+            .ok_or(VnCoreError::InvalidArg("preview entry not found"))?
+            .is_personal;
+        let key = (id, is_personal, qw, qh);
+        if let Some(hit) = self.thumb_cache.lock().get(&key) {
+            return Ok(hit);
+        }
+        self.decode_and_cache_thumb_frame(key)
+    }
+
+    fn decode_and_cache_thumb_frame(&self, key: ThumbKey) -> Result<Vec<u8>, VnCoreError> {
+        let (id, is_personal, qw, qh) = key;
+        let mut png = self
+            .store
+            .read()
+            .read_preview_image_shared(id)?
+            .ok_or(VnCoreError::InvalidArg("preview image not found"))?;
+        let opts = PreviewDecodeOptions {
+            target_width: qw,
+            target_height: qh,
+            is_personal,
+        };
+        let frame_res = decode_card_thumbnail_frame(&png, opts);
+        if is_personal {
+            png.zeroize();
+        }
+        let frame = frame_res?;
+        let still_valid = self
+            .store
+            .read()
+            .get_entry(id)
+            .is_some_and(|e| e.is_personal == is_personal);
+        if still_valid {
+            self.thumb_cache.lock().insert(key, frame.clone());
+        }
+        Ok(frame)
     }
 
     /// Unlocks or initializes the personal vault with a 6-digit passcode (PBKDF2 runs lock-free).
@@ -313,6 +480,7 @@ impl ClipboardStoreHost {
                 Ok(Vec::new())
             }
         })?;
+        self.thumb_cache.lock().clear_personal();
         self.release_entry_exports(&orphaned_ids);
         self.emit_event(5, true, None);
         Ok(())
@@ -399,21 +567,29 @@ impl ClipboardStoreHost {
     pub fn delete_entry(&self, id: EntryId) -> Result<bool, VnCoreError> {
         let deleted = self.run_write(move |store| store.delete_entry(id))?;
         if deleted {
+            self.thumb_cache.lock().remove_entries(&[id]);
             self.release_entry_exports(&[id]);
             self.emit_event(3, false, Some(id));
         }
         Ok(deleted)
     }
 
-    /// Deletes entries (`mode == 0`) or clears all unpinned public entries (`mode == 1`).
+    /// Deletes entries (`mode == 0`) in one atomic writer batch or clears unpinned public entries (`mode == 1`).
     ///
     /// # Errors
     /// Returns [`VnCoreError`] on invalid mode or persistence error.
     pub fn delete_batch(&self, mode: u8, ids: Vec<EntryId>) -> Result<(), VnCoreError> {
         match mode {
             0 => {
-                for id in ids {
-                    let _ = self.delete_entry(id)?;
+                if ids.is_empty() {
+                    return Ok(());
+                }
+                let deleted = self.run_write(move |store| store.delete_entries(&ids))?;
+                if !deleted.is_empty() {
+                    self.thumb_cache.lock().remove_entries(&deleted);
+                    self.release_entry_exports(&deleted);
+                    let single_id = (deleted.len() == 1).then(|| deleted[0]);
+                    self.emit_event(3, false, single_id);
                 }
                 Ok(())
             }
@@ -578,6 +754,7 @@ impl ClipboardStoreHost {
                 store.purge_expired_at(now_utc_ticks)
             }
         })?;
+        self.thumb_cache.lock().remove_entries(&deleted_ids);
         self.release_entry_exports(&deleted_ids);
         sweep_stale_export_leases(&self.export_lease_dir);
         sweep_stale_export_leases_excluding(&exports_root, &self.active_export_lease_dirs());
@@ -611,8 +788,20 @@ impl ClipboardStoreHost {
             self.emit_event(2, false, Some(id));
             return Ok(Vec::new());
         }
+        if cmd.op == 6 {
+            self.thumb_cache.lock().evict_to(4, 640 * 1024);
+            return self.run_write(|store| {
+                store.trim_memory_caches();
+                Ok(Vec::new())
+            });
+        }
+        if cmd.op == 3 {
+            self.thumb_cache.lock().remove_entries(&[id]);
+        }
+        let op = cmd.op;
         let out = self.run_write(move |store| apply_abi_update(store, &cmd))?;
-        self.emit_event(2, false, Some(id));
+        let event_id = (op != 10).then_some(id);
+        self.emit_event(2, false, event_id);
         Ok(out)
     }
 
@@ -1181,6 +1370,29 @@ fn encode_entry_opt(
     postcard::to_allocvec(&res?).map_err(|e| VnCoreError::Failure(e.to_string()))
 }
 
+fn move_entry_abi(
+    store: &mut ClipboardStore,
+    id: EntryId,
+    to_personal: bool,
+) -> Result<Vec<u8>, VnCoreError> {
+    let entry = if to_personal {
+        store.move_to_personal(id)?
+    } else {
+        store.move_to_public(id)?
+    };
+    postcard::to_allocvec(&entry).map_err(|e| VnCoreError::Failure(e.to_string()))
+}
+
+fn apply_abi_batch_update(
+    store: &mut ClipboardStore,
+    payload: &[u8],
+) -> Result<Vec<u8>, VnCoreError> {
+    let batch: BatchEntryUpdate = postcard::from_bytes(payload)
+        .map_err(|_| VnCoreError::InvalidArg("invalid batch update payload"))?;
+    let mutated = store.update_entries_batch(&batch)?;
+    Ok(mutated.to_le_bytes().to_vec())
+}
+
 fn apply_abi_update(
     store: &mut ClipboardStore,
     cmd: &AbiUpdateRequest,
@@ -1193,14 +1405,7 @@ fn apply_abi_update(
                 .map_err(|_| VnCoreError::InvalidArg("invalid groups payload"))?;
             encode_entry_opt(store.set_groups(cmd.id, &groups))
         }
-        3 => {
-            let entry = if cmd.flag {
-                store.move_to_personal(cmd.id)?
-            } else {
-                store.move_to_public(cmd.id)?
-            };
-            postcard::to_allocvec(&entry).map_err(|e| VnCoreError::Failure(e.to_string()))
-        }
+        3 => move_entry_abi(store, cmd.id, cmd.flag),
         4 => apply_abi_label_update(store, cmd.id, cmd.flag, &cmd.payload),
         5 => {
             let order: Vec<String> = postcard::from_bytes(&cmd.payload)
@@ -1209,7 +1414,7 @@ fn apply_abi_update(
             Ok(Vec::new())
         }
         6 => {
-            store.trim_preview_cache(24, 4 * 1024 * 1024);
+            store.trim_memory_caches();
             Ok(Vec::new())
         }
         7 => {
@@ -1218,6 +1423,7 @@ fn apply_abi_update(
             store.set_policy(policy);
             Ok(Vec::new())
         }
+        10 => apply_abi_batch_update(store, &cmd.payload),
         _ => Err(VnCoreError::InvalidArg("unknown clipboard update op")),
     }
 }
@@ -1337,6 +1543,39 @@ mod tests {
             .join("..")
             .join("missing.txt");
         assert_eq!(resolve_export_lease_dir(&canon_exports, &traversal), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scaled_thumb_frame_cache_and_batch_update_abi_roundtrip() {
+        let uid = EntryId::new_random().unwrap();
+        let root = std::env::temp_dir().join(format!("vnotch_m08_thumb_{}", uid.to_n_string()));
+        let _ = fs::remove_dir_all(&root);
+        let host = ClipboardStoreHost::open(root.clone(), ClipboardPolicy::default(), false, 0).unwrap();
+        let png = encode_bgra32_to_png(
+            &vec![180u8; 64 * 64 * 4],
+            BgraImageDims { width: 64, height: 64, stride: 64 * 4 },
+            1024 * 1024,
+        )
+        .unwrap();
+        let img = host
+            .capture(ClipboardCapture { image_png: Some(png), ..ClipboardCapture::default() }, true)
+            .unwrap()
+            .entry
+            .unwrap();
+        let frame1 = host.read_content_abi(img.id, 6, (48, 48)).unwrap();
+        let frame2 = host.read_content_abi(img.id, 6, (48, 48)).unwrap();
+        assert_eq!(frame1, frame2);
+        let batch = postcard::to_allocvec(&BatchEntryUpdate {
+            ids: vec![img.id],
+            pinned: Some(true),
+            ..BatchEntryUpdate::default()
+        })
+        .unwrap();
+        let out = host.update_abi(AbiUpdateRequest { op: 10, id: EntryId::default(), flag: false, payload: batch }).unwrap();
+        assert_eq!(u32::from_le_bytes(out.try_into().unwrap()), 1);
+        let _ = host.update_abi(AbiUpdateRequest { op: 6, id: EntryId::default(), flag: false, payload: Vec::new() }).unwrap();
+        host.delete_batch(0, vec![img.id]).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }

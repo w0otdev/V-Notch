@@ -165,21 +165,46 @@ pub fn equals_icase(a: &str, b: &str) -> bool {
         .eq(b.chars().flat_map(char::to_lowercase))
 }
 
-/// Case-insensitive ordinal substring check (ASCII fast-path + Unicode fallback).
+/// Case-insensitive ordinal substring check (zero-alloc ASCII SIMD + zero-alloc Unicode folding).
 #[must_use]
 pub fn contains_icase(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if haystack.len() < needle.len() && haystack.is_ascii() && needle.is_ascii() {
-        return false;
+    if needle.is_ascii() {
+        return haystack.len() >= needle.len()
+            && contains_ascii_icase(haystack.as_bytes(), needle.as_bytes());
     }
-    if haystack.is_ascii() && needle.is_ascii() {
-        return contains_ascii_icase(haystack.as_bytes(), needle.as_bytes());
+    contains_unicode_icase(haystack, needle)
+}
+
+fn contains_unicode_icase(haystack: &str, needle: &str) -> bool {
+    let mut folded = ['\0'; 64];
+    let mut len = 0usize;
+    for ch in needle.chars().flat_map(char::to_lowercase) {
+        if len >= folded.len() {
+            return haystack.to_lowercase().contains(&needle.to_lowercase());
+        }
+        folded[len] = ch;
+        len += 1;
     }
-    let h_low = haystack.to_lowercase();
-    let n_low = needle.to_lowercase();
-    h_low.contains(&n_low)
+    if len == 0 {
+        return true;
+    }
+    let target = &folded[..len];
+    haystack.char_indices().any(|(idx, ch)| {
+        ch.to_lowercase().next() == Some(target[0]) && starts_with_folded(&haystack[idx..], target)
+    })
+}
+
+fn starts_with_folded(s: &str, target: &[char]) -> bool {
+    let mut iter = s.chars().flat_map(char::to_lowercase);
+    for &expected in target {
+        if iter.next() != Some(expected) {
+            return false;
+        }
+    }
+    true
 }
 
 fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
@@ -501,12 +526,13 @@ impl Borrow<str> for SecretFp {
     }
 }
 
-/// Unified in-memory clipboard entry index with fingerprint dedup and descending time order.
+/// Unified in-memory clipboard entry index with fingerprint dedup, descending time order, and `O(1)` category counts.
 #[derive(Debug, Default)]
 pub struct ClipboardIndex {
     entries: HashMap<EntryId, ClipboardEntry>,
     fingerprints: [HashMap<SecretFp, Vec<EntryId>>; 2],
     ordered: BTreeSet<(Reverse<i64>, EntryId)>,
+    counts: HashMap<String, i32>,
 }
 
 impl ClipboardIndex {
@@ -528,12 +554,14 @@ impl ClipboardIndex {
         self.entries.is_empty()
     }
 
-    /// Inserts or updates `entry`, maintaining sort order and `Zeroizing` fingerprint map.
+    /// Inserts or updates `entry`, maintaining sort order, incremental category counts, and `Zeroizing` fingerprint map.
     pub fn put(&mut self, entry: ClipboardEntry) {
         if let Some(old) = self.entries.remove(&entry.id) {
             self.ordered.remove(&(Reverse(old.copied_utc.0), old.id));
             self.unlink_fingerprint(old.is_personal, &old.fingerprint, old.id);
+            adjust_entry_counts(&mut self.counts, &old, -1);
         }
+        adjust_entry_counts(&mut self.counts, &entry, 1);
         let id = entry.id;
         let ticks = entry.copied_utc.0;
         let bucket = usize::from(entry.is_personal);
@@ -547,11 +575,12 @@ impl ClipboardIndex {
         self.entries.insert(id, entry);
     }
 
-    /// Removes `id` and returns the removed entry, scrubbing its fingerprint slot.
+    /// Removes `id` and returns the removed entry, updating counts and scrubbing its fingerprint slot.
     pub fn remove(&mut self, id: EntryId) -> Option<ClipboardEntry> {
         let old = self.entries.remove(&id)?;
         self.ordered.remove(&(Reverse(old.copied_utc.0), old.id));
         self.unlink_fingerprint(old.is_personal, &old.fingerprint, old.id);
+        adjust_entry_counts(&mut self.counts, &old, -1);
         Some(old)
     }
 
@@ -613,60 +642,69 @@ impl ClipboardIndex {
         ids
     }
 
-    /// Computes non-zero category counts for public entries (`ClipboardHistoryStore.GetCategoryCounts`).
+    /// Returns sorted non-zero category counts for public entries in `O(K log K)` from incremental state.
     #[must_use]
     pub fn category_counts(&self) -> Vec<(String, i32)> {
-        let mut counts: HashMap<String, i32> = HashMap::new();
-        for entry in self.entries.values() {
-            if entry.is_personal {
-                continue;
-            }
-            if entry.is_archived {
-                inc_count(&mut counts, "Archive");
-            } else {
-                inc_count(&mut counts, "All");
-            }
-            if entry.is_pinned {
-                inc_count(&mut counts, "Pin");
-            }
-            if !entry.is_archived {
-                let kind_key = match entry.kind {
-                    ClipboardKind::Text => "Text",
-                    ClipboardKind::Code => "Code",
-                    ClipboardKind::Link => "Links",
-                    ClipboardKind::Image => "Images",
-                    ClipboardKind::Color => "Colors",
-                    ClipboardKind::File => "Files",
-                };
-                inc_count(&mut counts, kind_key);
-                for g in &entry.groups {
-                    inc_count_icase(&mut counts, g);
-                }
-            }
-        }
-        let mut out: Vec<(String, i32)> = counts.into_iter().collect();
+        let mut out: Vec<(String, i32)> = self
+            .counts
+            .iter()
+            .filter(|&(_, &v)| v > 0)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
 }
 
-fn inc_count(map: &mut HashMap<String, i32>, key: &str) {
-    if let Some(v) = map.get_mut(key) {
-        *v += 1;
-    } else {
-        map.insert(key.to_owned(), 1);
+const fn kind_count_key(kind: ClipboardKind) -> &'static str {
+    match kind {
+        ClipboardKind::Text => "Text",
+        ClipboardKind::Code => "Code",
+        ClipboardKind::Link => "Links",
+        ClipboardKind::Image => "Images",
+        ClipboardKind::Color => "Colors",
+        ClipboardKind::File => "Files",
     }
 }
 
-fn inc_count_icase(map: &mut HashMap<String, i32>, key: &str) {
-    if let Some(v) = map.get_mut(key) {
-        *v += 1;
+fn adjust_entry_counts(counts: &mut HashMap<String, i32>, entry: &ClipboardEntry, delta: i32) {
+    if entry.is_personal {
         return;
     }
-    if let Some((_, v)) = map.iter_mut().find(|(k, _)| equals_icase(k, key)) {
-        *v += 1;
-    } else {
-        map.insert(key.to_owned(), 1);
+    let root_key = if entry.is_archived { "Archive" } else { "All" };
+    adjust_exact_count(counts, root_key, delta);
+    if entry.is_pinned {
+        adjust_exact_count(counts, "Pin", delta);
+    }
+    if !entry.is_archived {
+        adjust_exact_count(counts, kind_count_key(entry.kind), delta);
+        for g in &entry.groups {
+            adjust_icase_count(counts, g, delta);
+        }
+    }
+}
+
+fn adjust_exact_count(map: &mut HashMap<String, i32>, key: &str, delta: i32) {
+    if let Some(v) = map.get_mut(key) {
+        *v += delta;
+        if *v <= 0 {
+            map.remove(key);
+        }
+    } else if delta > 0 {
+        map.insert(key.to_owned(), delta);
+    }
+}
+
+fn adjust_icase_count(map: &mut HashMap<String, i32>, key: &str, delta: i32) {
+    if map.contains_key(key) {
+        adjust_exact_count(map, key, delta);
+        return;
+    }
+    let existing = map.keys().find(|k| equals_icase(k, key)).cloned();
+    if let Some(found) = existing {
+        adjust_exact_count(map, &found, delta);
+    } else if delta > 0 {
+        map.insert(key.to_owned(), delta);
     }
 }
 
@@ -797,7 +835,7 @@ impl SearchTextCache {
         self.characters = 0;
     }
 
-    /// Trims cache down to `character_budget` and `entry_budget`.
+    /// Trims cache down to `character_budget` and `entry_budget`, compacting arena storage when sparse.
     pub fn trim(&mut self, character_budget: usize, entry_budget: usize) {
         while (self.characters > character_budget || self.map.len() > entry_budget)
             && let Some(oldest_idx) = self.head
@@ -805,6 +843,46 @@ impl SearchTextCache {
             let oldest_id = self.nodes[oldest_idx].id;
             self.remove(oldest_id);
         }
+        if self.map.is_empty() {
+            self.clear();
+            self.map.shrink_to_fit();
+            self.nodes.shrink_to_fit();
+            self.free.shrink_to_fit();
+        } else if self.free.len() > self.map.len() + 32 {
+            self.compact_storage();
+        }
+    }
+
+    fn compact_storage(&mut self) {
+        let mut compact_nodes = Vec::with_capacity(self.map.len());
+        let mut compact_map = HashMap::with_capacity(self.map.len());
+        let mut cur = self.head;
+        while let Some(idx) = cur {
+            let next = self.nodes[idx].next;
+            let new_idx = compact_nodes.len();
+            let prev = new_idx.checked_sub(1);
+            let id = self.nodes[idx].id;
+            let text = std::mem::take(&mut self.nodes[idx].text);
+            let char_len = self.nodes[idx].char_len;
+            compact_nodes.push(CacheNode {
+                id,
+                text,
+                char_len,
+                prev,
+                next: None,
+            });
+            if let Some(p) = prev {
+                compact_nodes[p].next = Some(new_idx);
+            }
+            compact_map.insert(id, new_idx);
+            cur = next;
+        }
+        self.head = (!compact_nodes.is_empty()).then_some(0);
+        self.tail = compact_nodes.len().checked_sub(1);
+        self.nodes = compact_nodes;
+        self.map = compact_map;
+        self.free.clear();
+        self.free.shrink_to_fit();
     }
 
     fn unlink(&mut self, idx: usize) {
@@ -875,5 +953,41 @@ mod tests {
         cache.set(id3, "abcde");
         assert!(cache.try_get(id2).is_none());
         assert_eq!(cache.try_get(id1), Some("12345"));
+    }
+
+    #[test]
+    fn unicode_contains_icase_and_incremental_counts_and_arena_trim() {
+        assert!(contains_icase("Khay tệp V-Notch mượt hơn", "KHAY TỆP"));
+        assert!(contains_icase("Khay tệp V-Notch mượt hơn", "v-notch"));
+        assert!(contains_icase("Khay tệp V-Notch mượt hơn", "MƯỢT"));
+        assert!(!contains_icase("Khay tệp", "không có"));
+
+        let id1 = EntryId::parse_str("00000000-0000-0000-0000-000000000011").unwrap();
+        let mut idx = ClipboardIndex::new();
+        idx.put(ClipboardEntry {
+            id: id1,
+            kind: ClipboardKind::File,
+            is_pinned: true,
+            groups: vec!["Docs".to_owned()],
+            ..ClipboardEntry::default()
+        });
+        assert_eq!(
+            idx.category_counts(),
+            vec![
+                ("All".to_owned(), 1),
+                ("Docs".to_owned(), 1),
+                ("Files".to_owned(), 1),
+                ("Pin".to_owned(), 1),
+            ]
+        );
+        idx.remove(id1);
+        assert_eq!(idx.category_counts().len(), 0);
+
+        let mut cache = SearchTextCache::new(1024, 128);
+        for i in 0..80u8 {
+            cache.set(EntryId([i; 16]), "hello");
+        }
+        cache.trim(32, 4);
+        assert!(cache.try_get(EntryId([79; 16])).is_some());
     }
 }

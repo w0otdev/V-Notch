@@ -64,6 +64,22 @@ internal static class M08Postcard
         return writer.ToArray();
     }
 
+    internal static byte[] EncodeBatchEntryUpdate(
+        IReadOnlyList<Guid> ids,
+        bool? pinned,
+        bool? archived,
+        IReadOnlyList<string>? replaceGroups,
+        string? addGroup)
+    {
+        var writer = new Writer();
+        writer.WriteGuidList(ids);
+        writer.WriteOptionBool(pinned);
+        writer.WriteOptionBool(archived);
+        writer.WriteOptionStringList(replaceGroups);
+        writer.WriteOptionString(addGroup);
+        return writer.ToArray();
+    }
+
     internal static ClipboardImportResult DecodeImportResult(ReadOnlySpan<byte> data)
     {
         var reader = new Reader(data);
@@ -326,6 +342,44 @@ internal static class M08Postcard
             }
             WriteByte(1);
             WriteString(value);
+        }
+
+        public void WriteOptionBool(bool? value)
+        {
+            if (!value.HasValue)
+            {
+                WriteByte(0);
+                return;
+            }
+            WriteByte(1);
+            WriteBool(value.Value);
+        }
+
+        public void WriteGuidList(IReadOnlyList<Guid> ids)
+        {
+            if (ids.Count == 0)
+            {
+                WriteByte(0);
+                return;
+            }
+            WriteVarint32((uint)ids.Count);
+            var span = _buffer.GetSpan(ids.Count * 16);
+            for (int i = 0; i < ids.Count; i++)
+            {
+                ids[i].TryWriteBytes(span.Slice(i * 16, 16));
+            }
+            _buffer.Advance(ids.Count * 16);
+        }
+
+        public void WriteOptionStringList(IReadOnlyList<string>? items)
+        {
+            if (items == null)
+            {
+                WriteByte(0);
+                return;
+            }
+            WriteByte(1);
+            WriteStringList(items);
         }
 
         public void WriteOptionBytes(byte[]? value)

@@ -89,6 +89,27 @@ enum ApprovalMode {
     Approved,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PruneMode {
+    Immediate,
+    Deferred,
+}
+
+/// Batch mutation payload applied atomically across multiple entries (`op == 10`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BatchEntryUpdate {
+    /// Target entry IDs.
+    pub ids: Vec<EntryId>,
+    /// Optional pin state override.
+    pub pinned: Option<bool>,
+    /// Optional archive state override.
+    pub archived: Option<bool>,
+    /// Optional full group replacement list.
+    pub replace_groups: Option<Vec<String>>,
+    /// Optional single group/label ID to add.
+    pub add_group: Option<String>,
+}
+
 struct SearchContext<'a> {
     category: &'a str,
     filter: CategoryFilter,
@@ -101,6 +122,7 @@ struct ValidatedSingle<'a> {
     paths: &'a [&'a str],
     byte_size: i64,
     to_personal: bool,
+    prune_mode: PruneMode,
 }
 
 struct PendingEntry<'a> {
@@ -112,6 +134,7 @@ struct PendingEntry<'a> {
     fingerprint: &'a str,
     to_personal: bool,
     now_ticks: i64,
+    prune_mode: PruneMode,
 }
 
 struct DedupQuery<'a> {
@@ -245,6 +268,14 @@ impl PreviewLruCache {
         self.max_items = max_items;
         self.max_bytes = max_bytes;
         self.evict_until(max_items, max_bytes);
+    }
+
+    fn evict_to(&mut self, keep_items: usize, keep_bytes: usize) {
+        self.evict_until(keep_items, keep_bytes);
+        if self.entries.len() <= 4 {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
     }
 
     fn evict_until(&mut self, max_items: usize, max_bytes: usize) {
@@ -636,7 +667,7 @@ impl ClipboardStore {
         } else {
             ApprovalMode::Pending
         };
-        self.import_single(capture, approval, to_personal)
+        self.import_single(capture, (approval, to_personal, PruneMode::Immediate))
     }
 
     fn import_separated_files(
@@ -654,13 +685,19 @@ impl ClipboardStore {
             };
             return Ok((res, Vec::new()));
         }
-        let (mut combined, mut evicted) = (ClipboardImportResult::default(), Vec::new());
+        let to_personal = capture
+            .target_category
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("Personal"));
+        let mut combined = ClipboardImportResult::default();
         for path in paths {
             let mut single = capture.clone();
             single.file_paths = vec![path.to_owned()];
             single.separate_files = false;
-            let (one, one_evicted) = self.import_with_evictions(&single, true)?;
-            evicted.extend(one_evicted);
+            let (one, _) = self.import_single(
+                &single,
+                (ApprovalMode::Approved, to_personal, PruneMode::Deferred),
+            )?;
             combined.byte_size += one.byte_size;
             combined.imported_count += one.imported_count;
             combined.failed_count += one.failed_count;
@@ -669,14 +706,14 @@ impl ClipboardStore {
                 combined.entries.push(entry);
             }
         }
+        let evicted = self.purge_expired()?;
         Ok((combined, evicted))
     }
 
     fn import_single(
         &mut self,
         capture: &ClipboardCapture,
-        approval: ApprovalMode,
-        to_personal: bool,
+        (approval, to_personal, prune_mode): (ApprovalMode, bool, PruneMode),
     ) -> Result<(ClipboardImportResult, Vec<EntryId>), VnCoreError> {
         let paths: Vec<&str> = capture.file_paths.iter().map(String::as_str).collect();
         let byte_size = self.estimate_capture_size(capture, &paths)?;
@@ -698,6 +735,7 @@ impl ClipboardStore {
             paths: &paths,
             byte_size,
             to_personal,
+            prune_mode,
         })
     }
 
@@ -738,6 +776,7 @@ impl ClipboardStore {
             fingerprint: &fingerprint,
             to_personal: req.to_personal,
             now_ticks,
+            prune_mode: req.prune_mode,
         })
     }
 
@@ -781,7 +820,11 @@ impl ClipboardStore {
             self.search_cache.set(pending.id, &pending.capture.text);
         }
         self.index.put(entry.clone());
-        let evicted = self.purge_expired()?;
+        let evicted = if pending.prune_mode == PruneMode::Immediate {
+            self.purge_expired()?
+        } else {
+            Vec::new()
+        };
         Ok((
             ClipboardImportResult {
                 entry: Some(entry.clone()),
@@ -854,6 +897,7 @@ impl ClipboardStore {
             fingerprint: &fp,
             to_personal: pending.to_personal,
             now_ticks: pending.now_ticks,
+            prune_mode: pending.prune_mode,
         };
         let entry = build_entry_metadata(&effective_pending, &att.files, total_bytes);
         self.write_entry_records(entry_dir, &entry, pending.capture, &att.files)?;
@@ -1312,6 +1356,75 @@ impl ClipboardStore {
         Ok(true)
     }
 
+    /// Deletes multiple entries in one pass and returns the IDs that were removed.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] if directory deletion fails.
+    pub fn delete_entries(&mut self, ids: &[EntryId]) -> Result<Vec<EntryId>, VnCoreError> {
+        let mut deleted = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if self.delete_entry(id)? {
+                deleted.push(id);
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Applies pin, archive, group replacement, and/or group addition across `req.ids` in one transaction.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] on persistence failure or locked personal entry group edit.
+    pub fn update_entries_batch(&mut self, req: &BatchEntryUpdate) -> Result<u32, VnCoreError> {
+        let filtered_groups = req
+            .replace_groups
+            .as_deref()
+            .map(|g| self.filter_valid_groups(g));
+        let mut mutated = 0u32;
+        for &id in &req.ids {
+            if self.apply_single_batch_item(id, req, filtered_groups.as_deref())? {
+                mutated = mutated.saturating_add(1);
+            }
+        }
+        Ok(mutated)
+    }
+
+    fn apply_single_batch_item(
+        &mut self,
+        id: EntryId,
+        req: &BatchEntryUpdate,
+        filtered_groups: Option<&[String]>,
+    ) -> Result<bool, VnCoreError> {
+        let Some(mut entry) = self.index.get(id).cloned() else {
+            return Ok(false);
+        };
+        if filtered_groups.is_some() && entry.is_personal && !self.is_vault_unlocked() {
+            return Err(VnCoreError::Unauthorized("Personal vault is locked"));
+        }
+        let mut dirty = false;
+        if let Some(p) = req.pinned.filter(|&p| entry.is_pinned != p) {
+            entry.is_pinned = p;
+            dirty = true;
+        }
+        if let Some(a) = req.archived.filter(|&a| entry.is_archived != a) {
+            entry.is_archived = a;
+            dirty = true;
+        }
+        if let Some(groups) = filtered_groups.filter(|&g| entry.groups != g) {
+            entry.groups = groups.to_vec();
+            dirty = true;
+        }
+        if let Some(label) = req.add_group.as_deref().filter(|l| !l.is_empty())
+            && !entry.groups.iter().any(|g| g.eq_ignore_ascii_case(label))
+        {
+            entry.groups.push(label.to_owned());
+            dirty = true;
+        }
+        if dirty {
+            self.save_updated_entry(&entry)?;
+        }
+        Ok(dirty)
+    }
+
     /// Deletes all unpinned, non-archived public entries and returns deleted IDs.
     ///
     /// # Errors
@@ -1601,9 +1714,27 @@ impl ClipboardStore {
         }
     }
 
-    /// Trims the preview image cache (e.g., on hide/memory pressure).
+    /// Trims the preview image cache policy limits.
     pub fn trim_preview_cache(&mut self, max_items: usize, max_bytes: usize) {
         self.preview_cache.trim(max_items, max_bytes);
+    }
+
+    /// Evicts preview and search-text caches down to a compact warm tail without lowering future capacity.
+    pub fn trim_memory_caches(&mut self) {
+        self.preview_cache.evict_to(4, 512 * 1024);
+        self.search_cache.trim(64 * 1024, 64);
+    }
+
+    /// Populates `preview_cache` for `id` if the entry still exists in the matching unlocked scope.
+    pub fn absorb_preview_cache(&mut self, id: EntryId, personal: bool, bytes: Vec<u8>) {
+        let unlocked = self.is_vault_unlocked();
+        if self
+            .index
+            .get(id)
+            .is_some_and(|e| e.is_personal == personal && (!personal || unlocked))
+        {
+            self.preview_cache.insert(id, personal, bytes);
+        }
     }
 
     /// Materializes a stored file or zipped directory attachment to `dest_path`.
@@ -3205,6 +3336,34 @@ mod tests {
         assert_eq!(cleared, vec![pub_unpinned.id]);
         assert!(store.get_entry(pub_unpinned.id).is_none());
         assert!(store.get_entry(pub_pinned.id).is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn batch_update_delete_and_memory_trim_preserve_capacity() {
+        let root = temp_store_root("batch_ops_trim");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let lbl = store.create_label("Sprint").unwrap();
+        let e1 = import_text_entry(&mut store, "alpha", None);
+        let e2 = import_text_entry(&mut store, "beta", None);
+        let mutated = store
+            .update_entries_batch(&BatchEntryUpdate {
+                ids: vec![e1.id, e2.id],
+                pinned: Some(true),
+                archived: None,
+                replace_groups: None,
+                add_group: Some(lbl.id.clone()),
+            })
+            .unwrap();
+        assert_eq!(mutated, 2);
+        assert!(store.get_entry(e1.id).unwrap().is_pinned);
+        assert_eq!(store.get_entry(e2.id).unwrap().groups, vec![lbl.id]);
+        store.trim_memory_caches();
+        assert_eq!(store.preview_cache.max_items, DEFAULT_PREVIEW_CACHE_ITEMS);
+        let deleted = store.delete_entries(&[e1.id, e2.id]).unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(store.index.len(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 }

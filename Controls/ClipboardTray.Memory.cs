@@ -1,9 +1,12 @@
 using VNotch.Services;
+using VNotch.ViewModels;
 
 namespace VNotch.Controls;
 
 public partial class ClipboardTray
 {
+    private const int IdleRetainedCardCap = 100;
+    private const int IdleRetainedIconCap = 48;
     private UiScheduledTimer? _cacheReleaseTimer;
     private CancellationTokenSource? _cacheReleaseCancellation;
 
@@ -17,11 +20,14 @@ public partial class ClipboardTray
 
     private UiScheduledTimer CreateCacheReleaseTimer()
     {
-        var timer = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(30) };
+        var timer = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(15) };
         timer.Tick += async (_, _) =>
         {
             timer.Stop();
             if (_disposed || IsVisible || _controller == null) return;
+            ReleaseCardPreviews();
+            TrimPagedCardsOnIdle();
+            FileIconProvider.TrimCache(IdleRetainedIconCap);
             using var cancellation = new CancellationTokenSource();
             _cacheReleaseCancellation = cancellation;
             try
@@ -38,6 +44,28 @@ public partial class ClipboardTray
             }
         };
         return timer;
+    }
+
+    private void TrimPagedCardsOnIdle()
+    {
+        if (_cards.Count <= IdleRetainedCardCap || _loadingMoreResults || _pendingSelectAll != null || _groupEntryId != null)
+            return;
+        if (Cards.SelectedItems.Count > 0)
+            return;
+        var scroll = FindScrollViewer(Cards);
+        if (scroll != null && scroll.HorizontalOffset > 2400)
+            return;
+
+        for (int i = IdleRetainedCardCap; i < _cards.Count; i++)
+            ReleaseRemovedCard(_cards[i], removeSelection: false);
+
+        var kept = new ClipboardCardViewModel[IdleRetainedCardCap];
+        for (int i = 0; i < IdleRetainedCardCap; i++)
+            kept[i] = _cards[i];
+
+        _cards.ReplaceAll(kept);
+        _hasMoreResults = true;
+        _nextSearchOffset = IdleRetainedCardCap;
     }
 
     private void CancelCacheRelease()

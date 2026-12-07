@@ -10,6 +10,7 @@ namespace VNotch.Services;
 internal static class FileIconProvider
 {
     private const int MaxCacheSize = 256;
+    private const long NegativeCacheTtlMs = 15_000;
     private const int MaxMscFileBytes = 1024 * 1024;
     private const int DirectDecodeMaxPixels = 48;
     private const int ThumbnailSize = 64;
@@ -28,6 +29,7 @@ internal static class FileIconProvider
     {
         public ImageSource? Icon;
         public long LastAccess;
+        public long NegativeUntilTick;
     }
 
     private static readonly ConcurrentDictionary<string, CacheEntry> _iconCache = new(StringComparer.OrdinalIgnoreCase);
@@ -48,6 +50,45 @@ internal static class FileIconProvider
 
     public static void ClearCache() => _iconCache.Clear();
 
+    internal static void TrimCache(int maxEntries)
+    {
+        if (maxEntries <= 0)
+        {
+            _iconCache.Clear();
+            return;
+        }
+
+        if (_iconCache.Count <= maxEntries)
+        {
+            return;
+        }
+
+        EvictToCount(maxEntries);
+    }
+
+    internal static bool TryGetCachedAppIcon(string exePath, bool small, out ImageSource? icon)
+    {
+        if (string.IsNullOrEmpty(exePath))
+        {
+            icon = null;
+            return true;
+        }
+
+        return TryGetCached($"app:{(small ? "s" : "l")}:{exePath}", out icon);
+    }
+
+    internal static bool TryGetCachedExtensionIcon(string extension, bool small, out ImageSource? icon)
+    {
+        if (string.IsNullOrWhiteSpace(extension))
+        {
+            icon = null;
+            return true;
+        }
+
+        string normalized = extension.StartsWith('.') ? extension : "." + extension;
+        return TryGetCached($"ext:{(small ? "s" : "l")}:{normalized}", out icon);
+    }
+
     public static ImageSource? GetAppIcon(string exePath, bool small = true)
     {
         if (string.IsNullOrEmpty(exePath))
@@ -65,11 +106,11 @@ internal static class FileIconProvider
         {
             if (!File.Exists(exePath))
             {
-                return null;
+                return CacheNegativeMiss(key);
             }
 
             var icon = TryGetMscIcon(exePath, small) ?? TryGetShellFileIcon(exePath, small) ?? TryGetAssociatedIcon(exePath);
-            return CacheAndReturn(key, icon);
+            return icon != null ? CacheAndReturn(key, icon) : CacheNegativeMiss(key);
         }
         catch (Exception)
         {
@@ -97,7 +138,8 @@ internal static class FileIconProvider
 
         try
         {
-            return CacheAndReturn(key, TryGetShellFileIcon(extension, small));
+            var icon = TryGetShellFileIcon(extension, small);
+            return icon != null ? CacheAndReturn(key, icon) : CacheNegativeMiss(key);
         }
         catch (Exception)
         {
@@ -359,41 +401,47 @@ internal static class FileIconProvider
         }
     }
 
-    private static ImageSource? TryExtractNativeIcon(string path, uint kind, int sizeOrIndex, uint flags)
-    {
-        if (!PlatformShellNative.TryGetShellIconBgra8(path, kind, sizeOrIndex, flags, out var header, out byte[]? pixels)
-            || pixels == null
-            || header.Width == 0
-            || header.Height == 0
-            || header.Stride == 0)
-        {
-            return null;
-        }
-
-        var source = BitmapSource.Create(
-            checked((int)header.Width),
-            checked((int)header.Height),
-            96.0,
-            96.0,
-            PixelFormats.Bgra32,
-            null,
-            pixels,
-            checked((int)header.Stride));
-        source.Freeze();
-        return source;
-    }
+    private static ImageSource? TryExtractNativeIcon(string path, uint kind, int sizeOrIndex, uint flags) =>
+        PlatformShellNative.TryCreateShellIconBitmap(path, kind, sizeOrIndex, flags);
 
     private static bool TryGetCached(string key, out ImageSource? icon)
     {
-        if (_iconCache.TryGetValue(key, out var cached) && cached.Icon != null)
+        if (_iconCache.TryGetValue(key, out var cached))
         {
-            cached.LastAccess = Interlocked.Increment(ref _accessCounter);
-            icon = cached.Icon;
-            return true;
+            if (cached.Icon != null)
+            {
+                cached.LastAccess = Interlocked.Increment(ref _accessCounter);
+                icon = cached.Icon;
+                return true;
+            }
+
+            if (Environment.TickCount64 < cached.NegativeUntilTick)
+            {
+                icon = null;
+                return true;
+            }
+
+            _iconCache.TryRemove(key, out _);
         }
 
         icon = null;
         return false;
+    }
+
+    private static ImageSource? CacheNegativeMiss(string key)
+    {
+        if (_iconCache.Count >= MaxCacheSize)
+        {
+            EvictOldest();
+        }
+
+        _iconCache[key] = new CacheEntry
+        {
+            Icon = null,
+            LastAccess = Interlocked.Increment(ref _accessCounter),
+            NegativeUntilTick = Environment.TickCount64 + NegativeCacheTtlMs,
+        };
+        return null;
     }
 
     private static ImageSource? CacheAndReturn(string key, ImageSource? icon)
@@ -418,24 +466,42 @@ internal static class FileIconProvider
 
     private static void EvictOldest()
     {
+        int count = _iconCache.Count;
+        if (PlatformShellNative.vn_file_icon_compute_evict_count_v2(count, MaxCacheSize, out int removeCount) != 0
+            || removeCount <= 0)
+        {
+            return;
+        }
+
+        EvictToCount(Math.Max(0, count - removeCount));
+    }
+
+    private static void EvictToCount(int targetCount)
+    {
         lock (_evictLock)
         {
-            int count = _iconCache.Count;
-            if (PlatformShellNative.vn_file_icon_compute_evict_count_v2(count, MaxCacheSize, out int removeCount) != 0
-                || removeCount <= 0)
+            int current = _iconCache.Count;
+            int removeCount = current - targetCount;
+            if (removeCount <= 0)
             {
                 return;
             }
 
-            var oldest = _iconCache
-                .OrderBy(kvp => kvp.Value.LastAccess)
-                .Take(removeCount)
-                .Select(kvp => kvp.Key)
-                .ToArray();
-
-            foreach (string key in oldest)
+            long nowTick = Environment.TickCount64;
+            var entries = new (long Score, string Key)[current];
+            int idx = 0;
+            foreach (var kvp in _iconCache)
             {
-                _iconCache.TryRemove(key, out _);
+                if (idx >= entries.Length) break;
+                bool expiredMiss = kvp.Value.Icon == null && nowTick >= kvp.Value.NegativeUntilTick;
+                entries[idx++] = (expiredMiss ? long.MinValue : kvp.Value.LastAccess, kvp.Key);
+            }
+
+            Array.Sort(entries, 0, idx, Comparer<(long Score, string Key)>.Create(static (a, b) => a.Score.CompareTo(b.Score)));
+            int limit = Math.Min(removeCount, idx);
+            for (int i = 0; i < limit; i++)
+            {
+                _iconCache.TryRemove(entries[i].Key, out _);
             }
         }
     }

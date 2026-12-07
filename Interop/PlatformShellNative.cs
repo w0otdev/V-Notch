@@ -1062,6 +1062,73 @@ internal static unsafe partial class PlatformShellNative
         }
     }
 
+    internal static System.Windows.Media.Imaging.BitmapSource? TryCreateShellIconBitmap(
+        string path,
+        uint kind,
+        int sizeOrIndex,
+        uint flags)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return null;
+        }
+
+        VnOwnedBytes owned = default;
+        byte[]? rented = null;
+        try
+        {
+            ReadOnlySpan<byte> utf8 = EncodeUtf8(path, stackalloc byte[Utf8StackThreshold], out rented);
+            fixed (byte* pPath = utf8)
+            {
+                VnShellIconRequest req = new()
+                {
+                    PathUtf8 = (nint)pPath,
+                    PathLen = (uint)utf8.Length,
+                    Kind = kind,
+                    SizeOrIndex = sizeOrIndex,
+                    Flags = flags,
+                };
+                VnShellIconHeader hdr = default;
+                int rc = vn_shell_get_icon_or_thumbnail_utf8(&req, &hdr, &owned);
+                if (rc != (int)NativeStatus.Ok || owned.Len == 0 || hdr.Width == 0 || hdr.Height == 0 || hdr.Stride == 0)
+                {
+                    return null;
+                }
+
+                int width = checked((int)hdr.Width);
+                int height = checked((int)hdr.Height);
+                int stride = checked((int)hdr.Stride);
+                int byteLen = checked(stride * height);
+                var span = owned.AsSpan();
+                if (span.Length < byteLen)
+                {
+                    return null;
+                }
+
+                fixed (byte* pPixels = span)
+                {
+                    var source = System.Windows.Media.Imaging.BitmapSource.Create(
+                        width,
+                        height,
+                        96.0,
+                        96.0,
+                        System.Windows.Media.PixelFormats.Bgra32,
+                        null,
+                        (nint)pPixels,
+                        byteLen,
+                        stride);
+                    source.Freeze();
+                    return source;
+                }
+            }
+        }
+        finally
+        {
+            owned.Free();
+            ReturnBuffer(rented);
+        }
+    }
+
     internal static bool TryParseHotkeyModifiers(string text, out uint mods, out string keyToken)
     {
         mods = 0;

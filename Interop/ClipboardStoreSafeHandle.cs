@@ -149,6 +149,57 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         });
     }
 
+    internal System.Windows.Media.Imaging.BitmapSource? TryGetScaledPreviewBitmap(Guid id, int targetWidth, int targetHeight)
+    {
+        if (targetWidth <= 0 || targetHeight <= 0) return null;
+        return UseHandle(rawHandle =>
+        {
+            var req = CreateContentReq(id, 6u, targetWidth, targetHeight);
+            int status = M08Native.vn_clipboard_store_get_content(rawHandle, &req, out var owned);
+            try
+            {
+                if (status == (int)NativeStatus.InvalidArgument || status == (int)NativeStatus.Unauthorized)
+                {
+                    return null;
+                }
+
+                ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_get_content));
+                const int HeaderBytes = 16;
+                var span = owned.AsSpan();
+                if (span.Length <= HeaderBytes) return null;
+                int width = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span[..4]);
+                int height = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span.Slice(4, 4));
+                int dpiXMilli = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span.Slice(8, 4));
+                int dpiYMilli = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span.Slice(12, 4));
+                if (width <= 0 || height <= 0) return null;
+                int stride = checked(width * 4);
+                int pixelBytes = checked(stride * height);
+                if (span.Length < HeaderBytes + pixelBytes) return null;
+                double dpiX = dpiXMilli > 0 ? dpiXMilli / 1000.0 : 96.0;
+                double dpiY = dpiYMilli > 0 ? dpiYMilli / 1000.0 : 96.0;
+                fixed (byte* basePtr = span)
+                {
+                    var bitmap = System.Windows.Media.Imaging.BitmapSource.Create(
+                        width,
+                        height,
+                        dpiX,
+                        dpiY,
+                        System.Windows.Media.PixelFormats.Pbgra32,
+                        null,
+                        (nint)(basePtr + HeaderBytes),
+                        pixelBytes,
+                        stride);
+                    bitmap.Freeze();
+                    return bitmap;
+                }
+            }
+            finally
+            {
+                owned.Free();
+            }
+        });
+    }
+
     internal ClipboardUnlockResult Unlock(SecureString pin, bool createIfMissing)
     {
         ArgumentNullException.ThrowIfNull(pin);

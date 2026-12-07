@@ -128,6 +128,37 @@ public sealed partial class ClipboardTray
         (card.Entry.Kind == ClipboardKind.File && card.PreferredFileIcon == null && card.FileIcon == null) ||
         (card.PreferredSourceIcon == null && card.SourceIcon == null && card.Entry.SourceExecutable.Length != 0);
 
+    private static (bool NeedsSourceIcon, bool NeedsFileIcon) TrySatisfyCachedIcons(ClipboardCardViewModel card)
+    {
+        bool needsSource = false;
+        if (card.PreferredSourceIcon == null && card.SourceIcon == null && card.Entry.SourceExecutable.Length != 0)
+        {
+            if (FileIconProvider.TryGetCachedAppIcon(card.Entry.SourceExecutable, small: true, out var cachedSource))
+            {
+                if (cachedSource != null) card.SourceIcon = cachedSource;
+            }
+            else
+            {
+                needsSource = true;
+            }
+        }
+
+        bool needsFile = false;
+        if (card.Entry.Kind == ClipboardKind.File && card.PreferredFileIcon == null && card.FileIcon == null && !string.IsNullOrEmpty(card.FileExtension))
+        {
+            if (FileIconProvider.TryGetCachedExtensionIcon(card.FileExtension, small: false, out var cachedFile))
+            {
+                if (cachedFile != null) card.FileIcon = cachedFile;
+            }
+            else
+            {
+                needsFile = true;
+            }
+        }
+
+        return (needsSource, needsFile);
+    }
+
     private Task LoadCardContentAsync(FrameworkElement element)
     {
         if (_disposed || _trayLeaving || IsEntranceWorkDeferred) return Task.CompletedTask;
@@ -139,6 +170,13 @@ public sealed partial class ClipboardTray
         if (_completedContentLoads.TryGetValue(element, out var completed) && ReferenceEquals(completed, card) &&
             (card.Entry.Kind != ClipboardKind.Image || card.PreviewTarget == CardPixelTarget(element)))
             return Task.CompletedTask;
+        var (needsSourceIcon, needsFileIcon) = TrySatisfyCachedIcons(card);
+        bool needsImageDecode = card.Entry.Kind == ClipboardKind.Image && (card.Image == null || card.PreviewTarget != CardPixelTarget(element));
+        if (!card.NeedsMaskedPreviewSize && !needsImageDecode && !needsSourceIcon && !needsFileIcon)
+        {
+            _completedContentLoads[element] = card;
+            return Task.CompletedTask;
+        }
         if (_thumbnailLoads.TryGetValue(element, out var existing) && ReferenceEquals(existing.Card, card)) return existing.Completion;
         CancelThumbnailLoad(element);
         CancellationTokenSource linkedCts;
@@ -166,13 +204,14 @@ public sealed partial class ClipboardTray
             if (!IsCurrent()) return;
             await card.PrepareMaskedPreviewAsync(controller.Store, cancellation);
             if (!IsCurrent()) return;
-            if (card.PreferredSourceIcon == null && card.SourceIcon == null && card.Entry.SourceExecutable.Length != 0)
+            var (needsSourceIcon, needsFileIcon) = TrySatisfyCachedIcons(card);
+            if (needsSourceIcon)
             {
                 var icon = await Task.Run(() => FileIconProvider.GetAppIcon(card.Entry.SourceExecutable), cancellation);
                 if (!IsCurrent()) return;
-                card.SourceIcon = icon;
+                if (icon != null) card.SourceIcon = icon;
             }
-            if (card.Entry.Kind == ClipboardKind.File && card.PreferredFileIcon == null && card.FileIcon == null && !string.IsNullOrEmpty(card.FileExtension))
+            if (needsFileIcon)
             {
                 var icon = await Task.Run(() => FileIconProvider.GetExtensionIcon(card.FileExtension, small: false), cancellation);
                 if (!IsCurrent()) return;

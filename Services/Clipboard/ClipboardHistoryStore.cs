@@ -259,6 +259,20 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
             cancellation.ThrowIfCancellationRequested();
             PreviewReadHook?.Invoke();
             cancellation.ThrowIfCancellationRequested();
+            if (target.Width > 0 && target.Height > 0)
+            {
+                try
+                {
+                    var scaled = EnsureOpen().TryGetScaledPreviewBitmap(id, target.Width, target.Height);
+                    cancellation.ThrowIfCancellationRequested();
+                    return scaled;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException)
+                {
+                    return null;
+                }
+            }
+
             byte[]? png = EnsureOpen().TryGetPreviewBytes(id);
             return DecodePreviewBitmap(png, target, cancellation);
         }, cancellation);
@@ -353,39 +367,23 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         Guid[] idArray = ids.ToArray();
         if (idArray.Length == 0) return Task.CompletedTask;
         string[]? groupArray = groups?.ToArray();
+        string? normalizedAddGroup = string.IsNullOrEmpty(addGroup) ? null : addGroup;
+        if (!pinned.HasValue && !archived.HasValue && groupArray == null && normalizedAddGroup == null)
+            return Task.CompletedTask;
+
         return RunWrite(() =>
         {
-            var handle = EnsureOpen();
-            bool mutated = false;
-            byte[]? groupPayload = groupArray != null ? M08Postcard.EncodeStringList(groupArray) : null;
-            byte[]? addGroupPayload = !string.IsNullOrEmpty(addGroup)
-                ? M08Postcard.EncodeLabelUpdate(3, addGroup, string.Empty)
-                : null;
-
-            foreach (var id in idArray)
-            {
-                if (pinned.HasValue)
-                {
-                    handle.Update(0, id, pinned.Value, ReadOnlySpan<byte>.Empty);
-                    mutated = true;
-                }
-                if (archived.HasValue)
-                {
-                    handle.Update(1, id, archived.Value, ReadOnlySpan<byte>.Empty);
-                    mutated = true;
-                }
-                if (groupPayload != null)
-                {
-                    handle.Update(2, id, false, groupPayload);
-                    mutated = true;
-                }
-                if (addGroupPayload != null)
-                {
-                    handle.Update(4, id, true, addGroupPayload);
-                    mutated = true;
-                }
-            }
-            if (mutated) NotifyStoreMutated();
+            byte[] payload = M08Postcard.EncodeBatchEntryUpdate(
+                idArray,
+                pinned,
+                archived,
+                groupArray,
+                normalizedAddGroup);
+            byte[] resp = EnsureOpen().Update(10, Guid.Empty, false, payload);
+            uint mutated = resp.Length >= 4
+                ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(resp)
+                : 0u;
+            if (mutated > 0) NotifyStoreMutated();
         });
     }
 
