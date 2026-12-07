@@ -13,6 +13,7 @@ public partial class SpotlightPreferencesDialog : Window
 {
     private readonly SpotlightPreferences _preferences;
     private readonly SpotlightSearchItem? _item;
+    private bool _isClosing;
 
     internal SpotlightPreferencesDialog(SpotlightPreferences preferences, SpotlightSearchItem? item)
     {
@@ -76,7 +77,7 @@ public partial class SpotlightPreferencesDialog : Window
                 ShowError(Loc.Get("spotlight.pinLimit"));
                 return;
             }
-            DialogResult = true;
+            CloseWithResult(true);
         }
         catch (ArgumentException) { ShowError(Loc.Get("spotlight.invalidFolder")); }
         catch (NotSupportedException) { ShowError(Loc.Get("spotlight.invalidFolder")); }
@@ -95,7 +96,41 @@ public partial class SpotlightPreferencesDialog : Window
         if (ErrorText != null) ErrorText.Visibility = Visibility.Collapsed;
     }
 
-    private void Close_Click(object sender, RoutedEventArgs e) => DialogResult = false;
+    private void Close_Click(object sender, RoutedEventArgs e) => CloseWithResult(false);
+
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        e.Handled = true;
+        CloseWithResult(false);
+    }
+
+    private void CloseWithResult(bool result)
+    {
+        if (_isClosing) return;
+        _isClosing = true;
+
+        void Finish()
+        {
+            try { DialogResult = result; }
+            catch (InvalidOperationException) { Close(); }
+        }
+
+        if (!IsLoaded || AnimationConfig.ReduceMotion)
+        {
+            Finish();
+            return;
+        }
+
+        IsHitTestVisible = false;
+        var duration = TimeSpan.FromMilliseconds(110);
+        var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
+        var fade = new DoubleAnimation(Shell.Opacity, 0, duration) { EasingFunction = ease };
+        fade.Completed += (_, _) => Finish();
+        Shell.BeginAnimation(OpacityProperty, fade);
+        EntranceOffset.BeginAnimation(System.Windows.Media.TranslateTransform.YProperty,
+            new DoubleAnimation(EntranceOffset.Y, 6, duration) { EasingFunction = ease });
+    }
 
     private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {

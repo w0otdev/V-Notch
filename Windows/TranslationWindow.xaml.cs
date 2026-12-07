@@ -32,6 +32,7 @@ public partial class TranslationWindow : Window
     private TranslationSelection? _selection;
     private TranslationResult? _result;
     private bool _hasPreview;
+    private bool _summaryWorking;
     internal event Action? TranslateRequested;
     internal event Action? CancelRequested;
     internal event Action? ReplaceRequested;
@@ -54,6 +55,8 @@ public partial class TranslationWindow : Window
         InitializeComponent();
         InitializeContentMotion();
         InitializeOutsideDismissal();
+        SourceInitialized += (_, _) => AttachHitTestHook();
+        PopupSurface.SizeChanged += (_, _) => UpdatePopupShadowClip();
         ApplyWindowShadow(WindowAnimationPolicy.ShadowEnabled);
         ResultText.TextChanged += (_, _) =>
         {
@@ -79,6 +82,7 @@ public partial class TranslationWindow : Window
             ClearDeferredPresentation();
             EndPopupDrag();
             CancelPopupPlacement();
+            DetachHitTestHook();
             ResetPopupExpansion();
             StopResultReveal();
             SetLoading(false);
@@ -374,27 +378,51 @@ public partial class TranslationWindow : Window
         _deferredStatus = _deferredActivity = null;
     }
 
+    private void UpdatePopupShadowClip()
+    {
+        if (PopupShadowHost == null || PopupSurface == null) return;
+        double w = PopupSurface.ActualWidth;
+        double h = PopupSurface.ActualHeight;
+        if (w <= 0 || h <= 0)
+        {
+            PopupShadowHost.Clip = null;
+            return;
+        }
+        var margin = PopupSurface.Margin;
+        var outer = new RectangleGeometry(new Rect(-64, -64, w + margin.Left + margin.Right + 128, h + margin.Top + margin.Bottom + 128));
+        var inner = new RectangleGeometry(new Rect(margin.Left, margin.Top, w, h), 22, 22);
+        var clip = new CombinedGeometry(GeometryCombineMode.Exclude, outer, inner);
+        clip.Freeze();
+        PopupShadowHost.Clip = clip;
+    }
+
     private void ButtonMotion(object sender, MouseEventArgs e)
     {
         if (sender is not Button button || button.Template.FindName("Surface", button) is not Border surface) return;
-        double enabledOpacity = button.IsMouseOver ? 0.85 : 1;
-        double opacity = !button.IsEnabled ? 0.4 : enabledOpacity;
-        bool pressed = e.RoutedEvent == PreviewMouseLeftButtonDownEvent;
+        var hoverOverlay = button.Template.FindName("HoverOverlay", button) as Border;
+        double hoverTarget = button.IsEnabled && (button.IsMouseOver || button.IsKeyboardFocused) ? 1 : 0;
+        bool pressed = button.IsEnabled && e.RoutedEvent == PreviewMouseLeftButtonDownEvent;
         var scale = surface.RenderTransform as ScaleTransform ?? new ScaleTransform(1, 1);
         surface.RenderTransform = scale;
         surface.RenderTransformOrigin = new Point(0.5, 0.5);
         if (AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation)
         {
-            surface.BeginAnimation(OpacityProperty, null);
+            if (hoverOverlay != null)
+            {
+                hoverOverlay.BeginAnimation(OpacityProperty, null);
+                hoverOverlay.Opacity = hoverTarget;
+            }
             scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
             scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-            // The template owns hover/disabled opacity, including when motion is off.
             scale.ScaleX = scale.ScaleY = 1;
             return;
         }
-        var fade = Motion(surface.Opacity, opacity, 100);
-        fade.FillBehavior = FillBehavior.Stop;
-        surface.BeginAnimation(OpacityProperty, fade);
+        if (hoverOverlay != null)
+        {
+            var fade = Motion(hoverOverlay.Opacity, hoverTarget, 100);
+            fade.FillBehavior = FillBehavior.HoldEnd;
+            hoverOverlay.BeginAnimation(OpacityProperty, fade);
+        }
         scale.BeginAnimation(ScaleTransform.ScaleXProperty, Motion(scale.ScaleX, pressed ? 0.96 : 1, 100));
         scale.BeginAnimation(ScaleTransform.ScaleYProperty, Motion(scale.ScaleY, pressed ? 0.96 : 1, 100));
     }
@@ -507,6 +535,7 @@ public partial class TranslationWindow : Window
         }
         ManageModelButton.Visibility = key is "translation.modelMissing" or "translation.modelInvalid" or "translation.summaryModelRequired" ? Visibility.Visible : Visibility.Collapsed;
         bool working = key is "translation.working" or "translation.summaryWorking";
+        _summaryWorking = key == "translation.summaryWorking";
         SetLoading(working);
         if (working) System.Windows.Automation.AutomationProperties.SetName(LoadingIndicator, Loc.Get(key));
         StatusText.Text = Loc.Get(key);
@@ -605,13 +634,33 @@ public partial class TranslationWindow : Window
         if (_dismissing || DeferPresentation || _result != null) return;
         int visiblePrefix = _hasPreview && text.StartsWith(ResultText.Text, StringComparison.Ordinal) ? ResultText.Text.Length : 0;
         if (_hasPreview && text == ResultText.Text) return;
-        if (!_hasPreview) ResultText.FontSize = text.Length >= 400 ? 15 : 19;
+        if (!_hasPreview)
+        {
+            bool longInputOrSummary = _summaryWorking
+                || text.Length >= 400
+                || HasAtLeastNewlines(text, 5)
+                || OriginalText.Text.Length >= 320
+                || HasAtLeastNewlines(OriginalText.Text, 4);
+            ResultText.FontSize = longInputOrSummary ? 15 : 19;
+        }
         _hasPreview = true;
-        MarkdownResult.Visibility = Visibility.Collapsed;
-        MarkdownResult.Document.Blocks.Clear();
-        ResultText.Visibility = Visibility.Visible;
+        bool markdown = _formatText && TranslationStructuredText.HasMarkdown(text);
         ResultText.FontWeight = FontWeights.Bold;
         ResultText.Text = text;
+        if (markdown)
+        {
+            MarkdownResult.Document = VNotch.Controls.AiMarkdown.Render(
+                VNotch.Controls.AiMarkdown.CloseSpans(text), ResultText.FontFamily, uniformBold: true);
+            MarkdownResult.Document.FontSize = ResultText.FontSize;
+            MarkdownResult.Visibility = Visibility.Visible;
+            ResultText.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            MarkdownResult.Visibility = Visibility.Collapsed;
+            MarkdownResult.Document.Blocks.Clear();
+            ResultText.Visibility = Visibility.Visible;
+        }
         CopyButton.IsEnabled = ReplaceButton.IsEnabled = false;
         if (IsVisible) SchedulePresentation();
         QueueResultReveal(visiblePrefix);
@@ -699,6 +748,8 @@ public partial class TranslationWindow : Window
         void Finish()
         {
             if (version != _presentationVersion) return;
+            PopupOffset.BeginAnimation(TranslateTransform.XProperty, null);
+            PopupOffset.X = 0;
             Hide();
             SetLoading(false);
             OriginalText.Text = ""; ResultText.Clear();
@@ -706,10 +757,13 @@ public partial class TranslationWindow : Window
             CompletePopupMotion(_motionVersion);
         }
         if (!IsVisible || AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation) { Finish(); return; }
-        // Hold the current position even when dismissal interrupts the entrance.
+        // Glide subtly horizontally alongside the opacity fade while preserving Y = 0.
         double x = PopupOffset.X;
         PopupOffset.BeginAnimation(TranslateTransform.XProperty, null);
+        var glide = Motion(x, x - 10, ExitMilliseconds, AnimationPrimitives._easeQuadOut);
+        glide.FillBehavior = FillBehavior.HoldEnd;
         PopupOffset.X = x;
+        PopupOffset.BeginAnimation(TranslateTransform.XProperty, glide);
         var fade = Motion(PopupSurface.Opacity, 0, ExitMilliseconds, AnimationPrimitives._easeQuadOut);
         fade.Completed += (_, _) => Finish();
         PopupSurface.BeginAnimation(OpacityProperty, fade);

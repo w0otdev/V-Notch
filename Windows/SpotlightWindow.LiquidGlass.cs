@@ -272,10 +272,11 @@ public partial class SpotlightWindow
 
         if (GlassGrainOverlay != null)
         {
-            double grainOpacity = Math.Clamp(cfg.Noise * 1.5, 0.0, 1.0);
+            bool showXamlGrain = !UseGpuRefraction;
+            double grainOpacity = showXamlGrain ? Math.Clamp(cfg.Noise * 1.5, 0.0, 1.0) : 0.0;
             GlassGrainOverlay.Opacity = grainOpacity;
             GlassGrainOverlay.Visibility = grainOpacity > 0.005 ? Visibility.Visible : Visibility.Collapsed;
-            GlassGrainOverlay.Background = GlassGrainBrush.Instance;
+            if (showXamlGrain) GlassGrainOverlay.Background = GlassGrainBrush.Instance;
         }
 
         ApplyOpticalRimLevels(cfg.EdgeHighlight, cfg.Specular, cfg.Fresnel, cfg.ChromaticAberration);

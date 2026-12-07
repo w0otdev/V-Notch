@@ -6,6 +6,7 @@ using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using VNotch.Interop;
+using VNotch.Services;
 
 namespace VNotch.Controls;
 
@@ -99,15 +100,24 @@ internal static partial class AiMarkdown
         string Text,
         List<StreamInlineNode>? Children);
 
-    internal sealed class StreamRenderer(bool uniformBold = false)
+    internal sealed class StreamRenderer(bool uniformBold = false, FontFamily? font = null)
     {
-        internal FlowDocument Document { get; } = Render(string.Empty, uniformBold: uniformBold);
+        private readonly FontFamily? _font = font;
+        private readonly MarkdownFlowOptions _flowOptions = ResolveFlowOptions(font, normalBody: false, uniformBold);
+        internal FlowDocument Document { get; } = Render(string.Empty, font, uniformBold: uniformBold);
 
         private int _revealedChars;
         private int _committedBytes;
         private int _stableBlocks;
         private Paragraph? _paragraph;
         private readonly List<(StreamInlineNode Source, Span View)> _inlines = [];
+
+        internal void FinalizeInPlace(string markdown)
+        {
+            if (_revealedChars < markdown.Length)
+                Advance(markdown, int.MaxValue, fadeMilliseconds: 0);
+            CoalesceParagraphRuns();
+        }
 
         internal unsafe bool Advance(string markdown, int words, double fadeMilliseconds)
         {
@@ -174,8 +184,7 @@ internal static partial class AiMarkdown
             _paragraph = null;
             _inlines.Clear();
 
-            MarkdownFlowOptions options = ResolveFlowOptions(null, normalBody: false, uniformBold);
-            List<System.Windows.Documents.Block> rendered = MarkdownWpfRenderer.RenderFlowBlocksFromIr(ops, options);
+            List<System.Windows.Documents.Block> rendered = MarkdownWpfRenderer.RenderFlowBlocksFromIr(ops, _flowOptions);
             if (rendered.Count > 0)
             {
                 System.Windows.Documents.Block last = rendered[^1];
@@ -211,7 +220,6 @@ internal static partial class AiMarkdown
             }
 
             int index = 0;
-            bool changed = false;
             foreach (StreamInlineNode node in nodes)
             {
                 if (index < _inlines.Count && SameInline(_inlines[index].Source, node))
@@ -227,31 +235,154 @@ internal static partial class AiMarkdown
                     node.Text.StartsWith(_inlines[index].Source.Text, StringComparison.Ordinal))
                 {
                     Span view = _inlines[index].View;
-                    view.Inlines.Add(new Run(node.Text[_inlines[index].Source.Text.Length..]));
+                    string delta = node.Text[_inlines[index].Source.Text.Length..];
+                    AppendTextDelta(view, delta, fade);
                     _inlines[index++] = (node, view);
                 }
                 else
                 {
                     RemoveSuffix(index);
                     var view = new Span();
-                    AppendStreamInlineNode(view.Inlines, node);
+                    AppendStreamInlineNode(view.Inlines, node, _flowOptions);
+                    if (fade > 0) FadeTextElement(view, fade);
                     _paragraph.Inlines.Add(view);
                     _inlines.Add((node, view));
                     index++;
                 }
-                changed = true;
             }
 
             RemoveSuffix(index);
-            if (changed) FadeLastWord(_paragraph.ContentStart, _paragraph.ContentEnd, fade);
             return true;
         }
 
-        private static void AppendStreamInlineNode(InlineCollection target, StreamInlineNode node)
+        private void AppendTextDelta(Span view, string delta, double fade)
+        {
+            if (string.IsNullOrEmpty(delta)) return;
+            CoalesceSpanRuns(view);
+            if (fade <= 0)
+            {
+                if (view.Inlines.LastInline is Run tail && tail.Tag == null)
+                {
+                    tail.Text += delta;
+                    return;
+                }
+                view.Inlines.Add(new Run(delta));
+                return;
+            }
+
+            var run = new Run(delta) { Tag = "fading" };
+            var ink = ((view.Foreground as SolidColorBrush) ?? SpotlightChatPalette.Primary).Clone();
+            run.Foreground = ink;
+            var anim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(fade))
+            {
+                FillBehavior = FillBehavior.Stop
+            };
+            Timeline.SetDesiredFrameRate(anim, AnimationConfig.TargetFps);
+            anim.Completed += (_, _) =>
+            {
+                run.Tag = null;
+                run.ClearValue(TextElement.ForegroundProperty);
+                CoalesceSpanRuns(view);
+            };
+            view.Inlines.Add(run);
+            ink.BeginAnimation(Brush.OpacityProperty, anim);
+        }
+
+        private void FadeTextElement(TextElement element, double fade)
+        {
+            if (fade <= 0) return;
+            var ink = ((element.Foreground as SolidColorBrush) ?? SpotlightChatPalette.Primary).Clone();
+            element.Foreground = ink;
+            var anim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(fade))
+            {
+                FillBehavior = FillBehavior.Stop
+            };
+            Timeline.SetDesiredFrameRate(anim, AnimationConfig.TargetFps);
+            anim.Completed += (_, _) => element.ClearValue(TextElement.ForegroundProperty);
+            ink.BeginAnimation(Brush.OpacityProperty, anim);
+        }
+
+        private void CoalesceParagraphRuns()
+        {
+            foreach (var (source, view) in _inlines)
+            {
+                if (source.Kind == MarkdownIrOpKind.Text)
+                {
+                    foreach (Inline inline in view.Inlines)
+                    {
+                        if (inline is Run r)
+                        {
+                            r.Tag = null;
+                            r.ClearValue(TextElement.ForegroundProperty);
+                        }
+                    }
+                    CoalesceSpanRuns(view);
+                }
+            }
+        }
+
+        private static void CoalesceSpanRuns(Span view)
+        {
+            if (view.Inlines.Count <= 1) return;
+            Run? lead = null;
+            StringBuilder? merged = null;
+            var toRemove = new List<Inline>();
+            foreach (Inline inline in view.Inlines)
+            {
+                if (inline is not Run run || run.Tag != null)
+                {
+                    if (lead != null && merged != null)
+                    {
+                        lead.Text = merged.ToString();
+                        merged = null;
+                    }
+                    lead = null;
+                    continue;
+                }
+
+                if (lead == null)
+                {
+                    lead = run;
+                }
+                else
+                {
+                    merged ??= new StringBuilder(lead.Text);
+                    merged.Append(run.Text);
+                    toRemove.Add(run);
+                }
+            }
+
+            if (lead != null && merged != null) lead.Text = merged.ToString();
+            for (int i = 0; i < toRemove.Count; i++) view.Inlines.Remove(toRemove[i]);
+        }
+
+        private static void AppendStreamInlineNode(InlineCollection target, StreamInlineNode node, MarkdownFlowOptions options)
         {
             if (node.Kind == MarkdownIrOpKind.Text)
             {
                 target.Add(new Run(node.Text));
+                return;
+            }
+            if (node.Kind == MarkdownIrOpKind.CodeInline)
+            {
+                target.Add(new Run(node.Text)
+                {
+                    FontFamily = options.CodeFont,
+                    FontWeight = options.CodeFontWeight,
+                    FontSize = 12,
+                    Foreground = options.InlineCodeForeground,
+                    Background = options.InlineCodeBackground
+                });
+                return;
+            }
+            if (node.Kind == MarkdownIrOpKind.SoftBreak)
+            {
+                target.Add(options.SoftBreakAsSpace ? new Run(" ") : new LineBreak());
+                return;
+            }
+            if (node.Kind == MarkdownIrOpKind.HardBreak)
+            {
+                target.Add(new LineBreak());
                 return;
             }
 
@@ -265,7 +396,7 @@ internal static partial class AiMarkdown
             {
                 foreach (StreamInlineNode child in node.Children)
                 {
-                    AppendStreamInlineNode(span.Inlines, child);
+                    AppendStreamInlineNode(span.Inlines, child, options);
                 }
             }
             target.Add(span);
@@ -283,7 +414,8 @@ internal static partial class AiMarkdown
         private static bool SameInline(StreamInlineNode previous, StreamInlineNode next)
         {
             if (previous.Kind != next.Kind) return false;
-            if (previous.Kind == MarkdownIrOpKind.Text)
+            if (previous.Kind is MarkdownIrOpKind.Text or MarkdownIrOpKind.CodeInline
+                or MarkdownIrOpKind.SoftBreak or MarkdownIrOpKind.HardBreak)
             {
                 return string.Equals(previous.Text, next.Text, StringComparison.Ordinal);
             }
@@ -357,6 +489,16 @@ internal static partial class AiMarkdown
                 node = new StreamInlineNode(MarkdownIrOpKind.Text, op.Text ?? string.Empty, null);
                 return true;
             }
+            if (op.Kind == MarkdownIrOpKind.CodeInline)
+            {
+                node = new StreamInlineNode(MarkdownIrOpKind.CodeInline, op.Text ?? string.Empty, null);
+                return true;
+            }
+            if (op.Kind is MarkdownIrOpKind.SoftBreak or MarkdownIrOpKind.HardBreak)
+            {
+                node = new StreamInlineNode(op.Kind, string.Empty, null);
+                return true;
+            }
 
             if (!allowWrapper || op.Kind is not (MarkdownIrOpKind.StartStrong or MarkdownIrOpKind.StartEmphasis or MarkdownIrOpKind.StartStrikethrough))
             {
@@ -420,8 +562,10 @@ internal static partial class AiMarkdown
                 while (first > 0 && !char.IsWhiteSpace(text[first - 1])) first--;
                 var ink = ((p.Parent as TextElement)?.Foreground as SolidColorBrush ?? SpotlightChatPalette.Primary).Clone();
                 _ = new Span(p.GetPositionAtOffset(first - text.Length), p.GetPositionAtOffset(last - text.Length)) { Foreground = ink };
-                ink.BeginAnimation(Brush.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(milliseconds))
-                { FillBehavior = FillBehavior.Stop });
+                var anim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(milliseconds))
+                { FillBehavior = FillBehavior.Stop };
+                Timeline.SetDesiredFrameRate(anim, AnimationConfig.TargetFps);
+                ink.BeginAnimation(Brush.OpacityProperty, anim);
                 return;
             }
         }

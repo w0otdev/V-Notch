@@ -18,6 +18,7 @@ public partial class TranslationWindow
     private DispatcherOperation? _resultRevealStart;
     private int _resultRevealVersion;
     private Dictionary<int, CharacterReveal>? _resultRevealCharacters;
+    private List<CharacterReveal>? _activeRevealChunks;
     private readonly Stopwatch _resultRevealClock = new();
     private bool _buildingReveal;
     // Instance-scoped so deterministic tests do not alter other windows' clocks.
@@ -71,6 +72,7 @@ public partial class TranslationWindow
             // only the alpha of characters in the visible viewport changes per frame.
             var drawing = new DrawingGroup();
             var characters = new Dictionary<int, CharacterReveal>();
+            var activeChunks = new List<CharacterReveal>();
             var previous = append ? _resultRevealCharacters : null;
             double elapsed = _resultRevealClock.Elapsed.TotalMilliseconds;
             int added = 0;
@@ -94,48 +96,48 @@ public partial class TranslationWindow
                     else opaqueHeight = Math.Clamp(bounds.Top, 0, target.ActualHeight);
                 }
             }
-            (int Offset, Rect Leading, Rect Trailing)[] rects;
+            (int Offset, Rect Bounds)[] rects;
             _buildingReveal = true;
             try
             {
-                rects = ResultCharacterRects(first)
-                    .TakeWhile(character => character.Leading.IsEmpty || character.Leading.Top < viewportHeight).ToArray();
+                rects = ResultChunkRects(first, viewportHeight).ToArray();
             }
             finally { _buildingReveal = false; }
             if (version != _resultRevealVersion) return;
-            int freshCount = rects.Count(character => (previous == null || !previous.ContainsKey(character.Offset)) &&
-                (!append || character.Offset >= visiblePrefixLength || target.Opacity == 0));
-            double interval = Math.Min(14, 200d / Math.Max(1, freshCount));
+            int freshCount = rects.Count(chunk => (previous == null || !previous.ContainsKey(chunk.Offset)) &&
+                (!append || chunk.Offset >= visiblePrefixLength || target.Opacity == 0));
+            double interval = Math.Min(24, 200d / Math.Max(1, freshCount));
             using (var context = drawing.Open())
             {
                 context.DrawRectangle(Brushes.Transparent, null, new Rect(target.RenderSize));
                 if (opaqueHeight > 0)
                     context.DrawRectangle(Brushes.Black, null, new Rect(0, 0, target.ActualWidth, opaqueHeight));
-                foreach (var (offset, leading, trailing) in rects)
+                foreach (var (offset, bounds) in rects)
                 {
                     // Caret queries can finish a pending layout and trigger cancellation.
                     if (version != _resultRevealVersion) return;
-                    if (leading.IsEmpty || trailing.IsEmpty) continue;
-                    if (leading.Top >= viewportHeight) break;
+                    if (bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0) continue;
+                    if (bounds.Top >= viewportHeight) break;
                     SolidColorBrush brush = Brushes.Black;
                     if (previous != null && previous.TryGetValue(offset, out var existing))
                     {
                         characters[offset] = existing;
                         brush = existing.Brush;
+                        if (brush.Opacity < 1) activeChunks.Add(existing);
                     }
                     else if (!append || offset >= visiblePrefixLength || target.Opacity == 0)
                     {
                         brush = new SolidColorBrush(Colors.Black) { Opacity = 0 };
-                        characters[offset] = new CharacterReveal(brush, elapsed + added++ * interval);
+                        var revealChunk = new CharacterReveal(brush, elapsed + added++ * interval);
+                        characters[offset] = revealChunk;
+                        activeChunks.Add(revealChunk);
                     }
-                    double left = Math.Min(leading.Left, trailing.Left);
-                    double right = Math.Max(leading.Left, trailing.Left);
-                    if (right > left)
-                        context.DrawRectangle(brush, null, new Rect(left, leading.Top, right - left, leading.Height));
+                    context.DrawRectangle(brush, null, bounds);
                 }
             }
             if (characters.Count == 0) { StopResultReveal(); return; }
             _resultRevealCharacters = characters;
+            _activeRevealChunks = activeChunks;
             target.OpacityMask = new DrawingBrush(drawing)
             {
                 ViewboxUnits = BrushMappingMode.Absolute,
@@ -156,7 +158,7 @@ public partial class TranslationWindow
         }
     }
 
-    private IEnumerable<(int Offset, Rect Leading, Rect Trailing)> ResultCharacterRects(int first)
+    private IEnumerable<(int Offset, Rect Bounds)> ResultChunkRects(int first, double viewportHeight)
     {
         if (MarkdownResult.Visibility == Visibility.Visible)
         {
@@ -167,12 +169,48 @@ public partial class TranslationWindow
                 if (cursor.GetPointerContext(LogicalDirection.Forward) == TextPointerContext.Text)
                 {
                     string text = cursor.GetTextInRun(LogicalDirection.Forward);
-                    for (int i = 0, end; i < text.Length; i = end)
+                    int i = 0;
+                    while (i < text.Length)
                     {
-                        end = i + StringInfo.GetNextTextElementLength(text.AsSpan(i));
-                        if (char.IsWhiteSpace(text, i)) continue;
-                        yield return (runOffset + i, cursor.GetPositionAtOffset(i)!.GetCharacterRect(LogicalDirection.Forward),
-                            cursor.GetPositionAtOffset(end)!.GetCharacterRect(LogicalDirection.Backward));
+                        while (i < text.Length && char.IsWhiteSpace(text, i))
+                            i += StringInfo.GetNextTextElementLength(text.AsSpan(i));
+                        if (i >= text.Length) break;
+
+                        int chunkStart = i;
+                        int graphemes = 0;
+                        while (i < text.Length && !char.IsWhiteSpace(text, i) && graphemes < 6)
+                        {
+                            i += StringInfo.GetNextTextElementLength(text.AsSpan(i));
+                            graphemes++;
+                        }
+
+                        var leading = cursor.GetPositionAtOffset(chunkStart)!.GetCharacterRect(LogicalDirection.Forward);
+                        var trailing = cursor.GetPositionAtOffset(i)!.GetCharacterRect(LogicalDirection.Backward);
+                        if (leading.IsEmpty || trailing.IsEmpty) continue;
+                        if (leading.Top >= viewportHeight) yield break;
+                        // Same-line span: emit one combined band rectangle; wrapped word falls back cleanly.
+                        if (Math.Abs(leading.Top - trailing.Top) <= 2)
+                        {
+                            double left = Math.Min(leading.Left, trailing.Left);
+                            double right = Math.Max(leading.Right, trailing.Right);
+                            if (right > left)
+                                yield return (runOffset + chunkStart, new Rect(left, leading.Top, right - left, Math.Max(leading.Height, trailing.Height)));
+                        }
+                        else
+                        {
+                            for (int c = chunkStart, next; c < i; c = next)
+                            {
+                                next = c + StringInfo.GetNextTextElementLength(text.AsSpan(c));
+                                var cLead = cursor.GetPositionAtOffset(c)!.GetCharacterRect(LogicalDirection.Forward);
+                                var cTrail = cursor.GetPositionAtOffset(next)!.GetCharacterRect(LogicalDirection.Backward);
+                                if (cLead.IsEmpty || cTrail.IsEmpty) continue;
+                                if (cLead.Top >= viewportHeight) yield break;
+                                double left = Math.Min(cLead.Left, cTrail.Left);
+                                double right = Math.Max(cLead.Left, cTrail.Left);
+                                if (right > left)
+                                    yield return (runOffset + c, new Rect(left, cLead.Top, right - left, cLead.Height));
+                            }
+                        }
                     }
                     runOffset += text.Length;
                 }
@@ -180,24 +218,67 @@ public partial class TranslationWindow
             }
             yield break;
         }
+
         string plain = ResultText.Text;
-        for (int i = first, end; i < plain.Length; i = end)
+        int pos = first;
+        while (pos < plain.Length)
         {
-            end = i + StringInfo.GetNextTextElementLength(plain.AsSpan(i));
-            if (char.IsWhiteSpace(plain, i)) continue;
-            yield return (i, ResultText.GetRectFromCharacterIndex(i),
-                ResultText.GetRectFromCharacterIndex(end - 1, trailingEdge: true));
+            while (pos < plain.Length && char.IsWhiteSpace(plain, pos))
+                pos += StringInfo.GetNextTextElementLength(plain.AsSpan(pos));
+            if (pos >= plain.Length) break;
+
+            int chunkStart = pos;
+            int graphemes = 0;
+            while (pos < plain.Length && !char.IsWhiteSpace(plain, pos) && graphemes < 6)
+            {
+                pos += StringInfo.GetNextTextElementLength(plain.AsSpan(pos));
+                graphemes++;
+            }
+
+            var leading = ResultText.GetRectFromCharacterIndex(chunkStart);
+            var trailing = ResultText.GetRectFromCharacterIndex(pos - 1, trailingEdge: true);
+            if (leading.IsEmpty || trailing.IsEmpty) continue;
+            if (leading.Top >= viewportHeight) yield break;
+            if (Math.Abs(leading.Top - trailing.Top) <= 2)
+            {
+                double left = Math.Min(leading.Left, trailing.Left);
+                double right = Math.Max(leading.Right, trailing.Right);
+                if (right > left)
+                    yield return (chunkStart, new Rect(left, leading.Top, right - left, Math.Max(leading.Height, trailing.Height)));
+            }
+            else
+            {
+                for (int c = chunkStart, next; c < pos; c = next)
+                {
+                    next = c + StringInfo.GetNextTextElementLength(plain.AsSpan(c));
+                    var cLead = ResultText.GetRectFromCharacterIndex(c);
+                    var cTrail = ResultText.GetRectFromCharacterIndex(next - 1, trailingEdge: true);
+                    if (cLead.IsEmpty || cTrail.IsEmpty) continue;
+                    if (cLead.Top >= viewportHeight) yield break;
+                    double left = Math.Min(cLead.Left, cTrail.Left);
+                    double right = Math.Max(cLead.Left, cTrail.Left);
+                    if (right > left)
+                        yield return (c, new Rect(left, cLead.Top, right - left, cLead.Height));
+                }
+            }
         }
     }
 
     private void UpdateCharacterFades(double elapsed)
     {
-        if (_resultRevealCharacters == null) return;
-        foreach (var character in _resultRevealCharacters.Values)
+        if (_activeRevealChunks == null || _activeRevealChunks.Count == 0) return;
+        for (int i = _activeRevealChunks.Count - 1; i >= 0; i--)
         {
-            double progress = Math.Clamp((elapsed - character.Start) / CharacterFadeMilliseconds, 0, 1);
+            var chunk = _activeRevealChunks[i];
+            double progress = Math.Clamp((elapsed - chunk.Start) / CharacterFadeMilliseconds, 0, 1);
             // Never dim an existing glyph when a new animation clock is attached.
-            if (progress > character.Brush.Opacity) character.Brush.Opacity = progress;
+            if (progress > chunk.Brush.Opacity) chunk.Brush.Opacity = progress;
+            if (progress >= 1)
+            {
+                int last = _activeRevealChunks.Count - 1;
+                _activeRevealChunks[i] = _activeRevealChunks[last];
+                _activeRevealChunks.RemoveAt(last);
+            }
         }
     }
 
@@ -213,6 +294,7 @@ public partial class TranslationWindow
         _resultRevealStart?.Abort();
         _resultRevealStart = null;
         _resultRevealCharacters = null;
+        _activeRevealChunks = null;
         _resultRevealClock.Reset();
         BeginAnimation(ResultRevealTimeProperty, null);
         SetValue(ResultRevealTimeProperty, 0d);

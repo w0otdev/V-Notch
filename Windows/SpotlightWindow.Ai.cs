@@ -319,9 +319,8 @@ public partial class SpotlightWindow
 
     private System.Windows.Controls.RichTextBox CreateMarkdownView(string text)
     {
-        var font = (System.Windows.Media.FontFamily?)TryFindResource("SFProDisplay")
-            ?? new System.Windows.Media.FontFamily(VNotch.Services.AppFonts.Location + "#SF Pro Display, Segoe UI, Arial");
-        return new System.Windows.Controls.RichTextBox
+        var font = ResolveAiBodyFont();
+        var view = new System.Windows.Controls.RichTextBox
         {
             Document = VNotch.Controls.AiMarkdown.Render(text, font, uniformBold: true),
             IsReadOnly = true,
@@ -336,7 +335,14 @@ public partial class SpotlightWindow
             FontWeight = FontWeights.Bold,
             VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Disabled
         };
+        if (TryFindResource("ReadOnlyRichTextBoxTemplate") is System.Windows.Controls.ControlTemplate template)
+            view.Template = template;
+        return view;
     }
+
+    private System.Windows.Media.FontFamily ResolveAiBodyFont() =>
+        (System.Windows.Media.FontFamily?)TryFindResource("SFProDisplay")
+        ?? new System.Windows.Media.FontFamily(VNotch.Services.AppFonts.Location + "#SF Pro Display, Segoe UI, Arial");
 
     private System.Text.StringBuilder? _pendingAiResponse;
 
@@ -366,7 +372,7 @@ public partial class SpotlightWindow
         SetAiStatus("spotlight.ai.waiting", 0);
         progressTimer.Start();
 
-        var streamRenderer = new VNotch.Controls.AiMarkdown.StreamRenderer(uniformBold: true);
+        var streamRenderer = new VNotch.Controls.AiMarkdown.StreamRenderer(uniformBold: true, font: ResolveAiBodyFont());
         System.Windows.Controls.RichTextBox? liveView = null;
         bool revealCaughtUp = false;
         AiUsageSnapshot? receivedUsage = null;
@@ -389,8 +395,17 @@ public partial class SpotlightWindow
                         return;
                     }
                     HideAiThinking();
-                    _aiHistory.Add(new SpotlightAiMessage(AssistantRole, "") { IsIncomplete = true });
-                    liveView = AddAiMessage(new SpotlightAiMessage(AssistantRole, ""), animate: true);
+                    int messageGlobalIndex = _messageOffset + _aiHistory.Count;
+                    var placeholder = new SpotlightAiMessage(AssistantRole, "") { IsIncomplete = true };
+                    _aiHistory.Add(placeholder);
+                    liveView = AddAiMessage(placeholder, animate: true, getLiveContent: () =>
+                    {
+                        FlushAiResponse();
+                        int localIndex = messageGlobalIndex - _messageOffset;
+                        return localIndex >= 0 && localIndex < _aiHistory.Count
+                            ? _aiHistory[localIndex].Content
+                            : string.Empty;
+                    });
                     UpdateAiActivity();
                     SetAiStatus("spotlight.ai.streaming");
                     revealCaughtUp = false;
@@ -406,7 +421,7 @@ public partial class SpotlightWindow
             HideAiThinking();
             progressTimer.Stop();
             revealTimer.Stop();
-            await FinalizeAiTurnAsync(settings, cts, receivedUsage);
+            await FinalizeAiTurnAsync(settings, cts, receivedUsage, liveView, streamRenderer);
         }
     }
 
@@ -558,9 +573,12 @@ public partial class SpotlightWindow
     private async Task FinalizeAiTurnAsync(
         Models.NotchSettings settings,
         CancellationTokenSource cts,
-        AiUsageSnapshot? receivedUsage)
+        AiUsageSnapshot? receivedUsage,
+        System.Windows.Controls.RichTextBox? liveView = null,
+        VNotch.Controls.AiMarkdown.StreamRenderer? streamRenderer = null)
     {
         if (!ReferenceEquals(_aiRequest, cts)) return;
+        bool follow = AiTranscriptScroll.ScrollableHeight - AiTranscriptScroll.VerticalOffset < 32;
         if (receivedUsage != null)
         {
             _usageSnapshot = receivedUsage;
@@ -572,6 +590,7 @@ public partial class SpotlightWindow
         _aiRequest = null;
         _chatSession.EndRequest(cts);
         SaveAiHistory();
+        bool trimmed = false;
         if (_settings.SaveAiChatHistory && _aiHistory.Count > 64)
         {
             string savedId = _chatId;
@@ -581,13 +600,43 @@ public partial class SpotlightWindow
                 if (_chatId == savedId && _aiRequest == null)
                 {
                     int trim = Math.Max(0, _aiHistory.Count - 32);
-                    _aiHistory.RemoveRange(0, trim);
-                    _messageOffset += trim;
+                    if (trim > 0)
+                    {
+                        _aiHistory.RemoveRange(0, trim);
+                        _messageOffset += trim;
+                        trimmed = true;
+                    }
                 }
             }
             catch (Exception ex) { ReportChatFailure(ex); }
         }
-        RenderAiHistory();
+
+        if (!trimmed && liveView != null && _aiHistory.LastOrDefault() is { Role: AssistantRole } finalMsg)
+        {
+            if (streamRenderer != null)
+            {
+                streamRenderer.FinalizeInPlace(finalMsg.Content);
+                if (!ReferenceEquals(liveView.Document, streamRenderer.Document))
+                    liveView.Document = streamRenderer.Document;
+            }
+            _renderedAiMessages = _aiHistory.TakeLast(32).ToArray();
+            _transcriptPageOffset = _messageOffset + Math.Max(0, _aiHistory.Count - 32);
+            AiOlderMessages.Visibility = _transcriptPageOffset > 0 && (_settings.SaveAiChatHistory || _transcriptPageOffset > _messageOffset)
+                ? Visibility.Visible : Visibility.Collapsed;
+            AiLatestMessages.Visibility = _transcriptPageOffset + _renderedAiMessages.Length < _messageOffset + _aiHistory.Count
+                ? Visibility.Visible : Visibility.Collapsed;
+            UpdateAiIdentity();
+            UpdateAiWelcome();
+            UpdateAiMetadata();
+            if (follow) AiTranscriptScroll.ScrollToEnd();
+            UpdateAiScrollEdges();
+            if (_isParked) ScheduleAiTranscriptRelease();
+        }
+        else
+        {
+            RenderAiHistory();
+        }
+
         if (_aiMode) RefreshAiPanel();
     }
 

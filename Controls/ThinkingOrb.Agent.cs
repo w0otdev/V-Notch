@@ -1,7 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
-using System.Windows.Media.Effects;
 using VNotch.Interop;
 using VNotch.Services;
 
@@ -17,7 +16,6 @@ public sealed partial class ThinkingOrb
         new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender, OnRandomizeStatesChanged));
 
     private readonly DrawingVisual _outgoingAgent = new(), _incomingAgent = new();
-    private readonly BlurEffect _outgoingBlur = new() { Radius = 0 }, _incomingBlur = new() { Radius = 0 };
     private readonly TranslateTransform _outgoingSlide = new(), _incomingSlide = new();
     private AgentOrbSequence? _agentSequence;
     private ThinkingOrbState? _previousAgentState;
@@ -110,14 +108,11 @@ public sealed partial class ThinkingOrb
         double eased = AgentTransition.Progress;
         _incomingSlide.Y = (1 - eased) * 8;
         _outgoingSlide.Y = -eased * 8;
-        DrawAgentLayer(_incomingAgent, _incomingBlur, State, size, now, eased, (1 - eased) * 8 * size / 40);
+        DrawAgentLayer(_incomingAgent, State, size, now, eased, 1 - eased);
         if (eased < 1 && AgentTransition.Previous is { } previous)
-            DrawAgentLayer(_outgoingAgent, _outgoingBlur, previous, size, now, 1 - eased, eased * 8 * size / 40);
+            DrawAgentLayer(_outgoingAgent, previous, size, now, 1 - eased, eased);
         else
-        {
             using (_outgoingAgent.RenderOpen()) { }
-            _outgoingAgent.Effect = null;
-        }
     }
 
     private void PublishAgentTransition()
@@ -134,21 +129,37 @@ public sealed partial class ThinkingOrb
         AgentTransitionChanged?.Invoke(transition);
     }
 
-    private void DrawAgentLayer(DrawingVisual visual, BlurEffect blur, ThinkingOrbState state,
-        double size, double seconds, double opacity, double blurRadius)
+    private void DrawAgentLayer(DrawingVisual visual, ThinkingOrbState state,
+        double size, double seconds, double opacity, double defocus)
     {
         visual.Opacity = opacity;
-        blur.Radius = blurRadius;
-        visual.Effect = blurRadius > .01 ? blur : null;
         int count = AgentOrbGeometry.WriteFrame(_dots, state, size, seconds);
         double x = (ActualWidth - size) / 2, y = (ActualHeight - size) / 2;
+        double clampedDefocus = Math.Clamp(defocus, 0, 1);
+        double coreRadiusScale = 1 + clampedDefocus * 0.65;
+        double coreAlphaScale = 1 / (1 + clampedDefocus * 1.15);
+        bool drawHalo = clampedDefocus > 0.05;
+        double haloRadiusScale = 1 + clampedDefocus * 1.45;
+        double haloAlphaScale = clampedDefocus * 0.32;
         using var dc = visual.RenderOpen();
         for (int i = 0; i < count; i++)
         {
             var dot = _dots[i];
             int gray = (int)Math.Round(Math.Clamp(1 - dot.Ink, 0, 1) * 31);
-            int alpha = (int)Math.Round(Math.Clamp(dot.Alpha, 0, 1) * 15);
-            dc.DrawEllipse(ParticleBrushes[alpha * 32 + gray], null, new Point(dot.X + x, dot.Y + y), dot.Radius * DotScale, dot.Radius * DotScale);
+            double baseRadius = dot.Radius * DotScale;
+            var center = new Point(dot.X + x, dot.Y + y);
+            if (drawHalo)
+            {
+                int haloAlpha = (int)Math.Round(Math.Clamp(dot.Alpha * haloAlphaScale, 0, 1) * 15);
+                if (haloAlpha > 0)
+                {
+                    double haloR = baseRadius * haloRadiusScale;
+                    dc.DrawEllipse(ParticleBrushes[haloAlpha * 32 + gray], null, center, haloR, haloR);
+                }
+            }
+            int alpha = (int)Math.Round(Math.Clamp(dot.Alpha * coreAlphaScale, 0, 1) * 15);
+            double coreR = baseRadius * coreRadiusScale;
+            dc.DrawEllipse(ParticleBrushes[alpha * 32 + gray], null, center, coreR, coreR);
         }
     }
 
