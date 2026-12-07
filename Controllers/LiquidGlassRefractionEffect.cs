@@ -100,7 +100,6 @@ public sealed class LiquidGlassRefractionEffect : ShaderEffect
         UpdateShaderValue(GlowWeightProperty);
         UpdateShaderValue(GlowBiasProperty);
         UpdateShaderValue(GlowEdge0Property);
-        UpdateShaderValue(GlowEdge1Property);
         UpdateShaderValue(BlurRadiusProperty);
         UpdateShaderValue(ChromaProperty);
         UpdateShaderValue(SatFactorProperty);

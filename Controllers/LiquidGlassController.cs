@@ -326,12 +326,33 @@ public sealed partial class LiquidGlassController : IDisposable
             ? intervalMs
             : 1000.0 / (displayRefreshHz > 0 && !ultimateGpu ? Math.Min(configuredFps, displayRefreshHz) : Math.Max(1, configuredFps));
 
+    public void SetDpi(double dpi)
+    {
+        if (!double.IsFinite(dpi) || dpi < 48.0) return;
+        double clamped = Math.Clamp(dpi, 48.0, 576.0);
+        if (Math.Abs(Volatile.Read(ref _bitmapDpi) - clamped) < 0.5) return;
+        Volatile.Write(ref _bitmapDpi, clamped);
+        _mapsDirty = true;
+        _fullSurfaceCaptureBounds = null;
+        Interlocked.Increment(ref _refreshVersion);
+        SignalWakeEventSafe();
+        if (_gpuMode)
+            UpdateGpuHostSizeForDpi(clamped);
+    }
+
     private void RefreshDisplayCadence()
     {
         long now = Environment.TickCount64;
         if (now < _nextDisplayRefreshProbe) return;
         _nextDisplayRefreshProbe = now + 1000;
-        int? detected = GlassDisplayCadence.GetRefreshRate(_getHwnd());
+        IntPtr hwnd = _getHwnd();
+        if (hwnd != IntPtr.Zero)
+        {
+            uint dpiNow = GetDpiForWindow(hwnd);
+            if (dpiNow > 0)
+                SetDpi(dpiNow);
+        }
+        int? detected = GlassDisplayCadence.GetRefreshRate(hwnd);
         int hz = detected ?? 0;
         if (hz == _displayRefreshHz) return;
         Volatile.Write(ref _displayRefreshHz, hz);
@@ -503,7 +524,7 @@ public sealed partial class LiquidGlassController : IDisposable
         }
 
         uint dpiNow = GetDpiForWindow(_getHwnd());
-        _bitmapDpi = dpiNow > 0 ? dpiNow : 96;
+        Volatile.Write(ref _bitmapDpi, dpiNow > 0 ? dpiNow : 96.0);
         StartWorkerIfNeeded();
     }
 

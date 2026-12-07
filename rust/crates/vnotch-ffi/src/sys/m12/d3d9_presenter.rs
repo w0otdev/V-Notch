@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use vnotch_core::glass::score_d3d9_adapter_u16;
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND, LUID};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND, LUID, S_OK};
 use windows::Win32::Graphics::Direct3D9::{
     D3DADAPTER_IDENTIFIER9, D3DCREATE_FPU_PRESERVE, D3DCREATE_HARDWARE_VERTEXPROCESSING,
     D3DCREATE_MULTITHREADED, D3DDEVTYPE_HAL, D3DFMT_A8R8G8B8, D3DFMT_UNKNOWN, D3DFMT_X8R8G8B8,
@@ -122,12 +122,16 @@ impl D3D9Presenter {
         &self.adapter_name
     }
 
-    /// Checks D3D9Ex device health (`true` when `S_OK`, `false` when lost/hung/reset needed).
+    /// Checks D3D9Ex device health (`true` when `S_OK`, `false` when lost/occluded/mode-changed).
     #[must_use]
     pub fn check_device(&self, hwnd: isize) -> bool {
         let hwnd_w = HWND(hwnd as *mut c_void);
-        // SAFETY: `CheckDeviceState` returns `Ok(())` (`S_OK`) when device is healthy and ready to present.
-        unsafe { self.device9.CheckDeviceState(hwnd_w).is_ok() }
+        // SAFETY: `CheckDeviceState` returns `S_OK` when healthy; positive `S_PRESENT_*` codes
+        // (`S_PRESENT_OCCLUDED`, `S_PRESENT_MODE_CHANGED`) require recovery rather than `.is_ok()`.
+        unsafe {
+            (Interface::vtable(&self.device9).CheckDeviceState)(self.device9.as_raw(), hwnd_w)
+                == S_OK
+        }
     }
 
     /// Resets cached capture and blur targets without releasing the D3D9 device.

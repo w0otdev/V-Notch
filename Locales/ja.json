@@ -626,7 +626,7 @@
   "setup.directory.headline": "インストール先の選択",
   "setup.directory.invalid": "選択したインストール先は無効です。\n\n{0}",
   "setup.directory.required": "続行する前にインストール先フォルダーを選択してください。",
-  "setup.finish.description": "V-Notchのインストールが正常に完了しました。\\\n\\\n「完了」をクリックしてインストーラーを閉じ、V-Notchを起動します。",
+  "setup.finish.description": "V-Notchのインストールが正常に完了しました。\n\n「完了」をクリックしてインストーラーを閉じ、V-Notchを起動します。",
   "setup.finish.headline": "インストール完了",
   "setup.finish.launch": "今すぐV-Notchを起動する",
   "setup.install.closingRunning": "実行中の V-Notch を終了しています...",

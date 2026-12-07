@@ -626,7 +626,7 @@
   "setup.directory.headline": "Elegir ubicación de instalación",
   "setup.directory.invalid": "La ruta de instalación seleccionada no es válida.\n\n{0}",
   "setup.directory.required": "Elige una carpeta de instalación antes de continuar.",
-  "setup.finish.description": "V-Notch se ha instalado correctamente en su ordenador.\\\n\\\nHaga clic en Finalizar para cerrar el instalador e iniciar V-Notch.",
+  "setup.finish.description": "V-Notch se ha instalado correctamente en su ordenador.\n\nHaga clic en Finalizar para cerrar el instalador e iniciar V-Notch.",
   "setup.finish.headline": "Instalación Completada",
   "setup.finish.launch": "Ejecutar V-Notch ahora",
   "setup.install.closingRunning": "Cerrando instancias de V-Notch en ejecución...",

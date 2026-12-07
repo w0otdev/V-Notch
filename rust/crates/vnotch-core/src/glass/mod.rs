@@ -38,10 +38,12 @@ pub use policy::{
     prepare_lens_constants, refraction_amplitude, score_d3d9_adapter_u16, should_submit_frame,
 };
 pub use refraction::{
-    GlassEdge, GlassMapParams, RefractGatherConfig, RefractionLutParams, RoundedRectQuery,
-    SampleCoordInput, bilerp_channel, build_refraction_lut, build_refraction_rows,
-    build_refraction_rows_parallel, compute_squircle_lut, pack_sample_coord, refract_gather,
-    refract_gather_parallel, rounded_rect_edge, smoother01, value_noise,
+    GlassEdge, GlassMapOpticsExt, GlassMapParams, RefractGatherConfig, RefractionLutParams,
+    RoundedRectQuery, SampleCoordInput, bilerp_channel, build_refraction_lut,
+    build_refraction_rows, build_refraction_rows_parallel,
+    build_refraction_rows_parallel_with_ext, build_refraction_rows_with_ext, compute_squircle_lut,
+    pack_sample_coord, refract_gather, refract_gather_parallel, rounded_rect_edge,
+    rounded_rect_edge_superellipse, smoother01, value_noise,
 };
 
 #[cfg(test)]

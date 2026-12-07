@@ -626,7 +626,7 @@
   "setup.directory.headline": "Installationspfad wählen",
   "setup.directory.invalid": "Der ausgewählte Installationspfad ist ungültig.\n\n{0}",
   "setup.directory.required": "Wählen Sie vor dem Fortfahren einen Installationsordner.",
-  "setup.finish.description": "V-Notch wurde erfolgreich auf Ihrem Computer installiert.\\\n\\\nKlicken Sie auf Fertigstellen, um die Einrichtung zu schließen und V-Notch zu starten.",
+  "setup.finish.description": "V-Notch wurde erfolgreich auf Ihrem Computer installiert.\n\nKlicken Sie auf Fertigstellen, um die Einrichtung zu schließen und V-Notch zu starten.",
   "setup.finish.headline": "Installation abgeschlossen",
   "setup.finish.launch": "V-Notch jetzt starten",
   "setup.install.closingRunning": "Laufende V-Notch-Instanzen werden geschlossen...",

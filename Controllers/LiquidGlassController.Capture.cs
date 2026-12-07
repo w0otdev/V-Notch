@@ -26,16 +26,25 @@ public sealed partial class LiquidGlassController : IDisposable
         int NotchOffX, int NotchOffY,
         double MinHalf, int Margin,
         int SrcW, int SrcH,
-        int PhysSrcW, int PhysSrcH,
         int SrcX, int SrcY,
         int CaptureShiftX, int CaptureShiftY,
         int MapCaptureShiftY);
 
     private readonly record struct BackdropCaptureParams(
         int SrcX, int SrcY, int SrcW, int SrcH,
-        int PhysSrcW, int PhysSrcH,
         int RegionY, int DisplayH,
-        bool UseMag, IntPtr ScreenDc);
+        bool UseMag, IntPtr ScreenDc)
+    {
+        // Compatibility constructor retained for reflection-based capture tests.
+        public BackdropCaptureParams(
+            int srcX, int srcY, int srcW, int srcH,
+            int _, int __,
+            int regionY, int displayH,
+            bool useMag, IntPtr screenDc)
+            : this(srcX, srcY, srcW, srcH, regionY, displayH, useMag, screenDc)
+        {
+        }
+    }
 
     private readonly record struct FrameRenderContext(
         bool GpuMode, bool UseMag, bool MapsChanged,
@@ -97,7 +106,7 @@ public sealed partial class LiquidGlassController : IDisposable
                 _magnifierProbeUntilTicks = now + 100;
             }
             var probe = ComputeFrameDimensions(region, p, gpuMode, displayW, displayH);
-            if (TryRestoreMagnifier(probe.SrcX, probe.SrcY, probe.PhysSrcW, probe.PhysSrcH))
+            if (TryRestoreMagnifier(probe.SrcX, probe.SrcY, probe.SrcW, probe.SrcH))
                 _magnifierProbeUntilTicks = 0;
         }
         bool useMag = !_exactBitBltCapture && _magReady && _mag != null;
@@ -137,14 +146,15 @@ public sealed partial class LiquidGlassController : IDisposable
         // A GPU-native lens renders the active crop; pooled capacity handles growth.
         // Full-surface capture remains for the legacy presentation path.
         bool fullSurface = gpuMode && CaptureFullSurface && !UsesNativeRefraction;
-        double scale = (!gpuMode && _animating) ? 0.5 : 1.0;
-        int outW = Math.Max(8, (int)Math.Round(displayW * scale));
-        int outH = Math.Max(8, (int)Math.Round(displayH * scale));
-        double outScale = displayW > 0 ? (double)outW / displayW * (_bitmapDpi / 96.0) : 1.0;
+        double bitmapDpi = Volatile.Read(ref _bitmapDpi);
+        double dpiScale = bitmapDpi > 0 ? bitmapDpi / 96.0 : 1.0;
+        int outW = Math.Max(8, displayW);
+        int outH = Math.Max(8, displayH);
+        double outScale = displayW > 0 ? (double)outW / displayW * dpiScale : 1.0;
 
         int overscan = gpuMode
             ? 0
-            : Math.Clamp((int)Math.Round(80 * (_bitmapDpi / 96.0)), 64, 150);
+            : Math.Clamp((int)Math.Round(80 * dpiScale), 64, 150);
         int bufW = outW + overscan * 2;
         int bufH = outH + overscan;
         int notchOffX = overscan;
@@ -167,18 +177,12 @@ public sealed partial class LiquidGlassController : IDisposable
         int srcW = (fullSurface) ? SurfaceWidth : bufW + margin * 2;
         int srcH = (fullSurface) ? SurfaceHeight : bufH + margin * 2;
 
-        double inv = 1.0 / scale;
-        int physMargin = (int)Math.Round(margin * inv);
-        int physNotchOffX = (int)Math.Round(notchOffX * inv);
-        int physSrcW = (int)Math.Round(srcW * inv);
-        int physSrcH = (int)Math.Round(srcH * inv);
-
-        int requestedSrcX = region.X - physNotchOffX - physMargin;
+        int requestedSrcX = region.X - notchOffX - margin;
         if (fullSurface)
             requestedSrcX -= (_maxRegionW - displayW) / 2;
-        int requestedSrcY = region.Y - physMargin;
-        int srcX = ClampCaptureOriginToVirtualDesktop(requestedSrcX, physSrcW, horizontal: true);
-        int srcY = ClampCaptureOriginToVirtualDesktop(requestedSrcY, physSrcH, horizontal: false);
+        int requestedSrcY = region.Y - margin;
+        int srcX = ClampCaptureOriginToVirtualDesktop(requestedSrcX, srcW, horizontal: true);
+        int srcY = ClampCaptureOriginToVirtualDesktop(requestedSrcY, srcH, horizontal: false);
         if (fullSurface)
         {
             int samplingPad = Math.Min(requiredMargin, margin);
@@ -187,17 +191,17 @@ public sealed partial class LiquidGlassController : IDisposable
             int neededTop = ClampCaptureOriginToVirtualDesktop(
                 region.Y - samplingPad, displayH + samplingPad * 2, horizontal: false);
             if (_fullSurfaceCaptureBounds is { } previous &&
-                previous.Width == physSrcW && previous.Height == physSrcH &&
-                ClampCaptureOriginToVirtualDesktop(previous.X, physSrcW, horizontal: true) == previous.X &&
-                ClampCaptureOriginToVirtualDesktop(previous.Y, physSrcH, horizontal: false) == previous.Y &&
+                previous.Width == srcW && previous.Height == srcH &&
+                ClampCaptureOriginToVirtualDesktop(previous.X, srcW, horizontal: true) == previous.X &&
+                ClampCaptureOriginToVirtualDesktop(previous.Y, srcH, horizontal: false) == previous.Y &&
                 neededLeft >= previous.X && neededTop >= previous.Y &&
-                neededLeft + displayW + samplingPad * 2 <= previous.X + physSrcW &&
-                neededTop + displayH + samplingPad * 2 <= previous.Y + physSrcH)
+                neededLeft + displayW + samplingPad * 2 <= previous.X + srcW &&
+                neededTop + displayH + samplingPad * 2 <= previous.Y + srcH)
             {
                 srcX = previous.X;
                 srcY = previous.Y;
             }
-            _fullSurfaceCaptureBounds = (srcX, srcY, physSrcW, physSrcH);
+            _fullSurfaceCaptureBounds = (srcX, srcY, srcW, srcH);
         }
         else
         {
@@ -214,7 +218,6 @@ public sealed partial class LiquidGlassController : IDisposable
             notchOffX, notchOffY,
             minHalf, margin,
             srcW, srcH,
-            physSrcW, physSrcH,
             srcX, srcY,
             captureShiftX, captureShiftY,
             mapCaptureShiftY);
@@ -231,7 +234,7 @@ public sealed partial class LiquidGlassController : IDisposable
 
             var captureParams = new BackdropCaptureParams(
                 dims.SrcX, dims.SrcY, dims.SrcW, dims.SrcH,
-                dims.PhysSrcW, dims.PhysSrcH, region.Y, ctx.DisplayH, ctx.UseMag, screenDc);
+                region.Y, ctx.DisplayH, ctx.UseMag, screenDc);
             if (!CaptureBackdrop(captureParams))
                 return false;
 

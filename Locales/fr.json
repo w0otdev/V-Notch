@@ -626,7 +626,7 @@
   "setup.directory.headline": "Choisir le dossier d'installation",
   "setup.directory.invalid": "Le chemin d’installation sélectionné n’est pas valide.\n\n{0}",
   "setup.directory.required": "Choisissez un dossier d’installation avant de continuer.",
-  "setup.finish.description": "V-Notch a été installé avec succès sur votre ordinateur.\\\n\\\nCliquez sur Terminer pour fermer l'assistant et lancer V-Notch.",
+  "setup.finish.description": "V-Notch a été installé avec succès sur votre ordinateur.\n\nCliquez sur Terminer pour fermer l'assistant et lancer V-Notch.",
   "setup.finish.headline": "Installation terminée",
   "setup.finish.launch": "Lancer V-Notch maintenant",
   "setup.install.closingRunning": "Fermeture des instances de V-Notch en cours d'exécution...",

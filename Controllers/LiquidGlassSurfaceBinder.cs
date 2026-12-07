@@ -69,6 +69,9 @@ internal sealed class LiquidGlassSurfaceBinder
         _specular.Visibility = visibility;
     }
 
+    private static double ComputeOuterRimOpacity(double edgeHighlight) =>
+        Math.Clamp(edgeHighlight * 0.50, 0.0, 0.65);
+
     /// <summary>GPU mode: the shader draws the optics, so only the outer rim keeps an opacity.</summary>
     public void ApplyGpuRimOpacities(double edgeHighlight)
     {
@@ -79,7 +82,7 @@ internal sealed class LiquidGlassSurfaceBinder
         GlassVisualUpdates.SetDouble(_fresnel, UIElement.OpacityProperty, 0);
         GlassVisualUpdates.SetDouble(_innerFresnel, UIElement.OpacityProperty, 0);
         GlassVisualUpdates.SetDouble(_specular, UIElement.OpacityProperty, 0);
-        GlassVisualUpdates.SetDouble(_rim, UIElement.OpacityProperty, Math.Clamp(edgeHighlight * 0.50, 0.0, 0.65));
+        GlassVisualUpdates.SetDouble(_rim, UIElement.OpacityProperty, ComputeOuterRimOpacity(edgeHighlight));
     }
 
     /// <summary>CPU mode: derives every rim layer opacity from the configured optics levels.</summary>
@@ -90,8 +93,8 @@ internal sealed class LiquidGlassSurfaceBinder
         var opacities = M12Native.ComputeCpuRimOpacities(edgeHighlight, specular, fresnel, chroma);
         _activeFresnelLevel = opacities.ActiveFresnel;
 
-        // A square-root response preserves a delicate rim at low slider values
-        GlassVisualUpdates.SetDouble(_rim, UIElement.OpacityProperty, opacities.Rim);
+        // Match GPU outer rim intensity so GPU<->CPU transitions do not flash rim brightness.
+        GlassVisualUpdates.SetDouble(_rim, UIElement.OpacityProperty, ComputeOuterRimOpacity(edgeHighlight));
         GlassVisualUpdates.SetDouble(_depthRim, UIElement.OpacityProperty, opacities.DepthRim);
         GlassVisualUpdates.SetDouble(_fresnelBloom, UIElement.OpacityProperty, opacities.FresnelBloom);
         GlassVisualUpdates.SetDouble(_fresnel, UIElement.OpacityProperty, opacities.Fresnel);

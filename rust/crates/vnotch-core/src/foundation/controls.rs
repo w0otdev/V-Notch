@@ -203,6 +203,16 @@ pub fn word_clock_format_time(input: &WordClockInput<'_>) -> String {
         "de" => format_word_clock_de(&mut out, input.prefix, hour12, min),
         "ja" => format_word_clock_ja(&mut out, input, hour12, min),
         "hi" => format_word_clock_hi(&mut out, input, hour12, min),
+        "zh" => format_word_clock_zh(&mut out, input, hour12, min),
+        "ko" => format_word_clock_ko(&mut out, input, hour12, min),
+        "ar" => format_word_clock_ar(&mut out, input, hour12, min),
+        "id" => format_word_clock_id(&mut out, input, hour12, min),
+        "it" => format_word_clock_it(&mut out, input, hour12, min),
+        "pt" => format_word_clock_pt(&mut out, input, hour12, min),
+        "nl" => format_word_clock_nl(&mut out, input, hour12, min),
+        "tr" => format_word_clock_tr(&mut out, input.prefix, hour12, min),
+        "ru" => format_word_clock_ru(&mut out, input, hour12, min),
+        "pl" => format_word_clock_pl(&mut out, input.prefix, hour12, min),
         _ => {
             out.push_str(input.prefix);
             out.push('\n');
@@ -303,6 +313,396 @@ fn format_word_clock_hi(out: &mut String, input: &WordClockInput<'_>, hour12: us
         out.push_str(" बजकर\n");
         out.push_str(HI_NUMBERS[min]);
         out.push_str(" मिनट");
+    }
+}
+
+const ZH_HOURS: [&str; 12] = [
+    "十二", "一", "两", "三", "四", "五", "六", "七", "八", "九", "十", "十一",
+];
+
+fn format_word_clock_zh(out: &mut String, input: &WordClockInput<'_>, hour12: usize, min: usize) {
+    out.push_str(input.prefix);
+    out.push('\n');
+    out.push_str(ZH_HOURS[hour12 % 12]);
+    if min == 0 {
+        out.push_str(if input.oclock.is_empty() { "点整" } else { input.oclock });
+    } else {
+        out.push_str("点\n");
+        if min < 10 {
+            out.push('零');
+        }
+        append_ja_number(out, min);
+        out.push('分');
+    }
+}
+
+const KO_HOURS: [&str; 12] = [
+    "열두", "한", "두", "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉", "열", "열한",
+];
+const KO_SINO: [&str; 10] = ["영", "일", "이", "삼", "사", "오", "육", "칠", "팔", "구"];
+
+fn append_ko_sino_number(out: &mut String, value: usize) {
+    if value < 10 {
+        out.push_str(KO_SINO[value]);
+        return;
+    }
+    let tens = value / 10;
+    let unit = value % 10;
+    if tens > 1 {
+        out.push_str(KO_SINO[tens]);
+    }
+    out.push('십');
+    if unit != 0 {
+        out.push_str(KO_SINO[unit]);
+    }
+}
+
+fn format_word_clock_ko(out: &mut String, input: &WordClockInput<'_>, hour12: usize, min: usize) {
+    out.push_str(input.prefix);
+    out.push('\n');
+    out.push_str(KO_HOURS[hour12 % 12]);
+    out.push('시');
+    if min == 0 {
+        if !input.oclock.is_empty() {
+            out.push('\n');
+            out.push_str(input.oclock);
+        }
+    } else {
+        out.push('\n');
+        append_ko_sino_number(out, min);
+        out.push('분');
+    }
+}
+
+const AR_HOURS: [&str; 12] = [
+    "الثانية عشرة",
+    "الواحدة",
+    "الثانية",
+    "الثالثة",
+    "الرابعة",
+    "الخامسة",
+    "السادسة",
+    "السابعة",
+    "الثامنة",
+    "التاسعة",
+    "العاشرة",
+    "الحادية عشرة",
+];
+const AR_UNITS: [&str; 10] = [
+    "صفر", "واحدة", "اثنتان", "ثلاث", "أربع", "خمس", "ست", "سبع", "ثمان", "تسع",
+];
+const AR_TEENS: [&str; 10] = [
+    "عشر",
+    "إحدى عشرة",
+    "اثنتا عشرة",
+    "ثلاث عشرة",
+    "أربع عشرة",
+    "خمس عشرة",
+    "ست عشرة",
+    "سبع عشرة",
+    "ثماني عشرة",
+    "تسع عشرة",
+];
+const AR_TENS: [&str; 6] = ["", "", "عشرون", "ثلاثون", "أربعون", "خمسون"];
+
+fn append_ar_minute(out: &mut String, value: usize) {
+    if value < 10 {
+        out.push_str(AR_UNITS[value]);
+    } else if value < 20 {
+        out.push_str(AR_TEENS[value - 10]);
+    } else {
+        let unit = value % 10;
+        if unit != 0 {
+            out.push_str(AR_UNITS[unit]);
+            out.push_str(" و");
+        }
+        out.push_str(AR_TENS[value / 10]);
+    }
+}
+
+fn format_word_clock_ar(out: &mut String, input: &WordClockInput<'_>, hour12: usize, min: usize) {
+    out.push_str(input.prefix);
+    out.push('\n');
+    out.push_str(AR_HOURS[hour12 % 12]);
+    if min == 0 {
+        if !input.oclock.is_empty() {
+            out.push('\n');
+            out.push_str(input.oclock);
+        }
+    } else {
+        out.push_str("\nو");
+        append_ar_minute(out, min);
+    }
+}
+
+const ID_UNITS: [&str; 10] = [
+    "nol", "satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan",
+];
+
+fn append_id_number(out: &mut String, value: usize) {
+    if value < 10 {
+        out.push_str(ID_UNITS[value]);
+    } else if value == 10 {
+        out.push_str("sepuluh");
+    } else if value == 11 {
+        out.push_str("sebelas");
+    } else if value < 20 {
+        out.push_str(ID_UNITS[value - 10]);
+        out.push_str(" belas");
+    } else {
+        out.push_str(ID_UNITS[value / 10]);
+        out.push_str(" puluh");
+        let unit = value % 10;
+        if unit != 0 {
+            out.push(' ');
+            out.push_str(ID_UNITS[unit]);
+        }
+    }
+}
+
+fn format_word_clock_id(out: &mut String, input: &WordClockInput<'_>, hour12: usize, min: usize) {
+    out.push_str(input.prefix);
+    out.push('\n');
+    append_id_number(out, hour12);
+    if min == 0 {
+        if !input.oclock.is_empty() {
+            out.push('\n');
+            out.push_str(input.oclock);
+        }
+    } else {
+        out.push_str("\nlewat ");
+        append_id_number(out, min);
+    }
+}
+
+const IT_SMALL: [&str; 20] = [
+    "zero", "uno", "due", "tre", "quattro", "cinque", "sei", "sette", "otto", "nove", "dieci",
+    "undici", "dodici", "tredici", "quattordici", "quindici", "sedici", "diciassette", "diciotto",
+    "diciannove",
+];
+const IT_TENS: [&str; 6] = ["", "", "venti", "trenta", "quaranta", "cinquanta"];
+
+fn append_it_number(out: &mut String, value: usize) {
+    if value < IT_SMALL.len() {
+        out.push_str(IT_SMALL[value]);
+        return;
+    }
+    let tens = IT_TENS[value / 10];
+    let unit = value % 10;
+    if unit == 1 || unit == 8 {
+        out.push_str(&tens[..tens.len() - 1]);
+    } else {
+        out.push_str(tens);
+    }
+    if unit != 0 {
+        out.push_str(IT_SMALL[unit]);
+    }
+}
+
+fn format_word_clock_it(out: &mut String, input: &WordClockInput<'_>, hour12: usize, min: usize) {
+    out.push_str(if hour12 == 1 { "È l'" } else { input.prefix });
+    out.push('\n');
+    if hour12 == 1 {
+        out.push_str("una");
+    } else {
+        append_it_number(out, hour12);
+    }
+    if min == 0 {
+        if !input.oclock.is_empty() {
+            out.push('\n');
+            out.push_str(input.oclock);
+        }
+    } else {
+        out.push_str("\ne ");
+        append_it_number(out, min);
+    }
+}
+
+const PT_SMALL: [&str; 20] = [
+    "zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "onze",
+    "doze", "treze", "catorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove",
+];
+const PT_TENS: [&str; 6] = ["", "", "vinte", "trinta", "quarenta", "cinquenta"];
+
+fn append_pt_number(out: &mut String, value: usize) {
+    if value < PT_SMALL.len() {
+        out.push_str(PT_SMALL[value]);
+        return;
+    }
+    out.push_str(PT_TENS[value / 10]);
+    let unit = value % 10;
+    if unit != 0 {
+        out.push_str(" e ");
+        out.push_str(PT_SMALL[unit]);
+    }
+}
+
+fn format_word_clock_pt(out: &mut String, input: &WordClockInput<'_>, hour12: usize, min: usize) {
+    out.push_str(if hour12 == 1 { "É" } else { input.prefix });
+    out.push('\n');
+    match hour12 {
+        1 => out.push_str("uma"),
+        2 => out.push_str("duas"),
+        _ => append_pt_number(out, hour12),
+    }
+    if min == 0 {
+        if hour12 == 1 {
+            out.push_str("\nhora");
+        } else if !input.oclock.is_empty() {
+            out.push('\n');
+            out.push_str(input.oclock);
+        }
+    } else {
+        out.push_str("\ne ");
+        append_pt_number(out, min);
+    }
+}
+
+const NL_SMALL: [&str; 20] = [
+    "nul", "een", "twee", "drie", "vier", "vijf", "zes", "zeven", "acht", "negen", "tien", "elf",
+    "twaalf", "dertien", "veertien", "vijftien", "zestien", "zeventien", "achttien", "negentien",
+];
+const NL_TENS: [&str; 6] = ["", "", "twintig", "dertig", "veertig", "vijftig"];
+
+fn append_nl_number(out: &mut String, value: usize) {
+    if value < NL_SMALL.len() {
+        out.push_str(NL_SMALL[value]);
+        return;
+    }
+    let unit = value % 10;
+    if unit == 0 {
+        out.push_str(NL_TENS[value / 10]);
+        return;
+    }
+    out.push_str(NL_SMALL[unit]);
+    out.push_str(if unit == 2 || unit == 3 { "ën" } else { "en" });
+    out.push_str(NL_TENS[value / 10]);
+}
+
+fn format_word_clock_nl(out: &mut String, input: &WordClockInput<'_>, hour12: usize, min: usize) {
+    out.push_str(input.prefix);
+    out.push('\n');
+    append_nl_number(out, hour12);
+    out.push(' ');
+    out.push_str(if input.oclock.is_empty() { "uur" } else { input.oclock });
+    if min != 0 {
+        out.push('\n');
+        append_nl_number(out, min);
+    }
+}
+
+const TR_UNITS: [&str; 10] = [
+    "sıfır", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz",
+];
+const TR_TENS: [&str; 6] = ["", "on", "yirmi", "otuz", "kırk", "elli"];
+
+fn append_tr_number(out: &mut String, value: usize) {
+    if value < 10 {
+        out.push_str(TR_UNITS[value]);
+        return;
+    }
+    out.push_str(TR_TENS[value / 10]);
+    let unit = value % 10;
+    if unit != 0 {
+        out.push(' ');
+        out.push_str(TR_UNITS[unit]);
+    }
+}
+
+fn format_word_clock_tr(out: &mut String, prefix: &str, hour12: usize, min: usize) {
+    out.push_str(prefix);
+    out.push('\n');
+    append_tr_number(out, hour12);
+    if min != 0 {
+        out.push('\n');
+        append_tr_number(out, min);
+    }
+}
+
+const RU_SMALL: [&str; 20] = [
+    "ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять",
+    "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать",
+    "семнадцать", "восемнадцать", "девятнадцать",
+];
+const RU_TENS: [&str; 6] = ["", "", "двадцать", "тридцать", "сорок", "пятьдесят"];
+
+fn append_ru_number(out: &mut String, value: usize, feminine: bool) {
+    if value < RU_SMALL.len() {
+        out.push_str(match (feminine, value) {
+            (true, 1) => "одна",
+            (true, 2) => "две",
+            _ => RU_SMALL[value],
+        });
+        return;
+    }
+    out.push_str(RU_TENS[value / 10]);
+    let unit = value % 10;
+    if unit != 0 {
+        out.push(' ');
+        out.push_str(match (feminine, unit) {
+            (true, 1) => "одна",
+            (true, 2) => "две",
+            _ => RU_SMALL[unit],
+        });
+    }
+}
+
+fn format_word_clock_ru(out: &mut String, input: &WordClockInput<'_>, hour12: usize, min: usize) {
+    out.push_str(input.prefix);
+    out.push('\n');
+    if hour12 == 1 {
+        out.push_str("час");
+    } else {
+        append_ru_number(out, hour12, false);
+        out.push_str(match hour12 {
+            2..=4 => " часа",
+            _ => " часов",
+        });
+    }
+    if min == 0 {
+        if !input.oclock.is_empty() {
+            out.push('\n');
+            out.push_str(input.oclock);
+        }
+    } else {
+        out.push('\n');
+        append_ru_number(out, min, true);
+    }
+}
+
+const PL_HOURS: [&str; 12] = [
+    "dwunasta", "pierwsza", "druga", "trzecia", "czwarta", "piąta", "szósta", "siódma", "ósma",
+    "dziewiąta", "dziesiąta", "jedenasta",
+];
+const PL_SMALL: [&str; 20] = [
+    "zero", "jeden", "dwa", "trzy", "cztery", "pięć", "sześć", "siedem", "osiem", "dziewięć",
+    "dziesięć", "jedenaście", "dwanaście", "trzynaście", "czternaście", "piętnaście", "szesnaście",
+    "siedemnaście", "osiemnaście", "dziewiętnaście",
+];
+const PL_TENS: [&str; 6] = [
+    "", "", "dwadzieścia", "trzydzieści", "czterdzieści", "pięćdziesiąt",
+];
+
+fn append_pl_number(out: &mut String, value: usize) {
+    if value < PL_SMALL.len() {
+        out.push_str(PL_SMALL[value]);
+        return;
+    }
+    out.push_str(PL_TENS[value / 10]);
+    let unit = value % 10;
+    if unit != 0 {
+        out.push(' ');
+        out.push_str(PL_SMALL[unit]);
+    }
+}
+
+fn format_word_clock_pl(out: &mut String, prefix: &str, hour12: usize, min: usize) {
+    out.push_str(prefix);
+    out.push('\n');
+    out.push_str(PL_HOURS[hour12 % 12]);
+    if min != 0 {
+        out.push('\n');
+        append_pl_number(out, min);
     }
 }
 
@@ -965,6 +1365,17 @@ fn snap_and_clamp(value: f64, min_val: f64, max_val: f64, step: f64) -> f64 {
     }
 }
 
+const MAX_VISUAL_SLIDER_TICKS: i32 = 40;
+
+const fn cap_visual_tick_count(raw: i32) -> i32 {
+    if raw <= MAX_VISUAL_SLIDER_TICKS {
+        return raw;
+    }
+    let stride = (raw + MAX_VISUAL_SLIDER_TICKS - 1) / MAX_VISUAL_SLIDER_TICKS;
+    let reduced = raw / stride;
+    if reduced < 1 { 1 } else { reduced }
+}
+
 /// Computes normalized fraction, effective step, tick count, and snapped value for an elastic slider.
 #[must_use]
 pub fn elastic_slider_compute_metrics(
@@ -989,7 +1400,7 @@ pub fn elastic_slider_compute_metrics(
                     reason = "Explicitly checked < i32::MAX"
                 )]
                 let c = rounded as i32;
-                tick_count = c.max(1);
+                tick_count = cap_visual_tick_count(c.max(1));
             }
         }
     }
@@ -1019,9 +1430,9 @@ pub fn elastic_slider_compute_indicator_layout(
     }
     let fraction = normalized_fraction(input.value, input.min_val, input.max_val);
     let fill_width = input.width * fraction;
-    let clamped_center = fill_width.clamp(input.track_edge_pad, input.width - input.track_edge_pad);
+    let center = input.track_edge_pad + fraction * usable;
     Ok(ElasticSliderIndicatorLayout {
-        target_left: clamped_center - (input.indicator_width * 0.5),
+        target_left: center - (input.indicator_width * 0.5),
         fill_width,
     })
 }
@@ -1200,6 +1611,57 @@ mod tests {
             60
         );
         assert_eq!(segs.iter().filter(|s| s.is_major).count(), 12);
+    }
+
+    #[test]
+    fn word_clock_formats_all_additional_supported_locales_without_english() {
+        let cases = [
+            ("zh", 11, 25, "现在是", "点整", "现在是\n十一点\n二十五分"),
+            ("zh", 14, 0, "现在是", "点整", "现在是\n两点整"),
+            ("ko", 11, 25, "현재 시각은", "정각", "현재 시각은\n열한시\n이십오분"),
+            ("ko", 12, 0, "현재 시각은", "정각", "현재 시각은\n열두시\n정각"),
+            ("ar", 12, 25, "الساعة الآن", "تماماً", "الساعة الآن\nالثانية عشرة\nوخمس وعشرون"),
+            ("ar", 1, 0, "الساعة الآن", "تماماً", "الساعة الآن\nالواحدة\nتماماً"),
+            ("id", 11, 25, "Pukul", "tepat", "Pukul\nsebelas\nlewat dua puluh lima"),
+            ("it", 13, 0, "Sono le", "in punto", "È l'\nuna\nin punto"),
+            ("pt", 14, 15, "São", "horas", "São\nduas\ne quinze"),
+            ("nl", 11, 22, "Het is", "uur", "Het is\nelf uur\ntweeëntwintig"),
+            ("tr", 11, 25, "Saat", "", "Saat\non bir\nyirmi beş"),
+            ("ru", 13, 21, "Сейчас", "ровно", "Сейчас\nчас\nдвадцать одна"),
+            ("pl", 11, 25, "Jest godzina", "", "Jest godzina\njedenasta\ndwadzieścia pięć"),
+        ];
+        for (lang, hour24, minute, prefix, oclock, expected) in cases {
+            let actual = word_clock_format_time(&WordClockInput {
+                lang,
+                hour24,
+                minute,
+                prefix,
+                oclock,
+            });
+            assert_eq!(actual, expected, "locale {lang}");
+        }
+    }
+
+    #[test]
+    fn elastic_slider_aligns_indicator_with_usable_track_and_caps_visual_ticks() {
+        let layout = elastic_slider_compute_indicator_layout(&ElasticSliderLayoutInput {
+            value: 25.0,
+            min_val: 0.0,
+            max_val: 100.0,
+            width: 300.0,
+            track_edge_pad: 10.0,
+            indicator_width: 4.0,
+        })
+        .unwrap();
+        // Usable width is 280; 25% maps to x = 10 + 70 = 80, target_left = 78.
+        assert!((layout.target_left - 78.0).abs() < 1e-9);
+        assert!((layout.fill_width - 75.0).abs() < 1e-9);
+
+        let high = elastic_slider_compute_metrics(150.0, 0.0, 300.0, 1.0);
+        assert!(high.tick_count <= MAX_VISUAL_SLIDER_TICKS);
+        assert!(high.tick_count >= 20);
+        let normal = elastic_slider_compute_metrics(5.0, 0.0, 10.0, 1.0);
+        assert_eq!(normal.tick_count, 10);
     }
 
     proptest! {

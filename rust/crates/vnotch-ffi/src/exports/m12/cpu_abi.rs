@@ -7,13 +7,14 @@
 
 use vnotch_core::glass::{
     BackdropOptics, BackdropSampleRect, DynamicFresnelInput, DynamicFresnelStep, FrameSubmitQuery,
-    GlassInteractionState, GlassMapParams, HorizontalBlurRegion, RefractGatherConfig,
-    RefractionLutParams, SamplingMarginParams, VerticalBlurRegion, analyze_backdrop_samples,
-    box_blur_horizontal, box_blur_horizontal_parallel, build_refraction_lut, build_refraction_rows,
-    build_refraction_rows_parallel, clamp_capture_origin, compute_capture_interval_ms,
-    compute_cpu_rim_opacities, compute_rim_width, compute_sampling_margin, compute_squircle_lut,
-    edge_bend_gain, frame_fingerprint_fnv1a, gaussian_box_radii, refraction_amplitude,
-    sample_backdrop_optics, should_submit_frame, step_dynamic_fresnel,
+    GlassInteractionState, GlassMapOpticsExt, GlassMapParams, HorizontalBlurRegion,
+    RefractGatherConfig, RefractionLutParams, SamplingMarginParams, VerticalBlurRegion,
+    analyze_backdrop_samples, box_blur_horizontal, box_blur_horizontal_parallel,
+    build_refraction_lut, build_refraction_rows_parallel_with_ext, build_refraction_rows_with_ext,
+    clamp_capture_origin, compute_capture_interval_ms, compute_cpu_rim_opacities,
+    compute_rim_width, compute_sampling_margin, compute_squircle_lut, edge_bend_gain,
+    frame_fingerprint_fnv1a, gaussian_box_radii, refraction_amplitude, sample_backdrop_optics,
+    should_submit_frame, step_dynamic_fresnel,
 };
 
 use super::pods::{
@@ -217,6 +218,16 @@ pub(crate) fn build_refraction_rows_inner(
     y_range: Option<(i32, i32)>,
     out_map: *mut i32,
 ) -> Result<(), VnStatus> {
+    build_refraction_rows_inner_ext(params, GlassMapOpticsExt::default(), (lut, lut_len), y_range, out_map)
+}
+
+pub(crate) fn build_refraction_rows_inner_ext(
+    params: &GlassMapParams,
+    ext: GlassMapOpticsExt,
+    (lut, lut_len): (*const f64, i32),
+    y_range: Option<(i32, i32)>,
+    out_map: *mut i32,
+) -> Result<(), VnStatus> {
     let lut_u = usize::try_from(lut_len).map_err(|_| VnStatus::InvalidArg)?;
     if !valid_ptr(lut) || !valid_mut_ptr(out_map) || lut_u <= 1 {
         return Err(VnStatus::InvalidArg);
@@ -238,8 +249,8 @@ pub(crate) fn build_refraction_rows_inner(
         )
     };
     match y_range {
-        Some(r) => build_refraction_rows(params, lut_s, r, map_s),
-        None => build_refraction_rows_parallel(params, lut_s, map_s),
+        Some(r) => build_refraction_rows_with_ext(params, ext, lut_s, r, map_s),
+        None => build_refraction_rows_parallel_with_ext(params, ext, lut_s, map_s),
     }
     .map_err(|ref e| map_core_err(e))
 }
@@ -531,6 +542,26 @@ pub extern "system" fn vn_glass_build_refraction_map_v2(
     ffi_guard(|| {
         let p = map_params_from_v2(&read_req(params)?);
         build_refraction_rows_inner(&p, (lut, lut_len), None, out_map)
+    })
+}
+
+/// Full-frame `rayon` refraction map builder with superellipse power and top-center distortion anchoring (`vn_glass_build_refraction_map_v3`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_glass_build_refraction_map_v3(
+    params: *const VnGlassMapParamsV2,
+    power_factor: f64,
+    anchor_top_center: u8,
+    lut: *const f64,
+    lut_len: i32,
+    out_map: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let p = map_params_from_v2(&read_req(params)?);
+        let ext = GlassMapOpticsExt {
+            power_factor,
+            anchor_top_center_distortion: anchor_top_center != 0,
+        };
+        build_refraction_rows_inner_ext(&p, ext, (lut, lut_len), None, out_map)
     })
 }
 

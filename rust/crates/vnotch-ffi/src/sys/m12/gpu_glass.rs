@@ -1086,7 +1086,7 @@ impl GpuGlass {
         self.track.capture_interval_ticks = ticks;
         if let Some(ref session) = self.cap.capture_session {
             let _ =
-                session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
+                session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ticks });
         }
     }
 
@@ -1773,7 +1773,12 @@ impl GpuGlass {
             if hr == DXGI_ERROR_UNSUPPORTED || hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
                 return self.start_graphics_capture(wanted);
             }
-            if hr == E_ACCESSDENIED || hr.is_err() {
+            if hr == E_ACCESSDENIED {
+                // Transient desktop switch (Win+L / UAC): recover quickly (~75 ms) instead of 1 s stall.
+                self.track.retry_at_ms = now_ms() + 75;
+                return false;
+            }
+            if hr.is_err() {
                 return false;
             }
             self.output_desc = desc;
@@ -1847,6 +1852,9 @@ impl GpuGlass {
             return None;
         };
         configure_capture_session(&session);
+        let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan {
+            Duration: self.track.capture_interval_ticks,
+        });
         self.track.borderless_result = request_borderless_once().0;
         if session.StartCapture().is_err() {
             let _ = session.Close();
@@ -2826,12 +2834,12 @@ fn finish_wb_validation(
     fresh: bool,
     changed: &mut bool,
 ) -> bool {
-    if wb.valid
-        && fresh
+    if (!wb.valid || fresh)
         && let Some(ref ctx3) = wb.context3
         && !wb.validation_done.is_null()
     {
-        // SAFETY: flushes and waits up to 1 ms for occlusion completion.
+        // SAFETY: flushes and waits up to 1 ms for occlusion completion so
+        // resize frames validate immediately instead of stalling at 0 FPS.
         unsafe {
             ctx3.Flush1(D3D11_CONTEXT_TYPE_ALL, Some(wb.validation_done.0));
             let _ = WaitForSingleObject(wb.validation_done.0, 1);
@@ -2842,7 +2850,11 @@ fn finish_wb_validation(
         unsafe {
             context.Flush();
         }
-        true
+        if !wb.valid {
+            !wb.complete_validation(changed).is_err()
+        } else {
+            true
+        }
     }
 }
 

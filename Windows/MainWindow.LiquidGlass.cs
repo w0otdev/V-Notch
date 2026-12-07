@@ -49,7 +49,15 @@ public partial class MainWindow
             GlassBackdropHost.Background = _glassBaseFill;
 
             if (needsInitialFrame)
+            {
                 GlassBackdropHost.Opacity = 0;
+                if (NotchShadowWrapper != null)
+                {
+                    NotchShadowWrapper.BeginAnimation(OpacityProperty, null);
+                    NotchShadowWrapper.Opacity = 0;
+                }
+            }
+            EnsureGlassShadowClipHook();
             GlassMaterialClipHost.Visibility = Visibility.Visible;
             GlassBackdropHost.Visibility = Visibility.Visible;
             GlassTintOverlay.Visibility = Visibility.Visible;
@@ -59,7 +67,7 @@ public partial class MainWindow
                 GlassDarkOverlay.Visibility = Visibility.Collapsed;
                 GlassDarkOverlay.Opacity = 0;
             }
-            if (GlassGrainOverlay != null) GlassGrainOverlay.Background = GlassGrainBrush.Instance;
+            if (GlassGrainOverlay != null) GlassGrainOverlay.Background = GlassGrainBrush.GetForDpiScale(GetGlassDpiScale());
 
             CompositionTarget.Rendering -= OnLiquidGlassFrameUpdate;
             CompositionTarget.Rendering += OnLiquidGlassFrameUpdate;
@@ -131,6 +139,15 @@ public partial class MainWindow
             NotchBackground.Opacity = 1;
             ExpandedContent.Background = (System.Windows.Media.Brush)FindResource("NotchGradient");
             RestoreNotchShadowDefaults();
+            if (NotchShadowWrapper != null)
+            {
+                NotchShadowWrapper.BeginAnimation(OpacityProperty, null);
+                NotchShadowWrapper.Opacity = 1.0;
+                NotchShadowWrapper.Clip = null;
+                NotchShadowWrapper.SetValue(VNotch.Controls.GlassContourBorder.PowerFactorProperty, 2.0);
+            }
+            _shadowGlassSilhouette = null;
+            _shadowGlassBlurPad = -1;
             UpdateEarVisibility();
         }
     }
@@ -151,7 +168,10 @@ public partial class MainWindow
 
         var cfg = _settings.LiquidGlass ?? new Models.LiquidGlassConfig();
         _glassMaterialPresenter.PowerFactor = cfg.PowerFactor;
+        GlassMaterialClipHost?.SetValue(VNotch.Controls.GlassContourBorder.PowerFactorProperty, cfg.PowerFactor);
+        NotchShadowWrapper?.SetValue(VNotch.Controls.GlassContourBorder.PowerFactorProperty, cfg.PowerFactor);
         UpdateNotchClip();
+        UpdateGlassShadowClip();
 
         double dpiScale = GetGlassDpiScale();
         double gaussianSigma = LiquidGlassController.BlurAmountToSigma(cfg.BlurAmount, dpiScale);
@@ -186,10 +206,18 @@ public partial class MainWindow
 
         if (GlassGrainOverlay != null)
         {
-            double grainOpacity = Math.Clamp(cfg.Noise * 1.5, 0.0, 1.0);
-            GlassGrainOverlay.Opacity = grainOpacity;
-            GlassGrainOverlay.Visibility = grainOpacity > 0.005 ? Visibility.Visible : Visibility.Collapsed;
-            GlassGrainOverlay.Background = GlassGrainBrush.Instance;
+            if (UseGpuRefraction && _liquidGlass?.UsesNativeRefraction == true)
+            {
+                GlassGrainOverlay.Opacity = 0;
+                GlassGrainOverlay.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                double grainOpacity = Math.Clamp(cfg.Noise * 1.5, 0.0, 1.0);
+                GlassGrainOverlay.Opacity = grainOpacity;
+                GlassGrainOverlay.Visibility = grainOpacity > 0.005 ? Visibility.Visible : Visibility.Collapsed;
+                GlassGrainOverlay.Background = GlassGrainBrush.GetForDpiScale(dpiScale);
+            }
         }
 
         ApplyOpticalRimLevels(cfg.EdgeHighlight, cfg.Specular, cfg.Fresnel, cfg.ChromaticAberration);
@@ -212,6 +240,7 @@ public partial class MainWindow
             dse.Opacity = Math.Clamp(cfg.ShadowOpacity, 0, 1);
             dse.BlurRadius = Math.Clamp(cfg.ShadowSpread, 0, 60);
         }
+        UpdateGlassShadowClip();
 
         _lastDynamicTopCornerR = NotchBorder.CornerRadius.TopLeft;
         _lastDynamicBottomCornerR = NotchBorder.CornerRadius.BottomLeft;
@@ -349,6 +378,11 @@ public partial class MainWindow
         DetachGpuRefraction();
         if (_cleanedUp)
         {
+            if (_glassShadowClipHooked && GlassMaterialClipHost != null)
+            {
+                GlassMaterialClipHost.SizeChanged -= OnGlassMaterialClipHostSizeChangedForShadow;
+                _glassShadowClipHooked = false;
+            }
             if (_glassGpuRetryTimer != null)
             {
                 _glassGpuRetryTimer.Tick -= OnGlassGpuRetry;
@@ -553,7 +587,6 @@ public partial class MainWindow
                 if (Math.Abs(fx.GlowWeight - g.GlowWeight) > 1e-4) fx.GlowWeight = g.GlowWeight;
                 if (Math.Abs(fx.GlowBias - g.GlowBias) > 1e-4) fx.GlowBias = g.GlowBias;
                 if (Math.Abs(fx.GlowEdge0 - g.GlowEdge0) > 1e-4) fx.GlowEdge0 = g.GlowEdge0;
-                if (Math.Abs(fx.GlowEdge1 - g.GlowEdge1) > 1e-4) fx.GlowEdge1 = g.GlowEdge1;
                 if (Math.Abs(fx.Chroma - g.Chroma) > 1e-4) fx.Chroma = g.Chroma;
                 if (Math.Abs(fx.EdgeBend - g.EdgeBend) > 1e-4) fx.EdgeBend = g.EdgeBend;
                 if (Math.Abs(fx.BevelMode - g.BevelMode) > 1e-4) fx.BevelMode = g.BevelMode;
@@ -573,7 +606,6 @@ public partial class MainWindow
             if (Math.Abs(fx.GlowWeight - cfg.GlowWeight) > 1e-4) fx.GlowWeight = cfg.GlowWeight;
             if (Math.Abs(fx.GlowBias - cfg.GlowBias) > 1e-4) fx.GlowBias = cfg.GlowBias;
             if (Math.Abs(fx.GlowEdge0 - cfg.GlowEdge0) > 1e-4) fx.GlowEdge0 = cfg.GlowEdge0;
-            if (Math.Abs(fx.GlowEdge1 - cfg.GlowEdge1) > 1e-4) fx.GlowEdge1 = cfg.GlowEdge1;
             if (Math.Abs(fx.Chroma - cfg.ChromaticAberration) > 1e-4) fx.Chroma = cfg.ChromaticAberration;
             if (Math.Abs(fx.SatFactor - (1.0 + cfg.Saturation)) > 1e-4) fx.SatFactor = 1.0 + cfg.Saturation;
             if (Math.Abs(fx.BrightAdd - cfg.Brightness) > 1e-4) fx.BrightAdd = cfg.Brightness;
@@ -751,6 +783,79 @@ public partial class MainWindow
     private bool _notchShadowDefaultsCaptured;
     private double _notchShadowDefaultOpacity = 0.6;
     private double _notchShadowDefaultBlur = 20;
+    private bool _glassShadowClipHooked;
+    private Geometry? _shadowGlassSilhouette;
+    private double _shadowGlassBlurPad = -1;
+    private Point _shadowGlassOffset;
+
+    private void EnsureGlassShadowClipHook()
+    {
+        if (_glassShadowClipHooked || GlassMaterialClipHost == null) return;
+        GlassMaterialClipHost.SizeChanged += OnGlassMaterialClipHostSizeChangedForShadow;
+        _glassShadowClipHooked = true;
+    }
+
+    private void OnGlassMaterialClipHostSizeChangedForShadow(object sender, SizeChangedEventArgs e)
+    {
+        if (IsLiquidGlassEnabled)
+            UpdateGlassShadowClip();
+    }
+
+    private void UpdateGlassShadowClip()
+    {
+        if (NotchShadowWrapper == null) return;
+        if (!IsLiquidGlassEnabled)
+        {
+            if (NotchShadowWrapper.Clip != null)
+                NotchShadowWrapper.Clip = null;
+            _shadowGlassSilhouette = null;
+            _shadowGlassBlurPad = -1;
+            return;
+        }
+
+        Geometry? silhouette = GlassMaterialClipHost?.Clip;
+        if (silhouette == null || silhouette.Bounds.IsEmpty)
+            return;
+
+        double blurPad = 60.0;
+        if (NotchShadowWrapper.Effect is System.Windows.Media.Effects.DropShadowEffect dse)
+            blurPad = Math.Max(24.0, dse.BlurRadius + dse.ShadowDepth + 16.0);
+
+        Point offset = default;
+        if (NotchBorderShadow != null && NotchShadowWrapper.IsAncestorOf(NotchBorderShadow) &&
+            NotchBorderShadow.ActualWidth > 0 && NotchShadowWrapper.ActualWidth > 0)
+        {
+            try { offset = NotchBorderShadow.TranslatePoint(new Point(0, 0), NotchShadowWrapper); }
+            catch { offset = default; }
+        }
+
+        if (ReferenceEquals(_shadowGlassSilhouette, silhouette) &&
+            Math.Abs(_shadowGlassBlurPad - blurPad) < 0.5 &&
+            Math.Abs(_shadowGlassOffset.X - offset.X) < 0.1 &&
+            Math.Abs(_shadowGlassOffset.Y - offset.Y) < 0.1)
+            return;
+
+        Geometry hole = silhouette;
+        if (Math.Abs(offset.X) > 0.05 || Math.Abs(offset.Y) > 0.05)
+        {
+            var shifted = silhouette.Clone();
+            shifted.Transform = new TranslateTransform(offset.X, offset.Y);
+            shifted.Freeze();
+            hole = shifted;
+        }
+
+        Rect outer = hole.Bounds;
+        outer.Inflate(blurPad, blurPad);
+        var clip = new CombinedGeometry(
+            GeometryCombineMode.Exclude,
+            new RectangleGeometry(outer),
+            hole);
+        clip.Freeze();
+        NotchShadowWrapper.Clip = clip;
+        _shadowGlassSilhouette = silhouette;
+        _shadowGlassBlurPad = blurPad;
+        _shadowGlassOffset = offset;
+    }
 
     private void RestoreNotchShadowDefaults()
     {
@@ -1070,6 +1175,9 @@ public partial class MainWindow
         if (Math.Abs(dpiScale - _lastAppliedDpiScale) > 0.01)
         {
             _lastAppliedDpiScale = dpiScale;
+            _liquidGlass?.SetDpi(dpiScale * 96.0);
+            if (GlassGrainOverlay != null && GlassGrainOverlay.Visibility == Visibility.Visible)
+                GlassGrainOverlay.Background = GlassGrainBrush.GetForDpiScale(dpiScale);
             if (_liquidGlass != null && IsLiquidGlassEnabled && UseGpuRefraction)
             {
                 GlassBackdropImage.HorizontalAlignment = HorizontalAlignment.Left;
@@ -1136,6 +1244,7 @@ public partial class MainWindow
         if (_liquidGlass == null || !IsLiquidGlassEnabled) return;
         _hasCachedFrameMetrics = false;
         UpdateNotchClip();
+        UpdateGlassShadowClip();
         UpdateShaderGeometryPerFrame();
         UpdateDynamicGlassParams();
         CompositionTarget.Rendering -= OnLiquidGlassFrameUpdate;
@@ -1157,6 +1266,12 @@ public partial class MainWindow
                 initialFrameJustArrived = true;
                 GlassBackdropHost.BeginAnimation(OpacityProperty, null);
                 GlassBackdropHost.Opacity = _glassConfiguredOpacity;
+                if (NotchShadowWrapper != null)
+                {
+                    NotchShadowWrapper.BeginAnimation(OpacityProperty, null);
+                    NotchShadowWrapper.Opacity = 1.0;
+                }
+                UpdateGlassShadowClip();
             }
         }
 
@@ -1195,6 +1310,7 @@ public partial class MainWindow
             if (!UseGpuRefraction)
                 UpdateDynamicFresnel(_liquidGlass.CurrentBackdropOptics);
             UpdateShaderGeometryPerFrame();
+            UpdateGlassShadowClip();
         }
         finally
         {

@@ -5,8 +5,8 @@ const FINAL_SAFETY_FALLBACK: &str = "Arial";
 const MAX_EXTRA_FALLBACKS: usize = 32;
 
 const CANONICAL_FALLBACKS: [&str; 10] = [
-    "Segoe UI Variable Text",
     "Segoe UI",
+    "Segoe UI Variable Text",
     "Segoe UI Emoji",
     "Segoe UI Symbol",
     "Yu Gothic UI",
@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn font_spec_deduplicates_and_preserves_order() {
         let spec = build_font_spec("  segoe ui , JetBrains Mono, , jetbrains mono, Inter, Arial ");
-        assert!(spec.starts_with("./#SF Pro Display, Segoe UI Variable Text, "));
+        assert!(spec.starts_with("./#SF Pro Display, Segoe UI, Segoe UI Variable Text, "));
         assert!(spec.ends_with(", JetBrains Mono, Inter, Arial"));
         assert_eq!(spec.matches("JetBrains Mono").count(), 1);
         assert_eq!(spec.matches("Segoe UI,").count(), 1);
