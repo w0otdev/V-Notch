@@ -109,32 +109,56 @@ internal static class ButtonFeedback
         toIcon.BeginAnimation(UIElement.OpacityProperty, fadeIn);
     }
 
+    private static readonly DependencyProperty HoverScaleProperty = DependencyProperty.RegisterAttached(
+        "HoverScale", typeof(double), typeof(ButtonFeedback), new PropertyMetadata(1.0));
+
+    internal static void SetHoverScale(DependencyObject target, double scale) =>
+        target.SetValue(HoverScaleProperty, scale);
+
+    internal static void InvalidatePressVersion(DependencyObject target) =>
+        NextTransitionVersion(target);
+
     internal static void PlayButtonPressAnimation(Border button)
     {
+        if (VNotch.Services.AnimationConfig.ReduceMotion) return;
+
+        int version = NextTransitionVersion(button);
         var transform = button.RenderTransform as ScaleTransform ?? new ScaleTransform(1, 1);
         button.RenderTransform = transform;
         button.RenderTransformOrigin = new Point(0.5, 0.5);
 
+        double startX = double.IsFinite(transform.ScaleX) && transform.ScaleX > 0 ? transform.ScaleX : 1.0;
+        double startY = double.IsFinite(transform.ScaleY) && transform.ScaleY > 0 ? transform.ScaleY : 1.0;
+        if (button.IsMouseOver && startX > 1.005)
+            button.SetValue(HoverScaleProperty, startX);
+
+        transform.ScaleX = startX;
+        transform.ScaleY = startY;
         transform.BeginAnimation(ScaleTransform.ScaleXProperty, null);
         transform.BeginAnimation(ScaleTransform.ScaleYProperty, null);
 
-        var squish = MakeAnim(1d, 0.82d, _dur80, _easeQuadIn, null);
+        var squishX = MakeAnim(startX, 0.82d, _dur80, _easeQuadIn, null);
+        var squishY = MakeAnim(startY, 0.82d, _dur80, _easeQuadIn, null);
 
-        var bounce = new DoubleAnimation(0.82, 1.0, _dur250)
+        squishX.Completed += (_, _) =>
         {
-            EasingFunction = _easeHapticBounce,
-            BeginTime = TimeSpan.Zero
-        };
-        Timeline.SetDesiredFrameRate(bounce, VNotch.Services.AnimationConfig.TargetFps);
+            if (!IsTransitionVersionCurrent(button, version)) return;
 
-        squish.Completed += (s, e) =>
-        {
+            double settleScale = button.IsMouseOver
+                ? Math.Max(1.0, (double)button.GetValue(HoverScaleProperty))
+                : 1.0;
+            var bounce = new DoubleAnimation(0.82, settleScale, _dur250)
+            {
+                EasingFunction = _easeHapticBounce,
+                BeginTime = TimeSpan.Zero
+            };
+            Timeline.SetDesiredFrameRate(bounce, VNotch.Services.AnimationConfig.TargetFps);
             transform.BeginAnimation(ScaleTransform.ScaleXProperty, bounce);
             transform.BeginAnimation(ScaleTransform.ScaleYProperty, bounce);
         };
 
-        transform.BeginAnimation(ScaleTransform.ScaleXProperty, squish);
-        transform.BeginAnimation(ScaleTransform.ScaleYProperty, squish);
+        transform.BeginAnimation(ScaleTransform.ScaleXProperty, squishX);
+        transform.BeginAnimation(ScaleTransform.ScaleYProperty, squishY);
     }
 
     internal static void PlayNextSkipAnimation(System.Windows.Shapes.Path arrow0, System.Windows.Shapes.Path arrow1)

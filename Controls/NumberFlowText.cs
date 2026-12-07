@@ -58,6 +58,8 @@ public partial class NumberFlowText : TextBlock
     {
         // Derived TextBlocks otherwise miss the app's implicit typography style.
         SetResourceReference(StyleProperty, typeof(TextBlock));
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
+        TextOptions.SetTextHintingMode(this, TextHintingMode.Animated);
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
         IsVisibleChanged += (_, _) =>
@@ -282,6 +284,7 @@ public partial class NumberFlowText : TextBlock
                     IsHitTestVisible = false, SnapsToDevicePixels = SnapsToDevicePixels,
                     UseLayoutRounding = UseLayoutRounding
                 };
+                TextOptions.SetTextFormattingMode(_adorner, TextOptions.GetTextFormattingMode(this));
                 TextOptions.SetTextRenderingMode(_adorner, TextOptions.GetTextRenderingMode(this));
                 TextOptions.SetTextHintingMode(_adorner, TextOptions.GetTextHintingMode(this));
                 layer.Add(_adorner);

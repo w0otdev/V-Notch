@@ -37,11 +37,11 @@ public class DigitalClock : NumberFlowText
     public DigitalClock()
     {
         TextAlignment = TextAlignment.Center;
-        _timer = new UiScheduledTimer(DispatcherPriority.Background)
+        _timer = new UiScheduledTimer(DispatcherPriority.Normal)
         {
-            Interval = TimeSpan.FromSeconds(1)
+            Interval = ComputeNextMinuteDelay(DateTime.Now)
         };
-        _timer.Tick += (_, _) => UpdateText();
+        _timer.Tick += (_, _) => OnTimerTick();
 
         Loaded += (_, _) => UpdateRunningState();
         Unloaded += (_, _) => StopTimer();
@@ -60,9 +60,9 @@ public class DigitalClock : NumberFlowText
     {
         if (_isRunning) return;
         _isRunning = true;
-        _timer.Start();
         _lastRenderedMinute = -1;
         UpdateText();
+        ScheduleNextMinute();
     }
 
     private void StopTimer()
@@ -70,6 +70,26 @@ public class DigitalClock : NumberFlowText
         if (!_isRunning) return;
         _isRunning = false;
         _timer.Stop();
+    }
+
+    private void OnTimerTick()
+    {
+        if (!_isRunning) return;
+        UpdateText();
+        ScheduleNextMinute();
+    }
+
+    private void ScheduleNextMinute()
+    {
+        _timer.Stop();
+        _timer.Interval = ComputeNextMinuteDelay(DateTime.Now);
+        _timer.Start();
+    }
+
+    private static TimeSpan ComputeNextMinuteDelay(DateTime now)
+    {
+        int remainingMs = 60_000 - (now.Second * 1000 + now.Millisecond) + 15;
+        return TimeSpan.FromMilliseconds(Math.Clamp(remainingMs, 25, 60_050));
     }
 
     private void UpdateText()

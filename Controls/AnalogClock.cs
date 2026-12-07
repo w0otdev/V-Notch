@@ -73,10 +73,8 @@ public partial class AnalogClock : FrameworkElement
         FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
 
     private readonly UiScheduledTimer _timer;
-    private readonly UiScheduledTimer _sweepStartDelay;
     private bool _isRunning;
 
-    private const int SweepStartDelayMs = 480;
     private const double FacePadding = 4.0;
 
     public static readonly DependencyProperty ShowDateProperty =
@@ -127,22 +125,22 @@ public partial class AnalogClock : FrameworkElement
 
         _timer = new UiScheduledTimer(DispatcherPriority.Render)
         {
-            Interval = TimeSpan.FromMilliseconds(33)
+            Interval = ComputeFrameInterval()
         };
         _timer.Tick += (_, _) =>
         {
             if (UpdateFrame(DateTime.Now)) InvalidateVisual();
         };
 
-        _sweepStartDelay = new UiScheduledTimer(DispatcherPriority.Normal)
-        {
-            Interval = TimeSpan.FromMilliseconds(SweepStartDelayMs)
-        };
-        _sweepStartDelay.Tick += OnSweepStartDelayElapsed;
-
         Loaded += (_, _) => UpdateRunningState();
         Unloaded += (_, _) => StopTimer();
         IsVisibleChanged += (_, _) => UpdateRunningState();
+    }
+
+    private static TimeSpan ComputeFrameInterval()
+    {
+        int fps = Math.Clamp(AnimationConfig.TargetFps, AnimationConfig.MinFps, 144);
+        return TimeSpan.FromMilliseconds(1000.0 / fps);
     }
 
     private void UpdateRunningState()
@@ -158,23 +156,15 @@ public partial class AnalogClock : FrameworkElement
         if (_isRunning) return;
         _isRunning = true;
 
+        _timer.Interval = ComputeFrameInterval();
         InvalidateVisual();
-        _sweepStartDelay.Start();
-    }
-
-    private void OnSweepStartDelayElapsed(object? sender, EventArgs e)
-    {
-        _sweepStartDelay.Stop();
-        if (!_isRunning) return;
         _timer.Start();
-        InvalidateVisual();
     }
 
     private void StopTimer()
     {
         if (!_isRunning) return;
         _isRunning = false;
-        _sweepStartDelay.Stop();
         _timer.Stop();
     }
 
@@ -296,7 +286,10 @@ public partial class AnalogClock : FrameworkElement
 
         double cx = center.X + r * 0.56;
         double cy = center.Y;
-        var origin = new Point(cx - text.Width / 2.0, cy - text.Height / 2.0);
+        double capHeight = DateTypeface.TryGetGlyphTypeface(out var glyphTypeface)
+            ? glyphTypeface.CapsHeight * fontSize
+            : fontSize * 0.71;
+        var origin = new Point(cx - text.Width / 2.0, cy - (text.Baseline - capHeight / 2.0));
         dc.DrawText(text, origin);
     }
 

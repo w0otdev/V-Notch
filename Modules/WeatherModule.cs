@@ -9,6 +9,7 @@ namespace VNotch.Modules;
 public class WeatherUpdateEventArgs : EventArgs
 {
     public WeatherInfo? Weather { get; init; }
+    public bool IsManualCity { get; init; }
 }
 
 public class WeatherModule : NotchModuleBase
@@ -39,7 +40,7 @@ public class WeatherModule : NotchModuleBase
         get
         {
             double sample = Math.Clamp(_random(), 0, 1);
-            return _startImmediately || sample == 0 ? null : TimeSpan.FromSeconds(1 + sample * 59);
+            return _startImmediately || sample == 0 ? null : TimeSpan.FromMilliseconds(sample * 1500);
         }
     }
 
@@ -60,9 +61,11 @@ public class WeatherModule : NotchModuleBase
 
     public void RetryNow() => _ = RefreshAsync();
 
+    public bool IsManualCity => NormalizeCity(_settings.ManualCity).Length > 0;
+
     public void RefreshLocalization()
     {
-        WeatherUpdated?.Invoke(this, new WeatherUpdateEventArgs { Weather = _lastWeather });
+        WeatherUpdated?.Invoke(this, new WeatherUpdateEventArgs { Weather = _lastWeather, IsManualCity = IsManualCity });
     }
 
     public void OnSettingsChanged(NotchSettings settings)
@@ -142,7 +145,7 @@ public class WeatherModule : NotchModuleBase
     private void PublishWeather(WeatherInfo? weather)
     {
         _lastWeather = weather;
-        WeatherUpdated?.Invoke(this, new WeatherUpdateEventArgs { Weather = weather });
+        WeatherUpdated?.Invoke(this, new WeatherUpdateEventArgs { Weather = weather, IsManualCity = IsManualCity });
     }
 
     protected override void OnTick()

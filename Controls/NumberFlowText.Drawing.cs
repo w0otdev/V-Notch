@@ -12,6 +12,9 @@ public partial class NumberFlowText
     // it never reformats text or records a fresh display list for every frame.
     private sealed class ReelScene
     {
+        private const double SlotVerticalPadding = 1.5;
+        private const double DrumPitchScale = 1.12;
+
         internal DrawingGroup Drawing { get; } = new();
         internal Rect Bounds { get; private set; } = Rect.Empty;
         private readonly RectangleGeometry _clip = new();
@@ -41,8 +44,10 @@ public partial class NumberFlowText
                 var reel = reels[i];
                 var glyph = reel.Glyph;
                 var bounds = Bounds;
-                bounds.Union(glyph.Bounds);
-                bounds.Union(new Rect(reel.FromPoint, new Size(reel.FromWidth, glyph.Bounds.Height)));
+                bounds.Union(new Rect(glyph.Bounds.X, glyph.Bounds.Y - SlotVerticalPadding,
+                    glyph.Bounds.Width, glyph.Bounds.Height + SlotVerticalPadding * 2));
+                bounds.Union(new Rect(reel.FromPoint.X, reel.FromPoint.Y - SlotVerticalPadding,
+                    reel.FromWidth, glyph.Bounds.Height + SlotVerticalPadding * 2));
                 Bounds = bounds;
                 var position = new TranslateTransform();
                 var drawing = new DrawingGroup { Transform = position };
@@ -54,7 +59,8 @@ public partial class NumberFlowText
                     continue;
                 }
 
-                var clip = new RectangleGeometry(new Rect(-1, 0, glyph.Bounds.Width + 2, glyph.Bounds.Height));
+                var clip = new RectangleGeometry(new Rect(-1, -SlotVerticalPadding,
+                    glyph.Bounds.Width + 2, glyph.Bounds.Height + SlotVerticalPadding * 2));
                 drawing.ClipGeometry = clip;
                 // Normalize the cycle to keep transforms small after repeated retargeting.
                 double cycle = Math.Floor(Math.Min(reel.From, reel.To));
@@ -94,7 +100,7 @@ public partial class NumberFlowText
                 // Preserve the current advance width when proportional digits
                 // change or an in-flight transition is retargeted.
                 double width = Settle(Lerp(reel.FromWidth, bounds.Width, progress), bounds.Width, tolerance);
-                var slotClip = new Rect(-1, 0, width + 2, bounds.Height);
+                var slotClip = new Rect(-1, -SlotVerticalPadding, width + 2, bounds.Height + SlotVerticalPadding * 2);
                 if (slot.Clip!.Rect != slotClip) slot.Clip.Rect = slotClip;
                 double value = Settle(Lerp(reel.From, reel.To, progress), reel.To, tolerance / bounds.Height);
                 int first = (int)Math.Floor(value);
@@ -106,7 +112,7 @@ public partial class NumberFlowText
                     // Keep the visible row near zero. Subtracting two tall strip
                     // transforms in the compositor introduced a one-pixel jump
                     // when WPF's native baseline guidelines took over at rest.
-                    double y = (row.Index - value) * bounds.Height + row.BaselineOffset;
+                    double y = (row.Index - value) * (bounds.Height * DrumPitchScale) + row.BaselineOffset;
                     if (alpha > 0) SetPosition(row.Position, (width - row.Width) / 2, y);
                 }
             }

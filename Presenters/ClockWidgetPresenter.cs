@@ -102,7 +102,9 @@ public sealed class ClockWidgetPresenter : IDisposable
 
     private void OnCalendarWidgetLostMouseCapture(object sender, MouseEventArgs e)
     {
+        if (!_isWidgetDragging) return;
         _isWidgetDragging = false;
+        if (!_widgetDragSwitched) SnapBackWidgetDragOffset();
     }
 
     #region Expanded Widget (Calendar / Clock / Word Clock)
@@ -221,10 +223,23 @@ public sealed class ClockWidgetPresenter : IDisposable
         if (!_isWidgetDragging || _widgetDragSwitched) return;
 
         double dx = e.GetPosition(_refs.Window).X - _widgetDragStart.X;
-        if (Math.Abs(dx) < WidgetDragSwitchThreshold) return;
+        if (Math.Abs(dx) >= WidgetDragSwitchThreshold)
+        {
+            CycleExpandedWidget(dx < 0 ? 1 : -1);
+            _widgetDragSwitched = true;
+            return;
+        }
 
-        CycleExpandedWidget(dx < 0 ? 1 : -1);
-        _widgetDragSwitched = true;
+        if (!AnimationConfig.ReduceMotion && Math.Abs(dx) > 2.0 && _refs.CalendarInnerContent is { } content)
+        {
+            if (content.RenderTransform is not TranslateTransform translate)
+            {
+                translate = new TranslateTransform();
+                content.RenderTransform = translate;
+            }
+            translate.BeginAnimation(TranslateTransform.XProperty, null);
+            translate.X = Math.Sign(dx) * Math.Min(10.0, Math.Abs(dx) * 0.42);
+        }
     }
 
     public void OnCalendarWidgetMouseLeftButtonUp(MouseButtonEventArgs e)
@@ -245,24 +260,57 @@ public sealed class ClockWidgetPresenter : IDisposable
             return;
         }
 
+        SnapBackWidgetDragOffset();
+
         if (Math.Abs(dx) < WidgetTapThreshold && Math.Abs(dy) < WidgetTapThreshold)
         {
-            if (IsClockWidgetMode && _host.IsExpanded && !_host.IsSecondaryView && !_host.IsTimerView)
+            if (IsAnyClockWidgetMode && _host.IsExpanded && !_host.IsSecondaryView && !_host.IsTimerView)
             {
                 _host.SwitchToTimerView();
             }
-            else
+            else if (IsAiUsageWidgetMode)
             {
-                if (IsAiUsageWidgetMode)
-                {
-                    OnAiUsageOpenDetailsRequested();
-                }
-                else if (IsWeatherWidgetMode && (!_host.Settings.EnableWeather || _host.Settings.EnableLocalOnlyMode || !_host.Settings.AllowOnlineWeather))
+                OnAiUsageOpenDetailsRequested();
+            }
+            else if (IsWeatherWidgetMode)
+            {
+                if (!_host.Settings.EnableWeather || _host.Settings.EnableLocalOnlyMode || !_host.Settings.AllowOnlineWeather)
                     _host.OpenWeatherSettings();
-                else if (!IsWeatherWidgetMode || _refs.WeatherWidgetContent is not VNotch.Controls.WeatherWidget weatherWidget || !weatherWidget.RetryIfUnavailable())
+                else if (_refs.WeatherWidgetContent is not VNotch.Controls.WeatherWidget weatherWidget || !weatherWidget.RetryIfUnavailable())
                     _host.CollapseNotch();
             }
+            else if (!IsNonCalendarWidgetMode && !IsNoWidgetMode)
+            {
+                if (_refs.Window is MainWindow mainWindow)
+                    mainWindow.ResetCalendarScroll();
+            }
         }
+    }
+
+    private void SnapBackWidgetDragOffset()
+    {
+        if (_refs.CalendarInnerContent?.RenderTransform is not TranslateTransform translate) return;
+        double currentX = translate.X;
+        if (Math.Abs(currentX) < 0.1) return;
+
+        if (AnimationConfig.ReduceMotion)
+        {
+            translate.BeginAnimation(TranslateTransform.XProperty, null);
+            translate.X = 0;
+            return;
+        }
+
+        var snap = new DoubleAnimation(currentX, 0, new Duration(TimeSpan.FromMilliseconds(180)))
+        {
+            EasingFunction = _easeExpOut6
+        };
+        Timeline.SetDesiredFrameRate(snap, AnimationConfig.TargetFps);
+        snap.Completed += (_, _) =>
+        {
+            translate.X = 0;
+            translate.BeginAnimation(TranslateTransform.XProperty, null);
+        };
+        translate.BeginAnimation(TranslateTransform.XProperty, snap, HandoffBehavior.SnapshotAndReplace);
     }
 
     private void CycleExpandedWidget(int direction)
@@ -423,6 +471,7 @@ public sealed class ClockWidgetPresenter : IDisposable
                 FontSize = 13,
                 FontWeight = FontWeights.Bold,
                 Foreground = _clockViewWeekday,
+                IsNumberFlowEnabled = false,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };

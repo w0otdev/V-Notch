@@ -30,6 +30,8 @@ public sealed class CalendarPresenter : IDisposable
     private bool _isMonthAnimating;
     private string _targetMonthText = string.Empty;
     private string _pendingMonthText = string.Empty;
+    private int _lastMonthCenterIdx = CalendarScrollMath.TodayIndex;
+    private int _pendingMonthDirection = 1;
 
     private static readonly CubicEase _easeCubicIn = CreateFrozenCubicEase(EasingMode.EaseIn);
     private static readonly CubicEase _easeCubicOut = CreateFrozenCubicEase(EasingMode.EaseOut);
@@ -81,6 +83,7 @@ public sealed class CalendarPresenter : IDisposable
             {
                 Style = _refs.TitleTextStyle,
                 FontSize = 11,
+                IsNumberFlowEnabled = false,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -164,9 +167,11 @@ public sealed class CalendarPresenter : IDisposable
         string newMonth = highlightedDate.ToString("MMM", culture);
 
         string currentTargetMonth = _isMonthAnimating ? _targetMonthText : _refs.MonthText.Text;
+        int monthDirection = centerIdx >= _lastMonthCenterIdx ? 1 : -1;
+        _lastMonthCenterIdx = centerIdx;
         if (currentTargetMonth != newMonth)
         {
-            AnimateMonthTextChange(newMonth);
+            AnimateMonthTextChange(newMonth, monthDirection);
         }
 
         if (_refs.DayText != null)
@@ -181,18 +186,21 @@ public sealed class CalendarPresenter : IDisposable
         }
     }
 
-    private void AnimateMonthTextChange(string newMonth)
+    private void AnimateMonthTextChange(string newMonth, int direction = 1)
     {
         if (_disposed) return;
         _targetMonthText = newMonth;
         if (_isMonthAnimating)
         {
             _pendingMonthText = newMonth;
+            _pendingMonthDirection = direction;
             return;
         }
 
         _isMonthAnimating = true;
         _pendingMonthText = string.Empty;
+        double exitY = direction >= 0 ? -8.0 : 8.0;
+        double enterY = direction >= 0 ? 8.0 : -8.0;
 
         var fadeOut = new DoubleAnimation
         {
@@ -210,10 +218,10 @@ public sealed class CalendarPresenter : IDisposable
             EasingFunction = _easeCubicIn
         };
 
-        var slideUp = new DoubleAnimation
+        var slideOut = new DoubleAnimation
         {
             From = 0,
-            To = -8,
+            To = exitY,
             Duration = new Duration(TimeSpan.FromMilliseconds(140)),
             EasingFunction = _easeCubicIn
         };
@@ -239,9 +247,9 @@ public sealed class CalendarPresenter : IDisposable
                 EasingFunction = _easeCubicOut
             };
 
-            var slideDown = new DoubleAnimation
+            var slideIn = new DoubleAnimation
             {
-                From = 8,
+                From = enterY,
                 To = 0,
                 Duration = new Duration(TimeSpan.FromMilliseconds(140)),
                 EasingFunction = _easeCubicOut
@@ -254,28 +262,28 @@ public sealed class CalendarPresenter : IDisposable
 
                 if (!string.IsNullOrEmpty(_pendingMonthText) && _pendingMonthText != _refs.MonthText.Text)
                 {
-                    AnimateMonthTextChange(_pendingMonthText);
+                    AnimateMonthTextChange(_pendingMonthText, _pendingMonthDirection);
                 }
             };
 
             Timeline.SetDesiredFrameRate(fadeIn, VNotch.Services.AnimationConfig.TargetFps);
             Timeline.SetDesiredFrameRate(scaleUp, VNotch.Services.AnimationConfig.TargetFps);
-            Timeline.SetDesiredFrameRate(slideDown, VNotch.Services.AnimationConfig.TargetFps);
+            Timeline.SetDesiredFrameRate(slideIn, VNotch.Services.AnimationConfig.TargetFps);
 
             _refs.MonthText.BeginAnimation(UIElement.OpacityProperty, fadeIn);
             _refs.MonthTextScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleUp);
             _refs.MonthTextScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleUp);
-            _refs.MonthTextTranslate.BeginAnimation(TranslateTransform.YProperty, slideDown);
+            _refs.MonthTextTranslate.BeginAnimation(TranslateTransform.YProperty, slideIn);
         };
 
         Timeline.SetDesiredFrameRate(fadeOut, VNotch.Services.AnimationConfig.TargetFps);
         Timeline.SetDesiredFrameRate(scaleDown, VNotch.Services.AnimationConfig.TargetFps);
-        Timeline.SetDesiredFrameRate(slideUp, VNotch.Services.AnimationConfig.TargetFps);
+        Timeline.SetDesiredFrameRate(slideOut, VNotch.Services.AnimationConfig.TargetFps);
 
         _refs.MonthText.BeginAnimation(UIElement.OpacityProperty, fadeOut);
         _refs.MonthTextScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleDown);
         _refs.MonthTextScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleDown);
-        _refs.MonthTextTranslate.BeginAnimation(TranslateTransform.YProperty, slideUp);
+        _refs.MonthTextTranslate.BeginAnimation(TranslateTransform.YProperty, slideOut);
     }
 
     private void AnimateCalendarHighlightToIndex(int centerIdx, Duration duration, IEasingFunction easing, bool pulse)
@@ -410,10 +418,8 @@ public sealed class CalendarPresenter : IDisposable
 
         AnimateOpacity(_refs.BatterySection, isFocused ? 0.62 : 1.0, duration, easing);
         AnimateOpacity(_refs.SettingsButton, isFocused ? 0.62 : 1.0, duration, easing);
-        AnimateOpacity(_refs.GreetingSection, isFocused ? 0.62 : 1.0, duration, easing);
-
         // Subtle opacity dim preserves focus hierarchy without attaching an offscreen BlurEffect to text.
-        _refs.GreetingSection.Opacity = isFocused ? 0.85 : 1.0;
+        AnimateOpacity(_refs.GreetingSection, isFocused ? 0.85 : 1.0, duration, easing);
     }
 
     private static void AnimateOpacity(UIElement element, double to, Duration duration, IEasingFunction easing)
@@ -465,6 +471,13 @@ public sealed class CalendarPresenter : IDisposable
         if (_refs.IsNonCalendarWidgetMode()) return;
         if (!_calendarInitialized) return;
 
+        if ((DateTime.UtcNow - _lastCalendarScrollTimeUtc).TotalMilliseconds < 70)
+        {
+            _calendarScrollAccumulator = Math.Clamp(_calendarScrollAccumulator + e.Delta, -360, 360);
+            e.Handled = true;
+            return;
+        }
+
         var step = CalendarScrollMath.ComputeScrollStep(_calendarScrollAccumulator, e.Delta, _currentCalendarCenterIdx);
         _calendarScrollAccumulator = step.ResultAccumulator;
 
@@ -474,11 +487,6 @@ public sealed class CalendarPresenter : IDisposable
             return;
         }
 
-        if ((DateTime.UtcNow - _lastCalendarScrollTimeUtc).TotalMilliseconds < 70)
-        {
-            e.Handled = true;
-            return;
-        }
         _lastCalendarScrollTimeUtc = DateTime.UtcNow;
 
         if (!step.IndexChanged)

@@ -101,6 +101,7 @@ public sealed class AiQuotaBanner : UserControl
                     Source = AiProviderBrand.For(alert.Provider),
                     Width = 28,
                     Height = 28,
+                    FlowDirection = FlowDirection.LeftToRight,
                     HorizontalAlignment = HorizontalAlignment.Left,
                     Stretch = Stretch.Uniform,
                     VerticalAlignment = VerticalAlignment.Center,

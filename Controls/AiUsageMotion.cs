@@ -108,11 +108,11 @@ internal sealed partial class AiUsageMotion
         if (available) _bars[key] = fill;
         // The details entrance starts each meter with its own quota row.
         if (_reveal && _owner is AiUsageNotchView && CanAnimate) return;
-        double from = _reveal ? 1 : _previous.TryGetValue(key, out double previous) ? previous : (_owner is AiUsageStatWidget { IsPreview: true } ? target : 1);
+        double from = _reveal ? 0 : _previous.TryGetValue(key, out double previous) ? previous : (_owner is AiUsageStatWidget { IsPreview: true } ? target : 0);
         if (!CanAnimate || !available || Math.Abs(from - target) < 0.001) return;
         int scaled = ScaleDuration(300);
         fill.BeginAnimation(BarProgressProperty, SplineTween(from, target, scaled, SnappySpline));
-        AttachBarFlash(fill, scaled, 0.24);
+        if (!_reveal) AttachBarFlash(fill, scaled, 0.24);
     }
 
     internal void PulseBar(Border fill, double? fromProgress = null, int durationMs = 300, int delayMs = 0)

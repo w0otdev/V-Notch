@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Animation;
@@ -42,7 +44,9 @@ public sealed class SystemMonitorPresenter : IDisposable
 
     private readonly SystemMonitorModule _module;
     private readonly IDispatcherService _dispatcher;
+    private readonly List<FrameworkElement> _trackedTracks = new(4);
     private SystemMonitorViewRefs? _refs;
+    private SystemMonitorInfo? _lastStats;
     private int _disposed;
     private ulong _cachedRamTotalBytes;
     private string _cachedRamTotalGb = "";
@@ -59,6 +63,13 @@ public sealed class SystemMonitorPresenter : IDisposable
         _module.StatsUpdated += OnStatsUpdated;
         if (refs.Section != null) refs.Section.IsVisibleChanged += OnVisibilityChanged;
         if (refs.Shelf != null) refs.Shelf.Section.IsVisibleChanged += OnVisibilityChanged;
+        AttachTrack(refs.CpuBar);
+        AttachTrack(refs.RamBar);
+        if (refs.Shelf != null)
+        {
+            AttachTrack(refs.Shelf.CpuBar);
+            AttachTrack(refs.Shelf.RamBar);
+        }
     }
 
     private void OnStatsUpdated(object? sender, SystemMonitorInfo e)
@@ -78,6 +89,7 @@ public sealed class SystemMonitorPresenter : IDisposable
     {
         var refs = _refs;
         if (Volatile.Read(ref _disposed) != 0 || stats == null || refs == null) return;
+        _lastStats = stats;
         LastNetDownBytesPerSec = stats.NetDownBytesPerSec;
         LastNetUpBytesPerSec = stats.NetUpBytesPerSec;
 
@@ -101,8 +113,10 @@ public sealed class SystemMonitorPresenter : IDisposable
         if (primaryVisible)
         {
             refs.CpuValueText.Text = cpuText;
+            AttachTrack(refs.CpuBar);
             SetUsageBar(refs.CpuBar, stats.CpuPercent);
             refs.RamValueText.Text = usedGb != null ? $"{usedGb} / {_cachedRamTotalGb} GB" : "—";
+            AttachTrack(refs.RamBar);
             SetUsageBar(refs.RamBar, stats.RamPercent);
             refs.NetDownText.Text = downText;
             refs.NetUpText.Text = upText;
@@ -111,11 +125,52 @@ public sealed class SystemMonitorPresenter : IDisposable
         if (shelfVisible && refs.Shelf is { } shelf)
         {
             shelf.CpuValueText.Text = cpuText;
+            AttachTrack(shelf.CpuBar);
             SetUsageBar(shelf.CpuBar, stats.CpuPercent);
             shelf.RamValueText.Text = usedGb != null ? $"{usedGb} GB" : "—";
+            AttachTrack(shelf.RamBar);
             SetUsageBar(shelf.RamBar, stats.RamPercent);
             shelf.NetDownText.Text = $"↓ {downText}";
             shelf.NetUpText.Text = $"↑ {upText}";
+        }
+    }
+
+    private void AttachTrack(FrameworkElement? bar)
+    {
+        if (bar?.Parent is not FrameworkElement track) return;
+        if (_trackedTracks.Contains(track)) return;
+        _trackedTracks.Add(track);
+        track.SizeChanged += OnTrackSizeChanged;
+        track.Loaded += OnTrackLoaded;
+    }
+
+    private void OnTrackSizeChanged(object sender, SizeChangedEventArgs e) =>
+        ReapplyBarsIfReady(sender as FrameworkElement);
+
+    private void OnTrackLoaded(object sender, RoutedEventArgs e) =>
+        ReapplyBarsIfReady(sender as FrameworkElement);
+
+    private void ReapplyBarsIfReady(FrameworkElement? track)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || _refs is not { } refs || _lastStats is not { } stats) return;
+        if (track == null || !double.IsFinite(track.ActualWidth) || track.ActualWidth <= 0) return;
+
+        bool primaryVisible = refs.Section?.IsVisible ?? true;
+        if (primaryVisible)
+        {
+            if (ReferenceEquals(refs.CpuBar.Parent, track))
+                SetUsageBar(refs.CpuBar, stats.CpuPercent);
+            if (ReferenceEquals(refs.RamBar.Parent, track))
+                SetUsageBar(refs.RamBar, stats.RamPercent);
+        }
+
+        bool shelfVisible = refs.Shelf?.Section.IsVisible == true;
+        if (shelfVisible && refs.Shelf is { } shelf)
+        {
+            if (ReferenceEquals(shelf.CpuBar.Parent, track))
+                SetUsageBar(shelf.CpuBar, stats.CpuPercent);
+            if (ReferenceEquals(shelf.RamBar.Parent, track))
+                SetUsageBar(shelf.RamBar, stats.RamPercent);
         }
     }
 
@@ -194,6 +249,13 @@ public sealed class SystemMonitorPresenter : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _module.StatsUpdated -= OnStatsUpdated;
+        foreach (var track in _trackedTracks)
+        {
+            track.SizeChanged -= OnTrackSizeChanged;
+            track.Loaded -= OnTrackLoaded;
+        }
+        _trackedTracks.Clear();
+        _lastStats = null;
         var refs = _refs;
         _refs = null;
         if (refs == null) return;

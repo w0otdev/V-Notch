@@ -17,6 +17,10 @@ public sealed class CountdownPresenter : IDisposable
 
     private static readonly Brush _startIdleBrush = CreateFrozenBrush(Color.FromRgb(0xFF, 0xA0, 0x33));
     private static readonly Brush _startRunningBrush = CreateFrozenBrush(Color.FromArgb(0xFF, 0xE3, 0x56, 0x49));
+    private static readonly Color _startIdleTopColor = Color.FromRgb(0xFF, 0xA0, 0x33);
+    private static readonly Color _startIdleBottomColor = Color.FromRgb(0xFF, 0x7A, 0x00);
+    private static readonly Color _startRunningTopColor = Color.FromRgb(0xF0, 0x62, 0x55);
+    private static readonly Color _startRunningBottomColor = Color.FromRgb(0xD4, 0x45, 0x38);
 
     private static readonly Color _borderIdleColor = Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF);
     private static readonly Color _borderFlashColor = Color.FromArgb(0x70, 0xFF, 0x8C, 0x00);
@@ -36,6 +40,9 @@ public sealed class CountdownPresenter : IDisposable
     private UiScheduledTimer? _repeatTimer;
     private Action? _repeatAction;
     private int _repeatCount;
+    private bool? _lastStartVisualRunning;
+    private int _plusHighlightVersion;
+    private int _minusHighlightVersion;
     private bool _disposed;
 
     public CountdownPresenter(CountdownViewRefs refs, Dispatcher dispatcher)
@@ -48,8 +55,52 @@ public sealed class CountdownPresenter : IDisposable
     {
         if (_disposed) return;
 
+        bool changed = _lastStartVisualRunning.HasValue && _lastStartVisualRunning.Value != running;
+        _lastStartVisualRunning = running;
+
         _refs.StartIcon.Data = running ? _pauseGeometry : _playGeometry;
-        _refs.StartButton.Background = running ? _startRunningBrush : _startIdleBrush;
+        if (changed && !AnimationConfig.ReduceMotion)
+        {
+            var iconScale = _refs.StartIcon.RenderTransform as ScaleTransform ?? new ScaleTransform(1, 1);
+            _refs.StartIcon.RenderTransform = iconScale;
+            _refs.StartIcon.RenderTransformOrigin = new Point(0.5, 0.5);
+            var popX = MakeAnim(0.76, 1.0, new Duration(TimeSpan.FromMilliseconds(180)), _easeSoftSpring);
+            var popY = MakeAnim(0.76, 1.0, new Duration(TimeSpan.FromMilliseconds(180)), _easeSoftSpring);
+            iconScale.BeginAnimation(ScaleTransform.ScaleXProperty, popX);
+            iconScale.BeginAnimation(ScaleTransform.ScaleYProperty, popY);
+        }
+
+        if (_refs.StartButton.Background is GradientBrush gradient && gradient.GradientStops.Count >= 2)
+        {
+            if (gradient.IsFrozen)
+            {
+                gradient = (GradientBrush)gradient.Clone();
+                _refs.StartButton.Background = gradient;
+            }
+
+            Color topTarget = running ? _startRunningTopColor : _startIdleTopColor;
+            Color bottomTarget = running ? _startRunningBottomColor : _startIdleBottomColor;
+            if (AnimationConfig.ReduceMotion)
+            {
+                gradient.GradientStops[0].BeginAnimation(GradientStop.ColorProperty, null);
+                gradient.GradientStops[1].BeginAnimation(GradientStop.ColorProperty, null);
+                gradient.GradientStops[0].Color = topTarget;
+                gradient.GradientStops[1].Color = bottomTarget;
+            }
+            else
+            {
+                var topAnim = new ColorAnimation(topTarget, _dur200) { EasingFunction = _easeQuadOut };
+                var bottomAnim = new ColorAnimation(bottomTarget, _dur200) { EasingFunction = _easeQuadOut };
+                Timeline.SetDesiredFrameRate(topAnim, AnimationConfig.TargetFps);
+                Timeline.SetDesiredFrameRate(bottomAnim, AnimationConfig.TargetFps);
+                gradient.GradientStops[0].BeginAnimation(GradientStop.ColorProperty, topAnim);
+                gradient.GradientStops[1].BeginAnimation(GradientStop.ColorProperty, bottomAnim);
+            }
+        }
+        else
+        {
+            _refs.StartButton.Background = running ? _startRunningBrush : _startIdleBrush;
+        }
 
         _refs.StepperCapsule.IsHitTestVisible = !running;
         var stepperFade = MakeAnim(running ? 0.4 : 1.0, _dur200, _easeQuadOut);
@@ -96,12 +147,15 @@ public sealed class CountdownPresenter : IDisposable
 
         var toAmber = new ColorAnimation(_digitsRestColor, _digitsFlashColor, new Duration(TimeSpan.FromMilliseconds(70)))
         {
+            BeginTime = TimeSpan.FromMilliseconds(50),
             EasingFunction = _easeQuadOut
         };
         var toRest = new ColorAnimation(_digitsFlashColor, _digitsRestColor, new Duration(TimeSpan.FromMilliseconds(180)))
         {
             EasingFunction = _easeQuadOut
         };
+        Timeline.SetDesiredFrameRate(toAmber, AnimationConfig.TargetFps);
+        Timeline.SetDesiredFrameRate(toRest, AnimationConfig.TargetFps);
         toAmber.Completed += (_, _) => _refs.DigitsBrush.BeginAnimation(SolidColorBrush.ColorProperty, toRest);
         _refs.DigitsBrush.BeginAnimation(SolidColorBrush.ColorProperty, toAmber);
     }
@@ -129,9 +183,31 @@ public sealed class CountdownPresenter : IDisposable
         _refs.PanelBorderBrush.BeginAnimation(SolidColorBrush.ColorProperty, flash);
     }
 
+    private int NextHighlightVersion(UIElement highlight)
+    {
+        if (ReferenceEquals(highlight, _refs.PlusHighlight)) return ++_plusHighlightVersion;
+        if (ReferenceEquals(highlight, _refs.MinusHighlight)) return ++_minusHighlightVersion;
+        return 0;
+    }
+
+    private bool IsHighlightVersionCurrent(UIElement highlight, int version)
+    {
+        if (ReferenceEquals(highlight, _refs.PlusHighlight)) return _plusHighlightVersion == version;
+        if (ReferenceEquals(highlight, _refs.MinusHighlight)) return _minusHighlightVersion == version;
+        return true;
+    }
+
+    private bool IsStepButtonHovered(UIElement highlight)
+    {
+        if (ReferenceEquals(highlight, _refs.PlusHighlight)) return _refs.PlusButton.IsMouseOver;
+        if (ReferenceEquals(highlight, _refs.MinusHighlight)) return _refs.MinusButton.IsMouseOver;
+        return highlight.IsMouseOver;
+    }
+
     public void AnimateStepHighlightOpacity(UIElement highlight, double to, int durationMs)
     {
         if (_disposed) return;
+        NextHighlightVersion(highlight);
         var anim = MakeAnim(to, new Duration(TimeSpan.FromMilliseconds(durationMs)), _easeQuadOut);
         highlight.BeginAnimation(UIElement.OpacityProperty, anim);
     }
@@ -139,8 +215,13 @@ public sealed class CountdownPresenter : IDisposable
     public void FlashStepHighlight(UIElement highlight)
     {
         if (_disposed || AnimationConfig.ReduceMotion) return;
+        int version = NextHighlightVersion(highlight);
         var flash = MakeAnim(0.20, new Duration(TimeSpan.FromMilliseconds(80)), _easeQuadOut);
-        flash.Completed += (_, _) => AnimateStepHighlightOpacity(highlight, 0.08, 260);
+        flash.Completed += (_, _) =>
+        {
+            if (_disposed || !IsHighlightVersionCurrent(highlight, version)) return;
+            AnimateStepHighlightOpacity(highlight, IsStepButtonHovered(highlight) ? 0.08 : 0.0, 260);
+        };
         highlight.BeginAnimation(UIElement.OpacityProperty, flash);
     }
 

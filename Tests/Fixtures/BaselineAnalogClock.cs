@@ -223,7 +223,10 @@ public class BaselineAnalogClock : FrameworkElement
 
         double cx = center.X + r * 0.56;
         double cy = center.Y;
-        var origin = new Point(cx - text.Width / 2.0, cy - text.Height / 2.0);
+        double capHeight = DateTypeface.TryGetGlyphTypeface(out var glyphTypeface)
+            ? glyphTypeface.CapsHeight * fontSize
+            : fontSize * 0.71;
+        var origin = new Point(cx - text.Width / 2.0, cy - (text.Baseline - capHeight / 2.0));
         dc.DrawText(text, origin);
     }
 

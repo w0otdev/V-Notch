@@ -55,12 +55,14 @@ public sealed partial class WeatherWidget : UserControl, IDisposable
     {
         if (_disposed || Dispatcher.HasShutdownStarted) return;
         if (Dispatcher.CheckAccess())
-            Present(e.Weather);
+            Present(e.Weather, e.IsManualCity);
         else
-            Dispatcher.BeginInvoke(() => Present(e.Weather));
+            Dispatcher.BeginInvoke(() => Present(e.Weather, e.IsManualCity));
     }
 
-    internal void Present(WeatherInfo? weather)
+    internal void Present(WeatherInfo? weather) => Present(weather, _module?.IsManualCity ?? false);
+
+    internal void Present(WeatherInfo? weather, bool isManualCity)
     {
         if (_disposed) return;
         if (!_enabled || weather == null)
@@ -71,9 +73,12 @@ public sealed partial class WeatherWidget : UserControl, IDisposable
 
         bool shouldReveal = !_hasWeatherData;
         WeatherLocationText.Text = string.IsNullOrWhiteSpace(weather.City) ? "—" : weather.City;
+        WeatherLocationArrow.Visibility = isManualCity ? Visibility.Collapsed : Visibility.Visible;
         WeatherTempText.Text = $"{weather.Temperature}°";
         WeatherConditionText.Text = WeatherConditionFormatter.Format(weather.WeatherCode);
-        WeatherHiLoText.Text = Loc.Get("weather.highLow", weather.High, weather.Low);
+        string hiLo = Loc.Get("weather.highLow", weather.High, weather.Low);
+        WeatherHiLoText.Text = hiLo;
+        WeatherHiLoText.Visibility = string.IsNullOrWhiteSpace(hiLo) ? Visibility.Collapsed : Visibility.Visible;
         _hasWeatherData = true;
         if (shouldReveal) RevealContent();
     }
@@ -127,9 +132,11 @@ public sealed partial class WeatherWidget : UserControl, IDisposable
         WeatherActualContent.Opacity = 1;
         WeatherWidgetTranslate.Y = 0;
         WeatherLocationText.Text = Loc.Get(_enabled ? "weather.unavailable" : "weather.disabled");
+        WeatherLocationArrow.Visibility = Visibility.Collapsed;
         WeatherTempText.Text = "—°";
         WeatherConditionText.Text = Loc.Get(_enabled ? "weather.retryLater" : "weather.enableInSettings");
         WeatherHiLoText.Text = string.Empty;
+        WeatherHiLoText.Visibility = Visibility.Collapsed;
     }
 
     private void RevealContent()

@@ -10,17 +10,56 @@ namespace VNotch.Controls;
 // Preserve the existing border visuals while exposing button semantics to UIA.
 public class ActionBorder : Border
 {
+    private bool _isPressed;
+
     public event MouseButtonEventHandler? Click;
+
+    /// <summary>
+    /// Opt-in for press-and-hold controls (e.g. countdown step repeat buttons) that must activate on press-down.
+    /// </summary>
+    public bool FireClickOnPress { get; set; }
 
     public ActionBorder() => Focusable = true;
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
-        if (e.Handled) return;
+        if (e.Handled || !IsEnabled) return;
         Focus();
-        Click?.Invoke(this, e);
+        if (FireClickOnPress)
+        {
+            Click?.Invoke(this, e);
+            e.Handled = true;
+            return;
+        }
+
+        _isPressed = true;
+        CaptureMouse();
         e.Handled = true;
+    }
+
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonUp(e);
+        if (!_isPressed) return;
+        _isPressed = false;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+
+        Point p = e.GetPosition(this);
+        bool inside = (ActualWidth <= 0 && ActualHeight <= 0)
+            ? IsMouseOver
+            : p.X >= 0 && p.Y >= 0 && p.X <= ActualWidth && p.Y <= ActualHeight;
+        if (inside && IsEnabled)
+        {
+            Click?.Invoke(this, e);
+        }
+        e.Handled = true;
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        _isPressed = false;
     }
 
     internal void InvokeAction()
