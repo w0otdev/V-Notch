@@ -154,23 +154,26 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         public readonly ArtworkFingerprint Fingerprint;
         public readonly bool ForceCenterCrop;
         public readonly bool SmartCropEnabled;
+        public readonly bool IsSpotify;
 
-        public CropCacheKey(ArtworkFingerprint fingerprint, bool forceCenterCrop, bool smartCropEnabled)
+        public CropCacheKey(ArtworkFingerprint fingerprint, bool forceCenterCrop, bool smartCropEnabled, bool isSpotify)
         {
             Fingerprint = fingerprint;
             ForceCenterCrop = forceCenterCrop;
             SmartCropEnabled = smartCropEnabled;
+            IsSpotify = isSpotify;
         }
 
         public bool Equals(CropCacheKey other) =>
             Fingerprint.Equals(other.Fingerprint) &&
             ForceCenterCrop == other.ForceCenterCrop &&
-            SmartCropEnabled == other.SmartCropEnabled;
+            SmartCropEnabled == other.SmartCropEnabled &&
+            IsSpotify == other.IsSpotify;
 
         public override bool Equals(object? obj) => obj is CropCacheKey other && Equals(other);
 
         public override int GetHashCode() =>
-            HashCode.Combine(Fingerprint, ForceCenterCrop, SmartCropEnabled);
+            HashCode.Combine(Fingerprint, ForceCenterCrop, SmartCropEnabled, IsSpotify);
     }
 
     private static readonly Dictionary<CropCacheKey, (WeakReference<BitmapSource> Image, long Bytes, DateTime LastAccessedUtc)> _cropCache = new();
@@ -190,8 +193,9 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             int width = source.PixelWidth;
             int height = source.PixelHeight;
 
+            bool isSpotify = MediaPlatformExtensions.ParsePlatform(mediaSource) == MediaPlatform.Spotify;
             bool smartCropEnabled = EnableSmartCrop;
-            var cacheKey = new CropCacheKey(ArtworkFingerprint.Create(source), forceCenterCrop, smartCropEnabled);
+            var cacheKey = new CropCacheKey(ArtworkFingerprint.Create(source), forceCenterCrop, smartCropEnabled, isSpotify);
             lock (_cropCacheLock)
             {
                 if (_cropCache.TryGetValue(cacheKey, out var cached) && cached.Image.TryGetTarget(out var image))
@@ -206,6 +210,18 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 $"src={width}x{height} aspect={(double)width / height:F2} mediaSource='{mediaSource}' forceCenterCrop={forceCenterCrop} smartEnabled={EnableSmartCrop} smartAvail={_smartCropAvailable}");
 
             double srcAspect = (double)width / height;
+            if (isSpotify && Math.Abs(srcAspect - 1.0) < 0.05 &&
+                DetectSpotifyCoverBounds(source, width, height) is { } spotifyRect &&
+                spotifyRect.Width > 0 && spotifyRect.Height > 0 &&
+                (spotifyRect.Width < width || spotifyRect.Height < height))
+            {
+                RuntimeLog.Log(CropPathLogTag,
+                    $"spotify-smtc-cover ({spotifyRect.X},{spotifyRect.Y},{spotifyRect.Width}x{spotifyRect.Height}) from {width}x{height}");
+                var spotifyCropped = new CroppedBitmap(source, spotifyRect);
+                spotifyCropped.Freeze();
+                return CacheCropResult(cacheKey, spotifyCropped);
+            }
+
             var artworkFrame = ArtworkFrameDetector.DetectFrame(source);
             if (artworkFrame == null && Math.Abs(srcAspect - 1.0) < 0.02 && !forceCenterCrop)
             {
@@ -371,7 +387,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 {
                     while (offset < requestedBytes)
                     {
-                        uint loaded = await reader.LoadAsync((uint)(requestedBytes - offset)).AsTask(ct);
+                        uint loaded = await reader.LoadAsync((uint)(requestedBytes - offset)).AsTask(ct).ConfigureAwait(false);
                         // A provider can report an estimated size. Decode only the bytes it actually returned.
                         if (loaded == 0) break;
                         reader.ReadBuffer(loaded).CopyTo(0, buffer, offset, (int)loaded);
@@ -379,7 +395,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                     }
                 }
                 finally { reader.DetachStream(); }
-                return offset == 0 ? null : await DecodeImageAsync(buffer, ct, offset);
+                return offset == 0 ? null : await DecodeImageAsync(buffer, ct, offset).ConfigureAwait(false);
             }
             finally
             {
@@ -456,7 +472,23 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         }, ct);
     }
 
-    private static Int32Rect DetectContentBounds(BitmapSource source, int width, int height)
+    private delegate Int32Rect? BoundsDetectorFn(
+        ReadOnlySpan<byte> pixels, int stride, int sw, int sh, int width, int height, double scaleX, double scaleY);
+
+    private static Int32Rect DetectContentBounds(BitmapSource source, int width, int height) =>
+        TrySampleBounds(source, width, height, static (pixels, stride, sw, sh, w, h, sx, sy) =>
+            M10Native.TryDetectArtworkBounds(pixels, stride, sw, sh, w, h, sx, sy, out M10Native.VnArtworkBoundsResult bounds)
+                ? new Int32Rect(bounds.X, bounds.Y, bounds.W, bounds.H)
+                : null)
+        ?? new Int32Rect(0, 0, width, height);
+
+    private static Int32Rect? DetectSpotifyCoverBounds(BitmapSource source, int width, int height) =>
+        TrySampleBounds(source, width, height, static (pixels, stride, sw, sh, w, h, sx, sy) =>
+            M10Native.TryDetectSpotifyCoverBounds(pixels, stride, sw, sh, w, h, sx, sy, out M10Native.VnArtworkBoundsResult bounds)
+                ? new Int32Rect(bounds.X, bounds.Y, bounds.W, bounds.H)
+                : null);
+
+    private static Int32Rect? TrySampleBounds(BitmapSource source, int width, int height, BoundsDetectorFn detector)
     {
         const int sampleSize = 64;
         double scaleX = (double)sampleSize / width, scaleY = (double)sampleSize / height;
@@ -464,7 +496,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
 
         int sw = small.PixelWidth;
         int sh = small.PixelHeight;
-        if (sw < 4 || sh < 4) return new Int32Rect(0, 0, width, height);
+        if (sw < 4 || sh < 4) return null;
 
         int stride = sw * 4;
         int byteLen = sh * stride;
@@ -479,15 +511,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 src = conv;
             }
             src.CopyPixels(pixels, stride, 0);
-
-            if (M10Native.TryDetectArtworkBounds(
-                    pixels.AsSpan(0, byteLen), stride, sw, sh, width, height, scaleX, scaleY,
-                    out M10Native.VnArtworkBoundsResult bounds))
-            {
-                return new Int32Rect(bounds.X, bounds.Y, bounds.W, bounds.H);
-            }
-
-            return new Int32Rect(0, 0, width, height);
+            return detector(pixels.AsSpan(0, byteLen), stride, sw, sh, width, height, scaleX, scaleY);
         }
         finally
         {

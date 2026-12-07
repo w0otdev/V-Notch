@@ -361,10 +361,10 @@ public partial class MainWindow
         }
         else
         {
+            SchedulePostAppearInitialization();
             opacityAnim.Completed += (s, e) =>
             {
                 StartStartupHold(TimeSpan.FromSeconds(3));
-                SchedulePostAppearInitialization();
             };
         }
 

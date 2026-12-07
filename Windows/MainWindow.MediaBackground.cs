@@ -19,7 +19,6 @@ public partial class MainWindow
 
     private Color _lastDominantColor = Colors.Transparent;
     private string? _lastTrackId = null;
-    private bool _isFadingTrack = false;
     private int _mediaBackgroundAnimationVersion = 0;
     private int _mediaBackgroundRecoveryVersion = 0;
     private UiScheduledTimer? _mediaBackgroundRecoveryTimer;
@@ -56,13 +55,6 @@ public partial class MainWindow
         string currentTrackId = $"{info.CurrentTrack}|{info.CurrentArtist}";
         bool isNewTrack = _lastTrackId != null && _lastTrackId != currentTrackId;
         _lastTrackId = currentTrackId;
-
-        if (isNewTrack && !forceRefresh && !_isFadingTrack && _isExpanded && !suppressBackdrop)
-        {
-            _isFadingTrack = true;
-            FadeToBlackThenUpdate(info);
-            return;
-        }
 
         if (!forceRefresh && _hasVolumeHudMediaTint && dominantColor == _lastDominantColor && !isNewTrack &&
             ReferenceEquals(info.Thumbnail, _lastBackgroundThumbnail) &&
@@ -257,47 +249,6 @@ public partial class MainWindow
         byte newB = (byte)Math.Clamp(c.B * scale, 0, 255);
 
         return Color.FromRgb(newR, newG, newB);
-    }
-
-    private void FadeToBlackThenUpdate(MediaInfo info)
-    {
-        _suppressNextBlurDissolve = false;
-
-        int version = ++_blurCrossfadeVersion;
-        var activeImg = _blurBackIsActive ? MediaBackgroundImageBack : MediaBackgroundImage;
-        var activeImg2 = _blurBackIsActive ? MediaBackgroundImageBack2 : MediaBackgroundImage2;
-
-        double currentOpacity = activeImg.Opacity;
-        activeImg.BeginAnimation(OpacityProperty, null);
-        activeImg2.BeginAnimation(OpacityProperty, null);
-        activeImg.Opacity = currentOpacity;
-        activeImg2.Opacity = currentOpacity;
-
-        var fadeOut = new DoubleAnimation
-        {
-            From = currentOpacity,
-            To = 0.0,
-            Duration = TimeSpan.FromMilliseconds(400),
-            EasingFunction = BlurTrackFadeOutEase
-        };
-        Timeline.SetDesiredFrameRate(fadeOut, VNotch.Services.AnimationConfig.TargetFps);
-
-        fadeOut.Completed += (_, _) =>
-        {
-            _isFadingTrack = false;
-            if (version != _blurCrossfadeVersion) return;
-            activeImg.BeginAnimation(OpacityProperty, null);
-            activeImg2.BeginAnimation(OpacityProperty, null);
-            activeImg.Opacity = 0.0;
-            activeImg2.Opacity = 0.0;
-            activeImg.Source = null;
-            activeImg2.Source = null;
-            _lastBlurThumbnailRef = null;
-            UpdateMediaBackground(info, forceRefresh: true);
-        };
-
-        activeImg.BeginAnimation(OpacityProperty, fadeOut);
-        activeImg2.BeginAnimation(OpacityProperty, fadeOut);
     }
 
     private void HideMediaBackground()

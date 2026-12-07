@@ -141,6 +141,11 @@ internal static unsafe partial class M10Native
         VnArtworkBoundsResult* outBounds);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_artwork_detect_spotify_cover(
+        VnArtworkBoundsRequest* req,
+        VnArtworkBoundsResult* outBounds);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_progress_format_time_utf8(
         long timeTicks,
         byte* outUtf8,
@@ -232,6 +237,33 @@ internal static unsafe partial class M10Native
         int height,
         double scaleX,
         double scaleY,
+        out VnArtworkBoundsResult bounds) =>
+        TryDetectArtworkRect(isSpotifyCover: false, bgraPixels, stride, sw, sh, width, height, scaleX, scaleY, out bounds);
+
+    internal static bool TryDetectSpotifyCoverBounds(
+        ReadOnlySpan<byte> bgraPixels,
+        int stride,
+        int sw,
+        int sh,
+        int width,
+        int height,
+        double scaleX,
+        double scaleY,
+        out VnArtworkBoundsResult bounds) =>
+        TryDetectArtworkRect(isSpotifyCover: true, bgraPixels, stride, sw, sh, width, height, scaleX, scaleY, out bounds)
+        && bounds.W > 0
+        && bounds.H > 0;
+
+    private static bool TryDetectArtworkRect(
+        bool isSpotifyCover,
+        ReadOnlySpan<byte> bgraPixels,
+        int stride,
+        int sw,
+        int sh,
+        int width,
+        int height,
+        double scaleX,
+        double scaleY,
         out VnArtworkBoundsResult bounds)
     {
         bounds = default;
@@ -250,7 +282,9 @@ internal static unsafe partial class M10Native
                 Height = height,
             };
             VnArtworkBoundsResult res = default;
-            int rc = vn_media_artwork_detect_bounds(&req, &res);
+            int rc = isSpotifyCover
+                ? vn_media_artwork_detect_spotify_cover(&req, &res)
+                : vn_media_artwork_detect_bounds(&req, &res);
             if (rc != (int)NativeStatus.Ok)
             {
                 return false;

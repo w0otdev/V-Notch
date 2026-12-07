@@ -16,4 +16,6 @@ internal interface ISpotlightSearchBackend
     void CancelQuery();
 
     void UpdateLocale();
+
+    void StartWarmupInBackground() { }
 }

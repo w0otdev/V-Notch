@@ -46,7 +46,7 @@ public partial class SettingsWindow
         TrackClaudeUsageCheck.IsChecked = _settings.TrackClaudeUsage;
         AiUsageCodexBrowseButton.ToolTip = _settings.CodexUsageExecutable;
         LoadAiUsageCustomization(_settings);
-        UpdateAiUsageStatusSummary();
+        if (!_isLoadingSettings) UpdateAiUsageStatusSummary();
     }
 
     private void ReadAiUsageSettings(NotchSettings snapshot)

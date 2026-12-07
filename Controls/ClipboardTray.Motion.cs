@@ -690,11 +690,9 @@ public sealed partial class ClipboardTray
         double current = Cards.Opacity;
         Cards.BeginAnimation(OpacityProperty, null);
         Cards.Opacity = 0;
-        var fade = new DoubleAnimation(current, 0, TimeSpan.FromMilliseconds(MotionFast))
-        { FillBehavior = FillBehavior.Stop, EasingFunction = TrayEase };
-        Timeline.SetDesiredFrameRate(fade, AnimationConfig.TargetFps);
-        Cards.BeginAnimation(OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
-        await Task.Delay(MotionFast, cancellation);
+        Cards.BeginAnimation(OpacityProperty, null);
+        Cards.Opacity = 0;
+        await Task.Yield();
     }
 
     private void RevealResults()

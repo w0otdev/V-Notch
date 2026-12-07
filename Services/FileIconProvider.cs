@@ -9,7 +9,7 @@ namespace VNotch.Services;
 
 internal static class FileIconProvider
 {
-    private const int MaxCacheSize = 64;
+    private const int MaxCacheSize = 256;
     private const int MaxMscFileBytes = 1024 * 1024;
     private const int DirectDecodeMaxPixels = 48;
     private const int ThumbnailSize = 64;

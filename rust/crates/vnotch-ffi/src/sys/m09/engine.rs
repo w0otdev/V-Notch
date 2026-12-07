@@ -16,7 +16,7 @@ use vnotch_core::seam::Clock as _;
 use vnotch_core::settings::normalize;
 use vnotch_core::spotlight::{
     AppSearchIndex, HistoryFilterContext, LocaleNumberFormat, PreparedSpotlightQuery,
-    SYSTEM_CATALOG_ENTRIES, SearchCompleteness, SpotlightPreferencesModel, SpotlightResultKind,
+    SYSTEM_CATALOG_ENTRIES, SpotlightPreferencesModel, SpotlightResultKind,
     SpotlightSearchItem, SpotlightUsageModel, VisibilityFlags, build_everything_query,
     build_windows_scope, classify_everything_item_kind, compute_everything_final_score,
     compute_everything_search_params, compute_preference_score, get_extension, get_file_name,
@@ -337,80 +337,72 @@ impl SpotlightSearchEngine {
             () = sleep => {}
             _ = params.watch_rx.changed() => { return; }
         }
-        if params.cancel_flag.load(Ordering::Acquire)
-            || self.generation.load(Ordering::Acquire) != params.generation
-        {
+        if self.is_stale_deferred(&params) {
             return;
         }
         let hidden = self.state.read().hidden_roots.clone();
-        let file_items = self.query_file_providers(&params, &hidden).await;
-        if params.cancel_flag.load(Ordering::Acquire)
-            || self.generation.load(Ordering::Acquire) != params.generation
-        {
+        let file_items = self.query_file_providers_progressive(&params, &hidden).await;
+        if self.is_stale_deferred(&params) {
             return;
         }
-        let merged = self.apply_boosts_and_merge(
-            vec![params.immediate, file_items],
+        let merged =
+            self.apply_boosts_and_merge(vec![params.immediate, file_items], &params.norm_query, params.cap);
+        self.emit_update(params.generation, true, merged);
+    }
+
+    fn is_stale_deferred(&self, params: &DeferredParams) -> bool {
+        params.cancel_flag.load(Ordering::Acquire)
+            || self.generation.load(Ordering::Acquire) != params.generation
+    }
+
+    fn emit_partial_everything(&self, params: &DeferredParams, ev_items: &[SpotlightSearchItem]) {
+        if ev_items.is_empty() || self.is_stale_deferred(params) {
+            return;
+        }
+        let partial = self.apply_boosts_and_merge(
+            vec![params.immediate.clone(), ev_items.to_vec()],
             &params.norm_query,
             params.cap,
         );
-        let _ = self.queue.push(SpotlightEvent::SpotlightUpdate {
-            generation: params.generation,
-            is_final: true,
-            items: merged,
-        });
+        self.emit_update(params.generation, false, partial);
     }
 
-    async fn query_file_providers(
+    async fn query_file_providers_progressive(
         &self,
         params: &DeferredParams,
         hidden_roots: &[String],
     ) -> Vec<SpotlightSearchItem> {
-        let (mut combined, ev_completeness) = self
-            .query_everything_and_wsearch(params, hidden_roots)
-            .await;
-        if ev_completeness != SearchCompleteness::Complete
-            && !params.cancel_flag.load(Ordering::Acquire)
-        {
-            let fallback = run_local_walk_fallback(
-                &params.raw_query,
-                hidden_roots,
-                params.cap,
-                &params.cancel_flag,
-            )
-            .await;
-            combined.extend(fallback);
-        }
-        combined
-    }
-
-    async fn query_everything_and_wsearch(
-        &self,
-        params: &DeferredParams,
-        hidden_roots: &[String],
-    ) -> (Vec<SpotlightSearchItem>, SearchCompleteness) {
         let query = params.raw_query.as_str();
         let (max_results, search_flags) =
             compute_everything_search_params(query, i32::try_from(params.cap).unwrap_or(20));
         let ev_query = build_everything_query(query, hidden_roots);
         let scope = build_windows_scope(query, hidden_roots);
         let fetch = i32::try_from((params.cap * 4).clamp(20, 200)).unwrap_or(40);
-        let ws_req = super::wsearch_oledb::WSearchQueryParams {
+        let ole_params = super::wsearch_oledb::WSearchQueryParams {
             query,
             scope_clause: &scope,
             is_explicit_path: is_explicit_path(query),
             fetch_limit: fetch,
         };
-        let (ev_res, wsearch_res) = tokio::join!(
-            self.everything
-                .query_default(&ev_query, search_flags, max_results),
-            self.wsearch
-                .search(&ws_req, Arc::clone(&params.cancel_flag))
-        );
-        if params.cancel_flag.load(Ordering::Acquire) {
-            return (Vec::new(), SearchCompleteness::Complete);
+        let wsearch_fut = self.wsearch.search(&ole_params, Arc::clone(&params.cancel_flag));
+        tokio::pin!(wsearch_fut);
+        let ev_res = self
+            .everything
+            .query_default(&ev_query, search_flags, max_results)
+            .await;
+        if self.is_stale_deferred(params) {
+            return Vec::new();
         }
-        merge_provider_results(ev_res, wsearch_res, query, hidden_roots)
+        if let Ok(rows) = ev_res {
+            let mut combined = Vec::new();
+            collect_everything_items(rows, query, hidden_roots, &mut combined);
+            self.emit_partial_everything(params, &combined);
+            if let Ok(ws_rows) = wsearch_fut.await {
+                collect_wsearch_items(ws_rows, query, hidden_roots, &mut combined);
+            }
+            return combined;
+        }
+        collect_fallback_files(params, hidden_roots, wsearch_fut).await
     }
 
     fn run_immediate_providers(
@@ -482,6 +474,27 @@ impl SpotlightSearchEngine {
     }
 }
 
+async fn collect_fallback_files<F>(
+    params: &DeferredParams,
+    hidden_roots: &[String],
+    wsearch_fut: F,
+) -> Vec<SpotlightSearchItem>
+where
+    F: std::future::Future<Output = Result<Vec<super::wsearch_oledb::WSearchRawRow>, VnCoreError>>,
+{
+    let query = params.raw_query.as_str();
+    let (wsearch_outcome, walk_items) = tokio::join!(
+        wsearch_fut,
+        run_local_walk_fallback(query, hidden_roots, params.cap, &params.cancel_flag)
+    );
+    let mut combined = Vec::new();
+    if let Ok(rows) = wsearch_outcome {
+        collect_wsearch_items(rows, query, hidden_roots, &mut combined);
+    }
+    combined.extend(walk_items);
+    combined
+}
+
 async fn run_local_walk_fallback(
     query: &str,
     hidden_roots: &[String],
@@ -515,26 +528,6 @@ struct DeferredParams {
     immediate: Vec<SpotlightSearchItem>,
     cancel_flag: Arc<AtomicBool>,
     watch_rx: watch::Receiver<bool>,
-}
-
-fn merge_provider_results(
-    ev_res: Result<Vec<vnotch_core::spotlight::EverythingReplyRow>, VnCoreError>,
-    wsearch_res: Result<Vec<super::wsearch_oledb::WSearchRawRow>, VnCoreError>,
-    query: &str,
-    hidden_roots: &[String],
-) -> (Vec<SpotlightSearchItem>, SearchCompleteness) {
-    let mut combined = Vec::new();
-    let ev_completeness = match ev_res {
-        Ok(rows) => {
-            collect_everything_items(rows, query, hidden_roots, &mut combined);
-            SearchCompleteness::Complete
-        }
-        Err(_) => SearchCompleteness::Unavailable,
-    };
-    if let Ok(rows) = wsearch_res {
-        collect_wsearch_items(rows, query, hidden_roots, &mut combined);
-    }
-    (combined, ev_completeness)
 }
 
 fn build_initial_state(prefs_json: &str) -> Result<ParsedEngineConfig, VnCoreError> {

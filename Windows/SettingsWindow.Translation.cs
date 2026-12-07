@@ -52,7 +52,7 @@ public partial class SettingsWindow
                 TranslationPulseOffset.BeginAnimation(TranslateTransform.XProperty, null);
             };
         }
-        RefreshTranslationModelStatus();
+        if (!_isLoadingSettings) RefreshTranslationModelStatus();
     }
 
     private void ReadTranslationSettings(NotchSettings snapshot)

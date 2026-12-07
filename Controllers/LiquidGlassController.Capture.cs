@@ -137,7 +137,7 @@ public sealed partial class LiquidGlassController : IDisposable
         // A GPU-native lens renders the active crop; pooled capacity handles growth.
         // Full-surface capture remains for the legacy presentation path.
         bool fullSurface = gpuMode && CaptureFullSurface && !UsesNativeRefraction;
-        double scale = 1.0;
+        double scale = (!gpuMode && _animating) ? 0.5 : 1.0;
         int outW = Math.Max(8, (int)Math.Round(displayW * scale));
         int outH = Math.Max(8, (int)Math.Round(displayH * scale));
         double outScale = displayW > 0 ? (double)outW / displayW * (_bitmapDpi / 96.0) : 1.0;

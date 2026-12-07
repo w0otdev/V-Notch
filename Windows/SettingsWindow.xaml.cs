@@ -476,7 +476,6 @@ public partial class SettingsWindow : Window
         LocalizeAccentColor();
         LocalizeTrayAdvanced();
         LocalizedPresentation.Apply(this);
-        ApplySupplementalLocalization();
 
         ApplyLocalizationHeadersAndNav();
         ApplyLocalizationPrivacySection();

@@ -16,12 +16,6 @@ public sealed partial class ThinkingOrb
         nameof(RandomizeStates), typeof(bool), typeof(ThinkingOrb),
         new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender, OnRandomizeStatesChanged));
 
-    private static readonly SolidColorBrush[] AgentBrushes = Enumerable.Range(0, 256).Select(gray =>
-    {
-        var brush = new SolidColorBrush(Color.FromRgb((byte)gray, (byte)gray, (byte)gray));
-        brush.Freeze();
-        return brush;
-    }).ToArray();
     private readonly DrawingVisual _outgoingAgent = new(), _incomingAgent = new();
     private readonly BlurEffect _outgoingBlur = new() { Radius = 0 }, _incomingBlur = new() { Radius = 0 };
     private readonly TranslateTransform _outgoingSlide = new(), _incomingSlide = new();
@@ -152,10 +146,9 @@ public sealed partial class ThinkingOrb
         for (int i = 0; i < count; i++)
         {
             var dot = _dots[i];
-            int gray = (int)Math.Floor(Math.Clamp(1 - dot.Ink, 0, 1) * 255 + .5);
-            dc.PushOpacity(dot.Alpha);
-            dc.DrawEllipse(AgentBrushes[gray], null, new Point(dot.X + x, dot.Y + y), dot.Radius * DotScale, dot.Radius * DotScale);
-            dc.Pop();
+            int gray = (int)Math.Round(Math.Clamp(1 - dot.Ink, 0, 1) * 31);
+            int alpha = (int)Math.Round(Math.Clamp(dot.Alpha, 0, 1) * 15);
+            dc.DrawEllipse(ParticleBrushes[alpha * 32 + gray], null, new Point(dot.X + x, dot.Y + y), dot.Radius * DotScale, dot.Radius * DotScale);
         }
     }
 

@@ -39,7 +39,7 @@ public sealed partial class ClipboardTray
         _entranceWorkTimer ??= CreateEntranceWorkTimer();
         // With no cards on screen only the header is animating (40 + 320 ms).
         // A populated tray also waits for the final card's stagger to finish.
-        _entranceWorkTimer.Interval = TimeSpan.FromMilliseconds(_cards.Count == 0 ? 360 : 740);
+        _entranceWorkTimer.Interval = TimeSpan.FromMilliseconds(_cards.Count == 0 ? 80 : 120);
         _entranceWorkTimer.Start();
     }
 

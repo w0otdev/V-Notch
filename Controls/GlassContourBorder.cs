@@ -52,27 +52,6 @@ public sealed class GlassContourBorder : Border
         _outline = GlassClipBuilder.CreateClip(size, radius, power);
         _rim = null;
         if (_outline == null || thickness == new Thickness(0)) return;
-
-        double innerWidth = size.Width - thickness.Left - thickness.Right;
-        double innerHeight = size.Height - thickness.Top - thickness.Bottom;
-        if (innerWidth <= 0 || innerHeight <= 0)
-        {
-            _rim = _outline;
-            return;
-        }
-        // Clamp before insetting, just as the outer contour does on a short
-        // notch. This keeps the ring concentric during the entrance morph.
-        double limit = Math.Min(size.Width, size.Height) / 2;
-        double Inset(double r, double x, double y) => Math.Max(0, Math.Min(r, limit) - (x + y) / 2);
-        var innerRadius = new CornerRadius(
-            Inset(radius.TopLeft, thickness.Left, thickness.Top),
-            Inset(radius.TopRight, thickness.Right, thickness.Top),
-            Inset(radius.BottomRight, thickness.Right, thickness.Bottom),
-            Inset(radius.BottomLeft, thickness.Left, thickness.Bottom));
-        var inner = GlassClipBuilder.CreateClip(new Size(innerWidth, innerHeight), innerRadius, power)!.Clone();
-        inner.Transform = new TranslateTransform(thickness.Left, thickness.Top);
-        inner.Freeze();
-        _rim = new CombinedGeometry(GeometryCombineMode.Exclude, _outline, inner);
-        _rim.Freeze();
+        _rim = GlassClipBuilder.CreateRing(size, radius, thickness, power) ?? _outline;
     }
 }

@@ -86,7 +86,8 @@ const UIA_SCAN_BUDGET_MS: u64 = 900;
 const UIA_MAX_BFS_NODES: usize = 256;
 const UIA_MAX_TEXT_PROVIDERS: usize = 64;
 const UIA_MAX_BFS_DEPTH: usize = 24;
-const WIN_EVENT_DEBOUNCE: Duration = Duration::from_millis(300);
+const WIN_EVENT_DEBOUNCE: Duration = Duration::from_millis(120);
+const LBUTTON_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const EVENT_SYSTEM_FOREGROUND_CODE: u32 = 0x0003;
 const EVENT_OBJECT_FOCUS_CODE: u32 = 0x8005;
 const EVENT_OBJECT_TEXTSELECTIONCHANGED_CODE: u32 = 0x8014;
@@ -2651,7 +2652,7 @@ fn process_win_event_deadline(worker: &mut MtaWorker<'_>) {
     let lbutton_down =
         (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } & 0x8000_u16.cast_signed()) != 0;
     if lbutton_down {
-        WIN_EVENT_DEADLINE.set(Some(Instant::now() + WIN_EVENT_DEBOUNCE));
+        WIN_EVENT_DEADLINE.set(Some(Instant::now() + LBUTTON_POLL_INTERVAL));
     } else {
         WIN_EVENT_DEADLINE.set(None);
         if worker.policy.automatic_watching {

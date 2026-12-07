@@ -860,6 +860,7 @@ public partial class MainWindow
         if (_liquidGlass != null) _liquidGlass.CaptureFullSurface = motion;
         // We no longer pause presentation during hover, DXGI handles it smoothly.
         SetGlassRegionPush(motion && _liquidGlass != null && IsLiquidGlassEnabled);
+        ApplyGlassContentShadow(IsLiquidGlassEnabled);
         if ((motion || _glassInitialFramePending) && _liquidGlass != null && IsLiquidGlassEnabled) { CompositionTarget.Rendering -= OnLiquidGlassFrameUpdate; CompositionTarget.Rendering += OnLiquidGlassFrameUpdate; }
     }
 
@@ -926,9 +927,10 @@ public partial class MainWindow
     {
         if (NotchContent != null)
         {
-            // The tray already supplies card contrast. A shadow on the entire
-            // scrolling subtree forces a large intermediate render surface.
-            bool shouldAttach = enable && _settings.EnableShadow && _clipboardTrayView?.IsVisible != true;
+            // The tray already supplies card contrast, and morph frames already redraw continuously.
+            bool isMorphing = _isAnimating || _isModeTransitioning || _isGestureActive ||
+                              _glassGestureSnapBackMotion || _isMediaWidthAnimating;
+            bool shouldAttach = enable && _settings.EnableShadow && _clipboardTrayView?.IsVisible != true && !isMorphing;
             bool fadeRestoredShadow = shouldAttach && NotchContent.Effect == null && _glassContentShadow != null && _isMusicCompactMode && !_isExpanded && !VNotch.Services.AnimationConfig.ReduceMotion;
             var contentShadow = shouldAttach ? GetOrCreateGlassContentShadow() : null;
             if (contentShadow != null)

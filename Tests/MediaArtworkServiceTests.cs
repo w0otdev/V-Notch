@@ -198,6 +198,79 @@ public sealed class MediaArtworkServiceTests : IDisposable
         Assert.Null(result);
     }
 
+    [Fact]
+    public void CropToSquare_SpotifySmtcLogoCard_CropsBottomLogoAndLeavesCleanCoverIntact()
+    {
+        using var service = new MediaArtworkService();
+        foreach (byte[] backdrop in new[] { new byte[] { 92, 86, 85, 255 }, new byte[] { 6, 6, 6, 255 } })
+        {
+            var card = CreateSpotifySmtcCardBitmap(backdrop);
+            var cropped = service.CropToSquare(card, "Spotify");
+            Assert.NotNull(cropped);
+            Assert.Equal(198, cropped.PixelWidth);
+            Assert.Equal(198, cropped.PixelHeight);
+
+            byte[] outPx = new byte[198 * 198 * 4];
+            cropped.CopyPixels(outPx, 198 * 4, 0);
+            Assert.Equal(220, outPx[2]); // R from cover, zero logo white pixels
+        }
+
+        byte[] cleanBytes = new byte[300 * 300 * 4];
+        for (int i = 0; i < cleanBytes.Length; i += 4)
+        {
+            cleanBytes[i] = 200;
+            cleanBytes[i + 1] = 100;
+            cleanBytes[i + 2] = 40;
+            cleanBytes[i + 3] = 255;
+        }
+        var clean = BitmapSource.Create(
+            300, 300, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, cleanBytes, 300 * 4);
+        clean.Freeze();
+        var cleanCropped = service.CropToSquare(clean, "Spotify");
+        Assert.NotNull(cleanCropped);
+        Assert.Equal(300, cleanCropped.PixelWidth);
+        Assert.Equal(300, cleanCropped.PixelHeight);
+    }
+
+    private static BitmapSource CreateSpotifySmtcCardBitmap(byte[] backdropBgra)
+    {
+        const int size = 300;
+        const int stride = size * 4;
+        byte[] pixels = new byte[size * stride];
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                int off = y * stride + x * 4;
+                if (y >= 26 && y < 230 && x >= 48 && x < 252)
+                {
+                    pixels[off] = 20;
+                    pixels[off + 1] = 20;
+                    pixels[off + 2] = 220;
+                    pixels[off + 3] = 255;
+                }
+                else if (y >= 246 && y < 276 && x >= 90 && x < 210)
+                {
+                    pixels[off] = 245;
+                    pixels[off + 1] = 245;
+                    pixels[off + 2] = 245;
+                    pixels[off + 3] = 255;
+                }
+                else
+                {
+                    pixels[off] = backdropBgra[0];
+                    pixels[off + 1] = backdropBgra[1];
+                    pixels[off + 2] = backdropBgra[2];
+                    pixels[off + 3] = backdropBgra[3];
+                }
+            }
+        }
+        var bmp = BitmapSource.Create(
+            size, size, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, pixels, stride);
+        bmp.Freeze();
+        return bmp;
+    }
+
     public void Dispose()
     {
     }

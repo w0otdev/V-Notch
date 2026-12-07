@@ -13,7 +13,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
 {
     private const int ResultLimit = 10;
 
-    private const int MaxIconConcurrency = 2;
+    private const int MaxIconConcurrency = 4;
     // Shared across query generations: cancellation cannot interrupt a native
     // shell icon call that has already started.
     private static readonly SemaphoreSlim IconSlots = new(MaxIconConcurrency, MaxIconConcurrency);
@@ -55,6 +55,8 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
         _usage = usage;
         _dispatcher = dispatcher ?? Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
     }
+
+    internal void StartWarmupInBackground() => _search.StartWarmupInBackground();
 
     public async Task SearchAsync(string query)
     {

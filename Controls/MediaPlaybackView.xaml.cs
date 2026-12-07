@@ -650,7 +650,9 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             _progressSnapshotSequence = 0;
             _lastProgressTimelineUpdated = DateTimeOffset.MinValue;
             _lastProgressIsPlaying = false;
+            _pendingAnomalySinceUtc = DateTime.MinValue;
             _allowProgressBackwardRenderUntil = DateTime.UtcNow.AddSeconds(3);
+            _suppressExternalSeekDetectionUntil = DateTime.UtcNow.AddSeconds(2);
             RuntimeLog.Debug("PROGRESS-SESSION", () =>
                 $"Logical session changed for same track: " +
                 $"'{_lastProgressSessionInstanceKey}' -> '{info.SessionInstanceKey}'");
@@ -665,6 +667,11 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             CancelRewindForNavigation();
             StopSpringRenderLoop();
             ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            ProgressBarScale.ScaleX = 0;
+            DisplayRatio = 0;
+            _progressTargetRatio = 0;
+            _progressSpringTargetRatio = 0;
+            _pendingAnomalySinceUtc = DateTime.MinValue;
             _isDraggingProgress = false;
             _isClickSeekPending = false;
             if (ProgressBarContainer.IsMouseCaptured) ProgressBarContainer.ReleaseMouseCapture();
@@ -736,6 +743,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _progressVelocity = 0;
         _springSettleFrames = 0;
         _isSeekSpringActive = false;
+        _pendingAnomalySinceUtc = DateTime.MinValue;
 
         LastDisplayedSecond = -1;
         _progressSnapshotSequence = 0;
@@ -790,6 +798,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         UpdateProgressTimerState();
         _lastSessionId = "";
         _lastProgressSessionInstanceKey = "";
+        _pendingAnomalySinceUtc = DateTime.MinValue;
 
         IndeterminateProgress.Visibility = Visibility.Collapsed;
         IndeterminateProgress.BeginAnimation(OpacityProperty, null);
@@ -891,6 +900,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _springSettleFrames = 0;
         _isSeekSpringActive = false;
         _blockBackwardAfterSeekUntil = DateTime.MinValue;
+        _pendingAnomalySinceUtc = DateTime.MinValue;
 
         LastDisplayedSecond = -1;
         CurrentTimeText.Text = "0:00";
@@ -1108,12 +1118,26 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         double rawRatioDiff = Math.Abs(rawTargetRatio - DisplayRatio);
         double rawDiffSeconds = rawRatioDiff * frame.Duration.TotalSeconds;
 
-        if (!_isCatchUpAnimating &&
-            frame.Duration.TotalSeconds > 0 &&
-            DisplayRatio > 0.005 &&
-            renderNow >= _suppressExternalSeekDetectionUntil &&
-            TryHandleExternalSeekOrAnomaly(in frame, rawTargetRatio, rawDiffSeconds, isRealtimeProgressing, renderNow))
+        if (renderNow < _suppressExternalSeekDetectionUntil)
         {
+            _pendingAnomalySinceUtc = DateTime.MinValue;
+        }
+        else if (!_isCatchUpAnimating &&
+                 frame.Duration.TotalSeconds > 0 &&
+                 DisplayRatio > 0.005 &&
+                 TryHandleExternalSeekOrAnomaly(in frame, rawTargetRatio, rawDiffSeconds, isRealtimeProgressing, renderNow))
+        {
+            return true;
+        }
+
+        if (!_isCatchUpAnimating &&
+            IsVisible &&
+            frame.Duration.TotalSeconds > 0 &&
+            rawTargetRatio >= 0.995 &&
+            rawRatioDiff > 0.02)
+        {
+            AnimateExternalSeekTo(1.0);
+            _suppressExternalSeekDetectionUntil = renderNow.AddMilliseconds(800);
             return true;
         }
 
@@ -1139,9 +1163,16 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         }
 
         DisplayRatio = Math.Clamp(DisplayRatio, 0, 1);
+        if (ProgressBarScale.HasAnimatedProperties)
+        {
+            ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        }
         ProgressBarScale.ScaleX = DisplayRatio;
         return false;
     }
+
+    private DateTime _pendingAnomalySinceUtc = DateTime.MinValue;
+    private const double AnomalyConfirmMs = 450.0;
 
     private bool TryHandleExternalSeekOrAnomaly(
         in UiProgressFrame frame,
@@ -1155,8 +1186,18 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         bool isLikelyTrackSkip = DisplayRatio > 0.92 && rawTargetRatio < 0.05;
         bool isFalseZeroReport = rawTargetRatio < 0.001 && DisplayRatio > 0.05 && playing;
         bool isSuspiciousBackward = backwardJump && playing && rawDiffSeconds > 30.0 && DisplayRatio > 0.10;
+        bool isAnomaly = isFalseZeroReport || isSuspiciousBackward;
 
-        if (rawDiffSeconds >= 0.6)
+        if (!isAnomaly)
+        {
+            _pendingAnomalySinceUtc = DateTime.MinValue;
+        }
+
+        bool suppressSpamLog = isAnomaly &&
+            _pendingAnomalySinceUtc != DateTime.MinValue &&
+            (renderNow - _pendingAnomalySinceUtc).TotalMilliseconds < AnomalyConfirmMs;
+
+        if (rawDiffSeconds >= 0.6 && !suppressSpamLog)
         {
             var state = frame.State;
             RuntimeLog.Log(ProgressSeekLogTag,
@@ -1166,14 +1207,43 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
                 $"falseZero={isFalseZeroReport} suspiciousBack={isSuspiciousBackward}");
         }
 
-        if (playing && (forwardJump || backwardJump) && !isLikelyTrackSkip && !isFalseZeroReport && !isSuspiciousBackward)
+        if (isAnomaly)
+        {
+            if (_pendingAnomalySinceUtc == DateTime.MinValue)
+            {
+                _pendingAnomalySinceUtc = renderNow;
+                return true;
+            }
+
+            if ((renderNow - _pendingAnomalySinceUtc).TotalMilliseconds < AnomalyConfirmMs)
+            {
+                return true;
+            }
+
+            _pendingAnomalySinceUtc = DateTime.MinValue;
+            RuntimeLog.Log(ProgressSeekLogTag,
+                $"confirmed after {AnomalyConfirmMs:F0}ms from={DisplayRatio:F4} to={rawTargetRatio:F4}");
+            if (IsVisible)
+            {
+                AnimateExternalSeekTo(rawTargetRatio);
+            }
+            else
+            {
+                DisplayRatio = Math.Clamp(rawTargetRatio, 0, 1);
+                ProgressBarScale.ScaleX = DisplayRatio;
+            }
+            _suppressExternalSeekDetectionUntil = renderNow.AddMilliseconds(800);
+            return true;
+        }
+
+        if (playing && (forwardJump || backwardJump) && !isLikelyTrackSkip)
         {
             AnimateExternalSeekTo(rawTargetRatio);
             _suppressExternalSeekDetectionUntil = renderNow.AddMilliseconds(800);
             return true;
         }
 
-        return isFalseZeroReport || isSuspiciousBackward;
+        return false;
     }
 
     private double ResolveClampedTargetRatio(
@@ -1774,7 +1844,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _progressSpringTargetRatio = targetRatio;
 
         ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-        ProgressBarScale.ScaleX = fromRatio;
+        ProgressBarScale.ScaleX = targetRatio;
         ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
 
         StartRewindTextTimer(

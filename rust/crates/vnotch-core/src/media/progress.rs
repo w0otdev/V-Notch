@@ -940,6 +940,16 @@ impl ProgressEngine {
         self.pending_pause_started_utc_ticks = 0;
     }
 
+    /// Returns the active seeking position when `self.state == ProgressState::Seeking`.
+    #[must_use]
+    pub const fn seeking_position_ticks(&self) -> Option<i64> {
+        if matches!(self.state, ProgressState::Seeking) {
+            Some(self.base_position_ticks)
+        } else {
+            None
+        }
+    }
+
     /// Computes the current [`UiProgressFrame`] and clears the edge-triggered duration flag.
     pub fn ui_frame(&mut self, now_utc_ticks: i64) -> UiProgressFrame {
         if self.pending_pause_confirmation
@@ -1204,35 +1214,41 @@ impl ProgressEngine {
         {
             return false;
         }
-        let mut start_pos = self.clamp_pos(effective_pos);
-        if matches!(self.state, ProgressState::Paused | ProgressState::Seeking)
-            && start_pos
-                < self
-                    .base_position_ticks
-                    .saturating_sub(RESUME_BACKSTEP_TOLERANCE_TICKS)
-        {
-            start_pos = self.base_position_ticks;
-        }
-        if self.duration_ticks > 0
-            && snapshot.position_ticks < 5 * TICKS_PER_SECOND
-            && start_pos > (self.duration_ticks * 8) / 10
-        {
-            start_pos = self.clamp_pos(snapshot.position_ticks);
-        }
+        let in_seek_debounce =
+            self.state == ProgressState::Seeking && now_utc_ticks < self.seek_debounce_end_utc_ticks;
+        let start_pos = self.resolve_resume_start_pos(snapshot, effective_pos, in_seek_debounce);
         self.is_playing = true;
-        self.state = if self.state == ProgressState::Seeking
-            && now_utc_ticks < self.seek_debounce_end_utc_ticks
-        {
-            ProgressState::Seeking
-        } else {
-            ProgressState::Playing
-        };
+        self.state = if in_seek_debounce { ProgressState::Seeking } else { ProgressState::Playing };
         self.base_position_ticks = start_pos;
         self.base_time_utc_ticks = now_utc_ticks;
-        self.seek_pause_grace_until_utc_ticks = 0;
+        if !in_seek_debounce {
+            self.seek_pause_grace_until_utc_ticks = 0;
+        }
         self.pending_pause_confirmation = false;
         self.pending_pause_started_utc_ticks = 0;
         true
+    }
+
+    fn resolve_resume_start_pos(
+        &self,
+        snapshot: ProgressSnapshot,
+        effective_pos: i64,
+        in_seek_debounce: bool,
+    ) -> i64 {
+        let mut start_pos = self.clamp_pos(effective_pos);
+        if matches!(self.state, ProgressState::Paused | ProgressState::Seeking)
+            && start_pos < self.base_position_ticks.saturating_sub(RESUME_BACKSTEP_TOLERANCE_TICKS)
+        {
+            start_pos = self.base_position_ticks;
+        }
+        if !in_seek_debounce
+            && self.duration_ticks > 0
+            && snapshot.position_ticks < 5 * TICKS_PER_SECOND
+            && start_pos > (self.duration_ticks * 8) / 10
+        {
+            return self.clamp_pos(snapshot.position_ticks);
+        }
+        start_pos
     }
 
     fn apply_drift_correction(&mut self, effective_pos: i64, now_utc_ticks: i64) {
@@ -1383,5 +1399,34 @@ mod tests {
         let frame = engine.ui_frame(t0 + TICKS_PER_SECOND);
         assert!(frame.position_ticks >= 30 * TICKS_PER_SECOND);
         assert_eq!(frame.state, ProgressState::Playing);
+    }
+
+    #[test]
+    fn stale_resume_during_seek_debounce_preserves_end_position() {
+        let mut engine = ProgressEngine::new();
+        let t0 = 1_000_000_000;
+        let dur = 1_727 * TICKS_PER_SECOND;
+        let mk = |pos_ticks: i64, is_playing: bool, ts: i64, seq: i64| ProgressSnapshot {
+            position_ticks: pos_ticks,
+            duration_ticks: dur,
+            is_playing,
+            is_youtube: true,
+            playback_rate: 1.0,
+            is_seek_enabled: true,
+            is_indeterminate: false,
+            timestamp_utc_ticks: ts,
+            sequence_number: seq,
+        };
+        engine.on_media_snapshot(mk(2 * TICKS_PER_SECOND, true, t0, 1), t0);
+        engine.notify_user_seek(dur, Some(false), t0 + 100 * TICKS_PER_MILLISECOND);
+        engine.on_media_snapshot(
+            mk(2 * TICKS_PER_SECOND, true, t0 + 113 * TICKS_PER_MILLISECOND, 2),
+            t0 + 113 * TICKS_PER_MILLISECOND,
+        );
+        engine.on_media_snapshot(
+            mk(2 * TICKS_PER_SECOND, false, t0 + 150 * TICKS_PER_MILLISECOND, 3),
+            t0 + 150 * TICKS_PER_MILLISECOND,
+        );
+        assert_eq!(engine.ui_frame(t0 + 200 * TICKS_PER_MILLISECOND).position_ticks, dur);
     }
 }

@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::sync::Notify;
+use vnotch_core::media::progress::{MediaTransportLogic, RewindDecisionInput};
 
 /// Bitmask flags signalled by WinRT `TypedEventHandler` callbacks without spin-polling.
 pub const DIRTY_SESSIONS: u32 = 1 << 0;
@@ -115,12 +116,103 @@ impl TransportAction {
     }
 }
 
+/// Session lookup hint resolved from the active snapshot.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionHint<'a> {
+    /// Exact `source_app_id|0x...` session identity key when available.
+    pub session_key: Option<&'a str>,
+    /// Fallback source application AUMID.
+    pub app_id: Option<&'a str>,
+}
+
+/// Result of dispatching an SMTC transport command on the WinRT worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportOutcome {
+    /// Command completed directly or via media-key fallback.
+    Handled(bool),
+    /// Seeked to timeline start/end edge and requires updating progress snapshot to `position_ticks`.
+    SeekedToTimelineEdge {
+        /// New relative playback position in `.NET` ticks.
+        position_ticks: i64,
+        /// True when seeking to timeline end (`Next`), false when rewinding to start (`Previous`).
+        to_end: bool,
+    },
+    /// Previous-track fallback requires navigating back in the tracked browser tab via STA UIA.
+    BrowserNavigateBack,
+}
+
+/// Virtual key code for `VK_MEDIA_NEXT_TRACK`.
+#[cfg(all(windows, not(miri)))]
+const VK_MEDIA_NEXT_TRACK: u8 = 0xB0;
+/// Virtual key code for `VK_MEDIA_PREV_TRACK`.
+#[cfg(all(windows, not(miri)))]
+const VK_MEDIA_PREV_TRACK: u8 = 0xB1;
+/// Virtual key code for `VK_MEDIA_PLAY_PAUSE`.
+#[cfg(all(windows, not(miri)))]
+const VK_MEDIA_PLAY_PAUSE: u8 = 0xB3;
+/// `.NET` ticks per second (`10_000_000`).
+const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RewindTracker {
+    last_at: Option<std::time::Instant>,
+    last_session: String,
+}
+
+impl RewindTracker {
+    pub(crate) fn reset(&mut self) {
+        self.last_at = None;
+        self.last_session.clear();
+    }
+
+    pub(crate) fn should_rewind(
+        &self,
+        session_id: &str,
+        (has_timeline, pos_ticks, start_ticks, end_ticks): (bool, i64, i64, i64),
+        now: std::time::Instant,
+    ) -> bool {
+        let elapsed = self
+            .last_at
+            .map_or(f64::INFINITY, |prev| now.saturating_duration_since(prev).as_secs_f64());
+        let same_session =
+            !session_id.is_empty() && session_id.eq_ignore_ascii_case(&self.last_session);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "Timeline seconds fit within 53-bit f64 mantissa for >28 years of 100ns ticks"
+        )]
+        let input = RewindDecisionInput {
+            position_seconds: pos_ticks as f64 / TICKS_PER_SECOND,
+            start_seconds: start_ticks as f64 / TICKS_PER_SECOND,
+            end_seconds: end_ticks as f64 / TICKS_PER_SECOND,
+            has_timeline,
+            elapsed_since_rewind_seconds: elapsed,
+            same_session,
+        };
+        MediaTransportLogic::should_rewind_with_bounds(input)
+    }
+
+    pub(crate) fn record(&mut self, session_id: &str, now: std::time::Instant) {
+        self.last_at = Some(now);
+        session_id.clone_into(&mut self.last_session);
+    }
+}
+
+fn compute_seek_target(position_ticks: i64, start_ticks: i64, end_ticks: i64) -> i64 {
+    let dur = end_ticks.saturating_sub(start_ticks).max(0);
+    let clamped = MediaTransportLogic::clamp_seek_target(position_ticks.max(0), dur);
+    start_ticks.max(0).saturating_add(clamped)
+}
+
 #[cfg(all(windows, not(miri)))]
 mod winrt_impl {
     use super::{
         DIRTY_CURRENT, DIRTY_MEDIA_PROPS, DIRTY_PLAYBACK, DIRTY_SESSIONS, DIRTY_TIMELINE,
-        FILETIME_TO_DOTNET_TICKS, SmtcDirtyFlags, SmtcRawSession, TransportAction,
+        FILETIME_TO_DOTNET_TICKS, RewindTracker, SessionHint, SmtcDirtyFlags, SmtcRawSession,
+        TransportAction, TransportOutcome, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+        VK_MEDIA_PREV_TRACK, compute_seek_target,
     };
+    use crate::sys::m04::win32_misc::send_extended_key_tap;
+    use vnotch_core::media::platform::is_browser_app;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use vnotch_core::VnCoreError;
@@ -161,6 +253,7 @@ mod winrt_impl {
         sessions_tok: i64,
         current_tok: i64,
         bound: HashMap<usize, BoundSession>,
+        rewind: RewindTracker,
     }
 
     impl WinRtSmtcAdapter {
@@ -204,6 +297,7 @@ mod winrt_impl {
                 sessions_tok,
                 current_tok,
                 bound: HashMap::new(),
+                rewind: RewindTracker::default(),
             })
         }
 
@@ -232,8 +326,11 @@ mod winrt_impl {
                 let identity = session.as_raw() as usize;
                 active_ids.insert(identity);
                 self.bind_session_once(identity, &session);
-                if let Some(raw) =
-                    read_single_session(&session, identity, current_aumid.as_deref()).await
+                if let Ok(Some(raw)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    read_single_session(&session, identity, current_aumid.as_deref()),
+                )
+                .await
                 {
                     out.push(raw);
                 }
@@ -242,48 +339,127 @@ mod winrt_impl {
             Ok(out)
         }
 
-        /// Dispatches a transport command to the matching or current SMTC session.
-        ///
-        /// # Errors
-        /// Returns [`VnCoreError::Failure`] if no session matches or WinRT command fails.
+        /// Dispatches a transport command to the matching or current SMTC session with smart fallbacks.
         pub async fn dispatch_transport(
-            &self,
-            preferred_app_id: Option<&str>,
+            &mut self,
+            hint: SessionHint<'_>,
             action: TransportAction,
             position_ticks: i64,
-        ) -> Result<bool, VnCoreError> {
-            let target = self.pick_session(preferred_app_id)?;
-            let op = match action {
-                TransportAction::TogglePlayPause => target.TryTogglePlayPauseAsync(),
-                TransportAction::Next => target.TrySkipNextAsync(),
-                TransportAction::Previous => target.TrySkipPreviousAsync(),
+        ) -> TransportOutcome {
+            let target = self.pick_session(hint);
+            match action {
+                TransportAction::TogglePlayPause => Self::dispatch_toggle(target.as_ref()).await,
+                TransportAction::Next => self.dispatch_next(target.as_ref()).await,
+                TransportAction::Previous => self.dispatch_previous(target.as_ref()).await,
                 TransportAction::Seek => {
-                    target.TryChangePlaybackPositionAsync(position_ticks.max(0))
+                    Self::dispatch_seek(target.as_ref(), position_ticks).await
                 }
             }
-            .map_err(|e| VnCoreError::Failure(format!("SMTC transport failed: {e}")))?;
-            op.await
-                .map_err(|e| VnCoreError::Failure(format!("SMTC transport await failed: {e}")))
         }
 
-        fn pick_session(&self, preferred_app_id: Option<&str>) -> Result<SmtcSession, VnCoreError> {
-            if let Some(pref) = preferred_app_id.filter(|s| !s.is_empty())
-                && let Ok(list) = self.manager.GetSessions()
+        async fn dispatch_toggle(target: Option<&SmtcSession>) -> TransportOutcome {
+            if let Some(sess) = target
+                && let Ok(op) = sess.TryTogglePlayPauseAsync()
+                && op.await.is_ok_and(|ok| ok)
             {
-                let count = list.Size().unwrap_or(0);
-                for idx in 0..count {
-                    if let Ok(sess) = list.GetAt(idx)
-                        && sess
-                            .SourceAppUserModelId()
-                            .is_ok_and(|id| id.to_string_lossy().eq_ignore_ascii_case(pref))
-                    {
-                        return Ok(sess);
-                    }
+                return TransportOutcome::Handled(true);
+            }
+            send_extended_key_tap(VK_MEDIA_PLAY_PAUSE);
+            TransportOutcome::Handled(true)
+        }
+
+        async fn dispatch_next(&mut self, target: Option<&SmtcSession>) -> TransportOutcome {
+            self.rewind.reset();
+            if let Some(sess) = target {
+                if is_skip_enabled(sess, true)
+                    && let Ok(op) = sess.TrySkipNextAsync()
+                    && op.await.is_ok_and(|ok| ok)
+                {
+                    return TransportOutcome::Handled(true);
+                }
+                if let Some(pos_ticks) = try_seek_timeline_edge(sess, true).await {
+                    return TransportOutcome::SeekedToTimelineEdge {
+                        position_ticks: pos_ticks,
+                        to_end: true,
+                    };
                 }
             }
-            self.manager
-                .GetCurrentSession()
-                .map_err(|e| VnCoreError::Failure(format!("SMTC GetCurrentSession failed: {e}")))
+            send_extended_key_tap(VK_MEDIA_NEXT_TRACK);
+            TransportOutcome::Handled(true)
+        }
+
+        async fn dispatch_previous(&mut self, target: Option<&SmtcSession>) -> TransportOutcome {
+            if let Some(sess) = target {
+                let aumid = sess
+                    .SourceAppUserModelId()
+                    .map_or_default(|s| s.to_string_lossy());
+                let raw_tl = read_raw_timeline(sess);
+                let now = std::time::Instant::now();
+                if self.rewind.should_rewind(&aumid, raw_tl, now) {
+                    self.rewind.record(&aumid, now);
+                    if try_change_position(sess, raw_tl.2.max(0)).await
+                        || try_seek_timeline_edge(sess, false).await.is_some()
+                    {
+                        return TransportOutcome::SeekedToTimelineEdge {
+                            position_ticks: 0,
+                            to_end: false,
+                        };
+                    }
+                }
+                self.rewind.reset();
+                if is_skip_enabled(sess, false)
+                    && let Ok(op) = sess.TrySkipPreviousAsync()
+                    && op.await.is_ok_and(|ok| ok)
+                {
+                    return TransportOutcome::Handled(true);
+                }
+                if is_browser_app(&aumid) {
+                    return TransportOutcome::BrowserNavigateBack;
+                }
+            }
+            send_extended_key_tap(VK_MEDIA_PREV_TRACK);
+            TransportOutcome::Handled(true)
+        }
+
+        async fn dispatch_seek(
+            target: Option<&SmtcSession>,
+            position_ticks: i64,
+        ) -> TransportOutcome {
+            let Some(sess) = target else {
+                return TransportOutcome::Handled(false);
+            };
+            let (_, _, start, end) = read_raw_timeline(sess);
+            let clamped = compute_seek_target(position_ticks, start, end);
+            TransportOutcome::Handled(try_change_position(sess, clamped).await)
+        }
+
+        fn pick_session(&self, hint: SessionHint<'_>) -> Option<SmtcSession> {
+            let key = hint.session_key.filter(|s| !s.is_empty());
+            let app = hint.app_id.filter(|s| !s.is_empty());
+            if (key.is_some() || app.is_some())
+                && let Ok(list) = self.manager.GetSessions()
+            {
+                let mut app_match = None;
+                for idx in 0..list.Size().unwrap_or(0) {
+                    let Ok(sess) = list.GetAt(idx) else {
+                        continue;
+                    };
+                    let Ok(id) = sess.SourceAppUserModelId() else {
+                        continue;
+                    };
+                    let aumid = id.to_string_lossy();
+                    if key.is_some_and(|k| format!("{aumid}|{:#x}", sess.as_raw() as usize) == k) {
+                        return Some(sess);
+                    }
+                    if app_match.is_none() && app.is_some_and(|p| aumid.eq_ignore_ascii_case(p)) {
+                        app_match = Some(sess);
+                    }
+                }
+                if app_match.is_some() {
+                    return app_match;
+                }
+            }
+            self.manager.GetCurrentSession().ok()
         }
 
         fn bind_session_once(&mut self, identity: usize, session: &SmtcSession) {
@@ -377,6 +553,55 @@ mod winrt_impl {
         })
     }
 
+    fn is_skip_enabled(session: &SmtcSession, next: bool) -> bool {
+        let Ok(playback) = session.GetPlaybackInfo() else {
+            return false;
+        };
+        let Ok(controls) = playback.Controls() else {
+            return false;
+        };
+        let res = if next {
+            controls.IsNextEnabled()
+        } else {
+            controls.IsPreviousEnabled()
+        };
+        res.unwrap_or(false)
+    }
+
+    fn read_raw_timeline(session: &SmtcSession) -> (bool, i64, i64, i64) {
+        let Ok(tl) = session.GetTimelineProperties() else {
+            return (false, 0, 0, 0);
+        };
+        let pos = tl.Position().map_or(0, |t| t.Duration);
+        let start = tl.StartTime().map_or(0, |t| t.Duration);
+        let end = tl.EndTime().map_or(0, |t| t.Duration);
+        (true, pos, start, end)
+    }
+
+    async fn try_change_position(session: &SmtcSession, target_ticks: i64) -> bool {
+        let Ok(op) = session.TryChangePlaybackPositionAsync(target_ticks.max(0)) else {
+            return false;
+        };
+        op.await.unwrap_or(false)
+    }
+
+    async fn try_seek_timeline_edge(session: &SmtcSession, to_end: bool) -> Option<i64> {
+        let (has_tl, _, start, end) = read_raw_timeline(session);
+        if !has_tl {
+            return None;
+        }
+        if to_end {
+            if end <= 0 || !try_change_position(session, end).await {
+                return None;
+            }
+            Some((end - start).max(0))
+        } else if try_change_position(session, start.max(0)).await {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
     fn read_playback_info(session: &SmtcSession) -> (bool, f64, bool) {
         let playback = session.GetPlaybackInfo().ok();
         let is_playing = playback
@@ -403,15 +628,16 @@ mod winrt_impl {
         let pos = tl.Position().map_or(0, |t| t.Duration);
         let start = tl.StartTime().map_or(0, |t| t.Duration);
         let end = tl.EndTime().map_or(0, |t| t.Duration);
+        let max_seek = tl.MaxSeekTime().map_or(0, |t| t.Duration);
+        let duration = if end > start {
+            end - start
+        } else {
+            max_seek.max(0)
+        };
         let updated = tl.LastUpdatedTime().map_or(0, |dt| {
             dt.UniversalTime.saturating_add(FILETIME_TO_DOTNET_TICKS)
         });
-        (
-            (pos - start).max(0),
-            (end - start).max(0),
-            start.max(0),
-            updated,
-        )
+        ((pos - start).max(0), duration, start.max(0), updated)
     }
 
     async fn read_media_properties(session: &SmtcSession) -> (String, String, String, bool) {
@@ -444,5 +670,29 @@ mod tests {
         flags.mark(DIRTY_TIMELINE);
         assert_eq!(flags.take_all(), DIRTY_MEDIA_PROPS | DIRTY_TIMELINE);
         assert_eq!(flags.take_all(), 0);
+    }
+
+    #[test]
+    fn rewind_tracker_rewinds_once_and_skips_consecutive_clicks() {
+        let mut tracker = RewindTracker::default();
+        let t0 = std::time::Instant::now();
+        let tl = (true, 100 * 10_000_000, 0, 200 * 10_000_000);
+        assert!(tracker.should_rewind("msedge.exe", tl, t0));
+        tracker.record("msedge.exe", t0);
+
+        let t1 = t0 + std::time::Duration::from_millis(500);
+        assert!(!tracker.should_rewind("msedge.exe", tl, t1));
+        assert!(tracker.should_rewind("Spotify.exe", tl, t1));
+
+        tracker.reset();
+        assert!(tracker.should_rewind("msedge.exe", tl, t1));
+    }
+
+    #[test]
+    fn seek_target_clamps_and_offsets_non_zero_start() {
+        assert_eq!(compute_seek_target(-500, 0, 1000), 0);
+        assert_eq!(compute_seek_target(1500, 0, 1000), 1000);
+        assert_eq!(compute_seek_target(250, 10_000, 11_000), 10_250);
+        assert_eq!(compute_seek_target(2_500, 10_000, 11_000), 11_000);
     }
 }

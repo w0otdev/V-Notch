@@ -5,7 +5,9 @@
     reason = "Every ABI 2.2 export validates nullness, lengths, alignment, and UTF-8 inside ffi_guard"
 )]
 
-use vnotch_core::media::artwork::{ArtworkBoundsInput, detect_content_bounds_checked};
+use vnotch_core::media::artwork::{
+    ArtworkBoundsInput, detect_content_bounds_checked, detect_spotify_smtc_cover_bounds,
+};
 use vnotch_core::media::session::{
     VolumeSessionScoreInput, compute_volume_session_score, extract_process_name_candidates,
     volume_session_matches_source,
@@ -226,6 +228,27 @@ pub extern "system" fn vn_media_engine_seek_notify(
     })
 }
 
+fn parse_artwork_bounds_req<'a>(
+    req: *const VnArtworkBoundsRequest,
+) -> Result<ArtworkBoundsInput<'a>, VnStatus> {
+    let r = read_req(req)?;
+    let len_u32 = u32::try_from(r.pixels_len).map_err(|_| VnStatus::InvalidArg)?;
+    let pixels = read_bytes(r.bgra_pixels, len_u32)?;
+    if r.width <= 0 || r.height <= 0 || r.stride <= 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    Ok(ArtworkBoundsInput {
+        pixels,
+        stride: r.stride,
+        sw: if r.sw > 0 { r.sw } else { r.width },
+        sh: if r.sh > 0 { r.sh } else { r.height },
+        width: r.width,
+        height: r.height,
+        scale_x: if r.scale_x > 0.0 { r.scale_x } else { 1.0 },
+        scale_y: if r.scale_y > 0.0 { r.scale_y } else { 1.0 },
+    })
+}
+
 /// Detects non-letterboxed content bounds in a 32bpp BGRA pixel buffer (`vn_media_artwork_detect_bounds`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_media_artwork_detect_bounds(
@@ -234,23 +257,8 @@ pub extern "system" fn vn_media_artwork_detect_bounds(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_bounds)?;
-        let r = read_req(req)?;
-        let len_u32 = u32::try_from(r.pixels_len).map_err(|_| VnStatus::InvalidArg)?;
-        let pixels = read_bytes(r.bgra_pixels, len_u32)?;
-        if r.width <= 0 || r.height <= 0 || r.stride <= 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        let bounds = detect_content_bounds_checked(ArtworkBoundsInput {
-            pixels,
-            stride: r.stride,
-            sw: if r.sw > 0 { r.sw } else { r.width },
-            sh: if r.sh > 0 { r.sh } else { r.height },
-            width: r.width,
-            height: r.height,
-            scale_x: if r.scale_x > 0.0 { r.scale_x } else { 1.0 },
-            scale_y: if r.scale_y > 0.0 { r.scale_y } else { 1.0 },
-        })
-        .map_err(to_status)?;
+        let input = parse_artwork_bounds_req(req)?;
+        let bounds = detect_content_bounds_checked(input).map_err(to_status)?;
         write_out(
             out_bounds,
             VnArtworkBoundsResult {
@@ -260,6 +268,27 @@ pub extern "system" fn vn_media_artwork_detect_bounds(
                 h: bounds.height,
             },
         )
+    })
+}
+
+/// Detects Spotify Desktop's `300x300` SMTC logo card and writes inner square cover bounds (`w = 0, h = 0` when clean).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_artwork_detect_spotify_cover(
+    req: *const VnArtworkBoundsRequest,
+    out_bounds: *mut VnArtworkBoundsResult,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_bounds)?;
+        let input = parse_artwork_bounds_req(req)?;
+        let res = detect_spotify_smtc_cover_bounds(input)
+            .map_err(to_status)?
+            .map_or_else(VnArtworkBoundsResult::default, |b| VnArtworkBoundsResult {
+                x: b.x,
+                y: b.y,
+                w: b.width,
+                h: b.height,
+            });
+        write_out(out_bounds, res)
     })
 }
 

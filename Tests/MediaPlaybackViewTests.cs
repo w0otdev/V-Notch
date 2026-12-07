@@ -78,4 +78,90 @@ public sealed class MediaPlaybackViewTests
             Assert.Null(System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>(method));
         }
     }
+
+    [Fact]
+    public void SpotifyZeroDurationPending_DisplaysDashesInsteadOfLive() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var view = new MediaPlaybackView();
+        var host = new Window { Content = view, Width = 400, Height = 200, ShowInTaskbar = false };
+        try
+        {
+            host.Show();
+            await WpfFrameWaiter.UntilAsync(() => view.IsLoaded && view.ActualWidth > 0, "media view loaded", ct);
+            var info = new VNotch.Models.MediaInfo
+            {
+                SessionInstanceKey = "Spotify.exe|1",
+                SourceAppId = "Spotify.exe",
+                MediaSource = "Spotify",
+                CurrentTrack = "Suit & Tie",
+                CurrentArtist = "RPT MCK",
+                IsPlaying = true,
+                IsIndeterminate = true,
+                IsTimelinePending = true,
+                Duration = TimeSpan.Zero,
+                Position = TimeSpan.Zero,
+                LastUpdated = DateTimeOffset.UtcNow,
+            };
+            view.UpdateProgressTracking(info);
+            view.RenderProgressBar();
+            Assert.Equal("--:--", view.RemainingTimeText.Text);
+        }
+        finally { host.Close(); }
+    });
+
+    [Fact]
+    public void LargeBackwardJumpWhilePlaying_ConfirmsAndRecoversInsteadOfDeadlocking() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var view = new MediaPlaybackView();
+        var host = new Window { Content = view, Width = 400, Height = 200, ShowInTaskbar = false };
+        try
+        {
+            host.Show();
+            await WpfFrameWaiter.UntilAsync(() => view.IsLoaded && view.ActualWidth > 0, "media view loaded", ct);
+            var initial = new VNotch.Models.MediaInfo
+            {
+                SessionInstanceKey = "chrome.exe|1",
+                SourceAppId = "chrome.exe",
+                MediaSource = "YouTube",
+                CurrentTrack = "Test Track",
+                CurrentArtist = "Creator",
+                IsPlaying = true,
+                Duration = TimeSpan.FromSeconds(200),
+                Position = TimeSpan.FromSeconds(100),
+                LastUpdated = DateTimeOffset.UtcNow,
+            };
+            view.UpdateProgressTracking(initial);
+            Assert.InRange(view.DisplayRatio, 0.45, 0.55);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            await WpfFrameWaiter.UntilAsync(() =>
+            {
+                view.RenderProgressBar();
+                return sw.ElapsedMilliseconds >= 2150;
+            }, "initial track change seek suppression window expires", ct);
+
+            var jumpedBack = new VNotch.Models.MediaInfo
+            {
+                SessionInstanceKey = "chrome.exe|1",
+                SourceAppId = "chrome.exe",
+                MediaSource = "YouTube",
+                CurrentTrack = "Test Track",
+                CurrentArtist = "Creator",
+                IsPlaying = true,
+                Duration = TimeSpan.FromSeconds(200),
+                Position = TimeSpan.FromSeconds(10),
+                LastUpdated = DateTimeOffset.UtcNow,
+            };
+            view.UpdateProgressTracking(jumpedBack);
+            Assert.InRange(view.DisplayRatio, 0.45, 0.60);
+
+            await WpfFrameWaiter.UntilAsync(() =>
+            {
+                view.RenderProgressBar();
+                return view.DisplayRatio < 0.25;
+            }, "sustained large backward jump settles near new position", ct);
+            Assert.InRange(view.DisplayRatio, 0.0, 0.25);
+        }
+        finally { host.Close(); }
+    });
 }

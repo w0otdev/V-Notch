@@ -12,7 +12,7 @@ namespace VNotch.Controls;
 // The destination underneath is live as soon as the selection changes.
 public sealed class ChangelogBlurWave : FrameworkElement
 {
-    private const int MaxSnapshotPixels = 640 * 1024;
+    private const int MaxSnapshotPixels = 256 * 1024;
     private const int BlurSampleSpacing = 7;
     private static readonly Brush Backdrop = FrozenBackdrop();
     private readonly DrawingGroup _drawing = new();

@@ -566,8 +566,6 @@ public partial class MainWindow : Window
         }
         CheckForUpdatesAsync().SafeFireAndForget("UPDATE-CHECK");
 
-        PrepareFirstOpenUi();
-
         if (IsEffectivelyNotchVisible)
         {
             PlayAppearAnimation();
@@ -581,6 +579,7 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(new Action(() =>
         {
             if (_cleanedUp) return;
+            PrepareFirstOpenUi();
             UpdateLayout();
             UpdateNotchClip();
             UpdateMediaBackgroundFootprint();

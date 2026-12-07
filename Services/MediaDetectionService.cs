@@ -17,6 +17,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     private readonly object _stateLock = new();
     private readonly HashSet<Task> _activeArtworkTasks = [];
     private MediaEngineSafeHandle? _engine;
+    private Task<GlobalSystemMediaTransportControlsSessionManager>? _smtcManagerTask;
     private IDisposable? _subscription;
     private MediaInfo _currentInfo = new();
     private string _pinnedSessionKey = string.Empty;
@@ -510,9 +511,23 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         }
     }
 
+    private Task<GlobalSystemMediaTransportControlsSessionManager> GetSmtcSessionManagerAsync()
+    {
+        lock (_stateLock)
+        {
+            if (_smtcManagerTask is null || _smtcManagerTask.IsFaulted || _smtcManagerTask.IsCanceled)
+            {
+                _smtcManagerTask = GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask();
+            }
+
+            return _smtcManagerTask;
+        }
+    }
+
     private async Task<BitmapSource?> FetchSmtcBitmapAsync(string sourceAppId, string mediaSource, CancellationToken ct)
     {
-        GlobalSystemMediaTransportControlsSessionManager mgr = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+        GlobalSystemMediaTransportControlsSessionManager mgr =
+            await GetSmtcSessionManagerAsync().WaitAsync(ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
 
         GlobalSystemMediaTransportControlsSession? session = mgr.GetSessions()
@@ -523,15 +538,29 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             return null;
         }
 
-        GlobalSystemMediaTransportControlsSessionMediaProperties? props = await session.TryGetMediaPropertiesAsync();
+        GlobalSystemMediaTransportControlsSessionMediaProperties? props =
+            await session.TryGetMediaPropertiesAsync().AsTask(ct).ConfigureAwait(false);
         if (props?.Thumbnail is null || ct.IsCancellationRequested)
         {
             return null;
         }
 
-        using IRandomAccessStreamWithContentType stream = await props.Thumbnail.OpenReadAsync();
+        using IRandomAccessStreamWithContentType stream =
+            await props.Thumbnail.OpenReadAsync().AsTask(ct).ConfigureAwait(false);
         BitmapImage? decoded = await _artworkService.ConvertToWpfBitmapAsync(stream, ct).ConfigureAwait(false);
-        return decoded is null ? null : _artworkService.CropToSquare(decoded, mediaSource);
+        if (decoded is null)
+        {
+            return null;
+        }
+
+        BitmapSource? cropped = _artworkService.CropToSquare(decoded, mediaSource);
+        if (cropped is not null)
+        {
+            _ = DynamicIslandColorExtractor.GetDynamicIslandPalette(cropped);
+            _ = DynamicIslandColorExtractor.GetBrightnessDimOverlay(cropped);
+        }
+
+        return cropped;
     }
 
     private static string BuildArtworkTrackKey(MediaInfo info) =>
@@ -561,12 +590,17 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             IsSeekEnabled = ReadBool(snap, "isSeekEnabled"),
             IsPictureInPicture = ReadBool(snap, "isPictureInPicture"),
             IsIndeterminate = ReadBool(snap, "isIndeterminate"),
+            IsTimelinePending = ReadBool(snap, "isTimelinePending"),
             IsMetadataPending = ReadBool(snap, "isMetadataPending"),
             Duration = TimeSpan.FromTicks(ReadInt64(snap, "durationTicks")),
             Position = TimeSpan.FromTicks(ReadInt64(snap, "positionTicks")),
             LastUpdated = DateTimeOffset.UtcNow,
         };
         ApplyPlatformFlags(info);
+        if (info.Platform == MediaPlatform.Spotify && info.Duration <= TimeSpan.Zero)
+        {
+            info.IsTimelinePending = true;
+        }
         return info;
     }
 

@@ -133,15 +133,15 @@ public partial class NumberFlowText : TextBlock
         {
             if (_layoutSize != RenderSize)
             {
-                Finish();
-                _layout = BuildLayout(text, "");
+                if (IsAnimating) Finish();
+                _layout.Clear();
                 _layoutSize = RenderSize;
             }
             return;
         }
         if (CanAnimate && _lastText.Any(char.IsDigit) && text.Any(char.IsDigit))
         {
-            _previous = Capture();
+            _previous = Capture(allowBuild: true);
             _fromText = _lastText;
             _pending = true;
             QueuePresentation();
@@ -202,12 +202,19 @@ public partial class NumberFlowText : TextBlock
         InvalidateVisual();
     }
 
-    private Dictionary<string, Position>? Capture()
+    private Dictionary<string, Position>? Capture(bool allowBuild = false)
     {
         _previousOrigin = PresentationOrigin();
         // Inline edits can notify Text while their formatting is synchronizing.
         // Use the settled layout, never reconstruct it inside that notification.
-        if (!IsAnimating && _layout.Count == 0) return null;
+        if (!IsAnimating && _layout.Count == 0)
+        {
+            if (!allowBuild || string.IsNullOrEmpty(_lastText) || !_lastText.Any(char.IsDigit))
+                return null;
+            _layout = BuildLayout(_lastText, "");
+            _layoutSize = RenderSize;
+            if (_layout.Count == 0) return null;
+        }
         if (!IsAnimating) return _layout.ToDictionary(g => g.Part.Key,
             g => new Position(g, g.Part.Digit, g.Bounds.TopLeft, 1, g.Bounds.Width));
         double progress = AnimationProgress;

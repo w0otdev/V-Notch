@@ -58,9 +58,9 @@ public partial class SettingsWindow
 
         if (_searchDebounce == null)
         {
-            _searchDebounce = new UiScheduledTimer(DispatcherPriority.Background)
+            _searchDebounce = new UiScheduledTimer(DispatcherPriority.Loaded)
             {
-                Interval = TimeSpan.FromMilliseconds(75)
+                Interval = TimeSpan.FromMilliseconds(35)
             };
             _searchDebounce.Tick += (s, _) =>
             {

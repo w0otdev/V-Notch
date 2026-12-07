@@ -129,6 +129,11 @@ public partial class SettingsWindow
             if (_isClosing || Dispatcher.HasShutdownStarted) return;
             EnsureBackgroundInitializationStarted();
             LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-AUDIO-DEVICES");
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+            {
+                if (_isClosing || Dispatcher.HasShutdownStarted || _isSearchMode || _searchRows.Count > 0) return;
+                IndexSearchRows();
+            });
         });
     }
 

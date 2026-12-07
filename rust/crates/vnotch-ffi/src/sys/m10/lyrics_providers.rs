@@ -246,31 +246,13 @@ impl LyricsSessionHost {
         key: LyricsCacheKey,
         req: LyricsFetchRequestJson,
     ) {
-        let order = parse_provider_order(
+        let order: Vec<u8> = parse_provider_order(
             (!req.provider_order.is_empty()).then_some(req.provider_order.as_str()),
-        );
-        let mut fallback: Option<LyricsCacheEntry> = None;
-        let mut final_hit: Option<LyricsCacheEntry> = None;
-        for provider_idx in order {
-            if self.is_in_cooldown(provider_idx) {
-                continue;
-            }
-            match try_fetch_from_provider(provider_idx, &req, &key.spotify_track_id).await {
-                ProviderOutcome::Hit(entry) if !entry.lyrics.lines.is_empty() => {
-                    let has_words = entry.lyrics.lines.iter().any(|l| l.word_count > 0);
-                    if !req.find_word_timing || has_words {
-                        final_hit = Some(entry);
-                        break;
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(entry);
-                    }
-                }
-                ProviderOutcome::Cooldown => self.mark_cooldown(provider_idx),
-                _ => {}
-            }
-        }
-        let resolved = final_hit.or(fallback);
+        )
+        .into_iter()
+        .filter(|&idx| !self.is_in_cooldown(idx))
+        .collect();
+        let resolved = run_hedged_lyrics_providers(&self, &order, req, &key.spotify_track_id).await;
         if let Some(ref hit) = resolved {
             self.cache.lock().insert(key.clone(), hit.clone());
         }
@@ -341,6 +323,86 @@ impl LyricsSessionHost {
             .lock()
             .insert(provider_idx, Instant::now() + PROVIDER_COOLDOWN);
     }
+}
+
+struct HedgedLyricsState<'a> {
+    host: &'a LyricsSessionHost,
+    word_timing: bool,
+    fallback: Option<LyricsCacheEntry>,
+    final_hit: Option<LyricsCacheEntry>,
+}
+
+impl HedgedLyricsState<'_> {
+    fn accept(&mut self, provider_idx: u8, outcome: ProviderOutcome) -> bool {
+        match outcome {
+            ProviderOutcome::Hit(entry) if !entry.lyrics.lines.is_empty() => {
+                let has_words = entry.lyrics.lines.iter().any(|l| l.word_count > 0);
+                if !self.word_timing || has_words {
+                    self.final_hit = Some(entry);
+                    return true;
+                }
+                if self.fallback.is_none() {
+                    self.fallback = Some(entry);
+                }
+            }
+            ProviderOutcome::Cooldown => self.host.mark_cooldown(provider_idx),
+            _ => {}
+        }
+        false
+    }
+}
+
+fn spawn_lyrics_provider(
+    set: &mut tokio::task::JoinSet<(u8, ProviderOutcome)>,
+    provider_idx: u8,
+    req: &Arc<LyricsFetchRequestJson>,
+    spotify_id: &Arc<str>,
+) {
+    let req_c = Arc::clone(req);
+    let sid_c = Arc::clone(spotify_id);
+    set.spawn(async move {
+        let out = try_fetch_from_provider(provider_idx, &req_c, &sid_c).await;
+        (provider_idx, out)
+    });
+}
+
+async fn run_hedged_lyrics_providers(
+    host: &LyricsSessionHost,
+    order: &[u8],
+    req: LyricsFetchRequestJson,
+    spotify_id: &str,
+) -> Option<LyricsCacheEntry> {
+    const HEDGE_STAGGER: Duration = Duration::from_millis(300);
+    let mut state = HedgedLyricsState {
+        host,
+        word_timing: req.find_word_timing,
+        fallback: None,
+        final_hit: None,
+    };
+    let req_arc = Arc::new(req);
+    let sid_arc: Arc<str> = Arc::from(spotify_id);
+    let mut set = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    if let Some(&first) = order.first() {
+        spawn_lyrics_provider(&mut set, first, &req_arc, &sid_arc);
+        next_idx = 1;
+    }
+    while !set.is_empty() {
+        let sleep = tokio::time::sleep(HEDGE_STAGGER);
+        tokio::select! {
+            res = set.join_next() => {
+                if let Some(Ok((p, out))) = res && state.accept(p, out) {
+                    set.abort_all();
+                    break;
+                }
+            }
+            () = sleep, if next_idx < order.len() => {
+                spawn_lyrics_provider(&mut set, order[next_idx], &req_arc, &sid_arc);
+                next_idx += 1;
+            }
+        }
+    }
+    state.final_hit.or(state.fallback)
 }
 
 fn build_cache_key(req: &LyricsFetchRequestJson) -> LyricsCacheKey {

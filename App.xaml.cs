@@ -147,7 +147,7 @@ public partial class App : Application
                 return;
             }
 
-            if (!specialStartup) M14Native.MigrateLegacyLocalData();
+            if (!specialStartup && System.IO.Path.Exists(AppPaths.LegacyLocalAppDataRoot)) M14Native.MigrateLegacyLocalData();
             var services = new ServiceCollection();
             ServiceConfigurator.ConfigureServices(services);
             SetServices(services.BuildServiceProvider());
@@ -188,7 +188,6 @@ public partial class App : Application
 #endif
 
             ApplyProcessPriority(mainSettings.ProcessPriority);
-            SettingsWindow.ApplyGpuPreference(SettingsWindow.GetEffectiveGpuPreference(mainSettings));
             InteractionSounds.Initialize(mainSettings.EnableInteractionSounds, mainSettings.InteractionSoundVolume);
 
             var mainWindow = Services.GetRequiredService<MainWindow>();
@@ -197,6 +196,7 @@ public partial class App : Application
             // Let WPF present the shell before optional disk work and service warmup.
             await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             if (IsShutdownRequested || Dispatcher.HasShutdownStarted) return;
+            SettingsWindow.ApplyGpuPreference(SettingsWindow.GetEffectiveGpuPreference(mainSettings));
             await RuntimeLog.InitializeNewSessionAsync("vnotch-debug.log");
             RuntimeLog.Log("SYSTEM", $"Application startup. Log file: {RuntimeLog.LogPath}");
             Services.GetRequiredService<AppFileCleanupService>().Start();

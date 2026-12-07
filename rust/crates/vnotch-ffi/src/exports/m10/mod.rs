@@ -143,6 +143,62 @@ mod tests {
         );
     }
 
+    fn make_spotify_card_64() -> Vec<u8> {
+        let mut card = vec![0u8; 64 * 64 * 4];
+        for px in card.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[74, 68, 70, 255]);
+        }
+        for y in 6..49 {
+            for x in 10..54 {
+                let idx = (y * 64 + x) * 4;
+                card[idx..idx + 4].copy_from_slice(&[20, 20, 220, 255]);
+            }
+        }
+        for y in 52..59 {
+            for x in 17..47 {
+                let idx = (y * 64 + x) * 4;
+                card[idx..idx + 4].copy_from_slice(&[245, 245, 245, 255]);
+            }
+        }
+        card
+    }
+
+    #[test]
+    fn spotify_cover_abi_v2_crops_logo_card_and_skips_clean_square() {
+        let card = make_spotify_card_64();
+        let req = VnArtworkBoundsRequest {
+            bgra_pixels: card.as_ptr(),
+            scale_x: 64.0 / 300.0,
+            scale_y: 64.0 / 300.0,
+            pixels_len: i32::try_from(card.len()).unwrap_or(0),
+            stride: 64 * 4,
+            sw: 64,
+            sh: 64,
+            width: 300,
+            height: 300,
+        };
+        let mut bounds = VnArtworkBoundsResult::default();
+        assert_eq!(
+            vn_media_artwork_detect_spotify_cover(&raw const req, &raw mut bounds),
+            VnStatus::Ok as i32
+        );
+        assert_eq!((bounds.x, bounds.y, bounds.w, bounds.h), (51, 30, 198, 198));
+
+        let mut clean = vec![0u8; 64 * 64 * 4];
+        for px in clean.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[60, 120, 200, 255]);
+        }
+        let clean_req = VnArtworkBoundsRequest {
+            bgra_pixels: clean.as_ptr(),
+            ..req
+        };
+        assert_eq!(
+            vn_media_artwork_detect_spotify_cover(&raw const clean_req, &raw mut bounds),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(bounds, VnArtworkBoundsResult::default());
+    }
+
     #[test]
     fn media_events_and_spotify_canvas_handles() {
         let mut evt_h: i64 = 0;

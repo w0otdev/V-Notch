@@ -246,6 +246,7 @@ public partial class SpotlightWindow : Window
         // A restored query can publish instant results synchronously from the
         _entranceActive = !AnimationConfig.ReduceMotion;
         _viewModel.Reset();
+        _viewModel.StartWarmupInBackground();
         _pendingLaunchQuery = null;
         ClearLaunchFailure();
         SetResultsDimmed(false, animate: false);
@@ -292,7 +293,6 @@ public partial class SpotlightWindow : Window
             IntPtr hwnd = EnsureHwnd();
             // Reserve content against the same inner width used after the morph.
             Shell.BorderThickness = new Thickness(IsLiquidGlassEnabled ? 0 : 1);
-            UpdateLayout();
             FocusSearchBox(generation);
             PrepareEntranceContentReservation();
 
@@ -799,11 +799,11 @@ public partial class SpotlightWindow : Window
         if (AnimationConfig.ReduceMotion) return;
 
         var caretGlowBurst = new DoubleAnimationUsingKeyFrames();
-        caretGlowBurst.KeyFrames.Add(new LinearDoubleKeyFrame(10, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(0))));
-        caretGlowBurst.KeyFrames.Add(new EasingDoubleKeyFrame(18, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(35)), new CubicEase { EasingMode = EasingMode.EaseOut }));
-        caretGlowBurst.KeyFrames.Add(new EasingDoubleKeyFrame(10, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(140)), new QuadraticEase { EasingMode = EasingMode.EaseOut }));
+        caretGlowBurst.KeyFrames.Add(new LinearDoubleKeyFrame(0.65, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(0))));
+        caretGlowBurst.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(35)), new CubicEase { EasingMode = EasingMode.EaseOut }));
+        caretGlowBurst.KeyFrames.Add(new EasingDoubleKeyFrame(0.65, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(140)), new QuadraticEase { EasingMode = EasingMode.EaseOut }));
         Timeline.SetDesiredFrameRate(caretGlowBurst, AnimationConfig.TargetFps);
-        CaretGlow.BeginAnimation(DropShadowEffect.BlurRadiusProperty, caretGlowBurst);
+        CaretGlow.BeginAnimation(DropShadowEffect.OpacityProperty, caretGlowBurst);
 
     }
 

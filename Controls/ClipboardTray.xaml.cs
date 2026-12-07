@@ -164,11 +164,11 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         Cards.ClearingContainer = OnClearingCardContainer;
         Cards.ItemsSource = _cards;
         CategoryPanel.ItemsSource = _categoryItems;
-        _searchTimer = new UiScheduledTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        _searchTimer = new UiScheduledTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _searchTimer.Tick += (_, _) =>
         {
             _searchTimer.Stop();
-            _searchTimer.Interval = TimeSpan.FromMilliseconds(120);
+            _searchTimer.Interval = TimeSpan.FromMilliseconds(50);
             _ = SafeAsync(RefreshAsync);
         };
         Unloaded += Tray_Unloaded;
@@ -196,7 +196,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
                 {
                     _searchTimer.Stop();
                     // Defer background query until entrance settles (420ms) for buttery 60/120fps opening
-                    _searchTimer.Interval = TimeSpan.FromMilliseconds(420);
+                    _searchTimer.Interval = TimeSpan.FromMilliseconds(80);
                     _searchTimer.Start();
                 }
             }

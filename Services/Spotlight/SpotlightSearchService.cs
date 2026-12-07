@@ -76,13 +76,16 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
         using IDisposable sub = _channel.Subscribe((kind, ev) =>
             HandleSpotlightEvent(kind, ev, Volatile.Read(ref pendingGen.Value), updates.Writer));
 
-        _ = _channel.SubmitSerialized(() =>
+        await Task.Run(() =>
         {
-            ulong gen = engine.SubmitQuery(query ?? string.Empty, limit);
-            Volatile.Write(ref pendingGen.Value, gen);
-            return gen;
-        });
-        _channel.DrainEvents();
+            _ = _channel.SubmitSerialized(() =>
+            {
+                ulong gen = engine.SubmitQuery(query ?? string.Empty, limit);
+                Volatile.Write(ref pendingGen.Value, gen);
+                return gen;
+            });
+            _channel.DrainEvents();
+        }, cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -201,6 +204,15 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
             }
 
             return _engine;
+        }
+    }
+
+    public void StartWarmupInBackground()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _warmupTask ??= Task.Run(() => EnsureEngine().Warmup());
         }
     }
 

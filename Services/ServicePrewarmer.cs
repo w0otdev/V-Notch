@@ -41,14 +41,16 @@ internal static class ServicePrewarmer
     private static void RunBackgroundWarmups(IServiceProvider provider)
     {
         WarmupSettings(provider);
-        // Build file indexes on the first actual Spotlight query. They are not
-        // needed for startup and can enumerate thousands of system files.
+        WarmupSpotlight(provider);
         WarmupBattery(provider);
         WarmupVolume(provider);
 
         RuntimeLog.Log(LogCategory, "background warmup complete");
 
     }
+
+    private static void WarmupSpotlight(IServiceProvider provider) =>
+        provider.GetService<VNotch.Services.Spotlight.ISpotlightSearchBackend>()?.StartWarmupInBackground();
 
     private static NotchSettings? WarmupSettings(IServiceProvider provider)
     {
