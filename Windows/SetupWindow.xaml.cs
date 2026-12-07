@@ -1562,6 +1562,20 @@ public class DirectoryPage : UserControl, ISetupAnimatedPage
         contentPresenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
         buttonBorder.AppendChild(contentPresenter);
         buttonTemplate.VisualTree = buttonBorder;
+
+        var hoverBrush = new SolidColorBrush(Color.FromRgb(45, 155, 255));
+        hoverBrush.Freeze();
+        var pressBrush = new SolidColorBrush(Color.FromRgb(0, 108, 214));
+        pressBrush.Freeze();
+
+        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, hoverBrush, "border"));
+        buttonTemplate.Triggers.Add(hoverTrigger);
+
+        var pressTrigger = new Trigger { Property = System.Windows.Controls.Primitives.ButtonBase.IsPressedProperty, Value = true };
+        pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, pressBrush, "border"));
+        buttonTemplate.Triggers.Add(pressTrigger);
+
         browseButton.Template = buttonTemplate;
 
         Grid.SetColumn(browseButton, 2);

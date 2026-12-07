@@ -57,14 +57,11 @@ public partial class SpotifyLoginWindow : Window
         };
         _cookieTimer.Tick += CookieTimer_Tick;
         Loaded += SpotifyLoginWindow_Loaded;
-        SizeChanged += (_, _) => ApplyRoundedWindowRegion();
-        DpiChanged += (_, _) => ApplyRoundedWindowRegion();
     }
 
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
-        ApplyRoundedWindowRegion();
     }
 
     private void ApplyRoundedWindowRegion()
@@ -362,7 +359,7 @@ public partial class SpotifyLoginWindow : Window
             {
                 return true;
             }
-            if (source.GetType().FullName == "Microsoft.Web.WebView2.Wpf.WebView2")
+            if (source.GetType().FullName is "Microsoft.Web.WebView2.Wpf.WebView2" or "Microsoft.Web.WebView2.Wpf.WebView2CompositionControl")
             {
                 return true;
             }
@@ -376,6 +373,15 @@ public partial class SpotifyLoginWindow : Window
 
     private void PlayEntranceAnimation()
     {
+        if (VNotch.Services.AnimationConfig.ReduceMotion)
+        {
+            MainShell.Opacity = 1.0;
+            ShellScale.ScaleX = 1.0;
+            ShellScale.ScaleY = 1.0;
+            ShellTranslate.Y = 0.0;
+            return;
+        }
+
         var easeOut = new ExponentialEase { EasingMode = EasingMode.EaseOut, Exponent = 6 };
         int fps = VNotch.Services.AnimationConfig.TargetFps;
         var duration = TimeSpan.FromMilliseconds(450);

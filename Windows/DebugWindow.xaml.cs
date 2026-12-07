@@ -172,10 +172,11 @@ public partial class DebugWindow : Window
             Win32Interop.SetWindowLong(hwnd, Win32Interop.GWL_EXSTYLE, exStyle | Win32Interop.WS_EX_TOOLWINDOW);
         }
 
-        if (_initialX.HasValue && _initialY.HasValue)
+        if (_initialX.HasValue && _initialY.HasValue && double.IsFinite(_initialX.Value) && double.IsFinite(_initialY.Value))
         {
-            Left = _initialX.Value;
-            Top = _initialY.Value;
+            var (clampedX, clampedY) = ClampToVisibleWorkArea(_initialX.Value, _initialY.Value, ActualWidth > 0 ? ActualWidth : 360, ActualHeight > 0 ? ActualHeight : 240);
+            Left = clampedX;
+            Top = clampedY;
         }
         else
         {
@@ -619,6 +620,7 @@ public partial class DebugWindow : Window
             _lastLogCount = rawLogs.Count;
             _lastLogTimestamp = rawLogs.Count > 0 ? rawLogs[^1].Timestamp : DateTime.MinValue;
 
+            bool wasAtBottom = previousCount <= 0 || IsListPinnedToBottom(DiagnosticLogsListBox);
             if (previousCount <= 0 || rawLogs.Count < _diagnosticLogs.Count)
             {
                 _diagnosticLogs.Clear();
@@ -640,7 +642,7 @@ public partial class DebugWindow : Window
                 _diagnosticLogs.RemoveAt(0);
             }
 
-            if (_diagnosticLogs.Count > 0)
+            if (wasAtBottom && _diagnosticLogs.Count > 0)
             {
                 DiagnosticLogsListBox.ScrollIntoView(_diagnosticLogs[^1]);
             }
@@ -670,8 +672,9 @@ public partial class DebugWindow : Window
             _lastServiceLogCount = rawLogs.Count;
             _lastServiceLogTimestamp = rawLogs.Count > 0 ? rawLogs[^1].Timestamp : DateTime.MinValue;
 
+            bool wasAtBottom = filterChanged || previousRawCount <= 0 || IsListPinnedToBottom(ServiceLogsListBox);
             PopulateServiceLogs(rawLogs, filter, filterChanged, previousRawCount);
-            TrimAndScrollServiceLogs();
+            TrimAndScrollServiceLogsCore(wasAtBottom);
         }
         catch (Exception)
         {
@@ -711,7 +714,9 @@ public partial class DebugWindow : Window
         }
     }
 
-    private void TrimAndScrollServiceLogs()
+    private void TrimAndScrollServiceLogs() => TrimAndScrollServiceLogsCore(scrollToBottom: true);
+
+    private void TrimAndScrollServiceLogsCore(bool scrollToBottom)
     {
         while (_serviceLogs.Count > 500)
         {
@@ -723,10 +728,46 @@ public partial class DebugWindow : Window
             ServiceLogCountText.Text = Loc.Get("debug.serviceCount", _serviceLogs.Count);
         }
 
-        if (_serviceLogs.Count > 0)
+        if (scrollToBottom && _serviceLogs.Count > 0)
         {
             ServiceLogsListBox.ScrollIntoView(_serviceLogs[^1]);
         }
+    }
+
+    private static bool IsListPinnedToBottom(ListBox listBox)
+    {
+        var scrollViewer = FindVisualChild<ScrollViewer>(listBox);
+        if (scrollViewer == null || scrollViewer.ScrollableHeight <= 0)
+            return true;
+        return scrollViewer.VerticalOffset >= scrollViewer.ScrollableHeight - 24;
+    }
+
+    private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(parent);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T typed) return typed;
+            var nested = FindVisualChild<T>(child);
+            if (nested != null) return nested;
+        }
+        return null;
+    }
+
+    private static (double X, double Y) ClampToVisibleWorkArea(double x, double y, double width, double height)
+    {
+        double vLeft = SystemParameters.VirtualScreenLeft;
+        double vTop = SystemParameters.VirtualScreenTop;
+        double vRight = vLeft + SystemParameters.VirtualScreenWidth;
+        double vBottom = vTop + SystemParameters.VirtualScreenHeight;
+        if (x < vLeft || x > vRight - 80 || y < vTop || y > vBottom - 60)
+        {
+            var wa = SystemParameters.WorkArea;
+            x = Math.Clamp(x, wa.Left + 10, Math.Max(wa.Left + 10, wa.Right - width - 10));
+            y = Math.Clamp(y, wa.Top + 10, Math.Max(wa.Top + 10, wa.Bottom - height - 10));
+        }
+        return (x, y);
     }
 
     private static bool MatchesServiceFilter(DiagnosticLogEntry log, string filter) => filter switch

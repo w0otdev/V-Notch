@@ -410,7 +410,9 @@ public partial class ElasticSlider : Slider
         if (!TryComputeMetrics(Value, out var metrics))
             return;
         double currentFraction = metrics.Fraction;
-        int totalTicks = metrics.TickCount;
+        int maxTicksByWidth = Math.Clamp((int)(usableWidth / 8.0), 10, 40);
+        int totalTicks = Math.Min(metrics.TickCount, maxTicksByWidth);
+        if (totalTicks <= 0) return;
 
         for (int i = 0; i <= totalTicks; i++)
         {
@@ -492,14 +494,14 @@ public partial class ElasticSlider : Slider
 
         Canvas.SetTop(_indicator, (height - _indicator.Height) / 2);
 
-        if (immediate || double.IsNaN(currentLeft) || double.IsInfinity(currentLeft) || AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation)
+        if (immediate || _isDragging || double.IsNaN(currentLeft) || double.IsInfinity(currentLeft) || AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation)
         {
             _indicator.BeginAnimation(Canvas.LeftProperty, null);
             Canvas.SetLeft(_indicator, targetLeft);
             return;
         }
 
-        int durMs = _isDragging ? 75 : 170;
+        const int durMs = 170;
         var anim = new DoubleAnimation(targetLeft, TimeSpan.FromMilliseconds(durMs))
         {
             EasingFunction = SmoothOutEase,
@@ -557,14 +559,14 @@ public partial class ElasticSlider : Slider
             ? _fillBorder.Width
             : _fillBorder.ActualWidth;
 
-        if (double.IsNaN(currentWidth) || double.IsInfinity(currentWidth) || AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation)
+        if (_isDragging || double.IsNaN(currentWidth) || double.IsInfinity(currentWidth) || AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation)
         {
             _fillBorder.BeginAnimation(WidthProperty, null);
             _fillBorder.Width = targetWidth;
             return;
         }
 
-        int durMs = _isDragging ? 75 : 170;
+        const int durMs = 170;
         var anim = new DoubleAnimation(targetWidth, TimeSpan.FromMilliseconds(durMs))
         {
             EasingFunction = SmoothOutEase,

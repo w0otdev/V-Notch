@@ -116,8 +116,13 @@ public partial class SettingsWindow
         double finalTop = Top;
 
         double targetStartLeft = notchLeft + notchW / 2.0 - ActualWidth / 2.0;
-        double startOffsetX = Math.Abs(targetStartLeft - finalLeft) >= 0.5 ? targetStartLeft - finalLeft : 0;
-        double startOffsetY = notchTop - finalTop;
+        // Keep the initial shell transform inside the HWND shadow margin so the top edge
+        // is never guillotined by the layered window bounds during the entrance spring.
+        double maxOffsetY = Math.Max(18.0, MainShell.Margin.Top);
+        double maxOffsetX = Math.Max(18.0, MainShell.Margin.Left);
+        double rawOffsetX = Math.Abs(targetStartLeft - finalLeft) >= 0.5 ? targetStartLeft - finalLeft : 0;
+        double startOffsetX = Math.Clamp(rawOffsetX, -maxOffsetX, maxOffsetX);
+        double startOffsetY = Math.Clamp(notchTop - finalTop, -maxOffsetY, maxOffsetY);
 
         ShellScale.ScaleX = startScaleX;
         ShellScale.ScaleY = startScaleY;

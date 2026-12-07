@@ -242,7 +242,7 @@ public partial class SettingsWindow
     private static readonly string[] _navOrder =
     {
         NavSectionSearching, NavSectionAppearance, NavSectionSkins, NavSectionBehavior, NavSectionDevices,
-        NavSectionSystem, NavSectionPrivacy, NavSectionSpotlight, NavSectionAiUsage, "Translation", NavSectionFileTray, NavSectionAdvanced, NavSectionPerformance, NavSectionDonating, NavSectionUpdates
+        NavSectionSystem, NavSectionPrivacy, NavSectionSpotlight, NavSectionAiUsage, "Translation", NavSectionFileTray, NavSectionAdvanced, NavSectionPerformance, NavSectionUpdates, NavSectionDonating
     };
 
     private void UpdateNavButtonVisual(Border btn, bool isActive, bool animate = true)
@@ -250,11 +250,11 @@ public partial class SettingsWindow
         btn.Background = _transparentBrush;
         btn.BorderBrush = _transparentBrush;
 
-        if (btn.Child is not StackPanel stack || stack.Children.Count < 2) return;
+        if (btn.Child is not Panel panel || panel.Children.Count < 2) return;
 
         var targetBrush = isActive ? (Brush)FindResource("AccentForegroundBrush")
             : btn.Tag as string == _hoveredNav ? _navHoverTextBrush : _navInactiveBrush;
-        if (!isActive && stack.Children[1] is TextBlock label && label.Foreground is SolidColorBrush from && targetBrush is SolidColorBrush to &&
+        if (!isActive && panel.Children[1] is TextBlock label && label.Foreground is SolidColorBrush from && targetBrush is SolidColorBrush to &&
             animate && IsVisible && !AnimationConfig.ReduceMotion && SystemParameters.ClientAreaAnimation && from.Color != to.Color)
         {
             // Give each fading row its own ink; shared resource brushes can be frozen.
@@ -270,9 +270,9 @@ public partial class SettingsWindow
             clock.Controller!.SeekAlignedToLastTick(TimeSpan.Zero, TimeSeekOrigin.BeginTime);
             targetBrush = ink;
         }
-        ApplyNavIconBrush(stack.Children[0], targetBrush, useAccent: isActive);
+        ApplyNavIconBrush(panel.Children[0], targetBrush, useAccent: isActive);
 
-        if (stack.Children[1] is TextBlock text)
+        if (panel.Children[1] is TextBlock text)
         {
             if (isActive) text.SetResourceReference(TextBlock.ForegroundProperty, "AccentForegroundBrush");
             else text.Foreground = targetBrush;
@@ -351,7 +351,9 @@ public partial class SettingsWindow
 
         StopSmoothScroll();
         SettingsScrollViewer.ScrollToTop();
-        AnimateActivePanel(section);
+        UpdateViewportFadeBars();
+        int revealDelayMs = !AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation ? 60 : 0;
+        AnimateActivePanel(section, baseDelayMs: revealDelayMs);
     }
 
     private (FrameworkElement? Card, TranslateTransform? Translate) GetSectionCardParts(string section)

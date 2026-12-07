@@ -330,7 +330,7 @@ public partial class SettingsWindow
 
         var easeIn = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 6 };
         var easeInStrong = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 7 };
-        int fps = VNotch.Services.AnimationConfig.TargetFps;
+        int fps = Math.Min(60, VNotch.Services.AnimationConfig.TargetFps);
 
         var totalDur = TimeSpan.FromMilliseconds(520);
 
@@ -467,10 +467,19 @@ public partial class SettingsWindow
         // Fade-out order: top → bottom (Header → Card → Nav → Footer)
         AnimateExitItem(SettingsHeader, HeaderTranslate, 0);
 
+        if (ChangelogPage is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(ChangelogPage, 40);
         if (activeCard != null && activeTranslate != null)
             AnimateExitItem(activeCard, activeTranslate, 60);
         if (_activeNav == NavSectionSystem && BackupCard != null && BackupCardTranslate != null)
             AnimateExitItem(BackupCard, BackupCardTranslate, 80);
+
+        if (RepoAnnouncementBanner is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(RepoAnnouncementBanner, 40);
+        if (Cpp26PromptBanner is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(Cpp26PromptBanner, 40);
+        if (RestartPromptBanner is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(RestartPromptBanner, 40);
 
         AnimateExitItem(NavPanel, NavPanelTranslate, 120);
         AnimateExitItem(FooterBar, FooterTranslate, 160);
@@ -479,6 +488,18 @@ public partial class SettingsWindow
         ShellScale.BeginAnimation(ScaleTransform.ScaleYProperty, shrinkY);
         this.BeginAnimation(ShellCornerRadiusProperty, cornerAnim);
         this.BeginAnimation(TopProperty, flyUpWindow);
+
+        void AnimateExitOpacity(UIElement element, int delayMs)
+        {
+            double startOpacity = Math.Max(0.0, Math.Min(1.0, element.Opacity));
+            var fade = new DoubleAnimation(startOpacity, 0, TimeSpan.FromMilliseconds(220))
+            {
+                EasingFunction = easeIn,
+                BeginTime = TimeSpan.FromMilliseconds(delayMs)
+            };
+            Timeline.SetDesiredFrameRate(fade, fps);
+            element.BeginAnimation(OpacityProperty, fade);
+        }
 
         void AnimateExitItem(UIElement element, TranslateTransform translate, int delayMs)
         {

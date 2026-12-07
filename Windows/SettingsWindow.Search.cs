@@ -16,6 +16,7 @@ public partial class SettingsWindow
     private UiScheduledTimer? _searchDebounce;
     internal bool IsSearchMode => _isSearchMode;
     private bool _isSearchMode;
+    private string _navBeforeSearch = NavSectionAppearance;
     private readonly List<SearchRowEntry> _searchRows = new();
     private SearchRowEntry[][] _rowsByParent = [];
     private byte[] _searchArenaUtf8 = new byte[32768];
@@ -133,17 +134,18 @@ public partial class SettingsWindow
             }
         }
 
-        ApplySearchResultDiff(matchResults[..matchCount]);
+        int visibleMatches = ApplySearchResultDiff(matchResults[..matchCount]);
 
         bool wasShowingEmptyState = SearchingEmptyState.Visibility == Visibility.Visible;
-        bool showEmptyState = matchCount == 0;
+        bool showEmptyState = visibleMatches == 0;
         SearchingEmptyQuery.Text = showEmptyState ? $"“{query}”" : string.Empty;
         SearchingEmptyState.Visibility = showEmptyState ? Visibility.Visible : Visibility.Collapsed;
         SettingsScrollViewer.ScrollToTop();
+        UpdateViewportFadeBars();
         // Animate entering search or changing between results and 404, not query edits.
         if (enteredSearchMode || wasShowingEmptyState != showEmptyState)
         {
-            AnimateActivePanel(NavSectionSearching);
+            AnimateActivePanel(NavSectionSearching, baseDelayMs: enteredSearchMode && !AnimationConfig.ReduceMotion ? 60 : 0);
         }
     }
 
@@ -166,6 +168,8 @@ public partial class SettingsWindow
         }
 
         _isSearchMode = true;
+        if (_activeNav != NavSectionSearching)
+            _navBeforeSearch = _activeNav;
         IndexSearchRows();
         RefreshSearchRowsIfNeeded();
         _activeNav = NavSectionSearching;
@@ -182,6 +186,8 @@ public partial class SettingsWindow
 
     private void UpdateNavButtonsForSearchMode()
     {
+        _hoveredNav = null;
+        AnimateNavHoverIndicator(null);
         foreach (var kvp in _navButtons)
         {
             bool isSearching = kvp.Key == NavSectionSearching;
@@ -190,6 +196,7 @@ public partial class SettingsWindow
             kvp.Value.Opacity = isSearching ? 1.0 : 0.35;
             UpdateNavButtonVisual(kvp.Value, isSearching, animate: false);
         }
+        NavItemsStack.UpdateLayout();
         SyncNavIndicators(animate: true);
     }
 
@@ -208,7 +215,9 @@ public partial class SettingsWindow
 
         if (_activeNav == NavSectionSearching)
         {
-            _activeNav = NavSectionAppearance;
+            _activeNav = string.IsNullOrEmpty(_navBeforeSearch) || _navBeforeSearch == NavSectionSearching
+                ? NavSectionAppearance
+                : _navBeforeSearch;
             UpdateSectionHeader();
         }
 
@@ -226,7 +235,9 @@ public partial class SettingsWindow
             kvp.Value.Visibility = kvp.Key == _activeNav ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        AnimateActivePanel(_activeNav);
+        SettingsScrollViewer.ScrollToTop();
+        UpdateViewportFadeBars();
+        AnimateActivePanel(_activeNav, baseDelayMs: !AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation ? 60 : 0);
     }
 
     private void IndexSearchRows()
@@ -563,6 +574,9 @@ public partial class SettingsWindow
         public StackPanel OriginalParent { get; }
         public int OriginalIndex { get; }
         public Visibility OriginalVisibility { get; set; }
+        public bool HasSearchDisabledState { get; set; }
+        public object? SavedLocalIsEnabled { get; set; }
+        public object? SavedLocalOpacity { get; set; }
         public string NormalizedTitleText { get; private set; } = string.Empty;
         public string NormalizedSearchText { get; private set; } = string.Empty;
         public string NormalizedSectionText { get; private set; } = string.Empty;

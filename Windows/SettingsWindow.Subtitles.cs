@@ -33,8 +33,11 @@ public partial class SettingsWindow
     }
 
     private readonly System.Collections.ObjectModel.ObservableCollection<SubtitlePriorityItem> _subtitleItems = new();
+    private FrameworkElement? _subtitleDragRow;
+    private SubtitlePriorityItem? _subtitleDragItem;
     private Point _subtitleDragStart;
     private bool _subtitleIsDragging;
+    private bool _subtitleCapturedMouse;
 
     internal void LoadSubtitlePriority()
     {
@@ -67,81 +70,127 @@ public partial class SettingsWindow
         _ => key
     };
 
-    private void SubtitlePriorityItem_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void SubtitlePriorityUp_Click(object sender, RoutedEventArgs e)
     {
-        _subtitleDragStart = e.GetPosition(null);
-        _subtitleIsDragging = false;
-        e.Handled = true;
+        if (sender is FrameworkElement { Tag: SubtitlePriorityItem item })
+            MoveSubtitlePriorityItem(item, -1);
     }
 
-    private void SubtitlePriorityItem_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    private void SubtitlePriorityDown_Click(object sender, RoutedEventArgs e)
     {
-        if (e.LeftButton != System.Windows.Input.MouseButtonState.Pressed) return;
-        if (_subtitleIsDragging) return;
-
-        var pos = e.GetPosition(null);
-        if (Math.Abs(pos.X - _subtitleDragStart.X) > SystemParameters.MinimumHorizontalDragDistance ||
-            Math.Abs(pos.Y - _subtitleDragStart.Y) > SystemParameters.MinimumVerticalDragDistance)
-        {
-            _subtitleIsDragging = true;
-
-            if (sender is FrameworkElement fe && fe.DataContext is SubtitlePriorityItem item)
-            {
-                var data = new DataObject(SubtitlePriorityDataFormat, item);
-                DragDrop.DoDragDrop(fe, data, DragDropEffects.Move);
-            }
-
-            _subtitleIsDragging = false;
-        }
+        if (sender is FrameworkElement { Tag: SubtitlePriorityItem item })
+            MoveSubtitlePriorityItem(item, 1);
     }
 
-    private void SubtitlePriorityItem_GiveFeedback(object sender, GiveFeedbackEventArgs e)
+    private void MoveSubtitlePriorityItem(SubtitlePriorityItem item, int delta)
     {
-        e.UseDefaultCursors = true;
-        e.Handled = true;
-    }
-
-    private void SubtitlePriority_DragOver(object sender, DragEventArgs e)
-    {
-        if (!e.Data.GetDataPresent(SubtitlePriorityDataFormat))
-        {
-            e.Effects = DragDropEffects.None;
-            e.Handled = true;
-            return;
-        }
-        e.Effects = DragDropEffects.Move;
-        e.Handled = true;
-    }
-
-    private void SubtitlePriority_Drop(object sender, DragEventArgs e)
-    {
-        if (!e.Data.GetDataPresent(SubtitlePriorityDataFormat)) return;
-
-        var draggedItem = e.Data.GetData(SubtitlePriorityDataFormat) as SubtitlePriorityItem;
-        if (draggedItem == null) return;
-
-        var dropPos = e.GetPosition(SubtitlePriorityItems);
-        int newIndex = GetSubtitleDropIndex(dropPos);
-
-        int oldIndex = _subtitleItems.IndexOf(draggedItem);
+        int oldIndex = _subtitleItems.IndexOf(item);
+        int newIndex = Math.Clamp(oldIndex + delta, 0, _subtitleItems.Count - 1);
         if (oldIndex < 0 || oldIndex == newIndex) return;
 
+        var positions = CaptureSubtitleRowPositions();
+        _subtitleItems.Move(oldIndex, newIndex);
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, () =>
+            AnimateSubtitlePriorityReorder(item, positions));
+        ApplySettingsFromUi(persist: false);
+    }
+
+    private Dictionary<SubtitlePriorityItem, double> CaptureSubtitleRowPositions()
+    {
         var positions = new Dictionary<SubtitlePriorityItem, double>();
         for (int i = 0; i < _subtitleItems.Count; i++)
         {
-            var container = SubtitlePriorityItems.ItemContainerGenerator.ContainerFromIndex(i) as FrameworkElement;
-            if (container != null)
+            if (SubtitlePriorityItems.ItemContainerGenerator.ContainerFromIndex(i) is FrameworkElement container)
                 positions[_subtitleItems[i]] = container.TranslatePoint(new Point(0, 0), SubtitlePriorityItems).Y;
         }
+        return positions;
+    }
 
-        _subtitleItems.Move(oldIndex, newIndex);
+    private void SubtitlePriorityItem_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (FindVisualAncestor<ButtonBase>(e.OriginalSource as DependencyObject) != null)
+            return;
+        if (sender is not FrameworkElement row || row.DataContext is not SubtitlePriorityItem item)
+            return;
 
-        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, () =>
+        _subtitleDragRow = row;
+        _subtitleDragItem = item;
+        _subtitleDragStart = e.GetPosition(SubtitlePriorityItems);
+        _subtitleIsDragging = false;
+        _subtitleCapturedMouse = row.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void SubtitlePriorityItem_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (_subtitleDragRow == null || _subtitleDragItem == null) return;
+        if (e.LeftButton != MouseButtonState.Pressed)
         {
-            AnimateSubtitlePriorityReorder(draggedItem, positions);
-        });
+            EndSubtitlePriorityDrag(commit: false);
+            return;
+        }
 
-        ApplySettingsFromUi(persist: false);
+        Point pos = e.GetPosition(SubtitlePriorityItems);
+        double deltaY = pos.Y - _subtitleDragStart.Y;
+        if (!_subtitleIsDragging && Math.Abs(deltaY) < 4)
+            return;
+
+        _subtitleIsDragging = true;
+        var translate = _subtitleDragRow.RenderTransform as TranslateTransform;
+        if (translate == null)
+        {
+            translate = new TranslateTransform();
+            _subtitleDragRow.RenderTransform = translate;
+        }
+        translate.BeginAnimation(TranslateTransform.YProperty, null);
+        translate.Y = deltaY;
+        Panel.SetZIndex(_subtitleDragRow, 50);
+
+        int currentIndex = _subtitleItems.IndexOf(_subtitleDragItem);
+        int targetIndex = GetSubtitleDropIndex(pos);
+        if (currentIndex >= 0 && targetIndex >= 0 && targetIndex != currentIndex)
+        {
+            var positions = CaptureSubtitleRowPositions();
+            _subtitleItems.Move(currentIndex, targetIndex);
+            _subtitleDragStart = pos;
+            translate.Y = 0;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, () =>
+                AnimateSubtitlePriorityReorder(_subtitleDragItem, positions));
+            ApplySettingsFromUi(persist: false);
+        }
+    }
+
+    private void SubtitlePriorityItem_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_subtitleDragRow == null) return;
+        EndSubtitlePriorityDrag(commit: true);
+        e.Handled = true;
+    }
+
+    private void SubtitlePriorityItem_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        EndSubtitlePriorityDrag(commit: false);
+    }
+
+    private void EndSubtitlePriorityDrag(bool commit)
+    {
+        var row = _subtitleDragRow;
+        _subtitleDragRow = null;
+        _subtitleDragItem = null;
+        _subtitleIsDragging = false;
+
+        if (row != null)
+        {
+            if (_subtitleCapturedMouse && row.IsMouseCaptured)
+                row.ReleaseMouseCapture();
+            Panel.SetZIndex(row, 0);
+            if (row.RenderTransform is TranslateTransform tt)
+            {
+                tt.BeginAnimation(TranslateTransform.YProperty, null);
+                tt.Y = 0;
+            }
+        }
+        _subtitleCapturedMouse = false;
     }
 
     private void AnimateSubtitlePriorityReorder(SubtitlePriorityItem draggedItem, Dictionary<SubtitlePriorityItem, double> positions)

@@ -192,12 +192,19 @@ public partial class SettingsWindow
             rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             // Left side: CheckBox + Icon + Title
-            var leftStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var leftStack = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = Brushes.Transparent
+            };
 
+            bool canToggle = !string.Equals(token, NavTabMedia, StringComparison.OrdinalIgnoreCase);
             var check = new CheckBox
             {
                 IsChecked = visibleTokens.Contains(token),
-                IsEnabled = !string.Equals(token, NavTabMedia, StringComparison.OrdinalIgnoreCase),
+                IsEnabled = canToggle,
+                Padding = new Thickness(0),
                 Margin = new Thickness(0, 0, 10, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -206,12 +213,24 @@ public partial class SettingsWindow
             check.Unchecked += (_, _) => UpdateNavTabVisibility(visibleTokens, capturedToken, isVisible: false);
             leftStack.Children.Add(check);
 
-            var iconBox = new Viewbox { Width = 14, Height = 14, Stretch = Stretch.Uniform, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+            var iconBox = new Viewbox { Width = 14, Height = 14, Stretch = Stretch.Uniform, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
             iconBox.Child = new System.Windows.Shapes.Path { Data = def.Icon, Fill = VNotch.Services.UiPalette.PrimaryBrush };
             leftStack.Children.Add(iconBox);
 
-            var titleText = new TextBlock { Text = Loc.Get(def.LocKey), Style = valueTextStyle, VerticalAlignment = VerticalAlignment.Center };
+            var titleText = new TextBlock { Text = Loc.Get(def.LocKey), Style = valueTextStyle, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
             leftStack.Children.Add(titleText);
+
+            if (canToggle)
+            {
+                leftStack.Cursor = Cursors.Hand;
+                leftStack.MouseLeftButtonUp += (_, e) =>
+                {
+                    if (FindVisualAncestor<CheckBox>(e.OriginalSource as DependencyObject) != null)
+                        return;
+                    check.IsChecked = !(check.IsChecked == true);
+                    e.Handled = true;
+                };
+            }
 
             rowGrid.Children.Add(leftStack);
             Grid.SetColumn(leftStack, 0);
@@ -520,7 +539,17 @@ public partial class SettingsWindow
         }
 
         ResetAllSettingsNavRowTransforms();
-        PopulateNavTabsSettings();
+        if (_settingsNavInitialSlot >= 0 && _settingsNavInitialSlot < NavTabsSettingsContainer.Children.Count &&
+            _settingsNavTargetSlot >= 0 && _settingsNavTargetSlot < NavTabsSettingsContainer.Children.Count)
+        {
+            var movedChild = NavTabsSettingsContainer.Children[_settingsNavInitialSlot];
+            NavTabsSettingsContainer.Children.RemoveAt(_settingsNavInitialSlot);
+            NavTabsSettingsContainer.Children.Insert(_settingsNavTargetSlot, movedChild);
+        }
+        else
+        {
+            PopulateNavTabsSettings();
+        }
     }
 
     private void AnimateSettingsRowDropSettle(FrameworkElement row, double targetY, Action? onCompleted = null)

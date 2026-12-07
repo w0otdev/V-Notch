@@ -145,7 +145,7 @@
         <!-- Native V-Notch Danger Confirm Button (Red filled) -->
         <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource DialogButton}">
             <Setter Property="Background" Value="#D9383A"/>
-            <Setter Property="Foreground" Value="#C8C8C8"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
             <Setter Property="BorderBrush" Value="#D9383A"/>
             <Setter Property="Template">
                 <Setter.Value>

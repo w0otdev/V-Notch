@@ -93,7 +93,50 @@ public partial class SettingsWindow
         }
 
         _firstShowState = FirstShowState.ReadyForRealShow;
+        CenterOnOwnerMonitorWorkArea();
         if (IsVisible) CompleteFirstRealShow();
+    }
+
+    private void CenterOnOwnerMonitorWorkArea()
+    {
+        if (Owner is not MainWindow mainWindow) return;
+        IntPtr ownerHwnd = new System.Windows.Interop.WindowInteropHelper(mainWindow).Handle;
+        if (ownerHwnd == IntPtr.Zero || !Win32Interop.GetWindowRect(ownerHwnd, out var ownerRect)) return;
+
+        var centerPt = new Win32Interop.POINT
+        {
+            X = (ownerRect.Left + ownerRect.Right) / 2,
+            Y = (ownerRect.Top + ownerRect.Bottom) / 2
+        };
+        IntPtr monitor = Win32Interop.MonitorFromPoint(centerPt, 2); // MONITOR_DEFAULTTONEAREST
+        if (monitor == IntPtr.Zero) return;
+
+        var info = new Win32Interop.MONITORINFO();
+        if (!Win32Interop.GetMonitorInfo(monitor, ref info)) return;
+
+        double scaleX = 1.0, scaleY = 1.0;
+        if (Win32Interop.GetDpiForMonitor(monitor, 0, out uint dpiX, out uint dpiY) == 0 && dpiX > 0 && dpiY > 0)
+        {
+            scaleX = dpiX / 96.0;
+            scaleY = dpiY / 96.0;
+        }
+        else if (PresentationSource.FromVisual(this)?.CompositionTarget is { } target)
+        {
+            scaleX = target.TransformToDevice.M11;
+            scaleY = target.TransformToDevice.M22;
+        }
+
+        double workLeft = info.rcWork.Left / scaleX;
+        double workTop = info.rcWork.Top / scaleY;
+        double workWidth = (info.rcWork.Right - info.rcWork.Left) / scaleX;
+        double workHeight = (info.rcWork.Bottom - info.rcWork.Top) / scaleY;
+
+        double w = ActualWidth > 0 ? ActualWidth : Width;
+        double h = ActualHeight > 0 ? ActualHeight : Height;
+        if (!double.IsFinite(w) || w <= 0 || !double.IsFinite(h) || h <= 0) return;
+
+        Left = workLeft + Math.Max(0, (workWidth - w) / 2.0);
+        Top = workTop + Math.Max(0, (workHeight - h) / 2.0);
     }
 
     internal void RefreshPreparedSettings(NotchSettings settings, bool isHotkeyRegistered)

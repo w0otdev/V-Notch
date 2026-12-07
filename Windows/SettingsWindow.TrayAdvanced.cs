@@ -62,22 +62,29 @@ public partial class SettingsWindow
         AddTrayBadge(TrayImagesBadgeHost, "capture-images-v1", TrayImagesRow);
         AddTrayBadge(TrayFilesBadgeHost, "capture-files-v1", TrayFilesRow);
         AddTrayBadge(TrayDelayRow, "capture-delay-v1");
-        if (NavFileTray.Child is StackPanel nav)
+        if (NavFileTray.Child is Panel nav)
             AddTrayBadge(nav, "file-tray-v1", NavFileTray);
     }
 
     private void AddTrayBadge(Panel panel, string key, FrameworkElement? hoverTarget = null)
     {
         if (_seenTraySettings.Contains(key)) return;
+        bool isNavFileTray = ReferenceEquals(hoverTarget, NavFileTray);
+        bool isDelayRow = ReferenceEquals(panel, TrayDelayRow);
+        bool isCenteredRow = isNavFileTray || panel is WrapPanel || panel is StackPanel { Orientation: Orientation.Horizontal };
         var scale = new ScaleTransform(1, 1);
         var badge = new Border
         {
             Background = new SolidColorBrush(Color.FromRgb(157, 218, 184)),
             CornerRadius = new CornerRadius(4),
             Padding = new Thickness(5, 2, 5, 2),
-            Margin = new Thickness(8, 0, 0, 0),
+            Margin = isDelayRow
+                ? new Thickness(0, 3, 72, 0)
+                : isNavFileTray
+                    ? new Thickness(6, 0, 0, 0)
+                    : new Thickness(8, 0, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = panel is WrapPanel ? VerticalAlignment.Center : VerticalAlignment.Top,
+            VerticalAlignment = isCenteredRow ? VerticalAlignment.Center : VerticalAlignment.Top,
             IsHitTestVisible = false,
             RenderTransformOrigin = new Point(0.5, 0.5),
             RenderTransform = scale,
@@ -89,6 +96,15 @@ public partial class SettingsWindow
                 Foreground = new SolidColorBrush(Color.FromRgb(21, 48, 34))
             }
         };
+        if (isNavFileTray && NavFileTrayText != null)
+        {
+            NavFileTrayText.MaxWidth = 86;
+            badge.IsVisibleChanged += (_, _) =>
+            {
+                if (badge.Visibility == Visibility.Collapsed)
+                    NavFileTrayText.MaxWidth = 126;
+            };
+        }
         bool dismissed = false;
         DoubleAnimation Motion(double from, double to, int milliseconds)
         {

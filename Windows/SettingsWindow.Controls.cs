@@ -339,6 +339,8 @@ public partial class SettingsWindow
         int count = LyricsProviderList.Items.Count;
         bool canMoveUp = index > 0 && count > 1;
         bool canMoveDown = index >= 0 && index < count - 1;
+        LyricsProviderUp.IsEnabled = canMoveUp;
+        LyricsProviderDown.IsEnabled = canMoveDown;
         LyricsProviderUp.Opacity = canMoveUp ? 1.0 : 0.38;
         LyricsProviderDown.Opacity = canMoveDown ? 1.0 : 0.38;
     }
@@ -1599,6 +1601,12 @@ public partial class SettingsWindow
 
         activeCard.BeginAnimation(OpacityProperty, null);
         activeTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        bool animateBackupCard = _activeNav == NavSectionSystem && BackupCard != null && BackupCardTranslate != null;
+        if (animateBackupCard)
+        {
+            BackupCard!.BeginAnimation(OpacityProperty, null);
+            BackupCardTranslate!.BeginAnimation(TranslateTransform.YProperty, null);
+        }
 
         var fadeOut = new DoubleAnimation(activeCard.Opacity, 0.0, TimeSpan.FromMilliseconds(100)) { EasingFunction = easeOut };
         var slideOut = new DoubleAnimation(activeTranslate.Y, -slideDist, TimeSpan.FromMilliseconds(100)) { EasingFunction = easeOut };
@@ -1624,10 +1632,35 @@ public partial class SettingsWindow
 
             activeCard.BeginAnimation(OpacityProperty, fadeIn);
             activeTranslate.BeginAnimation(TranslateTransform.YProperty, slideIn);
+
+            if (animateBackupCard)
+            {
+                BackupCardTranslate!.Y = slideDist;
+                var backupFadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = easeOut };
+                var backupSlideIn = new DoubleAnimation(slideDist, 0.0, TimeSpan.FromMilliseconds(260)) { EasingFunction = easeOut };
+                Timeline.SetDesiredFrameRate(backupFadeIn, fps);
+                Timeline.SetDesiredFrameRate(backupSlideIn, fps);
+                backupSlideIn.Completed += (_, _) =>
+                {
+                    BackupCardTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                    BackupCardTranslate.Y = 0;
+                };
+                BackupCard!.BeginAnimation(OpacityProperty, backupFadeIn);
+                BackupCardTranslate.BeginAnimation(TranslateTransform.YProperty, backupSlideIn);
+            }
         };
 
         activeCard.BeginAnimation(OpacityProperty, fadeOut);
         activeTranslate.BeginAnimation(TranslateTransform.YProperty, slideOut);
+        if (animateBackupCard)
+        {
+            var backupFadeOut = new DoubleAnimation(BackupCard!.Opacity, 0.0, TimeSpan.FromMilliseconds(100)) { EasingFunction = easeOut };
+            var backupSlideOut = new DoubleAnimation(BackupCardTranslate!.Y, -slideDist, TimeSpan.FromMilliseconds(100)) { EasingFunction = easeOut };
+            Timeline.SetDesiredFrameRate(backupFadeOut, fps);
+            Timeline.SetDesiredFrameRate(backupSlideOut, fps);
+            BackupCard.BeginAnimation(OpacityProperty, backupFadeOut);
+            BackupCardTranslate.BeginAnimation(TranslateTransform.YProperty, backupSlideOut);
+        }
     }
 
     private void PushLivePreview()

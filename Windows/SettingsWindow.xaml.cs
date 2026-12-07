@@ -30,7 +30,7 @@ public partial class SettingsWindow : Window
     private static readonly SolidColorBrush DragHandleHoverBrush = CreateSettingsBrush(Color.FromArgb(40, 255, 255, 255));
     private static readonly SolidColorBrush DraggingBackgroundBrush = CreateSettingsBrush(Color.FromArgb(50, 255, 255, 255));
     private static readonly SolidColorBrush BackupSuccessBrush = CreateSettingsBrush(Color.FromRgb(48, 209, 88));
-    private static readonly SolidColorBrush StatusMutedBrush = CreateSettingsBrush(Color.FromRgb(107, 114, 128));
+    private static readonly SolidColorBrush StatusMutedBrush = CreateSettingsBrush(Color.FromRgb(152, 161, 171));
     private static readonly SolidColorBrush StatusErrorBrush = CreateSettingsBrush(Color.FromRgb(239, 68, 68));
     private static readonly SolidColorBrush StatusSuccessBrush = CreateSettingsBrush(Color.FromRgb(74, 222, 128));
     private static readonly SolidColorBrush StatusWarningBrush = CreateSettingsBrush(Color.FromRgb(234, 179, 8));
@@ -100,6 +100,23 @@ public partial class SettingsWindow : Window
     public event EventHandler<NotchSettings>? SettingsChanged;
     public event EventHandler<UpdateInfo?>? UpdateDetected;
 
+    private static ResourceDictionary? _cachedInputStyles;
+    private static ResourceDictionary? _cachedComboBoxStyles;
+
+    private static void AttachCachedControlStyles(ResourceDictionary resources)
+    {
+        _cachedInputStyles ??= new ResourceDictionary
+        {
+            Source = new Uri("/V-Notch;component/Controls/SettingsInputStyles.xaml", UriKind.Relative)
+        };
+        _cachedComboBoxStyles ??= new ResourceDictionary
+        {
+            Source = new Uri("/V-Notch;component/Controls/SettingsComboBoxStyles.xaml", UriKind.Relative)
+        };
+        resources.MergedDictionaries.Add(_cachedInputStyles);
+        resources.MergedDictionaries.Add(_cachedComboBoxStyles);
+    }
+
     public SettingsWindow(
         NotchSettings settings,
         ISettingsApplicationService settingsAppService,
@@ -114,6 +131,7 @@ public partial class SettingsWindow : Window
         _firstShowState = prepareForFirstShow ? FirstShowState.StandbyPrewarm : FirstShowState.ReadyForRealShow;
         IsVisibleChanged += OnFirstShowVisibilityChanged;
         AccentTheme.Apply(settings.AccentColor);
+        AttachCachedControlStyles(Resources);
         InitializeComponent();
         Changelog.RevealRequested += RevealSettingsContent;
         ContentHost.AddHandler(Expander.ExpandedEvent, new RoutedEventHandler(SettingsGroup_Expanded));
@@ -161,6 +179,7 @@ public partial class SettingsWindow : Window
     {
         CompleteFirstRealShow();
         UpdateAnimatedStarStoryboard();
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, UpdateViewportFadeBars);
     }
 
     private void TitleBar_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -191,7 +210,7 @@ public partial class SettingsWindow : Window
         int maxDepth = 64;
         while (source != null && maxDepth-- > 0)
         {
-            if (source is ButtonBase or Slider or Thumb or ComboBox or ComboBoxItem or ListBox or ListBoxItem or CheckBox or ScrollBar or TextBox or PasswordBox)
+            if (source is ButtonBase or Slider or Thumb or ComboBox or ComboBoxItem or ListBox or ListBoxItem or CheckBox or ScrollBar or TextBox or PasswordBox or System.Windows.Documents.Hyperlink)
             {
                 return true;
             }
@@ -942,6 +961,26 @@ public partial class SettingsWindow : Window
         if (animate && !_isLoadingSettings && !AnimationConfig.ReduceMotion)
         {
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var scale = element.LayoutTransform as ScaleTransform ?? new ScaleTransform(1.0, 0.0);
+            if (!ReferenceEquals(element.LayoutTransform, scale))
+                element.LayoutTransform = scale;
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            double fromScale = Math.Clamp(scale.ScaleY, 0.0, 1.0);
+            if (fromScale >= 0.99) fromScale = 0.0;
+            scale.ScaleY = 1.0;
+            var expandAnim = new DoubleAnimation(fromScale, 1.0, TimeSpan.FromMilliseconds(220))
+            {
+                EasingFunction = ease,
+                FillBehavior = FillBehavior.Stop
+            };
+            expandAnim.Completed += (_, _) =>
+            {
+                if (element.IsEnabled)
+                    element.LayoutTransform = Transform.Identity;
+            };
+            Timeline.SetDesiredFrameRate(expandAnim, AnimationConfig.TargetFps);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, expandAnim);
+
             if (element.RenderTransform is TranslateTransform tt)
             {
                 tt.BeginAnimation(TranslateTransform.YProperty, null);
@@ -954,6 +993,7 @@ public partial class SettingsWindow : Window
         }
         else
         {
+            element.LayoutTransform = Transform.Identity;
             if (element.RenderTransform is TranslateTransform tt)
             {
                 tt.BeginAnimation(TranslateTransform.YProperty, null);
@@ -973,6 +1013,20 @@ public partial class SettingsWindow : Window
         if (animate && !_isLoadingSettings && !AnimationConfig.ReduceMotion && element.Visibility == Visibility.Visible)
         {
             var ease = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+            var scale = element.LayoutTransform as ScaleTransform ?? new ScaleTransform(1.0, 1.0);
+            if (!ReferenceEquals(element.LayoutTransform, scale))
+                element.LayoutTransform = scale;
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            double fromScale = Math.Clamp(scale.ScaleY, 0.0, 1.0);
+            scale.ScaleY = 0.0;
+            var collapseAnim = new DoubleAnimation(fromScale, 0.0, TimeSpan.FromMilliseconds(180))
+            {
+                EasingFunction = ease,
+                FillBehavior = FillBehavior.Stop
+            };
+            Timeline.SetDesiredFrameRate(collapseAnim, AnimationConfig.TargetFps);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, collapseAnim);
+
             var fadeOut = new DoubleAnimation(from, 0.0, TimeSpan.FromMilliseconds(180))
             {
                 EasingFunction = ease,
@@ -981,13 +1035,17 @@ public partial class SettingsWindow : Window
             fadeOut.Completed += (_, _) =>
             {
                 if (!element.IsEnabled)
+                {
                     element.Visibility = Visibility.Collapsed;
+                    element.LayoutTransform = Transform.Identity;
+                }
             };
             Timeline.SetDesiredFrameRate(fadeOut, AnimationConfig.TargetFps);
             element.BeginAnimation(OpacityProperty, fadeOut);
         }
         else
         {
+            element.LayoutTransform = Transform.Identity;
             element.Visibility = Visibility.Collapsed;
         }
     }
@@ -1236,6 +1294,7 @@ public partial class SettingsWindow : Window
         ResetProgressiveBlurElements(isMenuList: false);
         SettingsScrollViewer.Visibility = Visibility.Collapsed;
         ChangelogPage.Visibility = Visibility.Visible;
+        UpdateViewportFadeBars();
         ChangelogBackButton.Focus();
         _updatePresenter.LoadChangelogAsync(Changelog.LoadAsync).SafeFireAndForget("CHANGELOG-LOAD");
     }
@@ -1253,7 +1312,8 @@ public partial class SettingsWindow : Window
         ResetProgressiveBlurElements(isMenuList: false);
         ChangelogPage.Visibility = Visibility.Collapsed;
         SettingsScrollViewer.Visibility = Visibility.Visible;
-        if (turnBack) AnimateActivePanel(_activeNav);
+        UpdateViewportFadeBars();
+        if (turnBack) AnimateActivePanel(_activeNav, baseDelayMs: !AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation ? 60 : 0);
     }
 
     private void PanelDonating_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)

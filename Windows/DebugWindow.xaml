@@ -100,6 +100,7 @@
                             </ToggleButton>
                             <Popup x:Name="PART_Popup"
                                    Placement="Bottom"
+                                   HorizontalOffset="-12"
                                    IsOpen="{TemplateBinding IsDropDownOpen}"
                                    AllowsTransparency="True"
                                    Focusable="False"
@@ -110,7 +111,7 @@
                                         BorderBrush="#3E3E4C"
                                         BorderThickness="1"
                                         CornerRadius="3"
-                                        Margin="0,2,0,0"
+                                        Margin="12,4,12,16"
                                         Padding="2"
                                         MinWidth="{TemplateBinding ActualWidth}">
                                     <Border.Effect>
