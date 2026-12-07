@@ -46,9 +46,33 @@ public sealed partial class ClipboardTray
         foreach (var panel in new FrameworkElement[] { LockPanel, ApprovalPanel, DetailPanel, EmptyText, EmptyDropSilhouette, StatusPanel, DeleteConfirmationPanel, LabelEditorPanel })
             panel.IsVisibleChanged += (_, _) =>
             {
-                if (panel.IsVisible && !_disposed && !_trayLeaving) AnimateLayer(panel, true, 0, true);
+                if (panel.IsVisible && !_disposed && !_trayLeaving)
+                {
+                    bool fullScrim = IsFullBleedScrim(panel);
+                    AnimateLayer(panel, true, 0, true, driftY: fullScrim ? 0 : 6);
+                    if (panel == DeleteConfirmationPanel) AnimateModalCardDrift(DeleteConfirmationBorder, entering: true, fresh: true);
+                }
                 if (panel == LockPanel && panel.IsVisible) QueuePasscodeFocus();
             };
+    }
+
+    private static bool IsFullBleedScrim(FrameworkElement element)
+        => element.Name is "DeleteConfirmationPanel" or "LabelEditorPanel";
+
+    private static void AnimateModalCardDrift(FrameworkElement card, bool entering, bool fresh, int delay = 0, int customDuration = 0)
+    {
+        if (AnimationConfig.ReduceMotion)
+        {
+            card.RenderTransform = Transform.Identity;
+            return;
+        }
+        double fromY = fresh ? (entering ? 6 : 0) : (card.RenderTransform?.Value.OffsetY ?? 0);
+        double toY = entering ? 0 : 6;
+        var translate = new TranslateTransform(0, toY);
+        card.RenderTransform = translate;
+        if (Math.Abs(fromY - toY) <= 1e-6) return;
+        int duration = customDuration > 0 ? customDuration : (entering ? MotionEntrance : MotionStandard);
+        translate.BeginAnimation(TranslateTransform.YProperty, CreateLayerAnimation(fromY, toY, delay, duration), HandoffBehavior.SnapshotAndReplace);
     }
 
     private void QueuePasscodeFocus()
@@ -156,9 +180,15 @@ public sealed partial class ClipboardTray
         }
 
         foreach (var panel in new FrameworkElement[] { LockPanel, ApprovalPanel, DetailPanel, EmptyText, EmptyDropSilhouette, StatusPanel, DeleteConfirmationPanel, LabelEditorPanel })
-            if (panel.IsVisible) AnimateLayer(panel, true, 60, !reversing, 360, 10);
+            if (panel.IsVisible)
+            {
+                bool fullScrim = IsFullBleedScrim(panel);
+                AnimateLayer(panel, true, 60, !reversing, 360, driftY: fullScrim ? 0 : 10);
+                if (panel == DeleteConfirmationPanel) AnimateModalCardDrift(DeleteConfirmationBorder, entering: true, fresh: !reversing, delay: 60, customDuration: 360);
+            }
         if (LockPanel.IsVisible) QueuePasscodeFocus();
         if (_trayDropBorderVisible) AnimateTrayDropBorder(true, !reversing);
+        UpdateEdgeFade(Cards);
     }
 
     public void BeginExit()
@@ -188,7 +218,11 @@ public sealed partial class ClipboardTray
         element.IsHitTestVisible = true;
         if (element == LockPanel) element.IsEnabled = true;
         if (element.Visibility != Visibility.Visible) element.Visibility = Visibility.Visible;
-        else if (reversing) AnimateLayer(element, true, 0);
+        else if (reversing)
+        {
+            AnimateLayer(element, true, 0, driftY: IsFullBleedScrim(element) ? 0 : 6);
+            if (element == DeleteConfirmationPanel) AnimateModalCardDrift(DeleteConfirmationBorder, entering: true, fresh: false);
+        }
         if (element == LockPanel && reversing) QueuePasscodeFocus();
     }
 
@@ -207,7 +241,8 @@ public sealed partial class ClipboardTray
         _dismissingLayers[element] = dismissal;
         element.IsHitTestVisible = false;
         if (element == LockPanel) element.IsEnabled = false;
-        AnimateLayer(element, false, 0, completed: () =>
+        if (element == DeleteConfirmationPanel) AnimateModalCardDrift(DeleteConfirmationBorder, entering: false, fresh: false);
+        AnimateLayer(element, false, 0, driftY: IsFullBleedScrim(element) ? 0 : 6, completed: () =>
         {
             // A newer message or confirmation may have reversed this fade.
             if (!_dismissingLayers.TryGetValue(element, out var current) || !ReferenceEquals(current, dismissal)) return;
@@ -223,6 +258,7 @@ public sealed partial class ClipboardTray
         // PIN entry responds immediately; exits retain the panel until the fade finishes.
         bool personalLock = element.Name == "LockPanel";
         if (personalLock) { delay = 0; customDuration = entering ? 380 : 280; driftY = 6; }
+        else if (IsFullBleedScrim(element)) { driftY = 0; }
         var rendered = element.RenderTransform?.Value ?? Matrix.Identity;
         double opacity = fresh ? 0 : element.Opacity;
         double x = fresh ? 0 : rendered.OffsetX;

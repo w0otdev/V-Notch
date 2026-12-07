@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -151,6 +152,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
     private AnimationFrameClock _simulationFrameClock;
 
     private double _reformProgress = 1.0;
+    private int _blurAnimVersion;
 
     public DustParticleOverlay()
     {
@@ -527,60 +529,144 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         return null;
     }
 
-    private void ResetSiblingBlur(double targetRadius)
+    private (FrameworkElement? Target, bool HideWhenMasked, double BlurScale) FindMaskTarget()
     {
         var textBlock = FindSiblingTextBlock();
-        if (textBlock == null) return;
-
-        if (textBlock.Effect is BlurEffect blur)
+        if (textBlock != null && textBlock.Visibility == Visibility.Visible)
         {
-            blur.BeginAnimation(BlurEffect.RadiusProperty, null);
-            blur.SetCurrentValue(BlurEffect.RadiusProperty, targetRadius);
+            return (textBlock, true, 1.0);
         }
 
-        // Hide the underlying bullet mask while covered by spoiler dust so it doesn't
-        // cast a bright white blurred blob on the left side under the particles.
-        double targetOpacity = targetRadius > 0.01 ? 0.0 : 1.0;
-        textBlock.BeginAnimation(OpacityProperty, null);
-        textBlock.SetCurrentValue(OpacityProperty, targetOpacity);
+        // Sensitive Image/File cards collapse CardPreviewText; locate the card's image or file host
+        // inside CardContentGrid so the underlying sensitive visual is blurred while masked.
+        DependencyObject? current = this;
+        while (current != null)
+        {
+            if (current is Grid contentGrid && contentGrid.Name == "CardContentGrid")
+            {
+                FrameworkElement? imageHost = null;
+                FrameworkElement? fileHost = null;
+                for (int i = 0; i < contentGrid.Children.Count; i++)
+                {
+                    if (contentGrid.Children[i] is FrameworkElement fe)
+                    {
+                        if (fe.Name == "CardImageHost" && fe.Visibility == Visibility.Visible) imageHost = fe;
+                        else if (fe.Name == "CardFileHost" && fe.Visibility == Visibility.Visible) fileHost = fe;
+                    }
+                }
+                if (imageHost != null) return (imageHost, false, 1.5);
+                if (fileHost != null) return (fileHost, true, 1.0);
+                break;
+            }
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return textBlock != null ? (textBlock, true, 1.0) : (null, true, 1.0);
+    }
+
+    private void ResetSiblingBlur(double targetRadius)
+    {
+        ++_blurAnimVersion;
+        var (target, hideWhenMasked, blurScale) = FindMaskTarget();
+        if (target == null) return;
+
+        double scaledRadius = targetRadius * blurScale;
+        if (scaledRadius <= 0.01)
+        {
+            if (target.Effect is BlurEffect existingBlur)
+            {
+                existingBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+                existingBlur.SetCurrentValue(BlurEffect.RadiusProperty, 0.0);
+                if (BindingOperations.GetBinding(existingBlur, BlurEffect.RadiusProperty) == null)
+                {
+                    target.ClearValue(EffectProperty);
+                }
+            }
+            else
+            {
+                target.ClearValue(EffectProperty);
+            }
+        }
+        else
+        {
+            if (target.Effect is not BlurEffect blur)
+            {
+                target.Effect = blur = new BlurEffect { RenderingBias = RenderingBias.Performance };
+            }
+            blur.BeginAnimation(BlurEffect.RadiusProperty, null);
+            blur.SetCurrentValue(BlurEffect.RadiusProperty, scaledRadius);
+        }
+
+        if (hideWhenMasked)
+        {
+            // Hide the underlying bullet mask while covered by spoiler dust so it doesn't
+            // cast a bright white blurred blob on the left side under the particles.
+            double targetOpacity = targetRadius > 0.01 ? 0.0 : 1.0;
+            target.BeginAnimation(OpacityProperty, null);
+            target.SetCurrentValue(OpacityProperty, targetOpacity);
+        }
     }
 
     private void AnimateBlur(double fromRadius, double toRadius)
     {
-        var textBlock = FindSiblingTextBlock();
-        if (textBlock == null) return;
+        var (target, hideWhenMasked, blurScale) = FindMaskTarget();
+        if (target == null) return;
 
-        if (textBlock.Effect is not BlurEffect blur)
+        double scaledFrom = fromRadius * blurScale;
+        double scaledTo = toRadius * blurScale;
+
+        if (!IsLoaded || AnimationConfig.ReduceMotion)
         {
-            textBlock.Effect = blur = new BlurEffect { RenderingBias = RenderingBias.Performance };
+            ResetSiblingBlur(toRadius);
+            return;
+        }
+
+        int version = ++_blurAnimVersion;
+        if (target.Effect is not BlurEffect blur)
+        {
+            target.Effect = blur = new BlurEffect { RenderingBias = RenderingBias.Performance };
         }
 
         blur.BeginAnimation(BlurEffect.RadiusProperty, null);
-        blur.SetCurrentValue(BlurEffect.RadiusProperty, toRadius);
-
-        double fromOpacity = toRadius > 0.01 ? 1.0 : 0.0;
-        double toOpacity = toRadius > 0.01 ? 0.0 : 1.0;
-        textBlock.BeginAnimation(OpacityProperty, null);
-        textBlock.SetCurrentValue(OpacityProperty, toOpacity);
-
-        if (!IsLoaded || AnimationConfig.ReduceMotion) return;
+        blur.SetCurrentValue(BlurEffect.RadiusProperty, scaledTo);
 
         var duration = TimeSpan.FromMilliseconds(300);
-        var blurAnim = new DoubleAnimation(fromRadius, toRadius, duration)
+        var blurAnim = new DoubleAnimation(scaledFrom, scaledTo, duration)
         {
             EasingFunction = TrayMotion.EaseOut,
             FillBehavior = FillBehavior.Stop
         };
-        var opacityAnim = new DoubleAnimation(fromOpacity, toOpacity, duration)
+        if (scaledTo <= 0.01)
         {
-            EasingFunction = TrayMotion.EaseOut,
-            FillBehavior = FillBehavior.Stop
-        };
+            blurAnim.Completed += (_, _) =>
+            {
+                if (_blurAnimVersion == version && (!IsActive || IsDissolved) &&
+                    target.Effect is BlurEffect existingBlur &&
+                    BindingOperations.GetBinding(existingBlur, BlurEffect.RadiusProperty) == null)
+                {
+                    target.ClearValue(EffectProperty);
+                }
+            };
+        }
 
         Timeline.SetDesiredFrameRate(blurAnim, AnimationConfig.TargetFps);
-        Timeline.SetDesiredFrameRate(opacityAnim, AnimationConfig.TargetFps);
         blur.BeginAnimation(BlurEffect.RadiusProperty, blurAnim);
-        textBlock.BeginAnimation(OpacityProperty, opacityAnim);
+
+        if (hideWhenMasked)
+        {
+            double fromOpacity = toRadius > 0.01 ? 1.0 : 0.0;
+            double toOpacity = toRadius > 0.01 ? 0.0 : 1.0;
+            target.BeginAnimation(OpacityProperty, null);
+            target.SetCurrentValue(OpacityProperty, toOpacity);
+
+            var opacityAnim = new DoubleAnimation(fromOpacity, toOpacity, duration)
+            {
+                EasingFunction = TrayMotion.EaseOut,
+                FillBehavior = FillBehavior.Stop
+            };
+            Timeline.SetDesiredFrameRate(opacityAnim, AnimationConfig.TargetFps);
+            target.BeginAnimation(OpacityProperty, opacityAnim);
+        }
     }
 
     protected override void OnPreviewMouseLeftButtonDown(MouseButtonEventArgs e)

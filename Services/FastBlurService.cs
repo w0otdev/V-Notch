@@ -13,7 +13,7 @@ public static class FastBlurService
     private const int MinDownscaleWidth = 64;
     private const int MinBlurRadius = 1;
     private const int MaxBlurRadius = 20;
-    private const int BlurPasses = 2;
+    private const int BlurPasses = 3;
     private const float DarkenFactor = 0.96f;
 
     public static async Task<BitmapSource?> GetBlurredImageAsync(

@@ -70,9 +70,10 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
     internal void ResetHoverBlur()
     {
+        _hoverBlurVersion++;
         _mediaControlsHoverBlur?.BeginAnimation(BlurEffect.RadiusProperty, null);
         if (_mediaControlsHoverBlur != null) _mediaControlsHoverBlur.Radius = 0;
-        MediaControls.Effect = null;
+        MediaControls.Effect = MediaControlsRestingShadow;
     }
 
     internal void CancelRewindForNavigation()
@@ -334,7 +335,6 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
         if (TextFadeBrush != null)
         {
-            TextFadeBrush.EndPoint = new Point(fadeEndX, 0);
             TextFadeBrush.GradientStops[0].Offset = 0;
             double fadeStartX = Math.Max(0, fadeEndX - 20);
             TextFadeBrush.GradientStops[1].Offset = fadeEndX > 0 ? fadeStartX / fadeEndX : 0.8;
@@ -372,7 +372,25 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         return ease;
     }
 
+    private static readonly DropShadowEffect MediaControlsRestingShadow = CreateFrozenMediaControlsShadow();
+
+    private static DropShadowEffect CreateFrozenMediaControlsShadow()
+    {
+        var shadow = new DropShadowEffect
+        {
+            BlurRadius = 6,
+            ShadowDepth = 1.2,
+            Direction = 270,
+            Opacity = 0.55,
+            Color = Colors.Black,
+            RenderingBias = RenderingBias.Performance
+        };
+        shadow.Freeze();
+        return shadow;
+    }
+
     private BlurEffect? _mediaControlsHoverBlur;
+    private int _hoverBlurVersion;
     private TransformGroup? _currentTimeHoverTransform;
     private TransformGroup? _remainingTimeHoverTransform;
     private ScaleTransform? _currentTimeHoverScale;
@@ -420,16 +438,29 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         var blurAnim = CreateHoverAnimation(blurRadius, duration, easing, fps);
         var dimAnim = CreateHoverAnimation(surroundOpacity, duration, easing, fps);
 
+        int hoverVersion = ++_hoverBlurVersion;
         if (EnableBlurEffects)
         {
             _mediaControlsHoverBlur ??= new BlurEffect { Radius = 0, RenderingBias = RenderingBias.Performance };
             MediaControls.Effect = _mediaControlsHoverBlur;
+            if (!isHovered)
+            {
+                blurAnim.Completed += (_, _) =>
+                {
+                    if (_hoverBlurVersion == hoverVersion && !_isProgressBarExpanded)
+                    {
+                        _mediaControlsHoverBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+                        _mediaControlsHoverBlur.Radius = 0;
+                        MediaControls.Effect = MediaControlsRestingShadow;
+                    }
+                };
+            }
             _mediaControlsHoverBlur.BeginAnimation(BlurEffect.RadiusProperty, blurAnim);
         }
         else
         {
             _mediaControlsHoverBlur?.BeginAnimation(BlurEffect.RadiusProperty, null);
-            MediaControls.Effect = null;
+            MediaControls.Effect = MediaControlsRestingShadow;
         }
         MediaControls.BeginAnimation(OpacityProperty, dimAnim);
     }
@@ -527,6 +558,15 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
     private void StartSpringRenderLoop()
     {
+        if (Spring.IsActive)
+        {
+            Spring.TargetRatio = _progressTargetRatio;
+            Spring.SettleFrames = 0;
+            if (!Spring.IsHooked) Spring.Hook();
+            UpdateProgressTimerState();
+            return;
+        }
+
         Spring.DisplayRatio = DisplayRatio;
         Spring.TargetRatio = _progressTargetRatio;
         Spring.SpringTargetRatio = _progressSpringTargetRatio;
@@ -1092,6 +1132,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         if (!_isClickSeekPending && renderNow >= _protectSpringTargetUntil)
         {
             _progressTargetRatio = engineRatio;
+            Spring.TargetRatio = engineRatio;
         }
 
         if (_isClickSeekPending)

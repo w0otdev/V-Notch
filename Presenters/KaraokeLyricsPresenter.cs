@@ -61,6 +61,10 @@ internal sealed partial class KaraokeLyricsPresenter
     private double[] _starts = [], _ends = [], _progress = [];
     private LyricWord[]? _words;
     private WordVisual[]? _visuals;
+    private TextBlock? _block;
+    private bool _boundsDirty;
+    private double _lastBoundsWidth = -1;
+    private double _lastBoundsHeight = -1;
     private Brush _sung = Brushes.White, _pending = Brushes.Gray;
     private TimeSpan _lastPosition;
     private TimeSpan _scheduledPosition;
@@ -111,6 +115,68 @@ internal sealed partial class KaraokeLyricsPresenter
             offset = word.Offset + word.Length;
         }
         if (offset < line.Text.Length) block.Inlines.Add(new Run(line.Text[offset..]) { Foreground = _pending });
+        _block = block;
+        _boundsDirty = true;
+        _lastBoundsWidth = -1;
+        _lastBoundsHeight = -1;
+        _block.LayoutUpdated += OnBlockLayoutUpdated;
+        TrySyncWordBounds();
+    }
+
+    private void OnBlockLayoutUpdated(object? sender, EventArgs e)
+    {
+        if (_block == null || _visuals == null) return;
+        if (!_boundsDirty &&
+            Math.Abs(_block.ActualWidth - _lastBoundsWidth) < 0.5 &&
+            Math.Abs(_block.ActualHeight - _lastBoundsHeight) < 0.5)
+        {
+            return;
+        }
+        TrySyncWordBounds();
+    }
+
+    private void TrySyncWordBounds()
+    {
+        if (_block == null || _visuals == null || !_block.IsArrangeValid || _block.ActualWidth <= 0)
+            return;
+
+        bool mappedAny = false;
+        for (int i = 0; i < _visuals.Length; i++)
+        {
+            var visual = _visuals[i];
+            Rect startRect = visual.Run.ContentStart.GetCharacterRect(LogicalDirection.Forward);
+            Rect endRect = visual.Run.ContentEnd.GetCharacterRect(LogicalDirection.Backward);
+
+            if (!startRect.IsEmpty && !endRect.IsEmpty)
+            {
+                double lineTolerance = Math.Max(4.0, Math.Max(startRect.Height, endRect.Height) * 0.5);
+                if (Math.Abs(startRect.Top - endRect.Top) <= lineTolerance)
+                {
+                    bool isRtl = startRect.Left > endRect.Left;
+                    double startX = isRtl ? startRect.Right : startRect.Left;
+                    double endX = isRtl ? endRect.Left : endRect.Right;
+                    if (Math.Abs(endX - startX) >= 1.0)
+                    {
+                        visual.Brush.MappingMode = BrushMappingMode.Absolute;
+                        visual.Brush.StartPoint = new Point(startX, 0);
+                        visual.Brush.EndPoint = new Point(endX, 0);
+                        mappedAny = true;
+                        continue;
+                    }
+                }
+            }
+
+            visual.Brush.MappingMode = BrushMappingMode.RelativeToBoundingBox;
+            visual.Brush.StartPoint = new Point(0, 0);
+            visual.Brush.EndPoint = new Point(1, 0);
+        }
+
+        if (mappedAny)
+        {
+            _boundsDirty = false;
+            _lastBoundsWidth = _block.ActualWidth;
+            _lastBoundsHeight = _block.ActualHeight;
+        }
     }
 
     internal void Update(TimeSpan position, bool playing)
@@ -160,6 +226,14 @@ internal sealed partial class KaraokeLyricsPresenter
     internal void Clear()
     {
         Suspend();
+        if (_block != null)
+        {
+            _block.LayoutUpdated -= OnBlockLayoutUpdated;
+            _block = null;
+        }
+        _boundsDirty = false;
+        _lastBoundsWidth = -1;
+        _lastBoundsHeight = -1;
         _words = null;
         _starts = _ends = _progress = [];
         _visuals = null;

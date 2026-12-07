@@ -153,6 +153,10 @@ public partial class MainWindow
         bool shouldRunVolumeSync = _isExpanded && _isMusicExpanded;
 
         MediaPlayback.UpdateProgressTimerState();
+        if (shouldRunLyrics && _lyricsTimer.Interval > TimeSpan.FromMilliseconds(33))
+        {
+            _lyricsTimer.Interval = TimeSpan.FromMilliseconds(33);
+        }
         SetTimerEnabled(_lyricsTimer, shouldRunLyrics);
         if (!shouldRunLyrics) _lyricWords.Suspend();
         SetTimerEnabled(_volumeSyncTimer, shouldRunVolumeSync);

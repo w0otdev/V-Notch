@@ -71,14 +71,22 @@ public partial class WhiteNoiseStrip : UserControl
         BuildControls();
         VolumeBar.ToolTip = Loc.Get("whitenoise.volume");
         VolumeBar.SizeChanged += (_, _) => UpdateVolumeFill(false);
+        VolumeBar.MouseEnter += (_, _) => AnimateVolumeBarHover(true);
+        VolumeBar.MouseLeave += (_, _) => { if (!_draggingVolume) AnimateVolumeBarHover(false); };
+        VolumeBar.LostMouseCapture += (_, _) => EndVolumeDrag();
         IsVisibleChanged += (_, _) =>
         {
-            if (!IsVisible) _wasTrackVisible = false;
+            if (!IsVisible)
+            {
+                _wasTrackVisible = false;
+                EndVolumeDrag();
+            }
         };
 
         Unloaded += (_, _) =>
         {
             _wasTrackVisible = false;
+            EndVolumeDrag();
             WhiteNoiseService.StateChanged -= Refresh;
             Loc.LanguageChanged -= Refresh;
         };
@@ -632,6 +640,12 @@ public partial class WhiteNoiseStrip : UserControl
             return;
         }
 
+        if (_draggingVolume)
+        {
+            UpdateVolumeFill(false);
+            return;
+        }
+
         foreach (var sound in WhiteNoiseService.Catalog)
         {
             var chip = _chips[sound.Kind];
@@ -659,12 +673,9 @@ public partial class WhiteNoiseStrip : UserControl
         ((Path)_muteButton.Child).Opacity = WhiteNoiseService.Muted ? 0.55 : 1;
 
         bool sync = WhiteNoiseService.SyncWithTimer;
-        if (sync) _toggleTrack.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
-        else
-        {
-            _toggleTrack.Background = _toggleBrush;
-            AnimateColor(_toggleBrush, ToggleOffColor);
-        }
+        _toggleTrack.Background = _toggleBrush;
+        Color accentColor = TryFindResource("AccentBrush") is SolidColorBrush ab ? ab.Color : AccentTheme.GetSwatch(null).Color;
+        AnimateColor(_toggleBrush, sync ? accentColor : ToggleOffColor);
         if (_toggleTrack.Child is Border knob)
         {
             knob.Background = Brushes.White;
@@ -702,10 +713,42 @@ public partial class WhiteNoiseStrip : UserControl
         VolumeFill.BeginAnimation(WidthProperty, anim);
     }
 
+    private void AnimateVolumeBarHover(bool hovered)
+    {
+        double target = hovered ? 1.5 : 1.0;
+        if (!Animated || !IsLoaded)
+        {
+            VolumeTrackScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            VolumeFillScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            VolumeTrackScale.ScaleY = target;
+            VolumeFillScale.ScaleY = target;
+            return;
+        }
+
+        var anim = new DoubleAnimation(target, TimeSpan.FromMilliseconds(hovered ? 200 : 160))
+        {
+            EasingFunction = Ease
+        };
+        Timeline.SetDesiredFrameRate(anim, AnimationConfig.TargetFps);
+        VolumeTrackScale.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
+        VolumeFillScale.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
+    }
+
+    private void EndVolumeDrag()
+    {
+        if (!_draggingVolume) return;
+        _draggingVolume = false;
+        if (VolumeBar.IsMouseCaptured) VolumeBar.ReleaseMouseCapture();
+        if (!VolumeBar.IsMouseOver) AnimateVolumeBarHover(false);
+    }
+
     private void SetVolumeFromPoint(MouseEventArgs e)
     {
         if (VolumeBar.ActualWidth <= 0) return;
-        WhiteNoiseService.Volume = (float)(e.GetPosition(VolumeBar).X / VolumeBar.ActualWidth);
+        float ratio = (float)Math.Clamp(e.GetPosition(VolumeBar).X / VolumeBar.ActualWidth, 0, 1);
+        VolumeFill.BeginAnimation(WidthProperty, null);
+        VolumeFill.Width = VolumeBar.ActualWidth * (WhiteNoiseService.Muted ? 0 : ratio);
+        WhiteNoiseService.Volume = ratio;
     }
 
     private void VolumeBar_MouseDown(object sender, MouseButtonEventArgs e)
@@ -718,13 +761,18 @@ public partial class WhiteNoiseStrip : UserControl
 
     private void VolumeBar_MouseMove(object sender, MouseEventArgs e)
     {
-        if (_draggingVolume) SetVolumeFromPoint(e);
+        if (!_draggingVolume) return;
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            EndVolumeDrag();
+            return;
+        }
+        SetVolumeFromPoint(e);
     }
 
     private void VolumeBar_MouseUp(object sender, MouseButtonEventArgs e)
     {
-        _draggingVolume = false;
-        VolumeBar.ReleaseMouseCapture();
+        EndVolumeDrag();
         e.Handled = true;
     }
 }

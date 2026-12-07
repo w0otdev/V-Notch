@@ -1005,7 +1005,7 @@ public partial class MainWindow
 
         // Apply edge fade mask only during transitions and remove when settled
         // so resting text rows are not dimmed.
-        _lyricsLayerFadeMask ??= AnimatedLyricsLayer.OpacityMask;
+        _lyricsLayerFadeMask ??= AnimatedLyricsLayer.OpacityMask ?? CreateLyricsLayerFadeMask();
         int transitionVersion = ++_lyricsLineTransitionVersion;
 
         // Track the incoming layer explicitly: a fast next line can arrive before
@@ -1060,7 +1060,7 @@ public partial class MainWindow
         int fps = VNotch.Services.AnimationConfig.TargetFps;
         var outDur = new Duration(TimeSpan.FromMilliseconds(hasWordTiming ? 180 : 300));
         var inDur = new Duration(TimeSpan.FromMilliseconds(hasWordTiming ? 220 : 450));
-        double delayMs = 80;
+        double delayMs = 25;
         if (transitionFromSearch)
         {
             delayMs = 75;
@@ -1069,7 +1069,10 @@ public partial class MainWindow
         {
             delayMs = 110;
         }
-        if (hasWordTiming) delayMs = 0;
+        else if (hasWordTiming)
+        {
+            delayMs = 0;
+        }
 
         var inDelay = TimeSpan.FromMilliseconds(delayMs);
         var easeOut = _easeExpOut5;
@@ -1116,6 +1119,21 @@ public partial class MainWindow
 
     private static readonly ExponentialEase LyricsFadeOutEaseExp4In = CreateFrozenExponentialEase(4, EasingMode.EaseIn);
     private static readonly ExponentialEase LyricsRevealEaseExp6Out = CreateFrozenExponentialEase(6, EasingMode.EaseOut);
+
+    private static LinearGradientBrush CreateLyricsLayerFadeMask()
+    {
+        var mask = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1)
+        };
+        mask.GradientStops.Add(new GradientStop(Colors.Transparent, 0.0));
+        mask.GradientStops.Add(new GradientStop(Colors.Black, 0.14));
+        mask.GradientStops.Add(new GradientStop(Colors.Black, 0.86));
+        mask.GradientStops.Add(new GradientStop(Colors.Transparent, 1.0));
+        mask.Freeze();
+        return mask;
+    }
 
     private static ExponentialEase CreateFrozenExponentialEase(double exponent, EasingMode mode)
     {

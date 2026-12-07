@@ -58,13 +58,35 @@ public sealed partial class ClipboardTray
 
     private void StopEntranceWork() => _entranceWorkTimer?.Stop();
 
-    private bool IsCardInViewport(FrameworkElement element)
+    private const double ViewportHysteresisMargin = 230.0;
+
+    private bool IsCardInViewport(FrameworkElement element) => IsCardInViewportWithMargin(element, 0);
+
+    private bool IsCardInViewportWithMargin(FrameworkElement element, double horizontalMargin)
     {
         if (_disposed || _trayLeaving || !element.IsLoaded || !element.IsVisible ||
             !Cards.IsLoaded || !Cards.IsVisible || element.ActualWidth <= 0 || element.ActualHeight <= 0)
             return false;
         if (!TryGetPositionInCards(element, out var origin)) return false;
-        return new Rect(origin, element.RenderSize).IntersectsWith(new Rect(Cards.RenderSize));
+        var viewport = new Rect(Cards.RenderSize);
+        if (horizontalMargin > 0)
+        {
+            viewport = new Rect(
+                viewport.X - horizontalMargin,
+                viewport.Y,
+                viewport.Width + horizontalMargin * 2,
+                viewport.Height);
+        }
+        return new Rect(origin, element.RenderSize).IntersectsWith(viewport);
+    }
+
+    private void RefreshRealizedCardViewportVisibility()
+    {
+        if (_disposed || _trayLeaving || !IsLoaded || !IsVisible) return;
+        foreach (var element in _realizedCardElements)
+        {
+            RefreshCardViewportVisibility(element, IsCardInViewport(element));
+        }
     }
 
     private void QueueCardContentRefresh()
@@ -82,7 +104,8 @@ public sealed partial class ClipboardTray
                 RefreshCardViewportVisibility(element, visible);
                 if (visible && element.DataContext is ClipboardCardViewModel card && NeedsCardContent(element, card))
                     _ = SafeAsync(() => LoadCardContentAsync(element));
-                else if (!visible) CancelThumbnailLoad(element);
+                else if (!visible && !IsCardInViewportWithMargin(element, ViewportHysteresisMargin))
+                    CancelThumbnailLoad(element);
             }
         }));
     }

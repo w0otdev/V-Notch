@@ -697,17 +697,12 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             {
                 if (h.IconHost.Child is Image image)
                 {
+                    RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
                     if (!ReferenceEquals(image.Source, session.Icon)) image.Source = session.Icon;
                 }
                 else
                 {
-                    h.IconHost.Child = new Image
-                    {
-                        Source = session.Icon,
-                        Width = 18,
-                        Height = 18,
-                        SnapsToDevicePixels = true
-                    };
+                    h.IconHost.Child = CreateAppIconImage(session.Icon, fadeIn: true);
                 }
             }
             if (!string.IsNullOrWhiteSpace(session.DisplayName) &&
@@ -1127,7 +1122,7 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 8, 0),
             Child = session.Icon != null
-                ? new Image { Source = session.Icon, Width = 18, Height = 18, SnapsToDevicePixels = true }
+                ? CreateAppIconImage(session.Icon, fadeIn: false)
                 : new TextBlock
                 {
                     Text = "\uE71D",
@@ -1222,7 +1217,7 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         var track = new Border
         {
             Height = 4,
-            CornerRadius = new CornerRadius(4),
+            CornerRadius = new CornerRadius(2),
             Background = AudioTrack,
             VerticalAlignment = VerticalAlignment.Center,
             RenderTransform = trackScale,
@@ -1233,13 +1228,13 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         var fill = new Border
         {
             Height = 4,
-            CornerRadius = new CornerRadius(4),
+            CornerRadius = new CornerRadius(2),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Width = 0,
             RenderTransformOrigin = new Point(0, 0.5)
         };
-        var fillScale = new ScaleTransform(0, 1);
+        var fillScale = new ScaleTransform(1, 1);
         fill.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
         fill.RenderTransform = fillScale;
         area.Children.Add(fill);
@@ -1271,10 +1266,9 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             if (w <= 0) return;
             double usable = Math.Max(0, w - thumbSize);
             double clamped = Math.Clamp(r, 0, 1);
-            if (Math.Abs(fill.Width - w) > 0.1) fill.Width = w;
             double thumbX = clamped * usable;
-            double targetScaleX = w > 0 ? Math.Clamp((thumbX + thumbSize * 0.5) / w, 0, 1) : clamped;
-            if (Math.Abs(fillScale.ScaleX - targetScaleX) > 0.0005) fillScale.ScaleX = targetScaleX;
+            double targetFillWidth = Math.Clamp(thumbX + thumbSize * 0.5, 0, w);
+            if (Math.Abs(fill.Width - targetFillWidth) > 0.1) fill.Width = targetFillWidth;
             if (Math.Abs(thumbTranslate.X - thumbX) > 0.05) thumbTranslate.X = thumbX;
             string percent = ((int)Math.Round(clamped * 100)) + "%";
             if (!string.Equals(percentLabel.Text, percent, StringComparison.Ordinal))
@@ -1471,12 +1465,43 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         AudioOverlay.Visibility = Visibility.Collapsed;
     }
 
+    private static Image CreateAppIconImage(ImageSource source, bool fadeIn)
+    {
+        var image = new Image
+        {
+            Source = source,
+            Width = 18,
+            Height = 18,
+            SnapsToDevicePixels = true
+        };
+        RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+        if (fadeIn && !AnimationConfig.ReduceMotion)
+        {
+            image.Opacity = 0;
+            var anim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140))
+            {
+                EasingFunction = CubicOutEase
+            };
+            Timeline.SetDesiredFrameRate(anim, AnimationConfig.TargetFps);
+            image.BeginAnimation(OpacityProperty, anim);
+        }
+        return image;
+    }
+
     private void ShowDeviceMenu(Border anchor, List<AudioDeviceInfo> devices, string currentText, Action<string> onSelect)
     {
         if (AudioOverlay == null) return;
         CloseDeviceMenu();
 
+        double menuWidth = anchor.ActualWidth > 0 ? anchor.ActualWidth : 206;
         var list = new StackPanel();
+        var scroll = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            PanningMode = PanningMode.VerticalOnly,
+            Content = list
+        };
         var container = new Border
         {
             Background = DeviceMenuBgBrush,
@@ -1484,10 +1509,10 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(9),
             Padding = new Thickness(4),
-            Width = anchor.ActualWidth > 0 ? anchor.ActualWidth : 206,
+            Width = menuWidth,
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Top,
-            Child = list,
+            Child = scroll,
             Effect = DeviceMenuShadow
         };
         container.MouseLeftButtonDown += (_, e) => e.Handled = true;
@@ -1552,10 +1577,41 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             list.Children.Add(item);
         }
 
+        double slideStartY = -8;
         try
         {
             var pos = anchor.TransformToVisual(this).Transform(new Point(0, 0));
-            container.Margin = new Thickness(pos.X, pos.Y + anchor.ActualHeight + 4, 0, 0);
+            double hostHeight = AudioOverlay.ActualHeight > 0 ? AudioOverlay.ActualHeight : ActualHeight;
+            double hostWidth = AudioOverlay.ActualWidth > 0 ? AudioOverlay.ActualWidth : ActualWidth;
+
+            container.Measure(new Size(menuWidth, double.PositiveInfinity));
+            double desiredHeight = container.DesiredSize.Height;
+
+            const double edgePad = 6;
+            const double gap = 4;
+            double belowTop = pos.Y + anchor.ActualHeight + gap;
+            double spaceBelow = hostHeight > 0 ? Math.Max(0, hostHeight - belowTop - edgePad) : desiredHeight;
+            double spaceAbove = Math.Max(0, pos.Y - gap - edgePad);
+
+            bool openUpward = hostHeight > 0 && desiredHeight > spaceBelow && spaceAbove > spaceBelow;
+            double availableHeight = openUpward ? spaceAbove : spaceBelow;
+            if (availableHeight > 0)
+            {
+                double maxContainerHeight = Math.Max(44, availableHeight);
+                container.MaxHeight = maxContainerHeight;
+                scroll.MaxHeight = Math.Max(34, maxContainerHeight - 10);
+            }
+
+            double clampedHeight = availableHeight > 0 ? Math.Min(desiredHeight, Math.Max(44, availableHeight)) : desiredHeight;
+            double top = openUpward
+                ? Math.Max(edgePad, pos.Y - clampedHeight - gap)
+                : belowTop;
+            double left = hostWidth > menuWidth + edgePad * 2
+                ? Math.Clamp(pos.X, edgePad, hostWidth - menuWidth - edgePad)
+                : pos.X;
+
+            slideStartY = openUpward ? 8 : -8;
+            container.Margin = new Thickness(left, top, 0, 0);
         }
         catch
         {
@@ -1567,13 +1623,13 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         AudioOverlay.MouseLeftButtonDown -= AudioOverlay_OutsideClick;
         AudioOverlay.MouseLeftButtonDown += AudioOverlay_OutsideClick;
 
-        var slide = new TranslateTransform(0, -8);
+        var slide = new TranslateTransform(0, slideStartY);
         container.RenderTransform = slide;
         int fps = AnimationConfig.TargetFps;
         var ease = CubicOutEase;
         var dur = new Duration(TimeSpan.FromMilliseconds(160));
         var fade = new DoubleAnimation(0, 1, dur) { EasingFunction = ease };
-        var drop = new DoubleAnimation(-8, 0, dur) { EasingFunction = ease };
+        var drop = new DoubleAnimation(slideStartY, 0, dur) { EasingFunction = ease };
         Timeline.SetDesiredFrameRate(fade, fps);
         Timeline.SetDesiredFrameRate(drop, fps);
         container.BeginAnimation(OpacityProperty, fade);

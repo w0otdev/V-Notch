@@ -17,6 +17,8 @@ public sealed partial class ClipboardTray
         internal FrameworkElement Presentation { get; } = presentation;
         internal TranslateTransform Translation { get; } = new();
         internal bool Visible { get; set; }
+        internal bool RetainPreview { get; set; }
+        internal bool PreviewReleased { get; set; }
         internal double FromOpacity { get; set; }
         internal double FromY { get; set; }
         internal long MotionStarted { get; set; }
@@ -46,9 +48,22 @@ public sealed partial class ClipboardTray
             presentation.RenderTransform = state.Translation;
         }
 
-        if (state.Visible == visible) return;
+        bool retainPreview = !visible && IsCardInViewportWithMargin(element, ViewportHysteresisMargin);
+        state.RetainPreview = retainPreview;
+        if (visible) state.PreviewReleased = false;
+
+        if (state.Visible == visible)
+        {
+            if (!visible && !retainPreview && !state.PreviewReleased && !_viewportMotions.Contains(state))
+            {
+                CancelThumbnailLoad(element);
+                ReleaseCardPreview(card);
+                state.PreviewReleased = true;
+            }
+            return;
+        }
         state.Visible = visible;
-        if (!visible) CancelThumbnailLoad(element);
+        if (!visible && !retainPreview) CancelThumbnailLoad(element);
 
         var visual = state.Presentation;
         double opacity = visual.Opacity;
@@ -59,7 +74,11 @@ public sealed partial class ClipboardTray
             CancelViewportMotion(state);
             visual.Opacity = visible ? 1 : 0;
             state.Translation.Y = 0;
-            if (!visible) ReleaseCardPreview(card);
+            if (!visible && !retainPreview)
+            {
+                ReleaseCardPreview(card);
+                state.PreviewReleased = true;
+            }
             return;
         }
 
@@ -112,7 +131,11 @@ public sealed partial class ClipboardTray
     {
         state.Presentation.Opacity = state.Visible ? 1 : 0;
         state.Translation.Y = state.Visible || AnimationConfig.ReduceMotion ? 0 : 6;
-        if (!state.Visible) ReleaseCardPreview(state.Card);
+        if (!state.Visible && !state.RetainPreview && !state.PreviewReleased)
+        {
+            ReleaseCardPreview(state.Card);
+            state.PreviewReleased = true;
+        }
     }
 
     private void CancelViewportMotion(CardViewportState state)
