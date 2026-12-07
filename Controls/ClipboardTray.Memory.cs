@@ -24,7 +24,11 @@ public partial class ClipboardTray
             if (_disposed || IsVisible || _controller == null) return;
             using var cancellation = new CancellationTokenSource();
             _cacheReleaseCancellation = cancellation;
-            try { await _controller.Store.TrimMemoryCachesAsync(cancellation.Token); }
+            try
+            {
+                await _controller.Store.TrimMemoryCachesAsync(cancellation.Token);
+                ServicePrewarmer.ScheduleWorkingSetTrim();
+            }
             catch (OperationCanceledException) { }
             catch (ObjectDisposedException) { }
             finally

@@ -44,13 +44,14 @@ public partial class SpotlightWindow
             _glassResourceExpiry = new UiScheduledTimer(
                 System.Windows.Threading.DispatcherPriority.Background, Dispatcher)
             {
-                Interval = TimeSpan.FromSeconds(30)
+                Interval = TimeSpan.FromSeconds(10)
             };
             _glassResourceExpiry.Tick += (_, _) =>
             {
                 _glassResourceExpiry.Stop();
                 if (IsSpotlightOpen) return;
                 _liquidGlass?.Stop(retainGpuResources: false);
+                ServicePrewarmer.ScheduleWorkingSetTrim();
             };
         }
         _glassResourceExpiry.Stop();

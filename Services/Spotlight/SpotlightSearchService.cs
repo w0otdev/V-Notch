@@ -212,7 +212,17 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
         lock (_gate)
         {
             if (_disposed) return;
-            _warmupTask ??= Task.Run(() => EnsureEngine().Warmup());
+            _warmupTask ??= Task.Run(() =>
+            {
+                try
+                {
+                    EnsureEngine().Warmup();
+                }
+                finally
+                {
+                    ServicePrewarmer.TrimWorkingSetIfRunningApp();
+                }
+            });
         }
     }
 

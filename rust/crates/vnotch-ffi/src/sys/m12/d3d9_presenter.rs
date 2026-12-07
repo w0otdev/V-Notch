@@ -13,9 +13,7 @@ use windows::Win32::Graphics::Direct3D9::{
 };
 use windows::core::Interface;
 
-use super::gpu_glass::{
-    GpuDiagnosticsData, GpuFrame, GpuGlass, find_d3d9_adapter, find_preferred_d3d9_adapter,
-};
+use super::gpu_glass::{GpuDiagnosticsData, GpuFrame, GpuGlass, find_d3d9_adapter};
 use crate::handles::ImmortalRegistry;
 
 /// Presenter creation flag enabling discrete/high-performance GPU preference.
@@ -249,16 +247,10 @@ fn create_device9(
     hwnd: HWND,
     kind: PresenterKind,
 ) -> windows::core::Result<(IDirect3DDevice9Ex, LUID)> {
-    let mut render_luid = LUID::default();
+    // Desktop glass stays on the monitor's display adapter (NotchSettings.UseUltimateGpu contract)
+    // to avoid waking a muxless discrete GPU and allocating cross-adapter system-RAM staging.
     let preferred = match kind {
-        PresenterKind::Desktop { ultimate_gpu: true } => {
-            let (ord, luid) = find_preferred_d3d9_adapter(Some(direct9), hwnd);
-            render_luid = luid;
-            ord
-        }
-        PresenterKind::Desktop {
-            ultimate_gpu: false,
-        } => find_d3d9_adapter(Some(direct9), hwnd),
+        PresenterKind::Desktop { .. } => find_d3d9_adapter(Some(direct9), hwnd),
         PresenterKind::Webcam { ultimate_gpu: true } => select_best_hardware_adapter(direct9),
         PresenterKind::Webcam {
             ultimate_gpu: false,
@@ -268,10 +260,10 @@ fn create_device9(
     if preferred != 0
         && let Ok(dev) = try_create_device_ex(direct9, preferred, hwnd, &mut pp)
     {
-        return Ok((dev, render_luid));
+        return Ok((dev, LUID::default()));
     }
     let dev = try_create_device_ex(direct9, 0, hwnd, &mut pp)?;
-    Ok((dev, render_luid))
+    Ok((dev, LUID::default()))
 }
 
 fn create_webcam_surfaces(

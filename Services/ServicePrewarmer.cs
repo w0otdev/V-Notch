@@ -8,6 +8,7 @@ namespace VNotch.Services;
 internal static class ServicePrewarmer
 {
     private const string LogCategory = "PREWARM";
+    private static int _trimPending;
 
     public static Task Prewarm(IServiceProvider provider)
     {
@@ -40,13 +41,68 @@ internal static class ServicePrewarmer
 
     private static void RunBackgroundWarmups(IServiceProvider provider)
     {
-        WarmupSettings(provider);
-        WarmupSpotlight(provider);
+        var settings = WarmupSettings(provider);
+        bool warmSpotlight = settings?.EnableSpotlight != false;
+        if (warmSpotlight)
+        {
+            WarmupSpotlight(provider);
+        }
+
         WarmupBattery(provider);
         WarmupVolume(provider);
 
         RuntimeLog.Log(LogCategory, "background warmup complete");
 
+        if (!warmSpotlight)
+        {
+            TrimWorkingSetIfRunningApp();
+        }
+    }
+
+    internal static void ScheduleWorkingSetTrim()
+    {
+        if (System.Windows.Application.Current is not App { IsShutdownRequested: false })
+        {
+            return;
+        }
+
+        if (System.Threading.Interlocked.CompareExchange(ref _trimPending, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(250).ConfigureAwait(false);
+                TrimWorkingSetIfRunningApp();
+            }
+            finally
+            {
+                System.Threading.Volatile.Write(ref _trimPending, 0);
+            }
+        });
+    }
+
+    internal static void TrimWorkingSetIfRunningApp()
+    {
+        if (System.Windows.Application.Current is not App { IsShutdownRequested: false })
+        {
+            return;
+        }
+
+        try
+        {
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+                System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: true);
+            _ = VNotch.Interop.ImagingNative.TrimWorkingSet();
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Error(LogCategory, ex, "Working-set trim failed");
+        }
     }
 
     private static void WarmupSpotlight(IServiceProvider provider)

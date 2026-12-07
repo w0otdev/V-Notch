@@ -1,6 +1,5 @@
 //! D3D11 Dual-Kawase + Lens Refraction + DXGI/WGC + Shared D3D9Ex GPU pipeline (`GpuGlass.cpp`).
 
-use core::ffi::c_void;
 use core::mem::size_of;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -45,12 +44,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_UNSUPPORTED,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIDevice,
-    IDXGIFactory4, IDXGIFactory6, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
-    IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, IntersectRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -66,7 +64,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
-use windows::core::{GUID, HRESULT, Interface};
+use windows::core::{HRESULT, Interface};
 
 use super::backdrop_layers::{LayerEnumState, collect_layers};
 use super::window_backdrop::{
@@ -443,6 +441,8 @@ struct SharedTarget {
     initialized: bool,
     active_w: i32,
     active_h: i32,
+    cap_w: u32,
+    cap_h: u32,
 }
 
 #[derive(Default)]
@@ -1099,6 +1099,9 @@ impl GpuGlass {
         self.track.pyramid.clear();
         self.track.reconstruction.clear();
         self.track.resolved = Target::default();
+        if self.cross_adapter.readback.is_none() {
+            self.output = Default::default();
+        }
         self.track.work_width = 0;
         self.track.work_height = 0;
         self.track.small_since_ms = 0;
@@ -1608,17 +1611,38 @@ impl GpuGlass {
                 self.track.small_since_ms = now;
             }
             if now.saturating_sub(self.track.small_since_ms) >= 1000 {
-                self.track.work_width = 0;
-                self.track.work_height = 0;
-                self.track.pyramid.clear();
-                self.track.reconstruction.clear();
-                self.track.resolved = Target::default();
-                self.state.set(FrameRenderState::SOURCE_DIRTY, true);
-                self.track.small_since_ms = 0;
+                self.release_oversized_targets(cur_px);
             }
         } else {
             self.track.small_since_ms = 0;
         }
+    }
+
+    fn release_oversized_targets(&mut self, cur_px: u64) {
+        self.track.work_width = 0;
+        self.track.work_height = 0;
+        self.track.pyramid.clear();
+        self.track.reconstruction.clear();
+        self.track.resolved = Target::default();
+        if u64::from(self.upload.target.width) * u64::from(self.upload.target.height) > cur_px {
+            self.upload.target = Target::default();
+            self.upload.set(UploadTracking::DIRTY, true);
+        }
+        if !self.state.has(FrameRenderState::PENDING) && self.cross_adapter.readback.is_none() {
+            let min_keep = cur_px.max(256 * 128);
+            for slot in &mut self.output {
+                if !slot.awaiting_consumer
+                    && u64::from(slot.cap_w) * u64::from(slot.cap_h) > min_keep
+                {
+                    *slot = SharedTarget::default();
+                }
+            }
+        }
+        if let Some(ref mut wb) = self.window_backdrop {
+            wb.cache.prune_expired();
+        }
+        self.state.set(FrameRenderState::SOURCE_DIRTY, true);
+        self.track.small_since_ms = 0;
     }
 
     fn make_target(
@@ -1843,7 +1867,7 @@ impl GpuGlass {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &cap_dev,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            3,
+            2,
             size,
         )
         .ok()?;
@@ -2173,20 +2197,13 @@ impl GpuGlass {
     ) -> windows::core::Result<HRESULT> {
         let cmds = Arc::clone(&self.shared_device);
         let _guard = cmds.commands.lock();
-        if !self.acquire_target_slot()? {
+        let fw = u32::try_from(f.width).unwrap_or(1);
+        let fh = u32::try_from(f.height).unwrap_or(1);
+        if !self.acquire_target_slot(fw, fh)? {
             return Ok(S_FALSE);
         }
         let (effective_blur, levels) = dual_kawase_levels(f.blur);
-        let fw = u32::try_from(f.width).unwrap_or(1);
-        let fh = u32::try_from(f.height).unwrap_or(1);
-        if fw > self.track.work_width || fh > self.track.work_height {
-            let mw = u32::try_from(self.width).unwrap_or(1);
-            let mh = u32::try_from(self.height).unwrap_or(1);
-            self.track.work_width = mw.min(self.track.work_width.max(rounded_up_bucket(fw, 128)));
-            self.track.work_height = mh.min(self.track.work_height.max(rounded_up_bucket(fh, 64)));
-            self.track.pyramid.clear();
-            self.track.reconstruction.clear();
-            self.track.resolved = Target::default();
+        if self.grow_work_targets_if_needed(fw, fh) {
             rebuild_source = true;
         }
         let (active_w, active_h) = self.ensure_pyramid_targets(fw, fh, levels)?;
@@ -2202,7 +2219,21 @@ impl GpuGlass {
         Ok(S_OK)
     }
 
-    fn acquire_target_slot(&mut self) -> windows::core::Result<bool> {
+    fn grow_work_targets_if_needed(&mut self, fw: u32, fh: u32) -> bool {
+        if fw <= self.track.work_width && fh <= self.track.work_height {
+            return false;
+        }
+        let mw = u32::try_from(self.width).unwrap_or(1);
+        let mh = u32::try_from(self.height).unwrap_or(1);
+        self.track.work_width = mw.min(self.track.work_width.max(rounded_up_bucket(fw, 128)));
+        self.track.work_height = mh.min(self.track.work_height.max(rounded_up_bucket(fh, 64)));
+        self.track.pyramid.clear();
+        self.track.reconstruction.clear();
+        self.track.resolved = Target::default();
+        true
+    }
+
+    fn acquire_target_slot(&mut self, fw: u32, fh: u32) -> windows::core::Result<bool> {
         let target = &mut self.output[self.track.next_output];
         if target.awaiting_consumer {
             if let Some(ref q) = target.consumed {
@@ -2222,7 +2253,49 @@ impl GpuGlass {
             }
             target.awaiting_consumer = false;
         }
+        self.ensure_output_slot(fw, fh)?;
         Ok(true)
+    }
+
+    fn required_output_dims(&self, fw: u32, fh: u32) -> (u32, u32) {
+        let min_w = fw
+            .max(u32::try_from(self.track.presented_w).unwrap_or(0))
+            .max(1);
+        let min_h = fh
+            .max(u32::try_from(self.track.presented_h).unwrap_or(0))
+            .max(1);
+        let max_w = u32::try_from(self.width).unwrap_or(1);
+        let max_h = u32::try_from(self.height).unwrap_or(1);
+        (
+            max_w.min(rounded_up_bucket(min_w, 128)),
+            max_h.min(rounded_up_bucket(min_h, 64)),
+        )
+    }
+
+    fn ensure_output_slot(&mut self, fw: u32, fh: u32) -> windows::core::Result<()> {
+        let (req_w, req_h) = self.required_output_dims(fw, fh);
+        if self.cross_adapter.readback.is_some() {
+            if self.output[0].cap_w < req_w || self.output[0].cap_h < req_h {
+                let (out, cross) = create_cross_adapter_output(
+                    &self.device,
+                    &self.presentation_device,
+                    req_w,
+                    req_h,
+                )?;
+                self.output = out;
+                self.cross_adapter = cross;
+            }
+            return Ok(());
+        }
+        let idx = self.track.next_output;
+        if self.output[idx].cap_w < req_w
+            || self.output[idx].cap_h < req_h
+            || self.output[idx].surface9.is_none()
+        {
+            self.output[idx] =
+                create_shared_slot(&self.device, &self.presentation_device, req_w, req_h)?;
+        }
+        Ok(())
     }
 
     fn ensure_pyramid_targets(
@@ -2892,165 +2965,6 @@ pub fn find_d3d9_adapter(direct9: Option<&IDirect3D9Ex>, hwnd: HWND) -> u32 {
     0
 }
 
-/// Finds the preferred D3D9 adapter ordinal and high-performance render LUID.
-#[must_use]
-pub fn find_preferred_d3d9_adapter(direct9: Option<&IDirect3D9Ex>, hwnd: HWND) -> (u32, LUID) {
-    let mon_adapter = find_d3d9_adapter(direct9, hwnd);
-    let render_luid = high_performance_glass_adapter();
-    let Some(d9) = direct9 else {
-        return (mon_adapter, render_luid);
-    };
-    if same_luid(render_luid, LUID::default()) {
-        return (mon_adapter, render_luid);
-    }
-    // SAFETY: compares D3D9 adapter LUIDs against `render_luid`.
-    unsafe {
-        let mut l = LUID::default();
-        if d9.GetAdapterLUID(mon_adapter, &raw mut l).is_ok() && same_luid(l, render_luid) {
-            return (mon_adapter, render_luid);
-        }
-        for j in 0..d9.GetAdapterCount() {
-            if d9.GetAdapterLUID(j, &raw mut l).is_ok() && same_luid(l, render_luid) {
-                return (j, render_luid);
-            }
-        }
-    }
-    (mon_adapter, render_luid)
-}
-
-fn high_performance_glass_adapter() -> LUID {
-    if cfg!(miri) {
-        return LUID::default();
-    }
-    // SAFETY: queries DXGI factory6 high-performance GPU list.
-    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory6>() }) else {
-        return LUID::default();
-    };
-    let core_factory = try_create_dxcore_factory();
-    let mut first_hw = LUID::default();
-    for i in 0.. {
-        // SAFETY: iterates high-performance adapters in order.
-        let Ok(adapter) = (unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                i,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            )
-        }) else {
-            break;
-        };
-        // SAFETY: reads DXGI adapter descriptor.
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-            continue;
-        };
-        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned()) != 0 {
-            continue;
-        }
-        if same_luid(first_hw, LUID::default()) {
-            first_hw = desc.AdapterLuid;
-        }
-        if core_factory
-            .as_ref()
-            .is_some_and(|cf| !dxcore_is_integrated(cf, desc.AdapterLuid))
-        {
-            return desc.AdapterLuid;
-        }
-    }
-    first_hw
-}
-
-struct ComObj(*mut *const usize);
-impl Drop for ComObj {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: COM vtable slot 2 is `IUnknown::Release`.
-            unsafe {
-                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
-                    core::mem::transmute(*(*self.0).add(2));
-                let _ = release(self.0.cast());
-            }
-        }
-    }
-}
-
-const DXCORE_DLL_W: [u16; 11] = [
-    b'd' as u16,
-    b'x' as u16,
-    b'c' as u16,
-    b'o' as u16,
-    b'r' as u16,
-    b'e' as u16,
-    b'.' as u16,
-    b'd' as u16,
-    b'l' as u16,
-    b'l' as u16,
-    0,
-];
-
-fn dxcore_create_fn() -> Option<unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT>
-{
-    type CreateFn = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
-    static FN: OnceLock<Option<CreateFn>> = OnceLock::new();
-    *FN.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{
-            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-        };
-        // SAFETY: dynamically loads `dxcore.dll` once per process from System32.
-        unsafe {
-            let h = LoadLibraryExW(
-                DXCORE_DLL_W.as_ptr(),
-                core::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
-            let sym = (!h.is_null())
-                .then(|| GetProcAddress(h, c"DXCoreCreateAdapterFactory".as_ptr().cast()))??;
-            Some(core::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                CreateFn,
-            >(sym))
-        }
-    })
-}
-
-fn try_create_dxcore_factory() -> Option<ComObj> {
-    const IID_FACTORY: GUID = GUID::from_u128(0x78ee_5945_c36e_4b13_a669_005d_d11c_0f06);
-    let func = dxcore_create_fn()?;
-    let (iid_factory, mut raw) = (IID_FACTORY, core::ptr::null_mut());
-    // SAFETY: `func` was resolved from `DXCoreCreateAdapterFactory` with matching signature.
-    if unsafe { func(&raw const iid_factory, &raw mut raw) }.is_err() || raw.is_null() {
-        return None;
-    }
-    Some(ComObj(raw.cast()))
-}
-
-fn dxcore_is_integrated(factory: &ComObj, luid: LUID) -> bool {
-    const IID_ADAPTER: GUID = GUID::from_u128(0xf0db_4c7f_fe5a_42a2_bd62_f2a6_cf6f_c83e);
-    type GetAdapterByLuidFn = unsafe extern "system" fn(
-        *mut c_void,
-        *const LUID,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
-    type GetPropertyFn = unsafe extern "system" fn(*mut c_void, u32, usize, *mut c_void) -> HRESULT;
-    // SAFETY: vtable slot 4 is `GetAdapterByLuid`; slot 6 is `GetProperty`.
-    unsafe {
-        let get_by_luid: GetAdapterByLuidFn = core::mem::transmute(*(*factory.0).add(4));
-        let (iid_adapter, mut raw_adapter) = (IID_ADAPTER, core::ptr::null_mut());
-        let ok = get_by_luid(
-            factory.0.cast(),
-            &raw const luid,
-            &raw const iid_adapter,
-            &raw mut raw_adapter,
-        );
-        if ok.is_err() || raw_adapter.is_null() {
-            return true;
-        }
-        let adapter = ComObj(raw_adapter.cast());
-        let get_prop: GetPropertyFn = core::mem::transmute(*(*adapter.0).add(6));
-        let mut integrated = 1u8;
-        get_prop(adapter.0.cast(), 12, 1, (&raw mut integrated).cast()).is_err() || integrated != 0
-    }
-}
-
 fn resolve_dxgi_adapter(
     device9: &IDirect3DDevice9Ex,
     render_luid: LUID,
@@ -3082,13 +2996,17 @@ fn create_output_targets(
     let (Ok(w), Ok(h)) = (u32::try_from(dims.0), u32::try_from(dims.1)) else {
         return Err(windows::core::Error::from(E_FAIL));
     };
+    if w == 0 || h == 0 {
+        return Err(windows::core::Error::from(E_FAIL));
+    }
+    // Probe one minimal shared/staging target at init to validate cross-API sharing
+    // synchronously without pre-allocating 3 full-envelope (~30 MB) textures while collapsed.
+    let (init_w, init_h) = (w.min(64), h.min(64));
     if separate {
-        return create_cross_adapter_output(device, device9, w, h);
+        return create_cross_adapter_output(device, device9, init_w, init_h);
     }
     let mut output: [SharedTarget; 3] = Default::default();
-    for slot in &mut output {
-        *slot = create_shared_slot(device, device9, w, h)?;
-    }
+    output[0] = create_shared_slot(device, device9, init_w, init_h)?;
     Ok((output, CrossAdapterOutput::default()))
 }
 
@@ -3124,6 +3042,8 @@ fn create_cross_adapter_output(
     let mut output: [SharedTarget; 3] = Default::default();
     output[0].texture = tex;
     output[0].rtv = rtv;
+    output[0].cap_w = w;
+    output[0].cap_h = h;
     let mut cross = CrossAdapterOutput::default();
     cross.initialize(device, device9, &desc)?;
     Ok((output, cross))
@@ -3169,6 +3089,8 @@ fn create_shared_slot(
         texture: Some(tex11),
         rtv,
         consumed: q,
+        cap_w: w,
+        cap_h: h,
         ..Default::default()
     })
 }
