@@ -49,8 +49,17 @@ internal static class ServicePrewarmer
 
     }
 
-    private static void WarmupSpotlight(IServiceProvider provider) =>
-        provider.GetService<VNotch.Services.Spotlight.ISpotlightSearchBackend>()?.StartWarmupInBackground();
+    private static void WarmupSpotlight(IServiceProvider provider)
+    {
+        try
+        {
+            provider.GetService<VNotch.Services.Spotlight.ISpotlightSearchBackend>()?.StartWarmupInBackground();
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Error(LogCategory, ex, "Spotlight warmup failed");
+        }
+    }
 
     private static NotchSettings? WarmupSettings(IServiceProvider provider)
     {
