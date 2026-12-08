@@ -542,7 +542,7 @@
                                            Foreground="{StaticResource SettingsTextBrush}"
                                            FontFamily="{StaticResource SettingsFont}"
                                            IsHitTestVisible="False"/>
-                                <flow:NumberFlowText x:Name="PART_Value"
+                                <TextBlock x:Name="PART_Value"
                                            Grid.Column="1"
                                            Margin="12,0,0,0"
                                            VerticalAlignment="Center"
@@ -2978,7 +2978,7 @@
                                                             <Grid Margin="0,0,0,10">
                                                                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                                                 <TextBlock x:Name="TranslationProgressCaption" Foreground="{StaticResource SoftText}" FontWeight="Bold" TextWrapping="Wrap" Margin="0,0,12,0"/>
-                                                                <flow:NumberFlowText x:Name="TranslationProgressPercent" Grid.Column="1" Foreground="{DynamicResource AccentBrushStrong}" FontWeight="Bold"/>
+                                                                <TextBlock x:Name="TranslationProgressPercent" Grid.Column="1" Foreground="{DynamicResource AccentBrushStrong}" FontWeight="Bold"/>
                                                             </Grid>
                                                             <Grid x:Name="TranslationProgressTrack" Height="8" ClipToBounds="True" SizeChanged="TranslationProgress_SizeChanged">
                                                                 <ProgressBar x:Name="TranslationModelProgress" Minimum="0" Maximum="100" Height="8" Foreground="{DynamicResource AccentBrush}" Background="{StaticResource TrackBg}">

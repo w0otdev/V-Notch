@@ -749,10 +749,8 @@ public partial class MainWindow
         bool chromeVisible = NavIconsPanel.Visibility == Visibility.Visible && NavIconsPanel.Opacity > 0.01;
         var targetView = _navigationVisualTarget ?? _transitionCoordinator.CurrentView;
         bool showBattery = show && _settings.ShowBatteryIndicator
-            && targetView != VNotch.Models.NotchView.AiUsage
             && targetView != VNotch.Models.NotchView.Secondary;
         bool showNetwork = show
-            && targetView != VNotch.Models.NotchView.AiUsage
             && targetView != VNotch.Models.NotchView.Secondary;
         bool showUpdate = show && _isUpdateAvailable
             && targetView != VNotch.Models.NotchView.Secondary;

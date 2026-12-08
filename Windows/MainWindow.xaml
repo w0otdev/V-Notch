@@ -2947,7 +2947,7 @@
                                                                VerticalAlignment="Bottom"
                                                                TextOptions.TextRenderingMode="Grayscale"
                                                                TextOptions.TextHintingMode="Animated"/>
-                                                    <flow:NumberFlowText x:Name="SysMonCpuValueText"
+                                                    <TextBlock x:Name="SysMonCpuValueText"
                                                                Text="0%"
                                                                FontFamily="{StaticResource MainSystemFont}"
                                                                FontSize="13"
@@ -2962,12 +2962,12 @@
                                                         CornerRadius="2.5"
                                                         Margin="0,5,0,0"
                                                         HorizontalAlignment="Left"
-                                                        Background="#33FFFFFF">
+                                                        Background="{DynamicResource AccentSubtleBrush}">
                                                     <Border x:Name="SysMonCpuBar"
                                                             Width="0" Height="5"
                                                             CornerRadius="2.5"
                                                             HorizontalAlignment="Left"
-                                                            Background="White"/>
+                                                            Background="{DynamicResource AccentBrushStrong}"/>
                                                 </Border>
                                             </StackPanel>
 
@@ -2982,7 +2982,7 @@
                                                                VerticalAlignment="Bottom"
                                                                TextOptions.TextRenderingMode="Grayscale"
                                                                TextOptions.TextHintingMode="Animated"/>
-                                                    <flow:NumberFlowText x:Name="SysMonRamValueText"
+                                                    <TextBlock x:Name="SysMonRamValueText"
                                                                Text="—"
                                                                FontFamily="{StaticResource MainSystemFont}"
                                                                FontSize="13"
@@ -2997,12 +2997,12 @@
                                                         CornerRadius="2.5"
                                                         Margin="0,5,0,0"
                                                         HorizontalAlignment="Left"
-                                                        Background="#33FFFFFF">
+                                                        Background="{DynamicResource AccentSubtleBrush}">
                                                     <Border x:Name="SysMonRamBar"
                                                             Width="0" Height="5"
                                                             CornerRadius="2.5"
                                                             HorizontalAlignment="Left"
-                                                            Background="White"/>
+                                                            Background="{DynamicResource AccentBrushStrong}"/>
                                                 </Border>
                                             </StackPanel>
 
@@ -3014,11 +3014,11 @@
                                                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                                                     <Viewbox Width="11" Height="11" Margin="0,1,4,0" VerticalAlignment="Center">
                                                         <Canvas Width="24" Height="24">
-                                                            <Path Fill="#E6FFFFFF"
+                                                            <Path Fill="{DynamicResource AccentBrushStrong}"
                                                                   Data="M12 21l-7-7h4V3h6v11h4z"/>
                                                         </Canvas>
                                                     </Viewbox>
-                                                    <flow:NumberFlowText x:Name="SysMonNetDownText"
+                                                    <TextBlock x:Name="SysMonNetDownText"
                                                                Text="0 B/s"
                                                                FontFamily="{StaticResource MainSystemFont}"
                                                                FontSize="10.5"
@@ -3031,11 +3031,11 @@
                                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                                     <Viewbox Width="11" Height="11" Margin="0,0,4,0" VerticalAlignment="Center">
                                                         <Canvas Width="24" Height="24">
-                                                            <Path Fill="#E6FFFFFF"
+                                                            <Path Fill="{DynamicResource AccentBrushStrong}"
                                                                   Data="M12 3l7 7h-4v11H9V10H5z"/>
                                                         </Canvas>
                                                     </Viewbox>
-                                                    <flow:NumberFlowText x:Name="SysMonNetUpText"
+                                                    <TextBlock x:Name="SysMonNetUpText"
                                                                Text="0 B/s"
                                                                FontFamily="{StaticResource MainSystemFont}"
                                                                FontSize="10.5"

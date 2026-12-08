@@ -106,7 +106,7 @@
                                FontWeight="SemiBold"/>
                 </StackPanel>
 
-                <flow:NumberFlowText x:Name="StatusText"
+                <TextBlock x:Name="StatusText"
                            Grid.Row="1"
                            Margin="0,12,0,10"
                            Text="Preparing download..."
@@ -127,7 +127,7 @@
                                  Background="#1A1A1A"
                                  Foreground="#30D158"
                                  BorderThickness="0"/>
-                    <flow:NumberFlowText x:Name="PercentText"
+                    <TextBlock x:Name="PercentText"
                                Grid.Column="1"
                                Margin="10,0,0,0"
                                Text="0%"
