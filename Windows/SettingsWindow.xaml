@@ -1447,7 +1447,7 @@
                                             Background="{DynamicResource AccentNavSelectedHoverBrush}"
                                             Opacity="0" IsHitTestVisible="False"/>
                                 </Border>
-                                <StackPanel x:Name="NavItemsStack" Width="174">
+                                <StackPanel x:Name="NavItemsStack" Width="174" SizeChanged="NavItemsStack_SizeChanged">
                                 <Border x:Name="NavSearching" Style="{StaticResource NavButton}"
                                         Visibility="Collapsed"
                                         MouseLeftButtonDown="Nav_Click" Tag="Searching">
@@ -3472,6 +3472,7 @@
                                                                      ScrollViewer.VerticalScrollBarVisibility="Disabled"
                                                                      ItemContainerStyle="{StaticResource LyricsProviderListBoxItemStyle}"
                                                                      Loaded="LyricsProviderList_Loaded"
+                                                                     SizeChanged="LyricsProviderList_SizeChanged"
                                                                      IsVisibleChanged="LyricsProviderList_IsVisibleChanged"
                                                                      SelectionChanged="LyricsProviderList_SelectionChanged"
                                                                      PreviewMouseLeftButtonDown="LyricsProviderList_PreviewMouseLeftButtonDown"
@@ -3823,6 +3824,7 @@
                                                     <StackPanel x:Name="PerformancePresetListPanel"
                                                                 Grid.IsSharedSizeScope="True"
                                                                 Loaded="PerformancePresetListPanel_Loaded"
+                                                                SizeChanged="PerformancePresetListPanel_SizeChanged"
                                                                 IsVisibleChanged="PerformancePresetListPanel_IsVisibleChanged"/>
                                                     <Border x:Name="PerformancePresetSelectionIndicator"
                                                             VerticalAlignment="Top"

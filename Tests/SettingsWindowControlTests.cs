@@ -73,6 +73,43 @@ public sealed class SettingsWindowControlTests
     });
 
     [Fact]
+    public void PerformancePresetSelectionIndicatorTracksWrappedRowAfterBackupInsertion() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        bool previousMotion = AnimationConfig.ReduceMotion;
+        AnimationConfig.SetReduceMotion(true);
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        try
+        {
+            window.Width = 760;
+            window.Show();
+            window.NavigateToSection("Performance");
+            await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+
+            Assert.True(await window.SelectPerformancePresetItemAsync(PerformancePresetCatalog.PresetEco, ct));
+            window.Width = 680;
+            window.UpdateLayout();
+            await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+
+            Button ecoButton = window.PerformancePresetListPanel.Children
+                .OfType<Button>()
+                .Single(b => b.Tag is int id && id == PerformancePresetCatalog.PresetEco);
+
+            Assert.True(SettingsWindow.TryResolveSettingsRowSlot(
+                ecoButton,
+                window.PerformancePresetListPanel,
+                out double expectedY,
+                out double expectedHeight));
+            Assert.Equal(expectedY, window.PerformancePresetSelectionTranslate.Y, 1);
+            Assert.Equal(expectedHeight, window.PerformancePresetSelectionIndicator.Height, 1);
+        }
+        finally
+        {
+            AnimationConfig.SetReduceMotion(previousMotion);
+        }
+    });
+
+    [Fact]
     public void NestedSettingsTreesSurviveSearchAndKeepIndependentFeatureSwitches() => SharedStaTestRunner.RunAsync(async () =>
     {
         using var fixture = new Fixture();

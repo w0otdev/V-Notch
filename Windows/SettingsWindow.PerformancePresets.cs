@@ -70,6 +70,10 @@ public partial class SettingsWindow
             RebuildPerformancePresetRows(forceRebuild: true);
     }
 
+    private double _lastPerfPresetIndicatorTargetY = double.NaN;
+    private double _lastPerfPresetIndicatorTargetHeight = double.NaN;
+    private DateTime _perfPresetIndicatorTransitionUntilUtc = DateTime.MinValue;
+
     private void PerformancePresetListPanel_Loaded(object sender, RoutedEventArgs e)
     {
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
@@ -79,6 +83,44 @@ public partial class SettingsWindow
 
             SyncPerformancePresetSelectionIndicator(_perfPresetSession.ResolveActiveSelection(_settings), animate: false);
         });
+    }
+
+    private void PerformancePresetListPanel_SizeChanged(object sender, SizeChangedEventArgs e) =>
+        ResyncPerformancePresetSelectionIndicatorOnLayoutChange();
+
+    private void PerformancePresetRow_SizeChanged(object sender, SizeChangedEventArgs e) =>
+        ResyncPerformancePresetSelectionIndicatorOnLayoutChange();
+
+    private void ResyncPerformancePresetSelectionIndicatorOnLayoutChange()
+    {
+        if (_isClosing || _perfPresetSession.IsDisposed || PerformancePresetListPanel is not { IsVisible: true })
+            return;
+
+        int activeSelection = _perfPresetSession.ResolveActiveSelection(_settings);
+        PerfPresetRowHandle? activeRow = null;
+        for (int i = 0; i < _perfPresetRows.Count; i++)
+        {
+            if (_perfPresetRows[i].SelectionId == activeSelection)
+            {
+                activeRow = _perfPresetRows[i];
+                break;
+            }
+        }
+
+        if (activeRow == null ||
+            !TryResolveSettingsRowSlot(activeRow.Button, PerformancePresetListPanel, out double y, out double h))
+        {
+            return;
+        }
+
+        if (Math.Abs(y - _lastPerfPresetIndicatorTargetY) < 0.25 &&
+            Math.Abs(h - _lastPerfPresetIndicatorTargetHeight) < 0.25)
+        {
+            return;
+        }
+
+        bool inFlight = DateTime.UtcNow < _perfPresetIndicatorTransitionUntilUtc;
+        SyncPerformancePresetSelectionIndicator(activeSelection, animate: inFlight);
     }
 
     private void PerformancePresetListPanel_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -185,13 +227,7 @@ public partial class SettingsWindow
             }
 
             UpdateAllPerformancePresetRowsInPlace(activeSelection, shouldAnimate);
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
-            {
-                if (_isClosing || _perfPresetSession.IsDisposed)
-                    return;
-
-                SyncPerformancePresetSelectionIndicator(activeSelection, shouldAnimate);
-            });
+            SyncPerformancePresetSelectionIndicator(activeSelection, shouldAnimate);
             return;
         }
 
@@ -398,6 +434,7 @@ public partial class SettingsWindow
 
         button.Content = rowGrid;
         button.Click += PerformancePresetRow_Click;
+        button.SizeChanged += PerformancePresetRow_SizeChanged;
 
         return new PerfPresetRowHandle
         {
@@ -507,17 +544,25 @@ public partial class SettingsWindow
             return;
         }
 
-        if (activeRow.Button.ActualHeight <= 0)
+        if (!PerformancePresetListPanel.IsArrangeValid || !activeRow.Button.IsArrangeValid)
+        {
+            PerformancePresetListPanel.UpdateLayout();
+        }
+
+        if (!TryResolveSettingsRowSlot(activeRow.Button, PerformancePresetListPanel, out double targetY, out double targetHeight))
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
-                SyncPerformancePresetSelectionIndicator(activeSelection, animate: false);
+                if (!_isClosing && !_perfPresetSession.IsDisposed)
+                {
+                    SyncPerformancePresetSelectionIndicator(activeSelection, animate: false);
+                }
             });
             return;
         }
 
-        double targetY = activeRow.Button.TranslatePoint(new Point(0, 0), PerformancePresetListPanel).Y;
-        double targetHeight = activeRow.Button.ActualHeight;
+        _lastPerfPresetIndicatorTargetY = targetY;
+        _lastPerfPresetIndicatorTargetHeight = targetHeight;
         bool wasHidden = PerformancePresetSelectionIndicator.Opacity < 0.05;
 
         if (!shouldAnimate)
@@ -541,6 +586,7 @@ public partial class SettingsWindow
             return;
         }
 
+        _perfPresetIndicatorTransitionUntilUtc = DateTime.UtcNow.AddMilliseconds(260);
         AnimateFluidProperty(PerformancePresetSelectionTranslate, TranslateTransform.YProperty, targetY, 260);
         AnimateFluidProperty(PerformancePresetSelectionIndicator, HeightProperty, targetHeight, 260);
         AnimateFluidProperty(PerformancePresetSelectionIndicator, OpacityProperty, 1.0, 180);
@@ -663,8 +709,8 @@ public partial class SettingsWindow
     private void FinalizePerformancePresetTransition(string statusLocKey)
     {
         ApplyImmediatePerformanceRuntimePolicies(_settings);
-        RebuildPerformancePresetRows(_settings, animateSelection: true);
         ShowPerformancePresetStatus(Loc.Get(statusLocKey));
+        RebuildPerformancePresetRows(_settings, animateSelection: true);
     }
 
     private void ApplyImmediatePerformanceRuntimePolicies(NotchSettings snapshot)

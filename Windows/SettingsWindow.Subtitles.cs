@@ -101,7 +101,11 @@ public partial class SettingsWindow
         for (int i = 0; i < _subtitleItems.Count; i++)
         {
             if (SubtitlePriorityItems.ItemContainerGenerator.ContainerFromIndex(i) is FrameworkElement container)
-                positions[_subtitleItems[i]] = container.TranslatePoint(new Point(0, 0), SubtitlePriorityItems).Y;
+            {
+                positions[_subtitleItems[i]] = TryResolveSettingsRowSlot(container, SubtitlePriorityItems, out double slotY, out _)
+                    ? slotY
+                    : container.TranslatePoint(new Point(0, 0), SubtitlePriorityItems).Y;
+            }
         }
         return positions;
     }
@@ -202,7 +206,9 @@ public partial class SettingsWindow
             if (container == null) continue;
 
             var item = _subtitleItems[i];
-            double newY = container.TranslatePoint(new Point(0, 0), SubtitlePriorityItems).Y;
+            double newY = TryResolveSettingsRowSlot(container, SubtitlePriorityItems, out double slotY, out _)
+                ? slotY
+                : container.TranslatePoint(new Point(0, 0), SubtitlePriorityItems).Y;
 
             if (positions.TryGetValue(item, out double oldY) && Math.Abs(oldY - newY) > 1)
             {

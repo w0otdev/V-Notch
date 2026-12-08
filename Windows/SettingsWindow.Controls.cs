@@ -353,6 +353,58 @@ public partial class SettingsWindow
         });
     }
 
+    private double _lastLyricsIndicatorTargetY = double.NaN;
+    private double _lastLyricsIndicatorTargetHeight = double.NaN;
+    private DateTime _lyricsIndicatorTransitionUntilUtc = DateTime.MinValue;
+
+    internal static bool TryResolveSettingsRowSlot(
+        FrameworkElement row,
+        UIElement ancestor,
+        out double y,
+        out double height)
+    {
+        y = 0;
+        height = row.ActualHeight;
+        if (height <= 0 || VisualTreeHelper.GetParent(row) is not UIElement parent)
+        {
+            return false;
+        }
+
+        try
+        {
+            Vector localOffset = VisualTreeHelper.GetOffset(row);
+            y = parent.TranslatePoint(new Point(localOffset.X, localOffset.Y), ancestor).Y;
+            return double.IsFinite(y) && double.IsFinite(height);
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private void LyricsProviderList_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_isClosing || _isLyricsProviderSwapping || _lyricsProviderIsDragging || LyricsProviderList is not { IsVisible: true })
+            return;
+
+        int index = LyricsProviderList.SelectedIndex;
+        if (index < 0 ||
+            LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(index) is not FrameworkElement container ||
+            !TryResolveSettingsRowSlot(container, LyricsProviderList, out double y, out double h))
+        {
+            return;
+        }
+
+        if (Math.Abs(y - _lastLyricsIndicatorTargetY) < 0.25 &&
+            Math.Abs(h - _lastLyricsIndicatorTargetHeight) < 0.25)
+        {
+            return;
+        }
+
+        bool inFlight = DateTime.UtcNow < _lyricsIndicatorTransitionUntilUtc;
+        SyncLyricsProviderSelectionIndicator(animate: inFlight);
+    }
+
     private void LyricsProviderList_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
         if (e.NewValue is true)
@@ -385,8 +437,14 @@ public partial class SettingsWindow
             return;
         }
 
+        if (LyricsProviderList.IsVisible && !LyricsProviderList.IsArrangeValid)
+        {
+            LyricsProviderList.UpdateLayout();
+        }
+
         if (LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(index) is not FrameworkElement container ||
-            container.ActualHeight <= 0 || !LyricsProviderList.IsVisible)
+            !LyricsProviderList.IsVisible ||
+            !TryResolveSettingsRowSlot(container, LyricsProviderList, out double targetY, out double targetHeight))
         {
             if (LyricsProviderList.IsVisible)
             {
@@ -398,8 +456,8 @@ public partial class SettingsWindow
             return;
         }
 
-        double targetY = container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
-        double targetHeight = container.ActualHeight;
+        _lastLyricsIndicatorTargetY = targetY;
+        _lastLyricsIndicatorTargetHeight = targetHeight;
         bool shouldAnimate = animate && !AnimationConfig.ReduceMotion && SystemParameters.ClientAreaAnimation;
         bool isCurrentlyHidden = LyricsProviderSelectionIndicator.Opacity < 0.05 && fromYOverride == null;
 
@@ -433,6 +491,7 @@ public partial class SettingsWindow
             LyricsProviderSelectionTranslate.Y = fromYOverride.Value;
         }
 
+        _lyricsIndicatorTransitionUntilUtc = DateTime.UtcNow.AddMilliseconds(durationMs);
         var animY = new DoubleAnimation
         {
             To = targetY,
@@ -868,7 +927,9 @@ public partial class SettingsWindow
             providers[i] = LyricsProviderList.Items[i]?.ToString() ?? "";
             if (LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(i) is FrameworkElement container && IsLoaded)
             {
-                oldPositions[i] = container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
+                oldPositions[i] = TryResolveSettingsRowSlot(container, LyricsProviderList, out double slotY, out _)
+                    ? slotY
+                    : container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
             }
         }
 
@@ -920,7 +981,9 @@ public partial class SettingsWindow
             if (LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement container)
                 continue;
 
-            double newY = container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
+            double newY = TryResolveSettingsRowSlot(container, LyricsProviderList, out double slotY, out _)
+                ? slotY
+                : container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
             int prevIndex = i == toIndex ? fromIndex : (fromIndex < toIndex && i >= fromIndex && i < toIndex ? i + 1 : (fromIndex > toIndex && i > toIndex && i <= fromIndex ? i - 1 : i));
             if (prevIndex < 0 || prevIndex >= oldPositions.Length) continue;
 

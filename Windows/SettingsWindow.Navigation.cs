@@ -161,6 +161,15 @@ public partial class SettingsWindow
         }
     }
 
+    private void NavItemsStack_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!IsLoaded || _isClosing)
+            return;
+
+        SyncNavIndicators(animate: _navPill is { IsMoving: true });
+        RefreshNavHoverIndicator();
+    }
+
     private void AnimateNavActiveIndicator(Border targetBtn, bool animate)
     {
         if (NavActiveIndicator == null || NavActiveIndicatorTranslate == null) return;
