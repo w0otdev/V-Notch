@@ -43,8 +43,10 @@ public sealed class MainWindowMorphHandoffTests
             Assert.False(window.NotchWrapper.IsHitTestVisible);
             if (!reducedMotion && milliseconds > 0)
             {
-                Assert.Null(window.SpotlightReturnContentHost.Effect);
-                await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.SpotlightReturnContentHost.Opacity - 1) < 1e-6, "Spotlight return content fading in", ct);
+                Assert.IsType<BlurEffect>(window.SpotlightReturnContentHost.Effect);
+                await WpfFrameWaiter.UntilAsync(
+                    () => Math.Abs(window.SpotlightReturnContentHost.Opacity - 1) < 1e-6 && window.SpotlightReturnContentHost.Effect == null,
+                    "Spotlight return content fading and sharpening in", ct);
             }
             window.SetSpotlightMorphActive(false);
             window.SetSpotlightMorphSessionActive(false);

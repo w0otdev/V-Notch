@@ -156,7 +156,7 @@ public sealed class MainWindowAnimationHelperTests
         Assert.Equal(1.22, ((ScaleTransform)labels.Children[0]).ScaleX);
         Assert.Equal(3, ((TranslateTransform)labels.Children[1]).Y);
         if (blur) Assert.Equal(4, Assert.IsType<System.Windows.Media.Effects.BlurEffect>(window.MediaPlayback.MediaControls.Effect).Radius);
-        else Assert.Null(window.MediaPlayback.MediaControls.Effect);
+        else Assert.IsType<System.Windows.Media.Effects.DropShadowEffect>(window.MediaPlayback.MediaControls.Effect);
         Invoke(window, "AnimateProgressBarHover", false);
         await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.MediaPlayback.ProgressBarBg.Height - 4) < 1e-6 && Math.Abs(window.MediaPlayback.ProgressBarMainScale.ScaleX - 1) < 1e-6 && Math.Abs(window.MediaPlayback.MediaControls.Opacity - 1) < 1e-6, "progress hover restored", ct);
         Assert.Equal(2, window.MediaPlayback.ProgressBarClip.RadiusY);
@@ -165,7 +165,7 @@ public sealed class MainWindowAnimationHelperTests
         Field<NotchSettings>(window, "_settings").EnableBlurEffects = false;
         window.MediaPlayback.EnableBlurEffects = false;
         Invoke(window, "AnimateProgressBarHover", true);
-        Assert.Null(window.MediaPlayback.MediaControls.Effect);
+        Assert.IsType<System.Windows.Media.Effects.DropShadowEffect>(window.MediaPlayback.MediaControls.Effect);
     });
 
     [Theory]

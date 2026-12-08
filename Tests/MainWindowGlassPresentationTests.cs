@@ -61,6 +61,8 @@ public sealed class MainWindowGlassPresentationTests
         window.ShowActivated = false;
         window.Show();
         window.SecondaryContent.Visibility = Visibility.Visible;
+        _ = window.ClipboardTrayView;
+        window.UpdateLayout();
         Assert.True(window.ClipboardTrayView.IsVisible);
         Invoke(window, "ApplyGlassContentShadow", true);
         Assert.Null(window.NotchContent.Effect);

@@ -312,7 +312,7 @@ public sealed class ClipboardTrayLazyLoadTests
             window.Show();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var border = Field<HashSet<FrameworkElement>>(tray, "_realizedCardElements").Single();
-            Invoke(tray, "RefreshCardViewportVisibility", border, false);
+            Invoke(tray, "RefreshCardViewportVisibility", border, false, false);
             Assert.True(Field<bool>(tray, "_viewportMotionHooked"));
             Assert.NotEmpty(Field<System.Collections.IList>(tray, "_viewportMotions"));
             if (dispose) tray.Dispose();
@@ -322,7 +322,7 @@ public sealed class ClipboardTrayLazyLoadTests
             if (!dispose)
             {
                 tray.Visibility = Visibility.Visible;
-                Invoke(tray, "RefreshCardViewportVisibility", border, true);
+                Invoke(tray, "RefreshCardViewportVisibility", border, true, false);
                 Assert.True(Field<bool>(tray, "_viewportMotionHooked"));
                 await WpfFrameWaiter.UntilAsync(() => !Field<bool>(tray, "_viewportMotionHooked"), "reopened viewport motion settles");
                 Assert.Equal(1, ((Border)border).Child.Opacity);

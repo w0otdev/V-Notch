@@ -27,6 +27,9 @@ public sealed class MainWindowLyricsPresentationTests
             try
             {
                 AnimationConfig.SetReduceMotion(false);
+                window.ShellState.IsNotchVisible = true;
+                Field<VNotch.Controllers.NotchTransitionCoordinator>(window, "_transitionCoordinator")
+                    .ForceState(NotchView.Media, NotchShapeState.Expanded, "shimmer storyboard lifecycle test");
                 Invoke(window, start);
                 var storyboard = Field<Storyboard>(window, field);
                 _ = storyboard.GetCurrentState(window);

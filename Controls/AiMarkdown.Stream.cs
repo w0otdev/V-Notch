@@ -308,7 +308,7 @@ internal static partial class AiMarkdown
             {
                 if (source.Kind == MarkdownIrOpKind.Text)
                 {
-                    foreach (Inline inline in view.Inlines)
+                    for (Inline? inline = view.Inlines.FirstInline; inline != null; inline = inline.NextInline)
                     {
                         if (inline is Run r)
                         {
@@ -326,6 +326,7 @@ internal static partial class AiMarkdown
             if (view.Inlines.Count <= 1) return;
             Run? lead = null;
             StringBuilder? merged = null;
+            List<(Run Lead, string Text)>? toUpdate = null;
             var toRemove = new List<Inline>();
             foreach (Inline inline in view.Inlines)
             {
@@ -333,7 +334,7 @@ internal static partial class AiMarkdown
                 {
                     if (lead != null && merged != null)
                     {
-                        lead.Text = merged.ToString();
+                        (toUpdate ??= []).Add((lead, merged.ToString()));
                         merged = null;
                     }
                     lead = null;
@@ -352,7 +353,11 @@ internal static partial class AiMarkdown
                 }
             }
 
-            if (lead != null && merged != null) lead.Text = merged.ToString();
+            if (lead != null && merged != null) (toUpdate ??= []).Add((lead, merged.ToString()));
+            if (toUpdate != null)
+            {
+                for (int i = 0; i < toUpdate.Count; i++) toUpdate[i].Lead.Text = toUpdate[i].Text;
+            }
             for (int i = 0; i < toRemove.Count; i++) view.Inlines.Remove(toRemove[i]);
         }
 
