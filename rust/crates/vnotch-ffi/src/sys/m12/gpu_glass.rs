@@ -1436,6 +1436,13 @@ impl GpuGlass {
             return ready;
         }
         let region = self.present_region();
+        if self.track.presented_w == 0 || self.track.presented_h == 0 {
+            // SAFETY: clears the D3D9 render target before the first sub-rect copy.
+            let _ = unsafe {
+                self.presentation_device
+                    .ColorFill(destination, core::ptr::null(), 0)
+            };
+        }
         if self.cross_adapter.readback.is_some() {
             return self.present_cross_adapter(destination, region);
         }
@@ -1586,21 +1593,17 @@ impl GpuGlass {
     }
 
     fn present_region(&self) -> RECT {
-        if self.track.presented_w == 0 || self.track.presented_h == 0 {
-            RECT {
-                left: 0,
-                top: 0,
-                right: self.width,
-                bottom: self.height,
-            }
+        let slot_idx = if self.cross_adapter.readback.is_some() {
+            0
         } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: self.track.pending_w.max(self.track.presented_w),
-                bottom: self.track.pending_h.max(self.track.presented_h),
-            }
-        }
+            self.track.next_output
+        };
+        let slot = &self.output[slot_idx];
+        compute_present_region(
+            (self.track.pending_w, self.track.pending_h),
+            (self.track.presented_w, self.track.presented_h),
+            (slot.cap_w, slot.cap_h),
+        )
     }
 
     fn maybe_shrink_work_targets(&mut self, frame: &GpuFrame) {
@@ -3323,11 +3326,43 @@ fn utf16_z_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+fn compute_present_region(
+    (pending_w, pending_h): (i32, i32),
+    (presented_w, presented_h): (i32, i32),
+    (cap_w, cap_h): (u32, u32),
+) -> RECT {
+    let max_w = i32::try_from(cap_w).unwrap_or(i32::MAX);
+    let max_h = i32::try_from(cap_h).unwrap_or(i32::MAX);
+    RECT {
+        left: 0,
+        top: 0,
+        right: pending_w.max(presented_w).clamp(0, max_w),
+        bottom: pending_h.max(presented_h).clamp(0, max_h),
+    }
+}
+
 fn now_ms() -> u64 {
     if cfg!(miri) {
         0
     } else {
         // SAFETY: `GetTickCount64` has no preconditions.
         unsafe { GetTickCount64() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_present_region;
+
+    #[test]
+    fn present_region_bounds_first_frame_shrink_and_oversized_requests() {
+        let first = compute_present_region((340, 80), (0, 0), (384, 128));
+        assert_eq!((first.left, first.top, first.right, first.bottom), (0, 0, 340, 80));
+
+        let shrink = compute_present_region((340, 80), (680, 320), (768, 320));
+        assert_eq!((shrink.left, shrink.top, shrink.right, shrink.bottom), (0, 0, 680, 320));
+
+        let clamped = compute_present_region((900, 500), (0, 0), (384, 128));
+        assert_eq!((clamped.left, clamped.top, clamped.right, clamped.bottom), (0, 0, 384, 128));
     }
 }

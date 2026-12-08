@@ -151,7 +151,18 @@ public partial class MainWindow
         {
             if (!_isUpdateInstalling)
             {
-                StartUpdatePulseAnimation();
+                if (UpdateNotificationButton.IsVisible)
+                {
+                    StartUpdatePulseAnimation();
+                }
+                else
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (visibilityGeneration == _updateVisibilityGeneration)
+                            StartUpdatePulseAnimation();
+                    }), DispatcherPriority.Loaded);
+                }
             }
             return;
         }
