@@ -39,6 +39,7 @@ public partial class MainWindow
     private string _lastMeasuredLatencyText = string.Empty;
     private object? _networkMenuEntranceToken;
     private object? _networkMenuCloseToken;
+    private bool _airplaneModeChanging;
 
     internal bool IsNetworkMenuOpen =>
         (_networkConfigPopup is { IsOpen: true }) || Environment.TickCount64 < _networkMenuInteractionUntilTick;
@@ -75,7 +76,7 @@ public partial class MainWindow
     {
         Task.Run(() =>
         {
-            var snap = NetworkNative.QueryFullSnapshot();
+            var snap = QueryNetworkMenuSnapshot();
             if (_cleanedUp) return;
             _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
@@ -109,7 +110,7 @@ public partial class MainWindow
 
         if (menu != null)
         {
-            CloseAllNetworkSubmenus(menu);
+            CloseAllNetworkSubmenus(menu, animate && !_cleanedUp);
         }
 
         if (popup == null || !popup.IsOpen)
@@ -119,7 +120,8 @@ public partial class MainWindow
 
         FinishClosingNetworkPopupImmediately();
 
-        if (!animate ||
+        _networkMenuInteractionUntilTick = Environment.TickCount64 + 180;
+        if (!animate || _cleanedUp ||
             AnimationConfig.ReduceMotion ||
             !AnimationConfig.ClientAreaAnimation ||
             menu?.Template?.FindName("MenuSurface", menu) is not FrameworkElement surface)
@@ -130,32 +132,11 @@ public partial class MainWindow
         }
 
         menu.IsHitTestVisible = false;
-        Point origin = surface.RenderTransformOrigin;
-        MenuSurfaceSpring.Reset(surface);
-        surface.RenderTransformOrigin = origin;
-
-        var scale = new ScaleTransform(1.0, 1.0);
-        var translate = new TranslateTransform(0, 0);
-        var group = new TransformGroup();
-        group.Children.Add(scale);
-        group.Children.Add(translate);
-        surface.RenderTransform = group;
-
+        if (menu.IsKeyboardFocusWithin) Keyboard.ClearFocus();
         _closingNetworkPopup = popup;
         var closeToken = new object();
         _networkMenuCloseToken = closeToken;
-
-        var duration = new Duration(TimeSpan.FromMilliseconds(135));
-        int fps = AnimationConfig.TargetFps;
-
-        var opacityAnim = new DoubleAnimation(surface.Opacity, 0, duration) { EasingFunction = _easeQuadOut };
-        var scaleAnim = new DoubleAnimation(1.0, 0.95, duration) { EasingFunction = _easeQuadOut };
-        var translateYAnim = new DoubleAnimation(0, -4, duration) { EasingFunction = _easeQuadOut };
-        Timeline.SetDesiredFrameRate(opacityAnim, fps);
-        Timeline.SetDesiredFrameRate(scaleAnim, fps);
-        Timeline.SetDesiredFrameRate(translateYAnim, fps);
-
-        opacityAnim.Completed += (_, _) =>
+        MenuSurfaceSpring.Close(surface, () =>
         {
             if (!ReferenceEquals(_networkMenuCloseToken, closeToken)) return;
             _networkMenuCloseToken = null;
@@ -164,14 +145,9 @@ public partial class MainWindow
                 _closingNetworkPopup = null;
             }
 
-            MenuSurfaceSpring.Reset(surface);
+            CloseAllNetworkSubmenus(menu, animate: false);
             popup.IsOpen = false;
-        };
-
-        surface.BeginAnimation(OpacityProperty, opacityAnim, HandoffBehavior.SnapshotAndReplace);
-        scale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
-        scale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
-        translate.BeginAnimation(TranslateTransform.YProperty, translateYAnim, HandoffBehavior.SnapshotAndReplace);
+        });
     }
 
     private void FinishClosingNetworkPopupImmediately()
@@ -181,29 +157,28 @@ public partial class MainWindow
         _closingNetworkPopup = null;
         if (closing == null) return;
 
-        if (closing.Child is ItemsControl closingMenu &&
-            closingMenu.Template?.FindName("MenuSurface", closingMenu) is FrameworkElement closingSurface)
+        if (closing.Child is ItemsControl closingMenu)
         {
-            MenuSurfaceSpring.Reset(closingSurface);
+            CloseAllNetworkSubmenus(closingMenu, animate: false);
+            if (closingMenu.Template?.FindName("MenuSurface", closingMenu) is FrameworkElement closingSurface)
+                MenuSurfaceSpring.Reset(closingSurface);
         }
 
         closing.IsOpen = false;
     }
 
-    private static void CloseAllNetworkSubmenus(ItemsControl parent)
+    private static void CloseAllNetworkSubmenus(ItemsControl parent, bool animate = true)
     {
         for (int i = 0; i < parent.Items.Count; i++)
         {
             if (parent.Items[i] is not MenuItem item) continue;
-            if (item.IsSubmenuOpen)
+            CloseAllNetworkSubmenus(item, animate);
+            item.IsSubmenuOpen = false;
+            if (!animate && item.Template?.FindName("PART_Popup", item) is Popup subPopup)
             {
-                CloseAllNetworkSubmenus(item);
-                if (item.Template?.FindName("PART_Popup", item) is Popup subPopup)
-                {
-                    subPopup.PopupAnimation = PopupAnimation.None;
-                }
-
-                item.IsSubmenuOpen = false;
+                if (item.Template?.FindName("SubmenuSurface", item) is FrameworkElement surface)
+                    MenuSurfaceSpring.Reset(surface);
+                subPopup.IsOpen = false;
             }
         }
     }
@@ -481,6 +456,7 @@ public partial class MainWindow
     private void OpenNetworkConfigMenuImmediate()
     {
         if (_cleanedUp || !_isExpanded) return;
+        CloseDisplayConfigMenu();
 
         if (_networkConfigPopup != null)
         {
@@ -535,7 +511,7 @@ public partial class MainWindow
     {
         if (_networkConfigPopup is not { IsOpen: true } activePopup || _networkConfigMenu is not { } activeMenu) return;
         int refreshVer = ++_networkMenuRefreshVersion;
-        var snapshot = await Task.Run(NetworkNative.QueryFullSnapshot).ConfigureAwait(true);
+        var snapshot = await Task.Run(QueryNetworkMenuSnapshot).ConfigureAwait(true);
         if (_cleanedUp) return;
 
         _cachedNetworkSnapshot = snapshot;
@@ -592,6 +568,7 @@ public partial class MainWindow
         var menu = new ItemsControl
         {
             Style = (Style)FindResource("StatusBarMenuHostStyle"),
+            MinWidth = 314,
             Language = Language
         };
         AutomationProperties.SetName(menu, Loc.Get("network.title"));
@@ -638,6 +615,25 @@ public partial class MainWindow
         }
 
         var nextItems = new System.Collections.Generic.List<object>(14);
+        nextItems.Add(new TextBlock
+        {
+            Text = Loc.Get("network.title"),
+            Foreground = UiPalette.PrimaryBrush,
+            FontSize = 13,
+            Margin = new Thickness(12, 6, 12, 7)
+        });
+
+        bool? airplaneEnabled = snap.AirplaneModeEnabled;
+        MenuItem airplaneRow = null!;
+        airplaneRow = CreateSelectableRow(
+            Loc.Get("network.airplaneMode"),
+            "NetMenuAirplaneIconGeometry",
+            _airplaneModeChanging ? "..." : airplaneEnabled.HasValue
+                ? Loc.Get(airplaneEnabled.Value ? "network.on" : "network.off") : string.Empty,
+            isSelected: airplaneEnabled == true,
+            () => ToggleAirplaneModeAsync(airplaneRow, airplaneEnabled).SafeFireAndForget("AIRPLANE-MODE"));
+        airplaneRow.IsEnabled = !_airplaneModeChanging;
+        nextItems.Add(airplaneRow);
 
         // 1. Clear top Connection Mode selector: active connection is highlighted with ✓,
         //    and switching to Ethernet or Wi-Fi is 1 click right at the top.
@@ -680,17 +676,39 @@ public partial class MainWindow
         nextItems.Add(CreateMenuSeparator());
 
         // 4. Direct jump to Windows Network & Internet Settings
-        nextItems.Add(CreateNetworkActionItem(
-            Loc.Get("network.settings"),
+        var settings = CreateNetworkActionItem(
+            Loc.Get("network.settings") + "…",
             "TraySettingsIconGeometry",
             string.Empty,
-            () => RunNetworkActionAsync(NetworkNative.ActionOpenTarget, "ms-settings:network-status")));
+            () => RunNetworkActionAsync(NetworkNative.ActionOpenTarget, "ms-settings:network-status"));
+        settings.Icon = null;
+        nextItems.Add(settings);
 
         SyncMenuItemsWithoutDetaching(menu.Items, nextItems);
     }
 
     private static void SyncMenuItemsWithoutDetaching(ItemCollection current, System.Collections.Generic.List<object> desired)
     {
+        var previousRows = new System.Collections.Generic.Dictionary<string, MenuItem>(StringComparer.Ordinal);
+        foreach (object entry in current)
+        {
+            if (entry is MenuItem { Header: string oldHeader } oldRow) previousRows.TryAdd(oldHeader, oldRow);
+        }
+        foreach (object entry in desired)
+        {
+            if (entry is not MenuItem { Header: string header } row || row.IsLoaded
+                || !previousRows.TryGetValue(header, out var previous) || !previous.IsLoaded
+                || row.IsChecked == previous.IsChecked || AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation) continue;
+            // Rebuilt rows enter with the previous visual state, then animate to the confirmed selection.
+            bool selected = row.IsChecked;
+            row.IsChecked = previous.IsChecked;
+            row.Loaded += RestoreSelection;
+            void RestoreSelection(object sender, RoutedEventArgs e)
+            {
+                row.Loaded -= RestoreSelection;
+                row.Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() => row.IsChecked = selected));
+            }
+        }
         var preserved = new System.Collections.Generic.HashSet<object>(System.Collections.Generic.ReferenceEqualityComparer.Instance);
         for (int i = 0; i < desired.Count; i++)
         {
@@ -733,18 +751,10 @@ public partial class MainWindow
         target.InputGestureText = built.InputGestureText;
         target.IsEnabled = built.IsEnabled;
 
-        var children = new object[built.Items.Count];
-        for (int i = 0; i < children.Length; i++)
-        {
-            children[i] = built.Items[i]!;
-        }
-
+        var children = new System.Collections.Generic.List<object>(built.Items.Count);
+        foreach (object child in built.Items) children.Add(child);
         built.Items.Clear();
-        target.Items.Clear();
-        for (int i = 0; i < children.Length; i++)
-        {
-            target.Items.Add(children[i]);
-        }
+        SyncMenuItemsWithoutDetaching(target.Items, children);
 
         return target;
     }
@@ -1037,7 +1047,7 @@ public partial class MainWindow
             }
             else if (adapter.IsPrimary)
             {
-                detail = $"{Loc.Get("network.active")} · {Loc.Get("network.clickToDisable")}";
+                detail = Loc.Get("network.clickToDisable");
             }
             else if (!adapter.IsUp)
             {
@@ -1113,12 +1123,11 @@ public partial class MainWindow
     private MenuItem CreateDnsPresetRow(string label, string hint, byte preset, byte activePreset, string interfaceName)
     {
         bool selected = activePreset == preset;
-        string rightText = selected ? $"{Loc.Get("network.active")} · {hint}" : hint;
         MenuItem row = null!;
         row = CreateSelectableRow(
             label,
             "NetMenuDnsIconGeometry",
-            rightText,
+            hint,
             isSelected: selected,
             () =>
             {
@@ -1299,6 +1308,42 @@ public partial class MainWindow
         }).SafeFireAndForget("NETWORK-ACTION");
     }
 
+    private static NetworkNative.NetworkStatusSnapshotDto QueryNetworkMenuSnapshot()
+    {
+        var snapshot = NetworkNative.QueryFullSnapshot();
+        snapshot.AirplaneModeEnabled = DisplayNative.GetAirplaneModeEnabled();
+        return snapshot;
+    }
+
+    private async Task ToggleAirplaneModeAsync(MenuItem row, bool? enabled)
+    {
+        if (_airplaneModeChanging) return;
+        if (!enabled.HasValue)
+        {
+            RunNetworkActionAsync(NetworkNative.ActionOpenTarget, "ms-settings:network-airplanemode");
+            return;
+        }
+
+        _airplaneModeChanging = true;
+        row.IsEnabled = false;
+        row.InputGestureText = "...";
+        try
+        {
+            bool success = await Task.Run(() => DisplayNative.SetAirplaneModeEnabled(!enabled.Value));
+            if (success)
+                row.IsChecked = !enabled.Value;
+            else
+                RunNetworkActionAsync(NetworkNative.ActionOpenTarget, "ms-settings:network-airplanemode");
+            await Task.Delay(450);
+        }
+        finally
+        {
+            _airplaneModeChanging = false;
+            row.IsEnabled = true;
+            RefreshHeaderAndOpenMenuIfNeeded();
+        }
+    }
+
     private void CopyTextWithRowFeedback(MenuItem row, string? copyValue, string restoreDisplay)
     {
         if (string.IsNullOrWhiteSpace(copyValue)) return;
@@ -1404,6 +1449,7 @@ public partial class MainWindow
 
         if (sender is Popup { Child: ItemsControl menu })
         {
+            CloseAllNetworkSubmenus(menu, animate: false);
             if (menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface)
             {
                 MenuSurfaceSpring.Reset(surface);
@@ -1440,7 +1486,7 @@ public partial class MainWindow
 
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
             {
-                if (!popup.IsOpen) return;
+                if (!popup.IsOpen || !TrayMotion.GetPopupOpen(popup)) return;
                 ClipboardTray.AnimateMenuSurface(surface, popup.PlacementTarget as FrameworkElement, fresh: true, submenu: true);
             }));
         }
@@ -1449,10 +1495,11 @@ public partial class MainWindow
     private void NetworkSubmenu_Closed(object sender, EventArgs e)
     {
         if (sender is not Popup popup) return;
-        if (popup.TemplatedParent is MenuItem item &&
-            item.Template?.FindName("SubmenuSurface", item) is FrameworkElement surface)
+        if (popup.TemplatedParent is MenuItem item)
         {
-            MenuSurfaceSpring.Reset(surface);
+            item.SetCurrentValue(MenuItem.IsSubmenuOpenProperty, false);
+            if (item.Template?.FindName("SubmenuSurface", item) is FrameworkElement surface)
+                MenuSurfaceSpring.Reset(surface);
         }
 
         popup.PopupAnimation = PopupAnimation.None;
@@ -1509,6 +1556,7 @@ public partial class MainWindow
         if (sender is MenuItem item && item.Template?.FindName("MenuRow", item) is Border row)
         {
             TrayMotion.SetOpacity(row, opacity);
+            TrayMotion.SetScale(row, opacity < 1 ? .985 : 1);
         }
     }
 }

@@ -1,5 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
@@ -46,6 +48,8 @@ public static class TrayMotion
         "Angle", typeof(double), typeof(TrayMotion), new PropertyMetadata(0d, AngleChanged));
     public static readonly DependencyProperty ScaleProperty = DependencyProperty.RegisterAttached(
         "Scale", typeof(double), typeof(TrayMotion), new PropertyMetadata(1d, ScaleChanged));
+    public static readonly DependencyProperty PopupOpenProperty = DependencyProperty.RegisterAttached(
+        "PopupOpen", typeof(bool), typeof(TrayMotion), new PropertyMetadata(false, PopupOpenChanged));
     private static readonly DependencyProperty OpacityPendingProperty = DependencyProperty.RegisterAttached(
         "OpacityPending", typeof(bool), typeof(TrayMotion), new PropertyMetadata(false));
     private static readonly DependencyProperty ScalePendingProperty = DependencyProperty.RegisterAttached(
@@ -63,6 +67,39 @@ public static class TrayMotion
     public static void SetAngle(DependencyObject element, double value) => element.SetValue(AngleProperty, value);
     public static double GetScale(DependencyObject element) => (double)element.GetValue(ScaleProperty);
     public static void SetScale(DependencyObject element, double value) => element.SetValue(ScaleProperty, value);
+    public static bool GetPopupOpen(DependencyObject element) => (bool)element.GetValue(PopupOpenProperty);
+    public static void SetPopupOpen(DependencyObject element, bool value) => element.SetValue(PopupOpenProperty, value);
+
+    private static void PopupOpenChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args)
+    {
+        if (sender is not Popup popup) return;
+        var surface = popup.TemplatedParent is Control owner
+            ? owner.Template?.FindName("SubmenuSurface", owner) as FrameworkElement : null;
+        if ((bool)args.NewValue)
+        {
+            bool alreadyOpen = popup.IsOpen;
+            if (popup.Child is FrameworkElement child)
+            {
+                child.IsHitTestVisible = true;
+            }
+            popup.IsOpen = true;
+            if (alreadyOpen && surface != null)
+                ClipboardTray.AnimateMenuSurface(surface, popup.PlacementTarget as FrameworkElement, fresh: false, submenu: true);
+        }
+        else if (popup.IsOpen)
+        {
+            if (popup.Child is FrameworkElement child)
+            {
+                child.IsHitTestVisible = false;
+                if (child.IsKeyboardFocusWithin) Keyboard.ClearFocus();
+            }
+            if (surface == null) { popup.IsOpen = false; return; }
+            MenuSurfaceSpring.Close(surface, () =>
+            {
+                if (!GetPopupOpen(popup)) popup.IsOpen = false;
+            });
+        }
+    }
 
     private static void ScaleChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args)
     {
@@ -81,12 +118,12 @@ public static class TrayMotion
                 scale = new ScaleTransform(1, 1);
                 transforms.Children.Insert(0, scale);
             }
-            double target = AnimationConfig.ReduceMotion ? 1 : GetScale(element);
+            double target = AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation ? 1 : GetScale(element);
             double x = scale.ScaleX, y = scale.ScaleY;
             scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
             scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
             scale.ScaleX = scale.ScaleY = target;
-            if (!element.IsLoaded || AnimationConfig.ReduceMotion) return;
+            if (!element.IsLoaded || AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation) return;
             int duration = target < 1 ? 80 : 180;
             AnimateScale(ScaleTransform.ScaleXProperty, x);
             AnimateScale(ScaleTransform.ScaleYProperty, y);

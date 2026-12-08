@@ -526,7 +526,10 @@ pub fn install_claude_bridge_at(
 ) -> Result<ClaudeBridgeSetup, VnCoreError> {
     check_ai_usage_path(settings_path)?;
     let original = if settings_path.exists() {
-        Some(read_ai_usage_file(settings_path, MAX_CLAUDE_SETTINGS_BYTES)?)
+        Some(read_ai_usage_file(
+            settings_path,
+            MAX_CLAUDE_SETTINGS_BYTES,
+        )?)
     } else {
         None
     };
@@ -647,7 +650,7 @@ pub struct CodexLaunchSpec {
     pub script_arg: Option<String>,
 }
 
-/// Resolves the Codex CLI executable matching C# `CodexAccountUsageReader.FindExecutable`.
+/// Resolves a configured CLI, PATH executable, desktop/Store install, or npm entry point.
 #[must_use]
 pub fn find_codex_executable(configured: &str) -> Option<CodexLaunchSpec> {
     let trimmed = configured.trim();
@@ -678,7 +681,41 @@ pub fn find_codex_executable(configured: &str) -> Option<CodexLaunchSpec> {
         }
     }
 
-    find_store_codex_exe().or_else(|| find_node_codex_spec(&dirs))
+    std::env::var_os("LOCALAPPDATA")
+        .and_then(|root| find_desktop_codex_exe(Path::new(&root)))
+        .or_else(find_store_codex_exe)
+        .or_else(|| find_node_codex_spec(&dirs))
+}
+
+fn find_desktop_codex_exe(local_app_data: &Path) -> Option<CodexLaunchSpec> {
+    if !local_app_data.is_absolute() {
+        return None;
+    }
+    let bin = local_app_data.join("OpenAI").join("Codex").join("bin");
+    let direct = bin.join("codex.exe");
+    if direct.is_file() {
+        return Some(CodexLaunchSpec {
+            exe_path: direct.to_string_lossy().into_owned(),
+            script_arg: None,
+        });
+    }
+
+    // Desktop updates use hash-named directories; choose the newest complete CLI.
+    let (_, executable) = std::fs::read_dir(bin)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let candidate = entry.path().join("codex.exe");
+            let metadata = candidate.metadata().ok()?;
+            metadata
+                .is_file()
+                .then(|| (metadata.modified().unwrap_or(UNIX_EPOCH), candidate))
+        })
+        .max()?;
+    Some(CodexLaunchSpec {
+        exe_path: executable.to_string_lossy().into_owned(),
+        script_arg: None,
+    })
 }
 
 fn find_store_codex_exe() -> Option<CodexLaunchSpec> {
@@ -905,4 +942,68 @@ async fn wait_rpc_id<R: AsyncBufRead + Unpin>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DesktopInstall(PathBuf);
+
+    impl DesktopInstall {
+        fn new() -> std::io::Result<Self> {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(std::io::Error::other)?
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "vnotch-codex-discovery-{}-{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&root)?;
+            Ok(Self(root))
+        }
+    }
+
+    impl Drop for DesktopInstall {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn desktop_discovery_handles_versioned_installs_and_incomplete_updates() -> std::io::Result<()>
+    {
+        let install = DesktopInstall::new()?;
+        assert_eq!(find_desktop_codex_exe(&install.0), None);
+        assert_eq!(find_desktop_codex_exe(Path::new("relative")), None);
+
+        let bin = install.0.join("OpenAI").join("Codex").join("bin");
+        let old = bin.join("ffff-old").join("codex.exe");
+        let new = bin.join("0000-new").join("codex.exe");
+        std::fs::create_dir_all(bin.join("ffff-old"))?;
+        std::fs::create_dir_all(bin.join("0000-new"))?;
+        std::fs::create_dir_all(bin.join("incomplete-update"))?;
+        std::fs::write(bin.join("incomplete-update").join("codex.cmd"), b"ignored")?;
+        std::fs::File::create(&old)?
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+        std::fs::File::create(&new)?
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_800_000_000))?;
+        let spec = |path: &Path| {
+            Some(CodexLaunchSpec {
+                exe_path: path.to_string_lossy().into_owned(),
+                script_arg: None,
+            })
+        };
+        assert_eq!(find_desktop_codex_exe(&install.0), spec(&new));
+
+        std::fs::remove_file(&new)?;
+        std::fs::create_dir(&new)?;
+        assert_eq!(find_desktop_codex_exe(&install.0), spec(&old));
+
+        let direct = bin.join("codex.exe");
+        std::fs::write(&direct, b"test-only")?;
+        assert_eq!(find_desktop_codex_exe(&install.0), spec(&direct));
+        Ok(())
+    }
 }

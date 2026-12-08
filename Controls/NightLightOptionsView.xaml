@@ -1,0 +1,170 @@
+<UserControl x:Class="VNotch.Controls.NightLightOptionsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctrl="clr-namespace:VNotch.Controls"
+             xmlns:svc="clr-namespace:VNotch.Services"
+             Foreground="{x:Static svc:UiPalette.PrimaryBrush}">
+    <UserControl.Resources>
+        <Style x:Key="ScheduleToggle" TargetType="CheckBox">
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Foreground" Value="{x:Static svc:UiPalette.PrimaryBrush}"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template"><Setter.Value>
+                <ControlTemplate TargetType="CheckBox">
+                    <Grid Background="Transparent" MinHeight="26">
+                        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True" Margin="0,0,12,0"/>
+                        <Border x:Name="SwitchTrack" Grid.Column="1" Width="36" Height="22" CornerRadius="11"
+                                HorizontalAlignment="Right" VerticalAlignment="Center" Padding="1"
+                                RenderTransformOrigin="0.5,0.5" ctrl:TrayMotion.Scale="1"
+                                ctrl:TrayMotion.Background="#33FFFFFF" ctrl:TrayMotion.BorderBrush="#18FFFFFF" BorderThickness="1">
+                            <Border x:Name="SwitchThumb" Width="18" Height="18" CornerRadius="9"
+                                    Background="#FAFAFA" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                <Border.RenderTransform><TranslateTransform/></Border.RenderTransform>
+                            </Border>
+                        </Border>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="SwitchTrack" Property="ctrl:TrayMotion.Background" Value="#30D158"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="SwitchTrack" Property="ctrl:TrayMotion.BorderBrush" Value="#70FFFFFF"/></Trigger>
+                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="SwitchTrack" Property="ctrl:TrayMotion.Scale" Value="0.94"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="SwitchTrack" Property="ctrl:TrayMotion.BorderBrush" Value="White"/></Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="SwitchTrack" Property="ctrl:TrayMotion.Opacity" Value="0.4"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value></Setter>
+        </Style>
+        <Style x:Key="ScheduleSegment" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{x:Static svc:UiPalette.SecondaryBrush}"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template"><Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Border x:Name="Segment" CornerRadius="8" Padding="7,7" MinHeight="34"
+                            ctrl:TrayMotion.Background="Transparent" ctrl:TrayMotion.BorderBrush="Transparent" BorderThickness="1"
+                            ctrl:TrayMotion.Scale="1" RenderTransformOrigin="0.5,0.5">
+                        <TextBlock Text="{TemplateBinding Content}" TextWrapping="Wrap" TextAlignment="Center"
+                                   VerticalAlignment="Center" Foreground="{TemplateBinding Foreground}"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Segment" Property="ctrl:TrayMotion.Background" Value="#12FFFFFF"/></Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Segment" Property="ctrl:TrayMotion.Background" Value="#24FFFFFF"/>
+                            <Setter TargetName="Segment" Property="ctrl:TrayMotion.BorderBrush" Value="#20FFFFFF"/>
+                            <Setter Property="Foreground" Value="{x:Static svc:UiPalette.PrimaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="Segment" Property="ctrl:TrayMotion.Scale" Value="0.96"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Segment" Property="ctrl:TrayMotion.BorderBrush" Value="#AAFFFFFF"/></Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Segment" Property="ctrl:TrayMotion.Opacity" Value="0.32"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value></Setter>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Foreground" Value="{x:Static svc:UiPalette.PrimaryBrush}"/>
+            <Setter Property="FontSize" Value="19"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
+            <Setter Property="TextAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="CaretBrush" Value="White"/>
+            <Setter Property="SelectionBrush" Value="#50FFFFFF"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Height" Value="35"/>
+            <Setter Property="Template"><Setter.Value>
+                <ControlTemplate TargetType="TextBox">
+                    <Border x:Name="TimeSurface" CornerRadius="8" Padding="4,0"
+                            ctrl:TrayMotion.Background="Transparent" ctrl:TrayMotion.BorderBrush="Transparent" BorderThickness="1">
+                        <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="TimeSurface" Property="ctrl:TrayMotion.Background" Value="#0CFFFFFF"/></Trigger>
+                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                            <Setter TargetName="TimeSurface" Property="ctrl:TrayMotion.Background" Value="#14FFFFFF"/>
+                            <Setter TargetName="TimeSurface" Property="ctrl:TrayMotion.BorderBrush" Value="#60FFFFFF"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value></Setter>
+        </Style>
+        <Style TargetType="Button">
+            <Setter Property="Foreground" Value="{x:Static svc:UiPalette.PrimaryBrush}"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Padding" Value="14,6"/>
+            <Setter Property="Template"><Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="ActionSurface" CornerRadius="8" Padding="{TemplateBinding Padding}"
+                            ctrl:TrayMotion.Background="#18FFFFFF" ctrl:TrayMotion.BorderBrush="#10FFFFFF" BorderThickness="1"
+                            ctrl:TrayMotion.Scale="1" RenderTransformOrigin="0.5,0.5">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ActionSurface" Property="ctrl:TrayMotion.Background" Value="#2CFFFFFF"/></Trigger>
+                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="ActionSurface" Property="ctrl:TrayMotion.Scale" Value="0.96"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ActionSurface" Property="ctrl:TrayMotion.BorderBrush" Value="#AAFFFFFF"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value></Setter>
+        </Style>
+    </UserControl.Resources>
+    <StackPanel Margin="12,2,12,6" Width="260" KeyboardNavigation.TabNavigation="Continue">
+        <TextBlock x:Name="StrengthLabel" FontSize="11" Foreground="{x:Static svc:UiPalette.SecondaryBrush}"/>
+        <ctrl:ElasticSlider x:Name="StrengthSlider" Style="{DynamicResource DisplayBrightnessSliderStyle}"
+                Foreground="#FFD0A0" Minimum="0" Maximum="100" SmallChange="1" LargeChange="10"
+                IsSnapToTickEnabled="False" TickFrequency="0.1" IsMoveToPointEnabled="True"
+                Margin="0,4,0,6" ValueChanged="StrengthChanged"/>
+        <Border Background="#08FFFFFF" BorderBrush="#12FFFFFF" BorderThickness="1" CornerRadius="12" Padding="10,3,4,3">
+            <StackPanel>
+                <CheckBox x:Name="ScheduleSwitch" Style="{StaticResource ScheduleToggle}"
+                          Checked="ScheduleChanged" Unchecked="ScheduleChanged"/>
+                <ctrl:ElasticReveal x:Name="ScheduleReveal">
+                    <StackPanel x:Name="ScheduleDetails" Margin="0,8,6,0">
+                        <Border Background="#38000000" CornerRadius="10" Padding="3">
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                <RadioButton x:Name="SolarMode" Style="{StaticResource ScheduleSegment}" GroupName="NightLightSchedule"
+                                             ToolTip="{Binding Text, ElementName=LocationHint}" ToolTipService.ShowOnDisabled="True" Checked="ModeChanged"/>
+                                <RadioButton x:Name="CustomMode" Grid.Column="1" Style="{StaticResource ScheduleSegment}"
+                                             GroupName="NightLightSchedule" Checked="ModeChanged"/>
+                            </Grid>
+                        </Border>
+                        <TextBlock x:Name="LocationHint" FontSize="10" Foreground="{x:Static svc:UiPalette.SecondaryBrush}"
+                                   TextWrapping="Wrap" Margin="3,7,3,0"/>
+                        <ctrl:ElasticReveal x:Name="HoursReveal">
+                        <StackPanel x:Name="CustomHours" Margin="0,10,0,0">
+                            <Border Background="#0AFFFFFF" BorderBrush="#12FFFFFF" BorderThickness="1" CornerRadius="10" Padding="7,8">
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="24"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                    <StackPanel>
+                                        <TextBlock x:Name="FromLabel" FontSize="10" TextAlignment="Center" Foreground="{x:Static svc:UiPalette.SecondaryBrush}" Margin="0,0,0,3"/>
+                                        <TextBox x:Name="StartTime" MaxLength="5" Text="21:00"/>
+                                    </StackPanel>
+                                    <TextBlock Grid.Column="1" Text="→" FontSize="14" Foreground="#66FFFFFF"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,13,0,0" IsHitTestVisible="False"/>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock x:Name="ToLabel" FontSize="10" TextAlignment="Center" Foreground="{x:Static svc:UiPalette.SecondaryBrush}" Margin="0,0,0,3"/>
+                                        <TextBox x:Name="EndTime" MaxLength="5" Text="07:00"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                            <Button x:Name="ApplyHours" HorizontalAlignment="Right" MinWidth="72" Margin="0,8,0,0" Click="ApplyHoursClick"/>
+                        </StackPanel>
+                        </ctrl:ElasticReveal>
+                    </StackPanel>
+                </ctrl:ElasticReveal>
+            </StackPanel>
+        </Border>
+        <TextBlock x:Name="Feedback" Foreground="#FFB86B" FontSize="11" TextWrapping="Wrap" Margin="0,7,0,0" Visibility="Collapsed"/>
+    </StackPanel>
+</UserControl>

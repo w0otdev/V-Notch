@@ -110,6 +110,9 @@ internal static unsafe partial class NetworkNative
 
     internal sealed class NetworkStatusSnapshotDto
     {
+        [JsonIgnore]
+        public bool? AirplaneModeEnabled { get; set; }
+
         [JsonPropertyName("kind")]
         public byte Kind { get; set; }
 

@@ -2,6 +2,7 @@
 
 pub mod ai_usage_abi;
 pub mod countdown_abi;
+pub mod display_abi;
 #[path = "pods.rs"]
 mod m05_pods;
 pub mod network_abi;
@@ -14,6 +15,7 @@ use m05_pods as pods;
 
 pub use ai_usage_abi::*;
 pub use countdown_abi::*;
+pub use display_abi::*;
 pub use m05_pods::{
     VnAiCardSummaryPod, VnAiCardSummaryRequest, VnAiWindowEntryPod, VnAiWindowVisualPod,
     VnAiWindowVisualRequest, VnBatterySnapshotPod, VnBtBatteryQueryRequest,

@@ -67,7 +67,7 @@ public sealed class TranslationHeightHost : Decorator
                     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
                     FillBehavior = FillBehavior.Stop
                 };
-                Timeline.SetDesiredFrameRate(motion, Math.Min(60, AnimationConfig.TargetFps));
+                Timeline.SetDesiredFrameRate(motion, AnimationConfig.TargetFps);
                 motion.Completed += (_, _) =>
                 {
                     if (version != _version) return;

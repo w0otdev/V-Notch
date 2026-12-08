@@ -762,6 +762,7 @@ public partial class MainWindow
         double settingsY = targetView == VNotch.Models.NotchView.Secondary ? 0 : restY;
         var duration = new Duration(TimeSpan.FromMilliseconds(show ? 340 : 220));
         var settingsDelay = show ? TimeSpan.FromMilliseconds(56) : TimeSpan.Zero;
+        if (!showNetwork) CloseDisplayConfigMenu();
 
         if (!show || !showUpdate)
         {
@@ -771,6 +772,7 @@ public partial class MainWindow
         if (!show)
         {
             CloseNetworkConfigMenu();
+            CloseDisplayConfigMenu();
         }
         else if (showNetwork)
         {
@@ -781,6 +783,8 @@ public partial class MainWindow
         SettingsButton.Focusable = show;
         BatterySection.IsHitTestVisible = showBattery;
         if (NetworkStatusButton != null) NetworkStatusButton.IsHitTestVisible = showNetwork;
+        DisplayStatusButton.IsHitTestVisible = showNetwork;
+        DisplayStatusButton.Focusable = showNetwork;
         NavIconsBackground.IsHitTestVisible = showBackground;
         if (ExpandedStatusBarHost != null)
         {
@@ -794,6 +798,7 @@ public partial class MainWindow
             bool movedSettingsHost = PlaceSharedSettingsButton(targetView);
             if (showBattery) BatterySection.Visibility = Visibility.Visible;
             if (showNetwork && NetworkStatusButton != null) NetworkStatusButton.Visibility = Visibility.Visible;
+            if (showNetwork) DisplayStatusButton.Visibility = Visibility.Visible;
             NavIconsPanel.Visibility = Visibility.Visible;
             NavIconsBackground.Visibility = Visibility.Visible;
             SettingsButton.Visibility = Visibility.Visible;
@@ -842,6 +847,12 @@ public partial class MainWindow
             RetargetChromeValue(NetworkStatusTranslate, TranslateTransform.YProperty, showNetwork ? restY : -6, duration, animate,
                 beginTime: networkDelay);
         }
+        RetargetChromeValue(DisplayStatusButton, OpacityProperty, showNetwork ? 1 : 0, duration, animate, () =>
+        {
+            if (version == _statusBarRevealVersion && !showNetwork)
+                DisplayStatusButton.Visibility = Visibility.Collapsed;
+        }, beginTime: show ? TimeSpan.FromMilliseconds(34) : TimeSpan.Zero);
+        RetargetChromeValue(DisplayStatusTranslate, TranslateTransform.YProperty, showNetwork ? restY : -6, duration, animate);
         RetargetChromeValue(NavIconsPanel, OpacityProperty, show ? 1 : 0, duration, animate, () =>
         {
             if (version == _statusBarRevealVersion && !show)

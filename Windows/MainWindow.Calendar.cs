@@ -29,6 +29,7 @@ public partial class MainWindow
             EventText = EventText,
             BatterySection = BatterySection,
             NetworkStatusButton = NetworkStatusButton,
+            DisplayStatusButton = DisplayStatusButton,
             SettingsButton = SettingsButton,
             GreetingSection = GreetingSection,
             CalendarWidgetScale = CalendarWidgetScale,

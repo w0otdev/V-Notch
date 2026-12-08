@@ -173,6 +173,13 @@ public partial class MainWindow
             NetworkStatusButton.IsHitTestVisible = true;
             var fadeInNetwork = MakeAnim(0d, 1d, new Duration(TimeSpan.FromMilliseconds(300)), _easePowerOut3, TimeSpan.FromMilliseconds(115));
             NetworkStatusButton.BeginAnimation(OpacityProperty, fadeInNetwork);
+            DisplayStatusButton.BeginAnimation(OpacityProperty, null);
+            DisplayStatusTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            DisplayStatusTranslate.Y = _settings.EnableDynamicIslandMode ? 5 : 0;
+            DisplayStatusButton.Opacity = 0;
+            DisplayStatusButton.Visibility = Visibility.Visible;
+            DisplayStatusButton.IsHitTestVisible = true;
+            DisplayStatusButton.BeginAnimation(OpacityProperty, fadeInNetwork.Clone());
         }
 
         NavIconsPanel.BeginAnimation(OpacityProperty, null);

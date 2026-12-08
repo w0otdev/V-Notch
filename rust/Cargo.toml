@@ -37,6 +37,7 @@ allow_attributes_without_reason = "deny"
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",
     "Win32_Devices_Bluetooth",
+    "Win32_Devices_Display",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_Foundation",
@@ -116,6 +117,7 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_Wmi",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",

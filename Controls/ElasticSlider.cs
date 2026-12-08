@@ -127,6 +127,16 @@ public partial class ElasticSlider : Slider
         DependencyProperty.Register(nameof(ValueFormat), typeof(string), typeof(ElasticSlider),
             new PropertyMetadata(string.Empty, OnUnitChanged));
 
+    public static readonly DependencyProperty FillToIndicatorProperty =
+        DependencyProperty.Register(nameof(FillToIndicator), typeof(bool), typeof(ElasticSlider),
+            new PropertyMetadata(false));
+
+    public bool FillToIndicator
+    {
+        get => (bool)GetValue(FillToIndicatorProperty);
+        set => SetValue(FillToIndicatorProperty, value);
+    }
+
     public string ValueFormat
     {
         get => (string)GetValue(ValueFormatProperty);
@@ -207,6 +217,7 @@ public partial class ElasticSlider : Slider
     private bool _isDragging;
     private double _dragOverflow;
     private double _lastAnimatedValue = double.NaN;
+    private double EffectiveTrackEdgePad => Math.Max(TrackEdgePad, (_indicator?.Width ?? 0) / 2);
 
     public override void OnApplyTemplate()
     {
@@ -404,7 +415,7 @@ public partial class ElasticSlider : Slider
         if (width <= 0 || height <= 0) return;
         if (Maximum <= Minimum) return;
 
-        double usableWidth = width - TrackEdgePad * 2.0;
+        double usableWidth = width - EffectiveTrackEdgePad * 2.0;
         if (usableWidth <= 0) return;
 
         if (!TryComputeMetrics(Value, out var metrics))
@@ -417,7 +428,7 @@ public partial class ElasticSlider : Slider
         for (int i = 0; i <= totalTicks; i++)
         {
             double fraction = (double)i / totalTicks;
-            double x = TrackEdgePad + fraction * usableWidth;
+            double x = EffectiveTrackEdgePad + fraction * usableWidth;
 
             bool isMajor = (i % 5 == 0);
             bool isActive = fraction <= currentFraction + 0.001;
@@ -469,7 +480,7 @@ public partial class ElasticSlider : Slider
             MinVal = Minimum,
             MaxVal = Maximum,
             Width = width,
-            TrackEdgePad = TrackEdgePad,
+            TrackEdgePad = EffectiveTrackEdgePad,
             IndicatorWidth = indicatorWidth
         };
         return NativeComputeElasticSliderIndicatorLayoutV2(in req, out layout) == 0;
@@ -484,7 +495,7 @@ public partial class ElasticSlider : Slider
         if (width <= 0 || height <= 0) return;
         if (Maximum <= Minimum) return;
 
-        double usableWidth = width - TrackEdgePad * 2.0;
+        double usableWidth = width - EffectiveTrackEdgePad * 2.0;
         if (usableWidth <= 0) return;
 
         if (!TryComputeIndicatorLayout(width, _indicator.Width, out var layout))
@@ -514,7 +525,9 @@ public partial class ElasticSlider : Slider
 
     private double ComputeTargetFillWidth(double width) =>
         TryComputeIndicatorLayout(width, _indicator?.Width ?? 0.0, out var layout)
-            ? layout.FillWidth
+            ? FillToIndicator
+                ? Math.Clamp(layout.TargetLeft + (_indicator?.Width ?? 0) / 2, 0, width)
+                : layout.FillWidth
             : 0.0;
 
     private void SetFillImmediate()
@@ -679,14 +692,14 @@ public partial class ElasticSlider : Slider
         double width = _rootBorder.ActualWidth;
         if (width <= 0) return;
 
-        double usableWidth = width - TrackEdgePad * 2.0;
+        double usableWidth = width - EffectiveTrackEdgePad * 2.0;
         if (usableWidth <= 0) return;
 
         var req = new VnElasticSliderEvalRequest
         {
             MouseX = pos.X,
             Width = width,
-            TrackEdgePad = TrackEdgePad,
+            TrackEdgePad = EffectiveTrackEdgePad,
             MinVal = Minimum,
             MaxVal = Maximum,
             TickFreq = TickFrequency
@@ -752,8 +765,8 @@ public partial class ElasticSlider : Slider
     {
         if (_rootScale == null || _rootBorder == null) return;
         var dur = TimeSpan.FromMilliseconds(260);
-        var ax = new DoubleAnimation(1.0, dur) { EasingFunction = SmoothOutEase };
-        var ay = new DoubleAnimation(1.0, dur) { EasingFunction = SmoothOutEase };
+        var ax = new DoubleAnimation(1.0, dur) { EasingFunction = AnimationPrimitives._easeThumbSpring };
+        var ay = new DoubleAnimation(1.0, dur) { EasingFunction = AnimationPrimitives._easeThumbSpring };
         Timeline.SetDesiredFrameRate(ax, AnimationConfig.TargetFps);
         Timeline.SetDesiredFrameRate(ay, AnimationConfig.TargetFps);
         ax.Completed += (_, _) =>
@@ -767,7 +780,7 @@ public partial class ElasticSlider : Slider
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
         if (!IsEnabled) return;
-        double step = GetEffectiveTickStep();
+        double step = IsSnapToTickEnabled ? GetEffectiveTickStep() : Math.Max(GetEffectiveTickStep(), SmallChange);
 
         bool handled = false;
         switch (e.Key)

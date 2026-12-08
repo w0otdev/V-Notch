@@ -23,6 +23,8 @@ use crate::events::{EventQueue, WM_VNOTCH_WAKE};
 
 pub mod ai_usage;
 pub mod countdown;
+pub mod display_brightness;
+pub mod display_settings;
 pub mod network;
 pub mod network_pnp;
 pub mod network_wlan;
