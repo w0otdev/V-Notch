@@ -367,6 +367,52 @@ public sealed class ClaudeUsageBridgeTests
         Assert.Equal((byte)1, actionCustom);
         Assert.Equal(2, promptCustom);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MissingOrCorruptedOwnedBridgeCanBeRepairedWithoutChangingSettings(bool corruptScript)
+    {
+        using var temp = new UsageTestDirectory();
+        string settings = Path.Combine(temp.Path, "settings.json");
+        var bridge = new ClaudeUsageBridge(temp.Path, settings);
+        bridge.Install();
+        Assert.True(bridge.InspectSetupState().IsConnected);
+        string settingsBefore = File.ReadAllText(settings);
+        string script = Path.Combine(temp.Path, "claude-statusline.ps1");
+        string originalScript = File.ReadAllText(script);
+        if (corruptScript) File.WriteAllText(script, "incomplete bridge");
+        else File.Delete(script);
+
+        var broken = bridge.InspectSetupState();
+        Assert.True(broken.HasStatusLine);
+        Assert.True(broken.MatchesBridgeCommand);
+        Assert.True(broken.NeedsRepair);
+        Assert.False(broken.IsConnected);
+        foreach (var state in new[] { AiUsageState.Waiting, AiUsageState.Ready })
+        {
+            M05Native.ResolveClaudeSetupState((int)state, 1u | 2u | 4u | 16u, out byte action, out int prompt);
+            Assert.Equal((byte)1, action);
+            Assert.Equal(1, prompt);
+        }
+
+        Assert.Equal(ClaudeBridgeSetup.AlreadyInstalled, bridge.Install());
+        var repaired = bridge.InspectSetupState();
+        Assert.False(repaired.NeedsRepair);
+        Assert.True(repaired.IsConnected);
+        Assert.Equal(settingsBefore, File.ReadAllText(settings));
+        Assert.Equal(originalScript, File.ReadAllText(script));
+        File.WriteAllText(script, originalScript.Replace("\r\n", "\n"), new System.Text.UTF8Encoding(true));
+        Assert.True(bridge.InspectSetupState().IsConnected);
+
+        File.WriteAllText(settings, "{\"statusLine\":{\"type\":\"command\",\"command\":\"custom-script\"}}");
+        File.Delete(script);
+        var custom = bridge.InspectSetupState();
+        Assert.False(custom.MatchesBridgeCommand);
+        Assert.False(custom.NeedsRepair);
+        M05Native.ResolveClaudeSetupState((int)AiUsageState.Waiting, 1u | 2u, out _, out int customPrompt);
+        Assert.Equal(3, customPrompt);
+    }
 }
 
 internal sealed class UsageTestDirectory : IDisposable

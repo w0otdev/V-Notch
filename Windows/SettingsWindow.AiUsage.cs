@@ -96,14 +96,14 @@ public partial class SettingsWindow
             codexStatus = Loc.Get("aiUsage.state." + codex.State);
         AiUsageCodexStatus.Text = codexStatus;
 
-        AiUsageClaudeStatus.Text = claude.State == AiUsageState.Ready
+        AiUsageClaudeStatus.Text = claude.State == AiUsageState.Ready && !claudeSetup.NeedsRepair
             ? FormatAiUsageAccountStatus(claude)
             : claude.State is AiUsageState.Disabled or AiUsageState.Loading or AiUsageState.PrivacyBlocked
                 ? Loc.Get("aiUsage.state." + claude.State)
                 : VNotch.Controls.AiUsageNotchView.ResolveStatusDisplay(claude, claudeSetup, out _);
-        AiUsageClaudeConnectButton.Content = Loc.Get(claudeSetup.MatchesBridgeCommand ? "aiUsage.statusConnected" : "aiUsage.install");
-        AiUsageClaudeConnectButton.IsEnabled = !claudeSetup.MatchesBridgeCommand;
-        AiUsageClaudeConnectButton.Visibility = claudeSetup.MatchesBridgeCommand ? Visibility.Collapsed : Visibility.Visible;
+        AiUsageClaudeConnectButton.Content = Loc.Get(claudeSetup.IsConnected ? "aiUsage.statusConnected" : "aiUsage.install");
+        AiUsageClaudeConnectButton.IsEnabled = !claudeSetup.IsConnected;
+        AiUsageClaudeConnectButton.Visibility = claudeSetup.IsConnected ? Visibility.Collapsed : Visibility.Visible;
         AiUsageClaudeRemoveButton.IsEnabled = claudeSetup.MatchesBridgeCommand;
         TrackCodexUsageCheck.IsEnabled = TrackClaudeUsageCheck.IsEnabled = EnableAiUsageCheck.IsChecked == true;
         AiUsageQuotaRow.Visibility = EnableAiUsageCheck.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;

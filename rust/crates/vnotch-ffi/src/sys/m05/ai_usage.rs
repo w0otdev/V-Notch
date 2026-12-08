@@ -513,7 +513,14 @@ pub fn inspect_claude_bridge_at(data_dir: &Path, settings_path: &Path) -> Claude
     let clean = strip_jsonc_comments_and_trailing_commas(&raw);
     let script_path = data_dir.join("claude-statusline.ps1");
     let expected_cmd = build_claude_bridge_command_utf8(&script_path.to_string_lossy());
-    inspect_claude_settings_json(Some(&clean), &expected_cmd)
+    let mut status = inspect_claude_settings_json(Some(&clean), &expected_cmd);
+    if status.matches_bridge_command {
+        status.needs_repair = !read_ai_usage_file(&script_path, MAX_CLAUDE_SETTINGS_BYTES)
+            .is_ok_and(|script| {
+                script.replace("\r\n", "\n") == CLAUDE_STATUSLINE_PS1.replace("\r\n", "\n")
+            });
+    }
+    status
 }
 
 /// Installs or repairs the Claude bridge for explicit `(data_dir, settings_path)`.
@@ -608,6 +615,9 @@ pub fn uninstall_claude_bridge() -> Result<(), VnCoreError> {
 /// Reads and parses `%LOCALAPPDATA%\V-Notch\ai-usage\claude.json` with a strict `8 KiB` cap and `observed_at` freshness check.
 #[must_use]
 pub fn read_claude_bridge_sample(now_unix_sec: i64) -> AiAccountUsage {
+    if inspect_claude_bridge().needs_repair {
+        return unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec);
+    }
     let Some(path) = claude_bridge_sample_path() else {
         return unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec);
     };
@@ -700,7 +710,7 @@ fn find_desktop_codex_exe(local_app_data: &Path) -> Option<CodexLaunchSpec> {
         });
     }
 
-    // Desktop updates use hash-named directories; choose the newest complete CLI.
+    // Desktop updates use hash-named directories; skip folders without an executable.
     let (_, executable) = std::fs::read_dir(bin)
         .ok()?
         .filter_map(Result::ok)

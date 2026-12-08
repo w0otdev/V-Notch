@@ -13,7 +13,11 @@ internal readonly record struct ClaudeBridgeSetupStatus(
     bool HasSettingsFile,
     bool HasStatusLine,
     bool MatchesBridgeCommand,
-    bool HasCustomApiEndpoint);
+    bool HasCustomApiEndpoint,
+    bool NeedsRepair = false)
+{
+    internal bool IsConnected => MatchesBridgeCommand && !NeedsRepair;
+}
 
 /// <summary>
 /// Thin facade over native Rust M05 <c>vn_claude_bridge_*</c> JSONC patching and reparse-checked atomic file deploys.
@@ -99,7 +103,8 @@ internal sealed partial class ClaudeUsageBridge
             root.TryGetProperty("hasSettingsFile", out JsonElement f) && f.ValueKind == JsonValueKind.True,
             root.TryGetProperty("hasStatusLine", out JsonElement s) && s.ValueKind == JsonValueKind.True,
             root.TryGetProperty("matchesBridgeCommand", out JsonElement m) && m.ValueKind == JsonValueKind.True,
-            root.TryGetProperty("hasCustomApiEndpoint", out JsonElement c) && c.ValueKind == JsonValueKind.True);
+            root.TryGetProperty("hasCustomApiEndpoint", out JsonElement c) && c.ValueKind == JsonValueKind.True,
+            root.TryGetProperty("needsRepair", out JsonElement r) && r.ValueKind == JsonValueKind.True);
     }
 
     private static void ThrowIfNativeError(int rc)

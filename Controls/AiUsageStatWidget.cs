@@ -465,7 +465,7 @@ public sealed partial class AiUsageStatWidget : UserControl
         if (!AiUsageAppearance.Current.Shows(usage.Provider)) return false;
         if (usage.Provider != "Claude" || usage.State == AiUsageState.Ready) return true;
         // Keep a connected account during refresh or while waiting for activity.
-        return setup.MatchesBridgeCommand && !setup.HasCustomApiEndpoint &&
+        return setup.IsConnected && !setup.HasCustomApiEndpoint &&
             usage.State is AiUsageState.Waiting or AiUsageState.Loading or AiUsageState.Unavailable or AiUsageState.PrivacyBlocked;
     }
 
@@ -810,7 +810,7 @@ public sealed partial class AiUsageStatWidget : UserControl
         return Loc.Get(usage.State switch
         {
             AiUsageState.Waiting when setup.HasCustomApiEndpoint => "aiUsage.apiShort",
-            AiUsageState.Waiting when !setup.MatchesBridgeCommand => "aiUsage.connectShort",
+            AiUsageState.Waiting when !setup.IsConnected => "aiUsage.connectShort",
             AiUsageState.Waiting => "aiUsage.activityShort",
             AiUsageState.SignedOut => "aiUsage.signIn",
             AiUsageState.NotInstalled => "aiUsage.statusMissing",

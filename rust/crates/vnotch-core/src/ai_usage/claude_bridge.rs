@@ -40,6 +40,9 @@ pub struct ClaudeBridgeSetupStatus {
     pub matches_bridge_command: bool,
     /// Whether custom API key/token/URL overrides are present.
     pub has_custom_api_endpoint: bool,
+    /// Whether the owned bridge script is missing, unreadable, or differs from this version.
+    #[serde(default)]
+    pub needs_repair: bool,
 }
 
 #[derive(Default)]
@@ -383,6 +386,7 @@ pub fn inspect_claude_settings_json(
         has_status_line,
         matches_bridge_command: matches_bridge,
         has_custom_api_endpoint: has_custom_endpoint(&settings),
+        needs_repair: false,
     }
 }
 

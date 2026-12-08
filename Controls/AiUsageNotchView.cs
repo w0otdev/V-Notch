@@ -564,7 +564,8 @@ public sealed class AiUsageNotchView : UserControl
             (setup.HasSettingsFile ? 1u : 0u) |
             (setup.HasStatusLine ? 2u : 0u) |
             (setup.MatchesBridgeCommand ? 4u : 0u) |
-            (setup.HasCustomApiEndpoint ? 8u : 0u);
+            (setup.HasCustomApiEndpoint ? 8u : 0u) |
+            (setup.NeedsRepair ? 16u : 0u);
         M05Native.ResolveClaudeSetupState((int)usage.State, setupFlags, out actionKind, out int promptMode);
 
         string key = promptMode switch

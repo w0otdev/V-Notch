@@ -420,6 +420,8 @@ pub const CLAUDE_SETUP_HAS_STATUS_LINE: u32 = 1 << 1;
 pub const CLAUDE_SETUP_MATCHES_BRIDGE: u32 = 1 << 2;
 /// Flag indicating custom API key/token/URL overrides are configured.
 pub const CLAUDE_SETUP_HAS_CUSTOM_ENDPOINT: u32 = 1 << 3;
+/// Flag indicating the owned bridge script needs to be redeployed.
+pub const CLAUDE_SETUP_NEEDS_REPAIR: u32 = 1 << 4;
 
 /// Input flags for [`resolve_claude_setup_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,6 +435,13 @@ pub struct ClaudeSetupStateInput {
 /// Resolves `(action_kind, prompt_mode)` for the Claude setup card banner.
 #[must_use]
 pub fn resolve_claude_setup_state(input: ClaudeSetupStateInput) -> (u8, i32) {
+    if (input.flags & CLAUDE_SETUP_NEEDS_REPAIR) != 0
+        && input.usage_state != AiUsageState::Disabled as i32
+        && input.usage_state != AiUsageState::Loading as i32
+        && input.usage_state != AiUsageState::PrivacyBlocked as i32
+    {
+        return (1, 1);
+    }
     if input.usage_state != AiUsageState::Waiting as i32 {
         let is_passive = input.usage_state == AiUsageState::Ready as i32
             || input.usage_state == AiUsageState::Loading as i32
