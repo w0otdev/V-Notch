@@ -20,6 +20,7 @@ use super::pods::{
     write_owned_json, write_owned_str_or_empty,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::sys::m11::runtime_dl::{ModelStoreFsRequest, run_model_store_fs_op};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,5 +228,23 @@ pub extern "system" fn vn_translation_structured_eval_pair_v2(
             _ => return Err(VnStatus::InvalidArg),
         };
         write_out_bool(out_flag, res)
+    })
+}
+
+/// Executes a `TranslationModelStore` filesystem operation (`0=IsInstalled, 1=VerifyAll, 2=ImportFolder, 3=Remove, 4=VerifySingle`) (`vn_translation_model_store_fs_op_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_translation_model_store_fs_op_v2(
+    op: u32,
+    req_json_utf8: *const u8,
+    req_len: u32,
+    out_flag: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_flag)?;
+        let raw = read_utf8_opt(req_json_utf8, req_len, false)?;
+        let req: ModelStoreFsRequest =
+            serde_json::from_str(raw).map_err(|_| VnStatus::InvalidArg)?;
+        let ok = run_model_store_fs_op(op, &req).map_err(|ref e| VnStatus::from(e))?;
+        write_out_bool(out_flag, ok)
     })
 }

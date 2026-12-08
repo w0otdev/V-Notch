@@ -9,7 +9,7 @@ use super::pods::{
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
-use crate::sys::m05::{NotificationMonitorHost, resolve_app_icon_source};
+use crate::sys::m05::{NotificationMonitorHost, read_aumid_logo_bytes, resolve_app_icon_source};
 
 static NOTIFY_HOSTS: HandleRegistry<NotificationMonitorHost> = HandleRegistry::new();
 
@@ -183,6 +183,30 @@ pub extern "system" fn vn_notify_resolve_app_icon_source(
         };
         // SAFETY: `write_owned_string` validates non-null and natural alignment.
         unsafe { write_owned_string(out_path_utf8, path) }
+    })
+}
+
+/// Loads packaged application logo bytes (`64x64` PNG) for an AUMID (`vn_notify_load_aumid_logo`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates UTF-8 input slice and output VnOwnedBytes alignment inside ffi_guard"
+)]
+pub extern "system" fn vn_notify_load_aumid_logo(
+    aumid_utf8: *const u8,
+    aumid_len: u32,
+    out_logo_bytes: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_logo_bytes.is_null() || !out_logo_bytes.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_utf8_slice` validates `aumid_len == 0` or readable UTF-8 slice.
+        let aumid = unsafe { read_utf8_slice(aumid_utf8, aumid_len) }?;
+        let bytes = read_aumid_logo_bytes(aumid);
+        let owned = VnOwnedBytes::from_vec(bytes).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: `out_logo_bytes` was verified non-null and aligned above.
+        unsafe { write_aligned_pod(out_logo_bytes, owned) }
     })
 }
 

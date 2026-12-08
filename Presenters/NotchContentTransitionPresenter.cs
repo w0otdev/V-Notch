@@ -101,9 +101,14 @@ public sealed class NotchContentTransitionPresenter : IDisposable
             ? new Duration(TimeSpan.FromMilliseconds(Math.Min(aiDetailTransition ? 160 : 190, plan.Motion.Duration.TimeSpan.TotalMilliseconds)))
             : plan.Motion.Duration;
 
-        // Chuẩn bị target element theo Rule D3: Lấy opacity hiện tại TRƯỚC KHI dừng animation clock
+        // Chuẩn bị target element theo Rule D3: Lấy opacity hiện tại TRƯỚC KHI dừng animation clock.
+        // Khi mở trực tiếp File Tray từ Compact, ClipboardTray.BeginEntrance tự fade từng lớp con nên giữ
+        // SecondaryContent ở Opacity = 1.0 để tránh tạo thêm offscreen push-opacity RenderTarget 904x260.
+        bool targetOwnsChildEntrance = !switchingExpandedView && plan.TargetView == NotchView.Secondary;
         bool targetWasVisible = targetElement.Visibility == Visibility.Visible && targetElement.Opacity > 0.01;
-        double targetStartOpacity = targetElement.Visibility == Visibility.Visible ? targetElement.Opacity : 0.0;
+        double targetStartOpacity = targetOwnsChildEntrance
+            ? 1.0
+            : (targetElement.Visibility == Visibility.Visible ? targetElement.Opacity : 0.0);
         targetElement.BeginAnimation(UIElement.OpacityProperty, null);
         targetElement.Visibility = Visibility.Visible;
         targetElement.Opacity = targetStartOpacity;

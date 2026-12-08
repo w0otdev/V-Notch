@@ -73,7 +73,7 @@ public sealed class AppFileCleanupTests : IDisposable
         string newer = Create(Path.Combine(_root, "newer.tmp"), 60);
         string recent = Create(Path.Combine(_root, "recent.tmp"), 60);
         Age(oldest, _now.AddDays(-3)); Age(newer, _now.AddDays(-2)); Age(recent, _now.AddMinutes(-10));
-        var policy = new AppFileCleanupService.Policy(_root, false, _ => true, TimeSpan.FromDays(7), 130, TimeSpan.FromDays(1));
+        var policy = new AppFileCleanupService.Policy(_root, false, AppFileCleanupService.CleanupMatchKind.Any, TimeSpan.FromDays(7), 130, TimeSpan.FromDays(1));
 
         var result = AppFileCleanupService.Clean([policy], _now);
 
@@ -180,8 +180,8 @@ public sealed class AppFileCleanupTests : IDisposable
             Assert.False(AppFileCleanupService.IsSafePath(owned, Path.Combine(link, "saved.bin")));
             var policies = new[]
             {
-                new AppFileCleanupService.Policy(owned, true, _ => true, TimeSpan.Zero),
-                new AppFileCleanupService.Policy(link, false, _ => true, TimeSpan.Zero),
+                new AppFileCleanupService.Policy(owned, true, AppFileCleanupService.CleanupMatchKind.Any, TimeSpan.Zero),
+                new AppFileCleanupService.Policy(link, false, AppFileCleanupService.CleanupMatchKind.Any, TimeSpan.Zero),
             };
             Assert.Equal(0, AppFileCleanupService.Clean(policies, _now).FilesDeleted);
             Assert.True(File.Exists(externalFile));
@@ -250,9 +250,9 @@ public sealed class AppFileCleanupTests : IDisposable
         Assert.True(File.Exists(preserved));
     }
 
-    private AppFileCleanupService.Policy FilePolicy() => new(_root, false, _ => true, TimeSpan.FromDays(1));
+    private AppFileCleanupService.Policy FilePolicy() => new(_root, false, AppFileCleanupService.CleanupMatchKind.Any, TimeSpan.FromDays(1));
     private AppFileCleanupService.Policy DirectoryPolicy() => new(_root, true,
-        name => Guid.TryParseExact(name, "N", out _), TimeSpan.FromDays(1));
+        AppFileCleanupService.CleanupMatchKind.GuidName, TimeSpan.FromDays(1));
     private static string Create(string path, int size = 4)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);

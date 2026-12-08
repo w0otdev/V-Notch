@@ -774,6 +774,13 @@ public partial class SettingsWindow : Window
         StarRepoTitle.Text = Loc.Get("settings.donating.star.title");
         StarRepoDescription.Text = Loc.Get("settings.donating.star.description");
         StarRepoButtonText.Text = Loc.Get("settings.donating.star.button");
+        DiscordBannerTitle.Text = Loc.Get("settings.discordBanner.title");
+        DiscordBannerMessage.Text = Loc.Get("settings.discordBanner.message");
+        DiscordBannerDismissButton.Content = Loc.Get("settings.discordBanner.dismiss");
+        DiscordBannerJoinButtonText.Text = Loc.Get("settings.discordBanner.join");
+        DiscordCommunityTitle.Text = Loc.Get("settings.discordBanner.title");
+        DiscordCommunityDescription.Text = Loc.Get("settings.donating.discord.description");
+        DiscordCommunityJoinButtonText.Text = Loc.Get("settings.discordBanner.join");
         OtherProjectsHeader.Text = Loc.Get("settings.donating.otherProjects.title");
         OtherProjectsSubtext.Text = Loc.Get("settings.donating.otherProjects.subtitle");
         ProjectVertexDesc.Text = Loc.Get("settings.donating.otherProjects.vertex.desc");
@@ -1321,19 +1328,11 @@ public partial class SettingsWindow : Window
 
     internal void UpdateAnimatedStarStoryboard()
     {
-        if (AnimatedStarPath?.Resources["StarPulseStoryboard"] is not Storyboard storyboard)
-        {
-            return;
-        }
-
+        if (AnimatedStarPath?.Resources["StarPulseStoryboard"] is not Storyboard starStoryboard) return;
         if (!AnimationConfig.ReduceMotion && PanelDonating.Visibility == Visibility.Visible)
-        {
-            storyboard.Begin(this, isControllable: true);
-        }
+            starStoryboard.Begin(this, isControllable: true);
         else
-        {
-            storyboard.Stop(this);
-        }
+            starStoryboard.Stop(this);
     }
 
 }

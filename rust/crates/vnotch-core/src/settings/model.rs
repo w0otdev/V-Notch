@@ -24,8 +24,7 @@ pub const SYSTEM_BATTERY_DEVICE_ID: &str = "";
 /// Auto Bluetooth battery identifier (`NotchSettings.AutoBluetoothBatteryDeviceId`).
 pub const AUTO_BLUETOOTH_BATTERY_DEVICE_ID: &str = "__auto_bluetooth__";
 /// Default lyrics provider priority list (`LyricsProviderOrder.Default`).
-pub const DEFAULT_LYRICS_PROVIDER_PRIORITY: &str =
-    "AMLL TTML DB,NetEase,Kugou,QQ Music,LRCLIB,lrc mux";
+pub const DEFAULT_LYRICS_PROVIDER_PRIORITY: &str = "BiniLyrics,BetterLyrics,BetterLyrics Portato,PaxSenix,PaxSenix: Spotify,PaxSenix: Musixmatch,LyricsPlus,SimpMusic,Unison,YouTube captions,YouTube Music,Megalobiz,KuGou,LRCLIB,Musixmatch,Genius";
 /// Default AI Codex accent color.
 pub const DEFAULT_CODEX_COLOR: &str = "#00D491";
 /// Default AI Claude accent color.

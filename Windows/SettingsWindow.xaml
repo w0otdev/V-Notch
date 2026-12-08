@@ -135,6 +135,73 @@
         <SolidColorBrush x:Key="TrackBg" Color="#262626"/>
         <SolidColorBrush x:Key="SurfaceBrush" Color="#141414"/>
         <SolidColorBrush x:Key="SurfaceBrushHover" Color="#1B1B1B"/>
+        <Geometry x:Key="DiscordLogoGeometry">M13.545 2.907a13.227 13.227 0 00-3.257-1.011.05.05 0 00-.052.025c-.141.25-.297.577-.406.833a12.19 12.19 0 00-3.658 0 8.258 8.258 0 00-.412-.833.051.051 0 00-.052-.025c-1.125.194-2.22.534-3.257 1.011a.041.041 0 00-.021.018C.356 6.024-.213 9.047.066 12.032c.001.014.01.028.021.037a13.276 13.276 0 003.995 2.02.05.05 0 00.056-.019c.308-.42.582-.863.818-1.329a.05.05 0 00-.028-.07 8.735 8.735 0 01-1.248-.595.05.05 0 01-.005-.083c.084-.063.168-.129.248-.195a.05.05 0 01.051-.007c2.619 1.196 5.454 1.196 8.041 0a.05.05 0 01.053.007c.08.066.164.132.248.195a.05.05 0 01-.004.083c-.398.232-.816.43-1.249.595a.05.05 0 00-.027.07c.24.466.514.909.817 1.329a.05.05 0 00.056.019 13.235 13.235 0 004.001-2.02.049.049 0 00.021-.037c.334-3.451-.559-6.449-2.366-9.106a.034.034 0 00-.02-.019zM5.68 10.059c-.789 0-1.438-.724-1.438-1.612 0-.889.637-1.613 1.438-1.613.807 0 1.45.73 1.438 1.613 0 .888-.637 1.612-1.438 1.612zm5.316 0c-.788 0-1.438-.724-1.438-1.612 0-.889.637-1.613 1.438-1.613.807 0 1.451.73 1.438 1.613 0 .888-.631 1.612-1.438 1.612z</Geometry>
+        <Style x:Key="DiscordCtaButtonStyle" TargetType="Button">
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Padding" Value="16,0"/>
+            <Setter Property="Height" Value="34"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="BtnBorder"
+                                Background="#5865F2"
+                                BorderBrush="#727EF5"
+                                CornerRadius="8"
+                                BorderThickness="1"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="BtnBorder" Property="Background" Value="#6773F6"/>
+                                <Setter TargetName="BtnBorder" Property="BorderBrush" Value="#8A94FA"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="BtnBorder" Property="Background" Value="#4752C4"/>
+                                <Setter TargetName="BtnBorder" Property="BorderBrush" Value="#5865F2"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DiscordGhostButtonStyle" TargetType="Button">
+            <Setter Property="Foreground" Value="#B8C0CE"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Padding" Value="13,0"/>
+            <Setter Property="Height" Value="34"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="GhostBorder"
+                                Background="#15171F"
+                                BorderBrush="#24FFFFFF"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="GhostBorder" Property="Background" Value="#20232E"/>
+                                <Setter TargetName="GhostBorder" Property="BorderBrush" Value="#38FFFFFF"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="GhostBorder" Property="Background" Value="#11131A"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="AccentSwatchStyle" TargetType="RadioButton">
             <Setter Property="Width" Value="40"/>
             <Setter Property="Height" Value="40"/>
@@ -960,23 +1027,93 @@
                                 <Setter TargetName="RankText" Property="Text" Value="6"/>
                                 <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
                             </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="6">
+                                <Setter TargetName="RankText" Property="Text" Value="7"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="7">
+                                <Setter TargetName="RankText" Property="Text" Value="8"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="8">
+                                <Setter TargetName="RankText" Property="Text" Value="9"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="9">
+                                <Setter TargetName="RankText" Property="Text" Value="10"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="10">
+                                <Setter TargetName="RankText" Property="Text" Value="11"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="11">
+                                <Setter TargetName="RankText" Property="Text" Value="12"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="12">
+                                <Setter TargetName="RankText" Property="Text" Value="13"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="13">
+                                <Setter TargetName="RankText" Property="Text" Value="14"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="14">
+                                <Setter TargetName="RankText" Property="Text" Value="15"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="15">
+                                <Setter TargetName="RankText" Property="Text" Value="16"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <DataTrigger Binding="{Binding}" Value="BiniLyrics">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHint}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="BetterLyrics">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHint}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="BetterLyrics Portato">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderTextPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="PaxSenix">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="PaxSenix: Spotify">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="PaxSenix: Musixmatch">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="LyricsPlus">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="SimpMusic">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="Unison">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHint}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="YouTube captions">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="YouTube Music">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="Megalobiz">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="KuGou">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHeaderGrid}"/>
+                            </DataTrigger>
                             <DataTrigger Binding="{Binding}" Value="LRCLIB">
                                 <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
                             </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="AMLL TTML DB">
-                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHint}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="NetEase">
-                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderLabel}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="Kugou">
-                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHeaderGrid}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="QQ Music">
-                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderTextPanel}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="lrc mux">
+                            <DataTrigger Binding="{Binding}" Value="Musixmatch">
                                 <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="Genius">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
                             </DataTrigger>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Trigger.EnterActions>
@@ -1555,7 +1692,18 @@
                                 <TranslateTransform x:Name="SocialDiscordTranslate" Y="6"/>
                             </Button.RenderTransform>
                             <Viewbox Width="16" Height="16">
-                                <Path Fill="#8C959E" Data="M13.545 2.907a13.227 13.227 0 00-3.257-1.011.05.05 0 00-.052.025c-.141.25-.297.577-.406.833a12.19 12.19 0 00-3.658 0 8.258 8.258 0 00-.412-.833.051.051 0 00-.052-.025c-1.125.194-2.22.534-3.257 1.011a.041.041 0 00-.021.018C.356 6.024-.213 9.047.066 12.032c.001.014.01.028.021.037a13.276 13.276 0 003.995 2.02.05.05 0 00.056-.019c.308-.42.582-.863.818-1.329a.05.05 0 00-.028-.07 8.735 8.735 0 01-1.248-.595.05.05 0 01-.005-.083c.084-.063.168-.129.248-.195a.05.05 0 01.051-.007c2.619 1.196 5.454 1.196 8.041 0a.05.05 0 01.053.007c.08.066.164.132.248.195a.05.05 0 01-.004.083c-.398.232-.816.43-1.249.595a.05.05 0 00-.027.07c.24.466.514.909.817 1.329a.05.05 0 00.056.019 13.235 13.235 0 004.001-2.02.049.049 0 00.021-.037c.334-3.451-.559-6.449-2.366-9.106a.034.034 0 00-.02-.019zM5.68 10.059c-.789 0-1.438-.724-1.438-1.612 0-.889.637-1.613 1.438-1.613.807 0 1.45.73 1.438 1.613 0 .888-.637 1.612-1.438 1.612zm5.316 0c-.788 0-1.438-.724-1.438-1.612 0-.889.637-1.613 1.438-1.613.807 0 1.451.73 1.438 1.613 0 .888-.631 1.612-1.438 1.612z"/>
+                                <Path Data="{StaticResource DiscordLogoGeometry}">
+                                    <Path.Style>
+                                        <Style TargetType="Path">
+                                            <Setter Property="Fill" Value="#8C959E"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Button}}" Value="True">
+                                                    <Setter Property="Fill" Value="#7E88FF"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Path.Style>
+                                </Path>
                             </Viewbox>
                         </Button>
                     </StackPanel>
@@ -3319,7 +3467,7 @@
                                                                      BorderThickness="0"
                                                                      Padding="0"
                                                                      SelectionMode="Single"
-                                                                     AlternationCount="10"
+                                                                     AlternationCount="16"
                                                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                                                      ScrollViewer.VerticalScrollBarVisibility="Disabled"
                                                                      ItemContainerStyle="{StaticResource LyricsProviderListBoxItemStyle}"
@@ -3812,6 +3960,56 @@
                                     </Border.RenderTransform>
                                     <StackPanel>
                                         <TextBlock x:Name="DonatingHeader" Text="DONATING" Style="{StaticResource SectionHeader}" Visibility="Collapsed"/>
+
+                                        <!-- Discord Community Section (Clean flat row matching Star on GitHub) -->
+                                        <Grid Margin="4,2,4,16">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+
+                                            <Grid Grid.Column="0" Width="44" Height="44" Margin="0,0,18,0" VerticalAlignment="Center">
+                                                <Viewbox Width="32" Height="32" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                    <Path Data="{StaticResource DiscordLogoGeometry}" Fill="#5865F2"/>
+                                                </Viewbox>
+                                            </Grid>
+
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,18,0">
+                                                <TextBlock x:Name="DiscordCommunityTitle"
+                                                           Text="Join the V-Notch Discord Server"
+                                                           Style="{StaticResource SettingTitleText}"
+                                                           TextWrapping="Wrap"/>
+                                                <TextBlock x:Name="DiscordCommunityDescription"
+                                                           Text="Connect directly with the developers and V-Notch users — get early builds, fast support, and share your desktop setup."
+                                                           Style="{StaticResource SettingHintText}"
+                                                           LineHeight="17"
+                                                           Margin="0,4,0,0"
+                                                           TextWrapping="Wrap"/>
+                                            </StackPanel>
+
+                                            <Button x:Name="DiscordCommunityJoinButton"
+                                                    Grid.Column="2"
+                                                    Style="{StaticResource DiscordCtaButtonStyle}"
+                                                    Click="SocialLink_Discord_Click"
+                                                    VerticalAlignment="Center"
+                                                    Height="38"
+                                                    Padding="16,0">
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Viewbox Width="14" Height="14" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                        <Path Data="{StaticResource DiscordLogoGeometry}" Fill="#FFFFFF"/>
+                                                    </Viewbox>
+                                                    <TextBlock x:Name="DiscordCommunityJoinButtonText"
+                                                               Text="Join Discord"
+                                                               FontWeight="Bold"
+                                                               FontSize="13"
+                                                               Foreground="#FFFFFF"
+                                                               VerticalAlignment="Center"/>
+                                                </StackPanel>
+                                            </Button>
+                                        </Grid>
+
+                                        <Border Height="1" Background="#14FFFFFF" Margin="0,0,0,16"/>
 
                                         <!-- Star on GitHub Section (No outer border box, placed at top) -->
                                         <Grid Margin="4,2,4,16">
@@ -4432,6 +4630,80 @@
                                         <Button x:Name="RepoAnnouncementDetailsButton" Content="Details" Height="34" MinWidth="110"
                                                 Style="{StaticResource PrimaryButton}"
                                                 Click="RepoAnnouncementDetails_Click"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <Grid x:Name="DiscordInviteBanner"
+                              Margin="0,0,0,8"
+                              Opacity="0"
+                              Visibility="Collapsed"
+                              RenderTransformOrigin="0.5,0.5">
+                            <Grid.RenderTransform>
+                                <TranslateTransform x:Name="DiscordInviteTranslate" Y="20"/>
+                            </Grid.RenderTransform>
+
+                            <!-- Shadow Layer -->
+                            <Border CornerRadius="10" Background="#F40E1018">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="20" ShadowDepth="4" Opacity="0.45" Color="Black" Direction="270" RenderingBias="Performance"/>
+                                </Border.Effect>
+                            </Border>
+
+                            <!-- Clean Sharp Card (Zero Badges, Zero Pills) -->
+                            <Border Background="#F60F111A"
+                                    BorderBrush="#705865F2"
+                                    BorderThickness="1.2"
+                                    CornerRadius="10"
+                                    Padding="16,12"
+                                    SnapsToDevicePixels="False"
+                                    UseLayoutRounding="False">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <Viewbox Grid.Column="0" Width="28" Height="28" VerticalAlignment="Center" Margin="2,0,14,0">
+                                        <Path Data="{StaticResource DiscordLogoGeometry}" Fill="#5865F2"/>
+                                    </Viewbox>
+
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,14,0">
+                                        <TextBlock x:Name="DiscordBannerTitle"
+                                                   Text="Join the V-Notch Discord Server"
+                                                   FontSize="13.5"
+                                                   FontWeight="Bold"
+                                                   Foreground="#F2F4F8"/>
+                                        <TextBlock x:Name="DiscordBannerMessage"
+                                                   Text="Get early updates, share setups, request features, and chat directly with the community."
+                                                   FontSize="11.5"
+                                                   FontWeight="Bold"
+                                                   Foreground="#AEB7C8"
+                                                   TextWrapping="Wrap"
+                                                   LineHeight="16"
+                                                   Margin="0,2,0,0"/>
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="DiscordBannerDismissButton"
+                                                Content="Later"
+                                                Style="{StaticResource DiscordGhostButtonStyle}"
+                                                MinWidth="68"
+                                                Margin="0,0,8,0"
+                                                Click="DiscordBannerDismiss_Click"/>
+                                        <Button x:Name="DiscordBannerJoinButton"
+                                                Style="{StaticResource DiscordCtaButtonStyle}"
+                                                MinWidth="112"
+                                                Click="DiscordBannerJoin_Click">
+                                            <TextBlock x:Name="DiscordBannerJoinButtonText"
+                                                       Text="Join Discord"
+                                                       FontWeight="Bold"
+                                                       FontSize="12.5"
+                                                       Foreground="#FFFFFF"
+                                                       VerticalAlignment="Center"/>
+                                        </Button>
                                     </StackPanel>
                                 </Grid>
                             </Border>

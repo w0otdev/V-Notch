@@ -2,13 +2,15 @@
 
 use vnotch_core::power::{
     BatterySnapshot, NtBatteryStateInput, SystemPowerStatusInput, apply_nt_battery_state,
-    apply_system_power_status, detect_bluetooth_device_type, extract_bluetooth_name_start_utf8,
+    apply_system_power_status, compute_bt_restart_delay_ms, detect_bluetooth_device_type,
+    extract_bluetooth_name_start_utf8,
 };
 
 use super::pods::{
-    VnBatterySnapshotPod, VnBtBatteryQueryRequest, VnBtNotifyCommandRequest, VnNtBatteryStatePod,
-    VnSystemPowerStatusPod, map_core_err, read_aligned_pod, read_utf8_slice, write_aligned_pod,
-    write_owned_json, write_owned_string, write_u8_flag,
+    VnBatterySnapshotPod, VnBtBatteryQueryRequest, VnBtNotifyCommandRequest,
+    VnBtWatcherCommandRequest, VnNtBatteryStatePod, VnSystemPowerStatusPod, map_core_err,
+    read_aligned_pod, read_utf8_slice, write_aligned_pod, write_owned_json, write_owned_string,
+    write_u8_flag,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -28,7 +30,6 @@ pub extern "system" fn vn_power_bt_create(session: i64, out_handle: *mut i64) ->
             return Err(VnStatus::InvalidArg);
         }
         let host = PowerBtMonitorHost::for_session(session);
-        host.try_schedule_restart();
         let handle = POWER_BT_HOSTS.insert(host).map_err(|e| map_core_err(&e))?;
         // SAFETY: `out_handle` was checked non-null and aligned above.
         unsafe { write_aligned_pod(out_handle, handle) }
@@ -184,6 +185,54 @@ pub extern "system" fn vn_power_bt_extract_name_from_id(
         let slice = id.get(start..).unwrap_or(id);
         // SAFETY: `write_owned_string` validates non-null and natural alignment on `out_name_utf8`.
         unsafe { write_owned_string(out_name_utf8, slice.to_owned()) }
+    })
+}
+
+/// Controls the native WinRT AEP Bluetooth watcher or synthetic test state (`vn_power_bt_watcher_command`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned request and output pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_power_bt_watcher_command(
+    handle: i64,
+    req: *const VnBtWatcherCommandRequest,
+    out_value: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        if out_value.is_null() || !out_value.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let host = POWER_BT_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: `read_aligned_pod` validates non-null and natural alignment.
+        let cmd = unsafe { read_aligned_pod(req) }?;
+        // SAFETY: `read_utf8_slice` validates zero length or readable UTF-8 bytes.
+        let id = unsafe { read_utf8_slice(cmd.id_utf8, cmd.id_len) }?;
+        // SAFETY: `read_utf8_slice` validates zero length or readable UTF-8 bytes.
+        let name = unsafe { read_utf8_slice(cmd.name_utf8, cmd.name_len) }?;
+        let val = host.watcher_command(cmd.op, id, name);
+        // SAFETY: `out_value` was validated non-null and aligned above.
+        unsafe { write_aligned_pod(out_value, val) }
+    })
+}
+
+/// Computes Bluetooth watcher exponential restart backoff in milliseconds (`vn_power_bt_compute_restart_delay_ms`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned output pointer inside ffi_guard"
+)]
+pub extern "system" fn vn_power_bt_compute_restart_delay_ms(
+    attempt: i32,
+    out_delay_ms: *mut u64,
+) -> i32 {
+    ffi_guard(|| {
+        if out_delay_ms.is_null() || !out_delay_ms.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let delay = compute_bt_restart_delay_ms(attempt);
+        // SAFETY: `out_delay_ms` was validated non-null and aligned above.
+        unsafe { write_aligned_pod(out_delay_ms, delay) }
     })
 }
 

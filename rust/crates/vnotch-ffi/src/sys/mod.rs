@@ -1,6 +1,8 @@
 //! Windows OS integration seams for `vnotch-ffi`.
 
 #[cfg(feature = "ffi-exports")]
+pub mod app_file_cleanup;
+#[cfg(feature = "ffi-exports")]
 pub mod app_session;
 pub mod cli_instance;
 pub mod dpapi;

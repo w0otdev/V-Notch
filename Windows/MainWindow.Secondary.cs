@@ -33,13 +33,25 @@ public partial class MainWindow
             LocalizedPresentation.Apply(view);
             AnimationPrimitives.ApplyFpsToTree(view);
             if (_clipboardHistory != null) view.Attach(_clipboardHistory);
-            if (ClipboardTrayHost.IsVisible)
-            {
-                ClipboardTrayHost.ApplyTemplate();
-                ClipboardTrayHost.UpdateLayout();
-            }
             return view;
         }
+    }
+
+    private bool _clipboardTrayPrewarmQueued;
+
+    internal void ScheduleClipboardTrayIdlePrewarm()
+    {
+        if (_clipboardTrayView != null || _clipboardTrayPrewarmQueued || _cleanedUp || !IsLoaded || !IsVisible)
+            return;
+        _clipboardTrayPrewarmQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+        {
+            _clipboardTrayPrewarmQueued = false;
+            if (_clipboardTrayView != null || _cleanedUp || _isAnimating || !IsLoaded || !IsVisible)
+                return;
+            _ = ClipboardTrayView;
+            PrepareSecondaryContentForFirstOpen();
+        }));
     }
     private bool _isSecondaryView { get; set; }
 

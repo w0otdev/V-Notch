@@ -1,22 +1,17 @@
-//! Multi-provider async lyrics and `YouTube` subtitle coordinator (`LyricsService`).
+//! Multi-provider parallel async lyrics and `YouTube` subtitle coordinator (`LyricsService`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use serde::Deserialize;
 use vnotch_core::VnCoreError;
-use vnotch_core::foundation::catalog::{CatalogKind, CatalogQuery, catalog_select};
-use vnotch_core::foundation::catalog_match::{
-    lyrics_normalize_for_matching, spotify_extract_track_id,
-};
+use vnotch_core::foundation::catalog_match::spotify_extract_track_id;
 use vnotch_core::lyrics::{
-    BoundedLruCache, LyricFormatKind, LyricsProvider, ParsedLyricLine, ParsedLyrics,
-    decode_html_entities, decode_krc_to_utf8, generate_search_candidates, is_credit_header_line,
-    normalize_provider_order, parse_lrc_mux_response, parse_lyrics, parse_provider_order,
-    strip_title_extras,
+    BoundedLruCache, LyricFormatKind, LyricsRaceArbiter, LyricsSyncTier, ParsedLyricLine,
+    ParsedLyrics, normalize_provider_order, parse_lyrics, parse_provider_order,
 };
 use vnotch_core::media::youtube::{
     YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url, order_subtitle_tracks,
@@ -24,15 +19,24 @@ use vnotch_core::media::youtube::{
 };
 
 use super::http_shared::{
-    MAX_TEXT_RESPONSE_BYTES, MediaEvent, decode_base64, http_client, next_job_id,
-    read_limited_bytes, resolve_media_queue, runtime,
+    MAX_TEXT_RESPONSE_BYTES, MediaEvent, http_client, next_job_id, read_limited_bytes,
+    resolve_media_queue, runtime,
+};
+use super::lyrics_upstreams::{
+    ProviderHit, ProviderOutcome, SharedLookupContext, fetch_musixmatch_token,
+    try_fetch_from_provider,
 };
 use crate::events::EventQueue;
 
 const PROVIDER_COOLDOWN: Duration = Duration::from_secs(120);
-const TIMEOUT_AMLL_KUGOU_LRCMUX: Duration = Duration::from_millis(2000);
-const TIMEOUT_NETEASE_QQ: Duration = Duration::from_millis(2200);
-const TIMEOUT_LRCLIB_YT: Duration = Duration::from_millis(2500);
+const TIMEOUT_YT_SUBTITLES: Duration = Duration::from_millis(2500);
+const WAVE_1_CONCURRENCY: usize = 10;
+const WAVE_2_DELAY: Duration = Duration::from_millis(120);
+const WORD_TIEBREAK_GRACE: Duration = Duration::from_millis(60);
+
+const fn default_true() -> bool {
+    true
+}
 
 /// Request JSON accepted by `vn_lyrics_fetch_async`.
 #[derive(Debug, Clone, Deserialize)]
@@ -52,11 +56,14 @@ pub struct LyricsFetchRequestJson {
     /// Optional provider preference list string.
     #[serde(default)]
     pub provider_order: String,
-    /// Optional Spotify track ID or URI used for AMLL TTML DB lookup.
+    /// Optional Spotify track ID or URI.
     #[serde(default)]
     pub spotify_track_id: String,
-    /// When `true`, continue searching remaining providers until word-timed lines are found.
+    /// Optional `YouTube` video ID when known from browser/media metadata.
     #[serde(default)]
+    pub youtube_video_id: String,
+    /// Prioritize word-timed karaoke lyrics before falling back to line-synced sources.
+    #[serde(default = "default_true")]
     pub find_word_timing: bool,
 }
 
@@ -77,13 +84,14 @@ struct LyricsCacheKey {
     duration_seconds: i64,
     providers: String,
     spotify_track_id: String,
+    youtube_video_id: String,
     find_word_timing: bool,
 }
 
 #[derive(Debug, Clone)]
-struct LyricsCacheEntry {
-    provider: String,
-    lyrics: ParsedLyrics,
+pub(crate) struct LyricsCacheEntry {
+    pub(crate) provider: String,
+    pub(crate) lyrics: ParsedLyrics,
 }
 
 #[derive(Debug, Clone)]
@@ -91,12 +99,6 @@ struct SubtitleCacheEntry {
     language: String,
     is_auto_generated: bool,
     lyrics: ParsedLyrics,
-}
-
-enum ProviderOutcome {
-    Hit(LyricsCacheEntry),
-    Miss,
-    Cooldown,
 }
 
 /// Native async lyrics + `YouTube` subtitle coordinator (`LyricsService`).
@@ -107,6 +109,7 @@ pub struct LyricsSessionHost {
     sub_in_flight: Mutex<HashMap<String, Vec<u64>>>,
     cooldowns: Mutex<HashMap<u8, Instant>>,
     subtitle_cfg: Mutex<SubtitleConfigJson>,
+    mxm_token: tokio::sync::Mutex<(String, Option<Instant>)>,
     queue: Arc<EventQueue<MediaEvent>>,
 }
 
@@ -122,6 +125,7 @@ impl LyricsSessionHost {
             sub_in_flight: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             subtitle_cfg: Mutex::new(SubtitleConfigJson::default()),
+            mxm_token: tokio::sync::Mutex::new((String::new(), None)),
             queue: resolve_media_queue(session_handle),
         }
     }
@@ -157,13 +161,8 @@ impl LyricsSessionHost {
             });
             return Ok(job_id);
         }
-        {
-            let mut flight = self.in_flight.lock();
-            if let Some(waiters) = flight.get_mut(&key) {
-                waiters.push(job_id);
-                return Ok(job_id);
-            }
-            flight.insert(key.clone(), vec![job_id]);
+        if self.try_coalesce_lyrics(&key, job_id) {
+            return Ok(job_id);
         }
         let rt = runtime()?;
         let this = Arc::clone(self);
@@ -171,6 +170,16 @@ impl LyricsSessionHost {
             this.execute_lyrics_fetch(key, req).await;
         });
         Ok(job_id)
+    }
+
+    fn try_coalesce_lyrics(&self, key: &LyricsCacheKey, job_id: u64) -> bool {
+        let mut flight = self.in_flight.lock();
+        if let Some(waiters) = flight.get_mut(key) {
+            waiters.push(job_id);
+            return true;
+        }
+        flight.insert(key.clone(), vec![job_id]);
+        false
     }
 
     /// Schedules an asynchronous `YouTube` subtitle fetch with single-flight coalescing.
@@ -214,13 +223,7 @@ impl LyricsSessionHost {
         let key_owned = cache_key.to_owned();
         if force {
             self.sub_cache.lock().remove(&key_owned);
-            let mut flight = self.sub_in_flight.lock();
-            if let Some(waiters) = flight.get_mut(&key_owned) {
-                waiters.push(job_id);
-                return true;
-            }
-            flight.insert(key_owned, vec![job_id]);
-            return false;
+            return self.enqueue_sub_waiter(key_owned, job_id);
         }
         if let Some(hit) = self.sub_cache.lock().get(&key_owned).cloned() {
             let _ = self.queue.push(MediaEvent::SubtitlesCompleted {
@@ -232,6 +235,10 @@ impl LyricsSessionHost {
             });
             return true;
         }
+        self.enqueue_sub_waiter(key_owned, job_id)
+    }
+
+    fn enqueue_sub_waiter(&self, key_owned: String, job_id: u64) -> bool {
         let mut flight = self.sub_in_flight.lock();
         if let Some(waiters) = flight.get_mut(&key_owned) {
             waiters.push(job_id);
@@ -252,11 +259,34 @@ impl LyricsSessionHost {
         .into_iter()
         .filter(|&idx| !self.is_in_cooldown(idx))
         .collect();
-        let resolved = run_hedged_lyrics_providers(&self, &order, req, &key.spotify_track_id).await;
+        let sub_cfg = self.subtitle_cfg.lock().clone();
+        let ctx = Arc::new(SharedLookupContext::new(
+            Arc::clone(&self),
+            req,
+            key.spotify_track_id.clone(),
+            sub_cfg,
+        ));
+        let resolved = run_parallel_lyrics_race(&self, &key, &order, &ctx).await;
         if let Some(ref hit) = resolved {
             self.cache.lock().insert(key.clone(), hit.clone());
         }
         self.notify_lyrics_waiters(&key, resolved.as_ref());
+    }
+
+    pub(crate) fn notify_lyrics_preview(&self, key: &LyricsCacheKey, entry: &LyricsCacheEntry) {
+        let waiters = self
+            .in_flight
+            .lock()
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        for job_id in waiters {
+            let _ = self.queue.push(MediaEvent::LyricsPreview {
+                job_id,
+                provider: entry.provider.clone(),
+                lyrics: entry.lyrics.clone(),
+            });
+        }
     }
 
     fn notify_lyrics_waiters(&self, key: &LyricsCacheKey, resolved: Option<&LyricsCacheEntry>) {
@@ -310,6 +340,21 @@ impl LyricsSessionHost {
         }
     }
 
+    pub(crate) async fn get_or_fetch_mxm_token(&self, client: &Client) -> Option<String> {
+        let mut guard = self.mxm_token.lock().await;
+        if !guard.0.is_empty()
+            && guard
+                .1
+                .is_some_and(|exp| exp > Instant::now() + Duration::from_secs(60))
+        {
+            return Some(guard.0.clone());
+        }
+        let tok = fetch_musixmatch_token(client).await?;
+        guard.0.clone_from(&tok);
+        guard.1 = Some(Instant::now() + Duration::from_secs(540));
+        Some(tok)
+    }
+
     fn is_in_cooldown(&self, provider_idx: u8) -> bool {
         let now = Instant::now();
         self.cooldowns
@@ -318,91 +363,150 @@ impl LyricsSessionHost {
             .is_some_and(|&until| now < until)
     }
 
-    fn mark_cooldown(&self, provider_idx: u8) {
+    pub(crate) fn mark_cooldown(&self, provider_idx: u8) {
         self.cooldowns
             .lock()
             .insert(provider_idx, Instant::now() + PROVIDER_COOLDOWN);
     }
 }
 
-struct HedgedLyricsState<'a> {
+struct ParallelRaceCoordinator<'a> {
     host: &'a LyricsSessionHost,
+    key: &'a LyricsCacheKey,
+    arb: LyricsRaceArbiter<LyricsCacheEntry>,
     word_timing: bool,
-    fallback: Option<LyricsCacheEntry>,
-    final_hit: Option<LyricsCacheEntry>,
+    previewed: bool,
+    word_deadline: Option<tokio::time::Instant>,
 }
 
-impl HedgedLyricsState<'_> {
-    fn accept(&mut self, provider_idx: u8, outcome: ProviderOutcome) -> bool {
-        match outcome {
-            ProviderOutcome::Hit(entry) if !entry.lyrics.lines.is_empty() => {
-                let has_words = entry.lyrics.lines.iter().any(|l| l.word_count > 0);
-                if !self.word_timing || has_words {
-                    self.final_hit = Some(entry);
-                    return true;
-                }
-                if self.fallback.is_none() {
-                    self.fallback = Some(entry);
-                }
-            }
-            ProviderOutcome::Cooldown => self.host.mark_cooldown(provider_idx),
-            _ => {}
+impl<'a> ParallelRaceCoordinator<'a> {
+    fn new(
+        host: &'a LyricsSessionHost,
+        key: &'a LyricsCacheKey,
+        order: &[u8],
+        word_timing: bool,
+    ) -> Self {
+        Self {
+            host,
+            key,
+            arb: LyricsRaceArbiter::new(order),
+            word_timing,
+            previewed: false,
+            word_deadline: None,
         }
-        false
+    }
+
+    fn handle_task_done(&mut self, rank_pos: usize, provider_idx: u8, out: ProviderOutcome) -> bool {
+        let hit = match out {
+            ProviderOutcome::Hit(ProviderHit { mut tier, entry }) => {
+                if !self.word_timing && tier == LyricsSyncTier::Line {
+                    tier = LyricsSyncTier::Word;
+                }
+                Some((tier, entry))
+            }
+            ProviderOutcome::Cooldown => {
+                self.host.mark_cooldown(provider_idx);
+                None
+            }
+            ProviderOutcome::Miss => None,
+        };
+        let upgraded = self.arb.record_outcome(rank_pos, hit);
+        self.maybe_emit_preview(upgraded);
+        if self.arb.should_arm_word_grace() && self.word_deadline.is_none() {
+            self.word_deadline = Some(tokio::time::Instant::now() + WORD_TIEBREAK_GRACE);
+        }
+        let grace_done = self
+            .word_deadline
+            .is_some_and(|dl| tokio::time::Instant::now() >= dl);
+        self.arb.can_finalize_now(grace_done)
+    }
+
+    fn maybe_emit_preview(&mut self, upgraded: bool) {
+        if !self.word_timing || !upgraded || self.previewed {
+            return;
+        }
+        if let Some((LyricsSyncTier::Line, entry)) = self.arb.best_ref()
+            && !self.arb.can_finalize_now(false)
+        {
+            self.previewed = true;
+            self.host.notify_lyrics_preview(self.key, entry);
+        }
     }
 }
 
-fn spawn_lyrics_provider(
-    set: &mut tokio::task::JoinSet<(u8, ProviderOutcome)>,
-    provider_idx: u8,
-    req: &Arc<LyricsFetchRequestJson>,
-    spotify_id: &Arc<str>,
-) {
-    let req_c = Arc::clone(req);
-    let sid_c = Arc::clone(spotify_id);
-    set.spawn(async move {
-        let out = try_fetch_from_provider(provider_idx, &req_c, &sid_c).await;
-        (provider_idx, out)
-    });
-}
-
-async fn run_hedged_lyrics_providers(
+async fn run_parallel_lyrics_race(
     host: &LyricsSessionHost,
+    key: &LyricsCacheKey,
     order: &[u8],
-    req: LyricsFetchRequestJson,
-    spotify_id: &str,
+    ctx: &Arc<SharedLookupContext>,
 ) -> Option<LyricsCacheEntry> {
-    const HEDGE_STAGGER: Duration = Duration::from_millis(300);
-    let mut state = HedgedLyricsState {
-        host,
-        word_timing: req.find_word_timing,
-        fallback: None,
-        final_hit: None,
-    };
-    let req_arc = Arc::new(req);
-    let sid_arc: Arc<str> = Arc::from(spotify_id);
-    let mut set = tokio::task::JoinSet::new();
-    let mut next_idx = 0usize;
-    if let Some(&first) = order.first() {
-        spawn_lyrics_provider(&mut set, first, &req_arc, &sid_arc);
-        next_idx = 1;
+    if order.is_empty() {
+        return None;
     }
+    let mut coord = ParallelRaceCoordinator::new(host, key, order, ctx.req.find_word_timing);
+    let mut set = tokio::task::JoinSet::new();
+    let wave1_end = order.len().min(WAVE_1_CONCURRENCY);
+    spawn_provider_range(&mut set, order, 0..wave1_end, ctx);
+    let mut wave2_spawned = wave1_end >= order.len();
+    let wave2_at = tokio::time::Instant::now() + WAVE_2_DELAY;
+
     while !set.is_empty() {
-        let sleep = tokio::time::sleep(HEDGE_STAGGER);
-        tokio::select! {
-            res = set.join_next() => {
-                if let Some(Ok((p, out))) = res && state.accept(p, out) {
-                    set.abort_all();
-                    break;
-                }
-            }
-            () = sleep, if next_idx < order.len() => {
-                spawn_lyrics_provider(&mut set, order[next_idx], &req_arc, &sid_arc);
-                next_idx += 1;
-            }
+        if step_parallel_race(&mut set, &mut coord, (order, wave1_end, ctx, wave2_at), &mut wave2_spawned).await {
+            set.abort_all();
+            break;
         }
     }
-    state.final_hit.or(state.fallback)
+    coord.arb.into_best().map(|(_, entry)| entry)
+}
+
+async fn step_parallel_race(
+    set: &mut tokio::task::JoinSet<(usize, u8, ProviderOutcome)>,
+    coord: &mut ParallelRaceCoordinator<'_>,
+    wave_cfg: (&[u8], usize, &Arc<SharedLookupContext>, tokio::time::Instant),
+    wave2_spawned: &mut bool,
+) -> bool {
+    let (order, wave1_end, ctx, wave2_at) = wave_cfg;
+    let grace_at = coord.word_deadline;
+    tokio::select! {
+        res = set.join_next() => {
+            if let Some(Ok((pos, p_idx, out))) = res {
+                return coord.handle_task_done(pos, p_idx, out);
+            }
+            false
+        }
+        () = sleep_until_some(grace_at), if grace_at.is_some() => {
+            coord.arb.can_finalize_now(true)
+        }
+        () = tokio::time::sleep_until(wave2_at), if !*wave2_spawned => {
+            *wave2_spawned = true;
+            if !coord.arb.has_word_hit() {
+                spawn_provider_range(set, order, wave1_end..order.len(), ctx);
+            }
+            false
+        }
+    }
+}
+
+async fn sleep_until_some(deadline: Option<tokio::time::Instant>) {
+    if let Some(dl) = deadline {
+        tokio::time::sleep_until(dl).await;
+    }
+}
+
+fn spawn_provider_range(
+    set: &mut tokio::task::JoinSet<(usize, u8, ProviderOutcome)>,
+    order: &[u8],
+    range: std::ops::Range<usize>,
+    ctx: &Arc<SharedLookupContext>,
+) {
+    for rank_pos in range {
+        let provider_idx = order[rank_pos];
+        let ctx_c = Arc::clone(ctx);
+        set.spawn(async move {
+            let out = try_fetch_from_provider(provider_idx, &ctx_c).await;
+            (rank_pos, provider_idx, out)
+        });
+    }
 }
 
 fn build_cache_key(req: &LyricsFetchRequestJson) -> LyricsCacheKey {
@@ -417,505 +521,12 @@ fn build_cache_key(req: &LyricsFetchRequestJson) -> LyricsCacheKey {
         duration_seconds: req.duration_seconds,
         providers: normalized,
         spotify_track_id: spotify_id,
+        youtube_video_id: req.youtube_video_id.trim().to_owned(),
         find_word_timing: req.find_word_timing,
     }
 }
 
-async fn try_fetch_from_provider(
-    provider_idx: u8,
-    req: &LyricsFetchRequestJson,
-    spotify_id: &str,
-) -> ProviderOutcome {
-    let Ok(client) = http_client() else {
-        return ProviderOutcome::Miss;
-    };
-    if provider_idx == LyricsProvider::AmllTtmlDb as u8 {
-        return fetch_amll(client, spotify_id).await;
-    }
-    if provider_idx == LyricsProvider::NetEase as u8 {
-        return fetch_netease(client, req).await;
-    }
-    if provider_idx == LyricsProvider::Kugou as u8 {
-        return fetch_kugou(client, req).await;
-    }
-    if provider_idx == LyricsProvider::QqMusic as u8 {
-        return fetch_qq_music(client, req).await;
-    }
-    fetch_candidate_providers(client, provider_idx, req).await
-}
-
-async fn fetch_candidate_providers(
-    client: &Client,
-    provider_idx: u8,
-    req: &LyricsFetchRequestJson,
-) -> ProviderOutcome {
-    for (q_title, q_artist) in generate_search_candidates(&req.title, &req.artist) {
-        let outcome = if provider_idx == LyricsProvider::Lrclib as u8 {
-            fetch_lrclib(client, (&q_title, &q_artist), req).await
-        } else if provider_idx == LyricsProvider::LrcMux as u8 {
-            fetch_lrcmux(client, &q_title, &q_artist, req.duration_seconds).await
-        } else {
-            return ProviderOutcome::Miss;
-        };
-        if !matches!(outcome, ProviderOutcome::Miss) {
-            return outcome;
-        }
-    }
-    ProviderOutcome::Miss
-}
-
-fn should_cooldown_status(status: StatusCode) -> bool {
-    status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
-}
-
-async fn fetch_amll(client: &Client, spotify_id: &str) -> ProviderOutcome {
-    if spotify_id.is_empty() {
-        return ProviderOutcome::Miss;
-    }
-    let url = format!(
-        "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/spotify-lyrics/{spotify_id}.ttml"
-    );
-    let Ok(resp) = client
-        .get(url)
-        .timeout(TIMEOUT_AMLL_KUGOU_LRCMUX)
-        .send()
-        .await
-    else {
-        return ProviderOutcome::Cooldown;
-    };
-    if should_cooldown_status(resp.status()) {
-        return ProviderOutcome::Cooldown;
-    }
-    if !resp.status().is_success() {
-        return ProviderOutcome::Miss;
-    }
-    let Some(bytes) = read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(parsed) = parse_lyrics(&bytes, false, LyricFormatKind::Ttml) else {
-        return ProviderOutcome::Miss;
-    };
-    wrap_hit("AMLL TTML DB", parsed)
-}
-
-async fn fetch_netease(client: &Client, req: &LyricsFetchRequestJson) -> ProviderOutcome {
-    let q = clean_query(&req.title, &req.artist, " ");
-    let Ok(search_url) = reqwest::Url::parse_with_params(
-        "https://music.163.com/api/cloudsearch/pc",
-        &[
-            ("s", q.as_str()),
-            ("type", "1"),
-            ("offset", "0"),
-            ("limit", "8"),
-        ],
-    ) else {
-        return ProviderOutcome::Miss;
-    };
-    let Some(search_bytes) = get_with_referer(
-        client,
-        search_url,
-        "https://music.163.com/",
-        TIMEOUT_NETEASE_QQ,
-    )
-    .await
-    else {
-        return ProviderOutcome::Cooldown;
-    };
-    let Ok(sel) = catalog_select(&search_bytes, CatalogKind::NetEaseId, &catalog_query(req)) else {
-        return ProviderOutcome::Miss;
-    };
-    if sel.api_code == -460 {
-        return ProviderOutcome::Cooldown;
-    }
-    if sel.id <= 0 {
-        return ProviderOutcome::Miss;
-    }
-    fetch_netease_lyric_by_id(client, sel.id).await
-}
-
-async fn fetch_netease_lyric_by_id(client: &Client, id: i64) -> ProviderOutcome {
-    let lyric_url = format!("https://music.163.com/api/song/lyric?id={id}&lv=-1&yv=-1&tv=-1");
-    let Ok(parsed_url) = reqwest::Url::parse(&lyric_url) else {
-        return ProviderOutcome::Miss;
-    };
-    let Some(lyric_bytes) = get_with_referer(
-        client,
-        parsed_url,
-        "https://music.163.com/",
-        TIMEOUT_NETEASE_QQ,
-    )
-    .await
-    else {
-        return ProviderOutcome::Cooldown;
-    };
-    let Ok(parsed) = parse_lyrics(&lyric_bytes, false, LyricFormatKind::NetEaseJson) else {
-        return ProviderOutcome::Miss;
-    };
-    wrap_hit("NetEase", parsed)
-}
-
-async fn fetch_bytes_with_cooldown(
-    client: &Client,
-    url: reqwest::Url,
-    timeout: Duration,
-) -> Result<Option<Vec<u8>>, ()> {
-    let Ok(resp) = client.get(url).timeout(timeout).send().await else {
-        return Err(());
-    };
-    if should_cooldown_status(resp.status()) {
-        return Err(());
-    }
-    if !resp.status().is_success() {
-        return Ok(None);
-    }
-    Ok(read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await)
-}
-
-async fn fetch_kugou(client: &Client, req: &LyricsFetchRequestJson) -> ProviderOutcome {
-    let kw = clean_query(&req.title, &req.artist, " - ");
-    let dur_ms = (req.duration_seconds.max(0) * 1000).to_string();
-    let Ok(search_url) = reqwest::Url::parse_with_params(
-        "https://lyrics.kugou.com/search",
-        &[
-            ("ver", "1"),
-            ("man", "yes"),
-            ("client", "pc"),
-            ("keyword", kw.as_str()),
-            ("duration", dur_ms.as_str()),
-            ("hash", ""),
-        ],
-    ) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(maybe_bytes) =
-        fetch_bytes_with_cooldown(client, search_url, TIMEOUT_AMLL_KUGOU_LRCMUX).await
-    else {
-        return ProviderOutcome::Cooldown;
-    };
-    let Some(bytes) = maybe_bytes else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(sel) = catalog_select(&bytes, CatalogKind::KugouKey, &catalog_query(req)) else {
-        return ProviderOutcome::Miss;
-    };
-    fetch_kugou_download(client, &sel.text, &sel.key).await
-}
-
-async fn fetch_kugou_download(client: &Client, id: &str, accesskey: &str) -> ProviderOutcome {
-    if id.is_empty() || accesskey.is_empty() {
-        return ProviderOutcome::Miss;
-    }
-    let Ok(dl_url) = reqwest::Url::parse_with_params(
-        "https://lyrics.kugou.com/download",
-        &[
-            ("ver", "1"),
-            ("client", "pc"),
-            ("id", id),
-            ("accesskey", accesskey),
-            ("fmt", "krc"),
-            ("charset", "utf8"),
-        ],
-    ) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(maybe_bytes) =
-        fetch_bytes_with_cooldown(client, dl_url, TIMEOUT_AMLL_KUGOU_LRCMUX).await
-    else {
-        return ProviderOutcome::Cooldown;
-    };
-    maybe_bytes.map_or(ProviderOutcome::Miss, |bytes| parse_kugou_krc_bytes(&bytes))
-}
-
-fn parse_kugou_krc_bytes(dl_bytes: &[u8]) -> ProviderOutcome {
-    let Ok(dl_str) = std::str::from_utf8(dl_bytes) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(parsed_dl) = parse_youtube_payload(YoutubeParseKind::CatalogKugouDownload, dl_str)
-    else {
-        return ProviderOutcome::Miss;
-    };
-    let Some(content_b64) = parsed_dl.rows.first().map(|r| r.fields[0].as_str()) else {
-        return ProviderOutcome::Miss;
-    };
-    let Some(raw) = decode_base64(content_b64) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(plain) = decode_krc_to_utf8(&raw, MAX_TEXT_RESPONSE_BYTES) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(parsed) = parse_lyrics(plain.as_bytes(), false, LyricFormatKind::KugouKrc) else {
-        return ProviderOutcome::Miss;
-    };
-    wrap_hit("Kugou", parsed)
-}
-
-async fn fetch_qq_music(client: &Client, req: &LyricsFetchRequestJson) -> ProviderOutcome {
-    let q = clean_query(&req.title, &req.artist, " ");
-    let Ok(search_url) = reqwest::Url::parse_with_params(
-        "https://c.y.qq.com/soso/fcgi-bin/client_search_cp",
-        &[
-            ("w", q.as_str()),
-            ("p", "1"),
-            ("n", "8"),
-            ("format", "json"),
-        ],
-    ) else {
-        return ProviderOutcome::Miss;
-    };
-    let Some(search_bytes) =
-        get_with_referer(client, search_url, "https://y.qq.com/", TIMEOUT_NETEASE_QQ).await
-    else {
-        return ProviderOutcome::Cooldown;
-    };
-    let Ok(sel) = catalog_select(&search_bytes, CatalogKind::QqSongMid, &catalog_query(req)) else {
-        return ProviderOutcome::Miss;
-    };
-    fetch_qq_lyric_by_mid(client, &sel.text).await
-}
-
-async fn fetch_qq_lyric_by_mid(client: &Client, song_mid: &str) -> ProviderOutcome {
-    if song_mid.is_empty() {
-        return ProviderOutcome::Miss;
-    }
-    let Ok(lyric_url) = reqwest::Url::parse_with_params(
-        "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg",
-        &[
-            ("songmid", song_mid),
-            ("g_tk", "5381"),
-            ("format", "json"),
-            ("inCharset", "utf8"),
-            ("outCharset", "utf-8"),
-            ("nobase64", "1"),
-        ],
-    ) else {
-        return ProviderOutcome::Miss;
-    };
-    let Some(lyric_bytes) =
-        get_with_referer(client, lyric_url, "https://y.qq.com/", TIMEOUT_NETEASE_QQ).await
-    else {
-        return ProviderOutcome::Cooldown;
-    };
-    parse_qq_response(&lyric_bytes)
-}
-
-fn parse_qq_response(lyric_bytes: &[u8]) -> ProviderOutcome {
-    let Ok(json_str) = std::str::from_utf8(lyric_bytes) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(parsed_qq) = parse_youtube_payload(YoutubeParseKind::CatalogQqLyric, json_str) else {
-        return ProviderOutcome::Miss;
-    };
-    let Some(raw) = parsed_qq.rows.first().map(|r| r.fields[0].as_str()) else {
-        return ProviderOutcome::Miss;
-    };
-    let decoded = decode_html_entities(raw);
-    let Ok(mut parsed) = parse_lyrics(decoded.as_bytes(), false, LyricFormatKind::Lrc) else {
-        return ProviderOutcome::Miss;
-    };
-    filter_credit_lines(&mut parsed);
-    wrap_hit("QQ Music", parsed)
-}
-
-fn filter_credit_lines(parsed: &mut ParsedLyrics) {
-    let text_buf = &parsed.text;
-    parsed.lines.retain(|line| {
-        let start = line.utf8_offset as usize;
-        let end = start.saturating_add(line.utf8_len as usize);
-        let txt = text_buf.get(start..end).unwrap_or("");
-        !is_credit_header_line(txt, line.start_ticks)
-    });
-}
-
-async fn get_with_referer(
-    client: &Client,
-    url: reqwest::Url,
-    referer: &str,
-    timeout: Duration,
-) -> Option<Vec<u8>> {
-    let resp = client
-        .get(url)
-        .header("Referer", referer)
-        .timeout(timeout)
-        .send()
-        .await
-        .ok()?;
-    if should_cooldown_status(resp.status()) {
-        return None;
-    }
-    if !resp.status().is_success() {
-        return Some(Vec::new());
-    }
-    read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await
-}
-
-async fn fetch_lrclib(
-    client: &Client,
-    title_artist: (&str, &str),
-    req: &LyricsFetchRequestJson,
-) -> ProviderOutcome {
-    let (title, artist) = title_artist;
-    if !artist.trim().is_empty() {
-        let hit = fetch_lrclib_exact(client, title, artist, req).await;
-        if !matches!(hit, ProviderOutcome::Miss) {
-            return hit;
-        }
-    }
-    fetch_lrclib_search(client, title, artist, req.duration_seconds).await
-}
-
-async fn fetch_lrclib_exact(
-    client: &Client,
-    title: &str,
-    artist: &str,
-    req: &LyricsFetchRequestJson,
-) -> ProviderOutcome {
-    let dur = req.duration_seconds.to_string();
-    let Ok(url) = reqwest::Url::parse_with_params(
-        "https://lrclib.net/api/get",
-        &[
-            ("track_name", title),
-            ("artist_name", artist),
-            ("album_name", req.album.as_str()),
-            ("duration", dur.as_str()),
-        ],
-    ) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(resp) = client.get(url).timeout(TIMEOUT_LRCLIB_YT).send().await else {
-        return ProviderOutcome::Cooldown;
-    };
-    if should_cooldown_status(resp.status()) {
-        return ProviderOutcome::Cooldown;
-    }
-    if !resp.status().is_success() {
-        return ProviderOutcome::Miss;
-    }
-    let Some(bytes) = read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return ProviderOutcome::Miss;
-    };
-    extract_lrclib_synced(&body)
-}
-
-async fn fetch_lrclib_search(
-    client: &Client,
-    title: &str,
-    artist: &str,
-    duration_seconds: i64,
-) -> ProviderOutcome {
-    let Ok(url) = reqwest::Url::parse_with_params(
-        "https://lrclib.net/api/search",
-        &[("track_name", title), ("artist_name", artist)],
-    ) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(resp) = client.get(url).timeout(TIMEOUT_LRCLIB_YT).send().await else {
-        return ProviderOutcome::Cooldown;
-    };
-    if should_cooldown_status(resp.status()) {
-        return ProviderOutcome::Cooldown;
-    }
-    if !resp.status().is_success() {
-        return ProviderOutcome::Miss;
-    }
-    let Some(bytes) = read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else {
-        return ProviderOutcome::Miss;
-    };
-    pick_best_lrclib_item(&arr, duration_seconds)
-}
-
-fn pick_best_lrclib_item(items: &[serde_json::Value], duration_seconds: i64) -> ProviderOutcome {
-    let mut best: Option<(i64, &serde_json::Value)> = None;
-    for item in items {
-        if item
-            .get("syncedLyrics")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|s| s.trim().is_empty())
-        {
-            continue;
-        }
-        let cand_dur = item
-            .get("duration")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0);
-        let diff = if duration_seconds > 0 && cand_dur > 0.0 {
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_precision_loss,
-                reason = "Duration diff in seconds fits cleanly in f64/i64"
-            )]
-            {
-                (cand_dur - (duration_seconds as f64)).abs() as i64
-            }
-        } else {
-            0
-        };
-        if diff > 15 && duration_seconds > 0 && cand_dur > 0.0 {
-            continue;
-        }
-        if best.is_none_or(|(b_diff, _)| diff < b_diff) {
-            best = Some((diff, item));
-        }
-    }
-    best.map_or(ProviderOutcome::Miss, |(_, item)| {
-        extract_lrclib_synced(item)
-    })
-}
-
-fn extract_lrclib_synced(body: &serde_json::Value) -> ProviderOutcome {
-    let Some(synced) = body.get("syncedLyrics").and_then(serde_json::Value::as_str) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(parsed) = parse_lyrics(synced.as_bytes(), false, LyricFormatKind::Lrc) else {
-        return ProviderOutcome::Miss;
-    };
-    wrap_hit("LRCLIB", parsed)
-}
-
-async fn fetch_lrcmux(
-    client: &Client,
-    title: &str,
-    artist: &str,
-    duration_seconds: i64,
-) -> ProviderOutcome {
-    let dur = duration_seconds.to_string();
-    let Ok(url) = reqwest::Url::parse_with_params(
-        "https://api.lrcmux.dev/get",
-        &[
-            ("title", title),
-            ("artist", artist),
-            ("duration", dur.as_str()),
-            ("level", "word"),
-            ("format", "json"),
-            ("sources", "!lrclib"),
-        ],
-    ) else {
-        return ProviderOutcome::Miss;
-    };
-    let Ok(maybe_bytes) = fetch_bytes_with_cooldown(client, url, TIMEOUT_AMLL_KUGOU_LRCMUX).await
-    else {
-        return ProviderOutcome::Cooldown;
-    };
-    let Some(bytes) = maybe_bytes else {
-        return ProviderOutcome::Miss;
-    };
-    if let Some((provider, parsed)) = parse_lrc_mux_response(&bytes)
-        && !parsed.lines.is_empty()
-    {
-        return ProviderOutcome::Hit(LyricsCacheEntry {
-            provider,
-            lyrics: parsed,
-        });
-    }
-    ProviderOutcome::Miss
-}
-
-async fn fetch_youtube_subtitles(
+pub(crate) async fn fetch_youtube_subtitles(
     video_id: &str,
     cfg: &SubtitleConfigJson,
 ) -> Option<(String, bool, Option<ParsedLyrics>)> {
@@ -942,7 +553,7 @@ async fn try_fetch_caption_track(
     }
     let resp = client
         .get(&clean_url)
-        .timeout(TIMEOUT_LRCLIB_YT)
+        .timeout(TIMEOUT_YT_SUBTITLES)
         .send()
         .await
         .ok()?;
@@ -988,7 +599,7 @@ async fn fetch_ordered_youtube_tracks(
     });
     let Ok(resp) = client
         .post("https://www.youtube.com/youtubei/v1/player")
-        .timeout(TIMEOUT_LRCLIB_YT)
+        .timeout(TIMEOUT_YT_SUBTITLES)
         .json(&payload)
         .send()
         .await
@@ -1034,38 +645,6 @@ fn is_json3_caption_bytes(bytes: &[u8]) -> bool {
     let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let first = trimmed.iter().copied().find(|b| !b.is_ascii_whitespace());
     matches!(first, Some(b'{' | b'['))
-}
-
-fn wrap_hit(provider: &str, parsed: ParsedLyrics) -> ProviderOutcome {
-    if parsed.lines.is_empty() {
-        ProviderOutcome::Miss
-    } else {
-        ProviderOutcome::Hit(LyricsCacheEntry {
-            provider: provider.to_owned(),
-            lyrics: parsed,
-        })
-    }
-}
-
-fn clean_query(title: &str, artist: &str, sep: &str) -> String {
-    let t = strip_title_extras(title, false);
-    let a = lyrics_normalize_for_matching(artist);
-    if a.is_empty() {
-        t
-    } else {
-        format!("{a}{sep}{t}")
-    }
-}
-
-fn catalog_query(req: &LyricsFetchRequestJson) -> CatalogQuery<'_> {
-    CatalogQuery {
-        title: req.title.trim(),
-        artist: req.artist.trim(),
-        album: req.album.trim(),
-        target_ms: req.duration_seconds.max(0) * 1000,
-        context_bytes: &[],
-        context_id: 0,
-    }
 }
 
 #[cfg(test)]

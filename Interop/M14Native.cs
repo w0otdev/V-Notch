@@ -114,6 +114,25 @@ internal static unsafe partial class M14Native
         [property: JsonPropertyName("tempArtifacts")] IReadOnlyList<string> TempArtifacts,
         [property: JsonPropertyName("tempVnotchSubdirs")] IReadOnlyList<string> TempVnotchSubdirs);
 
+    internal sealed record ManifestEntryDto(
+        [property: JsonPropertyName("Path")] string Path,
+        [property: JsonPropertyName("Sha256")] string Sha256);
+
+    internal sealed record CleanupPolicySpecDto(
+        [property: JsonPropertyName("root")] string Root,
+        [property: JsonPropertyName("directories")] bool Directories,
+        [property: JsonPropertyName("matchKind")] uint MatchKind,
+        [property: JsonPropertyName("exactNames")] IReadOnlyList<string> ExactNames,
+        [property: JsonPropertyName("retentionTicks")] long RetentionTicks,
+        [property: JsonPropertyName("maxBytes")] long MaxBytes,
+        [property: JsonPropertyName("minAgeTicks")] long MinAgeTicks);
+
+    internal sealed record CleanupSweepRequestDto(
+        [property: JsonPropertyName("policies")] IReadOnlyList<CleanupPolicySpecDto> Policies,
+        [property: JsonPropertyName("nowFileTime")] long NowFileTime,
+        [property: JsonPropertyName("entryLimit")] int EntryLimit,
+        [property: JsonPropertyName("timeLimitMs")] ulong TimeLimitMs);
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_session_create(
         VnSessionInitPod* init,
@@ -192,6 +211,37 @@ internal static unsafe partial class M14Native
         long session,
         VnDialogModelRequest* req,
         VnOwnedBytes* outModelJson);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_setup_read_manifest(
+        byte* dirUtf8,
+        uint dirLen,
+        VnOwnedBytes* outEntriesJson);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_setup_cleanup_action(
+        uint op,
+        byte* dirUtf8,
+        uint dirLen);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_app_file_cleanup_lease_v2(
+        uint op,
+        byte* pathUtf8,
+        uint pathLen,
+        byte* outFlag);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_app_file_cleanup_is_safe_path_v2(
+        VnManifestEntryRef* pair,
+        byte* outSafe);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_app_file_cleanup_sweep_v2(
+        byte* reqJsonUtf8,
+        uint reqLen,
+        int* outFilesDeleted,
+        long* outBytesDeleted);
 
     internal static CliParseOutcome ParseCli(string[] args, string? processPath)
     {
@@ -417,6 +467,109 @@ internal static unsafe partial class M14Native
 
         return JsonSerializer.Deserialize<SetupWizardModelDto>(modelJson, JsonOptions)
             ?? throw new InvalidOperationException("Invalid setup wizard model response.");
+    }
+
+    internal static ManifestEntryDto[] ReadInstallManifest(string directory)
+    {
+        string json = WithUtf8(directory, static utf8 =>
+        {
+            VnOwnedBytes owned = default;
+            fixed (byte* p = utf8)
+            {
+                int rc = vn_setup_read_manifest(p, (uint)utf8.Length, &owned);
+                if (rc is (int)NativeStatus.InvalidArgument or (int)NativeStatus.Failure or (int)NativeStatus.LimitExceeded)
+                {
+                    owned.Free();
+                    throw new IOException("Invalid installation manifest.");
+                }
+
+                NativeResult.RequireSuccess(rc, nameof(vn_setup_read_manifest));
+            }
+
+            return CopyOwnedUtf8AndFree(ref owned);
+        });
+
+        return string.IsNullOrEmpty(json)
+            ? []
+            : JsonSerializer.Deserialize<ManifestEntryDto[]>(json, JsonOptions) ?? [];
+    }
+
+    internal static void RunSetupCleanupAction(uint op, string? directory)
+    {
+        int rc = WithUtf8(directory, utf8 =>
+        {
+            fixed (byte* p = utf8)
+            {
+                return vn_setup_cleanup_action(op, utf8.IsEmpty ? null : p, (uint)utf8.Length);
+            }
+        });
+
+        if (rc == (int)NativeStatus.InvalidArgument)
+        {
+            throw new ArgumentException("Unsafe cleanup directory.", nameof(directory));
+        }
+
+        if (rc == (int)NativeStatus.Failure)
+        {
+            throw new IOException("Native setup cleanup action failed.");
+        }
+
+        NativeResult.RequireSuccess(rc, nameof(vn_setup_cleanup_action));
+    }
+
+    internal static bool ManageFileCleanupLease(uint op, string path) =>
+        WithUtf8(path, utf8 =>
+        {
+            byte flag = 0;
+            fixed (byte* p = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_app_file_cleanup_lease_v2(op, p, (uint)utf8.Length, &flag),
+                    nameof(vn_app_file_cleanup_lease_v2));
+            }
+
+            return flag != 0;
+        });
+
+    internal static bool IsSafeCleanupPath(string root, string path) =>
+        WithUtf8Pair(root, path, static (rUtf8, pUtf8) =>
+        {
+            byte safe = 0;
+            fixed (byte* pRoot = rUtf8)
+            fixed (byte* pPath = pUtf8)
+            {
+                var pair = new VnManifestEntryRef
+                {
+                    RelPathUtf8 = pRoot,
+                    Sha256Utf8 = pPath,
+                    RelPathLen = (uint)rUtf8.Length,
+                    Sha256Len = (uint)pUtf8.Length,
+                };
+                if (vn_app_file_cleanup_is_safe_path_v2(&pair, &safe) != (int)NativeStatus.Ok)
+                {
+                    return false;
+                }
+            }
+
+            return safe != 0;
+        });
+
+    internal static (int FilesDeleted, long BytesDeleted) ExecuteCleanupSweep(CleanupSweepRequestDto request)
+    {
+        string json = JsonSerializer.Serialize(request, JsonOptions);
+        return WithUtf8(json, static utf8 =>
+        {
+            int files = 0;
+            long bytes = 0;
+            fixed (byte* p = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_app_file_cleanup_sweep_v2(p, (uint)utf8.Length, &files, &bytes),
+                    nameof(vn_app_file_cleanup_sweep_v2));
+            }
+
+            return (files, bytes);
+        });
     }
 
     internal static string CopyOwnedUtf8AndFree(ref VnOwnedBytes owned)

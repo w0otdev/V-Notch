@@ -357,6 +357,62 @@ pub fn is_path_relation_protected(path: &str, active: &str) -> bool {
     }
 }
 
+/// Declarative file/directory cleanup policy evaluated by the native sweeper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupPolicySpec {
+    /// Target directory root to sweep.
+    pub root: String,
+    /// `true` to match immediate subdirectories; `false` to match immediate files.
+    pub directories: bool,
+    /// `0 = Any`, `1 = GuidName`, `2 = RoamingAtomics`, `3 = ExactNames`.
+    pub match_kind: u32,
+    /// Case-insensitive exact filenames when `match_kind == 3`.
+    #[serde(default)]
+    pub exact_names: Vec<String>,
+    /// Maximum retention horizon in 100ns ticks.
+    pub retention_ticks: i64,
+    /// Directory byte quota cap.
+    pub max_bytes: i64,
+    /// Minimum age before quota/retention eviction in 100ns ticks.
+    pub min_age_ticks: i64,
+}
+
+impl CleanupPolicySpec {
+    /// Returns `true` when top-level entry `name` satisfies this policy's matcher.
+    #[must_use]
+    pub fn matches_name(&self, name: &str) -> bool {
+        match self.match_kind {
+            0 => true,
+            1 => is_guid_name(name),
+            2 => {
+                is_atomic_temporary(name, "settings.json")
+                    || is_atomic_temporary(name, "spotlight-usage.json")
+                    || name == "spotlight-usage.preferences.json.tmp"
+            }
+            3 => self
+                .exact_names
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(name)),
+            _ => false,
+        }
+    }
+}
+
+/// Batch request payload passed to `vn_app_file_cleanup_sweep_v2`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupSweepRequest {
+    /// Policies evaluated in order under a shared scan budget.
+    pub policies: Vec<CleanupPolicySpec>,
+    /// Reference timestamp as Win32 `FILETIME` (100ns ticks since `1601-01-01` UTC).
+    pub now_file_time: i64,
+    /// Maximum filesystem entries visited before aborting the sweep.
+    pub entry_limit: usize,
+    /// Maximum wall-clock sweep duration in milliseconds.
+    pub time_limit_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

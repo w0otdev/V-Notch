@@ -986,6 +986,11 @@ public partial class MainWindow
             RestoreExpandedWindowSize();
         }
 
+        if (effectiveTarget != VNotch.Models.NotchView.Secondary)
+        {
+            ScheduleClipboardTrayIdlePrewarm();
+        }
+
         if (_pendingCameraPreviewVisualTeardown)
         {
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, FinalizePendingCameraPreviewTeardown);
@@ -2356,7 +2361,8 @@ public partial class MainWindow
         switch (effectiveTarget)
         {
             case NotchView.Secondary:
-                ClipboardTrayView.BeginEntrance();
+                if (switchingExpandedViews) ClipboardTrayView.PrepareForViewSwitchEntrance();
+                else ClipboardTrayView.BeginEntrance();
                 break;
             case NotchView.Timer:
                 if (switchingExpandedViews) ResetClockViewUnfoldIn();

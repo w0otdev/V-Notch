@@ -178,6 +178,7 @@ public partial class SettingsWindow
         {
             if (_isClosing || Dispatcher.HasShutdownStarted) return;
             SubscribeDisplaySettingsChanged();
+            ShowDiscordInviteBannerIfNeeded();
             ShowCpp26BannerIfNeeded();
             if (_monitorChoicesRefreshDeferred)
             {

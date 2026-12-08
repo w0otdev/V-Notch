@@ -66,6 +66,30 @@ public partial class SettingsWindow
             AddTrayBadge(nav, "file-tray-v1", NavFileTray);
     }
 
+    internal bool HasSeenSettingNotice(string key) => _seenTraySettings.Contains(key);
+
+    internal bool TryMarkSettingNoticeSeen(string key)
+    {
+        if (!_seenTraySettings.Add(key)) return false;
+        PersistSeenTraySettings();
+        return true;
+    }
+
+    private void PersistSeenTraySettings()
+    {
+        string tempPath = SeenTraySettingsPath + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(SeenTraySettingsPath)!);
+            File.WriteAllLines(tempPath, _seenTraySettings);
+            File.Move(tempPath, SeenTraySettingsPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch (IOException) { /* Intentionally ignored. */ }
+        }
+    }
+
     private void AddTrayBadge(Panel panel, string key, FrameworkElement? hoverTarget = null)
     {
         if (_seenTraySettings.Contains(key)) return;
@@ -157,17 +181,7 @@ public partial class SettingsWindow
                 scale.BeginAnimation(ScaleTransform.ScaleXProperty, Motion(size, 0.9, 180));
                 scale.BeginAnimation(ScaleTransform.ScaleYProperty, Motion(size, 0.9, 180));
             }
-            string tempPath = SeenTraySettingsPath + ".tmp";
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(SeenTraySettingsPath)!);
-                File.WriteAllLines(tempPath, _seenTraySettings);
-                File.Move(tempPath, SeenTraySettingsPath, overwrite: true);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch (IOException) { /* Intentionally ignored. */ }
-            }
+            PersistSeenTraySettings();
         }
         target.MouseEnter += (_, _) => Dismiss();
         target.GotKeyboardFocus += (_, _) => Dismiss();

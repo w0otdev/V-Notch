@@ -9,6 +9,7 @@ pub const DEFAULT_LANGUAGE_ORDER: &[&str] = &[
     "id",
 ];
 
+// Embedded via include_bytes! from root Locales/*.json (tracked by scripts/r.ps1).
 pub(crate) const EMBEDDED_LOCALES: &[(&str, &[u8])] = &[
     ("en", include_bytes!("../../../../../Locales/en.json")),
     ("vi", include_bytes!("../../../../../Locales/vi.json")),

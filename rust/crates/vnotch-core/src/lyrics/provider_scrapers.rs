@@ -1,0 +1,646 @@
+//! Provider-specific catalog, `InnerTube`, Musixmatch macro, Megalobiz, `SimpMusic`, and Genius parsers.
+
+use serde_json::Value;
+
+use crate::foundation::catalog_match::lyrics_normalize_for_matching;
+
+use super::matching::strip_title_extras;
+use super::parser::{ParsedLyrics, decode_html_entities};
+use super::provider::LyricsSyncTier;
+use super::provider_formats::{
+    ProviderPayloadResult, parse_lrc_filtered, parse_musixmatch_richsync_str,
+    parse_structured_lyrics_payload, push_custom_line, read_num,
+};
+
+const TICKS_PER_SEC: i64 = 10_000_000;
+
+/// Target metadata used to score provider search candidates.
+#[derive(Debug, Clone, Copy)]
+pub struct LyricsLookupMeta<'a> {
+    /// Track title.
+    pub title: &'a str,
+    /// Artist name.
+    pub artist: &'a str,
+    /// Track duration in seconds (`0` if unknown).
+    pub duration_secs: i64,
+}
+
+/// Extracted Musixmatch `macro.subtitles.get` response action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MusixmatchMacroResult {
+    /// Parsed richsync (word) or subtitle (line) lyrics.
+    Lyrics(LyricsSyncTier, ParsedLyrics),
+    /// Track has richsync (`track_id`), requiring a secondary `track.richsync.get` call, with optional line fallback.
+    NeedsRichsyncFetch {
+        /// Musixmatch numeric `track_id`.
+        track_id: i64,
+        /// Optional line-synced subtitle fallback already present in macro payload.
+        line_fallback: Option<ParsedLyrics>,
+    },
+    /// No usable lyrics in macro payload.
+    Empty,
+}
+
+/// Selects the best matching track ID string from a JSON search response (`PaxSenix` or `iTunes`).
+#[must_use]
+pub fn select_catalog_track_id(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Option<String> {
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    let items = extract_candidate_array(&root)?;
+    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_a = lyrics_normalize_for_matching(meta.artist);
+    let mut best: Option<(i32, String)> = None;
+    for item in items {
+        let Some(id) = extract_id_str(item) else {
+            continue;
+        };
+        let score = score_json_candidate(item, &norm_t, &norm_a, meta.duration_secs);
+        if score > 0 && best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn extract_candidate_array(root: &Value) -> Option<&[Value]> {
+    if let Some(arr) = root.as_array() {
+        return Some(arr.as_slice());
+    }
+    for key in ["results", "data", "tracks", "items", "songs"] {
+        if let Some(v) = root.get(key) {
+            if let Some(arr) = v.as_array() {
+                return Some(arr.as_slice());
+            }
+            if let Some(inner) = v.get("items").or_else(|| v.get("results")).and_then(Value::as_array)
+            {
+                return Some(inner.as_slice());
+            }
+        }
+    }
+    None
+}
+
+fn extract_id_str(item: &Value) -> Option<String> {
+    for key in ["id", "trackId", "track_id", "songId"] {
+        if let Some(s) = item.get(key).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+        {
+            return Some(s.to_owned());
+        }
+        if let Some(n) = item.get(key).and_then(Value::as_i64)
+            && n > 0
+        {
+            return Some(n.to_string());
+        }
+    }
+    item.get("attributes")
+        .and_then(|a| a.get("playParams"))
+        .and_then(|p| p.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn score_json_candidate(item: &Value, norm_t: &str, norm_a: &str, dur_secs: i64) -> i32 {
+    let attrs = item.get("attributes").unwrap_or(item);
+    let title = str_any(attrs, &["name", "title", "trackName", "songName", "songTitle"]);
+    let artist = extract_candidate_artist(attrs);
+    let cand_t = lyrics_normalize_for_matching(&strip_title_extras(&title, false));
+    let cand_a = lyrics_normalize_for_matching(&artist);
+    let mut score = score_title_artist(&cand_t, &cand_a, norm_t, norm_a);
+    if score <= 0 {
+        return 0;
+    }
+    if let Some(cand_secs) = extract_duration_secs(attrs)
+        && dur_secs > 0
+        && cand_secs > 0
+    {
+        let diff = (cand_secs - dur_secs).abs();
+        if diff > 20 {
+            return 0;
+        }
+        score += i32::try_from((20 - diff) * 2).unwrap_or(0);
+    }
+    score
+}
+
+fn score_title_artist(cand_t: &str, cand_a: &str, norm_t: &str, norm_a: &str) -> i32 {
+    if cand_t.is_empty() || norm_t.is_empty() {
+        return 0;
+    }
+    let mut score = if cand_t == norm_t {
+        100
+    } else if cand_t.contains(norm_t) || norm_t.contains(cand_t) {
+        65
+    } else {
+        return 0;
+    };
+    if !norm_a.is_empty() && !cand_a.is_empty() {
+        if cand_a == norm_a || cand_a.contains(norm_a) || norm_a.contains(cand_a) {
+            score += 60;
+        } else {
+            score -= 35;
+        }
+    }
+    score
+}
+
+fn str_any(v: &Value, keys: &[&str]) -> String {
+    for &k in keys {
+        if let Some(s) = v.get(k).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+fn extract_candidate_artist(v: &Value) -> String {
+    let direct = str_any(v, &["artistName", "artist", "artist_name", "author"]);
+    if !direct.is_empty() {
+        return direct;
+    }
+    if let Some(arr) = v.get("artists").and_then(Value::as_array) {
+        for a in arr {
+            if let Some(s) = a.as_str() {
+                return s.to_owned();
+            }
+            let n = str_any(a, &["name"]);
+            if !n.is_empty() {
+                return n;
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_duration_secs(v: &Value) -> Option<i64> {
+    if let Some(ms) = read_num(v, &["durationInMillis", "trackTimeMillis", "duration_ms", "durationMs"]) {
+        #[allow(clippy::cast_possible_truncation, reason = "duration seconds fits in i64")]
+        return Some((ms / 1000.0).round() as i64);
+    }
+    let d = read_num(v, &["duration", "durationSeconds", "length"])?;
+    #[allow(clippy::cast_possible_truncation, reason = "duration fits in i64")]
+    Some(if d > 3600.0 { (d / 1000.0).round() as i64 } else { d.round() as i64 })
+}
+
+/// Parses a `SimpMusic` `/v1/{videoId}` or `/v1/search` JSON response.
+#[must_use]
+pub fn parse_simpmusic_payload(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> ProviderPayloadResult {
+    let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
+        return ProviderPayloadResult::Empty;
+    };
+    let Some(arr) = root.get("data").and_then(Value::as_array).or_else(|| root.as_array()) else {
+        return parse_structured_lyrics_payload(bytes);
+    };
+    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_a = lyrics_normalize_for_matching(meta.artist);
+    let mut best_line: Option<(i32, ParsedLyrics)> = None;
+    let mut best_word: Option<(i32, ParsedLyrics)> = None;
+    for item in arr {
+        let sc = score_simpmusic_item(item, &norm_t, &norm_a, meta.duration_secs);
+        if sc <= 0 {
+            continue;
+        }
+        consider_simpmusic_item(item, sc, &mut best_word, &mut best_line);
+    }
+    if let Some((_, w)) = best_word {
+        return ProviderPayloadResult::Parsed(LyricsSyncTier::Word, w);
+    }
+    best_line.map_or(ProviderPayloadResult::Empty, |(_, l)| {
+        ProviderPayloadResult::Parsed(LyricsSyncTier::Line, l)
+    })
+}
+
+fn score_simpmusic_item(item: &Value, norm_t: &str, norm_a: &str, dur_secs: i64) -> i32 {
+    let raw_sc = score_json_candidate(item, norm_t, norm_a, dur_secs);
+    if raw_sc > 0 {
+        return raw_sc;
+    }
+    if item.get("videoId").is_some() && item.get("songTitle").is_none() {
+        return 50;
+    }
+    0
+}
+
+fn consider_simpmusic_item(
+    item: &Value,
+    score: i32,
+    best_word: &mut Option<(i32, ParsedLyrics)>,
+    best_line: &mut Option<(i32, ParsedLyrics)>,
+) {
+    if let ProviderPayloadResult::Parsed(tier, parsed) = parse_structured_lyrics_payload(
+        serde_json::to_vec(item).unwrap_or_default().as_slice(),
+    ) {
+        match tier {
+            LyricsSyncTier::Word if best_word.as_ref().is_none_or(|(b, _)| score > *b) => {
+                *best_word = Some((score, parsed));
+            }
+            LyricsSyncTier::Line if best_line.as_ref().is_none_or(|(b, _)| score > *b) => {
+                *best_line = Some((score, parsed));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parses a Musixmatch `macro.subtitles.get` JSON payload into word richsync, pending `track_id`, or line LRC.
+#[must_use]
+pub fn parse_musixmatch_macro_payload(bytes: &[u8]) -> MusixmatchMacroResult {
+    let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
+        return MusixmatchMacroResult::Empty;
+    };
+    let Some(calls) = root
+        .get("message")
+        .and_then(|m| m.get("body"))
+        .and_then(|b| b.get("macro_calls"))
+    else {
+        return MusixmatchMacroResult::Empty;
+    };
+    if let Some(rich_str) = find_nested_str(calls.get("track.richsync.get"), "richsync_body")
+        && let Some(parsed) = parse_musixmatch_richsync_str(rich_str)
+    {
+        return MusixmatchMacroResult::Lyrics(LyricsSyncTier::Word, parsed);
+    }
+    let line_fb = find_nested_str(calls.get("track.subtitles.get"), "subtitle_body").and_then(|s| {
+        match parse_lrc_filtered(s.as_bytes()) {
+            ProviderPayloadResult::Parsed(_, p) => Some(p),
+            _ => None,
+        }
+    });
+    if let Some(tid) = extract_richsync_track_id(calls.get("matcher.track.get")) {
+        return MusixmatchMacroResult::NeedsRichsyncFetch {
+            track_id: tid,
+            line_fallback: line_fb,
+        };
+    }
+    line_fb.map_or(MusixmatchMacroResult::Empty, |p| {
+        MusixmatchMacroResult::Lyrics(LyricsSyncTier::Line, p)
+    })
+}
+
+fn extract_richsync_track_id(matcher: Option<&Value>) -> Option<i64> {
+    let track = matcher?
+        .get("message")?
+        .get("body")?
+        .get("track")?;
+    let has_rich = track.get("has_richsync").and_then(Value::as_i64).unwrap_or(0);
+    let tid = track.get("track_id").and_then(Value::as_i64).unwrap_or(0);
+    (has_rich == 1 && tid > 0).then_some(tid)
+}
+
+/// Parses a direct `track.richsync.get` JSON response.
+#[must_use]
+pub fn parse_musixmatch_richsync_envelope(bytes: &[u8]) -> Option<ParsedLyrics> {
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    let body = find_nested_str(Some(&root), "richsync_body")?;
+    parse_musixmatch_richsync_str(body)
+}
+
+fn find_nested_str<'a>(val: Option<&'a Value>, target_key: &str) -> Option<&'a str> {
+    match val? {
+        Value::Object(map) => {
+            if let Some(s) = map.get(target_key).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                return Some(s);
+            }
+            map.values().find_map(|v| find_nested_str(Some(v), target_key))
+        }
+        Value::Array(arr) => arr.iter().find_map(|v| find_nested_str(Some(v), target_key)),
+        _ => None,
+    }
+}
+
+/// Extracts the best matching `videoId` from a `YouTube Music` InnerTube `/youtubei/v1/search` response.
+#[must_use]
+pub fn extract_ytm_search_video_id(bytes: &[u8]) -> Option<String> {
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    find_first_prefixed_str(&root, "videoId", "", 11)
+}
+
+/// Extracts the `MPLYt...` lyrics `browseId` from a `YouTube Music` InnerTube `/youtubei/v1/next` response.
+#[must_use]
+pub fn extract_ytm_lyrics_browse_id(bytes: &[u8]) -> Option<String> {
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    find_first_prefixed_str(&root, "browseId", "MPLYt", 6)
+}
+
+fn find_first_prefixed_str(val: &Value, key: &str, prefix: &str, min_len: usize) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(s) = map.get(key).and_then(Value::as_str)
+                && s.len() >= min_len
+                && s.starts_with(prefix)
+            {
+                return Some(s.to_owned());
+            }
+            map.values()
+                .find_map(|v| find_first_prefixed_str(v, key, prefix, min_len))
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|v| find_first_prefixed_str(v, key, prefix, min_len)),
+        _ => None,
+    }
+}
+
+/// Parses a `YouTube Music` InnerTube `/youtubei/v1/browse` lyrics response (`timedLyricsData` or plain shelf).
+#[must_use]
+pub fn parse_ytm_browse_lyrics(bytes: &[u8], duration_secs: i64) -> ProviderPayloadResult {
+    let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
+        return ProviderPayloadResult::Empty;
+    };
+    if let Some(timed) = find_nested_value(&root, "timedLyricsData") {
+        let hit = parse_structured_lyrics_payload(
+            serde_json::to_vec(timed).unwrap_or_default().as_slice(),
+        );
+        if hit != ProviderPayloadResult::Empty {
+            return hit;
+        }
+    }
+    find_ytm_plain_description(&root)
+        .and_then(|plain| parse_plain_lyrics_lines(&plain, duration_secs))
+        .map_or(ProviderPayloadResult::Empty, |p| {
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Plain, p)
+        })
+}
+
+fn find_nested_value<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
+    match val {
+        Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|v| find_nested_value(v, key))),
+        Value::Array(arr) => arr.iter().find_map(|v| find_nested_value(v, key)),
+        _ => None,
+    }
+}
+
+fn find_ytm_plain_description(root: &Value) -> Option<String> {
+    let shelf = find_nested_value(root, "musicDescriptionShelfRenderer")?;
+    let runs = shelf.get("description")?.get("runs")?.as_array()?;
+    let mut out = String::new();
+    for r in runs {
+        if let Some(t) = r.get("text").and_then(Value::as_str) {
+            out.push_str(t);
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
+/// Extracts the best matching `/lrc/maker/...` path from a Megalobiz HTML search page.
+#[must_use]
+pub fn extract_megalobiz_href(html: &str, meta: LyricsLookupMeta<'_>) -> Option<String> {
+    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_a = lyrics_normalize_for_matching(meta.artist);
+    let mut best: Option<(i32, String)> = None;
+    let needle = "href=\"/lrc/maker/";
+    let mut from = 0usize;
+    while let Some(rel) = html[from..].find(needle) {
+        let href_start = from + rel + 6;
+        let Some(end_q) = html[href_start..].find('"') else {
+            break;
+        };
+        let href = &html[href_start..href_start + end_q];
+        let label = extract_anchor_text(&html[href_start + end_q..]);
+        let sc = score_megalobiz_anchor(&label, href, &norm_t, &norm_a);
+        if sc > 0 && best.as_ref().is_none_or(|(b, _)| sc > *b) {
+            best = Some((sc, href.to_owned()));
+        }
+        from = href_start + end_q;
+    }
+    best.map(|(_, h)| h)
+}
+
+fn extract_anchor_text(after_quote: &str) -> String {
+    let Some(gt) = after_quote.find('>') else {
+        return String::new();
+    };
+    let rest = &after_quote[gt + 1..];
+    let end = rest.find("</a>").unwrap_or_else(|| rest.len().min(256));
+    strip_html_to_lines(&rest[..end])
+}
+
+fn score_megalobiz_anchor(label: &str, href: &str, norm_t: &str, norm_a: &str) -> i32 {
+    let norm_l = lyrics_normalize_for_matching(&format!("{label} {href}"));
+    if norm_t.is_empty() || !norm_l.contains(norm_t) {
+        return 0;
+    }
+    let mut sc = 80;
+    if !norm_a.is_empty() && norm_l.contains(norm_a) {
+        sc += 60;
+    }
+    sc
+}
+
+/// Extracts and parses LRC text from a Megalobiz track HTML page.
+#[must_use]
+pub fn extract_megalobiz_lrc(html: &str) -> ProviderPayloadResult {
+    let marker = "_lyrics\"";
+    let Some(pos) = html.find(marker) else {
+        return ProviderPayloadResult::Empty;
+    };
+    let Some(gt_rel) = html[pos..].find('>') else {
+        return ProviderPayloadResult::Empty;
+    };
+    let body_start = pos + gt_rel + 1;
+    let Some(span_end) = html[body_start..].find("</span>") else {
+        return ProviderPayloadResult::Empty;
+    };
+    let clean = strip_html_to_lines(&html[body_start..body_start + span_end]);
+    parse_lrc_filtered(clean.as_bytes())
+}
+
+/// Extracts the best matching `https://genius.com/...` song URL from a Genius search JSON response.
+#[must_use]
+pub fn extract_genius_song_url(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Option<String> {
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_a = lyrics_normalize_for_matching(meta.artist);
+    let mut hits = Vec::new();
+    collect_genius_results(&root, &mut hits);
+    let mut best: Option<(i32, String)> = None;
+    for res in hits {
+        let Some(url) = res.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if !url.starts_with("https://genius.com/") {
+            continue;
+        }
+        let title = str_any(res, &["title", "full_title"]);
+        let artist = res
+            .get("primary_artist")
+            .map(|a| str_any(a, &["name"]))
+            .unwrap_or_else(|| str_any(res, &["artist_names"]));
+        let sc = score_title_artist(
+            &lyrics_normalize_for_matching(&strip_title_extras(&title, false)),
+            &lyrics_normalize_for_matching(&artist),
+            &norm_t,
+            &norm_a,
+        );
+        if sc > 0 && best.as_ref().is_none_or(|(b, _)| sc > *b) {
+            best = Some((sc, url.to_owned()));
+        }
+    }
+    best.map(|(_, u)| u)
+}
+
+fn collect_genius_results<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
+    match val {
+        Value::Object(map) => {
+            if map.get("url").is_some() && (map.get("title").is_some() || map.get("artist_names").is_some()) {
+                out.push(val);
+            }
+            for v in map.values() {
+                collect_genius_results(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_genius_results(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts plain lyrics from a Genius song HTML page (`data-lyrics-container="true"`).
+#[must_use]
+pub fn extract_genius_lyrics_html(html: &str, duration_secs: i64) -> ProviderPayloadResult {
+    let marker = "data-lyrics-container=\"true\"";
+    let mut raw = String::new();
+    let mut from = 0usize;
+    while let Some(rel) = html[from..].find(marker) {
+        let tag_pos = from + rel;
+        let Some(gt_rel) = html[tag_pos..].find('>') else {
+            break;
+        };
+        let content_start = tag_pos + gt_rel + 1;
+        let (block, next_pos) = read_balanced_div(&html[content_start..]);
+        if !raw.is_empty() {
+            raw.push('\n');
+        }
+        raw.push_str(&strip_html_to_lines(block));
+        from = content_start + next_pos;
+    }
+    parse_plain_lyrics_lines(&raw, duration_secs).map_or(ProviderPayloadResult::Empty, |p| {
+        ProviderPayloadResult::Parsed(LyricsSyncTier::Plain, p)
+    })
+}
+
+fn read_balanced_div(slice: &str) -> (&str, usize) {
+    let mut depth = 1usize;
+    let mut idx = 0usize;
+    let bytes = slice.as_bytes();
+    while idx < bytes.len() {
+        if bytes[idx] == b'<' {
+            if slice[idx..].starts_with("</div") {
+                depth -= 1;
+                if depth == 0 {
+                    return (&slice[..idx], (idx + 6).min(slice.len()));
+                }
+            } else if slice[idx..].starts_with("<div") {
+                depth += 1;
+            }
+        }
+        idx += 1;
+    }
+    (slice, slice.len())
+}
+
+fn strip_html_to_lines(fragment: &str) -> String {
+    let mut buf = String::with_capacity(fragment.len());
+    let mut i = 0usize;
+    let bytes = fragment.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(close) = fragment[i..].find('>')
+        {
+            let tag = fragment[i + 1..i + close].trim().to_ascii_lowercase();
+            if tag.starts_with("br") || tag.starts_with("/p") || tag.starts_with("/div") {
+                buf.push('\n');
+            }
+            i += close + 1;
+            continue;
+        }
+        let ch = fragment[i..].chars().next().unwrap_or(' ');
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+    decode_html_entities(&buf)
+}
+
+/// Converts untimed plain lyrics text into evenly paced [`ParsedLyrics`] lines across `duration_secs`.
+#[must_use]
+pub fn parse_plain_lyrics_lines(raw_text: &str, duration_secs: i64) -> Option<ParsedLyrics> {
+    let lines: Vec<&str> = raw_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| is_usable_plain_line(l))
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let span_ticks = duration_secs.clamp(60, 3600) * TICKS_PER_SEC * 9 / 10;
+    let denom = i64::try_from(lines.len().max(1)).unwrap_or(1);
+    let mut out = ParsedLyrics::default();
+    for (idx, line) in lines.into_iter().enumerate() {
+        let i = i64::try_from(idx).unwrap_or(0);
+        let ticks = (i * span_ticks) / denom;
+        push_custom_line(&mut out, ticks, line, &[]);
+    }
+    (!out.lines.is_empty()).then_some(out)
+}
+
+fn is_usable_plain_line(line: &str) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    if line.starts_with('[') && line.ends_with(']') {
+        return false;
+    }
+    if line.contains("Contributors") && line.ends_with("Lyrics") {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_simpmusic_ytm_megalobiz_musixmatch_and_genius() {
+        let meta = LyricsLookupMeta {
+            title: "Starboy",
+            artist: "The Weeknd",
+            duration_secs: 230,
+        };
+        let simp = br#"{"success":true,"data":[{"songTitle":"Starboy","artistName":"The Weeknd","duration":230,"syncedLyrics":"[00:10.00] I'm tryna put you in the worst mood"}]}"#;
+        assert!(matches!(
+            parse_simpmusic_payload(simp, meta),
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Line, ref p) if p.lines.len() == 1
+        ));
+
+        let ytm = br#"{"contents":{"timedLyricsData":[{"lyricLine":"Hello YTM","cueRange":{"startTimeMilliseconds":"12450"}}]}}"#;
+        assert!(matches!(
+            parse_ytm_browse_lyrics(ytm, 200),
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Line, ref p) if p.lines[0].start_ticks == 124_500_000
+        ));
+
+        let mega_html = r#"<a href="/lrc/maker/starboy-123">The Weeknd - Starboy</a><span id="lrc_123_lyrics">[00:05.00]Ha-ha-ha<br>[00:08.50]Look what you&#39;ve done</span>"#;
+        assert_eq!(
+            extract_megalobiz_href(mega_html, meta).as_deref(),
+            Some("/lrc/maker/starboy-123")
+        );
+        assert!(matches!(
+            extract_megalobiz_lrc(mega_html),
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Line, ref p) if p.lines.len() == 2
+        ));
+
+        let genius_html = r#"<div data-lyrics-container="true">[Verse 1]<br/>I&#x27;m tryna put you in the worst mood, ah<br/>P1 cleaner than your church shoes, ah</div>"#;
+        assert!(matches!(
+            extract_genius_lyrics_html(genius_html, 230),
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Plain, ref p) if p.lines.len() == 2
+        ));
+    }
+}

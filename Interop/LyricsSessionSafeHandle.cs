@@ -64,7 +64,8 @@ internal sealed unsafe partial class LyricsSessionSafeHandle : VNotchSafeHandle
         int durationSeconds,
         string? providerOrder,
         string? spotifyTrackId,
-        bool findWordTiming)
+        bool findWordTiming,
+        string? youtubeVideoId = null)
     {
         ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
         byte[] jsonBytes = JsonSerializer.SerializeToUtf8Bytes(new
@@ -75,6 +76,7 @@ internal sealed unsafe partial class LyricsSessionSafeHandle : VNotchSafeHandle
             durationSeconds,
             providerOrder = providerOrder ?? string.Empty,
             spotifyTrackId = spotifyTrackId ?? string.Empty,
+            youtubeVideoId = youtubeVideoId ?? string.Empty,
             findWordTiming,
         });
 

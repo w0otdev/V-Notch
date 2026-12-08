@@ -63,25 +63,40 @@ public sealed class CoreSafeConversionsTests
     {
         string[] expectedDefault =
         [
-            "AMLL TTML DB",
-            "NetEase",
-            "Kugou",
-            "QQ Music",
+            "BiniLyrics",
+            "BetterLyrics",
+            "BetterLyrics Portato",
+            "PaxSenix",
+            "PaxSenix: Spotify",
+            "PaxSenix: Musixmatch",
+            "LyricsPlus",
+            "SimpMusic",
+            "Unison",
+            "YouTube captions",
+            "YouTube Music",
+            "Megalobiz",
+            "KuGou",
             "LRCLIB",
-            "lrc mux"
+            "Musixmatch",
+            "Genius"
         ];
 
         Assert.Equal(expectedDefault, LyricsProviderOrder.Normalize(null));
         Assert.Equal(expectedDefault, LyricsProviderOrder.Normalize(string.Empty));
         Assert.Equal(expectedDefault, LyricsProviderOrder.Normalize("LRCLIB,NetEase,lrc mux"));
         Assert.Equal(expectedDefault, LyricsProviderOrder.Normalize("NetEase,Kugou,QQ Music,LRCLIB,lrc mux"));
+        Assert.Equal(expectedDefault, LyricsProviderOrder.Normalize("AMLL TTML DB,NetEase,Kugou,QQ Music,LRCLIB,lrc mux"));
 
         // Case-sensitive Ordinal check rejects lowercase mismatches and falls back to canonical order
-        Assert.Equal(expectedDefault, LyricsProviderOrder.Normalize("netease,lrclib,LRC MUX,amll ttml db"));
+        Assert.Equal(expectedDefault, LyricsProviderOrder.Normalize("binilyrics,betterlyrics,lrclib,genius"));
 
-        string[] custom = LyricsProviderOrder.Normalize("  lrc mux , QQ Music , lrc mux , UnknownProvider ");
+        string[] custom = LyricsProviderOrder.Normalize("  LyricsPlus , LRCLIB , LyricsPlus , UnknownProvider ");
         Assert.Equal(
-            ["lrc mux", "QQ Music", "AMLL TTML DB", "NetEase", "Kugou", "LRCLIB"],
+            [
+                "LyricsPlus", "LRCLIB", "BiniLyrics", "BetterLyrics", "BetterLyrics Portato",
+                "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "SimpMusic", "Unison",
+                "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "Musixmatch", "Genius"
+            ],
             custom);
     }
 

@@ -473,7 +473,9 @@ public sealed class SettingsWindowControlTests
         window.LyricsProviderUp.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Assert.Equal(0, window.LyricsProviderList.SelectedIndex);
         window.LyricsProviderDown.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.Equal("NetEase,AMLL TTML DB,Kugou,QQ Music,LRCLIB,lrc mux", window.ReadSettingsFromUi().LyricsProviderPriority);
+        Assert.Equal(
+            "BetterLyrics,BiniLyrics,BetterLyrics Portato,PaxSenix,PaxSenix: Spotify,PaxSenix: Musixmatch,LyricsPlus,SimpMusic,Unison,YouTube captions,YouTube Music,Megalobiz,KuGou,LRCLIB,Musixmatch,Genius",
+            window.ReadSettingsFromUi().LyricsProviderPriority);
         Assert.Equal(1, window.LyricsProviderList.SelectedIndex);
         Assert.Equal(1.0, window.LyricsProviderUp.Opacity, 2);
         Assert.Equal(1.0, window.LyricsProviderDown.Opacity, 2);

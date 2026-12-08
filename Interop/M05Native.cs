@@ -18,6 +18,14 @@ internal static unsafe partial class M05Native
     internal const uint BtNotifyOpMarkDismissed = 1;
     internal const uint BtNotifyOpSetAutoDismissMs = 2;
 
+    internal const uint BtWatcherOpStop = 0;
+    internal const uint BtWatcherOpStartOs = 1;
+    internal const uint BtWatcherOpStartSynthetic = 2;
+    internal const uint BtWatcherOpCompleteEnum = 3;
+    internal const uint BtWatcherOpDeviceAdded = 4;
+    internal const uint BtWatcherOpDeviceRemoved = 5;
+    internal const uint BtWatcherOpNextRestartDelay = 6;
+
     internal const uint BtNotifyFlagConnected = 1u << 0;
     internal const uint BtNotifyFlagNotchVisible = 1u << 1;
     internal const uint BtNotifyFlagAnimating = 1u << 2;
@@ -84,6 +92,17 @@ internal static unsafe partial class M05Native
         internal uint Op;
         internal uint Flags;
         internal uint AutoDismissMs;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnBtWatcherCommandRequest
+    {
+        internal nint IdUtf8;
+        internal nint NameUtf8;
+        internal uint IdLen;
+        internal uint NameLen;
+        internal uint Op;
+        internal uint Pad0;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -241,6 +260,9 @@ internal static unsafe partial class M05Native
     internal static partial int vn_power_bt_extract_name_from_id(byte* idUtf8, uint idLen, VnOwnedBytes* outNameUtf8);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_power_bt_compute_restart_delay_ms(int attempt, ulong* outDelayMs);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_power_apply_system_power_status_v2(
         VnSystemPowerStatusPod* input,
         VnBatterySnapshotPod* ioSnap);
@@ -265,6 +287,12 @@ internal static unsafe partial class M05Native
     internal static partial int vn_notify_resolve_app_icon_source(
         VnNotifyActivateRequest* req,
         VnOwnedBytes* outPathUtf8);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_notify_load_aumid_logo(
+        byte* aumidUtf8,
+        uint aumidLen,
+        VnOwnedBytes* outLogoBytes);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_ai_usage_compute_window_visual_v2(
@@ -298,6 +326,19 @@ internal static unsafe partial class M05Native
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_ai_usage_has_codex(byte* configuredUtf8, uint configuredLen, byte* outFound);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_claude_bridge_custom_op_v2(
+        uint op,
+        VnNotifyActivateRequest* paths,
+        VnOwnedBytes* outJson);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_ai_usage_file_op_v2(
+        uint op,
+        VnNotifyActivateRequest* req,
+        uint maxBytes,
+        VnOwnedBytes* outUtf8);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_weather_format_code(int code, uint kind, VnOwnedBytes* outUtf8);
@@ -478,6 +519,15 @@ internal static unsafe partial class M05Native
             return CopyOwnedUtf8AndFree(ref owned);
         });
 
+    internal static ulong ComputeBtRestartDelayMs(int attempt)
+    {
+        ulong delayMs = 0;
+        NativeResult.RequireSuccess(
+            vn_power_bt_compute_restart_delay_ms(attempt, &delayMs),
+            nameof(vn_power_bt_compute_restart_delay_ms));
+        return delayMs;
+    }
+
     internal static void ApplySystemPowerStatus(in VnSystemPowerStatusPod status, ref VnBatterySnapshotPod snap)
     {
         VnSystemPowerStatusPod copy = status;
@@ -554,6 +604,33 @@ internal static unsafe partial class M05Native
             }
 
             return CopyOwnedUtf8AndFree(ref owned);
+        });
+
+    internal static byte[] LoadNotifyAumidLogoBytes(string? aumid) =>
+        WithUtf8(aumid, static utf8 =>
+        {
+            if (utf8.IsEmpty)
+            {
+                return [];
+            }
+
+            VnOwnedBytes owned = default;
+            fixed (byte* p = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_notify_load_aumid_logo(p, (uint)utf8.Length, &owned),
+                    nameof(vn_notify_load_aumid_logo));
+            }
+
+            try
+            {
+                ReadOnlySpan<byte> span = owned.AsSpan();
+                return span.IsEmpty ? [] : span.ToArray();
+            }
+            finally
+            {
+                owned.Free();
+            }
         });
 
     internal static VnAiWindowVisualPod ComputeAiWindowVisual(in VnAiWindowVisualRequest request)
@@ -801,4 +878,46 @@ internal static unsafe partial class M05Native
             nameof(vn_calendar_scroll_step));
         return result;
     }
+
+    internal static (int Status, string Json) RunClaudeBridgeCustomOp(uint op, string dataDir, string settingsPath) =>
+        WithUtf8Pair(dataDir, settingsPath, (dirUtf8, setUtf8) =>
+        {
+            VnOwnedBytes owned = default;
+            int rc;
+            fixed (byte* pDir = dirUtf8)
+            fixed (byte* pSet = setUtf8)
+            {
+                var req = new VnNotifyActivateRequest
+                {
+                    AppIdUtf8 = (nint)pDir,
+                    AppNameUtf8 = (nint)pSet,
+                    IdLen = (uint)dirUtf8.Length,
+                    NameLen = (uint)setUtf8.Length,
+                };
+                rc = vn_claude_bridge_custom_op_v2(op, &req, &owned);
+            }
+
+            return (rc, CopyOwnedUtf8AndFree(ref owned));
+        });
+
+    internal static (int Status, string Content) RunAiUsageFileOp(uint op, string path, string? content = null, uint maxBytes = 0) =>
+        WithUtf8Pair(path, content, (pathUtf8, contentUtf8) =>
+        {
+            VnOwnedBytes owned = default;
+            int rc;
+            fixed (byte* pPath = pathUtf8)
+            fixed (byte* pContent = contentUtf8)
+            {
+                var req = new VnNotifyActivateRequest
+                {
+                    AppIdUtf8 = (nint)pPath,
+                    AppNameUtf8 = (nint)pContent,
+                    IdLen = (uint)pathUtf8.Length,
+                    NameLen = (uint)contentUtf8.Length,
+                };
+                rc = vn_ai_usage_file_op_v2(op, &req, maxBytes, &owned);
+            }
+
+            return (rc, CopyOwnedUtf8AndFree(ref owned));
+        });
 }

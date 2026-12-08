@@ -32,19 +32,20 @@ public sealed partial class ClipboardTray
     private void RefreshCardViewport(FrameworkElement element)
         => RefreshCardViewportVisibility(element, IsCardInViewport(element));
 
-    private void RefreshCardViewportVisibility(FrameworkElement element, bool visible)
+    private void RefreshCardViewportVisibility(FrameworkElement element, bool visible, bool instant = false)
     {
         if (element.DataContext is not ClipboardCardViewModel card || !_realizedCardElements.Contains(element)) return;
         bool inStaggerEntrance = _entranceStaggerVersion == _motionVersion && _entranceStaggerVersion > 0 && !_trayLeaving;
         if (inStaggerEntrance) visible = true;
+        bool skipViewportFade = AnimationConfig.ReduceMotion || inStaggerEntrance || instant;
         if (!_cardViewportStates.TryGetValue(element, out var state) || !ReferenceEquals(state.Card, card))
         {
             ForgetCardViewport(element);
             if (element is not Border { Child: FrameworkElement presentation }) return;
             state = new CardViewportState(card, presentation);
             _cardViewportStates.Add(element, state);
-            presentation.Opacity = inStaggerEntrance ? 1 : 0;
-            state.Translation.Y = AnimationConfig.ReduceMotion || inStaggerEntrance ? 0 : 6;
+            presentation.Opacity = skipViewportFade ? (visible ? 1 : 0) : 0;
+            state.Translation.Y = skipViewportFade ? 0 : 6;
             presentation.RenderTransform = state.Translation;
         }
 
@@ -54,7 +55,13 @@ public sealed partial class ClipboardTray
 
         if (state.Visible == visible)
         {
-            if (!visible && !retainPreview && !state.PreviewReleased && !_viewportMotions.Contains(state))
+            if (instant && visible)
+            {
+                CancelViewportMotion(state);
+                state.Presentation.Opacity = 1;
+                state.Translation.Y = 0;
+            }
+            else if (!visible && !retainPreview && !state.PreviewReleased && !_viewportMotions.Contains(state))
             {
                 CancelThumbnailLoad(element);
                 ReleaseCardPreview(card);
@@ -69,7 +76,7 @@ public sealed partial class ClipboardTray
         double opacity = visual.Opacity;
         double y = visual.RenderTransform.Value.OffsetY;
         visual.BeginAnimation(OpacityProperty, null);
-        if (AnimationConfig.ReduceMotion || inStaggerEntrance)
+        if (skipViewportFade)
         {
             CancelViewportMotion(state);
             visual.Opacity = visible ? 1 : 0;

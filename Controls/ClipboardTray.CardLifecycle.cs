@@ -25,6 +25,11 @@ public sealed partial class ClipboardTray
             }
         }
         _realizedCardElements.Add(element);
+        if (element.DataContext is ClipboardCardViewModel card &&
+            (!card.Entry.IsPersonal || _controller?.Store.IsPersonalUnlocked == true))
+        {
+            _ = TrySatisfyCachedIcons(card);
+        }
         RefreshCardAge(element);
         RefreshCardViewport(element);
         QueueCardContentRefresh();
@@ -77,6 +82,11 @@ public sealed partial class ClipboardTray
             ReleaseCardPreview(previous);
         }
         if (!_realizedCardElements.Contains(element)) return;
+        if (e.NewValue is ClipboardCardViewModel nextCard &&
+            (!nextCard.Entry.IsPersonal || _controller?.Store.IsPersonalUnlocked == true))
+        {
+            _ = TrySatisfyCachedIcons(nextCard);
+        }
         RefreshCardAge(element);
         RefreshCardViewport(element);
         QueueCardContentRefresh();

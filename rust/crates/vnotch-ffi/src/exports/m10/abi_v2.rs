@@ -25,21 +25,23 @@ use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
 
 use super::pods::{
     VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLogicalSessionChangeReq, VnLyricTimelineReq,
-    VnProgressRenderEvalOut, VnProgressRenderEvalReq, VnProgressTickPod, VnSubtitleFetchRequest,
-    VnTogglePinRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq, ensure_out_ptr,
-    read_bytes, read_i64_slice, read_req, read_utf8, to_status, write_out, write_owned_bytes,
+    VnMediaVolumeCommandReq, VnMediaVolumeResultPod, VnProgressRenderEvalOut,
+    VnProgressRenderEvalReq, VnProgressTickPod, VnSubtitleFetchRequest, VnTogglePinRequest,
+    VnVolumeSessionMatchReq, VnVolumeSessionScoreReq, ensure_out_ptr, read_bytes, read_i64_slice,
+    read_req, read_u32_slice, read_utf8, to_status, write_out, write_owned_bytes,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::{HandleRegistry, ImmortalRegistry};
 use crate::sys::m10::{
-    BrowserTabAction, LyricsSessionHost, MediaEngineHost, SpotifyCanvasHost, TransportAction,
-    acquire_media_event_session, create_media_event_session, destroy_media_event_session,
-    resolve_source_process_ids,
+    BrowserTabAction, LyricsSessionHost, MediaEngineHost, MediaSessionVolumeHost,
+    SpotifyCanvasHost, TransportAction, acquire_media_event_session, create_media_event_session,
+    destroy_media_event_session, resolve_source_process_ids,
 };
 
 static MEDIA_ENGINES: ImmortalRegistry<MediaEngineHost> = ImmortalRegistry::new();
 static LYRICS_SESSIONS: HandleRegistry<LyricsSessionHost> = HandleRegistry::new();
 static SPOTIFY_CANVASES: HandleRegistry<SpotifyCanvasHost> = HandleRegistry::new();
+static MEDIA_VOLUME_HOSTS: HandleRegistry<MediaSessionVolumeHost> = HandleRegistry::new();
 
 // ---------------------------------------------------------------------------
 // 0. M10 EventQueue Session Helpers (optional direct queue for Media/Lyrics)
@@ -710,5 +712,66 @@ pub extern "system" fn vn_lyrics_normalize_provider_order_v2(
         };
         let joined = normalize_provider_order(opt_raw).join("\n");
         write_owned_bytes(out_joined_utf8, joined.into_bytes())
+    })
+}
+
+/// Creates an opaque `MediaVolumeHandle` (`vn_media_volume_create`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_volume_create(out_handle: *mut i64) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_handle)?;
+        let handle = MEDIA_VOLUME_HOSTS
+            .insert(MediaSessionVolumeHost::new())
+            .map_err(to_status)?;
+        write_out(out_handle, handle)
+    })
+}
+
+/// Destroys a `MediaVolumeHandle` (`vn_media_volume_destroy`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_volume_destroy(handle: i64) -> i32 {
+    ffi_guard(|| {
+        if MEDIA_VOLUME_HOSTS.remove(handle) {
+            Ok(())
+        } else {
+            Err(VnStatus::InvalidArg)
+        }
+    })
+}
+
+/// Executes a coarse WASAPI per-session volume command (`0=Get, 1=Set, 2=ToggleMute, 3=Invalidate`) (`vn_media_volume_command_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_volume_command_v2(
+    handle: i64,
+    req: *const VnMediaVolumeCommandReq,
+    out_res: *mut VnMediaVolumeResultPod,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_res)?;
+        let host = MEDIA_VOLUME_HOSTS
+            .acquire(handle)
+            .ok_or(VnStatus::InvalidArg)?;
+        let r = read_req(req)?;
+        let src = read_utf8(r.source_app_utf8, r.source_app_len)?;
+        let pids = read_u32_slice(r.override_pids_ptr, r.override_pid_count)?;
+        let outcome = match r.op {
+            0 => host.try_get_volume(src, pids),
+            1 => host.try_set_volume(src, r.target_volume, pids),
+            2 => host.try_toggle_mute(src, pids),
+            3 => {
+                host.invalidate_cache();
+                Some((0.0, false))
+            }
+            _ => return Err(VnStatus::InvalidArg),
+        };
+        let pod = outcome.map_or_else(VnMediaVolumeResultPod::default, |(vol, muted)| {
+            VnMediaVolumeResultPod {
+                volume: vol,
+                is_muted: u8::from(muted),
+                succeeded: 1,
+                pad0: 0,
+            }
+        });
+        write_out(out_res, pod)
     })
 }

@@ -1469,6 +1469,97 @@ public partial class SettingsWindow
         HideCpp26Banner(markSeen: true);
     }
 
+    internal static readonly string DiscordInviteUrl = string.Concat("https://", "discord.gg/GqdpQNyHd");
+    private const string DiscordInviteNoticeKey = "discord-invite-GqdpQNyHd";
+    private bool _isDiscordBannerVisible;
+
+    public void ShowDiscordInviteBannerIfNeeded()
+    {
+        if (DiscordInviteBanner == null || HasSeenSettingNotice(DiscordInviteNoticeKey)) return;
+        if (_isDiscordBannerVisible && DiscordInviteBanner.Visibility == Visibility.Visible) return;
+
+        _isDiscordBannerVisible = true;
+        DiscordInviteBanner.Visibility = Visibility.Visible;
+
+        if (VNotch.Services.AnimationConfig.ReduceMotion)
+        {
+            DiscordInviteBanner.BeginAnimation(OpacityProperty, null);
+            DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            DiscordInviteBanner.Opacity = 1;
+            DiscordInviteTranslate.Y = 0;
+            return;
+        }
+
+        int fps = VNotch.Services.AnimationConfig.TargetFps;
+        var ease = new ExponentialEase { EasingMode = EasingMode.EaseOut, Exponent = 6 };
+        var delay = TimeSpan.FromMilliseconds(90);
+
+        DiscordInviteBanner.BeginAnimation(OpacityProperty, null);
+        DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        DiscordInviteBanner.Opacity = 0;
+        DiscordInviteTranslate.Y = 22;
+
+        var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(380)) { BeginTime = delay, EasingFunction = ease };
+        var slide = new DoubleAnimation(22, 0, TimeSpan.FromMilliseconds(380)) { BeginTime = delay, EasingFunction = ease };
+
+        Timeline.SetDesiredFrameRate(fade, fps);
+        Timeline.SetDesiredFrameRate(slide, fps);
+
+        DiscordInviteBanner.BeginAnimation(OpacityProperty, fade);
+        DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, slide);
+    }
+
+    public void HideDiscordInviteBanner(bool markSeen = true)
+    {
+        if (markSeen) _ = TryMarkSettingNoticeSeen(DiscordInviteNoticeKey);
+        if (DiscordInviteBanner == null || !_isDiscordBannerVisible) return;
+
+        _isDiscordBannerVisible = false;
+
+        if (VNotch.Services.AnimationConfig.ReduceMotion)
+        {
+            DiscordInviteBanner.BeginAnimation(OpacityProperty, null);
+            DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            DiscordInviteBanner.Opacity = 0;
+            DiscordInviteTranslate.Y = 22;
+            DiscordInviteBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        int fps = VNotch.Services.AnimationConfig.TargetFps;
+        var ease = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 5 };
+
+        var fade = new DoubleAnimation(DiscordInviteBanner.Opacity, 0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
+        var slide = new DoubleAnimation(DiscordInviteTranslate.Y, 22, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
+
+        Timeline.SetDesiredFrameRate(fade, fps);
+        Timeline.SetDesiredFrameRate(slide, fps);
+
+        fade.Completed += (_, _) =>
+        {
+            if (!_isDiscordBannerVisible)
+            {
+                DiscordInviteBanner.BeginAnimation(OpacityProperty, null);
+                DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                DiscordInviteBanner.Opacity = 0;
+                DiscordInviteTranslate.Y = 22;
+                DiscordInviteBanner.Visibility = Visibility.Collapsed;
+            }
+        };
+
+        DiscordInviteBanner.BeginAnimation(OpacityProperty, fade);
+        DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, slide);
+    }
+
+    private void DiscordBannerJoin_Click(object sender, RoutedEventArgs e)
+    {
+        HideDiscordInviteBanner(markSeen: true);
+        SafeLauncher.TryOpenUrl(DiscordInviteUrl);
+    }
+
+    private void DiscordBannerDismiss_Click(object sender, RoutedEventArgs e) =>
+        HideDiscordInviteBanner(markSeen: true);
+
     internal static int GetEffectiveGpuPreference(NotchSettings settings)
     {
         if (string.Equals(settings.NotchStyle, SkinLiquidGlass, StringComparison.OrdinalIgnoreCase) &&

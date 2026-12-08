@@ -522,6 +522,170 @@ pub const fn compute_volume_session_score(input: &VolumeSessionScoreInput) -> f6
     score
 }
 
+/// Active `ISimpleAudioVolume` lease lifetime in milliseconds (`3000 ms`).
+pub const VOLUME_LEASE_TTL_MS: u64 = 3_000;
+/// Process ID lookup cache lifetime in milliseconds (`1200 ms`).
+pub const PID_CACHE_TTL_MS: u64 = 1_200;
+/// Volume write threshold above which a muted session is automatically unmuted (`0.001`).
+pub const VOLUME_UNMUTE_THRESHOLD: f32 = 0.001;
+
+/// Candidate WASAPI audio session metadata passed into [`MediaVolumeMatchState`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VolumeCandidateSession<'a> {
+    /// Owning Windows process ID.
+    pub pid: u32,
+    /// `AudioSessionState` (`0 = Inactive`, `1 = Active`, `2 = Expired`).
+    pub state: i32,
+    /// `true` for the Windows system sounds session.
+    pub is_system_sounds: bool,
+    /// Current peak meter level (`0.0..=1.0`, or `0.0` when unavailable).
+    pub peak: f32,
+    /// Session display name.
+    pub display_name: &'a str,
+    /// Session identifier string.
+    pub session_id: &'a str,
+    /// Session instance identifier string.
+    pub instance_id: &'a str,
+}
+
+/// Pure safe session-matching and PID-caching state machine for `MediaSessionVolumeService`.
+#[derive(Debug, Default)]
+pub struct MediaVolumeMatchState {
+    last_source_app_id: String,
+    last_pid: u32,
+    last_session_id: String,
+    cached_pid_source: String,
+    cached_pids_at_ms: Option<u64>,
+    cached_pids: Vec<u32>,
+    pid_cache_version: u64,
+}
+
+impl MediaVolumeMatchState {
+    /// Clamps a raw scalar volume to `[0.0, 1.0]`, mapping `NaN` to `0.0`.
+    #[must_use]
+    pub const fn clamp_volume(volume: f32) -> f32 {
+        if volume.is_nan() {
+            0.0
+        } else {
+            volume.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Returns `true` when writing `clamped_volume` should clear an active mute state.
+    #[must_use]
+    pub const fn should_unmute_on_write(clamped_volume: f32, currently_muted: bool) -> bool {
+        currently_muted && clamped_volume > VOLUME_UNMUTE_THRESHOLD
+    }
+
+    /// Invalidates the cached PID snapshot (called when a browser audio helper restarts).
+    pub fn invalidate_pid_cache(&mut self) {
+        self.cached_pids_at_ms = None;
+        self.cached_pid_source.clear();
+        self.pid_cache_version = self.pid_cache_version.wrapping_add(1);
+    }
+
+    /// Returns the current PID cache generation counter.
+    #[must_use]
+    pub const fn pid_cache_version(&self) -> u64 {
+        self.pid_cache_version
+    }
+
+    /// Looks up fresh cached PIDs for `source_app_id` if within [`PID_CACHE_TTL_MS`].
+    #[must_use]
+    pub fn cached_pids(&self, source_app_id: &str, now_ms: u64) -> Option<&[u32]> {
+        let fetched = self.cached_pids_at_ms?;
+        if self.cached_pid_source.eq_ignore_ascii_case(source_app_id)
+            && now_ms.saturating_sub(fetched) < PID_CACHE_TTL_MS
+        {
+            Some(&self.cached_pids)
+        } else {
+            None
+        }
+    }
+
+    /// Stores resolved PIDs for `source_app_id` if no invalidation occurred in flight.
+    pub fn store_pids(
+        &mut self,
+        expected_version_and_now: (u64, u64),
+        source_app_id: &str,
+        pids: &[u32],
+    ) {
+        if self.pid_cache_version == expected_version_and_now.0 {
+            source_app_id.clone_into(&mut self.cached_pid_source);
+            self.cached_pids.clear();
+            self.cached_pids.extend_from_slice(pids);
+            self.cached_pids_at_ms = Some(expected_version_and_now.1);
+        }
+    }
+
+    /// Scores one candidate WASAPI session against `source_app_id` and `candidate_pids`.
+    #[must_use]
+    pub fn score_candidate(
+        &self,
+        cand: &VolumeCandidateSession<'_>,
+        source_app_id: &str,
+        candidate_pids: &[u32],
+    ) -> Option<f64> {
+        if cand.is_system_sounds || cand.state == 2 {
+            return None;
+        }
+        let process_match = candidate_pids.contains(&cand.pid);
+        let metadata_match = volume_session_matches_source(
+            cand.display_name,
+            cand.session_id,
+            cand.instance_id,
+            source_app_id,
+        );
+        if !process_match && !metadata_match {
+            return None;
+        }
+        let base = compute_volume_session_score(&VolumeSessionScoreInput {
+            process_match,
+            metadata_match,
+            same_source: source_app_id.eq_ignore_ascii_case(&self.last_source_app_id),
+            pid: cand.pid,
+            last_pid: self.last_pid,
+            same_session: cand.session_id.eq_ignore_ascii_case(&self.last_session_id),
+            state: cand.state,
+        });
+        let peak = if cand.peak.is_finite() {
+            f64::from(cand.peak.clamp(0.0, 1.0)) * 100.0
+        } else {
+            0.0
+        };
+        Some(base + peak)
+    }
+
+    /// Selects the highest-scoring candidate session index and updates sticky match state.
+    pub fn select_best_index(
+        &mut self,
+        sessions: &[VolumeCandidateSession<'_>],
+        source_app_id: &str,
+        candidate_pids: &[u32],
+    ) -> Option<usize> {
+        if source_app_id.trim().is_empty() {
+            return None;
+        }
+        let mut best_idx = None;
+        let mut best_score = f64::NEG_INFINITY;
+        for (idx, sess) in sessions.iter().enumerate() {
+            if let Some(score) = self.score_candidate(sess, source_app_id, candidate_pids)
+                && score > best_score
+            {
+                best_score = score;
+                best_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = best_idx {
+            let chosen = &sessions[idx];
+            source_app_id.clone_into(&mut self.last_source_app_id);
+            self.last_pid = chosen.pid;
+            chosen.session_id.clone_into(&mut self.last_session_id);
+        }
+        best_idx
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -565,6 +729,34 @@ mod tests {
             "inst",
             "Spotify.exe"
         ));
+    }
+
+    #[test]
+    fn volume_match_state_handles_sticky_active_and_unmute_rules() {
+        let mut st = MediaVolumeMatchState::default();
+        let s_a = VolumeCandidateSession {
+            pid: 11,
+            state: 1,
+            peak: 0.9,
+            session_id: "first",
+            ..VolumeCandidateSession::default()
+        };
+        let s_b = VolumeCandidateSession {
+            pid: 11,
+            state: 1,
+            peak: 0.1,
+            session_id: "second",
+            ..VolumeCandidateSession::default()
+        };
+        assert_eq!(st.select_best_index(&[s_a, s_b], "fixture.exe", &[11]), Some(0));
+        let swapped_peaks = [
+            VolumeCandidateSession { peak: 0.0, ..s_a },
+            VolumeCandidateSession { peak: 1.0, ..s_b },
+        ];
+        assert_eq!(st.select_best_index(&swapped_peaks, "fixture.exe", &[11]), Some(0));
+        assert!(!MediaVolumeMatchState::should_unmute_on_write(0.001, true));
+        assert!(MediaVolumeMatchState::should_unmute_on_write(0.002, true));
+        assert!((MediaVolumeMatchState::clamp_volume(2.5) - 1.0).abs() < 1e-6);
     }
 
     fn miri_safe_proptest_config() -> ProptestConfig {

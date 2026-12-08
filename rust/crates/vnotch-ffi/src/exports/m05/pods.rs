@@ -123,6 +123,26 @@ pub struct VnBtNotifyCommandRequest {
 
 const _: () = assert!(size_of::<VnBtNotifyCommandRequest>() == 24);
 
+/// Request for `vn_power_bt_watcher_command` (`sizeof == 32`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnBtWatcherCommandRequest {
+    /// Optional UTF-8 AEP device identifier (`null` when `id_len == 0`).
+    pub id_utf8: *const u8,
+    /// Optional UTF-8 device display name (`null` when `name_len == 0`).
+    pub name_utf8: *const u8,
+    /// Byte length of `id_utf8`.
+    pub id_len: u32,
+    /// Byte length of `name_utf8`.
+    pub name_len: u32,
+    /// Operation code (`0 = Stop`, `1 = StartOs`, `2 = StartSynthetic`, `3 = CompleteEnum`, `4 = Added`, `5 = Removed`, `6 = NextRestartDelay`).
+    pub op: u32,
+    /// Explicit natural alignment padding.
+    pub pad0: u32,
+}
+
+const _: () = assert!(size_of::<VnBtWatcherCommandRequest>() == 32);
+
 /// Request for `vn_notify_activate_app` (`sizeof == 24`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

@@ -2738,6 +2738,7 @@
                                     </StackPanel>
 
                                     <Grid x:Name="AnimatedLyricsLayer"
+                                          Background="Transparent"
                                           ClipToBounds="True"
                                           VerticalAlignment="Stretch">
                                         <TextBlock x:Name="LyricTextA"

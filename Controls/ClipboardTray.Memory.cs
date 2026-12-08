@@ -20,12 +20,12 @@ public partial class ClipboardTray
 
     private UiScheduledTimer CreateCacheReleaseTimer()
     {
-        var timer = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(15) };
+        var timer = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(60) };
         timer.Tick += async (_, _) =>
         {
             timer.Stop();
             if (_disposed || IsVisible || _controller == null) return;
-            ReleaseCardPreviews();
+            ReleaseIdleCardBitmaps();
             TrimPagedCardsOnIdle();
             FileIconProvider.TrimCache(IdleRetainedIconCap);
             using var cancellation = new CancellationTokenSource();
@@ -66,6 +66,22 @@ public partial class ClipboardTray
         _cards.ReplaceAll(kept);
         _hasMoreResults = true;
         _nextSearchOffset = IdleRetainedCardCap;
+    }
+
+    private void ReleaseIdleCardBitmaps()
+    {
+        for (int i = 0; i < _cards.Count; i++)
+        {
+            var card = _cards[i];
+            if (card.Entry.IsPersonal || card.Entry.IsSensitive)
+            {
+                ReleaseCardPreview(card);
+            }
+            else if (i >= 6)
+            {
+                card.Image = null;
+            }
+        }
     }
 
     private void CancelCacheRelease()

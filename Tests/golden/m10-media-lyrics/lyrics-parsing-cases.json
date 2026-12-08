@@ -114,15 +114,15 @@
   "providerOrderCases": [
     {
       "raw": null,
-      "expected": ["AMLL TTML DB", "NetEase", "Kugou", "QQ Music", "LRCLIB", "lrc mux"]
+      "expected": ["BiniLyrics", "BetterLyrics", "BetterLyrics Portato", "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "LyricsPlus", "SimpMusic", "Unison", "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "LRCLIB", "Musixmatch", "Genius"]
     },
     {
       "raw": "LRCLIB,NetEase,lrc mux",
-      "expected": ["AMLL TTML DB", "NetEase", "Kugou", "QQ Music", "LRCLIB", "lrc mux"]
+      "expected": ["BiniLyrics", "BetterLyrics", "BetterLyrics Portato", "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "LyricsPlus", "SimpMusic", "Unison", "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "LRCLIB", "Musixmatch", "Genius"]
     },
     {
-      "raw": "QQ Music, LRCLIB, unknown, QQ Music",
-      "expected": ["QQ Music", "LRCLIB", "AMLL TTML DB", "NetEase", "Kugou", "lrc mux"]
+      "raw": "LyricsPlus, LRCLIB, unknown, LyricsPlus",
+      "expected": ["LyricsPlus", "LRCLIB", "BiniLyrics", "BetterLyrics", "BetterLyrics Portato", "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "SimpMusic", "Unison", "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "Musixmatch", "Genius"]
     }
   ]
 }

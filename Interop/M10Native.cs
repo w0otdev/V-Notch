@@ -198,6 +198,26 @@ internal static unsafe partial class M10Native
         public uint CurrKeyLen;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnMediaVolumeCommandReq
+    {
+        public byte* SourceAppUtf8;
+        public uint* OverridePidsPtr;
+        public uint SourceAppLen;
+        public uint OverridePidCount;
+        public uint Op;
+        public float TargetVolume;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnMediaVolumeResultPod
+    {
+        public float Volume;
+        public byte IsMuted;
+        public byte Succeeded;
+        public ushort Pad0;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_media_artwork_detect_bounds(
         VnArtworkBoundsRequest* req,

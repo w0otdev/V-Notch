@@ -1,415 +1,245 @@
 using System;
-using System.Collections.Concurrent;
-using System.Linq;
+using System.Text.Json;
 using System.Threading;
-using System.Threading.Tasks;
+using System.Windows;
 using System.Windows.Threading;
 using VNotch.Interop;
-using Windows.Devices.Enumeration;
 
 namespace VNotch.Services;
 
+/// <summary>
+/// Thin WPF event facade over native Rust M05 <see cref="PowerBtMonitorHandle"/> WinRT AEP Bluetooth watcher.
+/// </summary>
 public sealed class BluetoothMonitorService : IDisposable
 {
-    private const string LogTag = "BLUETOOTH";
     internal const int MaxConsecutiveRestarts = 5;
-    private const int BaseRestartDelayMs = 500;
-    private const int MaxRestartDelayMs = 30_000;
 
-    private DeviceWatcher? _watcher;
-    private readonly ConcurrentDictionary<string, BluetoothDeviceInfo> _knownDevices = new();
-    private readonly object _deviceChangeLock = new();
+    private readonly object _gate = new();
     private readonly Dispatcher _dispatcher;
-    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
-    private readonly Action _restartAction;
-    private CancellationTokenSource? _restartCts;
-    private int _consecutiveRestarts;
+    private readonly M05SessionChannel _session;
+    private readonly bool _ownsSession;
+    private readonly PowerBtMonitorHandle _handle;
+    private IDisposable? _subscription;
+    private int _generation;
+    private bool _running;
     private volatile bool _disposed;
-    private volatile bool _isInitialEnumerationComplete;
+
     public event EventHandler<BluetoothDeviceInfo>? DeviceConnected;
     public event EventHandler<BluetoothDeviceInfo>? DeviceDisconnected;
 
-    public BluetoothMonitorService() : this(System.Windows.Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher)
+    public BluetoothMonitorService()
+        : this(Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher)
     {
     }
 
     public BluetoothMonitorService(Dispatcher dispatcher)
-        : this(dispatcher, delayAsync: null, restartAction: null)
-    {
-    }
-
-    internal BluetoothMonitorService(
-        Dispatcher dispatcher,
-        Func<TimeSpan, CancellationToken, Task>? delayAsync,
-        Action? restartAction)
     {
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
-        _delayAsync = delayAsync ?? (static (delay, ct) => Task.Delay(delay, ct));
-        _restartAction = restartAction ?? Start;
+        bool useShared = Application.Current is not null;
+        _session = useShared ? M05SessionChannel.Shared : new M05SessionChannel();
+        _ownsSession = !useShared;
+        _handle = PowerBtMonitorHandle.Create(_session.SessionId);
     }
 
-    public void Start()
+    public void Start() => StartInternal(M05Native.BtWatcherOpStartOs, requirePump: true);
+
+    internal void StartSyntheticForTest() =>
+        StartInternal(M05Native.BtWatcherOpStartSynthetic, requirePump: false);
+
+    private void StartInternal(uint startOp, bool requirePump)
     {
-        lock (_deviceChangeLock)
+        lock (_gate)
         {
-            if (_disposed || _watcher != null) return;
-
-            try
+            if (_disposed || _running)
             {
-                string aqsFilter = "System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\"" +
-                                   " AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True";
-
-                string[] requestedProperties = new[]
-                {
-                    "System.ItemNameDisplay",
-                    "System.Devices.Aep.DeviceAddress",
-                    "System.Devices.Aep.IsConnected",
-                    "System.Devices.Aep.Category"
-                };
-
-                _isInitialEnumerationComplete = false;
-                _knownDevices.Clear();
-
-                _watcher = DeviceInformation.CreateWatcher(
-                    aqsFilter,
-                    requestedProperties,
-                    DeviceInformationKind.AssociationEndpoint);
-
-                _watcher.Added += Watcher_Added;
-                _watcher.Updated += Watcher_Updated;
-                _watcher.Removed += Watcher_Removed;
-                _watcher.EnumerationCompleted += Watcher_EnumerationCompleted;
-                _watcher.Stopped += Watcher_Stopped;
-
-                _watcher.Start();
-                RuntimeLog.Log(LogTag, "DeviceWatcher started");
+                return;
             }
-            catch (Exception ex)
+
+            _running = true;
+            Interlocked.Increment(ref _generation);
+            _subscription ??= _session.Subscribe(OnSessionEvent, requireBackgroundPump: requirePump);
+            _handle.WatcherCommand(startOp);
+        }
+    }
+
+    public void Stop()
+    {
+        IDisposable? sub;
+        lock (_gate)
+        {
+            Interlocked.Increment(ref _generation);
+            _running = false;
+            sub = _subscription;
+            _subscription = null;
+            if (!_handle.IsClosed && !_handle.IsInvalid)
             {
-                RuntimeLog.Error(LogTag, ex, "Failed to start DeviceWatcher");
-                StopCore(resetRestartCounter: false);
+                _handle.WatcherCommand(M05Native.BtWatcherOpStop);
             }
         }
+
+        sub?.Dispose();
     }
 
-    public void Stop() => StopCore(resetRestartCounter: true);
-
-    private void StopCore(bool resetRestartCounter)
+    internal void CompleteEnumerationForTest()
     {
-        DeviceWatcher? watcher;
-        lock (_deviceChangeLock)
+        lock (_gate)
         {
-            CancelPendingRestartLocked();
-            if (resetRestartCounter)
-                _consecutiveRestarts = 0;
-
-            watcher = DetachWatcherStateLocked();
-            if (watcher == null) return;
-        }
-
-        DetachAndStopWatcher(watcher);
-    }
-
-    private DeviceWatcher? DetachWatcherStateLocked()
-    {
-        DeviceWatcher? watcher = _watcher;
-        _watcher = null;
-        _isInitialEnumerationComplete = false;
-        _knownDevices.Clear();
-        return watcher;
-    }
-
-    private void DetachAndStopWatcher(DeviceWatcher watcher)
-    {
-        try
-        {
-            watcher.Added -= Watcher_Added;
-            watcher.Updated -= Watcher_Updated;
-            watcher.Removed -= Watcher_Removed;
-            watcher.EnumerationCompleted -= Watcher_EnumerationCompleted;
-            watcher.Stopped -= Watcher_Stopped;
-
-            if (watcher.Status == DeviceWatcherStatus.Started ||
-                watcher.Status == DeviceWatcherStatus.EnumerationCompleted)
+            if (_disposed || !_running)
             {
-                watcher.Stop();
+                return;
             }
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Error(LogTag, ex, "Failed to stop DeviceWatcher");
+
+            _handle.WatcherCommand(M05Native.BtWatcherOpCompleteEnum);
         }
     }
 
-    private void Watcher_Added(DeviceWatcher sender, DeviceInformation device)
+    internal bool IsInitialEnumerationCompleteForTest
     {
-        lock (_deviceChangeLock)
+        get
         {
-            if (_disposed || !ReferenceEquals(sender, _watcher)) return;
-            var info = CreateDeviceInfo(device);
-            if (info != null) AddDevice(info);
+            lock (_gate)
+            {
+                return !_disposed && _running && _handle.WatcherCommand(uint.MaxValue) != 0;
+            }
         }
     }
 
     internal void AddDevice(BluetoothDeviceInfo info)
     {
-        lock (_deviceChangeLock)
+        ArgumentNullException.ThrowIfNull(info);
+        lock (_gate)
         {
-            if (_disposed || !_knownDevices.TryAdd(info.Id, info)) return;
-            RuntimeLog.Log(LogTag, $"Device connected: {info.Name} ({info.DeviceType})");
-            if (_isInitialEnumerationComplete)
-                PublishDeviceChange(info, connected: true);
-        }
-    }
-
-    private void Watcher_Updated(DeviceWatcher sender, DeviceInformationUpdate update)
-    {
-        lock (_deviceChangeLock)
-        {
-            if (_disposed || !ReferenceEquals(sender, _watcher)) return;
-            if (update.Properties.TryGetValue("System.Devices.Aep.IsConnected", out var connectedObj)
-                && connectedObj is bool isConnected)
+            if (_disposed)
             {
-                if (!isConnected)
-                {
-                    RemoveDevice(update.Id);
-                }
-                else if (!_knownDevices.ContainsKey(update.Id))
-                {
-                    string deviceName = update.Properties.TryGetValue("System.ItemNameDisplay", out var nameObj)
-                        && nameObj is string displayName && !string.IsNullOrWhiteSpace(displayName)
-                        ? displayName
-                        : ExtractNameFromId(update.Id);
-                    var info = new BluetoothDeviceInfo
-                    {
-                        Id = update.Id,
-                        Name = deviceName,
-                        DeviceType = DetectDeviceType(deviceName)
-                    };
-                    AddDevice(info);
-                }
+                return;
             }
-        }
-    }
 
-    private void Watcher_Removed(DeviceWatcher sender, DeviceInformationUpdate update)
-    {
-        lock (_deviceChangeLock)
-        {
-            if (_disposed || !ReferenceEquals(sender, _watcher)) return;
-            RemoveDevice(update.Id);
+            if (!_running)
+            {
+                StartSyntheticForTest();
+            }
+
+            _handle.WatcherCommand(M05Native.BtWatcherOpDeviceAdded, info.Id, info.Name);
         }
+
+        _session.DrainEvents();
     }
 
     internal void RemoveDevice(string id)
     {
-        lock (_deviceChangeLock)
+        lock (_gate)
         {
-            if (_disposed) return;
-            if (_knownDevices.TryRemove(id, out var removed))
+            if (_disposed || !_running)
             {
-                RuntimeLog.Log(LogTag, $"Device removed: {removed.Name}");
-                if (_isInitialEnumerationComplete)
-                    PublishDeviceChange(removed, connected: false);
-            }
-        }
-    }
-
-    private void PublishDeviceChange(BluetoothDeviceInfo info, bool connected)
-    {
-        if (_dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished) return;
-        var watcher = _watcher;
-        _dispatcher.BeginInvoke(() =>
-        {
-            if (_disposed || !_isInitialEnumerationComplete || !ReferenceEquals(watcher, _watcher)) return;
-            if (connected) DeviceConnected?.Invoke(this, info);
-            else DeviceDisconnected?.Invoke(this, info);
-        });
-    }
-
-    private void Watcher_EnumerationCompleted(DeviceWatcher sender, object args)
-    {
-        lock (_deviceChangeLock)
-        {
-            if (_disposed || sender == null || !ReferenceEquals(sender, _watcher)) return;
-            _isInitialEnumerationComplete = true;
-            _consecutiveRestarts = 0;
-            RuntimeLog.Log(LogTag, $"Initial enumeration complete. {_knownDevices.Count} device(s) connected.");
-        }
-    }
-
-    private void Watcher_Stopped(DeviceWatcher sender, object args)
-    {
-        if (_disposed || sender == null || _dispatcher.HasShutdownStarted) return;
-        _dispatcher.BeginInvoke(() =>
-        {
-            DeviceWatcher? stoppedWatcher;
-            TimeSpan delay;
-            CancellationTokenSource? restartCts;
-            lock (_deviceChangeLock)
-            {
-                if (_disposed || !ReferenceEquals(sender, _watcher)) return;
-                stoppedWatcher = DetachWatcherStateLocked();
-                if (!TryPrepareRestartLocked(out delay, out restartCts))
-                    restartCts = null;
+                return;
             }
 
-            if (stoppedWatcher != null)
-                DetachAndStopWatcher(stoppedWatcher);
+            _handle.WatcherCommand(M05Native.BtWatcherOpDeviceRemoved, id);
+        }
 
-            if (restartCts != null)
-                ExecuteDelayedRestartAsync(delay, restartCts).SafeFireAndForget(LogTag);
-        });
+        _session.DrainEvents();
     }
 
-    internal static TimeSpan ComputeRestartDelay(int attempt)
+    internal bool TryNextRestartDelayForTest(out TimeSpan delay)
     {
-        int exponent = Math.Clamp(attempt, 0, 10);
-        int delayMs = Math.Min(MaxRestartDelayMs, BaseRestartDelayMs * (1 << exponent));
-        return TimeSpan.FromMilliseconds(delayMs);
-    }
-
-    internal bool TryScheduleRestartForTest()
-    {
-        TimeSpan delay;
-        CancellationTokenSource? restartCts;
-        lock (_deviceChangeLock)
+        lock (_gate)
         {
-            if (_disposed || !TryPrepareRestartLocked(out delay, out restartCts))
+            if (_disposed)
+            {
+                delay = TimeSpan.Zero;
                 return false;
-        }
-
-        ExecuteDelayedRestartAsync(delay, restartCts!).SafeFireAndForget(LogTag);
-        return true;
-    }
-
-    private bool TryPrepareRestartLocked(out TimeSpan delay, out CancellationTokenSource? restartCts)
-    {
-        if (_disposed || _consecutiveRestarts >= MaxConsecutiveRestarts)
-        {
-            if (!_disposed && _consecutiveRestarts == MaxConsecutiveRestarts)
-                RuntimeLog.Warn(LogTag, $"DeviceWatcher stopped {MaxConsecutiveRestarts} consecutive times; pausing auto-restart.");
-
-            delay = TimeSpan.Zero;
-            restartCts = null;
-            return false;
-        }
-
-        delay = ComputeRestartDelay(_consecutiveRestarts);
-        _consecutiveRestarts++;
-        CancelPendingRestartLocked();
-        restartCts = new CancellationTokenSource();
-        _restartCts = restartCts;
-        return true;
-    }
-
-    private void CancelPendingRestartLocked()
-    {
-        var cts = _restartCts;
-        _restartCts = null;
-        if (cts == null) return;
-
-        try { cts.Cancel(); }
-        catch (ObjectDisposedException) { /* Already disposed by ExecuteDelayedRestartAsync. */ }
-    }
-
-    private async Task ExecuteDelayedRestartAsync(TimeSpan delay, CancellationTokenSource restartCts)
-    {
-        try
-        {
-            await _delayAsync(delay, restartCts.Token).ConfigureAwait(false);
-            if (_disposed || _dispatcher.HasShutdownStarted) return;
-
-            await _dispatcher.InvokeAsync(() =>
-            {
-                lock (_deviceChangeLock)
-                {
-                    if (_disposed || !ReferenceEquals(_restartCts, restartCts) || restartCts.IsCancellationRequested)
-                        return;
-
-                    _restartCts = null;
-                }
-
-                _restartAction();
-            }).Task.ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            // Explicit Stop() or Dispose() canceled the scheduled restart.
-        }
-        finally
-        {
-            lock (_deviceChangeLock)
-            {
-                if (ReferenceEquals(_restartCts, restartCts))
-                    _restartCts = null;
             }
 
-            restartCts.Dispose();
+            long ms = _handle.WatcherCommand(M05Native.BtWatcherOpNextRestartDelay);
+            if (ms < 0)
+            {
+                delay = TimeSpan.Zero;
+                return false;
+            }
+
+            delay = TimeSpan.FromMilliseconds(ms);
+            return true;
         }
     }
 
-    private static BluetoothDeviceInfo? CreateDeviceInfo(DeviceInformation device)
+    internal static TimeSpan ComputeRestartDelay(int attempt) =>
+        TimeSpan.FromMilliseconds(M05Native.ComputeBtRestartDelayMs(attempt));
+
+    public static BluetoothDeviceType DetectDeviceType(string name) =>
+        string.IsNullOrEmpty(name)
+            ? BluetoothDeviceType.Unknown
+            : (BluetoothDeviceType)M05Native.DetectBtDeviceType(name);
+
+    private void OnSessionEvent(string kind, JsonElement ev)
     {
-        if (string.IsNullOrWhiteSpace(device.Name))
-            return null;
-
-        var deviceType = DetectDeviceType(device.Name);
-
-        return new BluetoothDeviceInfo
+        if (_disposed || !string.Equals(kind, "btDeviceConnection", StringComparison.Ordinal))
         {
-            Id = device.Id,
-            Name = device.Name,
-            DeviceType = deviceType
+            return;
+        }
+
+        int expectedGen;
+        lock (_gate)
+        {
+            if (_disposed || !_running)
+            {
+                return;
+            }
+
+            expectedGen = Volatile.Read(ref _generation);
+        }
+
+        bool connected = ev.TryGetProperty("connected", out JsonElement c) && c.ValueKind == JsonValueKind.True;
+        string id = ev.TryGetProperty("id", out JsonElement i) ? i.GetString() ?? string.Empty : string.Empty;
+        string name = ev.TryGetProperty("name", out JsonElement n) ? n.GetString() ?? string.Empty : string.Empty;
+        int devType = ev.TryGetProperty("deviceType", out JsonElement t) && t.TryGetInt32(out int parsed)
+            ? parsed
+            : 0;
+
+        var info = new BluetoothDeviceInfo
+        {
+            Id = id,
+            Name = name,
+            DeviceType = Enum.IsDefined(typeof(BluetoothDeviceType), devType)
+                ? (BluetoothDeviceType)devType
+                : BluetoothDeviceType.Unknown,
         };
-    }
 
-    public static BluetoothDeviceType DetectDeviceType(string name)
-    {
-        if (string.IsNullOrEmpty(name))
+        if (_dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
         {
-            return BluetoothDeviceType.Unknown;
+            return;
         }
 
-        return (BluetoothDeviceType)M05Native.DetectBtDeviceType(name);
-    }
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed || !_running || Volatile.Read(ref _generation) != expectedGen)
+            {
+                return;
+            }
 
-    private static string ExtractNameFromId(string id) =>
-        string.IsNullOrEmpty(id) ? string.Empty : M05Native.ExtractBtNameFromId(id);
+            if (connected)
+            {
+                DeviceConnected?.Invoke(this, info);
+            }
+            else
+            {
+                DeviceDisconnected?.Invoke(this, info);
+            }
+        });
+    }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        Stop();
-
-        if (_watcher != null)
+        if (_disposed)
         {
-            _watcher.Added -= Watcher_Added;
-            _watcher.Updated -= Watcher_Updated;
-            _watcher.Removed -= Watcher_Removed;
-            _watcher.EnumerationCompleted -= Watcher_EnumerationCompleted;
-            _watcher.Stopped -= Watcher_Stopped;
-            _watcher = null;
+            return;
         }
 
-        _knownDevices.Clear();
+        _disposed = true;
+        Stop();
+        _handle.Dispose();
+        if (_ownsSession)
+        {
+            _session.Dispose();
+        }
     }
-}
-public sealed class BluetoothDeviceInfo
-{
-    public string Id { get; set; } = string.Empty;
-    public string Name { get; set; } = string.Empty;
-    public BluetoothDeviceType DeviceType { get; set; } = BluetoothDeviceType.Unknown;
-}
-public enum BluetoothDeviceType
-{
-    Unknown,
-    Headphones,
-    Speaker,
-    Keyboard,
-    Mouse,
-    GameController,
-    Phone
 }

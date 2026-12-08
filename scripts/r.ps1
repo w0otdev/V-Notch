@@ -245,6 +245,10 @@ function Test-RustBuildNeeded {
             $stack.Push([IO.DirectoryInfo]::new($crateDir))
         }
     }
+    $localesDir = Join-Path $repoRoot "Locales"
+    if ([IO.Directory]::Exists($localesDir)) {
+        $stack.Push([IO.DirectoryInfo]::new($localesDir))
+    }
 
     while ($stack.Count -gt 0) {
         $cur = $stack.Pop()

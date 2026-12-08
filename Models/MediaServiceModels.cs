@@ -1,5 +1,85 @@
 namespace VNotch.Services;
 
+internal readonly record struct LyricWord(TimeSpan Start, TimeSpan End, int Offset, int Length);
+
+internal readonly record struct LyricLine(TimeSpan Time, string Text, LyricWord[]? Words = null);
+
+internal sealed record LyricsResult(List<LyricLine> Lines, string Provider);
+
+public enum ProgressState
+{
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Seeking,
+    Stopped,
+    Unknown,
+}
+
+public struct ProgressSnapshot
+{
+    public TimeSpan Position { get; set; }
+    public TimeSpan Duration { get; set; }
+    public bool IsPlaying { get; set; }
+    public bool IsYouTube { get; set; }
+    public double PlaybackRate { get; set; }
+    public bool IsSeekEnabled { get; set; }
+    public bool IsIndeterminate { get; set; }
+    public DateTime Timestamp { get; set; }
+    public long SequenceNumber { get; set; }
+}
+
+public struct UiProgressFrame
+{
+    public TimeSpan Position { get; set; }
+    public TimeSpan Duration { get; set; }
+    public bool ShowIndeterminate { get; set; }
+    public ProgressState State { get; set; }
+    public bool DurationJustChanged { get; set; }
+}
+
+public enum YouTubeLookupSource
+{
+    Unknown = 0,
+    OEmbed = 1,
+    DataApi = 2,
+}
+
+public sealed class YouTubeLookupResult
+{
+    public string? Id { get; init; }
+    public string? Author { get; init; }
+    public string? Title { get; init; }
+    public TimeSpan Duration { get; init; }
+    public string? ThumbnailUrl { get; init; }
+    public YouTubeLookupSource Source { get; init; } = YouTubeLookupSource.Unknown;
+}
+
+public sealed class BluetoothDeviceInfo
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public BluetoothDeviceType DeviceType { get; set; } = BluetoothDeviceType.Unknown;
+}
+
+public enum BluetoothDeviceType
+{
+    Unknown,
+    Headphones,
+    Speaker,
+    Keyboard,
+    Mouse,
+    GameController,
+    Phone,
+}
+
+public sealed class RecoverableAnimationException(string message, Exception innerException)
+    : Exception(message, innerException);
+
+public sealed class RecoverableMediaException(string message, Exception innerException)
+    : Exception(message, innerException);
+
 public sealed record PrivacyIndicatorState(
     bool MicrophoneInUse,
     bool CameraInUse,

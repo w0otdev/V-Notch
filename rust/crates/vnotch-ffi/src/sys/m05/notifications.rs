@@ -14,10 +14,17 @@ use vnotch_core::notify::{
     BannerMetrics, BannerMetricsInput, NotificationEvalInput, NotificationEvalResult,
     NotificationEvalScratch, SeenNotificationRing, compute_banner_metrics, extract_initials,
 };
+use windows::ApplicationModel::AppInfo;
+use windows::Foundation::{Size, TypedEventHandler};
+use windows::Storage::Streams::DataReader;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
-use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
+use windows::UI::Notifications::{
+    KnownNotificationBindings, NotificationKinds, UserNotification,
+    UserNotificationChangedEventArgs, UserNotificationChangedKind,
+};
+use windows::core::{HSTRING, Ref};
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::System::Threading::{
@@ -38,9 +45,28 @@ const MAX_RECENT_NOTIFICATIONS: usize = 64;
 const WINRT_POLL_INTERVAL: Duration = Duration::from_millis(1_100);
 const WINRT_EPOCH_TO_UNIX_100NS: i64 = 116_444_736_000_000_000;
 
+/// Enriched toast event payload delivered over `M05Event::AppNotificationReceived`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppNotificationEventPayload {
+    /// OS notification identifier.
+    pub notification_id: u32,
+    /// Notification creation timestamp in Unix milliseconds.
+    pub creation_unix_ms: i64,
+    /// Application User Model ID or executable path.
+    pub app_id: String,
+    /// Normalized application display name.
+    pub normalized_app: String,
+    /// Normalized single-line toast title.
+    pub normalized_title: String,
+    /// Normalized single- or two-line toast body.
+    pub normalized_body: String,
+}
+
 struct NotificationInner {
     enabled: AtomicBool,
     seeded: AtomicBool,
+    access_requested: AtomicBool,
     ring: Mutex<SeenNotificationRing>,
     scratch: Mutex<NotificationEvalScratch>,
     recent: Mutex<VecDeque<NotificationEvalResult>>,
@@ -63,16 +89,28 @@ impl NotificationInner {
             normalized_body: scratch.body.clone(),
         };
         if self.enabled.load(Ordering::Acquire) {
-            let mut recent = self.recent.lock();
-            if recent.len() >= MAX_RECENT_NOTIFICATIONS {
-                let _ = recent.pop_front();
-            }
-            recent.push_back(res.clone());
-            let _ = self
-                .events
-                .push(M05Event::AppNotificationReceived(res.clone()));
+            self.push_accepted_event(input, &res);
         }
         res
+    }
+
+    fn push_accepted_event(&self, input: NotificationEvalInput<'_>, res: &NotificationEvalResult) {
+        let mut recent = self.recent.lock();
+        if recent.len() >= MAX_RECENT_NOTIFICATIONS {
+            let _ = recent.pop_front();
+        }
+        recent.push_back(res.clone());
+        drop(recent);
+        let _ = self.events.push(M05Event::AppNotificationReceived(
+            AppNotificationEventPayload {
+                notification_id: input.notification_id,
+                creation_unix_ms: input.creation_unix_ms,
+                app_id: input.app_id.to_owned(),
+                normalized_app: res.normalized_app.clone(),
+                normalized_title: res.normalized_title.clone(),
+                normalized_body: res.normalized_body.clone(),
+            },
+        ));
     }
 
     fn seed_winrt_toasts(&self, toasts: impl IntoIterator<Item = UserNotification>, now_ms: i64) {
@@ -84,16 +122,22 @@ impl NotificationInner {
         }
     }
 
+    fn ensure_winrt_listener(&self) -> Option<UserNotificationListener> {
+        let listener = UserNotificationListener::Current().ok()?;
+        if !self.access_requested.swap(true, Ordering::AcqRel) {
+            let _ = listener.RequestAccessAsync().and_then(|op| op.join());
+        }
+        (listener.GetAccessStatus() == Ok(UserNotificationListenerAccessStatus::Allowed))
+            .then_some(listener)
+    }
+
     fn poll_winrt_notifications(&self) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        let Ok(listener) = UserNotificationListener::Current() else {
+        let Some(listener) = self.ensure_winrt_listener() else {
             return;
         };
-        if listener.GetAccessStatus() != Ok(UserNotificationListenerAccessStatus::Allowed) {
-            return;
-        }
         let Ok(list) = listener
             .GetNotificationsAsync(NotificationKinds::Toast)
             .and_then(|op| op.join())
@@ -157,6 +201,7 @@ impl NotificationMonitorHost {
             inner: Arc::new(NotificationInner {
                 enabled: AtomicBool::new(false),
                 seeded: AtomicBool::new(false),
+                access_requested: AtomicBool::new(false),
                 ring: Mutex::new(SeenNotificationRing::new()),
                 scratch: Mutex::new(NotificationEvalScratch::default()),
                 recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
@@ -250,9 +295,43 @@ impl NotificationMonitorHost {
     }
 }
 
+struct NotifyListenerGuard {
+    listener: UserNotificationListener,
+    token: i64,
+}
+
+impl Drop for NotifyListenerGuard {
+    fn drop(&mut self) {
+        let _ = self.listener.RemoveNotificationChanged(self.token);
+    }
+}
+
+fn try_attach_notification_changed(wake: &Arc<Notify>) -> Option<NotifyListenerGuard> {
+    let listener = UserNotificationListener::Current().ok()?;
+    let wake_cb = Arc::clone(wake);
+    let token = listener
+        .NotificationChanged(&TypedEventHandler::<
+            UserNotificationListener,
+            UserNotificationChangedEventArgs,
+        >::new(
+            move |_, args: Ref<'_, UserNotificationChangedEventArgs>| {
+                if args.as_ref().and_then(|a| a.ChangeKind().ok())
+                    == Some(UserNotificationChangedKind::Added)
+                {
+                    wake_cb.notify_one();
+                }
+                Ok(())
+            },
+        ))
+        .ok()?;
+    Some(NotifyListenerGuard { listener, token })
+}
+
 async fn run_winrt_notify_actor(inner: Arc<NotificationInner>, cancel: Arc<ActorCancel>) {
     let notifier = cancel.notifier();
     let wake = Arc::clone(&inner.wake);
+    poll_winrt_if_enabled(&inner).await;
+    let _push_guard = try_attach_notification_changed(&wake);
     let mut interval = tokio::time::interval(WINRT_POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -542,4 +621,35 @@ pub fn resolve_app_icon_source(app_id: &str, app_name: &str, title: &str) -> App
         mode: 0,
         value: extract_initials(title, app_name),
     }
+}
+
+/// Reads packaged/AUMID `64x64` logo stream bytes via WinRT `AppInfo::GetFromAppUserModelId`.
+#[must_use]
+pub fn read_aumid_logo_bytes(aumid: &str) -> Vec<u8> {
+    if aumid.trim().is_empty() {
+        return Vec::new();
+    }
+    try_read_aumid_logo(aumid).unwrap_or_default()
+}
+
+fn try_read_aumid_logo(aumid: &str) -> Option<Vec<u8>> {
+    let app = AppInfo::GetFromAppUserModelId(&HSTRING::from(aumid)).ok()?;
+    let display = app.DisplayInfo().ok()?;
+    let stream_ref = display
+        .GetLogo(Size {
+            Width: 64.0,
+            Height: 64.0,
+        })
+        .ok()?;
+    let stream = stream_ref.OpenReadAsync().ok()?.join().ok()?;
+    let size_u64 = stream.Size().ok()?;
+    if size_u64 == 0 || size_u64 > 2 * 1024 * 1024 {
+        return None;
+    }
+    let len = u32::try_from(size_u64).ok()?;
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let loaded = reader.LoadAsync(len).ok()?.join().ok()?;
+    let mut buf = vec![0u8; usize::try_from(loaded).ok()?];
+    reader.ReadBytes(&mut buf).ok()?;
+    Some(buf)
 }

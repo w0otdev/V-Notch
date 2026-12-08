@@ -192,11 +192,11 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
             {
                 CancelCacheRelease();
                 _animateResults = false;
-                if (_queryDirty)
+                if (_queryDirty && !IsEntranceWorkDeferred)
                 {
                     _searchTimer.Stop();
                     // Defer background query until entrance settles (420ms) for buttery 60/120fps opening
-                    _searchTimer.Interval = TimeSpan.FromMilliseconds(80);
+                    _searchTimer.Interval = TimeSpan.FromMilliseconds(420);
                     _searchTimer.Start();
                 }
             }

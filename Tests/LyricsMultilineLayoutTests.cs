@@ -250,6 +250,7 @@ public sealed class LyricsMultilineLayoutTests
             var widget = (Border)root.FindName("LyricsWidget");
             var innerGrid = (Grid)widget.Child;
             var layer = (Grid)root.FindName("AnimatedLyricsLayer");
+            Assert.NotNull(layer.Background);
             var lyricA = (TextBlock)root.FindName("LyricTextA");
             widget.Visibility = Visibility.Visible;
             widget.Opacity = 1;

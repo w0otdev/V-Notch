@@ -37,6 +37,15 @@ pub enum MediaEvent {
         /// Serialized [`MediaSnapshot`] payload.
         snapshot: MediaSnapshot,
     },
+    /// Early line-synced preview emitted while word-timed providers are still racing.
+    LyricsPreview {
+        /// Job ID returned by `vn_lyrics_fetch_async`.
+        job_id: u64,
+        /// Matched preview provider name.
+        provider: String,
+        /// Serialized parsed line-synced preview payload.
+        lyrics: ParsedLyrics,
+    },
     /// Async lyrics lookup completed.
     LyricsCompleted {
         /// Job ID returned by `vn_lyrics_fetch_async`.
@@ -85,7 +94,7 @@ pub fn runtime() -> Result<&'static Runtime, VnCoreError> {
         return Ok(rt);
     }
     let created = Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .thread_name("vnotch-media-rt")
         .build()

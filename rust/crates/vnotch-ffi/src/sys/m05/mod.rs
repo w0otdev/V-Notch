@@ -10,7 +10,6 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::runtime::{Builder as TokioBuilder, Runtime};
 use vnotch_core::VnCoreError;
-use vnotch_core::notify::NotificationEvalResult;
 use vnotch_core::power::{
     BatterySnapshot, BluetoothBatteryDevice, CountdownTickPod, WeatherForecast,
 };
@@ -54,6 +53,18 @@ pub enum M05Event {
         /// Optional AEP device identifier.
         id: String,
     },
+    /// Connected AEP Bluetooth device arrived or disconnected (`BluetoothMonitorService` replacement).
+    #[serde(rename_all = "camelCase")]
+    BtDeviceConnection {
+        /// `true` when connected (`DeviceConnected`), `false` when disconnected (`DeviceDisconnected`).
+        connected: bool,
+        /// AEP device identifier.
+        id: String,
+        /// Friendly display name.
+        name: String,
+        /// Classified `BluetoothDeviceType` discriminant (`0..=6`).
+        device_type: i32,
+    },
     /// Bluetooth notification banner show request.
     BtNotificationShow {
         /// Monotonic notification generation ID.
@@ -69,7 +80,7 @@ pub enum M05Event {
     /// Privacy capability or screen-recorder state transition.
     PrivacyChanged(PrivacyStateSnapshot),
     /// Newly accepted and normalized OS toast notification.
-    AppNotificationReceived(NotificationEvalResult),
+    AppNotificationReceived(AppNotificationEventPayload),
     /// Updated AI usage (`Codex` / `Claude`) and threshold alerts.
     AiUsageUpdated(AiUsageCombinedSnapshot),
     /// Updated Open-Meteo weather forecast (or cleared when disabled).

@@ -1,7 +1,7 @@
 //! Tokio `codex app-server --listen stdio://` + Win32 Job Object host, Claude bridge JSONC/files, and quota preview IPC.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -45,6 +45,7 @@ const CODEX_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const CODEX_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const AI_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_CLAUDE_SAMPLE_BYTES: usize = 8 * 1024;
+const MAX_CLAUDE_SETTINGS_BYTES: usize = 1024 * 1024;
 const MAX_CODEX_TOTAL_BYTES: usize = 1024 * 1024;
 const MAX_CODEX_LINE_BYTES: usize = 256 * 1024;
 const PREVIEW_WINDOW_MSG: &str = "VNotch.QuotaPreview.v1";
@@ -439,85 +440,165 @@ fn claude_bridge_dir() -> Option<PathBuf> {
         .map(|local| PathBuf::from(local).join("V-Notch").join("ai-usage"))
 }
 
-fn claude_bridge_script_path() -> Option<PathBuf> {
-    claude_bridge_dir().map(|d| d.join("claude-statusline.ps1"))
-}
-
 fn claude_bridge_sample_path() -> Option<PathBuf> {
     claude_bridge_dir().map(|d| d.join("claude.json"))
 }
 
-fn read_claude_settings_json() -> (bool, Option<String>) {
-    let Some(path) = claude_settings_path() else {
-        return (false, None);
+/// Validates that `path` and all existing ancestors contain zero NTFS reparse points.
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] if any existing ancestor is a reparse point.
+pub fn check_ai_usage_path(path: &Path) -> Result<(), VnCoreError> {
+    if has_reparse_point(path) {
+        return Err(VnCoreError::Failure(
+            "Usage files cannot follow symbolic links or junctions.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads a UTF-8 usage/settings file bounded to `max_bytes`, rejecting reparse points.
+///
+/// # Errors
+/// Returns [`VnCoreError::LimitExceeded`] when exceeding `max_bytes` or [`VnCoreError::Failure`] on I/O or reparse error.
+pub fn read_ai_usage_file(path: &Path, max_bytes: usize) -> Result<String, VnCoreError> {
+    check_ai_usage_path(path)?;
+    let meta = std::fs::metadata(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let cap_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > cap_u64 {
+        return Err(VnCoreError::LimitExceeded("Usage file too large."));
+    }
+    let file = std::fs::File::open(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(cap_u64.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    if raw.len() > max_bytes {
+        return Err(VnCoreError::LimitExceeded("Usage file too large."));
+    }
+    let text = String::from_utf8(raw).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
+}
+
+/// Atomically writes UTF-8 `content` to `path` after verifying zero reparse points.
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] on reparse violation or filesystem I/O failure.
+pub fn write_ai_usage_file_atomic(path: &Path, content: &str) -> Result<(), VnCoreError> {
+    atomic_write_checked(path, content.as_bytes())
+}
+
+fn backup_claude_settings(settings_path: &Path, original: &str) -> Result<(), VnCoreError> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let file_name = settings_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings.json");
+    let backup_name = format!("{file_name}.v-notch-backup-{nanos:032x}");
+    let backup_path = settings_path.with_file_name(backup_name);
+    atomic_write_checked(&backup_path, original.as_bytes())
+}
+
+/// Inspects Claude bridge state for explicit `(data_dir, settings_path)`.
+#[must_use]
+pub fn inspect_claude_bridge_at(data_dir: &Path, settings_path: &Path) -> ClaudeBridgeSetupStatus {
+    if check_ai_usage_path(settings_path).is_err() || !settings_path.is_file() {
+        return ClaudeBridgeSetupStatus::default();
+    }
+    let Ok(raw) = read_ai_usage_file(settings_path, MAX_CLAUDE_SETTINGS_BYTES) else {
+        return ClaudeBridgeSetupStatus::default();
     };
-    if !path.is_file() || has_reparse_point(&path) {
-        return (false, None);
+    let clean = strip_jsonc_comments_and_trailing_commas(&raw);
+    let script_path = data_dir.join("claude-statusline.ps1");
+    let expected_cmd = build_claude_bridge_command_utf8(&script_path.to_string_lossy());
+    inspect_claude_settings_json(Some(&clean), &expected_cmd)
+}
+
+/// Installs or repairs the Claude bridge for explicit `(data_dir, settings_path)`.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] on malformed JSON, [`VnCoreError::LimitExceeded`] on `> 1 MiB` settings, or [`VnCoreError::Failure`] on I/O/reparse failure.
+pub fn install_claude_bridge_at(
+    data_dir: &Path,
+    settings_path: &Path,
+) -> Result<ClaudeBridgeSetup, VnCoreError> {
+    check_ai_usage_path(settings_path)?;
+    let original = if settings_path.exists() {
+        Some(read_ai_usage_file(settings_path, MAX_CLAUDE_SETTINGS_BYTES)?)
+    } else {
+        None
+    };
+    let script_path = data_dir.join("claude-statusline.ps1");
+    let expected_cmd = build_claude_bridge_command_utf8(&script_path.to_string_lossy());
+    let (outcome, maybe_patched) =
+        patch_claude_settings_install(original.as_deref(), &expected_cmd)?;
+    atomic_write_checked(&script_path, CLAUDE_STATUSLINE_PS1.as_bytes())?;
+    if let Some(patched) = maybe_patched {
+        if let Some(ref orig_text) = original {
+            backup_claude_settings(settings_path, orig_text)?;
+        }
+        atomic_write_checked(settings_path, patched.as_bytes())?;
     }
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => (true, Some(strip_jsonc_comments_and_trailing_commas(&raw))),
-        Err(_) => (false, None),
+    Ok(outcome)
+}
+
+/// Removes the V-Notch `statusLine` entry from explicit `(data_dir, settings_path)` if owned.
+///
+/// # Errors
+/// Returns [`VnCoreError`] on malformed JSON, oversized file, reparse violation, or write failure.
+pub fn remove_claude_bridge_at(data_dir: &Path, settings_path: &Path) -> Result<bool, VnCoreError> {
+    if !settings_path.exists() {
+        return Ok(false);
     }
+    let original = read_ai_usage_file(settings_path, MAX_CLAUDE_SETTINGS_BYTES)?;
+    let script_path = data_dir.join("claude-statusline.ps1");
+    let expected_cmd = build_claude_bridge_command_utf8(&script_path.to_string_lossy());
+    let Some(patched) = patch_claude_settings_remove(&original, &expected_cmd)? else {
+        return Ok(false);
+    };
+    backup_claude_settings(settings_path, &original)?;
+    atomic_write_checked(settings_path, patched.as_bytes())?;
+    let sample_path = data_dir.join("claude.json");
+    check_ai_usage_path(&sample_path)?;
+    if sample_path.is_file() {
+        let _ = std::fs::remove_file(sample_path);
+    }
+    Ok(true)
 }
 
 /// Inspects `~/.claude/settings.json` and current process environment for Claude bridge readiness.
 #[must_use]
 pub fn inspect_claude_bridge() -> ClaudeBridgeSetupStatus {
-    let (exists, clean_json) = read_claude_settings_json();
-    let script_path =
-        claude_bridge_script_path().map_or_default(|p| p.to_string_lossy().into_owned());
-    let expected_cmd = build_claude_bridge_command_utf8(&script_path);
-    let mut status = inspect_claude_settings_json(clean_json.as_deref(), &expected_cmd);
-    status.has_settings_file = exists;
-    status
+    let (Some(dir), Some(settings)) = (claude_bridge_dir(), claude_settings_path()) else {
+        return ClaudeBridgeSetupStatus::default();
+    };
+    inspect_claude_bridge_at(&dir, &settings)
 }
 
 /// Deploys `claude-statusline.ps1` and idempotently patches `~/.claude/settings.json`.
 ///
 /// # Errors
-/// Returns [`VnCoreError::Failure`] on NTFS reparse violation or filesystem I/O error.
+/// Returns [`VnCoreError`] on NTFS reparse violation, JSON error, or filesystem I/O error.
 pub fn install_claude_bridge() -> Result<ClaudeBridgeSetup, VnCoreError> {
-    let script_path = claude_bridge_script_path()
+    let dir = claude_bridge_dir()
         .ok_or_else(|| VnCoreError::Failure("LOCALAPPDATA unavailable".to_owned()))?;
-    atomic_write_checked(&script_path, CLAUDE_STATUSLINE_PS1.as_bytes())?;
-
-    let settings_path = claude_settings_path()
+    let settings = claude_settings_path()
         .ok_or_else(|| VnCoreError::Failure("USERPROFILE unavailable".to_owned()))?;
-    let (_, existing) = read_claude_settings_json();
-    let expected_cmd = build_claude_bridge_command_utf8(&script_path.to_string_lossy());
-    let (outcome, maybe_patched) =
-        patch_claude_settings_install(existing.as_deref(), &expected_cmd)?;
-    if let Some(patched) = maybe_patched {
-        atomic_write_checked(&settings_path, patched.as_bytes())?;
-    }
-    Ok(outcome)
+    install_claude_bridge_at(&dir, &settings)
 }
 
 /// Removes the V-Notch `statusLine` entry from `~/.claude/settings.json` if owned by V-Notch.
 ///
 /// # Errors
-/// Returns [`VnCoreError::Failure`] on NTFS reparse violation or filesystem error.
+/// Returns [`VnCoreError`] on NTFS reparse violation, JSON error, or filesystem error.
 pub fn uninstall_claude_bridge() -> Result<(), VnCoreError> {
-    let settings_path = claude_settings_path()
+    let dir = claude_bridge_dir()
+        .ok_or_else(|| VnCoreError::Failure("LOCALAPPDATA unavailable".to_owned()))?;
+    let settings = claude_settings_path()
         .ok_or_else(|| VnCoreError::Failure("USERPROFILE unavailable".to_owned()))?;
-    let (exists, existing) = read_claude_settings_json();
-    if !exists {
-        return Ok(());
-    }
-    let script_path =
-        claude_bridge_script_path().map_or_default(|p| p.to_string_lossy().into_owned());
-    let expected_cmd = build_claude_bridge_command_utf8(&script_path);
-    if let Some(patched) =
-        patch_claude_settings_remove(existing.as_deref().unwrap_or(""), &expected_cmd)?
-    {
-        atomic_write_checked(&settings_path, patched.as_bytes())?;
-        if let Some(sample_path) = claude_bridge_sample_path()
-            && !has_reparse_point(&sample_path)
-            && sample_path.is_file()
-        {
-            let _ = std::fs::remove_file(sample_path);
-        }
-    }
+    let _ = remove_claude_bridge_at(&dir, &settings)?;
     Ok(())
 }
 

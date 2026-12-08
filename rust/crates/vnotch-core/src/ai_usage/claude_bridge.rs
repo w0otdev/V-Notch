@@ -304,10 +304,10 @@ fn parse_settings_object(
     };
     let clean = strip_jsonc_comments_and_trailing_commas(raw);
     let val: serde_json::Value = serde_json::from_str(&clean)
-        .map_err(|_| VnCoreError::Failure("Invalid Claude settings.".to_owned()))?;
+        .map_err(|_| VnCoreError::InvalidArg("Invalid Claude settings."))?;
     match val {
         serde_json::Value::Object(map) => Ok(map),
-        _ => Err(VnCoreError::Failure("Invalid Claude settings.".to_owned())),
+        _ => Err(VnCoreError::InvalidArg("Invalid Claude settings.")),
     }
 }
 

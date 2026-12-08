@@ -162,7 +162,11 @@ public partial class SettingsWindow
     private void SocialLink_Website_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "v-notch.vercel.app/"));
     private void SocialLink_GitHub_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "github.com/w0otdev/V-Notch"));
     private void SocialLink_Facebook_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "www.facebook.com/rain.107/"));
-    private void SocialLink_Discord_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "discord.com/users/298304189535092737"));
+    private void SocialLink_Discord_Click(object sender, RoutedEventArgs e)
+    {
+        HideDiscordInviteBanner(markSeen: true);
+        SafeLauncher.TryOpenUrl(DiscordInviteUrl);
+    }
     private void DonatePaypal_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "www.paypal.com/paypalme/PhuocLe678"));
     private void StarRepoButton_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "github.com/w0otdev/V-Notch"));
     private void ProjectVertex_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "github.com/w0otdev/Vertex"));
@@ -476,6 +480,8 @@ public partial class SettingsWindow
 
         if (RepoAnnouncementBanner is { Visibility: Visibility.Visible })
             AnimateExitOpacity(RepoAnnouncementBanner, 40);
+        if (DiscordInviteBanner is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(DiscordInviteBanner, 40);
         if (Cpp26PromptBanner is { Visibility: Visibility.Visible })
             AnimateExitOpacity(Cpp26PromptBanner, 40);
         if (RestartPromptBanner is { Visibility: Visibility.Visible })

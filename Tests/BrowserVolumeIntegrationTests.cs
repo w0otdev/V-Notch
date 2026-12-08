@@ -59,7 +59,7 @@ public sealed class BrowserVolumeIntegrationTests(ITestOutputHelper output)
         try
         {
             HashSet<uint> testPids = [];
-            using var service = new MediaSessionVolumeService(WindowsMediaAudioSessions.ReadAllEndpoints, _ => testPids, () => DateTime.UtcNow);
+            using var service = new MediaSessionVolumeService(() => testPids);
             // Only the new isolated browser processes can match this artificial source ID.
             const string source = "VNotch.ControlledBrowser.exe";
             using var lease = await WaitForActiveBrowserVolumeAsync(browser, processName, existingPids,

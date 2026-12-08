@@ -1326,4 +1326,99 @@ internal static unsafe partial class PlatformShellNative
             ArrayPool<byte>.Shared.Return(rented);
         }
     }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_file_icon_cache_op_v2(
+        uint packedOp,
+        ReadOnlySpan<byte> rawUtf8,
+        uint rawLen,
+        out int outSlot);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_file_icon_cache_invalidate_v2(
+        ReadOnlySpan<byte> pathUtf8,
+        uint pathLen,
+        int* outSlots3);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_file_icon_cache_trim_v2(
+        int maxEntries,
+        ulong* outMask4);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_file_icon_resolve_msc_target_v2(
+        ReadOnlySpan<byte> mscUtf8,
+        uint mscLen,
+        out int outIndex,
+        out VnOwnedBytes outPathUtf8);
+
+    internal static int IconCacheOp(uint op, uint kind, string? raw)
+    {
+        byte[]? rented = null;
+        try
+        {
+            ReadOnlySpan<byte> utf8 = EncodeUtf8(raw ?? string.Empty, stackalloc byte[512], out rented);
+            uint packed = (op & 0xFFu) | ((kind & 0xFFu) << 8);
+            return vn_file_icon_cache_op_v2(packed, utf8, (uint)utf8.Length, out int slot) == 0 ? slot : -1;
+        }
+        finally
+        {
+            ReturnBuffer(rented);
+        }
+    }
+
+    internal static void IconCacheInvalidate(string path, Span<int> outSlots3)
+    {
+        byte[]? rented = null;
+        try
+        {
+            ReadOnlySpan<byte> utf8 = EncodeUtf8(path, stackalloc byte[512], out rented);
+            fixed (int* pSlots = outSlots3)
+            {
+                _ = vn_file_icon_cache_invalidate_v2(utf8, (uint)utf8.Length, pSlots);
+            }
+        }
+        finally
+        {
+            ReturnBuffer(rented);
+        }
+    }
+
+    internal static void IconCacheTrim(int maxEntries, Span<ulong> outMask4)
+    {
+        fixed (ulong* pMask = outMask4)
+        {
+            _ = vn_file_icon_cache_trim_v2(maxEntries, pMask);
+        }
+    }
+
+    internal static bool TryResolveMscIconTarget(string mscPath, out string targetFile, out int iconIndex)
+    {
+        targetFile = string.Empty;
+        iconIndex = 0;
+        byte[]? rented = null;
+        VnOwnedBytes owned = default;
+        try
+        {
+            ReadOnlySpan<byte> utf8 = EncodeUtf8(mscPath, stackalloc byte[512], out rented);
+            if (vn_file_icon_resolve_msc_target_v2(utf8, (uint)utf8.Length, out iconIndex, out owned) != 0)
+            {
+                return false;
+            }
+
+            ReadOnlySpan<byte> span = owned.AsSpan();
+            if (span.IsEmpty)
+            {
+                return false;
+            }
+
+            targetFile = Encoding.UTF8.GetString(span);
+            return true;
+        }
+        finally
+        {
+            owned.Free();
+            ReturnBuffer(rented);
+        }
+    }
 }

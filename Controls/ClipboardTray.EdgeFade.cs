@@ -89,8 +89,17 @@ public sealed partial class ClipboardTray
 
     private void UpdateSearchMask(bool left, bool right)
     {
+        if (!left && !right && SearchBox.OpacityMask == null)
+        {
+            return;
+        }
+
         EnsureSearchMask();
         if (_searchMaskLeftStop == null || _searchMaskRightStop == null) return;
+        if (SearchBox.OpacityMask == null && _searchMask != null)
+        {
+            SearchBox.OpacityMask = _searchMask;
+        }
 
         if (SearchBox.ActualWidth > 0 && _searchMask != null)
         {
@@ -99,17 +108,24 @@ public sealed partial class ClipboardTray
             _searchMask.GradientStops[2].Offset = 1.0 - edge;
         }
 
-        AnimateMaskColor(_searchMaskLeftStop, left ? Colors.Transparent : Colors.Black);
-        AnimateMaskColor(_searchMaskRightStop, right ? Colors.Transparent : Colors.Black);
+        AnimateMaskColor(_searchMaskLeftStop, left ? Colors.Transparent : Colors.Black, detachWhenOpaque: !left && !right);
+        AnimateMaskColor(_searchMaskRightStop, right ? Colors.Transparent : Colors.Black, detachWhenOpaque: !left && !right);
     }
 
-    private void AnimateMaskColor(GradientStop stop, Color target)
+    private void AnimateMaskColor(GradientStop stop, Color target, bool detachWhenOpaque = false)
     {
-        if (stop.Color == target) return;
+        if (stop.Color == target)
+        {
+            if (detachWhenOpaque && _searchMaskLeftStop?.Color == Colors.Black && _searchMaskRightStop?.Color == Colors.Black)
+                SearchBox.OpacityMask = null;
+            return;
+        }
         if (AnimationConfig.ReduceMotion || !IsLoaded)
         {
             stop.BeginAnimation(GradientStop.ColorProperty, null);
             stop.Color = target;
+            if (detachWhenOpaque && _searchMaskLeftStop?.Color == Colors.Black && _searchMaskRightStop?.Color == Colors.Black)
+                SearchBox.OpacityMask = null;
             return;
         }
 
@@ -118,6 +134,14 @@ public sealed partial class ClipboardTray
             EasingFunction = TrayEase,
             FillBehavior = FillBehavior.HoldEnd
         };
+        if (detachWhenOpaque)
+        {
+            anim.Completed += (_, _) =>
+            {
+                if (_searchMaskLeftStop?.Color == Colors.Black && _searchMaskRightStop?.Color == Colors.Black)
+                    SearchBox.OpacityMask = null;
+            };
+        }
         Timeline.SetDesiredFrameRate(anim, AnimationConfig.TargetFps);
         stop.BeginAnimation(GradientStop.ColorProperty, anim);
     }
@@ -189,6 +213,11 @@ public sealed partial class ClipboardTray
             CardsFadeRight.Visibility = Visibility.Visible;
             if (!hadState || restoredFromGlass || previous.Left != left) AnimateSearchFade(CardsFadeLeft, left);
             if (!hadState || restoredFromGlass || previous.Right != right) AnimateSearchFade(CardsFadeRight, right);
+            return;
+        }
+        if (!left && !right)
+        {
+            element.OpacityMask = null;
             return;
         }
         double edge = Math.Min(0.12, 22 / element.ActualWidth);

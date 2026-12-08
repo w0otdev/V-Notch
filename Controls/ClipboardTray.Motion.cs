@@ -191,6 +191,61 @@ public sealed partial class ClipboardTray
         UpdateEdgeFade(Cards);
     }
 
+    /// <summary>
+    /// Lightweight entrance path when switching from another already-expanded notch tab:
+    /// <see cref="VNotch.Presenters.NotchContentTransitionPresenter"/> already slides and cross-fades
+    /// <c>SecondaryContent</c> as a single flat layer, so we settle inner layers at resting state
+    /// instead of stacking 20+ nested push-opacity clocks and vertical spring animations.
+    /// </summary>
+    internal void PrepareForViewSwitchEntrance()
+    {
+        _entranceWasHidden = false;
+        _trayLeaving = false;
+        ++_motionVersion;
+        _entranceStaggerVersion = 0;
+        _entranceAnimatedContainers.Clear();
+        DeferEntranceWork();
+        _animateResults = false;
+
+        ResetLayerForViewSwitch(SearchSurface);
+        if (ToolbarSurface.Visibility == Visibility.Visible) ResetLayerForViewSwitch(ToolbarSurface);
+        ResetLayerForViewSwitch(CategoryScroll);
+        ResetLayerForViewSwitch(Cards);
+
+        foreach (var item in _selectionContainers)
+            ResetCardMotion(item);
+        foreach (var element in _realizedCardElements)
+            RefreshCardViewportVisibility(element, IsCardInViewport(element), instant: true);
+
+        foreach (var panel in new FrameworkElement[] { LockPanel, ApprovalPanel, DetailPanel, EmptyText, EmptyDropSilhouette, StatusPanel, DeleteConfirmationPanel, LabelEditorPanel })
+        {
+            if (panel.IsVisible)
+            {
+                ResetLayerForViewSwitch(panel);
+                if (panel == DeleteConfirmationPanel) DeleteConfirmationBorder.RenderTransform = Transform.Identity;
+            }
+        }
+
+        if (LockPanel.IsVisible) QueuePasscodeFocus();
+        if (_trayDropBorderVisible && TrayDropBorder != null)
+        {
+            ++_trayDropBorderMotionVersion;
+            TrayDropBorder.BeginAnimation(OpacityProperty, null);
+            TrayDropBorder.Opacity = 1;
+            TrayDropBorder.Visibility = Visibility.Visible;
+        }
+
+        UpdateEdgeFade(Cards);
+    }
+
+    private static void ResetLayerForViewSwitch(FrameworkElement element)
+    {
+        bool ownsOpacity = element.ReadLocalValue(OpacityProperty) is double;
+        element.BeginAnimation(OpacityProperty, null);
+        if (ownsOpacity) element.Opacity = 1;
+        element.RenderTransform = Transform.Identity;
+    }
+
     public void BeginExit()
     {
         CancelCategoryReorder();

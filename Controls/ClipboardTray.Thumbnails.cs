@@ -37,9 +37,9 @@ public sealed partial class ClipboardTray
         CancelSearch();
         _searchTimer.Stop();
         _entranceWorkTimer ??= CreateEntranceWorkTimer();
-        // With no cards on screen only the header is animating (40 + 320 ms).
-        // A populated tray also waits for the final card's stagger to finish.
-        _entranceWorkTimer.Interval = TimeSpan.FromMilliseconds(_cards.Count == 0 ? 80 : 120);
+        // Wait until the 320-400ms shell expansion / cross-fade settles before spawning
+        // bitmap decodes, Win32 shell icon extraction, or dirty store reconciliation.
+        _entranceWorkTimer.Interval = TimeSpan.FromMilliseconds(_cards.Count == 0 ? 340 : 420);
         _entranceWorkTimer.Start();
     }
 

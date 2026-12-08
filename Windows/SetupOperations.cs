@@ -440,10 +440,10 @@ internal static class SetupOperations
     }
 
     internal static void RemoveInstalledAppFiles(string installDirectory) =>
-        InstallDirectoryCleanup.RemoveInstalledAppFiles(installDirectory, DeleteSetupFileIfExists);
+        InstallDirectoryCleanup.RemoveInstalledAppFiles(installDirectory);
 
     internal static void RemoveTempInstallerArtifacts(string? tempDirectory = null) =>
-        InstallDirectoryCleanup.RemoveTempInstallerArtifacts(tempDirectory, DeleteSetupFileIfExists);
+        InstallDirectoryCleanup.RemoveTempInstallerArtifacts(tempDirectory);
 
     internal static void CreateShortcut(string shortcutPath, string targetPath, string workingDirectory)
     {

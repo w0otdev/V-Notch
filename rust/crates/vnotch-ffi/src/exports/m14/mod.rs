@@ -16,11 +16,12 @@ use vnotch_core::security::paths::{
 };
 use vnotch_core::setup::claude_cleanup::remove_claude_usage_bridge;
 use vnotch_core::setup::cleanup::{
-    plan_install_cleanup, remove_runtime_logs, remove_temp_installer_artifacts,
+    CleanupSweepRequest, plan_install_cleanup, remove_installed_app_files, remove_runtime_logs,
+    remove_temp_installer_artifacts,
 };
 use vnotch_core::setup::cli::{parse_cli_full, parse_cli_summary};
 use vnotch_core::setup::install::SetupInstallOptions;
-use vnotch_core::setup::manifest::validate_manifest_entry_utf8;
+use vnotch_core::setup::manifest::{read_manifest_from_dir, validate_manifest_entry_utf8};
 use vnotch_core::setup::paths::{
     requires_admin_for_install_path, validate_directory, validate_install_directory,
 };
@@ -36,10 +37,14 @@ pub use pods::{
 use pods::{ensure_out_ptr, read_opt_utf8, read_req, read_utf8, to_status, write_out};
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::sys::app_file_cleanup::{
+    execute_cleanup_sweep, is_safe_cleanup_path, manage_cleanup_lease,
+};
 use crate::sys::app_session::{AppSession, AppSessionEvent};
 use crate::sys::fs::Win32ReparseInspector;
 use crate::sys::setup_fs::{
-    is_network_drive, is_running_as_administrator, query_known_setup_folders,
+    Win32AtomicVerifyDeleter, is_network_drive, is_running_as_administrator,
+    query_known_setup_folders,
 };
 use crate::sys::setup_reg::{
     remove_startup_registration, remove_uninstall_registration, select_default_install_dir,
@@ -400,6 +405,118 @@ pub extern "system" fn vn_setup_build_dialog_model(
             out_model_json,
             VnOwnedBytes::from_string(json).map_err(|ref e| to_status(e))?,
         )
+    })
+}
+
+/// Reads and validates `installed-files.json` from `dir_utf8` as UTF-8 JSON (`vn_setup_read_manifest`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_setup_read_manifest(
+    dir_utf8: *const u8,
+    dir_len: u32,
+    out_entries_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_entries_json)?;
+        write_out(out_entries_json, VnOwnedBytes::empty())?;
+        let dir = read_utf8(dir_utf8, dir_len)?;
+        let entries =
+            read_manifest_from_dir(Path::new(dir), &Win32ReparseInspector).map_err(|ref e| to_status(e))?;
+        let json = serde_json::to_string(&entries).map_err(|_| VnStatus::Fail)?;
+        write_out(
+            out_entries_json,
+            VnOwnedBytes::from_string(json).map_err(|ref e| to_status(e))?,
+        )
+    })
+}
+
+/// Runs one native install-cleanup action (`0 = RuntimeLogs`, `1 = TempArtifacts`, `2 = InstalledAppFiles`) (`vn_setup_cleanup_action`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_setup_cleanup_action(
+    op: u32,
+    dir_utf8: *const u8,
+    dir_len: u32,
+) -> i32 {
+    ffi_guard(|| {
+        let opt_dir = read_opt_utf8(dir_utf8, dir_len)?;
+        match op {
+            0 => {
+                let d = opt_dir.unwrap_or("");
+                remove_runtime_logs(Path::new(d), &Win32ReparseInspector, &is_network_drive)
+                    .map_err(|ref e| to_status(e))
+            }
+            1 => {
+                let root = match opt_dir {
+                    Some(s) if !s.trim().is_empty() => PathBuf::from(s),
+                    _ => std::env::temp_dir(),
+                };
+                remove_temp_installer_artifacts(&root, &Win32ReparseInspector)
+                    .map_err(|ref e| to_status(e))
+            }
+            2 => {
+                let d = opt_dir.unwrap_or("");
+                remove_installed_app_files(
+                    Path::new(d),
+                    &Win32ReparseInspector,
+                    &is_network_drive,
+                    &Win32AtomicVerifyDeleter,
+                )
+                .map(|_| ())
+                .map_err(|ref e| to_status(e))
+            }
+            _ => Err(VnStatus::InvalidArg),
+        }
+    })
+}
+
+/// Acquires, releases, or queries an active cleanup path protection lease (`vn_app_file_cleanup_lease_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_file_cleanup_lease_v2(
+    op: u32,
+    path_utf8: *const u8,
+    path_len: u32,
+    out_flag: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_flag)?;
+        let path = read_utf8(path_utf8, path_len)?;
+        write_out(out_flag, u8::from(manage_cleanup_lease(op, path)))
+    })
+}
+
+/// Checks whether `(rel_path_utf8=root, sha256_utf8=path)` is a reparse-free path inside `root` (`vn_app_file_cleanup_is_safe_path_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_file_cleanup_is_safe_path_v2(
+    pair: *const VnManifestEntryRef,
+    out_safe: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_safe)?;
+        let item = read_req(pair)?;
+        let root = read_utf8(item.rel_path_utf8, item.rel_path_len)?;
+        let path = read_utf8(item.sha256_utf8, item.sha256_len)?;
+        write_out(out_safe, u8::from(is_safe_cleanup_path(root, path)))
+    })
+}
+
+/// Executes a bounded policy cleanup sweep in native Rust (`vn_app_file_cleanup_sweep_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_app_file_cleanup_sweep_v2(
+    req_json_utf8: *const u8,
+    req_len: u32,
+    out_files_deleted: *mut i32,
+    out_bytes_deleted: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_files_deleted)?;
+        ensure_out_ptr(out_bytes_deleted)?;
+        write_out(out_files_deleted, 0)?;
+        write_out(out_bytes_deleted, 0)?;
+        let raw = read_utf8(req_json_utf8, req_len)?;
+        let req: CleanupSweepRequest =
+            serde_json::from_str(raw).map_err(|_| VnStatus::InvalidArg)?;
+        let (files, bytes) = execute_cleanup_sweep(&req);
+        write_out(out_files_deleted, files)?;
+        write_out(out_bytes_deleted, bytes)
     })
 }
 

@@ -393,6 +393,13 @@ internal static unsafe partial class M11Native
         uint textLen,
         VnOwnedBytes* outJsonUtf8);
 
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_translation_model_store_fs_op_v2(
+        uint op,
+        byte* reqJsonUtf8,
+        uint reqLen,
+        byte* outFlag);
+
     internal delegate T Utf8Func<out T>(ReadOnlySpan<byte> utf8);
 
     internal delegate T Utf8PairFunc<out T>(ReadOnlySpan<byte> firstUtf8, ReadOnlySpan<byte> secondUtf8);
@@ -495,4 +502,17 @@ internal static unsafe partial class M11Native
             ArrayPool<byte>.Shared.Return(rented);
         }
     }
+
+    internal static (int Status, bool Flag) RunModelStoreFsOp(uint op, string requestJson) =>
+        WithUtf8(requestJson, utf8 =>
+        {
+            byte flag = 0;
+            int rc;
+            fixed (byte* p = utf8)
+            {
+                rc = vn_translation_model_store_fs_op_v2(op, p, (uint)utf8.Length, &flag);
+            }
+
+            return (rc, flag != 0);
+        });
 }

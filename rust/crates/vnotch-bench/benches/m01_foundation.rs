@@ -118,10 +118,7 @@ fn bench_progress_spring(
 
 fn bench_dust_180(group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>) {
     let mut particles = [DustParticle::default(); 180];
-    let mut rng_state = DustRngState {
-        rng_state: 42,
-        r2_sequence: 0,
-    };
+    let mut rng_state = DustRngState { rng_state: 42, r2_sequence: 0 };
     let active = dust_particles_init(&mut particles, 240.0, 40.0, &mut rng_state).unwrap_or(180);
     let input = DustStepInput {
         width: 240.0,
@@ -137,7 +134,13 @@ fn bench_dust_180(group: &mut criterion::BenchmarkGroup<'_, criterion::measureme
             black_box(particles[0].x);
         });
     });
+    bench_dust_rasterize(group, &particles[..active]);
+}
 
+fn bench_dust_rasterize(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    particles: &[DustParticle],
+) {
     let mut surface = vec![0u32; 240 * 40];
     let surf_spec = DustRasterSurface {
         pixel_width: 240,
@@ -147,11 +150,7 @@ fn bench_dust_180(group: &mut criterion::BenchmarkGroup<'_, criterion::measureme
     };
     group.bench_function("dust_particles_rasterize_pbgra32_240x40", |b| {
         b.iter(|| {
-            dust_particles_rasterize_pbgra32(
-                black_box(&particles[..active]),
-                &mut surface,
-                surf_spec,
-            );
+            dust_particles_rasterize_pbgra32(black_box(particles), &mut surface, surf_spec);
             black_box(surface[120]);
         });
     });
