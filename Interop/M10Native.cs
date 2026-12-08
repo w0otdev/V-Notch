@@ -415,7 +415,21 @@ internal static unsafe partial class M10Native
 
         var lines = ReadLinePodsFromJson(lyricsElement);
         var words = ReadWordPodsFromJson(lyricsElement);
-        return BuildLyricLines(lines, words, Encoding.UTF8.GetBytes(text));
+        if (text.Length == 0)
+        {
+            return BuildLyricLines(lines, words, []);
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetMaxByteCount(text.Length));
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(text, rented);
+            return BuildLyricLines(lines, words, rented.AsSpan(0, written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     private static VnLyricLinePod[] ReadLinePodsFromJson(JsonElement root)
@@ -730,8 +744,10 @@ internal static unsafe partial class M10Native
     internal static bool IsBrowserProgressSource(int platform, bool hasYouTubeId, string? sourceAppId)
     {
         int packed = (platform & 0xFFFF) | (hasYouTubeId ? (1 << 16) : 0);
-        return WithUtf8(sourceAppId ?? string.Empty, utf8 =>
+        byte[]? rented = null;
+        try
         {
+            Span<byte> utf8 = AllocateUtf8Buf(sourceAppId, ref rented, stackalloc byte[Utf8StackThreshold]);
             byte isBrowser = 0;
             byte dummy = 0;
             fixed (byte* pApp = utf8)
@@ -746,7 +762,14 @@ internal static unsafe partial class M10Native
             }
 
             return isBrowser != 0;
-        });
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 
     internal static bool HasLogicalSessionChanged(

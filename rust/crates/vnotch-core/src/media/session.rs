@@ -284,7 +284,7 @@ impl MediaSessionStateStore {
     ) -> TimelineAdvanceResult {
         let mut st = self
             .timelines
-            .get(&session_key.to_owned())
+            .get(session_key)
             .copied()
             .unwrap_or_default();
         let res = st.record_position(position_ticks, now_utc_ticks);
@@ -300,7 +300,7 @@ impl MediaSessionStateStore {
         window_ticks: i64,
     ) -> bool {
         self.timelines
-            .get(&session_key.to_owned())
+            .get(session_key)
             .is_some_and(|st| st.is_recently_advancing(now_utc_ticks, window_ticks))
     }
 }

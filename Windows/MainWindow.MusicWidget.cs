@@ -155,6 +155,26 @@ public partial class MainWindow
             BatterySection.Visibility = Visibility.Collapsed;
         }
 
+        if (NetworkStatusButton != null)
+        {
+            if (ExpandedStatusBarHost != null)
+            {
+                ExpandedStatusBarHost.Visibility = Visibility.Visible;
+                ExpandedStatusBarHost.IsHitTestVisible = true;
+            }
+            NetworkStatusButton.BeginAnimation(OpacityProperty, null);
+            if (NetworkStatusTranslate != null)
+            {
+                NetworkStatusTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                NetworkStatusTranslate.Y = _settings.EnableDynamicIslandMode ? 5 : 0;
+            }
+            NetworkStatusButton.Opacity = 0;
+            NetworkStatusButton.Visibility = Visibility.Visible;
+            NetworkStatusButton.IsHitTestVisible = true;
+            var fadeInNetwork = MakeAnim(0d, 1d, new Duration(TimeSpan.FromMilliseconds(300)), _easePowerOut3, TimeSpan.FromMilliseconds(115));
+            NetworkStatusButton.BeginAnimation(OpacityProperty, fadeInNetwork);
+        }
+
         NavIconsPanel.BeginAnimation(OpacityProperty, null);
         NavIconsPanel.Opacity = 0;
         NavIconsPanel.Visibility = Visibility.Visible;

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use serde::{Deserialize, Serialize};
 use vnotch_core::translation::{
     BUILTIN_GGUF_CATALOG, CacheEligibilityInput, CacheInsertValue, ContextShape, PromptBuildParams,
@@ -1643,24 +1643,29 @@ fn run_prepare_cmd(state: &mut MlWorkerState, args: &PrepareArgs<'_>) {
     args.shared.finish_job(args.job_id);
 }
 
-fn handle_release_idle_cmd(
-    state: &mut MlWorkerState,
-    shared: &EngineShared,
-    done_tx: &Sender<bool>,
-) {
+fn evict_idle_models_if_due(state: &mut MlWorkerState, shared: &EngineShared) -> bool {
     let idle_minutes = shared
         .config
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .options
         .model_idle_minutes;
-    let released = if state.should_release_idle(idle_minutes, Instant::now()) {
+    if state.should_release_idle(idle_minutes, Instant::now()) {
         state.llama = None;
         state.lite = None;
+        crate::sys::memory::trim_working_set_debounced();
         true
     } else {
         false
-    };
+    }
+}
+
+fn handle_release_idle_cmd(
+    state: &mut MlWorkerState,
+    shared: &EngineShared,
+    done_tx: &Sender<bool>,
+) {
+    let released = evict_idle_models_if_due(state, shared);
     let _ = done_tx.send(released);
 }
 
@@ -1720,8 +1725,20 @@ fn dispatch_ml_cmd(state: &mut MlWorkerState, shared: &EngineShared, cmd: MlComm
 fn run_ml_worker(shared: &EngineShared, rx: &Receiver<MlCommand>) {
     let mut state = MlWorkerState::new();
     while !shared.shutdown.load(Ordering::Acquire) {
-        let Ok(cmd) = rx.recv() else {
-            break;
+        let cmd = if state.llama.is_some() || state.lite.is_some() {
+            match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = evict_idle_models_if_due(&mut state, shared);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(c) = rx.recv() else {
+                break;
+            };
+            c
         };
         if shared.shutdown.load(Ordering::Acquire) || !dispatch_ml_cmd(&mut state, shared, cmd) {
             break;
@@ -1827,10 +1844,13 @@ fn dispatch_io_cmd(io_rt: &mut IoRuntime<'_>, cmd: IoCommand) -> bool {
 }
 
 fn run_io_worker(shared: &EngineShared, rx: &Receiver<IoCommand>) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    let Ok(first_cmd) = rx.recv() else {
+        return;
+    };
+    if shared.shutdown.load(Ordering::Acquire) || matches!(first_cmd, IoCommand::Shutdown) {
+        return;
+    }
+    let Ok(rt) = crate::sys::runtime::shared_tokio_runtime() else {
         return;
     };
     let Ok(client) = build_m11_http_client() else {
@@ -1838,10 +1858,13 @@ fn run_io_worker(shared: &EngineShared, rx: &Receiver<IoCommand>) {
     };
     let mut io_rt = IoRuntime {
         shared,
-        rt: &rt,
+        rt,
         client: &client,
         rate_backoff: HashMap::new(),
     };
+    if !dispatch_io_cmd(&mut io_rt, first_cmd) {
+        return;
+    }
     while !shared.shutdown.load(Ordering::Acquire) {
         let Ok(cmd) = rx.recv() else {
             break;

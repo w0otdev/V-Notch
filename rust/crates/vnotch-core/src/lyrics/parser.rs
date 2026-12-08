@@ -485,28 +485,28 @@ fn strip_angle_tags(input: &str) -> String {
     out
 }
 
-fn decode_input_text(bytes: &[u8], utf16_le: bool) -> Result<String, VnCoreError> {
+fn decode_input_text(bytes: &[u8], utf16_le: bool) -> Result<std::borrow::Cow<'_, str>, VnCoreError> {
     if utf16_le {
-        return decode_utf16_bytes(bytes, false);
+        return decode_utf16_bytes(bytes, false).map(std::borrow::Cow::Owned);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16_bytes(rest, false);
+        return decode_utf16_bytes(rest, false).map(std::borrow::Cow::Owned);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16_bytes(rest, true);
+        return decode_utf16_bytes(rest, true).map(std::borrow::Cow::Owned);
     }
     let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     std::str::from_utf8(stripped)
-        .map(str::to_owned)
+        .map(std::borrow::Cow::Borrowed)
         .map_err(|_| VnCoreError::InvalidArg("invalid UTF-8 input"))
 }
 
-fn decode_text_strict(bytes: &[u8], utf16_le: bool) -> Result<String, VnCoreError> {
+fn decode_text_strict(bytes: &[u8], utf16_le: bool) -> Result<std::borrow::Cow<'_, str>, VnCoreError> {
     if utf16_le {
-        return decode_utf16_bytes(bytes, false);
+        return decode_utf16_bytes(bytes, false).map(std::borrow::Cow::Owned);
     }
     std::str::from_utf8(bytes)
-        .map(str::to_owned)
+        .map(std::borrow::Cow::Borrowed)
         .map_err(|_| VnCoreError::InvalidArg("invalid UTF-8 input"))
 }
 

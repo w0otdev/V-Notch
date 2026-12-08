@@ -212,6 +212,7 @@ fn stop_wave_out(wave_out: &mut SendWaveOut, slots: &mut [VoiceSlot]) {
             }
             *slot.header = WAVEHDR::default();
             slot.pcm.clear();
+            slot.pcm.shrink_to_fit();
         }
         let _ = waveOutClose(wave_out.0);
     }

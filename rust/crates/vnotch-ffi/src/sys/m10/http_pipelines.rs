@@ -43,7 +43,7 @@ pub use super::http_shared::{
     MediaEvent, acquire_media_event_session, create_media_event_session,
     destroy_media_event_session,
 };
-use super::http_shared::{current_utc_dotnet_ticks, resolve_media_queue, runtime};
+use super::http_shared::{current_utc_dotnet_ticks, resolve_media_queue};
 pub use super::lyrics_providers::{LyricsFetchRequestJson, LyricsSessionHost, SubtitleConfigJson};
 #[cfg(all(windows, not(miri)))]
 use super::smtc::{SessionHint, SmtcRawSession, TransportOutcome};
@@ -242,7 +242,6 @@ impl MediaEngineHost {
         if self.running.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let _ = runtime()?;
         let (tx, rx) = watch::channel(false);
         *self.shutdown.lock() = Some(tx);
 
@@ -254,6 +253,7 @@ impl MediaEngineHost {
         let this = Arc::clone(self);
         let jh = std::thread::Builder::new()
             .name("vn-smtc".to_owned())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let Ok(local_rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -722,11 +722,14 @@ impl MediaEngineHost {
         {
             return String::new();
         }
-        let mut rec = self.reconcile.lock();
-        if rec.last_url_key == winner.session_key && rec.last_url_title == clean_title {
-            return rec.last_youtube_id.clone();
+        {
+            let rec = self.reconcile.lock();
+            if rec.last_url_key == winner.session_key && rec.last_url_title == clean_title {
+                return rec.last_youtube_id.clone();
+            }
         }
         let found = inspect_browser_youtube_id(windows);
+        let mut rec = self.reconcile.lock();
         rec.last_url_key.clone_from(&winner.session_key);
         clean_title.clone_into(&mut rec.last_url_title);
         rec.last_youtube_id.clone_from(&found);
@@ -1011,6 +1014,10 @@ fn update_session_timings(
         }
         entry.was_playing = s.is_playing;
     }
+    if rec.timings.len() > 32 {
+        rec.timings
+            .retain(|k, _| sessions.iter().any(|s| s.session_key == *k));
+    }
     advances
 }
 
@@ -1176,6 +1183,9 @@ fn build_progress_snapshot(
 #[cfg(all(windows, not(miri)))]
 fn inspect_browser_youtube_id(windows: &[VisibleWindowInfo]) -> String {
     for w in windows {
+        if !vnotch_core::media::platform::is_known_browser_process(&w.process_name) {
+            continue;
+        }
         let firefox = w.process_name.eq_ignore_ascii_case("firefox");
         if let Some(res) = super::window_scan::scan_browser_chrome(w.hwnd, firefox) {
             if let Some(id) = extract_youtube_video_id_with_mode(&res.url, 2)

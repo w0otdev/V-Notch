@@ -263,8 +263,15 @@ public sealed unsafe class HoverDetectionService : IDisposable
         }
 
         Point screenPt = _inputWindow.PointToScreen(e.GetPosition(_inputWindow));
-        _lastPolledX = (int)screenPt.X;
-        _lastPolledY = (int)screenPt.Y;
+        int px = (int)screenPt.X;
+        int py = (int)screenPt.Y;
+        if (!_hoverDelayTimer.IsEnabled && px == _lastPolledX && py == _lastPolledY)
+        {
+            return;
+        }
+
+        _lastPolledX = px;
+        _lastPolledY = py;
         ProcessMousePosition(screenPt, Stopwatch.GetTimestamp());
     }
 

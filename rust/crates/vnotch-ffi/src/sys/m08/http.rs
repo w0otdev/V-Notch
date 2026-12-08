@@ -2,13 +2,12 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reqwest::Client;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
-use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use vnotch_core::VnCoreError;
 use vnotch_core::clipboard::model::DEFAULT_MAX_DROP_IMAGE_BYTES;
@@ -97,35 +96,37 @@ fn validate_redirect_target(attempt: reqwest::redirect::Attempt<'_>) -> reqwest:
     attempt.follow()
 }
 
-/// Tokio-backed SSRF-safe HTTP fetcher used for clipboard drop artwork downloads.
-pub struct M08HttpFetcher {
-    runtime: Runtime,
-    client: Client,
-}
+static M08_HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 
-impl M08HttpFetcher {
-    /// Creates a multi-threaded Tokio runtime and SSRF-hardened `reqwest` client.
-    ///
-    /// # Errors
-    /// Returns `VnCoreError::Failure` if the Tokio runtime or TLS HTTP client cannot initialize.
-    pub fn new() -> Result<Self, VnCoreError> {
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("vnotch-m08-http")
-            .build()
-            .map_err(|e| VnCoreError::Failure(format!("m08 http runtime: {e}")))?;
+fn shared_m08_client() -> Result<&'static Client, VnCoreError> {
+    let entry = M08_HTTP_CLIENT.get_or_init(|| {
         // Cookies disabled at build time (`cookies` feature not enabled on workspace `reqwest`).
         // Proxy disabled so SSRF DNS pinning cannot be bypassed by system/env HTTP proxies.
-        let client = Client::builder()
+        Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .redirect(Policy::custom(validate_redirect_target))
             .user_agent(USER_AGENT)
             .build()
-            .map_err(|e| VnCoreError::Failure(format!("m08 http client: {e}")))?;
-        Ok(Self { runtime, client })
+            .map_err(|e| format!("m08 http client: {e}"))
+    });
+    match entry {
+        Ok(c) => Ok(c),
+        Err(msg) => Err(VnCoreError::Failure(msg.clone())),
+    }
+}
+
+/// Lazily initialized SSRF-safe HTTP fetcher sharing the process-wide Tokio runtime.
+pub struct M08HttpFetcher;
+
+impl M08HttpFetcher {
+    /// Creates a lightweight handle; the TLS client and runtime initialize lazily on first download.
+    ///
+    /// # Errors
+    /// Infallible at construction; runtime/TLS errors surface on [`Self::fetch_bounded`].
+    pub const fn new() -> Result<Self, VnCoreError> {
+        Ok(Self)
     }
 
     /// Downloads `url` when `allow_network_artwork` is `true`, enforcing a strict `max_bytes` cap.
@@ -155,8 +156,9 @@ impl M08HttpFetcher {
         }
         let default_cap = usize::try_from(DEFAULT_MAX_DROP_IMAGE_BYTES).unwrap_or(20 * 1024 * 1024);
         let cap = max_bytes.min(default_cap).max(1);
-        self.runtime
-            .block_on(download_with_cancel(&self.client, parsed, cap, cancel_rx))
+        let client = shared_m08_client()?;
+        let rt = crate::sys::runtime::shared_tokio_runtime()?;
+        rt.block_on(download_with_cancel(client, parsed, cap, cancel_rx))
     }
 }
 

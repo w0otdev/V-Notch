@@ -37,7 +37,9 @@ mod win32_impl {
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId,
+    };
     use windows_sys::core::BOOL;
 
     static PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
@@ -154,15 +156,16 @@ mod win32_impl {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: `lparam` points to live `AumidScanCtx` for synchronous `EnumWindows`.
             let ctx = unsafe { &mut *(lparam as *mut AumidScanCtx<'_>) };
+            let mut pid = 0u32;
+            // SAFETY: Valid HWND and stack pointer `pid`.
+            unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+            if pid == 0 || ctx.pids.contains(&pid) {
+                return;
+            }
             if window_matches_aumid(HWND(hwnd), ctx.expected) {
-                let mut pid = 0u32;
-                // SAFETY: Valid HWND and stack pointer `pid`.
-                unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-                if pid != 0 {
-                    ctx.pids.insert(pid);
-                    if let Some(img) = try_query_process_image(pid) {
-                        ctx.owner_images.insert(img.to_ascii_lowercase());
-                    }
+                ctx.pids.insert(pid);
+                if let Some(img) = try_query_process_image(pid) {
+                    ctx.owner_images.insert(img.to_ascii_lowercase());
                 }
             }
         }));

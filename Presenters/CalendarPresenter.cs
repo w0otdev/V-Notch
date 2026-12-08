@@ -417,6 +417,10 @@ public sealed class CalendarPresenter : IDisposable
         var easing = (IEasingFunction)_easeSineInOut;
 
         AnimateOpacity(_refs.BatterySection, isFocused ? 0.62 : 1.0, duration, easing);
+        if (_refs.NetworkStatusButton != null)
+        {
+            AnimateOpacity(_refs.NetworkStatusButton, isFocused ? 0.62 : 1.0, duration, easing);
+        }
         AnimateOpacity(_refs.SettingsButton, isFocused ? 0.62 : 1.0, duration, easing);
         // Subtle opacity dim preserves focus hierarchy without attaching an offscreen BlurEffect to text.
         AnimateOpacity(_refs.GreetingSection, isFocused ? 0.85 : 1.0, duration, easing);
@@ -440,6 +444,10 @@ public sealed class CalendarPresenter : IDisposable
         ResetWidgetHoverMotion();
 
         ResetCalendarContextElement(_refs.BatterySection, null);
+        if (_refs.NetworkStatusButton != null)
+        {
+            ResetCalendarContextElement(_refs.NetworkStatusButton, null);
+        }
         ResetCalendarContextElement(_refs.SettingsButton, null);
         ResetCalendarContextElement(_refs.GreetingSection, null);
     }

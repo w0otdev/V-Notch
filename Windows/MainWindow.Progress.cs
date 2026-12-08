@@ -82,7 +82,11 @@ public partial class MainWindow
     {
         if (IsScreenCaptureActive) return;
         var pt = click.Point;
-        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || _clipboardTrayView?.ContainsMenuPoint(new Point(pt.x, pt.y)) == true) return;
+        var screenPt = new Point(pt.x, pt.y);
+        if (_clipboardHistory?.IsDragging == true ||
+            _clipboardTrayView?.IsContextMenuOpen == true ||
+            _clipboardTrayView?.ContainsMenuPoint(screenPt) == true ||
+            ContainsNetworkMenuPoint(screenPt)) return;
         // Clicks inside Spotlight window must not collapse MainWindow's hidden
         // state while Spotlight temporarily owns the notch surface.
         if (_spotlightMorphSessionActive || _spotlightMorphOwnsNotchVisibility) return;
@@ -108,6 +112,7 @@ public partial class MainWindow
                     $"isExpanded={_isExpanded} isMusicExpanded={_isMusicExpanded} isSecondary={_isSecondaryView} " +
                     $"isAnimating={_isAnimating}");
 
+                CloseNetworkConfigMenu();
                 CollapseAll();
             }
         }

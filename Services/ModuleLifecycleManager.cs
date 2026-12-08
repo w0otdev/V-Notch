@@ -20,10 +20,16 @@ public interface IModuleLifecycleManager : IDisposable
 public sealed class ModuleLifecycleManager : IModuleLifecycleManager
 {
     private readonly List<INotchModule> _modules = new();
+    private readonly ReadOnlyCollection<INotchModule> _modulesView;
     private bool _disposed;
     private bool _startedAll;
 
-    public IReadOnlyCollection<INotchModule> Modules => new ReadOnlyCollection<INotchModule>(_modules);
+    public ModuleLifecycleManager()
+    {
+        _modulesView = _modules.AsReadOnly();
+    }
+
+    public IReadOnlyCollection<INotchModule> Modules => _modulesView;
 
     public void Register(INotchModule module)
     {

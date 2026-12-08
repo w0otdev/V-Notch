@@ -311,14 +311,14 @@ fn find_nested_str<'a>(val: Option<&'a Value>, target_key: &str) -> Option<&'a s
     }
 }
 
-/// Extracts the best matching `videoId` from a `YouTube Music` InnerTube `/youtubei/v1/search` response.
+/// Extracts the best matching `videoId` from a `YouTube Music` `InnerTube` `/youtubei/v1/search` response.
 #[must_use]
 pub fn extract_ytm_search_video_id(bytes: &[u8]) -> Option<String> {
     let root: Value = serde_json::from_slice(bytes).ok()?;
     find_first_prefixed_str(&root, "videoId", "", 11)
 }
 
-/// Extracts the `MPLYt...` lyrics `browseId` from a `YouTube Music` InnerTube `/youtubei/v1/next` response.
+/// Extracts the `MPLYt...` lyrics `browseId` from a `YouTube Music` `InnerTube` `/youtubei/v1/next` response.
 #[must_use]
 pub fn extract_ytm_lyrics_browse_id(bytes: &[u8]) -> Option<String> {
     let root: Value = serde_json::from_slice(bytes).ok()?;
@@ -344,7 +344,7 @@ fn find_first_prefixed_str(val: &Value, key: &str, prefix: &str, min_len: usize)
     }
 }
 
-/// Parses a `YouTube Music` InnerTube `/youtubei/v1/browse` lyrics response (`timedLyricsData` or plain shelf).
+/// Parses a `YouTube Music` `InnerTube` `/youtubei/v1/browse` lyrics response (`timedLyricsData` or plain shelf).
 #[must_use]
 pub fn parse_ytm_browse_lyrics(bytes: &[u8], duration_secs: i64) -> ProviderPayloadResult {
     let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
@@ -469,8 +469,7 @@ pub fn extract_genius_song_url(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Opti
         let title = str_any(res, &["title", "full_title"]);
         let artist = res
             .get("primary_artist")
-            .map(|a| str_any(a, &["name"]))
-            .unwrap_or_else(|| str_any(res, &["artist_names"]));
+            .map_or_else(|| str_any(res, &["artist_names"]), |a| str_any(a, &["name"]));
         let sc = score_title_artist(
             &lyrics_normalize_for_matching(&strip_title_extras(&title, false)),
             &lyrics_normalize_for_matching(&artist),

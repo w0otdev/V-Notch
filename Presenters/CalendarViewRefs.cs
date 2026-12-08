@@ -21,6 +21,7 @@ public sealed class CalendarViewRefs
 
     public required TextBlock EventText { get; init; }
     public required UIElement BatterySection { get; init; }
+    public UIElement? NetworkStatusButton { get; init; }
     public required UIElement SettingsButton { get; init; }
     public required UIElement GreetingSection { get; init; }
 

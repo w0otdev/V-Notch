@@ -12,6 +12,48 @@ public sealed partial class AppNotificationService
 {
     private const int AppIconDecodeSize = 128;
     private const byte IconCropAlphaThreshold = 8;
+    private const int MaxCachedAppIcons = 32;
+    private static readonly object AppIconCacheLock = new();
+    private static readonly Dictionary<string, ImageSource?> AppIconCache = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static void ClearIconCache()
+    {
+        lock (AppIconCacheLock)
+        {
+            AppIconCache.Clear();
+        }
+    }
+
+    private ImageSource? ResolveCachedAppIcon(string appId, string normApp)
+    {
+        string cacheKey = string.IsNullOrEmpty(appId) ? normApp : $"{appId}\0{normApp}";
+        if (!string.IsNullOrEmpty(cacheKey))
+        {
+            lock (AppIconCacheLock)
+            {
+                if (AppIconCache.TryGetValue(cacheKey, out ImageSource? cached))
+                {
+                    return cached;
+                }
+            }
+        }
+
+        ImageSource? resolved = TryLoadAppLogoByAumid(appId) ?? TryResolveAppIcon(appId, normApp);
+        if (!string.IsNullOrEmpty(cacheKey) && (resolved is null || resolved.IsFrozen))
+        {
+            lock (AppIconCacheLock)
+            {
+                if (AppIconCache.Count >= MaxCachedAppIcons)
+                {
+                    AppIconCache.Clear();
+                }
+
+                AppIconCache[cacheKey] = resolved;
+            }
+        }
+
+        return resolved;
+    }
 
     internal static bool TryComputeIconCropBounds(
         ReadOnlySpan<byte> bgra,

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -314,12 +315,22 @@ internal sealed partial class PerfMonitorSafeHandle : VNotchSafeHandle
     private unsafe void PushLogCore(uint? directLogKind, PerformanceHealthLevel severity, string category, string message)
     {
         ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
-        byte[] catUtf8 = string.IsNullOrEmpty(category) ? [] : Encoding.UTF8.GetBytes(category);
-        byte[] msgUtf8 = string.IsNullOrEmpty(message) ? [] : Encoding.UTF8.GetBytes(message);
         bool addedRef = false;
+        byte[]? rentedCat = null;
+        byte[]? rentedMsg = null;
         try
         {
             DangerousAddRef(ref addedRef);
+            int maxCat = string.IsNullOrEmpty(category) ? 0 : Encoding.UTF8.GetMaxByteCount(category.Length);
+            int maxMsg = string.IsNullOrEmpty(message) ? 0 : Encoding.UTF8.GetMaxByteCount(message.Length);
+            Span<byte> catBuf = maxCat <= 128
+                ? stackalloc byte[128]
+                : (rentedCat = ArrayPool<byte>.Shared.Rent(maxCat));
+            Span<byte> msgBuf = maxMsg <= 512
+                ? stackalloc byte[512]
+                : (rentedMsg = ArrayPool<byte>.Shared.Rent(maxMsg));
+            ReadOnlySpan<byte> catUtf8 = maxCat == 0 ? [] : catBuf[..Encoding.UTF8.GetBytes(category, catBuf)];
+            ReadOnlySpan<byte> msgUtf8 = maxMsg == 0 ? [] : msgBuf[..Encoding.UTF8.GetBytes(message, msgBuf)];
             fixed (byte* pCat = catUtf8)
             fixed (byte* pMsg = msgUtf8)
             {
@@ -349,6 +360,16 @@ internal sealed partial class PerfMonitorSafeHandle : VNotchSafeHandle
         }
         finally
         {
+            if (rentedMsg is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedMsg);
+            }
+
+            if (rentedCat is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedCat);
+            }
+
             if (addedRef)
             {
                 DangerousRelease();

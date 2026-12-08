@@ -110,6 +110,11 @@ internal sealed class TranslationModelStore
             throw new TranslationException("translation.customInvalid");
         }
 
+        if (!_privacy.IsAllowed(NetworkFeature.TranslationModels))
+        {
+            throw new OperationCanceledException("Network access disabled by privacy settings.", ct);
+        }
+
         using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
         ct = permission.Token;
         details?.Report(new TranslationDownloadProgress(TranslationDownloadStage.Waiting, 0, TotalBytes));
@@ -191,7 +196,12 @@ internal sealed class TranslationModelStore
 
         try
         {
-            using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
+            if (!_privacy.IsAllowed(NetworkFeature.TranslationModels))
+        {
+            throw new OperationCanceledException("Network access disabled by privacy settings.", ct);
+        }
+
+        using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
             string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
             await RustTranslationEngine.EnsureVulkanRuntimeAsync(modelsRoot, permission.Token).ConfigureAwait(false);
         }
@@ -250,7 +260,7 @@ internal sealed class TranslationModelStore
             throw new UnauthorizedAccessException("Permission denied modifying model store.");
         }
 
-        if (rc == (int)NativeStatus.InvalidArgument)
+        if (rc is (int)NativeStatus.InvalidArgument or (int)NativeStatus.TranslationModel)
         {
             throw new TranslationException("translation.modelInvalid");
         }

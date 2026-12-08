@@ -351,7 +351,7 @@ public partial class MainWindow : Window
         };
         _updateCheckTimer.Tick += UpdateCheckTimer_Tick;
 
-        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || _isUpdateTooltipOpen ||
+        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || _isUpdateTooltipOpen || IsNetworkMenuOpen ||
             (_clipboardTrayView?.IsContextMenuOpen ?? false) || DateTime.UtcNow < _suspendTopmostUntilUtc;
         _zOrderManager = new ZOrderManager(
             getHwnd: () => _hwnd,
@@ -439,7 +439,7 @@ public partial class MainWindow : Window
         if (IsKeyboardFocusWithin) return;
         _hoverCollapseTimer.Interval = TimeSpan.FromMilliseconds(_settings.HoverCollapseDelay);
 
-        if (_isDebugViewLocked || _isSecondaryView || _spotlightMorphSessionActive || _spotlightMorphOwnsNotchVisibility) return;
+        if (_isDebugViewLocked || _isSecondaryView || _spotlightMorphSessionActive || _spotlightMorphOwnsNotchVisibility || IsNetworkMenuOpen) return;
         if (_isExpanded && !NotchWrapper.IsMouseOver)
         {
             if (DateTime.UtcNow < _suppressHoverCollapseUntilUtc)
@@ -531,6 +531,7 @@ public partial class MainWindow : Window
         _clipboardListener.Start();
         InitializeAppNotificationBanner();
         InitializeAiQuotaPreview();
+        InitializeNetworkStatus();
 
         try
         {
@@ -608,7 +609,7 @@ public partial class MainWindow : Window
     private void HandleAppDeactivated()
     {
         if (IsScreenCaptureActive) return;
-        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true) return;
+        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || IsNetworkMenuOpen) return;
 
         if (!_isDebugViewLocked && ShouldCollapseOnDeactivation(
                 _spotlightMorphSessionActive,
@@ -628,7 +629,7 @@ public partial class MainWindow : Window
     private void MainWindow_Deactivated(object? sender, EventArgs e)
     {
         if (IsScreenCaptureActive) return;
-        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true) return;
+        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || IsNetworkMenuOpen) return;
 
         if (!_isDebugViewLocked && ShouldCollapseOnDeactivation(
                 _spotlightMorphSessionActive,
@@ -728,6 +729,7 @@ public partial class MainWindow : Window
         _liveTranslation = null;
         _clipboardListener.Dispose();
         DisposeAiQuotaPreview();
+        DisposeNetworkStatus();
         _overlayWindow.Dispose();
         StopZOrderWatchdog();
         StopTitleGradientShift();
@@ -1676,6 +1678,7 @@ public partial class MainWindow : Window
         MenuOpenText.Text = Loc.Get("tooltip.expand");
         _calendarPresenter?.RefreshLocale();
         _weatherModule.RefreshLocalization();
+        RefreshNetworkAccessibleName();
         AudioContent.RefreshLocalization();
         RefreshClockViewLocale();
         WordClockWidget.RefreshLocalization();
@@ -2212,6 +2215,7 @@ public partial class MainWindow : Window
     private void UpdateTimer_Tick(object? sender, EventArgs e)
     {
         if (_isMusicExpanded) _ = SyncVolumeFromActiveSession();
+        if (_isExpanded) RequestNetworkHeaderRefresh();
         EnsureTopmost();
     }
 

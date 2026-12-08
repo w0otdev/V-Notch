@@ -1172,6 +1172,7 @@ impl GpuGlass {
             self.reset_capture();
             self.upload.set(UploadTracking::ACTIVE, true);
         }
+        self.maybe_shrink_work_targets(frame);
         match self.capture_windows_into_target(frame) {
             WindowCaptureOutcome::Ready(target, changed) => {
                 self.finish_uploaded_frame_locked(frame, (target, changed), true)
@@ -1192,6 +1193,7 @@ impl GpuGlass {
             self.reset_capture();
         }
         self.upload.set(UploadTracking::ACTIVE, true);
+        self.maybe_shrink_work_targets(frame);
         let Some(stride_u32) = u32::try_from(stride).ok() else {
             return E_FAIL.0;
         };
@@ -1643,6 +1645,7 @@ impl GpuGlass {
         }
         self.state.set(FrameRenderState::SOURCE_DIRTY, true);
         self.track.small_since_ms = 0;
+        crate::sys::memory::trim_working_set_debounced();
     }
 
     fn make_target(

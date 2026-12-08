@@ -4,6 +4,7 @@ pub mod ai_usage_abi;
 pub mod countdown_abi;
 #[path = "pods.rs"]
 mod m05_pods;
+pub mod network_abi;
 pub mod notify_abi;
 pub mod power_abi;
 pub mod privacy_abi;
@@ -17,10 +18,11 @@ pub use m05_pods::{
     VnAiCardSummaryPod, VnAiCardSummaryRequest, VnAiWindowEntryPod, VnAiWindowVisualPod,
     VnAiWindowVisualRequest, VnBatterySnapshotPod, VnBtBatteryQueryRequest,
     VnBtNotifyCommandRequest, VnCalendarGeometryPod, VnCalendarScrollRequest,
-    VnCalendarScrollResultPod, VnCountdownSnapshotPod, VnNotifyActivateRequest,
-    VnNtBatteryStatePod, VnSystemPowerStatusPod, VnWeatherModuleDecisionPod,
-    VnWeatherModuleRequest,
+    VnCalendarScrollResultPod, VnCountdownSnapshotPod, VnNetworkHeaderPod,
+    VnNotifyActivateRequest, VnNtBatteryStatePod, VnSystemPowerStatusPod,
+    VnWeatherModuleDecisionPod, VnWeatherModuleRequest,
 };
+pub use network_abi::*;
 pub use notify_abi::*;
 pub use power_abi::*;
 pub use privacy_abi::*;

@@ -28,6 +28,7 @@ public partial class MainWindow
             MonthTextTranslate = MonthTextTranslate,
             EventText = EventText,
             BatterySection = BatterySection,
+            NetworkStatusButton = NetworkStatusButton,
             SettingsButton = SettingsButton,
             GreetingSection = GreetingSection,
             CalendarWidgetScale = CalendarWidgetScale,

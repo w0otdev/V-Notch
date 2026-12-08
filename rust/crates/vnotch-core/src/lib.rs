@@ -16,6 +16,7 @@ pub mod imaging;
 pub mod log;
 pub mod lyrics;
 pub mod media;
+pub mod network;
 pub mod notify;
 pub mod perf;
 pub mod platform;

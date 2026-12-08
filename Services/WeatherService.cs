@@ -14,18 +14,14 @@ public sealed class WeatherService : IWeatherService, IDisposable
     };
 
     private readonly object _gate = new();
-    private readonly WeatherEngineHandle _handle;
+    private WeatherEngineHandle? _handle;
     private string? _appliedCity;
     private bool _settingsInitialized;
     private bool _disposed;
 
-    public WeatherService()
-    {
-        _handle = WeatherEngineHandle.Create(session: 0);
-    }
-
     public void Dispose()
     {
+        WeatherEngineHandle? handle;
         lock (_gate)
         {
             if (_disposed)
@@ -34,9 +30,11 @@ public sealed class WeatherService : IWeatherService, IDisposable
             }
 
             _disposed = true;
+            handle = _handle;
+            _handle = null;
         }
 
-        _handle.Dispose();
+        handle?.Dispose();
     }
 
     public async Task<WeatherInfo?> GetCurrentWeatherAsync(
@@ -79,18 +77,19 @@ public sealed class WeatherService : IWeatherService, IDisposable
                 return null;
             }
 
+            WeatherEngineHandle handle = _handle ??= WeatherEngineHandle.Create(session: 0);
             if (!_settingsInitialized || !string.Equals(_appliedCity, citySetting, StringComparison.Ordinal))
             {
                 string settingsJson = JsonSerializer.Serialize(
                     new WeatherSettingsDto(true, false, true, citySetting, 0, 0, true),
                     JsonOptions);
-                _handle.ApplySettingsJson(settingsJson);
+                handle.ApplySettingsJson(settingsJson);
                 _appliedCity = citySetting;
                 _settingsInitialized = true;
             }
 
-            _handle.Refresh(citySetting);
-            string snapshotJson = _handle.SnapshotJson();
+            handle.Refresh(citySetting);
+            string snapshotJson = handle.SnapshotJson();
             if (string.IsNullOrEmpty(snapshotJson) || snapshotJson == "null")
             {
                 return null;

@@ -84,6 +84,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         ArtworkAnalysisSource.ClearCache();
         LyricsBackgroundBrightness.ClearCache();
         DynamicIslandColorExtractor.ClearCache();
+        AppNotificationService.ClearIconCache();
 
         if (compactWorkingSet)
         {
@@ -123,24 +124,46 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             }
 
             using var contentStream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
-            using var ms = new MemoryStream();
-            var buffer = new byte[81920];
-            long totalRead = 0;
-            int bytesRead;
-            while ((bytesRead = await contentStream.ReadAsync(buffer.AsMemory(0, buffer.Length), timeoutCts.Token).ConfigureAwait(false)) > 0)
+            int initialCap = response.Content.Headers.ContentLength is { } knownLen && knownLen > 0
+                ? (int)Math.Min(knownLen, MaxArtworkDownloadSizeBytes)
+                : 65536;
+            byte[] payload = ArrayPool<byte>.Shared.Rent(initialCap);
+            byte[] readBuf = ArrayPool<byte>.Shared.Rent(81920);
+            try
             {
-                totalRead += bytesRead;
-                if (totalRead > MaxArtworkDownloadSizeBytes)
+                int totalRead = 0;
+                int bytesRead;
+                while ((bytesRead = await contentStream.ReadAsync(readBuf.AsMemory(0, 81920), timeoutCts.Token).ConfigureAwait(false)) > 0)
                 {
-                    RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync exceeded max allowed size ({MaxArtworkDownloadSizeBytes} bytes) for {url}");
-                    return null;
+                    long nextTotal = (long)totalRead + bytesRead;
+                    if (nextTotal > MaxArtworkDownloadSizeBytes)
+                    {
+                        RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync exceeded max allowed size ({MaxArtworkDownloadSizeBytes} bytes) for {url}");
+                        return null;
+                    }
+
+                    if (nextTotal > payload.Length)
+                    {
+                        int nextCap = (int)Math.Min(Math.Max((long)payload.Length * 2, nextTotal), MaxArtworkDownloadSizeBytes);
+                        byte[] grown = ArrayPool<byte>.Shared.Rent(nextCap);
+                        System.Buffer.BlockCopy(payload, 0, grown, 0, totalRead);
+                        ArrayPool<byte>.Shared.Return(payload);
+                        payload = grown;
+                    }
+
+                    System.Buffer.BlockCopy(readBuf, 0, payload, totalRead, bytesRead);
+                    totalRead += bytesRead;
                 }
-                await ms.WriteAsync(buffer.AsMemory(0, bytesRead), timeoutCts.Token).ConfigureAwait(false);
+
+                return totalRead == 0
+                    ? null
+                    : await DecodeImageAsync(payload, timeoutCts.Token, totalRead).ConfigureAwait(false);
             }
-
-            if (ms.Length == 0) return null;
-
-            return await DecodeImageAsync(ms.GetBuffer(), timeoutCts.Token, checked((int)ms.Length)).ConfigureAwait(false);
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(readBuf);
+                ArrayPool<byte>.Shared.Return(payload);
+            }
         }
         catch (Exception ex)
         {

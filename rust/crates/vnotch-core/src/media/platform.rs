@@ -265,7 +265,7 @@ pub fn find_icase(haystack: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    if haystack.is_ascii() && needle.is_ascii() {
+    if needle.is_ascii() {
         let hb = haystack.as_bytes();
         let nb = needle.as_bytes();
         if nb.len() > hb.len() {

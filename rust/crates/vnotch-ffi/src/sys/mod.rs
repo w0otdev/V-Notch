@@ -27,6 +27,7 @@ pub mod m11;
 pub mod m12;
 #[cfg(feature = "ffi-exports")]
 pub mod memory;
+pub mod runtime;
 pub mod setup_fs;
 pub mod setup_reg;
 pub mod setup_shell;

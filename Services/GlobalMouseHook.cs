@@ -8,6 +8,7 @@ namespace VNotch.Services;
 public static class InputMonitorService
 {
     private static readonly List<Subscription> Subscriptions = [];
+    private static Subscription[] _subscriptionSnapshot = [];
 
     private static HwndSource? _source;
     private static HwndSource? _primarySource;
@@ -76,13 +77,14 @@ public static class InputMonitorService
         source.Dispatcher.VerifyAccess();
         var subscription = new Subscription(source, onPress);
         Subscriptions.Add(subscription);
+        _subscriptionSnapshot = [.. Subscriptions];
         UpdateSource();
         return subscription;
     }
 
     internal static void DispatchClick(POINT point, uint timestamp)
     {
-        var listeners = Subscriptions.ToArray();
+        var listeners = _subscriptionSnapshot;
         MouseActionTriggered?.Invoke(null, point);
         foreach (var listener in listeners)
         {
@@ -218,6 +220,7 @@ public static class InputMonitorService
             IsDisposed = true;
             Source.Disposed -= SourceDisposed;
             Subscriptions.Remove(this);
+            _subscriptionSnapshot = Subscriptions.Count == 0 ? [] : [.. Subscriptions];
             UpdateSource();
         }
 

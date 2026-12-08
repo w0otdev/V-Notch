@@ -202,6 +202,32 @@ pub fn reveal_in_explorer_u16(wide_null: &[u16]) -> Result<(), VnCoreError> {
     })
 }
 
+fn cached_path_exists(target: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const TTL: Duration = Duration::from_secs(5);
+    static CACHE: OnceLock<parking_lot::Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+    let map_lock = CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::with_capacity(64)));
+    let now = Instant::now();
+    if let Some(&(exists, ts)) = map_lock.lock().get(target)
+        && now.saturating_duration_since(ts) < TTL
+    {
+        return exists;
+    }
+    let exists = Path::new(target).exists();
+    let mut map = map_lock.lock();
+    if map.len() >= 256 {
+        map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < TTL);
+        if map.len() >= 256 {
+            map.clear();
+        }
+    }
+    map.insert(target.to_owned(), (exists, now));
+    exists
+}
+
 /// Returns `true` when a non-action Spotlight target satisfies the launcher allowlist (`SpotlightLauncher.cs:176-199`).
 #[must_use]
 pub(crate) fn is_allowed_launcher_target(target: &str) -> bool {
@@ -209,7 +235,7 @@ pub(crate) fn is_allowed_launcher_target(target: &str) -> bool {
         && !is_unc_path(target)
         && (is_apps_folder_target(target)
             || is_known_system_target(SpotlightResultKind::Settings, target)
-            || Path::new(target).exists())
+            || cached_path_exists(target))
 }
 
 /// Executes a Spotlight target string or reveals it in Explorer, returning the classified [`SystemActionKind`].

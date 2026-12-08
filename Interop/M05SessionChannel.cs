@@ -16,6 +16,7 @@ internal sealed class M05SessionChannel : IDisposable
 
     private readonly object _gate = new();
     private readonly List<Action<string, JsonElement>> _handlers = [];
+    private Action<string, JsonElement>[] _handlerSnapshot = [];
     private CancellationTokenSource? _pumpCts;
     private Task? _pumpTask;
     private nint _wakeHwnd;
@@ -37,6 +38,7 @@ internal sealed class M05SessionChannel : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _handlers.Add(handler);
+            _handlerSnapshot = [.. _handlers];
             if (requireBackgroundPump && _wakeHwnd == 0)
             {
                 EnsurePumpLocked();
@@ -85,22 +87,16 @@ internal sealed class M05SessionChannel : IDisposable
         Action<string, JsonElement>[] snapshot;
         lock (_gate)
         {
-            if (_disposed || _handlers.Count == 0)
+            if (_disposed || _handlerSnapshot.Length == 0)
             {
                 return;
             }
 
-            snapshot = [.. _handlers];
+            snapshot = _handlerSnapshot;
         }
 
-        string json = M05Native.PollSessionEventsJson(SessionId, DefaultMaxBatch);
-        if (string.IsNullOrEmpty(json) || json == "[]")
-        {
-            return;
-        }
-
-        using var doc = JsonDocument.Parse(json);
-        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+        using JsonDocument? doc = M05Native.PollSessionEventsDoc(SessionId, DefaultMaxBatch);
+        if (doc is null || doc.RootElement.ValueKind != JsonValueKind.Array)
         {
             return;
         }
@@ -140,6 +136,7 @@ internal sealed class M05SessionChannel : IDisposable
 
             _disposed = true;
             _handlers.Clear();
+            _handlerSnapshot = [];
             cts = _pumpCts;
             _pumpCts = null;
             _pumpTask = null;
@@ -159,6 +156,7 @@ internal sealed class M05SessionChannel : IDisposable
         lock (_gate)
         {
             _handlers.Remove(handler);
+            _handlerSnapshot = _handlers.Count == 0 ? [] : [.. _handlers];
             if (_handlers.Count == 0)
             {
                 stopCts = _pumpCts;

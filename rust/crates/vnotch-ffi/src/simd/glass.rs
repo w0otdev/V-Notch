@@ -15,10 +15,12 @@ use vnotch_core::glass::{
 };
 
 #[cfg(not(miri))]
-const VERT_PAR_THRESHOLD_COLS: i32 = 64;
+const VERT_PAR_THRESHOLD_COLS: i32 = 256;
+#[cfg(not(miri))]
+const VERT_PAR_THRESHOLD_PIXELS: i64 = 65_536;
 #[cfg(not(miri))]
 const VERT_PAR_BAND_COLS: i32 = 64;
-#[cfg(not(miri))]
+#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
 const VERT_STACK_SUMS: usize = 1024;
 #[cfg(not(miri))]
 const GATHER_PAR_THRESHOLD_PIXELS: usize = 40_000;
@@ -62,18 +64,23 @@ pub fn box_blur_vertical_parallel_fast(
     region: VerticalBlurRegion,
 ) -> Result<(), VnCoreError> {
     #[cfg(not(miri))]
-    if region.x1 - region.x0 >= VERT_PAR_THRESHOLD_COLS && region.h >= 16 {
+    if region.x1 - region.x0 >= VERT_PAR_THRESHOLD_COLS
+        && region.h >= 32
+        && i64::from(region.x1 - region.x0) * i64::from(region.h) >= VERT_PAR_THRESHOLD_PIXELS
+    {
         let b = validate_vert_blur_bounds(src.len(), dst.len(), region)?;
         let band_count =
             usize::try_from((region.x1 - region.x0 + VERT_PAR_BAND_COLS - 1) / VERT_PAR_BAND_COLS)
                 .unwrap_or(0);
         let dst_sync = SyncMutSlice(dst.as_mut_ptr(), PhantomData);
-        (0..band_count).into_par_iter().for_each(|band_idx| {
-            let bx0 = region.x0 + i32::try_from(band_idx).unwrap_or(0) * VERT_PAR_BAND_COLS;
-            let bx1 = (bx0 + VERT_PAR_BAND_COLS).min(region.x1);
-            let col_start = usize::try_from(bx0).unwrap_or(0) * 4;
-            let col_end = usize::try_from(bx1).unwrap_or(0) * 4;
-            box_blur_vertical_band(src, &dst_sync, &b, (col_start, col_end, region.radius));
+        crate::sys::runtime::with_glass_pool(|| {
+            (0..band_count).into_par_iter().for_each(|band_idx| {
+                let bx0 = region.x0 + i32::try_from(band_idx).unwrap_or(0) * VERT_PAR_BAND_COLS;
+                let bx1 = (bx0 + VERT_PAR_BAND_COLS).min(region.x1);
+                let col_start = usize::try_from(bx0).unwrap_or(0) * 4;
+                let col_end = usize::try_from(bx1).unwrap_or(0) * 4;
+                box_blur_vertical_band(src, &dst_sync, &b, (col_start, col_end, region.radius));
+            });
         });
         return Ok(());
     }
@@ -231,7 +238,9 @@ fn divide_and_slide_vert_row(
 struct VertBlurBounds {
     height: usize,
     stride: usize,
+    #[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
     col_start: usize,
+    #[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
     col_end: usize,
 }
 
@@ -269,7 +278,9 @@ fn validate_vert_blur_bounds(
     Ok(VertBlurBounds {
         height,
         stride,
+        #[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
         col_start: usize::try_from(region.x0).unwrap_or(0) * 4,
+        #[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
         col_end: usize::try_from(region.x1).unwrap_or(0) * 4,
     })
 }
@@ -349,20 +360,22 @@ pub fn refract_gather_parallel_fast(
         if end - start >= GATHER_PAR_THRESHOLD_PIXELS {
             let dst_slice = &mut dst[start * 4..end * 4];
             let map_slice = &refract_map[start * 6..end * 6];
-            return dst_slice
-                .par_chunks_mut(GATHER_PAR_CHUNK_PIXELS * 4)
-                .enumerate()
-                .try_for_each(|(chunk_idx, dst_chunk)| {
-                    let px_offset = chunk_idx * GATHER_PAR_CHUNK_PIXELS;
-                    let px_count = dst_chunk.len() / 4;
-                    let map_chunk = &map_slice[px_offset * 6..(px_offset + px_count) * 6];
-                    let chunk_cfg = RefractGatherConfig {
-                        start_pixel: 0,
-                        end_pixel: i32::try_from(px_count).unwrap_or(i32::MAX),
-                        ..cfg
-                    };
-                    refract_gather_fast(src, dst_chunk, map_chunk, chunk_cfg)
-                });
+            return crate::sys::runtime::with_glass_pool(|| {
+                dst_slice
+                    .par_chunks_mut(GATHER_PAR_CHUNK_PIXELS * 4)
+                    .enumerate()
+                    .try_for_each(|(chunk_idx, dst_chunk)| {
+                        let px_offset = chunk_idx * GATHER_PAR_CHUNK_PIXELS;
+                        let px_count = dst_chunk.len() / 4;
+                        let map_chunk = &map_slice[px_offset * 6..(px_offset + px_count) * 6];
+                        let chunk_cfg = RefractGatherConfig {
+                            start_pixel: 0,
+                            end_pixel: i32::try_from(px_count).unwrap_or(i32::MAX),
+                            ..cfg
+                        };
+                        refract_gather_fast(src, dst_chunk, map_chunk, chunk_cfg)
+                    })
+            });
         }
     }
     refract_gather_fast(src, dst, refract_map, cfg)

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
@@ -332,18 +333,43 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
 
     internal void Delete(byte mode, ReadOnlySpan<Guid> ids)
     {
-        byte[] idBytes = PackIds(ids);
         uint idCount = (uint)ids.Length;
-        UseHandle(rawHandle =>
+        byte[]? rented = null;
+        Span<byte> idBytes = ids.Length <= 16
+            ? stackalloc byte[256]
+            : (rented = ArrayPool<byte>.Shared.Rent(ids.Length * 16));
+        try
         {
-            fixed (byte* idsPtr = idBytes)
+            Span<byte> packed = idBytes[..(ids.Length * 16)];
+            for (int i = 0; i < ids.Length; i++)
             {
-                int status = M08Native.vn_clipboard_store_delete(
-                    rawHandle, mode, idBytes.Length == 0 ? null : idsPtr, idCount);
-                ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_delete));
-                return 0;
+                ids[i].TryWriteBytes(packed.Slice(i * 16, 16));
             }
-        });
+
+            bool added = false;
+            try
+            {
+                DangerousAddRef(ref added);
+                if (IsInvalid || IsClosed) throw new ObjectDisposedException(nameof(ClipboardStoreSafeHandle));
+                fixed (byte* idsPtr = packed)
+                {
+                    int status = M08Native.vn_clipboard_store_delete(
+                        (long)DangerousGetHandle(), mode, packed.IsEmpty ? null : idsPtr, idCount);
+                    ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_delete));
+                }
+            }
+            finally
+            {
+                if (added) DangerousRelease();
+            }
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 
     internal void Prune(long nowUtcTicks, bool clearPublicUnpinned)
@@ -358,16 +384,18 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
 
     internal byte[] Update(uint op, Guid id, bool flag, ReadOnlySpan<byte> payload)
     {
-        byte[] payloadArr = payload.IsEmpty ? [] : payload.ToArray();
-        return UseHandle(rawHandle =>
+        bool added = false;
+        try
         {
+            DangerousAddRef(ref added);
+            if (IsInvalid || IsClosed) throw new ObjectDisposedException(nameof(ClipboardStoreSafeHandle));
             var req = new M08Native.VnClipboardUpdateReq { Op = op, Flag = flag ? (byte)1 : (byte)0 };
             id.TryWriteBytes(new Span<byte>(req.IdUuid16, 16));
-            fixed (byte* payPtr = payloadArr)
+            fixed (byte* payPtr = payload)
             {
-                req.PayloadPostcard = payloadArr.Length == 0 ? null : payPtr;
-                req.PayloadLen = (uint)payloadArr.Length;
-                int status = M08Native.vn_clipboard_store_update(rawHandle, &req, out var owned);
+                req.PayloadPostcard = payload.IsEmpty ? null : payPtr;
+                req.PayloadLen = (uint)payload.Length;
+                int status = M08Native.vn_clipboard_store_update((long)DangerousGetHandle(), &req, out var owned);
                 try
                 {
                     ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_update));
@@ -378,7 +406,11 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
                     owned.Free();
                 }
             }
-        });
+        }
+        finally
+        {
+            if (added) DangerousRelease();
+        }
     }
 
     internal void ValidateImportPaths(string[] filePaths)

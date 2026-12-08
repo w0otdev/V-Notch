@@ -391,23 +391,23 @@ fn collapse_ascii_alnum(input: &str) -> String {
 }
 
 fn strip_parentheticals(value: &str) -> String {
+    if !value.bytes().any(|b| b == b'(' || b == b'[') {
+        return value.to_owned();
+    }
     let mut stripped = String::with_capacity(value.len());
-    let chars: Vec<char> = value.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '(' || ch == '[' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != ')' && chars[j] != ']' {
-                j += 1;
-            }
-            if j < chars.len() {
-                i = j + 1;
-                continue;
-            }
+    let mut rest = value;
+    while !rest.is_empty() {
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if (ch == '(' || ch == '[')
+            && let Some(close_rel) = rest[1..].find([')', ']'])
+        {
+            rest = &rest[1 + close_rel + 1..];
+            continue;
         }
         stripped.push(ch);
-        i += 1;
+        rest = &rest[ch.len_utf8()..];
     }
     stripped
 }

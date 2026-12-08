@@ -234,6 +234,7 @@ impl StaUiaWorker {
             let tid_ref = std::sync::Arc::clone(&tid_out);
             let handle = std::thread::Builder::new()
                 .name("vnotch-sta-uia".to_owned())
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     win32_sta::run_sta_pump(win32_sta::StaPumpArgs {
                         filter: &filter,
@@ -685,6 +686,15 @@ pub(crate) mod win32_sta {
             let len = GetWindowTextLengthW(hwnd);
             if len <= 0 || len > 4096 {
                 return String::new();
+            }
+            if len < 256 {
+                let mut stack_buf = [0u16; 256];
+                let copied = GetWindowTextW(hwnd, stack_buf.as_mut_ptr(), 256);
+                return if copied > 0 {
+                    String::from_utf16_lossy(&stack_buf[..usize::try_from(copied).unwrap_or(0)])
+                } else {
+                    String::new()
+                };
             }
             let cap = usize::try_from(len).unwrap_or(0) + 1;
             let mut buf = vec![0u16; cap];

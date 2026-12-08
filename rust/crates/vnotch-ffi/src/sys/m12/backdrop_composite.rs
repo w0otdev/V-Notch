@@ -461,6 +461,10 @@ pub fn shutdown() {
     let mut shared = eng.lock.lock();
     shared.worker_started = false;
     shared.stopping = false;
+    for slot in &mut shared.slots {
+        slot.pixels = Vec::new();
+        slot.flags = 0;
+    }
     if wake != 0 {
         // SAFETY: `wake` handle is no longer referenced by the joined worker.
         unsafe {
@@ -468,6 +472,8 @@ pub fn shutdown() {
         }
         shared.wake = 0;
     }
+    drop(shared);
+    crate::sys::memory::trim_working_set_debounced();
 }
 
 fn queue_stale_slot(
@@ -1668,6 +1674,10 @@ fn prune_compose_caches(scratch: &mut Scratch) {
     scratch
         .printed_layers
         .retain(|e| now.saturating_sub(e.used_ms) <= 2000 && is_valid_win(e.hwnd));
+    if scratch.printed_layers.is_empty() {
+        scratch.full_window.release();
+        scratch.screen_samples.release();
+    }
 }
 
 fn update_live_capture(

@@ -1,13 +1,9 @@
 //! `SmartCropSession` (Dynamic ORT+DML + non-blocking cancel gate) and `SmartCropEngine` (idle-unloading LRU/FIFO service).
 
 use std::ffi::CString;
-#[cfg(not(miri))]
-use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(not(miri))]
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -29,28 +25,6 @@ const OUTPUT_SHAPE: [i64; 3] = [1, 3549, 85];
 const _: () = assert!(YOLOX_ANCHORS == 3549 && YOLOX_CHANNELS == 85);
 const OUTPUT_TENSOR_LEN: usize = YOLOX_ANCHORS * YOLOX_CHANNELS;
 const MIN_DETECTION_OUT_CAP: usize = YOLOX_ANCHORS;
-
-#[cfg(not(miri))]
-static IDLE_RUNTIME: OnceLock<Option<ManuallyDrop<tokio::runtime::Runtime>>> = OnceLock::new();
-
-fn idle_runtime() -> Option<&'static tokio::runtime::Runtime> {
-    #[cfg(miri)]
-    {
-        None
-    }
-    #[cfg(not(miri))]
-    IDLE_RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name("vnotch-sc-idle")
-                .enable_time()
-                .build()
-                .ok()
-                .map(ManuallyDrop::new)
-        })
-        .as_deref()
-}
 
 /// Lockstep generation + tiny gate keeping `RunOptionsSetTerminate` race-free without holding `SessionState`.
 pub(crate) struct RunCancelGate {
@@ -432,18 +406,22 @@ pub struct SmartCropEngine {
     model_path: PathBuf,
     runtime_dir: Option<PathBuf>,
     prefer_dml: bool,
+    idle_timeout: Duration,
     state: Arc<Mutex<EngineState>>,
+    idle_wake: Arc<tokio::sync::Notify>,
     idle_cancel: tokio::sync::watch::Sender<bool>,
+    evictor_spawned: AtomicBool,
 }
 
 impl Drop for SmartCropEngine {
     fn drop(&mut self) {
         let _ = self.idle_cancel.send(true);
+        self.idle_wake.notify_waiters();
     }
 }
 
 impl SmartCropEngine {
-    /// Creates a new [`SmartCropEngine`] and spawns its idle session eviction timer.
+    /// Creates a new [`SmartCropEngine`] with zero idle threads or scratch buffers until inference runs.
     #[must_use]
     pub fn new(session_handle: i64, config: SmartCropEngineConfig) -> Self {
         let cap = if config.max_cache_entries == 0 {
@@ -461,25 +439,35 @@ impl SmartCropEngine {
             session: None,
             model_unavailable: false,
             last_used: Instant::now(),
-            scratch_detections: vec![CoreDetection::default(); MIN_DETECTION_OUT_CAP],
+            scratch_detections: Vec::new(),
         }));
-        let idle_cancel = spawn_idle_evictor(&state, idle_timeout);
+        let (idle_cancel, _) = tokio::sync::watch::channel(false);
         Self {
             _session_handle: session_handle,
             model_path: config.model_path,
             runtime_dir: config.runtime_dir,
             prefer_dml: config.prefer_dml,
+            idle_timeout,
             state,
+            idle_wake: Arc::new(tokio::sync::Notify::new()),
             idle_cancel,
+            evictor_spawned: AtomicBool::new(false),
         }
     }
 
-    /// Drops cached ONNX session and optionally clears crop/inference caches.
+    /// Drops cached ONNX session, frees detection scratch memory, and optionally clears caches.
     pub fn unload(&self, clear_caches: bool) {
-        let mut g = self.state.lock();
-        g.session = None;
-        if clear_caches {
-            g.cache.clear();
+        let had_session = {
+            let mut g = self.state.lock();
+            let had = g.session.take().is_some();
+            g.scratch_detections = Vec::new();
+            if clear_caches {
+                g.cache.clear();
+            }
+            had
+        };
+        if had_session {
+            crate::sys::memory::trim_working_set_debounced();
         }
     }
 
@@ -589,13 +577,21 @@ impl SmartCropEngine {
                 self.runtime_dir.as_deref(),
                 self.prefer_dml,
             ) {
-                Ok((sess, _)) => g.session = Some(Arc::new(sess)),
+                Ok((sess, _)) => {
+                    g.session = Some(Arc::new(sess));
+                    self.notify_session_loaded();
+                }
                 Err(_) => g.model_unavailable = true,
             }
         }
         let sess = g.session.as_ref().map(Arc::clone)?;
+        if g.scratch_detections.len() < MIN_DETECTION_OUT_CAP {
+            g.scratch_detections
+                .resize(MIN_DETECTION_OUT_CAP, CoreDetection::default());
+        }
         let Ok((count, _)) = sess.infer(pixels, dims, &mut g.scratch_detections) else {
             g.session = None;
+            g.scratch_detections = Vec::new();
             return None;
         };
         let dets = g.scratch_detections[..count].to_vec();
@@ -603,6 +599,23 @@ impl SmartCropEngine {
             g.cache.insert_inference(fingerprint, dets.clone());
         }
         Some(dets)
+    }
+    fn notify_session_loaded(&self) {
+        #[cfg(not(miri))]
+        if !self.evictor_spawned.swap(true, Ordering::AcqRel)
+            && let Ok(rt) = crate::sys::runtime::shared_tokio_runtime()
+        {
+            spawn_idle_evictor(
+                rt,
+                Arc::downgrade(&self.state),
+                (
+                    Arc::clone(&self.idle_wake),
+                    self.idle_cancel.subscribe(),
+                    self.idle_timeout,
+                ),
+            );
+        }
+        self.idle_wake.notify_one();
     }
 }
 
@@ -613,34 +626,72 @@ const fn is_croppable_geometry(params: CropRequestParams) -> bool {
         && (params.width - params.height).abs() >= 10
 }
 
+#[cfg(not(miri))]
 fn spawn_idle_evictor(
-    state: &Arc<Mutex<EngineState>>,
-    idle_timeout: Duration,
-) -> tokio::sync::watch::Sender<bool> {
-    let (idle_cancel, mut idle_rx) = tokio::sync::watch::channel(false);
-    if let Some(rt) = idle_runtime() {
-        let state_weak = Arc::downgrade(state);
-        rt.spawn(async move {
-            loop {
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
-                    res = idle_rx.changed() => {
-                        if res.is_err() || *idle_rx.borrow() {
-                            break;
-                        }
-                    }
-                }
-                let Some(shared) = state_weak.upgrade() else {
-                    break;
-                };
-                let mut g = shared.lock();
-                if g.session.is_some() && g.last_used.elapsed() >= idle_timeout {
-                    g.session = None;
-                }
+    rt: &tokio::runtime::Runtime,
+    state_weak: std::sync::Weak<Mutex<EngineState>>,
+    (wake, mut cancel_rx, idle_timeout): (
+        Arc<tokio::sync::Notify>,
+        tokio::sync::watch::Receiver<bool>,
+        Duration,
+    ),
+) {
+    drop(rt.spawn(async move {
+        loop {
+            if *cancel_rx.borrow() {
+                break;
             }
-        });
+            match next_eviction_delay(&state_weak, idle_timeout) {
+                EvictorWait::Dropped => break,
+                EvictorWait::Sleep(delay) => tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    res = cancel_rx.changed() => if res.is_err() || *cancel_rx.borrow() { break; },
+                },
+                EvictorWait::ParkUntilWake => tokio::select! {
+                    () = wake.notified() => {}
+                    res = cancel_rx.changed() => if res.is_err() || *cancel_rx.borrow() { break; },
+                },
+            }
+        }
+    }));
+}
+
+#[cfg(not(miri))]
+enum EvictorWait {
+    Dropped,
+    ParkUntilWake,
+    Sleep(Duration),
+}
+
+#[cfg(not(miri))]
+fn next_eviction_delay(
+    state_weak: &std::sync::Weak<Mutex<EngineState>>,
+    idle_timeout: Duration,
+) -> EvictorWait {
+    let Some(shared) = state_weak.upgrade() else {
+        return EvictorWait::Dropped;
+    };
+    let evicted = {
+        let mut g = shared.lock();
+        if g.session.is_none() {
+            return EvictorWait::ParkUntilWake;
+        }
+        let elapsed = g.last_used.elapsed();
+        if elapsed < idle_timeout {
+            return EvictorWait::Sleep(
+                idle_timeout
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(50)),
+            );
+        }
+        g.session = None;
+        g.scratch_detections = Vec::new();
+        true
+    };
+    if evicted {
+        crate::sys::memory::trim_working_set_debounced();
     }
-    idle_cancel
+    EvictorWait::ParkUntilWake
 }
 
 fn validate_bgra_slice(pixels: &[u8], dims: [i32; 3]) -> Result<(), VnCoreError> {

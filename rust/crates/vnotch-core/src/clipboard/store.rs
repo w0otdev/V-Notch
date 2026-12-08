@@ -296,6 +296,7 @@ pub struct ClipboardStore {
     reparse: Option<Arc<dyn FileReparseInspector>>,
     record_log: RecordLog,
     vault: ClipboardVault,
+    public_blob_cipher: parking_lot::Mutex<Option<Aes256Gcm>>,
     index: ClipboardIndex,
     search_cache: SearchTextCache,
     preview_cache: PreviewLruCache,
@@ -322,6 +323,7 @@ impl ClipboardStore {
             reparse: deps.reparse,
             record_log,
             vault,
+            public_blob_cipher: parking_lot::Mutex::new(None),
             index: ClipboardIndex::new(),
             search_cache: SearchTextCache::default(),
             preview_cache: PreviewLruCache::new(
@@ -1050,9 +1052,14 @@ impl ClipboardStore {
     }
 
     fn public_blob_cipher(&self, allow_create: bool) -> Result<Aes256Gcm, VnCoreError> {
+        if let Some(cached) = self.public_blob_cipher.lock().clone() {
+            return Ok(cached);
+        }
         let key = load_or_create_public_blob_key(&self.root, &*self.protector, allow_create)?;
-        Aes256Gcm::new_from_slice(key.as_slice())
-            .map_err(|_| VnCoreError::Failure("invalid public blob key".to_owned()))
+        let cipher = Aes256Gcm::new_from_slice(key.as_slice())
+            .map_err(|_| VnCoreError::Failure("invalid public blob key".to_owned()))?;
+        *self.public_blob_cipher.lock() = Some(cipher.clone());
+        Ok(cipher)
     }
 
     fn optional_public_blob_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VnCoreError> {
@@ -1090,13 +1097,22 @@ impl ClipboardStore {
         capture: &ClipboardCapture,
         files: &[ClipboardFile],
     ) -> Result<(), VnCoreError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct ClipboardContentRef<'a> {
+            entry: &'a ClipboardEntry,
+            text: &'a str,
+            html: &'a str,
+            rtf: &'a str,
+            files: &'a [ClipboardFile],
+        }
         self.write_entry_doc(entry_dir, entry)?;
-        let content = ClipboardContent {
-            entry: entry.clone(),
-            text: capture.text.clone(),
-            html: capture.html.clone(),
-            rtf: capture.rtf.clone(),
-            files: files.to_vec(),
+        let content = ClipboardContentRef {
+            entry,
+            text: &capture.text,
+            html: &capture.html,
+            rtf: &capture.rtf,
+            files,
         };
         let content_json = Zeroizing::new(
             serde_json::to_vec(&content)
@@ -1806,13 +1822,13 @@ impl ClipboardStore {
         if self.policy.auto_delete_sensitive {
             let ttl_ticks = i64::from(self.policy.sensitive_ttl_seconds.max(0)) * TICKS_PER_SECOND;
             let cutoff = now_ticks.saturating_sub(ttl_ticks);
-            let public_ids: Vec<EntryId> = self
+            let sensitive_ids: Vec<EntryId> = self
                 .index
-                .snapshot(false)
-                .into_iter()
+                .iter_ordered()
+                .filter(|e| !e.is_personal && e.is_sensitive)
                 .map(|e| e.id)
                 .collect();
-            for id in public_ids {
+            for id in sensitive_ids {
                 if self.should_expire_sensitive(id, cutoff) && self.delete_entry(id)? {
                     deleted.push(id);
                 }
@@ -1827,8 +1843,7 @@ impl ClipboardStore {
         now_ticks: i64,
         deleted: &mut Vec<EntryId>,
     ) -> Result<(), VnCoreError> {
-        let snapshot = self.index.snapshot(false);
-        let candidates = build_prune_candidates(&snapshot);
+        let (id_sizes, candidates) = self.collect_public_prune_candidates();
         let cutoff_ticks =
             now_ticks.saturating_sub(i64::from(self.policy.retention_days.max(0)) * TICKS_PER_DAY);
         let plan = plan_prune(
@@ -1839,23 +1854,48 @@ impl ClipboardStore {
         );
         for idx in plan.expired_indices {
             if let Ok(i) = usize::try_from(idx)
-                && let Some(entry) = snapshot.get(i)
-                && self.delete_entry(entry.id)?
+                && let Some(&(id, _)) = id_sizes.get(i)
+                && self.delete_entry(id)?
             {
-                deleted.push(entry.id);
+                deleted.push(id);
             }
         }
         let mut active_bytes = plan.total_active_bytes;
         self.evict_excess_candidates(
-            &snapshot,
+            &id_sizes,
             &plan.evict_candidate_indices,
             (&mut active_bytes, deleted),
         )
     }
 
+    fn collect_public_prune_candidates(&self) -> (Vec<(EntryId, i64)>, Vec<PruneCandidate>) {
+        let mut id_sizes = Vec::with_capacity(self.index.len());
+        let mut candidates = Vec::with_capacity(self.index.len());
+        for (idx, e) in self
+            .index
+            .iter_ordered()
+            .filter(|e| !e.is_personal)
+            .enumerate()
+        {
+            let Ok(entry_index) = i32::try_from(idx) else {
+                break;
+            };
+            id_sizes.push((e.id, e.byte_size));
+            candidates.push(PruneCandidate {
+                entry_index,
+                is_personal: false,
+                is_pinned: e.is_pinned,
+                is_archived: e.is_archived,
+                copied_utc_ticks: e.copied_utc.0,
+                byte_size: e.byte_size,
+            });
+        }
+        (id_sizes, candidates)
+    }
+
     fn evict_excess_candidates(
         &mut self,
-        snapshot: &[ClipboardEntry],
+        id_sizes: &[(EntryId, i64)],
         evict_indices: &[i32],
         state: (&mut i64, &mut Vec<EntryId>),
     ) -> Result<(), VnCoreError> {
@@ -1868,12 +1908,12 @@ impl ClipboardStore {
                 break;
             }
             if let Ok(i) = usize::try_from(idx)
-                && let Some(entry) = snapshot.get(i)
-                && self.delete_entry(entry.id)?
+                && let Some(&(id, byte_size)) = id_sizes.get(i)
+                && self.delete_entry(id)?
             {
                 active_count = active_count.saturating_sub(1);
-                *active_bytes = active_bytes.saturating_sub(entry.byte_size.max(0));
-                deleted.push(entry.id);
+                *active_bytes = active_bytes.saturating_sub(byte_size.max(0));
+                deleted.push(id);
             }
         }
         Ok(())
@@ -2303,23 +2343,6 @@ fn compute_fingerprint(
     hex_upper(&h.finalize())
 }
 
-fn build_prune_candidates(snapshot: &[ClipboardEntry]) -> Vec<PruneCandidate> {
-    snapshot
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, e)| {
-            Some(PruneCandidate {
-                entry_index: i32::try_from(idx).ok()?,
-                is_personal: e.is_personal,
-                is_pinned: e.is_pinned,
-                is_archived: e.is_archived,
-                copied_utc_ticks: e.copied_utc.0,
-                byte_size: e.byte_size,
-            })
-        })
-        .collect()
-}
-
 fn is_capture_sensitive(capture: &ClipboardCapture, files: &[ClipboardFile]) -> bool {
     files.iter().any(|f| is_sensitive_file_name(&f.name))
         || [&capture.text, &capture.html, &capture.rtf]
@@ -2350,7 +2373,7 @@ fn build_entry_metadata(
         fingerprint: pending.fingerprint.to_owned(),
         source_app: capture.source_app.clone(),
         source_executable: capture.source_executable.clone(),
-        groups: collect_entry_group_names(&capture.text, &resolved_title),
+        groups: collect_entry_group_names(&capture.text, &resolved_title, !files.is_empty()),
         copied_utc: UtcTicks(pending.now_ticks),
         byte_size,
         is_sensitive,
@@ -2372,19 +2395,23 @@ fn primary_file_ext(files: &[ClipboardFile]) -> String {
     }
 }
 
-fn resolve_import_title(files: &[ClipboardFile], kind: ClipboardKind, text: &str) -> String {
+fn resolve_import_title<'a>(
+    files: &'a [ClipboardFile],
+    kind: ClipboardKind,
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
     if files.is_empty() {
         return if kind == ClipboardKind::Image {
-            "Image".to_owned()
+            std::borrow::Cow::Borrowed("Image")
         } else {
-            text.trim().to_owned()
+            std::borrow::Cow::Borrowed(text.trim())
         };
     }
     if files.len() == 1 {
         return if is_screenshot_file_name(&files[0].name) {
-            "Screenshot".to_owned()
+            std::borrow::Cow::Borrowed("Screenshot")
         } else {
-            files[0].name.clone()
+            std::borrow::Cow::Borrowed(files[0].name.as_str())
         };
     }
     let mut joined = String::new();
@@ -2394,7 +2421,7 @@ fn resolve_import_title(files: &[ClipboardFile], kind: ClipboardKind, text: &str
         }
         joined.push_str(&f.name);
     }
-    joined
+    std::borrow::Cow::Owned(joined)
 }
 
 fn resolve_entry_display(
@@ -2417,12 +2444,22 @@ fn resolve_entry_display(
     (display_title, preview, String::new())
 }
 
-fn collect_entry_group_names(text: &str, title: &str) -> Vec<String> {
-    let combined = format!("{text} {title}");
-    classify_group_names(&combined)
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+fn collect_entry_group_names(text: &str, title: &str, include_title: bool) -> Vec<String> {
+    let names = if include_title {
+        let mut combined = String::with_capacity(text.len().min(65_536) + 1 + title.len());
+        let prefix = if text.len() <= 65_536 {
+            text
+        } else {
+            &text[..text.floor_char_boundary(65_536)]
+        };
+        combined.push_str(prefix);
+        combined.push(' ');
+        combined.push_str(title);
+        classify_group_names(&combined)
+    } else {
+        classify_group_names(text)
+    };
+    names.into_iter().map(str::to_owned).collect()
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {

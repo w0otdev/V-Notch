@@ -130,22 +130,9 @@ impl<P: DirChangeProbe> DirectoryCache<P> {
     pub fn read(&mut self, path: &str) -> DirectoryCacheTicket {
         self.next_tick = self.next_tick.wrapping_add(1);
         let tick = self.next_tick;
-        let changed = {
-            let slot = self
-                .slots
-                .entry(path.to_owned())
-                .or_insert_with(|| DirCacheSlot {
-                    change_state: P::State::default(),
-                    entries: None,
-                    generation: 0,
-                    lru_tick: tick,
-                    bytes: 0,
-                });
-            slot.lru_tick = tick;
-            self.probe
-                .has_changed(&mut slot.change_state, path, DIR_CHANGE_RECONCILE_MS)
-        };
-        self.lru_queue.push_back((path.to_owned(), tick));
+        let path_owned = path.to_owned();
+        let changed = self.touch_or_insert_slot(path, &path_owned, tick);
+        self.lru_queue.push_back((path_owned.clone(), tick));
         if changed && let Some(slot) = self.slots.get_mut(path) {
             self.total_bytes = self.total_bytes.saturating_sub(slot.bytes);
             slot.bytes = 0;
@@ -157,14 +144,44 @@ impl<P: DirChangeProbe> DirectoryCache<P> {
             (s.entries.as_ref().map(Arc::clone), s.generation)
         });
         DirectoryCacheTicket {
-            path: path.to_owned(),
+            path: path_owned,
             entries,
             generation,
         }
     }
 
+    fn touch_or_insert_slot(&mut self, path: &str, path_owned: &str, tick: u64) -> bool {
+        if let Some(slot) = self.slots.get_mut(path) {
+            slot.lru_tick = tick;
+            return self
+                .probe
+                .has_changed(&mut slot.change_state, path, DIR_CHANGE_RECONCILE_MS);
+        }
+        let mut slot = DirCacheSlot {
+            change_state: P::State::default(),
+            entries: None,
+            generation: 0,
+            lru_tick: tick,
+            bytes: 0,
+        };
+        let changed = self
+            .probe
+            .has_changed(&mut slot.change_state, path, DIR_CHANGE_RECONCILE_MS);
+        self.slots.insert(path_owned.to_owned(), slot);
+        changed
+    }
+
     /// Publishes enumerated `entries` if `ticket` is still live at the same generation.
     pub fn publish(&mut self, ticket: &DirectoryCacheTicket, entries: Vec<CachedDirectoryEntry>) {
+        self.publish_arc(ticket, Arc::new(entries));
+    }
+
+    /// Publishes an existing `Arc<Vec<CachedDirectoryEntry>>` without deep-cloning entries.
+    pub fn publish_arc(
+        &mut self,
+        ticket: &DirectoryCacheTicket,
+        entries: Arc<Vec<CachedDirectoryEntry>>,
+    ) {
         let Some(slot) = self.slots.get_mut(&ticket.path) else {
             return;
         };
@@ -189,7 +206,7 @@ impl<P: DirChangeProbe> DirectoryCache<P> {
         self.total_bytes = self.total_bytes.saturating_sub(slot.bytes);
         slot.bytes = bytes;
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        slot.entries = Some(Arc::new(entries));
+        slot.entries = Some(entries);
         self.trim();
     }
 

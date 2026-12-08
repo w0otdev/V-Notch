@@ -5,9 +5,11 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::redirect::Policy;
@@ -1018,17 +1020,59 @@ fn read_store_stamps(root: &Path, assets: &[ModelStoreAssetSpec]) -> Vec<(u64, O
         .collect()
 }
 
+type VerifiedStampMap = HashMap<PathBuf, (u64, SystemTime, String)>;
+
+static VERIFIED_ASSET_STAMPS: OnceLock<Mutex<VerifiedStampMap>> = OnceLock::new();
+
+fn verified_stamp_cache() -> &'static Mutex<VerifiedStampMap> {
+    VERIFIED_ASSET_STAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_cached_verified_asset(
+    path: &Path,
+    size: u64,
+    sha256: &str,
+    stamp: (u64, Option<SystemTime>),
+) -> bool {
+    let (actual_len, Some(mtime)) = stamp else {
+        return false;
+    };
+    actual_len == size
+        && verified_stamp_cache().lock().get(path).is_some_and(|(s, t, h)| {
+            *s == size && *t == mtime && h.eq_ignore_ascii_case(sha256)
+        })
+}
+
+fn record_verified_asset(path: PathBuf, size: u64, mtime: Option<SystemTime>, sha256: &str) {
+    if let Some(t) = mtime {
+        let mut cache = verified_stamp_cache().lock();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(path, (size, t, sha256.to_owned()));
+    }
+}
+
 fn verify_model_store_assets(req: &ModelStoreFsRequest) -> Result<(), VnCoreError> {
     let root = Path::new(&req.root);
     let before = read_store_stamps(root, &req.assets);
-    for asset in &req.assets {
+    for (asset, &stamp) in req.assets.iter().zip(&before) {
         let path = resolve_store_asset_path(root, &asset.name);
-        verify_file_sha256_exact(&path, asset.size, &asset.sha256)?;
+        if !is_cached_verified_asset(&path, asset.size, &asset.sha256, stamp)
+            && let Err(err) = verify_file_sha256_exact(&path, asset.size, &asset.sha256)
+        {
+            verified_stamp_cache().lock().remove(&path);
+            return Err(err);
+        }
     }
     if before != read_store_stamps(root, &req.assets) {
         return Err(VnCoreError::Translation(TranslationError::ModelInvalid(
             "asset modified during verification".to_owned(),
         )));
+    }
+    for (asset, &stamp) in req.assets.iter().zip(&before) {
+        let path = resolve_store_asset_path(root, &asset.name);
+        record_verified_asset(path, asset.size, stamp.1, &asset.sha256);
     }
     Ok(())
 }
@@ -1124,7 +1168,9 @@ fn remove_model_store_assets(req: &ModelStoreFsRequest) -> Result<(), VnCoreErro
             if p.is_absolute() || asset.name.as_bytes().get(1) == Some(&b':') {
                 continue;
             }
-            let _ = fs::remove_file(root.join(&asset.name));
+            let target = root.join(&asset.name);
+            verified_stamp_cache().lock().remove(&target);
+            let _ = fs::remove_file(&target);
             let _ = fs::remove_file(root.join(format!("{}.part", asset.name)));
             let _ = fs::remove_file(root.join(format!("{}.install.part", asset.name)));
         }

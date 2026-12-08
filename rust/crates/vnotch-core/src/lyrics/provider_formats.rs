@@ -363,24 +363,27 @@ fn prev_was_part(raw_words: &[Value], idx: usize) -> bool {
 }
 
 fn trim_synthesized_line(
-    raw: String,
+    mut raw: String,
     words: Vec<ParsedLyricWord>,
 ) -> (String, Vec<ParsedLyricWord>) {
     let lead = raw.len() - raw.trim_start().len();
-    let trimmed = raw.trim().to_owned();
-    if trimmed.is_empty() {
-        return (trimmed, Vec::new());
+    raw.truncate(raw.trim_end().len());
+    if lead > 0 {
+        raw.drain(..lead);
     }
-    let max_len = trimmed.len();
+    if raw.is_empty() {
+        return (raw, Vec::new());
+    }
+    let max_len = raw.len();
     let mut adj = Vec::with_capacity(words.len());
     for w in words {
         let off = (w.utf8_offset as usize).saturating_sub(lead);
         let end = ((w.utf8_offset as usize + w.utf8_len as usize).saturating_sub(lead)).min(max_len);
-        if end > off && trimmed.is_char_boundary(off) && trimmed.is_char_boundary(end) {
+        if end > off && raw.is_char_boundary(off) && raw.is_char_boundary(end) {
             adj.push(make_word(w.start_ticks, w.end_ticks, off, end - off));
         }
     }
-    (trimmed, adj)
+    (raw, adj)
 }
 
 fn read_word_token(w: &Value, scale: f64) -> Option<(&str, i64, i64)> {

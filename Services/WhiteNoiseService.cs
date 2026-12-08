@@ -45,7 +45,6 @@ internal static class WhiteNoiseService
                 FailedKind = NoneKind,
                 Volume = DefaultVolume,
             };
-            EnsureSessionLocked();
         }
     }
 
@@ -75,6 +74,7 @@ internal static class WhiteNoiseService
         {
             lock (Sync)
             {
+                _ = EnsureSessionLocked();
                 return _state.Volume;
             }
         }
@@ -96,6 +96,7 @@ internal static class WhiteNoiseService
         {
             lock (Sync)
             {
+                _ = EnsureSessionLocked();
                 return _state.Muted != 0;
             }
         }
@@ -103,12 +104,12 @@ internal static class WhiteNoiseService
         {
             lock (Sync)
             {
+                NoisePlayerHandle handle = EnsureSessionLocked();
                 if ((_state.Muted != 0) == value)
                 {
                     return;
                 }
 
-                NoisePlayerHandle handle = EnsureSessionLocked();
                 _state = handle.SendCommand(M07Native.NoiseOpSetMuted, flag: value);
             }
 
@@ -123,6 +124,7 @@ internal static class WhiteNoiseService
         {
             lock (Sync)
             {
+                _ = EnsureSessionLocked();
                 return _state.SyncWithTimer != 0;
             }
         }
@@ -130,12 +132,12 @@ internal static class WhiteNoiseService
         {
             lock (Sync)
             {
+                NoisePlayerHandle handle = EnsureSessionLocked();
                 if ((_state.SyncWithTimer != 0) == value)
                 {
                     return;
                 }
 
-                NoisePlayerHandle handle = EnsureSessionLocked();
                 _state = handle.SendCommand(M07Native.NoiseOpSetSyncWithTimer, flag: value);
             }
 

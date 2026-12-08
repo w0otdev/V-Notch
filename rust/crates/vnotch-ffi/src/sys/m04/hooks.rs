@@ -532,6 +532,7 @@ pub fn install_keyboard_hook(
     let (done_tx, done_rx) = bounded::<()>(1);
     let raw_join = thread::Builder::new()
         .name("vnotch-kbd-hook".to_owned())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let _done = SignalOnDrop(done_tx);
             keyboard_worker_body(launch, &stop_worker, &tx);
@@ -676,6 +677,7 @@ pub fn install_raw_mouse_hook(
     let (done_tx, done_rx) = bounded::<()>(1);
     let raw_join = thread::Builder::new()
         .name("vnotch-rawmouse".to_owned())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let _done = SignalOnDrop(done_tx);
             raw_mouse_worker_body(queue, excluded_worker, &stop_worker, &tx);
@@ -759,6 +761,7 @@ pub fn install_foreground_hook(
     let (done_tx, done_rx) = bounded::<()>(1);
     let raw_join = thread::Builder::new()
         .name("vnotch-fghook".to_owned())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let _done = SignalOnDrop(done_tx);
             foreground_worker_body(launch, &stop_worker, &tx);
@@ -951,6 +954,7 @@ pub fn create_registry_watch(
     let (done_tx, done_rx) = bounded::<()>(1);
     let raw_join = thread::Builder::new()
         .name("vnotch-regwatch".to_owned())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let _done = SignalOnDrop(done_tx);
             registry_watch_worker(&worker_params, &ready_tx);

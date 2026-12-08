@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use reqwest::{Client, Response, redirect};
 use serde::Serialize;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 use vnotch_core::VnCoreError;
 use vnotch_core::lyrics::ParsedLyrics;
 use vnotch_core::media::spotify::MediaProtocolConfiguration;
@@ -23,7 +23,6 @@ pub const MAX_CANVAS_VIDEO_BYTES: usize = 16 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const MEDIA_EVENT_QUEUE_CAP: usize = 256;
 
-static MEDIA_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static MEDIA_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static MEDIA_EVENT_QUEUES: HandleRegistry<EventQueue<MediaEvent>> = HandleRegistry::new();
@@ -90,16 +89,7 @@ pub fn next_job_id() -> u64 {
 /// # Errors
 /// Returns [`VnCoreError::Failure`] if runtime creation fails.
 pub fn runtime() -> Result<&'static Runtime, VnCoreError> {
-    if let Some(rt) = MEDIA_RUNTIME.get() {
-        return Ok(rt);
-    }
-    let created = Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .thread_name("vnotch-media-rt")
-        .build()
-        .map_err(|e| VnCoreError::Failure(format!("failed to create Tokio runtime: {e}")))?;
-    Ok(MEDIA_RUNTIME.get_or_init(|| created))
+    crate::sys::runtime::shared_tokio_runtime()
 }
 
 /// Returns the shared hardened `reqwest::Client` (no redirects, 1500 ms connect timeout).

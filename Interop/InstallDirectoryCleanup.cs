@@ -15,6 +15,32 @@ internal static class InstallDirectoryCleanup
 {
     internal const string ManifestFileName = "installed-files.json";
 
+    internal static readonly string[] RuntimeLogFileNames =
+    [
+        "vnotch-debug.log",
+        "vnotch-debug.log.old",
+        "vnotch-crash.log",
+        "vnotch-crash.log.old",
+    ];
+
+    internal static readonly string[] RuntimeLogPatterns =
+    [
+        "vnotch-debug.log*",
+        "vnotch-crash.log*",
+    ];
+
+    internal static readonly string[] TempInstallerArtifactNames =
+    [
+        "V-Notch-Setup.exe",
+        "V-Notch-Setup-SelfContained.exe",
+        "V-Notch-Setup.exe.manifest.json",
+        "V-Notch-Setup.exe.sig",
+        "V-Notch-Setup.exe.manifest.sig",
+        "V-Notch-Setup-SelfContained.exe.manifest.json",
+        "V-Notch-Setup-SelfContained.exe.sig",
+        "V-Notch-Setup-SelfContained.exe.manifest.sig",
+    ];
+
     internal sealed record InstalledFile(string Path, string Sha256);
 
     internal sealed record InstallManifest(int Version, InstalledFile[] Files);

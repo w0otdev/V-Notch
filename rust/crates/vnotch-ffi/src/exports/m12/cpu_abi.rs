@@ -254,7 +254,9 @@ pub(crate) fn build_refraction_rows_inner_ext(
     };
     match y_range {
         Some(r) => build_refraction_rows_with_ext((params, ext), lut_s, r, map_s),
-        None => build_refraction_rows_parallel_with_ext(params, ext, lut_s, map_s),
+        None => crate::sys::runtime::with_glass_pool(|| {
+            build_refraction_rows_parallel_with_ext(params, ext, lut_s, map_s)
+        }),
     }
     .map_err(|ref e| map_core_err(e))
 }
@@ -374,7 +376,7 @@ pub(crate) fn box_blur_horizontal_inner(
         )
     };
     if parallel {
-        box_blur_horizontal_parallel(src_s, dst_s, reg)
+        crate::sys::runtime::with_glass_pool(|| box_blur_horizontal_parallel(src_s, dst_s, reg))
     } else {
         box_blur_horizontal(src_s, dst_s, reg)
     }

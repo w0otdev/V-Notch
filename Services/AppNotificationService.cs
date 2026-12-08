@@ -268,7 +268,7 @@ public sealed partial class AppNotificationService : IDisposable
                 return;
             }
 
-            ImageSource? icon = TryLoadAppLogoByAumid(appId) ?? TryResolveAppIcon(appId, normApp);
+            ImageSource? icon = ResolveCachedAppIcon(appId, normApp);
             if (_disposed || !_isEnabledCheck())
             {
                 return;

@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::runtime::{Builder as TokioBuilder, Runtime};
+use tokio::runtime::Runtime;
 use vnotch_core::VnCoreError;
 use vnotch_core::power::{
     BatterySnapshot, BluetoothBatteryDevice, CountdownTickPod, WeatherForecast,
@@ -23,6 +23,9 @@ use crate::events::{EventQueue, WM_VNOTCH_WAKE};
 
 pub mod ai_usage;
 pub mod countdown;
+pub mod network;
+pub mod network_pnp;
+pub mod network_wlan;
 pub mod notifications;
 pub mod power;
 pub mod privacy;
@@ -30,6 +33,7 @@ pub mod weather;
 
 pub use ai_usage::*;
 pub use countdown::*;
+pub use network::*;
 pub use notifications::*;
 pub use power::*;
 pub use privacy::*;
@@ -177,19 +181,7 @@ pub fn drain_m05_session_events(session: i64, out: &mut Vec<M05Event>, max_items
 /// # Errors
 /// Returns [`VnCoreError::Failure`] if OS thread/runtime initialization fails.
 pub fn shared_runtime() -> Result<&'static Runtime, VnCoreError> {
-    static RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    let res = RT.get_or_init(|| {
-        TokioBuilder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("vnotch-m05-rt")
-            .enable_all()
-            .build()
-            .map_err(|e| format!("tokio runtime init failed: {e}"))
-    });
-    match res {
-        Ok(rt) => Ok(rt),
-        Err(msg) => Err(VnCoreError::Failure(msg.clone())),
-    }
+    crate::sys::runtime::shared_tokio_runtime()
 }
 
 /// Encodes a UTF-8 `&str` as a NUL-terminated UTF-16 `Vec<u16>`.

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 
 namespace VNotch.Interop;
 
@@ -476,6 +477,34 @@ internal static unsafe partial class M05Native
     internal delegate T Utf8Func<out T>(ReadOnlySpan<byte> utf8);
 
     internal delegate T Utf8PairFunc<out T>(ReadOnlySpan<byte> firstUtf8, ReadOnlySpan<byte> secondUtf8);
+
+    internal static JsonDocument? ParseOwnedJsonDocAndFree(ref VnOwnedBytes owned)
+    {
+        try
+        {
+            ReadOnlySpan<byte> utf8 = owned.AsSpan();
+            if (utf8.IsEmpty || utf8.SequenceEqual("[]"u8))
+            {
+                return null;
+            }
+
+            var reader = new Utf8JsonReader(utf8);
+            return JsonDocument.ParseValue(ref reader);
+        }
+        finally
+        {
+            owned.Free();
+        }
+    }
+
+    internal static JsonDocument? PollSessionEventsDoc(long session, uint maxEvents = 256)
+    {
+        VnOwnedBytes owned = default;
+        NativeResult.RequireSuccess(
+            vn_m05_poll_events(session, maxEvents, &owned),
+            nameof(vn_m05_poll_events));
+        return ParseOwnedJsonDocAndFree(ref owned);
+    }
 
     internal static string PollSessionEventsJson(long session, uint maxEvents = 256)
     {

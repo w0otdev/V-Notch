@@ -477,7 +477,13 @@ internal static unsafe partial class M14Native
             fixed (byte* p = utf8)
             {
                 int rc = vn_setup_read_manifest(p, (uint)utf8.Length, &owned);
-                if (rc is (int)NativeStatus.InvalidArgument or (int)NativeStatus.Failure or (int)NativeStatus.LimitExceeded)
+                if (rc == (int)NativeStatus.LimitExceeded)
+                {
+                    owned.Free();
+                    throw new IOException("Installation manifest is too large.");
+                }
+
+                if (rc is (int)NativeStatus.InvalidArgument or (int)NativeStatus.Failure)
                 {
                     owned.Free();
                     throw new IOException("Invalid installation manifest.");

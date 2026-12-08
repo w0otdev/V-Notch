@@ -15,7 +15,8 @@ use vnotch_core::privacy::{
     ActiveAppItem, CapabilityUsage, CapabilityUsageCache, MICROPHONE_HOLD_TICKS,
     MICROPHONE_SIGNAL_THRESHOLD, MicGatePresence, MicrophoneActivityGate, ObsLogTailer,
     bandicam_is_supported_output_path, ffmpeg_is_screen_capture_command, has_min_active_duration,
-    is_capture_overlay, is_ignored_mic_process, merge_active_apps, normalize_app_name_slice_utf8,
+    is_capture_overlay, is_capture_process_name, is_ignored_mic_process, merge_active_apps,
+    normalize_app_name_slice_utf8,
 };
 
 const MAX_PACKAGE_CACHE_ENTRIES: usize = 512;
@@ -142,7 +143,7 @@ use windows_sys::Win32::System::Registry::{
     REG_SZ, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CreateEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -615,6 +616,29 @@ impl MicProbeHost {
         self.gate.lock().reset();
     }
 
+    /// Rebinds and samples `CoreAudio` capture peak in a single COM session pass.
+    #[must_use]
+    pub fn rebuild_and_sample(
+        &self,
+        candidate_pids: &[u32],
+        now_utc_ticks: i64,
+        has_candidate: bool,
+    ) -> (bool, f32) {
+        let (matched, peak) = if has_candidate && !candidate_pids.is_empty() {
+            find_and_sample_mic_peak(candidate_pids)
+        } else {
+            (0, 0.0)
+        };
+        *self.last_pid.lock() = matched;
+        let presence = if has_candidate && matched != 0 {
+            MicGatePresence::ActiveCandidate
+        } else {
+            MicGatePresence::Inactive
+        };
+        let active = self.gate.lock().evaluate(presence, peak, now_utc_ticks);
+        (active, peak)
+    }
+
     /// Rebinds to the active `CoreAudio` capture session matching `candidate_pids`.
     pub fn rebuild(&self, candidate_pids: &[u32]) -> u32 {
         let matched = find_active_mic_session_pid(candidate_pids);
@@ -672,6 +696,30 @@ impl Drop for ComScope {
             unsafe { CoUninitialize() };
         }
     }
+}
+
+fn find_and_sample_mic_peak(candidate_pids: &[u32]) -> (u32, f32) {
+    let Some(_com) = ComScope::enter() else {
+        return (0, 0.0);
+    };
+    let mut matched_pid = 0u32;
+    let mut max_peak = 0.0f32;
+    visit_capture_sessions(|ctrl, session_pid| {
+        if matched_pid == 0 && candidate_pids.contains(&session_pid) {
+            matched_pid = session_pid;
+        }
+        if matched_pid != 0
+            && session_pid == matched_pid
+            && let Ok(meter) = ctrl.cast::<IAudioMeterInformation>()
+            // SAFETY: `meter` is a live COM `IAudioMeterInformation` pointer on an initialized COM thread.
+            && let Ok(val) = unsafe { meter.GetPeakValue() }
+            && val.is_finite()
+        {
+            max_peak = max_peak.max(val);
+        }
+        false
+    });
+    (matched_pid, max_peak)
 }
 
 fn find_active_mic_session_pid(candidate_pids: &[u32]) -> u32 {
@@ -886,36 +934,48 @@ fn build_mic_needles(raw_names: &[String], display_names: &[String]) -> Vec<Stri
         .collect()
 }
 
+#[derive(Default)]
+struct ProcessScanAcc {
+    recorders: [bool; 3],
+    mic_pids: Vec<u32>,
+    clipping_host_pids: Vec<u32>,
+    capture_tool_pids: Vec<u32>,
+}
+
 fn inspect_process_entry(
     exe: &str,
     pid: u32,
     mic_needles: &[String],
-    acc: &mut ([bool; 3], Vec<u32>),
+    acc: &mut ProcessScanAcc,
 ) {
     if exe.eq_ignore_ascii_case("obs64.exe") || exe.eq_ignore_ascii_case("obs32.exe") {
-        acc.0[0] = true;
+        acc.recorders[0] = true;
     } else if exe.eq_ignore_ascii_case("bdcam.exe") {
-        acc.0[1] = true;
+        acc.recorders[1] = true;
     } else if exe.eq_ignore_ascii_case("ffmpeg.exe")
-        && !acc.0[2]
+        && !acc.recorders[2]
         && let Some(cmd) = read_process_command_line(pid)
         && ffmpeg_is_screen_capture_command(&cmd)
     {
-        acc.0[2] = true;
+        acc.recorders[2] = true;
     }
-    if !mic_needles.is_empty() {
-        let stem = strip_exe_suffix(exe);
-        if mic_needles
+    let stem = strip_exe_suffix(exe);
+    if stem.eq_ignore_ascii_case("screenclippinghost") {
+        acc.clipping_host_pids.push(pid);
+    } else if is_capture_process_name(stem) {
+        acc.capture_tool_pids.push(pid);
+    }
+    if !mic_needles.is_empty()
+        && mic_needles
             .iter()
             .any(|n| stem.eq_ignore_ascii_case(n) || contains_consumer_icase(stem, n))
-        {
-            acc.1.push(pid);
-        }
+    {
+        acc.mic_pids.push(pid);
     }
 }
 
-fn scan_recorders_and_mic_fast(mic_needles: &[String]) -> ([bool; 3], Vec<u32>) {
-    let mut acc = ([false; 3], Vec::new());
+fn scan_recorders_and_mic_fast(mic_needles: &[String]) -> ProcessScanAcc {
+    let mut acc = ProcessScanAcc::default();
     // SAFETY: `TH32CS_SNAPPROCESS` with pid `0` snapshots active process entries cleanly.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     let handle = OwnedWinHandle(raw);
@@ -958,8 +1018,8 @@ fn poll_recorders_and_mic_fast(
     obs_log: &mut ObsIncrementalLog,
 ) -> (RecorderPollResult, Vec<u32>) {
     let needles = build_mic_needles(raw_names, display_names);
-    let ([has_obs, has_bandicam, ffmpeg_recording], mic_pids) =
-        scan_recorders_and_mic_fast(&needles);
+    let scan = scan_recorders_and_mic_fast(&needles);
+    let [has_obs, has_bandicam, ffmpeg_recording] = scan.recorders;
     let obs_recording = if has_obs {
         poll_obs_latest_log(obs_log)
     } else {
@@ -967,7 +1027,8 @@ fn poll_recorders_and_mic_fast(
         false
     };
     let bandicam_recording = has_bandicam && is_bandicam_recording_locked();
-    let capture_overlay_visible = detect_capture_overlay_window_fast();
+    let capture_overlay_visible =
+        detect_capture_overlay_window_fast(&scan.clipping_host_pids, &scan.capture_tool_pids);
     let mut mask = 0u8;
     if obs_recording {
         mask |= RecorderPollResult::BIT_OBS;
@@ -981,7 +1042,7 @@ fn poll_recorders_and_mic_fast(
     if capture_overlay_visible {
         mask |= RecorderPollResult::BIT_OVERLAY;
     }
-    (RecorderPollResult { active_mask: mask }, mic_pids)
+    (RecorderPollResult { active_mask: mask }, scan.mic_pids)
 }
 
 fn find_latest_obs_log_path() -> Option<PathBuf> {
@@ -1185,38 +1246,18 @@ fn query_full_path_with_file_part(raw_wide: &[u16]) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 
-struct OverlayEnumCtx {
+struct OverlayEnumCtx<'a> {
     screen_w: i32,
     screen_h: i32,
+    clipping_host_pids: &'a [u32],
+    capture_tool_pids: &'a [u32],
     found: bool,
 }
 
-fn query_pid_basename_stack(pid: u32, out: &mut [u8; 512]) -> &str {
-    if pid == 0 {
-        return "";
-    }
-    // SAFETY: Limited query access for `pid`; handle closed immediately on drop.
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if raw.is_null() {
-        return "";
-    }
-    let proc_handle = OwnedWinHandle(raw);
-    let mut wbuf = [0u16; 260];
-    let mut wlen = 260u32;
-    // SAFETY: `wbuf` holds 260 UTF-16 code units and `wlen` receives written length.
-    let ok = unsafe { QueryFullProcessImageNameW(proc_handle.0, 0, wbuf.as_mut_ptr(), &raw mut wlen) };
-    if ok == 0 || wlen == 0 {
-        return "";
-    }
-    let slice = &wbuf[..(wlen as usize).min(wbuf.len())];
-    let start = slice
-        .iter()
-        .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
-        .map_or(0, |idx| idx + 1);
-    wide_z_to_utf8_stack(&slice[start..], out)
-}
-
-fn detect_capture_overlay_window_fast() -> bool {
+fn detect_capture_overlay_window_fast(
+    clipping_host_pids: &[u32],
+    capture_tool_pids: &[u32],
+) -> bool {
     // SAFETY: Query primary screen dimensions via `GetSystemMetrics`.
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     // SAFETY: Query primary screen dimensions via `GetSystemMetrics`.
@@ -1224,6 +1265,8 @@ fn detect_capture_overlay_window_fast() -> bool {
     let mut ctx = OverlayEnumCtx {
         screen_w,
         screen_h,
+        clipping_host_pids,
+        capture_tool_pids,
         found: false,
     };
     // SAFETY: `enum_overlay_proc` treats `lparam` strictly as `&mut OverlayEnumCtx` for the call duration.
@@ -1245,7 +1288,7 @@ fn enum_overlay_proc_inner(hwnd: HWND, lparam: LPARAM) -> i32 {
         return 0;
     }
     // SAFETY: Caller passes valid `&mut OverlayEnumCtx` in `lparam` during synchronous `EnumWindows`.
-    let ctx = unsafe { &mut *(lparam as *mut OverlayEnumCtx) };
+    let ctx = unsafe { &mut *(lparam as *mut OverlayEnumCtx<'_>) };
     if !is_visible_uncloaked_window(hwnd) {
         return 1;
     }
@@ -1260,12 +1303,19 @@ fn enum_overlay_proc_inner(hwnd: HWND, lparam: LPARAM) -> i32 {
     }
     let mut cls_utf8 = [0u8; 512];
     let class_name = wide_z_to_utf8_stack(&cls_buf[..cls_usize.min(cls_buf.len())], &mut cls_utf8);
+    if is_capture_overlay(class_name, "", false) {
+        ctx.found = true;
+        return 0;
+    }
+    if ctx.clipping_host_pids.is_empty() && ctx.capture_tool_pids.is_empty() {
+        return 1;
+    }
     let mut pid = 0u32;
     // SAFETY: `pid` receives owning process ID for `hwnd`.
     let _ = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-    let mut exe_utf8 = [0u8; 512];
-    let proc_name = query_pid_basename_stack(pid, &mut exe_utf8);
-    if is_capture_overlay(class_name, proc_name, is_borderless_fullscreen(hwnd, ctx)) {
+    if ctx.clipping_host_pids.contains(&pid)
+        || (ctx.capture_tool_pids.contains(&pid) && is_borderless_fullscreen(hwnd, ctx))
+    {
         ctx.found = true;
         return 0;
     }
@@ -1290,7 +1340,7 @@ fn is_visible_uncloaked_window(hwnd: HWND) -> bool {
     !(hr >= 0 && cloaked != 0)
 }
 
-fn is_borderless_fullscreen(hwnd: HWND, ctx: &OverlayEnumCtx) -> bool {
+fn is_borderless_fullscreen(hwnd: HWND, ctx: &OverlayEnumCtx<'_>) -> bool {
     if ctx.screen_w <= 0 || ctx.screen_h <= 0 {
         return false;
     }
@@ -1345,10 +1395,11 @@ impl PrivacyInner {
         );
         append_recorder_names(&mut collected.screen_apps, rec);
 
-        let _ = self.mic_probe.rebuild(&mic_pids);
-        let (mic_signal_active, _) = self
-            .mic_probe
-            .sample(now_ticks, !collected.mic_apps.is_empty());
+        let (mic_signal_active, _) = self.mic_probe.rebuild_and_sample(
+            &mic_pids,
+            now_ticks,
+            !collected.mic_apps.is_empty(),
+        );
         let screen_recording_active = !collected.screen_apps.is_empty() || rec.any_active();
         let location_in_use = !collected.location_apps.is_empty();
 
@@ -1362,12 +1413,16 @@ impl PrivacyInner {
             screen_recording_active,
             location_in_use,
         };
+        self.publish_snapshot_if_changed(&snap);
+        snap
+    }
+
+    fn publish_snapshot_if_changed(&self, snap: &PrivacyStateSnapshot) {
         let mut last = self.last_snapshot.lock();
-        if *last != snap {
+        if *last != *snap {
             *last = snap.clone();
             let _ = self.events.push(M05Event::PrivacyChanged(snap.clone()));
         }
-        snap
     }
 
     fn collect_capability_apps(
@@ -1509,28 +1564,33 @@ impl PrivacyMonitorHost {
     }
 }
 
+fn is_privacy_snapshot_active(s: &PrivacyStateSnapshot) -> bool {
+    !s.camera_apps.is_empty()
+        || !s.mic_apps.is_empty()
+        || !s.screen_apps.is_empty()
+        || s.mic_signal_active
+        || s.screen_recording_active
+        || s.location_in_use
+}
+
 async fn run_privacy_actor(inner: Arc<PrivacyInner>, cancel: Arc<ActorCancel>) {
     let cancel_notify = cancel.notifier();
     let wake_notify = Arc::clone(&inner.wake);
     while !cancel.is_cancelled() {
-        let delay_ms = if inner.enabled.load(Ordering::Acquire) {
-            let inner_bg = Arc::clone(&inner);
-            let active = tokio::task::spawn_blocking(move || {
-                let s = inner_bg.snapshot_and_emit();
-                !s.camera_apps.is_empty()
-                    || !s.mic_apps.is_empty()
-                    || !s.screen_apps.is_empty()
-                    || s.mic_signal_active
-                    || s.screen_recording_active
-                    || s.location_in_use
-            })
-            .await
-            .unwrap_or(false);
-            if active {
-                u64::from(inner.active_poll_ms)
-            } else {
-                2_000
+        if !inner.enabled.load(Ordering::Acquire) {
+            tokio::select! {
+                () = cancel_notify.notified() => break,
+                () = wake_notify.notified() => continue,
             }
+        }
+        let inner_bg = Arc::clone(&inner);
+        let active = tokio::task::spawn_blocking(move || {
+            is_privacy_snapshot_active(&inner_bg.snapshot_and_emit())
+        })
+        .await
+        .unwrap_or(false);
+        let delay_ms = if active {
+            u64::from(inner.active_poll_ms)
         } else {
             2_000
         };

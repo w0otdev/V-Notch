@@ -160,6 +160,18 @@
         <Geometry x:Key="TrayExitIconGeometry">F1 M 400,54.1 C 387.5,44.4 369.5,46.9 359.8,59.4 C 350.1,71.9 352.6,89.9 365.1,99.6 C 402.2,128.5 424,172.5 424,220 C 424,303.8 355.8,372 272,372 L 240,372 C 156.2,372 88,303.8 88,220 C 88,172.5 109.8,128.5 146.9,99.6 C 159.4,89.9 161.9,71.9 152.2,59.4 C 142.5,46.9 124.5,44.4 112,54.1 C 61.3,93.6 32,154.5 32,220 C 32,334.9 125.1,428 240,428 L 272,428 C 386.9,428 480,334.9 480,220 C 480,154.5 450.7,93.6 400,54.1 Z M 256,32 C 238.3,32 224,46.3 224,64 L 224,224 C 224,241.7 238.3,256 256,256 C 273.7,256 288,241.7 288,224 L 288,64 C 288,46.3 273.7,32 256,32 Z</Geometry>
         <Geometry x:Key="TrayCheckIconGeometry">F1 M 216,388 C 205.5,388 195.5,383.5 188.6,375.6 L 92.6,265.6 C 79.5,250.6 81.1,227.8 96.1,214.7 C 111.1,201.6 133.9,203.2 147.0,218.2 L 214.5,295.5 L 363.2,102.2 C 375.3,86.4 398.0,83.5 413.8,95.6 C 429.6,107.7 432.5,130.4 420.4,146.2 L 244.4,374.2 C 237.8,382.8 227.6,387.8 216,388 Z</Geometry>
 
+        <!-- Unified 512x512 SF Symbols Network Menu Icon Set -->
+        <Geometry x:Key="NetMenuWifiIconGeometry">F1 M 256,410 L 198.7,352.7 A 81,81 0 0 1 313.3,352.7 Z M 120.2,274.2 A 192,192 0 0 1 391.8,274.2 L 346.5,319.5 A 128,128 0 0 0 165.5,319.5 Z M 41.7,195.7 A 303,303 0 0 1 470.3,195.7 L 425.0,241.0 A 239,239 0 0 0 87.0,241.0 Z</Geometry>
+        <Geometry x:Key="NetMenuEthernetIconGeometry">F1 M 139,123 A 24,24 0 0 1 173,157 L 74,256 L 173,355 A 24,24 0 0 1 139,389 L 23,273 A 24,24 0 0 1 23,239 Z M 373,123 L 489,239 A 24,24 0 0 1 489,273 L 373,389 A 24,24 0 0 1 339,355 L 438,256 L 339,157 A 24,24 0 0 1 373,123 Z M 152,256 A 24,24 0 1 1 200,256 A 24,24 0 1 1 152,256 Z M 232,256 A 24,24 0 1 1 280,256 A 24,24 0 1 1 232,256 Z M 312,256 A 24,24 0 1 1 360,256 A 24,24 0 1 1 312,256 Z</Geometry>
+        <Geometry x:Key="NetMenuOfflineIconGeometry">F1 M 64,64 A 22,22 0 0 1 95.1,64 L 448,416.9 A 22,22 0 0 1 416.9,448 L 64,95.1 A 22,22 0 0 1 64,64 Z M 256,410 L 198.7,352.7 A 81,81 0 0 1 313.3,352.7 Z M 120.2,274.2 A 192,192 0 0 1 391.8,274.2 L 346.5,319.5 A 128,128 0 0 0 165.5,319.5 Z M 41.7,195.7 A 303,303 0 0 1 470.3,195.7 L 425.0,241.0 A 239,239 0 0 0 87.0,241.0 Z</Geometry>
+        <Geometry x:Key="NetMenuCopyIconGeometry">F1 M 196,64 H 388 A 48,48 0 0 1 436,112 V 316 A 48,48 0 0 1 388,364 H 196 A 48,48 0 0 1 148,316 V 112 A 48,48 0 0 1 196,64 Z M 116,144 V 380 A 32,32 0 0 0 148,412 H 348 A 20,20 0 0 1 348,452 H 148 A 72,72 0 0 1 76,380 V 144 A 20,20 0 0 1 116,144 Z</Geometry>
+        <Geometry x:Key="NetMenuInfoIconGeometry">F0 M 256,64 A 192,192 0 1 1 255.9,64 Z M 256,140 A 28,28 0 1 0 256.1,140 Z M 234,244 A 22,22 0 0 1 278,244 V 346 A 22,22 0 0 1 234,346 Z</Geometry>
+        <Geometry x:Key="NetMenuAdaptersIconGeometry">F1 M 349,73 A 22,22 0 0 1 380,73 L 456,149 A 22,22 0 0 1 456,180 L 380,256 A 22,22 0 0 1 349,225 L 387,187 H 96 A 22,22 0 0 1 96,143 H 387 L 349,104 A 22,22 0 0 1 349,73 Z M 163,256 A 22,22 0 0 1 163,287 L 125,325 H 416 A 22,22 0 0 1 416,369 H 125 L 163,408 A 22,22 0 0 1 132,439 L 56,363 A 22,22 0 0 1 56,332 L 132,256 A 22,22 0 0 1 163,256 Z</Geometry>
+        <Geometry x:Key="NetMenuDnsIconGeometry">F0 M 108,88 H 404 A 44,44 0 0 1 448,132 V 192 A 44,44 0 0 1 404,236 H 108 A 44,44 0 0 1 64,192 V 132 A 44,44 0 0 1 108,88 Z M 136,140 A 22,22 0 1 0 136.1,140 Z M 292,146 H 384 A 16,16 0 0 1 384,178 H 292 A 16,16 0 0 1 292,146 Z M 108,276 H 404 A 44,44 0 0 1 448,320 V 380 A 44,44 0 0 1 404,424 H 108 A 44,44 0 0 1 64,380 V 320 A 44,44 0 0 1 108,276 Z M 136,328 A 22,22 0 1 0 136.1,328 Z M 292,334 H 384 A 16,16 0 0 1 384,366 H 292 A 16,16 0 0 1 292,334 Z</Geometry>
+        <Geometry x:Key="NetMenuProxyIconGeometry">F0 M 256,56 C 263,56 270,57.5 276,60.5 L 414,114 C 428,119.5 438,133 438,148 V 248 C 438,348 361,429 266,454 C 259.5,455.8 252.5,455.8 246,454 C 151,429 74,348 74,248 V 148 C 74,133 84,119.5 98,114 L 236,60.5 C 242,57.5 249,56 256,56 Z M 256,160 C 225,160 200,185 200,216 V 236 H 194 A 20,20 0 0 0 174,256 V 326 A 20,20 0 0 0 194,346 H 318 A 20,20 0 0 0 338,326 V 256 A 20,20 0 0 0 318,236 H 312 V 216 C 312,185 287,160 256,160 Z M 256,192 C 269.3,192 280,202.7 280,216 V 236 H 232 V 216 C 232,202.7 242.7,192 256,192 Z</Geometry>
+        <Geometry x:Key="NetMenuToolsIconGeometry">F0 M 439.5,207.5 C 425.5,259.6 378.1,297.4 321.6,297.4 C 306.2,297.4 291.4,294.5 277.9,289.3 L 146.9,420.3 A 46,46 0 0 1 81.8,355.2 L 212.8,224.2 C 207.6,210.7 204.7,195.9 204.7,180.5 C 204.7,113.2 259.2,58.7 326.5,58.7 C 342.1,58.7 357.2,61.7 371.0,67.1 L 312.0,126.1 L 336.2,176.8 L 386.9,201.0 L 445.9,142.0 C 446.8,163.4 444.6,186.0 439.5,207.5 Z M 114,368 A 18,18 0 1 0 114.1,368 Z</Geometry>
+        <Geometry x:Key="NetMenuHotspotIconGeometry">F0 M 192,128 C 121.3,128 64,185.3 64,256 C 64,326.7 121.3,384 192,384 C 232.2,384 268.0,365.4 291.5,336.4 L 254.0,306.4 C 239.4,324.4 217.0,336 192,336 C 147.8,336 112,300.2 112,256 C 112,211.8 147.8,176 192,176 C 236.2,176 272,211.8 272,256 L 320,256 C 320,185.3 262.7,128 192,128 Z M 320,128 C 279.8,128 244.0,146.6 220.5,175.6 L 258.0,205.6 C 272.6,187.6 295.0,176 320,176 C 364.2,176 400,211.8 400,256 C 400,300.2 364.2,336 320,336 C 275.8,336 240,300.2 240,256 L 192,256 C 192,326.7 249.3,384 320,384 C 390.7,384 448,326.7 448,256 C 448,185.3 390.7,128 320,128 Z</Geometry>
+
         <Style x:Key="TrayMenuItemText" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=MenuItem}}"/>
             <Setter Property="FontSize" Value="13"/>
@@ -304,6 +316,202 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="Separator">
                         <Border Height="1" Background="#12FFFFFF" Margin="9,5" SnapsToDevicePixels="True"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <LinearGradientBrush x:Key="StatusBarMenuRim" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#38FFFFFF" Offset="0"/>
+            <GradientStop Color="#16FFFFFF" Offset="0.5"/>
+            <GradientStop Color="#0DFFFFFF" Offset="1"/>
+        </LinearGradientBrush>
+
+        <Style x:Key="StatusBarMenuSurface" TargetType="Border">
+            <Setter Property="Background" Value="#000000"/>
+            <Setter Property="BorderBrush" Value="{StaticResource StatusBarMenuRim}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="12"/>
+            <Setter Property="Padding" Value="5"/>
+            <Setter Property="SnapsToDevicePixels" Value="False"/>
+            <Setter Property="UseLayoutRounding" Value="False"/>
+            <Setter Property="Effect">
+                <Setter.Value>
+                    <DropShadowEffect BlurRadius="22" ShadowDepth="5" Direction="270" Color="Black" Opacity="0.48" RenderingBias="Performance"/>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="StatusBarMenuHostStyle" TargetType="ItemsControl">
+            <Setter Property="FontFamily" Value="{StaticResource MainSystemFont}"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="SnapsToDevicePixels" Value="False"/>
+            <Setter Property="UseLayoutRounding" Value="False"/>
+            <Setter Property="OverridesDefaultStyle" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ItemsControl">
+                        <Grid Margin="10,8,10,12" UseLayoutRounding="False" SnapsToDevicePixels="False">
+                            <Border x:Name="MenuSurface" Style="{StaticResource StatusBarMenuSurface}" MinWidth="244">
+                                <ctrl:FluidMenuSurface x:Name="MenuHighlightHost">
+                                    <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" UseLayoutRounding="False" SnapsToDevicePixels="False"/>
+                                </ctrl:FluidMenuSurface>
+                            </Border>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="StatusBarMenuItemStyle" TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{x:Static svc:UiPalette.PrimaryBrush}"/>
+            <Setter Property="FontFamily" Value="{StaticResource MainSystemFont}"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="MinHeight" Value="32"/>
+            <Setter Property="Padding" Value="9,6,9,6"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <EventSetter Event="PreviewMouseLeftButtonDown" Handler="StatusBarMenuItem_Pressed"/>
+            <EventSetter Event="PreviewMouseLeftButtonUp" Handler="StatusBarMenuItem_Released"/>
+            <EventSetter Event="MouseEnter" Handler="StatusBarMenuItem_MouseEnter"/>
+            <EventSetter Event="MouseLeave" Handler="StatusBarMenuItem_Released"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Grid Margin="0,1" SnapsToDevicePixels="False">
+                            <Border x:Name="MenuRow"
+                                    CornerRadius="8"
+                                    Padding="{TemplateBinding Padding}"
+                                    ctrl:TrayMotion.Background="Transparent"
+                                    ctrl:TrayMotion.BorderBrush="Transparent"
+                                    BorderThickness="1"
+                                    SnapsToDevicePixels="False">
+                                <Grid x:Name="MenuContent" ctrl:TrayMotion.Opacity="0.72">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="18"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Viewbox x:Name="MenuIcon"
+                                             Width="14"
+                                             Height="14"
+                                             Stretch="Uniform"
+                                             RenderTransformOrigin="0.5,0.5"
+                                             VerticalAlignment="Center"
+                                             HorizontalAlignment="Center">
+                                        <Canvas Width="512" Height="512">
+                                            <Path Data="{Binding Icon, RelativeSource={RelativeSource TemplatedParent}}"
+                                                  Fill="{TemplateBinding Foreground}"/>
+                                        </Canvas>
+                                    </Viewbox>
+                                    <TextBlock x:Name="MenuLabel"
+                                               Grid.Column="1"
+                                               Text="{TemplateBinding Header}"
+                                               FontFamily="{StaticResource MainSystemFont}"
+                                               FontSize="{TemplateBinding FontSize}"
+                                               FontWeight="{TemplateBinding FontWeight}"
+                                               Foreground="{TemplateBinding Foreground}"
+                                               TextTrimming="CharacterEllipsis"
+                                               MaxWidth="215"
+                                               HorizontalAlignment="Left"
+                                               VerticalAlignment="Center"
+                                               Margin="9,0,12,0"/>
+                                    <TextBlock x:Name="MenuShortcut"
+                                               Grid.Column="2"
+                                               Text="{TemplateBinding InputGestureText}"
+                                               FontFamily="{StaticResource MainSystemFont}"
+                                               FontSize="11"
+                                               FontWeight="Bold"
+                                               Foreground="{x:Static svc:UiPalette.TertiaryBrush}"
+                                               TextTrimming="CharacterEllipsis"
+                                               MaxWidth="185"
+                                               HorizontalAlignment="Right"
+                                               VerticalAlignment="Center"
+                                               Margin="8,0,0,0"/>
+                                    <Viewbox x:Name="CheckBadge"
+                                             Grid.Column="3"
+                                             Width="12"
+                                             Height="12"
+                                             Stretch="Uniform"
+                                             Margin="7,0,1,0"
+                                             Visibility="Collapsed"
+                                             VerticalAlignment="Center"
+                                             HorizontalAlignment="Center">
+                                        <Canvas Width="512" Height="512">
+                                            <Path Data="{StaticResource TrayCheckIconGeometry}"
+                                                  Fill="{DynamicResource AccentBrushStrong}"/>
+                                        </Canvas>
+                                    </Viewbox>
+                                    <Path x:Name="SubArrow"
+                                          Grid.Column="3"
+                                          Data="F0 M 1.4,0.8 A 0.85,0.85 0 0 1 2.6,0.8 L 6.0,4.2 A 1.1,1.1 0 0 1 6.0,5.8 L 2.6,9.2 A 0.85,0.85 0 0 1 1.4,8.0 L 4.4,5.0 L 1.4,2.0 A 0.85,0.85 0 0 1 1.4,0.8 Z"
+                                          Fill="{x:Static svc:UiPalette.SecondaryBrush}"
+                                          Width="6"
+                                          Height="10"
+                                          Stretch="Uniform"
+                                          VerticalAlignment="Center"
+                                          Margin="6,0,1,0"
+                                          Visibility="Collapsed"/>
+                                </Grid>
+                            </Border>
+                            <Popup x:Name="PART_Popup"
+                                   Placement="Right"
+                                   PlacementTarget="{Binding RelativeSource={RelativeSource TemplatedParent}}"
+                                   HorizontalOffset="1"
+                                   VerticalOffset="-14"
+                                   StaysOpen="True"
+                                   IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}"
+                                   AllowsTransparency="True"
+                                   PopupAnimation="None"
+                                   Focusable="False"
+                                   Opened="NetworkSubmenu_Opened"
+                                   Closed="NetworkSubmenu_Closed">
+                                <Grid Margin="10,8,10,12">
+                                    <Border x:Name="SubmenuSurface" Style="{StaticResource StatusBarMenuSurface}" MinWidth="220">
+                                        <ScrollViewer MaxHeight="380" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" CanContentScroll="True">
+                                            <ctrl:FluidMenuSurface x:Name="SubmenuHighlightHost">
+                                                <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                                            </ctrl:FluidMenuSurface>
+                                        </ScrollViewer>
+                                    </Border>
+                                </Grid>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="MenuRow" Property="ctrl:TrayMotion.Background" Value="{DynamicResource AccentSubtleBrush}"/>
+                                <Setter TargetName="MenuRow" Property="ctrl:TrayMotion.BorderBrush" Value="#22FFFFFF"/>
+                                <Setter TargetName="CheckBadge" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="MenuContent" Property="ctrl:TrayMotion.Opacity" Value="1"/>
+                                <Setter TargetName="MenuShortcut" Property="Foreground" Value="{x:Static svc:UiPalette.SecondaryBrush}"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="MenuRow" Property="ctrl:FluidMenuSurface.IsRowActive" Value="True"/>
+                                <Setter Property="Foreground" Value="White"/>
+                                <Setter TargetName="MenuContent" Property="ctrl:TrayMotion.Opacity" Value="1"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="MenuRow" Property="ctrl:FluidMenuSurface.IsRowActive" Value="True"/>
+                                <Setter Property="Foreground" Value="White"/>
+                                <Setter TargetName="MenuContent" Property="ctrl:TrayMotion.Opacity" Value="1"/>
+                            </Trigger>
+                            <Trigger Property="IsSubmenuOpen" Value="True">
+                                <Setter TargetName="MenuRow" Property="ctrl:FluidMenuSurface.KeepsRowActive" Value="True"/>
+                                <Setter Property="Foreground" Value="White"/>
+                                <Setter TargetName="MenuContent" Property="ctrl:TrayMotion.Opacity" Value="1"/>
+                            </Trigger>
+                            <Trigger Property="HasItems" Value="True">
+                                <Setter TargetName="SubArrow" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="CheckBadge" Property="Visibility" Value="Collapsed"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.4"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -897,7 +1105,7 @@
 
                     <ContentControl x:Name="SharedSettingsHost"
                                     HorizontalAlignment="Right" VerticalAlignment="Top"
-                                    Margin="0,2,13,0" Panel.ZIndex="201"
+                                    Margin="0,2,13,0" Panel.ZIndex="202"
                                     HorizontalContentAlignment="Center" VerticalContentAlignment="Center">
                     <ctrl:ActionBorder x:Name="SettingsButton" AutomationProperties.Name="Settings"
                             Width="24" Height="24"
@@ -940,7 +1148,7 @@
 
                     <ContentControl x:Name="ExpandedStatusBarHost"
                                     HorizontalAlignment="Right" VerticalAlignment="Top"
-                                    Margin="0,2,13,0" Panel.ZIndex="200"
+                                    Margin="0,2,13,0" Panel.ZIndex="201"
                                     Visibility="Collapsed"
                                     IsHitTestVisible="False"
                                     HorizontalContentAlignment="Right" VerticalContentAlignment="Top">
@@ -949,6 +1157,7 @@
                                 <TranslateTransform x:Name="StatusBarTranslate" Y="0"/>
                             </Grid.RenderTransform>
                             <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
@@ -1046,7 +1255,80 @@
                                 </StackPanel>
                             </ctrl:ActionBorder>
 
-                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="1" AutomationProperties.Name="Update Available"
+                            <ctrl:ActionBorder x:Name="NetworkStatusButton" Grid.Column="1" AutomationProperties.Name="Network"
+                                    Width="24" Height="24"
+                                    Margin="2,0,0,0"
+                                    CornerRadius="12"
+                                    Background="#01FFFFFF"
+                                    Cursor="Hand"
+                                    Click="NetworkStatus_Click"
+                                    MouseEnter="NetworkStatus_MouseEnter"
+                                    MouseLeave="NetworkStatus_MouseLeave"
+                                    RenderTransformOrigin="0.5,0.5"
+                                    Opacity="0"
+                                    Visibility="Collapsed"
+                                    IsHitTestVisible="False">
+                                <Border.RenderTransform>
+                                    <TransformGroup>
+                                        <ScaleTransform x:Name="NetworkStatusScale" ScaleX="1" ScaleY="1"/>
+                                        <TranslateTransform x:Name="NetworkStatusTranslate" Y="-4"/>
+                                    </TransformGroup>
+                                </Border.RenderTransform>
+                                <Viewbox Width="20" Height="20" Stretch="Uniform"
+                                         IsHitTestVisible="False"
+                                         SnapsToDevicePixels="False"
+                                         UseLayoutRounding="False">
+                                    <Grid Width="24" Height="24">
+                                        <Canvas x:Name="NetworkWifiGlyph" Width="24" Height="24" Visibility="Visible">
+                                            <Path x:Name="NetworkWifiArc2"
+                                                  Data="M 1.96 9.16 A 14.2 14.2 0 0 1 22.04 9.16 L 19.92 11.28 A 11.2 11.2 0 0 0 4.08 11.28 Z"
+                                                  Fill="#CCFFFFFF"/>
+                                            <Path x:Name="NetworkWifiArc1"
+                                                  Data="M 5.64 12.84 A 9.0 9.0 0 0 1 18.36 12.84 L 16.24 14.96 A 6.0 6.0 0 0 0 7.76 14.96 Z"
+                                                  Fill="#CCFFFFFF"/>
+                                            <Path x:Name="NetworkWifiDot"
+                                                  Data="M 12.0 19.2 L 9.31 16.51 A 3.8 3.8 0 0 1 14.69 16.51 Z"
+                                                  Fill="#CCFFFFFF"/>
+                                            <Path x:Name="NetworkWifiNoInternetSlash"
+                                                  Visibility="Collapsed"
+                                                  Data="M 4.8 4.8 L 19.2 19.2"
+                                                  Stroke="#8CFFFFFF"
+                                                  StrokeThickness="2.3"
+                                                  StrokeStartLineCap="Round"
+                                                  StrokeEndLineCap="Round"/>
+                                        </Canvas>
+
+                                        <Canvas x:Name="NetworkEthernetGlyph" Width="24" Height="24" Visibility="Collapsed">
+                                            <Viewbox Width="25.5" Height="25.5" Canvas.Left="-0.75" Canvas.Top="-0.75" Stretch="Uniform">
+                                                <Canvas Width="512" Height="512">
+                                                    <Path x:Name="NetworkEthernetPath"
+                                                          Data="{StaticResource NetMenuEthernetIconGeometry}"
+                                                          Fill="#CCFFFFFF"/>
+                                                </Canvas>
+                                            </Viewbox>
+                                            <Path x:Name="NetworkEthernetNoInternetSlash"
+                                                  Visibility="Collapsed"
+                                                  Data="M 3.8 4.2 L 20.2 20.6"
+                                                  Stroke="#8CFFFFFF"
+                                                  StrokeThickness="2.3"
+                                                  StrokeStartLineCap="Round"
+                                                  StrokeEndLineCap="Round"/>
+                                        </Canvas>
+
+                                        <Canvas x:Name="NetworkOfflineGlyph" Width="24" Height="24" Visibility="Collapsed">
+                                            <Path Data="M 1.96 9.16 A 14.2 14.2 0 0 1 22.04 9.16 L 19.92 11.28 A 11.2 11.2 0 0 0 4.08 11.28 Z M 5.64 12.84 A 9.0 9.0 0 0 1 18.36 12.84 L 16.24 14.96 A 6.0 6.0 0 0 0 7.76 14.96 Z M 12.0 19.2 L 9.31 16.51 A 3.8 3.8 0 0 1 14.69 16.51 Z"
+                                                  Fill="#48FFFFFF"/>
+                                            <Path Data="M 4.8 4.8 L 19.2 19.2"
+                                                  Stroke="#8CFFFFFF"
+                                                  StrokeThickness="2.3"
+                                                  StrokeStartLineCap="Round"
+                                                  StrokeEndLineCap="Round"/>
+                                        </Canvas>
+                                    </Grid>
+                                </Viewbox>
+                            </ctrl:ActionBorder>
+
+                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="2" AutomationProperties.Name="Update Available"
                                     Width="24" Height="24"
                                     Background="Transparent"
                                     Cursor="Hand"
@@ -1079,8 +1361,8 @@
                                 </Viewbox>
                             </ctrl:ActionBorder>
 
-                            <!-- Reserve the shared 24-DIP Settings action with the same 4-DIP gap. -->
-                            <Border Grid.Column="2" Width="28" Height="24" IsHitTestVisible="False"/>
+                            <!-- Reserve the shared 24-DIP Settings action with balanced optical spacing. -->
+                            <Border Grid.Column="3" Width="26" Height="24" IsHitTestVisible="False"/>
                         </Grid>
                     </ContentControl>
 

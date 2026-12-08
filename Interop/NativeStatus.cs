@@ -11,7 +11,8 @@ internal enum NativeStatus
     Panic = -5,
     Cancelled = -6,
     Unauthorized = -7,
-    TimedOut = -8
+    TimedOut = -8,
+    TranslationModel = -23
 }
 
 internal static class NativeResult

@@ -438,8 +438,8 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         if offset < 0 || !(1..=100).contains(&count) {
             return Err(VnCoreError::InvalidArg("invalid list offset/count"));
         }
-        let mut summaries: Vec<ChatSummary> =
-            self.chats.values().map(|m| m.summary.clone()).collect();
+        let mut summaries: Vec<&ChatSummary> =
+            self.chats.values().map(|m| &m.summary).collect();
         summaries.sort_by(|a, b| {
             b.updated_utc_ticks
                 .cmp(&a.updated_utc_ticks)
@@ -448,7 +448,7 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         let total_count = summaries.len();
         let off = usize::try_from(offset).unwrap_or(0);
         let cnt = usize::try_from(count).unwrap_or(0);
-        let items = summaries.into_iter().skip(off).take(cnt).collect();
+        let items = summaries.into_iter().skip(off).take(cnt).cloned().collect();
         let recovery_issues = self.recovery_issues.values().cloned().collect();
         Ok(ChatPage {
             items,
@@ -611,20 +611,16 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         prev_chunk: Option<&ChunkMeta>,
         slice: &[SpotlightAiMessage],
     ) -> Result<ChunkMeta, VnCoreError> {
-        let json_bytes = Zeroizing::new(
-            serde_json::to_vec(slice)
+        let json_str = Zeroizing::new(
+            serde_json::to_string(slice)
                 .map_err(|e| VnCoreError::Failure(format!("chunk serialize failed: {e}")))?,
         );
-        let hash = sha256_upper_hex(&json_bytes);
+        let hash = sha256_upper_hex(json_str.as_bytes());
         if let Some(old) = prev_chunk
             && old.hash == hash
         {
             return Ok(old.clone());
         }
-        let json_str = Zeroizing::new(
-            String::from_utf8(json_bytes.to_vec())
-                .map_err(|_| VnCoreError::Failure("chunk UTF-8 error".to_owned()))?,
-        );
         let encrypted = protect_string(&json_str, &self.protector)?;
         let file_name = format!("{}.enc", Self::next_hex_token()?);
         self.write_atomic(&dir.join(&file_name), &encrypted, false)?;

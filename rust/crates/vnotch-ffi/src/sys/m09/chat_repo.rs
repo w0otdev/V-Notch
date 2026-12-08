@@ -262,11 +262,9 @@ fn load_legacy_chats(
             )));
         }
     };
-    let text =
-        Zeroizing::new(String::from_utf8(bytes.to_vec()).map_err(|_| {
-            VnCoreError::Failure("legacy chats file is not valid UTF-8".to_owned())
-        })?);
-    parse_legacy_spotlight_chats_payload(&text, protector)
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| VnCoreError::Failure("legacy chats file is not valid UTF-8".to_owned()))?;
+    parse_legacy_spotlight_chats_payload(text, protector)
 }
 
 fn actor_loop(

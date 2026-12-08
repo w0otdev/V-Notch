@@ -43,6 +43,7 @@ use crate::events::EventQueue;
 
 const MAX_RECENT_NOTIFICATIONS: usize = 64;
 const WINRT_POLL_INTERVAL: Duration = Duration::from_millis(1_100);
+const WINRT_PUSH_FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 const WINRT_EPOCH_TO_UNIX_100NS: i64 = 116_444_736_000_000_000;
 
 /// Enriched toast event payload delivered over `M05Event::AppNotificationReceived`.
@@ -150,17 +151,27 @@ impl NotificationInner {
             return;
         }
         for notif in list {
-            if let Some(d) = extract_winrt_notif(&notif, now_ms) {
-                let _ = self.evaluate_and_format(NotificationEvalInput {
-                    notification_id: d.id,
-                    creation_unix_ms: d.creation_ms,
-                    now_unix_ms: now_ms,
-                    app_id: &d.app_id,
-                    app_name: &d.app_name,
-                    title: &d.title,
-                    body: &d.body,
-                });
-            }
+            self.process_winrt_toast(&notif, now_ms);
+        }
+    }
+
+    fn process_winrt_toast(&self, notif: &UserNotification, now_ms: i64) {
+        let Ok(id) = notif.Id() else {
+            return;
+        };
+        if self.ring.lock().contains_id(id) {
+            return;
+        }
+        if let Some(d) = extract_winrt_notif(notif, id, now_ms) {
+            let _ = self.evaluate_and_format(NotificationEvalInput {
+                notification_id: d.id,
+                creation_unix_ms: d.creation_ms,
+                now_unix_ms: now_ms,
+                app_id: &d.app_id,
+                app_name: &d.app_name,
+                title: &d.title,
+                body: &d.body,
+            });
         }
     }
 }
@@ -331,8 +342,13 @@ async fn run_winrt_notify_actor(inner: Arc<NotificationInner>, cancel: Arc<Actor
     let notifier = cancel.notifier();
     let wake = Arc::clone(&inner.wake);
     poll_winrt_if_enabled(&inner).await;
-    let _push_guard = try_attach_notification_changed(&wake);
-    let mut interval = tokio::time::interval(WINRT_POLL_INTERVAL);
+    let push_guard = try_attach_notification_changed(&wake);
+    let poll_period = if push_guard.is_some() {
+        WINRT_PUSH_FALLBACK_INTERVAL
+    } else {
+        WINRT_POLL_INTERVAL
+    };
+    let mut interval = tokio::time::interval(poll_period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -406,8 +422,11 @@ fn extract_winrt_creation_ms(notif: &UserNotification, fallback_ms: i64) -> i64 
     })
 }
 
-fn extract_winrt_notif(notif: &UserNotification, fallback_ms: i64) -> Option<WinRtToastData> {
-    let id = notif.Id().ok()?;
+fn extract_winrt_notif(
+    notif: &UserNotification,
+    id: u32,
+    fallback_ms: i64,
+) -> Option<WinRtToastData> {
     let creation_ms = extract_winrt_creation_ms(notif, fallback_ms);
     let (app_id, app_name) = extract_winrt_app_info(notif);
     let (title, body) = extract_winrt_toast_text(notif)?;

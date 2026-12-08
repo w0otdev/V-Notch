@@ -33,11 +33,30 @@ public sealed class AudioMixerService : IDisposable
     private const int MaxMetadataCacheSize = 128;
     private const float FallbackVolume = 0.5f;
 
-    private readonly AudioMixerHandle _mixer = AudioMixerHandle.Create(0);
+    private readonly object _mixerGate = new();
     private readonly object _enumLock = new();
     private readonly object _metadataCacheLock = new();
     private readonly Dictionary<(uint Pid, string RawIdentifier), CachedSessionMetadata> _metadataCache = new();
+    private AudioMixerHandle? _mixer;
     private int _disposed;
+
+    private AudioMixerHandle Mixer
+    {
+        get
+        {
+            AudioMixerHandle? existing = Volatile.Read(ref _mixer);
+            if (existing is not null)
+            {
+                return existing;
+            }
+
+            lock (_mixerGate)
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                return _mixer ??= AudioMixerHandle.Create(0);
+            }
+        }
+    }
 
     internal int MetadataCacheCount
     {
@@ -65,7 +84,7 @@ public sealed class AudioMixerService : IDisposable
             return false;
         }
 
-        M07Native.VnAudioMixerCommandResultPod res = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
+        M07Native.VnAudioMixerCommandResultPod res = Mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
         {
             Op = M07Native.MixerOpSetSessionVolume,
             ProcessId = processId,
@@ -87,7 +106,7 @@ public sealed class AudioMixerService : IDisposable
             return false;
         }
 
-        M07Native.VnAudioMixerCommandResultPod res = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
+        M07Native.VnAudioMixerCommandResultPod res = Mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
         {
             Op = M07Native.MixerOpToggleSessionMute,
             ProcessId = processId,
@@ -104,7 +123,7 @@ public sealed class AudioMixerService : IDisposable
 
         lock (_enumLock)
         {
-            return EnumerateDevicesCore(_mixer, M07Native.FlowRender, "AUDIOMIXER-DEVICES");
+            return EnumerateDevicesCore(Mixer, M07Native.FlowRender, "AUDIOMIXER-DEVICES");
         }
     }
 
@@ -126,7 +145,7 @@ public sealed class AudioMixerService : IDisposable
             return FallbackVolume;
         }
 
-        M07Native.VnAudioMixerCommandResultPod res = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
+        M07Native.VnAudioMixerCommandResultPod res = Mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
         {
             Op = M07Native.MixerOpGetCaptureVolume,
         });
@@ -140,7 +159,7 @@ public sealed class AudioMixerService : IDisposable
             return false;
         }
 
-        M07Native.VnAudioMixerCommandResultPod res = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
+        M07Native.VnAudioMixerCommandResultPod res = Mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod
         {
             Op = M07Native.MixerOpSetCaptureVolume,
             Scalar = Math.Clamp(volume, 0f, 1f),
@@ -163,7 +182,7 @@ public sealed class AudioMixerService : IDisposable
 
         lock (_enumLock)
         {
-            return EnumerateDevicesCore(_mixer, M07Native.FlowCapture, "AUDIOMIXER-INDEVICES");
+            return EnumerateDevicesCore(Mixer, M07Native.FlowCapture, "AUDIOMIXER-INDEVICES");
         }
     }
 
@@ -196,12 +215,19 @@ public sealed class AudioMixerService : IDisposable
             return;
         }
 
-        if (!_mixer.IsClosed && !_mixer.IsInvalid)
+        AudioMixerHandle? mixer;
+        lock (_mixerGate)
+        {
+            mixer = _mixer;
+            _mixer = null;
+        }
+
+        if (mixer is { IsClosed: false, IsInvalid: false })
         {
             try
             {
-                InvalidateSessionsCache();
-                InvalidateCaptureCache();
+                _ = mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateSessions });
+                _ = mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateCapture });
             }
             catch (ObjectDisposedException)
             {
@@ -209,7 +235,7 @@ public sealed class AudioMixerService : IDisposable
             }
         }
 
-        _mixer.Dispose();
+        mixer?.Dispose();
         PruneMetadataCache(ReadOnlySpan<uint>.Empty);
     }
 
@@ -222,7 +248,7 @@ public sealed class AudioMixerService : IDisposable
 
         lock (_enumLock)
         {
-            if (!_mixer.TryGetSnapshot(out M07Native.DecodedMixerSnapshot decoded, out int hresult))
+            if (!Mixer.TryGetSnapshot(out M07Native.DecodedMixerSnapshot decoded, out int hresult))
             {
                 RuntimeLog.Log("AUDIOMIXER", $"GetSessions error: 0x{hresult:X8}");
                 return new AudioMixerSnapshot { Master = masterOverride ?? FallbackVolume };
@@ -249,7 +275,7 @@ public sealed class AudioMixerService : IDisposable
 
         lock (_enumLock)
         {
-            if (!_mixer.TryGetSnapshot(out M07Native.DecodedMixerSnapshot decoded, out int hresult))
+            if (!Mixer.TryGetSnapshot(out M07Native.DecodedMixerSnapshot decoded, out int hresult))
             {
                 RuntimeLog.Log("AUDIOMIXER", $"GetSessions error: 0x{hresult:X8}");
                 return [];
@@ -510,7 +536,7 @@ public sealed class AudioMixerService : IDisposable
 
         try
         {
-            bool ok = _mixer.SetDefaultEndpoint(deviceId, out M07Native.VnEndpointRolesHr rolesHr);
+            bool ok = Mixer.SetDefaultEndpoint(deviceId, out M07Native.VnEndpointRolesHr rolesHr);
             if (!ok || rolesHr.MultimediaHr < 0)
             {
                 RuntimeLog.Warn(
@@ -535,9 +561,19 @@ public sealed class AudioMixerService : IDisposable
         }
     }
 
-    private void InvalidateSessionsCache() =>
-        _ = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateSessions });
+    private void InvalidateSessionsCache()
+    {
+        if (Volatile.Read(ref _mixer) is { IsClosed: false, IsInvalid: false } mixer)
+        {
+            _ = mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateSessions });
+        }
+    }
 
-    private void InvalidateCaptureCache() =>
-        _ = _mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateCapture });
+    private void InvalidateCaptureCache()
+    {
+        if (Volatile.Read(ref _mixer) is { IsClosed: false, IsInvalid: false } mixer)
+        {
+            _ = mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateCapture });
+        }
+    }
 }

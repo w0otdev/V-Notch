@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use vnotch_core::power::{CalendarDayTicker, CountdownEngine, CountdownTickPod};
 use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -36,6 +37,7 @@ struct CountdownInner {
     calendar_day_tick_enabled: AtomicBool,
     day_ticker: Mutex<CalendarDayTicker>,
     events: Arc<EventQueue<M05Event>>,
+    run_wake: Notify,
 }
 
 impl CountdownInner {
@@ -107,7 +109,11 @@ fn apply_countdown_op(
 }
 
 impl CountdownInner {
-    fn tick_local_calendar(&self) {
+    fn is_running(&self) -> bool {
+        self.engine.lock().tick_pod(false).is_running
+    }
+
+    fn tick_local_calendar(&self, force_emit: bool) {
         if !self.calendar_day_tick_enabled.load(Ordering::Acquire) {
             return;
         }
@@ -127,12 +133,14 @@ impl CountdownInner {
         let month = u8::try_from(st.wMonth).unwrap_or(1);
         let day = u8::try_from(st.wDay).unwrap_or(1);
         let rollover = self.day_ticker.lock().tick(year, month, day);
-        let _ = self.events.push(M05Event::CalendarTick {
-            local_year: year,
-            local_month: month,
-            local_day: day,
-            day_rollover: rollover,
-        });
+        if force_emit || rollover {
+            let _ = self.events.push(M05Event::CalendarTick {
+                local_year: year,
+                local_month: month,
+                local_day: day,
+                day_rollover: rollover,
+            });
+        }
     }
 }
 
@@ -175,6 +183,7 @@ impl CountdownHost {
                 calendar_day_tick_enabled: AtomicBool::new(false),
                 day_ticker: Mutex::new(CalendarDayTicker::default()),
                 events: acquire_m05_session_queue(session),
+                run_wake: Notify::new(),
             }),
             cancel: Arc::new(ActorCancel::new()),
             tick_abort: Mutex::new(None),
@@ -192,6 +201,7 @@ impl CountdownHost {
         let pod = self.inner.command(op, param);
         if matches!(op, COUNTDOWN_OP_START | COUNTDOWN_OP_RESUME) && param <= 0 {
             self.try_schedule_restart();
+            self.inner.run_wake.notify_one();
         }
         pod
     }
@@ -202,8 +212,9 @@ impl CountdownHost {
             .calendar_day_tick_enabled
             .store(enabled, Ordering::Release);
         if enabled {
-            self.inner.tick_local_calendar();
+            self.inner.tick_local_calendar(true);
             self.try_schedule_restart();
+            self.inner.run_wake.notify_one();
         }
     }
 
@@ -231,18 +242,65 @@ async fn run_countdown_actor(inner: Arc<CountdownInner>, cancel: Arc<ActorCancel
     let mut cal_30s = tokio::time::interval(Duration::from_secs(30));
     tick_100ms.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     cal_30s.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut running = inner.is_running();
     loop {
+        if running {
+            if !step_running_countdown(&inner, &notifier, &mut tick_100ms, &mut cal_30s).await {
+                break;
+            }
+            running = inner.is_running();
+        } else {
+            if !wait_idle_countdown(&inner, &notifier, &mut cal_30s).await {
+                break;
+            }
+            running = inner.is_running();
+            if running {
+                tick_100ms.reset();
+            }
+        }
+    }
+}
+
+async fn step_running_countdown(
+    inner: &CountdownInner,
+    notifier: &Notify,
+    tick_100ms: &mut tokio::time::Interval,
+    cal_30s: &mut tokio::time::Interval,
+) -> bool {
+    tokio::select! {
+        () = notifier.notified() => false,
+        _ = tick_100ms.tick() => {
+            let pod = inner.command(COUNTDOWN_OP_TICK, 0);
+            if pod.is_running && !pod.completed_edge {
+                let _ = inner.events.push(M05Event::CountdownTick(pod));
+            }
+            true
+        }
+        _ = cal_30s.tick() => {
+            inner.tick_local_calendar(false);
+            true
+        }
+    }
+}
+
+async fn wait_idle_countdown(
+    inner: &CountdownInner,
+    notifier: &Notify,
+    cal_30s: &mut tokio::time::Interval,
+) -> bool {
+    if inner.calendar_day_tick_enabled.load(Ordering::Acquire) {
         tokio::select! {
-            () = notifier.notified() => break,
-            _ = tick_100ms.tick() => {
-                let pod = inner.command(COUNTDOWN_OP_TICK, 0);
-                if pod.is_running && !pod.completed_edge {
-                    let _ = inner.events.push(M05Event::CountdownTick(pod));
-                }
-            }
+            () = notifier.notified() => false,
+            () = inner.run_wake.notified() => true,
             _ = cal_30s.tick() => {
-                inner.tick_local_calendar();
+                inner.tick_local_calendar(false);
+                true
             }
+        }
+    } else {
+        tokio::select! {
+            () = notifier.notified() => false,
+            () = inner.run_wake.notified() => true,
         }
     }
 }

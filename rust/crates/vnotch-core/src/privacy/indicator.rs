@@ -449,7 +449,13 @@ pub fn is_capture_overlay(
     process_name: &str,
     borderless_fullscreen: bool,
 ) -> bool {
-    class_name.to_ascii_lowercase().contains("screenclipping")
+    let needle = b"screenclipping";
+    let class_hit = class_name.len() >= needle.len()
+        && class_name
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle));
+    class_hit
         || process_name.eq_ignore_ascii_case("screenclippinghost")
         || (borderless_fullscreen && is_capture_process_name(process_name))
 }

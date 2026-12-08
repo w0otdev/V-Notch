@@ -658,28 +658,26 @@ struct RowsetFetchCtx<'a> {
     capacity: usize,
 }
 
+const ROW_BATCH_SIZE: usize = 32;
+
 fn fetch_rowset_rows<F>(ctx: &RowsetFetchCtx<'_>, on_row: &mut F) -> HRESULT
 where
     F: FnMut(&mut [OleDbColumn; 3]) -> bool,
 {
     let mut count = 0usize;
     let mut last_hr = S_OK;
+    let mut batch = [0usize; ROW_BATCH_SIZE];
     while count < ctx.capacity {
-        // SAFETY: Checks non-blocking Win32 cancel event before fetching next row.
+        // SAFETY: Checks non-blocking Win32 cancel event before fetching next row batch.
         if unsafe { WaitForSingleObject(ctx.cancel, 0) } == WAIT_OBJECT_0 {
             return E_ABORT;
         }
-        let Some(h_row) = next_row_handle(ctx.rowset, &mut last_hr) else {
+        let fetched = next_row_batch(ctx.rowset, &mut batch, &mut last_hr);
+        if fetched == 0 {
             break;
-        };
-        let mut cols = [OleDbColumn {
-            value: null_mut(),
-            status: 0,
-            _pad: 0,
-        }; 3];
-        last_hr = read_and_release_row(ctx.rowset, h_row, ctx.h_accessor, &mut cols);
-        let keep = should_continue_row(last_hr, &mut cols, &mut count, on_row);
-        free_row_bstrs(&cols);
+        }
+        let keep = process_fetched_batch(ctx, &batch[..fetched], (&mut count, &mut last_hr), on_row);
+        release_row_batch(ctx.rowset, &batch[..fetched]);
         if last_hr < 0 || !keep {
             break;
         }
@@ -687,7 +685,39 @@ where
     last_hr
 }
 
-fn next_row_handle(rowset: &ComPtr, last_hr: &mut HRESULT) -> Option<usize> {
+fn process_fetched_batch<F>(
+    ctx: &RowsetFetchCtx<'_>,
+    rows: &[usize],
+    (count, last_hr): (&mut usize, &mut HRESULT),
+    on_row: &mut F,
+) -> bool
+where
+    F: FnMut(&mut [OleDbColumn; 3]) -> bool,
+{
+    for &h_row in rows {
+        if *count >= ctx.capacity {
+            break;
+        }
+        let mut cols = [OleDbColumn {
+            value: null_mut(),
+            status: 0,
+            _pad: 0,
+        }; 3];
+        *last_hr = read_row_data(ctx.rowset, h_row, ctx.h_accessor, &mut cols);
+        let keep = should_continue_row(*last_hr, &mut cols, count, on_row);
+        free_row_bstrs(&cols);
+        if *last_hr < 0 || !keep {
+            return false;
+        }
+    }
+    true
+}
+
+fn next_row_batch(
+    rowset: &ComPtr,
+    out_rows: &mut [usize; ROW_BATCH_SIZE],
+    last_hr: &mut HRESULT,
+) -> usize {
     type GetNextRowsFn = unsafe extern "system" fn(
         *mut c_void,
         usize,
@@ -696,24 +726,41 @@ fn next_row_handle(rowset: &ComPtr, last_hr: &mut HRESULT) -> Option<usize> {
         *mut usize,
         *mut *mut usize,
     ) -> HRESULT;
-    let mut h_row = 0usize;
-    let mut buf_ptr: *mut usize = &raw mut h_row;
+    let mut buf_ptr: *mut usize = out_rows.as_mut_ptr();
     let mut fetched = 0usize;
-    // SAFETY: `IRowset::GetNextRows` is vtable slot 5.
+    let req = isize::try_from(ROW_BATCH_SIZE).unwrap_or(32);
+    // SAFETY: `IRowset::GetNextRows` is vtable slot 5; non-null `buf_ptr` uses caller storage.
     *last_hr = unsafe {
         let f: GetNextRowsFn = std::mem::transmute(rowset.vtable_slot(5));
-        f(rowset.0, 0, 0, 1, &raw mut fetched, &raw mut buf_ptr)
+        f(rowset.0, 0, 0, req, &raw mut fetched, &raw mut buf_ptr)
     };
-    (*last_hr >= 0 && fetched > 0).then_some(h_row)
+    if *last_hr >= 0 {
+        fetched.min(ROW_BATCH_SIZE)
+    } else {
+        0
+    }
 }
 
-fn read_and_release_row(
+fn read_row_data(
     rowset: &ComPtr,
     h_row: usize,
     h_accessor: usize,
     cols: &mut [OleDbColumn; 3],
 ) -> HRESULT {
     type GetDataFn = unsafe extern "system" fn(*mut c_void, usize, usize, *mut c_void) -> HRESULT;
+    // SAFETY: `IRowset::GetData` is slot 4 on valid `rowset`.
+    unsafe {
+        let get_data: GetDataFn = std::mem::transmute(rowset.vtable_slot(4));
+        get_data(
+            rowset.0,
+            h_row,
+            h_accessor,
+            cols.as_mut_ptr().cast::<c_void>(),
+        )
+    }
+}
+
+fn release_row_batch(rowset: &ComPtr, rows: &[usize]) {
     type ReleaseRowsFn = unsafe extern "system" fn(
         *mut c_void,
         usize,
@@ -722,25 +769,20 @@ fn read_and_release_row(
         *mut u32,
         *mut u32,
     ) -> HRESULT;
-    // SAFETY: `IRowset::GetData` is slot 4 and `IRowset::ReleaseRows` is slot 6.
+    if rows.is_empty() {
+        return;
+    }
+    // SAFETY: `IRowset::ReleaseRows` is slot 6; `rows` holds `rows.len()` live `HROW` handles.
     unsafe {
-        let get_data: GetDataFn = std::mem::transmute(rowset.vtable_slot(4));
-        let hr = get_data(
-            rowset.0,
-            h_row,
-            h_accessor,
-            cols.as_mut_ptr().cast::<c_void>(),
-        );
         let rel: ReleaseRowsFn = std::mem::transmute(rowset.vtable_slot(6));
         let _ = rel(
             rowset.0,
-            1,
-            &raw const h_row,
+            rows.len(),
+            rows.as_ptr(),
             null(),
             null_mut(),
             null_mut(),
         );
-        hr
     }
 }
 

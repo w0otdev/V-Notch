@@ -14,8 +14,8 @@ use crate::error::VnCoreError;
 pub const PREVIEW_EDGE: u32 = 420;
 /// Maximum preview target edge (`4096`).
 pub const MAX_PREVIEW_EDGE: u32 = 4096;
-/// Maximum pixel count for preview decode (`256 MP`).
-pub const MAX_PREVIEW_PIXELS: u64 = 256 * 1024 * 1024;
+/// Maximum pixel count for preview decode (`64 MP`).
+pub const MAX_PREVIEW_PIXELS: u64 = 64 * 1024 * 1024;
 /// Maximum pixel count for drop PNG re-encode (`32 MP`).
 pub const MAX_DROP_PIXELS: u64 = 32_000_000;
 /// Maximum single dimension for preview decode (`65535`).
@@ -282,16 +282,82 @@ fn pack_pbgra_frame(img: &image::RgbaImage, dpi: (f64, f64)) -> Vec<u8> {
 ///
 /// # Errors
 /// Returns [`VnCoreError`] on corrupt image or dimensions exceeding `MAX_PREVIEW_PIXELS`.
+fn extract_rgb8_crop(
+    rgb: &image::RgbImage,
+    crop: (u32, u32, u32, u32),
+) -> image::RgbaImage {
+    let (cx, cy, cw, ch) = crop;
+    let src_stride = (rgb.width() as usize) * 3;
+    let raw = rgb.as_raw();
+    let mut out = vec![0u8; (cw as usize) * (ch as usize) * 4];
+    let dst_stride = (cw as usize) * 4;
+    for y in 0..ch as usize {
+        let src_start = (cy as usize + y) * src_stride + (cx as usize) * 3;
+        let src_row = &raw[src_start..src_start + (cw as usize) * 3];
+        let dst_row = &mut out[y * dst_stride..(y + 1) * dst_stride];
+        for (s, d) in src_row
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = 255;
+        }
+    }
+    image::RgbaImage::from_raw(cw, ch, out).unwrap_or_default()
+}
+
+fn decode_cropped_rgba(
+    encoded: &[u8],
+    crop: (u32, u32, u32, u32),
+    scrub_source: bool,
+) -> Result<image::RgbaImage, VnCoreError> {
+    let reader = ImageReader::new(Cursor::new(encoded))
+        .with_guessed_format()
+        .map_err(|e| VnCoreError::Failure(format!("re-open image reader: {e}")))?;
+    let mut decoded = reader
+        .decode()
+        .map_err(|e| VnCoreError::Failure(format!("decode image: {e}")))?;
+    let out = match &mut decoded {
+        image::DynamicImage::ImageRgba8(img) => {
+            crop_rgba_region(std::mem::take(img), crop, scrub_source)
+        }
+        image::DynamicImage::ImageRgb8(rgb) => {
+            let cropped = extract_rgb8_crop(rgb, crop);
+            if scrub_source {
+                rgb.as_mut().zeroize();
+            }
+            cropped
+        }
+        other => {
+            let converted = other.to_rgba8();
+            if scrub_source {
+                zeroize_dynamic_image(other);
+            }
+            crop_rgba_region(converted, crop, scrub_source)
+        }
+    };
+    Ok(out)
+}
+
+/// Decodes an encoded image directly into a cropped, scaled PBGRA32 card thumbnail frame.
+///
+/// # Errors
+/// Returns [`VnCoreError`] when the input image header or pixel stream cannot be decoded or exceeds [`MAX_PREVIEW_PIXELS`].
 pub fn decode_card_thumbnail_frame(
     encoded: &[u8],
     opts: PreviewDecodeOptions,
 ) -> Result<Vec<u8>, VnCoreError> {
     let (w, h) = probe_dimensions(encoded, MAX_PREVIEW_PIXELS)?;
     let dpi = extract_dpi_from_header(encoded);
-    let rgba = decode_rgba_owned(encoded, opts.is_personal)?;
-    let crop = compute_uniform_to_fill_crop((w, h), (opts.target_width, opts.target_height), dpi.0, dpi.1);
-    let cropped = crop_rgba_region(rgba, crop, opts.is_personal);
-    let out_dims = compute_card_target_dims((crop.2, crop.3), (opts.target_width, opts.target_height));
+    let crop =
+        compute_uniform_to_fill_crop((w, h), (opts.target_width, opts.target_height), dpi.0, dpi.1);
+    let cropped = decode_cropped_rgba(encoded, crop, opts.is_personal)?;
+    let out_dims =
+        compute_card_target_dims((crop.2, crop.3), (opts.target_width, opts.target_height));
     let mut scaled = fast_resize_rgba(cropped, out_dims, opts.is_personal);
     let frame = pack_pbgra_frame(&scaled, dpi);
     if opts.is_personal {
@@ -302,11 +368,11 @@ pub fn decode_card_thumbnail_frame(
 
 fn decode_and_scale(
     encoded: &[u8],
-    _src_size: (u32, u32),
+    src_size: (u32, u32),
     scaled_size: (u32, u32),
     is_personal: bool,
 ) -> Result<image::RgbaImage, VnCoreError> {
-    let rgba = decode_rgba_owned(encoded, is_personal)?;
+    let rgba = decode_cropped_rgba(encoded, (0, 0, src_size.0, src_size.1), is_personal)?;
     Ok(fast_resize_rgba(rgba, scaled_size, is_personal))
 }
 

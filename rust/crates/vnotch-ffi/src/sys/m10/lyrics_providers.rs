@@ -78,7 +78,7 @@ pub struct SubtitleConfigJson {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct LyricsCacheKey {
+pub(crate) struct LyricsCacheKey {
     track: String,
     artist: String,
     duration_seconds: i64,

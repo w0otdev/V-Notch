@@ -115,6 +115,21 @@ pub fn downscale_bgra_max_dim(
 
 fn bilinear_downscale_rows(pixels: &[u8], dims: [usize; 5], out_buf: &mut [u8]) {
     let [sw, _, _, dw, _] = dims;
+    if dw <= 512 {
+        let (mut x0, mut x1, mut wx) = ([0usize; 512], [0usize; 512], [0.0f32; 512]);
+        build_axis_lut([sw, dw], &mut x0[..dw], &mut x1[..dw], &mut wx[..dw]);
+        resize_bgra_rows(
+            pixels,
+            dims,
+            &AxisLut {
+                x0: &x0[..dw],
+                x1: &x1[..dw],
+                wx: &wx[..dw],
+            },
+            out_buf,
+        );
+        return;
+    }
     let (mut x0, mut x1, mut wx) = (vec![0usize; dw], vec![0usize; dw], vec![0.0f32; dw]);
     build_axis_lut([sw, dw], &mut x0, &mut x1, &mut wx);
     resize_bgra_rows(

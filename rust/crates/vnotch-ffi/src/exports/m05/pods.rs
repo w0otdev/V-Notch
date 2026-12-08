@@ -6,9 +6,40 @@ use std::ptr;
 use serde::Serialize;
 use vnotch_core::VnCoreError;
 use vnotch_core::foundation::controls::CalendarScrollStep;
+use vnotch_core::network::NetworkStatusSnapshot;
 use vnotch_core::power::{BatterySnapshot, CalendarGeometry, CountdownTickPod};
 
 use crate::abi::{VnOwnedBytes, VnStatus};
+
+/// Compact network status-bar header POD (`sizeof == 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VnNetworkHeaderPod {
+    /// Header icon kind (`0 = Disconnected`, `1 = Wi-Fi`, `2 = Ethernet`).
+    pub kind: u8,
+    /// `1` if Internet connectivity is active.
+    pub has_internet: u8,
+    /// `Wi-Fi` signal bars (`0..=3`).
+    pub signal_bars: u8,
+    /// `Wi-Fi` signal percentage (`0..=100`).
+    pub wifi_signal_percent: u8,
+    /// Active OS interface index (`0` when disconnected).
+    pub if_index: u32,
+}
+
+const _: () = assert!(size_of::<VnNetworkHeaderPod>() == 8);
+
+impl From<&NetworkStatusSnapshot> for VnNetworkHeaderPod {
+    fn from(s: &NetworkStatusSnapshot) -> Self {
+        Self {
+            kind: s.kind,
+            has_internet: u8::from(s.has_internet),
+            signal_bars: s.signal_bars,
+            wifi_signal_percent: s.wifi_signal_percent,
+            if_index: s.if_index,
+        }
+    }
+}
 
 /// Shared battery snapshot POD (`sizeof == 32`).
 #[repr(C)]

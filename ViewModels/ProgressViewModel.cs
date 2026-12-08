@@ -20,6 +20,7 @@ public partial class ProgressViewModel : ObservableObject
     private long _formattedDurationSecond = long.MinValue;
     private string _formattedPosition = "";
     private string _formattedDuration = "";
+    private byte _isWebOrYouTube;
 
     [ObservableProperty]
     private double _position;
@@ -52,6 +53,7 @@ public partial class ProgressViewModel : ObservableObject
     public void Update(MediaInfo info)
     {
         CurrentMediaInfo = info;
+        _isWebOrYouTube = MediaProgressHelpers.IsLikelyBrowserProgressSource(info) ? (byte)1 : (byte)0;
         bool show = info.IsAnyMediaPlaying && (info.HasTimeline || info.IsTimelineIndeterminate);
         if (!show)
         {
@@ -127,7 +129,6 @@ public partial class ProgressViewModel : ObservableObject
         }
 
         long elapsedTicks = (DateTime.UtcNow - _lastMediaUpdate).Ticks;
-        byte isWebOrYouTube = MediaProgressHelpers.IsLikelyBrowserProgressSource(CurrentMediaInfo) ? (byte)1 : (byte)0;
         var req = new VnProgressInterpolateRequest
         {
             LastPositionTicks = _lastKnownPosition.Ticks,
@@ -136,7 +137,7 @@ public partial class ProgressViewModel : ObservableObject
             PlaybackRate = CurrentMediaInfo.PlaybackRate,
             IsPlaying = IsPlaying ? (byte)1 : (byte)0,
             IsThrottled = CurrentMediaInfo.IsThrottled ? (byte)1 : (byte)0,
-            IsWebOrYoutube = isWebOrYouTube
+            IsWebOrYoutube = _isWebOrYouTube
         };
         vn_progress_interpolate_ticks_v2(in req, out var progress);
 

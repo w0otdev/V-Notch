@@ -40,6 +40,8 @@ pub fn scan_browser_chrome(hwnd: isize, firefox: bool) -> Option<BrowserChromeRe
 
 #[cfg(all(windows, not(miri)))]
 mod win32_scan {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::ffi::c_void;
 
     use vnotch_core::media::platform::{
@@ -49,16 +51,25 @@ mod win32_scan {
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
     };
-    use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
+    use windows::Win32::System::Variant::VT_BSTR;
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
-        TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+        TreeScope_Children, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
         UIA_HelpTextPropertyId, UIA_LegacyIAccessibleValuePropertyId, UIA_NamePropertyId,
         UIA_PROPERTY_ID, UIA_TabItemControlTypeId, UIA_ToolBarControlTypeId,
         UIA_ValueValuePropertyId,
     };
 
     use super::{BrowserChromeResult, BrowserTabUrl};
+
+    const MAX_CHROME_DEPTH: usize = 6;
+    const MAX_CHROME_VISITED: usize = 256;
+
+    struct ThreadUia {
+        _com: Option<ComInit>,
+        api: IUIAutomation,
+        true_cond: IUIAutomationCondition,
+    }
 
     struct ComInit;
     impl Drop for ComInit {
@@ -68,43 +79,110 @@ mod win32_scan {
         }
     }
 
+    thread_local! {
+        static THREAD_UIA: RefCell<Option<ThreadUia>> = const { RefCell::new(None) };
+    }
+
+    fn init_thread_uia() -> Option<ThreadUia> {
+        // SAFETY: Initializing COM on this thread if not already initialized.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let com = hr.is_ok().then_some(ComInit);
+        // SAFETY: Creating in-proc `CUIAutomation` instance and universal child condition.
+        unsafe {
+            let api: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let true_cond = api.CreateTrueCondition().ok()?;
+            Some(ThreadUia {
+                _com: com,
+                api,
+                true_cond,
+            })
+        }
+    }
+
     pub fn scan_browser_chrome(hwnd_val: isize, firefox: bool) -> Option<BrowserChromeResult> {
         if hwnd_val == 0 {
             return None;
         }
-        // SAFETY: Initializing MTA COM for UI Automation inspection.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let _guard = hr.is_ok().then_some(ComInit);
-        // SAFETY: Creating `CUIAutomation` in-proc server.
-        let api: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let hwnd = windows::Win32::Foundation::HWND(hwnd_val as *mut c_void);
-        // SAFETY: Wrapping caller `HWND` in UIA element.
-        let root: IUIAutomationElement = unsafe { api.ElementFromHandle(hwnd) }.ok()?;
-        let cond = build_browser_cond(&api)?;
-        // SAFETY: Bounded descendant scan for toolbar/edit/tab elements.
-        let arr = unsafe { root.FindAll(TreeScope_Descendants, &cond) }.ok()?;
-        // SAFETY: Reading element array length.
-        let len = unsafe { arr.Length() }.unwrap_or(0);
-        let mut out = BrowserChromeResult::default();
-        for i in 0..len.min(512) {
-            // SAFETY: `i < len`.
-            if let Ok(elem) = unsafe { arr.GetElement(i) } {
-                inspect_browser_elem(&elem, firefox, &mut out);
+        THREAD_UIA.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            if borrow.is_none() {
+                *borrow = init_thread_uia();
             }
-        }
-        Some(finish_chrome_result(out))
+            let uia = borrow.as_ref()?;
+            let hwnd = windows::Win32::Foundation::HWND(hwnd_val as *mut c_void);
+            // SAFETY: Wrapping caller `HWND` in UIA root element.
+            let root: IUIAutomationElement = unsafe { uia.api.ElementFromHandle(hwnd) }.ok()?;
+            let out = bfs_browser_chrome(root, &uia.true_cond, firefox);
+            Some(finish_chrome_result(out))
+        })
     }
 
-    fn inspect_browser_elem(
+    fn bfs_browser_chrome(
+        root: IUIAutomationElement,
+        cond: &IUIAutomationCondition,
+        firefox: bool,
+    ) -> BrowserChromeResult {
+        let mut out = BrowserChromeResult::default();
+        let mut queue = VecDeque::with_capacity(64);
+        queue.push_back((root, 0usize));
+        let mut visited = 0usize;
+        while let Some((parent, depth)) = queue.pop_front() {
+            if depth >= MAX_CHROME_DEPTH || visited >= MAX_CHROME_VISITED {
+                continue;
+            }
+            step_browser_children(
+                &parent,
+                cond,
+                (depth, firefox, &mut visited),
+                &mut (&mut queue, &mut out),
+            );
+        }
+        out
+    }
+
+    fn step_browser_children(
+        parent: &IUIAutomationElement,
+        cond: &IUIAutomationCondition,
+        (depth, firefox, visited): (usize, bool, &mut usize),
+        (queue, out): &mut (
+            &mut VecDeque<(IUIAutomationElement, usize)>,
+            &mut BrowserChromeResult,
+        ),
+    ) {
+        // SAFETY: Shallow `TreeScope_Children` query avoids materializing web-page DOM subtrees.
+        let Ok(children) = (unsafe { parent.FindAll(TreeScope_Children, cond) }) else {
+            return;
+        };
+        // SAFETY: Reading valid COM element array length.
+        let len = unsafe { children.Length() }.unwrap_or(0);
+        for i in 0..len {
+            if *visited >= MAX_CHROME_VISITED {
+                break;
+            }
+            *visited += 1;
+            // SAFETY: `i < len` on valid COM array.
+            let Ok(child) = (unsafe { children.GetElement(i) }) else {
+                continue;
+            };
+            // SAFETY: Querying control type on valid COM element.
+            let Ok(ctrl) = (unsafe { child.CurrentControlType() }) else {
+                continue;
+            };
+            if ctrl == UIA_DocumentControlTypeId {
+                continue;
+            }
+            inspect_browser_ctrl(&child, ctrl, firefox, out);
+            queue.push_back((child, depth + 1));
+        }
+    }
+
+    fn inspect_browser_ctrl(
         elem: &IUIAutomationElement,
+        ctrl: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
         firefox: bool,
         out: &mut BrowserChromeResult,
     ) {
-        // SAFETY: Valid COM element.
-        let Ok(ctrl) = (unsafe { elem.CurrentControlType() }) else {
-            return;
-        };
         if ctrl == UIA_ToolBarControlTypeId {
             out.toolbar_count += 1;
         } else if ctrl == UIA_TabItemControlTypeId {
@@ -136,32 +214,6 @@ mod win32_scan {
         let spotify = norm.to_ascii_lowercase().contains("open.spotify.com")
             || name.to_ascii_lowercase().contains("spotify");
         BrowserTabUrl { url: norm, spotify }
-    }
-
-    fn build_browser_cond(api: &IUIAutomation) -> Option<IUIAutomationCondition> {
-        // SAFETY: Valid COM UIA factory creating OR condition across 3 control types.
-        unsafe {
-            let c1 = api
-                .CreatePropertyCondition(
-                    UIA_ControlTypePropertyId,
-                    &VARIANT::from(UIA_ToolBarControlTypeId.0),
-                )
-                .ok()?;
-            let c2 = api
-                .CreatePropertyCondition(
-                    UIA_ControlTypePropertyId,
-                    &VARIANT::from(UIA_TabItemControlTypeId.0),
-                )
-                .ok()?;
-            let c3 = api
-                .CreatePropertyCondition(
-                    UIA_ControlTypePropertyId,
-                    &VARIANT::from(UIA_EditControlTypeId.0),
-                )
-                .ok()?;
-            let or1 = api.CreateOrCondition(&c1, &c2).ok()?;
-            api.CreateOrCondition(&or1, &c3).ok()
-        }
     }
 
     fn prop_str(elem: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> String {
