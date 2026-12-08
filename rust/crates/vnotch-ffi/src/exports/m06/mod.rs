@@ -33,6 +33,12 @@ mod tests {
         assert_eq!(size_of::<VnBlurRequest>(), 80);
         assert_eq!(size_of::<VnArtworkDetectRequest>(), 40);
         assert_eq!(size_of::<VnThumbnailEvalRequest>(), 40);
+        assert_eq!(size_of::<VnArtworkAnalyzeRequest>(), 32);
+        assert_eq!(size_of::<VnDownscaleBlurRequest>(), 88);
+        assert_eq!(
+            size_of::<vnotch_core::imaging::pipeline::UnifiedArtworkAnalysis>(),
+            40
+        );
     }
 
     #[test]

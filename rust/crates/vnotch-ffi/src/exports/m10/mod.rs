@@ -5,7 +5,8 @@ mod pods;
 
 pub use abi_v2::*;
 pub use pods::{
-    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnProgressTickPod, VnSubtitleFetchRequest,
+    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLogicalSessionChangeReq,
+    VnProgressRenderEvalOut, VnProgressRenderEvalReq, VnProgressTickPod, VnSubtitleFetchRequest,
     VnTogglePinRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq,
 };
 
@@ -27,6 +28,9 @@ mod tests {
         assert_eq!(size_of::<VnArtworkBoundsRequest>(), 48);
         assert_eq!(size_of::<VnArtworkBoundsResult>(), 16);
         assert_eq!(size_of::<VnSubtitleFetchRequest>(), 16);
+        assert_eq!(size_of::<VnProgressRenderEvalReq>(), 72);
+        assert_eq!(size_of::<VnProgressRenderEvalOut>(), 32);
+        assert_eq!(size_of::<VnLogicalSessionChangeReq>(), 48);
     }
 
     #[test]
@@ -333,5 +337,40 @@ mod tests {
             0
         );
         assert_eq!(matched, 1);
+    }
+
+    #[test]
+    fn miri_safe_m10_progress_render_and_browser_helpers() {
+        let mut clamped = 0i64;
+        assert_eq!(
+            vn_media_progress_clamp_seek_v2(1_000_000_000, 1_000_000_000, &raw mut clamped),
+            0
+        );
+        assert_eq!(clamped, 985_000_000);
+
+        let mut is_browser = 0u8;
+        assert_eq!(
+            vn_media_is_browser_progress_source_v2(0, b"Helium.exe".as_ptr(), 10, &raw mut is_browser),
+            0
+        );
+        assert_eq!(is_browser, 1);
+
+        let eval_req = VnProgressRenderEvalReq {
+            display_ratio: 0.3,
+            raw_target_ratio: 0.296,
+            duration_ticks: 1_000_000_000,
+            render_now_ticks: 50_000_000,
+            suppress_seek_until_ticks: 90_000_000,
+            state: 2,
+            flags: 12,
+            ..VnProgressRenderEvalReq::default()
+        };
+        let mut eval_out = VnProgressRenderEvalOut::default();
+        assert_eq!(
+            vn_media_progress_eval_render_v2(&raw const eval_req, &raw mut eval_out),
+            0
+        );
+        assert_eq!(eval_out.action, 0);
+        assert!((eval_out.next_display_ratio - 0.296).abs() < 1e-6);
     }
 }

@@ -57,16 +57,8 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
                                         </Grid.RowDefinitions>
 
                                         <StackPanel Grid.Row="0" MaxWidth="340" Margin="0,0,0,0">
-                                            <StackPanel.OpacityMask>
-                                                <LinearGradientBrush x:Name="TextFadeBrush" MappingMode="RelativeToBoundingBox" StartPoint="0,0" EndPoint="1,0">
-                                                    <GradientStop Color="Black" Offset="0"/>
-                                                    <GradientStop Color="Black" Offset="0.8"/>
-                                                    <GradientStop Color="Transparent" Offset="1"/>
-                                                </LinearGradientBrush>
-                                            </StackPanel.OpacityMask>
-
-                                            <!-- Leave headroom for Vietnamese accents inside the marquee clip. -->
-                                            <Canvas x:Name="TitleScrollContainer" Height="25" Width="340" ClipToBounds="True">
+                                            <!-- Leave headroom for Vietnamese accents inside the marquee clip; Transparent fill anchors OpacityMask bounds to the full viewport width when overflowing. -->
+                                            <Canvas x:Name="TitleScrollContainer" Height="25" Width="340" Background="Transparent" ClipToBounds="True">
                                                 <Grid x:Name="TitleMorphContainer" Canvas.Left="0" Canvas.Top="1">
 
                                                     <Grid x:Name="TrackTitleLayer" Opacity="1">
@@ -103,7 +95,7 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
                                                 </Grid>
                                             </Canvas>
 
-                                            <Canvas x:Name="ArtistScrollContainer" Height="20" Width="340" ClipToBounds="True" Margin="0,0,0,0">
+                                            <Canvas x:Name="ArtistScrollContainer" Height="20" Width="340" Background="Transparent" ClipToBounds="True" Margin="0,0,0,0">
                                                 <Grid x:Name="ArtistMorphContainer" Canvas.Left="0" Canvas.Top="0">
 
                                                     <Grid x:Name="TrackArtistLayer" Opacity="1">

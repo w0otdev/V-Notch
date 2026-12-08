@@ -13,8 +13,8 @@ use vnotch_core::glass::{
     build_refraction_lut, build_refraction_rows_parallel_with_ext, build_refraction_rows_with_ext,
     clamp_capture_origin, compute_capture_interval_ms, compute_cpu_rim_opacities,
     compute_rim_width, compute_sampling_margin, compute_squircle_lut, edge_bend_gain,
-    frame_fingerprint_fnv1a, gaussian_box_radii, refraction_amplitude, sample_backdrop_optics,
-    should_submit_frame, step_dynamic_fresnel,
+    frame_fingerprint_fnv1a, gaussian_box_radii, generate_micro_grain_pbgra32,
+    refraction_amplitude, sample_backdrop_optics, should_submit_frame, step_dynamic_fresnel,
 };
 
 use super::pods::{
@@ -1004,5 +1004,23 @@ pub extern "system" fn vn_glass_compute_sampling_margin_v2(
             edge_bend: r.edge_bend,
         });
         write_mut(out_margin, margin)
+    })
+}
+
+/// Fills a caller-owned `PBGRA32` tile buffer with deterministic triangular micro-grain (`vn_glass_generate_grain_pbgra32_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_glass_generate_grain_pbgra32_v2(
+    out_pixels: *mut u32,
+    pixel_count: u32,
+    seed: u64,
+) -> i32 {
+    ffi_guard(|| {
+        if pixel_count == 0 || !valid_mut_ptr(out_pixels) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_pixels` validated non-null and aligned for `u32`; caller owns `pixel_count` pixels.
+        let dst = unsafe { core::slice::from_raw_parts_mut(out_pixels, pixel_count as usize) };
+        generate_micro_grain_pbgra32(dst, seed);
+        Ok(())
     })
 }

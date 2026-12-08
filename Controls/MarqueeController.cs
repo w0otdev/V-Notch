@@ -250,22 +250,7 @@ internal sealed class MarqueeController : IDisposable
     {
         var activeText = activeA ? t.A.Text : t.B.Text;
         var activeTranslate = activeA ? t.A.Marquee : t.B.Marquee;
-
-        activeText.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        double textWidth = activeText.DesiredSize.Width;
-        double containerWidth = _getVisibleMediaTextWidth(340);
-        double distance = textWidth - containerWidth + 15;
-
-        // The trailing fade padding extends a scroll, but is not text overflow.
-        if (textWidth > containerWidth)
-        {
-            StartMarqueeAnimation(activeTranslate, distance);
-        }
-        else
-        {
-            activeTranslate.BeginAnimation(TranslateTransform.XProperty, null);
-            activeTranslate.X = 0;
-        }
+        ApplyOverflowAndMarquee(t, activeText, activeTranslate);
     }
 
     private void MorphAndRestart(MarqueeTargets t, ref bool activeA, ref int morphVersion, string newText)
@@ -287,15 +272,31 @@ internal sealed class MarqueeController : IDisposable
 
         incoming.Marquee.BeginAnimation(TranslateTransform.XProperty, null);
         incoming.Marquee.X = 0;
+        ApplyOverflowAndMarquee(t, incoming.Text, incoming.Marquee);
+    }
 
-        incoming.Text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        double textWidth = incoming.Text.DesiredSize.Width;
+    private void ApplyOverflowAndMarquee(MarqueeTargets t, TextBlock text, TranslateTransform translate)
+    {
+        text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double textWidth = text.DesiredSize.Width;
         double containerWidth = _getVisibleMediaTextWidth(340);
+        bool overflows = containerWidth > 0 && textWidth > containerWidth;
 
-        if (textWidth > containerWidth)
+        // Only attach the right-edge fade mask when the row actually scrolls;
+        // short titles/artists render with full glyph opacity to the final pixel.
+        if (t.MaskTarget != null)
         {
-            double distance = textWidth - containerWidth + 15;
-            StartMarqueeAnimation(incoming.Marquee, distance);
+            t.MaskTarget.OpacityMask = overflows ? t.OverflowMask : null;
+        }
+
+        if (overflows)
+        {
+            StartMarqueeAnimation(translate, textWidth - containerWidth + 15);
+        }
+        else
+        {
+            translate.BeginAnimation(TranslateTransform.XProperty, null);
+            translate.X = 0;
         }
     }
 
@@ -356,4 +357,8 @@ internal sealed class MarqueeController : IDisposable
 internal sealed record MarqueeLayer(
     UIElement Layer, TextBlock Text, TranslateTransform Marquee, TranslateTransform Morph);
 
-internal sealed record MarqueeTargets(MarqueeLayer A, MarqueeLayer B);
+internal sealed record MarqueeTargets(
+    MarqueeLayer A,
+    MarqueeLayer B,
+    UIElement? MaskTarget = null,
+    Brush? OverflowMask = null);

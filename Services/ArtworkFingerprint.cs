@@ -22,6 +22,14 @@ internal readonly record struct ArtworkFingerprint(ulong ContentHash, int PixelW
             : Calculate(source);
     }
 
+    internal static void SeedCache(BitmapSource source, ulong contentHash)
+    {
+        if (source is { IsFrozen: true } && contentHash != 0)
+        {
+            _fingerprints.AddOrUpdate(source, new Cached(new ArtworkFingerprint(contentHash, source.PixelWidth, source.PixelHeight)));
+        }
+    }
+
     private static ArtworkFingerprint Calculate(BitmapSource source)
     {
         ArgumentNullException.ThrowIfNull(source);

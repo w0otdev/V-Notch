@@ -20,7 +20,14 @@ public partial class MainWindow
     private ProgressEngine _progressEngine => MediaPlayback.Progress;
     private void StartProgressCatchUpAnimation() => MediaPlayback.StartProgressCatchUpAnimation();
     private void RenderProgressBar() => MediaPlayback.RenderProgressBar();
-    private void UpdateProgressTracking(MediaInfo info) => MediaPlayback.UpdateProgressTracking(info);
+    private void UpdateProgressTracking(MediaInfo info)
+    {
+        MediaPlayback.UpdateProgressTracking(info);
+        if (_isExpanded && !_isMusicExpanded && _isLyricsActive)
+        {
+            UpdateLyricsDisplay();
+        }
+    }
 
     private void LyricsTimer_Tick(object? sender, EventArgs e)
     {
@@ -153,7 +160,7 @@ public partial class MainWindow
         bool shouldRunVolumeSync = _isExpanded && _isMusicExpanded;
 
         MediaPlayback.UpdateProgressTimerState();
-        if (shouldRunLyrics && _lyricsTimer.Interval > TimeSpan.FromMilliseconds(33))
+        if (shouldRunLyrics && !_lyricsTimer.IsEnabled)
         {
             _lyricsTimer.Interval = TimeSpan.FromMilliseconds(33);
         }

@@ -9,14 +9,17 @@ use serde::Serialize;
 use vnotch_core::translation::{
     analyze_language, contains_emoji, detect_for_passthrough, detect_language, find_shortcodes,
     format_text, has_letter_outside_shortcodes, is_keyboard_mash, sanitize_input,
-    structured::normalize_social_icons,
+    structured::{
+        has_markdown, has_translatable_prose, is_only_icons, is_social_icon,
+        normalize_social_icons, source_structured_signature, verify_structured_translation,
+    },
 };
 
 use super::pods::{
-    ensure_out_ptr, ensure_out_u8, read_utf8_opt, write_out_bool, write_owned_json,
-    write_owned_str_or_empty,
+    VnUtf8PairReq, ensure_out_ptr, ensure_out_u8, read_req, read_utf8_opt, write_out_bool,
+    write_owned_json, write_owned_str_or_empty,
 };
-use crate::abi::{VnOwnedBytes, ffi_guard};
+use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -181,5 +184,48 @@ pub extern "system" fn vn_translation_input_is_keyboard_mash_v2(
         ensure_out_u8(out_result)?;
         let text = read_utf8_opt(text_utf8, text_len, true)?;
         write_out_bool(out_result, is_keyboard_mash(text))
+    })
+}
+
+/// Classifies structured text (`0 = HasMarkdown, 1 = IsOnlyIcons, 2 = HasTranslatableProse`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_translation_structured_classify_v2(
+    text_utf8: *const u8,
+    text_len: u32,
+    mode: u32,
+    out_flag: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_flag)?;
+        let text = read_utf8_opt(text_utf8, text_len, true)?;
+        let res = match mode {
+            0 => has_markdown(text),
+            1 => is_only_icons(text),
+            2 => has_translatable_prose(text),
+            _ => return Err(VnStatus::InvalidArg),
+        };
+        write_out_bool(out_flag, res)
+    })
+}
+
+/// Evaluates paired structured strings (`0 = IsSocialIcon(url, label), 1 = VerifySignature(src, dst)`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_translation_structured_eval_pair_v2(
+    req: *const VnUtf8PairReq,
+    mode: u32,
+    out_flag: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_flag)?;
+        let r = read_req(req)?;
+        let first = read_utf8_opt(r.first_utf8, r.first_len, true)?;
+        let second = read_utf8_opt(r.second_utf8, r.second_len, true)?;
+        let res = match mode {
+            0 => is_social_icon(Some(first), second),
+            1 => source_structured_signature(first)
+                .is_none_or(|sig| verify_structured_translation(&sig, second).is_ok()),
+            _ => return Err(VnStatus::InvalidArg),
+        };
+        write_out_bool(out_flag, res)
     })
 }

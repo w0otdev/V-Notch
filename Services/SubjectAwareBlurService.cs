@@ -54,67 +54,65 @@ public static class SubjectAwareBlurService
         int backgroundBlurRadius,
         int subjectBlurRadius)
     {
+        if (!ArtworkAnalysisSource.TryRentBgra32Pixels(
+                source,
+                out byte[] srcPixels,
+                out int srcW,
+                out int srcH,
+                out int srcStride,
+                out int srcLen))
+        {
+            return null;
+        }
+
+        int dstW = Math.Max(MinDownscaleWidth, downscaleWidth);
+        int dstH = Math.Max(1, (int)(srcH * ((double)dstW / srcW)));
+        backgroundBlurRadius = Math.Clamp(backgroundBlurRadius, MinBgRadius, MaxBgRadius);
+        subjectBlurRadius = Math.Clamp(subjectBlurRadius, 0, backgroundBlurRadius);
+        int dstStride = dstW * 4;
+        int dstLen = dstH * dstStride;
+        byte[] dstPixels = ArrayPool<byte>.Shared.Rent(dstLen);
         try
         {
-            int width = Math.Max(MinDownscaleWidth, downscaleWidth);
-            int height = Math.Max(1, (int)(source.PixelHeight * ((double)width / source.PixelWidth)));
-            backgroundBlurRadius = Math.Clamp(backgroundBlurRadius, MinBgRadius, MaxBgRadius);
-            subjectBlurRadius = Math.Clamp(subjectBlurRadius, 0, backgroundBlurRadius);
-
-            BitmapSource formatted = ArtworkAnalysisSource.GetBgra32(source);
-            var small = new TransformedBitmap(
-                formatted,
-                new ScaleTransform((double)width / formatted.PixelWidth, (double)height / formatted.PixelHeight));
-
-            int actualW = small.PixelWidth;
-            int actualH = small.PixelHeight;
-            int stride = actualW * 4;
-            int bufLen = actualH * stride;
-
-            byte[] background = ArrayPool<byte>.Shared.Rent(bufLen);
-            byte[] subjectLayer = ArrayPool<byte>.Shared.Rent(bufLen);
-            byte[] tmp = ArrayPool<byte>.Shared.Rent(bufLen);
-            try
+            ImagingNative.VnSubjectBounds nativeBounds = new()
             {
-                small.CopyPixels(background, stride, 0);
-                ImagingNative.VnSubjectBounds nativeBounds = new()
-                {
-                    CenterX = s.CenterX,
-                    CenterY = s.CenterY,
-                    Width = s.Width,
-                    Height = s.Height,
-                    Confidence = s.Confidence,
-                    ClassId = s.ClassId,
-                };
-                _ = ImagingNative.SubjectBlurBgra32(
-                    background.AsSpan(0, bufLen),
-                    subjectLayer.AsSpan(0, bufLen),
-                    tmp.AsSpan(0, bufLen),
-                    actualW,
-                    actualH,
-                    stride,
+                CenterX = s.CenterX,
+                CenterY = s.CenterY,
+                Width = s.Width,
+                Height = s.Height,
+                Confidence = s.Confidence,
+                ClassId = s.ClassId,
+            };
+            if (!ImagingNative.DownscaleSubjectBlurBgra32(
+                    srcPixels.AsSpan(0, srcLen),
+                    srcW,
+                    srcH,
+                    srcStride,
+                    dstPixels.AsSpan(0, dstLen),
+                    dstW,
+                    dstH,
                     nativeBounds,
                     backgroundBlurRadius,
                     subjectBlurRadius,
                     BackgroundDarkenFactor,
-                    SubjectBrightenFactor);
-
-                var wb = new WriteableBitmap(actualW, actualH, 96, 96, PixelFormats.Bgra32, null);
-                wb.WritePixels(new Int32Rect(0, 0, actualW, actualH), background, stride, 0);
-                wb.Freeze();
-                return wb;
-            }
-            finally
+                    SubjectBrightenFactor))
             {
-                ArrayPool<byte>.Shared.Return(background);
-                ArrayPool<byte>.Shared.Return(subjectLayer);
-                ArrayPool<byte>.Shared.Return(tmp);
+                return null;
             }
+
+            BitmapSource result = BitmapSource.Create(dstW, dstH, 96, 96, PixelFormats.Bgra32, null, dstPixels, dstStride);
+            result.Freeze();
+            return result;
         }
         catch (Exception ex)
         {
             RuntimeLog.Warn("SUBJECT-BLUR", $"Image processing failed: {ex}");
             return null;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(srcPixels);
+            ArrayPool<byte>.Shared.Return(dstPixels);
         }
     }
 }

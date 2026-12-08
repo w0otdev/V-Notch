@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -6,12 +7,10 @@ namespace VNotch.Services;
 
 internal static class ArtworkAnalysisSource
 {
-    private static readonly ConditionalWeakTable<BitmapSource, BitmapSource> FormattedSources = new();
     private static readonly ConditionalWeakTable<BitmapSource, Dictionary<(int, int), BitmapSource>> Samples = new();
 
     internal static void ClearCache()
     {
-        FormattedSources.Clear();
         Samples.Clear();
     }
 
@@ -57,13 +56,42 @@ internal static class ArtworkAnalysisSource
     internal static BitmapSource GetBgra32(BitmapSource source)
     {
         if (source.Format == PixelFormats.Bgra32) return source;
-        // Only immutable inputs may share a converted source across the UI and blur worker.
-        if (!source.IsFrozen) return new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
-        return FormattedSources.GetValue(source, static bitmap =>
+        return new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+    }
+
+    internal static bool TryRentBgra32Pixels(
+        BitmapSource? source,
+        out byte[] rented,
+        out int width,
+        out int height,
+        out int stride,
+        out int byteLen)
+    {
+        rented = [];
+        width = 0;
+        height = 0;
+        stride = 0;
+        byteLen = 0;
+        if (source == null) return false;
+
+        width = source.PixelWidth;
+        height = source.PixelHeight;
+        if (width <= 0 || height <= 0) return false;
+
+        BitmapSource formatted = GetBgra32(source);
+        stride = width * 4;
+        byteLen = height * stride;
+        rented = ArrayPool<byte>.Shared.Rent(byteLen);
+        try
         {
-            var formatted = new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
-            formatted.Freeze();
-            return formatted;
-        });
+            formatted.CopyPixels(rented, stride, 0);
+            return true;
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            rented = [];
+            return false;
+        }
     }
 }

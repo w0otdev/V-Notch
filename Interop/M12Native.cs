@@ -564,6 +564,12 @@ internal static unsafe partial class M12Native
         double* outAmp);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_glass_generate_grain_pbgra32_v2(
+        uint* outPixels,
+        uint pixelCount,
+        ulong seed);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_glass_edge_bend_gain_v2(
         double edgeBend,
         double* outGain);
@@ -1027,5 +1033,15 @@ internal static unsafe partial class M12Native
         VnLiquidGlassScalarsV2 left = a;
         VnLiquidGlassScalarsV2 right = b;
         return vn_liquid_glass_config_equals_v2(&left, &right, &equal) == (int)NativeStatus.Ok && equal != 0;
+    }
+
+    internal static void GenerateGrainPbgra32(uint* outPixels, uint pixelCount, ulong seed = 1337UL)
+    {
+        if (outPixels != null && pixelCount > 0)
+        {
+            NativeResult.RequireSuccess(
+                vn_glass_generate_grain_pbgra32_v2(outPixels, pixelCount, seed),
+                nameof(vn_glass_generate_grain_pbgra32_v2));
+        }
     }
 }

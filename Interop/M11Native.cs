@@ -68,6 +68,15 @@ internal static unsafe partial class M11Native
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct VnUtf8PairReq
+    {
+        internal nint FirstUtf8;
+        internal nint SecondUtf8;
+        internal uint FirstLen;
+        internal uint SecondLen;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VnUtf8QuadReq
     {
         internal nint S0Utf8;
@@ -352,6 +361,19 @@ internal static unsafe partial class M11Native
         byte* textUtf8,
         uint textLen,
         VnOwnedBytes* outUtf8);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_translation_structured_classify_v2(
+        byte* textUtf8,
+        uint textLen,
+        uint mode,
+        byte* outFlag);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_translation_structured_eval_pair_v2(
+        VnUtf8PairReq* req,
+        uint mode,
+        byte* outFlag);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_translation_lang_detect_v2(

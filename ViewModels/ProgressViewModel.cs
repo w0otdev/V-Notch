@@ -127,7 +127,7 @@ public partial class ProgressViewModel : ObservableObject
         }
 
         long elapsedTicks = (DateTime.UtcNow - _lastMediaUpdate).Ticks;
-        byte isWebOrYouTube = CurrentMediaInfo.Platform is MediaPlatform.YouTube or MediaPlatform.Browser ? (byte)1 : (byte)0;
+        byte isWebOrYouTube = MediaProgressHelpers.IsLikelyBrowserProgressSource(CurrentMediaInfo) ? (byte)1 : (byte)0;
         var req = new VnProgressInterpolateRequest
         {
             LastPositionTicks = _lastKnownPosition.Ticks,

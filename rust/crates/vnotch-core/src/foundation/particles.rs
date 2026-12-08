@@ -8,6 +8,24 @@ pub const MAX_PARTICLES: usize = 180;
 const TINT_VARIANTS: i32 = 3;
 const R2_ALPHA_X: f64 = 0.754_877_666_246_692_7;
 const R2_ALPHA_Y: f64 = 0.569_840_290_998_053_2;
+const DUST_TINTS_RGB: [[u8; 3]; 3] = [
+    [0xF6, 0xF8, 0xFC],
+    [0xE0, 0xE6, 0xF2],
+    [0xC8, 0xD1, 0xE0],
+];
+
+/// Target `PBGRA32` surface geometry for [`dust_particles_rasterize_pbgra32`].
+#[derive(Debug, Clone, Copy)]
+pub struct DustRasterSurface {
+    /// Surface width in device pixels.
+    pub pixel_width: usize,
+    /// Surface height in device pixels.
+    pub pixel_height: usize,
+    /// Row stride in `u32` pixels (`back_buffer_stride / 4`).
+    pub stride_pixels: usize,
+    /// DPI scale factor (`device_pixels / dips`).
+    pub dpi_scale: f32,
+}
 
 /// Mutable RNG and Halton/R2 sequence cursor for dust particle spawning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +354,99 @@ pub fn dust_particles_dissolve_impulse(
             .max(0.45f32 + dust_next_float(&mut rng) * 0.45f32);
     }
     *rng_state = rng;
+}
+
+#[inline]
+fn blend_premul_pbgra32(dst: u32, tint_rgb: [u8; 3], src_alpha: u32) -> u32 {
+    if src_alpha == 0 {
+        return dst;
+    }
+    let sr = (u32::from(tint_rgb[0]) * src_alpha + 127) / 255;
+    let sg = (u32::from(tint_rgb[1]) * src_alpha + 127) / 255;
+    let sb = (u32::from(tint_rgb[2]) * src_alpha + 127) / 255;
+    if dst == 0 || src_alpha >= 255 {
+        return (src_alpha << 24) | (sr << 16) | (sg << 8) | sb;
+    }
+    let inv = 255 - src_alpha;
+    let db = ((dst & 0xFF) * inv + 127) / 255 + sb;
+    let dg = (((dst >> 8) & 0xFF) * inv + 127) / 255 + sg;
+    let dr = (((dst >> 16) & 0xFF) * inv + 127) / 255 + sr;
+    let da = (((dst >> 24) & 0xFF) * inv + 127) / 255 + src_alpha;
+    (da.min(255) << 24) | (dr.min(255) << 16) | (dg.min(255) << 8) | db.min(255)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "Bounds are clamped to [0, surf.pixel_width/height) prior to usize cast"
+)]
+fn splat_particle_pbgra32(p: &DustParticle, out_pbgra: &mut [u32], surf: DustRasterSurface) {
+    if p.alpha <= 0.015 || !p.x.is_finite() || !p.y.is_finite() || !p.radius.is_finite() {
+        return;
+    }
+    let cx = p.x * surf.dpi_scale;
+    let cy = p.y * surf.dpi_scale;
+    let r = (p.radius * surf.dpi_scale).max(0.65);
+    let reach = r + 0.55;
+    let max_x = surf.pixel_width.saturating_sub(1) as f32;
+    let max_y = surf.pixel_height.saturating_sub(1) as f32;
+    if cx + reach < 0.0 || cy + reach < 0.0 || cx - reach > max_x || cy - reach > max_y {
+        return;
+    }
+    let x0 = (cx - reach).floor().max(0.0) as usize;
+    let y0 = (cy - reach).floor().max(0.0) as usize;
+    let x1 = (cx + reach).ceil().min(max_x) as usize;
+    let y1 = (cy + reach).ceil().min(max_y) as usize;
+    let tint = DUST_TINTS_RGB[usize::from(p.tint_index) % DUST_TINTS_RGB.len()];
+    let base_alpha = (p.alpha.clamp(0.0, 1.0) * 242.0).clamp(8.0, 245.0);
+    let outer_sq = reach * reach;
+    for py in y0..=y1 {
+        let dy = (py as f32 + 0.5) - cy;
+        let row = &mut out_pbgra[py * surf.stride_pixels..py * surf.stride_pixels + surf.pixel_width];
+        for (px, slot) in row.iter_mut().enumerate().take(x1 + 1).skip(x0) {
+            let dx = (px as f32 + 0.5) - cx;
+            let d2 = dx * dx + dy * dy;
+            if d2 >= outer_sq {
+                continue;
+            }
+            let cov = (r + 0.5 - d2.sqrt()).clamp(0.0, 1.0);
+            let sa = (base_alpha * cov).round() as u32;
+            *slot = blend_premul_pbgra32(*slot, tint, sa);
+        }
+    }
+}
+
+/// Clears `out_pbgra` and rasterizes active anti-aliased spoiler dust motes in premultiplied `PBGRA32`.
+pub fn dust_particles_rasterize_pbgra32(
+    particles: &[DustParticle],
+    out_pbgra: &mut [u32],
+    surf: DustRasterSurface,
+) {
+    if surf.pixel_width == 0
+        || surf.pixel_height == 0
+        || surf.stride_pixels < surf.pixel_width
+        || !surf.dpi_scale.is_finite()
+        || surf.dpi_scale <= 0.0
+    {
+        return;
+    }
+    let Some(needed) = (surf.pixel_height - 1)
+        .checked_mul(surf.stride_pixels)
+        .and_then(|v| v.checked_add(surf.pixel_width))
+    else {
+        return;
+    };
+    if out_pbgra.len() < needed {
+        return;
+    }
+    for y in 0..surf.pixel_height {
+        let start = y * surf.stride_pixels;
+        out_pbgra[start..start + surf.pixel_width].fill(0);
+    }
+    for p in particles {
+        splat_particle_pbgra32(p, out_pbgra, surf);
+    }
 }
 
 #[cfg(test)]

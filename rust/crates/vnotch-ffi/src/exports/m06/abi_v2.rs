@@ -18,15 +18,19 @@ use vnotch_core::imaging::palette::{
     brighten_lyrics_in_place, compute_brightness_dim, ensure_contrast, ensure_text_on_dark_bg,
     get_adaptive_blur_opacity, get_contrast_ratio, get_relative_luminance, hsl_to_color, to_hsl,
 };
+use vnotch_core::imaging::pipeline::{
+    DownscaleBlurParams, UnifiedArtworkAnalysis, analyze_artwork_unified_with,
+    downscale_fast_blur_bgra32, downscale_lyrics_brighten_bgra32, downscale_subject_blur_bgra32,
+};
 use vnotch_core::imaging::smartcrop::cache::{CropRequestParams, ParentCropInfo};
 use vnotch_core::imaging::{CoreRect, PaletteResult, SubjectBounds};
 
 use crate::abi::{VnStatus, ffi_guard};
 use crate::exports::m06::pods::{
-    VnArtworkDetectRequest, VnBlurRequest, VnColorRequest, VnColorResult, VnSmartCropAnalyzeReq,
-    VnSmartCropEngineConfig, VnSmartCropRequest, VnThumbnailEvalRequest, core_err,
-    ensure_disjoint_slices, mut_slice_from_raw, pos_usize, read_aligned, slice_from_raw,
-    utf8_path_from_raw, validate_aligned_out, write_aligned,
+    VnArtworkAnalyzeRequest, VnArtworkDetectRequest, VnBlurRequest, VnColorRequest, VnColorResult,
+    VnDownscaleBlurRequest, VnSmartCropAnalyzeReq, VnSmartCropEngineConfig, VnSmartCropRequest,
+    VnThumbnailEvalRequest, core_err, ensure_disjoint_slices, mut_slice_from_raw, pos_usize,
+    read_aligned, slice_from_raw, utf8_path_from_raw, validate_aligned_out, write_aligned,
 };
 use crate::handles::ImmortalRegistry;
 use crate::ml::ort_dml::{SmartCropEngine, SmartCropEngineConfig};
@@ -683,6 +687,93 @@ unsafe fn eval_thumbnail_profile(r: &VnThumbnailEvalRequest) -> Result<bool, VnS
             r.pixel_count,
             r.reject_simple_color_icons != 0,
         ))
+    }
+}
+
+/// Single-pass artwork fingerprint, Dynamic Island palette, and brightness dim extraction.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Validates aligned non-null request and output pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_imaging_analyze_artwork_v2(
+    req: *const VnArtworkAnalyzeRequest,
+    out_res: *mut UnifiedArtworkAnalysis,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: Output and request pointers validated for alignment/non-nullness prior to access.
+        unsafe {
+            validate_aligned_out(out_res)?;
+            write_aligned(out_res, UnifiedArtworkAnalysis::default())?;
+            let r = read_aligned(req)?;
+            let src = slice_from_raw(r.pixels, pos_usize(r.byte_len)?)?;
+            let out = analyze_artwork_unified_with(
+                src,
+                [r.width, r.height, r.stride],
+                extract_palette_fast,
+            )
+            .map_err(core_err)?;
+            write_aligned(out_res, out)
+        }
+    })
+}
+
+/// Combined BGRA32 box-downscale + blur or dark-lyrics brightening in one native call.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Validates aligned non-null request and output pointers inside ffi_guard"
+)]
+pub extern "system" fn vn_imaging_downscale_blur_v2(
+    req: *const VnDownscaleBlurRequest,
+    out_modified: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_modified.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: Pointers and disjointness validated before constructing slices.
+        unsafe {
+            ptr::write(out_modified, 0);
+            let r = read_aligned(req)?;
+            let src_len = pos_usize(r.src_byte_len)?;
+            let dst_len = pos_usize(r.dst_byte_len)?;
+            ensure_disjoint_slices(&[(r.src_pixels, src_len), (r.dst_pixels.cast_const(), dst_len)])?;
+            let src = slice_from_raw(r.src_pixels, src_len)?;
+            let dst = mut_slice_from_raw(r.dst_pixels, dst_len)?;
+            let modified = run_downscale_blur_mode(&r, src, dst)?;
+            ptr::write(out_modified, u8::from(modified));
+            Ok(())
+        }
+    })
+}
+
+fn run_downscale_blur_mode(
+    r: &VnDownscaleBlurRequest,
+    src: &[u8],
+    dst: &mut [u8],
+) -> Result<bool, VnStatus> {
+    let src_dims = [r.src_width, r.src_height, r.src_stride];
+    let params = DownscaleBlurParams {
+        dst_width: r.dst_width,
+        dst_height: r.dst_height,
+        bg_radius: r.bg_radius,
+        sub_radius: r.sub_radius,
+        passes: r.passes,
+        bg_darken: r.bg_darken,
+        sub_brighten: r.sub_brighten,
+        subject_rect: [r.center_x, r.center_y, r.sub_width, r.sub_height],
+    };
+    match r.mode {
+        0 => downscale_fast_blur_bgra32(src, src_dims, dst, &params)
+            .map(|()| true)
+            .map_err(core_err),
+        1 => downscale_subject_blur_bgra32(src, src_dims, dst, &params)
+            .map(|()| true)
+            .map_err(core_err),
+        2 => downscale_lyrics_brighten_bgra32(src, src_dims, dst, [r.dst_width, r.dst_height])
+            .map_err(core_err),
+        _ => Err(VnStatus::InvalidArg),
     }
 }
 

@@ -6,6 +6,7 @@ pub mod krc;
 pub mod matching;
 pub mod parser;
 pub mod provider;
+pub mod timeline;
 
 pub use brightness::apply_brightness_bgra;
 pub use cache::BoundedLruCache;
@@ -22,4 +23,8 @@ pub use parser::{
 };
 pub use provider::{
     LyricsProvider, generate_search_candidates, normalize_provider_order, parse_provider_order,
+};
+pub use timeline::{
+    LYRIC_TIMELINE_FLAG_PLAYING, LYRIC_TIMELINE_FLAG_WORD_KARAOKE, LyricTimelineEval,
+    eval_lyric_timeline, find_active_lyric_index,
 };

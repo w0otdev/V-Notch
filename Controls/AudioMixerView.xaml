@@ -85,14 +85,6 @@
             </ControlTemplate>
         </ScrollViewer.Template>
 
-        <ScrollViewer.OpacityMask>
-            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                <GradientStop x:Name="AudioFadeTopStop" Color="Black" Offset="0"/>
-                <GradientStop Color="Black" Offset="0.06"/>
-                <GradientStop Color="Black" Offset="0.94"/>
-                <GradientStop x:Name="AudioFadeBottomStop" Color="Black" Offset="1"/>
-            </LinearGradientBrush>
-        </ScrollViewer.OpacityMask>
         <StackPanel x:Name="AudioRoot"
                     Opacity="1">
             <StackPanel.RenderTransform>

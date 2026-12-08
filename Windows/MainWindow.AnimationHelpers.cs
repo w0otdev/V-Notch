@@ -167,6 +167,23 @@ public partial class MainWindow
         }
     }
 
+    private static readonly LinearGradientBrush CompactMarqueeFadeBrush = CreateCompactMarqueeFadeBrush();
+
+    private static LinearGradientBrush CreateCompactMarqueeFadeBrush()
+    {
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(1, 0),
+        };
+        brush.GradientStops.Add(new GradientStop(Colors.Transparent, 0.0));
+        brush.GradientStops.Add(new GradientStop(Colors.Black, 0.02));
+        brush.GradientStops.Add(new GradientStop(Colors.Black, 0.98));
+        brush.GradientStops.Add(new GradientStop(Colors.Transparent, 1.0));
+        brush.Freeze();
+        return brush;
+    }
+
     private void UpdateCompactMarquee()
     {
         if (_currentMediaInfo == null) return;

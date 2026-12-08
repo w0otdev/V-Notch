@@ -142,7 +142,8 @@ use windows_sys::Win32::System::Registry::{
     REG_SZ, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    CreateEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
@@ -855,11 +856,110 @@ impl ObsIncrementalLog {
     }
 }
 
-fn poll_screen_recorders_with_procs(
-    procs: &[ProcessSnapshotItem],
+fn wide_z_to_utf8_stack<'a>(wide: &[u16], out: &'a mut [u8; 512]) -> &'a str {
+    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let mut pos = 0usize;
+    for decoded in char::decode_utf16(wide[..end].iter().copied()) {
+        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let len = ch.len_utf8();
+        if pos + len > out.len() {
+            break;
+        }
+        ch.encode_utf8(&mut out[pos..pos + len]);
+        pos += len;
+    }
+    std::str::from_utf8(&out[..pos]).unwrap_or("")
+}
+
+fn build_mic_needles(raw_names: &[String], display_names: &[String]) -> Vec<String> {
+    if raw_names.is_empty() && display_names.is_empty() {
+        return Vec::new();
+    }
+    raw_names
+        .iter()
+        .map(|raw| {
+            decode_non_packaged_path(raw)
+                .as_deref()
+                .map_or_else(|| strip_exe_suffix(raw).to_owned(), extract_file_stem)
+        })
+        .chain(display_names.iter().cloned())
+        .collect()
+}
+
+fn inspect_process_entry(
+    exe: &str,
+    pid: u32,
+    mic_needles: &[String],
+    acc: &mut ([bool; 3], Vec<u32>),
+) {
+    if exe.eq_ignore_ascii_case("obs64.exe") || exe.eq_ignore_ascii_case("obs32.exe") {
+        acc.0[0] = true;
+    } else if exe.eq_ignore_ascii_case("bdcam.exe") {
+        acc.0[1] = true;
+    } else if exe.eq_ignore_ascii_case("ffmpeg.exe")
+        && !acc.0[2]
+        && let Some(cmd) = read_process_command_line(pid)
+        && ffmpeg_is_screen_capture_command(&cmd)
+    {
+        acc.0[2] = true;
+    }
+    if !mic_needles.is_empty() {
+        let stem = strip_exe_suffix(exe);
+        if mic_needles
+            .iter()
+            .any(|n| stem.eq_ignore_ascii_case(n) || contains_consumer_icase(stem, n))
+        {
+            acc.1.push(pid);
+        }
+    }
+}
+
+fn scan_recorders_and_mic_fast(mic_needles: &[String]) -> ([bool; 3], Vec<u32>) {
+    let mut acc = ([false; 3], Vec::new());
+    // SAFETY: `TH32CS_SNAPPROCESS` with pid `0` snapshots active process entries cleanly.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    let handle = OwnedWinHandle(raw);
+    if handle.0.is_null() || handle.0 == INVALID_HANDLE_VALUE {
+        return acc;
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+        cntUsage: 0,
+        th32ProcessID: 0,
+        th32DefaultHeapID: 0,
+        th32ModuleID: 0,
+        cntThreads: 0,
+        th32ParentProcessID: 0,
+        pcPriClassBase: 0,
+        dwFlags: 0,
+        szExeFile: [0; 260],
+    };
+    // SAFETY: `entry.dwSize` equals `size_of::<PROCESSENTRY32W>()`.
+    if unsafe { Process32FirstW(handle.0, &raw mut entry) } == 0 {
+        return acc;
+    }
+    let mut utf8_buf = [0u8; 512];
+    loop {
+        let exe = wide_z_to_utf8_stack(&entry.szExeFile, &mut utf8_buf);
+        if !exe.is_empty() {
+            inspect_process_entry(exe, entry.th32ProcessID, mic_needles, &mut acc);
+        }
+        // SAFETY: `entry` remains valid for subsequent Toolhelp iterations.
+        if unsafe { Process32NextW(handle.0, &raw mut entry) } == 0 {
+            break;
+        }
+    }
+    acc
+}
+
+fn poll_recorders_and_mic_fast(
+    raw_names: &[String],
+    display_names: &[String],
     obs_log: &mut ObsIncrementalLog,
-) -> RecorderPollResult {
-    let (has_obs, has_bandicam, ffmpeg_recording) = scan_recorder_processes(procs);
+) -> (RecorderPollResult, Vec<u32>) {
+    let needles = build_mic_needles(raw_names, display_names);
+    let ([has_obs, has_bandicam, ffmpeg_recording], mic_pids) =
+        scan_recorders_and_mic_fast(&needles);
     let obs_recording = if has_obs {
         poll_obs_latest_log(obs_log)
     } else {
@@ -867,8 +967,7 @@ fn poll_screen_recorders_with_procs(
         false
     };
     let bandicam_recording = has_bandicam && is_bandicam_recording_locked();
-    let capture_overlay_visible = detect_capture_overlay_window(procs);
-
+    let capture_overlay_visible = detect_capture_overlay_window_fast();
     let mut mask = 0u8;
     if obs_recording {
         mask |= RecorderPollResult::BIT_OBS;
@@ -882,29 +981,7 @@ fn poll_screen_recorders_with_procs(
     if capture_overlay_visible {
         mask |= RecorderPollResult::BIT_OVERLAY;
     }
-    RecorderPollResult { active_mask: mask }
-}
-
-fn scan_recorder_processes(procs: &[ProcessSnapshotItem]) -> (bool, bool, bool) {
-    let mut has_obs = false;
-    let mut has_bandicam = false;
-    let mut ffmpeg_recording = false;
-    for proc in procs {
-        if proc.exe_name.eq_ignore_ascii_case("obs64.exe")
-            || proc.exe_name.eq_ignore_ascii_case("obs32.exe")
-        {
-            has_obs = true;
-        } else if proc.exe_name.eq_ignore_ascii_case("bdcam.exe") {
-            has_bandicam = true;
-        } else if proc.exe_name.eq_ignore_ascii_case("ffmpeg.exe")
-            && !ffmpeg_recording
-            && let Some(cmd) = read_process_command_line(proc.pid)
-            && ffmpeg_is_screen_capture_command(&cmd)
-        {
-            ffmpeg_recording = true;
-        }
-    }
-    (has_obs, has_bandicam, ffmpeg_recording)
+    (RecorderPollResult { active_mask: mask }, mic_pids)
 }
 
 fn find_latest_obs_log_path() -> Option<PathBuf> {
@@ -1108,20 +1185,43 @@ fn query_full_path_with_file_part(raw_wide: &[u16]) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 
-struct OverlayEnumCtx<'a> {
-    procs: &'a [ProcessSnapshotItem],
+struct OverlayEnumCtx {
     screen_w: i32,
     screen_h: i32,
     found: bool,
 }
 
-fn detect_capture_overlay_window(procs: &[ProcessSnapshotItem]) -> bool {
+fn query_pid_basename_stack(pid: u32, out: &mut [u8; 512]) -> &str {
+    if pid == 0 {
+        return "";
+    }
+    // SAFETY: Limited query access for `pid`; handle closed immediately on drop.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return "";
+    }
+    let proc_handle = OwnedWinHandle(raw);
+    let mut wbuf = [0u16; 260];
+    let mut wlen = 260u32;
+    // SAFETY: `wbuf` holds 260 UTF-16 code units and `wlen` receives written length.
+    let ok = unsafe { QueryFullProcessImageNameW(proc_handle.0, 0, wbuf.as_mut_ptr(), &raw mut wlen) };
+    if ok == 0 || wlen == 0 {
+        return "";
+    }
+    let slice = &wbuf[..(wlen as usize).min(wbuf.len())];
+    let start = slice
+        .iter()
+        .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
+        .map_or(0, |idx| idx + 1);
+    wide_z_to_utf8_stack(&slice[start..], out)
+}
+
+fn detect_capture_overlay_window_fast() -> bool {
     // SAFETY: Query primary screen dimensions via `GetSystemMetrics`.
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     // SAFETY: Query primary screen dimensions via `GetSystemMetrics`.
     let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let mut ctx = OverlayEnumCtx {
-        procs,
         screen_w,
         screen_h,
         found: false,
@@ -1145,7 +1245,7 @@ fn enum_overlay_proc_inner(hwnd: HWND, lparam: LPARAM) -> i32 {
         return 0;
     }
     // SAFETY: Caller passes valid `&mut OverlayEnumCtx` in `lparam` during synchronous `EnumWindows`.
-    let ctx = unsafe { &mut *(lparam as *mut OverlayEnumCtx<'_>) };
+    let ctx = unsafe { &mut *(lparam as *mut OverlayEnumCtx) };
     if !is_visible_uncloaked_window(hwnd) {
         return 1;
     }
@@ -1158,16 +1258,14 @@ fn enum_overlay_proc_inner(hwnd: HWND, lparam: LPARAM) -> i32 {
     if cls_usize == 0 {
         return 1;
     }
-    let class_name = String::from_utf16_lossy(&cls_buf[..cls_usize.min(cls_buf.len())]);
+    let mut cls_utf8 = [0u8; 512];
+    let class_name = wide_z_to_utf8_stack(&cls_buf[..cls_usize.min(cls_buf.len())], &mut cls_utf8);
     let mut pid = 0u32;
     // SAFETY: `pid` receives owning process ID for `hwnd`.
     let _ = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-    let proc_name = ctx
-        .procs
-        .iter()
-        .find(|p| p.pid == pid)
-        .map_or("", |p| p.exe_name.as_str());
-    if is_capture_overlay(&class_name, proc_name, is_borderless_fullscreen(hwnd, ctx)) {
+    let mut exe_utf8 = [0u8; 512];
+    let proc_name = query_pid_basename_stack(pid, &mut exe_utf8);
+    if is_capture_overlay(class_name, proc_name, is_borderless_fullscreen(hwnd, ctx)) {
         ctx.found = true;
         return 0;
     }
@@ -1192,7 +1290,7 @@ fn is_visible_uncloaked_window(hwnd: HWND) -> bool {
     !(hr >= 0 && cloaked != 0)
 }
 
-fn is_borderless_fullscreen(hwnd: HWND, ctx: &OverlayEnumCtx<'_>) -> bool {
+fn is_borderless_fullscreen(hwnd: HWND, ctx: &OverlayEnumCtx) -> bool {
     if ctx.screen_w <= 0 || ctx.screen_h <= 0 {
         return false;
     }
@@ -1240,12 +1338,13 @@ impl PrivacyInner {
         let reg_changed = self.consent_cache.check_and_rearm();
 
         let mut collected = self.collect_capability_apps(reg_changed, now_ms, now_ticks);
-        let procs = take_process_snapshot();
-        let rec = poll_screen_recorders_with_procs(&procs, &mut self.obs_log.lock());
+        let (rec, mic_pids) = poll_recorders_and_mic_fast(
+            &collected.mic_raw_names,
+            &collected.mic_apps,
+            &mut self.obs_log.lock(),
+        );
         append_recorder_names(&mut collected.screen_apps, rec);
 
-        let mic_pids =
-            collect_mic_candidate_pids(&procs, &collected.mic_raw_names, &collected.mic_apps);
         let _ = self.mic_probe.rebuild(&mic_pids);
         let (mic_signal_active, _) = self
             .mic_probe
@@ -1603,35 +1702,6 @@ fn strip_exe_suffix(name: &str) -> &str {
     } else {
         name
     }
-}
-
-fn collect_mic_candidate_pids(
-    procs: &[ProcessSnapshotItem],
-    raw_names: &[String],
-    display_names: &[String],
-) -> Vec<u32> {
-    if raw_names.is_empty() && display_names.is_empty() {
-        return Vec::new();
-    }
-    let needles: Vec<String> = raw_names
-        .iter()
-        .map(|raw| {
-            decode_non_packaged_path(raw)
-                .as_deref()
-                .map_or_else(|| strip_exe_suffix(raw).to_owned(), extract_file_stem)
-        })
-        .chain(display_names.iter().cloned())
-        .collect();
-    procs
-        .iter()
-        .filter(|p| {
-            let stem = strip_exe_suffix(&p.exe_name);
-            needles
-                .iter()
-                .any(|n| stem.eq_ignore_ascii_case(n) || contains_consumer_icase(stem, n))
-        })
-        .map(|p| p.pid)
-        .collect()
 }
 
 fn merge_capability_names(items: &[CapabilityUsage]) -> Vec<String> {

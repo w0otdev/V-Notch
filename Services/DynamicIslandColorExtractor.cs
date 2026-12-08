@@ -126,24 +126,7 @@ internal static class DynamicIslandColorExtractor
             return cachedBox.Palette;
         }
 
-        PaletteResult result = ExtractAdvancedPalette(bitmap);
-        Palette palette;
-        if (result.IsMonotone || result.Primary == default)
-        {
-            RuntimeLog.Debug(LogTag,
-                $"FALLBACK: IsMonotone={result.IsMonotone} Primary={result.Primary} (R={result.Primary.R},G={result.Primary.G},B={result.Primary.B})");
-            palette = DefaultPalette;
-        }
-        else
-        {
-            RuntimeLog.Debug(LogTag,
-                $"OK: Primary=({result.Primary.R},{result.Primary.G},{result.Primary.B}) Secondary=({result.Secondary.R},{result.Secondary.G},{result.Secondary.B})");
-            Color main = result.Primary;
-            Color sub = result.Accent != default ? result.Accent : EnsureTextOnDarkBackground(main, Colors.Black, 4.5);
-            palette = new Palette(main, sub);
-        }
-
-        _paletteCache.AddOrUpdate(bitmap, new BoxedPalette(palette));
+        AnalyzeAndCache(bitmap, out Palette palette, out _);
         return palette;
     }
 
@@ -162,84 +145,68 @@ internal static class DynamicIslandColorExtractor
             return cachedDim.Dim;
         }
 
-        try
-        {
-            BitmapSource formatted = ArtworkAnalysisSource.GetBgra32(bitmap);
-            var scaled = new TransformedBitmap(
-                formatted,
-                new ScaleTransform((double)DimSampleSize / formatted.PixelWidth, (double)DimSampleSize / formatted.PixelHeight));
-
-            int actualW = scaled.PixelWidth;
-            int actualH = scaled.PixelHeight;
-            int stride = actualW * 4;
-            int bufLen = actualH * stride;
-            byte[] pixels = ArrayPool<byte>.Shared.Rent(bufLen);
-            try
-            {
-                scaled.CopyPixels(pixels, stride, 0);
-                double result = ImagingNative.ComputeBrightnessDim(pixels.AsSpan(0, bufLen), actualW * actualH);
-                _dimCache.AddOrUpdate(bitmap, new BoxedDim(result));
-                return result;
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(pixels);
-            }
-        }
-        catch
+        if (!bitmap.CheckAccess())
         {
             return 0;
         }
+
+        AnalyzeAndCache(bitmap, out _, out double dim);
+        return dim;
     }
 
-    private static PaletteResult ExtractAdvancedPalette(BitmapSource bitmap, int analysisSize = PaletteSampleSize)
+    private static void AnalyzeAndCache(BitmapSource bitmap, out Palette palette, out double dim)
     {
-        PaletteResult fallback = new(Color.FromRgb(30, 30, 30), default, default, true, false, Colors.White);
-        if (bitmap == null)
+        palette = DefaultPalette;
+        dim = 0;
+
+        if (!ArtworkAnalysisSource.TryRentBgra32Pixels(
+                bitmap,
+                out byte[] rented,
+                out int width,
+                out int height,
+                out int stride,
+                out int byteLen))
         {
-            return fallback;
+            return;
         }
 
         try
         {
-            BitmapSource small = ArtworkAnalysisSource.GetSample(bitmap, analysisSize, analysisSize);
-            int width = small.PixelWidth;
-            int height = small.PixelHeight;
-            if (width <= 4 || height <= 4)
+            if (!ImagingNative.TryAnalyzeArtworkUnified(
+                    rented.AsSpan(0, byteLen),
+                    width,
+                    height,
+                    stride,
+                    out ImagingNative.VnUnifiedArtworkAnalysis res))
             {
-                return fallback;
+                return;
             }
 
-            int stride = width * 4;
-            int bufLen = height * stride;
-            byte[] pixels = ArrayPool<byte>.Shared.Rent(bufLen);
-            try
+            dim = res.BrightnessDim;
+            _dimCache.AddOrUpdate(bitmap, new BoxedDim(dim));
+            if (bitmap.IsFrozen)
             {
-                small.CopyPixels(pixels, stride, 0);
-                ImagingNative.VnPaletteResult nRes = ImagingNative.ExtractPalette(pixels.AsSpan(0, bufLen), width, height, stride);
-                if (nRes.IsMonotone != 0)
-                {
-                    return fallback;
-                }
+                ArtworkFingerprint.SeedCache(bitmap, res.Fingerprint);
+            }
 
-                Color primary = Color.FromArgb(nRes.PrimaryA, nRes.PrimaryR, nRes.PrimaryG, nRes.PrimaryB);
-                Color secondary = nRes.SecondaryA != 0
-                    ? Color.FromArgb(nRes.SecondaryA, nRes.SecondaryR, nRes.SecondaryG, nRes.SecondaryB)
-                    : default;
-                Color textOnPrimary = Color.FromArgb(nRes.TextA, nRes.TextR, nRes.TextG, nRes.TextB);
-                Color accent = nRes.AccentA != 0
-                    ? Color.FromArgb(nRes.AccentA, nRes.AccentR, nRes.AccentG, nRes.AccentB)
-                    : secondary;
-                return new PaletteResult(primary, secondary, accent, false, nRes.IsFlatBg != 0, textOnPrimary);
-            }
-            finally
+            if (res.Palette.IsMonotone != 0 || res.Palette.PrimaryA == 0)
             {
-                ArrayPool<byte>.Shared.Return(pixels);
+                RuntimeLog.Debug(LogTag,
+                    $"FALLBACK: IsMonotone={res.Palette.IsMonotone} Primary=({res.Palette.PrimaryR},{res.Palette.PrimaryG},{res.Palette.PrimaryB})");
+                palette = DefaultPalette;
             }
+            else
+            {
+                Color main = Color.FromArgb(res.Palette.PrimaryA, res.Palette.PrimaryR, res.Palette.PrimaryG, res.Palette.PrimaryB);
+                Color sub = Color.FromRgb(res.ResolvedSubR, res.ResolvedSubG, res.ResolvedSubB);
+                palette = new Palette(main, sub);
+            }
+
+            _paletteCache.AddOrUpdate(bitmap, new BoxedPalette(palette));
         }
-        catch
+        finally
         {
-            return fallback;
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
 

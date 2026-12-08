@@ -331,18 +331,21 @@ public sealed class AudioMixerService : IDisposable
                 return;
             }
 
-            var toRemove = new List<(uint Pid, string RawIdentifier)>();
+            List<(uint Pid, string RawIdentifier)>? toRemove = null;
             foreach ((uint Pid, string RawIdentifier) key in _metadataCache.Keys)
             {
                 if (!ContainsPid(activePids, key.Pid))
                 {
-                    toRemove.Add(key);
+                    (toRemove ??= new List<(uint Pid, string RawIdentifier)>()).Add(key);
                 }
             }
 
-            foreach ((uint Pid, string RawIdentifier) key in toRemove)
+            if (toRemove is not null)
             {
-                _metadataCache.Remove(key);
+                foreach ((uint Pid, string RawIdentifier) key in toRemove)
+                {
+                    _metadataCache.Remove(key);
+                }
             }
 
             while (_metadataCache.Count > MaxMetadataCacheSize)
@@ -363,7 +366,7 @@ public sealed class AudioMixerService : IDisposable
         {
             M07Native.DecodedSessionEntry entry = entries[i];
             activePids[i] = entry.Session.ProcessId;
-            if (entry.Session.IsSystemSounds)
+            if (entry.Session.IsSystemSounds || (!includeIcons && !string.IsNullOrEmpty(entry.Session.DisplayName)))
             {
                 results.Add(entry.Session);
                 continue;

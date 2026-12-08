@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using VNotch.Controllers;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Presenters;
 using VNotch.Services;
@@ -60,6 +61,8 @@ public partial class MainWindow
     private bool _isSpotifyCanvasMediaOpen => _spotifyCanvasPresenter?.IsMediaOpen ?? false;
 
     private List<LyricLine>? _currentLyrics;
+    private List<LyricLine>? _cachedLyricsTimelineRef;
+    private long[] _cachedLyricTimestampsTicks = [];
     private int _currentLyricIndex = -1;
     private string _lyricsTrackKey = "";
     private string _lyricsProvider = "";
@@ -907,6 +910,29 @@ public partial class MainWindow
         return (position, info.IsPlaying);
     }
 
+    private ReadOnlySpan<long> EnsureLyricTimelineTicks()
+    {
+        var lines = _currentLyrics;
+        if (lines == null || lines.Count == 0)
+        {
+            _cachedLyricsTimelineRef = null;
+            return ReadOnlySpan<long>.Empty;
+        }
+
+        if (!ReferenceEquals(_cachedLyricsTimelineRef, lines) || _cachedLyricTimestampsTicks.Length != lines.Count)
+        {
+            var ticks = new long[lines.Count];
+            for (int i = 0; i < lines.Count; i++)
+            {
+                ticks[i] = lines[i].Time.Ticks;
+            }
+            _cachedLyricTimestampsTicks = ticks;
+            _cachedLyricsTimelineRef = lines;
+        }
+
+        return _cachedLyricTimestampsTicks;
+    }
+
     private void UpdateLyricsDisplay()
     {
         if (!_isLyricsActive || _isLyricsSearchVisible || _currentLyrics == null || _currentLyrics.Count == 0)
@@ -914,8 +940,12 @@ public partial class MainWindow
 
         var playback = GetLyricsPlayback();
         TimeSpan position = playback.Position;
-
-        int newIndex = FindLyricIndex(position);
+        ReadOnlySpan<long> timestamps = EnsureLyricTimelineTicks();
+        bool currentHasWords = _currentLyricIndex >= 0 &&
+            _currentLyricIndex < _currentLyrics.Count &&
+            _currentLyrics[_currentLyricIndex].Words is { Length: > 0 };
+        var eval = M10Native.EvalLyricTimeline(timestamps, position.Ticks, playback.Playing, currentHasWords);
+        int newIndex = eval.ActiveIndex;
 
         if (newIndex != _currentLyricIndex && newIndex >= 0)
         {
@@ -928,6 +958,10 @@ public partial class MainWindow
             _currentLyricIndex = newIndex;
             string lineText = _currentLyrics[newIndex].Text;
             AnimateLyricLine(lineText, transitionFromSearch: false, transitionFromPlaceholder: fromPlaceholder);
+            if (_currentLyrics[newIndex].Words is { Length: > 0 } && !currentHasWords)
+            {
+                eval = M10Native.EvalLyricTimeline(timestamps, position.Ticks, playback.Playing, hasWordKaraoke: true);
+            }
         }
         else if (newIndex < 0)
         {
@@ -961,33 +995,23 @@ public partial class MainWindow
                 ShowLyricsPlaceholder(gapTitle, gapArtist, _lyricsProvider);
             }
         }
+
         _lyricWords.Update(position, playback.Playing);
+        if (_lyricsTimer != null && eval.NextWakeupMs > 0 &&
+            Math.Abs(_lyricsTimer.Interval.TotalMilliseconds - eval.NextWakeupMs) >= 4.0)
+        {
+            _lyricsTimer.Interval = TimeSpan.FromMilliseconds(eval.NextWakeupMs);
+        }
     }
 
     private int FindLyricIndex(TimeSpan position)
     {
         if (_currentLyrics == null || _currentLyrics.Count == 0) return -1;
-
-        if (position < _currentLyrics[0].Time) return -1;
-
-        int lo = 0, hi = _currentLyrics.Count - 1;
-        int result = 0;
-
-        while (lo <= hi)
-        {
-            int mid = (lo + hi) / 2;
-            if (_currentLyrics[mid].Time <= position)
-            {
-                result = mid;
-                lo = mid + 1;
-            }
-            else
-            {
-                hi = mid - 1;
-            }
-        }
-
-        return result;
+        return M10Native.EvalLyricTimeline(
+            EnsureLyricTimelineTicks(),
+            position.Ticks,
+            playing: false,
+            hasWordKaraoke: false).ActiveIndex;
     }
 
     private void AnimateLyricLine(

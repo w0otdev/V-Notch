@@ -42,48 +42,52 @@ public static class FastBlurService
 
     private static BitmapSource? ProcessFastBlur(BitmapSource source, int downscaleWidth, int blurRadius)
     {
+        if (!ArtworkAnalysisSource.TryRentBgra32Pixels(
+                source,
+                out byte[] srcPixels,
+                out int srcW,
+                out int srcH,
+                out int srcStride,
+                out int srcLen))
+        {
+            return null;
+        }
+
+        int dstW = Math.Max(MinDownscaleWidth, downscaleWidth);
+        int dstH = Math.Max(1, (int)(srcH * ((double)dstW / srcW)));
+        int dstStride = dstW * 4;
+        int dstLen = dstH * dstStride;
+        byte[] dstPixels = ArrayPool<byte>.Shared.Rent(dstLen);
         try
         {
-            int width = Math.Max(MinDownscaleWidth, downscaleWidth);
-            int height = Math.Max(1, (int)(source.PixelHeight * ((double)width / source.PixelWidth)));
-            BitmapSource formattedBitmap = ArtworkAnalysisSource.GetBgra32(source);
-            var smallBitmap = new TransformedBitmap(
-                formattedBitmap,
-                new ScaleTransform((double)width / formattedBitmap.PixelWidth, (double)height / formattedBitmap.PixelHeight));
-
-            int actualW = smallBitmap.PixelWidth;
-            int actualH = smallBitmap.PixelHeight;
-            int stride = actualW * 4;
-            int bufferSize = actualH * stride;
-            byte[] pixels = ArrayPool<byte>.Shared.Rent(bufferSize);
-            byte[] target = ArrayPool<byte>.Shared.Rent(bufferSize);
-            try
-            {
-                smallBitmap.CopyPixels(pixels, stride, 0);
-                _ = ImagingNative.FastBlurBgra32(
-                    pixels.AsSpan(0, bufferSize),
-                    target.AsSpan(0, bufferSize),
-                    actualW,
-                    actualH,
+            if (!ImagingNative.DownscaleFastBlurBgra32(
+                    srcPixels.AsSpan(0, srcLen),
+                    srcW,
+                    srcH,
+                    srcStride,
+                    dstPixels.AsSpan(0, dstLen),
+                    dstW,
+                    dstH,
                     blurRadius,
                     BlurPasses,
-                    DarkenFactor);
-
-                var writeableBitmap = new WriteableBitmap(actualW, actualH, 96, 96, PixelFormats.Bgra32, null);
-                writeableBitmap.WritePixels(new Int32Rect(0, 0, actualW, actualH), pixels, stride, 0);
-                writeableBitmap.Freeze();
-                return writeableBitmap;
-            }
-            finally
+                    DarkenFactor))
             {
-                ArrayPool<byte>.Shared.Return(pixels);
-                ArrayPool<byte>.Shared.Return(target);
+                return null;
             }
+
+            BitmapSource result = BitmapSource.Create(dstW, dstH, 96, 96, PixelFormats.Bgra32, null, dstPixels, dstStride);
+            result.Freeze();
+            return result;
         }
         catch (Exception ex)
         {
             RuntimeLog.Warn("FAST-BLUR", $"Image processing failed: {ex}");
             return null;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(srcPixels);
+            ArrayPool<byte>.Shared.Return(dstPixels);
         }
     }
 }

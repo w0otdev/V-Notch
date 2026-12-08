@@ -23,55 +23,22 @@ internal static class MediaProgressHelpers
         }
     }
 
-    public static bool IsLikelyBrowserProgressSource(MediaInfo info)
-    {
-        if (info.Platform is MediaPlatform.YouTube or MediaPlatform.SoundCloud or MediaPlatform.Browser)
-        {
-            return true;
-        }
-
-        if (!string.IsNullOrWhiteSpace(info.YouTubeVideoId))
-        {
-            return true;
-        }
-
-        string appId = info.SourceAppId;
-        if (string.IsNullOrWhiteSpace(appId))
-        {
-            return false;
-        }
-
-        return appId.Contains("youtube", StringComparison.OrdinalIgnoreCase) ||
-               appId.Contains("chrome", StringComparison.OrdinalIgnoreCase) ||
-               appId.Contains("msedge", StringComparison.OrdinalIgnoreCase) ||
-               appId.Contains("firefox", StringComparison.OrdinalIgnoreCase) ||
-               appId.Contains("brave", StringComparison.OrdinalIgnoreCase) ||
-               appId.Contains("opera", StringComparison.OrdinalIgnoreCase);
-    }
+    public static bool IsLikelyBrowserProgressSource(MediaInfo info) =>
+        M10Native.IsBrowserProgressSource(
+            (int)info.Platform,
+            !string.IsNullOrWhiteSpace(info.YouTubeVideoId),
+            info.SourceAppId);
 
     public static bool HasLogicalSessionChanged(
         string? lastSourceAppId,
         string? lastSessionInstanceKey,
         string? currentSourceAppId,
-        string? currentSessionInstanceKey)
-    {
-        string la = lastSourceAppId ?? string.Empty;
-        string lk = lastSessionInstanceKey ?? string.Empty;
-        string ca = currentSourceAppId ?? string.Empty;
-        string ck = currentSessionInstanceKey ?? string.Empty;
-
-        if (la.Length == 0 && lk.Length == 0)
-        {
-            return false;
-        }
-
-        if (lk.Length > 0 && ck.Length > 0)
-        {
-            return !string.Equals(lk, ck, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return !string.Equals(la, ca, StringComparison.OrdinalIgnoreCase);
-    }
+        string? currentSessionInstanceKey) =>
+        M10Native.HasLogicalSessionChanged(
+            lastSourceAppId,
+            lastSessionInstanceKey,
+            currentSourceAppId,
+            currentSessionInstanceKey);
 
     public static string FormatTime(TimeSpan time) => M10Native.FormatProgressTime(time);
 }

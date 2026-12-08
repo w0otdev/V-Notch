@@ -334,6 +334,7 @@ impl MarkdownTagCollector {
                     parts.push(format!("link:{is_img}:{url}:{title}"));
                 }
             }
+            Event::TaskListMarker(checked) => parts.push(format!("task:{}", i32::from(checked))),
             Event::Rule => parts.push("ThematicBreakBlock".to_owned()),
             _ => {}
         }
@@ -391,28 +392,62 @@ fn collect_emoji_signature(decoded: &str, parts: &mut Vec<String>) {
     }
 }
 
+#[derive(Default)]
+struct ProseScanner {
+    in_code_block: bool,
+    link_state: Option<(String, String, bool)>,
+    found_prose: bool,
+}
+
+impl ProseScanner {
+    fn step(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => self.in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => self.in_code_block = false,
+            _ if self.in_code_block => {}
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                self.link_state = Some((dest_url.to_string(), String::new(), true));
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                if let Some((url, label, pure_text)) = self.link_state.take()
+                    && (!pure_text || (label != url && has_letter_outside_shortcodes(&label)))
+                {
+                    self.found_prose = true;
+                }
+            }
+            Event::Text(t) => {
+                if let Some((_, ref mut label, _)) = self.link_state {
+                    label.push_str(&t);
+                } else if has_letter_outside_shortcodes(&t) {
+                    self.found_prose = true;
+                }
+            }
+            _ => {
+                if let Some((_, _, ref mut pure_text)) = self.link_state {
+                    *pure_text = false;
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when `text` contains translatable prose outside code blocks, autolinks, and shortcodes.
+#[must_use]
+pub fn has_translatable_prose(text: &str) -> bool {
+    let mut scanner = ProseScanner::default();
+    for event in Parser::new_ext(text, MARKDOWN_OPTIONS) {
+        scanner.step(event);
+        if scanner.found_prose {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `Some(signature)` if `text` contains translatable prose outside autolinks/shortcodes.
 #[must_use]
 pub fn source_structured_signature(text: &str) -> Option<Vec<String>> {
-    let mut in_autolink = false;
-    let mut has_prose = false;
-    for event in Parser::new_ext(text, MARKDOWN_OPTIONS) {
-        match event {
-            Event::Start(Tag::Link { link_type, .. }) => {
-                in_autolink = matches!(
-                    link_type,
-                    pulldown_cmark::LinkType::Autolink | pulldown_cmark::LinkType::Email
-                );
-            }
-            Event::End(TagEnd::Link) => in_autolink = false,
-            Event::Text(t) if !in_autolink && has_letter_outside_shortcodes(&t) => {
-                has_prose = true;
-                break;
-            }
-            _ => {}
-        }
-    }
-    has_prose.then(|| structured_signature(text))
+    has_translatable_prose(text).then(|| structured_signature(text))
 }
 
 /// Validates that `translated` preserves the structural signature of `source`.

@@ -9,6 +9,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using VNotch.Interop;
 using VNotch.Services;
 
@@ -43,8 +44,6 @@ public sealed partial class DustParticleOverlay : FrameworkElement
     }
 
     private const int MaxParticles = 180;
-    private const int AlphaLevels = 20;
-    private const int TintVariants = 3;
     private const double MaskedBlurRadius = 12.0;
     private const double DissolveDurationMs = 360.0;
     private const double ReformDurationMs = 240.0;
@@ -97,6 +96,16 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         private byte _reserved;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnDustRasterizeRequest
+    {
+        public nint PixelBuffer;
+        public int PixelWidth;
+        public int PixelHeight;
+        public int StridePixels;
+        public float DpiScale;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_dust_init_v2(
         ref VnDustInitRequest ioReq,
@@ -111,36 +120,14 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         int count,
         out int outActive);
 
-    // Pre-frozen 2D LUT [tintIndex * AlphaLevels + alphaBucket] to eliminate dc.PushOpacity/Pop per particle.
-    private static readonly Brush[] BrushLut = CreateBrushLut();
-
-    private static Brush[] CreateBrushLut()
-    {
-        // Telegram monochrome cool-silver & crisp white spoiler palette
-        ReadOnlySpan<(byte R, byte G, byte B)> tints =
-        [
-            (0xF6, 0xF8, 0xFC), // Crisp ice white
-            (0xE0, 0xE6, 0xF2), // Soft silver-blue mist
-            (0xC8, 0xD1, 0xE0)  // Cool slate-silver grain
-        ];
-
-        var lut = new Brush[TintVariants * AlphaLevels];
-        for (int t = 0; t < TintVariants; t++)
-        {
-            var (r, g, b) = tints[t];
-            for (int a = 0; a < AlphaLevels; a++)
-            {
-                double normalized = (a + 1) / (double)AlphaLevels;
-                byte alphaByte = (byte)Math.Clamp((int)Math.Round(normalized * 242.0), 8, 245);
-                var brush = new SolidColorBrush(Color.FromArgb(alphaByte, r, g, b));
-                brush.Freeze();
-                lut[t * AlphaLevels + a] = brush;
-            }
-        }
-        return lut;
-    }
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_dust_rasterize_pbgra32_v2(
+        in VnDustRasterizeRequest req,
+        ReadOnlySpan<VnDustParticleV2> particles,
+        int count);
 
     private VnDustParticleV2[] _particles = [];
+    private WriteableBitmap? _surfaceBitmap;
     private int _activeCount;
     private uint _rngState;
     private int _r2SequenceIndex;
@@ -222,6 +209,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
     {
         StopTrackingViewport();
         StopRendering();
+        _surfaceBitmap = null;
     }
 
     private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -238,6 +226,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         if (!active)
         {
             overlay._isDissolving = false;
+            overlay._surfaceBitmap = null;
             overlay.ResetSiblingBlur(0.0);
         }
         else
@@ -412,6 +401,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
             if (progress >= 1.0)
             {
                 _isDissolving = false;
+                _surfaceBitmap = null;
                 SetCurrentValue(IsDissolvedProperty, true);
                 IsHitTestVisible = false;
                 StopRendering();
@@ -696,20 +686,40 @@ public sealed partial class DustParticleOverlay : FrameworkElement
             drawingContext.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, ActualWidth, ActualHeight));
         }
 
-        // Render particles using pre-frozen Alpha/Tint LUT brushes (zero PushOpacity/Pop calls, zero heap allocations).
-        ReadOnlySpan<VnDustParticleV2> span = _particles.AsSpan(0, _activeCount);
-        for (int i = 0; i < span.Length; i++)
+        if (_activeCount <= 0) return;
+
+        DpiScale dpi = VisualTreeHelper.GetDpi(this);
+        double scale = double.IsFinite(dpi.DpiScaleX) && dpi.DpiScaleX > 0
+            ? Math.Clamp(dpi.DpiScaleX, 1.0, 3.0)
+            : 1.0;
+        int pxW = Math.Max(1, (int)Math.Round(ActualWidth * scale));
+        int pxH = Math.Max(1, (int)Math.Round(ActualHeight * scale));
+        double targetDpi = 96.0 * scale;
+        if (_surfaceBitmap == null || _surfaceBitmap.PixelWidth != pxW || _surfaceBitmap.PixelHeight != pxH)
         {
-            ref readonly var p = ref span[i];
-            if (p.Alpha <= 0.015f) continue;
-
-            int alphaBucket = (int)(p.Alpha * (AlphaLevels - 1));
-            if (alphaBucket < 0) continue;
-            if (alphaBucket >= AlphaLevels) alphaBucket = AlphaLevels - 1;
-
-            Brush brush = BrushLut[p.TintIndex * AlphaLevels + alphaBucket];
-            drawingContext.DrawEllipse(brush, null, new Point(p.X, p.Y), p.Radius, p.Radius);
+            _surfaceBitmap = new WriteableBitmap(pxW, pxH, targetDpi, targetDpi, PixelFormats.Pbgra32, null);
         }
+
+        _surfaceBitmap.Lock();
+        try
+        {
+            var req = new VnDustRasterizeRequest
+            {
+                PixelBuffer = _surfaceBitmap.BackBuffer,
+                PixelWidth = pxW,
+                PixelHeight = pxH,
+                StridePixels = _surfaceBitmap.BackBufferStride / 4,
+                DpiScale = (float)scale,
+            };
+            _ = vn_dust_rasterize_pbgra32_v2(in req, _particles.AsSpan(0, _activeCount), _activeCount);
+            _surfaceBitmap.AddDirtyRect(new Int32Rect(0, 0, pxW, pxH));
+        }
+        finally
+        {
+            _surfaceBitmap.Unlock();
+        }
+
+        drawingContext.DrawImage(_surfaceBitmap, new Rect(0, 0, ActualWidth, ActualHeight));
     }
 
     /// <summary>

@@ -5,8 +5,17 @@
     reason = "Every ABI 2.2 export validates nullness, lengths, alignment, and UTF-8 inside ffi_guard"
 )]
 
+use vnotch_core::lyrics::{
+    LyricTimelineEval, eval_lyric_timeline, normalize_provider_order,
+};
 use vnotch_core::media::artwork::{
     ArtworkBoundsInput, detect_content_bounds_checked, detect_spotify_smtc_cover_bounds,
+};
+use vnotch_core::media::platform::{
+    MediaPlatform, has_logical_session_changed, is_browser_progress_source,
+};
+use vnotch_core::media::progress::{
+    MediaTransportLogic, ProgressState, RenderProgressEvalInput, eval_render_progress_step,
 };
 use vnotch_core::media::session::{
     VolumeSessionScoreInput, compute_volume_session_score, extract_process_name_candidates,
@@ -15,9 +24,10 @@ use vnotch_core::media::session::{
 use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
 
 use super::pods::{
-    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnProgressTickPod, VnSubtitleFetchRequest,
+    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLogicalSessionChangeReq, VnLyricTimelineReq,
+    VnProgressRenderEvalOut, VnProgressRenderEvalReq, VnProgressTickPod, VnSubtitleFetchRequest,
     VnTogglePinRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq, ensure_out_ptr,
-    read_bytes, read_req, read_utf8, to_status, write_out, write_owned_bytes,
+    read_bytes, read_i64_slice, read_req, read_utf8, to_status, write_out, write_owned_bytes,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::{HandleRegistry, ImmortalRegistry};
@@ -574,5 +584,131 @@ pub extern "system" fn vn_media_session_volume_get_process_ids_v2(
         let pids = resolve_source_process_ids(src);
         let json = serde_json::to_vec(&pids).map_err(|_| VnStatus::Fail)?;
         write_owned_bytes(out_json_utf8, json)
+    })
+}
+
+/// Evaluates one UI progress render step (`vn_media_progress_eval_render_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_progress_eval_render_v2(
+    req: *const VnProgressRenderEvalReq,
+    out_eval: *mut VnProgressRenderEvalOut,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_eval)?;
+        let r = read_req(req)?;
+        let res = eval_render_progress_step(&RenderProgressEvalInput {
+            display_ratio: r.display_ratio,
+            raw_target_ratio: r.raw_target_ratio,
+            duration_ticks: r.duration_ticks,
+            render_now_ticks: r.render_now_ticks,
+            suppress_seek_until_ticks: r.suppress_seek_until_ticks,
+            allow_backward_until_ticks: r.allow_backward_until_ticks,
+            block_backward_until_ticks: r.block_backward_until_ticks,
+            pending_anomaly_since_ticks: r.pending_anomaly_since_ticks,
+            state: ProgressState::from_raw(r.state),
+            flags: r.flags,
+        });
+        write_out(
+            out_eval,
+            VnProgressRenderEvalOut {
+                next_display_ratio: res.next_display_ratio,
+                next_pending_anomaly_ticks: res.next_pending_anomaly_ticks,
+                next_suppress_seek_until_ticks: res.next_suppress_seek_until_ticks,
+                action: res.action as i32,
+                reserved: 0,
+            },
+        )
+    })
+}
+
+/// Clamps user UI seek target ticks with end-of-track safety margin (`vn_media_progress_clamp_seek_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_progress_clamp_seek_v2(
+    target_ticks: i64,
+    duration_ticks: i64,
+    out_clamped_ticks: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_clamped_ticks)?;
+        write_out(
+            out_clamped_ticks,
+            MediaTransportLogic::clamp_user_seek_target(target_ticks, duration_ticks),
+        )
+    })
+}
+
+/// Classifies whether a session uses browser/web progress tolerances (`vn_media_is_browser_progress_source_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_is_browser_progress_source_v2(
+    platform_and_yt_flag: i32,
+    app_id_utf8: *const u8,
+    app_id_len: u32,
+    out_is_browser: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_is_browser)?;
+        let app_id = read_utf8(app_id_utf8, app_id_len)?;
+        let plat = MediaPlatform::from_raw(platform_and_yt_flag & 0xFFFF);
+        let has_yt_id = (platform_and_yt_flag & (1 << 16)) != 0;
+        write_out(
+            out_is_browser,
+            u8::from(is_browser_progress_source(plat, has_yt_id, app_id)),
+        )
+    })
+}
+
+/// Evaluates whether the logical media session instance changed (`vn_media_has_logical_session_changed_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_has_logical_session_changed_v2(
+    req: *const VnLogicalSessionChangeReq,
+    out_changed: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_changed)?;
+        let r = read_req(req)?;
+        let last_app = read_utf8(r.last_app_utf8, r.last_app_len)?;
+        let last_key = read_utf8(r.last_key_utf8, r.last_key_len)?;
+        let curr_app = read_utf8(r.curr_app_utf8, r.curr_app_len)?;
+        let curr_key = read_utf8(r.curr_key_utf8, r.curr_key_len)?;
+        write_out(
+            out_changed,
+            u8::from(has_logical_session_changed(
+                last_app, last_key, curr_app, curr_key,
+            )),
+        )
+    })
+}
+
+/// Evaluates active lyric index and adaptive next timer wakeup in milliseconds (`vn_lyrics_eval_timeline_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_lyrics_eval_timeline_v2(
+    req: *const VnLyricTimelineReq,
+    out_eval: *mut LyricTimelineEval,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_eval)?;
+        let r = read_req(req)?;
+        let ts = read_i64_slice(r.timestamps_ptr, r.count)?;
+        write_out(out_eval, eval_lyric_timeline(ts, r.position_ticks, r.flags))
+    })
+}
+
+/// Normalizes a comma-separated lyrics provider priority list into newline-joined canonical names (`vn_lyrics_normalize_provider_order_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_lyrics_normalize_provider_order_v2(
+    raw_utf8: *const u8,
+    raw_len: u32,
+    is_null: u8,
+    out_joined_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_joined_utf8)?;
+        let opt_raw = if is_null != 0 {
+            None
+        } else {
+            Some(read_utf8(raw_utf8, raw_len)?)
+        };
+        let joined = normalize_provider_order(opt_raw).join("\n");
+        write_owned_bytes(out_joined_utf8, joined.into_bytes())
     })
 }

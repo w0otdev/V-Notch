@@ -178,9 +178,10 @@ impl ReconcileState {
     }
 }
 
-/// Native coordinator owning `ProgressEngine`, WinRT SMTC adapter, and STA UIA worker.
+/// Native coordinator owning `ProgressEngine`, lock-free UI progress mirror, WinRT SMTC adapter, and STA UIA worker.
 pub struct MediaEngineHost {
     progress: Mutex<ProgressEngine>,
+    progress_mirror: RwLock<ProgressEngine>,
     #[cfg(all(windows, not(miri)))]
     reconcile: Mutex<ReconcileState>,
     snapshot: RwLock<MediaSnapshot>,
@@ -215,6 +216,7 @@ impl MediaEngineHost {
         }
         Ok(Self {
             progress: Mutex::new(ProgressEngine::new()),
+            progress_mirror: RwLock::new(ProgressEngine::new()),
             #[cfg(all(windows, not(miri)))]
             reconcile: Mutex::new(ReconcileState::default()),
             snapshot: RwLock::new(MediaSnapshot::default()),
@@ -320,17 +322,44 @@ impl MediaEngineHost {
             .map_err(|e| VnCoreError::Failure(format!("snapshot JSON encode failed: {e}")))
     }
 
-    /// Advances `ProgressEngine` at `now_utc_ticks` (`60 Hz` UI frame poll).
+    fn mutate_progress<R>(&self, f: impl FnOnce(&mut ProgressEngine) -> R) -> R {
+        let mut guard = self.progress.lock();
+        let out = f(&mut guard);
+        let mirror_copy = *guard;
+        drop(guard);
+        *self.progress_mirror.write() = mirror_copy;
+        out
+    }
+
+    /// Advances `ProgressEngine` at `now_utc_ticks` (`60-120 Hz` UI frame poll) without blocking on SMTC reconcile locks.
+    /// Passing `now_utc_ticks <= 0` performs a lock-free non-mutating peek without consuming `duration_just_changed`.
     #[must_use]
     pub fn progress_tick(&self, now_utc_ticks: i64) -> UiProgressFrame {
-        self.progress.lock().ui_frame(now_utc_ticks)
+        if now_utc_ticks <= 0 {
+            let eval_ticks = if now_utc_ticks == 0 {
+                current_utc_dotnet_ticks()
+            } else {
+                now_utc_ticks.saturating_neg()
+            };
+            return self.progress_mirror.read().peek_ui_frame(eval_ticks);
+        }
+        if let Some(mut guard) = self.progress.try_lock() {
+            let frame = guard.ui_frame(now_utc_ticks);
+            let mirror_copy = *guard;
+            drop(guard);
+            if let Some(mut mirror) = self.progress_mirror.try_write() {
+                *mirror = mirror_copy;
+            }
+            return frame;
+        }
+        self.progress_mirror.read().peek_ui_frame(now_utc_ticks)
     }
 
     /// Notifies `ProgressEngine` of an explicit user seek.
     pub fn seek_notify(&self, target_ticks: i64, now_utc_ticks: i64) {
-        self.progress
-            .lock()
-            .notify_user_seek(target_ticks, None, now_utc_ticks);
+        self.mutate_progress(|prog| {
+            prog.notify_user_seek(target_ticks, None, now_utc_ticks);
+        });
     }
 
     /// Toggles pinning for `session_key` (`keep_on_change` preserves pin across track switches).
@@ -396,11 +425,9 @@ impl MediaEngineHost {
         } else {
             0
         };
-        self.progress.lock().notify_user_seek(
-            effective_pos,
-            to_end.then_some(false),
-            now_ticks,
-        );
+        self.mutate_progress(|prog| {
+            prog.notify_user_seek(effective_pos, to_end.then_some(false), now_ticks);
+        });
         let mut snap = self.snapshot.write();
         snap.position_ticks = effective_pos;
         if to_end {
@@ -571,7 +598,7 @@ impl MediaEngineHost {
         rec.current_session_key.clear();
         rec.last_stable_track.clear();
         drop(rec);
-        self.progress.lock().reset();
+        self.mutate_progress(ProgressEngine::reset);
         let mut snap = self.snapshot.write();
         if !snap.track.is_empty() {
             *snap = MediaSnapshot::default();
@@ -656,26 +683,26 @@ impl MediaEngineHost {
         ),
         now_ticks: i64,
     ) -> i64 {
-        let mut prog = self.progress.lock();
-        if track_changed {
-            prog.reset();
-        }
         let mut ps = build_progress_snapshot(winner, plat, is_indeterminate);
         if same_session_switch
             && ps.is_youtube
             && ps.timestamp_utc_ticks > 0
             && ps.timestamp_utc_ticks < now_ticks.saturating_sub(2 * TICKS_PER_SECOND)
         {
-            // Browser updated Title/Artist before resetting TimelineProperties from the prior song.
             ps.position_ticks = 0;
             ps.timestamp_utc_ticks = now_ticks;
         }
-        prog.on_media_snapshot(ps, now_ticks);
-        (!track_changed)
-            .then(|| prog.seeking_position_ticks())
-            .flatten()
-            .filter(|&pos| pos > winner.position_ticks)
-            .unwrap_or_else(|| prog.current_position_ticks(now_ticks))
+        self.mutate_progress(|prog| {
+            if track_changed {
+                prog.reset();
+            }
+            prog.on_media_snapshot(ps, now_ticks);
+            (!track_changed)
+                .then(|| prog.seeking_position_ticks())
+                .flatten()
+                .filter(|&pos| pos > winner.position_ticks)
+                .unwrap_or_else(|| prog.current_position_ticks(now_ticks))
+        })
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -1132,11 +1159,7 @@ fn build_progress_snapshot(
     plat: MediaPlatform,
     is_live: bool,
 ) -> ProgressSnapshot {
-    let is_web_timeline = is_browser_app(&winner.source_app_id)
-        || matches!(
-            plat,
-            MediaPlatform::YouTube | MediaPlatform::Browser | MediaPlatform::SoundCloud
-        );
+    let is_web_timeline = is_browser_app(&winner.source_app_id) || plat.uses_web_timeline();
     ProgressSnapshot {
         position_ticks: winner.position_ticks,
         duration_ticks: winner.duration_ticks,

@@ -3,6 +3,7 @@
 pub mod blur;
 pub mod capture_math;
 pub mod delta;
+pub mod grain;
 pub mod hash;
 pub mod interaction;
 pub mod optics;
@@ -20,6 +21,7 @@ pub use capture_math::{
     is_uninitialized_zero_crop, moving_pad, pad_request,
 };
 pub use delta::{ChangedRowsSpan, UploadDeltaRequest, copy_changed_rows};
+pub use grain::generate_micro_grain_pbgra32;
 pub use hash::{GlassFrameHistory, avalanche64, frame_fingerprint_fnv1a, frame_hash_128};
 pub use interaction::{
     CpuRimOpacities, DynamicFresnelInput, DynamicFresnelStep, GlassInteractionState,

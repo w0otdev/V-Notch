@@ -1796,21 +1796,14 @@
                               Grid.Row="1"
                               Grid.Column="0"
                               Grid.ColumnSpan="3"
+                              Background="Transparent"
                               Opacity="0"
                               Visibility="Collapsed"
                               VerticalAlignment="Bottom"
                               UseLayoutRounding="False"
                               SnapsToDevicePixels="False"
                               Margin="-6,14,-6,8">
-                            <Grid.OpacityMask>
-                                <LinearGradientBrush x:Name="CompactMarqueeFadeBrush" StartPoint="0,0" EndPoint="1,0">
-                                    <GradientStop Color="Transparent" Offset="0"/>
-                                    <GradientStop Color="Black" Offset="0.02"/>
-                                    <GradientStop Color="Black" Offset="0.98"/>
-                                    <GradientStop Color="Transparent" Offset="1"/>
-                                </LinearGradientBrush>
-                            </Grid.OpacityMask>
-                            <Canvas x:Name="CompactTitleScrollContainer" Height="24" HorizontalAlignment="Stretch" ClipToBounds="True" Margin="0,2,0,0">
+                            <Canvas x:Name="CompactTitleScrollContainer" Background="Transparent" Height="24" HorizontalAlignment="Stretch" ClipToBounds="True" Margin="0,2,0,0">
                                 <TextBlock x:Name="CompactTitleMarquee"
                                            Text="Title"
                                            Style="{StaticResource TitleText}"

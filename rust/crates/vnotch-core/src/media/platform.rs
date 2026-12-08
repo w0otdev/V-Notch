@@ -44,6 +44,46 @@ pub enum MediaPlatform {
 }
 
 impl MediaPlatform {
+    /// Converts a raw ABI `i32` discriminant into [`MediaPlatform`], defaulting unknown IDs to `Unknown`.
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::Spotify,
+            2 => Self::YouTube,
+            3 => Self::SoundCloud,
+            4 => Self::AppleMusic,
+            5 => Self::Browser,
+            8 => Self::Instagram,
+            9 => Self::Twitter,
+            10 => Self::Twitch,
+            11 => Self::Discord,
+            12 => Self::Netflix,
+            13 => Self::Tidal,
+            14 => Self::Deezer,
+            15 => Self::Bandcamp,
+            16 => Self::Bilibili,
+            17 => Self::Vimeo,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` for web/browser video & audio streaming platforms with sparse SMTC position updates.
+    #[must_use]
+    pub const fn uses_web_timeline(self) -> bool {
+        matches!(
+            self,
+            Self::YouTube
+                | Self::SoundCloud
+                | Self::Browser
+                | Self::Instagram
+                | Self::Twitter
+                | Self::Twitch
+                | Self::Netflix
+                | Self::Bilibili
+                | Self::Vimeo
+        )
+    }
+
     /// Converts a platform enum to its canonical display string.
     #[must_use]
     pub const fn to_display_string(self) -> &'static str {
@@ -263,6 +303,36 @@ pub fn is_browser_app(app_id: &str) -> bool {
         && BROWSER_APP_PATTERNS
             .iter()
             .any(|p| contains_icase(app_id, p))
+}
+
+/// Returns `true` when timeline progress should use browser/web staleness & backward jitter tolerances.
+#[must_use]
+pub fn is_browser_progress_source(
+    platform: MediaPlatform,
+    has_youtube_id: bool,
+    source_app_id: &str,
+) -> bool {
+    platform.uses_web_timeline()
+        || has_youtube_id
+        || contains_icase(source_app_id, "youtube")
+        || is_browser_app(source_app_id)
+}
+
+/// Returns `true` when the logical media session instance switched (excluding initial empty state).
+#[must_use]
+pub fn has_logical_session_changed(
+    last_app_id: &str,
+    last_instance_key: &str,
+    current_app_id: &str,
+    current_instance_key: &str,
+) -> bool {
+    if last_app_id.is_empty() && last_instance_key.is_empty() {
+        return false;
+    }
+    if !last_instance_key.is_empty() && !current_instance_key.is_empty() {
+        return !last_instance_key.eq_ignore_ascii_case(current_instance_key);
+    }
+    !last_app_id.eq_ignore_ascii_case(current_app_id)
 }
 
 /// Returns `true` if `process_name` (with or without `.exe`) is a known browser executable.
@@ -979,5 +1049,31 @@ mod tests {
         assert!(is_pip_title("Picture-in-Picture"));
         assert!(is_known_browser_process("msedge"));
         assert!(matches_platform_title("Song - YouTube - Chrome"));
+    }
+
+    #[test]
+    fn browser_progress_source_and_logical_session_helpers_cover_modern_browsers() {
+        assert!(is_browser_progress_source(
+            MediaPlatform::Unknown,
+            false,
+            "Helium.exe"
+        ));
+        assert!(is_browser_progress_source(
+            MediaPlatform::Bilibili,
+            false,
+            "app"
+        ));
+        assert!(!is_browser_progress_source(
+            MediaPlatform::Spotify,
+            false,
+            "Spotify.exe"
+        ));
+        assert!(!has_logical_session_changed("", "", "chrome", "c|1"));
+        assert!(has_logical_session_changed(
+            "chrome", "c|1", "chrome", "c|2"
+        ));
+        assert!(!has_logical_session_changed(
+            "chrome", "c|1", "chrome", "c|1"
+        ));
     }
 }
