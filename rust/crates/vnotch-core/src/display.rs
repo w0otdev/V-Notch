@@ -1,4 +1,4 @@
-//! Night Light CloudStore records, including inherited per-device state.
+//! Night Light `CloudStore` records, including inherited per-device state.
 //! Format: <https://github.com/kvnxiao/win-nightlight-cli/blob/main/docs/nightlight-registry-format.md>.
 use crate::VnCoreError;
 use serde::{Deserialize, Serialize};
@@ -207,7 +207,10 @@ pub struct NightLightState {
     record: Record,
 }
 impl NightLightState {
-    /// Reads a supported CloudStore state, including empty defaults.
+    /// Reads a supported `CloudStore` state, including empty defaults.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::InvalidArg`] for malformed or unsupported records and state fields.
     pub fn parse(data: &[u8]) -> Result<Self, VnCoreError> {
         let record = Record::parse(data)?;
         let enabled = record.body.field(0, 16)?.is_some();
@@ -231,6 +234,9 @@ impl NightLightState {
         self.record.modified
     }
     /// Changes the manual state while preserving unrelated fields.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::InvalidArg`] if the driver is unavailable or the record timestamp overflows.
     pub fn toggled(mut self, now: u64, filetime: u64) -> Result<Vec<u8>, VnCoreError> {
         if self.usable == Some(false) {
             return Err(invalid());
@@ -282,10 +288,16 @@ pub struct NightLightPatch {
 pub struct NightLightSettings(Record);
 impl NightLightSettings {
     /// Parses an editable settings record.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::InvalidArg`] for malformed or unsupported records.
     pub fn parse(data: &[u8]) -> Result<Self, VnCoreError> {
         Ok(Self(Record::parse(data)?))
     }
     /// Converts validated settings to UI values.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::InvalidArg`] for invalid field types, temperatures, or times.
     pub fn options(&self, enabled: Option<bool>) -> Result<NightLightOptions, VnCoreError> {
         let b = &self.0.body;
         let kelvin = b.number(40, 15, 6500 * 2)? / 2;
@@ -303,6 +315,10 @@ impl NightLightSettings {
         })
     }
     /// Updates only requested fields and validates schedule constraints.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::InvalidArg`] for out-of-range edits, unsupported stored fields,
+    /// or invalid enabled schedules.
     pub fn apply(&mut self, p: &NightLightPatch) -> Result<(), VnCoreError> {
         if let Some(v) = p.strength {
             if v > 100 {
@@ -343,6 +359,9 @@ impl NightLightSettings {
         self.0.body.put_bool(70, v);
     }
     /// Serializes a fresh monotonic envelope timestamp.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::InvalidArg`] if advancing the timestamp overflows or the payload is too large.
     pub fn encode(&self, now: u64) -> Result<Vec<u8>, VnCoreError> {
         self.0.encode(now)
     }
@@ -410,34 +429,10 @@ impl<'a> Reader<'a> {
                     tail: self.data[start..self.offset].to_vec(),
                 });
             }
-            let id = match h >> 5 {
-                6 => u16::from(self.byte()?),
-                7 => {
-                    let b = self.take(2)?;
-                    u16::from_le_bytes([b[0], b[1]])
-                }
-                id => u16::from(id),
-            };
+            let id = self.field_id(h)?;
             let kind = h & 31;
             let start = self.offset;
-            match kind {
-                2 | 3 | 14 => {
-                    self.take(1)?;
-                }
-                4..=6 | 15..=17 => {
-                    self.varint()?;
-                }
-                7 => {
-                    self.take(4)?;
-                }
-                8 => {
-                    self.take(8)?;
-                }
-                10 => {
-                    self.body(depth + 1)?;
-                }
-                _ => return Err(invalid()),
-            }
+            self.skip_value(kind, depth)?;
             if fields
                 .insert(
                     id,
@@ -451,5 +446,77 @@ impl<'a> Reader<'a> {
                 return Err(invalid());
             }
         }
+    }
+    fn field_id(&mut self, header: u8) -> Result<u16, VnCoreError> {
+        Ok(match header >> 5 {
+            6 => u16::from(self.byte()?),
+            7 => {
+                let b = self.take(2)?;
+                u16::from_le_bytes([b[0], b[1]])
+            }
+            id => u16::from(id),
+        })
+    }
+    fn skip_value(&mut self, kind: u8, depth: u8) -> Result<(), VnCoreError> {
+        match kind {
+            2 | 3 | 14 => {
+                self.take(1)?;
+            }
+            4..=6 | 15..=17 => {
+                self.varint()?;
+            }
+            7 => {
+                self.take(4)?;
+            }
+            8 => {
+                self.take(8)?;
+            }
+            10 => {
+                self.body(depth + 1)?;
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reader;
+
+    #[test]
+    fn body_preserves_extended_ids_nested_values_and_inherited_footer() {
+        let data = [0xc2, 6, 1, 0xea, 0x34, 0x12, 0x0e, 42, 0, 1, 0x0e, 9, 0];
+        let mut reader = Reader {
+            data: &data,
+            offset: 0,
+        };
+        let body = reader.body(0).unwrap();
+        assert_eq!(reader.offset, data.len());
+        assert_eq!(body.fields[&6].value, [1]);
+        assert_eq!(body.fields[&0x1234].value, [0x0e, 42, 0]);
+        assert_eq!(body.tail, [1, 0x0e, 9, 0]);
+        assert_eq!(body.encode(), data);
+    }
+
+    #[test]
+    fn body_rejects_duplicates_truncation_unknown_types_and_excessive_depth() {
+        for data in [
+            &[0x02, 1, 0x02, 0, 0][..],
+            &[0x07, 1, 2][..],
+            &[0x09, 0][..],
+        ] {
+            assert!(Reader { data, offset: 0 }.body(0).is_err());
+        }
+        let mut nested = vec![0x0a; 9];
+        nested.extend_from_slice(&[0; 10]);
+        assert!(
+            Reader {
+                data: &nested,
+                offset: 0
+            }
+            .body(0)
+            .is_err()
+        );
     }
 }
