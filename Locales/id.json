@@ -1350,4 +1350,23 @@
   "network.turnOffWifi": "Matikan Wi-Fi",
   "network.clickToEnable": "Mati · Klik untuk mengaktifkan",
   "network.clickToDisable": "Aktif · Klik untuk menonaktifkan"
+,
+  "battery.wireless.title": "Baterai perangkat nirkabel",
+  "battery.wireless.loading": "Memeriksa perangkat yang terhubung…",
+  "battery.wireless.empty": "Tidak ada perangkat terhubung yang melaporkan level baterai.",
+  "battery.wireless.unavailable": "Level baterai perangkat tidak dapat dibaca.",
+  "battery.wireless.settings": "Pengaturan baterai…",
+  "battery.wireless.bluetoothSettings": "Pengaturan Bluetooth…",
+  "battery.wireless.controller": "Pengontrol Xbox {0}",
+  "battery.wireless.asleep": "Dalam mode tidur",
+  "battery.wireless.level.empty": "Kosong",
+  "battery.wireless.level.low": "Rendah",
+  "battery.wireless.level.medium": "Sedang",
+  "battery.wireless.level.full": "Penuh"
+,
+  "bluetooth.menu.devices": "Devices",
+  "bluetooth.menu.loading": "Checking…",
+  "bluetooth.menu.empty": "No connected wireless devices.",
+  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
+  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
 }

@@ -1,8 +1,18 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using VNotch.Interop;
 using VNotch.Models;
 
 namespace VNotch.Services;
+
+internal sealed record WirelessBatteryReading(
+    string Name,
+    [property: JsonConverter(typeof(JsonStringEnumConverter<BluetoothDeviceType>))] BluetoothDeviceType Kind,
+    int? Percentage,
+    string? Level,
+    bool Charging,
+    bool Asleep,
+    int? ControllerNumber);
 
 /// <summary>Thin facade over Rust <c>PowerBtMonitorHandle</c> for Bluetooth battery enumeration.</summary>
 internal sealed class BluetoothBatteryService : IDisposable
@@ -18,6 +28,11 @@ internal sealed class BluetoothBatteryService : IDisposable
 
     internal Task<IReadOnlyList<BatteryDevice>> GetDevicesAsync(bool forceRefresh = false) =>
         Task.Run(() => Refresh(forceRefresh));
+
+    internal Task<WirelessBatteryReading[]> GetWirelessReadingsAsync() => Task.Run(() =>
+        JsonSerializer.Deserialize<WirelessBatteryReading[]>(
+            _handle.SnapshotDevicesJson(includeWirelessReceivers: true), JsonOptions)
+        ?? Array.Empty<WirelessBatteryReading>());
 
     public void Dispose() => _handle.Dispose();
 

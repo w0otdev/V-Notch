@@ -275,6 +275,7 @@ fn allocate_unique_recovery_dir(temp_root: &Path, job_id: u64) -> PathBuf {
 fn run_install_job_blocking(run: &InstallJobRun<'_>) {
     let folders = query_known_setup_folders();
     let recovery_dir = allocate_unique_recovery_dir(Path::new(&folders.temp_dir), run.job_id);
+    let _lease = super::app_file_cleanup::CleanupLease::acquire(&recovery_dir);
     let combined_cancel = AtomicBool::new(
         run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire),
     );

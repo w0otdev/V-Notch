@@ -1352,4 +1352,23 @@
   "network.turnOffWifi": "Tắt Wi-Fi",
   "network.clickToEnable": "Đã tắt · Bấm để bật",
   "network.clickToDisable": "Đang bật · Bấm để tắt"
+,
+  "battery.wireless.title": "Pin thiết bị không dây",
+  "battery.wireless.loading": "Đang kiểm tra thiết bị đã kết nối…",
+  "battery.wireless.empty": "Các thiết bị đã kết nối chưa báo mức pin.",
+  "battery.wireless.unavailable": "Không đọc được pin thiết bị.",
+  "battery.wireless.settings": "Cài đặt pin…",
+  "battery.wireless.bluetoothSettings": "Cài đặt Bluetooth…",
+  "battery.wireless.controller": "Tay cầm Xbox {0}",
+  "battery.wireless.asleep": "Đang ngủ",
+  "battery.wireless.level.empty": "Hết pin",
+  "battery.wireless.level.low": "Thấp",
+  "battery.wireless.level.medium": "Trung bình",
+  "battery.wireless.level.full": "Đầy"
+,
+  "bluetooth.menu.devices": "Thiết bị",
+  "bluetooth.menu.loading": "Đang kiểm tra…",
+  "bluetooth.menu.empty": "Chưa có thiết bị không dây kết nối.",
+  "bluetooth.menu.noAdapter": "Không tìm thấy bộ thu Bluetooth.",
+  "bluetooth.menu.changeFailed": "Không đổi được trạng thái Bluetooth. Hãy kiểm tra cài đặt Bluetooth của Windows."
 }

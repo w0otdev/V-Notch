@@ -574,17 +574,17 @@ impl ClipboardStoreHost {
         Ok(deleted)
     }
 
-    /// Deletes entries (`mode == 0`) in one atomic writer batch or clears unpinned public entries (`mode == 1`).
+    /// Deletes explicit entries (0), clears public entries (1), or deletes selected unprotected entries (2).
     ///
     /// # Errors
     /// Returns [`VnCoreError`] on invalid mode or persistence error.
     pub fn delete_batch(&self, mode: u8, ids: Vec<EntryId>) -> Result<(), VnCoreError> {
         match mode {
-            0 => {
+            0 | 2 => {
                 if ids.is_empty() {
                     return Ok(());
                 }
-                let deleted = self.run_write(move |store| store.delete_entries(&ids))?;
+                let deleted = self.run_write(move |store| if mode == 2 { store.delete_unprotected_entries(&ids) } else { store.delete_entries(&ids) })?;
                 if !deleted.is_empty() {
                     self.thumb_cache.lock().remove_entries(&deleted);
                     self.release_entry_exports(&deleted);

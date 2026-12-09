@@ -112,7 +112,7 @@ public partial class SetupWindow : Window
             installDirectory = validatedInstallDir;
             _isAutoUpdate = true;
         }
-        _isUpgrade = File.Exists(IOPath.Combine(installDirectory, "V-Notch.exe"));
+        _isUpgrade = VNotch.Interop.DesktopMaintenanceNative.FileExists(IOPath.Combine(installDirectory, "V-Notch.exe"));
         _wizardModel = M14Native.BuildSetupWizardModel(
             AppSessionCoordinator.Current?.SessionId ?? 0,
             _isUpgrade,
@@ -216,7 +216,7 @@ public partial class SetupWindow : Window
         try
         {
             string normalized = InstallDirectoryCleanup.ValidateInstallDirectory(candidateInstallDirectory);
-            if (!File.Exists(IOPath.Combine(normalized, "V-Notch.exe")))
+            if (!VNotch.Interop.DesktopMaintenanceNative.FileExists(IOPath.Combine(normalized, "V-Notch.exe")))
                 return false;
             if (SafeFileDeletion.PathsOverlap(IOPath.GetFullPath(sourceDirectory), normalized))
                 return false;

@@ -378,10 +378,7 @@ internal sealed partial class LiveTranslationController : IDisposable
                 convertingCurrency = true;
                 try
                 {
-                    var currencyReq = new RustTranslationEngine.CurrencyConversionRequest(currency, source, _sourceCurrencyOverride);
-                    var converted = ReferenceEquals(_currencyRates, CurrencyRateService.Shared) && service.RustEngine is { } rustEngine
-                        ? await rustEngine.ConvertCurrencyAsync(price, currencyReq, token).WaitAsync(token)
-                        : await Task.Run(() => _currencyRates.ConvertAsync(price, currency, token), token).WaitAsync(token);
+                    var converted = await Task.Run(() => _currencyRates.ConvertAsync(price, currency, token), token).WaitAsync(token);
                     string amount = converted.Amount.ToString("N" + TranslationCurrencies.DecimalPlaces(currency), Loc.GetCulture());
                     result = new TranslationResult((converted.Rate == null ? "" : "≈ ") + amount + " " + currency, source, target, false) { Currency = converted };
                 }

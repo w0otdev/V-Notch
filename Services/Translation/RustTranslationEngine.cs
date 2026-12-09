@@ -104,7 +104,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         bool UsedCpuFallback = false);
     private sealed record SummarizeOutputDto(string Summary);
     private sealed record CurrencyOutputDto(string SourceAmount, string SourceCurrency, string TargetAmount, string TargetCurrency, decimal? Rate);
-    private sealed record CustomProfileDto(string ModelId, string PromptKind, string FileName, string Sha256, long SizeBytes);
+    private sealed record CustomProfileDto(string DisplayName, string ModelId, string PromptKind, string FileName, string Sha256, long SizeBytes);
 
     private readonly TranslationModelStore _store;
     private readonly Task? _previousDisposal;
@@ -359,19 +359,13 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             string profileJson = handle.ImportCustomModel(sourcePath, promptKind);
             var dto = JsonSerializer.Deserialize<CustomProfileDto>(profileJson, JsonOptions)
                 ?? throw new TranslationException("translation.customInvalid");
-            string displayName = Path.GetFileNameWithoutExtension(sourcePath);
-            if (displayName.Length > 128)
-            {
-                displayName = displayName[..128];
-            }
-
             return new TranslationModelProfile(
                 dto.ModelId,
                 string.Empty,
                 dto.Sha256,
                 [new TranslationModelStore.Asset(dto.FileName, string.Empty, dto.SizeBytes, dto.Sha256)])
             {
-                DisplayName = displayName,
+                DisplayName = dto.DisplayName,
                 IsCustom = true,
                 PromptKind = kind,
             };
@@ -841,60 +835,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         pending.DownloadProgress(new TranslationDownloadProgress(stage, downloaded, total, downloaded / seconds));
     }
 
-    private static Exception MapNativeSyncError(Exception ex)
-    {
-        if (ex.Message.Contains("translation.", StringComparison.Ordinal))
-        {
-            int idx = ex.Message.IndexOf("translation.", StringComparison.Ordinal);
-            return new TranslationException(ex.Message[idx..].Split(' ', '\'', '"')[0]);
-        }
+    private static Exception MapNativeSyncError(Exception ex) => TranslationErrorNative.Create(null, null, ex.Message);
 
-        return new TranslationException("translation.failed");
-    }
-
-    private static Exception MapFailureEvent(int? status, string? code, string? detail)
-    {
-        string text = $"{code} {detail}";
-        if (TryExtractTranslationKey(text, out string key))
-        {
-            return new TranslationException(key);
-        }
-
-        if (detail != null && detail.StartsWith("download HTTP status ", StringComparison.Ordinal) &&
-            int.TryParse(detail["download HTTP status ".Length..], out int httpCode))
-        {
-            return new HttpRequestException(detail, null, (HttpStatusCode)httpCode);
-        }
-
-        if (detail != null && detail.Contains("download HTTP error", StringComparison.Ordinal))
-        {
-            return new HttpRequestException(detail);
-        }
-
-        if (status == (int)NativeStatus.Cancelled)
-        {
-            return new OperationCanceledException();
-        }
-
-        return new TranslationException("translation.failed");
-    }
-
-    private static bool TryExtractTranslationKey(string text, out string key)
-    {
-        int start = text.IndexOf("translation.", StringComparison.Ordinal);
-        if (start < 0)
-        {
-            key = string.Empty;
-            return false;
-        }
-
-        int end = start;
-        while (end < text.Length && (char.IsLetterOrDigit(text[end]) || text[end] == '.'))
-        {
-            end++;
-        }
-
-        key = text[start..end];
-        return key.Length > "translation.".Length;
-    }
+    private static Exception MapFailureEvent(int? status, string? code, string? detail) => TranslationErrorNative.Create(status, code, detail);
 }

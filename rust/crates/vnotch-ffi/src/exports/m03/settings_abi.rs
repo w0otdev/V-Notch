@@ -218,13 +218,18 @@ struct ExportCommandPayload {
     app_version: String,
     #[serde(default)]
     exported_at_iso: String,
+    #[serde(default)]
+    file_path: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportCommandPayload {
+    #[serde(default)]
     raw_json: String,
     current: Option<NotchSettings>,
+    #[serde(default)]
+    file_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -473,15 +478,7 @@ fn dispatch_pure_store_op(
     out: *mut VnOwnedBytes,
 ) -> Result<(), VnStatus> {
     match op {
-        3 => {
-            let req: ExportCommandPayload =
-                serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
-            let vns_json =
-                export_settings_to_string(&req.settings, &req.app_version, &req.exported_at_iso)
-                    .map_err(|e| VnStatus::from(&e))?;
-            // SAFETY: `out` checked non-null.
-            unsafe { write_owned_json(out, &ExportResponse { vns_json }) }
-        }
+        3 => handle_export_op(payload, out),
         4 => {
             let protector = HookedSecretProtector {
                 slot: &host.protect_hook,
@@ -505,8 +502,15 @@ fn handle_import_op(
     payload: &str,
     out: *mut VnOwnedBytes,
 ) -> Result<(), VnStatus> {
-    let req: ImportCommandPayload =
+    let mut req: ImportCommandPayload =
         serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
+    if let Some(path) = &req.file_path {
+        let Some(text) = crate::sys::m03::settings_transfer::read(path)? else {
+            // SAFETY: The export verified `out` before dispatch.
+            return unsafe { write_owned_json(out, &serde_json::json!({"missingFile": true})) };
+        };
+        req.raw_json = text;
+    }
     let (settings, requires_restart) =
         import_settings_from_string(&req.raw_json, req.current.as_ref(), protector)
             .map_err(|e| VnStatus::from(&e))?;
@@ -824,6 +828,11 @@ fn handle_export_op(payload: &str, out: *mut VnOwnedBytes) -> Result<(), VnStatu
         serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
     let vns_json = export_settings_to_string(&req.settings, &req.app_version, &req.exported_at_iso)
         .map_err(|e| VnStatus::from(&e))?;
+    if let Some(path) = req.file_path {
+        crate::sys::m03::settings_transfer::write(&path, &vns_json)?;
+        // SAFETY: The export verified `out` before dispatch.
+        return unsafe { write_owned_json(out, &serde_json::json!({})) };
+    }
     // SAFETY: Caller verified `out` non-null.
     unsafe { write_owned_json(out, &ExportResponse { vns_json }) }
 }

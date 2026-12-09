@@ -91,7 +91,7 @@ public static class Loc
 
     internal static void DiscoverExternalDirectory(string dir)
     {
-        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+        if (string.IsNullOrWhiteSpace(dir) || !VNotch.Interop.DesktopMaintenanceNative.DirectoryExists(dir))
         {
             return;
         }

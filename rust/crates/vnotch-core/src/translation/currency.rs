@@ -656,66 +656,12 @@ pub fn validate_rate_window(input: &RateWindowInput<'_>) -> bool {
         && input.rate_date_day_number <= input.rate_checked_day_number + 1
 }
 
-/// Parses an unsigned decimal string `s` into `(scaled_integer, scale)`.
-fn parse_decimal(s: &str) -> Option<(i128, u32)> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (int_part, frac_part) = match trimmed.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (trimmed, ""),
-    };
-    if int_part.is_empty() && frac_part.is_empty() {
-        return None;
-    }
-    if !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_part);
-    let val = digits.parse::<i128>().ok()?;
-    let scale = u32::try_from(frac_part.len()).ok()?;
-    Some((val, scale))
-}
-
-/// Converts `amount_str * rate_str` and rounds to `decimal_places(target_currency)` using `AwayFromZero`.
+/// Converts exact decimal amounts with target-currency rounding (ties away from zero).
 #[must_use]
 pub fn convert_amount(amount_str: &str, rate_str: &str, target_currency: &str) -> Option<String> {
-    let (amt, amt_scale) = parse_decimal(amount_str)?;
-    let (rate, rate_scale) = parse_decimal(rate_str)?;
-    let product = amt.checked_mul(rate)?;
-    let total_scale = amt_scale + rate_scale;
-    let target_places = u32::try_from(decimal_places(target_currency)).ok()?;
-
-    if total_scale <= target_places {
-        let shift = 10_i128.checked_pow(target_places - total_scale)?;
-        let scaled = product.checked_mul(shift)?;
-        return Some(format_scaled(scaled, target_places));
-    }
-
-    let drop_digits = total_scale - target_places;
-    let divisor = 10_i128.checked_pow(drop_digits)?;
-    let quotient = product / divisor;
-    let remainder = product % divisor;
-    let half = divisor / 2;
-    let rounded = if remainder >= half {
-        quotient.checked_add(1)?
-    } else {
-        quotient
-    };
-    Some(format_scaled(rounded, target_places))
-}
-
-fn format_scaled(value: i128, places: u32) -> String {
-    if places == 0 {
-        return value.to_string();
-    }
-    let scale = 10_i128.pow(places);
-    let whole = value / scale;
-    let frac = value % scale;
-    format!("{whole}.{frac:0width$}", width = places as usize)
+    super::currency_decimal::multiply(
+        amount_str,
+        rate_str,
+        usize::try_from(decimal_places(target_currency)).ok()?,
+    )
 }

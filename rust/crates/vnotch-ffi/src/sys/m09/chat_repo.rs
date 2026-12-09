@@ -262,9 +262,19 @@ fn load_legacy_chats(
             )));
         }
     };
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| VnCoreError::Failure("legacy chats file is not valid UTF-8".to_owned()))?;
-    parse_legacy_spotlight_chats_payload(text, protector)
+    let parsed = std::str::from_utf8(&bytes)
+        .map_err(|_| VnCoreError::Failure("legacy chats file is not valid UTF-8".to_owned()))
+        .and_then(|text| parse_legacy_spotlight_chats_payload(text, protector));
+    if let Ok(chats) = parsed { return Ok(chats); }
+    quarantine_legacy(path)?;
+    Ok(Vec::new())
+}
+
+fn quarantine_legacy(path: &Path) -> Result<(), VnCoreError> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    let quarantine = path.with_file_name(format!("{}.{stamp}.corrupt", path.file_name().unwrap_or_default().to_string_lossy()));
+    std::fs::rename(path, quarantine).map_err(|e| VnCoreError::Failure(format!("quarantine corrupt legacy chats: {e}")))
 }
 
 fn actor_loop(

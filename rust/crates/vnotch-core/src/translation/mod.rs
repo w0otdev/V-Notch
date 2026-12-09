@@ -3,7 +3,10 @@
 pub mod cache;
 pub mod chunking;
 pub mod currency;
+pub mod currency_decimal;
+pub mod currency_rates;
 pub mod date_integrity;
+pub mod errors;
 pub mod fact_scanner;
 pub mod formatting;
 pub mod languages;
@@ -343,3 +346,5 @@ mod tests {
         }
     }
 }
+
+pub mod custom_manifest;

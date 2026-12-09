@@ -386,9 +386,9 @@ public static class CrashReporter
     {
         try
         {
-            if (File.Exists(path))
+            if (VNotch.Interop.DesktopMaintenanceNative.FileExists(path))
             {
-                File.Delete(path);
+                VNotch.Interop.DesktopMaintenanceNative.DeleteFile(path);
             }
         }
         catch

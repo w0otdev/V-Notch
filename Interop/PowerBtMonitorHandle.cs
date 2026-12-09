@@ -36,6 +36,9 @@ internal sealed unsafe partial class PowerBtMonitorHandle : VNotchSafeHandle
     private static partial int vn_power_bt_snapshot_devices(long handle, VnOwnedBytes* outJson);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_power_wireless_snapshot_devices(long handle, VnOwnedBytes* outJson);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_power_bt_notification_command(
         long handle,
         M05Native.VnBtNotifyCommandRequest* req,
@@ -117,7 +120,7 @@ internal sealed unsafe partial class PowerBtMonitorHandle : VNotchSafeHandle
         }
     }
 
-    internal string SnapshotDevicesJson()
+    internal string SnapshotDevicesJson(bool includeWirelessReceivers = false)
     {
         ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
         bool addedRef = false;
@@ -125,9 +128,11 @@ internal sealed unsafe partial class PowerBtMonitorHandle : VNotchSafeHandle
         {
             DangerousAddRef(ref addedRef);
             VnOwnedBytes owned = default;
-            NativeResult.RequireSuccess(
-                vn_power_bt_snapshot_devices((long)DangerousGetHandle(), &owned),
-                nameof(vn_power_bt_snapshot_devices));
+            long rawHandle = (long)DangerousGetHandle();
+            if (includeWirelessReceivers)
+                NativeResult.RequireSuccess(vn_power_wireless_snapshot_devices(rawHandle, &owned), nameof(vn_power_wireless_snapshot_devices));
+            else
+                NativeResult.RequireSuccess(vn_power_bt_snapshot_devices(rawHandle, &owned), nameof(vn_power_bt_snapshot_devices));
             return M05Native.CopyOwnedUtf8AndFree(ref owned);
         }
         finally

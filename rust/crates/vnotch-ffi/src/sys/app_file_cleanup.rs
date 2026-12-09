@@ -17,6 +17,23 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 static ACTIVE_LEASES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
+/// Protects a live native operation's files until completion or unwinding.
+pub struct CleanupLease(String);
+
+impl CleanupLease {
+    /// Acquires protection before an operation creates its temporary files.
+    #[must_use]
+    pub fn acquire(path: &Path) -> Self {
+        let path = path.to_string_lossy().into_owned();
+        let _ = manage_cleanup_lease(0, &path);
+        Self(path)
+    }
+}
+
+impl Drop for CleanupLease {
+    fn drop(&mut self) { let _ = manage_cleanup_lease(1, &self.0); }
+}
+
 /// Resolves `raw` via Win32 `GetFullPathNameW` and trims trailing directory separators (except drive roots).
 #[must_use]
 pub fn normalize_win32_full_path(raw: &str) -> Option<String> {

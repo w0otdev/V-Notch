@@ -1,94 +1,33 @@
 using System.IO;
-using System.Text.Json;
 using VNotch.Interop;
-
 namespace VNotch.Services.Translation;
 
-/// <summary>
-/// Registry and UI manifest store for user-imported GGUF translation models backed by Rust <c>vn_translation_model_import_custom</c>.
-/// </summary>
+/// <summary>UI profile adapter over the native custom-model registry.</summary>
 internal sealed class CustomTranslationModels
 {
-    private const int MaxManifestBytes = 8192;
-    private const int MinGgufBytes = 24;
-    private const int MaxDisplayNameLength = 128;
-
-    internal static CustomTranslationModels Shared { get; } =
-        new(Path.Combine(AppPaths.LocalAppDataRoot, "translation-models"));
-
+    internal static CustomTranslationModels Shared { get; } = new(Path.Combine(AppPaths.LocalAppDataRoot, "translation-models"));
     private readonly string _root;
-    private readonly object _sync = new();
-    private readonly Dictionary<string, TranslationModelProfile> _profiles = new();
-    private TranslationModelProfile[] _profilesSnapshot = [];
-
-    private sealed record Manifest(
-        string Name,
-        long Size,
-        string Hash,
-        TranslationPromptKind PromptKind,
-        string? ModelPath = null);
-
-    internal TranslationModelProfile[] Profiles
-    {
-        get
-        {
-            lock (_sync)
-            {
-                return _profilesSnapshot;
-            }
-        }
-    }
-
-    internal CustomTranslationModels(string root)
-    {
-        _root = Path.GetFullPath(root);
-        LoadExistingManifests();
-    }
-
-    internal void Forget(string id)
-    {
-        lock (_sync)
-        {
-            _profiles.Remove(id);
-            _profilesSnapshot = [.. _profiles.Values];
-        }
-    }
-
-    internal async Task<TranslationModelProfile> ImportAsync(
-        string source,
-        TranslationPromptKind kind,
-        CancellationToken ct,
-        IProgress<double>? progress = null)
+    private readonly CustomModelRegistrySafeHandle _registry;
+    private sealed record Manifest(string Name, long Size, string Hash, TranslationPromptKind PromptKind, string? ModelPath = null);
+    private sealed record Entry(string Id, Manifest Manifest);
+    internal CustomTranslationModels(string root) { _root = Path.GetFullPath(root); _registry = CustomModelRegistrySafeHandle.Create(_root); }
+    internal TranslationModelProfile[] Profiles => _registry.Command<Entry[]>(new { operation = "list" }).Select(entry =>
+        new TranslationModelProfile(entry.Id, "", entry.Manifest.Hash, [new(entry.Manifest.ModelPath ?? "model.gguf", "", entry.Manifest.Size, entry.Manifest.Hash)])
+        { DisplayName = entry.Manifest.Name, IsCustom = true, PromptKind = entry.Manifest.PromptKind }).ToArray();
+    internal void Forget(string id) => _registry.Command<bool>(new { operation = "forget", id });
+    internal async Task<TranslationModelProfile> ImportAsync(string source, TranslationPromptKind kind, CancellationToken ct, IProgress<double>? progress = null)
     {
         ct.ThrowIfCancellationRequested();
-        Directory.CreateDirectory(_root);
-        TranslationModelProfile imported = await RustTranslationEngine
-            .ImportCustomModelAsync(_root, source, kind, ct)
-            .ConfigureAwait(false);
-        string directory = Path.Combine(_root, imported.Id);
-        using var lease = AppFileCleanupService.Protect(directory);
+        TranslationModelProfile imported = await RustTranslationEngine.ImportCustomModelAsync(_root, source, kind, ct).ConfigureAwait(false);
         bool committed = false;
         try
         {
             ct.ThrowIfCancellationRequested();
-            TranslationModelStore.Asset asset = imported.Assets[0];
-            var manifest = new Manifest(imported.DisplayName, asset.Size, imported.Revision, kind);
-            await File.WriteAllTextAsync(Path.Combine(directory, "verified.txt"), imported.Revision, ct)
-                .ConfigureAwait(false);
-            string partPath = Path.Combine(directory, "custom.json.part");
-            string manifestPath = Path.Combine(directory, "custom.json");
-            await File.WriteAllTextAsync(partPath, JsonSerializer.Serialize(manifest), ct)
-                .ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
-            File.Move(partPath, manifestPath, overwrite: true);
             progress?.Report(100d);
             ct.ThrowIfCancellationRequested();
-            lock (_sync)
-            {
-                _profiles[imported.Id] = imported;
-                _profilesSnapshot = [.. _profiles.Values];
-            }
-
+            var asset = imported.Assets[0];
+            _registry.Command<bool>(new { operation = "commit", id = imported.Id,
+                manifest = new Manifest(imported.DisplayName, asset.Size, imported.Revision, kind) });
             committed = true;
             return imported;
         }
@@ -96,112 +35,9 @@ internal sealed class CustomTranslationModels
         {
             if (!committed)
             {
-                CleanupDirectory(directory);
+                try { _registry.Command<bool>(new { operation = "rollback", id = imported.Id }); }
+                catch (Exception ex) { VNotch.Services.RuntimeLog.Warn("CUSTOM-MODEL", $"Import rollback failed: {ex.Message}"); }
             }
-        }
-    }
-
-    private void LoadExistingManifests()
-    {
-        if (!Directory.Exists(_root))
-        {
-            return;
-        }
-
-        foreach (string directory in Directory.EnumerateDirectories(_root, "custom-*"))
-        {
-            string id = Path.GetFileName(directory);
-            if (!IsValidId(id))
-            {
-                continue;
-            }
-
-            TryLoadManifest(directory, id);
-        }
-    }
-
-    private void TryLoadManifest(string directory, string id)
-    {
-        try
-        {
-            string path = Path.Combine(directory, "custom.json");
-            if (!File.Exists(path) || new FileInfo(path).Length > MaxManifestBytes)
-            {
-                return;
-            }
-
-            var manifest = JsonSerializer.Deserialize<Manifest>(File.ReadAllText(path));
-            string manifestHash = manifest?.Hash ?? string.Empty;
-            if (manifest == null ||
-                string.IsNullOrWhiteSpace(manifest.Name) ||
-                manifest.Name.Length > MaxDisplayNameLength ||
-                manifest.Size <= MinGgufBytes ||
-                !IsValidSha256Hex(manifestHash) ||
-                !Enum.IsDefined(manifest.PromptKind))
-            {
-                return;
-            }
-
-            _profiles[id] = CreateProfile(id, manifest);
-            _profilesSnapshot = [.. _profiles.Values];
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            // Ignore unreadable or corrupt custom manifests.
-        }
-    }
-
-    private static unsafe bool IsValidId(string id) =>
-        M11Native.WithUtf8(id, static utf8 =>
-        {
-            byte valid = 0;
-            fixed (byte* p = utf8)
-            {
-                return M11Native.vn_custom_translation_models_is_valid_id_v2(p, (uint)utf8.Length, &valid) == 0 &&
-                       valid != 0;
-            }
-        });
-
-    private static unsafe bool IsValidSha256Hex(string hash) =>
-        M11Native.WithUtf8(hash, static utf8 =>
-        {
-            byte valid = 0;
-            fixed (byte* p = utf8)
-            {
-                return M11Native.vn_custom_translation_models_is_valid_sha256_hex_v2(p, (uint)utf8.Length, &valid) == 0 &&
-                       valid != 0;
-            }
-        });
-
-    private static TranslationModelProfile CreateProfile(string id, Manifest manifest) =>
-        new(id, string.Empty, manifest.Hash, [new(manifest.ModelPath ?? "model.gguf", string.Empty, manifest.Size, manifest.Hash)])
-        {
-            DisplayName = manifest.Name,
-            IsCustom = true,
-            PromptKind = manifest.PromptKind,
-        };
-
-    private static void CleanupDirectory(string directory)
-    {
-        foreach (string name in new[] { "model.gguf", "verified.txt", "custom.json.part", "custom.json" })
-        {
-            try
-            {
-                File.Delete(Path.Combine(directory, name));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Best-effort staging cleanup.
-            }
-        }
-
-        try
-        {
-            Directory.Delete(directory);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best-effort staging directory cleanup.
         }
     }
 }

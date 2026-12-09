@@ -1,9 +1,13 @@
 //! M10 (`media` + `lyrics`) C ABI 2.2 exports and PODs.
 
 mod abi_v2;
+mod download_abi;
+mod identity_abi;
+pub use identity_abi::*;
 mod pods;
 
 pub use abi_v2::*;
+pub use download_abi::*;
 pub use pods::{
     VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLogicalSessionChangeReq,
     VnProgressRenderEvalOut, VnProgressRenderEvalReq, VnProgressTickPod, VnSubtitleFetchRequest,
@@ -350,7 +354,12 @@ mod tests {
 
         let mut is_browser = 0u8;
         assert_eq!(
-            vn_media_is_browser_progress_source_v2(0, b"Helium.exe".as_ptr(), 10, &raw mut is_browser),
+            vn_media_is_browser_progress_source_v2(
+                0,
+                b"Helium.exe".as_ptr(),
+                10,
+                &raw mut is_browser
+            ),
             0
         );
         assert_eq!(is_browser, 1);

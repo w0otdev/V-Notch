@@ -79,7 +79,7 @@ mod tests {
         };
         assert_eq!(vn_abi_query(info_sz, &raw mut info), VN_OK);
         assert_eq!({ info.major }, 2);
-        assert_eq!({ info.minor }, 2);
+        assert_eq!({ info.minor }, 3);
         assert_eq!(vn_abi_query(info_sz, null_mut()), VN_ERR_INVALID_ARG);
     }
 

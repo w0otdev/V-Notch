@@ -457,6 +457,7 @@ public partial class MainWindow
     {
         if (_cleanedUp || !_isExpanded) return;
         CloseDisplayConfigMenu();
+        CloseBluetoothMenu();
 
         if (_networkConfigPopup != null)
         {

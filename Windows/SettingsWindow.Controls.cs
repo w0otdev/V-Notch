@@ -1653,18 +1653,7 @@ public partial class SettingsWindow
             var exePath = Environment.ProcessPath;
             if (string.IsNullOrEmpty(exePath)) return;
 
-            using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences");
-            if (key != null)
-            {
-                if (preference == 0)
-                {
-                    key.DeleteValue(exePath, false);
-                }
-                else
-                {
-                    key.SetValue(exePath, $"GpuPreference={preference};");
-                }
-            }
+            VNotch.Interop.DesktopMaintenanceNative.Execute<bool>(new { operation = "gpuPreference", path = exePath, preference });
         }
         catch (Exception ex)
         {

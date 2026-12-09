@@ -1296,9 +1296,18 @@
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <ctrl:ActionBorder x:Name="BatterySection" Grid.Column="0" AutomationProperties.Name="Battery"
+                            <ctrl:ActionBorder x:Name="BluetoothStatusButton" Grid.Column="0" Width="28" Height="24"
+                                    AutomationProperties.Name="Bluetooth" ToolTip="Bluetooth" Background="Transparent"
+                                    Cursor="Hand" CornerRadius="6" Click="BluetoothStatus_Click" Opacity="0" Visibility="Collapsed">
+                                <Border.RenderTransform><TranslateTransform x:Name="BluetoothStatusTranslate" Y="-4"/></Border.RenderTransform>
+                                <Viewbox Width="12" Height="17" Stretch="Uniform" IsHitTestVisible="False">
+                                    <Path Fill="{x:Static svc:UiPalette.PrimaryBrush}" Data="M17.71,7.71L12,2h-1v7.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L11,14.41V22h1l5.71-5.71L13.41,12L17.71,7.71z M13,5.83l1.88,1.88L13,9.59V5.83z M14.88,16.29L13,18.17v-3.76L14.88,16.29z"/>
+                                </Viewbox>
+                            </ctrl:ActionBorder>
+                            <ctrl:ActionBorder x:Name="BatterySection" Grid.Column="1" AutomationProperties.Name="Battery"
                                     Cursor="Hand"
                                     Background="Transparent"
                                     Click="Battery_Click"
@@ -1390,7 +1399,7 @@
                                 </StackPanel>
                             </ctrl:ActionBorder>
 
-                            <ctrl:ActionBorder x:Name="NetworkStatusButton" Grid.Column="1" AutomationProperties.Name="Network"
+                            <ctrl:ActionBorder x:Name="NetworkStatusButton" Grid.Column="2" AutomationProperties.Name="Network"
                                     Width="24" Height="24"
                                     Margin="2,0,0,0"
                                     CornerRadius="12"
@@ -1463,7 +1472,7 @@
                                 </Viewbox>
                             </ctrl:ActionBorder>
 
-                            <ctrl:ActionBorder x:Name="DisplayStatusButton" Grid.Column="2" AutomationProperties.Name="Display"
+                            <ctrl:ActionBorder x:Name="DisplayStatusButton" Grid.Column="3" AutomationProperties.Name="Display"
                                               Width="24" Height="24" Margin="2,0,0,0" CornerRadius="12"
                                               Background="#01FFFFFF" Cursor="Hand"
                                               Click="DisplayStatus_Click" MouseEnter="DisplayStatus_MouseEnter" MouseLeave="DisplayStatus_MouseLeave"
@@ -1479,7 +1488,7 @@
                                 </Viewbox>
                             </ctrl:ActionBorder>
 
-                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="3" AutomationProperties.Name="Update Available"
+                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="4" AutomationProperties.Name="Update Available"
                                     Width="24" Height="24"
                                     Background="Transparent"
                                     Cursor="Hand"
@@ -1513,7 +1522,7 @@
                             </ctrl:ActionBorder>
 
                             <!-- Reserve the shared 24-DIP Settings action with balanced optical spacing. -->
-                            <Border Grid.Column="4" Width="26" Height="24" IsHitTestVisible="False"/>
+                            <Border Grid.Column="5" Width="26" Height="24" IsHitTestVisible="False"/>
                         </Grid>
                     </ContentControl>
 

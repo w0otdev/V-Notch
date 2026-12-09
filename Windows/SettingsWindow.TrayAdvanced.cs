@@ -11,7 +11,7 @@ namespace VNotch;
 public partial class SettingsWindow
 {
     private static readonly string SeenTraySettingsPath = Path.Combine(AppPaths.LocalAppDataRoot, "seen-tray-settings.txt");
-    private readonly HashSet<string> _seenTraySettings = new(StringComparer.Ordinal);
+    private readonly VNotch.Interop.SettingNoticesSafeHandle _seenTraySettings = VNotch.Interop.SettingNoticesSafeHandle.Create(SeenTraySettingsPath);
 
     private void LoadTrayAdvanced(NotchSettings settings)
     {
@@ -52,12 +52,6 @@ public partial class SettingsWindow
 
     private void InitializeTrayBadges()
     {
-        try
-        {
-            if (File.Exists(SeenTraySettingsPath))
-                _seenTraySettings.UnionWith(File.ReadAllLines(SeenTraySettingsPath));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Intentionally ignored. */ }
         AddTrayBadge(TrayTextBadgeHost, "capture-text-v1", TrayTextRow);
         AddTrayBadge(TrayImagesBadgeHost, "capture-images-v1", TrayImagesRow);
         AddTrayBadge(TrayFilesBadgeHost, "capture-files-v1", TrayFilesRow);
@@ -71,23 +65,7 @@ public partial class SettingsWindow
     internal bool TryMarkSettingNoticeSeen(string key)
     {
         if (!_seenTraySettings.Add(key)) return false;
-        PersistSeenTraySettings();
         return true;
-    }
-
-    private void PersistSeenTraySettings()
-    {
-        string tempPath = SeenTraySettingsPath + ".tmp";
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(SeenTraySettingsPath)!);
-            File.WriteAllLines(tempPath, _seenTraySettings);
-            File.Move(tempPath, SeenTraySettingsPath, overwrite: true);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch (IOException) { /* Intentionally ignored. */ }
-        }
     }
 
     private void AddTrayBadge(Panel panel, string key, FrameworkElement? hoverTarget = null)
@@ -181,8 +159,7 @@ public partial class SettingsWindow
                 scale.BeginAnimation(ScaleTransform.ScaleXProperty, Motion(size, 0.9, 180));
                 scale.BeginAnimation(ScaleTransform.ScaleYProperty, Motion(size, 0.9, 180));
             }
-            PersistSeenTraySettings();
-        }
+            }
         target.MouseEnter += (_, _) => Dismiss();
         target.GotKeyboardFocus += (_, _) => Dismiss();
     }

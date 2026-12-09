@@ -1350,4 +1350,23 @@
   "network.turnOffWifi": "Wi-Fi 끄기",
   "network.clickToEnable": "꺼짐 · 클릭하여 켜기",
   "network.clickToDisable": "켜짐 · 클릭하여 끄기"
+,
+  "battery.wireless.title": "무선 기기 배터리",
+  "battery.wireless.loading": "연결된 기기 확인 중…",
+  "battery.wireless.empty": "배터리 잔량을 보고하는 연결된 기기가 없습니다.",
+  "battery.wireless.unavailable": "기기의 배터리 잔량을 읽을 수 없습니다.",
+  "battery.wireless.settings": "배터리 설정…",
+  "battery.wireless.bluetoothSettings": "Bluetooth 설정…",
+  "battery.wireless.controller": "Xbox 컨트롤러 {0}",
+  "battery.wireless.asleep": "절전 중",
+  "battery.wireless.level.empty": "방전됨",
+  "battery.wireless.level.low": "낮음",
+  "battery.wireless.level.medium": "보통",
+  "battery.wireless.level.full": "가득 참"
+,
+  "bluetooth.menu.devices": "Devices",
+  "bluetooth.menu.loading": "Checking…",
+  "bluetooth.menu.empty": "No connected wireless devices.",
+  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
+  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
 }

@@ -128,6 +128,8 @@ pub struct CurrencyConversionResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomModelProfile {
+    /// Display title bounded to the persisted metadata limit.
+    pub display_name: String,
     /// Derived model identifier (`"custom-<slug>"`).
     pub model_id: String,
     /// Prompt format family (`"general"`, `"translategemma"`, `"hunyuan"`).
@@ -557,6 +559,8 @@ pub fn import_custom_gguf(
             .map_err(|e| VnCoreError::Failure(format!("copy GGUF failed: {e}")))?;
     }
     Ok(CustomModelProfile {
+        display_name: vnotch_core::translation::custom_manifest::display_name(
+            source_path.file_stem().and_then(|s| s.to_str()).unwrap_or(orig_name)),
         model_id,
         prompt_kind: prompt_kind_label(prompt_kind).to_owned(),
         file_name,

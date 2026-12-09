@@ -760,7 +760,15 @@ public partial class MainWindow
         double settingsY = targetView == VNotch.Models.NotchView.Secondary ? 0 : restY;
         var duration = new Duration(TimeSpan.FromMilliseconds(show ? 340 : 220));
         var settingsDelay = show ? TimeSpan.FromMilliseconds(56) : TimeSpan.Zero;
-        if (!showNetwork) CloseDisplayConfigMenu();
+        if (!showNetwork) { CloseDisplayConfigMenu(); CloseBluetoothMenu(); }
+        BluetoothStatusButton.IsHitTestVisible = showNetwork;
+        BluetoothStatusButton.Focusable = showNetwork;
+        if (showNetwork) BluetoothStatusButton.Visibility = Visibility.Visible;
+        RetargetChromeValue(BluetoothStatusButton, OpacityProperty, showNetwork ? 1 : 0, duration, animate, () =>
+        {
+            if (version == _statusBarRevealVersion && !showNetwork) BluetoothStatusButton.Visibility = Visibility.Collapsed;
+        });
+        RetargetChromeValue(BluetoothStatusTranslate, TranslateTransform.YProperty, showNetwork ? restY : -6, duration, animate);
 
         if (!show || !showUpdate)
         {

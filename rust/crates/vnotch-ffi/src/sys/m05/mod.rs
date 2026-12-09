@@ -32,6 +32,7 @@ pub mod notifications;
 pub mod power;
 pub mod privacy;
 pub mod weather;
+pub mod wireless_battery;
 
 pub use ai_usage::*;
 pub use countdown::*;
@@ -335,3 +336,5 @@ impl ActorCancel {
         Arc::clone(&self.notify)
     }
 }
+
+pub(crate) mod bluetooth_menu;

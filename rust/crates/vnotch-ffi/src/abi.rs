@@ -256,7 +256,7 @@ const ABI_CAPABILITIES_SIZE: u32 = 24;
 #[cfg(feature = "ffi-exports")]
 const ABI_MAJOR: u32 = 2;
 #[cfg(feature = "ffi-exports")]
-const ABI_MINOR: u32 = 2;
+const ABI_MINOR: u32 = 3;
 #[cfg(feature = "ffi-exports")]
 const REGISTRY_HANDLE_VERSION: u32 = 1;
 #[cfg(feature = "ffi-exports")]
@@ -438,7 +438,7 @@ mod tests {
         assert_eq!(vn_abi_query(24, &raw mut info), VnStatus::Ok as i32);
         assert_eq!({ info.size }, 24);
         assert_eq!({ info.major }, 2);
-        assert_eq!({ info.minor }, 2);
+        assert_eq!({ info.minor }, 3);
         assert_eq!({ info.pointer_size }, ABI_POINTER_SIZE);
         assert_eq!({ info.registry_handle_version }, 1);
         assert_eq!({ info.status_version }, 1);
@@ -462,7 +462,7 @@ mod tests {
         assert_eq!(vn_abi_capabilities(&raw mut caps), VnStatus::Ok as i32);
         assert_eq!(caps.size, 24);
         assert_eq!(caps.backend_id, 2);
-        assert_eq!(caps.abi_minor, 2);
+        assert_eq!(caps.abi_minor, 3);
 
         let buf = VnOwnedBytes::from_string("hello".to_owned()).unwrap();
         assert_eq!(vn_free_bytes(buf.ptr, buf.len), VnStatus::Ok as i32);

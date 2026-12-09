@@ -5,7 +5,11 @@
     reason = "Every extern \"system\" FFI export validates pointer nullness, lengths, and alignment inside ffi_guard"
 )]
 
+mod install_bridge;
+mod uninstall_bridge;
+pub use uninstall_bridge::*;
 mod pods;
+pub use install_bridge::*;
 
 use std::path::{Path, PathBuf};
 
@@ -419,8 +423,8 @@ pub extern "system" fn vn_setup_read_manifest(
         ensure_out_ptr(out_entries_json)?;
         write_out(out_entries_json, VnOwnedBytes::empty())?;
         let dir = read_utf8(dir_utf8, dir_len)?;
-        let entries =
-            read_manifest_from_dir(Path::new(dir), &Win32ReparseInspector).map_err(|ref e| to_status(e))?;
+        let entries = read_manifest_from_dir(Path::new(dir), &Win32ReparseInspector)
+            .map_err(|ref e| to_status(e))?;
         let json = serde_json::to_string(&entries).map_err(|_| VnStatus::Fail)?;
         write_out(
             out_entries_json,
@@ -431,11 +435,7 @@ pub extern "system" fn vn_setup_read_manifest(
 
 /// Runs one native install-cleanup action (`0 = RuntimeLogs`, `1 = TempArtifacts`, `2 = InstalledAppFiles`) (`vn_setup_cleanup_action`).
 #[unsafe(no_mangle)]
-pub extern "system" fn vn_setup_cleanup_action(
-    op: u32,
-    dir_utf8: *const u8,
-    dir_len: u32,
-) -> i32 {
+pub extern "system" fn vn_setup_cleanup_action(op: u32, dir_utf8: *const u8, dir_len: u32) -> i32 {
     ffi_guard(|| {
         let opt_dir = read_opt_utf8(dir_utf8, dir_len)?;
         match op {
@@ -735,3 +735,9 @@ mod tests {
         assert_eq!(vn_session_destroy(session), VnStatus::Ok as i32);
     }
 }
+
+mod maintenance_abi;
+pub use maintenance_abi::*;
+
+mod setup_utilities;
+pub use setup_utilities::*;

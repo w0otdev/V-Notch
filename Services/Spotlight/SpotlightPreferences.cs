@@ -216,11 +216,9 @@ internal sealed class SpotlightPreferences : IDisposable
             return _standaloneEngine;
         }
 
-        JsonElement? existing = TryReadJson(_standalonePath);
         string config = JsonSerializer.Serialize(new
         {
             prefsPath = _standalonePath,
-            preferences = existing,
         });
         _standaloneEngine = SpotlightEngineHandle.Create(0, config);
         return _standaloneEngine;
@@ -271,24 +269,6 @@ internal sealed class SpotlightPreferences : IDisposable
         }
 
         return false;
-    }
-
-    private static JsonElement? TryReadJson(string? path)
-    {
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
-        {
-            return null;
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllText(path));
-            return doc.RootElement.Clone();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return null;
-        }
     }
 
     private static object SerializeItem(SpotlightSearchItem item) => new

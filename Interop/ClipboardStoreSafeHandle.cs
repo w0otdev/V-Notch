@@ -77,7 +77,7 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         });
     }
 
-    internal (ulong QueryId, M08Postcard.SearchPageResult Page) Search(string query, string category, int offset, int count, long nowUtcTicks)
+    internal (ulong QueryId, M08Postcard.SearchPageResult Page) Search(string query, string category, int offset, int count, long nowUtcTicks, bool includeArchived = false)
     {
         return UseHandle(rawHandle => M08Native.WithUtf8Pair(query, category, (qPtr, qLen, cPtr, cLen) =>
         {
@@ -90,6 +90,7 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
                 Offset = offset,
                 Count = count,
                 NowUtcTicks = nowUtcTicks,
+                SearchFlags = includeArchived ? 1 : 0,
             };
             int status = M08Native.vn_clipboard_store_search(rawHandle, &req, out ulong queryId, out var owned);
             try

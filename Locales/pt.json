@@ -1350,4 +1350,23 @@
   "network.turnOffWifi": "Desativar Wi-Fi",
   "network.clickToEnable": "Desligado · Clique para ativar",
   "network.clickToDisable": "Ligado · Clique para desativar"
+,
+  "battery.wireless.title": "Baterias dos dispositivos sem fio",
+  "battery.wireless.loading": "Verificando os dispositivos conectados…",
+  "battery.wireless.empty": "Nenhum dispositivo conectado informa o nível da bateria.",
+  "battery.wireless.unavailable": "Não foi possível ler o nível das baterias.",
+  "battery.wireless.settings": "Configurações da bateria…",
+  "battery.wireless.bluetoothSettings": "Configurações de Bluetooth…",
+  "battery.wireless.controller": "Controle Xbox {0}",
+  "battery.wireless.asleep": "Em repouso",
+  "battery.wireless.level.empty": "Descarregada",
+  "battery.wireless.level.low": "Baixa",
+  "battery.wireless.level.medium": "Média",
+  "battery.wireless.level.full": "Cheia"
+,
+  "bluetooth.menu.devices": "Devices",
+  "bluetooth.menu.loading": "Checking…",
+  "bluetooth.menu.empty": "No connected wireless devices.",
+  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
+  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
 }

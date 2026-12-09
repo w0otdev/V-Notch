@@ -14,6 +14,7 @@ use super::pods::{
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
+use crate::sys::m05::wireless_battery;
 use crate::sys::m05::{BtNotifyCommandInput, PowerBtMonitorHost};
 
 static POWER_BT_HOSTS: HandleRegistry<PowerBtMonitorHost> = HandleRegistry::new();
@@ -109,6 +110,27 @@ pub extern "system" fn vn_power_bt_snapshot_devices(
         let host = POWER_BT_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         let devices = host.snapshot_devices();
         // SAFETY: `write_owned_json` validates non-null and aligned `out_json`.
+        unsafe { write_owned_json(out_json, &devices) }
+    })
+}
+
+/// Reads the wireless battery list used by Control Center.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "write_owned_json checks pointer nullness and alignment"
+)]
+pub extern "system" fn vn_power_wireless_snapshot_devices(
+    handle: i64,
+    out_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_json.is_null() || !out_json.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let host = POWER_BT_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
+        let devices = wireless_battery::snapshot(&host);
+        // SAFETY: The caller provides a writable output checked for nullness and alignment.
         unsafe { write_owned_json(out_json, &devices) }
     })
 }
@@ -314,4 +336,68 @@ fn snapshot_from_pod(p: VnBatterySnapshotPod) -> BatterySnapshot {
         power_watts: p.power_watts,
         has_power_rate: p.has_power_rate != 0,
     }
+}
+
+/// Queries (0), disables (1) or enables (2) the Bluetooth radios.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Output is checked before writing inside ffi_guard"
+)]
+pub extern "system" fn vn_bluetooth_radio(operation: u32, out_json: *mut VnOwnedBytes) -> i32 {
+    ffi_guard(|| {
+        if out_json.is_null() || !out_json.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: The caller supplies a writable aligned output.
+        unsafe {
+            out_json.write(VnOwnedBytes::empty());
+        }
+        let snapshot =
+            crate::sys::m05::bluetooth_menu::radio(operation).map_err(|e| VnStatus::from(&e))?;
+        // SAFETY: The writable output was checked above.
+        unsafe { write_owned_json(out_json, &snapshot) }
+    })
+}
+
+/// Applies native source selection to caller-supplied readings; null means reuse system snapshot.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Validated pointer helpers are used inside ffi_guard"
+)]
+pub extern "system" fn vn_power_select_source(
+    json: *const u8,
+    len: u32,
+    out: *mut VnOwnedBytes,
+) -> i32 {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        system: BatterySnapshot,
+        device_id: String,
+        devices: Vec<vnotch_core::power::BluetoothBatteryDevice>,
+    }
+    ffi_guard(|| {
+        // SAFETY: Helper validates non-null and naturally aligned output.
+        unsafe { write_aligned_pod(out, VnOwnedBytes::empty()) }?;
+        if len > 262_144 {
+            return Err(VnStatus::LimitExceeded);
+        }
+        // SAFETY: Helper checks the input slice and UTF-8 encoding.
+        let text = unsafe { read_utf8_slice(json, len) }?;
+        let request: Request = serde_json::from_str(text).map_err(|_| VnStatus::InvalidArg)?;
+        let selected = vnotch_core::power::select_battery_source(
+            &request.system,
+            &request.device_id,
+            &request.devices,
+        );
+        let result = if selected == request.system {
+            None
+        } else {
+            Some(selected)
+        };
+        // SAFETY: Output validated above; helper returns caller-owned bytes.
+        unsafe { write_owned_json(out, &result) }
+    })
 }

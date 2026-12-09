@@ -84,6 +84,7 @@ public partial class MainWindow
         if (_displayConfigPopup is { IsOpen: true }) { CloseDisplayConfigMenu(); return; }
         FinishClosingDisplayPopupImmediately();
         CloseNetworkConfigMenu();
+        CloseBluetoothMenu();
         ++_displayBrightnessVersion;
         _displayBrightnessTarget = null;
         _nightLightEnabled = null;

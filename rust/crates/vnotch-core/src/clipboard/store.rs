@@ -1386,6 +1386,15 @@ impl ClipboardStore {
         Ok(deleted)
     }
 
+    /// Deletes selected tray entries while preserving pinned, archived and personal entries.
+    /// # Errors
+    /// Returns a persistence failure from the same serialized write transaction.
+    pub fn delete_unprotected_entries(&mut self, ids: &[EntryId]) -> Result<Vec<EntryId>, VnCoreError> {
+        let allowed: Vec<_> = ids.iter().copied().filter(|id| self.index.get(*id)
+            .is_some_and(|entry| !entry.is_pinned && !entry.is_archived && !entry.is_personal)).collect();
+        self.delete_entries(&allowed)
+    }
+
     /// Applies pin, archive, group replacement, and/or group addition across `req.ids` in one transaction.
     ///
     /// # Errors
@@ -3373,6 +3382,26 @@ mod tests {
         assert_eq!(cleared, vec![pub_unpinned.id]);
         assert!(store.get_entry(pub_unpinned.id).is_none());
         assert!(store.get_entry(pub_pinned.id).is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn selected_tray_clear_keeps_protected_entries() {
+        let root = temp_store_root("selected_tray_clear");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        assert!(store.unlock_personal("123456", true).unwrap().succeeded());
+        let public = import_text_entry(&mut store, "clear me", None);
+        let pinned = import_text_entry(&mut store, "keep pinned", None);
+        let archived = import_text_entry(&mut store, "keep archived", None);
+        let personal = import_text_entry(&mut store, "keep personal", Some("Personal"));
+        store.set_pinned(pinned.id, true).unwrap();
+        store.set_archived(archived.id, true).unwrap();
+        let removed = store.delete_unprotected_entries(&[public.id, pinned.id, archived.id, personal.id, public.id]).unwrap();
+        assert_eq!(removed, vec![public.id]);
+        assert!(store.get_entry(pinned.id).is_some());
+        assert!(store.get_entry(archived.id).is_some());
+        assert!(store.get_entry(personal.id).is_some());
         let _ = fs::remove_dir_all(&root);
     }
 
