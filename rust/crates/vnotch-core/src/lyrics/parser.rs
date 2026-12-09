@@ -485,7 +485,10 @@ fn strip_angle_tags(input: &str) -> String {
     out
 }
 
-fn decode_input_text(bytes: &[u8], utf16_le: bool) -> Result<std::borrow::Cow<'_, str>, VnCoreError> {
+fn decode_input_text(
+    bytes: &[u8],
+    utf16_le: bool,
+) -> Result<std::borrow::Cow<'_, str>, VnCoreError> {
     if utf16_le {
         return decode_utf16_bytes(bytes, false).map(std::borrow::Cow::Owned);
     }
@@ -501,7 +504,10 @@ fn decode_input_text(bytes: &[u8], utf16_le: bool) -> Result<std::borrow::Cow<'_
         .map_err(|_| VnCoreError::InvalidArg("invalid UTF-8 input"))
 }
 
-fn decode_text_strict(bytes: &[u8], utf16_le: bool) -> Result<std::borrow::Cow<'_, str>, VnCoreError> {
+fn decode_text_strict(
+    bytes: &[u8],
+    utf16_le: bool,
+) -> Result<std::borrow::Cow<'_, str>, VnCoreError> {
     if utf16_le {
         return decode_utf16_bytes(bytes, false).map(std::borrow::Cow::Owned);
     }
@@ -528,13 +534,17 @@ fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> Result<String, VnCoreEr
 
 fn parse_lrc_timestamp(ts: &str) -> Option<i64> {
     let colon_idx = ts.find(':')?;
-    let dot_idx = ts.find('.')?;
+    let dot_idx = ts.find('.').unwrap_or(ts.len());
     if colon_idx < 1 || dot_idx < colon_idx {
         return None;
     }
     let minutes = parse_positive_int(&ts[..colon_idx])?;
     let seconds = parse_positive_int(&ts[colon_idx + 1..dot_idx])?;
-    let mut frac_str = &ts[dot_idx + 1..];
+    let mut frac_str = if dot_idx < ts.len() {
+        &ts[dot_idx + 1..]
+    } else {
+        "0"
+    };
     if frac_str.len() > 3 {
         frac_str = &frac_str[..3];
     }
@@ -1502,6 +1512,23 @@ mod tests {
         let (plain, words) = parse_enhanced(20_000_000, "Plain text");
         assert_eq!(plain, "Plain text");
         assert_eq!(words, []);
+    }
+
+    #[test]
+    fn lrc_whole_seconds_match_zero_fraction_without_accepting_malformed_times() {
+        for (whole, fractional) in [
+            ("[00:01]lyrics", "[00:01.00]lyrics"),
+            ("[02:35]line", "[02:35.000]line"),
+        ] {
+            assert_eq!(
+                parse_lyrics(whole.as_bytes(), false, LyricFormatKind::Lrc).unwrap(),
+                parse_lyrics(fractional.as_bytes(), false, LyricFormatKind::Lrc).unwrap()
+            );
+        }
+        assert_eq!(parse_lrc_timestamp("00:01"), Some(10_000_000));
+        for malformed in ["00:", "00:01.", "00:one", "00.01:02", ":01"] {
+            assert_eq!(parse_lrc_timestamp(malformed), None);
+        }
     }
 
     fn miri_safe_proptest_config() -> ProptestConfig {
