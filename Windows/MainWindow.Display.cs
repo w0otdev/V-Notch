@@ -80,9 +80,10 @@ public partial class MainWindow
 
     private void ToggleDisplayMenu()
     {
-        if (_cleanedUp || !_isExpanded || IsGreetingInteractionBlocked) return;
+        if (_cleanedUp || !_isExpanded || !_settings.ShowDisplayIndicator || IsGreetingInteractionBlocked) return;
         if (_displayConfigPopup is { IsOpen: true }) { CloseDisplayConfigMenu(); return; }
         FinishClosingDisplayPopupImmediately();
+        CloseBatteryMenu();
         CloseNetworkConfigMenu();
         ++_displayBrightnessVersion;
         _displayBrightnessTarget = null;

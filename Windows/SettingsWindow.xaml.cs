@@ -58,6 +58,7 @@ public partial class SettingsWindow : Window
 
     // Navigation sections
     private const string NavSectionAppearance = "Appearance";
+    private const string NavSectionControlCenter = "ControlCenter";
     private const string NavSectionSearching = "Searching";
     private const string NavSectionSkins = "Skins";
     private const string NavSectionBehavior = "Behavior";
@@ -334,7 +335,13 @@ public partial class SettingsWindow : Window
         EnableDebugModeCheck.IsChecked = _settings.EnableDebugMode;
         UpdateSpotlightHotkeyWarning();
         ShowBatteryCheck.IsChecked = _settings.ShowBatteryIndicator;
+        ShowNetworkCheck.IsChecked = _settings.ShowNetworkIndicator;
+        ShowDisplayCheck.IsChecked = _settings.ShowDisplayIndicator;
+        ShowSettingsButtonCheck.IsChecked = _settings.ShowSettingsButton;
+        ShowBatteryPercentageCheck.IsChecked = _settings.ShowBatteryPercentage;
+        LoadControlCenterOrder();
         PopulateBatterySources(preserveSelection: false);
+        UpdateControlCenterOptions();
         HideCameraCheck.Content = Loc.Get("settings.hideCamera");
         HideCameraHint.Text = Loc.Get("settings.hideCamera.hint");
         ClipboardHotkeyLabel.Text = Loc.Get("settings.clipboardHotkey");
@@ -404,6 +411,7 @@ public partial class SettingsWindow : Window
 
         // Navigation tooltips
         TooltipHelper.SetLocalizedTooltip(NavAppearance, "tooltip.nav.appearance");
+        TooltipHelper.SetLocalizedTooltip(NavControlCenter, "settings.controlCenter.hint");
         TooltipHelper.SetLocalizedTooltip(NavSkins, "tooltip.nav.skins");
         TooltipHelper.SetLocalizedTooltip(NavBehavior, "tooltip.nav.behavior");
         TooltipHelper.SetLocalizedTooltip(NavDevices, "tooltip.nav.devices");
@@ -537,6 +545,7 @@ public partial class SettingsWindow : Window
 
         NavSearchingText.Text = Loc.Get(LocKeySearching);
         NavAppearanceText.Text = Loc.Get("settings.nav.appearance");
+        NavControlCenterText.Text = Loc.Get("settings.nav.controlCenter");
         NavSkinsText.Text = Loc.Get("settings.nav.skins");
         NavBehaviorText.Text = Loc.Get("settings.nav.behavior");
         NavDevicesText.Text = Loc.Get("settings.nav.devices");
@@ -743,6 +752,16 @@ public partial class SettingsWindow : Window
         NotificationDurationSlider.Label = Loc.Get("settings.notificationDuration");
         NotificationDurationSlider.Description = Loc.Get("settings.notificationDuration.hint");
         ShowBatteryCheck.Content = Loc.Get("settings.showBattery");
+        ControlCenterHeader.Text = Loc.Get("settings.nav.controlCenter");
+        ControlCenterHint.Text = Loc.Get("settings.controlCenter.hint");
+        ControlCenterReorderHint.Text = Loc.Get("settings.controlCenter.reorder.hint");
+        ShowBatteryPercentageCheck.Content = Loc.Get("settings.controlCenter.showBatteryPercentage");
+        ShowNetworkCheck.Content = Loc.Get("settings.controlCenter.showNetwork");
+        ShowNetworkHint.Text = Loc.Get("settings.controlCenter.showNetwork.hint");
+        ShowDisplayCheck.Content = Loc.Get("settings.controlCenter.showDisplay");
+        ShowDisplayHint.Text = Loc.Get("settings.controlCenter.showDisplay.hint");
+        ShowSettingsButtonCheck.Content = Loc.Get("settings.controlCenter.showSettings");
+        ShowSettingsButtonHint.Text = Loc.Get("settings.controlCenter.showSettings.hint");
         ShowBatteryHint.Text = Loc.Get("settings.showBattery.hint");
         LanguageLabel.Text = Loc.Get("settings.language");
         LanguageHint.Text = Loc.Get("settings.language.hint");

@@ -68,7 +68,6 @@ public partial class MainWindow
         _isAnimating = true;
         SuspendSpotifyCanvasLifecycle();
         _lastViewSwitchUtc = DateTime.UtcNow;
-        _isScrollSessionLocked = true;
 
         HideMediaBackgroundOverlay();
         if (LyricsBlurBackground != null && LyricsBlurBackground.Visibility == Visibility.Visible)
@@ -155,7 +154,6 @@ public partial class MainWindow
         {
             if (generation != _viewTransitionGeneration) return;
             _isAnimating = false;
-            _isScrollSessionLocked = false;
             NotchBorder.IsHitTestVisible = true;
             if (!_isTimerView) return;
             TimerContent.Opacity = 1;
@@ -354,7 +352,6 @@ public partial class MainWindow
         _isTimerView = false;
         _isAnimating = true;
         _lastViewSwitchUtc = DateTime.UtcNow;
-        _isScrollSessionLocked = true;
 
         UpdateNavIconsActiveState();
         NavIconsBackground.BeginAnimation(OpacityProperty, null);
@@ -444,7 +441,6 @@ public partial class MainWindow
         {
             if (generation != _viewTransitionGeneration) return;
             _isAnimating = false;
-            _isScrollSessionLocked = false;
             NotchBorder.IsHitTestVisible = true;
             ExpandedContent.Opacity = 1;
             ExpandedContent.BeginAnimation(OpacityProperty, null);
@@ -594,7 +590,6 @@ public partial class MainWindow
         _isCameraView = false;
         _isAiUsageView = false;
         _isAnimating = true;
-        _isScrollSessionLocked = true;
         NotchBorder.IsHitTestVisible = false;
 
         // Invalidate and cancel in-flight content presenter sessions so any old callbacks are ignored
@@ -628,9 +623,8 @@ public partial class MainWindow
 
         Action onCompletedAction = () =>
         {
-            if (transitionId.HasValue && generation != _viewTransitionGeneration) return;
+            if (generation != _viewTransitionGeneration) return;
             _isAnimating = false;
-            _isScrollSessionLocked = false;
             NotchBorder.IsHitTestVisible = true;
             NotchBorder.BeginAnimation(WidthProperty, null);
             NotchBorder.BeginAnimation(HeightProperty, null);
@@ -731,6 +725,7 @@ public partial class MainWindow
 
         fade.Completed += (_, _) =>
         {
+            if (!ReferenceEquals(element.RenderTransform, group)) return;
             element.BeginAnimation(OpacityProperty, null);
             element.Opacity = 0;
             element.Visibility = Visibility.Collapsed;
@@ -745,6 +740,7 @@ public partial class MainWindow
 
     private void AnimateCountdownCompletionNavOut(Duration duration)
     {
+        int generation = _viewTransitionGeneration;
         if (NavIconsPanel.Visibility == Visibility.Visible || NavIconsPanel.Opacity > 0.01)
         {
             NavIconsPanel.BeginAnimation(OpacityProperty, null);
@@ -756,6 +752,7 @@ public partial class MainWindow
             Timeline.SetDesiredFrameRate(navSlide, VNotch.Services.AnimationConfig.TargetFps);
             navFade.Completed += (_, _) =>
             {
+                if (generation != _viewTransitionGeneration) return;
                 NavIconsPanel.BeginAnimation(OpacityProperty, null);
                 NavIconsPanel.Opacity = 0;
                 NavIconsPanel.Visibility = Visibility.Collapsed;
@@ -773,6 +770,7 @@ public partial class MainWindow
             Timeline.SetDesiredFrameRate(navBgFade, VNotch.Services.AnimationConfig.TargetFps);
             navBgFade.Completed += (_, _) =>
             {
+                if (generation != _viewTransitionGeneration) return;
                 NavIconsBackground.BeginAnimation(OpacityProperty, null);
                 NavIconsBackground.Opacity = 0;
                 NavIconsBackground.Visibility = Visibility.Collapsed;
@@ -1081,7 +1079,6 @@ public partial class MainWindow
         _isSecondaryView = false;
         _isAudioView = false;
         _lastViewSwitchUtc = DateTime.UtcNow;
-        _isScrollSessionLocked = true;
         NotchBorder.IsHitTestVisible = false;
 
         AnimateCountdownCompleteHover(false);
@@ -1149,6 +1146,7 @@ public partial class MainWindow
 
         overlayFade.Completed += (s, e) =>
         {
+            if (restartGen != _viewTransitionGeneration || !_isTimerView) return;
             DismissCountdownCompletion();
             CountdownCompleteOverlay.RenderTransform = null;
         };
@@ -1165,8 +1163,8 @@ public partial class MainWindow
 
         timerFadeIn.Completed += (s, e) =>
         {
+            if (restartGen != _viewTransitionGeneration || !_isTimerView) return;
             _isAnimating = false;
-            _isScrollSessionLocked = false;
             NotchBorder.IsHitTestVisible = true;
             TimerContent.BeginAnimation(OpacityProperty, null);
             if (!_isTimerView) return;
@@ -1185,7 +1183,7 @@ public partial class MainWindow
 
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render, () =>
             {
-                RestoreTimerContentOpacity();
+                if (restartGen == _viewTransitionGeneration && _isTimerView) RestoreTimerContentOpacity();
             });
         };
 
@@ -1243,7 +1241,6 @@ public partial class MainWindow
             _transitionCoordinator.CompleteTransition(transitionId);
             _transitionCoordinator.ForceState(VNotch.Models.NotchView.Compact, VNotch.Models.NotchShapeState.Collapsed, "CountdownDismissCompleted");
             _isAnimating = false;
-            _isScrollSessionLocked = false;
             NotchBorder.IsHitTestVisible = true;
 
             if (_isTimerView) return;
@@ -1320,6 +1317,7 @@ public partial class MainWindow
 
     private void AnimateCountdownCompleteOverlayOut(Action? onCompleted = null)
     {
+        int generation = _viewTransitionGeneration;
         _isCountdownCompleteVisible = false;
         AnimateCountdownCompleteHover(false);
 
@@ -1337,6 +1335,7 @@ public partial class MainWindow
 
         fade.Completed += (_, _) =>
         {
+            if (generation != _viewTransitionGeneration) return;
             DismissCountdownCompletion();
             CountdownCompleteOverlay.RenderTransform = null;
             onCompleted?.Invoke();
@@ -1449,6 +1448,7 @@ public partial class MainWindow
 
         fade.Completed += (_, _) =>
         {
+            if (!ReferenceEquals(content.RenderTransform, group)) return;
             content.BeginAnimation(OpacityProperty, null);
             content.Opacity = 1;
             content.RenderTransform = null;

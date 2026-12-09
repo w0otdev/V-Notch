@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["ffi-exports"]
-ffi-exports = ["dep:reqwest", "dep:tokio", "dep:windows", "dep:windows-core"]
+ffi-exports = ["dep:hidapi", "dep:reqwest", "dep:tokio", "dep:windows", "dep:windows-core"]
 
 [dependencies]
 vnotch-core = { path = "../vnotch-core" }
@@ -33,6 +33,9 @@ zeroize.workspace = true
 
 [dev-dependencies]
 p256.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"], optional = true }
 
 [lints]
 workspace = true

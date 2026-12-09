@@ -446,9 +446,9 @@ public partial class MainWindow
             DismissCountdownCompletion();
         }
 
-        if (_isVolumeIndicatorActive)
+        if (_isVolumeIndicatorActive || _isVolumeIndicatorExiting)
         {
-            DismissVolumeIndicatorImmediate(animateExit: true);
+            DismissVolumeIndicatorImmediate();
         }
 
         DismissTransientCompactNotifications();
@@ -1209,6 +1209,8 @@ public partial class MainWindow
         }
         CancelThumbnailSwitchForExpand();
 
+        // A queued compact-width completion must not detach the expansion clock.
+        ++_compactWidthAnimationVersion;
         var (currentWidth, currentHeight) = FreezeShellGeometry();
 
         DismissStateBeforeExpand();
@@ -1900,6 +1902,7 @@ public partial class MainWindow
         _isAnimating = false;
         NotchBorder.IsHitTestVisible = true;
         _transitionCoordinator.CompleteTransition(generation);
+        HideCollapsedControlCenter();
         RefreshAmbientAnimations();
         UpdateSpotifyCanvasPresentationContext();
         NotchBorder.BeginAnimation(WidthProperty, null);

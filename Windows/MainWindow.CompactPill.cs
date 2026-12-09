@@ -166,6 +166,7 @@ public partial class MainWindow
     private void AnimateCompactWidth(double targetWidth, Duration duration, IEasingFunction ease, int token)
     {
         int version = ++_compactWidthAnimationVersion;
+        int viewGeneration = _viewTransitionGeneration;
         long revision = _compactPillArbiter.Revision;
         double fromWidth = NotchBorder.ActualWidth;
         if (double.IsNaN(fromWidth) || double.IsInfinity(fromWidth) || fromWidth <= 0)
@@ -186,7 +187,7 @@ public partial class MainWindow
 
         anim.Completed += (_, _) =>
         {
-            if (version != _compactWidthAnimationVersion || _compactPillArbiter.IsDisposed) return;
+            if (version != _compactWidthAnimationVersion || viewGeneration != _viewTransitionGeneration || _compactPillArbiter.IsDisposed) return;
             if (token == 0 && !_compactPillArbiter.CanRestoreMedia(revision)) return;
 
             // Allow dismiss animations to finish post token release, but prevent

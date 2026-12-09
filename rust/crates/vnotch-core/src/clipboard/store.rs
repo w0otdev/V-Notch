@@ -440,6 +440,42 @@ impl ClipboardStore {
         Ok(())
     }
 
+    /// Current counts maintained by the clipboard index.
+    pub fn category_counts(&self) -> Vec<(String, i32)> {
+        self.index.category_counts()
+    }
+
+    /// Metadata-only snapshot. Preserve the legacy per-category limits and
+    /// prefer active entries on timestamp ties, as the managed stable sort did.
+    pub fn snapshot_entries(&self, personal: bool) -> Vec<&ClipboardEntry> {
+        const LIMIT: usize = 100_000;
+        if personal {
+            if !self.is_vault_unlocked() {
+                return Vec::new();
+            }
+            return self.index.iter_ordered().filter(|e| e.is_personal).take(LIMIT).collect();
+        }
+        let public = || self.index.iter_ordered().filter(|e| !e.is_personal);
+        let mut active = public().filter(|e| !e.is_archived).take(LIMIT).peekable();
+        let mut archived = public().filter(|e| e.is_archived).take(LIMIT).peekable();
+        std::iter::from_fn(|| match (active.peek(), archived.peek()) {
+            (Some(a), Some(b)) if a.copied_utc < b.copied_utc => archived.next(),
+            (Some(_), _) => active.next(),
+            _ => archived.next(),
+        }).collect()
+    }
+
+    /// IDs presented in an empty-tray confirmation, in public history order.
+    pub fn empty_tray_ids(&self, active_limit: usize) -> Vec<EntryId> {
+        self.index.iter_ordered().filter(|e| !e.is_personal && !e.is_archived)
+            .take(active_limit).filter(|e| !e.is_pinned).map(|e| e.id).collect()
+    }
+
+    /// Rechecks protection while the writer owns the store.
+    pub fn can_empty_tray_entry(&self, id: EntryId) -> bool {
+        self.index.get(id).is_some_and(|e| !e.is_personal && !e.is_archived && !e.is_pinned)
+    }
+
     /// Executes a filtered, tokenized, paginated search and returns precomputed presentation cards.
     pub fn search_page(&mut self, req: &SearchPageRequest) -> ClipboardSearchPage {
         let Ok((page, backfill)) = self.search_page_cancellable(req, || false) else {
@@ -1446,20 +1482,8 @@ impl ClipboardStore {
     /// # Errors
     /// Returns [`VnCoreError`] on deletion failure.
     pub fn clear_unpinned_public_ids(&mut self) -> Result<Vec<EntryId>, VnCoreError> {
-        let ids: Vec<EntryId> = self
-            .index
-            .snapshot(false)
-            .into_iter()
-            .filter(|e| !e.is_pinned && !e.is_archived)
-            .map(|e| e.id)
-            .collect();
-        let mut deleted = Vec::with_capacity(ids.len());
-        for id in ids {
-            if self.delete_entry(id)? {
-                deleted.push(id);
-            }
-        }
-        Ok(deleted)
+        let ids = self.empty_tray_ids(usize::MAX);
+        self.delete_entries(&ids)
     }
 
     /// Moves a public entry into the unlocked Personal encrypted vault (`VNC1` + `image.png.enc`).

@@ -745,22 +745,30 @@ public partial class MainWindow
     private void AnimateStatusBarReveal(bool show)
     {
         int version = ++_statusBarRevealVersion;
-        bool animate = !VNotch.Services.AnimationConfig.ReduceMotion && VNotch.Services.AnimationConfig.ClientAreaAnimation;
+        // Clear expanded chrome before the shell starts shrinking around it.
+        bool animate = show && !VNotch.Services.AnimationConfig.ReduceMotion && VNotch.Services.AnimationConfig.ClientAreaAnimation;
         bool chromeVisible = NavIconsPanel.Visibility == Visibility.Visible && NavIconsPanel.Opacity > 0.01;
         var targetView = _navigationVisualTarget ?? _transitionCoordinator.CurrentView;
         bool showBattery = show && _settings.ShowBatteryIndicator
             && targetView != VNotch.Models.NotchView.Secondary;
-        bool showNetwork = show
+        bool showNetwork = show && _settings.ShowNetworkIndicator
             && targetView != VNotch.Models.NotchView.Secondary;
+        bool showDisplay = show && _settings.ShowDisplayIndicator
+            && targetView != VNotch.Models.NotchView.Secondary;
+        bool showSettings = show && _settings.ShowSettingsButton;
         bool showUpdate = show && _isUpdateAvailable
             && targetView != VNotch.Models.NotchView.Secondary;
+        bool showStatus = showBattery || showNetwork || showDisplay || showUpdate
+            || (showSettings && targetView != VNotch.Models.NotchView.Secondary);
         bool showBackground = show && targetView is VNotch.Models.NotchView.Secondary
             or VNotch.Models.NotchView.Timer or VNotch.Models.NotchView.AudioMixer;
         double restY = _settings.EnableDynamicIslandMode ? 5 : 0;
         double settingsY = targetView == VNotch.Models.NotchView.Secondary ? 0 : restY;
         var duration = new Duration(TimeSpan.FromMilliseconds(show ? 340 : 220));
-        var settingsDelay = show ? TimeSpan.FromMilliseconds(56) : TimeSpan.Zero;
-        if (!showNetwork) CloseDisplayConfigMenu();
+        var settingsDelay = showSettings ? TimeSpan.FromMilliseconds(56) : TimeSpan.Zero;
+        if (!showBattery) CloseBatteryMenu();
+        if (!showNetwork) CloseNetworkConfigMenu();
+        if (!showDisplay) CloseDisplayConfigMenu();
 
         if (!show || !showUpdate)
         {
@@ -769,37 +777,42 @@ public partial class MainWindow
 
         if (!show)
         {
-            CloseNetworkConfigMenu();
-            CloseDisplayConfigMenu();
+            HideCollapsedControlCenter();
         }
         else if (showNetwork)
         {
             RequestNetworkHeaderRefresh();
         }
 
-        SettingsButton.IsHitTestVisible = show;
-        SettingsButton.Focusable = show;
+        SettingsButton.IsHitTestVisible = showSettings;
+        SettingsButton.Focusable = showSettings;
         BatterySection.IsHitTestVisible = showBattery;
-        if (NetworkStatusButton != null) NetworkStatusButton.IsHitTestVisible = showNetwork;
-        DisplayStatusButton.IsHitTestVisible = showNetwork;
-        DisplayStatusButton.Focusable = showNetwork;
+        if (NetworkStatusButton != null)
+        {
+            NetworkStatusButton.IsHitTestVisible = showNetwork;
+            NetworkStatusButton.Focusable = showNetwork;
+        }
+        DisplayStatusButton.IsHitTestVisible = showDisplay;
+        DisplayStatusButton.Focusable = showDisplay;
         NavIconsBackground.IsHitTestVisible = showBackground;
         if (ExpandedStatusBarHost != null)
         {
-            ExpandedStatusBarHost.IsHitTestVisible = showBattery || showNetwork || showUpdate;
-            if (showBattery || showNetwork || showUpdate)
+            ExpandedStatusBarHost.IsHitTestVisible = showStatus;
+            if (showStatus)
                 ExpandedStatusBarHost.Visibility = Visibility.Visible;
         }
         if (show)
         {
+            StatusBar.Visibility = Visibility.Visible;
             PlaceSharedStatusBar(targetView);
             bool movedSettingsHost = PlaceSharedSettingsButton(targetView);
-            if (showBattery) BatterySection.Visibility = Visibility.Visible;
+            ApplyControlCenterLayout();
+            if (showBattery) BatteryControlsHost.Visibility = BatterySection.Visibility = Visibility.Visible;
             if (showNetwork && NetworkStatusButton != null) NetworkStatusButton.Visibility = Visibility.Visible;
-            if (showNetwork) DisplayStatusButton.Visibility = Visibility.Visible;
+            if (showDisplay) DisplayStatusButton.Visibility = Visibility.Visible;
             NavIconsPanel.Visibility = Visibility.Visible;
             NavIconsBackground.Visibility = Visibility.Visible;
-            SettingsButton.Visibility = Visibility.Visible;
+            if (showSettings) SettingsButton.Visibility = Visibility.Visible;
             UpdateNavIconsActiveState(animate);
             // The chrome belongs to the shell. A tab switch must not replay its
             // entrance or expose the base values underneath a previous clock.
@@ -820,13 +833,13 @@ public partial class MainWindow
             }
         }
 
-        RetargetChromeValue(BatterySection, OpacityProperty, showBattery ? 1 : 0, duration, animate, () =>
+        SetWirelessBatteryPolling(showBattery);
+        RetargetChromeValue(BatteryControlsHost, OpacityProperty, showBattery ? 1 : 0, duration, animate, () =>
         {
             if (version == _statusBarRevealVersion && !showBattery)
             {
-                BatterySection.Visibility = Visibility.Collapsed;
-                if (!showNetwork && !showUpdate && ExpandedStatusBarHost != null)
-                    ExpandedStatusBarHost.Visibility = Visibility.Collapsed;
+                BatteryControlsHost.Visibility = BatterySection.Visibility = Visibility.Collapsed;
+                CollapseStatusBarHostIfEmpty();
             }
         });
         RetargetChromeValue(BatteryTranslate, TranslateTransform.YProperty, showBattery ? restY : -6, duration, animate);
@@ -838,19 +851,21 @@ public partial class MainWindow
                 if (version == _statusBarRevealVersion && !showNetwork)
                 {
                     NetworkStatusButton.Visibility = Visibility.Collapsed;
-                    if (!showBattery && !showUpdate && ExpandedStatusBarHost != null)
-                        ExpandedStatusBarHost.Visibility = Visibility.Collapsed;
+                    CollapseStatusBarHostIfEmpty();
                 }
             }, beginTime: networkDelay);
             RetargetChromeValue(NetworkStatusTranslate, TranslateTransform.YProperty, showNetwork ? restY : -6, duration, animate,
                 beginTime: networkDelay);
         }
-        RetargetChromeValue(DisplayStatusButton, OpacityProperty, showNetwork ? 1 : 0, duration, animate, () =>
+        RetargetChromeValue(DisplayStatusButton, OpacityProperty, showDisplay ? 1 : 0, duration, animate, () =>
         {
-            if (version == _statusBarRevealVersion && !showNetwork)
+            if (version == _statusBarRevealVersion && !showDisplay)
+            {
                 DisplayStatusButton.Visibility = Visibility.Collapsed;
+                CollapseStatusBarHostIfEmpty();
+            }
         }, beginTime: show ? TimeSpan.FromMilliseconds(34) : TimeSpan.Zero);
-        RetargetChromeValue(DisplayStatusTranslate, TranslateTransform.YProperty, showNetwork ? restY : -6, duration, animate);
+        RetargetChromeValue(DisplayStatusTranslate, TranslateTransform.YProperty, showDisplay ? restY : -6, duration, animate);
         RetargetChromeValue(NavIconsPanel, OpacityProperty, show ? 1 : 0, duration, animate, () =>
         {
             if (version == _statusBarRevealVersion && !show)
@@ -863,18 +878,18 @@ public partial class MainWindow
                 if (version == _statusBarRevealVersion && !showBackground)
                     NavIconsBackground.Visibility = Visibility.Collapsed;
             });
-        RetargetChromeValue(SettingsTranslate, TranslateTransform.YProperty, show ? settingsY : -6, duration, animate,
+        RetargetChromeValue(SettingsTranslate, TranslateTransform.YProperty, showSettings ? settingsY : -6, duration, animate,
             easing: _easeBackOut022, beginTime: settingsDelay);
-        var settingsScaleDuration = new Duration(TimeSpan.FromMilliseconds(show ? 460 : 200));
-        RetargetChromeValue(SettingsScale, ScaleTransform.ScaleXProperty, show ? 1 : 0.86, settingsScaleDuration, animate,
+        var settingsScaleDuration = new Duration(TimeSpan.FromMilliseconds(showSettings ? 460 : 200));
+        RetargetChromeValue(SettingsScale, ScaleTransform.ScaleXProperty, showSettings ? 1 : 0.86, settingsScaleDuration, animate,
             easing: _easeBackOut022, beginTime: settingsDelay);
-        RetargetChromeValue(SettingsScale, ScaleTransform.ScaleYProperty, show ? 1 : 0.86, settingsScaleDuration, animate,
+        RetargetChromeValue(SettingsScale, ScaleTransform.ScaleYProperty, showSettings ? 1 : 0.86, settingsScaleDuration, animate,
             easing: _easeBackOut022, beginTime: settingsDelay);
-        RetargetChromeValue(SettingsRotate, RotateTransform.AngleProperty, show ? 45 : 20,
-            new Duration(TimeSpan.FromMilliseconds(show ? 520 : 200)), animate, beginTime: settingsDelay);
-        RetargetChromeValue(SettingsButton, OpacityProperty, show ? 1 : 0, duration, animate, () =>
+        RetargetChromeValue(SettingsRotate, RotateTransform.AngleProperty, showSettings ? 45 : 20,
+            new Duration(TimeSpan.FromMilliseconds(showSettings ? 520 : 200)), animate, beginTime: settingsDelay);
+        RetargetChromeValue(SettingsButton, OpacityProperty, showSettings ? 1 : 0, duration, animate, () =>
         {
-            if (version == _statusBarRevealVersion && !show) HideSharedSettingsButton();
+            if (version == _statusBarRevealVersion && !showSettings) HideSharedSettingsButton();
         }, beginTime: settingsDelay);
 
         if (UpdateNotificationButton == null) return;
@@ -903,8 +918,7 @@ public partial class MainWindow
             if (version == _statusBarRevealVersion && !showUpdate)
             {
                 UpdateNotificationButton.Visibility = Visibility.Collapsed;
-                if (!showBattery && !showNetwork && ExpandedStatusBarHost != null)
-                    ExpandedStatusBarHost.Visibility = Visibility.Collapsed;
+                CollapseStatusBarHostIfEmpty();
             }
         }, beginTime: updateDelay);
     }

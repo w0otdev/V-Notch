@@ -572,7 +572,7 @@ public partial class SettingsWindow
         public string Section { get; }
         public Border Row { get; }
         public StackPanel OriginalParent { get; }
-        public int OriginalIndex { get; }
+        public int OriginalIndex { get; set; }
         public Visibility OriginalVisibility { get; set; }
         public bool HasSearchDisabledState { get; set; }
         public object? SavedLocalIsEnabled { get; set; }

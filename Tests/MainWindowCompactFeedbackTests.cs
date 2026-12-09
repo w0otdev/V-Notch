@@ -48,7 +48,7 @@ public sealed class MainWindowCompactFeedbackTests
     });
 
     [Fact]
-    public void PowerConnectionEventsAndBatterySaverControlAmbientAnimations() => SharedStaTestRunner.RunAsync(async ct =>
+    public void ChargingKeepsBatteryOpacitySteadyWithAndWithoutBatterySaver() => SharedStaTestRunner.RunAsync(async ct =>
     {
         bool previous = AnimationConfig.ReduceMotion;
         try
@@ -58,16 +58,15 @@ public sealed class MainWindowCompactFeedbackTests
             var window = fixture.Window;
             Invoke(window, "HandleBatteryUpdate", new BatteryInfo { Percentage = 60, IsPluggedIn = false });
             Invoke(window, "HandleBatteryUpdate", new BatteryInfo { Percentage = 60, IsCharging = true, IsPluggedIn = true });
-            Assert.True(Field<bool>(window, "_chargingPulseWanted"));
-            Assert.Null(Field<object?>(window, "_chargingPulseStoryboard"));
+            Assert.False(DependencyPropertyHelper.GetValueSource(window.BatteryFill, UIElement.OpacityProperty).IsAnimated);
             Assert.Equal(Loc.Get("battery.charging"), window.ChargingStatusText.Text);
             var coordinator = Field<VNotch.Controllers.NotchTransitionCoordinator>(window, "_transitionCoordinator");
             coordinator.ForceState(NotchView.Media, NotchShapeState.Expanded, "charging pulse test");
             Invoke(window, "RefreshAmbientAnimations");
-            Assert.NotNull(Field<object?>(window, "_chargingPulseStoryboard"));
+            Assert.False(DependencyPropertyHelper.GetValueSource(window.BatteryFill, UIElement.OpacityProperty).IsAnimated);
             Invoke(window, "HandleBatteryUpdate", new BatteryInfo { Percentage = 60, IsCharging = true, IsPluggedIn = true, IsBatterySaver = true });
             Assert.True(AnimationConfig.ReduceMotion);
-            Assert.Null(Field<object?>(window, "_chargingPulseStoryboard"));
+            Assert.False(DependencyPropertyHelper.GetValueSource(window.BatteryFill, UIElement.OpacityProperty).IsAnimated);
             coordinator.ForceState(NotchView.Compact, NotchShapeState.Collapsed, "unplug glance test");
             Invoke(window, "HandleBatteryUpdate", new BatteryInfo { Percentage = 10, IsPluggedIn = false, IsBatterySaver = true });
             Assert.Equal(Loc.Get("battery.onBattery"), window.ChargingStatusText.Text);
@@ -85,17 +84,16 @@ public sealed class MainWindowCompactFeedbackTests
     [InlineData(100)]
     [InlineData(80)]
     [InlineData(10)]
-    public void PluggedInBatteryKeepsItsBoltWhenActiveChargingStops(int percentage) => SharedStaTestRunner.RunAsync(async ct =>
+    public void PluggedInBatteryShowsAPlugWhenActiveChargingStops(int percentage) => SharedStaTestRunner.RunAsync(async ct =>
     {
         await using var fixture = CreateFixture();
         var window = fixture.Window;
         Invoke(window, "HandleBatteryUpdate", new BatteryInfo { Percentage = percentage, IsPluggedIn = true });
-        await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.ChargingBolt.Opacity - 1) < 1e-6, "plugged-in battery bolt", ct);
-        Assert.False(Field<bool>(window, "_chargingPulseWanted"));
-        var fillColor = ((SolidColorBrush)window.BatteryFill.Background).Color;
-        Assert.Equal(((byte)0x30, (byte)0xD1, (byte)0x58), (fillColor.R, fillColor.G, fillColor.B));
+        await WpfFrameWaiter.UntilAsync(() => window.ChargingBolt.Opacity == 0 &&
+            window.BatteryPlug.Visibility == Visibility.Visible, "connected without charging", ct);
         Invoke(window, "HandleBatteryUpdate", new BatteryInfo { Percentage = percentage });
         await WpfFrameWaiter.UntilAsync(() => window.ChargingBolt.Opacity == 0, "unplugged battery bolt", ct);
+        Assert.Equal(Visibility.Collapsed, window.BatteryPlug.Visibility);
     });
 
     [Fact]

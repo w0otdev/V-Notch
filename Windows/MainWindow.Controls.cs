@@ -904,7 +904,11 @@ public partial class MainWindow
                 _isCompactThumbnailHovered = false;
                 CompactHoverInfo.BeginAnimation(OpacityProperty, null);
                 var hoverFadeOut = MakeAnim(0.0, _dur200, _easeQuadOut);
-                hoverFadeOut.Completed += (s, e) => CompactHoverInfo.Visibility = Visibility.Collapsed;
+                hoverFadeOut.Completed += (_, _) =>
+                {
+                    if (transitionVersion == _volumeIndicatorTransitionVersion && !_isCompactThumbnailHovered)
+                        CompactHoverInfo.Visibility = Visibility.Collapsed;
+                };
                 CompactHoverInfo.BeginAnimation(OpacityProperty, hoverFadeOut);
             }
 
@@ -1148,6 +1152,7 @@ public partial class MainWindow
                     var thumbBlurIn = MakeAnim(6.0, 0.0, _dur250, _easeExpOut6, VNotch.Services.AnimationConfig.TargetFps);
                     thumbBlurIn.Completed += (_, _) =>
                     {
+                        if (transitionVersion != _volumeIndicatorTransitionVersion || _isExpanded || _isAnimating) return;
                         MusicCompactContentBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
                         MusicCompactContentBlur.Radius = 0;
                     };

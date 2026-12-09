@@ -13,12 +13,12 @@
       "expectedText": "100%"
     },
     {
-      "name": "99-percent-plugged-in-is-fully-charged",
+      "name": "99-percent-still-charging",
       "hasBattery": true,
       "isPluggedIn": true,
       "isCharging": true,
       "percentage": 99,
-      "expectedIsFullyCharged": true,
+      "expectedIsFullyCharged": false,
       "expectedIsPowerConnected": true,
       "expectedFillRatio": 0.99,
       "expectedIcon": "⚡",

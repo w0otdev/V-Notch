@@ -585,16 +585,20 @@ impl ClipboardStoreHost {
                     return Ok(());
                 }
                 let deleted = self.run_write(move |store| store.delete_entries(&ids))?;
-                if !deleted.is_empty() {
-                    self.thumb_cache.lock().remove_entries(&deleted);
-                    self.release_entry_exports(&deleted);
-                    let single_id = (deleted.len() == 1).then(|| deleted[0]);
-                    self.emit_event(3, false, single_id);
-                }
+                self.on_batch_deleted(&deleted);
                 Ok(())
             }
             1 => self.prune(true).map(|_| ()),
             _ => Err(VnCoreError::InvalidArg("invalid delete mode")),
+        }
+    }
+
+    fn on_batch_deleted(&self, deleted: &[EntryId]) {
+        if !deleted.is_empty() {
+            self.thumb_cache.lock().remove_entries(deleted);
+            self.release_entry_exports(deleted);
+            let single_id = (deleted.len() == 1).then(|| deleted[0]);
+            self.emit_event(3, false, single_id);
         }
     }
 
@@ -772,6 +776,29 @@ impl ClipboardStoreHost {
     /// Returns [`VnCoreError`] on invalid op, malformed postcard payload, or store persistence failure.
     pub fn update_abi(&self, cmd: AbiUpdateRequest) -> Result<Vec<u8>, VnCoreError> {
         let id = cmd.id;
+        if cmd.op == 14 {
+            return postcard::to_allocvec(&self.store.read().category_counts())
+                .map_err(|e| VnCoreError::Failure(e.to_string()));
+        }
+        if cmd.op == 11 {
+            let guard = self.store.read();
+            return postcard::to_allocvec(&guard.snapshot_entries(cmd.flag))
+                .map_err(|e| VnCoreError::Failure(e.to_string()));
+        }
+        if cmd.op == 12 {
+            return postcard::to_allocvec(&self.store.read().empty_tray_ids(100_000))
+                .map_err(|e| VnCoreError::Failure(e.to_string()));
+        }
+        if cmd.op == 13 {
+            let mut ids: Vec<EntryId> = postcard::from_bytes(&cmd.payload)
+                .map_err(|_| VnCoreError::InvalidArg("invalid confirmed IDs"))?;
+            let deleted = self.run_write(move |store| {
+                ids.retain(|id| store.can_empty_tray_entry(*id));
+                store.delete_entries(&ids)
+            })?;
+            self.on_batch_deleted(&deleted);
+            return Ok(vec![u8::from(!deleted.is_empty())]);
+        }
         if cmd.op == 8 {
             let guard = self.store.read();
             return encode_entry_opt(Ok(guard.get_entry(id)));
@@ -1050,7 +1077,7 @@ fn pick_drop_image_url(req: &DropResolveInput<'_>) -> Option<String> {
 
 /// Request payload passed to [`ClipboardStoreHost::update_abi`].
 pub struct AbiUpdateRequest {
-    /// Update opcode (`0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`, `8=GetEntry`, `9=GetMetadata`).
+    /// Update opcode (`0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`, `8=GetEntry`, `9=GetMetadata`, `10=BatchUpdate`, `11=Snapshot`, `12=EmptyTrayIds`, `13=DeleteConfirmed`, `14=CategoryCounts`).
     pub op: u32,
     /// Target `EntryId`.
     pub id: EntryId,

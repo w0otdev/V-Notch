@@ -18,6 +18,7 @@ public partial class NotchSettings : IJsonOnDeserialized
 
     public const string SystemBatteryDeviceId = "";
     public const string AutoBluetoothBatteryDeviceId = "__auto_bluetooth__";
+    public const string DefaultControlCenterOrder = "battery,network,display,settings";
 
     public int SettingsVersion { get; set; } = 0;
     public bool InvisibleMode { get; set; }
@@ -154,6 +155,11 @@ public partial class NotchSettings : IJsonOnDeserialized
     public bool AutoDismissNotifications { get; set; } = true;
 
     public bool ShowBatteryIndicator { get; set; } = true;
+    public bool ShowBatteryPercentage { get; set; } = true;
+    public bool ShowNetworkIndicator { get; set; } = true;
+    public bool ShowDisplayIndicator { get; set; } = true;
+    public bool ShowSettingsButton { get; set; } = true;
+    public string ControlCenterOrder { get; set; } = DefaultControlCenterOrder;
     public int NotificationDuration { get; set; } = 5000;
 
     public bool EnableSmartCrop { get; set; } = true;
@@ -243,6 +249,15 @@ public partial class NotchSettings : IJsonOnDeserialized
     {
         if (SettingsVersion <= Services.SettingsMigrator.CurrentVersion)
             ExtensionData = null;
+    }
+
+    internal static string[] NormalizeControlCenterOrder(string? value)
+    {
+        var defaults = DefaultControlCenterOrder.Split(',');
+        return (value ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Select(token => token.ToLowerInvariant())
+            .Where(token => defaults.Contains(token, StringComparer.Ordinal))
+            .Concat(defaults).Distinct(StringComparer.Ordinal).ToArray();
     }
 
     [JsonIgnore]

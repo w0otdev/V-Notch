@@ -15,6 +15,7 @@ use super::pods::{
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
 use crate::sys::m05::{BtNotifyCommandInput, PowerBtMonitorHost};
+use crate::sys::m05::wireless_battery;
 
 static POWER_BT_HOSTS: HandleRegistry<PowerBtMonitorHost> = HandleRegistry::new();
 
@@ -109,6 +110,27 @@ pub extern "system" fn vn_power_bt_snapshot_devices(
         let host = POWER_BT_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
         let devices = host.snapshot_devices();
         // SAFETY: `write_owned_json` validates non-null and aligned `out_json`.
+        unsafe { write_owned_json(out_json, &devices) }
+    })
+}
+
+/// Reads the wireless battery list used by Control Center.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "write_owned_json checks pointer nullness and alignment"
+)]
+pub extern "system" fn vn_power_wireless_snapshot_devices(
+    handle: i64,
+    out_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_json.is_null() || !out_json.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let host = POWER_BT_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
+        let devices = wireless_battery::snapshot(&host);
+        // SAFETY: The caller provides a writable output checked for nullness and alignment.
         unsafe { write_owned_json(out_json, &devices) }
     })
 }

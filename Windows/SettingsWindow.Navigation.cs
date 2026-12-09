@@ -73,6 +73,7 @@ public partial class SettingsWindow
         IsVisibleChanged += NavHoverVisibilityChanged;
         _navPanels[NavSectionSearching] = PanelSearching;
         _navPanels[NavSectionAppearance] = PanelAppearance;
+        _navPanels[NavSectionControlCenter] = PanelControlCenter;
         _navPanels[NavSectionSkins] = PanelSkins;
         _navPanels[NavSectionBehavior] = PanelBehavior;
         _navPanels[NavSectionDevices] = PanelDevices;
@@ -89,6 +90,7 @@ public partial class SettingsWindow
 
         _navButtons[NavSectionSearching] = NavSearching;
         _navButtons[NavSectionAppearance] = NavAppearance;
+        _navButtons[NavSectionControlCenter] = NavControlCenter;
         _navButtons[NavSectionSkins] = NavSkins;
         _navButtons[NavSectionBehavior] = NavBehavior;
         _navButtons[NavSectionDevices] = NavDevices;
@@ -250,7 +252,7 @@ public partial class SettingsWindow
 
     private static readonly string[] _navOrder =
     {
-        NavSectionSearching, NavSectionAppearance, NavSectionSkins, NavSectionBehavior, NavSectionDevices,
+        NavSectionSearching, NavSectionAppearance, NavSectionControlCenter, NavSectionSkins, NavSectionBehavior, NavSectionDevices,
         NavSectionSystem, NavSectionPrivacy, NavSectionSpotlight, NavSectionAiUsage, "Translation", NavSectionFileTray, NavSectionAdvanced, NavSectionPerformance, NavSectionUpdates, NavSectionDonating
     };
 
@@ -370,6 +372,7 @@ public partial class SettingsWindow
         FrameworkElement? card = section switch
         {
             NavSectionAppearance => AppearanceCard,
+            NavSectionControlCenter => ControlCenterCard,
             NavSectionSearching => SearchingCard,
             NavSectionBehavior => BehaviorCard,
             NavSectionDevices => DisplayCard,
@@ -390,6 +393,7 @@ public partial class SettingsWindow
         TranslateTransform? translate = section switch
         {
             NavSectionAppearance => AppearanceCardTranslate,
+            NavSectionControlCenter => ControlCenterCardTranslate,
             NavSectionSearching => SearchingCardTranslate,
             NavSectionBehavior => BehaviorCardTranslate,
             NavSectionDevices => DisplayCardTranslate,

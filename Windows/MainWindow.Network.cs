@@ -21,7 +21,7 @@ namespace VNotch;
 
 public partial class MainWindow
 {
-    private static readonly SolidColorBrush NetworkActiveGlyphBrush = CreateFrozenBrush(Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush NetworkActiveGlyphBrush = CreateFrozenBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush NetworkMutedGlyphBrush = CreateFrozenBrush(Color.FromArgb(0x73, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush NetworkInactiveArcBrush = CreateFrozenBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF));
 
@@ -455,7 +455,8 @@ public partial class MainWindow
 
     private void OpenNetworkConfigMenuImmediate()
     {
-        if (_cleanedUp || !_isExpanded) return;
+        if (_cleanedUp || !_isExpanded || !_settings.ShowNetworkIndicator) return;
+        CloseBatteryMenu();
         CloseDisplayConfigMenu();
 
         if (_networkConfigPopup != null)

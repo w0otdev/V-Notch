@@ -1174,6 +1174,38 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="ControlCenterDragHandle" TargetType="Thumb">
+            <Setter Property="Width" Value="24"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="HorizontalAlignment" Value="Left"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Foreground" Value="{StaticResource MutedText}"/>
+            <Setter Property="Cursor" Value="SizeAll"/>
+            <Setter Property="Focusable" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <EventSetter Event="DragStarted" Handler="ControlCenterDrag_Started"/>
+            <EventSetter Event="DragDelta" Handler="ControlCenterDrag_Delta"/>
+            <EventSetter Event="DragCompleted" Handler="ControlCenterDrag_Completed"/>
+            <EventSetter Event="PreviewKeyDown" Handler="ControlCenterDrag_KeyDown"/>
+            <Setter Property="Template"><Setter.Value>
+                <ControlTemplate TargetType="Thumb">
+                    <Border x:Name="GripFrame" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="5">
+                        <Canvas Width="8" Height="14" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Ellipse Width="2" Height="2" Canvas.Left="1" Canvas.Top="1" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="5" Canvas.Top="1" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="1" Canvas.Top="6" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="5" Canvas.Top="6" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="1" Canvas.Top="11" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="5" Canvas.Top="11" Fill="{TemplateBinding Foreground}"/>
+                        </Canvas>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{DynamicResource AccentBrushStrong}"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="GripFrame" Property="BorderBrush" Value="{DynamicResource AccentBrushStrong}"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value></Setter>
+        </Style>
     </Window.Resources>
 
     <Grid SnapsToDevicePixels="False" UseLayoutRounding="False">
@@ -1468,6 +1500,19 @@
                                         </Viewbox>
                                         <TextBlock x:Name="NavAppearanceText" Text="Appearance" FontSize="13" FontWeight="Bold"
                                                    Foreground="{StaticResource SettingsTextBrush}" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border x:Name="NavControlCenter" Style="{StaticResource NavButton}"
+                                        MouseLeftButtonDown="Nav_Click" Tag="ControlCenter">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,10,0">
+                                            <Path Fill="#AAAAAA" Data="F0 M5,1 H19 A5,5 0 0 1 19,11 H5 A5,5 0 0 1 5,1 Z M19,3 A3,3 0 1 0 19,9 A3,3 0 1 0 19,3 Z M5,14 H19 A5,5 0 0 1 19,24 H5 A5,5 0 0 1 5,14 Z M5,16 A3,3 0 1 0 5,22 A3,3 0 1 0 5,16 Z"/>
+                                        </Viewbox>
+                                        <TextBlock x:Name="NavControlCenterText" Text="Control Center" FontSize="13" FontWeight="Bold"
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
                                                    ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                                     </StackPanel>
@@ -2302,14 +2347,6 @@
                                                 <TextBox x:Name="ClipboardHotkeyBox" Style="{StaticResource SettingsTextInput}" Text="" LostFocus="ClipboardHotkey_LostFocus" Margin="0,12,0,0"/>
                                                 <TextBlock x:Name="ClipboardHotkeyHint" Text="Optional. For example: Ctrl+Alt+V" Style="{StaticResource SettingHintText}" Margin="0,8,0,0"/>
                                             </StackPanel></Border>
-                                        <Border Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
-                                            <StackPanel>
-                                                <CheckBox x:Name="ShowBatteryCheck" x:Uid="showBattery" Content="Show battery indicator"/>
-                                                <TextBlock x:Name="ShowBatteryHint" Text="Display battery level in the expanded notch."
-                                                           Style="{StaticResource SettingHintText}"
-                                                           Margin="0,4,0,0"/>
-                                            </StackPanel>
-                                        </Border>
 
 
 
@@ -2321,6 +2358,89 @@
                                 </Border>
                             </StackPanel>
 
+                            <StackPanel x:Name="PanelControlCenter" Visibility="Collapsed">
+                                <Border x:Name="ControlCenterCard" Style="{StaticResource CardBorderStyle}">
+                                    <Border.RenderTransform>
+                                        <TranslateTransform x:Name="ControlCenterCardTranslate"/>
+                                    </Border.RenderTransform>
+                                    <StackPanel>
+                                        <TextBlock x:Name="ControlCenterHeader" Text="CONTROL CENTER" Style="{StaticResource SectionHeader}" Visibility="Collapsed"/>
+                                        <TextBlock x:Name="ControlCenterHint" Style="{StaticResource SettingHintText}" Margin="0,0,0,6" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="ControlCenterReorderHint" Style="{StaticResource SettingHintText}" Margin="0,0,0,14" TextWrapping="Wrap"/>
+                                        <StackPanel x:Name="ControlCenterItems" IsVisibleChanged="ControlCenterItems_IsVisibleChanged">
+                                            <Border x:Name="ControlCenterBatteryRow" Tag="battery" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterBatteryGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Content, ElementName=ShowBatteryCheck}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                    <StackPanel Grid.Column="1">
+                                                        <CheckBox x:Name="ShowBatteryCheck" x:Uid="showBattery"
+                                                                  Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                                        <TextBlock x:Name="ShowBatteryHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+                                            <Border x:Name="ControlCenterNetworkRow" Tag="network" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterNetworkGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Content, ElementName=ShowNetworkCheck}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                    <StackPanel Grid.Column="1">
+                                                        <CheckBox x:Name="ShowNetworkCheck"
+                                                                  Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                                        <TextBlock x:Name="ShowNetworkHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+                                            <Border x:Name="ControlCenterDisplayRow" Tag="display" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterDisplayGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Content, ElementName=ShowDisplayCheck}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                    <StackPanel Grid.Column="1">
+                                                        <CheckBox x:Name="ShowDisplayCheck"
+                                                                  Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                                        <TextBlock x:Name="ShowDisplayHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+                                            <Border x:Name="ControlCenterSettingsRow" Tag="settings" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterSettingsGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Content, ElementName=ShowSettingsButtonCheck}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                    <StackPanel Grid.Column="1">
+                                                        <CheckBox x:Name="ShowSettingsButtonCheck"
+                                                                  Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                                        <TextBlock x:Name="ShowSettingsButtonHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+                                        </StackPanel>
+                                        <Border x:Name="BatteryPercentageRow" Style="{StaticResource SettingRowBorder}" Margin="0,10,0,4">
+                                            <CheckBox x:Name="ShowBatteryPercentageCheck" Content="Show battery percentage"
+                                                      Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                        </Border>
+                                        <Border x:Name="BatterySourceRow" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                            <StackPanel>
+                                                <TextBlock x:Name="BatteryDeviceLabel" Style="{StaticResource SettingTitleText}"/>
+                                                <TextBlock x:Name="BatteryDeviceHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
+                                                <ComboBox x:Name="BatteryDeviceCombo" SelectedValuePath="Tag"
+                                                          SelectionChanged="BatteryDeviceCombo_SelectionChanged"
+                                                          DropDownOpened="BatteryDeviceCombo_DropDownOpened"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
                             <StackPanel x:Name="PanelSkins" Visibility="Collapsed">
                                 <Border x:Name="SkinCard" Style="{StaticResource CardBorderStyle}">
                                     <Border.RenderTransform>
@@ -2529,15 +2649,6 @@
                                                            Style="{StaticResource SettingHintText}"
                                                            Margin="0,4,0,0"/>
                                                 <ComboBox x:Name="VisualizerAudioCombo" SelectionChanged="VisualizerAudioCombo_SelectionChanged"/>
-                                            </StackPanel>
-                                        </Border>
-                                        <Border Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
-                                            <StackPanel>
-                                                <TextBlock x:Name="BatteryDeviceLabel" Style="{StaticResource SettingTitleText}"/>
-                                                <TextBlock x:Name="BatteryDeviceHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
-                                                <ComboBox x:Name="BatteryDeviceCombo" SelectedValuePath="Tag"
-                                                          SelectionChanged="BatteryDeviceCombo_SelectionChanged"
-                                                          DropDownOpened="BatteryDeviceCombo_DropDownOpened"/>
                                             </StackPanel>
                                         </Border>
                                     </StackPanel>

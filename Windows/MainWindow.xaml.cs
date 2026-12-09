@@ -351,7 +351,7 @@ public partial class MainWindow : Window
         };
         _updateCheckTimer.Tick += UpdateCheckTimer_Tick;
 
-        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || _isUpdateTooltipOpen || IsNetworkMenuOpen || IsDisplayMenuOpen ||
+        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || _isUpdateTooltipOpen || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen ||
             (_clipboardTrayView?.IsContextMenuOpen ?? false) || DateTime.UtcNow < _suspendTopmostUntilUtc;
         _zOrderManager = new ZOrderManager(
             getHwnd: () => _hwnd,
@@ -439,7 +439,7 @@ public partial class MainWindow : Window
         if (IsKeyboardFocusWithin) return;
         _hoverCollapseTimer.Interval = TimeSpan.FromMilliseconds(_settings.HoverCollapseDelay);
 
-        if (_isDebugViewLocked || _isSecondaryView || _spotlightMorphSessionActive || _spotlightMorphOwnsNotchVisibility || IsNetworkMenuOpen || IsDisplayMenuOpen) return;
+        if (_isDebugViewLocked || _isSecondaryView || _spotlightMorphSessionActive || _spotlightMorphOwnsNotchVisibility || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen) return;
         if (_isExpanded && !NotchWrapper.IsMouseOver)
         {
             if (DateTime.UtcNow < _suppressHoverCollapseUntilUtc)
@@ -610,7 +610,7 @@ public partial class MainWindow : Window
     private void HandleAppDeactivated()
     {
         if (IsScreenCaptureActive) return;
-        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || IsNetworkMenuOpen || IsDisplayMenuOpen) return;
+        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen) return;
 
         if (!_isDebugViewLocked && ShouldCollapseOnDeactivation(
                 _spotlightMorphSessionActive,
@@ -630,7 +630,7 @@ public partial class MainWindow : Window
     private void MainWindow_Deactivated(object? sender, EventArgs e)
     {
         if (IsScreenCaptureActive) return;
-        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || IsNetworkMenuOpen || IsDisplayMenuOpen) return;
+        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen) return;
 
         if (!_isDebugViewLocked && ShouldCollapseOnDeactivation(
                 _spotlightMorphSessionActive,
@@ -732,6 +732,8 @@ public partial class MainWindow : Window
         DisposeAiQuotaPreview();
         DisposeNetworkStatus();
         CloseDisplayConfigMenu(animate: false);
+        CloseBatteryMenu();
+        SetWirelessBatteryPolling(false);
         ++_displayBrightnessVersion;
         _overlayWindow.Dispose();
         StopZOrderWatchdog();
@@ -1653,6 +1655,8 @@ public partial class MainWindow : Window
 
     private void RefreshNotchLocalization()
     {
+        CloseBatteryMenu();
+        RenderWirelessBatteryStrip(force: true);
         _clipboardTrayView?.ApplyLocalization();
         if (_activeAppNotification != null && !_isAiQuotaNotification)
             ApplyAppNotificationContent(_activeAppNotification);
@@ -2085,18 +2089,8 @@ public partial class MainWindow : Window
 
     private void Battery_Click(object sender, MouseButtonEventArgs e)
     {
-        try
-        {
-#pragma warning disable S4036 // URI scheme is launched via Windows shell protocol
-            string explorerPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-            string page = string.IsNullOrEmpty(_displayedBattery?.DeviceId) ? "ms-settings:batterysaver" : "ms-settings:bluetooth";
-            using var launched = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(explorerPath, page) { UseShellExecute = false });
-#pragma warning restore S4036
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Error("BATTERY-CLICK", ex.ToString());
-        }
+        e.Handled = true;
+        ToggleBatteryMenu(BatterySection);
     }
 
     private void BatterySection_MouseEnter(object sender, MouseEventArgs e)
@@ -2237,6 +2231,7 @@ public partial class MainWindow : Window
     {
         UpdateNotchClip();
         UpdateMediaBackgroundFootprint();
+        if (e.WidthChanged) RenderWirelessBatteryStrip();
     }
 
     private void UpdateMediaBackgroundFootprint()

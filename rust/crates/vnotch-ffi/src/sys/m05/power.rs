@@ -104,6 +104,31 @@ fn query_cm_device_ids(enumerator: &str, present_only: bool) -> Vec<String> {
     parse_multi_sz(&buf)
 }
 
+/// Some peripherals expose the same USB serial under separate wired and receiver PIDs.
+pub(super) fn usb_sibling_name(vendor: u16, product: u16, serial: &str) -> Option<String> {
+    if serial.trim().is_empty() || serial.contains('&') {
+        return None;
+    }
+    let prefix = format!("USB\\VID_{vendor:04X}&PID_");
+    let mut sibling = None;
+    for id in query_cm_device_ids("USB", false) {
+        let upper = id.to_ascii_uppercase();
+        let Some((pid, instance)) = upper.strip_prefix(&prefix).and_then(|s| s.split_once('\\')) else {
+            continue;
+        };
+        if pid.len() == 4 && instance.eq_ignore_ascii_case(serial)
+            && u16::from_str_radix(pid, 16).is_ok_and(|p| p != product)
+        {
+            if sibling.is_some() {
+                return None;
+            }
+            sibling = Some(id);
+        }
+    }
+    let (node, _) = locate_devnode(&sibling?)?;
+    read_devnode_string_prop(node, &windows_sys::Win32::Devices::Properties::DEVPKEY_Device_BusReportedDeviceDesc)
+}
+
 fn parse_multi_sz(buf: &[u16]) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0usize;

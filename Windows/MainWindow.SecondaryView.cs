@@ -21,6 +21,14 @@ public partial class MainWindow
             return;
         }
 
+        // Keep one wheel burst on the compact side of a click-to-open transition.
+        // Its trailing deltas must not immediately navigate the expanded tabs.
+        if (!_isExpanded || _isAnimating)
+        {
+            _isScrollSessionLocked = true;
+            ResetScrollSessionTimer();
+        }
+
         if (!_isExpanded && !_isAnimating)
         {
             if (_settings.EnableHoverExpand) return;

@@ -114,21 +114,14 @@ public partial class MainWindow
         }
 
         NotchBorder.BeginAnimation(HeightProperty, null);
-        NotchBorder.Height = currentHeight;
+        NotchBorder.Height = height;
         var heightAnim = new System.Windows.Media.Animation.DoubleAnimation(
             currentHeight, height, TimeSpan.FromMilliseconds(240))
         {
+            FillBehavior = System.Windows.Media.Animation.FillBehavior.Stop,
             EasingFunction = AnimationPrimitives._easeExpOut6
         };
         System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(heightAnim, AnimationConfig.TargetFps);
-        heightAnim.Completed += (_, _) =>
-        {
-            if (_isAiUsageView && !_isAnimating)
-            {
-                NotchBorder.BeginAnimation(HeightProperty, null);
-                NotchBorder.Height = height;
-            }
-        };
         NotchBorder.BeginAnimation(HeightProperty, heightAnim, System.Windows.Media.Animation.HandoffBehavior.SnapshotAndReplace);
     }
 

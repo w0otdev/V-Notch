@@ -111,6 +111,10 @@ fn write_value(key: &OwnedRegKey, name: &str, kind: u32, data: &[u8]) -> Result<
 }
 
 /// Queries (0) or toggles (1) Night Light, preserving schedule and temperature.
+///
+/// # Errors
+/// Returns an error if the operation is invalid, Night Light is unavailable, or
+/// its Windows settings cannot be read, interpreted, or updated.
 pub fn night_light(operation: u32) -> Result<bool, VnCoreError> {
     if operation > 1 {
         return Err(VnCoreError::InvalidArg("Night Light operation"));
@@ -154,12 +158,11 @@ fn night_paths() -> Result<(String, String), VnCoreError> {
         let settings = format!("windows.data.bluelightreduction.settings{suffix}");
         let state_path = format!("{NIGHT_ROOT}\\default${state}\\{state}");
         let settings_path = format!("{NIGHT_ROOT}\\default${settings}\\{settings}");
-        if let Ok(key) = open_key(&state_path, false) {
-            if let Ok(data) = read_value(&key, "Data", REG_BINARY) {
-                if let Ok(state) = NightLightState::parse(&data) {
-                    candidates.push((state.modified(), state_path, settings_path));
-                }
-            }
+        if let Ok(key) = open_key(&state_path, false)
+            && let Ok(data) = read_value(&key, "Data", REG_BINARY)
+            && let Ok(state) = NightLightState::parse(&data)
+        {
+            candidates.push((state.modified(), state_path, settings_path));
         }
     }
     candidates
@@ -170,6 +173,9 @@ fn night_paths() -> Result<(String, String), VnCoreError> {
 }
 
 /// Gets all in-menu Night Light settings from the active Windows settings family.
+///
+/// # Errors
+/// Returns an error if the Night Light registry data cannot be read or interpreted.
 pub fn night_light_options() -> Result<NightLightOptions, VnCoreError> {
     let (state_path, settings_path) = night_paths()?;
     let state_key = open_key(&state_path, false)?;
@@ -184,6 +190,10 @@ pub fn night_light_options() -> Result<NightLightOptions, VnCoreError> {
 }
 
 /// Applies a sparse settings edit without changing the user's other options.
+///
+/// # Errors
+/// Returns an error if the patch is invalid or the Night Light settings cannot
+/// be read, interpreted, or updated.
 pub fn set_night_light_options(patch: &NightLightPatch) -> Result<NightLightOptions, VnCoreError> {
     let _write = NIGHT_WRITE.lock();
     let (state_path, settings_path) = night_paths()?;
@@ -220,6 +230,10 @@ pub fn set_night_light_options(patch: &NightLightPatch) -> Result<NightLightOpti
 }
 
 /// Queries (0), sets dark (1), or sets light (2), for both applications and Windows shell.
+///
+/// # Errors
+/// Returns an error if the operation is invalid or the theme registry values
+/// cannot be read, interpreted, or written.
 pub fn theme(operation: u32) -> Result<bool, VnCoreError> {
     if operation > 2 {
         return Err(VnCoreError::InvalidArg("theme operation"));
@@ -260,6 +274,27 @@ struct RadioVtable {
     set: unsafe extern "system" fn(*mut c_void, i32) -> i32,
 }
 struct RadioManager(*mut c_void);
+impl RadioManager {
+    fn connect() -> Result<Self, VnCoreError> {
+        let class = GUID::from_u128(0x581333f6_28db_41be_bc7a_ff201f12f3f6);
+        let iid = GUID::from_u128(0xdb3afbfb_08e6_46c6_aa70_bf9a34c30ab7);
+        let mut raw = ptr::null_mut();
+        // SAFETY: CLSID/IID identify the OS radio service; output receives one owned interface reference.
+        let hr = unsafe {
+            CoCreateInstance(
+                &raw const class,
+                ptr::null_mut(),
+                CLSCTX_LOCAL_SERVER,
+                &raw const iid,
+                &raw mut raw,
+            )
+        };
+        if hr < 0 || raw.is_null() {
+            return Err(unavailable());
+        }
+        Ok(Self(raw))
+    }
+}
 impl Drop for RadioManager {
     fn drop(&mut self) {
         use windows_core::Interface;
@@ -270,29 +305,17 @@ impl Drop for RadioManager {
     }
 }
 
-/// Queries (0), disables (1), or enables (2) airplane mode via RMsvc.
+/// Queries (0), disables (1), or enables (2) airplane mode via `RMsvc`.
+///
+/// # Errors
+/// Returns an error if the operation is invalid, COM initialization fails,
+/// or the Windows radio service cannot query or update airplane mode.
 pub fn airplane_mode(operation: u32) -> Result<bool, VnCoreError> {
     if operation > 2 {
         return Err(VnCoreError::InvalidArg("airplane operation"));
     }
     let _com = ComApartment::new()?;
-    let class = GUID::from_u128(0x581333f6_28db_41be_bc7a_ff201f12f3f6);
-    let iid = GUID::from_u128(0xdb3afbfb_08e6_46c6_aa70_bf9a34c30ab7);
-    let mut raw = ptr::null_mut();
-    // SAFETY: CLSID/IID identify the OS radio service; output receives one owned interface reference.
-    let hr = unsafe {
-        CoCreateInstance(
-            &raw const class,
-            ptr::null_mut(),
-            CLSCTX_LOCAL_SERVER,
-            &raw const iid,
-            &raw mut raw,
-        )
-    };
-    if hr < 0 || raw.is_null() {
-        return Err(unavailable());
-    }
-    let manager = RadioManager(raw);
+    let manager = RadioManager::connect()?;
     // SAFETY: RMsvc returned the requested interface with this known vtable layout.
     let vtable = unsafe { &**manager.0.cast::<*const RadioVtable>() };
     // shortcut: RMsvc's interface is undocumented; failure returns control to Windows Settings.

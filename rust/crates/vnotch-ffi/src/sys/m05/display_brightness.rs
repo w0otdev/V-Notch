@@ -109,6 +109,10 @@ pub fn query(window: isize) -> Option<BrightnessTarget> {
 }
 
 /// Applies hardware brightness to the validated target.
+///
+/// # Errors
+/// Returns an error if the target or percentage is invalid, or Windows cannot
+/// access or update the monitor's brightness controller.
 pub fn set(target: &BrightnessTarget, percent: u32) -> Result<(), VnCoreError> {
     if target.monitor == 0 || target.physical_index >= 64 || percent > 100 {
         return Err(VnCoreError::InvalidArg("brightness target"));
@@ -132,14 +136,15 @@ pub fn set(target: &BrightnessTarget, percent: u32) -> Result<(), VnCoreError> {
     }
 }
 
-fn win_error(error: windows_core::Error) -> VnCoreError {
+fn win_error(error: &windows_core::Error) -> VnCoreError {
     VnCoreError::Failure(error.to_string())
 }
 fn wmi() -> Result<(ComApartment, IWbemServices), VnCoreError> {
     let com = ComApartment::new()?;
     // SAFETY: COM is initialized; interface references are RAII-owned on this thread.
     let locator: IWbemLocator =
-        unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }.map_err(win_error)?;
+        unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|error| win_error(&error))?;
     // SAFETY: Fixed local WMI namespace; default current-user credentials, no remote access.
     let services = unsafe {
         locator.ConnectServer(
@@ -152,7 +157,7 @@ fn wmi() -> Result<(ComApartment, IWbemServices), VnCoreError> {
             None,
         )
     }
-    .map_err(win_error)?;
+    .map_err(|error| win_error(&error))?;
     // SAFETY: Applies WinNT authentication and impersonation to this local COM proxy only.
     unsafe {
         CoSetProxyBlanket(
@@ -166,13 +171,13 @@ fn wmi() -> Result<(ComApartment, IWbemServices), VnCoreError> {
             EOAC_NONE,
         )
     }
-    .map_err(win_error)?;
+    .map_err(|error| win_error(&error))?;
     Ok((com, services))
 }
 fn property(row: &IWbemClassObject, name: PCWSTR) -> Result<VARIANT, VnCoreError> {
     let mut value = VARIANT::default();
     // SAFETY: Live WMI object; VARIANT owns and clears the property's allocated value.
-    unsafe { row.Get(name, 0, &raw mut value, None, None) }.map_err(win_error)?;
+    unsafe { row.Get(name, 0, &raw mut value, None, None) }.map_err(|error| win_error(&error))?;
     Ok(value)
 }
 fn find_row(
@@ -189,26 +194,26 @@ fn find_row(
             None,
         )
     }
-    .map_err(win_error)?;
+    .map_err(|error| win_error(&error))?;
     for _ in 0..64 {
         let mut objects = [None];
         let mut count = 0;
         // SAFETY: One-entry writable output and bounded wait, used only on a worker thread.
         unsafe { rows.Next(2000, &mut objects, &raw mut count) }
             .ok()
-            .map_err(win_error)?;
+            .map_err(|error| win_error(&error))?;
         if count == 0 {
             break;
         }
-        if let Some(row) = objects[0].take() {
-            if matches(&row) {
-                return Ok(Some(row));
-            }
+        if let Some(row) = objects[0].take()
+            && matches(&row)
+        {
+            return Ok(Some(row));
         }
     }
     Ok(None)
 }
-fn query_wmi(monitor: HMONITOR) -> Result<Option<BrightnessTarget>, VnCoreError> {
+fn wmi_instance_prefix(monitor: HMONITOR) -> Result<Option<String>, VnCoreError> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize =
         u32::try_from(size_of::<MONITORINFOEXW>()).map_err(|_| unavailable())?;
@@ -216,10 +221,12 @@ fn query_wmi(monitor: HMONITOR) -> Result<Option<BrightnessTarget>, VnCoreError>
         cb: u32::try_from(size_of::<DISPLAY_DEVICEW>()).map_err(|_| unavailable())?,
         ..Default::default()
     };
-    // SAFETY: Extended monitor info and device buffers have their exact native sizes initialized.
-    if unsafe { GetMonitorInfoW(monitor, &raw mut info.monitorInfo) } == 0
-        || unsafe { EnumDisplayDevicesW(info.szDevice.as_ptr(), 0, &raw mut device, 1) } == 0
-    {
+    // SAFETY: The writable extended monitor info buffer has its native size initialized.
+    if unsafe { GetMonitorInfoW(monitor, &raw mut info.monitorInfo) } == 0 {
+        return Ok(None);
+    }
+    // SAFETY: The monitor info contains a terminated device name, and the output buffer is sized.
+    if unsafe { EnumDisplayDevicesW(info.szDevice.as_ptr(), 0, &raw mut device, 1) } == 0 {
         return Ok(None);
     }
     let id = from_wide_z(&device.DeviceID);
@@ -227,7 +234,15 @@ fn query_wmi(monitor: HMONITOR) -> Result<Option<BrightnessTarget>, VnCoreError>
     if parts.len() < 3 {
         return Ok(None);
     }
-    let prefix = format!("DISPLAY\\{}\\{}", parts[1], parts[2]).to_ascii_uppercase();
+    Ok(Some(
+        format!("DISPLAY\\{}\\{}", parts[1], parts[2]).to_ascii_uppercase(),
+    ))
+}
+
+fn query_wmi(monitor: HMONITOR) -> Result<Option<BrightnessTarget>, VnCoreError> {
+    let Some(prefix) = wmi_instance_prefix(monitor)? else {
+        return Ok(None);
+    };
     let (_com, services) = wmi()?;
     let row = find_row(&services, "WmiMonitorBrightness", |row| {
         let active = property(row, w!("Active"))
@@ -243,9 +258,10 @@ fn query_wmi(monitor: HMONITOR) -> Result<Option<BrightnessTarget>, VnCoreError>
         return Ok(None);
     };
     let instance = BSTR::try_from(&property(&row, w!("InstanceName"))?)
-        .map_err(win_error)?
+        .map_err(|error| win_error(&error))?
         .to_string();
-    let percent = u32::try_from(&property(&row, w!("CurrentBrightness"))?).map_err(win_error)?;
+    let percent = u32::try_from(&property(&row, w!("CurrentBrightness"))?)
+        .map_err(|error| win_error(&error))?;
     Ok(Some(BrightnessTarget {
         monitor: monitor as isize,
         physical_index: 0,
@@ -253,16 +269,10 @@ fn query_wmi(monitor: HMONITOR) -> Result<Option<BrightnessTarget>, VnCoreError>
         percent: u8::try_from(percent.min(100)).map_err(|_| unavailable())?,
     }))
 }
-fn set_wmi(instance: &str, percent: u8) -> Result<(), VnCoreError> {
-    let (_com, services) = wmi()?;
-    let row = find_row(&services, "WmiMonitorBrightnessMethods", |row| {
-        property(row, w!("InstanceName"))
-            .ok()
-            .and_then(|v| BSTR::try_from(&v).ok())
-            .is_some_and(|v| v.to_string().eq_ignore_ascii_case(instance))
-    })?
-    .ok_or_else(unavailable)?;
-    let path = BSTR::try_from(&property(&row, w!("__PATH"))?).map_err(win_error)?;
+fn wmi_brightness_input(
+    services: &IWbemServices,
+    percent: u8,
+) -> Result<IWbemClassObject, VnCoreError> {
     let mut class = None;
     // SAFETY: Retrieves the fixed WMI class definition for its method signature.
     unsafe {
@@ -274,7 +284,7 @@ fn set_wmi(instance: &str, percent: u8) -> Result<(), VnCoreError> {
             None,
         )
     }
-    .map_err(win_error)?;
+    .map_err(|error| win_error(&error))?;
     let class = class.ok_or_else(unavailable)?;
     let mut signature = None;
     // SAFETY: Live class instance; retrieves the fixed method's owned parameter signature.
@@ -286,19 +296,33 @@ fn set_wmi(instance: &str, percent: u8) -> Result<(), VnCoreError> {
             ptr::null_mut(),
         )
     }
-    .map_err(win_error)?;
+    .map_err(|error| win_error(&error))?;
     let signature = signature.ok_or_else(unavailable)?;
     // SAFETY: Creates a parameter object from the method's own signature.
-    let input = unsafe { signature.SpawnInstance(0) }.map_err(win_error)?;
+    let input = unsafe { signature.SpawnInstance(0) }.map_err(|error| win_error(&error))?;
     // SAFETY: Fixed schema property names and correctly typed VARIANT values.
     unsafe {
         input
             .Put(w!("Timeout"), 0, &VARIANT::from(0u32), 0)
-            .map_err(win_error)?;
+            .map_err(|error| win_error(&error))?;
         input
             .Put(w!("Brightness"), 0, &VARIANT::from(percent), 0)
-            .map_err(win_error)?;
+            .map_err(|error| win_error(&error))?;
     }
+    Ok(input)
+}
+
+fn set_wmi(instance: &str, percent: u8) -> Result<(), VnCoreError> {
+    let (_com, services) = wmi()?;
+    let row = find_row(&services, "WmiMonitorBrightnessMethods", |row| {
+        property(row, w!("InstanceName"))
+            .ok()
+            .and_then(|v| BSTR::try_from(&v).ok())
+            .is_some_and(|v| v.to_string().eq_ignore_ascii_case(instance))
+    })?
+    .ok_or_else(unavailable)?;
+    let path = BSTR::try_from(&property(&row, w!("__PATH"))?).map_err(|error| win_error(&error))?;
+    let input = wmi_brightness_input(&services, percent)?;
     let mut output = None;
     // SAFETY: Method path is obtained from WMI, input matches the fixed method schema.
     unsafe {
@@ -312,9 +336,11 @@ fn set_wmi(instance: &str, percent: u8) -> Result<(), VnCoreError> {
             None,
         )
     }
-    .map_err(win_error)?;
+    .map_err(|error| win_error(&error))?;
     let output = output.ok_or_else(unavailable)?;
-    if u32::try_from(&property(&output, w!("ReturnValue"))?).map_err(win_error)? == 0 {
+    let status =
+        u32::try_from(&property(&output, w!("ReturnValue"))?).map_err(|error| win_error(&error))?;
+    if status == 0 {
         Ok(())
     } else {
         Err(unavailable())

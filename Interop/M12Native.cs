@@ -484,6 +484,10 @@ internal static unsafe partial class M12Native
         byte* src,
         byte* dst);
 
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_glass_blur_frame_v2")]
+    internal static partial int BlurCapturedFrame(
+        byte* source, byte* destination, byte* scratch, int width, int height, int* radii, int passes);
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_glass_frame_hash_128_v2(
         byte* data,

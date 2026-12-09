@@ -537,6 +537,53 @@ pub extern "system" fn vn_glass_box_blur_v2(
     })
 }
 
+/// Runs the capture blur passes using the caller's reusable BGRA buffers.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_glass_blur_frame_v2(
+    src: *const u8,
+    dst: *mut u8,
+    scratch: *mut u8,
+    w: i32,
+    h: i32,
+    radii: *const i32,
+    passes: i32,
+) -> i32 {
+    use crate::exports::m07::{check_slice_ro, ensure_all_disjoint, read_slice_strict};
+
+    ffi_guard(|| {
+        if w <= 0 || h <= 0 || src.is_null() || dst.is_null() || scratch.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let bytes = w.checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(VnStatus::InvalidArg)? as usize;
+        ensure_all_disjoint(&[
+            (src.addr(), bytes),
+            (dst.addr(), bytes),
+            (scratch.addr(), bytes),
+            (radii.addr(), check_slice_ro(radii, passes)?),
+        ])?;
+        let mut input = src;
+        let max_radius = (w.min(h) / 2).max(1);
+        for &requested in read_slice_strict(radii, passes)? {
+            let radius = requested.clamp(0, max_radius);
+            if radius == 0 {
+                continue;
+            }
+            let horizontal = HorizontalBlurRegion { w, radius, y0: 0, y1: h };
+            let vertical = VerticalBlurRegion { w, h, radius, x0: 0, x1: w };
+            box_blur_horizontal_inner(input, scratch, horizontal, true)?;
+            box_blur_vertical_inner(scratch, dst, vertical, true)?;
+            input = dst;
+        }
+        if input == src {
+            // SAFETY: The caller supplies full frames, checked disjoint above.
+            unsafe { core::ptr::copy_nonoverlapping(src, dst, bytes) };
+        }
+        Ok(())
+    })
+}
+
 /// Full-frame `rayon` refraction map builder (`vn_glass_build_refraction_map_v2`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_glass_build_refraction_map_v2(

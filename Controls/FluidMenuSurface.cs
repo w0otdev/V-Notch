@@ -65,8 +65,8 @@ public sealed partial class FluidMenuSurface : Grid
         in FadeStepRequest req,
         out byte settled);
 
-    private static readonly Brush NormalFill = AccentTheme.Brush(Color.FromArgb(24, 218, 220, 227));
-    private static readonly Brush DangerFill = AccentTheme.Brush(Color.FromArgb(30, 213, 139, 145));
+    private static readonly Brush NormalFill = AccentTheme.Brush(Color.FromArgb(76, 218, 220, 227));
+    private static readonly Brush DangerFill = AccentTheme.Brush(Color.FromArgb(92, 213, 139, 145));
     private readonly ScaleTransform _scale = new(1, 1);
     private readonly TranslateTransform _translate = new();
     private ShapeState _shape;

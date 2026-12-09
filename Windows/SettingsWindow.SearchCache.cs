@@ -16,6 +16,15 @@ public partial class SettingsWindow
 
     private void InvalidateSearchIndex() => _dirtySearchRows.UnionWith(_searchRows);
 
+    private void RefreshSearchRowOrder(StackPanel parent)
+    {
+        foreach (var entry in _searchRows)
+            if (ReferenceEquals(entry.OriginalParent, parent) && ReferenceEquals(entry.Row.Parent, parent))
+                entry.OriginalIndex = parent.Children.IndexOf(entry.Row);
+        _rowsByParent = _searchRows.GroupBy(entry => entry.OriginalParent)
+            .Select(group => group.OrderBy(entry => entry.OriginalIndex).ToArray()).ToArray();
+    }
+
     private void ObserveSearchInputs(FrameworkElement root, SearchRowEntry? row)
     {
         if (!_searchObservers.TryGetValue(root, out var observer))

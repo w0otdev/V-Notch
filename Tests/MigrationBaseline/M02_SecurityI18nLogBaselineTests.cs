@@ -900,7 +900,7 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
         Assert.False(SafeLauncher.IsSafeUri(fileUri));
         Assert.False(SafeLauncher.TryOpenUrl(fileUri));
 
-        var disallowedSettings = new Uri("ms-settings:display");
+        var disallowedSettings = new Uri("ms-settings:windowsupdate");
         Assert.False(SafeLauncher.IsSafeUri(disallowedSettings));
         Assert.False(SafeLauncher.TryOpenUrl(disallowedSettings));
     }

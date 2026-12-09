@@ -997,8 +997,7 @@ mod tests {
         std::fs::write(bin.join("incomplete-update").join("codex.cmd"), b"ignored")?;
         std::fs::File::create(&old)?
             .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
-        std::fs::File::create(&new)?
-            .set_modified(UNIX_EPOCH + Duration::from_secs(1_800_000_000))?;
+        std::fs::File::create(&new)?.set_modified(UNIX_EPOCH + Duration::from_hours(500_000))?;
         let spec = |path: &Path| {
             Some(CodexLaunchSpec {
                 exe_path: path.to_string_lossy().into_owned(),

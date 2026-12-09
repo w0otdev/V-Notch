@@ -73,10 +73,10 @@ impl Default for BatterySnapshot {
 }
 
 impl BatterySnapshot {
-    /// Returns `true` when the battery is plugged in and at `>= 99%`.
+    /// Returns `true` when the battery is plugged in and at `100%`.
     #[must_use]
     pub const fn is_fully_charged(&self) -> bool {
-        self.has_battery && self.is_plugged_in && self.percentage >= 99
+        self.has_battery && self.is_plugged_in && self.percentage == 100
     }
 
     /// Returns `true` when a present battery is plugged in or charging.

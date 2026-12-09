@@ -704,10 +704,11 @@ public partial class MainWindow
             return;
         }
 
+        int viewGeneration = _viewTransitionGeneration;
         var vizFadeIn = MakeAnim(currentOpacity, 1.0, duration ?? _dur200, _easeQuadOut);
         vizFadeIn.Completed += (s, e) =>
         {
-            if (_cleanedUp || _compactPillArbiter.IsDisposed) return;
+            if (_cleanedUp || viewGeneration != _viewTransitionGeneration || _compactPillArbiter.IsDisposed) return;
             if (!_compactPillArbiter.CanRestoreMedia(revision)) return;
             MusicViz.Opacity = 1.0;
             MusicViz.BeginAnimation(OpacityProperty, null);

@@ -222,6 +222,7 @@ public partial class MainWindow
         ApplyLayoutSettings(oldSettings, animatePulse);
         ApplyVisualSurfaceSettings(oldSettings);
         ApplySyncedTextAndMediaBackgroundSettings(oldSettings);
+        ApplyControlCenterSettings(oldSettings);
     }
 
     private void ApplyCoreBehaviorSettings(NotchSettings? oldSettings)
