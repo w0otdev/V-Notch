@@ -85,7 +85,6 @@ public partial class MainWindow
             WirelessBatteryStrip.Children.Add(_wirelessDevicesButton);
         }
         AutomationProperties.SetName(_wirelessDevicesButton, Loc.Get("battery.wireless.title"));
-        WirelessBatteryStrip.Visibility = Visibility.Visible;
         if (force) _refreshBatteryMenuSummary?.Invoke();
     }
 

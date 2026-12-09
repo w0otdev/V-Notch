@@ -71,11 +71,11 @@ public sealed class SettingsWindowControlTests
         window.MoveControlCenterIcon("settings", 0);
         window.MoveControlCenterIcon("display", 1);
         window.ShowBatteryPercentageCheck.IsChecked = false;
-        Assert.Equal("settings,display,battery,network", window.ReadSettingsFromUi().ControlCenterOrder);
+        Assert.Equal("settings,display,bluetooth,battery,network", window.ReadSettingsFromUi().ControlCenterOrder);
         Assert.False(window.ReadSettingsFromUi().ShowBatteryPercentage);
         window.ExecuteSearch("battery");
         window.ExitSearchMode();
-        Assert.Equal(new[] { "settings", "display", "battery", "network" },
+        Assert.Equal(new[] { "settings", "display", "bluetooth", "battery", "network" },
             window.ControlCenterItems.Children.OfType<Border>().Select(row => (string)row.Tag));
         window.ShowBatteryCheck.IsChecked = false;
         Assert.False(window.ShowBatteryPercentageCheck.IsEnabled);

@@ -49,7 +49,10 @@ public sealed class MainWindowAnimationHelperTests
             Assert.Equal(0, Grid.GetColumn(window.SharedSettingsHost));
             Assert.Equal(1, Grid.GetColumn(window.DisplayStatusButton));
             Assert.Equal(2, Grid.GetColumn(window.NetworkStatusButton));
-            Assert.Equal(3, Grid.GetColumn(window.BatteryControlsHost));
+            Assert.Equal(3, Grid.GetColumn(window.WirelessBatteryStrip));
+            Assert.Equal(4, Grid.GetColumn(window.BatteryControlsHost));
+            Assert.Equal(Visibility.Collapsed, window.WirelessBatteryStrip.Visibility);
+            Assert.False(window.WirelessBatteryStrip.IsHitTestVisible);
             Assert.Equal(Visibility.Collapsed, window.BatteryPercent.Visibility);
         }
         finally { AnimationConfig.SetReduceMotion(previousMotion); }
@@ -313,6 +316,8 @@ public sealed class MainWindowAnimationHelperTests
         await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.SettingsRotate.Angle - 45) < 1e-6 && Math.Abs(window.SettingsScale.ScaleX - 1) < 1e-6, "status icons revealed", ct);
         Assert.Equal(battery ? Visibility.Visible : Visibility.Collapsed, window.BatterySection.Visibility);
         Assert.Equal(battery, window.BatterySection.IsHitTestVisible);
+        Assert.Equal(battery, window.WirelessBatteryStrip.IsHitTestVisible);
+        Assert.Equal(battery ? Visibility.Visible : Visibility.Collapsed, window.WirelessBatteryStrip.Visibility);
         Assert.Equal(island ? 5 : 0, window.NavIconsTranslate.Y);
         Assert.Equal(1, window.UpdateNotificationButton.Opacity);
         Assert.True(window.UpdateNotificationButton.IsHitTestVisible);

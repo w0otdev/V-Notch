@@ -19,6 +19,70 @@ public sealed class ControlCenterDragTests
 {
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
+    [Theory]
+    [InlineData("en", false)]
+    [InlineData("en", true)]
+    [InlineData("ar", false)]
+    public void BluetoothAndBatteryDragIndependentlyAndPersistTheirSlots(string language, bool dragBattery) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        bool reduced = AnimationConfig.ReduceMotion;
+        try
+        {
+            AnimationConfig.SetReduceMotion(true);
+            await using var fixture = CreateMainFixture(language);
+            var window = fixture.Window;
+            await ShowControlsAsync(window, false, ct);
+            Assert.Same(window.StatusBar, window.WirelessBatteryStrip.Parent);
+            Assert.Same(window.StatusBar, window.BatteryControlsHost.Parent);
+            var button = dragBattery ? window.BatterySection
+                : Assert.IsType<VNotch.Controls.ActionBorder>(window.WirelessBatteryStrip.Children[0]);
+            var dragged = dragBattery ? (FrameworkElement)window.BatteryControlsHost : window.WirelessBatteryStrip;
+            var stationary = dragBattery ? (FrameworkElement)window.WirelessBatteryStrip : window.BatteryControlsHost;
+            var controls = Controls(window).Where(cell => cell.Control.IsVisible)
+                .OrderBy(cell => Grid.GetColumn(cell.Control)).ToArray();
+            int stationarySlot = Grid.GetColumn(stationary);
+            int draggedSlot = Grid.GetColumn(dragged);
+            Invoke(window, "ControlCenter_PreviewMouseLeftButtonDown", window.StatusBar,
+                new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                { RoutedEvent = UIElement.PreviewMouseLeftButtonDownEvent, Source = button });
+            Assert.Same(dragged, Field<FrameworkElement>(window, "_controlCenterDragItem"));
+            Assert.True((bool)Invoke(window, "BeginControlCenterDrag", dragged)!);
+            double direction = Math.Sign(Center(controls[^1].Control, window.StatusBar) - Center(dragged, window.StatusBar));
+            Invoke(window, "UpdateControlCenterDrag", direction * 10000);
+            Assert.True(stationary.RenderTransform.Value.OffsetX * dragged.RenderTransform.Value.OffsetX <= 0,
+                "The other icon may shift to its next slot but must not travel with the dragged icon.");
+            Invoke(window, "EndControlCenterDrag", true);
+            Assert.NotEqual(draggedSlot, Grid.GetColumn(dragged));
+            Assert.Equal(dragBattery ? stationarySlot : stationarySlot - 1, Grid.GetColumn(stationary));
+            Assert.NotEqual(Grid.GetColumn(window.BatteryControlsHost), Grid.GetColumn(window.WirelessBatteryStrip));
+            var store = Field<ISettingsService>(window, "_settingsService");
+            await WpfFrameWaiter.UntilAsync(() => store.Load().ControlCenterOrder == Settings(window).ControlCenterOrder,
+                "independent Bluetooth order saved", ct);
+        }
+        finally { AnimationConfig.SetReduceMotion(reduced); }
+    });
+
+    [Theory]
+    [InlineData("settings,display,network,battery", "settings,display,network,bluetooth,battery")]
+    [InlineData("battery,network,display,settings", "bluetooth,battery,network,display,settings")]
+    [InlineData("battery,network,bluetooth,display,settings", "battery,network,bluetooth,display,settings")]
+    public void LegacyOrdersKeepBluetoothBesideBatteryUntilMoved(string value, string expected) =>
+        Assert.Equal(expected, string.Join(',', NotchSettings.NormalizeControlCenterOrder(value)));
+
+    [Fact]
+    public void SettingsCanMoveBluetoothAwayFromBatteryWithoutChangingVisibility() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new SettingsFixture();
+        var window = fixture.Window;
+        bool showBattery = window.ShowBatteryCheck.IsChecked == true;
+        window.MoveControlCenterIcon("bluetooth", 4);
+        Assert.Equal("battery,network,display,settings,bluetooth", window.ReadSettingsFromUi().ControlCenterOrder);
+        Assert.Equal(showBattery, window.ReadSettingsFromUi().ShowBatteryIndicator);
+        window.ExecuteSearch("battery");
+        window.ExitSearchMode();
+        Assert.Equal("battery,network,display,settings,bluetooth", window.ReadSettingsFromUi().ControlCenterOrder);
+    });
+
     [Fact]
     public void ControlCenterButtonsExpandOnlyTheirHitAreasAfterReturningFromTheTray() => SharedStaTestRunner.RunAsync(async () =>
     {
@@ -166,12 +230,12 @@ public sealed class ControlCenterDragTests
         var up = Buttons(rows[^1])[0];
         Assert.Contains(Loc.Get("settings.tab.moveUp"), System.Windows.Automation.AutomationProperties.GetName(up));
         up.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.Equal("battery,network,settings,display", window.ReadSettingsFromUi().ControlCenterOrder);
+        Assert.Equal("bluetooth,battery,network,settings,display", window.ReadSettingsFromUi().ControlCenterOrder);
         Assert.False(window.ReadSettingsFromUi().ShowNetworkIndicator);
         Assert.True(Buttons(rows[^1])[1].IsEnabled);
         window.ExecuteSearch("battery");
         window.ExitSearchMode();
-        Assert.Equal("battery,network,settings,display", window.ReadSettingsFromUi().ControlCenterOrder);
+        Assert.Equal("bluetooth,battery,network,settings,display", window.ReadSettingsFromUi().ControlCenterOrder);
     });
 
     [Theory]
@@ -198,7 +262,7 @@ public sealed class ControlCenterDragTests
             Assert.Equal(NotchSettings.DefaultControlCenterOrder, window.ReadSettingsFromUi().ControlCenterOrder);
             Capture(window.ControlCenterCard, "settings-drag");
             Invoke(window, "ControlCenterDrag_Completed", grip, new DragCompletedEventArgs(0, 10000, cancel));
-            Assert.Equal(cancel ? NotchSettings.DefaultControlCenterOrder : "network,display,settings,battery", window.ReadSettingsFromUi().ControlCenterOrder);
+            Assert.Equal(cancel ? NotchSettings.DefaultControlCenterOrder : "bluetooth,network,display,settings,battery", window.ReadSettingsFromUi().ControlCenterOrder);
             Assert.Equal(Visibility.Collapsed, window.ControlCenterDropMarker.Visibility);
             Assert.All(window.ControlCenterItems.Children.OfType<Border>(), item => Assert.Equal(0, item.RenderTransform.Value.OffsetY));
             Capture(window.ControlCenterCard, $"settings-settled-{cancel}");
@@ -240,8 +304,9 @@ public sealed class ControlCenterDragTests
             {
                 var grid = Assert.IsType<Grid>(row.Child);
                 var check = grid.Children.OfType<CheckBox>().FirstOrDefault()
-                    ?? grid.Children.OfType<StackPanel>().SelectMany(panel => panel.Children.OfType<CheckBox>()).Single();
-                var toggle = Assert.IsAssignableFrom<FrameworkElement>(check.Template.FindName("SwitchVisual", check));
+                    ?? grid.Children.OfType<StackPanel>().SelectMany(panel => panel.Children.OfType<CheckBox>()).FirstOrDefault();
+                var toggle = check == null ? window.ControlCenterBluetoothText
+                    : Assert.IsAssignableFrom<FrameworkElement>(check.Template.FindName("SwitchVisual", check));
                 double center = toggle.TranslatePoint(new Point(0, toggle.ActualHeight / 2), row).Y;
                 foreach (FrameworkElement control in Buttons(row).Cast<FrameworkElement>().Concat(grid.Children.OfType<Thumb>()))
                 {
@@ -265,7 +330,7 @@ public sealed class ControlCenterDragTests
         var saved = window.CommitControlCenterOrder("settings,display,network,battery");
         Assert.True(saved.ShowNetworkIndicator);
         Assert.False(window.ReadSettingsFromUi().ShowNetworkIndicator);
-        Assert.Equal("settings,display,network,battery", saved.ControlCenterOrder);
+        Assert.Equal("settings,display,network,bluetooth,battery", saved.ControlCenterOrder);
         NotchSettings? reverted = null;
         window.SettingsChanged += (_, snapshot) => reverted = snapshot;
         window.RevertLivePreviewIfNeeded();
@@ -295,11 +360,12 @@ public sealed class ControlCenterDragTests
 
     private static (string Key, FrameworkElement Control)[] Controls(MainWindow window) =>
     [
+        ("bluetooth", window.WirelessBatteryStrip),
         ("battery", window.BatteryControlsHost), ("network", window.NetworkStatusButton),
         ("display", window.DisplayStatusButton), ("settings", window.SharedSettingsHost)
     ];
     private static TranslateTransform[] Offsets(MainWindow window) =>
-        [window.BatteryTranslate, window.NetworkStatusTranslate, window.DisplayStatusTranslate, window.SettingsHostReorderTranslate];
+        [window.WirelessBatteryTranslate, window.BatteryTranslate, window.NetworkStatusTranslate, window.DisplayStatusTranslate, window.SettingsHostReorderTranslate];
     private static double Center(FrameworkElement control, FrameworkElement parent) => control.TranslatePoint(new Point(control.ActualWidth / 2, 0), parent).X;
     private static NotchSettings Settings(MainWindow window) => Field<NotchSettings>(window, "_settings");
     private static T Field<T>(object owner, string name) => (T)owner.GetType().GetField(name, Private)!.GetValue(owner)!;

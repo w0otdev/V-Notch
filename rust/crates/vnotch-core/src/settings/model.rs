@@ -713,7 +713,7 @@ impl Default for NotchSettings {
             show_network_indicator: true,
             show_display_indicator: true,
             show_settings_button: true,
-            control_center_order: "battery,network,display,settings".to_owned(),
+            control_center_order: "bluetooth,battery,network,display,settings".to_owned(),
             notification_duration: 5000,
             enable_smart_crop: true,
             enable_subject_blur: true,
@@ -1497,7 +1497,7 @@ mod tests {
         let defaults = NotchSettings::default();
         assert_eq!(
             defaults.control_center_order,
-            "battery,network,display,settings"
+            "bluetooth,battery,network,display,settings"
         );
         let mut changed = NotchSettings::from_plain_json_str(
             r#"{"ControlCenterOrder":" Display,unknown,DISPLAY,battery ","ShowBatteryPercentage":false}"#,
@@ -1505,7 +1505,7 @@ mod tests {
         super::super::normalize::normalize_settings(&mut changed);
         assert_eq!(
             changed.control_center_order,
-            "display,battery,network,settings"
+            "display,bluetooth,battery,network,settings"
         );
         assert!(!changed.show_battery_percentage);
         assert!(!defaults.value_equals(&changed));
@@ -1515,6 +1515,31 @@ mod tests {
         let mut order_only = defaults.clone();
         order_only.control_center_order = "settings,display,network,battery".to_owned();
         assert!(!defaults.value_equals(&order_only));
+    }
+
+    #[test]
+    fn control_center_legacy_order_and_independent_bluetooth_slot_roundtrip() {
+        for (value, expected) in [
+            (
+                "settings,display,network,battery",
+                "settings,display,network,bluetooth,battery",
+            ),
+            (
+                "battery,network,bluetooth,display,settings",
+                "battery,network,bluetooth,display,settings",
+            ),
+        ] {
+            let mut settings = NotchSettings {
+                control_center_order: value.to_owned(),
+                ..NotchSettings::default()
+            };
+            super::super::normalize::normalize_settings(&mut settings);
+            assert_eq!(settings.control_center_order, expected);
+            let mut restored =
+                NotchSettings::from_plain_json_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            super::super::normalize::normalize_settings(&mut restored);
+            assert_eq!(restored.control_center_order, expected);
+        }
     }
 
     #[test]

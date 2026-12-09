@@ -2376,6 +2376,16 @@
                                             <Border.RenderTransform><TranslateTransform x:Name="ControlCenterDropMarkerTranslate"/></Border.RenderTransform>
                                         </Border>
                                         <StackPanel x:Name="ControlCenterItems" IsVisibleChanged="ControlCenterItems_IsVisibleChanged">
+                                            <Border x:Name="ControlCenterBluetoothRow" Tag="bluetooth" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterBluetoothGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Text, ElementName=ControlCenterBluetoothText}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                    <TextBlock x:Name="ControlCenterBluetoothText" Grid.Column="1" Style="{StaticResource SettingTitleText}" VerticalAlignment="Center"/>
+                                                </Grid>
+                                            </Border>
                                             <Border x:Name="ControlCenterBatteryRow" Tag="battery" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>

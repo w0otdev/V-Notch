@@ -1291,15 +1291,20 @@
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <StackPanel x:Name="BatteryControlsHost" Grid.Column="0" Orientation="Horizontal"
+                            <StackPanel x:Name="WirelessBatteryStrip" Grid.Column="0" Margin="2,0" Orientation="Horizontal"
+                                        VerticalAlignment="Center" Visibility="Collapsed" Opacity="0" IsHitTestVisible="False">
+                                <StackPanel.RenderTransform>
+                                    <TranslateTransform x:Name="WirelessBatteryTranslate" Y="-4"/>
+                                </StackPanel.RenderTransform>
+                            </StackPanel>
+                            <StackPanel x:Name="BatteryControlsHost" Grid.Column="1" Orientation="Horizontal"
                                         Visibility="Collapsed" Opacity="0">
                                 <StackPanel.RenderTransform>
                                     <TranslateTransform x:Name="BatteryTranslate" Y="-4"/>
                                 </StackPanel.RenderTransform>
-                                <StackPanel x:Name="WirelessBatteryStrip" Margin="2,0" Orientation="Horizontal"
-                                            VerticalAlignment="Center" Visibility="Collapsed"/>
                             <ctrl:ActionBorder x:Name="BatterySection" Margin="6,0" AutomationProperties.Name="Battery"
                                     HitTestPadding="4"
                                     Cursor="Hand"
@@ -1396,7 +1401,7 @@
                             </ctrl:ActionBorder>
                             </StackPanel>
 
-                            <ctrl:ActionBorder x:Name="NetworkStatusButton" Margin="2,0" Grid.Column="1" AutomationProperties.Name="Network"
+                            <ctrl:ActionBorder x:Name="NetworkStatusButton" Margin="2,0" Grid.Column="2" AutomationProperties.Name="Network"
                                     Width="26" Height="26" HitTestPadding="4"
                                     CornerRadius="12"
                                     Background="#01FFFFFF"
@@ -1468,7 +1473,7 @@
                                 </Viewbox>
                             </ctrl:ActionBorder>
 
-                            <ctrl:ActionBorder x:Name="DisplayStatusButton" Margin="2,0" Grid.Column="2" AutomationProperties.Name="Display"
+                            <ctrl:ActionBorder x:Name="DisplayStatusButton" Margin="2,0" Grid.Column="3" AutomationProperties.Name="Display"
                                               Width="26" Height="26" CornerRadius="12" HitTestPadding="4"
                                               Background="#01FFFFFF" Cursor="Hand"
                                               Click="DisplayStatus_Click" MouseEnter="DisplayStatus_MouseEnter" MouseLeave="DisplayStatus_MouseLeave"
@@ -1485,7 +1490,7 @@
                                 </Viewbox>
                             </ctrl:ActionBorder>
 
-                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="4" AutomationProperties.Name="Update Available"
+                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="5" AutomationProperties.Name="Update Available"
                                     Width="24" Height="24" HitTestPadding="4"
                                     Background="Transparent"
                                     Cursor="Hand"
@@ -1518,7 +1523,7 @@
                             </ctrl:ActionBorder>
 
                             <!-- Reserve the shared Settings action with balanced optical spacing. -->
-                            <ContentControl x:Name="SharedSettingsHost" Margin="2,0" Grid.Column="3"
+                            <ContentControl x:Name="SharedSettingsHost" Margin="2,0" Grid.Column="4"
                                             HorizontalAlignment="Right" VerticalAlignment="Top"
                                             Panel.ZIndex="202"
                                             HorizontalContentAlignment="Center" VerticalContentAlignment="Center">

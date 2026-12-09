@@ -4,7 +4,6 @@ use serde_json::Value;
 
 use crate::foundation::catalog_match::{is_generic_platform_name, lyrics_normalize_for_matching};
 
-use super::matching::strip_title_extras;
 use super::parser::{ParsedLyrics, decode_html_entities};
 use super::provider::LyricsSyncTier;
 use super::provider_formats::{
@@ -46,7 +45,7 @@ pub enum MusixmatchMacroResult {
 pub fn select_catalog_track_id(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Option<String> {
     let root: Value = serde_json::from_slice(bytes).ok()?;
     let items = extract_candidate_array(&root)?;
-    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_t = lyrics_normalize_for_matching(meta.title);
     let norm_a = normalize_target_artist(meta.artist);
     let mut best: Option<(i32, String)> = None;
     for item in items {
@@ -102,7 +101,7 @@ fn extract_id_str(item: &Value) -> Option<String> {
 /// Validates provider metadata against the original request, including title-only search fallbacks.
 #[must_use]
 pub fn lyrics_candidate_matches(item: &Value, meta: LyricsLookupMeta<'_>) -> bool {
-    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_t = lyrics_normalize_for_matching(meta.title);
     let norm_a = normalize_target_artist(meta.artist);
     score_json_candidate(item, &norm_t, &norm_a, meta.duration_secs) > 0
 }
@@ -117,7 +116,21 @@ pub fn lyrics_payload_matches(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> bool 
 }
 
 fn payload_metadata_matches(item: &Value, meta: LyricsLookupMeta<'_>, depth: u8) -> Option<bool> {
-    if depth > 4 || !item.is_object() {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(items) = item.as_array() {
+        let mut matched = None;
+        for child in items {
+            match payload_metadata_matches(child, meta, depth + 1) {
+                Some(false) => return Some(false),
+                Some(true) => matched = Some(true),
+                None => {}
+            }
+        }
+        return matched;
+    }
+    if !item.is_object() {
         return None;
     }
     let attrs = item.get("attributes").unwrap_or(item);
@@ -156,7 +169,7 @@ fn score_json_candidate(item: &Value, norm_t: &str, norm_a: &str, dur_secs: i64)
     let attrs = item.get("attributes").unwrap_or(item);
     let title = candidate_title(attrs);
     let artist = extract_candidate_artist(attrs);
-    let cand_t = lyrics_normalize_for_matching(&strip_title_extras(&title, false));
+    let cand_t = lyrics_normalize_for_matching(&title);
     let mut cand_a = normalize_target_artist(&artist);
     if let Some(artists) = attrs.get("artists").and_then(Value::as_array)
         && artists.iter().any(|a| {
@@ -281,10 +294,10 @@ pub fn parse_simpmusic_payload(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Prov
             ProviderPayloadResult::Empty
         };
     };
-    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_t = lyrics_normalize_for_matching(meta.title);
     let norm_a = normalize_target_artist(meta.artist);
     let mut best_line: Option<(i32, ParsedLyrics)> = None;
-    let mut best_word: Option<(i32, ParsedLyrics)> = None;
+    let mut best_word: Option<(LyricsSyncTier, i32, ParsedLyrics)> = None;
     for item in arr {
         let sc = score_json_candidate(item, &norm_t, &norm_a, meta.duration_secs);
         if sc <= 0 {
@@ -292,8 +305,8 @@ pub fn parse_simpmusic_payload(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Prov
         }
         consider_simpmusic_item(item, sc, &mut best_word, &mut best_line);
     }
-    if let Some((_, w)) = best_word {
-        return ProviderPayloadResult::Parsed(LyricsSyncTier::Word, w);
+    if let Some((tier, _, w)) = best_word {
+        return ProviderPayloadResult::Parsed(tier, w);
     }
     best_line.map_or(ProviderPayloadResult::Empty, |(_, l)| {
         ProviderPayloadResult::Parsed(LyricsSyncTier::Line, l)
@@ -303,15 +316,19 @@ pub fn parse_simpmusic_payload(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Prov
 fn consider_simpmusic_item(
     item: &Value,
     score: i32,
-    best_word: &mut Option<(i32, ParsedLyrics)>,
+    best_word: &mut Option<(LyricsSyncTier, i32, ParsedLyrics)>,
     best_line: &mut Option<(i32, ParsedLyrics)>,
 ) {
     if let ProviderPayloadResult::Parsed(tier, parsed) =
         parse_structured_lyrics_payload(serde_json::to_vec(item).unwrap_or_default().as_slice())
     {
         match tier {
-            LyricsSyncTier::Word if best_word.as_ref().is_none_or(|(b, _)| score > *b) => {
-                *best_word = Some((score, parsed));
+            LyricsSyncTier::Word | LyricsSyncTier::Syllable
+                if best_word.as_ref().is_none_or(|(best_tier, best_score, _)| {
+                    (tier, score) > (*best_tier, *best_score)
+                }) =>
+            {
+                *best_word = Some((tier, score, parsed));
             }
             LyricsSyncTier::Line if best_line.as_ref().is_none_or(|(b, _)| score > *b) => {
                 *best_line = Some((score, parsed));
@@ -403,7 +420,7 @@ fn find_nested_str<'a>(val: Option<&'a Value>, target_key: &str) -> Option<&'a s
 #[must_use]
 pub fn extract_ytm_search_video_id(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Option<String> {
     let root: Value = serde_json::from_slice(bytes).ok()?;
-    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_t = lyrics_normalize_for_matching(meta.title);
     let norm_a = normalize_target_artist(meta.artist);
     let mut best = None;
     select_ytm_search_candidate(&root, &norm_t, &norm_a, &mut best);
@@ -468,7 +485,7 @@ fn score_ytm_search_candidate(
         .collect::<Vec<_>>()
         .join(" ");
     let score = score_title_artist(
-        &lyrics_normalize_for_matching(&strip_title_extras(&title, false)),
+        &lyrics_normalize_for_matching(&title),
         &lyrics_normalize_for_matching(&artist),
         norm_t,
         norm_a,
@@ -555,7 +572,7 @@ fn find_ytm_plain_description(root: &Value) -> Option<String> {
 /// Extracts the best matching `/lrc/maker/...` path from a Megalobiz HTML search page.
 #[must_use]
 pub fn extract_megalobiz_href(html: &str, meta: LyricsLookupMeta<'_>) -> Option<String> {
-    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_t = lyrics_normalize_for_matching(meta.title);
     let norm_a = normalize_target_artist(meta.artist);
     let mut best: Option<(i32, String)> = None;
     let needle = "href=\"/lrc/maker/";
@@ -592,7 +609,7 @@ fn score_megalobiz_anchor(label: &str, norm_t: &str, norm_a: &str) -> i32 {
         .map(|(left, right)| {
             let score = |title: &str, artist: &str| {
                 score_title_artist(
-                    &lyrics_normalize_for_matching(&strip_title_extras(title, false)),
+                    &lyrics_normalize_for_matching(title),
                     &normalize_target_artist(artist),
                     norm_t,
                     norm_a,
@@ -626,7 +643,7 @@ pub fn extract_megalobiz_lrc(html: &str) -> ProviderPayloadResult {
 #[must_use]
 pub fn extract_genius_song_url(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Option<String> {
     let root: Value = serde_json::from_slice(bytes).ok()?;
-    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_t = lyrics_normalize_for_matching(meta.title);
     let norm_a = normalize_target_artist(meta.artist);
     let mut hits = Vec::new();
     collect_genius_results(&root, &mut hits);
@@ -644,7 +661,7 @@ pub fn extract_genius_song_url(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Opti
             |a| str_any(a, &["name"]),
         );
         let sc = score_title_artist(
-            &lyrics_normalize_for_matching(&strip_title_extras(&title, false)),
+            &lyrics_normalize_for_matching(&title),
             &lyrics_normalize_for_matching(&artist),
             &norm_t,
             &norm_a,
@@ -803,6 +820,8 @@ mod tests {
                 (title.to_owned(), format!("{artist} Tribute")),
                 (title.to_owned(), format!("{artist} & Other Artist")),
                 (format!("{title} Again"), artist.to_owned()),
+                (format!("{title} (Remix)"), artist.to_owned()),
+                (format!("{title} - Live"), artist.to_owned()),
                 (title.to_owned(), String::new()),
                 (String::new(), artist.to_owned()),
             ] {
@@ -822,6 +841,13 @@ mod tests {
                     }
                 ));
             }
+            assert!(!lyrics_candidate_matches(
+                &serde_json::json!({"title": title, "artist": artist}),
+                LyricsLookupMeta {
+                    title: &format!("{title} (Remix)"),
+                    ..meta
+                }
+            ));
         }
     }
 
@@ -838,6 +864,8 @@ mod tests {
             serde_json::json!({"syncedLyrics": "[00:01]unverified"}),
             serde_json::json!({"title": meta.title, "artist": meta.artist,
                 "data": {"title": meta.title, "artist": "Other Artist", "syncedLyrics": "[00:01]wrong"}}),
+            serde_json::json!({"title": meta.title, "artist": meta.artist,
+                "data": [{"title": meta.title, "artist": "Other Artist", "syncedLyrics": "[00:01]wrong"}]}),
         ] {
             let bytes = serde_json::to_vec(&payload).unwrap();
             assert!(!lyrics_payload_matches(&bytes, meta));
@@ -934,6 +962,35 @@ mod tests {
         ]})).unwrap();
         assert!(matches!(parse_simpmusic_payload(&bytes, SAME_TITLE_META),
             ProviderPayloadResult::Parsed(_, ref lyrics) if lyrics.text.contains("Correct lyrics")));
+    }
+
+    #[test]
+    fn simpmusic_prefers_syllable_timing_to_word_timing_in_either_result_order() {
+        let meta = LyricsLookupMeta {
+            title: "Song",
+            artist: "Artist",
+            duration_secs: 0,
+        };
+        let word = serde_json::json!({
+            "title": "Song", "artistName": "Artist", "type": "WORD",
+            "lyrics": [{"timestamp": 1000, "text": "whole word", "syllables": [
+                {"begin": 1000, "end": 1500, "text": "whole"},
+                {"begin": 1500, "end": 2000, "text": "word"}
+            ]}]
+        });
+        let syllable = serde_json::json!({
+            "title": "Song", "artistName": "Artist", "type": "Syllable",
+            "lyrics": [{"timestamp": 1000, "text": "sunshine", "syllables": [
+                {"begin": 1000, "end": 1500, "text": "sun", "part": true},
+                {"begin": 1500, "end": 2000, "text": "shine"}
+            ]}]
+        });
+        for items in [[word.clone(), syllable.clone()], [syllable, word]] {
+            let bytes = serde_json::json!({"data": items}).to_string();
+            assert!(matches!(parse_simpmusic_payload(bytes.as_bytes(), meta),
+                ProviderPayloadResult::Parsed(LyricsSyncTier::Syllable, ref parsed)
+                    if parsed.text == "sunshine"));
+        }
     }
 
     fn ytm_search_item(id: &str, title: &str, artist: &str) -> Value {

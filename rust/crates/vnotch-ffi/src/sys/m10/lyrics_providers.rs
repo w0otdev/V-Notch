@@ -11,7 +11,7 @@ use vnotch_core::VnCoreError;
 use vnotch_core::foundation::catalog_match::spotify_extract_track_id;
 use vnotch_core::lyrics::{
     BoundedLruCache, LyricFormatKind, LyricsRaceArbiter, LyricsSyncTier, ParsedLyricLine,
-    ParsedLyrics, normalize_provider_order, parse_lyrics, parse_provider_order,
+    ParsedLyrics, classify_sync_tier, normalize_provider_order, parse_lyrics, parse_provider_order,
 };
 use vnotch_core::media::youtube::{
     YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url, order_subtitle_tracks,
@@ -62,7 +62,7 @@ pub struct LyricsFetchRequestJson {
     /// Optional `YouTube` video ID when known from browser/media metadata.
     #[serde(default)]
     pub youtube_video_id: String,
-    /// Prioritize word-timed karaoke lyrics before falling back to line-synced sources.
+    /// Prioritize syllable timing, then word timing, before falling back to line-synced sources.
     #[serde(default = "default_true")]
     pub find_word_timing: bool,
 }
@@ -396,11 +396,18 @@ impl<'a> ParallelRaceCoordinator<'a> {
         }
     }
 
-    fn handle_task_done(&mut self, rank_pos: usize, provider_idx: u8, out: ProviderOutcome) -> bool {
+    fn handle_task_done(
+        &mut self,
+        rank_pos: usize,
+        provider_idx: u8,
+        out: ProviderOutcome,
+    ) -> bool {
         let hit = match out {
             ProviderOutcome::Hit(ProviderHit { mut tier, entry }) => {
-                if !self.word_timing && tier == LyricsSyncTier::Line {
-                    tier = LyricsSyncTier::Word;
+                tier = classify_sync_tier(&entry.lyrics, tier == LyricsSyncTier::Plain)
+                    .map_or(tier, |detected| tier.max(detected));
+                if !self.word_timing && tier >= LyricsSyncTier::Line {
+                    tier = LyricsSyncTier::Syllable;
                 }
                 Some((tier, entry))
             }
@@ -425,7 +432,9 @@ impl<'a> ParallelRaceCoordinator<'a> {
         if !self.word_timing || !upgraded || self.previewed {
             return;
         }
-        if let Some((LyricsSyncTier::Line, entry)) = self.arb.best_ref()
+        if let Some((tier, entry)) = self.arb.best_ref()
+            && tier >= LyricsSyncTier::Line
+            && tier < LyricsSyncTier::Syllable
             && !self.arb.can_finalize_now(false)
         {
             self.previewed = true;
@@ -450,7 +459,7 @@ async fn run_parallel_lyrics_race(
     let mut wave2_spawned = wave1_end >= order.len();
     let wave2_at = tokio::time::Instant::now() + WAVE_2_DELAY;
 
-    while !set.is_empty() {
+    while !set.is_empty() || !wave2_spawned {
         if step_parallel_race(&mut set, &mut coord, (order, wave1_end, ctx, wave2_at), &mut wave2_spawned).await {
             set.abort_all();
             break;
@@ -468,7 +477,7 @@ async fn step_parallel_race(
     let (order, wave1_end, ctx, wave2_at) = wave_cfg;
     let grace_at = coord.word_deadline;
     tokio::select! {
-        res = set.join_next() => {
+        res = set.join_next(), if !set.is_empty() => {
             if let Some(Ok((pos, p_idx, out))) = res {
                 return coord.handle_task_done(pos, p_idx, out);
             }
@@ -479,7 +488,7 @@ async fn step_parallel_race(
         }
         () = tokio::time::sleep_until(wave2_at), if !*wave2_spawned => {
             *wave2_spawned = true;
-            if !coord.arb.has_word_hit() {
+            if !coord.arb.has_syllable_hit() {
                 spawn_provider_range(set, order, wave1_end..order.len(), ctx);
             }
             false
@@ -650,6 +659,71 @@ fn is_json3_caption_bytes(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn karaoke_race_upgrades_words_to_syllables_but_respects_line_only_mode() {
+        let req = LyricsFetchRequestJson {
+            title: "Song".to_owned(),
+            artist: String::new(),
+            album: String::new(),
+            duration_seconds: 3,
+            provider_order: String::new(),
+            spotify_track_id: String::new(),
+            youtube_video_id: String::new(),
+            find_word_timing: true,
+        };
+        let host = LyricsSessionHost::new(0, 4);
+        let key = build_cache_key(&req);
+        let line = parse_lyrics(b"[00:01.00]sun shine", false, LyricFormatKind::Lrc).unwrap();
+        let word = parse_lyrics(
+            b"[00:01.00]<00:01.00>sun <00:01.50>shine",
+            false,
+            LyricFormatKind::Lrc,
+        )
+        .unwrap();
+        let syllable = parse_lyrics(
+            b"[00:01.00]<00:01.00>sun<00:01.50>shine",
+            false,
+            LyricFormatKind::Lrc,
+        )
+        .unwrap();
+        for word_timing in [true, false] {
+            let mut coordinator = ParallelRaceCoordinator::new(&host, &key, &[0, 16], word_timing);
+            let completed = coordinator.handle_task_done(
+                0,
+                0,
+                ProviderOutcome::Hit(ProviderHit {
+                    tier: LyricsSyncTier::Word,
+                    entry: LyricsCacheEntry {
+                        provider: "word".to_owned(),
+                        lyrics: if word_timing { word.clone() } else { line.clone() },
+                    },
+                }),
+            );
+            assert_eq!(completed, !word_timing);
+            if word_timing {
+                assert!(coordinator.word_deadline.is_none());
+                assert!(coordinator.handle_task_done(
+                    1,
+                    16,
+                    ProviderOutcome::Hit(ProviderHit {
+                        tier: LyricsSyncTier::Word,
+                        entry: LyricsCacheEntry {
+                            provider: "syllable".to_owned(),
+                            lyrics: syllable.clone()
+                        },
+                    })
+                ));
+                assert_eq!(
+                    coordinator
+                        .arb
+                        .best_ref()
+                        .map(|(tier, entry)| (tier, entry.provider.as_str())),
+                    Some((LyricsSyncTier::Syllable, "syllable"))
+                );
+            }
+        }
+    }
 
     #[test]
     fn strips_fmt_srv3_and_detects_json3_or_xml() {
