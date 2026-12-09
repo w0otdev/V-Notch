@@ -374,8 +374,7 @@ public partial class MainWindow
 
     private void UpdateBatteryGlyphOpacity()
     {
-        bool charging = _displayedBattery is { HasBattery: true, IsCharging: true, IsFullyCharged: false };
-        AnimateIconOpacity(BatteryGlyph, charging || BatterySection.IsMouseOver ? 1 : 0.45, animate: true);
+        AnimateIconOpacity(BatteryGlyph, 1, animate: true);
     }
 
     private void AnimateChargingBolt(bool show)

@@ -2,6 +2,7 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:controls="clr-namespace:VNotch.Controls">
     <SolidColorBrush x:Key="SettingsInputBackground" Color="#19191C"/>
+    <CornerRadius x:Key="SettingsInputCornerRadius">12</CornerRadius>
     <!-- Match the File Tray overflow menu's top-lit rim and neutral ink. -->
     <LinearGradientBrush x:Key="SettingsInputBorder" StartPoint="0,0" EndPoint="0,1">
         <GradientStop Color="#38FFFFFF" Offset="0"/>
@@ -29,7 +30,7 @@
             <Setter.Value>
                 <ControlTemplate TargetType="Control">
                     <Grid>
-                        <Border x:Name="InputBorder" CornerRadius="12"
+                        <Border x:Name="InputBorder" CornerRadius="{StaticResource SettingsInputCornerRadius}"
                                 Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}">

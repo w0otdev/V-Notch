@@ -426,8 +426,6 @@ public partial class SettingsWindow : Window
         HideCameraHint.Text = Loc.Get("settings.hideCamera.hint");
         ClipboardHotkeyLabel.Text = Loc.Get("settings.clipboardHotkey");
         ClipboardHotkeyHint.Text = _clipboardHotkeyError?.Invoke() ?? Loc.Get("settings.clipboardHotkey.hint");
-        string appVersion = GetAppVersion();
-        if (SidebarBuildVersionText != null) SidebarBuildVersionText.Text = Loc.Get("settings.buildVersion", appVersion);
         SearchPlaceholder.Text = Loc.Get("settings.searchPlaceholder");
 
         AppearanceHeader.Text = Loc.Get("settings.appearance");
@@ -668,13 +666,9 @@ public partial class SettingsWindow : Window
         ControlCenterBluetoothText.Text = Loc.Get("spotlight.system.bluetooth");
         ShowBatteryPercentageCheck.Content = Loc.Get("settings.controlCenter.showBatteryPercentage");
         ShowNetworkCheck.Content = Loc.Get("settings.controlCenter.showNetwork");
-        ShowNetworkHint.Text = Loc.Get("settings.controlCenter.showNetwork.hint");
         ShowDisplayCheck.Content = Loc.Get("settings.controlCenter.showDisplay");
-        ShowDisplayHint.Text = Loc.Get("settings.controlCenter.showDisplay.hint");
         ShowSettingsButtonCheck.Content = Loc.Get("settings.controlCenter.showSettings");
-        ShowSettingsButtonHint.Text = Loc.Get("settings.controlCenter.showSettings.hint");
         RefreshControlCenterReorderControls();
-        ShowBatteryHint.Text = Loc.Get("settings.showBattery.hint");
         LanguageLabel.Text = Loc.Get("settings.language");
         LanguageHint.Text = Loc.Get("settings.language.hint");
         AdvancedHeader.Text = Loc.Get("settings.advanced");
@@ -709,6 +703,7 @@ public partial class SettingsWindow : Window
         DiscordBannerMessage.Text = Loc.Get("settings.discordBanner.message");
         DiscordBannerDismissButton.Content = Loc.Get("settings.discordBanner.dismiss");
         DiscordBannerJoinButtonText.Text = Loc.Get("settings.discordBanner.join");
+        SidebarDiscordJoinButtonText.Text = Loc.Get("settings.discordBanner.join");
         DiscordCommunityTitle.Text = Loc.Get("settings.discordBanner.title");
         DiscordCommunityDescription.Text = Loc.Get("settings.donating.discord.description");
         DiscordCommunityJoinButtonText.Text = Loc.Get("settings.discordBanner.join");

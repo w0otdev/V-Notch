@@ -217,10 +217,6 @@ public partial class MainWindow : Window
         Func<AudioMixerService>? audioMixerFactory = null, Func<IVolumeService>? volumeFactory = null)
     {
         InitializeComponent();
-        EnableControlIconHover(NetworkStatusButton);
-        EnableControlIconHover(DisplayStatusButton);
-        EnableControlIconHover(SettingsButton);
-        EnableControlIconHover(UpdateNotificationButton);
         InitializeShellCornerRadiusSync();
         MusicCompactContent.Loaded += (_, _) => { MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset; MusicCompactContent.LayoutUpdated += CacheCompactThumbnailRestOffset; };
         MusicCompactContent.Unloaded += (_, _) => MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset;
@@ -2091,14 +2087,6 @@ public partial class MainWindow : Window
         ToggleBatteryMenu(BatterySection);
     }
 
-    private void EnableControlIconHover(Border button)
-    {
-        if (button.Child is not Viewbox glyph) return;
-        glyph.Opacity = 0.45;
-        button.MouseEnter += (_, _) => AnimateIconOpacity(glyph, 1, animate: true);
-        button.MouseLeave += (_, _) => AnimateIconOpacity(glyph, 0.45, animate: true);
-    }
-
     private void BatterySection_MouseEnter(object sender, MouseEventArgs e)
     {
         AnimateBatteryHover(true);
@@ -2197,26 +2185,10 @@ public partial class MainWindow : Window
         };
         Timeline.SetDesiredFrameRate(opacityAnim, fps);
 
-        var bg = SettingsButton.Background as SolidColorBrush;
-        if (bg == null || bg.IsFrozen)
-        {
-            bg = new SolidColorBrush(Colors.Transparent);
-            SettingsButton.Background = bg;
-        }
-
-        var bgAnim = new ColorAnimation
-        {
-            To = isEnter ? Color.FromArgb(34, 255, 255, 255) : Colors.Transparent,
-            Duration = new Duration(TimeSpan.FromMilliseconds(isEnter ? 160 : 240)),
-            EasingFunction = _easeQuadOut
-        };
-        Timeline.SetDesiredFrameRate(bgAnim, fps);
-
         SettingsScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsRotate.BeginAnimation(RotateTransform.AngleProperty, rotateAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsButton.BeginAnimation(OpacityProperty, opacityAnim, HandoffBehavior.SnapshotAndReplace);
-        bg.BeginAnimation(SolidColorBrush.ColorProperty, bgAnim, HandoffBehavior.SnapshotAndReplace);
     }
 
     #endregion

@@ -131,6 +131,16 @@ public partial class ElasticSlider : Slider
         DependencyProperty.Register(nameof(FillToIndicator), typeof(bool), typeof(ElasticSlider),
             new PropertyMetadata(false));
 
+    public static readonly DependencyProperty IndicatorMinimumValueProperty =
+        DependencyProperty.Register(nameof(IndicatorMinimumValue), typeof(double), typeof(ElasticSlider),
+            new PropertyMetadata(double.NegativeInfinity, (d, _) => ((ElasticSlider)d).UpdateIndicatorVisibility()));
+
+    public double IndicatorMinimumValue
+    {
+        get => (double)GetValue(IndicatorMinimumValueProperty);
+        set => SetValue(IndicatorMinimumValueProperty, value);
+    }
+
     public bool FillToIndicator
     {
         get => (bool)GetValue(FillToIndicatorProperty);
@@ -214,6 +224,7 @@ public partial class ElasticSlider : Slider
     private TextBlock? _valueText;
     private ScaleTransform? _rootScale;
     private ScaleTransform? _indicatorScale;
+    private bool _indicatorVisible = true;
     private bool _isDragging;
     private double _dragOverflow;
     private double _lastAnimatedValue = double.NaN;
@@ -262,6 +273,27 @@ public partial class ElasticSlider : Slider
         UpdateValueText();
         DrawTicks();
         UpdateIndicatorPosition(immediate: true);
+        UpdateIndicatorVisibility(immediate: true);
+    }
+
+    private void UpdateIndicatorVisibility(bool immediate = false)
+    {
+        if (_indicator == null || _indicatorScale == null) return;
+        bool visible = Value >= IndicatorMinimumValue;
+        if (!immediate && visible == _indicatorVisible) return;
+        _indicatorVisible = visible;
+        if (immediate)
+        {
+            _indicator.BeginAnimation(OpacityProperty, null);
+            _indicator.Opacity = visible ? 1 : 0;
+            _indicatorScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            _indicatorScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            _indicatorScale.ScaleX = _indicatorScale.ScaleY = visible ? 1 : .6;
+            return;
+        }
+
+        AnimateElementOpacity(_indicator, visible ? 1 : 0, 160);
+        UpdateInteractiveStateVisuals();
     }
 
     private void OnRootBorderSizeChanged(object sender, SizeChangedEventArgs e)
@@ -289,8 +321,8 @@ public partial class ElasticSlider : Slider
         double targetOverlayOpacity = dragging ? 1.0 : (hovered ? 0.65 : 0.0);
         AnimateElementOpacity(_hoverOverlay, targetOverlayOpacity, hovered || dragging ? 160 : 220);
 
-        double indScaleX = dragging ? 1.18 : (hovered ? 1.08 : 1.0);
-        double indScaleY = dragging ? 1.16 : (hovered ? 1.08 : 1.0);
+        double indScaleX = !_indicatorVisible ? .6 : dragging ? 1.18 : (hovered ? 1.08 : 1.0);
+        double indScaleY = !_indicatorVisible ? .6 : dragging ? 1.16 : (hovered ? 1.08 : 1.0);
         AnimateScaleTransform(_indicatorScale, indScaleX, indScaleY, 160);
     }
 
@@ -363,6 +395,7 @@ public partial class ElasticSlider : Slider
 
         UpdateValueText();
         UpdateTickBrushes();
+        UpdateIndicatorVisibility();
         bool hasPrevious = !double.IsNaN(_lastAnimatedValue) && Math.Abs(oldValue - newValue) > 0.001;
         UpdateIndicatorPosition(immediate: !hasPrevious);
 

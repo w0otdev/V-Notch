@@ -11,6 +11,7 @@
     <Window.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/V-Notch;component/Controls/SettingsInputStyles.xaml"/>
                 <ResourceDictionary Source="/V-Notch;component/Controls/SettingsComboBoxStyles.xaml"/>
             </ResourceDictionary.MergedDictionaries>
             <fonts:AppFont x:Key="SettingsFont" Fallbacks="Segoe UI Emoji, Nirmala UI, Segoe UI" />

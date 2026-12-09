@@ -1178,7 +1178,7 @@
             <Setter Property="Height" Value="30"/>
             <Setter Property="HorizontalAlignment" Value="Left"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
-            <Setter Property="Foreground" Value="{StaticResource MutedText}"/>
+            <Setter Property="Foreground" Value="{StaticResource SoftText}"/>
             <Setter Property="Cursor" Value="SizeNS"/>
             <Setter Property="Background" Value="{StaticResource SurfaceBrush}"/>
             <Setter Property="Focusable" Value="True"/>
@@ -1189,7 +1189,7 @@
             <EventSetter Event="PreviewKeyDown" Handler="ControlCenterDrag_KeyDown"/>
             <Setter Property="Template"><Setter.Value>
                 <ControlTemplate TargetType="Thumb">
-                    <Border x:Name="GripFrame" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="1" CornerRadius="5">
+                    <Border Background="{TemplateBinding Background}" CornerRadius="5">
                         <Canvas Width="8" Height="14" HorizontalAlignment="Center" VerticalAlignment="Center">
                             <Ellipse Width="2" Height="2" Canvas.Left="1" Canvas.Top="1" Fill="{TemplateBinding Foreground}"/>
                             <Ellipse Width="2" Height="2" Canvas.Left="5" Canvas.Top="1" Fill="{TemplateBinding Foreground}"/>
@@ -1200,10 +1200,9 @@
                         </Canvas>
                     </Border>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{DynamicResource AccentBrushStrong}"/></Trigger>
                         <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{StaticResource SurfaceBrushHover}"/></Trigger>
-                        <Trigger Property="IsDragging" Value="True"><Setter Property="Foreground" Value="{DynamicResource AccentBrushStrong}"/><Setter TargetName="GripFrame" Property="BorderBrush" Value="{DynamicResource AccentBrushStrong}"/></Trigger>
-                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="GripFrame" Property="BorderBrush" Value="{DynamicResource AccentBrushStrong}"/></Trigger>
+                        <Trigger Property="IsDragging" Value="True"><Setter Property="Background" Value="{StaticResource SurfaceBrushHover}"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="Background" Value="{StaticResource SurfaceBrushHover}"/></Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value></Setter>
@@ -1431,7 +1430,7 @@
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
 
-                <Border Grid.Column="0" Padding="10,5,6,12"
+                <Border Grid.Column="0" Padding="10,5,6,6"
                         x:Name="NavPanel" Opacity="0">
                     <Border.RenderTransform>
                         <TranslateTransform x:Name="NavPanelTranslate" Y="12"/>
@@ -1685,10 +1684,10 @@
                             </Grid>
                         </ScrollViewer>
 
-                        <Border Grid.Row="1" Margin="10,4,10,0" Padding="0,12,0,12"
+                        <Border Grid.Row="1" Margin="10,4,10,0" Padding="0,4,0,0"
                                 BorderBrush="#10FFFFFF" BorderThickness="0,1,0,0">
                             <StackPanel>
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" Margin="-7,0,0,4">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,4">
                         <Button x:Name="SocialWebsite" Width="34" Height="34" MinWidth="0" Padding="0"
                                 BorderThickness="0" Background="Transparent"
                                 Cursor="Hand" Click="SocialLink_Website_Click"
@@ -1754,13 +1753,14 @@
                             </Viewbox>
                         </Button>
                     </StackPanel>
-                    <flow:NumberFlowText x:Name="SidebarBuildVersionText"
-
-                               Text="Build 2.1"
-                               FontSize="10.5" FontWeight="Bold"
-                               Foreground="#8C959E"
-                               HorizontalAlignment="Left"
-                               Margin="0,0,0,2"/>
+                    <Button Style="{StaticResource DiscordCtaButtonStyle}"
+                            Click="SocialLink_Discord_Click"
+                            ToolTip="{Binding Text, ElementName=SidebarDiscordJoinButtonText}">
+                        <TextBlock x:Name="SidebarDiscordJoinButtonText"
+                                   Text="Join Discord"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center"/>
+                    </Button>
                             </StackPanel>
                         </Border>
                     </Grid>
@@ -2371,8 +2371,8 @@
                                         <TextBlock x:Name="ControlCenterReorderHint" Style="{StaticResource SettingHintText}" Margin="0,0,0,14" TextWrapping="Wrap"/>
                                         <Grid>
                                         <Border x:Name="ControlCenterDropMarker" Visibility="Collapsed" IsHitTestVisible="False"
-                                                VerticalAlignment="Top" Background="{StaticResource SurfaceBrush}"
-                                                BorderBrush="{DynamicResource AccentBrushStrong}" BorderThickness="1" CornerRadius="8" Opacity="0.45">
+                                                VerticalAlignment="Top" Background="{StaticResource SettingsInputBackground}"
+                                                BorderBrush="{StaticResource SettingsInputBorder}" BorderThickness="1" CornerRadius="{StaticResource SettingsInputCornerRadius}" Opacity="0.45">
                                             <Border.RenderTransform><TranslateTransform x:Name="ControlCenterDropMarkerTranslate"/></Border.RenderTransform>
                                         </Border>
                                         <StackPanel x:Name="ControlCenterItems" IsVisibleChanged="ControlCenterItems_IsVisibleChanged">
@@ -2389,53 +2389,45 @@
                                             <Border x:Name="ControlCenterBatteryRow" Tag="battery" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
-                                                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                                                     <Thumb x:Name="ControlCenterBatteryGrip" Style="{StaticResource ControlCenterDragHandle}"
                                                            Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
                                                            AutomationProperties.Name="{Binding Content, ElementName=ShowBatteryCheck}"
                                                            AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
                                                         <CheckBox x:Name="ShowBatteryCheck" x:Uid="showBattery" Grid.Column="1"
                                                                   Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
-                                                        <TextBlock x:Name="ShowBatteryHint" Grid.Column="1" Grid.Row="1" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
                                                 </Grid>
                                             </Border>
                                             <Border x:Name="ControlCenterNetworkRow" Tag="network" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
-                                                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                                                     <Thumb x:Name="ControlCenterNetworkGrip" Style="{StaticResource ControlCenterDragHandle}"
                                                            Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
                                                            AutomationProperties.Name="{Binding Content, ElementName=ShowNetworkCheck}"
                                                            AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
                                                         <CheckBox x:Name="ShowNetworkCheck" Grid.Column="1"
                                                                   Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
-                                                        <TextBlock x:Name="ShowNetworkHint" Grid.Column="1" Grid.Row="1" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
                                                 </Grid>
                                             </Border>
                                             <Border x:Name="ControlCenterDisplayRow" Tag="display" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
-                                                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                                                     <Thumb x:Name="ControlCenterDisplayGrip" Style="{StaticResource ControlCenterDragHandle}"
                                                            Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
                                                            AutomationProperties.Name="{Binding Content, ElementName=ShowDisplayCheck}"
                                                            AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
                                                         <CheckBox x:Name="ShowDisplayCheck" Grid.Column="1"
                                                                   Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
-                                                        <TextBlock x:Name="ShowDisplayHint" Grid.Column="1" Grid.Row="1" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
                                                 </Grid>
                                             </Border>
                                             <Border x:Name="ControlCenterSettingsRow" Tag="settings" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
-                                                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                                                     <Thumb x:Name="ControlCenterSettingsGrip" Style="{StaticResource ControlCenterDragHandle}"
                                                            Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
                                                            AutomationProperties.Name="{Binding Content, ElementName=ShowSettingsButtonCheck}"
                                                            AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
                                                         <CheckBox x:Name="ShowSettingsButtonCheck" Grid.Column="1"
                                                                   Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
-                                                        <TextBlock x:Name="ShowSettingsButtonHint" Grid.Column="1" Grid.Row="1" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
                                                 </Grid>
                                             </Border>
                                         </StackPanel>

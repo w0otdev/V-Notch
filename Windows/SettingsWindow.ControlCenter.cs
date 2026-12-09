@@ -72,6 +72,9 @@ public partial class SettingsWindow
     private void ConfigureControlCenterReorderRow(Border row)
     {
         if (_controlCenterMoveButtons.ContainsKey(row) || row.Child is not Grid grid) return;
+        // Reserve the drag outline so picking up a row does not change its layout.
+        row.BorderThickness = ControlCenterDropMarker.BorderThickness;
+        row.CornerRadius = ControlCenterDropMarker.CornerRadius;
         grid.ColumnDefinitions[0].Width = new GridLength(40);
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
@@ -187,8 +190,8 @@ public partial class SettingsWindow
         }
         _controlCenterDragOriginY = ControlCenterOffset(row).Y;
         Panel.SetZIndex(row, 10);
-        row.SetResourceReference(Border.BackgroundProperty, "SurfaceBrush");
-        row.SetResourceReference(Border.BorderBrushProperty, "AccentBrushStrong");
+        row.SetResourceReference(Border.BackgroundProperty, "SettingsInputBackground");
+        row.SetResourceReference(Border.BorderBrushProperty, "SettingsInputBorder");
         TrayMotion.SetScale(row, 1.015);
         RefreshControlCenterReorderControls();
         UpdateControlCenterDropMarker();

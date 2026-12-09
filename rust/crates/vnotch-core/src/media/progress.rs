@@ -264,12 +264,6 @@ pub fn effective_snapshot_position(params: EffectiveSnapshotParams) -> i64 {
     if params.duration_ticks > 0 && effective > params.duration_ticks {
         effective = params.duration_ticks;
     }
-    if params.duration_ticks > 0
-        && (params.position_ticks as f64) < 5.0 * (TICKS_PER_SECOND as f64)
-        && (effective as f64) > (params.duration_ticks as f64) * 0.9
-    {
-        return params.position_ticks;
-    }
     effective
 }
 

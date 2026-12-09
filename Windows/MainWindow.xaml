@@ -52,6 +52,7 @@
         <SolidColorBrush x:Key="NotchGradient" Color="#000000"/>
 
         <SolidColorBrush x:Key="CardGradient" Color="Transparent"/>
+        <SolidColorBrush x:Key="BatteryOutlineBrush" Color="#6C6C6C" po:Freeze="True"/>
 
         <fonts:AppFont x:Key="MainSystemFont" Fallbacks="Nirmala UI, Segoe UI" />
 
@@ -395,6 +396,7 @@
             <Setter Property="Foreground" Value="#EEEEEE"/>
             <Setter Property="Background" Value="#353535"/>
             <Setter Property="FillToIndicator" Value="True"/>
+            <Setter Property="IndicatorMinimumValue" Value="10"/>
             <Setter Property="FocusVisualStyle">
                 <Setter.Value><Style TargetType="Control">
                     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Control">
@@ -1325,7 +1327,7 @@
                                              Visibility="Collapsed">
                                         <Canvas Width="24" Height="24">
                                             <Path x:Name="LinkedDeviceBatteryIcon"
-                                                  Fill="{x:Static svc:UiPalette.IconBrush}"
+                                                  Fill="{x:Static svc:UiPalette.PrimaryBrush}"
                                                   Data="{StaticResource WirelessBluetoothIconGeometry}"/>
                                         </Canvas>
                                     </Viewbox>
@@ -1339,11 +1341,11 @@
                                                Typography.NumeralStyle="Lining"
                                                Margin="0,1,4,0"
                                                VerticalAlignment="Center"/>
-                                    <Grid x:Name="BatteryGlyph" Width="26" Height="26" Opacity="0.45" VerticalAlignment="Center">
+                                    <Grid x:Name="BatteryGlyph" Width="26" Height="26" VerticalAlignment="Center">
 
                                         <Border x:Name="BatteryIcon"
-                                                Width="23" Height="12" HorizontalAlignment="Left"
-                                                Background="Transparent" BorderBrush="#99FFFFFF"
+                                                Width="23" Height="13" HorizontalAlignment="Left"
+                                                Background="Transparent" BorderBrush="{StaticResource BatteryOutlineBrush}"
                                                 BorderThickness="1"
                                                 CornerRadius="3.25"
                                                 Panel.ZIndex="1">
@@ -1360,7 +1362,7 @@
                                         </Border>
 
                                         <Border Width="2" Height="4.8" VerticalAlignment="Center"
-                                                Background="#99FFFFFF"
+                                                Background="{StaticResource BatteryOutlineBrush}"
                                                 CornerRadius="0,2.26,2.26,0"
                                                 HorizontalAlignment="Right"
                                                 Margin="0"
@@ -1368,7 +1370,10 @@
 
                                         <Canvas x:Name="BatteryPlug" Width="12" Height="17" Margin="-3,0,0,0"
                                                 HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                Visibility="Collapsed" Panel.ZIndex="10">
+                                                Visibility="Collapsed" Panel.ZIndex="10" RenderTransformOrigin="0.5,0.5">
+                                            <Canvas.RenderTransform>
+                                                <ScaleTransform ScaleX="1" ScaleY="0.75"/>
+                                            </Canvas.RenderTransform>
                                             <Path x:Name="BatteryPlugSilhouette"
                                                   Data="M3.1,5.4 V2 A0.85,0.85 0 0 1 4.8,2 V5.4 H7.2 V2 A0.85,0.85 0 0 1 8.9,2 V5.4 H9.6 Q10.5,5.4 10.5,6.3 V7.8 Q10.5,11.6 7,12.4 V15 A1,1 0 0 1 5,15 V12.4 Q1.5,11.6 1.5,7.8 V6.3 Q1.5,5.4 2.4,5.4 Z"
                                                   Fill="Black" Stroke="Black" StrokeThickness="2.2" StrokeLineJoin="Round"/>
@@ -1391,7 +1396,7 @@
                                             </Viewbox.RenderTransform>
                                             <Canvas Width="16" Height="19">
                                                 <Path Data="M10.45,2.2 C11.05,1.7 12.15,2 11.83,3.15 L9.72,8.12 L12.92,7.93 Q14.57,7.82 13.63,9.37 L7.63,16.47 C6.85,17.39 5.77,16.94 6.15,15.83 L8.3,10.86 L4.97,11.06 Q3.15,11.1 4.22,9.46 Z"
-                                                      Fill="White" Stroke="Black" StrokeThickness="2.8"
+                                                      Fill="White" Stroke="Black" StrokeThickness="1.568"
                                                       StrokeLineJoin="Round"/>
                                                 <Path Data="M10.45,2.2 C11.05,1.7 12.15,2 11.83,3.15 L9.72,8.12 L12.92,7.93 Q14.57,7.82 13.63,9.37 L7.63,16.47 C6.85,17.39 5.77,16.94 6.15,15.83 L8.3,10.86 L4.97,11.06 Q3.15,11.1 4.22,9.46 Z" Fill="White"/>
                                             </Canvas>
@@ -1404,7 +1409,7 @@
                             <ctrl:ActionBorder x:Name="NetworkStatusButton" Margin="2,0" Grid.Column="2" AutomationProperties.Name="Network"
                                     Width="26" Height="26" HitTestPadding="4"
                                     CornerRadius="12"
-                                    Background="#01FFFFFF"
+                                    Background="Transparent"
                                     Cursor="Hand"
                                     Click="NetworkStatus_Click"
                                     MouseEnter="NetworkStatus_MouseEnter"
@@ -1438,24 +1443,25 @@
                                                   Visibility="Collapsed"
                                                   Data="M 4.8 4.8 L 19.2 19.2"
                                                   Stroke="{x:Static svc:UiPalette.PrimaryBrush}"
-                                                  StrokeThickness="2.3"
+                                                  StrokeThickness="1.288"
                                                   StrokeStartLineCap="Round"
                                                   StrokeEndLineCap="Round"/>
                                         </Canvas>
 
                                         <Canvas x:Name="NetworkEthernetGlyph" Width="24" Height="24" Visibility="Collapsed">
                                             <Viewbox x:Name="EthernetIconView" Width="24" Height="24" Stretch="Uniform">
-                                                <Canvas Width="512" Height="512">
-                                                    <Path x:Name="NetworkEthernetPath"
-                                                          Data="{StaticResource NetMenuEthernetIconGeometry}"
-                                                          Stroke="White" StrokeThickness="18" StrokeLineJoin="Round" Fill="White"/>
+                                                <Canvas Width="24" Height="24">
+                                                    <Path x:Name="NetworkEthernetPath" Canvas.Top="-1.7"
+                                                          Data="M3.5,8 H7 V7 Q7,5.5 8.5,5.5 H15.5 Q17,5.5 17,7 V8 H20.5 Q23.5,8 23.5,11 V18.9 Q23.5,21.9 20.5,21.9 H3.5 Q0.5,21.9 0.5,18.9 V11 Q0.5,8 3.5,8 Z M7,16.9 V21.9 M12,16.9 V21.9 M17,16.9 V21.9"
+                                                          Stroke="{x:Static svc:UiPalette.PrimaryBrush}" StrokeThickness="2.2"
+                                                          StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
                                                 </Canvas>
                                             </Viewbox>
                                             <Path x:Name="NetworkEthernetNoInternetSlash"
                                                   Visibility="Collapsed"
                                                   Data="M 3.8 4.2 L 20.2 20.6"
                                                   Stroke="{x:Static svc:UiPalette.PrimaryBrush}"
-                                                  StrokeThickness="2.3"
+                                                  StrokeThickness="1.288"
                                                   StrokeStartLineCap="Round"
                                                   StrokeEndLineCap="Round"/>
                                         </Canvas>
@@ -1465,7 +1471,7 @@
                                                   Fill="#A0FFFFFF"/>
                                             <Path Data="M 4.8 4.8 L 19.2 19.2"
                                                   Stroke="{x:Static svc:UiPalette.PrimaryBrush}"
-                                                  StrokeThickness="2.3"
+                                                  StrokeThickness="1.288"
                                                   StrokeStartLineCap="Round"
                                                   StrokeEndLineCap="Round"/>
                                         </Canvas>
@@ -1484,9 +1490,12 @@
                                         <TranslateTransform x:Name="DisplayStatusTranslate" Y="-4"/>
                                     </TransformGroup>
                                 </Border.RenderTransform>
-                                <Viewbox Width="18" Height="18" IsHitTestVisible="False" Opacity="0.45">
-                                    <Canvas Width="24" Height="24"><Path Data="{StaticResource DisplayMonitorIconGeometry}" Fill="White"
-                                        Stroke="White" StrokeThickness="0.85" StrokeLineJoin="Round"/></Canvas>
+                                <Viewbox Width="18" Height="18" IsHitTestVisible="False">
+                                    <!-- Match RJ45's rendered stroke: 2.2 * 16 / 18. -->
+                                    <Canvas Width="24" Height="24"><Path Canvas.Top="-0.5"
+                                        Data="M5.2,4.9 H18.8 Q20.6,4.9 20.6,6.7 V14.8 Q20.6,16.6 18.8,16.6 H5.2 Q3.4,16.6 3.4,14.8 V6.7 Q3.4,4.9 5.2,4.9 Z M12,16.6 V20.2 M8.2,20.2 H15.8"
+                                        Stroke="{x:Static svc:UiPalette.PrimaryBrush}" StrokeThickness="1.955555556"
+                                        StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/></Canvas>
                                 </Viewbox>
                             </ctrl:ActionBorder>
 

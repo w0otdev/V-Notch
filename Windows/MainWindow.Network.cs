@@ -309,24 +309,8 @@ public partial class MainWindow
         };
         Timeline.SetDesiredFrameRate(scaleAnim, fps);
 
-        var bg = NetworkStatusButton.Background as SolidColorBrush;
-        if (bg == null || bg.IsFrozen)
-        {
-            bg = new SolidColorBrush(Colors.Transparent);
-            NetworkStatusButton.Background = bg;
-        }
-
-        var bgAnim = new ColorAnimation
-        {
-            To = isEnter ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(1, 255, 255, 255),
-            Duration = new Duration(TimeSpan.FromMilliseconds(isEnter ? 160 : 240)),
-            EasingFunction = _easeQuadOut
-        };
-        Timeline.SetDesiredFrameRate(bgAnim, fps);
-
         NetworkStatusScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         NetworkStatusScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
-        bg.BeginAnimation(SolidColorBrush.ColorProperty, bgAnim, HandoffBehavior.SnapshotAndReplace);
     }
 
     private void MainWindow_PreviewMouseDownForNetworkMenu(object sender, MouseButtonEventArgs e)

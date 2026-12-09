@@ -67,6 +67,30 @@ public partial class MainWindow
         if (WirelessBatteryStrip == null) return;
         if (_wirelessDevicesButton == null)
         {
+            // Draw at display size so the RJ45 stroke stays uniform on every segment.
+            double stroke = NetworkEthernetPath.StrokeThickness * ((Viewbox)NetworkStatusButton.Child).Width / NetworkEthernetGlyph.Width;
+            var bluetoothGlyph = new Viewbox
+            {
+                Width = 15, Height = 15,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+                Child = new Canvas
+                {
+                    Width = 15, Height = 15,
+                    Children =
+                    {
+                        new Path
+                        {
+                            Data = Geometry.Parse("M4.1,4.1 L10.9,10.05 L7.5,13.3 V1.7 L10.9,4.95 L4.1,10.9"),
+                            Stroke = UiPalette.PrimaryBrush,
+                            StrokeThickness = stroke,
+                            StrokeLineJoin = PenLineJoin.Round,
+                            StrokeStartLineCap = PenLineCap.Round,
+                            StrokeEndLineCap = PenLineCap.Round
+                        }
+                    }
+                }
+            };
             _wirelessDevicesButton = new ActionBorder
             {
                 Width = 26,
@@ -75,26 +99,13 @@ public partial class MainWindow
                 CornerRadius = new CornerRadius(8),
                 Background = Brushes.Transparent,
                 Cursor = Cursors.Hand,
-                Child = CreateWirelessGlyph((Geometry)FindResource("WirelessBluetoothIconGeometry"),
-                    UiPalette.PrimaryBrush, 15, strokeThickness: 0.75)
+                Child = bluetoothGlyph
             };
-            EnableControlIconHover(_wirelessDevicesButton);
             _wirelessDevicesButton.Click += (_, _) => ToggleBatteryMenu(_wirelessDevicesButton);
-            _wirelessDevicesButton.MouseEnter += (_, _) => _wirelessDevicesButton.Background = _wirelessButtonHover;
-            _wirelessDevicesButton.MouseLeave += (_, _) => _wirelessDevicesButton.Background = Brushes.Transparent;
             WirelessBatteryStrip.Children.Add(_wirelessDevicesButton);
         }
         AutomationProperties.SetName(_wirelessDevicesButton, Loc.Get("battery.wireless.title"));
         if (force) _refreshBatteryMenuSummary?.Invoke();
-    }
-
-    private static readonly Brush _wirelessButtonHover = CreateWirelessButtonHover();
-
-    private static Brush CreateWirelessButtonHover()
-    {
-        var hover = new SolidColorBrush(Color.FromArgb(22, 255, 255, 255));
-        hover.Freeze();
-        return hover;
     }
 
     private Viewbox CreateWirelessBatteryGlyph(WirelessBatteryReading reading, double size) =>

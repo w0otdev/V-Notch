@@ -57,7 +57,7 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
                                         </Grid.RowDefinitions>
 
                                         <StackPanel Grid.Row="0" MaxWidth="340" Margin="0,0,0,0">
-                                            <!-- Leave headroom for Vietnamese accents inside the marquee clip; Transparent fill anchors OpacityMask bounds to the full viewport width when overflowing. -->
+                                            <!-- Leave headroom for Vietnamese accents inside the marquee clip. -->
                                             <Canvas x:Name="TitleScrollContainer" Height="25" Width="340" Background="Transparent" ClipToBounds="True">
                                                 <Grid x:Name="TitleMorphContainer" Canvas.Left="0" Canvas.Top="1">
 

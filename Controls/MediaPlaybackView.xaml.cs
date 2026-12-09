@@ -335,6 +335,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         }
 
         TextFadeBrush.GradientStops[0].Offset = 0;
+        TextFadeBrush.EndPoint = new Point(fadeEndX, 0);
         double fadeStartX = Math.Max(0, fadeEndX - 20);
         TextFadeBrush.GradientStops[1].Offset = fadeEndX > 0 ? fadeStartX / fadeEndX : 0.8;
         TextFadeBrush.GradientStops[2].Offset = 1;
@@ -491,9 +492,10 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
     private readonly LinearGradientBrush _textFadeBrush = new()
     {
-        MappingMode = BrushMappingMode.RelativeToBoundingBox,
+        // Overflowing children expand the content bounds; keep the fade at the viewport edge.
+        MappingMode = BrushMappingMode.Absolute,
         StartPoint = new Point(0, 0),
-        EndPoint = new Point(1, 0),
+        EndPoint = new Point(340, 0),
         GradientStops = new GradientStopCollection
         {
             new GradientStop(Colors.Black, 0),

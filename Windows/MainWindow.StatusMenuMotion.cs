@@ -22,6 +22,7 @@ public partial class MainWindow
         HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top
     };
     private readonly TranslateTransform _statusMenuPosition = new();
+    private readonly ScaleTransform _statusMenuScale = new(1, 1);
     private readonly RectangleGeometry _statusMenuClip = new();
     private MenuSurfaceSpring.State _statusMenuPositionState;
     private MenuSurfaceSpring.State _statusMenuSizeState;
@@ -75,7 +76,7 @@ public partial class MainWindow
             Style = (Style)FindResource("StatusBarMenuSurface"),
             Padding = new Thickness(0),
             Child = content,
-            RenderTransform = _statusMenuPosition
+            RenderTransform = new TransformGroup { Children = { _statusMenuScale, _statusMenuPosition } }
         };
         _statusMenuCanvas = new Canvas();
         _statusMenuCanvas.Children.Add(_statusMenuShell);
@@ -124,26 +125,22 @@ public partial class MainWindow
         menu.Arrange(new Rect(menu.DesiredSize));
         bool forward = _statusMenuPopup.PlacementTarget is not FrameworkElement oldAnchor ||
             _statusMenuAnchor.TranslatePoint(new Point(), this).X >= oldAnchor.TranslatePoint(new Point(), this).X;
-        if (!switching)
+        if (switching)
         {
-            // Lay out an empty surface first so a fresh open can reveal all
-            // live content through the wave, just like a menu-to-menu switch.
-            _statusMenuContent = menu;
-            _statusMenuPopup.PlacementTarget = _statusMenuAnchor;
-            _statusMenuPopup.PopupAnimation = PopupAnimation.None;
-            MoveStatusMenu(snap: true);
-            _statusMenuPopup.IsOpen = true;
+            // Cover both pages while the persistent shell moves to its next anchor.
+            var snapshotSize = new Size(Math.Max(_statusMenuRows.ActualWidth, menu.DesiredSize.Width),
+                Math.Max(_statusMenuRows.ActualHeight, menu.DesiredSize.Height));
+            _statusMenuWave.IsEnabled = _settings.EnableBlurEffects;
+            _statusMenuCanvas.UpdateLayout();
+            _statusMenuWave.Capture((FrameworkElement)_statusMenuRows.Parent, Orientation.Vertical, forward,
+                skipRapidRequests: false, snapshotSize: snapshotSize, backdrop: _statusMenuShell.Background);
         }
-        // Cover both pages so taller/wider incoming content is revealed by
-        // the same wave instead of appearing outside the outgoing snapshot.
-        var snapshotSize = new Size(Math.Max(_statusMenuRows.ActualWidth, menu.DesiredSize.Width),
-            Math.Max(_statusMenuRows.ActualHeight, menu.DesiredSize.Height));
-        _statusMenuWave.IsEnabled = _settings.EnableBlurEffects;
-        _statusMenuCanvas.UpdateLayout();
-        // The shared Settings wave captures the displayed frame before resizing,
-        // so rapid switches retain their feather instead of jumping to live rows.
-        _statusMenuWave.Capture((FrameworkElement)_statusMenuRows.Parent, Orientation.Vertical, forward,
-            skipRapidRequests: false, snapshotSize: snapshotSize, backdrop: _statusMenuShell.Background);
+        else
+        {
+            // A fresh menu reveals its material and live rows together, without a second wipe.
+            _statusMenuWave.Stop();
+            _statusMenuPopup.PopupAnimation = PopupAnimation.None;
+        }
         _statusMenuContent = menu;
         if (previous != null) _statusMenuRows.Children.Remove(previous);
         _statusMenuRows.Children.Add(menu);
@@ -156,6 +153,7 @@ public partial class MainWindow
                 MoveStatusMenu(snap: false);
         };
         MoveStatusMenu(snap: !switching);
+        if (!switching) BeginStatusMenuEntrance();
         _statusMenuPopup.IsOpen = true;
         EnsureFloatingMenuTopmost(menu);
         if (_statusMenuFocus)
@@ -163,6 +161,28 @@ public partial class MainWindow
             {
                 if (ReferenceEquals(_statusMenuContent, menu) && _statusMenuPopup.IsOpen) menu.Focus();
             }));
+    }
+
+    private void BeginStatusMenuEntrance()
+    {
+        if (_cleanedUp || _statusMenuAnchor == null || PresentationSource.FromVisual(_statusMenuAnchor) == null ||
+            AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation) return;
+        var dpi = VisualTreeHelper.GetDpi(_statusMenuAnchor);
+        var trigger = _statusMenuAnchor.PointToScreen(new Point(_statusMenuAnchor.ActualWidth / 2,
+            _statusMenuAnchor.ActualHeight / 2));
+        _statusMenuScale.CenterX = Math.Clamp(trigger.X / dpi.DpiScaleX - _statusMenuOrigin.X - _statusMenuTarget.X,
+            0, _statusMenuTarget.Width);
+        _statusMenuScale.CenterY = Math.Clamp(trigger.Y / dpi.DpiScaleY - _statusMenuOrigin.Y - _statusMenuTarget.Y,
+            0, _statusMenuTarget.Height);
+        // Keep layout at its final size; the spring carries scale, translation and opacity together.
+        _statusMenuPositionState = new MenuSurfaceSpring.State
+        {
+            ScaleX = .92, ScaleY = 1 - (1 - .92) * .65,
+            Y = (_statusMenuScale.CenterY / Math.Max(1, _statusMenuTarget.Height) - .5) * 8,
+            Opacity = 0
+        };
+        ApplyStatusMenuFrame();
+        StartStatusMenuMotion();
     }
 
     private void MoveStatusMenu(bool snap)
@@ -210,7 +230,12 @@ public partial class MainWindow
         }
         _statusMenuTarget = target;
         ApplyStatusMenuFrame();
-        if (!animate) return;
+        if (animate) StartStatusMenuMotion();
+        else StopStatusMenuMotion();
+    }
+
+    private void StartStatusMenuMotion()
+    {
         if (_statusMenuMoving) return;
         _statusMenuMoving = true;
         _statusMenuClock.Reset(Stopwatch.GetTimestamp());
@@ -250,6 +275,9 @@ public partial class MainWindow
     private void ApplyStatusMenuFrame()
     {
         if (_statusMenuShell == null) return;
+        _statusMenuScale.ScaleX = _statusMenuPositionState.ScaleX;
+        _statusMenuScale.ScaleY = _statusMenuPositionState.ScaleY;
+        _statusMenuShell.Opacity = Math.Clamp(_statusMenuPositionState.Opacity, 0, 1);
         _statusMenuPosition.X = _statusMenuTarget.X + _statusMenuPositionState.X;
         _statusMenuPosition.Y = _statusMenuTarget.Y + _statusMenuPositionState.Y;
         _statusMenuShell.Width = Math.Max(1, _statusMenuTarget.Width + _statusMenuSizeState.X);

@@ -73,9 +73,9 @@
             <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <Setter Property="Height" Value="44"/>
             <Setter Property="Margin" Value="0,8,0,0"/>
-            <Setter Property="Background" Value="{DynamicResource SurfaceBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource SettingsInputBackground}"/>
             <Setter Property="Foreground" Value="{DynamicResource SettingsTextBrush}"/>
-            <Setter Property="BorderBrush" Value="#2A2A2A"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SettingsInputBorder}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="FontWeight" Value="Bold"/>
             <Setter Property="FontFamily" Value="{DynamicResource SettingsFont}"/>
@@ -95,13 +95,13 @@
                                                 <ScaleTransform x:Name="ComboScale" ScaleX="1" ScaleY="1"/>
                                             </Grid.RenderTransform>
                                             <Border x:Name="ComboBorder"
-                                                    Background="{DynamicResource SurfaceBrush}"
-                                                    BorderBrush="#2A2A2A"
+                                                    Background="{Binding Background, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                    BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=ComboBox}}"
                                                     BorderThickness="{Binding BorderThickness, RelativeSource={RelativeSource AncestorType=ComboBox}}"
-                                                    CornerRadius="12"/>
+                                                    CornerRadius="{DynamicResource SettingsInputCornerRadius}"/>
                                             <Border x:Name="ComboHoverOverlay"
                                                     Background="#0CFFFFFF"
-                                                    CornerRadius="12"
+                                                    CornerRadius="{DynamicResource SettingsInputCornerRadius}"
                                                     Opacity="0"
                                                     IsHitTestVisible="False"/>
                                             <Grid Margin="14,0">

@@ -17,10 +17,11 @@ public sealed class StatusMenuMorphTests
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    public void MenusShareOneLiveWindowAndRetargetWithoutResettingTheirMotion(bool reducedMotion, bool blurEnabled) => SharedStaTestRunner.RunAsync(async ct =>
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    public void MenusShareOneLiveWindowAndRetargetWithoutResettingTheirMotion(bool reducedMotion, bool blurEnabled, bool clientAnimation) => SharedStaTestRunner.RunAsync(async ct =>
     {
         await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", greeting: false,
             settings => settings.EnableBlurEffects = blurEnabled);
@@ -34,8 +35,9 @@ public sealed class StatusMenuMorphTests
             "menu anchors visible", ct);
         bool? previousOverride = AnimationConfig.ClientAreaAnimationOverride;
         bool previousReduced = AnimationConfig.ReduceMotion;
-        AnimationConfig.ClientAreaAnimationOverride = true;
+        AnimationConfig.ClientAreaAnimationOverride = clientAnimation;
         AnimationConfig.SetReduceMotion(reducedMotion);
+        bool motionEnabled = !reducedMotion && clientAnimation;
         ItemsControl Menu(string text, double width) => new()
         {
             Style = (Style)window.FindResource("StatusBarMenuHostStyle"), Width = width,
@@ -54,10 +56,35 @@ public sealed class StatusMenuMorphTests
             Set(window, "_batteryPopup", popup);
             Invoke(window, "ShowStatusMenu", first);
             popup.Child!.UpdateLayout();
-            Assert.Equal(!reducedMotion && blurEnabled, Field<ChangelogBlurWave>(window, "_statusMenuWave").IsVisible);
+            Assert.False(Field<ChangelogBlurWave>(window, "_statusMenuWave").IsVisible);
+            var shell = Field<Border>(window, "_statusMenuShell");
+            var destination = Field<Rect>(window, "_statusMenuTarget");
+            Assert.Equal(destination.Width, shell.Width);
+            Assert.Equal(destination.Height, shell.Height);
+            Assert.Equal(motionEnabled, Field<bool>(window, "_statusMenuMoving"));
+            if (motionEnabled)
+            {
+                double initialScale = shell.RenderTransform.Value.M11;
+                Assert.InRange(initialScale, .8, .99);
+                Assert.Equal(0, shell.Opacity);
+                await WpfFrameWaiter.UntilAsync(() => shell.Opacity > .2 && shell.RenderTransform.Value.M11 > initialScale,
+                    "menu grows and fades in together", ct);
+                Assert.Equal(destination.Width, shell.Width);
+                Assert.Equal(destination.Height, shell.Height);
+                var pose = shell.RenderTransform.Value;
+                var velocity = Field<MenuSurfaceSpring.State>(window, "_statusMenuPositionState");
+                Invoke(window, "MoveStatusMenu", false);
+                Assert.Equal(pose, shell.RenderTransform.Value);
+                Assert.Equal(velocity.ScaleXVelocity, Field<MenuSurfaceSpring.State>(window, "_statusMenuPositionState").ScaleXVelocity);
+            }
+            else
+            {
+                Assert.Equal(1, shell.RenderTransform.Value.M11);
+                Assert.Equal(1, shell.RenderTransform.Value.M22);
+                Assert.Equal(1, shell.Opacity);
+            }
             await WpfFrameWaiter.UntilAsync(() => popup.IsOpen && popup.Child?.RenderSize.Width > 0, "shared menu is visible", ct);
             var host = popup.Child;
-            var shell = Field<Border>(window, "_statusMenuShell");
             nint handle = ((HwndSource)PresentationSource.FromVisual(host)).Handle;
             int opened = 0, closed = 0;
             popup.Opened += (_, _) => opened++;
@@ -77,8 +104,8 @@ public sealed class StatusMenuMorphTests
             Assert.True(second.LayoutTransform.Value.IsIdentity);
             var wave = Field<ChangelogBlurWave>(window, "_statusMenuWave");
             host!.UpdateLayout();
-            Assert.Equal(!reducedMotion && blurEnabled, wave.IsVisible);
-            if (!reducedMotion && blurEnabled)
+            Assert.Equal(motionEnabled && blurEnabled, wave.IsVisible);
+            if (motionEnabled && blurEnabled)
             {
                 Assert.True(wave.RenderSize.Width >= second.RenderSize.Width - shell.BorderThickness.Left - shell.BorderThickness.Right,
                     "The wave must cover the wider destination's content.");
@@ -111,7 +138,7 @@ public sealed class StatusMenuMorphTests
                 Assert.Equal(1, item.Opacity);
                 Assert.True(item.RenderTransform.Value.IsIdentity);
             });
-            if (!reducedMotion)
+            if (motionEnabled)
             {
                 await WpfFrameWaiter.UntilAsync(() => Math.Abs(Field<MenuSurfaceSpring.State>(window, "_statusMenuPositionState").XVelocity) > .1,
                     "shared shell has velocity", ct);
@@ -133,6 +160,9 @@ public sealed class StatusMenuMorphTests
                 await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_statusMenuMoving") &&
                     !wave.IsVisible,
                     "retargeted menu settles", ct);
+                Assert.Equal(1, shell.RenderTransform.Value.M11);
+                Assert.Equal(1, shell.RenderTransform.Value.M22);
+                Assert.Equal(1, shell.Opacity);
                 Assert.True(third.LayoutTransform.Value.IsIdentity);
                 Assert.Single(Field<Canvas>(window, "_statusMenuRows").Children.Cast<UIElement>());
             }
@@ -152,8 +182,18 @@ public sealed class StatusMenuMorphTests
             Set(window, "_networkConfigPopup", popup);
             Invoke(window, "ShowStatusMenu", reopened);
             popup.Child!.UpdateLayout();
-            Assert.Equal(!reducedMotion && blurEnabled, wave.IsVisible);
+            Assert.False(wave.IsVisible);
             Assert.Equal(PopupAnimation.None, popup.PopupAnimation);
+            if (motionEnabled)
+            {
+                Assert.True(Field<bool>(window, "_statusMenuMoving"));
+                AnimationConfig.SetReduceMotion(true);
+                await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_statusMenuMoving"),
+                    "reduced motion settles an active entrance", ct);
+                Assert.Equal(1, shell.RenderTransform.Value.M11);
+                Assert.Equal(1, shell.RenderTransform.Value.M22);
+                Assert.Equal(1, shell.Opacity);
+            }
             Invoke(window, "CloseStatusMenuPopup", popup, false);
         }
         finally

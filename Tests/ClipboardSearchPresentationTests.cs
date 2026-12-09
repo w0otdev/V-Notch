@@ -19,11 +19,14 @@ public sealed class ClipboardSearchPresentationTests
     public void HoverReversalsSettleAndKeyboardFocusKeepsTheSurfaceVisible(bool reducedMotion) => SharedStaTestRunner.RunAsync(async ct =>
     {
         bool previousMotion = AnimationConfig.ReduceMotion;
+        bool? previousClientAnimation = AnimationConfig.ClientAreaAnimationOverride;
         AnimationConfig.SetReduceMotion(reducedMotion);
         using var tray = new ClipboardTray();
         var window = new BackgroundWindow { Content = tray, Width = 900, Height = 300 };
         try
         {
+            // Exercise hover motion even when the CI desktop disables client-area animations.
+            AnimationConfig.ClientAreaAnimationOverride = true;
             window.Show();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var surface = (Border)tray.FindName("SearchSurface");
@@ -57,6 +60,7 @@ public sealed class ClipboardSearchPresentationTests
         {
             window.Close();
             AnimationConfig.SetReduceMotion(previousMotion);
+            AnimationConfig.ClientAreaAnimationOverride = previousClientAnimation;
         }
     });
 

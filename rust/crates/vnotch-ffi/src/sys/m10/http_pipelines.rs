@@ -1295,6 +1295,43 @@ mod tests {
     }
 
     #[test]
+    fn boot_near_track_end_preserves_browser_timeline_and_track_skip() {
+        let now = 638_700_000_000_000_000_i64;
+        for (position, age, rate, playing, next_position) in [
+            (0, 260, 1.0, true, 261),
+            (2, 129, 2.0, true, 262),
+            (260, 260, 1.0, false, 260),
+        ] {
+            let host = MediaEngineHost::new(0, &[]).expect("media engine host");
+            let mut track = mk_raw("chrome.exe|1", position, 272, 0);
+            track.source_app_id = "chrome.exe".into();
+            track.playback_rate = rate;
+            track.is_playing = playing;
+            track.last_updated_utc_ticks = now - age * TICKS_PER_SECOND;
+
+            host.apply_winner_snapshot(&track, &[], now);
+            assert_eq!(host.snapshot.read().position_ticks, 260 * TICKS_PER_SECOND);
+            assert_eq!(host.progress_tick(now).position_ticks, 260 * TICKS_PER_SECOND);
+
+            // Re-reading the unchanged SMTC snapshot must not restart progress at zero.
+            let later = now + TICKS_PER_SECOND;
+            host.apply_winner_snapshot(&track, &[], later);
+            assert_eq!(
+                host.progress_tick(later).position_ticks,
+                next_position * TICKS_PER_SECOND
+            );
+
+            // A real track change still discards the previous track's stale timestamp.
+            track.title = "Next track".into();
+            track.position_ticks = 0;
+            track.is_playing = true;
+            host.apply_winner_snapshot(&track, &[], later);
+            assert_eq!(host.snapshot.read().position_ticks, 0);
+            assert_eq!(host.progress_tick(later).position_ticks, 0);
+        }
+    }
+
+    #[test]
     fn track_skip_and_boot_compensation_avoid_false_live_and_stale_jumps() {
         let Ok(host) = MediaEngineHost::new(0, &[]) else {
             return;
