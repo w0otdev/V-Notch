@@ -128,6 +128,18 @@ fn nzxt_level(report: &[u8]) -> Option<(u8, bool)> {
         .and_then(|(level, charging)| Some((level?, charging)))
 }
 
+fn race_profile(vendor: u16, product: u16) -> Option<(&'static str, bool)> {
+    Some(match (vendor, product) {
+        (0x3329, 0x4B18 | 0x4B19) => ("Audeze Maxwell", false),
+        (0x3329, 0x4B1A | 0x4B1E) => ("Audeze Maxwell", true),
+        (0x3329, 0x4B28 | 0x4B29) => ("Audeze Maxwell 2", false),
+        (0x0ECB, 0x20D9) => ("AKG N9 Hybrid", false),
+        (0x3738, 0x0072) => ("ENDORFY Viro Wireless", false),
+        (0x34F0, 0x5310 | 0x3210) => ("Skullcandy PLYR / SLYR", false),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,16 +171,4 @@ mod tests {
         assert_eq!(nzxt_level(&[0x4E, 0xE5, 0]), None);
         assert_eq!(alienware_level(&[]), None);
     }
-}
-
-fn race_profile(vendor: u16, product: u16) -> Option<(&'static str, bool)> {
-    Some(match (vendor, product) {
-        (0x3329, 0x4B18 | 0x4B19) => ("Audeze Maxwell", false),
-        (0x3329, 0x4B1A | 0x4B1E) => ("Audeze Maxwell", true),
-        (0x3329, 0x4B28 | 0x4B29) => ("Audeze Maxwell 2", false),
-        (0x0ECB, 0x20D9) => ("AKG N9 Hybrid", false),
-        (0x3738, 0x0072) => ("ENDORFY Viro Wireless", false),
-        (0x34F0, 0x5310 | 0x3210) => ("Skullcandy PLYR / SLYR", false),
-        _ => return None,
-    })
 }

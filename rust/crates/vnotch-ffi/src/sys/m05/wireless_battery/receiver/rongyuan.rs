@@ -60,7 +60,7 @@ mod tests {
         assert_eq!(slots(&[0, 1, 255, 38, 0, 0, 1], false), vec![(false, 38)]);
         assert_eq!(slots(&[0, 1, 72, 38, 1, 1, 1], false), Vec::new());
         assert_eq!(slots(&[0, 1, 72, 38, 1, 1, 1], true), vec![(true, 72)]);
-        assert!(slots(&[], false).is_empty());
-        assert!(slots(&[0; 7], true).is_empty());
+        assert_eq!(slots(&[], false), [] as [(bool, u8); 0]);
+        assert_eq!(slots(&[0; 7], true), [] as [(bool, u8); 0]);
     }
 }

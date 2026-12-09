@@ -21,21 +21,21 @@ pub(crate) fn radio(operation: u32) -> Result<RadioSnapshot, VnCoreError> {
     let _apartment = WinRtMtaGuard::enter()?;
     let radios = Radio::GetRadiosAsync()
         .and_then(|op| op.join())
-        .map_err(error)?;
+        .map_err(|error_value| error(&error_value))?;
     let mut snapshot = RadioSnapshot {
         supported: false,
         enabled: false,
         can_change: false,
     };
     for radio in radios {
-        if radio.Kind().map_err(error)? != RadioKind::Bluetooth {
+        if radio.Kind().map_err(|error_value| error(&error_value))? != RadioKind::Bluetooth {
             continue;
         }
         snapshot.supported = true;
         if operation != 0 {
             set_radio(&radio, operation == 2)?;
         }
-        let state = radio.State().map_err(error)?;
+        let state = radio.State().map_err(|error_value| error(&error_value))?;
         snapshot.enabled |= state == RadioState::On;
         snapshot.can_change |= state != RadioState::Disabled;
     }
@@ -45,7 +45,7 @@ pub(crate) fn radio(operation: u32) -> Result<RadioSnapshot, VnCoreError> {
 fn set_radio(radio: &Radio, enabled: bool) -> Result<(), VnCoreError> {
     let access = Radio::RequestAccessAsync()
         .and_then(|op| op.join())
-        .map_err(error)?;
+        .map_err(|error_value| error(&error_value))?;
     if access != RadioAccessStatus::Allowed {
         return Err(VnCoreError::Failure("Bluetooth access denied".to_owned()));
     }
@@ -57,7 +57,7 @@ fn set_radio(radio: &Radio, enabled: bool) -> Result<(), VnCoreError> {
     let result = radio
         .SetStateAsync(state)
         .and_then(|op| op.join())
-        .map_err(error)?;
+        .map_err(|error_value| error(&error_value))?;
     if result != RadioAccessStatus::Allowed {
         return Err(VnCoreError::Failure(
             "Bluetooth state change denied".to_owned(),
@@ -96,6 +96,6 @@ pub(crate) fn connected_names() -> Vec<String> {
     names
 }
 
-fn error(error: windows_core::Error) -> VnCoreError {
+fn error(error: &windows_core::Error) -> VnCoreError {
     VnCoreError::Failure(error.to_string())
 }

@@ -147,9 +147,14 @@ fn read_vendor(api: &HidApi, info: &DeviceInfo) -> Vec<WirelessBattery> {
     .or_else(|| keyboards::read(api, info))
     .or_else(|| headsets::read(api, info))
     .or_else(|| generic::read(api, info));
+    refine_receiver_name(info, &mut reading);
+    reading.into_iter().collect()
+}
+
+fn refine_receiver_name(info: &DeviceInfo, reading: &mut Option<WirelessBattery>) {
     // A multi-slot receiver's USB serial identifies the receiver, not an individual slot.
     // Those protocols return above and supply their own per-slot names.
-    if let Some(device) = &mut reading
+    if let Some(device) = reading
         && generic_name(&device.name)
         && let Some(serial) = info.serial_number()
         && let Some(name) =
@@ -158,7 +163,6 @@ fn read_vendor(api: &HidApi, info: &DeviceInfo) -> Vec<WirelessBattery> {
     {
         device.name = name;
     }
-    reading.into_iter().collect()
 }
 
 fn sleeping(name: &str, kind: BluetoothDeviceType) -> WirelessBattery {
@@ -188,15 +192,42 @@ fn generic_name(name: &str) -> bool {
     lower.is_empty()
         || lower.contains("receiver")
         || lower.contains("dongle")
-        || matches!(lower.as_str(), "mouse" | "keyboard" | "headset" | "usb input device" | "hid battery device")
-        || ["wireless mouse", "wireless keyboard", "wireless headset", "wireless device"]
-            .iter()
-            .filter_map(|suffix| lower.strip_suffix(*suffix))
-            .any(|prefix| matches!(prefix.trim_end(),
-                "" | "atk" | "cherry xtrfy" | "compx" | "corsair" | "g-wolves" | "hecate"
-                | "hitscan" | "logitech" | "mchose" | "pulsar" | "razer" | "redragon"
-                | "rongyuan" | "sonix" | "vaxee" | "wlmouse" | "glorious / sinowealth"
-            ))
+        || matches!(
+            lower.as_str(),
+            "mouse" | "keyboard" | "headset" | "usb input device" | "hid battery device"
+        )
+        || [
+            "wireless mouse",
+            "wireless keyboard",
+            "wireless headset",
+            "wireless device",
+        ]
+        .iter()
+        .filter_map(|suffix| lower.strip_suffix(*suffix))
+        .any(|prefix| generic_receiver_brand(prefix.trim_end()))
+}
+
+fn generic_receiver_brand(prefix: &str) -> bool {
+    matches!(
+        prefix,
+        "" | "atk"
+            | "cherry xtrfy"
+            | "compx"
+            | "corsair"
+            | "g-wolves"
+            | "hecate"
+            | "hitscan"
+            | "logitech"
+            | "mchose"
+            | "pulsar"
+            | "razer"
+            | "redragon"
+            | "rongyuan"
+            | "sonix"
+            | "vaxee"
+            | "wlmouse"
+            | "glorious / sinowealth"
+    )
 }
 
 fn infer_kind(

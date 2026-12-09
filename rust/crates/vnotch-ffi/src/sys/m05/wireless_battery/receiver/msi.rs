@@ -44,7 +44,7 @@ mod tests {
     fn status_masks_the_charging_bit_and_rejects_error_echoes() {
         let mut report = [0; 65];
         report[..2].copy_from_slice(&[0x0F, 0x20]);
-        report[14] = 0x80 | 86;
+        report[14] = 0x80 | 0x56;
         assert_eq!(level(&report), Some((86, true)));
         report[14] = 127;
         assert_eq!(level(&report), None);

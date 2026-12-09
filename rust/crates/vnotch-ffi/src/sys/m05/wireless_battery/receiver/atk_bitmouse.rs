@@ -117,7 +117,7 @@ mod tests {
             None
         );
         assert_eq!(bitmouse_value(&[8, 4, 0, 0, 0, 1, 81, 1], 7, false), None);
-        let mut nano = [0x82, 0, 0, 0, 0, 0, 0, 0, 0x80 | 68, 1];
+        let mut nano = [0x82, 0, 0, 0, 0, 0, 0, 0, 0x80 | 0x44, 1];
         assert_eq!(nano_level(&nano), Some((68, true, true)));
         nano[9] = 0;
         assert_eq!(nano_level(&nano), Some((68, true, false)));
