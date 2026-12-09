@@ -1291,24 +1291,10 @@
   "network.turnOnWifi": "वाई-फ़ाई चालू करें",
   "network.turnOffWifi": "वाई-फ़ाई बंद करें",
   "network.clickToEnable": "बंद · चालू करने के लिए क्लिक करें",
-  "network.clickToDisable": "चालू · बंद करने के लिए क्लिक करें"
-,
-  "battery.wireless.title": "वायरलेस डिवाइस की बैटरी",
-  "battery.wireless.loading": "कनेक्ट किए गए डिवाइस की जाँच हो रही है…",
-  "battery.wireless.empty": "कोई भी कनेक्ट किया गया डिवाइस बैटरी स्तर नहीं बता रहा है।",
-  "battery.wireless.unavailable": "डिवाइस की बैटरी का स्तर पढ़ा नहीं जा सका।",
-  "battery.wireless.settings": "बैटरी सेटिंग…",
-  "battery.wireless.bluetoothSettings": "Bluetooth सेटिंग…",
-  "battery.wireless.controller": "Xbox कंट्रोलर {0}",
-  "battery.wireless.asleep": "स्लीप मोड में",
-  "battery.wireless.level.empty": "खाली",
-  "battery.wireless.level.low": "कम",
-  "battery.wireless.level.medium": "मध्यम",
-  "battery.wireless.level.full": "पूरी"
-,
-  "bluetooth.menu.devices": "Devices",
-  "bluetooth.menu.loading": "Checking…",
-  "bluetooth.menu.empty": "No connected wireless devices.",
-  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
-  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
+  "network.clickToDisable": "चालू · बंद करने के लिए क्लिक करें",
+  "bluetooth.menu.devices": "डिवाइस",
+  "bluetooth.menu.loading": "जाँच हो रही है…",
+  "bluetooth.menu.empty": "कोई वायरलेस डिवाइस कनेक्ट नहीं है।",
+  "bluetooth.menu.noAdapter": "कोई ब्लूटूथ एडॉप्टर उपलब्ध नहीं है।",
+  "bluetooth.menu.changeFailed": "ब्लूटूथ की स्थिति बदली नहीं जा सकी। Windows की ब्लूटूथ सेटिंग जाँचें।"
 }

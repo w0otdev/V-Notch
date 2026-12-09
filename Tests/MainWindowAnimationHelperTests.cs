@@ -104,7 +104,7 @@ public sealed class MainWindowAnimationHelperTests
                 Invoke(window, "ApplyControlCenterSettings", previous);
                 AssertPositions(before, Positions());
                 Invoke(window, "ApplyControlCenterLayout", false);
-                Assert.True(offsets.Any(offset => offset.HasAnimatedProperties));
+                Assert.Contains(offsets, offset => offset.HasAnimatedProperties);
                 await WpfFrameWaiter.UntilAsync(() => offsets.All(offset => !offset.HasAnimatedProperties), "reordered icons settle and release clocks", ct);
             }
             window.UpdateLayout();

@@ -134,9 +134,11 @@ async fn resolve_soundcloud_artwork(
     } else {
         format!("{clean_title} {artist}")
     };
-    let search_url =
-        Url::parse_with_params("https://soundcloud.com/search/sounds", &[("q", query.as_str())])
-            .ok()?;
+    let search_url = Url::parse_with_params(
+        "https://soundcloud.com/search/sounds",
+        &[("q", query.as_str())],
+    )
+    .ok()?;
     let html = fetch_utf8(client, search_url).await?;
     for candidate_url in extract_track_urls_from_search_html(&html, 3) {
         if let Some(art) = fetch_matching_oembed(client, &candidate_url, (title, artist)).await {

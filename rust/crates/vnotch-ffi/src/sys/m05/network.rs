@@ -80,7 +80,8 @@ pub const NET_ACTION_SWITCH_TO_ETHERNET: u32 = 13;
 /// Directly enables `Wi-Fi`, connects saved network, and switches active traffic onto `Wi-Fi`.
 pub const NET_ACTION_SWITCH_TO_WIFI: u32 = 14;
 
-static CLSID_NETWORK_LIST_MANAGER: GUID = GUID::from_u128(0xdcb0_0c01_570f_4a9b_8d69_199f_dba5_723b);
+static CLSID_NETWORK_LIST_MANAGER: GUID =
+    GUID::from_u128(0xdcb0_0c01_570f_4a9b_8d69_199f_dba5_723b);
 static IID_INETWORK_LIST_MANAGER: GUID = GUID::from_u128(0xdcb0_0000_570f_4a9b_8d69_199f_dba5_723b);
 
 #[repr(C)]
@@ -161,7 +162,9 @@ unsafe fn parse_sockaddr_ip(ptr_addr: *const u8, byte_len: i32) -> Option<IpAddr
     let bytes = unsafe { std::slice::from_raw_parts(ptr_addr, len) };
     let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
     if family == AF_INET_U16 && len >= 8 {
-        return Some(IpAddr::V4(Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7])));
+        return Some(IpAddr::V4(Ipv4Addr::new(
+            bytes[4], bytes[5], bytes[6], bytes[7],
+        )));
     }
     if family == AF_INET6_U16 && len >= 24 {
         let mut octets = [0u8; 16];
@@ -195,11 +198,28 @@ fn is_adapter_dns_dhcp(adapter_guid_ascii: &str) -> bool {
     let wide_sub = to_wide_null(&subkey);
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: Read-only open of HKLM Tcpip interface key.
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide_sub.as_ptr(), 0, KEY_READ, &raw mut hkey) }
-        != ERROR_SUCCESS
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide_sub.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut hkey,
+        )
+    } != ERROR_SUCCESS
     {
         return true;
     }
+    let (rc, kind, buf) = query_dns_name_server(hkey);
+    // SAFETY: Closes `hkey` opened above.
+    let _ = unsafe { RegCloseKey(hkey) };
+    if rc != ERROR_SUCCESS || kind != REG_SZ {
+        return true;
+    }
+    from_wide_z(&buf).trim().is_empty()
+}
+
+fn query_dns_name_server(hkey: HKEY) -> (u32, u32, [u16; 128]) {
     let val_name = to_wide_null("NameServer");
     let mut kind = 0u32;
     let mut buf = [0u16; 128];
@@ -215,17 +235,10 @@ fn is_adapter_dns_dhcp(adapter_guid_ascii: &str) -> bool {
             &raw mut cb,
         )
     };
-    // SAFETY: Closes `hkey` opened above.
-    let _ = unsafe { RegCloseKey(hkey) };
-    if rc != ERROR_SUCCESS || kind != REG_SZ {
-        return true;
-    }
-    from_wide_z(&buf).trim().is_empty()
+    (rc, kind, buf)
 }
 
-unsafe fn collect_unicast_ips(
-    mut cur: *mut IP_ADAPTER_UNICAST_ADDRESS_LH,
-) -> (String, u8, String) {
+unsafe fn collect_unicast_ips(mut cur: *mut IP_ADAPTER_UNICAST_ADDRESS_LH) -> (String, u8, String) {
     let mut ipv4 = String::new();
     let mut prefix = 0u8;
     let mut ipv6 = String::new();
@@ -307,11 +320,7 @@ unsafe fn collect_dns(mut cur: *mut IP_ADAPTER_DNS_SERVER_ADDRESS_XP) -> Vec<Str
     if v4_list.is_empty() { v6_list } else { v4_list }
 }
 
-fn match_wifi_connection(
-    if_type: u32,
-    description: &str,
-    wlan: &WlanSnapshot,
-) -> (String, u8) {
+fn match_wifi_connection(if_type: u32, description: &str, wlan: &WlanSnapshot) -> (String, u8) {
     if wlan.connections.is_empty() {
         return (String::new(), 0);
     }
@@ -344,11 +353,10 @@ fn resolve_adapter_flags(
     ctx: &AdapterProbeMaps<'_>,
 ) -> AdapterStateFlags {
     let is_up = item.OperStatus == IfOperStatusUp;
-    let (media_if, hw_if) = ctx
-        .media_map
-        .get(&if_index)
-        .copied()
-        .unwrap_or((is_up, item.IfType == IF_TYPE_ETHERNET || item.IfType == IF_TYPE_WIFI));
+    let (media_if, hw_if) = ctx.media_map.get(&if_index).copied().unwrap_or((
+        is_up,
+        item.IfType == IF_TYPE_ETHERNET || item.IfType == IF_TYPE_WIFI,
+    ));
     let pnp = ctx.pnp_by_guid.get(&guid_str.to_ascii_uppercase());
     AdapterStateFlags {
         admin_enabled: pnp.is_none_or(|c| c.admin_enabled),
@@ -381,18 +389,20 @@ unsafe fn build_raw_adapter(
     ctx: &AdapterProbeMaps<'_>,
 ) -> RawAdapterInput {
     // SAFETY: `FriendlyName`, `Description`, `AdapterName`, `IfIndex`, and address lists belong to live `item`.
-    let (friendly_name, description, guid_str, if_index, ((ipv4, ipv4_prefix, ipv6), gateway, dns_servers)) =
-        unsafe {
-            (
-                wide_ptr_to_string(item.FriendlyName),
-                wide_ptr_to_string(item.Description),
-                adapter_guid_str(item),
-                item.Anonymous1.Anonymous.IfIndex,
-                collect_adapter_addresses(item, ctx.include_details),
-            )
-        };
+    let (friendly_name, description, guid_str, if_index) = unsafe {
+        (
+            wide_ptr_to_string(item.FriendlyName),
+            wide_ptr_to_string(item.Description),
+            adapter_guid_str(item),
+            item.Anonymous1.Anonymous.IfIndex,
+        )
+    };
+    // SAFETY: All address-list pointers are owned by the same live OS adapter buffer.
+    let ((ipv4, ipv4_prefix, ipv6), gateway, dns_servers) =
+        unsafe { collect_adapter_addresses(item, ctx.include_details) };
     let mac_len = (item.PhysicalAddressLength as usize).min(item.PhysicalAddress.len());
-    let (wifi_ssid, wifi_signal_percent) = match_wifi_connection(item.IfType, &description, ctx.wlan);
+    let (wifi_ssid, wifi_signal_percent) =
+        match_wifi_connection(item.IfType, &description, ctx.wlan);
     RawAdapterInput {
         if_index,
         if_type: item.IfType,
@@ -413,10 +423,7 @@ unsafe fn build_raw_adapter(
     }
 }
 
-fn append_disabled_pnp_adapters(
-    out: &mut Vec<RawAdapterInput>,
-    pnp_list: &[PnpNetConnection],
-) {
+fn append_disabled_pnp_adapters(out: &mut Vec<RawAdapterInput>, pnp_list: &[PnpNetConnection]) {
     for conn in pnp_list {
         let already_present = out
             .iter()
@@ -536,8 +543,15 @@ fn query_system_proxy() -> ProxyConfigInput {
     let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: Opens `HKCU` Internet Settings key for reading.
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &raw mut hkey) }
-        != ERROR_SUCCESS
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut hkey,
+        )
+    } != ERROR_SUCCESS
     {
         return ProxyConfigInput::default();
     }
@@ -589,7 +603,10 @@ fn open_allowlisted_target(target: &str) -> Result<String, VnCoreError> {
     let trimmed = target.trim();
     if trimmed == "ncpa.cpl" {
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
-        shell_open_file_and_arg(&format!("{sys_root}\\System32\\control.exe"), Some("ncpa.cpl"));
+        shell_open_file_and_arg(
+            &format!("{sys_root}\\System32\\control.exe"),
+            Some("ncpa.cpl"),
+        );
         return Ok("ok".to_owned());
     }
     let allowed = matches!(
@@ -619,15 +636,36 @@ fn toggle_system_proxy() -> Result<String, VnCoreError> {
     let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: Opens `HKCU` Internet Settings with `KEY_SET_VALUE` to toggle user proxy.
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &raw mut hkey) }
-        != ERROR_SUCCESS
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &raw mut hkey,
+        )
+    } != ERROR_SUCCESS
     {
-        return Err(VnCoreError::Failure("failed to open proxy registry".to_owned()));
+        return Err(VnCoreError::Failure(
+            "failed to open proxy registry".to_owned(),
+        ));
     }
     let new_val: u32 = u32::from(!current.enabled);
+    let rc = write_proxy_enabled(hkey, new_val);
+    // SAFETY: Closes `hkey`.
+    let _ = unsafe { RegCloseKey(hkey) };
+    if rc != ERROR_SUCCESS {
+        return Err(VnCoreError::Failure(
+            "failed to write ProxyEnable".to_owned(),
+        ));
+    }
+    Ok(if new_val != 0 { "enabled" } else { "disabled" }.to_owned())
+}
+
+fn write_proxy_enabled(hkey: HKEY, new_val: u32) -> u32 {
     let name = to_wide_null("ProxyEnable");
     // SAFETY: Writes 4-byte `REG_DWORD` `ProxyEnable`.
-    let rc = unsafe {
+    unsafe {
         RegSetValueExW(
             hkey,
             name.as_ptr(),
@@ -636,13 +674,7 @@ fn toggle_system_proxy() -> Result<String, VnCoreError> {
             (&raw const new_val).cast::<u8>(),
             4,
         )
-    };
-    // SAFETY: Closes `hkey`.
-    let _ = unsafe { RegCloseKey(hkey) };
-    if rc != ERROR_SUCCESS {
-        return Err(VnCoreError::Failure("failed to write ProxyEnable".to_owned()));
     }
-    Ok(if new_val != 0 { "enabled" } else { "disabled" }.to_owned())
 }
 
 fn run_system32_ipconfig(arg: &'static str, background: bool) -> Result<String, VnCoreError> {
@@ -677,7 +709,12 @@ fn run_elevated_exe(exe_path: &str, params_str: &str) -> String {
             SW_HIDE,
         )
     };
-    if (rc as isize) <= 32 { "cancelled" } else { "ok" }.to_owned()
+    if (rc as isize) <= 32 {
+        "cancelled"
+    } else {
+        "ok"
+    }
+    .to_owned()
 }
 
 fn run_elevated_cmd(script_args: &str) -> String {
@@ -690,9 +727,19 @@ fn set_adapter_admin_state(interface_name: &str, enable: bool) -> Result<String,
     let cmdline = build_netsh_adapter_toggle_cmdline(iface, enable)?;
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
     let netsh_exe = format!("{sys_root}\\System32\\netsh.exe");
-    let state_arg = if enable { "admin=enabled" } else { "admin=disabled" };
+    let state_arg = if enable {
+        "admin=enabled"
+    } else {
+        "admin=disabled"
+    };
     let direct_ok = Command::new(&netsh_exe)
-        .args(["interface", "set", "interface", &format!("name={iface}"), state_arg])
+        .args([
+            "interface",
+            "set",
+            "interface",
+            &format!("name={iface}"),
+            state_arg,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .is_ok_and(|s| s.success());
@@ -743,7 +790,11 @@ fn toggle_adapter_action(arg: &str) -> Result<String, VnCoreError> {
         || classify_adapter_kind(0, iface_name, "") == NETWORK_KIND_WIFI,
         |c| classify_adapter_kind(0, &c.friendly_name, &c.description) == NETWORK_KIND_WIFI,
     );
-    if is_wifi && matched.is_none_or(|c| c.admin_enabled) && !enable && set_wifi_radio_enabled(false) {
+    if is_wifi
+        && matched.is_none_or(|c| c.admin_enabled)
+        && !enable
+        && set_wifi_radio_enabled(false)
+    {
         return Ok("disabled".to_owned());
     }
     if is_wifi && enable {

@@ -215,13 +215,19 @@ impl CapturedSession {
         let raw = unsafe { vol.GetMasterVolume() }.ok()?;
         // SAFETY: Valid COM `GetMute` call under MTA scope.
         let muted = unsafe { vol.GetMute() }.ok()?.as_bool();
-        let clamped = if raw.is_nan() { 0.0 } else { raw.clamp(0.0, 1.0) };
+        let clamped = if raw.is_nan() {
+            0.0
+        } else {
+            raw.clamp(0.0, 1.0)
+        };
         Some((clamped, muted))
     }
 
     /// Clones `(ISimpleAudioVolume, IAudioSessionControl2)` for short-lived write caching.
     #[must_use]
-    pub(crate) fn clone_volume_and_control(&self) -> Option<(ISimpleAudioVolume, IAudioSessionControl2)> {
+    pub(crate) fn clone_volume_and_control(
+        &self,
+    ) -> Option<(ISimpleAudioVolume, IAudioSessionControl2)> {
         Some((self.volume.clone()?, self.control.clone()))
     }
 }

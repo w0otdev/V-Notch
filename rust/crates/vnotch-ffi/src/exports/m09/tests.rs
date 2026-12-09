@@ -529,6 +529,35 @@ fn round1_os_fixes_backup_legacy_migration_launcher_and_start_menu() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg_attr(miri, ignore)]
+#[test]
+fn atomic_backup_replace_handles_long_paths() {
+    use crate::sys::m03::Win32FileReplacer;
+    use vnotch_core::seam::FileReplacer as _;
+    let temp = std::env::temp_dir();
+    let root = temp.join(format!("vn_backup_long_{}", std::process::id()));
+    let dir = root.join("x".repeat(180));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dst = dir.join("index.enc");
+    let src = dir.join("index.enc.12345678901234567890123456789012.tmp");
+    let bak = dir.join("index.enc.bak");
+    std::fs::write(&dst, b"old").unwrap();
+    std::fs::write(&src, b"new").unwrap();
+    assert!(src.as_os_str().len() > 260);
+    let result = Win32FileReplacer.replace_file_with_backup(
+        &src.to_string_lossy(),
+        &dst.to_string_lossy(),
+        Some(&bak.to_string_lossy()),
+    );
+    let current = std::fs::read(&dst).unwrap();
+    let backup = std::fs::read(&bak);
+    assert!(root.starts_with(&temp));
+    std::fs::remove_dir_all(&root).unwrap();
+    result.unwrap();
+    assert_eq!(current, b"new");
+    assert_eq!(backup.unwrap(), b"old");
+}
+
 fn verify_legacy_migration_and_abort(root: &std::path::Path) {
     use crate::sys::m09::chat_repo::ChatRepoActor;
 

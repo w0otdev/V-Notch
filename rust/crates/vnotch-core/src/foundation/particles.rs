@@ -8,11 +8,7 @@ pub const MAX_PARTICLES: usize = 180;
 const TINT_VARIANTS: i32 = 3;
 const R2_ALPHA_X: f64 = 0.754_877_666_246_692_7;
 const R2_ALPHA_Y: f64 = 0.569_840_290_998_053_2;
-const DUST_TINTS_RGB: [[u8; 3]; 3] = [
-    [0xF6, 0xF8, 0xFC],
-    [0xE0, 0xE6, 0xF2],
-    [0xC8, 0xD1, 0xE0],
-];
+const DUST_TINTS_RGB: [[u8; 3]; 3] = [[0xF6, 0xF8, 0xFC], [0xE0, 0xE6, 0xF2], [0xC8, 0xD1, 0xE0]];
 
 /// Target `PBGRA32` surface geometry for [`dust_particles_rasterize_pbgra32`].
 #[derive(Debug, Clone, Copy)]
@@ -403,7 +399,8 @@ fn splat_particle_pbgra32(p: &DustParticle, out_pbgra: &mut [u32], surf: DustRas
     let outer_sq = reach * reach;
     for py in y0..=y1 {
         let dy = (py as f32 + 0.5) - cy;
-        let row = &mut out_pbgra[py * surf.stride_pixels..py * surf.stride_pixels + surf.pixel_width];
+        let row =
+            &mut out_pbgra[py * surf.stride_pixels..py * surf.stride_pixels + surf.pixel_width];
         for (px, slot) in row.iter_mut().enumerate().take(x1 + 1).skip(x0) {
             let dx = (px as f32 + 0.5) - cx;
             let d2 = dx * dx + dy * dy;

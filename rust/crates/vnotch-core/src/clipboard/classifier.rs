@@ -762,10 +762,7 @@ fn matches_sql_select(p: &str) -> bool {
         {
             return true;
         }
-        let skip = trimmed
-            .chars()
-            .next()
-            .map_or(1, char::len_utf8);
+        let skip = trimmed.chars().next().map_or(1, char::len_utf8);
         rest = &trimmed[skip..];
     }
     false

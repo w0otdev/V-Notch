@@ -43,6 +43,12 @@ use crate::sys::m04::desktop_probe::{fullscreen_classify_for_hwnd, fullscreen_ge
 
 const WORKER_WAIT_TIMEOUT: Duration = Duration::from_millis(2000);
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetThreadDesktop(thread_id: u32) -> isize;
+    fn SetThreadDesktop(desktop: isize) -> i32;
+}
+
 type WorkerJoinSlot = Mutex<Option<JoinHandle<()>>>;
 
 struct SignalOnDrop(Sender<()>);
@@ -669,6 +675,7 @@ pub fn install_raw_mouse_hook(
     queue: Arc<EventQueue<ShellEvent>>,
     excluded_hwnd_initial: isize,
 ) -> Result<i64, VnCoreError> {
+    let desktop = current_thread_desktop()?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
     let excluded_hwnd = Arc::new(AtomicIsize::new(excluded_hwnd_initial));
@@ -680,7 +687,7 @@ pub fn install_raw_mouse_hook(
         .stack_size(256 * 1024)
         .spawn(move || {
             let _done = SignalOnDrop(done_tx);
-            raw_mouse_worker_body(queue, excluded_worker, &stop_worker, &tx);
+            raw_mouse_worker_on_desktop((queue, excluded_worker, desktop), &stop_worker, &tx);
         })
         .map_err(|_| VnCoreError::Failure("failed to spawn raw mouse hook thread".to_owned()))?;
     let (thread_id, join) = wait_worker_startup(&rx, &StartupWait::new(&stop, &done_rx), raw_join)?;
@@ -692,6 +699,35 @@ pub fn install_raw_mouse_hook(
         done_rx,
         join,
     })
+}
+
+fn current_thread_desktop() -> Result<isize, VnCoreError> {
+    // SAFETY: Queries a borrowed handle for the live calling thread; it must not be closed.
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    if desktop == 0 {
+        return Err(VnCoreError::Failure(format!(
+            "GetThreadDesktop failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(desktop)
+}
+
+fn raw_mouse_worker_on_desktop(
+    (queue, excluded, desktop): (Arc<EventQueue<ShellEvent>>, Arc<AtomicIsize>, isize),
+    stop: &AtomicBool,
+    tx: &Sender<Result<u32, VnCoreError>>,
+) {
+    // SAFETY: This fresh worker owns no windows/hooks. The caller waits for startup,
+    // keeping its borrowed desktop alive until this thread has attached to it.
+    if unsafe { SetThreadDesktop(desktop) } == 0 {
+        let _ = tx.send(Err(VnCoreError::Failure(format!(
+            "SetThreadDesktop for raw mouse failed: {}",
+            std::io::Error::last_os_error()
+        ))));
+        return;
+    }
+    raw_mouse_worker_body(queue, excluded, stop, tx);
 }
 
 struct ForegroundWorkerLaunch {
@@ -993,17 +1029,130 @@ mod tests {
 
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_DWORD, REG_OPTION_NON_VOLATILE, RegCloseKey,
-        RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
+        RegCreateKeyExW, RegDeleteTreeW, RegLoadAppKeyW, RegOverridePredefKey, RegSetValueExW,
     };
 
     use super::{
-        RegistryWatchParams, consume_registry_watch, create_registry_watch, destroy_registry_watch,
+        GetThreadDesktop, RegistryWatchParams, SetThreadDesktop, consume_registry_watch,
+        create_registry_watch, destroy_registry_watch,
     };
     use crate::events::{EventQueue, ShellEvent};
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CloseDesktop(desktop: isize) -> i32;
+        fn CreateDesktopW(
+            name: *const u16,
+            device: *const u16,
+            mode: *const std::ffi::c_void,
+            flags: u32,
+            access: u32,
+            security: *const std::ffi::c_void,
+        ) -> isize;
+        fn GetUserObjectInformationW(
+            handle: isize,
+            index: i32,
+            info: *mut std::ffi::c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+
+    fn desktop_name(desktop: isize) -> Result<String, std::string::FromUtf16Error> {
+        let mut name = [0u16; 256];
+        let mut needed = 0;
+        // SAFETY: The desktop is live and the output holds the advertised 512 bytes.
+        let success = unsafe {
+            GetUserObjectInformationW(desktop, 2, name.as_mut_ptr().cast(), 512, &raw mut needed)
+        };
+        assert_ne!(success, 0);
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        String::from_utf16(&name[..end])
+    }
+
+    fn create_test_desktop() -> isize {
+        let name: Vec<u16> = format!("VNotchRawMouseTest-{}", std::process::id())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Creates a private test desktop without SwitchDesktop access; all pointers are valid or null.
+        let desktop = unsafe {
+            CreateDesktopW(
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0x01ff & !0x0100,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(desktop, 0);
+        desktop
+    }
+
+    #[test]
+    fn raw_mouse_worker_uses_the_callers_desktop() {
+        let desktop = create_test_desktop();
+        let result = std::thread::spawn(move || {
+            // SAFETY: This new thread has no windows/hooks and desktop remains open until it exits.
+            assert_ne!(unsafe { SetThreadDesktop(desktop) }, 0);
+            let queue = std::sync::Arc::new(EventQueue::new(16, 0, 0));
+            let hook = super::install_raw_mouse_hook(queue, 0).unwrap();
+            let worker = super::INPUT_HOOKS.acquire(hook).unwrap();
+            // SAFETY: Both threads are alive and their desktop handles are borrowed only for this query.
+            let names = unsafe {
+                (
+                    desktop_name(GetThreadDesktop(super::GetCurrentThreadId())).unwrap(),
+                    desktop_name(GetThreadDesktop(worker.thread_id)).unwrap(),
+                )
+            };
+            drop(worker);
+            assert!(super::destroy_input_hook(hook));
+            names
+        })
+        .join();
+        // SAFETY: The test thread and its hook worker have both terminated; this is our owned desktop handle.
+        assert_ne!(unsafe { CloseDesktop(desktop) }, 0);
+        let (caller, worker) = result.unwrap();
+        assert_eq!(worker, caller);
+    }
 
     struct EphemeralHkcuKey {
         subkey_wide: Vec<u16>,
         hkey: HKEY,
+    }
+
+    struct TestRegistryOverride(HKEY);
+
+    impl TestRegistryOverride {
+        fn open() -> Option<Self> {
+            use std::os::windows::ffi::OsStrExt;
+            let path = std::env::var_os("VNOTCH_TEST_HKCU_HIVE")?;
+            let path: Vec<u16> = path.encode_wide().chain(std::iter::once(0)).collect();
+            let mut hkey = std::ptr::null_mut();
+            // SAFETY: The test runner supplies a private hive; the UTF-16 path is terminated and the output is valid.
+            let status =
+                unsafe { RegLoadAppKeyW(path.as_ptr(), &raw mut hkey, KEY_ALL_ACCESS, 1, 0) };
+            assert_eq!(status, 0, "load isolated test hive");
+            let guard = Self(hkey);
+            // SAFETY: hkey remains open for the guard's lifetime and the override affects this test process only.
+            assert_eq!(unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, hkey) }, 0);
+            Some(guard)
+        }
+    }
+
+    impl Drop for TestRegistryOverride {
+        fn drop(&mut self) {
+            // SAFETY: Restores this process's predefined key before closing its private hive handle.
+            let (restored, closed) = unsafe {
+                (
+                    RegOverridePredefKey(HKEY_CURRENT_USER, std::ptr::null_mut()),
+                    RegCloseKey(self.0),
+                )
+            };
+            assert_eq!(restored, 0, "restore process registry root");
+            assert_eq!(closed, 0, "close private test hive");
+        }
     }
 
     impl EphemeralHkcuKey {
@@ -1087,6 +1236,7 @@ mod tests {
 
     #[test]
     fn rapid_create_write_consume_never_misses_immediate_write() {
+        let _registry = TestRegistryOverride::open();
         let subkey = format!(
             "Software\\VNotch.Tests\\RegWatchArmRace-{}",
             std::process::id()

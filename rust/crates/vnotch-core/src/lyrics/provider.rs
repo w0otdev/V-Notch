@@ -271,7 +271,8 @@ impl<T> LyricsRaceArbiter<T> {
         };
         match best_tier {
             LyricsSyncTier::Syllable => {
-                word_grace_elapsed || !self.any_pending_in(0..best_pos, LyricsProvider::is_word_capable)
+                word_grace_elapsed
+                    || !self.any_pending_in(0..best_pos, LyricsProvider::is_word_capable)
             }
             LyricsSyncTier::Word => !self.any_pending_in(0..total, LyricsProvider::is_word_capable),
             LyricsSyncTier::Line => {
@@ -312,7 +313,10 @@ const LEGACY_ORDER_2: &str = "NetEase,Kugou,QQ Music,LRCLIB,lrc mux";
 const LEGACY_ORDER_3: &str = "AMLL TTML DB,NetEase,Kugou,QQ Music,LRCLIB,lrc mux";
 
 fn default_provider_indices() -> Vec<u8> {
-    #[allow(clippy::cast_possible_truncation, reason = "LYRICS_PROVIDER_COUNT is 17")]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "LYRICS_PROVIDER_COUNT is 17"
+    )]
     let count = LYRICS_PROVIDER_COUNT as u8;
     (0..count).collect()
 }
@@ -355,7 +359,10 @@ fn match_provider_token(token: &str) -> Option<u8> {
 }
 
 fn append_missing_providers(seen_mask: u32, order: &mut Vec<u8>) {
-    #[allow(clippy::cast_possible_truncation, reason = "LYRICS_PROVIDER_COUNT is 17")]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "LYRICS_PROVIDER_COUNT is 17"
+    )]
     let count = LYRICS_PROVIDER_COUNT as u8;
     for idx in 0..count {
         if (seen_mask & (1u32 << idx)) == 0 {
@@ -497,7 +504,10 @@ mod tests {
         assert!(!arb.can_finalize_now(false));
         assert!(arb.record_outcome(1, Some((LyricsSyncTier::Syllable, "qobuzify"))));
         assert!(arb.can_finalize_now(false));
-        assert_eq!(arb.into_best(), Some((LyricsSyncTier::Syllable, "qobuzify")));
+        assert_eq!(
+            arb.into_best(),
+            Some((LyricsSyncTier::Syllable, "qobuzify"))
+        );
     }
 
     #[test]
@@ -517,7 +527,10 @@ mod tests {
             }
         }
         assert!(arb.can_finalize_now(false));
-        assert_eq!(arb.into_best(), Some((LyricsSyncTier::Word, "betterlyrics-word")));
+        assert_eq!(
+            arb.into_best(),
+            Some((LyricsSyncTier::Word, "betterlyrics-word"))
+        );
     }
 
     #[test]
@@ -582,7 +595,15 @@ mod tests {
     #[test]
     fn search_candidates_decompose_pipe_and_dash() {
         let cands = generate_search_candidates("Artist | Track Name (Official Video)", "YouTube");
-        assert!(cands.iter().any(|(t, a)| t == "Track Name" && a == "Artist"));
-        assert!(cands.iter().any(|(t, a)| t == "Artist" && a == "Track Name"));
+        assert!(
+            cands
+                .iter()
+                .any(|(t, a)| t == "Track Name" && a == "Artist")
+        );
+        assert!(
+            cands
+                .iter()
+                .any(|(t, a)| t == "Artist" && a == "Track Name")
+        );
     }
 }

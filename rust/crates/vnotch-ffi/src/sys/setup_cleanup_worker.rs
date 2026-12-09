@@ -66,9 +66,9 @@ pub(crate) fn prepare(directory: &str, owner: u32) -> Result<WorkerPlan, VnCoreE
         .join(format!("cleanup-{}-{stamp}", std::process::id()));
     vnotch_core::security::paths::validate_delete_path(&temp, &[], &Win32ReparseInspector)?;
     if let Some(parent) = temp.parent() {
-        std::fs::create_dir_all(parent).map_err(io_error)?;
+        std::fs::create_dir_all(parent).map_err(|error| io_error(&error))?;
     }
-    std::fs::create_dir(&temp).map_err(io_error)?;
+    std::fs::create_dir(&temp).map_err(|error| io_error(&error))?;
     let library = temp.join("vnotch_rust.dll");
     if let Err(error) = copy_worker(&source, &library) {
         discard_worker(&library);
@@ -78,8 +78,7 @@ pub(crate) fn prepare(directory: &str, owner: u32) -> Result<WorkerPlan, VnCoreE
 }
 
 fn build_plan(directory: &str, owner: u32, library: &Path) -> WorkerPlan {
-    let system =
-        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned()) + r"\System32";
+    let system = system_directory();
     let encoded = base64::engine::general_purpose::STANDARD.encode(
         BOOTSTRAP
             .encode_utf16()
@@ -121,7 +120,7 @@ pub(crate) fn schedule(directory: &str, owner: u32) -> Result<(), VnCoreError> {
         if let Some(library) = plan.environment.get("VNOTCH_CLEANUP_LIBRARY") {
             discard_worker(Path::new(library));
         }
-        return Err(io_error(error));
+        return Err(io_error(&error));
     }
     Ok(())
 }
@@ -179,15 +178,29 @@ fn cleanup_after_exit(directory: &str, owner: u32) -> Result<(), VnCoreError> {
     result
 }
 
-fn io_error(error: std::io::Error) -> VnCoreError {
+fn system_directory() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buffer = [0u16; 260];
+    // SAFETY: buffer holds the advertised 260 UTF-16 code units; the API returns their initialized length.
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), 260) };
+    if let Ok(length) = usize::try_from(length)
+        && length > 0
+        && length < buffer.len()
+    {
+        return String::from_utf16_lossy(&buffer[..length]);
+    }
+    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned()) + r"\System32"
+}
+
+fn io_error(error: &std::io::Error) -> VnCoreError {
     VnCoreError::Failure(error.to_string())
 }
 
 fn copy_worker(source: &Path, target: &Path) -> Result<(), VnCoreError> {
-    let mut input = std::fs::File::open(source).map_err(io_error)?;
-    let mut output = std::fs::File::create_new(target).map_err(io_error)?;
-    std::io::copy(&mut input, &mut output).map_err(io_error)?;
-    output.sync_all().map_err(io_error)
+    let mut input = std::fs::File::open(source).map_err(|error| io_error(&error))?;
+    let mut output = std::fs::File::create_new(target).map_err(|error| io_error(&error))?;
+    std::io::copy(&mut input, &mut output).map_err(|error| io_error(&error))?;
+    output.sync_all().map_err(|error| io_error(&error))
 }
 fn discard_worker(library: &Path) {
     use vnotch_core::security::paths::{SafeDeleteMode, safe_delete_path};

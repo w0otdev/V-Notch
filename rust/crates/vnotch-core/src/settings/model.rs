@@ -1536,7 +1536,8 @@ mod tests {
             super::super::normalize::normalize_settings(&mut settings);
             assert_eq!(settings.control_center_order, expected);
             let mut restored =
-                NotchSettings::from_plain_json_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+                NotchSettings::from_plain_json_str(&serde_json::to_string(&settings).unwrap())
+                    .unwrap();
             super::super::normalize::normalize_settings(&mut restored);
             assert_eq!(restored.control_center_order, expected);
         }

@@ -2,7 +2,9 @@
 
 use serde_json::Value;
 
-use crate::foundation::catalog_match::{is_generic_platform_name, lyrics_normalize_for_matching};
+use crate::foundation::catalog_match::{
+    has_edition_mismatch, is_generic_platform_name, lyrics_normalize_for_matching,
+};
 
 use super::parser::{ParsedLyrics, decode_html_entities};
 use super::provider::LyricsSyncTier;
@@ -52,7 +54,7 @@ pub fn select_catalog_track_id(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Opti
         let Some(id) = extract_id_str(item) else {
             continue;
         };
-        let score = score_json_candidate(item, &norm_t, &norm_a, meta.duration_secs);
+        let score = score_json_candidate(item, (&norm_t, &norm_a), meta);
         if score > 0 && best.as_ref().is_none_or(|(b, _)| score > *b) {
             best = Some((score, id));
         }
@@ -69,7 +71,10 @@ fn extract_candidate_array(root: &Value) -> Option<&[Value]> {
             if let Some(arr) = v.as_array() {
                 return Some(arr.as_slice());
             }
-            if let Some(inner) = v.get("items").or_else(|| v.get("results")).and_then(Value::as_array)
+            if let Some(inner) = v
+                .get("items")
+                .or_else(|| v.get("results"))
+                .and_then(Value::as_array)
             {
                 return Some(inner.as_slice());
             }
@@ -103,7 +108,7 @@ fn extract_id_str(item: &Value) -> Option<String> {
 pub fn lyrics_candidate_matches(item: &Value, meta: LyricsLookupMeta<'_>) -> bool {
     let norm_t = lyrics_normalize_for_matching(meta.title);
     let norm_a = normalize_target_artist(meta.artist);
-    score_json_candidate(item, &norm_t, &norm_a, meta.duration_secs) > 0
+    score_json_candidate(item, (&norm_t, &norm_a), meta) > 0
 }
 
 /// Requires track identity in a direct response before accepting lyrics or a redirect.
@@ -120,15 +125,7 @@ fn payload_metadata_matches(item: &Value, meta: LyricsLookupMeta<'_>, depth: u8)
         return None;
     }
     if let Some(items) = item.as_array() {
-        let mut matched = None;
-        for child in items {
-            match payload_metadata_matches(child, meta, depth + 1) {
-                Some(false) => return Some(false),
-                Some(true) => matched = Some(true),
-                None => {}
-            }
-        }
-        return matched;
+        return array_metadata_matches(items, meta, depth);
     }
     if !item.is_object() {
         return None;
@@ -156,6 +153,18 @@ fn payload_metadata_matches(item: &Value, meta: LyricsLookupMeta<'_>, depth: u8)
     matched
 }
 
+fn array_metadata_matches(items: &[Value], meta: LyricsLookupMeta<'_>, depth: u8) -> Option<bool> {
+    let mut matched = None;
+    for child in items {
+        match payload_metadata_matches(child, meta, depth + 1) {
+            Some(false) => return Some(false),
+            Some(true) => matched = Some(true),
+            None => {}
+        }
+    }
+    matched
+}
+
 fn normalize_target_artist(artist: &str) -> String {
     let artist = artist.trim();
     if is_generic_platform_name(artist) {
@@ -165,9 +174,16 @@ fn normalize_target_artist(artist: &str) -> String {
     }
 }
 
-fn score_json_candidate(item: &Value, norm_t: &str, norm_a: &str, dur_secs: i64) -> i32 {
+fn score_json_candidate(
+    item: &Value,
+    (norm_t, norm_a): (&str, &str),
+    meta: LyricsLookupMeta<'_>,
+) -> i32 {
     let attrs = item.get("attributes").unwrap_or(item);
     let title = candidate_title(attrs);
+    if has_edition_mismatch(meta.title, &title) || has_edition_mismatch(&title, meta.title) {
+        return 0;
+    }
     let artist = extract_candidate_artist(attrs);
     let cand_t = lyrics_normalize_for_matching(&title);
     let mut cand_a = normalize_target_artist(&artist);
@@ -179,17 +195,17 @@ fn score_json_candidate(item: &Value, norm_t: &str, norm_a: &str, dur_secs: i64)
             normalize_target_artist(&name) == norm_a
         })
     {
-        cand_a = norm_a.to_owned();
+        norm_a.clone_into(&mut cand_a);
     }
     let mut score = score_title_artist(&cand_t, &cand_a, norm_t, norm_a);
     if score <= 0 {
         return 0;
     }
     if let Some(cand_secs) = extract_duration_secs(attrs)
-        && dur_secs > 0
+        && meta.duration_secs > 0
         && cand_secs > 0
     {
-        let diff = (cand_secs - dur_secs).abs();
+        let diff = (cand_secs - meta.duration_secs).abs();
         if diff > 20 {
             return 0;
         }
@@ -299,7 +315,7 @@ pub fn parse_simpmusic_payload(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Prov
     let mut best_line: Option<(i32, ParsedLyrics)> = None;
     let mut best_word: Option<(LyricsSyncTier, i32, ParsedLyrics)> = None;
     for item in arr {
-        let sc = score_json_candidate(item, &norm_t, &norm_a, meta.duration_secs);
+        let sc = score_json_candidate(item, (&norm_t, &norm_a), meta);
         if sc <= 0 {
             continue;
         }
@@ -365,13 +381,7 @@ pub fn parse_musixmatch_macro_payload(
     {
         return MusixmatchMacroResult::Lyrics(LyricsSyncTier::Word, parsed);
     }
-    let line_fb =
-        find_nested_str(calls.get("track.subtitles.get"), "subtitle_body").and_then(|s| {
-            match parse_lrc_filtered(s.as_bytes()) {
-                ProviderPayloadResult::Parsed(_, p) => Some(p),
-                _ => None,
-            }
-        });
+    let line_fb = parse_musixmatch_line(calls);
     if let Some(tid) = extract_richsync_track_id(calls.get("matcher.track.get")) {
         return MusixmatchMacroResult::NeedsRichsyncFetch {
             track_id: tid,
@@ -383,12 +393,21 @@ pub fn parse_musixmatch_macro_payload(
     })
 }
 
+fn parse_musixmatch_line(calls: &Value) -> Option<ParsedLyrics> {
+    find_nested_str(calls.get("track.subtitles.get"), "subtitle_body").and_then(|s| {
+        match parse_lrc_filtered(s.as_bytes()) {
+            ProviderPayloadResult::Parsed(_, p) => Some(p),
+            _ => None,
+        }
+    })
+}
+
 fn extract_richsync_track_id(matcher: Option<&Value>) -> Option<i64> {
-    let track = matcher?
-        .get("message")?
-        .get("body")?
-        .get("track")?;
-    let has_rich = track.get("has_richsync").and_then(Value::as_i64).unwrap_or(0);
+    let track = matcher?.get("message")?.get("body")?.get("track")?;
+    let has_rich = track
+        .get("has_richsync")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let tid = track.get("track_id").and_then(Value::as_i64).unwrap_or(0);
     (has_rich == 1 && tid > 0).then_some(tid)
 }
@@ -409,9 +428,12 @@ fn find_nested_str<'a>(val: Option<&'a Value>, target_key: &str) -> Option<&'a s
             {
                 return Some(s);
             }
-            map.values().find_map(|v| find_nested_str(Some(v), target_key))
+            map.values()
+                .find_map(|v| find_nested_str(Some(v), target_key))
         }
-        Value::Array(arr) => arr.iter().find_map(|v| find_nested_str(Some(v), target_key)),
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|v| find_nested_str(Some(v), target_key)),
         _ => None,
     }
 }
@@ -676,7 +698,9 @@ pub fn extract_genius_song_url(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Opti
 fn collect_genius_results<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
     match val {
         Value::Object(map) => {
-            if map.get("url").is_some() && (map.get("title").is_some() || map.get("artist_names").is_some()) {
+            if map.get("url").is_some()
+                && (map.get("title").is_some() || map.get("artist_names").is_some())
+            {
                 out.push(val);
             }
             for v in map.values() {
@@ -832,23 +856,28 @@ mod tests {
                     meta
                 ));
             }
-            for unknown_artist in ["", "YouTube", "Browser"] {
-                assert!(!lyrics_candidate_matches(
-                    &serde_json::json!({"title": title, "artist": artist}),
-                    LyricsLookupMeta {
-                        artist: unknown_artist,
-                        ..meta
-                    }
-                ));
-            }
+            assert_unverified_track_is_rejected(meta);
+        }
+    }
+
+    fn assert_unverified_track_is_rejected(meta: LyricsLookupMeta<'_>) {
+        let LyricsLookupMeta { title, artist, .. } = meta;
+        for unknown_artist in ["", "YouTube", "Browser"] {
             assert!(!lyrics_candidate_matches(
                 &serde_json::json!({"title": title, "artist": artist}),
                 LyricsLookupMeta {
-                    title: &format!("{title} (Remix)"),
+                    artist: unknown_artist,
                     ..meta
                 }
             ));
         }
+        assert!(!lyrics_candidate_matches(
+            &serde_json::json!({"title": title, "artist": artist}),
+            LyricsLookupMeta {
+                title: &format!("{title} (Remix)"),
+                ..meta
+            }
+        ));
     }
 
     #[test]

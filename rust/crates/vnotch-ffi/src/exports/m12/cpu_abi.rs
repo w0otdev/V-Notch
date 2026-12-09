@@ -554,9 +554,11 @@ pub extern "system" fn vn_glass_blur_frame_v2(
         if w <= 0 || h <= 0 || src.is_null() || dst.is_null() || scratch.is_null() {
             return Err(VnStatus::InvalidArg);
         }
-        let bytes = w.checked_mul(h)
+        let bytes = w
+            .checked_mul(h)
             .and_then(|n| n.checked_mul(4))
-            .ok_or(VnStatus::InvalidArg)? as usize;
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or(VnStatus::InvalidArg)?;
         ensure_all_disjoint(&[
             (src.addr(), bytes),
             (dst.addr(), bytes),
@@ -570,10 +572,7 @@ pub extern "system" fn vn_glass_blur_frame_v2(
             if radius == 0 {
                 continue;
             }
-            let horizontal = HorizontalBlurRegion { w, radius, y0: 0, y1: h };
-            let vertical = VerticalBlurRegion { w, h, radius, x0: 0, x1: w };
-            box_blur_horizontal_inner(input, scratch, horizontal, true)?;
-            box_blur_vertical_inner(scratch, dst, vertical, true)?;
+            blur_capture_pass((input, scratch, dst), [w, h], radius)?;
             input = dst;
         }
         if input == src {
@@ -582,6 +581,30 @@ pub extern "system" fn vn_glass_blur_frame_v2(
         }
         Ok(())
     })
+}
+
+fn blur_capture_pass(
+    buffers: (*const u8, *mut u8, *mut u8),
+    dims: [i32; 2],
+    radius: i32,
+) -> Result<(), VnStatus> {
+    let (input, scratch, dst) = buffers;
+    let [w, h] = dims;
+    let horizontal = HorizontalBlurRegion {
+        w,
+        radius,
+        y0: 0,
+        y1: h,
+    };
+    let vertical = VerticalBlurRegion {
+        w,
+        h,
+        radius,
+        x0: 0,
+        x1: w,
+    };
+    box_blur_horizontal_inner(input, scratch, horizontal, true)?;
+    box_blur_vertical_inner(scratch, dst, vertical, true)
 }
 
 /// Full-frame `rayon` refraction map builder (`vn_glass_build_refraction_map_v2`).

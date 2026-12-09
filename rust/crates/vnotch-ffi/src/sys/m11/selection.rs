@@ -1999,7 +1999,10 @@ fn process_shift_on_ctx(ctx: &Arc<ShiftHookContext>, ev: ShiftKeyEvent, other_ra
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if (other_raw >> 32) != 0 && !ev.blocked && ev.window != 0 {
-        #[expect(clippy::cast_possible_truncation, reason = "low 32 bits store Win32 ms timestamp")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "low 32 bits store Win32 ms timestamp"
+        )]
         let other_time = other_raw as u32;
         st.last_other_event = other_time;
         st.has_other_event = true;

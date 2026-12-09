@@ -424,7 +424,9 @@ fn load_cached_or_enum(dir: &str) -> Arc<Vec<CachedDirectoryEntry>> {
     let _ = DIR_CHANGE_RECONCILE_MS;
     let enumerated = enumerate_directory(dir);
     let arc = Arc::new(enumerated);
-    SHARED_DIR_CACHE.lock().publish_arc(&ticket, Arc::clone(&arc));
+    SHARED_DIR_CACHE
+        .lock()
+        .publish_arc(&ticket, Arc::clone(&arc));
     arc
 }
 
@@ -504,7 +506,11 @@ fn dedup_and_sort_items(items: &mut Vec<SpotlightSearchItem>, cap: usize) {
     });
     let mut seen = std::collections::HashSet::with_capacity(items.len());
     items.retain(|item| {
-        let key = if item.target.bytes().any(|b| b.is_ascii_uppercase() || b >= 0x80) {
+        let key = if item
+            .target
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || b >= 0x80)
+        {
             item.target.to_lowercase()
         } else {
             item.target.clone()

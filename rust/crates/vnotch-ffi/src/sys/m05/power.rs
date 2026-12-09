@@ -113,10 +113,12 @@ pub(super) fn usb_sibling_name(vendor: u16, product: u16, serial: &str) -> Optio
     let mut sibling = None;
     for id in query_cm_device_ids("USB", false) {
         let upper = id.to_ascii_uppercase();
-        let Some((pid, instance)) = upper.strip_prefix(&prefix).and_then(|s| s.split_once('\\')) else {
+        let Some((pid, instance)) = upper.strip_prefix(&prefix).and_then(|s| s.split_once('\\'))
+        else {
             continue;
         };
-        if pid.len() == 4 && instance.eq_ignore_ascii_case(serial)
+        if pid.len() == 4
+            && instance.eq_ignore_ascii_case(serial)
             && u16::from_str_radix(pid, 16).is_ok_and(|p| p != product)
         {
             if sibling.is_some() {
@@ -126,7 +128,10 @@ pub(super) fn usb_sibling_name(vendor: u16, product: u16, serial: &str) -> Optio
         }
     }
     let (node, _) = locate_devnode(&sibling?)?;
-    read_devnode_string_prop(node, &windows_sys::Win32::Devices::Properties::DEVPKEY_Device_BusReportedDeviceDesc)
+    read_devnode_string_prop(
+        node,
+        &windows_sys::Win32::Devices::Properties::DEVPKEY_Device_BusReportedDeviceDesc,
+    )
 }
 
 fn parse_multi_sz(buf: &[u16]) -> Vec<String> {
@@ -601,7 +606,12 @@ impl PowerBtMonitorHost {
                 .next_restart_delay_ms()
                 .and_then(|ms| i64::try_from(ms).ok())
                 .unwrap_or(-1),
-            _ => i64::from(self.inner.bt_tracker.lock().is_initial_enumeration_complete()),
+            _ => i64::from(
+                self.inner
+                    .bt_tracker
+                    .lock()
+                    .is_initial_enumeration_complete(),
+            ),
         }
     }
 
@@ -1001,7 +1011,9 @@ fn attach_watcher_updated(watcher: &DeviceWatcher, inner: &Arc<PowerBtInner>) ->
                     let disp = read_update_string(d, "System.ItemNameDisplay");
                     if st.watcher_enabled.load(Ordering::Acquire)
                         && let Some((conn, dev)) =
-                            st.bt_tracker.lock().on_updated(&id, is_conn, disp.as_deref())
+                            st.bt_tracker
+                                .lock()
+                                .on_updated(&id, is_conn, disp.as_deref())
                     {
                         emit_bt_connection(&st.events, conn, dev);
                     }

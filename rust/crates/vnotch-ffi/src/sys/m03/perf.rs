@@ -555,17 +555,45 @@ impl Drop for PdhGpuSampler {
 }
 
 const ENGTYPE_3D_U16: [u16; 10] = [
-    b'e' as u16, b'n' as u16, b'g' as u16, b't' as u16, b'y' as u16,
-    b'p' as u16, b'e' as u16, b'_' as u16, b'3' as u16, b'D' as u16,
+    b'e' as u16,
+    b'n' as u16,
+    b'g' as u16,
+    b't' as u16,
+    b'y' as u16,
+    b'p' as u16,
+    b'e' as u16,
+    b'_' as u16,
+    b'3' as u16,
+    b'D' as u16,
 ];
 const ENGTYPE_COMPUTE_U16: [u16; 15] = [
-    b'e' as u16, b'n' as u16, b'g' as u16, b't' as u16, b'y' as u16,
-    b'p' as u16, b'e' as u16, b'_' as u16, b'C' as u16, b'o' as u16,
-    b'm' as u16, b'p' as u16, b'u' as u16, b't' as u16, b'e' as u16,
+    b'e' as u16,
+    b'n' as u16,
+    b'g' as u16,
+    b't' as u16,
+    b'y' as u16,
+    b'p' as u16,
+    b'e' as u16,
+    b'_' as u16,
+    b'C' as u16,
+    b'o' as u16,
+    b'm' as u16,
+    b'p' as u16,
+    b'u' as u16,
+    b't' as u16,
+    b'e' as u16,
 ];
 const ENGTYPE_VR_U16: [u16; 10] = [
-    b'e' as u16, b'n' as u16, b'g' as u16, b't' as u16, b'y' as u16,
-    b'p' as u16, b'e' as u16, b'_' as u16, b'V' as u16, b'R' as u16,
+    b'e' as u16,
+    b'n' as u16,
+    b'g' as u16,
+    b't' as u16,
+    b'y' as u16,
+    b'p' as u16,
+    b'e' as u16,
+    b'_' as u16,
+    b'V' as u16,
+    b'R' as u16,
 ];
 
 fn encode_pid_prefix_u16(mut pid: u32, out: &mut [u16; 20]) -> usize {

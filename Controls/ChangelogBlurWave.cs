@@ -27,7 +27,7 @@ public sealed class ChangelogBlurWave : FrameworkElement
     public ChangelogBlurWave()
     {
         IsHitTestVisible = false;
-        ClipToBounds = true;
+        // The drawing clips its snapshot bounds; the old layout slot must not clip a larger resized capture.
         Visibility = Visibility.Hidden;
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.Linear);
         IsVisibleChanged += (_, _) => { if (!IsVisible) Stop(); };
@@ -59,7 +59,9 @@ public sealed class ChangelogBlurWave : FrameworkElement
             var viewbox = new Rect(TranslatePoint(new Point(), viewport) + VisualTreeHelper.GetOffset(viewport), size);
             dc.DrawRectangle(new VisualBrush(viewport)
             {
-                ViewboxUnits = BrushMappingMode.Absolute, Viewbox = viewbox, Stretch = Stretch.Fill,
+                ViewboxUnits = BrushMappingMode.Absolute,
+                Viewbox = viewbox,
+                Stretch = Stretch.Fill,
                 AutoLayoutContent = false
             }, null, bounds);
         }
@@ -117,7 +119,10 @@ public sealed class ChangelogBlurWave : FrameworkElement
     {
         var mask = new LinearGradientBrush
         {
-            MappingMode = BrushMappingMode.Absolute, StartPoint = tail, EndPoint = head, Transform = _travel
+            MappingMode = BrushMappingMode.Absolute,
+            StartPoint = tail,
+            EndPoint = head,
+            Transform = _travel
         };
         mask.GradientStops.Add(new GradientStop(Colors.Transparent, from));
         mask.GradientStops.Add(new GradientStop(Colors.Black, to));
@@ -154,6 +159,8 @@ public sealed class ChangelogBlurWave : FrameworkElement
         if (AnimationConfig.ReduceMotion) Stop();
     }
     protected override void OnRender(DrawingContext dc) => dc.DrawDrawing(_drawing);
+    // Capture clips the drawing to the new snapshot, which may exceed the previous layout slot.
+    protected override Geometry? GetLayoutClip(Size layoutSlotSize) => null;
     protected override void OnRenderSizeChanged(SizeChangedInfo info)
     {
         base.OnRenderSizeChanged(info);

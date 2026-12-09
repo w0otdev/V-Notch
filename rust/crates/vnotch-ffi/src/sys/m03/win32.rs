@@ -369,9 +369,9 @@ impl FileReplacer for Win32FileReplacer {
         destination: &str,
         backup_destination: Option<&str>,
     ) -> Result<(), VnCoreError> {
-        let dst_w = to_wide_null(destination)?;
-        let src_w = to_wide_null(temp_source)?;
-        let bak_w = backup_destination.map(to_wide_null).transpose()?;
+        let dst_w = to_wide_replace_path(destination)?;
+        let src_w = to_wide_replace_path(temp_source)?;
+        let bak_w = backup_destination.map(to_wide_replace_path).transpose()?;
         let bak_ptr = bak_w.as_ref().map_or(null(), Vec::as_ptr);
         // SAFETY: `dst_w`, `src_w`, and optional `bak_w` are null-terminated UTF-16 paths.
         let ok = unsafe {
@@ -397,6 +397,26 @@ impl FileReplacer for Win32FileReplacer {
         std::fs::rename(temp_source, destination)
             .map_err(|e| VnCoreError::Failure(format!("atomic file replace failed: {e}")))
     }
+}
+
+fn to_wide_replace_path(path: &str) -> Result<Vec<u16>, VnCoreError> {
+    let wide = to_wide_null(path)?;
+    if wide.len() <= 260 || path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
+        return Ok(wide);
+    }
+    // ReplaceFileW still enforces MAX_PATH without an extended absolute path.
+    // Resolve relative segments without following symlinks before adding the prefix.
+    let full = std::path::absolute(path).map_err(|error| {
+        VnCoreError::Failure(format!("resolve replacement path failed: {error}"))
+    })?;
+    let full = full.to_string_lossy();
+    if full.starts_with(r"\\?\") || full.starts_with(r"\\.\") {
+        return to_wide_null(&full);
+    }
+    let extended = full
+        .strip_prefix(r"\\")
+        .map_or_else(|| format!(r"\\?\{full}"), |unc| format!(r"\\?\UNC\{unc}"));
+    to_wide_null(&extended)
 }
 
 /// Win32 `WinVerifyTrust` + `CryptQueryObject` + `CertGetCertificateChain` verifier.
@@ -692,7 +712,8 @@ mod tests {
 
     #[test]
     fn unsigned_file_reports_invalid_and_empty_signer_details() {
-        let tmp = std::env::temp_dir().join(format!("vnotch-win32-auth-{}.bin", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("vnotch-win32-auth-{}.bin", std::process::id()));
         let write_res = std::fs::write(&tmp, b"MZ\x00\x00unsigned");
         assert!(write_res.is_ok());
         let res = Win32AuthenticodeVerifier.inspect_signature(&tmp.to_string_lossy());

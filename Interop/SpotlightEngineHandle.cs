@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.IO;
 
 namespace VNotch.Interop;
 
@@ -165,9 +166,14 @@ internal sealed unsafe partial class SpotlightEngineHandle : VNotchSafeHandle
                 Op = op,
                 Enabled = enabled ? (byte)1 : (byte)0,
             };
-            NativeResult.RequireSuccess(
-                vn_spotlight_engine_usage_command(rawHandle, &req, &owned),
-                nameof(vn_spotlight_engine_usage_command));
+            int status = vn_spotlight_engine_usage_command(rawHandle, &req, &owned);
+            if (status != (int)NativeStatus.Ok)
+            {
+                owned.Free();
+                if (op == M09Native.UsageOpClearHistory && status == (int)NativeStatus.Failure)
+                    throw new IOException("Could not delete Spotlight usage history.");
+                NativeResult.RequireSuccess(status, nameof(vn_spotlight_engine_usage_command));
+            }
             return M05Native.CopyOwnedUtf8AndFree(ref owned);
         });
 

@@ -3,7 +3,9 @@
 use serde_json::Value;
 
 use super::matching::is_credit_header_line;
-use super::parser::{LyricFormatKind, ParsedLyricWord, ParsedLyrics, decode_html_entities, parse_lyrics};
+use super::parser::{
+    LyricFormatKind, ParsedLyricWord, ParsedLyrics, decode_html_entities, parse_lyrics,
+};
 use super::provider::{LyricsSyncTier, classify_sync_tier};
 
 const TICKS_PER_MS: f64 = 10_000.0;
@@ -168,7 +170,10 @@ fn parse_json_object_fallbacks(
             return hit;
         }
     }
-    extract_ttml_redirect(map).map_or(ProviderPayloadResult::Empty, ProviderPayloadResult::RedirectUrl)
+    extract_ttml_redirect(map).map_or(
+        ProviderPayloadResult::Empty,
+        ProviderPayloadResult::RedirectUrl,
+    )
 }
 
 fn extract_ttml_redirect(map: &serde_json::Map<String, Value>) -> Option<String> {
@@ -191,7 +196,10 @@ fn parse_json_lines_array(arr: &[Value]) -> ProviderPayloadResult {
         return ProviderPayloadResult::Empty;
     }
     if arr.first().and_then(|v| v.get("ts")).is_some()
-        && arr.first().and_then(|v| v.get("l").or_else(|| v.get("x"))).is_some()
+        && arr
+            .first()
+            .and_then(|v| v.get("l").or_else(|| v.get("x")))
+            .is_some()
     {
         return wrap_parsed(parse_richsync_items(arr));
     }
@@ -363,7 +371,10 @@ fn synthesize_label_from_words(
             .or_else(|| w.get("IsPartOfWord"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if idx > 0 && !text.ends_with(' ') && !tok.starts_with(' ') && !prev_was_part(raw_words, idx)
+        if idx > 0
+            && !text.ends_with(' ')
+            && !tok.starts_with(' ')
+            && !prev_was_part(raw_words, idx)
         {
             text.push(' ');
         }
@@ -406,7 +417,8 @@ fn trim_synthesized_line(
     let mut adj = Vec::with_capacity(words.len());
     for w in words {
         let off = (w.utf8_offset as usize).saturating_sub(lead);
-        let end = ((w.utf8_offset as usize + w.utf8_len as usize).saturating_sub(lead)).min(max_len);
+        let end =
+            ((w.utf8_offset as usize + w.utf8_len as usize).saturating_sub(lead)).min(max_len);
         if end > off && raw.is_char_boundary(off) && raw.is_char_boundary(end) {
             adj.push(make_word(w.start_ticks, w.end_ticks, off, end - off));
         }
@@ -518,7 +530,9 @@ pub(crate) fn push_custom_line(
     if trimmed.is_empty() {
         return;
     }
-    let start = words.first().map_or(line_ticks, |w| line_ticks.min(w.start_ticks));
+    let start = words
+        .first()
+        .map_or(line_ticks, |w| line_ticks.min(w.start_ticks));
     let Ok(off) = u32::try_from(out.text.len()) else {
         return;
     };
@@ -749,7 +763,8 @@ mod tests {
             parse_structured_lyrics_payload(whole),
             ProviderPayloadResult::Parsed(LyricsSyncTier::Word, _)
         ));
-        let line_only = br#"{"type":"Syllable","lyrics":[{"timestamp":1000,"text":"Hello world"}]}"#;
+        let line_only =
+            br#"{"type":"Syllable","lyrics":[{"timestamp":1000,"text":"Hello world"}]}"#;
         assert!(matches!(
             parse_structured_lyrics_payload(line_only),
             ProviderPayloadResult::Parsed(LyricsSyncTier::Line, _)

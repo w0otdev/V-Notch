@@ -676,7 +676,8 @@ where
         if fetched == 0 {
             break;
         }
-        let keep = process_fetched_batch(ctx, &batch[..fetched], (&mut count, &mut last_hr), on_row);
+        let keep =
+            process_fetched_batch(ctx, &batch[..fetched], (&mut count, &mut last_hr), on_row);
         release_row_batch(ctx.rowset, &batch[..fetched]);
         if last_hr < 0 || !keep {
             break;

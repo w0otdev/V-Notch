@@ -531,19 +531,7 @@ pub fn import_custom_gguf(
     models_root: &Path,
     prompt_kind: PromptKind,
 ) -> Result<CustomModelProfile, VnCoreError> {
-    let is_gguf = source_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
-    let orig_name = source_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or(VnCoreError::InvalidArg("invalid GGUF file name"))?;
-    if !is_gguf || is_split_gguf_file_name(orig_name) {
-        return Err(VnCoreError::InvalidArg(
-            "custom model must be a single .gguf file",
-        ));
-    }
+    let orig_name = custom_gguf_name(source_path)?;
     let (sha256, size_bytes) = hash_and_verify_gguf(source_path, None)?;
     let model_id = format!("custom-{}", &sha256[..32]);
     if !is_valid_custom_model_id(&model_id) {
@@ -560,13 +548,34 @@ pub fn import_custom_gguf(
     }
     Ok(CustomModelProfile {
         display_name: vnotch_core::translation::custom_manifest::display_name(
-            source_path.file_stem().and_then(|s| s.to_str()).unwrap_or(orig_name)),
+            source_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(orig_name),
+        ),
         model_id,
         prompt_kind: prompt_kind_label(prompt_kind).to_owned(),
         file_name,
         sha256,
         size_bytes,
     })
+}
+
+fn custom_gguf_name(source_path: &Path) -> Result<&str, VnCoreError> {
+    let is_gguf = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+    let orig_name = source_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(VnCoreError::InvalidArg("invalid GGUF file name"))?;
+    if !is_gguf || is_split_gguf_file_name(orig_name) {
+        return Err(VnCoreError::InvalidArg(
+            "custom model must be a single .gguf file",
+        ));
+    }
+    Ok(orig_name)
 }
 
 const fn prompt_kind_label(kind: PromptKind) -> &'static str {
@@ -1014,7 +1023,10 @@ fn is_model_store_installed(req: &ModelStoreFsRequest) -> bool {
     })
 }
 
-fn read_store_stamps(root: &Path, assets: &[ModelStoreAssetSpec]) -> Vec<(u64, Option<SystemTime>)> {
+fn read_store_stamps(
+    root: &Path,
+    assets: &[ModelStoreAssetSpec],
+) -> Vec<(u64, Option<SystemTime>)> {
     assets
         .iter()
         .map(|a| {
@@ -1042,9 +1054,10 @@ fn is_cached_verified_asset(
         return false;
     };
     actual_len == size
-        && verified_stamp_cache().lock().get(path).is_some_and(|(s, t, h)| {
-            *s == size && *t == mtime && h.eq_ignore_ascii_case(sha256)
-        })
+        && verified_stamp_cache()
+            .lock()
+            .get(path)
+            .is_some_and(|(s, t, h)| *s == size && *t == mtime && h.eq_ignore_ascii_case(sha256))
 }
 
 fn record_verified_asset(path: PathBuf, size: u64, mtime: Option<SystemTime>, sha256: &str) {
@@ -1187,11 +1200,7 @@ fn remove_model_store_assets(req: &ModelStoreFsRequest) -> Result<(), VnCoreErro
 }
 
 fn validate_runtime_asset_name(name: &str) -> Result<(), VnCoreError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', ':', '\0'])
-    {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
         return Err(VnCoreError::InvalidArg("invalid runtime asset filename"));
     }
     Ok(())
@@ -1207,12 +1216,16 @@ fn write_asset_atomic(runtime_dir: &Path, name: &str, bytes: &[u8]) -> Result<()
     if let Err(e) = out.write_all(bytes).and_then(|()| out.sync_all()) {
         drop(out);
         let _ = fs::remove_file(&tmp);
-        return Err(VnCoreError::Failure(format!("write runtime asset failed: {e}")));
+        return Err(VnCoreError::Failure(format!(
+            "write runtime asset failed: {e}"
+        )));
     }
     drop(out);
     if let Err(e) = fs::rename(&tmp, &dst) {
         let _ = fs::remove_file(&tmp);
-        return Err(VnCoreError::Failure(format!("rename runtime asset failed: {e}")));
+        return Err(VnCoreError::Failure(format!(
+            "rename runtime asset failed: {e}"
+        )));
     }
     Ok(())
 }

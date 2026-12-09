@@ -108,7 +108,9 @@ pub(crate) fn snapshot(host: &PowerBtMonitorHost) -> Vec<WirelessBattery> {
 
 fn add_connected_without_battery(batteries: &mut Vec<WirelessBattery>) {
     for name in super::bluetooth_menu::connected_names() {
-        if batteries.len() >= MAX_DEVICES { break; }
+        if batteries.len() >= MAX_DEVICES {
+            break;
+        }
         if name.trim().is_empty()
             || batteries
                 .iter()

@@ -91,7 +91,9 @@ impl BluetoothWatcherTracker {
         if self.known_devices.contains_key(id) {
             return None;
         }
-        let fallback = id.get(extract_bluetooth_name_start_utf8(id)..).unwrap_or(id);
+        let fallback = id
+            .get(extract_bluetooth_name_start_utf8(id)..)
+            .unwrap_or(id);
         let resolved_name = display_name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(fallback);

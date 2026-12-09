@@ -270,11 +270,13 @@ fn has_flat_two_tone_palette(chunks: &[[u8; 4]]) -> bool {
             continue;
         }
         opaque += 1;
-        let c_idx =
-            (((px[2] >> 6) as usize) << 4) | (((px[1] >> 6) as usize) << 2) | ((px[0] >> 6) as usize);
+        let c_idx = (((px[2] >> 6) as usize) << 4)
+            | (((px[1] >> 6) as usize) << 2)
+            | ((px[0] >> 6) as usize);
         coarse[c_idx] += 1;
-        let f_idx =
-            (((px[2] >> 5) as usize) << 6) | (((px[1] >> 5) as usize) << 3) | ((px[0] >> 5) as usize);
+        let f_idx = (((px[2] >> 5) as usize) << 6)
+            | (((px[1] >> 5) as usize) << 3)
+            | ((px[0] >> 5) as usize);
         fine[f_idx >> 6] |= 1u64 << (f_idx & 63);
     }
     if opaque == 0 {
@@ -549,6 +551,12 @@ struct CandidateScore {
     score: f64,
 }
 
+#[derive(Clone, Copy)]
+struct FrameSample<'a> {
+    pixels: &'a [u8],
+    dims: [i32; 2],
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameContrast {
     LightInside,
@@ -569,73 +577,90 @@ fn color_distance(pixels: &[u8], w: i32, a: (i32, i32), b: (i32, i32)) -> f64 {
 }
 
 fn edge_support(
-    pixels: &[u8],
-    w: i32,
+    sample: FrameSample<'_>,
     edge: (i32, bool, i32),
     span: [i32; 2],
     contrast: FrameContrast,
 ) -> f64 {
-    let (position, is_row, direction) = edge;
     let [start, end] = span;
     if end <= start {
         return 0.0;
     }
     let mut supported = 0i32;
-    let in_pos = position + direction * 2;
-    let out_pos = position - direction * 2;
     for p in start..end {
-        if contrast == FrameContrast::ColorBoundary {
-            let point = |offset| {
-                if is_row {
-                    (p, position + offset)
-                } else {
-                    (position + offset, p)
-                }
-            };
-            let across = color_distance(pixels, w, point(-1), point(1));
-            let same_side = color_distance(pixels, w, point(-3), point(-1)).max(color_distance(
-                pixels,
-                w,
-                point(1),
-                point(3),
-            ));
-            // A frame is a sharp color discontinuity, not a soft gradient in the backdrop.
-            if across >= 12.0 && across >= same_side * 1.5 {
-                supported += 1;
-            }
-            continue;
-        }
-        let (inside, outside) = if is_row {
-            (
-                pixel_brightness(pixels, w, p, in_pos),
-                pixel_brightness(pixels, w, p, out_pos),
-            )
-        } else {
-            (
-                pixel_brightness(pixels, w, in_pos, p),
-                pixel_brightness(pixels, w, out_pos, p),
-            )
-        };
-        let (dark, light) = if contrast == FrameContrast::DarkInside {
-            (inside, outside)
-        } else {
-            (outside, inside)
-        };
-        if dark <= 85.0 && (light - dark) >= 30.0 {
+        if edge_pixel_supported(sample, edge, p, contrast) {
             supported += 1;
         }
     }
     f64::from(supported) / f64::from(end - start)
 }
 
+fn edge_pixel_supported(
+    sample: FrameSample<'_>,
+    edge: (i32, bool, i32),
+    p: i32,
+    contrast: FrameContrast,
+) -> bool {
+    let (position, is_row, direction) = edge;
+    if contrast == FrameContrast::ColorBoundary {
+        return color_boundary_supported(sample, (position, is_row), p);
+    }
+    let FrameSample {
+        pixels,
+        dims: [w, _],
+    } = sample;
+    let in_pos = position + direction * 2;
+    let out_pos = position - direction * 2;
+    let (inside, outside) = if is_row {
+        (
+            pixel_brightness(pixels, w, p, in_pos),
+            pixel_brightness(pixels, w, p, out_pos),
+        )
+    } else {
+        (
+            pixel_brightness(pixels, w, in_pos, p),
+            pixel_brightness(pixels, w, out_pos, p),
+        )
+    };
+    let (dark, light) = if contrast == FrameContrast::DarkInside {
+        (inside, outside)
+    } else {
+        (outside, inside)
+    };
+    dark <= 85.0 && (light - dark) >= 30.0
+}
+
+fn color_boundary_supported(sample: FrameSample<'_>, edge: (i32, bool), p: i32) -> bool {
+    let (position, is_row) = edge;
+    let FrameSample {
+        pixels,
+        dims: [w, _],
+    } = sample;
+    let point = |offset| {
+        if is_row {
+            (p, position + offset)
+        } else {
+            (position + offset, p)
+        }
+    };
+    let across = color_distance(pixels, w, point(-1), point(1));
+    let same_side = color_distance(pixels, w, point(-3), point(-1)).max(color_distance(
+        pixels,
+        w,
+        point(1),
+        point(3),
+    ));
+    // A frame is a sharp color discontinuity, not a soft gradient in the backdrop.
+    across >= 12.0 && across >= same_side * 1.5
+}
+
 fn find_edge_candidates(
-    pixels: &[u8],
-    sample_dims: [i32; 2],
+    sample: FrameSample<'_>,
     is_row: bool,
     direction: i32,
     contrast: FrameContrast,
 ) -> ([i32; 8], usize) {
-    let [w, h] = sample_dims;
+    let [w, h] = sample.dims;
     let length = if is_row { h } else { w };
     let across = if is_row { w } else { h };
     let color_boundary = contrast == FrameContrast::ColorBoundary;
@@ -657,7 +682,7 @@ fn find_edge_candidates(
     let mut stack_len = 0usize;
     let mut overflow: Vec<CandidateScore> = Vec::new();
     for p in start..end {
-        let score = edge_support(pixels, w, (p, is_row, direction), ac_span, contrast);
+        let score = edge_support(sample, (p, is_row, direction), ac_span, contrast);
         if score >= if color_boundary { 0.15 } else { 0.8 } {
             push_candidate(
                 CandidateScore { position: p, score },
@@ -667,10 +692,18 @@ fn find_edge_candidates(
             );
         }
     }
+    sort_edge_candidates(&mut stack_buf[..stack_len], &mut overflow, color_boundary)
+}
+
+fn sort_edge_candidates(
+    stack_buf: &mut [CandidateScore],
+    overflow: &mut [CandidateScore],
+    color_boundary: bool,
+) -> ([i32; 8], usize) {
     let slice = if overflow.is_empty() {
-        &mut stack_buf[..stack_len]
+        stack_buf
     } else {
-        overflow.as_mut_slice()
+        overflow
     };
     slice.sort_by(|a, b| b.score.total_cmp(&a.score));
     select_spaced_candidates(slice, if color_boundary { 8 } else { 4 })
@@ -725,10 +758,14 @@ fn detect_dark_textured_frame_core(
     source_dims: [i32; 2],
     contrast: FrameContrast,
 ) -> Option<CoreRect> {
-    let (lefts, n_lefts) = find_edge_candidates(pixels, sample_dims, false, 1, contrast);
-    let (rights, n_rights) = find_edge_candidates(pixels, sample_dims, false, -1, contrast);
-    let (tops, n_tops) = find_edge_candidates(pixels, sample_dims, true, 1, contrast);
-    let (bottoms, n_bottoms) = find_edge_candidates(pixels, sample_dims, true, -1, contrast);
+    let sample = FrameSample {
+        pixels,
+        dims: sample_dims,
+    };
+    let (lefts, n_lefts) = find_edge_candidates(sample, false, 1, contrast);
+    let (rights, n_rights) = find_edge_candidates(sample, false, -1, contrast);
+    let (tops, n_tops) = find_edge_candidates(sample, true, 1, contrast);
+    let (bottoms, n_bottoms) = find_edge_candidates(sample, true, -1, contrast);
     let dims = [
         sample_dims[0],
         sample_dims[1],
@@ -765,45 +802,24 @@ fn score_dark_frame_quad(
     let [w, h, _, _] = dims;
     let [left, right, top, bottom] = quad;
     let (cw, ch) = (right - left, bottom - top);
-    if cw <= 0 || ch <= 0 {
-        return None;
-    }
-    let aspect = f64::from(cw) / f64::from(ch);
-    let min_width = if contrast == FrameContrast::ColorBoundary {
-        f64::from(w.min(h)) * 0.45
-    } else {
-        f64::from(w) * 0.3
-    };
-    if !(0.85..=1.15).contains(&aspect)
-        || f64::from(cw) < min_width
-        || f64::from(ch) < f64::from(h) * 0.45
-    {
+    if !valid_dark_frame_size([cw, ch], [w, h], contrast) {
         return None;
     }
 
-    let s_left = edge_support(pixels, w, (left, false, 1), [top + 3, bottom - 3], contrast);
-    let s_right = edge_support(
+    let sample = FrameSample {
         pixels,
-        w,
-        (right, false, -1),
-        [top + 3, bottom - 3],
-        contrast,
-    );
-    let s_top = edge_support(pixels, w, (top, true, 1), [left + 3, right - 3], contrast);
-    let s_bottom = edge_support(
-        pixels,
-        w,
-        (bottom, true, -1),
-        [left + 3, right - 3],
-        contrast,
-    );
-    let average_support = (s_left + s_right + s_top + s_bottom) * 0.25;
+        dims: [w, h],
+    };
+    let (minimum_support, average_support) = quad_edge_support(sample, quad, contrast);
     let min_support = if contrast == FrameContrast::ColorBoundary {
         0.65
     } else {
         0.85
     };
-    if s_left.min(s_right).min(s_top.min(s_bottom)) < min_support || average_support < 0.8 {
+    if minimum_support < min_support || average_support < 0.8 {
+        return None;
+    }
+    if contrast == FrameContrast::ColorBoundary && !has_frame_corners(sample, quad) {
         return None;
     }
 
@@ -814,6 +830,59 @@ fn score_dark_frame_quad(
         3.0
     };
     Some((score, scale_dark_quad(quad, dims, inset)))
+}
+
+fn valid_dark_frame_size(size: [i32; 2], sample_dims: [i32; 2], contrast: FrameContrast) -> bool {
+    let [cw, ch] = size;
+    let [w, h] = sample_dims;
+    if cw <= 0 || ch <= 0 {
+        return false;
+    }
+    let aspect = f64::from(cw) / f64::from(ch);
+    let min_width = if contrast == FrameContrast::ColorBoundary {
+        f64::from(w.min(h)) * 0.45
+    } else {
+        f64::from(w) * 0.3
+    };
+    (0.85..=1.15).contains(&aspect)
+        && f64::from(cw) >= min_width
+        && f64::from(ch) >= f64::from(h) * 0.45
+}
+
+fn quad_edge_support(
+    sample: FrameSample<'_>,
+    quad: [i32; 4],
+    contrast: FrameContrast,
+) -> (f64, f64) {
+    let [left, right, top, bottom] = quad;
+    let s_left = edge_support(sample, (left, false, 1), [top + 3, bottom - 3], contrast);
+    let s_right = edge_support(sample, (right, false, -1), [top + 3, bottom - 3], contrast);
+    let s_top = edge_support(sample, (top, true, 1), [left + 3, right - 3], contrast);
+    let s_bottom = edge_support(sample, (bottom, true, -1), [left + 3, right - 3], contrast);
+    let average_support = (s_left + s_right + s_top + s_bottom) * 0.25;
+    (
+        s_left.min(s_right).min(s_top.min(s_bottom)),
+        average_support,
+    )
+}
+
+fn has_frame_corners(sample: FrameSample<'_>, quad: [i32; 4]) -> bool {
+    let [left, right, top, bottom] = quad;
+    let mut supported = 0;
+    for (x, dx) in [(left, 1), (right, -1)] {
+        for (y, dy) in [(top, 1), (bottom, -1)] {
+            let outside = (x - dx * 2, y - dy * 2);
+            let inside = (x + dx * 2, y + dy * 2);
+            let distance = |point| color_distance(sample.pixels, sample.dims[0], outside, point);
+            let variation = distance((inside.0, outside.1)).max(distance((outside.0, inside.1)));
+            if variation * 1.5 <= distance(inside).max(12.0) {
+                supported += 1;
+            }
+        }
+    }
+    // A frame's exterior continues around its corners. Allow one corner obscured
+    // by texture or resampling, but reject letterbox edges joined to subject edges.
+    supported >= 3
 }
 
 #[allow(
@@ -840,6 +909,28 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn letterboxed_picture_with_bright_subject_is_not_an_inset_cover() {
+        let mut pixels = vec![255; 384 * 216 * 4];
+        for y in 0..216 {
+            for x in 0..384 {
+                let picture = (96..288).contains(&x);
+                let subject = (139..246).contains(&x) && (44..184).contains(&y);
+                let color = if picture && !subject {
+                    [60, 120, 60]
+                } else {
+                    [250; 3]
+                };
+                let offset = (y * 384 + x) * 4;
+                pixels[offset..offset + 3].copy_from_slice(&color);
+            }
+        }
+        assert_eq!(
+            detect_any_frame(&pixels, [384, 216], [640, 360]).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn inset_covers_support_mixed_polarity_low_contrast_and_equal_brightness_colors() {
@@ -888,43 +979,7 @@ mod tests {
             let mut pixels = vec![255; W * H * 4];
             for y in 0..H {
                 for x in 0..W {
-                    let sx = i32::try_from(x).unwrap();
-                    let sy = i32::try_from(y).unwrap();
-                    let value = match pattern {
-                        0 => {
-                            if y > 80 {
-                                120
-                            } else {
-                                60
-                            }
-                        }
-                        1 => {
-                            if (sx - 192).pow(2) + (sy - 108).pow(2) < 85 * 85 {
-                                60
-                            } else {
-                                120
-                            }
-                        }
-                        2 => {
-                            if (sx - 192).pow(2) + (sy - 108).pow(2) < 85 * 85 {
-                                120
-                            } else {
-                                60
-                            }
-                        }
-                        3 => u8::try_from(x * 100 / W + y * 80 / H).unwrap(),
-                        4 => {
-                            if (20..196).contains(&y) {
-                                120
-                            } else {
-                                40
-                            }
-                        }
-                        _ => {
-                            let distance = (sx - 112).min(272 - sx).min(sy - 22).min(190 - sy);
-                            u8::try_from(70 + distance.clamp(0, 12) * 2).unwrap()
-                        }
-                    };
+                    let value = non_frame_pixel(pattern, (x, y));
                     let offset = (y * W + x) * 4;
                     pixels[offset..offset + 3].fill(value);
                 }
@@ -933,6 +988,27 @@ mod tests {
                 detect_any_frame(&pixels, [384, 216], [384, 216]).unwrap(),
                 None
             );
+        }
+    }
+
+    fn non_frame_pixel(pattern: i32, position: (usize, usize)) -> u8 {
+        let (x, y) = position;
+        let sx = i32::try_from(x).unwrap();
+        let sy = i32::try_from(y).unwrap();
+        let inside_circle = (sx - 192).pow(2) + (sy - 108).pow(2) < 85 * 85;
+        match pattern {
+            0 if y > 80 => 120,
+            1 if inside_circle => 60,
+            1 => 120,
+            2 if inside_circle => 120,
+            0 | 2 => 60,
+            3 => u8::try_from(x * 100 / 384 + y * 80 / 216).unwrap(),
+            4 if (20..196).contains(&y) => 120,
+            4 => 40,
+            _ => {
+                let distance = (sx - 112).min(272 - sx).min(sy - 22).min(190 - sy);
+                u8::try_from(70 + distance.clamp(0, 12) * 2).unwrap()
+            }
         }
     }
 

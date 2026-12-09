@@ -198,24 +198,9 @@ fn copy_matching_class(
 }
 
 fn filter_top_persons(persons: &mut [CoreDetection]) -> usize {
-    let area = |p: &CoreDetection| (p.x2 - p.x1).max(0.0) * (p.y2 - p.y1).max(0.0);
-    if let Some((largest_index, largest)) = persons
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| area(a).total_cmp(&area(b)))
-    {
-        let largest_area = area(largest);
-        // Collage thumbnails repeat the singer at smaller scales; keep the main portrait centered.
-        if largest_area.is_finite()
-            && largest_area > 0.0
-            && persons
-                .iter()
-                .enumerate()
-                .all(|(index, person)| index == largest_index || area(person) <= largest_area * 0.5)
-        {
-            persons[0] = persons[largest_index];
-            return 1;
-        }
+    if let Some(largest_index) = dominant_portrait_index(persons) {
+        persons[0] = persons[largest_index];
+        return 1;
     }
 
     let mut best_confidence = persons[0].confidence;
@@ -242,6 +227,29 @@ fn filter_top_persons(persons: &mut [CoreDetection]) -> usize {
         }
     }
     kept
+}
+
+fn dominant_portrait_index(persons: &[CoreDetection]) -> Option<usize> {
+    let area = |p: &CoreDetection| (p.x2 - p.x1).max(0.0) * (p.y2 - p.y1).max(0.0);
+    if let Some((largest_index, largest)) = persons
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| area(a).total_cmp(&area(b)))
+    {
+        let largest_area = area(largest);
+        // Collage thumbnails repeat the singer at smaller scales; keep the main portrait centered.
+        if largest_area.is_finite()
+            && largest_area > 0.0
+            && persons
+                .iter()
+                .enumerate()
+                .all(|(index, person)| index == largest_index || area(person) <= largest_area * 0.5)
+        {
+            return Some(largest_index);
+        }
+    }
+
+    None
 }
 
 /// Selects the largest face box whose scaled center falls inside `person`.
@@ -439,12 +447,8 @@ pub fn get_single_person_crop_rect(
     };
     let cx = f32::midpoint(person.x1, person.x2);
     let mut cy = f32::midpoint(person.y1, person.y2);
-    let mut crop_size = compute_adaptive_crop_size([pw, ph], [img_width, img_height], target_size);
-    if img_width > img_height && cx.is_finite() && cx > 0.0 && cx < img_width as f32 {
-        // Shrink at the image edge rather than shifting the singer toward the title.
-        let centered_size = (2.0 * cx.min(img_width as f32 - cx)).floor() as i32;
-        crop_size = crop_size.min(centered_size.max(1));
-    }
+    // Keep the requested framing at image edges; build_crop_rect shifts it into bounds.
+    let crop_size = compute_adaptive_crop_size([pw, ph], [img_width, img_height], target_size);
     if ph > crop_size as f32 && person.y1.is_finite() {
         cy = person.y1 - crop_size as f32 * 0.08 + crop_size as f32 / 2.0;
     }
@@ -661,15 +665,33 @@ mod tests {
     }
 
     #[test]
-    fn side_portrait_stays_centered_instead_of_shifting_toward_the_title() {
+    fn side_portrait_keeps_context_instead_of_zooming_to_stay_centered() {
         for subject in [person(10.0, 170.0, 0.8), person(270.0, 430.0, 0.8)] {
             let crop = get_single_person_crop_rect(&subject, 440, 248, 240).unwrap();
-            let subject_center = f32::midpoint(subject.x1, subject.x2);
-            assert!((crop.x as f32 + crop.width as f32 / 2.0 - subject_center).abs() <= 1.0);
-            assert!(crop.width <= 180);
+            assert_eq!(crop.width, 248);
+            assert!(f64::from(crop.x) <= f64::from(subject.x1));
+            assert!(f64::from(crop.x + crop.width) >= f64::from(subject.x2));
             assert_eq!(crop.width, crop.height);
-            assert!(crop.y as f32 <= subject.y1);
+            assert!(f64::from(crop.y) <= f64::from(subject.y1));
             assert!(crop.y >= 0 && crop.y + crop.height <= 248);
+        }
+    }
+
+    #[test]
+    fn small_edge_person_respects_requested_crop_size_and_minimum_context() {
+        for (x1, x2, at_left_edge) in [(0.0, 30.0, true), (410.0, 440.0, false)] {
+            let subject = CoreDetection {
+                y1: 180.0,
+                y2: 220.0,
+                ..person(x1, x2, 0.8)
+            };
+            for (target_size, expected_size) in [(240, 240), (80, 112)] {
+                let crop = get_single_person_crop_rect(&subject, 440, 248, target_size).unwrap();
+                assert_eq!(crop.width, expected_size);
+                assert_eq!(crop.height, expected_size);
+                assert_eq!(crop.x, if at_left_edge { 0 } else { 440 - expected_size });
+                assert!(crop.y >= 0 && crop.y + crop.height <= 248);
+            }
         }
     }
 

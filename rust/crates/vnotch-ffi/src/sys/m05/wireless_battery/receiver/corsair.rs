@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(bragi_value(&[2, 1, 2, 5, 0, 0, 0, 0], 9, false), None);
         assert_eq!(bragi_value(&[], 8, false), None);
         assert_eq!(
-            void_level(&[0xC9, 0x64, 0x80 | 71, 0, 4]),
+            void_level(&[0xC9, 0x64, 0x80 | 0x47, 0, 4]),
             Some((71, true, true))
         );
         assert_eq!(

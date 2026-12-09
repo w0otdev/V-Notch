@@ -453,7 +453,12 @@ impl ClipboardStore {
             if !self.is_vault_unlocked() {
                 return Vec::new();
             }
-            return self.index.iter_ordered().filter(|e| e.is_personal).take(LIMIT).collect();
+            return self
+                .index
+                .iter_ordered()
+                .filter(|e| e.is_personal)
+                .take(LIMIT)
+                .collect();
         }
         let public = || self.index.iter_ordered().filter(|e| !e.is_personal);
         let mut active = public().filter(|e| !e.is_archived).take(LIMIT).peekable();
@@ -462,18 +467,26 @@ impl ClipboardStore {
             (Some(a), Some(b)) if a.copied_utc < b.copied_utc => archived.next(),
             (Some(_), _) => active.next(),
             _ => archived.next(),
-        }).collect()
+        })
+        .collect()
     }
 
     /// IDs presented in an empty-tray confirmation, in public history order.
     pub fn empty_tray_ids(&self, active_limit: usize) -> Vec<EntryId> {
-        self.index.iter_ordered().filter(|e| !e.is_personal && !e.is_archived)
-            .take(active_limit).filter(|e| !e.is_pinned).map(|e| e.id).collect()
+        self.index
+            .iter_ordered()
+            .filter(|e| !e.is_personal && !e.is_archived)
+            .take(active_limit)
+            .filter(|e| !e.is_pinned)
+            .map(|e| e.id)
+            .collect()
     }
 
     /// Rechecks protection while the writer owns the store.
     pub fn can_empty_tray_entry(&self, id: EntryId) -> bool {
-        self.index.get(id).is_some_and(|e| !e.is_personal && !e.is_archived && !e.is_pinned)
+        self.index
+            .get(id)
+            .is_some_and(|e| !e.is_personal && !e.is_archived && !e.is_pinned)
     }
 
     /// Executes a filtered, tokenized, paginated search and returns precomputed presentation cards.
@@ -596,7 +609,11 @@ impl ClipboardStore {
             });
             matched_idx += 1;
         }
-        let next_offset = if has_more { (offset + cards.len()) as i32 } else { -1 };
+        let next_offset = if has_more {
+            (offset + cards.len()) as i32
+        } else {
+            -1
+        };
         Ok((cards, has_more, next_offset))
     }
 
@@ -1425,8 +1442,15 @@ impl ClipboardStore {
     /// Deletes selected tray entries while preserving pinned, archived and personal entries.
     /// # Errors
     /// Returns a persistence failure from the same serialized write transaction.
-    pub fn delete_unprotected_entries(&mut self, ids: &[EntryId]) -> Result<Vec<EntryId>, VnCoreError> {
-        let allowed: Vec<_> = ids.iter().copied().filter(|id| self.can_empty_tray_entry(*id)).collect();
+    pub fn delete_unprotected_entries(
+        &mut self,
+        ids: &[EntryId],
+    ) -> Result<Vec<EntryId>, VnCoreError> {
+        let allowed: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.can_empty_tray_entry(*id))
+            .collect();
         self.delete_entries(&allowed)
     }
 
@@ -3420,7 +3444,15 @@ mod tests {
         let personal = import_text_entry(&mut store, "keep personal", Some("Personal"));
         store.set_pinned(pinned.id, true).unwrap();
         store.set_archived(archived.id, true).unwrap();
-        let removed = store.delete_unprotected_entries(&[public.id, pinned.id, archived.id, personal.id, public.id]).unwrap();
+        let removed = store
+            .delete_unprotected_entries(&[
+                public.id,
+                pinned.id,
+                archived.id,
+                personal.id,
+                public.id,
+            ])
+            .unwrap();
         assert_eq!(removed, vec![public.id]);
         assert!(store.get_entry(pinned.id).is_some());
         assert!(store.get_entry(archived.id).is_some());

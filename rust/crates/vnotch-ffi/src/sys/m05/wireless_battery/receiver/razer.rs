@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(reply[89], 0x85);
         reply[1] = 2;
         reply[10] = 192;
-        reply[89] ^= 192;
+        reply[89] ^= 0xC0;
         assert_eq!(power_reply(&reply, 0x9F, BATTERY), Some(192));
         assert_eq!(power_reply(&reply, 0x1F, BATTERY), None);
         assert_eq!(power_reply(&reply, 0x9F, CHARGING), None);

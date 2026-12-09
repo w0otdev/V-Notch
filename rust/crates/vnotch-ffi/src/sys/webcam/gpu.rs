@@ -5,9 +5,9 @@ use std::mem::size_of;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, bounded};
 #[cfg(test)]
 use crossbeam_channel::unbounded;
+use crossbeam_channel::{Sender, bounded};
 use parking_lot::Mutex;
 use vnotch_core::webcam::validate_gpu_dimensions;
 use windows::Foundation::IClosable;

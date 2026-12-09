@@ -123,8 +123,7 @@ impl D3D9Presenter {
     /// Checks D3D9Ex device health (`true` when operational/occluded, `false` when lost or mode-changed).
     #[must_use]
     pub fn check_device(&self, hwnd: isize) -> bool {
-        const S_PRESENT_MODE_CHANGED: windows::core::HRESULT =
-            windows::core::HRESULT(0x0876_0877);
+        const S_PRESENT_MODE_CHANGED: windows::core::HRESULT = windows::core::HRESULT(0x0876_0877);
         let hwnd_w = HWND(hwnd as *mut c_void);
         // SAFETY: `CheckDeviceState` returns `S_OK` when healthy, `S_PRESENT_OCCLUDED` when the
         // target window is hidden/occluded (device still valid), `S_PRESENT_MODE_CHANGED` when the

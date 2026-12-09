@@ -123,11 +123,7 @@ fn build_response(cache: &AnnouncementsCache, from_cache: bool) -> FetchAnnounce
     }
 }
 
-fn apply_fetch_outcome(
-    cache: &mut AnnouncementsCache,
-    outcome: FetchOutcome,
-    now_s: i64,
-) -> bool {
+fn apply_fetch_outcome(cache: &mut AnnouncementsCache, outcome: FetchOutcome, now_s: i64) -> bool {
     cache.schema_version = ANNOUNCEMENTS_CACHE_SCHEMA_VERSION;
     cache.last_check_unix_s = now_s;
     match outcome {

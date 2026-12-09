@@ -1410,9 +1410,8 @@ pub extern "system" fn vn_file_icon_cache_invalidate_v2(
     ffi_guard(|| {
         ensure_out_ptr(out_slots3)?;
         let path = read_utf8(path_utf8, path_len)?;
-        let cleared = crate::sys::m04::shell_icons::with_icon_slot_cache(|cache| {
-            cache.invalidate_file(path)
-        });
+        let cleared =
+            crate::sys::m04::shell_icons::with_icon_slot_cache(|cache| cache.invalidate_file(path));
         for (i, slot) in cleared.into_iter().enumerate() {
             // SAFETY: Caller passes a 3-element `i32` array validated aligned via `ensure_out_ptr`.
             unsafe {
@@ -1425,10 +1424,7 @@ pub extern "system" fn vn_file_icon_cache_invalidate_v2(
 
 /// Trims the native 256-slot icon cache to `max_entries` (`<= 0` clears all), writing the 4x`u64` positive mask (`vn_file_icon_cache_trim_v2`).
 #[unsafe(no_mangle)]
-pub extern "system" fn vn_file_icon_cache_trim_v2(
-    max_entries: i32,
-    out_mask4: *mut u64,
-) -> i32 {
+pub extern "system" fn vn_file_icon_cache_trim_v2(max_entries: i32, out_mask4: *mut u64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_mask4)?;
         let cap = usize::try_from(max_entries.max(0)).unwrap_or(0);

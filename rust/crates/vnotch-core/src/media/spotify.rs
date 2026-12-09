@@ -289,7 +289,11 @@ pub fn is_valid_canvas_url(url: &str) -> bool {
         return false;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let trusted_host =
         host.ends_with(".scdn.co") || host.ends_with(".spotifycdn.com") || host == "canvaz.scdn.co";
     let path_without_query = trimmed.split('?').next().unwrap_or("");

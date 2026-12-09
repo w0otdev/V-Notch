@@ -12,7 +12,7 @@ pub struct CustomManifest {
     pub size: u64,
     /// SHA-256 revision.
     pub hash: String,
-    /// General, TranslateGemma or Hunyuan (0..=2).
+    /// General, `TranslateGemma` or Hunyuan (0..=2).
     pub prompt_kind: u32,
     /// Optional legacy external model path.
     #[serde(default)]

@@ -1,7 +1,7 @@
 //! M08 Clipboard FFI exports (ABI 2.2 coarse UTF-8/POD API).
 
-mod pods;
 mod category_abi;
+mod pods;
 pub use category_abi::*;
 mod store_abi;
 

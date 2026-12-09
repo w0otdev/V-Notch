@@ -305,12 +305,15 @@ public sealed class NotchNavigationIntegrationTests
             var bounds = Bounds(window.UpdateNotificationButton);
             Assert.InRange(Math.Abs(bounds.Top + bounds.Height / 2 - center), 0, 0.5);
             AssertGap(Bounds(window.BatteryIcon), bounds, "battery/update");
+            AssertGap(Bounds(window.BatteryIcon), Bounds(window.SettingsButton), "battery/settings");
             AssertGap(bounds, Bounds(window.SettingsButton), "update/settings", 1.75);
         }
         else AssertGap(Bounds(window.BatteryIcon), Bounds(window.SettingsButton), "battery/settings");
 
         void AssertGap(Rect left, Rect right, string pair, double minGap = 3.5)
         {
+            // Control Center supports reordering; verify the same spacing between the rendered pair.
+            if (left.Left > right.Left) (left, right) = (right, left);
             double gap = right.Left - left.Right;
             Assert.True(gap >= minGap,
                 $"{pair} gap is {gap:F3} DIPs (island={island}, update={update}, " +

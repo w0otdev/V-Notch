@@ -274,12 +274,7 @@ impl LyricsSessionHost {
     }
 
     pub(crate) fn notify_lyrics_preview(&self, key: &LyricsCacheKey, entry: &LyricsCacheEntry) {
-        let waiters = self
-            .in_flight
-            .lock()
-            .get(key)
-            .cloned()
-            .unwrap_or_default();
+        let waiters = self.in_flight.lock().get(key).cloned().unwrap_or_default();
         for job_id in waiters {
             let _ = self.queue.push(MediaEvent::LyricsPreview {
                 job_id,
@@ -460,7 +455,14 @@ async fn run_parallel_lyrics_race(
     let wave2_at = tokio::time::Instant::now() + WAVE_2_DELAY;
 
     while !set.is_empty() || !wave2_spawned {
-        if step_parallel_race(&mut set, &mut coord, (order, wave1_end, ctx, wave2_at), &mut wave2_spawned).await {
+        if step_parallel_race(
+            &mut set,
+            &mut coord,
+            (order, wave1_end, ctx, wave2_at),
+            &mut wave2_spawned,
+        )
+        .await
+        {
             set.abort_all();
             break;
         }
@@ -471,7 +473,12 @@ async fn run_parallel_lyrics_race(
 async fn step_parallel_race(
     set: &mut tokio::task::JoinSet<(usize, u8, ProviderOutcome)>,
     coord: &mut ParallelRaceCoordinator<'_>,
-    wave_cfg: (&[u8], usize, &Arc<SharedLookupContext>, tokio::time::Instant),
+    wave_cfg: (
+        &[u8],
+        usize,
+        &Arc<SharedLookupContext>,
+        tokio::time::Instant,
+    ),
     wave2_spawned: &mut bool,
 ) -> bool {
     let (order, wave1_end, ctx, wave2_at) = wave_cfg;
@@ -674,6 +681,29 @@ mod tests {
         };
         let host = LyricsSessionHost::new(0, 4);
         let key = build_cache_key(&req);
+        let [line, word, syllable] = race_lyric_fixture();
+        for word_timing in [true, false] {
+            let mut coordinator = ParallelRaceCoordinator::new(&host, &key, &[0, 16], word_timing);
+            let completed = coordinator.handle_task_done(
+                0,
+                0,
+                word_hit(
+                    "word",
+                    if word_timing {
+                        word.clone()
+                    } else {
+                        line.clone()
+                    },
+                ),
+            );
+            assert_eq!(completed, !word_timing);
+            if word_timing {
+                assert_syllable_upgrade(&mut coordinator, &syllable);
+            }
+        }
+    }
+
+    fn race_lyric_fixture() -> [ParsedLyrics; 3] {
         let line = parse_lyrics(b"[00:01.00]sun shine", false, LyricFormatKind::Lrc).unwrap();
         let word = parse_lyrics(
             b"[00:01.00]<00:01.00>sun <00:01.50>shine",
@@ -687,46 +717,32 @@ mod tests {
             LyricFormatKind::Lrc,
         )
         .unwrap();
-        for word_timing in [true, false] {
-            let mut coordinator = ParallelRaceCoordinator::new(&host, &key, &[0, 16], word_timing);
-            let completed = coordinator.handle_task_done(
-                0,
-                0,
-                ProviderOutcome::Hit(ProviderHit {
-                    tier: LyricsSyncTier::Word,
-                    entry: LyricsCacheEntry {
-                        provider: "word".to_owned(),
-                        lyrics: if word_timing {
-                            word.clone()
-                        } else {
-                            line.clone()
-                        },
-                    },
-                }),
-            );
-            assert_eq!(completed, !word_timing);
-            if word_timing {
-                assert!(coordinator.word_deadline.is_none());
-                assert!(coordinator.handle_task_done(
-                    1,
-                    16,
-                    ProviderOutcome::Hit(ProviderHit {
-                        tier: LyricsSyncTier::Word,
-                        entry: LyricsCacheEntry {
-                            provider: "syllable".to_owned(),
-                            lyrics: syllable.clone()
-                        },
-                    })
-                ));
-                assert_eq!(
-                    coordinator
-                        .arb
-                        .best_ref()
-                        .map(|(tier, entry)| (tier, entry.provider.as_str())),
-                    Some((LyricsSyncTier::Syllable, "syllable"))
-                );
-            }
-        }
+        [line, word, syllable]
+    }
+
+    fn word_hit(provider: &str, lyrics: ParsedLyrics) -> ProviderOutcome {
+        ProviderOutcome::Hit(ProviderHit {
+            tier: LyricsSyncTier::Word,
+            entry: LyricsCacheEntry {
+                provider: provider.to_owned(),
+                lyrics,
+            },
+        })
+    }
+
+    fn assert_syllable_upgrade(
+        coordinator: &mut ParallelRaceCoordinator<'_>,
+        syllable: &ParsedLyrics,
+    ) {
+        assert!(coordinator.word_deadline.is_none());
+        assert!(coordinator.handle_task_done(1, 16, word_hit("syllable", syllable.clone())));
+        assert_eq!(
+            coordinator
+                .arb
+                .best_ref()
+                .map(|(tier, entry)| (tier, entry.provider.as_str())),
+            Some((LyricsSyncTier::Syllable, "syllable"))
+        );
     }
 
     #[test]

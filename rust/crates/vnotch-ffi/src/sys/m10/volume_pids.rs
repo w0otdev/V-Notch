@@ -37,9 +37,7 @@ mod win32_impl {
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
     use windows_sys::core::BOOL;
 
     static PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {

@@ -145,8 +145,12 @@ type FnSetInterface =
     unsafe extern "system" fn(HANDLE, *const GUID, i32, u32, *const c_void, *mut c_void) -> u32;
 type FnGetAvailableList =
     unsafe extern "system" fn(HANDLE, *const GUID, u32, *mut c_void, *mut *mut c_void) -> u32;
-type FnConnect =
-    unsafe extern "system" fn(HANDLE, *const GUID, *const WlanConnectionParameters, *mut c_void) -> u32;
+type FnConnect = unsafe extern "system" fn(
+    HANDLE,
+    *const GUID,
+    *const WlanConnectionParameters,
+    *mut c_void,
+) -> u32;
 type FnDisconnect = unsafe extern "system" fn(HANDLE, *const GUID, *mut c_void) -> u32;
 
 struct WlanApi {
@@ -186,7 +190,9 @@ fn resolve_wlan_api() -> Option<&'static WlanApi> {
         .get_or_init(|| {
             let dll = to_wide_null("wlanapi.dll");
             // SAFETY: Loads `wlanapi.dll` strictly from `System32` to prevent DLL search-order hijacking.
-            let module = unsafe { LoadLibraryExW(dll.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            let module = unsafe {
+                LoadLibraryExW(dll.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            };
             if module.is_null() {
                 return None;
             }
@@ -213,15 +219,20 @@ fn decode_ssid(dot11: &Dot11Ssid) -> String {
     if len == 0 {
         return String::new();
     }
-    String::from_utf8_lossy(&dot11.ssid[..len]).trim().to_owned()
+    String::from_utf8_lossy(&dot11.ssid[..len])
+        .trim()
+        .to_owned()
 }
 
-fn with_wlan_interfaces<R>(f: impl FnOnce(&WlanApi, HANDLE, &[WlanInterfaceInfo]) -> R) -> Option<R> {
+fn with_wlan_interfaces<R>(
+    f: impl FnOnce(&WlanApi, HANDLE, &[WlanInterfaceInfo]) -> R,
+) -> Option<R> {
     let api = resolve_wlan_api()?;
     let mut negotiated = 0u32;
     let mut handle: HANDLE = ptr::null_mut();
     // SAFETY: Valid stack pointers passed to `WlanOpenHandle` (client version 2).
-    if unsafe { (api.open_handle)(2, ptr::null_mut(), &raw mut negotiated, &raw mut handle) } != ERROR_SUCCESS
+    if unsafe { (api.open_handle)(2, ptr::null_mut(), &raw mut negotiated, &raw mut handle) }
+        != ERROR_SUCCESS
         || handle.is_null()
     {
         return None;
@@ -231,7 +242,8 @@ fn with_wlan_interfaces<R>(f: impl FnOnce(&WlanApi, HANDLE, &[WlanInterfaceInfo]
     let rc = unsafe { (api.enum_interfaces)(handle, ptr::null_mut(), &raw mut list_ptr) };
     let result = if rc == ERROR_SUCCESS && !list_ptr.is_null() {
         // SAFETY: `list_ptr` points to `WlanInterfaceInfoListHeader` followed by `number_of_items` entries.
-        let count = unsafe { (*list_ptr.cast::<WlanInterfaceInfoListHeader>()).number_of_items as usize };
+        let count =
+            unsafe { (*list_ptr.cast::<WlanInterfaceInfoListHeader>()).number_of_items as usize };
         // SAFETY: `WlanInterfaceInfo` array starts right after the 8-byte `WlanInterfaceInfoListHeader`.
         let infos = unsafe {
             let base = list_ptr
@@ -335,7 +347,11 @@ fn query_active_connection(api: &WlanApi, handle: HANDLE, guid: &GUID) -> Option
 fn convert_available_network(item: &WlanAvailableNetwork) -> Option<WifiNetworkEntry> {
     let ssid = decode_ssid(&item.dot11_ssid);
     let profile = from_wide_z(&item.profile_name);
-    let display_ssid = if ssid.is_empty() { profile.clone() } else { ssid };
+    let display_ssid = if ssid.is_empty() {
+        profile.clone()
+    } else {
+        ssid
+    };
     (!display_ssid.is_empty()).then(|| WifiNetworkEntry {
         ssid: display_ssid,
         profile_name: profile,
@@ -362,7 +378,8 @@ fn query_available_on_guid(api: &WlanApi, handle: HANDLE, guid: &GUID) -> Vec<Wi
     let mut entries = Vec::new();
     if rc == ERROR_SUCCESS && !list_ptr.is_null() {
         // SAFETY: Header is `{ dwNumberOfItems: u32, dwIndex: u32 }` followed by `WlanAvailableNetwork` array at offset 8.
-        let count = unsafe { (*list_ptr.cast::<WlanInterfaceInfoListHeader>()).number_of_items as usize };
+        let count =
+            unsafe { (*list_ptr.cast::<WlanInterfaceInfoListHeader>()).number_of_items as usize };
         // SAFETY: `WlanAvailableNetwork` items start right after the 8-byte `WlanInterfaceInfoListHeader`.
         let items = unsafe {
             let base = list_ptr
@@ -393,15 +410,19 @@ pub fn query_wlan_snapshot(include_available_list: bool) -> WlanSnapshot {
             let radio_on = is_interface_radio_on(api, handle, &info.interface_guid);
             snap.radio_enabled |= radio_on;
             if info.state == WLAN_INTERFACE_STATE_CONNECTED
-                && let Some((ssid, pct)) = query_active_connection(api, handle, &info.interface_guid)
+                && let Some((ssid, pct)) =
+                    query_active_connection(api, handle, &info.interface_guid)
             {
                 snap.radio_enabled = true;
                 let desc = from_wide_z(&info.interface_description).to_ascii_lowercase();
                 snap.connections.push((desc, ssid, pct));
             }
             if include_available_list && radio_on {
-                snap.available_networks
-                    .extend(query_available_on_guid(api, handle, &info.interface_guid));
+                snap.available_networks.extend(query_available_on_guid(
+                    api,
+                    handle,
+                    &info.interface_guid,
+                ));
             }
         }
         snap
@@ -409,12 +430,7 @@ pub fn query_wlan_snapshot(include_available_list: bool) -> WlanSnapshot {
     .unwrap_or_default()
 }
 
-fn set_interface_radio(
-    api: &WlanApi,
-    handle: HANDLE,
-    guid: &GUID,
-    target_state: i32,
-) -> bool {
+fn set_interface_radio(api: &WlanApi, handle: HANDLE, guid: &GUID, target_state: i32) -> bool {
     let Some(set_fn) = api.set_interface else {
         return false;
     };
@@ -482,7 +498,14 @@ pub fn try_connect_wifi_profile(profile_name: &str) -> bool {
         };
         infos.iter().any(|info| {
             // SAFETY: `handle`, `interface_guid`, and `wide_profile`-backed `params` are valid for call duration.
-            unsafe { (api.connect)(handle, &raw const info.interface_guid, &raw const params, ptr::null_mut()) == ERROR_SUCCESS }
+            unsafe {
+                (api.connect)(
+                    handle,
+                    &raw const info.interface_guid,
+                    &raw const params,
+                    ptr::null_mut(),
+                ) == ERROR_SUCCESS
+            }
         })
     })
     .unwrap_or(false)
@@ -497,7 +520,10 @@ pub fn auto_connect_best_saved_wifi() -> bool {
     }
     let sorted = normalize_wifi_networks(snap.available_networks);
     for net in sorted {
-        if net.has_profile && !net.profile_name.is_empty() && try_connect_wifi_profile(&net.profile_name) {
+        if net.has_profile
+            && !net.profile_name.is_empty()
+            && try_connect_wifi_profile(&net.profile_name)
+        {
             return true;
         }
     }

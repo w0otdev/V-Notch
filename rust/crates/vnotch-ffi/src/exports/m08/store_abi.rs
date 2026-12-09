@@ -229,13 +229,14 @@ pub extern "system" fn vn_clipboard_store_search(
         let pod = read_aligned_pod(req)?;
         let query = borrow_utf8(pod.query_utf8, pod.query_len)?.to_owned();
         let category = borrow_utf8(pod.category_utf8, pod.category_len)?.to_owned();
+        let VnClipboardSearchReq { _pad1: flags, .. } = pod;
         let page_req = SearchPageRequest {
             category,
             query,
             offset: pod.offset,
             limit: pod.count,
             now_ticks: pod.now_utc_ticks,
-            include_archived: pod._pad1 & 1 != 0,
+            include_archived: flags & 1 != 0,
         };
         let (qid, page) = host.search(&page_req).map_err(|e| VnStatus::from(&e))?;
         let encoded = postcard::to_allocvec(&page).map_err(|_| VnStatus::Fail)?;

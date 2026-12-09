@@ -881,7 +881,7 @@ pub fn clean_artist_span(artist: &str) -> &str {
     }
 }
 
-fn has_edition_mismatch(target_raw: &str, cand_raw: &str) -> bool {
+pub(crate) fn has_edition_mismatch(target_raw: &str, cand_raw: &str) -> bool {
     const ASCII_KW: [&str; 13] = [
         "live",
         "remix",

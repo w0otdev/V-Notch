@@ -325,7 +325,11 @@ fn format_word_clock_zh(out: &mut String, input: &WordClockInput<'_>, hour12: us
     out.push('\n');
     out.push_str(ZH_HOURS[hour12 % 12]);
     if min == 0 {
-        out.push_str(if input.oclock.is_empty() { "点整" } else { input.oclock });
+        out.push_str(if input.oclock.is_empty() {
+            "点整"
+        } else {
+            input.oclock
+        });
     } else {
         out.push_str("点\n");
         if min < 10 {
@@ -389,7 +393,16 @@ const AR_HOURS: [&str; 12] = [
     "الحادية عشرة",
 ];
 const AR_UNITS: [&str; 10] = [
-    "صفر", "واحدة", "اثنتان", "ثلاث", "أربع", "خمس", "ست", "سبع", "ثمان", "تسع",
+    "صفر",
+    "واحدة",
+    "اثنتان",
+    "ثلاث",
+    "أربع",
+    "خمس",
+    "ست",
+    "سبع",
+    "ثمان",
+    "تسع",
 ];
 const AR_TEENS: [&str; 10] = [
     "عشر",
@@ -476,8 +489,25 @@ fn format_word_clock_id(out: &mut String, input: &WordClockInput<'_>, hour12: us
 }
 
 const IT_SMALL: [&str; 20] = [
-    "zero", "uno", "due", "tre", "quattro", "cinque", "sei", "sette", "otto", "nove", "dieci",
-    "undici", "dodici", "tredici", "quattordici", "quindici", "sedici", "diciassette", "diciotto",
+    "zero",
+    "uno",
+    "due",
+    "tre",
+    "quattro",
+    "cinque",
+    "sei",
+    "sette",
+    "otto",
+    "nove",
+    "dieci",
+    "undici",
+    "dodici",
+    "tredici",
+    "quattordici",
+    "quindici",
+    "sedici",
+    "diciassette",
+    "diciotto",
     "diciannove",
 ];
 const IT_TENS: [&str; 6] = ["", "", "venti", "trenta", "quaranta", "cinquanta"];
@@ -519,8 +549,26 @@ fn format_word_clock_it(out: &mut String, input: &WordClockInput<'_>, hour12: us
 }
 
 const PT_SMALL: [&str; 20] = [
-    "zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "onze",
-    "doze", "treze", "catorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove",
+    "zero",
+    "um",
+    "dois",
+    "três",
+    "quatro",
+    "cinco",
+    "seis",
+    "sete",
+    "oito",
+    "nove",
+    "dez",
+    "onze",
+    "doze",
+    "treze",
+    "catorze",
+    "quinze",
+    "dezesseis",
+    "dezessete",
+    "dezoito",
+    "dezenove",
 ];
 const PT_TENS: [&str; 6] = ["", "", "vinte", "trinta", "quarenta", "cinquenta"];
 
@@ -559,8 +607,26 @@ fn format_word_clock_pt(out: &mut String, input: &WordClockInput<'_>, hour12: us
 }
 
 const NL_SMALL: [&str; 20] = [
-    "nul", "een", "twee", "drie", "vier", "vijf", "zes", "zeven", "acht", "negen", "tien", "elf",
-    "twaalf", "dertien", "veertien", "vijftien", "zestien", "zeventien", "achttien", "negentien",
+    "nul",
+    "een",
+    "twee",
+    "drie",
+    "vier",
+    "vijf",
+    "zes",
+    "zeven",
+    "acht",
+    "negen",
+    "tien",
+    "elf",
+    "twaalf",
+    "dertien",
+    "veertien",
+    "vijftien",
+    "zestien",
+    "zeventien",
+    "achttien",
+    "negentien",
 ];
 const NL_TENS: [&str; 6] = ["", "", "twintig", "dertig", "veertig", "vijftig"];
 
@@ -584,7 +650,11 @@ fn format_word_clock_nl(out: &mut String, input: &WordClockInput<'_>, hour12: us
     out.push('\n');
     append_nl_number(out, hour12);
     out.push(' ');
-    out.push_str(if input.oclock.is_empty() { "uur" } else { input.oclock });
+    out.push_str(if input.oclock.is_empty() {
+        "uur"
+    } else {
+        input.oclock
+    });
     if min != 0 {
         out.push('\n');
         append_nl_number(out, min);
@@ -620,9 +690,26 @@ fn format_word_clock_tr(out: &mut String, prefix: &str, hour12: usize, min: usiz
 }
 
 const RU_SMALL: [&str; 20] = [
-    "ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять",
-    "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать",
-    "семнадцать", "восемнадцать", "девятнадцать",
+    "ноль",
+    "один",
+    "два",
+    "три",
+    "четыре",
+    "пять",
+    "шесть",
+    "семь",
+    "восемь",
+    "девять",
+    "десять",
+    "одиннадцать",
+    "двенадцать",
+    "тринадцать",
+    "четырнадцать",
+    "пятнадцать",
+    "шестнадцать",
+    "семнадцать",
+    "восемнадцать",
+    "девятнадцать",
 ];
 const RU_TENS: [&str; 6] = ["", "", "двадцать", "тридцать", "сорок", "пятьдесят"];
 
@@ -671,16 +758,48 @@ fn format_word_clock_ru(out: &mut String, input: &WordClockInput<'_>, hour12: us
 }
 
 const PL_HOURS: [&str; 12] = [
-    "dwunasta", "pierwsza", "druga", "trzecia", "czwarta", "piąta", "szósta", "siódma", "ósma",
-    "dziewiąta", "dziesiąta", "jedenasta",
+    "dwunasta",
+    "pierwsza",
+    "druga",
+    "trzecia",
+    "czwarta",
+    "piąta",
+    "szósta",
+    "siódma",
+    "ósma",
+    "dziewiąta",
+    "dziesiąta",
+    "jedenasta",
 ];
 const PL_SMALL: [&str; 20] = [
-    "zero", "jeden", "dwa", "trzy", "cztery", "pięć", "sześć", "siedem", "osiem", "dziewięć",
-    "dziesięć", "jedenaście", "dwanaście", "trzynaście", "czternaście", "piętnaście", "szesnaście",
-    "siedemnaście", "osiemnaście", "dziewiętnaście",
+    "zero",
+    "jeden",
+    "dwa",
+    "trzy",
+    "cztery",
+    "pięć",
+    "sześć",
+    "siedem",
+    "osiem",
+    "dziewięć",
+    "dziesięć",
+    "jedenaście",
+    "dwanaście",
+    "trzynaście",
+    "czternaście",
+    "piętnaście",
+    "szesnaście",
+    "siedemnaście",
+    "osiemnaście",
+    "dziewiętnaście",
 ];
 const PL_TENS: [&str; 6] = [
-    "", "", "dwadzieścia", "trzydzieści", "czterdzieści", "pięćdziesiąt",
+    "",
+    "",
+    "dwadzieścia",
+    "trzydzieści",
+    "czterdzieści",
+    "pięćdziesiąt",
 ];
 
 fn append_pl_number(out: &mut String, value: usize) {
@@ -1613,24 +1732,81 @@ mod tests {
         assert_eq!(segs.iter().filter(|s| s.is_major).count(), 12);
     }
 
+    const WORD_CLOCK_LOCALE_CASES: [(&str, i32, i32, &str, &str, &str); 13] = [
+        ("zh", 11, 25, "现在是", "点整", "现在是\n十一点\n二十五分"),
+        ("zh", 14, 0, "现在是", "点整", "现在是\n两点整"),
+        (
+            "ko",
+            11,
+            25,
+            "현재 시각은",
+            "정각",
+            "현재 시각은\n열한시\n이십오분",
+        ),
+        (
+            "ko",
+            12,
+            0,
+            "현재 시각은",
+            "정각",
+            "현재 시각은\n열두시\n정각",
+        ),
+        (
+            "ar",
+            12,
+            25,
+            "الساعة الآن",
+            "تماماً",
+            "الساعة الآن\nالثانية عشرة\nوخمس وعشرون",
+        ),
+        (
+            "ar",
+            1,
+            0,
+            "الساعة الآن",
+            "تماماً",
+            "الساعة الآن\nالواحدة\nتماماً",
+        ),
+        (
+            "id",
+            11,
+            25,
+            "Pukul",
+            "tepat",
+            "Pukul\nsebelas\nlewat dua puluh lima",
+        ),
+        ("it", 13, 0, "Sono le", "in punto", "È l'\nuna\nin punto"),
+        ("pt", 14, 15, "São", "horas", "São\nduas\ne quinze"),
+        (
+            "nl",
+            11,
+            22,
+            "Het is",
+            "uur",
+            "Het is\nelf uur\ntweeëntwintig",
+        ),
+        ("tr", 11, 25, "Saat", "", "Saat\non bir\nyirmi beş"),
+        (
+            "ru",
+            13,
+            21,
+            "Сейчас",
+            "ровно",
+            "Сейчас\nчас\nдвадцать одна",
+        ),
+        (
+            "pl",
+            11,
+            25,
+            "Jest godzina",
+            "",
+            "Jest godzina\njedenasta\ndwadzieścia pięć",
+        ),
+    ];
+
     #[test]
     fn word_clock_formats_all_additional_supported_locales_without_english() {
-        let cases = [
-            ("zh", 11, 25, "现在是", "点整", "现在是\n十一点\n二十五分"),
-            ("zh", 14, 0, "现在是", "点整", "现在是\n两点整"),
-            ("ko", 11, 25, "현재 시각은", "정각", "현재 시각은\n열한시\n이십오분"),
-            ("ko", 12, 0, "현재 시각은", "정각", "현재 시각은\n열두시\n정각"),
-            ("ar", 12, 25, "الساعة الآن", "تماماً", "الساعة الآن\nالثانية عشرة\nوخمس وعشرون"),
-            ("ar", 1, 0, "الساعة الآن", "تماماً", "الساعة الآن\nالواحدة\nتماماً"),
-            ("id", 11, 25, "Pukul", "tepat", "Pukul\nsebelas\nlewat dua puluh lima"),
-            ("it", 13, 0, "Sono le", "in punto", "È l'\nuna\nin punto"),
-            ("pt", 14, 15, "São", "horas", "São\nduas\ne quinze"),
-            ("nl", 11, 22, "Het is", "uur", "Het is\nelf uur\ntweeëntwintig"),
-            ("tr", 11, 25, "Saat", "", "Saat\non bir\nyirmi beş"),
-            ("ru", 13, 21, "Сейчас", "ровно", "Сейчас\nчас\nдвадцать одна"),
-            ("pl", 11, 25, "Jest godzina", "", "Jest godzina\njedenasta\ndwadzieścia pięć"),
-        ];
-        for (lang, hour24, minute, prefix, oclock, expected) in cases {
+        for (lang, hour24, minute, prefix, oclock, expected) in WORD_CLOCK_LOCALE_CASES {
             let actual = word_clock_format_time(&WordClockInput {
                 lang,
                 hour24,

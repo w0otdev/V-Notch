@@ -102,23 +102,8 @@ async fn dispatch_provider(
 ) -> ProviderOutcome {
     match provider {
         LyricsProvider::BiniLyrics => fetch_binilyrics(client, &ctx.req).await,
-        LyricsProvider::BetterLyrics => {
-            fetch_betterlyrics(
-                client,
-                ctx,
-                "https://lyrics-api.boidu.dev/getLyrics",
-                "BetterLyrics",
-            )
-            .await
-        }
-        LyricsProvider::BetterLyricsPortato => {
-            fetch_betterlyrics(
-                client,
-                ctx,
-                "https://lyrics-api.boidu.dev/qq/getLyrics",
-                "BetterLyrics Portato",
-            )
-            .await
+        LyricsProvider::BetterLyrics | LyricsProvider::BetterLyricsPortato => {
+            fetch_betterlyrics_variant(provider, client, ctx).await
         }
         LyricsProvider::PaxSenix => fetch_paxsenix_apple(client, ctx).await,
         LyricsProvider::PaxSenixSpotify => fetch_paxsenix_spotify(client, ctx).await,
@@ -135,6 +120,22 @@ async fn dispatch_provider(
         LyricsProvider::Genius => fetch_genius(client, ctx).await,
         LyricsProvider::Qobuzify => fetch_qobuzify(client, ctx).await,
     }
+}
+
+async fn fetch_betterlyrics_variant(
+    provider: LyricsProvider,
+    client: &Client,
+    ctx: &SharedLookupContext,
+) -> ProviderOutcome {
+    let (url, name) = if matches!(provider, LyricsProvider::BetterLyricsPortato) {
+        (
+            "https://lyrics-api.boidu.dev/qq/getLyrics",
+            "BetterLyrics Portato",
+        )
+    } else {
+        ("https://lyrics-api.boidu.dev/getLyrics", "BetterLyrics")
+    };
+    fetch_betterlyrics(client, ctx, url, name).await
 }
 
 fn should_cooldown_status(status: StatusCode) -> bool {
@@ -382,22 +383,14 @@ async fn resolve_apple_track_id(client: &Client, ctx: &SharedLookupContext) -> O
         &[("term", q.as_str()), ("entity", "song"), ("limit", "5")],
     )
     .ok()?;
-    let bytes = get_https_bytes(client, url, None, TIMEOUT_FAST).await.ok()??;
+    let bytes = get_https_bytes(client, url, None, TIMEOUT_FAST)
+        .await
+        .ok()??;
     select_catalog_track_id(&bytes, ctx.meta())
 }
 
 async fn fetch_paxsenix_spotify(client: &Client, ctx: &SharedLookupContext) -> ProviderOutcome {
-    let mut sid = ctx.spotify_id.clone();
-    if sid.is_empty() {
-        let q = clean_query(&ctx.req.title, &ctx.req.artist, " ");
-        if let Ok(s_url) = Url::parse_with_params(
-            "https://lyrics.paxsenix.org/spotify/search",
-            &[("q", q.as_str())],
-        ) && let Ok(Some(sb)) = get_https_bytes(client, s_url, None, TIMEOUT_FAST).await
-        {
-            sid = select_catalog_track_id(&sb, ctx.meta()).unwrap_or_default();
-        }
-    }
+    let sid = resolve_paxsenix_spotify_id(client, ctx).await;
     let dur = ctx.req.duration_seconds.max(0).to_string();
     let title = strip_title_extras(&ctx.req.title, false);
     let url = if sid.is_empty() {
@@ -428,6 +421,21 @@ async fn fetch_paxsenix_spotify(client: &Client, ctx: &SharedLookupContext) -> P
             wrap_payload_outcome("PaxSenix: Spotify", parse_structured_lyrics_payload(&b))
         }
     })
+}
+
+async fn resolve_paxsenix_spotify_id(client: &Client, ctx: &SharedLookupContext) -> String {
+    let mut sid = ctx.spotify_id.clone();
+    if sid.is_empty() {
+        let q = clean_query(&ctx.req.title, &ctx.req.artist, " ");
+        if let Ok(s_url) = Url::parse_with_params(
+            "https://lyrics.paxsenix.org/spotify/search",
+            &[("q", q.as_str())],
+        ) && let Ok(Some(sb)) = get_https_bytes(client, s_url, None, TIMEOUT_FAST).await
+        {
+            sid = select_catalog_track_id(&sb, ctx.meta()).unwrap_or_default();
+        }
+    }
+    sid
 }
 
 async fn fetch_paxsenix_musixmatch(
@@ -461,15 +469,16 @@ async fn fetch_paxsenix_musixmatch(
     ProviderOutcome::Miss
 }
 
+const LYRICSPLUS_MIRRORS: [&str; 2] = [
+    "https://lyricsplus.prjktla.workers.dev/v2/lyrics/get",
+    "https://lyrics-plus-backend.vercel.app/v2/lyrics/get",
+];
+
 async fn fetch_lyricsplus(client: &Client, req: &LyricsFetchRequestJson) -> ProviderOutcome {
-    const MIRRORS: [&str; 2] = [
-        "https://lyricsplus.prjktla.workers.dev/v2/lyrics/get",
-        "https://lyrics-plus-backend.vercel.app/v2/lyrics/get",
-    ];
     let dur = req.duration_seconds.max(0).to_string();
     let title = strip_title_extras(&req.title, false);
     let mut all_err = true;
-    for base in MIRRORS {
+    for base in LYRICSPLUS_MIRRORS {
         let Ok(url) = Url::parse_with_params(
             base,
             &[
@@ -561,20 +570,7 @@ async fn fetch_yt_music_provider(client: &Client, ctx: &SharedLookupContext) -> 
     let Some(vid) = ctx.resolve_yt_video_id(client).await else {
         return ProviderOutcome::Miss;
     };
-    let next_body = serde_json::json!({
-        "videoId": vid,
-        "context": ytm_web_remix_context()
-    });
-    let Some(next_bytes) = post_ytm_json(
-        client,
-        "https://music.youtube.com/youtubei/v1/next",
-        &next_body,
-    )
-    .await
-    else {
-        return ProviderOutcome::Miss;
-    };
-    let Some(browse_id) = extract_ytm_lyrics_browse_id(&next_bytes) else {
+    let Some(browse_id) = resolve_ytm_lyrics_browse_id(client, &vid).await else {
         return ProviderOutcome::Miss;
     };
     let browse_body = serde_json::json!({
@@ -594,6 +590,21 @@ async fn fetch_yt_music_provider(client: &Client, ctx: &SharedLookupContext) -> 
         "YouTube Music",
         parse_ytm_browse_lyrics(&browse_bytes, ctx.req.duration_seconds),
     )
+}
+
+async fn resolve_ytm_lyrics_browse_id(client: &Client, vid: &str) -> Option<String> {
+    let next_body = serde_json::json!({
+        "videoId": vid,
+        "context": ytm_web_remix_context()
+    });
+    let next_bytes = post_ytm_json(
+        client,
+        "https://music.youtube.com/youtubei/v1/next",
+        &next_body,
+    )
+    .await?;
+    let browse_id = extract_ytm_lyrics_browse_id(&next_bytes)?;
+    Some(browse_id)
 }
 
 async fn search_ytm_video_id(client: &Client, req: &LyricsFetchRequestJson) -> Option<String> {
@@ -701,23 +712,27 @@ async fn fetch_kugou(client: &Client, req: &LyricsFetchRequestJson) -> ProviderO
     let Some(bytes) = maybe_bytes else {
         return ProviderOutcome::Miss;
     };
-    let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Some((id, key)) = select_kugou_candidate(&bytes, req) else {
         return ProviderOutcome::Miss;
     };
-    let Some(candidates) = root
+    fetch_kugou_download(client, &id, &key).await
+}
+
+fn select_kugou_candidate(bytes: &[u8], req: &LyricsFetchRequestJson) -> Option<(String, String)> {
+    let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return None;
+    };
+    let candidates = root
         .get_mut("candidates")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return ProviderOutcome::Miss;
-    };
+        .and_then(serde_json::Value::as_array_mut)?;
     candidates.retain(|candidate| lyrics_candidate_matches(candidate, lookup_meta(req)));
     let Ok(bytes) = serde_json::to_vec(&root) else {
-        return ProviderOutcome::Miss;
+        return None;
     };
     let Ok(sel) = catalog_select(&bytes, CatalogKind::KugouKey, &catalog_query(req)) else {
-        return ProviderOutcome::Miss;
+        return None;
     };
-    fetch_kugou_download(client, &sel.text, &sel.key).await
+    Some((sel.text, sel.key))
 }
 
 async fn fetch_kugou_download(client: &Client, id: &str, accesskey: &str) -> ProviderOutcome {
@@ -755,7 +770,8 @@ fn parse_kugou_download_bytes(dl_bytes: &[u8], is_krc: bool) -> ProviderOutcome 
     let Ok(dl_str) = std::str::from_utf8(dl_bytes) else {
         return ProviderOutcome::Miss;
     };
-    let Ok(parsed_dl) = parse_youtube_payload(YoutubeParseKind::CatalogKugouDownload, dl_str) else {
+    let Ok(parsed_dl) = parse_youtube_payload(YoutubeParseKind::CatalogKugouDownload, dl_str)
+    else {
         return ProviderOutcome::Miss;
     };
     let Some(b64) = parsed_dl.rows.first().map(|r| r.fields[0].as_str()) else {
@@ -1095,6 +1111,17 @@ fn catalog_query(req: &LyricsFetchRequestJson) -> CatalogQuery<'_> {
 mod tests {
     use super::*;
 
+    const DIRECT_TEST_PROVIDERS: [&str; 8] = [
+        "BiniLyrics",
+        "BetterLyrics",
+        "BetterLyrics Portato",
+        "Qobuzify",
+        "PaxSenix: Spotify",
+        "PaxSenix: Musixmatch",
+        "LyricsPlus",
+        "Unison",
+    ];
+
     #[test]
     fn direct_providers_reject_unverified_or_mismatched_identity() {
         let meta = LyricsLookupMeta {
@@ -1102,16 +1129,7 @@ mod tests {
             artist: "Stick",
             duration_secs: 158,
         };
-        for provider in [
-            "BiniLyrics",
-            "BetterLyrics",
-            "BetterLyrics Portato",
-            "Qobuzify",
-            "PaxSenix: Spotify",
-            "PaxSenix: Musixmatch",
-            "LyricsPlus",
-            "Unison",
-        ] {
+        for provider in DIRECT_TEST_PROVIDERS {
             for artist in ["Other Artist", "Stick Tribute", ""] {
                 let bytes = serde_json::to_vec(&serde_json::json!({
                     "title": meta.title, "artist": artist, "syncedLyrics": "[00:01.00]wrong"
@@ -1147,14 +1165,14 @@ mod tests {
         for (song, singer) in [(meta.title, "Other Artist"), ("Emdiroi Again", meta.artist)] {
             assert!(!lyrics_candidate_matches(
                 &serde_json::json!({
-                    "song": song, "singer": singer, "duration": 173000
+                    "song": song, "singer": singer, "duration": 173_000
                 }),
                 meta
             ));
         }
         assert!(lyrics_candidate_matches(
             &serde_json::json!({
-                "song": meta.title, "singer": meta.artist, "duration": 173000
+                "song": meta.title, "singer": meta.artist, "duration": 173_000
             }),
             meta
         ));

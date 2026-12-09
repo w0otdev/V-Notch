@@ -61,8 +61,7 @@ pub fn with_glass_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
     #[cfg(not(miri))]
     {
         let pool = SHARED_GLASS_POOL.get_or_init(|| {
-            let threads = std::thread::available_parallelism()
-                .map_or(2, |n| n.get().clamp(2, 4));
+            let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .stack_size(GLASS_STACK_BYTES)
