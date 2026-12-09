@@ -5,62 +5,74 @@ using VNotch.Services;
 
 namespace VNotch.Controls;
 
-// Paint inside the existing bounds so adding the glass edge never moves content.
+// Action buttons opt in; the rim blends with their fill without changing layout.
 public class GlassButtonChrome : Border
 {
+    public static readonly DependencyProperty IsGlassEnabledProperty = DependencyProperty.RegisterAttached(
+        nameof(IsGlassEnabled), typeof(bool), typeof(GlassButtonChrome),
+        new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.Inherits |
+            FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static bool GetIsGlassEnabled(DependencyObject element) => (bool)element.GetValue(IsGlassEnabledProperty);
+    public static void SetIsGlassEnabled(DependencyObject element, bool value) => element.SetValue(IsGlassEnabledProperty, value);
+
+    public bool IsGlassEnabled
+    {
+        get => GetIsGlassEnabled(this);
+        set => SetIsGlassEnabled(this, value);
+    }
+
+    public static readonly DependencyProperty RimOpacityProperty = DependencyProperty.Register(
+        nameof(RimOpacity), typeof(double), typeof(GlassButtonChrome),
+        new FrameworkPropertyMetadata(1d, FrameworkPropertyMetadataOptions.AffectsRender),
+        value => value is double opacity && double.IsFinite(opacity) && opacity >= 0 && opacity <= 1);
+
+    public double RimOpacity
+    {
+        get => (double)GetValue(RimOpacityProperty);
+        set => SetValue(RimOpacityProperty, value);
+    }
+
     private static readonly Brush RimLight = Freeze(new LinearGradientBrush(
         new GradientStopCollection
         {
-            new(Color.FromArgb(184, 255, 255, 255), 0),
-            new(Color.FromArgb(112, 255, 255, 255), 0.18),
-            new(Color.FromArgb(40, 255, 255, 255), 0.46),
-            new(Color.FromArgb(18, 255, 255, 255), 0.60),
-            new(Color.FromArgb(92, 255, 255, 255), 0.86),
-            new(Color.FromArgb(136, 255, 255, 255), 1)
+            new(Color.FromArgb(128, 255, 255, 255), 0),
+            new(Color.FromArgb(88, 255, 255, 255), 0.18),
+            new(Color.FromArgb(32, 255, 255, 255), 0.55),
+            new(Color.FromArgb(72, 255, 255, 255), 1)
         }, new Point(0, 0), new Point(1, 1)));
-
-    private static readonly Brush RimDepth = Freeze(new LinearGradientBrush(
-        Color.FromArgb(8, 0, 0, 0), Color.FromArgb(48, 0, 0, 0), 90));
-    private static readonly Brush SurfaceSheen = Freeze(new LinearGradientBrush(
-        new GradientStopCollection
-        {
-            new(Color.FromArgb(16, 255, 255, 255), 0),
-            new(Colors.Transparent, 0.48),
-            new(Color.FromArgb(5, 255, 255, 255), 1)
-        }, new Point(0, 0), new Point(0, 1)));
 
     private Size _geometrySize;
     private CornerRadius _geometryRadius;
     private Geometry? _outline;
     private Geometry? _rim;
-    private Geometry? _depth;
 
     protected override void OnRender(DrawingContext dc)
     {
-        base.OnRender(dc);
+        if (!IsGlassEnabled)
+        {
+            base.OnRender(dc);
+            return;
+        }
         if (_outline == null || RenderSize != _geometrySize || CornerRadius != _geometryRadius)
         {
             _geometrySize = RenderSize;
             _geometryRadius = CornerRadius;
             _outline = GlassClipBuilder.CreateClip(RenderSize, CornerRadius);
-            _rim = GlassClipBuilder.CreateRing(RenderSize, CornerRadius, new Thickness(1));
-            _depth = GlassClipBuilder.CreateRing(RenderSize, CornerRadius, new Thickness(2));
+            _rim = GlassClipBuilder.CreateRing(RenderSize, CornerRadius, new Thickness(1.25));
         }
         if (_outline == null) return;
 
-        dc.PushOpacity(IsEnabled ? (IsMouseOver || IsKeyboardFocusWithin ? 1 : 0.8) : 0.3);
-        dc.DrawGeometry(SurfaceSheen, null, _outline);
-        dc.DrawGeometry(RimDepth, null, _depth);
+        // Translucent light over the fill keeps the edge in the button's own hue.
+        dc.DrawGeometry(Background, null, _outline);
+        // Accent fills need more edge light; dark and translucent surfaces stay quiet.
+        double fillIntensity = Background is SolidColorBrush fill
+            ? Math.Max(fill.Color.R, Math.Max(fill.Color.G, fill.Color.B)) / 255.0 *
+                (fill.Color.A / 255.0) * fill.Opacity
+            : 0;
+        dc.PushOpacity((0.35 + 0.65 * fillIntensity) * RimOpacity);
         dc.DrawGeometry(RimLight, null, _rim);
         dc.Pop();
-    }
-
-    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
-    {
-        base.OnPropertyChanged(e);
-        if (e.Property == IsMouseOverProperty || e.Property == IsKeyboardFocusWithinProperty ||
-            e.Property == IsEnabledProperty)
-            InvalidateVisual();
     }
 
     private static Brush Freeze(Brush brush)

@@ -111,6 +111,7 @@
 
   <!-- Base Glass Button -->
   <Style x:Key="TrayButton" TargetType="Button">
+            <Setter Property="flow:GlassButtonChrome.IsGlassEnabled" Value="True"/>
    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
    <Setter Property="FontFamily" Value="{StaticResource SFProDisplay}"/>
    <Setter Property="FontWeight" Value="Bold"/>
@@ -129,10 +130,10 @@
    <Setter Property="Cursor" Value="Hand"/>
    <Setter Property="Focusable" Value="True"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-    <Border x:Name="Surface" local:TrayMotion.Background="{Binding Background, RelativeSource={RelativeSource TemplatedParent}}" CornerRadius="{StaticResource TrayRadiusMedium}"
+    <flow:GlassButtonChrome x:Name="Surface" local:TrayMotion.Background="{Binding Background, RelativeSource={RelativeSource TemplatedParent}}" CornerRadius="{StaticResource TrayRadiusMedium}"
      local:TrayMotion.BorderBrush="#18FFFFFF" BorderThickness="1" Padding="{TemplateBinding Padding}">
      <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
-    </Border>
+    </flow:GlassButtonChrome>
     <ControlTemplate.Triggers>
      <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="local:TrayMotion.Opacity" Value="0.7"/></Trigger>
      <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="local:TrayMotion.Background" Value="#28FFFFFF"/></Trigger>
@@ -1231,7 +1232,7 @@
                      BorderThickness="0" Padding="0" KeyDown="Passcode_KeyDown"/>
        </Grid>
       </Border>
-      <Button x:Name="UnlockButton" Grid.Column="2" Width="36" Height="36" Margin="8,0,0,0" Style="{StaticResource UnlockButtonStyle}" Padding="0" Click="Unlock_Click">
+      <Button x:Name="UnlockButton" flow:GlassButtonChrome.IsGlassEnabled="False" Grid.Column="2" Width="36" Height="36" Margin="8,0,0,0" Style="{StaticResource UnlockButtonStyle}" Padding="0" Click="Unlock_Click">
        <local:TrayIcon Kind="Arrow" Width="16" Height="16" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
       </Button>
      </Grid>

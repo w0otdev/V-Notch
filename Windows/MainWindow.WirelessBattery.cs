@@ -99,8 +99,11 @@ public partial class MainWindow
                 CornerRadius = new CornerRadius(8),
                 Background = Brushes.Transparent,
                 Cursor = Cursors.Hand,
+                RenderTransformOrigin = new Point(0.5, 0.5),
                 Child = bluetoothGlyph
             };
+            _wirelessDevicesButton.MouseEnter += (sender, _) => TrayMotion.SetScale((ActionBorder)sender, 1.12);
+            _wirelessDevicesButton.MouseLeave += (sender, _) => TrayMotion.SetScale((ActionBorder)sender, 1);
             _wirelessDevicesButton.Click += (_, _) => ToggleBatteryMenu(_wirelessDevicesButton);
             WirelessBatteryStrip.Children.Add(_wirelessDevicesButton);
         }

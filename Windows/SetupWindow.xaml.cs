@@ -1551,8 +1551,9 @@ public class DirectoryPage : UserControl, ISetupAnimatedPage
         browseButton.Click += BrowseButton_Click;
 
         var buttonTemplate = new ControlTemplate(typeof(Button));
-        var buttonBorder = new FrameworkElementFactory(typeof(Border));
+        var buttonBorder = new FrameworkElementFactory(typeof(VNotch.Controls.GlassButtonChrome));
         buttonBorder.Name = "border";
+        buttonBorder.SetValue(VNotch.Controls.GlassButtonChrome.IsGlassEnabledProperty, true);
         buttonBorder.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
         buttonBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
         buttonBorder.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));

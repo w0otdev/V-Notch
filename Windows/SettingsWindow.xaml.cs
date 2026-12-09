@@ -704,9 +704,6 @@ public partial class SettingsWindow : Window
         DiscordBannerDismissButton.Content = Loc.Get("settings.discordBanner.dismiss");
         DiscordBannerJoinButtonText.Text = Loc.Get("settings.discordBanner.join");
         SidebarDiscordJoinButtonText.Text = Loc.Get("settings.discordBanner.join");
-        DiscordCommunityTitle.Text = Loc.Get("settings.discordBanner.title");
-        DiscordCommunityDescription.Text = Loc.Get("settings.donating.discord.description");
-        DiscordCommunityJoinButtonText.Text = Loc.Get("settings.discordBanner.join");
         OtherProjectsHeader.Text = Loc.Get("settings.donating.otherProjects.title");
         OtherProjectsSubtext.Text = Loc.Get("settings.donating.otherProjects.subtitle");
         ProjectVertexDesc.Text = Loc.Get("settings.donating.otherProjects.vertex.desc");

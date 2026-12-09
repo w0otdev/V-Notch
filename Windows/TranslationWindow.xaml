@@ -21,6 +21,7 @@
         <sys:Double x:Key="ComboChevronThickness" xmlns:sys="clr-namespace:System;assembly=System.Runtime">2.5</sys:Double>
         <Style x:Key="BoldIcon" TargetType="Path"><Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/><Setter Property="StrokeThickness" Value="2.5"/><Setter Property="StrokeStartLineCap" Value="Round"/><Setter Property="StrokeEndLineCap" Value="Round"/><Setter Property="StrokeLineJoin" Value="Round"/><Setter Property="Width" Value="16"/><Setter Property="Height" Value="16"/><Setter Property="Stretch" Value="Uniform"/><Setter Property="Margin" Value="0,0,8,0"/></Style>
         <Style x:Key="ActionButton" TargetType="Button">
+            <Setter Property="flow:GlassButtonChrome.IsGlassEnabled" Value="True"/>
             <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <EventSetter Event="MouseEnter" Handler="ButtonMotion"/>
             <EventSetter Event="MouseLeave" Handler="ButtonMotion"/>
@@ -35,12 +36,12 @@
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value><ControlTemplate TargetType="Button">
-                    <Border x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="8">
+                    <flow:GlassButtonChrome x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="8">
                         <Grid>
                             <Border x:Name="HoverOverlay" Background="#12FFFFFF" CornerRadius="8" Opacity="0" IsHitTestVisible="False"/>
                             <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Grid>
-                    </Border>
+                    </flow:GlassButtonChrome>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsKeyboardFocused" Value="True">
                             <Setter TargetName="HoverOverlay" Property="Background" Value="#18FFFFFF"/>
@@ -90,7 +91,7 @@
         <Grid>
             <Grid x:Name="SelectionChip">
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="28"/></Grid.ColumnDefinitions>
-                <Button x:Name="OpenButton" Style="{StaticResource ActionButton}" Background="Transparent" Padding="0,2" Click="Open_Click"/>
+                <Button x:Name="OpenButton" flow:GlassButtonChrome.IsGlassEnabled="False" Style="{StaticResource ActionButton}" Background="Transparent" Padding="0,2" Click="Open_Click"/>
                 <Button x:Name="SelectionChipCloseButton" Grid.Column="1" Style="{StaticResource CloseActionButton}" Width="28" Height="28" Padding="6" AutomationProperties.Name="Close" Click="Close_Click"><Path Style="{StaticResource BoldIcon}" Data="M 2,2 L 12,12 M 12,2 L 2,12" Width="12" Height="12" Margin="0"/></Button>
             </Grid>
             <Grid x:Name="TranslationPanel" Visibility="Collapsed">

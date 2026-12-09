@@ -94,12 +94,15 @@ public partial class SettingsWindow
         var button = new Button { Style = (Style)FindResource("CompactIconButton"), Tag = direction };
         var glyph = new System.Windows.Shapes.Path
         {
+            Width = 11,
+            Height = 11,
+            Stretch = Stretch.Uniform,
             Data = CreateFrozenGeometry(direction < 0
                 ? "M8 2.5L2.5 8h3.75v5.5h3.5V8H13.5L8 2.5z"
                 : "M8 13.5L13.5 8H9.75V2.5h-3.5V8H2.5L8 13.5z")
         };
         glyph.SetBinding(System.Windows.Shapes.Shape.FillProperty, new Binding(nameof(Button.Foreground)) { Source = button });
-        button.Content = new Viewbox { Width = 13, Height = 13, Child = glyph };
+        button.Content = glyph;
         button.Click += (_, _) => MoveControlCenterIcon((string)row.Tag, ControlCenterItems.Children.IndexOf(row) + direction);
         return button;
     }
