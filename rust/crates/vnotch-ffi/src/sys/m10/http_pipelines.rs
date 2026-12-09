@@ -405,9 +405,9 @@ impl MediaEngineHost {
                     self.commit_timeline_edge_seek(position_ticks, to_end);
                     Ok(true)
                 }
-                TransportOutcome::BrowserNavigateBack => {
-                    Ok(self.uia.perform_browser_action(BrowserTabAction::NavigateBack))
-                }
+                TransportOutcome::BrowserNavigateBack => Ok(self
+                    .uia
+                    .perform_browser_action(BrowserTabAction::NavigateBack)),
             }
         }
         #[cfg(not(all(windows, not(miri))))]
@@ -765,9 +765,10 @@ impl MediaEngineHost {
         let dur_sec = ticks_to_secs(winner.duration_ticks);
         let seek_start_sec = ticks_to_secs(winner.seek_start_ticks);
         let now_sec = ticks_to_secs(now_ticks);
-        let classified_live = rec
-            .classifier
-            .classify(&identity, (dur_sec, seek_start_sec, now_sec, winner.is_playing));
+        let classified_live = rec.classifier.classify(
+            &identity,
+            (dur_sec, seek_start_sec, now_sec, winner.is_playing),
+        );
         (classified_live, false)
     }
 
@@ -777,16 +778,9 @@ impl MediaEngineHost {
         let prev = self.snapshot.read();
         let should_pub = evaluate_should_publish(&MediaPublishInputs {
             force_refresh: prev.track.is_empty() && !snap.track.is_empty(),
-            metadata_changed: prev.track != snap.track
-                || prev.artist != snap.artist
-                || prev.album != snap.album
-                || prev.session_key != snap.session_key
-                || prev.youtube_video_id != snap.youtube_video_id
-                || prev.is_indeterminate != snap.is_indeterminate
-                || prev.is_timeline_pending != snap.is_timeline_pending
-                || prev.is_metadata_pending != snap.is_metadata_pending
-                || (prev.playback_rate - snap.playback_rate).abs() > 1e-6,
-            thumbnail_changed: (prev.has_thumbnail, prev.media_props_seq) != (snap.has_thumbnail, snap.media_props_seq),
+            metadata_changed: snapshot_metadata_changed(&prev, &snap),
+            thumbnail_changed: (prev.has_thumbnail, prev.media_props_seq)
+                != (snap.has_thumbnail, snap.media_props_seq),
             playback_changed: prev.is_playing != snap.is_playing,
             timeline_changed: prev.duration_ticks != snap.duration_ticks,
             source_changed: prev.media_source != snap.media_source,
@@ -1149,7 +1143,9 @@ fn eval_switch_hold(
     let best_tl_age = age_ticks_secs(now_ticks, best.last_updated_utc_ticks);
     let curr_tl_age = age_ticks_secs(now_ticks, curr.last_updated_utc_ticks);
     let fresh_tl = best.duration_ticks > 0
-        && best_tl_age.is_some_and(|b| b < 2.0 && (!curr.is_playing || curr_tl_age.is_some_and(|c| c - b > 3.0)));
+        && best_tl_age.is_some_and(|b| {
+            b < 2.0 && (!curr.is_playing || curr_tl_age.is_some_and(|c| c - b > 3.0))
+        });
     should_hold_current_session(&SessionSwitchInputs {
         current_is_premium,
         best_is_os_current: best.is_os_current,
@@ -1550,4 +1546,17 @@ mod tests {
         let frame = host.progress_tick(t0 + TICKS_PER_SECOND);
         assert_eq!(frame.position_ticks, dur);
     }
+}
+
+#[cfg(all(windows, not(miri)))]
+fn snapshot_metadata_changed(prev: &MediaSnapshot, snap: &MediaSnapshot) -> bool {
+    prev.track != snap.track
+        || prev.artist != snap.artist
+        || prev.album != snap.album
+        || prev.session_key != snap.session_key
+        || prev.youtube_video_id != snap.youtube_video_id
+        || prev.is_indeterminate != snap.is_indeterminate
+        || prev.is_timeline_pending != snap.is_timeline_pending
+        || prev.is_metadata_pending != snap.is_metadata_pending
+        || (prev.playback_rate - snap.playback_rate).abs() > 1e-6
 }
