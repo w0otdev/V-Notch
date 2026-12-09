@@ -1,11 +1,12 @@
 using System.Windows.Interop;
+using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using VNotch.Interop;
 using static VNotch.Services.Win32Interop;
 
 namespace VNotch.Services;
 
-public sealed class ZOrderManager : IDisposable
+public sealed partial class ZOrderManager : IDisposable
 {
     private const long TopmostThrottleMs = 80;
     private const uint HidePolicyNone = 0u;
@@ -16,6 +17,10 @@ public sealed class ZOrderManager : IDisposable
     private readonly Func<bool> _stayBehindWindows;
     private readonly Action<IntPtr> _onForegroundChanged;
     private readonly Dispatcher _dispatcher;
+    private readonly DispatcherTimer _finderTimer;
+
+    [LibraryImport("user32.dll", EntryPoint = "FindWindowExW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string? title);
 
     private ShellEventsSafeHandle? _shellEvents;
     private InputHookSafeHandle? _foregroundHook;
@@ -39,6 +44,40 @@ public sealed class ZOrderManager : IDisposable
         _stayBehindWindows = stayBehindWindows;
         _onForegroundChanged = onForegroundChanged;
         _dispatcher = Dispatcher.CurrentDispatcher;
+        _finderTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(500)
+        };
+        _finderTimer.Tick += CheckFinderLayer;
+    }
+
+    // Finder can raise its menu bar without changing the foreground window.
+    private void CheckFinderLayer(object? sender, EventArgs e)
+    {
+        if (_disposed || !_isEffectivelyVisible() || _isSuspended() || _stayBehindWindows()) return;
+        IntPtr hwnd = _getHwnd();
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var notch)) return;
+        for (IntPtr finder = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "MyFinderApp", null);
+             finder != IntPtr.Zero;
+             finder = FindWindowEx(IntPtr.Zero, finder, "MyFinderApp", null))
+        {
+            const int wsVisible = 0x10000000;
+            if ((GetWindowLong(finder, GWL_STYLE) & wsVisible) == 0 ||
+                !GetWindowRect(finder, out var bar) || bar.Bottom <= notch.Top || bar.Top >= notch.Bottom ||
+                bar.Right <= notch.Left || bar.Left >= notch.Right) continue;
+
+            bool finderAbove = false;
+            EnumWindows((window, _) =>
+            {
+                finderAbove = window == finder;
+                return !finderAbove && window != hwnd;
+            }, IntPtr.Zero);
+            if (finderAbove)
+            {
+                EnsureTopmost(force: true);
+                return;
+            }
+        }
     }
 
     public void TriggerBurst(TimeSpan duration, bool aggressive = false)
@@ -129,6 +168,7 @@ public sealed class ZOrderManager : IDisposable
             AttachForegroundHook();
         }
 
+        _finderTimer.Start();
         AssertNow();
     }
 
@@ -144,6 +184,7 @@ public sealed class ZOrderManager : IDisposable
         cancellation?.Cancel();
         cancellation?.Dispose();
 
+        _finderTimer.Stop();
         DetachForegroundHook();
     }
 

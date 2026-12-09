@@ -10,6 +10,7 @@ public partial class MainWindow
 {
     private void ApplyControlCenterSettings(NotchSettings? previous)
     {
+        EndControlCenterDrag(commit: false);
         ApplyControlCenterLayout(animate: previous != null && _isExpanded && !_isMusicExpanded);
         if (!_isExpanded && !_isMusicExpanded && !_isAnimating)
             HideCollapsedControlCenter();
@@ -24,13 +25,7 @@ public partial class MainWindow
     private void ApplyControlCenterLayout(bool animate = false)
     {
         var order = NotchSettings.NormalizeControlCenterOrder(_settings.ControlCenterOrder);
-        var cells = new (string Key, FrameworkElement Control, TranslateTransform Offset)[]
-        {
-            ("battery", BatteryControlsHost, BatteryTranslate),
-            ("network", NetworkStatusButton, NetworkStatusTranslate),
-            ("display", DisplayStatusButton, DisplayStatusTranslate),
-            ("settings", SharedSettingsHost, SettingsHostReorderTranslate)
-        };
+        var cells = GetControlCenterCells();
         bool orderChanged = cells.Any(cell => Grid.GetColumn(cell.Control)
             != Array.IndexOf(order, cell.Key));
         animate &= orderChanged && StatusBar.IsVisible && StatusBar.ActualWidth > 0
@@ -61,6 +56,14 @@ public partial class MainWindow
         }
     }
 
+    private (string Key, FrameworkElement Control, TranslateTransform Offset)[] GetControlCenterCells() =>
+    [
+        ("battery", BatteryControlsHost, BatteryTranslate),
+        ("network", NetworkStatusButton, NetworkStatusTranslate),
+        ("display", DisplayStatusButton, DisplayStatusTranslate),
+        ("settings", SharedSettingsHost, SettingsHostReorderTranslate)
+    ];
+
     private void CollapseStatusBarHostIfEmpty()
     {
         if (StatusBar.Children.OfType<UIElement>().All(control => control.Visibility == Visibility.Collapsed))
@@ -69,6 +72,7 @@ public partial class MainWindow
 
     private void HideCollapsedControlCenter()
     {
+        EndControlCenterDrag(commit: false);
         SetWirelessBatteryPolling(false);
         StatusBar.Visibility = Visibility.Collapsed;
         ExpandedStatusBarHost.Visibility = Visibility.Collapsed;

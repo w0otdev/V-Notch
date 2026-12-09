@@ -178,24 +178,60 @@ public sealed class NotchTabMotionTests
     });
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void AiDetailTransitionWithoutMotionSettlesImmediately(bool reduceMotion) => SharedStaTestRunner.Run(() =>
+    [InlineData(1)]
+    [InlineData(-1)]
+    public void ReturningFromAiUsageKeepsMediaAtNativeScaleAndSettlesWithTheShell(int direction) => SharedStaTestRunner.RunAsync(async ct =>
     {
-        var media = new Canvas { Name = "ExpandedContent" };
-        var detail = new Canvas { Visibility = Visibility.Collapsed, Opacity = 0 };
+        var mediaTransform = new TranslateTransform(0, 6);
+        var media = new Canvas { Name = "ExpandedContent", Visibility = Visibility.Collapsed, Opacity = 0, RenderTransform = mediaTransform };
+        var detail = new Canvas();
+        var shell = new Border { Width = 480, Height = 240 };
+        using var contentPresenter = new NotchContentTransitionPresenter(new() { ExpandedContent = media, AiUsageContent = detail });
+        using var shellPresenter = new NotchShellPresenter(new() { NotchBorder = shell });
+        var motion = new TransitionMotionConfig(AnimationPrimitives._dur400, AnimationPrimitives._easeAppleInOut, 60, false);
+        var plan = new TransitionPlan(1, NotchView.AiUsage, NotchView.Media, NotchShapeState.Expanding, 600, 147, 20, motion, direction);
+        bool contentCompleted = false, shellCompleted = false;
+        shellPresenter.AnimateShell(plan, _ => shellCompleted = true);
+        contentPresenter.TransitionContent(plan, _ => contentCompleted = true);
+
+        Assert.Equal(1, media.RenderTransform.Value.M11, 8);
+        Assert.Equal(1, media.RenderTransform.Value.M22, 8);
+        Assert.False(media.IsHitTestVisible);
+        await WpfFrameWaiter.UntilAsync(() => contentCompleted || shellCompleted, "AI return reaches its settling frame", ct);
+        Assert.True(shellCompleted, "The media page must not finish its entrance while the shell is still resizing.");
+        await WpfFrameWaiter.UntilAsync(() => contentCompleted, "AI return content settled", ct);
+        Assert.Same(mediaTransform, media.RenderTransform);
+        Assert.Equal(1, media.Opacity);
+        Assert.True(media.IsHitTestVisible);
+        Assert.Equal(Visibility.Collapsed, detail.Visibility);
+        Assert.Equal(plan.TargetWidth, shell.Width);
+        Assert.Equal(plan.TargetHeight, shell.Height);
+    });
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void AiDetailTransitionWithoutMotionSettlesImmediately(bool reduceMotion, bool returningToMedia) => SharedStaTestRunner.Run(() =>
+    {
+        var media = new Canvas { Name = "ExpandedContent", Visibility = returningToMedia ? Visibility.Collapsed : Visibility.Visible, Opacity = returningToMedia ? 0 : 1 };
+        var detail = new Canvas { Visibility = returningToMedia ? Visibility.Visible : Visibility.Collapsed, Opacity = returningToMedia ? 1 : 0 };
         using var presenter = new NotchContentTransitionPresenter(new() { ExpandedContent = media, AiUsageContent = detail });
         var motion = new TransitionMotionConfig(TimeSpan.FromMilliseconds(reduceMotion ? 500 : 0),
             AnimationPrimitives._easeUiOut, 60, reduceMotion);
-        var plan = new TransitionPlan(1, NotchView.Media, NotchView.AiUsage, NotchShapeState.Expanding, 500, 240, 20, motion);
+        var plan = new TransitionPlan(1, returningToMedia ? NotchView.AiUsage : NotchView.Media,
+            returningToMedia ? NotchView.Media : NotchView.AiUsage, NotchShapeState.Expanding, 500, 240, 20, motion);
         bool completed = false;
         presenter.TransitionContent(plan, _ => completed = true);
         Assert.True(completed);
-        Assert.Equal(Visibility.Collapsed, media.Visibility);
-        Assert.Equal(Visibility.Visible, detail.Visibility);
-        Assert.Equal(1, detail.Opacity);
-        Assert.True(detail.RenderTransform == null || detail.RenderTransform.Value.IsIdentity);
-        Assert.True(detail.IsHitTestVisible);
+        var incoming = returningToMedia ? media : detail;
+        var outgoing = returningToMedia ? detail : media;
+        Assert.Equal(Visibility.Collapsed, outgoing.Visibility);
+        Assert.Equal(Visibility.Visible, incoming.Visibility);
+        Assert.Equal(1, incoming.Opacity);
+        Assert.True(incoming.RenderTransform == null || incoming.RenderTransform.Value.IsIdentity);
+        Assert.True(incoming.IsHitTestVisible);
     });
 
     private static void HoldAt(IAnimatable target, DependencyProperty property, double from, double to)

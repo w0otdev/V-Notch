@@ -76,6 +76,7 @@ public partial class App : Application
     {
         TextRenderingPolicy.Initialize();
         WindowAnimationPolicy.Initialize();
+        TooltipHelper.Initialize();
         try
         {
             if (OperatingSystem.IsWindows())

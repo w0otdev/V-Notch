@@ -71,17 +71,20 @@ public partial class MainWindow
             {
                 Width = 26,
                 Height = 26,
+                HitTestPadding = new Thickness(4),
                 CornerRadius = new CornerRadius(8),
                 Background = Brushes.Transparent,
                 Cursor = Cursors.Hand,
-                Child = CreateWirelessGlyph((Geometry)FindResource("WirelessBluetoothIconGeometry"), UiPalette.PrimaryBrush, 12)
+                Child = CreateWirelessGlyph((Geometry)FindResource("WirelessBluetoothIconGeometry"),
+                    UiPalette.PrimaryBrush, 15, strokeThickness: 0.75)
             };
+            EnableControlIconHover(_wirelessDevicesButton);
             _wirelessDevicesButton.Click += (_, _) => ToggleBatteryMenu(_wirelessDevicesButton);
             _wirelessDevicesButton.MouseEnter += (_, _) => _wirelessDevicesButton.Background = _wirelessButtonHover;
             _wirelessDevicesButton.MouseLeave += (_, _) => _wirelessDevicesButton.Background = Brushes.Transparent;
             WirelessBatteryStrip.Children.Add(_wirelessDevicesButton);
         }
-        AutomationProperties.SetName(_wirelessDevicesButton, "Bluetooth");
+        AutomationProperties.SetName(_wirelessDevicesButton, Loc.Get("battery.wireless.title"));
         _wirelessDevicesButton.ToolTip = Loc.Get("battery.wireless.title");
         WirelessBatteryStrip.Visibility = Visibility.Visible;
         if (force) _refreshBatteryMenuSummary?.Invoke();
@@ -97,10 +100,11 @@ public partial class MainWindow
     }
 
     private Viewbox CreateWirelessBatteryGlyph(WirelessBatteryReading reading, double size) =>
-        CreateWirelessGlyph((Geometry)(TryFindResource($"WirelessBatteryIcon{reading.Kind}") ?? FindResource("WirelessBatteryIconUnknown")),
+        CreateWirelessGlyph((Geometry)(TryFindResource($"WirelessBatteryIcon{reading.Kind}") ?? FindResource("WirelessBluetoothIconGeometry")),
             reading.Asleep ? UiPalette.SecondaryBrush : UiPalette.PrimaryBrush, size);
 
-    private static Viewbox CreateWirelessGlyph(Geometry geometry, Brush fill, double size) => new()
+    private static Viewbox CreateWirelessGlyph(Geometry geometry, Brush fill, double size,
+        double strokeThickness = 0) => new()
     {
         Stretch = Stretch.Uniform,
         Width = size,
@@ -111,6 +115,9 @@ public partial class MainWindow
         {
             Data = geometry,
             Fill = fill,
+            Stroke = strokeThickness > 0 ? fill : null,
+            StrokeThickness = strokeThickness,
+            StrokeLineJoin = PenLineJoin.Round,
             Stretch = Stretch.Uniform,
             Width = 16,
             Height = 16

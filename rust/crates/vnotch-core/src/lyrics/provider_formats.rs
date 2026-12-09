@@ -21,7 +21,7 @@ pub enum ProviderPayloadResult {
     Empty,
 }
 
-/// Parses TTML, LRC, `RichSync`, `KPoe`/`LyricsPlus`, `BetterLyrics`/`Portato`, `PaxSenix`, or Spotify JSON payloads.
+/// Parses TTML, LRC, `RichSync`, `KPoe`/`LyricsPlus`, `BetterLyrics`/`Portato`, `PaxSenix`, Spotify, or `Qobuzify` JSON payloads.
 #[must_use]
 pub fn parse_structured_lyrics_payload(bytes: &[u8]) -> ProviderPayloadResult {
     let trimmed = trim_bom_and_ws(bytes);
@@ -112,7 +112,10 @@ fn parse_json_object_envelope(
     map: &serde_json::Map<String, Value>,
     depth: u8,
 ) -> ProviderPayloadResult {
-    if map.get("error").and_then(Value::as_bool) == Some(true) {
+    if map.get("error").and_then(Value::as_bool) == Some(true)
+        || map.get("ok").and_then(Value::as_bool) == Some(false)
+        || map.get("available").and_then(Value::as_bool) == Some(false)
+    {
         return ProviderPayloadResult::Empty;
     }
     for key in ["ttml", "richSyncLyrics", "richsync", "richsync_body"] {
@@ -123,7 +126,7 @@ fn parse_json_object_envelope(
             }
         }
     }
-    for arr_key in ["lyrics", "lines", "content", "timedLyricsData"] {
+    for arr_key in ["lyrics", "lines", "content", "Content", "timedLyricsData"] {
         if let Some(v) = map.get(arr_key) {
             let hit = parse_json_lyrics_value(v, depth + 1);
             if hit != ProviderPayloadResult::Empty {
@@ -215,6 +218,13 @@ fn detect_array_time_scale(arr: &[Value]) -> f64 {
 }
 
 fn append_json_line_item(item: &Value, scale: f64, out: &mut ParsedLyrics) {
+    let item = item.get("Lead").unwrap_or(item);
+    // Qobuzify uses seconds even when every timestamp is an integer.
+    let scale = if item.get("StartTime").is_some() {
+        TICKS_PER_SEC
+    } else {
+        scale
+    };
     let Some(mut line_ticks) = extract_item_start_ticks(item, scale) else {
         return;
     };
@@ -240,12 +250,12 @@ fn extract_item_start_ticks(item: &Value, scale: f64) -> Option<i64> {
     if let Some(ms) = read_num(item, &["startTimeMs", "timestamp"]) {
         return to_ticks(ms, TICKS_PER_MS);
     }
-    let raw = read_num(item, &["time", "startTime", "start", "begin"])?;
+    let raw = read_num(item, &["time", "startTime", "StartTime", "start", "begin"])?;
     to_ticks(raw, scale)
 }
 
 fn extract_line_label(item: &Value) -> &str {
-    for key in ["text", "lyricLine", "line"] {
+    for key in ["text", "Text", "lyricLine", "line"] {
         if let Some(s) = item.get(key).and_then(Value::as_str) {
             return s;
         }
@@ -257,7 +267,7 @@ fn extract_line_label(item: &Value) -> &str {
 }
 
 fn extract_words_array(item: &Value) -> Option<&[Value]> {
-    for key in ["syllabus", "syllables", "parts"] {
+    for key in ["syllabus", "syllables", "Syllables", "parts"] {
         if let Some(arr) = item.get(key).and_then(Value::as_array)
             && !arr.is_empty()
         {
@@ -335,7 +345,11 @@ fn synthesize_label_from_words(
         let Some((tok, start_raw, end_raw)) = read_word_token(w, scale) else {
             continue;
         };
-        let is_part = w.get("part").and_then(Value::as_bool).unwrap_or(false);
+        let is_part = w
+            .get("part")
+            .or_else(|| w.get("IsPartOfWord"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if idx > 0 && !text.ends_with(' ') && !tok.starts_with(' ') && !prev_was_part(raw_words, idx)
         {
             text.push(' ');
@@ -358,6 +372,7 @@ fn prev_was_part(raw_words: &[Value], idx: usize) -> bool {
     idx > 0
         && raw_words[idx - 1]
             .get("part")
+            .or_else(|| raw_words[idx - 1].get("IsPartOfWord"))
             .and_then(Value::as_bool)
             .unwrap_or(false)
 }
@@ -389,16 +404,20 @@ fn trim_synthesized_line(
 fn read_word_token(w: &Value, scale: f64) -> Option<(&str, i64, i64)> {
     let tok = w
         .get("text")
+        .or_else(|| w.get("Text"))
         .or_else(|| w.get("word"))
         .or_else(|| w.get("c"))
         .and_then(Value::as_str)?;
     let start_num = read_num(w, &["startTimeMs"]).map_or_else(
-        || read_num(w, &["time", "startTime", "begin", "start"]).and_then(|n| to_ticks(n, scale)),
+        || {
+            read_num(w, &["time", "startTime", "StartTime", "begin", "start"])
+                .and_then(|n| to_ticks(n, scale))
+        },
         |ms| to_ticks(ms, TICKS_PER_MS),
     )?;
     let end_num = if let Some(ms) = read_num(w, &["endTimeMs"]) {
         to_ticks(ms, TICKS_PER_MS)?
-    } else if let Some(e) = read_num(w, &["endTime", "end"]) {
+    } else if let Some(e) = read_num(w, &["endTime", "EndTime", "end"]) {
         to_ticks(e, scale)?
     } else if let Some(d) = read_num(w, &["duration"]) {
         start_num.saturating_add(to_ticks(d, scale).unwrap_or(0))
@@ -585,6 +604,79 @@ fn to_ticks(val: f64, scale: f64) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_qobuzify_syllables_with_integer_seconds_and_utf8_offsets() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "lyrics": {
+                "available": true, "synced": true, "type": "Syllable",
+                "data": {"Type": "Syllable", "Content": [
+                    {"Type": "Instrumental", "StartTime": 0, "EndTime": 10},
+                    {"Type": "Vocal", "Lead": {
+                        "StartTime": 10, "EndTime": 13,
+                        "Syllables": [
+                            {"Text": "Chào", "StartTime": 10, "EndTime": 11, "IsPartOfWord": false},
+                            {"Text": "sun", "StartTime": 11, "EndTime": 12, "IsPartOfWord": true},
+                            {"Text": "shine", "StartTime": 12, "EndTime": 13, "IsPartOfWord": false}
+                        ]
+                    }, "Background": [{"Text": "echo", "StartTime": 12}]}
+                ]}
+            }
+        });
+        let result = parse_structured_lyrics_payload(payload.to_string().as_bytes());
+        assert!(matches!(
+            result,
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Word, _)
+        ));
+        let ProviderPayloadResult::Parsed(_, parsed) = result else {
+            return;
+        };
+        assert_eq!(parsed.text, "Chào sunshine");
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].start_ticks, 100_000_000);
+        assert_eq!(parsed.lines[0].word_count, 3);
+        assert_eq!(parsed.words[0].utf8_len, 5);
+        assert_eq!(parsed.words[1].utf8_offset, 6);
+        assert_eq!(parsed.words[2].utf8_offset, 9);
+        assert_eq!(parsed.words[2].start_ticks, 120_000_000);
+        assert_eq!(parsed.words[2].end_ticks, 130_000_000);
+    }
+
+    #[test]
+    fn parses_qobuzify_fractional_seconds_and_rejects_invalid_responses() {
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "lyrics": {"available": true, "data": {"Type": "Syllable", "Content": [
+                {"Lead": {"StartTime": 1.25, "EndTime": 3.5, "Syllables": [
+                    {"Text": "Hello", "StartTime": 1.25, "EndTime": 3.5, "IsPartOfWord": false}
+                ]}}
+            ]}}
+        });
+        assert!(matches!(
+            parse_structured_lyrics_payload(payload.to_string().as_bytes()),
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Word, ref parsed)
+                if parsed.text == "Hello" && parsed.words[0].start_ticks == 12_500_000
+                    && parsed.words[0].end_ticks == 35_000_000
+        ));
+        payload["lyrics"]["available"] = Value::Bool(false);
+        assert_eq!(
+            parse_structured_lyrics_payload(payload.to_string().as_bytes()),
+            ProviderPayloadResult::Empty
+        );
+        payload["lyrics"]["available"] = Value::Bool(true);
+        payload["ok"] = Value::Bool(false);
+        assert_eq!(
+            parse_structured_lyrics_payload(payload.to_string().as_bytes()),
+            ProviderPayloadResult::Empty
+        );
+        payload["ok"] = Value::Bool(true);
+        payload["lyrics"]["data"]["Content"][0]["Lead"]["StartTime"] = Value::from(-1);
+        assert_eq!(
+            parse_structured_lyrics_payload(payload.to_string().as_bytes()),
+            ProviderPayloadResult::Empty
+        );
+    }
 
     #[test]
     fn parses_kpoe_lyricsplus_portato_paxsenix_spotify_and_bini_redirect() {

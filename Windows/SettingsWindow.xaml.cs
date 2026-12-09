@@ -762,6 +762,7 @@ public partial class SettingsWindow : Window
         ShowDisplayHint.Text = Loc.Get("settings.controlCenter.showDisplay.hint");
         ShowSettingsButtonCheck.Content = Loc.Get("settings.controlCenter.showSettings");
         ShowSettingsButtonHint.Text = Loc.Get("settings.controlCenter.showSettings.hint");
+        RefreshControlCenterReorderControls();
         ShowBatteryHint.Text = Loc.Get("settings.showBattery.hint");
         LanguageLabel.Text = Loc.Get("settings.language");
         LanguageHint.Text = Loc.Get("settings.language.hint");

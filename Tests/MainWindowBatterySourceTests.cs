@@ -22,7 +22,49 @@ public sealed class MainWindowBatterySourceTests
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
     [Fact]
-    public void BatteryControlsGroupDevicesToTheRightOfTheSystemBattery() => SharedStaTestRunner.RunAsync(async ct =>
+    public void ClickingInlineBatteryTextCanPrepareControlCenterDragging() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", greeting: false);
+        var window = fixture.Window;
+        window.SetDebugViewLock(true);
+        window.ShowActivated = false;
+        window.Show();
+        await WpfFrameWaiter.UntilAsync(() =>
+            (bool)typeof(MainWindow).GetField("_isStartupLayoutReady", Private)!.GetValue(window)!,
+            "notch startup before inline click", ct);
+        window.SetDebugViewState("MediaExpanded");
+        await WpfFrameWaiter.UntilAsync(() => window.BatteryControlsHost.IsVisible &&
+            !(bool)typeof(MainWindow).GetProperty("_isAnimating", Private)!.GetValue(window)!,
+            "control center ready for an inline click", ct);
+        var original = window.BatterySection.Child;
+        try
+        {
+            var run = new System.Windows.Documents.Run("72%");
+            var text = new TextBlock(run);
+            window.BatterySection.Child = text;
+            text.UpdateLayout();
+            var click = new System.Windows.Input.MouseButtonEventArgs(
+                System.Windows.Input.Mouse.PrimaryDevice, Environment.TickCount, System.Windows.Input.MouseButton.Left)
+            {
+                RoutedEvent = UIElement.PreviewMouseLeftButtonDownEvent,
+                Source = run
+            };
+            Assert.True((bool)typeof(MainWindow).GetProperty("_isExpanded", Private)!.GetValue(window)!);
+            Assert.False((bool)typeof(MainWindow).GetProperty("_isMusicExpanded", Private)!.GetValue(window)!);
+            Assert.Same(run, click.OriginalSource);
+            typeof(MainWindow).GetMethod("ControlCenter_PreviewMouseLeftButtonDown", Private)!.Invoke(window, [window.StatusBar, click]);
+            Assert.Same(window.BatteryControlsHost,
+                typeof(MainWindow).GetField("_controlCenterDragItem", Private)!.GetValue(window));
+        }
+        finally
+        {
+            window.BatterySection.Child = original;
+            typeof(MainWindow).GetMethod("EndControlCenterDrag", Private)!.Invoke(window, [false]);
+        }
+    });
+
+    [Fact]
+    public void BatteryControlsGroupDevicesToTheLeftOfTheSystemBattery() => SharedStaTestRunner.RunAsync(async ct =>
     {
         await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", false,
             settings => settings.EnableLocalOnlyMode = true,
@@ -46,12 +88,12 @@ public sealed class MainWindowBatterySourceTests
         var popup = Assert.IsType<Popup>(popupField.GetValue(window));
         Assert.True(popup.IsOpen);
         Assert.Same(window.BatterySection, popup.PlacementTarget);
-        var menu = Assert.IsType<ItemsControl>(popup.Child);
+        var menu = Assert.IsType<ItemsControl>(typeof(MainWindow).GetField("_statusMenuContent", Private)!.GetValue(window));
         Assert.Equal(Loc.Get("settings.batteryDevice.system"), AutomationProperties.GetName(menu));
         var systemSummary = Assert.IsType<TextBlock>(menu.Items[0]);
         Assert.Contains("100%", systemSummary.Text);
         Assert.Contains(Loc.Get("battery.menu.ac"), systemSummary.Text);
-        Assert.Contains(Loc.Get("battery.fullyCharged"), systemSummary.Text);
+        Assert.DoesNotContain(Loc.Get("battery.fullyCharged"), systemSummary.Text);
 
         var windowsPlans = PowerPlanNative.ReadPlans();
         Assert.NotEmpty(windowsPlans);
@@ -61,6 +103,11 @@ public sealed class MainWindowBatterySourceTests
         Guid? active = PowerPlanNative.ReadActive();
         Assert.Equal(Assert.Single(windowsPlans, plan => plan.Id == active).Name,
             Assert.Single(planList.Items.OfType<MenuItem>(), item => item.IsChecked).Header);
+        await WpfFrameWaiter.UntilAsync(() => menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface
+            && surface.Opacity >= 0.999, "battery menu entrance settled", ct);
+        await WpfFrameWaiter.NextAsync(ct);
+        menu.UpdateLayout();
+        SaveBatteryMenuPreview(window.BatteryControlsHost, menu, "system-battery-menu.png");
 
         window.BatterySection.InvokeAction();
         Assert.False(popup.IsOpen);
@@ -76,23 +123,23 @@ public sealed class MainWindowBatterySourceTests
         });
         render.Invoke(window, [false]);
         var button = Assert.IsType<ActionBorder>(Assert.Single(window.WirelessBatteryStrip.Children.Cast<object>()));
-        Assert.Equal("Bluetooth", AutomationProperties.GetName(button));
+        Assert.Equal(Loc.Get("battery.wireless.title"), AutomationProperties.GetName(button));
         var glyph = Assert.IsType<Viewbox>(button.Child);
         var path = Assert.IsType<System.Windows.Shapes.Path>(glyph.Child);
         Assert.Same(window.FindResource("WirelessBluetoothIconGeometry"), path.Data);
         Assert.NotNull(path.Fill);
-        Assert.Null(path.Stroke);
-        Assert.Same(window.BatterySection, window.BatteryControlsHost.Children[0]);
-        Assert.Same(window.WirelessBatteryStrip, window.BatteryControlsHost.Children[1]);
+        Assert.Same(UiPalette.PrimaryBrush, path.Stroke);
+        Assert.Same(window.WirelessBatteryStrip, window.BatteryControlsHost.Children[0]);
+        Assert.Same(window.BatterySection, window.BatteryControlsHost.Children[1]);
         window.UpdateLayout();
-        Assert.True(button.TranslatePoint(new Point(), window.BatteryControlsHost).X >= window.BatterySection.ActualWidth);
+        Assert.True(button.TranslatePoint(new Point(), window.BatteryControlsHost).X < window.BatterySection.TranslatePoint(new Point(), window.BatteryControlsHost).X);
         button.InvokeAction();
         var devicePopup = Assert.IsType<Popup>(popupField.GetValue(window));
         Assert.Same(button, devicePopup.PlacementTarget);
-        var deviceMenu = Assert.IsType<ItemsControl>(devicePopup.Child);
+        var deviceMenu = Assert.IsType<ItemsControl>(typeof(MainWindow).GetField("_statusMenuContent", Private)!.GetValue(window));
         Assert.Equal("Bluetooth", AutomationProperties.GetName(deviceMenu));
         Assert.IsType<ScrollViewer>(deviceMenu.Items[0]);
-        Assert.Equal(Loc.Get("battery.wireless.bluetoothSettings"), Assert.Single(deviceMenu.Items.OfType<MenuItem>()).Header);
+        Assert.Contains(deviceMenu.Items.OfType<MenuItem>(), item => Equals(item.Header, Loc.Get("battery.wireless.bluetoothSettings")));
         var deviceScroll = Assert.Single(deviceMenu.Items.OfType<ScrollViewer>());
         var deviceRows = Assert.IsType<StackPanel>(deviceScroll.Content);
         Assert.Equal(2, deviceRows.Children.Count);
@@ -121,7 +168,7 @@ public sealed class MainWindowBatterySourceTests
         var sleepingMouse = Assert.IsType<Border>(Assert.Single(deviceRows.Children.Cast<object>()));
         Assert.Contains("—", AutomationProperties.GetName(sleepingMouse));
         Assert.Contains(Loc.Get("battery.wireless.asleep"), AutomationProperties.GetName(sleepingMouse));
-        Assert.Equal(1, button.Child.Opacity);
+        await WpfFrameWaiter.UntilAsync(() => Math.Abs(button.Child.Opacity - 0.45) < 0.01, "device glyph returns to idle brightness", ct);
 
         readings.SetValue(window, Enumerable.Range(1, 30)
             .Select(number => new WirelessBatteryReading($"Speaker {number}", BluetoothDeviceType.Speaker, 68, null, false, false, null))
@@ -132,7 +179,8 @@ public sealed class MainWindowBatterySourceTests
         Assert.Equal(230, deviceScroll.MaxHeight);
         Assert.Equal(ScrollBarVisibility.Auto, deviceScroll.VerticalScrollBarVisibility);
         Assert.Single(window.WirelessBatteryStrip.Children.Cast<object>());
-        Assert.Equal(1, button.Child.Opacity);
+        await WpfFrameWaiter.UntilAsync(() => Math.Abs(button.Child.Opacity - (button.IsMouseOver ? 1 : 0.45)) < 0.01,
+            "device glyph matches its hover brightness", ct);
 
         readings.SetValue(window, Array.Empty<WirelessBatteryReading>());
         render.Invoke(window, [true]);
@@ -141,7 +189,7 @@ public sealed class MainWindowBatterySourceTests
         Assert.False(devicePopup.IsOpen);
     });
 
-    private static void SaveBatteryMenuPreview(FrameworkElement strip, FrameworkElement menu)
+    private static void SaveBatteryMenuPreview(FrameworkElement strip, FrameworkElement menu, string fileName = "wireless-battery-menu.png")
     {
         double width = Math.Max(strip.ActualWidth, menu.ActualWidth) + 24;
         double height = strip.ActualHeight + menu.ActualHeight + 32;
@@ -156,9 +204,39 @@ public sealed class MainWindowBatterySourceTests
         bitmap.Render(visual);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(bitmap));
-        using var output = System.IO.File.Create(System.IO.Path.Combine(AppContext.BaseDirectory, "wireless-battery-menu.png"));
+        using var output = System.IO.File.Create(System.IO.Path.Combine(AppContext.BaseDirectory, fileName));
         encoder.Save(output);
     }
+
+    [Theory]
+    [InlineData(100, true, false)]
+    [InlineData(100, true, true)]
+    [InlineData(73, true, true)]
+    [InlineData(73, false, false)]
+    public void BatteryDetailsKeepPowerAndHealthWithoutRepeatingFullyCharged(int percentage, bool pluggedIn, bool charging) => SharedStaTestRunner.RunAsync(async () =>
+    {
+        await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", false,
+            settings => settings.EnableLocalOnlyMode = true,
+            services => services.AddSingleton<IMediaDetectionService>(new FakeMediaDetectionService()));
+        var window = fixture.Window;
+        var battery = new BatteryInfo { Percentage = percentage, IsPluggedIn = pluggedIn, IsCharging = charging };
+        typeof(MainWindow).GetField("_displayedBattery", Private)!.SetValue(window, battery);
+        typeof(MainWindow).GetMethod("RefreshBatteryAccessibleName", Private)!.Invoke(window, null);
+        string summary = (string)typeof(MainWindow).GetMethod("FormatSystemBatteryMenu", Private)!.Invoke(window, [77])!;
+        string help = Assert.IsType<string>(window.BatterySection.ToolTip);
+        Assert.Contains(battery.GetPercentageText(), summary);
+        Assert.Contains(Loc.Get("battery.menu.health", 77), summary);
+        Assert.DoesNotContain(Loc.Get("battery.fullyCharged"), summary);
+        Assert.DoesNotContain(Loc.Get("battery.fullyCharged"), help);
+        Assert.Equal(help, AutomationProperties.GetHelpText(window.BatterySection));
+        if (pluggedIn)
+        {
+            Assert.Contains(Loc.Get("battery.menu.ac"), summary);
+            if (battery.IsFullyCharged) Assert.Contains(Loc.Get("battery.menu.ac"), help);
+        }
+        if (charging && !battery.IsFullyCharged) Assert.Contains(Loc.Get("battery.charging"), summary);
+        if (!pluggedIn && !charging) Assert.Contains(Loc.Get("battery.onBattery"), summary);
+    });
 
     [Fact]
     public void ScreenReaderAndBluetoothIconFollowTheDisplayedSource() => SharedStaTestRunner.RunAsync(async () =>

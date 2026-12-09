@@ -12,14 +12,14 @@ namespace VNotch.Controls;
 internal sealed partial class MenuSurfaceSpring
 {
     [StructLayout(LayoutKind.Sequential)]
-    private struct State
+    internal struct State
     {
         public double ScaleX, ScaleY, X, Y, Opacity;
         public double ScaleXVelocity, ScaleYVelocity, XVelocity, YVelocity, OpacityVelocity;
     }
 
     [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_menu_surface_v2")]
-    private static partial int Step(ref State state, double seconds, byte reduced, out byte settled);
+    internal static partial int Step(ref State state, double seconds, byte reduced, out byte settled);
 
     private static readonly ConditionalWeakTable<FrameworkElement, MenuSurfaceSpring> Motions = new();
     private readonly FrameworkElement _surface;

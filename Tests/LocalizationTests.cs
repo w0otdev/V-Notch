@@ -21,6 +21,28 @@ public sealed class LocalizationTests
     };
 
     [Fact]
+    public void ControlCenterReorderingInstructionsAreTranslatedInEverySupportedLanguage()
+    {
+        string previous = Loc.CurrentLanguage;
+        string[] keys = ["settings.controlCenter.hint", "settings.controlCenter.reorder.hint"];
+        try
+        {
+            Loc.SetLanguage("en");
+            var english = keys.ToDictionary(key => key, Loc.Get);
+            foreach (string language in Languages.Where(language => language != "en"))
+            {
+                Loc.SetLanguage(language);
+                foreach (string key in keys)
+                {
+                    Assert.NotEqual(key, Loc.Get(key));
+                    Assert.NotEqual(english[key], Loc.Get(key));
+                }
+            }
+        }
+        finally { Loc.SetLanguage(previous); }
+    }
+
+    [Fact]
     public void AllSupportedLanguagesHaveTheSameTranslationKeys()
     {
         var englishKeys = Loc.GetKeys("en").OrderBy(key => key, StringComparer.Ordinal).ToArray();

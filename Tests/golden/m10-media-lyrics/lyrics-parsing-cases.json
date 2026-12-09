@@ -114,15 +114,15 @@
   "providerOrderCases": [
     {
       "raw": null,
-      "expected": ["BiniLyrics", "BetterLyrics", "BetterLyrics Portato", "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "LyricsPlus", "SimpMusic", "Unison", "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "LRCLIB", "Musixmatch", "Genius"]
+      "expected": ["BiniLyrics", "BetterLyrics", "BetterLyrics Portato", "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "LyricsPlus", "SimpMusic", "Unison", "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "LRCLIB", "Musixmatch", "Genius", "Qobuzify"]
     },
     {
       "raw": "LRCLIB,NetEase,lrc mux",
-      "expected": ["BiniLyrics", "BetterLyrics", "BetterLyrics Portato", "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "LyricsPlus", "SimpMusic", "Unison", "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "LRCLIB", "Musixmatch", "Genius"]
+      "expected": ["BiniLyrics", "BetterLyrics", "BetterLyrics Portato", "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "LyricsPlus", "SimpMusic", "Unison", "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "LRCLIB", "Musixmatch", "Genius", "Qobuzify"]
     },
     {
       "raw": "LyricsPlus, LRCLIB, unknown, LyricsPlus",
-      "expected": ["LyricsPlus", "LRCLIB", "BiniLyrics", "BetterLyrics", "BetterLyrics Portato", "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "SimpMusic", "Unison", "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "Musixmatch", "Genius"]
+      "expected": ["LyricsPlus", "LRCLIB", "BiniLyrics", "BetterLyrics", "BetterLyrics Portato", "PaxSenix", "PaxSenix: Spotify", "PaxSenix: Musixmatch", "SimpMusic", "Unison", "YouTube captions", "YouTube Music", "Megalobiz", "KuGou", "Musixmatch", "Genius", "Qobuzify"]
     }
   ]
 }

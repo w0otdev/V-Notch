@@ -41,6 +41,11 @@ internal static partial class BackgroundTestWindows
             {
                 Source = new Uri("/V-Notch;component/Controls/AccentThemeResources.xaml", UriKind.Relative)
             });
+        if (!app.Resources.Contains("TooltipCornerRadius"))
+            app.Resources.MergedDictionaries.Add(new ResourceDictionary
+            {
+                Source = new Uri("/V-Notch;component/Controls/TooltipResources.xaml", UriKind.Relative)
+            });
         if (!app.Resources.Contains("SFProDisplay"))
             app.Resources["SFProDisplay"] = VNotch.Services.AppFonts.Get("Segoe UI Emoji, Segoe UI, Arial");
         if (!app.Resources.Contains("SFProText"))

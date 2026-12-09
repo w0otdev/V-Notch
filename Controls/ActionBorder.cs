@@ -4,6 +4,7 @@ using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 
 namespace VNotch.Controls;
 
@@ -11,6 +12,20 @@ namespace VNotch.Controls;
 public class ActionBorder : Border
 {
     private bool _isPressed;
+
+    public static readonly DependencyProperty HitTestPaddingProperty = DependencyProperty.Register(
+        nameof(HitTestPadding), typeof(Thickness), typeof(ActionBorder),
+        new FrameworkPropertyMetadata(new Thickness(), FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public Thickness HitTestPadding
+    {
+        get => (Thickness)GetValue(HitTestPaddingProperty);
+        set => SetValue(HitTestPaddingProperty, value);
+    }
+
+    private Rect InteractionBounds => new(-HitTestPadding.Left, -HitTestPadding.Top,
+        ActualWidth + HitTestPadding.Left + HitTestPadding.Right,
+        ActualHeight + HitTestPadding.Top + HitTestPadding.Bottom);
 
     public event MouseButtonEventHandler? Click;
 
@@ -20,6 +35,19 @@ public class ActionBorder : Border
     public bool FireClickOnPress { get; set; }
 
     public ActionBorder() => Focusable = true;
+
+    protected override void OnRender(DrawingContext dc)
+    {
+        base.OnRender(dc);
+        // Extend WPF's visual hit-test bounds without affecting layout or the visible border.
+        if (HitTestPadding != new Thickness())
+            dc.DrawRectangle(Brushes.Transparent, null, InteractionBounds);
+    }
+
+    protected override HitTestResult? HitTestCore(PointHitTestParameters hitTestParameters) =>
+        HitTestPadding != new Thickness() && InteractionBounds.Contains(hitTestParameters.HitPoint)
+            ? new PointHitTestResult(this, hitTestParameters.HitPoint)
+            : base.HitTestCore(hitTestParameters);
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
@@ -48,7 +76,7 @@ public class ActionBorder : Border
         Point p = e.GetPosition(this);
         bool inside = (ActualWidth <= 0 && ActualHeight <= 0)
             ? IsMouseOver
-            : p.X >= 0 && p.Y >= 0 && p.X <= ActualWidth && p.Y <= ActualHeight;
+            : InteractionBounds.Contains(p);
         if (inside && IsEnabled)
         {
             Click?.Invoke(this, e);

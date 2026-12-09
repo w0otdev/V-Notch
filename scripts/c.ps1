@@ -310,6 +310,7 @@ if ($startStep -le 4) {
     Write-TreeStep "4/8" "Release Build (-warnaserror)"
     if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
         $rustSw = [System.Diagnostics.Stopwatch]::StartNew()
+        & (Join-Path $PSScriptRoot 'Trim-RustTarget.ps1') -PreferredProfile debug,release
         $rustCmd = Invoke-CapturedNative {
             & cargo clippy --manifest-path "$repository/rust/Cargo.toml" --workspace --all-targets -- -D warnings
             if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-core --lib }

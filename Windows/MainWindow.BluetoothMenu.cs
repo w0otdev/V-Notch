@@ -17,11 +17,11 @@ public partial class MainWindow
     private bool _bluetoothRadioChanging;
     private bool IsBluetoothMenuOpen => _bluetoothPopup is { IsOpen: true };
 
-    private void BluetoothStatus_Click(object sender, MouseButtonEventArgs e)
+    private void OpenBluetoothMenu(FrameworkElement anchor)
     {
-        e.Handled = true;
         if (_cleanedUp || !_isExpanded || IsGreetingInteractionBlocked) return;
         if (IsBluetoothMenuOpen) { CloseBluetoothMenu(); return; }
+        BeginStatusMenuSwitch();
         CloseDisplayConfigMenu();
         CloseNetworkConfigMenu();
         CloseBatteryMenu();
@@ -31,18 +31,18 @@ public partial class MainWindow
         menu.Items.Add(view);
         AutomationProperties.SetName(menu, Loc.Get("spotlight.system.bluetooth"));
         KeyboardNavigation.SetTabNavigation(menu, KeyboardNavigationMode.Cycle);
-        var popup = new Popup { PlacementTarget = BluetoothStatusButton, Placement = PlacementMode.Bottom,
+        var popup = new Popup { PlacementTarget = anchor, Placement = PlacementMode.Bottom,
             VerticalOffset = 6, HorizontalOffset = -120, AllowsTransparency = true, StaysOpen = true, Child = menu };
         menu.PreviewKeyDown += (_, key) =>
         {
             if (key.Key != Key.Escape) return;
-            key.Handled = true; CloseBluetoothMenu(); BluetoothStatusButton.Focus();
+            key.Handled = true; CloseBluetoothMenu(); anchor.Focus();
         };
         view.SettingsRequested += () => { CloseBluetoothMenu(); SafeLauncher.TryOpenUrl("ms-settings:bluetooth"); };
         view.RadioRequested += enabled => ChangeBluetoothRadioAsync(view, popup, enabled).SafeFireAndForget("BLUETOOTH-MENU");
-        popup.Opened += (_, _) => menu.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
+        popup = PrepareStatusMenuMotion(popup, menu, anchor, focusMenu: true);
         _bluetoothPopup = popup;
-        popup.IsOpen = true;
+        ShowStatusMenu(menu);
         _bluetoothMenuTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(15) };
         _bluetoothMenuTimer.Tick += (_, _) => RefreshBluetoothMenuAsync(view, popup).SafeFireAndForget("BLUETOOTH-MENU");
         _bluetoothMenuTimer.Start();
@@ -54,7 +54,7 @@ public partial class MainWindow
         await _bluetoothMenuGate.WaitAsync();
         try
         {
-            if (!ReferenceEquals(_bluetoothPopup, popup) || _cleanedUp) return;
+            if (!(ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true) || _cleanedUp) return;
             view.SetLoading(true);
             await Task.WhenAll(RefreshDevicesAsync(view, popup), RefreshRadioAsync(view, popup));
         }
@@ -66,11 +66,11 @@ public partial class MainWindow
         try
         {
             var devices = await BluetoothBatteryService.Instance.GetWirelessReadingsAsync();
-            if (ReferenceEquals(_bluetoothPopup, popup) && !_cleanedUp) view.SetDevices(devices);
+            if ((ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true) && !_cleanedUp) view.SetDevices(devices);
         }
         catch (Exception ex)
         {
-            if (ReferenceEquals(_bluetoothPopup, popup)) view.ShowError("battery.wireless.unavailable");
+            if ((ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true)) view.ShowError("battery.wireless.unavailable");
             RuntimeLog.Warn("BLUETOOTH-MENU", ex.Message);
         }
     }
@@ -80,11 +80,11 @@ public partial class MainWindow
         try
         {
             var snapshot = await Task.Run(() => BluetoothRadioNative.Read());
-            if (ReferenceEquals(_bluetoothPopup, popup) && !_cleanedUp) view.SetRadio(snapshot);
+            if ((ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true) && !_cleanedUp) view.SetRadio(snapshot);
         }
         catch (Exception ex)
         {
-            if (ReferenceEquals(_bluetoothPopup, popup)) view.SetRadio(new(false, false, false));
+            if ((ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true)) view.SetRadio(new(false, false, false));
             RuntimeLog.Warn("BLUETOOTH-MENU", ex.Message);
         }
     }
@@ -98,16 +98,16 @@ public partial class MainWindow
         bool failed = false;
         try
         {
-            if (!ReferenceEquals(_bluetoothPopup, popup) || _cleanedUp) return;
+            if (!(ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true) || _cleanedUp) return;
             view.SetRadioBusy();
             var snapshot = await Task.Run(() => BluetoothRadioNative.Read(enabled ? 2u : 1u));
-            if (ReferenceEquals(_bluetoothPopup, popup)) view.SetRadio(snapshot);
+            if ((ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true)) view.SetRadio(snapshot);
         }
         catch (Exception ex) { failed = true; RuntimeLog.Warn("BLUETOOTH-MENU", ex.Message); }
         finally { _bluetoothRadioChanging = false; _bluetoothMenuGate.Release(); }
-        if (!ReferenceEquals(_bluetoothPopup, popup)) return;
+        if (!(ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true)) return;
         await RefreshBluetoothMenuAsync(view, popup);
-        if (failed && ReferenceEquals(_bluetoothPopup, popup)) view.ShowError("bluetooth.menu.changeFailed");
+        if (failed && (ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true)) view.ShowError("bluetooth.menu.changeFailed");
     }
 
     private void CloseBluetoothMenu()
@@ -116,10 +116,10 @@ public partial class MainWindow
         _bluetoothMenuTimer = null;
         if (_bluetoothPopup is not { } popup) return;
         _bluetoothPopup = null;
-        popup.IsOpen = false;
+        CloseStatusMenuPopup(popup);
     }
     private bool ContainsBluetoothMenuPoint(Point point) =>
-        _bluetoothPopup is { IsOpen: true, Child: ItemsControl menu }
+        _bluetoothPopup is { IsOpen: true } && _statusMenuContent is { } menu
         && menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface
         && ContainsMenuVisualPoint(surface, point);
 }

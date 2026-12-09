@@ -2,7 +2,10 @@
 
 use serde_json::Value;
 
-use crate::foundation::catalog_match::lyrics_normalize_for_matching;
+use crate::foundation::catalog_match::{
+    clean_artist_span, contains_whole_phrase, is_generic_platform_name,
+    lyrics_normalize_for_matching,
+};
 
 use super::matching::strip_title_extras;
 use super::parser::{ParsedLyrics, decode_html_entities};
@@ -47,7 +50,7 @@ pub fn select_catalog_track_id(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Opti
     let root: Value = serde_json::from_slice(bytes).ok()?;
     let items = extract_candidate_array(&root)?;
     let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
-    let norm_a = lyrics_normalize_for_matching(meta.artist);
+    let norm_a = normalize_target_artist(meta.artist);
     let mut best: Option<(i32, String)> = None;
     for item in items {
         let Some(id) = extract_id_str(item) else {
@@ -99,9 +102,36 @@ fn extract_id_str(item: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Validates provider metadata against the original request, including title-only search fallbacks.
+#[must_use]
+pub fn lyrics_candidate_matches(item: &Value, meta: LyricsLookupMeta<'_>) -> bool {
+    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_a = normalize_target_artist(meta.artist);
+    score_json_candidate(item, &norm_t, &norm_a, meta.duration_secs) > 0
+}
+
+fn normalize_target_artist(artist: &str) -> String {
+    let primary = clean_artist_span(artist);
+    if is_generic_platform_name(primary) {
+        String::new()
+    } else {
+        lyrics_normalize_for_matching(primary)
+    }
+}
+
 fn score_json_candidate(item: &Value, norm_t: &str, norm_a: &str, dur_secs: i64) -> i32 {
     let attrs = item.get("attributes").unwrap_or(item);
-    let title = str_any(attrs, &["name", "title", "trackName", "songName", "songTitle"]);
+    let title = str_any(
+        attrs,
+        &[
+            "name",
+            "title",
+            "trackName",
+            "track_name",
+            "songName",
+            "songTitle",
+        ],
+    );
     let artist = extract_candidate_artist(attrs);
     let cand_t = lyrics_normalize_for_matching(&strip_title_extras(&title, false));
     let cand_a = lyrics_normalize_for_matching(&artist);
@@ -128,16 +158,16 @@ fn score_title_artist(cand_t: &str, cand_a: &str, norm_t: &str, norm_a: &str) ->
     }
     let mut score = if cand_t == norm_t {
         100
-    } else if cand_t.contains(norm_t) || norm_t.contains(cand_t) {
+    } else if contains_whole_phrase(cand_t, norm_t) || contains_whole_phrase(norm_t, cand_t) {
         65
     } else {
         return 0;
     };
-    if !norm_a.is_empty() && !cand_a.is_empty() {
-        if cand_a == norm_a || cand_a.contains(norm_a) || norm_a.contains(cand_a) {
+    if !norm_a.is_empty() {
+        if !cand_a.is_empty() && (cand_a == norm_a || contains_whole_phrase(cand_a, norm_a)) {
             score += 60;
         } else {
-            score -= 35;
+            return 0;
         }
     }
     score
@@ -160,15 +190,14 @@ fn extract_candidate_artist(v: &Value) -> String {
         return direct;
     }
     if let Some(arr) = v.get("artists").and_then(Value::as_array) {
-        for a in arr {
-            if let Some(s) = a.as_str() {
-                return s.to_owned();
-            }
-            let n = str_any(a, &["name"]);
-            if !n.is_empty() {
-                return n;
-            }
-        }
+        return arr
+            .iter()
+            .map(|a| {
+                a.as_str()
+                    .map_or_else(|| str_any(a, &["name"]), str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
     }
     String::new()
 }
@@ -193,11 +222,11 @@ pub fn parse_simpmusic_payload(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Prov
         return parse_structured_lyrics_payload(bytes);
     };
     let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
-    let norm_a = lyrics_normalize_for_matching(meta.artist);
+    let norm_a = normalize_target_artist(meta.artist);
     let mut best_line: Option<(i32, ParsedLyrics)> = None;
     let mut best_word: Option<(i32, ParsedLyrics)> = None;
     for item in arr {
-        let sc = score_simpmusic_item(item, &norm_t, &norm_a, meta.duration_secs);
+        let sc = score_json_candidate(item, &norm_t, &norm_a, meta.duration_secs);
         if sc <= 0 {
             continue;
         }
@@ -209,17 +238,6 @@ pub fn parse_simpmusic_payload(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Prov
     best_line.map_or(ProviderPayloadResult::Empty, |(_, l)| {
         ProviderPayloadResult::Parsed(LyricsSyncTier::Line, l)
     })
-}
-
-fn score_simpmusic_item(item: &Value, norm_t: &str, norm_a: &str, dur_secs: i64) -> i32 {
-    let raw_sc = score_json_candidate(item, norm_t, norm_a, dur_secs);
-    if raw_sc > 0 {
-        return raw_sc;
-    }
-    if item.get("videoId").is_some() && item.get("songTitle").is_none() {
-        return 50;
-    }
-    0
 }
 
 fn consider_simpmusic_item(
@@ -313,9 +331,86 @@ fn find_nested_str<'a>(val: Option<&'a Value>, target_key: &str) -> Option<&'a s
 
 /// Extracts the best matching `videoId` from a `YouTube Music` `InnerTube` `/youtubei/v1/search` response.
 #[must_use]
-pub fn extract_ytm_search_video_id(bytes: &[u8]) -> Option<String> {
+pub fn extract_ytm_search_video_id(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Option<String> {
     let root: Value = serde_json::from_slice(bytes).ok()?;
-    find_first_prefixed_str(&root, "videoId", "", 11)
+    let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
+    let norm_a = normalize_target_artist(meta.artist);
+    let mut best = None;
+    select_ytm_search_candidate(&root, &norm_t, &norm_a, &mut best);
+    best.map(|(_, id)| id)
+}
+
+fn select_ytm_search_candidate(
+    value: &Value,
+    norm_t: &str,
+    norm_a: &str,
+    best: &mut Option<(i32, String)>,
+) {
+    if let Some(renderer) = value.get("musicResponsiveListItemRenderer")
+        && let Some(candidate) = score_ytm_search_candidate(renderer, norm_t, norm_a)
+        && best
+            .as_ref()
+            .is_none_or(|(current, _)| candidate.0 > *current)
+    {
+        *best = Some(candidate);
+    }
+    match value {
+        Value::Object(map) => {
+            for child in map.values() {
+                select_ytm_search_candidate(child, norm_t, norm_a, best);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                select_ytm_search_candidate(child, norm_t, norm_a, best);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn score_ytm_search_candidate(
+    renderer: &Value,
+    norm_t: &str,
+    norm_a: &str,
+) -> Option<(i32, String)> {
+    let id = renderer
+        .pointer("/playlistItemData/videoId")
+        .and_then(Value::as_str)?;
+    if id.len() != 11 {
+        return None;
+    }
+    let columns = renderer.get("flexColumns")?.as_array()?;
+    let title = ytm_column_runs(columns.first()?)
+        .iter()
+        .filter_map(|run| run.get("text").and_then(Value::as_str))
+        .collect::<String>();
+    let artist = columns
+        .iter()
+        .skip(1)
+        .flat_map(ytm_column_runs)
+        .filter(|run| {
+            run.pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("UC"))
+        })
+        .filter_map(|run| run.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let score = score_title_artist(
+        &lyrics_normalize_for_matching(&strip_title_extras(&title, false)),
+        &lyrics_normalize_for_matching(&artist),
+        norm_t,
+        norm_a,
+    );
+    (score > 0).then(|| (score, id.to_owned()))
+}
+
+fn ytm_column_runs(column: &Value) -> &[Value] {
+    column
+        .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 /// Extracts the `MPLYt...` lyrics `browseId` from a `YouTube Music` `InnerTube` `/youtubei/v1/next` response.
@@ -391,7 +486,7 @@ fn find_ytm_plain_description(root: &Value) -> Option<String> {
 #[must_use]
 pub fn extract_megalobiz_href(html: &str, meta: LyricsLookupMeta<'_>) -> Option<String> {
     let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
-    let norm_a = lyrics_normalize_for_matching(meta.artist);
+    let norm_a = normalize_target_artist(meta.artist);
     let mut best: Option<(i32, String)> = None;
     let needle = "href=\"/lrc/maker/";
     let mut from = 0usize;
@@ -422,11 +517,14 @@ fn extract_anchor_text(after_quote: &str) -> String {
 
 fn score_megalobiz_anchor(label: &str, href: &str, norm_t: &str, norm_a: &str) -> i32 {
     let norm_l = lyrics_normalize_for_matching(&format!("{label} {href}"));
-    if norm_t.is_empty() || !norm_l.contains(norm_t) {
+    if norm_t.is_empty() || !contains_whole_phrase(&norm_l, norm_t) {
         return 0;
     }
     let mut sc = 80;
-    if !norm_a.is_empty() && norm_l.contains(norm_a) {
+    if !norm_a.is_empty() {
+        if !contains_whole_phrase(&norm_l, norm_a) {
+            return 0;
+        }
         sc += 60;
     }
     sc
@@ -455,7 +553,7 @@ pub fn extract_megalobiz_lrc(html: &str) -> ProviderPayloadResult {
 pub fn extract_genius_song_url(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Option<String> {
     let root: Value = serde_json::from_slice(bytes).ok()?;
     let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
-    let norm_a = lyrics_normalize_for_matching(meta.artist);
+    let norm_a = normalize_target_artist(meta.artist);
     let mut hits = Vec::new();
     collect_genius_results(&root, &mut hits);
     let mut best: Option<(i32, String)> = None;
@@ -606,6 +704,103 @@ fn is_usable_plain_line(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAME_TITLE_META: LyricsLookupMeta<'static> = LyricsLookupMeta {
+        title: "NHIEULUC - Remix Version",
+        artist: "kidsai",
+        duration_secs: 188,
+    };
+
+    #[test]
+    fn catalog_requires_matching_artist_even_when_title_and_duration_match() {
+        for artist in ["Other Artist", "", "kidsaix"] {
+            let bytes = serde_json::to_vec(&serde_json::json!([
+                {"id": "wrong", "title": SAME_TITLE_META.title, "artist": artist, "duration": 188}
+            ]))
+            .unwrap();
+            assert_eq!(select_catalog_track_id(&bytes, SAME_TITLE_META), None);
+        }
+        let bytes = serde_json::to_vec(&serde_json::json!([
+            {"id": "wrong", "title": SAME_TITLE_META.title, "artist": "Other Artist", "duration": 188},
+            {"id": "right", "title": SAME_TITLE_META.title, "artists": [{"name": "Guest"}, {"name": "KIDSAI"}], "duration": 190}
+        ])).unwrap();
+        assert_eq!(
+            select_catalog_track_id(&bytes, SAME_TITLE_META).as_deref(),
+            Some("right")
+        );
+        let meta = LyricsLookupMeta {
+            title: "Song",
+            artist: "Đen Vâu feat. Guest",
+            duration_secs: 0,
+        };
+        assert_eq!(
+            select_catalog_track_id(
+                br#"[{"id":"right","title":"Song","artist":"Den Vau"}]"#,
+                meta
+            )
+            .as_deref(),
+            Some("right")
+        );
+    }
+
+    #[test]
+    fn simpmusic_does_not_bypass_artist_validation_with_video_id() {
+        let bytes = serde_json::to_vec(&serde_json::json!({"data": [
+            {"videoId": "wrong123456", "title": SAME_TITLE_META.title, "artistName": "Other Artist", "syncedLyrics": "[00:01.00] Wrong lyrics"}
+        ]})).unwrap();
+        assert_eq!(
+            parse_simpmusic_payload(&bytes, SAME_TITLE_META),
+            ProviderPayloadResult::Empty
+        );
+        let bytes = serde_json::to_vec(&serde_json::json!({"data": [
+            {"videoId": "wrong123456", "songTitle": SAME_TITLE_META.title, "artistName": "Other Artist", "syncedLyrics": "[00:01.00] Wrong lyrics"},
+            {"videoId": "right123456", "songTitle": SAME_TITLE_META.title, "artistName": "kidsai", "syncedLyrics": "[00:01.00] Correct lyrics"}
+        ]})).unwrap();
+        assert!(matches!(parse_simpmusic_payload(&bytes, SAME_TITLE_META),
+            ProviderPayloadResult::Parsed(_, ref lyrics) if lyrics.text.contains("Correct lyrics")));
+    }
+
+    fn ytm_search_item(id: &str, title: &str, artist: &str) -> Value {
+        serde_json::json!({"musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": id},
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": title}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                    {"text": artist, "navigationEndpoint": {"browseEndpoint": {"browseId": "UCartist"}}}
+                ]}}}
+            ]
+        }})
+    }
+
+    #[test]
+    fn youtube_search_checks_metadata_instead_of_taking_first_video_id() {
+        let wrong = ytm_search_item("wrong123456", SAME_TITLE_META.title, "Other Artist");
+        let right = ytm_search_item("right123456", SAME_TITLE_META.title, "kidsai");
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"contents": [wrong.clone(), right]})).unwrap();
+        assert_eq!(
+            extract_ytm_search_video_id(&bytes, SAME_TITLE_META).as_deref(),
+            Some("right123456")
+        );
+        let bytes = serde_json::to_vec(&serde_json::json!({"contents": [wrong]})).unwrap();
+        assert_eq!(extract_ytm_search_video_id(&bytes, SAME_TITLE_META), None);
+        assert_eq!(
+            extract_ytm_search_video_id(br#"{"videoId":"wrong123456"}"#, SAME_TITLE_META),
+            None
+        );
+    }
+
+    #[test]
+    fn scrapers_reject_same_title_by_another_artist() {
+        let html = r#"<a href="/lrc/maker/nhieuluc-remix-version-123">Other Artist - NHIEULUC - Remix Version</a>"#;
+        assert_eq!(extract_megalobiz_href(html, SAME_TITLE_META), None);
+        let bytes = serde_json::to_vec(&serde_json::json!({"result": {
+            "url": "https://genius.com/wrong-lyrics", "title": SAME_TITLE_META.title,
+            "primary_artist": {"name": "Other Artist"}
+        }}))
+        .unwrap();
+        assert_eq!(extract_genius_song_url(&bytes, SAME_TITLE_META), None);
+    }
 
     #[test]
     fn parses_simpmusic_ytm_megalobiz_musixmatch_and_genius() {

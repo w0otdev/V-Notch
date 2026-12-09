@@ -17,6 +17,31 @@ namespace VNotch.Tests;
 public sealed class SettingsWindowControlTests
 {
     [Fact]
+    public void RestartNoticeDoesNotMoveOrResizeSettingsViewport() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        window.Show();
+        window.UpdateLayout();
+        var viewport = window.SettingsScrollViewer;
+        Point before = viewport.TranslatePoint(new Point(), window.SettingsPane);
+        Size beforeSize = viewport.RenderSize;
+        double beforeOffset = viewport.VerticalOffset;
+        Assert.True(beforeSize.Width > 0 && beforeSize.Height > 0);
+
+        window.ShowRestartBanner();
+        window.UpdateLayout();
+
+        Assert.Equal(Visibility.Visible, window.RestartPromptBanner.Visibility);
+        Assert.Equal(before, viewport.TranslatePoint(new Point(), window.SettingsPane));
+        Assert.Equal(beforeSize, viewport.RenderSize);
+        Assert.Equal(beforeOffset, viewport.VerticalOffset);
+        Assert.Equal(VerticalAlignment.Bottom, window.RestartPromptBanner.VerticalAlignment);
+        Assert.Same(window.SettingsPane, VisualTreeHelper.GetParent(window.RestartPromptBanner));
+        Assert.True(Panel.GetZIndex(window.RestartPromptBanner) > Panel.GetZIndex(viewport));
+    });
+
+    [Fact]
     public void ControlCenterOwnsBatterySettingsAndCapturesIconVisibility() => SharedStaTestRunner.Run(() =>
     {
         using var fixture = new Fixture();
@@ -597,7 +622,7 @@ public sealed class SettingsWindowControlTests
         Assert.Equal(0, window.LyricsProviderList.SelectedIndex);
         window.LyricsProviderDown.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Assert.Equal(
-            "BetterLyrics,BiniLyrics,BetterLyrics Portato,PaxSenix,PaxSenix: Spotify,PaxSenix: Musixmatch,LyricsPlus,SimpMusic,Unison,YouTube captions,YouTube Music,Megalobiz,KuGou,LRCLIB,Musixmatch,Genius",
+            "BetterLyrics,BiniLyrics,BetterLyrics Portato,PaxSenix,PaxSenix: Spotify,PaxSenix: Musixmatch,LyricsPlus,SimpMusic,Unison,YouTube captions,YouTube Music,Megalobiz,KuGou,LRCLIB,Musixmatch,Genius,Qobuzify",
             window.ReadSettingsFromUi().LyricsProviderPriority);
         Assert.Equal(1, window.LyricsProviderList.SelectedIndex);
         Assert.Equal(1.0, window.LyricsProviderUp.Opacity, 2);

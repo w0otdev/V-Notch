@@ -2571,6 +2571,7 @@ dependencies = [
 name = "vnotch-ffi"
 version = "2.5.1"
 dependencies = [
+ "base64",
  "crossbeam-channel",
  "hidapi",
  "p256",

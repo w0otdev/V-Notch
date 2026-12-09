@@ -1,4 +1,4 @@
-//! Async HTTP upstream clients for all 16 synced and fallback lyrics providers.
+//! Async HTTP upstream clients for all 17 synced and fallback lyrics providers.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -13,9 +13,10 @@ use vnotch_core::lyrics::{
     ParsedLyrics, ProviderPayloadResult, classify_sync_tier, decode_krc_to_utf8,
     extract_genius_lyrics_html, extract_genius_song_url, extract_megalobiz_href,
     extract_megalobiz_lrc, extract_ytm_lyrics_browse_id, extract_ytm_search_video_id,
-    generate_search_candidates, parse_lyrics, parse_musixmatch_macro_payload,
-    parse_musixmatch_richsync_envelope, parse_simpmusic_payload, parse_structured_lyrics_payload,
-    parse_ytm_browse_lyrics, select_catalog_track_id, strip_title_extras,
+    generate_search_candidates, lyrics_candidate_matches, parse_lyrics,
+    parse_musixmatch_macro_payload, parse_musixmatch_richsync_envelope, parse_simpmusic_payload,
+    parse_structured_lyrics_payload, parse_ytm_browse_lyrics, select_catalog_track_id,
+    strip_title_extras,
 };
 use vnotch_core::media::youtube::{YoutubeParseKind, parse_youtube_payload};
 
@@ -124,6 +125,7 @@ async fn dispatch_provider(
         LyricsProvider::Lrclib => fetch_lrclib_candidates(client, &ctx.req).await,
         LyricsProvider::Musixmatch => fetch_musixmatch_direct(client, ctx).await,
         LyricsProvider::Genius => fetch_genius(client, ctx).await,
+        LyricsProvider::Qobuzify => fetch_qobuzify(client, ctx).await,
     }
 }
 
@@ -283,6 +285,30 @@ async fn fetch_betterlyrics(
     };
     maybe.map_or(ProviderOutcome::Miss, |b| {
         wrap_payload_outcome(name, parse_structured_lyrics_payload(&b))
+    })
+}
+
+async fn fetch_qobuzify(client: &Client, ctx: &SharedLookupContext) -> ProviderOutcome {
+    let title = strip_title_extras(&ctx.req.title, false);
+    let url = if ctx.spotify_id.is_empty() {
+        Url::parse_with_params(
+            "https://api.qobuzify.app/v2/track",
+            &[("name", title.as_str()), ("artist", ctx.req.artist.trim())],
+        )
+    } else {
+        Url::parse_with_params(
+            "https://api.qobuzify.app/v2/track",
+            &[("spotifyId", ctx.spotify_id.as_str())],
+        )
+    };
+    let Ok(url) = url else {
+        return ProviderOutcome::Miss;
+    };
+    let Ok(maybe) = get_https_bytes(client, url, None, TIMEOUT_FAST).await else {
+        return ProviderOutcome::Cooldown;
+    };
+    maybe.map_or(ProviderOutcome::Miss, |bytes| {
+        wrap_payload_outcome("Qobuzify", parse_structured_lyrics_payload(&bytes))
     })
 }
 
@@ -520,8 +546,20 @@ async fn search_ytm_video_id(client: &Client, req: &LyricsFetchRequestJson) -> O
         "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
         "context": ytm_web_remix_context()
     });
-    let bytes = post_ytm_json(client, "https://music.youtube.com/youtubei/v1/search", &body).await?;
-    extract_ytm_search_video_id(&bytes)
+    let bytes = post_ytm_json(
+        client,
+        "https://music.youtube.com/youtubei/v1/search",
+        &body,
+    )
+    .await?;
+    extract_ytm_search_video_id(
+        &bytes,
+        LyricsLookupMeta {
+            title: &req.title,
+            artist: &req.artist,
+            duration_secs: req.duration_seconds,
+        },
+    )
 }
 
 fn ytm_web_remix_context() -> serde_json::Value {
@@ -689,7 +727,7 @@ async fn fetch_lrclib_one(
             return hit;
         }
     }
-    fetch_lrclib_search(client, title, artist, req.duration_seconds).await
+    fetch_lrclib_search(client, title, artist, req).await
 }
 
 async fn fetch_lrclib_exact(
@@ -714,7 +752,17 @@ async fn fetch_lrclib_exact(
         return ProviderOutcome::Cooldown;
     };
     maybe.map_or(ProviderOutcome::Miss, |b| {
-        wrap_payload_outcome("LRCLIB", parse_structured_lyrics_payload(&b))
+        let Ok(item) = serde_json::from_slice::<serde_json::Value>(&b) else {
+            return ProviderOutcome::Miss;
+        };
+        pick_best_lrclib_item(
+            &[item],
+            LyricsLookupMeta {
+                title: &req.title,
+                artist: &req.artist,
+                duration_secs: req.duration_seconds,
+            },
+        )
     })
 }
 
@@ -722,7 +770,7 @@ async fn fetch_lrclib_search(
     client: &Client,
     title: &str,
     artist: &str,
-    duration_seconds: i64,
+    req: &LyricsFetchRequestJson,
 ) -> ProviderOutcome {
     let Ok(url) = Url::parse_with_params(
         "https://lrclib.net/api/search",
@@ -739,12 +787,25 @@ async fn fetch_lrclib_search(
     let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else {
         return ProviderOutcome::Miss;
     };
-    pick_best_lrclib_item(&arr, duration_seconds)
+    pick_best_lrclib_item(
+        &arr,
+        LyricsLookupMeta {
+            title: &req.title,
+            artist: &req.artist,
+            duration_secs: req.duration_seconds,
+        },
+    )
 }
 
-fn pick_best_lrclib_item(items: &[serde_json::Value], duration_seconds: i64) -> ProviderOutcome {
+fn pick_best_lrclib_item(
+    items: &[serde_json::Value],
+    meta: LyricsLookupMeta<'_>,
+) -> ProviderOutcome {
     let mut best: Option<(i64, &str)> = None;
     for item in items {
+        if !lyrics_candidate_matches(item, meta) {
+            continue;
+        }
         let Some(synced) = item
             .get("syncedLyrics")
             .and_then(serde_json::Value::as_str)
@@ -752,7 +813,7 @@ fn pick_best_lrclib_item(items: &[serde_json::Value], duration_seconds: i64) -> 
         else {
             continue;
         };
-        let Some(diff) = lrclib_duration_diff(item, duration_seconds) else {
+        let Some(diff) = lrclib_duration_diff(item, meta.duration_secs) else {
             continue;
         };
         if best.is_none_or(|(b_diff, _)| diff < b_diff) {
@@ -942,5 +1003,33 @@ fn catalog_query(req: &LyricsFetchRequestJson) -> CatalogQuery<'_> {
         target_ms: req.duration_seconds.max(0) * 1000,
         context_bytes: &[],
         context_id: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lrclib_search_keeps_original_artist_when_query_falls_back_to_title_only() {
+        let meta = LyricsLookupMeta {
+            title: "NHIEULUC - Remix Version",
+            artist: "kidsai",
+            duration_secs: 188,
+        };
+        let wrong = serde_json::json!({
+            "trackName": meta.title, "artistName": "Other Artist", "duration": 188,
+            "syncedLyrics": "[00:01.00] Wrong lyrics"
+        });
+        assert!(matches!(
+            pick_best_lrclib_item(std::slice::from_ref(&wrong), meta),
+            ProviderOutcome::Miss
+        ));
+        let right = serde_json::json!({
+            "trackName": meta.title, "artistName": "kidsai", "duration": 190,
+            "syncedLyrics": "[00:01.00] Correct lyrics"
+        });
+        assert!(matches!(pick_best_lrclib_item(&[wrong, right], meta),
+            ProviderOutcome::Hit(ref hit) if hit.entry.lyrics.text.contains("Correct lyrics")));
     }
 }

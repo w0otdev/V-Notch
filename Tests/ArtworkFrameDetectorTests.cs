@@ -10,9 +10,94 @@ namespace VNotch.Tests;
 public sealed class ArtworkFrameDetectorTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void DoesNotTreatBrightRoundSubjectOrHorizonAsAnInsetCover(bool horizon)
+    [InlineData(0, false, false)]
+    [InlineData(512, false, false)]
+    [InlineData(320, false, false)]
+    [InlineData(0, true, false)]
+    [InlineData(512, true, false)]
+    [InlineData(320, true, false)]
+    [InlineData(512, true, true)]
+    [InlineData(320, false, true)]
+    public void InsetCoverWithMixedContrastEdgesExcludesTheOuterBackground(int decodeWidth, bool smartCrop, bool forceCenter)
+    {
+        SharedStaTestRunner.Run(() =>
+        {
+            var source = new BitmapImage();
+            source.BeginInit();
+            source.UriSource = new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Fixtures", "mixed-contrast-artwork.png"));
+            source.CacheOption = BitmapCacheOption.OnLoad;
+            source.DecodePixelWidth = decodeWidth;
+            source.EndInit();
+            source.Freeze();
+
+            var bounds = ArtworkFrameDetector.DetectFrame(source);
+            Assert.True(bounds.HasValue);
+            Assert.InRange(bounds.Value.X / (double)source.PixelWidth, .275, .30);
+            Assert.InRange(bounds.Value.Y / (double)source.PixelHeight, .055, .09);
+            Assert.InRange((bounds.Value.X + bounds.Value.Width) / (double)source.PixelWidth, .675, .70);
+            Assert.InRange((bounds.Value.Y + bounds.Value.Height) / (double)source.PixelHeight, .92, .95);
+
+            using var service = new MediaArtworkService { EnableSmartCrop = smartCrop };
+            var cropped = service.CropToSquare(source, "YouTube", forceCenter);
+            Assert.NotNull(cropped);
+            Assert.Equal(cropped.PixelWidth, cropped.PixelHeight);
+            Assert.InRange(cropped.PixelWidth / (double)source.PixelWidth, .38, .42);
+            var expected = new CroppedBitmap(source, new Int32Rect(
+                bounds.Value.X + (bounds.Value.Width - cropped.PixelWidth) / 2,
+                bounds.Value.Y + (bounds.Value.Height - cropped.PixelHeight) / 2,
+                cropped.PixelWidth, cropped.PixelHeight));
+            Assert.Equal(ReadPixels(expected), ReadPixels(cropped));
+        });
+    }
+
+    private static byte[] ReadPixels(BitmapSource source)
+    {
+        int stride = (source.PixelWidth * source.Format.BitsPerPixel + 7) / 8;
+        byte[] pixels = new byte[stride * source.PixelHeight];
+        source.CopyPixels(pixels, stride, 0);
+        return pixels;
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(512, false)]
+    [InlineData(320, false)]
+    [InlineData(0, true)]
+    [InlineData(512, true)]
+    [InlineData(320, true)]
+    public void DarkCoverOnRedMatKeepsItsFrameInsteadOfTheDecorations(int decodeWidth, bool smartCrop)
+    {
+        SharedStaTestRunner.Run(() =>
+        {
+            var source = new BitmapImage();
+            source.BeginInit();
+            source.UriSource = new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Fixtures", "red-mat-artwork.png"));
+            source.CacheOption = BitmapCacheOption.OnLoad;
+            source.DecodePixelWidth = decodeWidth;
+            source.EndInit();
+            source.Freeze();
+
+            var bounds = ArtworkFrameDetector.DetectFrame(source);
+            Assert.True(bounds.HasValue);
+            Assert.InRange(bounds.Value.X / (double)source.PixelWidth, .34, .37);
+            Assert.InRange(bounds.Value.Y / (double)source.PixelHeight, .18, .23);
+            Assert.InRange((bounds.Value.X + bounds.Value.Width) / (double)source.PixelWidth, .62, .66);
+            Assert.InRange((bounds.Value.Y + bounds.Value.Height) / (double)source.PixelHeight, .79, .84);
+
+            using var service = new MediaArtworkService { EnableSmartCrop = smartCrop };
+            var cropped = service.CropToSquare(source, "YouTube");
+            Assert.NotNull(cropped);
+            Assert.Equal(cropped.PixelWidth, cropped.PixelHeight);
+            Assert.InRange(cropped.PixelWidth / (double)source.PixelWidth, .26, .32);
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void DoesNotTreatRoundSubjectOrHorizonAsAnInsetCover(bool horizon, bool darkSubject)
     {
         SharedStaTestRunner.Run(() =>
         {
@@ -23,7 +108,7 @@ public sealed class ArtworkFrameDetectorTests
                 {
                     bool bright = horizon ? y > 45 : Math.Pow(x - 192, 2) + Math.Pow(y - 108, 2) < 85 * 85;
                     int i = (y * width + x) * 4;
-                    byte value = bright ? (byte)160 : (byte)(15 + (x + y) % 30);
+                    byte value = bright != darkSubject ? (byte)160 : (byte)(15 + (x + y) % 30);
                     pixels[i] = pixels[i + 1] = pixels[i + 2] = value;
                     pixels[i + 3] = 255;
                 }

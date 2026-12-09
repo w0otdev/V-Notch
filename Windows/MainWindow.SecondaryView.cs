@@ -179,10 +179,18 @@ public partial class MainWindow
     }
 
 
+    private void NavIcon_HoverChanged(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        UpdateNavIconsActiveState();
+    }
+
     private void AnimateNavIconOpacity(FrameworkElement? icon, double targetOpacity, bool animate)
     {
-        if (icon == null) return;
+        if (icon != null) AnimateIconOpacity(icon, icon.IsMouseOver ? 1 : targetOpacity, animate);
+    }
 
+    private void AnimateIconOpacity(FrameworkElement icon, double targetOpacity, bool animate)
+    {
         // An old HoldEnd clock overrides local opacity, even when the icon
         // currently looks correct. Remove it before applying the new state.
         double currentOpacity = icon.Opacity;

@@ -35,13 +35,14 @@ public sealed class ChangelogBlurWave : FrameworkElement
         Unloaded += (_, _) => Stop();
     }
 
-    internal void Capture(FrameworkElement viewport, Orientation axis, bool forward)
+    internal void Capture(FrameworkElement viewport, Orientation axis, bool forward, bool skipRapidRequests = true,
+        Size? snapshotSize = null, Brush? backdrop = null)
     {
-        var size = RenderSize;
+        var size = snapshotSize ?? RenderSize;
         long now = Stopwatch.GetTimestamp();
         bool rapid = _lastRequest != 0 && Stopwatch.GetElapsedTime(_lastRequest, now).TotalMilliseconds < 110;
         _lastRequest = now;
-        if (rapid || !IsEnabled || !viewport.IsVisible || size.Width < 1 || size.Height < 1 ||
+        if ((skipRapidRequests && rapid) || !IsEnabled || !viewport.IsVisible || size.Width < 1 || size.Height < 1 ||
             AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation)
         {
             Stop();
@@ -54,7 +55,7 @@ public sealed class ChangelogBlurWave : FrameworkElement
         var visual = new DrawingVisual();
         using (var dc = visual.RenderOpen())
         {
-            dc.DrawRectangle(Backdrop, null, bounds);
+            dc.DrawRectangle(backdrop ?? Backdrop, null, bounds);
             var viewbox = new Rect(TranslatePoint(new Point(), viewport) + VisualTreeHelper.GetOffset(viewport), size);
             dc.DrawRectangle(new VisualBrush(viewport)
             {
@@ -68,6 +69,15 @@ public sealed class ChangelogBlurWave : FrameworkElement
         sharp.Freeze();
         var soft = MakeSoftSample(sharp, size);
         Stop();
+
+        // Resize only after capturing: layout cancels the displayed wave, which
+        // must remain part of the snapshot when a menu switch is interrupted.
+        if (snapshotSize.HasValue)
+        {
+            Width = size.Width;
+            Height = size.Height;
+            UpdateLayout();
+        }
 
         bool vertical = axis == Orientation.Vertical;
         double length = vertical ? size.Height : size.Width;

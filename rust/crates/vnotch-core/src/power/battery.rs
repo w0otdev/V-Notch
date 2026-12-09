@@ -315,7 +315,7 @@ const HEADPHONE_KEYWORDS: &[&str] = &[
 ];
 
 const SPEAKER_KEYWORDS: &[&str] = &[
-    "speaker", "soundbar", "jbl", "marshall", "harman", "sonos", "ue boom", "flip",
+    "speaker", "soundbar", "jbl", "marshall", "harman", "sonos", "ue boom", "flip", "f380x",
 ];
 
 const KEYBOARD_KEYWORDS: &[&str] = &["keyboard", "keychron", "k380", "mx keys"];

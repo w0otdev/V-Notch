@@ -17,7 +17,6 @@ namespace VNotch;
 public partial class MainWindow
 {
     private Popup? _displayConfigPopup;
-    private Popup? _closingDisplayPopup;
     private ItemsControl? _displayConfigMenu;
     private Slider? _displayBrightnessSlider;
     private MenuItem? _nightLightRow;
@@ -49,7 +48,7 @@ public partial class MainWindow
         AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((_, e) =>
         {
             if (_displayConfigPopup is not { IsOpen: true }) return;
-            if (e.OriginalSource is Visual v && (ReferenceEquals(v, DisplayStatusButton) || v.IsDescendantOf(DisplayStatusButton))) return;
+            if (IsStatusMenuTriggerUnderMouse()) return;
             CloseDisplayConfigMenu();
         }), handledEventsToo: true);
         RefreshDisplayAccessibleName();
@@ -82,7 +81,7 @@ public partial class MainWindow
     {
         if (_cleanedUp || !_isExpanded || !_settings.ShowDisplayIndicator || IsGreetingInteractionBlocked) return;
         if (_displayConfigPopup is { IsOpen: true }) { CloseDisplayConfigMenu(); return; }
-        FinishClosingDisplayPopupImmediately();
+        BeginStatusMenuSwitch();
         CloseBatteryMenu();
         CloseNetworkConfigMenu();
         CloseBluetoothMenu();
@@ -160,32 +159,16 @@ public partial class MainWindow
                     : 0;
             }));
         };
+        popup = PrepareStatusMenuMotion(popup, menu, DisplayStatusButton, focusMenu: true);
         _displayConfigPopup = popup;
         _displayConfigMenu = menu;
         _displayBrightnessSlider = slider;
         _nightLightRow = nightLight;
         _nightLightOptionsView = nightOptions;
         _displayThemeRow = theme;
-        menu.ApplyTemplate();
-        if (menu.Template?.FindName("MenuSurface", menu) is FrameworkElement initialSurface)
-        {
-            initialSurface.VerticalAlignment = VerticalAlignment.Top;
-            if (!AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation) initialSurface.Opacity = 0;
-        }
-        popup.Opened += (_, _) =>
-        {
-            menu.ApplyTemplate();
-            EnsureFloatingMenuTopmost(menu);
-            // Placement and initial layout must finish before resolving the opening anchor.
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
-            {
-                if (!ReferenceEquals(_displayConfigPopup, popup) || !popup.IsOpen) return;
-                if (menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface)
-                    ClipboardTray.AnimateMenuSurface(surface, DisplayStatusButton, fresh: true);
-            }));
-            menu.Focus();
-        };
-        popup.IsOpen = true;
+        if (menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface)
+            surface.VerticalAlignment = VerticalAlignment.Top;
+        ShowStatusMenu(menu);
         nint window = new WindowInteropHelper(this).Handle;
         LoadDisplayControlsAsync(menu, window).SafeFireAndForget("DISPLAY-LOAD");
     }
@@ -324,44 +307,15 @@ public partial class MainWindow
     private void CloseDisplayConfigMenu(bool animate = true)
     {
         var popup = _displayConfigPopup;
-        var menu = _displayConfigMenu;
         _displayConfigPopup = null;
         _displayConfigMenu = null;
         _nightLightRow = null;
         _nightLightOptionsView = null;
         _displayThemeRow = null;
         _displayBrightnessSlider = null;
-        if (popup is not { IsOpen: true })
-        {
-            if (!animate || _cleanedUp) FinishClosingDisplayPopupImmediately();
-            return;
-        }
-        FinishClosingDisplayPopupImmediately();
+        if (popup is not { IsOpen: true }) return;
         _displayMenuInteractionUntilTick = Environment.TickCount64 + 180;
-        if (!animate || _cleanedUp || menu?.Template?.FindName("MenuSurface", menu) is not FrameworkElement surface)
-        {
-            popup.IsOpen = false;
-            return;
-        }
-        menu.IsHitTestVisible = false;
-        if (menu.IsKeyboardFocusWithin) Keyboard.ClearFocus();
-        _closingDisplayPopup = popup;
-        MenuSurfaceSpring.Close(surface, () =>
-        {
-            if (!ReferenceEquals(_closingDisplayPopup, popup)) return;
-            _closingDisplayPopup = null;
-            popup.IsOpen = false;
-        });
-    }
-
-    private void FinishClosingDisplayPopupImmediately()
-    {
-        var popup = _closingDisplayPopup;
-        _closingDisplayPopup = null;
-        if (popup == null) return;
-        if (popup.Child is ItemsControl menu && menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface)
-            MenuSurfaceSpring.Reset(surface);
-        popup.IsOpen = false;
+        CloseStatusMenuPopup(popup, animate);
     }
 
     private bool ContainsDisplayMenuPoint(Point point)

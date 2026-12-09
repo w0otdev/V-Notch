@@ -14,7 +14,6 @@ public sealed class SmartThumbnailCropService : IDisposable
 {
     private const int MinImageDimension = 64;
     private const int MinAspectDelta = 10;
-    private const int ObjectDetectionMinSize = 96;
     private const uint IdleTimeoutMs = 5000;
     private const uint MaxCacheEntries = 24;
 
@@ -202,7 +201,7 @@ public sealed class SmartThumbnailCropService : IDisposable
             return null;
         }
 
-        bool allowObjectDetection = useObjectDetection && targetSquareSize > ObjectDetectionMinSize && TryInitialize();
+        bool allowObjectDetection = useObjectDetection && targetSquareSize >= MinImageDimension && TryInitialize();
         int stride = checked(width * 4);
         int byteLen = checked(stride * height);
         byte[] pixels = ArrayPool<byte>.Shared.Rent(byteLen);

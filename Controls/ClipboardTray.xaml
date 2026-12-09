@@ -108,16 +108,6 @@
     </Setter.Value>
    </Setter>
   </Style>
-  <Style TargetType="ToolTip">
-   <Setter Property="FontFamily" Value="{StaticResource SFProDisplay}"/>
-   <Setter Property="FontWeight" Value="Bold"/>
-   <Setter Property="FontSize" Value="12"/>
-   <Setter Property="Foreground" Value="#F2F2F7"/>
-   <Setter Property="Background" Value="#F2161620"/>
-   <Setter Property="BorderBrush" Value="#25FFFFFF"/>
-   <Setter Property="BorderThickness" Value="1"/>
-   <Setter Property="Padding" Value="8,4"/>
-  </Style>
 
   <!-- Base Glass Button -->
   <Style x:Key="TrayButton" TargetType="Button">

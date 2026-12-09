@@ -75,7 +75,7 @@ public partial class MainWindow
         bool lowBattery = battery.HasBattery && battery.Percentage is >= 0 and <= 20 && !battery.IsPowerConnected;
         bool charging = battery.HasBattery && battery.IsCharging && !battery.IsFullyCharged;
         bool externalPower = battery.IsPowerConnected && !charging;
-        AnimateBrushTransition(BatteryFill, lowBattery ? _brushLowBattery : _brushWhite);
+        UpdateBatteryGlyphOpacity();
         AnimateBrushTransition(BatteryPercent, lowBattery ? _brushLowBattery : UiPalette.PrimaryBrush);
         AnimateChargingBolt(charging);
         BatteryPlug.Visibility = externalPower ? Visibility.Visible : Visibility.Collapsed;
@@ -104,8 +104,7 @@ public partial class MainWindow
             : battery.HasBattery ? battery.DeviceName : Loc.Get("settings.batteryDevice.unavailable", battery.DeviceName);
         string description = battery == null ? name : $"{name}, {battery.GetPercentageText()}";
         System.Windows.Automation.AutomationProperties.SetName(BatterySection, description);
-        string? powerStatus = battery?.IsFullyCharged == true ? "battery.fullyCharged"
-            : battery?.IsCharging == true ? "battery.charging"
+        string? powerStatus = battery?.IsCharging == true && !battery.IsFullyCharged ? "battery.charging"
             : battery?.IsPluggedIn == true ? "battery.menu.ac"
             : null;
         string help = powerStatus == null ? description : $"{description} · {Loc.Get(powerStatus)}";
@@ -372,6 +371,12 @@ public partial class MainWindow
 
         System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(colorAnimation, VNotch.Services.AnimationConfig.TargetFps);
         animatedBrush.BeginAnimation(SolidColorBrush.ColorProperty, colorAnimation);
+    }
+
+    private void UpdateBatteryGlyphOpacity()
+    {
+        bool charging = _displayedBattery is { HasBattery: true, IsCharging: true, IsFullyCharged: false };
+        AnimateIconOpacity(BatteryGlyph, charging || BatterySection.IsMouseOver ? 1 : 0.45, animate: true);
     }
 
     private void AnimateChargingBolt(bool show)

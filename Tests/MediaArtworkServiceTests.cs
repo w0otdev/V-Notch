@@ -198,38 +198,71 @@ public sealed class MediaArtworkServiceTests : IDisposable
         Assert.Null(result);
     }
 
-    [Fact]
-    public void CropToSquare_SpotifySmtcLogoCard_CropsBottomLogoAndLeavesCleanCoverIntact()
+    [Theory]
+    [InlineData("SoundCloud")]
+    [InlineData("Apple Music")]
+    [InlineData("TIDAL")]
+    [InlineData("Deezer")]
+    [InlineData("Bandcamp")]
+    public void MusicServicesKeepOriginalArtwork(string platform)
     {
         using var service = new MediaArtworkService();
+        var card = CreateSpotifySmtcCardBitmap([92, 86, 85, 255]);
+        var landscape = new CroppedBitmap(card, new System.Windows.Int32Rect(0, 0, 300, 200));
+        landscape.Freeze();
+        foreach (bool smartCrop in new[] { false, true })
+        {
+            service.EnableSmartCrop = smartCrop;
+            Assert.Same(card, service.CropToSquare(card, platform));
+            Assert.Same(card, service.CropToSquare(card, platform, forceCenterCrop: true));
+            Assert.Same(landscape, service.CropToSquare(landscape, platform));
+            Assert.Same(landscape, service.CropToSquare(landscape, platform, forceCenterCrop: true));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SpotifyRemovesOnlyTheLogoCardAndPreservesCleanCovers(bool smartCrop)
+    {
+        using var service = new MediaArtworkService { EnableSmartCrop = smartCrop };
         foreach (byte[] backdrop in new[] { new byte[] { 92, 86, 85, 255 }, new byte[] { 6, 6, 6, 255 } })
         {
             var card = CreateSpotifySmtcCardBitmap(backdrop);
-            var cropped = service.CropToSquare(card, "Spotify");
+            var cropped = service.CropToSquare(card, "Spotify", forceCenterCrop: true);
             Assert.NotNull(cropped);
             Assert.Equal(198, cropped.PixelWidth);
             Assert.Equal(198, cropped.PixelHeight);
-
-            byte[] outPx = new byte[198 * 198 * 4];
-            cropped.CopyPixels(outPx, 198 * 4, 0);
-            Assert.Equal(220, outPx[2]); // R from cover, zero logo white pixels
+            var expected = new CroppedBitmap(card, new System.Windows.Int32Rect(51, 30, 198, 198));
+            byte[] expectedPixels = new byte[198 * 198 * 4];
+            byte[] actualPixels = new byte[expectedPixels.Length];
+            expected.CopyPixels(expectedPixels, 198 * 4, 0);
+            cropped.CopyPixels(actualPixels, 198 * 4, 0);
+            Assert.Equal(expectedPixels, actualPixels);
+            Assert.Equal(actualPixels, Pixels(service.CropToSquare(card, "spotify")!));
+            Assert.Same(cropped, service.CropToSquare(cropped, "Spotify"));
         }
-
-        byte[] cleanBytes = new byte[300 * 300 * 4];
-        for (int i = 0; i < cleanBytes.Length; i += 4)
+        byte[] coverPixels = new byte[300 * 300 * 4];
+        for (int i = 0; i < coverPixels.Length; i += 4)
         {
-            cleanBytes[i] = 200;
-            cleanBytes[i + 1] = 100;
-            cleanBytes[i + 2] = 40;
-            cleanBytes[i + 3] = 255;
+            coverPixels[i] = 200;
+            coverPixels[i + 1] = 100;
+            coverPixels[i + 2] = 40;
+            coverPixels[i + 3] = 255;
         }
-        var clean = BitmapSource.Create(
-            300, 300, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, cleanBytes, 300 * 4);
+        var clean = BitmapSource.Create(300, 300, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, coverPixels, 300 * 4);
         clean.Freeze();
-        var cleanCropped = service.CropToSquare(clean, "Spotify");
-        Assert.NotNull(cleanCropped);
-        Assert.Equal(300, cleanCropped.PixelWidth);
-        Assert.Equal(300, cleanCropped.PixelHeight);
+        Assert.Same(clean, service.CropToSquare(clean, "Spotify", forceCenterCrop: true));
+        var landscape = new CroppedBitmap(clean, new System.Windows.Int32Rect(0, 0, 300, 200));
+        landscape.Freeze();
+        Assert.Same(landscape, service.CropToSquare(landscape, "Spotify"));
+    }
+
+    private static byte[] Pixels(BitmapSource source)
+    {
+        byte[] pixels = new byte[source.PixelWidth * source.PixelHeight * 4];
+        source.CopyPixels(pixels, source.PixelWidth * 4, 0);
+        return pixels;
     }
 
     private static BitmapSource CreateSpotifySmtcCardBitmap(byte[] backdropBgra)

@@ -21,6 +21,7 @@ public partial class MainWindow
     {
         if (_cleanedUp || !_isExpanded || !_settings.ShowBatteryIndicator || IsGreetingInteractionBlocked) return;
         bool toggledOff = IsBatteryMenuOpen && ReferenceEquals(_batteryPopup?.PlacementTarget, anchor);
+        if (!toggledOff) BeginStatusMenuSwitch();
         CloseBatteryMenu();
         if (toggledOff) return;
         CloseDisplayConfigMenu();
@@ -47,21 +48,7 @@ public partial class MainWindow
             StaysOpen = true,
             Child = menu
         };
-        menu.ApplyTemplate();
-        if (menu.Template?.FindName("MenuSurface", menu) is FrameworkElement initialSurface
-            && !AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation)
-            initialSurface.Opacity = 0;
-        popup.Opened += (_, _) =>
-        {
-            EnsureFloatingMenuTopmost(menu);
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
-            {
-                if (!ReferenceEquals(_batteryPopup, popup) || !popup.IsOpen) return;
-                if (menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface)
-                    ClipboardTray.AnimateMenuSurface(surface, anchor, fresh: true);
-            }));
-            menu.Focus();
-        };
+        popup = PrepareStatusMenuMotion(popup, menu, anchor, focusMenu: true);
         menu.PreviewKeyDown += (_, e) =>
         {
             if (e.Key != Key.Escape) return;
@@ -70,9 +57,9 @@ public partial class MainWindow
             anchor.Focus();
         };
         _batteryPopup = popup;
-        if (!isSystemIndicator) PopulateWirelessDevicesMenu(menu);
+        if (!isSystemIndicator) PopulateWirelessDevicesMenu(menu, anchor);
         else PopulateBatteryMenu(menu, popup);
-        popup.IsOpen = true;
+        ShowStatusMenu(menu);
     }
 
     private void PopulateBatteryMenu(ItemsControl menu, Popup popup)
@@ -113,7 +100,7 @@ public partial class MainWindow
         {
             var (plans, active, capacity) = await Task.Run(() =>
                 (PowerPlanNative.ReadPlans(), PowerPlanNative.ReadActive(), PowerPlanNative.ReadBatteryHealth()));
-            if (!ReferenceEquals(_batteryPopup, popup)) return;
+            if ((!ReferenceEquals(_batteryPopup, popup) || !ReferenceEquals(_statusMenuContent, menu))) return;
             health = capacity;
             _refreshBatteryMenuSummary?.Invoke();
             if (plans.Count == 0) return;
@@ -151,7 +138,7 @@ public partial class MainWindow
                 foreach (var row in rows) row.Item.IsEnabled = false;
                 var (activated, selected) = await Task.Run(() =>
                     (PowerPlanNative.TryActivate(id), PowerPlanNative.ReadActive()));
-                if (!ReferenceEquals(_batteryPopup, popup)) return;
+                if ((!ReferenceEquals(_batteryPopup, popup) || !ReferenceEquals(_statusMenuContent, menu))) return;
                 foreach (var row in rows)
                 {
                     row.Item.IsEnabled = true;
@@ -163,7 +150,7 @@ public partial class MainWindow
         }
     }
 
-    private void PopulateWirelessDevicesMenu(ItemsControl menu)
+    private void PopulateWirelessDevicesMenu(ItemsControl menu, ActionBorder anchor)
     {
         AutomationProperties.SetName(menu, "Bluetooth");
         var rows = new StackPanel();
@@ -175,6 +162,11 @@ public partial class MainWindow
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
         });
         menu.Items.Add(CreateMenuSeparator());
+        var bluetooth = CreateNetworkActionItem(Loc.Get("spotlight.system.bluetooth"), "WirelessBluetoothIconGeometry", "",
+            () => OpenBluetoothMenu(anchor));
+        bluetooth.Style = (Style)FindResource("DisplayControlMenuItemStyle");
+        bluetooth.IsTabStop = true;
+        menu.Items.Add(bluetooth);
         var settings = CreateNetworkActionItem(Loc.Get("battery.wireless.bluetoothSettings"), "TraySettingsIconGeometry", "", () =>
         {
             CloseBatteryMenu();
@@ -210,8 +202,11 @@ public partial class MainWindow
             row.Children.Add(value);
             var badge = new Border
             {
-                Width = 24, Height = 24, CornerRadius = new CornerRadius(12),
-                VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0),
+                Width = 24,
+                Height = 24,
+                CornerRadius = new CornerRadius(12),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0),
                 Background = (Brush)FindResource("DeviceMenuBadgeBrush"),
                 Child = CreateWirelessBatteryGlyph(reading, 14)
             };
@@ -222,8 +217,8 @@ public partial class MainWindow
             label.TextWrapping = TextWrapping.NoWrap;
             label.TextTrimming = TextTrimming.CharacterEllipsis;
             var surface = new Border { Style = (Style)FindResource("DeviceMenuRowStyle"), Child = row };
-            surface.ToolTip = $"{label.Text} · {WirelessBatteryDetails(reading)}";
-            AutomationProperties.SetName(surface, (string)surface.ToolTip);
+            surface.ToolTip = $"{label.Text}\n{WirelessBatteryDetails(reading)}";
+            AutomationProperties.SetName(surface, $"{label.Text} · {WirelessBatteryDetails(reading)}");
             row.Children.Add(label);
             rows.Children.Add(surface);
         }
@@ -238,8 +233,7 @@ public partial class MainWindow
         var values = new List<string>();
         if (battery.HasBattery && battery.Percentage >= 0) values.Add(battery.GetPercentageText());
         if (battery.IsPluggedIn) values.Add(Loc.Get("battery.menu.ac"));
-        if (battery.IsFullyCharged) values.Add(Loc.Get("battery.fullyCharged"));
-        else if (battery.IsCharging) values.Add(Loc.Get("battery.charging"));
+        if (battery.IsCharging && !battery.IsFullyCharged) values.Add(Loc.Get("battery.charging"));
         else if (battery.HasBattery && !battery.IsPluggedIn) values.Add(Loc.Get("battery.onBattery"));
         string status = values.Count == 0 ? Loc.Get("settings.batteryDevice.system") : string.Join(" · ", values);
         return health is int value ? $"{status}\n{Loc.Get("battery.menu.health", value)}" : status;
@@ -259,14 +253,21 @@ public partial class MainWindow
         if (_batteryPopup is not { } popup) return;
         _batteryPopup = null;
         _refreshBatteryMenuSummary = null;
-        if (!_cleanedUp && !AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation
+        CloseStatusMenuPopup(popup);
+    }
+
+    private void CloseStatusMenuPopup(Popup popup, bool animate = true)
+    {
+        if (_statusMenuSwitching) return;
+        StopStatusMenuMotion();
+        if (animate && !_cleanedUp && !AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation
             && InputManager.Current.MostRecentInputDevice is not KeyboardDevice)
             popup.PopupAnimation = PopupAnimation.Fade;
         popup.IsOpen = false;
     }
 
     private bool ContainsBatteryMenuPoint(Point point) =>
-        _batteryPopup is { IsOpen: true, Child: ItemsControl menu }
+        _batteryPopup is { IsOpen: true } && _statusMenuContent is { } menu
         && menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface
         && ContainsMenuVisualPoint(surface, point);
 }

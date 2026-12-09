@@ -175,7 +175,6 @@ public partial class MainWindow : Window
 
     private static readonly SolidColorBrush _brushCharging = CreateFrozenBrush(48, 209, 88);
     private static readonly SolidColorBrush _brushLowBattery = CreateFrozenBrush(255, 59, 48);
-    private static readonly SolidColorBrush _brushWhite = VNotch.Services.UiPalette.PrimaryBrush;
     private static readonly SolidColorBrush _brushBlack = CreateFrozenBrush(0, 0, 0);
     private static readonly SolidColorBrush _brushTransparent = CreateFrozenBrush(0, 0, 0, 0);
 
@@ -219,11 +218,10 @@ public partial class MainWindow : Window
         Func<AudioMixerService>? audioMixerFactory = null, Func<IVolumeService>? volumeFactory = null)
     {
         InitializeComponent();
-        SettingsButton.AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((sender, e) =>
-        {
-            if (e.ChangedButton == MouseButton.Left)
-                Settings_Click(sender, e);
-        }), handledEventsToo: true);
+        EnableControlIconHover(NetworkStatusButton);
+        EnableControlIconHover(DisplayStatusButton);
+        EnableControlIconHover(SettingsButton);
+        EnableControlIconHover(UpdateNotificationButton);
         InitializeShellCornerRadiusSync();
         MusicCompactContent.Loaded += (_, _) => { MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset; MusicCompactContent.LayoutUpdated += CacheCompactThumbnailRestOffset; };
         MusicCompactContent.Unloaded += (_, _) => MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset;
@@ -351,7 +349,7 @@ public partial class MainWindow : Window
         };
         _updateCheckTimer.Tick += UpdateCheckTimer_Tick;
 
-        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || _isUpdateTooltipOpen || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen || IsBluetoothMenuOpen ||
+        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || _isUpdateTooltipOpen || TooltipHelper.IsOpenFor(this) || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen || IsBluetoothMenuOpen ||
             (_clipboardTrayView?.IsContextMenuOpen ?? false) || DateTime.UtcNow < _suspendTopmostUntilUtc;
         _zOrderManager = new ZOrderManager(
             getHwnd: () => _hwnd,
@@ -436,7 +434,7 @@ public partial class MainWindow : Window
     {
         _hoverCollapseTimer.Stop();
         if (IsScreenCaptureActive) return;
-        if (IsKeyboardFocusWithin) return;
+        if (IsKeyboardFocusWithin || _isControlCenterDragging) return;
         _hoverCollapseTimer.Interval = TimeSpan.FromMilliseconds(_settings.HoverCollapseDelay);
 
         if (_isDebugViewLocked || _isSecondaryView || _spotlightMorphSessionActive || _spotlightMorphOwnsNotchVisibility || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen || IsBluetoothMenuOpen) return;
@@ -693,6 +691,7 @@ public partial class MainWindow : Window
     {
         if (_cleanedUp) return;
         _cleanedUp = true;
+        EndControlCenterDrag(commit: false);
         SettingsPreparation.Close();
         StopLiquidGlass();
         _moduleHost.StopAll();
@@ -1914,6 +1913,7 @@ public partial class MainWindow : Window
 
     private void NotchWrapper_MouseLeave(object sender, MouseEventArgs e)
     {
+        if (_isControlCenterDragging) return;
         CancelUncapturedNotchDrag();
         if (IsScreenCaptureActive)
         {
@@ -1977,6 +1977,7 @@ public partial class MainWindow : Window
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
+            if (_isControlCenterDragging) return;
             _hoverThumbnailDelayTimer.Stop();
             if (IsScreenCaptureActive)
             {
@@ -2094,6 +2095,14 @@ public partial class MainWindow : Window
         ToggleBatteryMenu(BatterySection);
     }
 
+    private void EnableControlIconHover(Border button)
+    {
+        if (button.Child is not Viewbox glyph) return;
+        glyph.Opacity = 0.45;
+        button.MouseEnter += (_, _) => AnimateIconOpacity(glyph, 1, animate: true);
+        button.MouseLeave += (_, _) => AnimateIconOpacity(glyph, 0.45, animate: true);
+    }
+
     private void BatterySection_MouseEnter(object sender, MouseEventArgs e)
     {
         AnimateBatteryHover(true);
@@ -2107,6 +2116,13 @@ public partial class MainWindow : Window
     private void AnimateBatteryHover(bool isHovered)
     {
         if (BatterySectionScale == null) return;
+        UpdateBatteryGlyphOpacity();
+        if (AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation)
+        {
+            BatterySectionScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            BatterySectionScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            return;
+        }
 
         double targetScale = isHovered ? 1.1 : 1.0;
         var dur = isHovered ? TimeSpan.FromMilliseconds(220) : TimeSpan.FromMilliseconds(280);

@@ -168,7 +168,7 @@ public partial class MainWindow
         }
 
         UpdateIconBrush.BeginAnimation(SolidColorBrush.ColorProperty, null);
-        UpdateIconBrush.Color = Color.FromRgb(48, 209, 88);
+        UpdateIconBrush.Opacity = 1;
 
         var fadeIn = new DoubleAnimation
         {
@@ -259,7 +259,7 @@ public partial class MainWindow
         }
 
         UpdateIconBrush.BeginAnimation(SolidColorBrush.ColorProperty, null);
-        UpdateIconBrush.Color = Color.FromRgb(48, 209, 88);
+        UpdateIconBrush.Opacity = 1;
 
         if (_updatePulseTimer == null)
         {
@@ -280,10 +280,7 @@ public partial class MainWindow
             return;
         }
         double elapsedMs = (DateTime.UtcNow - _updatePulseStartedAtUtc).TotalMilliseconds;
-        if (vn_animation_compute_update_pulse_rgb(elapsedMs, out byte r, out byte g, out byte b) == 0)
-        {
-            UpdateIconBrush.Color = Color.FromRgb(r, g, b);
-        }
+        UpdateIconBrush.Opacity = 0.75 + 0.25 * Math.Cos(elapsedMs * Math.PI / 900);
     }
 
     private void StopUpdatePulseAnimation() => StopUpdatePulseAnimationCore();
@@ -296,7 +293,7 @@ public partial class MainWindow
             _updatePulseTimer.Dispose();
             _updatePulseTimer = null;
         }
-        if (UpdateIconBrush != null) { UpdateIconBrush.BeginAnimation(SolidColorBrush.ColorProperty, null); UpdateIconBrush.Color = Color.FromRgb(48, 209, 88); }
+        if (UpdateIconBrush != null) { UpdateIconBrush.BeginAnimation(SolidColorBrush.ColorProperty, null); UpdateIconBrush.Opacity = 1; }
     }
 
     private void UpdateNotification_Click(object sender, MouseButtonEventArgs e)

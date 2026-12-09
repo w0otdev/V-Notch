@@ -165,6 +165,10 @@ zeroize = { version = "1.9", features = ["derive"] }
 criterion = "0.7"
 proptest = "1.12"
 
+[profile.dev]
+incremental = false
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -183,7 +187,6 @@ opt-level = 1
 debug = 0
 lto = false
 codegen-units = 256
-incremental = true
 
 [profile.dev-fast.package."*"]
 opt-level = 2

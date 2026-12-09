@@ -118,26 +118,23 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         public readonly ArtworkFingerprint Fingerprint;
         public readonly bool ForceCenterCrop;
         public readonly bool SmartCropEnabled;
-        public readonly bool IsSpotify;
 
-        public CropCacheKey(ArtworkFingerprint fingerprint, bool forceCenterCrop, bool smartCropEnabled, bool isSpotify)
+        public CropCacheKey(ArtworkFingerprint fingerprint, bool forceCenterCrop, bool smartCropEnabled)
         {
             Fingerprint = fingerprint;
             ForceCenterCrop = forceCenterCrop;
             SmartCropEnabled = smartCropEnabled;
-            IsSpotify = isSpotify;
         }
 
         public bool Equals(CropCacheKey other) =>
             Fingerprint.Equals(other.Fingerprint) &&
             ForceCenterCrop == other.ForceCenterCrop &&
-            SmartCropEnabled == other.SmartCropEnabled &&
-            IsSpotify == other.IsSpotify;
+            SmartCropEnabled == other.SmartCropEnabled;
 
         public override bool Equals(object? obj) => obj is CropCacheKey other && Equals(other);
 
         public override int GetHashCode() =>
-            HashCode.Combine(Fingerprint, ForceCenterCrop, SmartCropEnabled, IsSpotify);
+            HashCode.Combine(Fingerprint, ForceCenterCrop, SmartCropEnabled);
     }
 
     private static readonly Dictionary<CropCacheKey, (WeakReference<BitmapSource> Image, long Bytes, DateTime LastAccessedUtc)> _cropCache = new();
@@ -150,16 +147,27 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
     {
         try
         {
-            // SoundCloud supplies finished cover art; preserve its framing and bypass crop analysis/cache.
-            if (MediaPlatformExtensions.ParsePlatform(mediaSource) == MediaPlatform.SoundCloud)
+            var platform = MediaPlatformExtensions.ParsePlatform(mediaSource);
+            if (platform == MediaPlatform.Spotify)
+            {
+                // Spotify can wrap the original cover in a branded SMTC card.
+                var coverBounds = DetectSpotifyCoverBounds(source, source.PixelWidth, source.PixelHeight);
+                if (coverBounds is not { Width: > 0, Height: > 0 } cover)
+                    return source;
+
+                var cleanCover = new CroppedBitmap(source, cover);
+                cleanCover.Freeze();
+                return DetachCrop(cleanCover);
+            }
+            if (platform is MediaPlatform.SoundCloud or
+                MediaPlatform.AppleMusic or MediaPlatform.Tidal or MediaPlatform.Deezer or MediaPlatform.Bandcamp)
                 return source;
 
             int width = source.PixelWidth;
             int height = source.PixelHeight;
 
-            bool isSpotify = MediaPlatformExtensions.ParsePlatform(mediaSource) == MediaPlatform.Spotify;
             bool smartCropEnabled = EnableSmartCrop;
-            var cacheKey = new CropCacheKey(ArtworkFingerprint.Create(source), forceCenterCrop, smartCropEnabled, isSpotify);
+            var cacheKey = new CropCacheKey(ArtworkFingerprint.Create(source), forceCenterCrop, smartCropEnabled);
             lock (_cropCacheLock)
             {
                 if (_cropCache.TryGetValue(cacheKey, out var cached) && cached.Image.TryGetTarget(out var image))
@@ -174,18 +182,6 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 $"src={width}x{height} aspect={(double)width / height:F2} mediaSource='{mediaSource}' forceCenterCrop={forceCenterCrop} smartEnabled={EnableSmartCrop} smartAvail={_smartCropAvailable}");
 
             double srcAspect = (double)width / height;
-            if (isSpotify && Math.Abs(srcAspect - 1.0) < 0.05 &&
-                DetectSpotifyCoverBounds(source, width, height) is { } spotifyRect &&
-                spotifyRect.Width > 0 && spotifyRect.Height > 0 &&
-                (spotifyRect.Width < width || spotifyRect.Height < height))
-            {
-                RuntimeLog.Log(CropPathLogTag,
-                    $"spotify-smtc-cover ({spotifyRect.X},{spotifyRect.Y},{spotifyRect.Width}x{spotifyRect.Height}) from {width}x{height}");
-                var spotifyCropped = new CroppedBitmap(source, spotifyRect);
-                spotifyCropped.Freeze();
-                return CacheCropResult(cacheKey, spotifyCropped);
-            }
-
             var artworkFrame = ArtworkFrameDetector.DetectFrame(source);
             if (artworkFrame == null && Math.Abs(srcAspect - 1.0) < 0.02 && !forceCenterCrop)
             {
@@ -194,6 +190,11 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             }
 
             var contentRect = artworkFrame ?? DetectContentBounds(source, width, height);
+            if (artworkFrame.HasValue)
+            {
+                RuntimeLog.Log(CropPathLogTag,
+                    $"inset-cover rect=({contentRect.X},{contentRect.Y},{contentRect.Width}x{contentRect.Height}) source={width}x{height}");
+            }
             BitmapSource workingSource = source;
 
             if (contentRect.Width < width * 0.95 || contentRect.Height < height * 0.95)
@@ -209,7 +210,8 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             double zoom = aspect is >= 0.9 and <= 1.1 ? 1.0 : 0.97;
             int squareSize = (int)(Math.Min(width, height) * zoom);
 
-            Int32Rect rect = DetermineCropRect(workingSource, width, height, squareSize, forceCenterCrop, smartCropEnabled);
+            // An inset cover already has deliberate framing; do not let detections reframe it.
+            Int32Rect rect = DetermineCropRect(workingSource, width, height, squareSize, forceCenterCrop || artworkFrame.HasValue, smartCropEnabled);
 
             if (ReferenceEquals(workingSource, source) && rect.X == 0 && rect.Y == 0 && rect.Width == width && rect.Height == height)
             {

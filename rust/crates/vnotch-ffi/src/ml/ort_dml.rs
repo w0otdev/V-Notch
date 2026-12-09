@@ -513,7 +513,7 @@ impl SmartCropEngine {
             return Ok(None);
         }
         let eff_params = CropRequestParams {
-            use_object_detection: params.use_object_detection && params.target_square_size > 96,
+            use_object_detection: params.use_object_detection && params.target_square_size >= 64,
             ..params
         };
         let key = (

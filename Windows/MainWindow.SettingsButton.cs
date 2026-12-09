@@ -12,6 +12,7 @@ public partial class MainWindow
         // Other expanded views keep the button in the shared corner host.
         bool inTray = view == NotchView.Secondary;
         SettingsButton.Width = SettingsButton.Height = inTray ? 28 : 26;
+        SettingsButton.HitTestPadding = new Thickness(inTray ? 0 : 4);
         SettingsButton.CornerRadius = new CornerRadius(inTray ? 14 : 12);
         ContentControl host = inTray
             ? ClipboardTrayView.SettingsButtonHost : SharedSettingsHost;

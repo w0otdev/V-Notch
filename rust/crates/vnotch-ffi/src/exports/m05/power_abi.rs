@@ -14,9 +14,7 @@ use super::pods::{
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
-use crate::sys::m05::wireless_battery;
-use crate::sys::m05::{BtNotifyCommandInput, PowerBtMonitorHost};
-use crate::sys::m05::wireless_battery;
+use crate::sys::m05::{BtNotifyCommandInput, PowerBtMonitorHost, wireless_battery};
 
 static POWER_BT_HOSTS: HandleRegistry<PowerBtMonitorHost> = HandleRegistry::new();
 

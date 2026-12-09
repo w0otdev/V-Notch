@@ -769,15 +769,7 @@ public partial class MainWindow
         if (!showBattery) CloseBatteryMenu();
         if (!showNetwork) CloseNetworkConfigMenu();
         if (!showDisplay) CloseDisplayConfigMenu();
-        if (!showNetwork) CloseBluetoothMenu();
-        BluetoothStatusButton.IsHitTestVisible = showNetwork;
-        BluetoothStatusButton.Focusable = showNetwork;
-        if (showNetwork) BluetoothStatusButton.Visibility = Visibility.Visible;
-        RetargetChromeValue(BluetoothStatusButton, OpacityProperty, showNetwork ? 1 : 0, duration, animate, () =>
-        {
-            if (version == _statusBarRevealVersion && !showNetwork) BluetoothStatusButton.Visibility = Visibility.Collapsed;
-        });
-        RetargetChromeValue(BluetoothStatusTranslate, TranslateTransform.YProperty, showNetwork ? restY : -6, duration, animate);
+        if (!showBattery) CloseBluetoothMenu();
 
         if (!show || !showUpdate)
         {
@@ -913,7 +905,7 @@ public partial class MainWindow
                 if (UpdateIconBrush != null)
                 {
                     UpdateIconBrush.BeginAnimation(SolidColorBrush.ColorProperty, null);
-                    UpdateIconBrush.Color = Color.FromRgb(48, 209, 88);
+                    UpdateIconBrush.Opacity = 1;
                 }
                 StartUpdatePulseAnimation();
             }

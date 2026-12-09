@@ -21,9 +21,9 @@ namespace VNotch;
 
 public partial class MainWindow
 {
-    private static readonly SolidColorBrush NetworkActiveGlyphBrush = CreateFrozenBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush NetworkMutedGlyphBrush = CreateFrozenBrush(Color.FromArgb(0x73, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush NetworkInactiveArcBrush = CreateFrozenBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush NetworkActiveGlyphBrush = UiPalette.PrimaryBrush;
+    private static readonly SolidColorBrush NetworkMutedGlyphBrush = CreateFrozenBrush(Color.FromArgb(0xBD, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush NetworkInactiveArcBrush = CreateFrozenBrush(Color.FromArgb(0x7C, 0xFF, 0xFF, 0xFF));
 
     private NetworkNative.VnNetworkHeaderPod _networkHeader;
     private string _networkPrimaryTitle = string.Empty;
@@ -32,13 +32,10 @@ public partial class MainWindow
     private bool _networkButtonHooked;
     private int _networkHeaderRefreshQueued;
     private Popup? _networkConfigPopup;
-    private Popup? _closingNetworkPopup;
     private ItemsControl? _networkConfigMenu;
     private long _networkMenuInteractionUntilTick;
     private int _networkMenuRefreshVersion;
     private string _lastMeasuredLatencyText = string.Empty;
-    private object? _networkMenuEntranceToken;
-    private object? _networkMenuCloseToken;
     private bool _airplaneModeChanging;
 
     internal bool IsNetworkMenuOpen =>
@@ -97,74 +94,19 @@ public partial class MainWindow
         }
 
         CloseNetworkConfigMenu(animate: false);
-        FinishClosingNetworkPopupImmediately();
     }
 
     private void CloseNetworkConfigMenu(bool animate = true)
     {
-        _networkMenuEntranceToken = null;
         var popup = _networkConfigPopup;
         var menu = _networkConfigMenu;
         _networkConfigPopup = null;
         _networkConfigMenu = null;
 
-        if (menu != null)
-        {
-            CloseAllNetworkSubmenus(menu, animate && !_cleanedUp);
-        }
-
-        if (popup == null || !popup.IsOpen)
-        {
-            return;
-        }
-
-        FinishClosingNetworkPopupImmediately();
-
+        if (menu != null) CloseAllNetworkSubmenus(menu, animate: false);
+        if (popup is not { IsOpen: true }) return;
         _networkMenuInteractionUntilTick = Environment.TickCount64 + 180;
-        if (!animate || _cleanedUp ||
-            AnimationConfig.ReduceMotion ||
-            !AnimationConfig.ClientAreaAnimation ||
-            menu?.Template?.FindName("MenuSurface", menu) is not FrameworkElement surface)
-        {
-            popup.PopupAnimation = PopupAnimation.None;
-            popup.IsOpen = false;
-            return;
-        }
-
-        menu.IsHitTestVisible = false;
-        if (menu.IsKeyboardFocusWithin) Keyboard.ClearFocus();
-        _closingNetworkPopup = popup;
-        var closeToken = new object();
-        _networkMenuCloseToken = closeToken;
-        MenuSurfaceSpring.Close(surface, () =>
-        {
-            if (!ReferenceEquals(_networkMenuCloseToken, closeToken)) return;
-            _networkMenuCloseToken = null;
-            if (ReferenceEquals(_closingNetworkPopup, popup))
-            {
-                _closingNetworkPopup = null;
-            }
-
-            CloseAllNetworkSubmenus(menu, animate: false);
-            popup.IsOpen = false;
-        });
-    }
-
-    private void FinishClosingNetworkPopupImmediately()
-    {
-        _networkMenuCloseToken = null;
-        var closing = _closingNetworkPopup;
-        _closingNetworkPopup = null;
-        if (closing == null) return;
-
-        if (closing.Child is ItemsControl closingMenu)
-        {
-            CloseAllNetworkSubmenus(closingMenu, animate: false);
-            if (closingMenu.Template?.FindName("MenuSurface", closingMenu) is FrameworkElement closingSurface)
-                MenuSurfaceSpring.Reset(closingSurface);
-        }
-
-        closing.IsOpen = false;
+        CloseStatusMenuPopup(popup, animate);
     }
 
     private static void CloseAllNetworkSubmenus(ItemsControl parent, bool animate = true)
@@ -269,8 +211,7 @@ public partial class MainWindow
             NetworkEthernetGlyph.Visibility = Visibility.Visible;
             NetworkOfflineGlyph.Visibility = Visibility.Collapsed;
 
-            Brush fill = hasInternet ? NetworkActiveGlyphBrush : NetworkMutedGlyphBrush;
-            NetworkEthernetPath.Fill = fill;
+            EthernetIconView.Opacity = hasInternet ? 1 : NetworkMutedGlyphBrush.Color.A / 255d;
             NetworkEthernetNoInternetSlash.Visibility = hasInternet ? Visibility.Collapsed : Visibility.Visible;
         }
         else
@@ -392,8 +333,7 @@ public partial class MainWindow
     private void MainWindow_PreviewMouseDownForNetworkMenu(object sender, MouseButtonEventArgs e)
     {
         if (_networkConfigPopup is not { IsOpen: true }) return;
-        if (ReferenceEquals(e.OriginalSource, NetworkStatusButton) ||
-            (e.OriginalSource is Visual v && NetworkStatusButton != null && v.IsDescendantOf(NetworkStatusButton)))
+        if (IsStatusMenuTriggerUnderMouse())
         {
             return;
         }
@@ -456,6 +396,7 @@ public partial class MainWindow
     private void OpenNetworkConfigMenuImmediate()
     {
         if (_cleanedUp || !_isExpanded || !_settings.ShowNetworkIndicator) return;
+        BeginStatusMenuSwitch();
         CloseBatteryMenu();
         CloseDisplayConfigMenu();
         CloseBluetoothMenu();
@@ -465,7 +406,6 @@ public partial class MainWindow
             CloseNetworkConfigMenu(animate: false);
         }
 
-        FinishClosingNetworkPopupImmediately();
 
         _lastMeasuredLatencyText = string.Empty;
         var initialSnapshot = BuildImmediateMenuSnapshot();
@@ -473,7 +413,7 @@ public partial class MainWindow
         _networkConfigPopup = popup;
         _networkConfigMenu = menu;
         _networkMenuInteractionUntilTick = Environment.TickCount64 + 120;
-        popup.IsOpen = true;
+        ShowStatusMenu(menu);
 
         // Hydrate live Wi-Fi scan, adapter states, and latency asynchronously in-place while open.
         RefreshOpenNetworkMenuAsync(measureLatency: true).SafeFireAndForget("NETWORK-MENU-REFRESH");
@@ -597,8 +537,7 @@ public partial class MainWindow
             Focusable = false,
             Child = menu
         };
-        popup.Opened += NetworkConfigPopup_Opened;
-        popup.Closed += NetworkConfigPopup_Closed;
+        popup = PrepareStatusMenuMotion(popup, menu, NetworkStatusButton, focusMenu: false);
         return (popup, menu);
     }
 
@@ -1418,38 +1357,11 @@ public partial class MainWindow
         }
     }
 
-    private void NetworkConfigPopup_Opened(object? sender, EventArgs e)
-    {
-        if (sender is not Popup { Child: ItemsControl menu } popup) return;
-        _networkMenuInteractionUntilTick = Environment.TickCount64 + 240;
-
-        popup.PopupAnimation = PopupAnimation.None;
-        menu.ApplyTemplate();
-        EnsureFloatingMenuTopmost(menu);
-
-        if (menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface)
-        {
-            var token = new object();
-            _networkMenuEntranceToken = token;
-            if (!AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation)
-            {
-                surface.BeginAnimation(OpacityProperty, null);
-                surface.Opacity = 0;
-            }
-
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
-            {
-                if (!ReferenceEquals(_networkMenuEntranceToken, token) || !popup.IsOpen) return;
-                ClipboardTray.AnimateMenuSurface(surface, NetworkStatusButton, fresh: true);
-            }));
-        }
-    }
-
     private void NetworkConfigPopup_Closed(object? sender, EventArgs e)
     {
         _networkMenuInteractionUntilTick = Environment.TickCount64 + 180;
 
-        if (sender is Popup { Child: ItemsControl menu })
+        if (sender is Popup && _statusMenuContent is { } menu)
         {
             CloseAllNetworkSubmenus(menu, animate: false);
             if (menu.Template?.FindName("MenuSurface", menu) is FrameworkElement surface)

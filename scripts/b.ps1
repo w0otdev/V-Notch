@@ -180,6 +180,7 @@ if (-not $TestedNativeArtifactDirectory) {
         exit 1
     }
     $rustRoot = Join-Path $repoRoot 'rust'
+    & (Join-Path $PSScriptRoot 'Trim-RustTarget.ps1') -PreferredProfile release
     $rustSw = [System.Diagnostics.Stopwatch]::StartNew()
     Push-Location -LiteralPath $rustRoot
     try {

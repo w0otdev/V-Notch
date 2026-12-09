@@ -1,10 +1,49 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 
 namespace VNotch.Services;
 
 public static class TooltipHelper
 {
+    private static readonly HashSet<ToolTip> OpenTooltips = [];
+
+    static TooltipHelper()
+    {
+        EventManager.RegisterClassHandler(typeof(ToolTip), ToolTip.OpenedEvent,
+            new RoutedEventHandler(OnOpened));
+        EventManager.RegisterClassHandler(typeof(ToolTip), ToolTip.ClosedEvent,
+            new RoutedEventHandler(OnClosed));
+        EventManager.RegisterClassHandler(typeof(ToolTip), FrameworkElement.UnloadedEvent,
+            new RoutedEventHandler(OnClosed));
+    }
+
+    internal static void Initialize() { }
+
+    internal static bool IsOpenFor(Window window) => OpenTooltips.Any(tooltip =>
+        tooltip.PlacementTarget is DependencyObject target && Window.GetWindow(target) == window);
+
+    private static void OnOpened(object sender, RoutedEventArgs e)
+    {
+        var tooltip = (ToolTip)sender;
+        OpenTooltips.Add(tooltip);
+        if (tooltip.Placement != PlacementMode.Bottom) return;
+
+        tooltip.CustomPopupPlacementCallback = static (popupSize, targetSize, offset) =>
+        {
+            // The template's shadow margin supplies the gap from the hovered control.
+            double x = (targetSize.Width - popupSize.Width) / 2 + offset.X;
+            return
+            [
+                new(new Point(x, targetSize.Height + offset.Y), PopupPrimaryAxis.Horizontal),
+                new(new Point(x, -popupSize.Height + offset.Y), PopupPrimaryAxis.Horizontal)
+            ];
+        };
+        tooltip.SetCurrentValue(ToolTip.PlacementProperty, PlacementMode.Custom);
+    }
+
+    private static void OnClosed(object sender, RoutedEventArgs e) => OpenTooltips.Remove((ToolTip)sender);
+
     public static void SetLocalizedTooltip(FrameworkElement element, string localizationKey)
     {
         if (element == null || string.IsNullOrEmpty(localizationKey))
@@ -16,9 +55,7 @@ public static class TooltipHelper
             var tooltip = new ToolTip
             {
                 Content = tooltipText,
-                Tag = localizationKey,
-                Placement = System.Windows.Controls.Primitives.PlacementMode.Mouse,
-                Style = CreateTooltipStyle()
+                Tag = localizationKey
             };
             element.ToolTip = tooltip;
         }
@@ -42,34 +79,5 @@ public static class TooltipHelper
 
             RefreshTooltips(child);
         }
-    }
-
-    private static Style CreateTooltipStyle()
-    {
-        var style = new Style(typeof(ToolTip));
-
-        style.Setters.Add(new Setter(ToolTip.BackgroundProperty,
-            new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(240, 30, 30, 30))));
-
-        style.Setters.Add(new Setter(ToolTip.ForegroundProperty,
-            VNotch.Services.UiPalette.PrimaryBrush));
-
-        style.Setters.Add(new Setter(ToolTip.BorderBrushProperty,
-            new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(100, 255, 255, 255))));
-
-        style.Setters.Add(new Setter(ToolTip.BorderThicknessProperty, new Thickness(1)));
-
-        style.Setters.Add(new Setter(ToolTip.PaddingProperty, new Thickness(8, 4, 8, 4)));
-
-        style.Setters.Add(new Setter(ToolTip.FontSizeProperty, 12.0));
-
-        style.Setters.Add(new Setter(Control.FontFamilyProperty,
-            VNotch.SetupFonts.SFProDisplayFont));
-
-        style.Setters.Add(new Setter(ToolTip.HasDropShadowProperty, true));
-
-        style.Setters.Add(new Setter(ToolTip.MaxWidthProperty, 300.0));
-
-        return style;
     }
 }

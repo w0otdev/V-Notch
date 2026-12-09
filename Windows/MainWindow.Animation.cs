@@ -1246,9 +1246,10 @@ public partial class MainWindow
             AnimateThumbnailExpandOverlay(compactThumbnailRestOffset);
         }
 
+        bool returningFromAiUsage = fromView == NotchView.AiUsage && effectiveTarget == NotchView.Media;
         var motion = new VNotch.Models.TransitionMotionConfig(
-            Duration: _dur500,
-            Easing: _easeAppleOut,
+            Duration: returningFromAiUsage ? _dur400 : _dur500,
+            Easing: returningFromAiUsage ? _easeAppleInOut : _easeAppleOut,
             TargetFps: animFps,
             ReduceMotion: AnimationConfig.ReduceMotion
         );
@@ -1859,7 +1860,7 @@ public partial class MainWindow
             if (allowCompactChrome && !deferCompactThumbnailReveal && !_isThumbnailCollapseAnimating)
             {
                 ResetCompactThumbnailRestingState();
-            CompactThumbnailBorder.BeginAnimation(OpacityProperty, null);
+                CompactThumbnailBorder.BeginAnimation(OpacityProperty, null);
                 CompactThumbnailBorder.Visibility = Visibility.Visible;
                 CompactThumbnailBorder.Opacity = 1;
             }
