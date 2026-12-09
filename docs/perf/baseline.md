@@ -1,0 +1,78 @@
+# Đo nền hiệu năng — 09/12/2026
+
+Trạng thái: **dừng tại bước đo nền vì lệnh test nền thất bại**. Chưa sửa mã sản phẩm, test, dependency hoặc cấu hình build.
+
+## Mã nguồn và môi trường
+
+- Thư mục: D:/CodeShii/V-Notch.
+- Nhánh nguồn: development; nhánh mới: perf/overnight-audit.
+- Commit đo nền: d49bf8eab6dcd0e6b1e65b88b6397c5ff5324b6d.
+- Khi kiểm tra ban đầu, repo đang merge; reflog cho thấy merge được hoàn tất bởi tiến trình khác trước khi tạo nhánh. Agent không giải quyết conflict, abort merge hay sửa lịch sử. Working tree sạch ngay sau khi tạo nhánh và trước khi viết báo cáo.
+- Thời gian: khoảng 17:12–17:21 ngày 09/12/2026, Asia/Bangkok (UTC+7).
+- Rust: rustc 1.100.0 (0ef1bc386 2026-11-09), cargo 1.100.0 (3acc79c0c 2026-11-05).
+- .NET SDK: 10.0.404, đúng global.json. Windows theo Environment.OSVersion: Microsoft Windows NT 10.0.19044.0; 16 logical processors. Chuỗi OS này không phải xác minh edition/build thực tế bằng CIM.
+- Cargo dùng --offline --locked; .NET dùng --no-restore. Không thêm/nâng dependency, không tải công cụ.
+- TEMP/TMP và DOTNET_CLI_HOME của các tiến trình đo được đặt trong artifacts/perf-overnight-20261209. Telemetry .NET tắt; không bật tùy chọn build translation runtime có tải nguồn.
+
+## Kết quả và thời gian
+
+Thời gian là wall clock của một lần chạy, gồm khởi động tiến trình và biên dịch khi có. Đây không phải median/p95 hoặc số đo trên máy độc quyền. Không xóa cache hay clean build; build Rust đầu tiên biên dịch lại nhiều crate. Pipeline tests chạy trong lúc build Rust; kiểm tra format chạy trong lúc build .NET.
+
+| Hạng mục | Exit code | Wall time (giây) | Kết quả |
+| --- | ---: | ---: | --- |
+| Rust Release build | 0 | 411.7958410 | Thành công, DLL và uninstaller |
+| .NET Release solution build, warnings as errors | 1 | 51.3720114 | xUnit2012, test project không biên dịch được |
+| Clippy workspace/all-targets, gồm clippy::perf | 101 | 63.1687528 | Lỗi có sẵn ở vnotch-core; cả lib và lib test thất bại |
+| Rust format, chỉ kiểm tra | 1 | 8.0867750 | Nhiều khác biệt format có sẵn; không tự format |
+| Test pipeline Python | 0 | 4.0394335 | 23 test xanh; unittest tự báo 3.548 giây |
+| Test C# Release, có biên dịch | 1 | 7.7028045 | Thất bại ở bước biên dịch; **0 test case C# được chạy** |
+| Thử python3 trên PATH | 9009 | 0.1346202 | Alias Microsoft Store, không phải test failure; đã chạy lại bằng Python có sẵn |
+
+Test C# thất bại lúc 17:21:15 UTC+7. Dừng mọi tối ưu và không khởi chạy kiểm tra/benchmark mới sau thời điểm này. Clippy đã khởi chạy trước đó, hoàn tất lúc 17:21:42; kết quả được giữ làm bằng chứng nền.
+
+### Lỗi chặn test nền
+
+~~~text
+Tests/MainWindowAnimationHelperTests.cs(107,17): error xUnit2012:
+Do not use Assert.True() to check if a value exists in a collection.
+Use Assert.Contains instead.
+~~~
+
+Dòng nguồn có sẵn:
+
+~~~csharp
+Assert.True(offsets.Any(offset => offset.HasAnimatedProperties));
+~~~
+
+Không sửa test, không tắt analyzer, không hạ mức cảnh báo và không dùng assembly test cũ để báo xanh.
+
+### Kích thước binary
+
+Ghi nhận sau build Rust thành công, trước khi lệnh test nền thất bại:
+
+| Artifact | Số byte | MiB |
+| --- | ---: | ---: |
+| rust/target/release/vnotch_rust.dll | 19,404,800 | 18.505859375 |
+| rust/target/release/vnotch-uninstall.exe | 628,736 | 0.599609375 |
+
+Đây là kích thước file logic của artifact Rust, không phải installer hay tổng footprint ứng dụng.
+
+## Chưa đo
+
+- Criterion: tìm thấy 15 target benchmark trong rust/crates/vnotch-bench/Cargo.toml, đã có criterion trong dev-dependencies. Không thêm harness/dependency mới; chưa chạy benchmark vì dừng tại test nền.
+- Rust unit/golden tests và C# runtime tests: chưa chạy; không tuyên bố bộ test toàn repo xanh.
+- Startup, RAM toàn ứng dụng, CPU/độ trễ thao tác chính: chưa đo. Lượt chạy đã dừng; ngoài ra công cụ MemoryProbe hiện khởi tạo service thật nên không phù hợp hàng rào cấm gọi dịch vụ thật nếu chưa có môi trường cô lập.
+- Không có số đo sau tối ưu, allocation profile hay CPU profile. Không suy diễn cải thiện từ thời gian build hoặc cảnh báo lint.
+
+## Bằng chứng gốc
+
+Các file máy cục bộ nằm trong [artifacts/perf-overnight-20261209](../../artifacts/perf-overnight-20261209/), được giữ nguyên và bị gitignore theo quy ước repo:
+
+- environment.json, baseline-commands.json.
+- baseline-managed-test.json, baseline-rust-fmt-check.json.
+- baseline-pipeline-test.json, baseline-pipeline-bundled-python.json.
+- rust-release-build.log, managed-release-build.log, managed-baseline-test.log.
+- rust-clippy-perf.log, rust-fmt-check.log.
+- pipeline-tests.log, pipeline-tests-bundled-python.log.
+
+Số liệu chính và lỗi chặn đã được lưu trực tiếp trong tài liệu này để còn đọc được khi không có artifact cục bộ. Lệnh tái chạy nằm trong [REPORT.md](REPORT.md).
