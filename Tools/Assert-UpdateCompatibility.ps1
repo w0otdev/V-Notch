@@ -94,7 +94,7 @@ try {
     }
     if ($useCurrentUpdater) {
         Copy-Item -LiteralPath (Join-Path $repository 'Interop/AppVersion.cs') -Destination $temporary
-        foreach ($interop in 'NativeAbi', 'NativeStatus', 'VNotchSafeHandle', 'VnOwnedBytes', 'Sha256SafeHandle', 'SecurityNative', 'UpdaterSafeHandle') {
+        foreach ($interop in 'NativeAbi', 'NativeStatus', 'VNotchSafeHandle', 'VnOwnedBytes', 'Sha256SafeHandle', 'SecurityNative', 'UpdaterSafeHandle', 'SetupUtilitiesNative', 'DesktopMaintenanceNative') {
             Copy-Item -LiteralPath (Join-Path $repository "Interop/$interop.cs") -Destination $temporary
         }
         $rustDllCandidates = @(
