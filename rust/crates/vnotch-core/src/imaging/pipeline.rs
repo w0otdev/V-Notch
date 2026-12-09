@@ -75,8 +75,11 @@ pub struct DownscaleBlurParams {
 
 fn validate_src_plane(src: &[u8], dims: [i32; 3]) -> Result<(usize, usize, usize), VnCoreError> {
     let [w, h, stride] = dims;
-    let (Ok(wu), Ok(hu), Ok(su)) = (usize::try_from(w), usize::try_from(h), usize::try_from(stride))
-    else {
+    let (Ok(wu), Ok(hu), Ok(su)) = (
+        usize::try_from(w),
+        usize::try_from(h),
+        usize::try_from(stride),
+    ) else {
         return Err(VnCoreError::InvalidArg("invalid source dimensions"));
     };
     let row_bytes = wu
@@ -96,12 +99,7 @@ fn validate_src_plane(src: &[u8], dims: [i32; 3]) -> Result<(usize, usize, usize
     Ok((wu, hu, su))
 }
 
-fn average_box_pixel(
-    src: &[u8],
-    stride: usize,
-    xr: (usize, usize),
-    yr: (usize, usize),
-) -> [u8; 4] {
+fn average_box_pixel(src: &[u8], stride: usize, xr: (usize, usize), yr: (usize, usize)) -> [u8; 4] {
     let step_x = ((xr.1 - xr.0) / MAX_BOX_TAPS).max(1);
     let step_y = ((yr.1 - yr.0) / MAX_BOX_TAPS).max(1);
     let (mut sum_b, mut sum_g, mut sum_r, mut sum_a, mut count) = (0u32, 0u32, 0u32, 0u32, 0u32);
@@ -122,7 +120,10 @@ fn average_box_pixel(
     }
     let denom = count.max(1);
     let half = denom / 2;
-    #[allow(clippy::cast_possible_truncation, reason = "Average of u8 values fits in u8")]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Average of u8 values fits in u8"
+    )]
     [
         ((sum_b + half) / denom) as u8,
         ((sum_g + half) / denom) as u8,
@@ -181,9 +182,13 @@ fn compute_scaled_edge(width: i32, height: i32, max_edge: i32) -> (i32, i32) {
     }
     let scale = f64::from(max_edge) / f64::from(longest);
     #[allow(clippy::cast_possible_truncation, reason = "Clamped to [1, max_edge]")]
-    let sw = (f64::from(width) * scale).round().clamp(1.0, f64::from(max_edge)) as i32;
+    let sw = (f64::from(width) * scale)
+        .round()
+        .clamp(1.0, f64::from(max_edge)) as i32;
     #[allow(clippy::cast_possible_truncation, reason = "Clamped to [1, max_edge]")]
-    let sh = (f64::from(height) * scale).round().clamp(1.0, f64::from(max_edge)) as i32;
+    let sh = (f64::from(height) * scale)
+        .round()
+        .clamp(1.0, f64::from(max_edge)) as i32;
     (sw, sh)
 }
 
@@ -223,21 +228,15 @@ pub fn analyze_artwork_unified_with(
         artwork_fingerprint_fnv1a(&buf64[..fp_bytes], [src_dims[0], src_dims[1]], [fp_w, fp_h]);
 
     let mut buf32 = [0u8; (DIM_SAMPLE_EDGE as usize) * (DIM_SAMPLE_EDGE as usize) * 4];
-    downscale_bgra32_box(src, src_dims, &mut buf32, [DIM_SAMPLE_EDGE, DIM_SAMPLE_EDGE])?;
+    downscale_bgra32_box(
+        src,
+        src_dims,
+        &mut buf32,
+        [DIM_SAMPLE_EDGE, DIM_SAMPLE_EDGE],
+    )?;
     let brightness_dim = compute_brightness_dim(&buf32, DIM_SAMPLE_EDGE * DIM_SAMPLE_EDGE);
 
-    let palette = if src_dims[0] > 4 && src_dims[1] > 4 {
-        let mut buf36 = [0u8; (PALETTE_SAMPLE_EDGE as usize) * (PALETTE_SAMPLE_EDGE as usize) * 4];
-        downscale_bgra32_box(
-            src,
-            src_dims,
-            &mut buf36,
-            [PALETTE_SAMPLE_EDGE, PALETTE_SAMPLE_EDGE],
-        )?;
-        extract_fn(&buf36, PALETTE_SAMPLE_EDGE, PALETTE_SAMPLE_EDGE, PALETTE_SAMPLE_EDGE * 4)
-    } else {
-        PaletteResult::default()
-    };
+    let palette = artwork_palette(src, src_dims, extract_fn)?;
     let (sub_r, sub_g, sub_b) = resolve_island_sub_color(&palette);
     Ok(UnifiedArtworkAnalysis {
         fingerprint,
@@ -247,6 +246,30 @@ pub fn analyze_artwork_unified_with(
         resolved_sub_g: sub_g,
         resolved_sub_b: sub_b,
         _reserved: [0; 3],
+    })
+}
+
+fn artwork_palette(
+    src: &[u8],
+    src_dims: [i32; 3],
+    extract_fn: fn(&[u8], i32, i32, i32) -> PaletteResult,
+) -> Result<PaletteResult, VnCoreError> {
+    Ok(if src_dims[0] > 4 && src_dims[1] > 4 {
+        let mut buf36 = [0u8; (PALETTE_SAMPLE_EDGE as usize) * (PALETTE_SAMPLE_EDGE as usize) * 4];
+        downscale_bgra32_box(
+            src,
+            src_dims,
+            &mut buf36,
+            [PALETTE_SAMPLE_EDGE, PALETTE_SAMPLE_EDGE],
+        )?;
+        extract_fn(
+            &buf36,
+            PALETTE_SAMPLE_EDGE,
+            PALETTE_SAMPLE_EDGE,
+            PALETTE_SAMPLE_EDGE * 4,
+        )
+    } else {
+        PaletteResult::default()
     })
 }
 

@@ -198,24 +198,9 @@ fn copy_matching_class(
 }
 
 fn filter_top_persons(persons: &mut [CoreDetection]) -> usize {
-    let area = |p: &CoreDetection| (p.x2 - p.x1).max(0.0) * (p.y2 - p.y1).max(0.0);
-    if let Some((largest_index, largest)) = persons
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| area(a).total_cmp(&area(b)))
-    {
-        let largest_area = area(largest);
-        // Collage thumbnails repeat the singer at smaller scales; keep the main portrait centered.
-        if largest_area.is_finite()
-            && largest_area > 0.0
-            && persons
-                .iter()
-                .enumerate()
-                .all(|(index, person)| index == largest_index || area(person) <= largest_area * 0.5)
-        {
-            persons[0] = persons[largest_index];
-            return 1;
-        }
+    if let Some(largest_index) = dominant_portrait_index(persons) {
+        persons[0] = persons[largest_index];
+        return 1;
     }
 
     let mut best_confidence = persons[0].confidence;
@@ -242,6 +227,29 @@ fn filter_top_persons(persons: &mut [CoreDetection]) -> usize {
         }
     }
     kept
+}
+
+fn dominant_portrait_index(persons: &[CoreDetection]) -> Option<usize> {
+    let area = |p: &CoreDetection| (p.x2 - p.x1).max(0.0) * (p.y2 - p.y1).max(0.0);
+    if let Some((largest_index, largest)) = persons
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| area(a).total_cmp(&area(b)))
+    {
+        let largest_area = area(largest);
+        // Collage thumbnails repeat the singer at smaller scales; keep the main portrait centered.
+        if largest_area.is_finite()
+            && largest_area > 0.0
+            && persons
+                .iter()
+                .enumerate()
+                .all(|(index, person)| index == largest_index || area(person) <= largest_area * 0.5)
+        {
+            return Some(largest_index);
+        }
+    }
+
+    None
 }
 
 /// Selects the largest face box whose scaled center falls inside `person`.

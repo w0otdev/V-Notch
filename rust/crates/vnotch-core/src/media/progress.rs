@@ -971,7 +971,10 @@ impl ProgressEngine {
             return;
         }
         let prev_duration = self.duration_ticks;
-        let prev_snap = (self.last_snapshot_ts_utc_ticks, self.last_snapshot_position_ticks);
+        let prev_snap = (
+            self.last_snapshot_ts_utc_ticks,
+            self.last_snapshot_position_ticks,
+        );
         let mode_changed = self.has_timeline_mode_changed(snapshot);
         self.update_snapshot_metadata(snapshot, snap_ts);
 
@@ -987,15 +990,19 @@ impl ProgressEngine {
         } else if !self.handle_resume_snapshot(snapshot, effective_pos, now_utc_ticks)
             && now_utc_ticks >= self.seek_debounce_end_utc_ticks
         {
-            if self.state == ProgressState::Seeking {
-                self.state = ProgressState::Playing;
-                self.seek_pause_grace_until_utc_ticks = 0;
-            }
+            self.finish_seek_debounce();
             self.apply_drift_correction(
                 (effective_pos, now_utc_ticks),
                 (snapshot.position_ticks, snap_ts),
                 prev_snap,
             );
+        }
+    }
+
+    fn finish_seek_debounce(&mut self) {
+        if self.state == ProgressState::Seeking {
+            self.state = ProgressState::Playing;
+            self.seek_pause_grace_until_utc_ticks = 0;
         }
     }
 
@@ -1064,8 +1071,10 @@ impl ProgressEngine {
         {
             settled_state = ProgressState::Paused;
         }
-        let ui_state = if matches!(settled_state, ProgressState::Seeking | ProgressState::Playing)
-            && !self.is_playing
+        let ui_state = if matches!(
+            settled_state,
+            ProgressState::Seeking | ProgressState::Playing
+        ) && !self.is_playing
         {
             ProgressState::Paused
         } else {
@@ -1156,7 +1165,10 @@ impl ProgressEngine {
     }
 
     fn is_fresh_player_stamp(&self, snap_ts: i64, now_utc_ticks: i64) -> bool {
-        snap_ts > self.last_snapshot_ts_utc_ticks.saturating_add(TICKS_PER_SECOND)
+        snap_ts
+            > self
+                .last_snapshot_ts_utc_ticks
+                .saturating_add(TICKS_PER_SECOND)
             && now_utc_ticks.saturating_sub(snap_ts).abs() <= 2 * TICKS_PER_SECOND
     }
 
@@ -1184,7 +1196,8 @@ impl ProgressEngine {
         let predicted = self.predict_pos(now_utc_ticks);
         let backward_diff = predicted - effective_pos;
         let expected_prev = now_utc_ticks < self.previous_track_request_until_utc_ticks;
-        let is_false_zero = !self.is_fresh_player_stamp(snapshot.timestamp_utc_ticks, now_utc_ticks)
+        let is_false_zero = !self
+            .is_fresh_player_stamp(snapshot.timestamp_utc_ticks, now_utc_ticks)
             && effective_pos < TICKS_PER_SECOND
             && predicted > 15 * TICKS_PER_SECOND;
         let near_end = predicted >= self.duration_ticks - 2 * TICKS_PER_SECOND;
@@ -1362,11 +1375,15 @@ impl ProgressEngine {
         {
             return false;
         }
-        let in_seek_debounce =
-            self.state == ProgressState::Seeking && now_utc_ticks < self.seek_debounce_end_utc_ticks;
+        let in_seek_debounce = self.state == ProgressState::Seeking
+            && now_utc_ticks < self.seek_debounce_end_utc_ticks;
         let start_pos = self.resolve_resume_start_pos(snapshot, effective_pos, in_seek_debounce);
         self.is_playing = true;
-        self.state = if in_seek_debounce { ProgressState::Seeking } else { ProgressState::Playing };
+        self.state = if in_seek_debounce {
+            ProgressState::Seeking
+        } else {
+            ProgressState::Playing
+        };
         self.base_position_ticks = start_pos;
         self.base_time_utc_ticks = now_utc_ticks;
         self.rate_multiplier = 1.0;
@@ -1387,7 +1404,10 @@ impl ProgressEngine {
     ) -> i64 {
         let mut start_pos = self.clamp_pos(effective_pos);
         if matches!(self.state, ProgressState::Paused | ProgressState::Seeking)
-            && start_pos < self.base_position_ticks.saturating_sub(RESUME_BACKSTEP_TOLERANCE_TICKS)
+            && start_pos
+                < self
+                    .base_position_ticks
+                    .saturating_sub(RESUME_BACKSTEP_TOLERANCE_TICKS)
         {
             start_pos = self.base_position_ticks;
         }
@@ -1795,15 +1815,16 @@ mod tests {
         };
         engine.on_media_snapshot(mk(2 * TICKS_PER_SECOND, true, t0, 1), t0);
         engine.notify_user_seek(dur, Some(false), t0 + 100 * TICKS_PER_MILLISECOND);
-        engine.on_media_snapshot(
-            mk(2 * TICKS_PER_SECOND, true, t0 + 113 * TICKS_PER_MILLISECOND, 2),
-            t0 + 113 * TICKS_PER_MILLISECOND,
+        let resumed_at = t0 + 113 * TICKS_PER_MILLISECOND;
+        let paused_at = t0 + 150 * TICKS_PER_MILLISECOND;
+        engine.on_media_snapshot(mk(2 * TICKS_PER_SECOND, true, resumed_at, 2), resumed_at);
+        engine.on_media_snapshot(mk(2 * TICKS_PER_SECOND, false, paused_at, 3), paused_at);
+        assert_eq!(
+            engine
+                .ui_frame(t0 + 200 * TICKS_PER_MILLISECOND)
+                .position_ticks,
+            dur
         );
-        engine.on_media_snapshot(
-            mk(2 * TICKS_PER_SECOND, false, t0 + 150 * TICKS_PER_MILLISECOND, 3),
-            t0 + 150 * TICKS_PER_MILLISECOND,
-        );
-        assert_eq!(engine.ui_frame(t0 + 200 * TICKS_PER_MILLISECOND).position_ticks, dur);
     }
 
     #[test]
