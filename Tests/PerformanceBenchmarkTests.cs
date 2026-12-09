@@ -12,6 +12,7 @@ using Xunit.Abstractions;
 namespace VNotch.Tests;
 
 [Collection("Localization")]
+[Trait("Category", "Performance")]
 public sealed partial class PerformanceBenchmarkTests
 {
     private readonly ITestOutputHelper _output;
