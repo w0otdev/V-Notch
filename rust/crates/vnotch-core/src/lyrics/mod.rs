@@ -33,9 +33,9 @@ pub use provider_formats::{
 pub use provider_scrapers::{
     LyricsLookupMeta, MusixmatchMacroResult, extract_genius_lyrics_html, extract_genius_song_url,
     extract_megalobiz_href, extract_megalobiz_lrc, extract_ytm_lyrics_browse_id,
-    extract_ytm_search_video_id, lyrics_candidate_matches, parse_musixmatch_macro_payload,
-    parse_musixmatch_richsync_envelope, parse_plain_lyrics_lines, parse_simpmusic_payload,
-    parse_ytm_browse_lyrics, select_catalog_track_id,
+    extract_ytm_search_video_id, lyrics_candidate_matches, lyrics_payload_matches,
+    parse_musixmatch_macro_payload, parse_musixmatch_richsync_envelope, parse_plain_lyrics_lines,
+    parse_simpmusic_payload, parse_ytm_browse_lyrics, select_catalog_track_id,
 };
 pub use timeline::{
     LYRIC_TIMELINE_FLAG_PLAYING, LYRIC_TIMELINE_FLAG_WORD_KARAOKE, LyricTimelineEval,

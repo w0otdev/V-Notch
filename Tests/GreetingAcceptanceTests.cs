@@ -230,7 +230,7 @@ public sealed class GreetingAcceptanceTests
     [Theory]
     [InlineData("de", "Datenschutzeinstellungen und Batteriekapazität")]
     [InlineData("ru", "Настройки конфиденциальности и ёмкость аккумулятора")]
-    public void CompactLabelsAreBoundedAndTheirTooltipRetainsTheFullTranslation(string language, string text) => SharedStaTestRunner.Run(() =>
+    public void CompactLabelsRemainBoundedWithoutHoverHints(string language, string text) => SharedStaTestRunner.Run(() =>
     {
         using var fixture = new MainWindowFixture(language);
         var label = fixture.Window.BluetoothDeviceName;
@@ -240,7 +240,8 @@ public sealed class GreetingAcceptanceTests
         label.UpdateLayout();
         Assert.Equal(TextTrimming.CharacterEllipsis, label.TextTrimming);
         Assert.True(label.DesiredSize.Width <= 90);
-        Assert.Equal(text, label.ToolTip);
+        Assert.Equal(text, label.Text);
+        Assert.Null(label.ToolTip);
     });
 
     private static IEnumerable<System.Windows.Shapes.Path> Paths(MainWindow window) =>

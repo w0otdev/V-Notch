@@ -2,10 +2,7 @@
 
 use serde_json::Value;
 
-use crate::foundation::catalog_match::{
-    clean_artist_span, contains_whole_phrase, is_generic_platform_name,
-    lyrics_normalize_for_matching,
-};
+use crate::foundation::catalog_match::{is_generic_platform_name, lyrics_normalize_for_matching};
 
 use super::matching::strip_title_extras;
 use super::parser::{ParsedLyrics, decode_html_entities};
@@ -110,31 +107,67 @@ pub fn lyrics_candidate_matches(item: &Value, meta: LyricsLookupMeta<'_>) -> boo
     score_json_candidate(item, &norm_t, &norm_a, meta.duration_secs) > 0
 }
 
+/// Requires track identity in a direct response before accepting lyrics or a redirect.
+#[must_use]
+pub fn lyrics_payload_matches(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> bool {
+    let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    payload_metadata_matches(&root, meta, 0) == Some(true)
+}
+
+fn payload_metadata_matches(item: &Value, meta: LyricsLookupMeta<'_>, depth: u8) -> Option<bool> {
+    if depth > 4 || !item.is_object() {
+        return None;
+    }
+    let attrs = item.get("attributes").unwrap_or(item);
+    let mut matched = None;
+    if !candidate_title(attrs).is_empty() || !extract_candidate_artist(attrs).is_empty() {
+        if !lyrics_candidate_matches(item, meta) {
+            return Some(false);
+        }
+        matched = Some(true);
+    }
+    for key in [
+        "data", "track", "song", "meta", "metadata", "info", "result",
+    ] {
+        if let Some(child) = item.get(key)
+            && let Some(identity_matches) = payload_metadata_matches(child, meta, depth + 1)
+        {
+            if !identity_matches {
+                return Some(false);
+            }
+            matched = Some(true);
+        }
+    }
+    matched
+}
+
 fn normalize_target_artist(artist: &str) -> String {
-    let primary = clean_artist_span(artist);
-    if is_generic_platform_name(primary) {
+    let artist = artist.trim();
+    if is_generic_platform_name(artist) {
         String::new()
     } else {
-        lyrics_normalize_for_matching(primary)
+        lyrics_normalize_for_matching(artist)
     }
 }
 
 fn score_json_candidate(item: &Value, norm_t: &str, norm_a: &str, dur_secs: i64) -> i32 {
     let attrs = item.get("attributes").unwrap_or(item);
-    let title = str_any(
-        attrs,
-        &[
-            "name",
-            "title",
-            "trackName",
-            "track_name",
-            "songName",
-            "songTitle",
-        ],
-    );
+    let title = candidate_title(attrs);
     let artist = extract_candidate_artist(attrs);
     let cand_t = lyrics_normalize_for_matching(&strip_title_extras(&title, false));
-    let cand_a = lyrics_normalize_for_matching(&artist);
+    let mut cand_a = normalize_target_artist(&artist);
+    if let Some(artists) = attrs.get("artists").and_then(Value::as_array)
+        && artists.iter().any(|a| {
+            let name = a
+                .as_str()
+                .map_or_else(|| str_any(a, &["name"]), str::to_owned);
+            normalize_target_artist(&name) == norm_a
+        })
+    {
+        cand_a = norm_a.to_owned();
+    }
     let mut score = score_title_artist(&cand_t, &cand_a, norm_t, norm_a);
     if score <= 0 {
         return 0;
@@ -153,24 +186,25 @@ fn score_json_candidate(item: &Value, norm_t: &str, norm_a: &str, dur_secs: i64)
 }
 
 fn score_title_artist(cand_t: &str, cand_a: &str, norm_t: &str, norm_a: &str) -> i32 {
-    if cand_t.is_empty() || norm_t.is_empty() {
+    if norm_t.is_empty() || norm_a.is_empty() || cand_t != norm_t || cand_a != norm_a {
         return 0;
     }
-    let mut score = if cand_t == norm_t {
-        100
-    } else if contains_whole_phrase(cand_t, norm_t) || contains_whole_phrase(norm_t, cand_t) {
-        65
-    } else {
-        return 0;
-    };
-    if !norm_a.is_empty() {
-        if !cand_a.is_empty() && (cand_a == norm_a || contains_whole_phrase(cand_a, norm_a)) {
-            score += 60;
-        } else {
-            return 0;
-        }
-    }
-    score
+    160
+}
+
+fn candidate_title(item: &Value) -> String {
+    str_any(
+        item,
+        &[
+            "title",
+            "trackName",
+            "track_name",
+            "songName",
+            "songTitle",
+            "song",
+            "name",
+        ],
+    )
 }
 
 fn str_any(v: &Value, keys: &[&str]) -> String {
@@ -185,7 +219,10 @@ fn str_any(v: &Value, keys: &[&str]) -> String {
 }
 
 fn extract_candidate_artist(v: &Value) -> String {
-    let direct = str_any(v, &["artistName", "artist", "artist_name", "author"]);
+    let direct = str_any(
+        v,
+        &["artistName", "artist", "artist_name", "author", "singer"],
+    );
     if !direct.is_empty() {
         return direct;
     }
@@ -203,13 +240,28 @@ fn extract_candidate_artist(v: &Value) -> String {
 }
 
 fn extract_duration_secs(v: &Value) -> Option<i64> {
-    if let Some(ms) = read_num(v, &["durationInMillis", "trackTimeMillis", "duration_ms", "durationMs"]) {
-        #[allow(clippy::cast_possible_truncation, reason = "duration seconds fits in i64")]
+    if let Some(ms) = read_num(
+        v,
+        &[
+            "durationInMillis",
+            "trackTimeMillis",
+            "duration_ms",
+            "durationMs",
+        ],
+    ) {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "duration seconds fits in i64"
+        )]
         return Some((ms / 1000.0).round() as i64);
     }
     let d = read_num(v, &["duration", "durationSeconds", "length"])?;
     #[allow(clippy::cast_possible_truncation, reason = "duration fits in i64")]
-    Some(if d > 3600.0 { (d / 1000.0).round() as i64 } else { d.round() as i64 })
+    Some(if d > 3600.0 {
+        (d / 1000.0).round() as i64
+    } else {
+        d.round() as i64
+    })
 }
 
 /// Parses a `SimpMusic` `/v1/{videoId}` or `/v1/search` JSON response.
@@ -218,8 +270,16 @@ pub fn parse_simpmusic_payload(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Prov
     let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
         return ProviderPayloadResult::Empty;
     };
-    let Some(arr) = root.get("data").and_then(Value::as_array).or_else(|| root.as_array()) else {
-        return parse_structured_lyrics_payload(bytes);
+    let Some(arr) = root
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| root.as_array())
+    else {
+        return if lyrics_payload_matches(bytes, meta) {
+            parse_structured_lyrics_payload(bytes)
+        } else {
+            ProviderPayloadResult::Empty
+        };
     };
     let norm_t = lyrics_normalize_for_matching(&strip_title_extras(meta.title, false));
     let norm_a = normalize_target_artist(meta.artist);
@@ -246,9 +306,9 @@ fn consider_simpmusic_item(
     best_word: &mut Option<(i32, ParsedLyrics)>,
     best_line: &mut Option<(i32, ParsedLyrics)>,
 ) {
-    if let ProviderPayloadResult::Parsed(tier, parsed) = parse_structured_lyrics_payload(
-        serde_json::to_vec(item).unwrap_or_default().as_slice(),
-    ) {
+    if let ProviderPayloadResult::Parsed(tier, parsed) =
+        parse_structured_lyrics_payload(serde_json::to_vec(item).unwrap_or_default().as_slice())
+    {
         match tier {
             LyricsSyncTier::Word if best_word.as_ref().is_none_or(|(b, _)| score > *b) => {
                 *best_word = Some((score, parsed));
@@ -263,7 +323,10 @@ fn consider_simpmusic_item(
 
 /// Parses a Musixmatch `macro.subtitles.get` JSON payload into word richsync, pending `track_id`, or line LRC.
 #[must_use]
-pub fn parse_musixmatch_macro_payload(bytes: &[u8]) -> MusixmatchMacroResult {
+pub fn parse_musixmatch_macro_payload(
+    bytes: &[u8],
+    meta: LyricsLookupMeta<'_>,
+) -> MusixmatchMacroResult {
     let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
         return MusixmatchMacroResult::Empty;
     };
@@ -274,17 +337,24 @@ pub fn parse_musixmatch_macro_payload(bytes: &[u8]) -> MusixmatchMacroResult {
     else {
         return MusixmatchMacroResult::Empty;
     };
+    if !calls
+        .pointer("/matcher.track.get/message/body/track")
+        .is_some_and(|track| lyrics_candidate_matches(track, meta))
+    {
+        return MusixmatchMacroResult::Empty;
+    }
     if let Some(rich_str) = find_nested_str(calls.get("track.richsync.get"), "richsync_body")
         && let Some(parsed) = parse_musixmatch_richsync_str(rich_str)
     {
         return MusixmatchMacroResult::Lyrics(LyricsSyncTier::Word, parsed);
     }
-    let line_fb = find_nested_str(calls.get("track.subtitles.get"), "subtitle_body").and_then(|s| {
-        match parse_lrc_filtered(s.as_bytes()) {
-            ProviderPayloadResult::Parsed(_, p) => Some(p),
-            _ => None,
-        }
-    });
+    let line_fb =
+        find_nested_str(calls.get("track.subtitles.get"), "subtitle_body").and_then(|s| {
+            match parse_lrc_filtered(s.as_bytes()) {
+                ProviderPayloadResult::Parsed(_, p) => Some(p),
+                _ => None,
+            }
+        });
     if let Some(tid) = extract_richsync_track_id(calls.get("matcher.track.get")) {
         return MusixmatchMacroResult::NeedsRichsyncFetch {
             track_id: tid,
@@ -497,7 +567,7 @@ pub fn extract_megalobiz_href(html: &str, meta: LyricsLookupMeta<'_>) -> Option<
         };
         let href = &html[href_start..href_start + end_q];
         let label = extract_anchor_text(&html[href_start + end_q..]);
-        let sc = score_megalobiz_anchor(&label, href, &norm_t, &norm_a);
+        let sc = score_megalobiz_anchor(&label, &norm_t, &norm_a);
         if sc > 0 && best.as_ref().is_none_or(|(b, _)| sc > *b) {
             best = Some((sc, href.to_owned()));
         }
@@ -515,19 +585,23 @@ fn extract_anchor_text(after_quote: &str) -> String {
     strip_html_to_lines(&rest[..end])
 }
 
-fn score_megalobiz_anchor(label: &str, href: &str, norm_t: &str, norm_a: &str) -> i32 {
-    let norm_l = lyrics_normalize_for_matching(&format!("{label} {href}"));
-    if norm_t.is_empty() || !contains_whole_phrase(&norm_l, norm_t) {
-        return 0;
-    }
-    let mut sc = 80;
-    if !norm_a.is_empty() {
-        if !contains_whole_phrase(&norm_l, norm_a) {
-            return 0;
-        }
-        sc += 60;
-    }
-    sc
+fn score_megalobiz_anchor(label: &str, norm_t: &str, norm_a: &str) -> i32 {
+    [" - ", " – ", " — "]
+        .iter()
+        .filter_map(|separator| label.split_once(*separator))
+        .map(|(left, right)| {
+            let score = |title: &str, artist: &str| {
+                score_title_artist(
+                    &lyrics_normalize_for_matching(&strip_title_extras(title, false)),
+                    &normalize_target_artist(artist),
+                    norm_t,
+                    norm_a,
+                )
+            };
+            score(right, left).max(score(left, right))
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// Extracts and parses LRC text from a Megalobiz track HTML page.
@@ -565,9 +639,10 @@ pub fn extract_genius_song_url(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Opti
             continue;
         }
         let title = str_any(res, &["title", "full_title"]);
-        let artist = res
-            .get("primary_artist")
-            .map_or_else(|| str_any(res, &["artist_names"]), |a| str_any(a, &["name"]));
+        let artist = res.get("primary_artist").map_or_else(
+            || str_any(res, &["artist_names"]),
+            |a| str_any(a, &["name"]),
+        );
         let sc = score_title_artist(
             &lyrics_normalize_for_matching(&strip_title_extras(&title, false)),
             &lyrics_normalize_for_matching(&artist),
@@ -712,6 +787,100 @@ mod tests {
     };
 
     #[test]
+    fn lyrics_require_exact_title_and_artist_not_partial_names() {
+        for (title, artist) in [("Emdiroi", "Luan Yungg"), ("Nothing 4 Free", "Stick")] {
+            let meta = LyricsLookupMeta {
+                title,
+                artist,
+                duration_secs: 0,
+            };
+            assert!(lyrics_candidate_matches(
+                &serde_json::json!({"title": title, "artist": artist}),
+                meta
+            ));
+            for (candidate_title, candidate_artist) in [
+                (title.to_owned(), "Other Artist".to_owned()),
+                (title.to_owned(), format!("{artist} Tribute")),
+                (title.to_owned(), format!("{artist} & Other Artist")),
+                (format!("{title} Again"), artist.to_owned()),
+                (title.to_owned(), String::new()),
+                (String::new(), artist.to_owned()),
+            ] {
+                assert!(!lyrics_candidate_matches(
+                    &serde_json::json!({
+                        "title": candidate_title, "artist": candidate_artist
+                    }),
+                    meta
+                ));
+            }
+            for unknown_artist in ["", "YouTube", "Browser"] {
+                assert!(!lyrics_candidate_matches(
+                    &serde_json::json!({"title": title, "artist": artist}),
+                    LyricsLookupMeta {
+                        artist: unknown_artist,
+                        ..meta
+                    }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_payloads_cannot_bypass_track_identity() {
+        let meta = LyricsLookupMeta {
+            title: "Nothing 4 Free",
+            artist: "Stick",
+            duration_secs: 158,
+        };
+        for payload in [
+            serde_json::json!({"title": meta.title, "artist": "Other Artist", "syncedLyrics": "[00:01]wrong"}),
+            serde_json::json!({"data": {"title": meta.title, "artist": "Stick Tribute", "syncedLyrics": "[00:01]wrong"}}),
+            serde_json::json!({"syncedLyrics": "[00:01]unverified"}),
+            serde_json::json!({"title": meta.title, "artist": meta.artist,
+                "data": {"title": meta.title, "artist": "Other Artist", "syncedLyrics": "[00:01]wrong"}}),
+        ] {
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            assert!(!lyrics_payload_matches(&bytes, meta));
+            assert_eq!(
+                parse_simpmusic_payload(&bytes, meta),
+                ProviderPayloadResult::Empty
+            );
+        }
+        for key in [
+            "data", "track", "song", "meta", "metadata", "info", "result",
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                (key): {"title": meta.title, "artist": meta.artist}, "syncedLyrics": "[00:01]correct"
+            })).unwrap();
+            assert!(lyrics_payload_matches(&bytes, meta));
+        }
+        assert!(!lyrics_payload_matches(b"[00:01]unverified", meta));
+    }
+
+    #[test]
+    fn musixmatch_checks_matched_track_before_returning_subtitles() {
+        let meta = LyricsLookupMeta {
+            title: "Emdiroi",
+            artist: "Luan Yungg",
+            duration_secs: 173,
+        };
+        for artist in ["Other Artist", "", meta.artist] {
+            let bytes = serde_json::to_vec(&serde_json::json!({"message": {"body": {"macro_calls": {
+                "matcher.track.get": {"message": {"body": {"track": {"track_name": meta.title, "artist_name": artist}}}},
+                "track.subtitles.get": {"message": {"body": {"subtitle_list": [
+                    {"subtitle": {"subtitle_body": "[00:01]lyrics"}}
+                ]}}}
+            }}}})).unwrap();
+            let parsed = parse_musixmatch_macro_payload(&bytes, meta);
+            if artist == meta.artist {
+                assert!(matches!(parsed, MusixmatchMacroResult::Lyrics(_, _)));
+            } else {
+                assert_eq!(parsed, MusixmatchMacroResult::Empty);
+            }
+        }
+    }
+
+    #[test]
     fn catalog_requires_matching_artist_even_when_title_and_duration_match() {
         for artist in ["Other Artist", "", "kidsaix"] {
             let bytes = serde_json::to_vec(&serde_json::json!([
@@ -736,6 +905,13 @@ mod tests {
         assert_eq!(
             select_catalog_track_id(
                 br#"[{"id":"right","title":"Song","artist":"Den Vau"}]"#,
+                meta
+            ),
+            None
+        );
+        assert_eq!(
+            select_catalog_track_id(
+                br#"[{"id":"right","title":"Song","artist":"Den Vau feat. Guest"}]"#,
                 meta
             )
             .as_deref(),
@@ -794,6 +970,14 @@ mod tests {
     fn scrapers_reject_same_title_by_another_artist() {
         let html = r#"<a href="/lrc/maker/nhieuluc-remix-version-123">Other Artist - NHIEULUC - Remix Version</a>"#;
         assert_eq!(extract_megalobiz_href(html, SAME_TITLE_META), None);
+        let html =
+            r#"<a href="/lrc/maker/stick-nothing-4-free-123">Stick Tribute - Nothing 4 Free</a>"#;
+        let meta = LyricsLookupMeta {
+            title: "Nothing 4 Free",
+            artist: "Stick",
+            duration_secs: 158,
+        };
+        assert_eq!(extract_megalobiz_href(html, meta), None);
         let bytes = serde_json::to_vec(&serde_json::json!({"result": {
             "url": "https://genius.com/wrong-lyrics", "title": SAME_TITLE_META.title,
             "primary_artist": {"name": "Other Artist"}

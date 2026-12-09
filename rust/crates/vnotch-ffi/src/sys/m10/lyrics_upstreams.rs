@@ -13,7 +13,7 @@ use vnotch_core::lyrics::{
     ParsedLyrics, ProviderPayloadResult, classify_sync_tier, decode_krc_to_utf8,
     extract_genius_lyrics_html, extract_genius_song_url, extract_megalobiz_href,
     extract_megalobiz_lrc, extract_ytm_lyrics_browse_id, extract_ytm_search_video_id,
-    generate_search_candidates, lyrics_candidate_matches, parse_lyrics,
+    generate_search_candidates, lyrics_candidate_matches, lyrics_payload_matches, parse_lyrics,
     parse_musixmatch_macro_payload, parse_musixmatch_richsync_envelope, parse_simpmusic_payload,
     parse_structured_lyrics_payload, parse_ytm_browse_lyrics, select_catalog_track_id,
     strip_title_extras,
@@ -67,11 +67,7 @@ impl SharedLookupContext {
     }
 
     pub(crate) fn meta(&self) -> LyricsLookupMeta<'_> {
-        LyricsLookupMeta {
-            title: self.req.title.trim(),
-            artist: self.req.artist.trim(),
-            duration_secs: self.req.duration_seconds,
-        }
+        lookup_meta(&self.req)
     }
 
     pub(crate) async fn resolve_yt_video_id(&self, client: &Client) -> Option<String> {
@@ -107,10 +103,22 @@ async fn dispatch_provider(
     match provider {
         LyricsProvider::BiniLyrics => fetch_binilyrics(client, &ctx.req).await,
         LyricsProvider::BetterLyrics => {
-            fetch_betterlyrics(client, ctx, "https://lyrics-api.boidu.dev/getLyrics", "BetterLyrics").await
+            fetch_betterlyrics(
+                client,
+                ctx,
+                "https://lyrics-api.boidu.dev/getLyrics",
+                "BetterLyrics",
+            )
+            .await
         }
         LyricsProvider::BetterLyricsPortato => {
-            fetch_betterlyrics(client, ctx, "https://lyrics-api.boidu.dev/qq/getLyrics", "BetterLyrics Portato").await
+            fetch_betterlyrics(
+                client,
+                ctx,
+                "https://lyrics-api.boidu.dev/qq/getLyrics",
+                "BetterLyrics Portato",
+            )
+            .await
         }
         LyricsProvider::PaxSenix => fetch_paxsenix_apple(client, ctx).await,
         LyricsProvider::PaxSenixSpotify => fetch_paxsenix_spotify(client, ctx).await,
@@ -162,7 +170,10 @@ async fn get_https_bytes(
         if !is_safe_public_https(&url) {
             return Ok(None);
         }
-        let req = ua.map_or_else(|| client.get(url.clone()), |a| client.get(url.clone()).header("User-Agent", a));
+        let req = ua.map_or_else(
+            || client.get(url.clone()),
+            |a| client.get(url.clone()).header("User-Agent", a),
+        );
         let Ok(resp) = req.timeout(timeout).send().await else {
             return Err(());
         };
@@ -204,6 +215,17 @@ fn wrap_payload_outcome(provider: &str, payload: ProviderPayloadResult) -> Provi
     }
 }
 
+fn wrap_matched_payload(
+    provider: &str,
+    bytes: &[u8],
+    meta: LyricsLookupMeta<'_>,
+) -> ProviderOutcome {
+    if !lyrics_payload_matches(bytes, meta) {
+        return ProviderOutcome::Miss;
+    }
+    wrap_payload_outcome(provider, parse_structured_lyrics_payload(bytes))
+}
+
 fn wrap_parsed_lyrics(provider: &str, parsed: ParsedLyrics, plain: bool) -> ProviderOutcome {
     let Some(tier) = classify_sync_tier(&parsed, plain) else {
         return ProviderOutcome::Miss;
@@ -221,7 +243,12 @@ async fn resolve_structured_or_redirect(
     client: &Client,
     provider: &str,
     bytes: &[u8],
+    meta: Option<LyricsLookupMeta<'_>>,
 ) -> ProviderOutcome {
+    // Raw lyrics are trusted only after an exact catalog/track-ID lookup.
+    if meta.is_some_and(|meta| !lyrics_payload_matches(bytes, meta)) {
+        return ProviderOutcome::Miss;
+    }
     match parse_structured_lyrics_payload(bytes) {
         ProviderPayloadResult::RedirectUrl(next) => {
             let Ok(url) = Url::parse(&next) else {
@@ -256,7 +283,7 @@ async fn fetch_binilyrics(client: &Client, req: &LyricsFetchRequestJson) -> Prov
     let Some(bytes) = maybe else {
         return ProviderOutcome::Miss;
     };
-    resolve_structured_or_redirect(client, "BiniLyrics", &bytes).await
+    resolve_structured_or_redirect(client, "BiniLyrics", &bytes, Some(lookup_meta(req))).await
 }
 
 async fn fetch_betterlyrics(
@@ -284,7 +311,7 @@ async fn fetch_betterlyrics(
         return ProviderOutcome::Cooldown;
     };
     maybe.map_or(ProviderOutcome::Miss, |b| {
-        wrap_payload_outcome(name, parse_structured_lyrics_payload(&b))
+        wrap_matched_payload(name, &b, ctx.meta())
     })
 }
 
@@ -308,7 +335,11 @@ async fn fetch_qobuzify(client: &Client, ctx: &SharedLookupContext) -> ProviderO
         return ProviderOutcome::Cooldown;
     };
     maybe.map_or(ProviderOutcome::Miss, |bytes| {
-        wrap_payload_outcome("Qobuzify", parse_structured_lyrics_payload(&bytes))
+        if ctx.spotify_id.is_empty() {
+            wrap_matched_payload("Qobuzify", &bytes, ctx.meta())
+        } else {
+            wrap_payload_outcome("Qobuzify", parse_structured_lyrics_payload(&bytes))
+        }
     })
 }
 
@@ -327,7 +358,7 @@ async fn fetch_paxsenix_apple(client: &Client, ctx: &SharedLookupContext) -> Pro
             return ProviderOutcome::Cooldown;
         };
         if let Some(bytes) = maybe {
-            let out = resolve_structured_or_redirect(client, "PaxSenix", &bytes).await;
+            let out = resolve_structured_or_redirect(client, "PaxSenix", &bytes, None).await;
             if !matches!(out, ProviderOutcome::Miss) {
                 return out;
             }
@@ -372,10 +403,17 @@ async fn fetch_paxsenix_spotify(client: &Client, ctx: &SharedLookupContext) -> P
     let url = if sid.is_empty() {
         Url::parse_with_params(
             "https://lyrics.paxsenix.org/spotify/lyrics",
-            &[("t", title.as_str()), ("a", ctx.req.artist.trim()), ("d", dur.as_str())],
+            &[
+                ("t", title.as_str()),
+                ("a", ctx.req.artist.trim()),
+                ("d", dur.as_str()),
+            ],
         )
     } else {
-        Url::parse_with_params("https://lyrics.paxsenix.org/spotify/lyrics", &[("id", sid.as_str())])
+        Url::parse_with_params(
+            "https://lyrics.paxsenix.org/spotify/lyrics",
+            &[("id", sid.as_str())],
+        )
     };
     let Ok(parsed_url) = url else {
         return ProviderOutcome::Miss;
@@ -384,7 +422,11 @@ async fn fetch_paxsenix_spotify(client: &Client, ctx: &SharedLookupContext) -> P
         return ProviderOutcome::Cooldown;
     };
     maybe.map_or(ProviderOutcome::Miss, |b| {
-        wrap_payload_outcome("PaxSenix: Spotify", parse_structured_lyrics_payload(&b))
+        if sid.is_empty() {
+            wrap_matched_payload("PaxSenix: Spotify", &b, ctx.meta())
+        } else {
+            wrap_payload_outcome("PaxSenix: Spotify", parse_structured_lyrics_payload(&b))
+        }
     })
 }
 
@@ -410,8 +452,7 @@ async fn fetch_paxsenix_musixmatch(
             return ProviderOutcome::Cooldown;
         };
         if let Some(b) = maybe {
-            let out =
-                wrap_payload_outcome("PaxSenix: Musixmatch", parse_structured_lyrics_payload(&b));
+            let out = wrap_matched_payload("PaxSenix: Musixmatch", &b, lookup_meta(req));
             if !matches!(out, ProviderOutcome::Miss) {
                 return out;
             }
@@ -443,14 +484,18 @@ async fn fetch_lyricsplus(client: &Client, req: &LyricsFetchRequestJson) -> Prov
         if let Ok(maybe) = get_https_bytes(client, url, None, TIMEOUT_FAST).await {
             all_err = false;
             if let Some(b) = maybe {
-                let out = wrap_payload_outcome("LyricsPlus", parse_structured_lyrics_payload(&b));
+                let out = wrap_matched_payload("LyricsPlus", &b, lookup_meta(req));
                 if !matches!(out, ProviderOutcome::Miss) {
                     return out;
                 }
             }
         }
     }
-    if all_err { ProviderOutcome::Cooldown } else { ProviderOutcome::Miss }
+    if all_err {
+        ProviderOutcome::Cooldown
+    } else {
+        ProviderOutcome::Miss
+    }
 }
 
 async fn fetch_simpmusic(client: &Client, ctx: &SharedLookupContext) -> ProviderOutcome {
@@ -493,7 +538,7 @@ async fn fetch_unison(client: &Client, ctx: &SharedLookupContext) -> ProviderOut
             continue;
         };
         if let Ok(Some(b)) = get_https_bytes(client, url, None, TIMEOUT_FAST).await {
-            let out = resolve_structured_or_redirect(client, "Unison", &b).await;
+            let out = resolve_structured_or_redirect(client, "Unison", &b, Some(ctx.meta())).await;
             if !matches!(out, ProviderOutcome::Miss) {
                 return out;
             }
@@ -520,7 +565,13 @@ async fn fetch_yt_music_provider(client: &Client, ctx: &SharedLookupContext) -> 
         "videoId": vid,
         "context": ytm_web_remix_context()
     });
-    let Some(next_bytes) = post_ytm_json(client, "https://music.youtube.com/youtubei/v1/next", &next_body).await else {
+    let Some(next_bytes) = post_ytm_json(
+        client,
+        "https://music.youtube.com/youtubei/v1/next",
+        &next_body,
+    )
+    .await
+    else {
         return ProviderOutcome::Miss;
     };
     let Some(browse_id) = extract_ytm_lyrics_browse_id(&next_bytes) else {
@@ -530,7 +581,13 @@ async fn fetch_yt_music_provider(client: &Client, ctx: &SharedLookupContext) -> 
         "browseId": browse_id,
         "context": ytm_web_remix_context()
     });
-    let Some(browse_bytes) = post_ytm_json(client, "https://music.youtube.com/youtubei/v1/browse", &browse_body).await else {
+    let Some(browse_bytes) = post_ytm_json(
+        client,
+        "https://music.youtube.com/youtubei/v1/browse",
+        &browse_body,
+    )
+    .await
+    else {
         return ProviderOutcome::Miss;
     };
     wrap_payload_outcome(
@@ -591,12 +648,14 @@ async fn post_ytm_json(client: &Client, url: &str, payload: &serde_json::Value) 
 
 async fn fetch_megalobiz(client: &Client, ctx: &SharedLookupContext) -> ProviderOutcome {
     let q = clean_query(&ctx.req.title, &ctx.req.artist, " ");
-    let Ok(search_url) =
-        Url::parse_with_params("https://www.megalobiz.com/search/all", &[("qry", q.as_str())])
-    else {
+    let Ok(search_url) = Url::parse_with_params(
+        "https://www.megalobiz.com/search/all",
+        &[("qry", q.as_str())],
+    ) else {
         return ProviderOutcome::Miss;
     };
-    let Ok(maybe_html) = get_https_bytes(client, search_url, Some(BROWSER_UA), TIMEOUT_SCRAPE).await
+    let Ok(maybe_html) =
+        get_https_bytes(client, search_url, Some(BROWSER_UA), TIMEOUT_SCRAPE).await
     else {
         return ProviderOutcome::Cooldown;
     };
@@ -640,6 +699,19 @@ async fn fetch_kugou(client: &Client, req: &LyricsFetchRequestJson) -> ProviderO
         return ProviderOutcome::Cooldown;
     };
     let Some(bytes) = maybe_bytes else {
+        return ProviderOutcome::Miss;
+    };
+    let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return ProviderOutcome::Miss;
+    };
+    let Some(candidates) = root
+        .get_mut("candidates")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return ProviderOutcome::Miss;
+    };
+    candidates.retain(|candidate| lyrics_candidate_matches(candidate, lookup_meta(req)));
+    let Ok(bytes) = serde_json::to_vec(&root) else {
         return ProviderOutcome::Miss;
     };
     let Ok(sel) = catalog_select(&bytes, CatalogKind::KugouKey, &catalog_query(req)) else {
@@ -899,7 +971,12 @@ async fn fetch_musixmatch_direct(client: &Client, ctx: &SharedLookupContext) -> 
     let Some(bytes) = send_mxm_bytes(client, url).await else {
         return ProviderOutcome::Miss;
     };
-    resolve_mxm_macro_outcome(client, &token, parse_musixmatch_macro_payload(&bytes)).await
+    resolve_mxm_macro_outcome(
+        client,
+        &token,
+        parse_musixmatch_macro_payload(&bytes, ctx.meta()),
+    )
+    .await
 }
 
 async fn resolve_mxm_macro_outcome(
@@ -995,6 +1072,14 @@ fn clean_query(title: &str, artist: &str, sep: &str) -> String {
     }
 }
 
+fn lookup_meta(req: &LyricsFetchRequestJson) -> LyricsLookupMeta<'_> {
+    LyricsLookupMeta {
+        title: req.title.trim(),
+        artist: req.artist.trim(),
+        duration_secs: req.duration_seconds,
+    }
+}
+
 fn catalog_query(req: &LyricsFetchRequestJson) -> CatalogQuery<'_> {
     CatalogQuery {
         title: req.title.trim(),
@@ -1009,6 +1094,71 @@ fn catalog_query(req: &LyricsFetchRequestJson) -> CatalogQuery<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_providers_reject_unverified_or_mismatched_identity() {
+        let meta = LyricsLookupMeta {
+            title: "Nothing 4 Free",
+            artist: "Stick",
+            duration_secs: 158,
+        };
+        for provider in [
+            "BiniLyrics",
+            "BetterLyrics",
+            "BetterLyrics Portato",
+            "Qobuzify",
+            "PaxSenix: Spotify",
+            "PaxSenix: Musixmatch",
+            "LyricsPlus",
+            "Unison",
+        ] {
+            for artist in ["Other Artist", "Stick Tribute", ""] {
+                let bytes = serde_json::to_vec(&serde_json::json!({
+                    "title": meta.title, "artist": artist, "syncedLyrics": "[00:01.00]wrong"
+                }))
+                .unwrap();
+                assert!(matches!(
+                    wrap_matched_payload(provider, &bytes, meta),
+                    ProviderOutcome::Miss
+                ));
+            }
+            assert!(matches!(
+                wrap_matched_payload(provider, b"[00:01.00]unverified", meta),
+                ProviderOutcome::Miss
+            ));
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "title": meta.title, "artist": meta.artist, "syncedLyrics": "[00:01.00]correct"
+            }))
+            .unwrap();
+            assert!(matches!(
+                wrap_matched_payload(provider, &bytes, meta),
+                ProviderOutcome::Hit(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn kugou_metadata_does_not_match_partial_titles_or_other_singers() {
+        let meta = LyricsLookupMeta {
+            title: "Emdiroi",
+            artist: "Luan Yungg",
+            duration_secs: 173,
+        };
+        for (song, singer) in [(meta.title, "Other Artist"), ("Emdiroi Again", meta.artist)] {
+            assert!(!lyrics_candidate_matches(
+                &serde_json::json!({
+                    "song": song, "singer": singer, "duration": 173000
+                }),
+                meta
+            ));
+        }
+        assert!(lyrics_candidate_matches(
+            &serde_json::json!({
+                "song": meta.title, "singer": meta.artist, "duration": 173000
+            }),
+            meta
+        ));
+    }
 
     #[test]
     fn lrclib_search_keeps_original_artist_when_query_falls_back_to_title_only() {

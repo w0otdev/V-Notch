@@ -771,10 +771,6 @@ public partial class MainWindow
         if (!showDisplay) CloseDisplayConfigMenu();
         if (!showBattery) CloseBluetoothMenu();
 
-        if (!show || !showUpdate)
-        {
-        }
-
         if (!show)
         {
             HideCollapsedControlCenter();

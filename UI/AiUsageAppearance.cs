@@ -18,7 +18,6 @@ internal sealed record AiUsageAppearance
     internal bool ShowResets { get; init; } = true;
     internal bool ShowPlan { get; init; } = true;
     internal bool ShowLogos { get; init; } = true;
-    internal bool ShowAccount { get; init; } = true;
     internal bool StatusColors { get; init; } = true;
     internal int BarHeight { get; init; } = 5;
     internal int MotionIntensity { get; init; } = 75;
@@ -31,7 +30,7 @@ internal sealed record AiUsageAppearance
         ClaudeFirst = settings.AiUsageClaudeFirst, Compact = settings.AiUsageCompact,
         ShowUsed = settings.AiUsageShowUsedPercent, ShowWeekly = settings.AiUsageShowWeekly,
         ShowResets = settings.AiUsageShowResets, ShowPlan = settings.AiUsageShowPlan,
-        ShowLogos = settings.AiUsageShowLogos, ShowAccount = settings.AiUsageShowAccount,
+        ShowLogos = settings.AiUsageShowLogos,
         StatusColors = settings.AiUsageStatusColors, BarHeight = settings.AiUsageBarHeight,
         MotionIntensity = settings.AiUsageMotionIntensity, CodexColor = settings.AiUsageCodexColor,
         ClaudeColor = settings.AiUsageClaudeColor

@@ -1017,10 +1017,6 @@ public partial class MainWindow
                         refreshDelayMs: 1400);
                 });
 
-            if (!string.IsNullOrWhiteSpace(adapter.Description))
-            {
-            }
-
             root.Items.Add(item);
         }
 

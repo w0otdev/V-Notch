@@ -55,7 +55,7 @@ public sealed class SpotlightAiIdentityTests
                 Assert.Same(AiProviderBrand.For(provider), window.AiWelcomeLogo.Source);
                 Assert.Same(AiProviderBrand.GeometryFor(provider), Invoke(window, "GetChatIconGeometry"));
                 string identity = provider + " · " + model;
-                Assert.Equal(Loc.Get("spotlight.ai.switchProvider") + "\n" + identity, window.AiModelPill.ToolTip);
+                Assert.Null(window.AiModelPill.ToolTip);
                 Assert.Equal(identity, System.Windows.Automation.AutomationProperties.GetName(window.AiModelPill));
 
                 Set(window, "_aiConversationProvider", provider);

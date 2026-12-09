@@ -34,7 +34,6 @@ public partial class SettingsWindow
             AiUsageResetsCheck.IsChecked = settings.AiUsageShowResets;
             AiUsagePlanCheck.IsChecked = settings.AiUsageShowPlan;
             AiUsageLogosCheck.IsChecked = settings.AiUsageShowLogos;
-            AiUsageAccountCheck.IsChecked = settings.AiUsageShowAccount;
             AiUsageCodexFirstChoice.IsChecked = !settings.AiUsageClaudeFirst;
             AiUsageClaudeFirstChoice.IsChecked = settings.AiUsageClaudeFirst;
             AiUsageComfortableChoice.IsChecked = !settings.AiUsageCompact;
@@ -66,7 +65,6 @@ public partial class SettingsWindow
         snapshot.AiUsageShowResets = AiUsageResetsCheck.IsChecked == true;
         snapshot.AiUsageShowPlan = AiUsagePlanCheck.IsChecked == true;
         snapshot.AiUsageShowLogos = AiUsageLogosCheck.IsChecked == true;
-        snapshot.AiUsageShowAccount = AiUsageAccountCheck.IsChecked == true;
         snapshot.AiUsageClaudeFirst = AiUsageClaudeFirstChoice.IsChecked == true;
         snapshot.AiUsageCompact = AiUsageCompactChoice.IsChecked == true;
         snapshot.AiUsageShowUsedPercent = AiUsageUsedChoice.IsChecked == true;
@@ -89,7 +87,7 @@ public partial class SettingsWindow
         foreach (var (control, key) in new (CheckBox, string)[]
         {
             (AiUsageShowCodexCheck, "showCodex"), (AiUsageShowClaudeCheck, "showClaude"), (AiUsageWeeklyCheck, "showWeekly"),
-            (AiUsageResetsCheck, "showResets"), (AiUsagePlanCheck, "showPlan"), (AiUsageLogosCheck, "showLogos"), (AiUsageAccountCheck, "showAccount")
+            (AiUsageResetsCheck, "showResets"), (AiUsagePlanCheck, "showPlan"), (AiUsageLogosCheck, "showLogos")
         }) control.Content = Loc.Get("aiUsage." + key);
         foreach (var (choice, key) in new (RadioButton, string)[]
         {

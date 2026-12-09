@@ -3379,7 +3379,6 @@
                                                         </Border>
                                                         <Border Style="{StaticResource SettingRowBorder}">
                                                             <StackPanel>
-                                                                <CheckBox x:Name="AiUsageAccountCheck" Checked="AiUsageCustomize_Changed" Unchecked="AiUsageCustomize_Changed" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,4,0,4"/>
                                                             </StackPanel>
                                                         </Border>
                                                     </controls:SettingsTreePanel>

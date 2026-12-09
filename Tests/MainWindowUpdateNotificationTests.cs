@@ -18,7 +18,7 @@ public sealed class MainWindowUpdateNotificationTests
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
     [Fact]
-    public void NewReleaseShowsAnimatedNotificationTooltipAndPulseThenClearsThem() => SharedStaTestRunner.RunAsync(async ct =>
+    public void NewReleaseShowsAnimatedNotificationAndPulseThenClearsThem() => SharedStaTestRunner.RunAsync(async ct =>
     {
         bool previous = AnimationConfig.ReduceMotion;
         AnimationConfig.SetReduceMotion(false);
@@ -41,13 +41,10 @@ public sealed class MainWindowUpdateNotificationTests
             Invoke(window, "UpdatePulseTimer_Tick", null, EventArgs.Empty);
             Assert.InRange(window.UpdateIconBrush.Color.R, 250, 255);
             Invoke(window, "UpdateNotification_MouseEnter", window, new MouseEventArgs(Mouse.PrimaryDevice, 0));
-            await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.UpdateInlineTooltip.Opacity - 1) < 1e-6, "update tooltip shown", ct);
-            Assert.True(Field<bool>(window, "_isUpdateTooltipOpen"));
-            Assert.Contains("9.5.1", window.UpdateInlineStatusText.Text);
             Assert.Null(window.UpdateNotificationButton.CacheMode);
+            Assert.Null(window.UpdateNotificationButton.ToolTip);
             Invoke(window, "UpdateNotification_MouseLeave", window, new MouseEventArgs(Mouse.PrimaryDevice, 0));
-            await WpfFrameWaiter.UntilAsync(() => window.UpdateInlineTooltip.Visibility == Visibility.Collapsed && window.UpdateNotificationButton.CacheMode == null, "update hover dismissed", ct);
-            Assert.False(Field<bool>(window, "_isUpdateTooltipOpen"));
+            await WpfFrameWaiter.UntilAsync(() => window.UpdateNotificationButton.CacheMode == null, "update hover dismissed", ct);
             var currentCheck = (Task)Invoke(window, "CheckForUpdatesAsync")!;
             service.Requests[1].SetResult(new UpdateInfo { Version = "9.5.1", IsNewerVersion = false });
             await currentCheck;
@@ -113,7 +110,6 @@ public sealed class MainWindowUpdateNotificationTests
             Set(window, "_availableUpdate", NewRelease("9.5.4"));
             Set(window, "_isUpdateAvailable", true);
             Invoke(window, "ShowUpdateNotification");
-            Invoke(window, "ShowUpdateInlineTooltip");
             Invoke(window, "HideUpdateNotification");
             Invoke(window, "ShowUpdateNotification");
             await WpfFrameWaiter.UntilAsync(() => Field<UiScheduledTimer?>(window, "_updatePulseTimer")?.IsEnabled == true, "latest update survives interrupted hide", ct);

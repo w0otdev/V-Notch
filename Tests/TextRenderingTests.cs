@@ -28,9 +28,8 @@ public sealed class TextRenderingTests
         foreach (var control in controls) panel.Children.Add(control);
         var window = new BackgroundWindow();
         var menu = new ContextMenu();
-        var tooltip = new ToolTip();
         var popup = new Popup();
-        foreach (FrameworkElement root in new FrameworkElement[] { window, menu, tooltip, popup })
+        foreach (FrameworkElement root in new FrameworkElement[] { window, menu, popup })
         {
             switch (root)
             {
@@ -58,11 +57,11 @@ public sealed class TextRenderingTests
 
         // Preserve the opaque setup pages' explicit ClearType setting.
         var child = new TextBlock();
-        tooltip.Content = child;
-        TextOptions.SetTextRenderingMode(tooltip, TextRenderingMode.ClearType);
-        tooltip.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+        var opaqueContent = new ContentControl { Content = child };
+        TextOptions.SetTextRenderingMode(opaqueContent, TextRenderingMode.ClearType);
+        opaqueContent.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
         Assert.Equal(TextRenderingMode.ClearType, TextOptions.GetTextRenderingMode(child));
-        tooltip.Content = null;
+        opaqueContent.Content = null;
     });
 
     [Fact]

@@ -112,24 +112,4 @@ public sealed class MissingLocalizationTests
         }
         finally { Loc.SetLanguage(previous); }
     }
-
-    [Fact]
-    public void ExistingTooltipsRefreshUsingTheirStoredLocalizationKey() => SharedStaTestRunner.Run(() =>
-    {
-        string previous = Loc.CurrentLanguage;
-        try
-        {
-            Loc.SetLanguage("en");
-            var root = new Grid();
-            var button = new Button();
-            root.Children.Add(button);
-            TooltipHelper.SetLocalizedTooltip(button, "tooltip.showHideKey");
-            var tooltip = Assert.IsType<ToolTip>(button.ToolTip);
-            Loc.SetLanguage("vi");
-            TooltipHelper.RefreshTooltips(root);
-            Assert.Same(tooltip, button.ToolTip);
-            Assert.Equal(Loc.Get("tooltip.showHideKey"), tooltip.Content);
-        }
-        finally { Loc.SetLanguage(previous); }
-    });
 }

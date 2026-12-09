@@ -223,7 +223,8 @@ public sealed class MainWindowBatterySourceTests
         typeof(MainWindow).GetField("_displayedBattery", Private)!.SetValue(window, battery);
         typeof(MainWindow).GetMethod("RefreshBatteryAccessibleName", Private)!.Invoke(window, null);
         string summary = (string)typeof(MainWindow).GetMethod("FormatSystemBatteryMenu", Private)!.Invoke(window, [77])!;
-        string help = Assert.IsType<string>(window.BatterySection.ToolTip);
+        string help = AutomationProperties.GetHelpText(window.BatterySection);
+        Assert.Null(window.BatterySection.ToolTip);
         Assert.Contains(battery.GetPercentageText(), summary);
         Assert.Contains(Loc.Get("battery.menu.health", 77), summary);
         Assert.DoesNotContain(Loc.Get("battery.fullyCharged"), summary);

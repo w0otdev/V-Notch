@@ -13,7 +13,6 @@ public partial class SpotlightWindow
     private string? _usageIdentity;
     private string? _balanceIdentity;
     private string? _balanceText;
-    private DateTimeOffset _balanceUpdated;
     private bool _balanceLoading;
 
     private static string UsageIdentity(NotchSettings settings, string? provider = null, string? conversationModel = null)
@@ -87,14 +86,12 @@ public partial class SpotlightWindow
             string result = await _aiService.GetBalanceAsync(settings, timeout.Token);
             _balanceIdentity = identity;
             _balanceText = result;
-            _balanceUpdated = DateTimeOffset.Now;
         }
         catch (Exception ex)
         {
             RuntimeLog.Warn("SPOTLIGHT-AI", $"DeepSeek balance refresh failed: {ex.GetType().Name}");
             _balanceIdentity = identity;
             _balanceText = null;
-            _balanceUpdated = DateTimeOffset.Now;
         }
         finally { _balanceLoading = false; UpdateAiUsage(); }
     }

@@ -296,7 +296,7 @@ public sealed class SettingsWindowControlTests
         {
             using var fixture = new Fixture();
             var window = fixture.Window;
-            foreach (string name in new[] { "AiUsageShowCodexCheck", "AiUsageWeeklyCheck", "AiUsageResetsCheck", "AiUsagePlanCheck", "AiUsageLogosCheck", "AiUsageAccountCheck" })
+            foreach (string name in new[] { "AiUsageShowCodexCheck", "AiUsageWeeklyCheck", "AiUsageResetsCheck", "AiUsagePlanCheck", "AiUsageLogosCheck" })
                 Assert.IsType<CheckBox>(window.FindName(name)).IsChecked = false;
             foreach (string name in new[] { "AiUsageClaudeFirstChoice", "AiUsageCompactChoice", "AiUsageUsedChoice", "AiUsageCustomColorsChoice" })
                 Assert.IsType<RadioButton>(window.FindName(name)).IsChecked = true;
