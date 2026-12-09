@@ -1,3 +1,4 @@
+//! Native download regressions using only an in-process loopback HTTP fixture.
 #![cfg(all(windows, feature = "ffi-exports"))]
 #![allow(clippy::unwrap_used, reason = "Test assertions fail on fixture errors")]
 use std::io::{Read, Write};

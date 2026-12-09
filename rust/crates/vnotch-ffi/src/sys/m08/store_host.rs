@@ -361,7 +361,9 @@ impl ClipboardStoreHost {
                     .ok_or(VnCoreError::InvalidArg("preview image not found"))?;
                 (bytes, personal)
             };
-            if target_size.0 <= 0 && target_size.1 <= 0 && png.len() <= MAX_RAW_PREVIEW_ABSORB_BYTES
+            if target_size.0 <= 0
+                && target_size.1 <= 0
+                && png.len() <= MAX_RAW_PREVIEW_ABSORB_BYTES
                 && let Some(mut wg) = self.store.try_write()
             {
                 wg.absorb_preview_cache(id, is_personal, png.clone());
@@ -584,7 +586,13 @@ impl ClipboardStoreHost {
                 if ids.is_empty() {
                     return Ok(());
                 }
-                let deleted = self.run_write(move |store| if mode == 2 { store.delete_unprotected_entries(&ids) } else { store.delete_entries(&ids) })?;
+                let deleted = self.run_write(move |store| {
+                    if mode == 2 {
+                        store.delete_unprotected_entries(&ids)
+                    } else {
+                        store.delete_entries(&ids)
+                    }
+                })?;
                 self.on_batch_deleted(&deleted);
                 Ok(())
             }
@@ -776,18 +784,8 @@ impl ClipboardStoreHost {
     /// Returns [`VnCoreError`] on invalid op, malformed postcard payload, or store persistence failure.
     pub fn update_abi(&self, cmd: AbiUpdateRequest) -> Result<Vec<u8>, VnCoreError> {
         let id = cmd.id;
-        if cmd.op == 14 {
-            return postcard::to_allocvec(&self.store.read().category_counts())
-                .map_err(|e| VnCoreError::Failure(e.to_string()));
-        }
-        if cmd.op == 11 {
-            let guard = self.store.read();
-            return postcard::to_allocvec(&guard.snapshot_entries(cmd.flag))
-                .map_err(|e| VnCoreError::Failure(e.to_string()));
-        }
-        if cmd.op == 12 {
-            return postcard::to_allocvec(&self.store.read().empty_tray_ids(100_000))
-                .map_err(|e| VnCoreError::Failure(e.to_string()));
+        if let Some(result) = self.read_abi(&cmd) {
+            return result;
         }
         if cmd.op == 13 {
             let ids: Vec<EntryId> = postcard::from_bytes(&cmd.payload)
@@ -795,15 +793,6 @@ impl ClipboardStoreHost {
             let deleted = self.run_write(move |store| store.delete_unprotected_entries(&ids))?;
             self.on_batch_deleted(&deleted);
             return Ok(vec![u8::from(!deleted.is_empty())]);
-        }
-        if cmd.op == 8 {
-            let guard = self.store.read();
-            return encode_entry_opt(Ok(guard.get_entry(id)));
-        }
-        if cmd.op == 9 {
-            let guard = self.store.read();
-            return postcard::to_allocvec(&(guard.labels(), guard.category_order()))
-                .map_err(|e| VnCoreError::Failure(e.to_string()));
         }
         if cmd.op == 7 {
             let policy: ClipboardPolicy = postcard::from_bytes(&cmd.payload)
@@ -827,6 +816,40 @@ impl ClipboardStoreHost {
         let event_id = (op != 10).then_some(id);
         self.emit_event(2, false, event_id);
         Ok(out)
+    }
+
+    fn read_abi(&self, cmd: &AbiUpdateRequest) -> Option<Result<Vec<u8>, VnCoreError>> {
+        if cmd.op == 14 {
+            return Some(
+                postcard::to_allocvec(&self.store.read().category_counts())
+                    .map_err(|e| VnCoreError::Failure(e.to_string())),
+            );
+        }
+        if cmd.op == 11 {
+            let guard = self.store.read();
+            return Some(
+                postcard::to_allocvec(&guard.snapshot_entries(cmd.flag))
+                    .map_err(|e| VnCoreError::Failure(e.to_string())),
+            );
+        }
+        if cmd.op == 12 {
+            return Some(
+                postcard::to_allocvec(&self.store.read().empty_tray_ids(100_000))
+                    .map_err(|e| VnCoreError::Failure(e.to_string())),
+            );
+        }
+        if cmd.op == 8 {
+            let guard = self.store.read();
+            return Some(encode_entry_opt(Ok(guard.get_entry(cmd.id))));
+        }
+        if cmd.op == 9 {
+            let guard = self.store.read();
+            return Some(
+                postcard::to_allocvec(&(guard.labels(), guard.category_order()))
+                    .map_err(|e| VnCoreError::Failure(e.to_string())),
+            );
+        }
+        None
     }
 
     /// Resolves raw drop formats (`text`, `html`, `download_url`, `uri_list`, `image_url`, PNG/BGRA, `file_paths`)
@@ -1558,7 +1581,10 @@ mod tests {
             .join(&uuid_hex)
             .join("missing.txt");
         let resolved = resolve_export_lease_dir(&canon_exports, &missing_personal);
-        assert_eq!(resolved, Some(canon_exports.join("personal").join(&uuid_hex)));
+        assert_eq!(
+            resolved,
+            Some(canon_exports.join("personal").join(&uuid_hex))
+        );
 
         let traversal = root
             .join("exports")
@@ -1570,36 +1596,66 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn capture_thumbnail_fixture(host: &ClipboardStoreHost) -> EntryId {
+        let png = encode_bgra32_to_png(
+            &vec![180u8; 64 * 64 * 4],
+            BgraImageDims {
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+            },
+            1024 * 1024,
+        )
+        .unwrap();
+        let img = host
+            .capture(
+                ClipboardCapture {
+                    image_png: Some(png),
+                    ..ClipboardCapture::default()
+                },
+                true,
+            )
+            .unwrap()
+            .entry
+            .unwrap();
+        img.id
+    }
+
     #[test]
     fn scaled_thumb_frame_cache_and_batch_update_abi_roundtrip() {
         let uid = EntryId::new_random().unwrap();
         let root = std::env::temp_dir().join(format!("vnotch_m08_thumb_{}", uid.to_n_string()));
         let _ = fs::remove_dir_all(&root);
-        let host = ClipboardStoreHost::open(root.clone(), ClipboardPolicy::default(), false, 0).unwrap();
-        let png = encode_bgra32_to_png(
-            &vec![180u8; 64 * 64 * 4],
-            BgraImageDims { width: 64, height: 64, stride: 64 * 4 },
-            1024 * 1024,
-        )
-        .unwrap();
-        let img = host
-            .capture(ClipboardCapture { image_png: Some(png), ..ClipboardCapture::default() }, true)
-            .unwrap()
-            .entry
-            .unwrap();
-        let frame1 = host.read_content_abi(img.id, 6, (48, 48)).unwrap();
-        let frame2 = host.read_content_abi(img.id, 6, (48, 48)).unwrap();
+        let host =
+            ClipboardStoreHost::open(root.clone(), ClipboardPolicy::default(), false, 0).unwrap();
+        let image_id = capture_thumbnail_fixture(&host);
+        let frame1 = host.read_content_abi(image_id, 6, (48, 48)).unwrap();
+        let frame2 = host.read_content_abi(image_id, 6, (48, 48)).unwrap();
         assert_eq!(frame1, frame2);
         let batch = postcard::to_allocvec(&BatchEntryUpdate {
-            ids: vec![img.id],
+            ids: vec![image_id],
             pinned: Some(true),
             ..BatchEntryUpdate::default()
         })
         .unwrap();
-        let out = host.update_abi(AbiUpdateRequest { op: 10, id: EntryId::default(), flag: false, payload: batch }).unwrap();
+        let out = host
+            .update_abi(AbiUpdateRequest {
+                op: 10,
+                id: EntryId::default(),
+                flag: false,
+                payload: batch,
+            })
+            .unwrap();
         assert_eq!(u32::from_le_bytes(out.try_into().unwrap()), 1);
-        let _ = host.update_abi(AbiUpdateRequest { op: 6, id: EntryId::default(), flag: false, payload: Vec::new() }).unwrap();
-        host.delete_batch(0, vec![img.id]).unwrap();
+        let _ = host
+            .update_abi(AbiUpdateRequest {
+                op: 6,
+                id: EntryId::default(),
+                flag: false,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        host.delete_batch(0, vec![image_id]).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -306,22 +306,19 @@ fn box_blur_vertical_avx2_or_scalar(
         heap_buf.resize(col_len, 0);
         &mut heap_buf[..]
     };
-    init_vert_sums(src, &b, (b.col_start, b.col_end, region.radius, true), col_sums);
+    init_vert_sums(
+        src,
+        &b,
+        (b.col_start, b.col_end, region.radius, true),
+        col_sums,
+    );
     for y in 0..b.height {
         let in_y = (b.height - 1).min(y + rad + 1);
         let out_y = y.saturating_sub(rad);
         let in_row = &src[in_y * b.stride + b.col_start..in_y * b.stride + b.col_end];
         let out_row = &src[out_y * b.stride + b.col_start..out_y * b.stride + b.col_end];
         let dst_row = &mut dst[y * b.stride + b.col_start..y * b.stride + b.col_end];
-        // SAFETY: Runtime CPUID verified AVX2; all slice lengths equal `col_len`.
-        unsafe {
-            super::glass_avx2::divide_and_slide_vert_row_avx2(
-                dst_row,
-                col_sums,
-                (in_row, out_row),
-                divisor,
-            );
-        }
+        divide_and_slide_vert_row(dst_row, col_sums, (in_row, out_row), (divisor, true));
     }
     Ok(())
 }
