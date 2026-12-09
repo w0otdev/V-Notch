@@ -108,7 +108,8 @@ public partial class SettingsWindow
             int index = ControlCenterItems.Children.IndexOf(row);
             buttons.Up.IsEnabled = index > 0 && _controlCenterDragRow == null && !_isSearchMode;
             buttons.Down.IsEnabled = index >= 0 && index < ControlCenterItems.Children.Count - 1 && _controlCenterDragRow == null && !_isSearchMode;
-            string title = row.Child is Grid grid && grid.Children.OfType<CheckBox>().FirstOrDefault()?.Content is { } content
+            string title = (string)row.Tag == "bluetooth" ? Loc.Get("spotlight.system.bluetooth")
+                : row.Child is Grid grid && grid.Children.OfType<CheckBox>().FirstOrDefault()?.Content is { } content
                 ? content.ToString() ?? "" : (string)row.Tag;
             foreach (var (button, key) in new[] { (buttons.Up, "settings.tab.moveUp"), (buttons.Down, "settings.tab.moveDown") })
             {

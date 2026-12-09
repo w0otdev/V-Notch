@@ -129,10 +129,10 @@ public sealed class MainWindowBatterySourceTests
         Assert.Same(window.FindResource("WirelessBluetoothIconGeometry"), path.Data);
         Assert.NotNull(path.Fill);
         Assert.Same(UiPalette.PrimaryBrush, path.Stroke);
-        Assert.Same(window.WirelessBatteryStrip, window.BatteryControlsHost.Children[0]);
-        Assert.Same(window.BatterySection, window.BatteryControlsHost.Children[1]);
+        Assert.Same(window.StatusBar, window.WirelessBatteryStrip.Parent);
+        Assert.Same(window.BatterySection, Assert.Single(window.BatteryControlsHost.Children.Cast<object>()));
         window.UpdateLayout();
-        Assert.True(button.TranslatePoint(new Point(), window.BatteryControlsHost).X < window.BatterySection.TranslatePoint(new Point(), window.BatteryControlsHost).X);
+        Assert.True(button.TranslatePoint(new Point(), window.StatusBar).X < window.BatterySection.TranslatePoint(new Point(), window.StatusBar).X);
         button.InvokeAction();
         var devicePopup = Assert.IsType<Popup>(popupField.GetValue(window));
         Assert.Same(button, devicePopup.PlacementTarget);

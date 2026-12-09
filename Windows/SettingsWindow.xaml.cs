@@ -665,6 +665,7 @@ public partial class SettingsWindow : Window
         ControlCenterHeader.Text = Loc.Get("settings.nav.controlCenter");
         ControlCenterHint.Text = Loc.Get("settings.controlCenter.hint");
         ControlCenterReorderHint.Text = Loc.Get("settings.controlCenter.reorder.hint");
+        ControlCenterBluetoothText.Text = Loc.Get("spotlight.system.bluetooth");
         ShowBatteryPercentageCheck.Content = Loc.Get("settings.controlCenter.showBatteryPercentage");
         ShowNetworkCheck.Content = Loc.Get("settings.controlCenter.showNetwork");
         ShowNetworkHint.Text = Loc.Get("settings.controlCenter.showNetwork.hint");

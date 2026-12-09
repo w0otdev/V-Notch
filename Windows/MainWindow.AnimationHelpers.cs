@@ -783,6 +783,7 @@ public partial class MainWindow
         SettingsButton.IsHitTestVisible = showSettings;
         SettingsButton.Focusable = showSettings;
         BatterySection.IsHitTestVisible = showBattery;
+        WirelessBatteryStrip.IsHitTestVisible = showBattery;
         if (NetworkStatusButton != null)
         {
             NetworkStatusButton.IsHitTestVisible = showNetwork;
@@ -804,6 +805,7 @@ public partial class MainWindow
             bool movedSettingsHost = PlaceSharedSettingsButton(targetView);
             ApplyControlCenterLayout();
             if (showBattery) BatteryControlsHost.Visibility = BatterySection.Visibility = Visibility.Visible;
+            if (showBattery) WirelessBatteryStrip.Visibility = Visibility.Visible;
             if (showNetwork && NetworkStatusButton != null) NetworkStatusButton.Visibility = Visibility.Visible;
             if (showDisplay) DisplayStatusButton.Visibility = Visibility.Visible;
             NavIconsPanel.Visibility = Visibility.Visible;
@@ -839,6 +841,15 @@ public partial class MainWindow
             }
         });
         RetargetChromeValue(BatteryTranslate, TranslateTransform.YProperty, showBattery ? restY : -6, duration, animate);
+        RetargetChromeValue(WirelessBatteryStrip, OpacityProperty, showBattery ? 1 : 0, duration, animate, () =>
+        {
+            if (version == _statusBarRevealVersion && !showBattery)
+            {
+                WirelessBatteryStrip.Visibility = Visibility.Collapsed;
+                CollapseStatusBarHostIfEmpty();
+            }
+        });
+        RetargetChromeValue(WirelessBatteryTranslate, TranslateTransform.YProperty, showBattery ? restY : -6, duration, animate);
         if (NetworkStatusButton != null && NetworkStatusTranslate != null)
         {
             var networkDelay = show ? TimeSpan.FromMilliseconds(22) : TimeSpan.Zero;

@@ -18,7 +18,7 @@ public partial class NotchSettings : IJsonOnDeserialized
 
     public const string SystemBatteryDeviceId = "";
     public const string AutoBluetoothBatteryDeviceId = "__auto_bluetooth__";
-    public const string DefaultControlCenterOrder = "battery,network,display,settings";
+    public const string DefaultControlCenterOrder = "bluetooth,battery,network,display,settings";
 
     public int SettingsVersion { get; set; } = 0;
     public bool InvisibleMode { get; set; }
@@ -254,10 +254,15 @@ public partial class NotchSettings : IJsonOnDeserialized
     internal static string[] NormalizeControlCenterOrder(string? value)
     {
         var defaults = DefaultControlCenterOrder.Split(',');
-        return (value ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+        var order = (value ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
             .Select(token => token.ToLowerInvariant())
             .Where(token => defaults.Contains(token, StringComparer.Ordinal))
-            .Concat(defaults).Distinct(StringComparer.Ordinal).ToArray();
+            .Distinct(StringComparer.Ordinal).ToList();
+        // Older layouts stored Bluetooth and battery as one slot.
+        int batteryIndex = order.IndexOf("battery");
+        if (!order.Contains("bluetooth") && batteryIndex >= 0)
+            order.Insert(batteryIndex, "bluetooth");
+        return order.Concat(defaults).Distinct(StringComparer.Ordinal).ToArray();
     }
 
     [JsonIgnore]

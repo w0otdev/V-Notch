@@ -58,6 +58,7 @@ public partial class MainWindow
 
     private (string Key, FrameworkElement Control, TranslateTransform Offset)[] GetControlCenterCells() =>
     [
+        ("bluetooth", WirelessBatteryStrip, WirelessBatteryTranslate),
         ("battery", BatteryControlsHost, BatteryTranslate),
         ("network", NetworkStatusButton, NetworkStatusTranslate),
         ("display", DisplayStatusButton, DisplayStatusTranslate),
@@ -76,7 +77,7 @@ public partial class MainWindow
         SetWirelessBatteryPolling(false);
         StatusBar.Visibility = Visibility.Collapsed;
         ExpandedStatusBarHost.Visibility = Visibility.Collapsed;
-        foreach (var offset in new[] { BatteryTranslate, NetworkStatusTranslate, DisplayStatusTranslate, SettingsHostReorderTranslate })
+        foreach (var offset in new[] { WirelessBatteryTranslate, BatteryTranslate, NetworkStatusTranslate, DisplayStatusTranslate, SettingsHostReorderTranslate })
             RetargetChromeValue(offset, TranslateTransform.XProperty, 0, new Duration(TimeSpan.Zero), animate: false);
     }
 }

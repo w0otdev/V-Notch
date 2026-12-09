@@ -126,7 +126,7 @@ impl LyricsProvider {
     }
 }
 
-/// Synchronization granularity tier ordered strictly `Plain < Line < Word`.
+/// Synchronization granularity tier ordered strictly `Plain < Line < Word < Syllable`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LyricsSyncTier {
@@ -134,17 +134,40 @@ pub enum LyricsSyncTier {
     Plain = 0,
     /// Line-by-line timestamped synchronization.
     Line = 1,
-    /// Word-by-word or syllable-level karaoke synchronization.
+    /// Word-by-word karaoke synchronization.
     Word = 2,
+    /// Syllable-level karaoke synchronization.
+    Syllable = 3,
 }
 
-/// Classifies parsed lyrics into [`LyricsSyncTier`] (`Word > Line > Plain`), or `None` if empty.
+/// Classifies parsed lyrics into [`LyricsSyncTier`] (`Syllable > Word > Line > Plain`), or `None` if empty.
 #[must_use]
-pub fn classify_sync_tier(lyrics: &ParsedLyrics, is_plain_fallback: bool) -> Option<LyricsSyncTier> {
+pub fn classify_sync_tier(
+    lyrics: &ParsedLyrics,
+    is_plain_fallback: bool,
+) -> Option<LyricsSyncTier> {
     if lyrics.lines.is_empty() {
         return None;
     }
     if lyrics.lines.iter().any(|l| l.word_count > 0) {
+        if lyrics.lines.iter().any(|line| {
+            let text = lyrics.line_text(line);
+            lyrics.line_words(line).windows(2).any(|spans| {
+                let end = spans[0].utf8_offset.saturating_add(spans[0].utf8_len) as usize;
+                let start = spans[1].utf8_offset as usize;
+                end == start
+                    && text
+                        .get(..end)
+                        .and_then(|s| s.chars().next_back())
+                        .is_some_and(char::is_alphanumeric)
+                    && text
+                        .get(start..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(char::is_alphanumeric)
+            })
+        }) {
+            return Some(LyricsSyncTier::Syllable);
+        }
         return Some(LyricsSyncTier::Word);
     }
     if is_plain_fallback {
@@ -154,7 +177,7 @@ pub fn classify_sync_tier(lyrics: &ParsedLyrics, is_plain_fallback: bool) -> Opt
     }
 }
 
-/// Deterministic parallel race arbiter prioritizing `Word > Line > Plain`, breaking ties by user rank order.
+/// Deterministic race arbiter prioritizing `Syllable > Word > Line > Plain`, breaking ties by user rank order.
 #[derive(Debug)]
 pub struct LyricsRaceArbiter<T> {
     providers: Vec<LyricsProvider>,
@@ -214,18 +237,26 @@ impl<T> LyricsRaceArbiter<T> {
         self.best.as_ref().map(|&(_, tier, ref val)| (tier, val))
     }
 
-    /// Returns `true` if a word-synced hit has already been recorded.
+    /// Returns `true` if a word- or syllable-synced hit has already been recorded.
     #[must_use]
     pub fn has_word_hit(&self) -> bool {
         self.best
             .as_ref()
-            .is_some_and(|&(_, tier, _)| tier == LyricsSyncTier::Word)
+            .is_some_and(|&(_, tier, _)| tier >= LyricsSyncTier::Word)
     }
 
-    /// Returns `true` when a word hit exists but higher-ranked word-capable providers are still in flight.
+    /// Returns `true` if a syllable-synced hit has already been recorded.
+    #[must_use]
+    pub fn has_syllable_hit(&self) -> bool {
+        self.best
+            .as_ref()
+            .is_some_and(|&(_, tier, _)| tier == LyricsSyncTier::Syllable)
+    }
+
+    /// Returns `true` when a syllable hit awaits higher-ranked karaoke providers.
     #[must_use]
     pub fn should_arm_word_grace(&self) -> bool {
-        self.has_word_hit() && !self.can_finalize_now(false)
+        self.has_syllable_hit() && !self.can_finalize_now(false)
     }
 
     /// Returns `true` when the optimal winner is settled and remaining in-flight tasks can be aborted.
@@ -239,9 +270,10 @@ impl<T> LyricsRaceArbiter<T> {
             return false;
         };
         match best_tier {
-            LyricsSyncTier::Word => {
+            LyricsSyncTier::Syllable => {
                 word_grace_elapsed || !self.any_pending_in(0..best_pos, LyricsProvider::is_word_capable)
             }
+            LyricsSyncTier::Word => !self.any_pending_in(0..total, LyricsProvider::is_word_capable),
             LyricsSyncTier::Line => {
                 !self.any_pending_in(0..total, LyricsProvider::is_word_capable)
                     && !self.any_pending_in(0..best_pos, LyricsProvider::is_synced_capable)
@@ -463,9 +495,9 @@ mod tests {
             LyricsRaceArbiter::new(&[LyricsProvider::Lrclib as u8, LyricsProvider::Qobuzify as u8]);
         assert!(arb.record_outcome(0, Some((LyricsSyncTier::Line, "lrclib"))));
         assert!(!arb.can_finalize_now(false));
-        assert!(arb.record_outcome(1, Some((LyricsSyncTier::Word, "qobuzify"))));
+        assert!(arb.record_outcome(1, Some((LyricsSyncTier::Syllable, "qobuzify"))));
         assert!(arb.can_finalize_now(false));
-        assert_eq!(arb.into_best(), Some((LyricsSyncTier::Word, "qobuzify")));
+        assert_eq!(arb.into_best(), Some((LyricsSyncTier::Syllable, "qobuzify")));
     }
 
     #[test]
@@ -475,10 +507,15 @@ mod tests {
         assert!(arb.record_outcome(13, Some((LyricsSyncTier::Line, "lrclib-line"))));
         assert!(!arb.can_finalize_now(false));
         assert!(arb.record_outcome(6, Some((LyricsSyncTier::Word, "lyricsplus-word"))));
-        assert!(arb.should_arm_word_grace());
-        assert!(arb.can_finalize_now(true));
+        assert!(!arb.should_arm_word_grace());
+        assert!(!arb.can_finalize_now(true));
         assert!(arb.record_outcome(1, Some((LyricsSyncTier::Word, "betterlyrics-word"))));
         assert!(!arb.record_outcome(0, None));
+        for pos in 2..order.len() {
+            if pos != 6 {
+                assert!(!arb.record_outcome(pos, None));
+            }
+        }
         assert!(arb.can_finalize_now(false));
         assert_eq!(arb.into_best(), Some((LyricsSyncTier::Word, "betterlyrics-word")));
     }
@@ -499,6 +536,47 @@ mod tests {
         // Word provider (0) missed and rank 1 Line beat rank 2 Line -> finalizes without waiting for Genius (3)!
         assert!(arb.can_finalize_now(false));
         assert_eq!(arb.into_best(), Some((LyricsSyncTier::Line, "ytm")));
+    }
+
+    #[test]
+    fn race_arbiter_waits_for_lower_ranked_syllables_even_after_word_grace() {
+        let mut arb = LyricsRaceArbiter::new(&[
+            LyricsProvider::BetterLyrics as u8,
+            LyricsProvider::Qobuzify as u8,
+        ]);
+        assert!(arb.record_outcome(0, Some((LyricsSyncTier::Word, "word"))));
+        assert!(arb.has_word_hit());
+        assert!(!arb.has_syllable_hit());
+        assert!(!arb.should_arm_word_grace());
+        assert!(!arb.can_finalize_now(true));
+        assert!(arb.record_outcome(1, Some((LyricsSyncTier::Syllable, "syllable"))));
+        assert!(arb.has_syllable_hit());
+        assert!(arb.can_finalize_now(false));
+        assert_eq!(
+            arb.into_best(),
+            Some((LyricsSyncTier::Syllable, "syllable"))
+        );
+    }
+
+    #[test]
+    fn race_arbiter_breaks_syllable_ties_by_provider_order_and_falls_back_to_words() {
+        let order = [
+            LyricsProvider::BiniLyrics as u8,
+            LyricsProvider::Qobuzify as u8,
+        ];
+        let mut arb = LyricsRaceArbiter::new(&order);
+        assert!(arb.record_outcome(1, Some((LyricsSyncTier::Syllable, "second"))));
+        assert!(arb.should_arm_word_grace());
+        assert!(!arb.can_finalize_now(false));
+        assert!(arb.can_finalize_now(true));
+        assert!(arb.record_outcome(0, Some((LyricsSyncTier::Syllable, "first"))));
+        assert_eq!(arb.into_best(), Some((LyricsSyncTier::Syllable, "first")));
+
+        let mut fallback = LyricsRaceArbiter::new(&order);
+        assert!(fallback.record_outcome(0, Some((LyricsSyncTier::Word, "word"))));
+        assert!(!fallback.record_outcome(1, None));
+        assert!(fallback.can_finalize_now(false));
+        assert_eq!(fallback.into_best(), Some((LyricsSyncTier::Word, "word")));
     }
 
     #[test]

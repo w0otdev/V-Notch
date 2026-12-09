@@ -87,7 +87,20 @@ fn parse_json_lyrics_value(val: &Value, depth: u8) -> ProviderPayloadResult {
     match val {
         Value::String(s) => parse_inline_text_field(s),
         Value::Array(arr) => parse_json_lines_array(arr),
-        Value::Object(map) => parse_json_object_envelope(map, depth),
+        Value::Object(map) => {
+            let result = parse_json_object_envelope(map, depth);
+            let syllable_timing = map
+                .get("Type")
+                .or_else(|| map.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("syllable"));
+            match result {
+                ProviderPayloadResult::Parsed(LyricsSyncTier::Word, parsed) if syllable_timing => {
+                    ProviderPayloadResult::Parsed(LyricsSyncTier::Syllable, parsed)
+                }
+                other => other,
+            }
+        }
         _ => ProviderPayloadResult::Empty,
     }
 }
@@ -627,7 +640,7 @@ mod tests {
         let result = parse_structured_lyrics_payload(payload.to_string().as_bytes());
         assert!(matches!(
             result,
-            ProviderPayloadResult::Parsed(LyricsSyncTier::Word, _)
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Syllable, _)
         ));
         let ProviderPayloadResult::Parsed(_, parsed) = result else {
             return;
@@ -655,7 +668,7 @@ mod tests {
         });
         assert!(matches!(
             parse_structured_lyrics_payload(payload.to_string().as_bytes()),
-            ProviderPayloadResult::Parsed(LyricsSyncTier::Word, ref parsed)
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Syllable, ref parsed)
                 if parsed.text == "Hello" && parsed.words[0].start_ticks == 12_500_000
                     && parsed.words[0].end_ticks == 35_000_000
         ));
@@ -695,7 +708,7 @@ mod tests {
         let pax = br#"[{"timestamp":2800,"text":"Khairiyat puchho","syllables":[{"begin":2800,"end":3100,"text":"Khai","part":true},{"begin":3100,"end":3500,"text":"riyat"},{"begin":3600,"end":4200,"text":"puchho"}]}]"#;
         assert!(matches!(
             parse_structured_lyrics_payload(pax),
-            ProviderPayloadResult::Parsed(LyricsSyncTier::Word, ref p) if p.words.len() == 3
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Syllable, ref p) if p.words.len() == 3
         ));
 
         let spotify = br#"{"syncType":"LINE_SYNCED","lines":[{"startTimeMs":"480","words":"Glowing light"},{"startTimeMs":"6510","words":"Shine on"}]}"#;
@@ -722,5 +735,24 @@ mod tests {
         assert_eq!(parsed.text, "First word");
         assert_eq!(parsed.words[0].start_ticks, 32_000_000);
         assert_eq!(parsed.words[1].start_ticks, 34_000_000);
+    }
+
+    #[test]
+    fn detects_syllable_spans_in_raw_formats_without_promoting_word_or_line_timing() {
+        let split = b"[00:01.00]<00:01.00>sun<00:01.50>shine";
+        let whole = b"[00:01.00]<00:01.00>sun <00:01.50>shine";
+        assert!(matches!(
+            parse_structured_lyrics_payload(split),
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Syllable, _)
+        ));
+        assert!(matches!(
+            parse_structured_lyrics_payload(whole),
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Word, _)
+        ));
+        let line_only = br#"{"type":"Syllable","lyrics":[{"timestamp":1000,"text":"Hello world"}]}"#;
+        assert!(matches!(
+            parse_structured_lyrics_payload(line_only),
+            ProviderPayloadResult::Parsed(LyricsSyncTier::Line, _)
+        ));
     }
 }

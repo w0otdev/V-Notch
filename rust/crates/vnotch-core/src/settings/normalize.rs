@@ -196,13 +196,18 @@ fn normalize_text_policies(s: &mut NotchSettings, changed: &mut bool) {
 }
 
 fn normalize_control_center_order(value: &str) -> String {
-    let defaults = ["battery", "network", "display", "settings"];
-    let mut order = Vec::with_capacity(4);
+    let defaults = ["bluetooth", "battery", "network", "display", "settings"];
+    let mut order = Vec::with_capacity(defaults.len());
     for token in value.split(',') {
         let token = token.trim().to_ascii_lowercase();
         if defaults.contains(&token.as_str()) && !order.contains(&token) {
             order.push(token);
         }
+    }
+    if !order.iter().any(|item| item == "bluetooth")
+        && let Some(index) = order.iter().position(|item| item == "battery")
+    {
+        order.insert(index, "bluetooth".to_owned());
     }
     for token in defaults {
         if !order.iter().any(|item| item == token) {
