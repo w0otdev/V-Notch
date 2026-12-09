@@ -530,9 +530,7 @@ fn round1_os_fixes_backup_legacy_migration_launcher_and_start_menu() {
 }
 
 fn verify_legacy_migration_and_abort(root: &std::path::Path) {
-    use crate::sys::m03::Win32SecretProtector;
     use crate::sys::m09::chat_repo::ChatRepoActor;
-    use vnotch_core::settings::protect_string;
 
     let q = std::sync::Arc::new(crate::events::EventQueue::new(64, 0, 0));
     let (bad_legacy, bad_store) = (root.join("bad-legacy.enc"), root.join("bad-store"));
@@ -543,10 +541,33 @@ fn verify_legacy_migration_and_abort(root: &std::path::Path) {
             &bad_store.to_string_lossy(),
             Some(&bad_legacy.to_string_lossy())
         )
-        .is_err()
+        .is_ok()
     );
-    assert!(!bad_store.join("ready").exists());
+    assert!(bad_store.join("ready").exists());
+    assert!(!bad_legacy.exists());
+    let quarantined = std::fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("bad-legacy.enc.")
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read(quarantined.path()).unwrap(),
+        b"not-encrypted-corrupt"
+    );
 
+    verify_good_legacy_migration(root);
+}
+
+fn verify_good_legacy_migration(root: &std::path::Path) {
+    use crate::sys::m03::Win32SecretProtector;
+    use crate::sys::m09::chat_repo::ChatRepoActor;
+    use vnotch_core::settings::protect_string;
+    let q = std::sync::Arc::new(crate::events::EventQueue::new(64, 0, 0));
     let chat_id = "0123456789abcdef0123456789abcdef";
     let legacy_json = format!(
         r#"[{{"Id":"{chat_id}","Provider":"OpenAI","Model":"gpt-4o","Draft":"","UpdatedUtc":"2026-11-28T08:30:00Z","Messages":[{{"Role":"user","Content":"legacy-hi"}}]}}]"#

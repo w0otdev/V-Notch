@@ -1288,8 +1288,17 @@
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
+                            <ctrl:ActionBorder x:Name="BluetoothStatusButton" Grid.Column="5" Width="28" Height="24"
+                                    AutomationProperties.Name="Bluetooth" ToolTip="Bluetooth" Background="Transparent"
+                                    Cursor="Hand" CornerRadius="6" Click="BluetoothStatus_Click" Opacity="0" Visibility="Collapsed">
+                                <Border.RenderTransform><TranslateTransform x:Name="BluetoothStatusTranslate" Y="-4"/></Border.RenderTransform>
+                                <Viewbox Width="12" Height="17" Stretch="Uniform" IsHitTestVisible="False">
+                                    <Path Fill="{x:Static svc:UiPalette.PrimaryBrush}" Data="M17.71,7.71L12,2h-1v7.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L11,14.41V22h1l5.71-5.71L13.41,12L17.71,7.71z M13,5.83l1.88,1.88L13,9.59V5.83z M14.88,16.29L13,18.17v-3.76L14.88,16.29z"/>
+                                </Viewbox>
+                            </ctrl:ActionBorder>
                             <StackPanel x:Name="BatteryControlsHost" Grid.Column="0" Orientation="Horizontal"
                                         Visibility="Collapsed" Opacity="0">
                                 <StackPanel.RenderTransform>

@@ -523,13 +523,14 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
     internal static bool TryParseReleaseVersion(string value, out Version version, out string[] prerelease) =>
         UpdaterSafeHandle.TryParseVersion(value, out version, out prerelease);
 
-    internal static ProcessStartInfo CreateInstallerStartInfo(string installerPath, string directory) => new()
+    private sealed record InstallerLaunchPlan(string FileName, string[] Arguments, string WorkingDirectory);
+    internal static ProcessStartInfo CreateInstallerStartInfo(string installerPath, string directory)
     {
-        FileName = installerPath,
-        ArgumentList = { "--update" },
-        UseShellExecute = false,
-        WorkingDirectory = directory
-    };
+        var plan = SetupUtilitiesNative.Execute<InstallerLaunchPlan>(new { operation = "launchPlan", exe = installerPath, directory, mode = "update" });
+        var info = new ProcessStartInfo(plan.FileName) { UseShellExecute = false, WorkingDirectory = plan.WorkingDirectory };
+        foreach (string argument in plan.Arguments) info.ArgumentList.Add(argument);
+        return info;
+    }
 
     private async Task<string> WaitForVerifiedDownloadPathAsync(
         Func<ulong> startJob,
@@ -711,20 +712,14 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         out string directory,
         out IDisposable cleanupLease)
     {
-        string safeName = Path.GetFileName(installerName);
-        if (!string.Equals(safeName, installerName, StringComparison.Ordinal)
-            || safeName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
-            || safeName.Contains("..", StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException("Invalid installer file name.");
-        }
-
-        directory = Path.Combine(Path.GetTempPath(), "V-Notch", Guid.NewGuid().ToString("N"));
-        SafeFileDeletion.ValidatePath(directory);
+        var staging = SetupUtilitiesNative.Execute<StagingPath>(new { operation = "staging", name = installerName });
+        directory = staging.Directory;
         cleanupLease = AppFileCleanupService.Protect(directory);
-        Directory.CreateDirectory(directory);
-        return Path.Combine(directory, safeName);
+        DesktopMaintenanceNative.EnsureDirectory(directory);
+        return staging.Path;
     }
+
+    private sealed record StagingPath(string Directory, string Path);
 
     private static void LaunchVerifiedInstaller(
         string installerPath,
@@ -737,8 +732,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
             return;
         }
 
-        using Process? process = Process.Start(CreateInstallerStartInfo(installerPath, directory));
-        if (process is null)
+        if (!SetupUtilitiesNative.Execute<bool>(new { operation = "launch", exe = installerPath, directory, mode = "update" }))
         {
             throw new InvalidOperationException("Could not start verified installer.");
         }

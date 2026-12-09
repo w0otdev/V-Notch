@@ -51,10 +51,6 @@ namespace VNotch.Services.Clipboard
     {
         public bool IsCustom => IsCustomId(Id);
 
-        public static bool IsCustomId(string? id) =>
-            !string.IsNullOrEmpty(id)
-            && id.StartsWith("label:", StringComparison.Ordinal)
-            && id.Length == 38
-            && Guid.TryParseExact(id.AsSpan(6), "N", out _);
+        public static bool IsCustomId(string? id) => VNotch.Interop.ClipboardCategoriesNative.IsLabel(id, custom: true);
     }
 }

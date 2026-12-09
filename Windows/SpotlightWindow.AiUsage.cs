@@ -22,7 +22,12 @@ public partial class SpotlightWindow
         var (key, model) = SpotlightAiService.Configuration(settings, provider);
         model = conversationModel ?? model;
         byte[] bytes = Encoding.UTF8.GetBytes(key);
-        try { return provider + ":" + model + ":" + Convert.ToHexString(SHA256.HashData(bytes)); }
+        try
+        {
+            using var hash = VNotch.Interop.Sha256SafeHandle.Create();
+            hash.Update(bytes);
+            return provider + ":" + model + ":" + hash.FinishHex();
+        }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 

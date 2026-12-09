@@ -287,15 +287,15 @@ public static class RuntimeLog
         {
             try
             {
-                if (File.Exists(_logPath))
+                if (VNotch.Interop.DesktopMaintenanceNative.FileExists(_logPath))
                 {
-                    File.Delete(_logPath);
+                    VNotch.Interop.DesktopMaintenanceNative.DeleteFile(_logPath);
                 }
 
                 string oldPath = _logPath + ".old";
-                if (File.Exists(oldPath))
+                if (VNotch.Interop.DesktopMaintenanceNative.FileExists(oldPath))
                 {
-                    File.Delete(oldPath);
+                    VNotch.Interop.DesktopMaintenanceNative.DeleteFile(oldPath);
                 }
             }
             catch (Exception)

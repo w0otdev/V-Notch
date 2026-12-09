@@ -313,7 +313,7 @@ pub fn create_shortcuts(installed_exe: &Path, install_dir: &Path) -> Result<(), 
 }
 
 #[cfg(feature = "ffi-exports")]
-fn create_single_shortcut(
+pub(crate) fn create_single_shortcut(
     shortcut_path: &Path,
     target_path: &Path,
     working_dir: &Path,

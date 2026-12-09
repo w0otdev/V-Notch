@@ -330,28 +330,40 @@ pub fn query_known_setup_folders() -> KnownSetupFolders {
 /// # Errors
 /// Returns [`VnCoreError::Failure`] if copying fails after `max_retries` or with a fatal error.
 pub fn copy_file_with_retry(src: &Path, dst: &Path, max_retries: usize) -> Result<(), VnCoreError> {
-    let src_w = to_wide_null(&src.to_string_lossy())?;
-    let dst_w = to_wide_null(&dst.to_string_lossy())?;
+    copy_file_with_delay(src, dst, max_retries, &mut |ms| {
+        thread::sleep(Duration::from_millis(ms));
+        true
+    })
+    .map_err(|code| VnCoreError::Failure(format!("CopyFileW failed (win32={code})")))
+}
+
+pub(crate) fn copy_file_with_delay(
+    src: &Path,
+    dst: &Path,
+    max_retries: usize,
+    delay: &mut dyn FnMut(u64) -> bool,
+) -> Result<(), u32> {
+    let src_w = to_wide_null(&src.to_string_lossy()).map_err(|_| 87u32)?;
+    let dst_w = to_wide_null(&dst.to_string_lossy()).map_err(|_| 87u32)?;
+    if max_retries > 100 {
+        return Err(87);
+    }
     for attempt in 0..=max_retries {
-        // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 paths.
+        // SAFETY: The path buffers are NUL-terminated and valid during the call.
         if unsafe { CopyFileW(src_w.as_ptr(), dst_w.as_ptr(), 0) } != 0 {
             return Ok(());
         }
-        // SAFETY: Reads thread-local Win32 error immediately after `CopyFileW`.
+        // SAFETY: Reads the error immediately after CopyFileW.
         let code = unsafe { GetLastError() };
-        let transient = code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION;
-        if !transient || attempt >= max_retries {
-            return Err(VnCoreError::Failure(format!(
-                "CopyFileW failed (win32={code})"
-            )));
+        if !matches!(code, ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) || attempt >= max_retries
+        {
+            return Err(code);
         }
-        thread::sleep(Duration::from_millis(
-            800 * u64::try_from(attempt + 1).unwrap_or(1),
-        ));
+        if !delay(800 * u64::try_from(attempt + 1).unwrap_or(1)) {
+            return Err(1223);
+        }
     }
-    Err(VnCoreError::Failure(
-        "CopyFileW exhausted retries".to_owned(),
-    ))
+    Err(1)
 }
 
 /// Clears read-only attributes on `target` if present and restores `saved` over `target`.

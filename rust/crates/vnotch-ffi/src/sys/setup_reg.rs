@@ -170,12 +170,20 @@ pub fn configure_startup(
     start_with_windows: bool,
 ) -> Result<(), VnCoreError> {
     let key = create_subkey(HKEY_CURRENT_USER, STARTUP_REGISTRY_PATH, KEY_SET_VALUE)?;
+    configure_startup_key(key.0, installed_exe, start_with_windows)
+}
+
+fn configure_startup_key(
+    key: HKEY,
+    installed_exe: &Path,
+    start_with_windows: bool,
+) -> Result<(), VnCoreError> {
     if start_with_windows {
-        set_string_value(key.0, APP_NAME, &format!("\"{}\"", installed_exe.display()))?;
+        set_string_value(key, APP_NAME, &format!("\"{}\"", installed_exe.display()))?;
     } else {
         let name_w = to_wide_null(APP_NAME)?;
-        // SAFETY: `key.0` is an open writable registry handle and `name_w` is NUL-terminated.
-        let rc = unsafe { RegDeleteValueW(key.0, name_w.as_ptr()) };
+        // SAFETY: `key` is an open writable registry handle and `name_w` is NUL-terminated.
+        let rc = unsafe { RegDeleteValueW(key, name_w.as_ptr()) };
         if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
             return Err(VnCoreError::Failure(format!(
                 "Failed to delete startup value (win32={rc})"
@@ -214,36 +222,45 @@ pub fn register_uninstall(
     install_dir: &Path,
     app_version: &str,
 ) -> Result<(), VnCoreError> {
+    let key = create_subkey(HKEY_CURRENT_USER, UNINSTALL_REGISTRY_PATH, KEY_SET_VALUE)?;
+    write_uninstall_key(key.0, installed_exe, install_dir, app_version)?;
+    let app_key = create_subkey(HKEY_CURRENT_USER, APP_REGISTRY_PATH, KEY_SET_VALUE)?;
+    set_string_value(app_key.0, "InstallDir", &install_dir.to_string_lossy())
+}
+
+fn write_uninstall_key(
+    key: HKEY,
+    installed_exe: &Path,
+    install_dir: &Path,
+    app_version: &str,
+) -> Result<(), VnCoreError> {
     let exe_str = installed_exe.to_string_lossy();
     let dir_str = install_dir.to_string_lossy();
-    let key = create_subkey(HKEY_CURRENT_USER, UNINSTALL_REGISTRY_PATH, KEY_SET_VALUE)?;
-    set_string_value(key.0, "DisplayName", APP_NAME)?;
-    set_string_value(key.0, "DisplayVersion", app_version)?;
-    set_string_value(key.0, "Publisher", PUBLISHER)?;
-    set_string_value(key.0, "URLInfoAbout", APP_URL)?;
-    set_string_value(key.0, "DisplayIcon", &exe_str)?;
-    set_string_value(key.0, "InstallLocation", &dir_str)?;
+    set_string_value(key, "DisplayName", APP_NAME)?;
+    set_string_value(key, "DisplayVersion", app_version)?;
+    set_string_value(key, "Publisher", PUBLISHER)?;
+    set_string_value(key, "URLInfoAbout", APP_URL)?;
+    set_string_value(key, "DisplayIcon", &exe_str)?;
+    set_string_value(key, "InstallLocation", &dir_str)?;
 
     let uninst = install_dir.join(UNINSTALLER_EXE_NAME);
     if uninst.is_file() {
         let u = uninst.to_string_lossy();
-        set_string_value(key.0, "UninstallString", &format!("\"{u}\""))?;
-        set_string_value(key.0, "QuietUninstallString", &format!("\"{u}\" /S"))?;
+        set_string_value(key, "UninstallString", &format!("\"{u}\""))?;
+        set_string_value(key, "QuietUninstallString", &format!("\"{u}\" /S"))?;
     } else {
         set_string_value(
-            key.0,
+            key,
             "UninstallString",
             &format!("\"{exe_str}\" --uninstall"),
         )?;
         set_string_value(
-            key.0,
+            key,
             "QuietUninstallString",
             &format!("\"{exe_str}\" --uninstall --quiet"),
         )?;
     }
 
-    let app_key = create_subkey(HKEY_CURRENT_USER, APP_REGISTRY_PATH, KEY_SET_VALUE)?;
-    set_string_value(app_key.0, "InstallDir", &dir_str)?;
     Ok(())
 }
 
@@ -265,10 +282,19 @@ pub fn remove_uninstall_registration() -> Result<(), VnCoreError> {
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
             if let Some(root) = open_view_root(hive, view) {
-                capture_first_err(&mut first_err, delete_tree_checked(root.0, UNINSTALL_REGISTRY_PATH));
-                capture_first_err(&mut first_err, delete_tree_checked(root.0, LEGACY_INNO_UNINSTALL_KEY));
+                capture_first_err(
+                    &mut first_err,
+                    delete_tree_checked(root.0, UNINSTALL_REGISTRY_PATH),
+                );
+                capture_first_err(
+                    &mut first_err,
+                    delete_tree_checked(root.0, LEGACY_INNO_UNINSTALL_KEY),
+                );
                 if hive == HKEY_CURRENT_USER {
-                    capture_first_err(&mut first_err, delete_tree_checked(root.0, APP_REGISTRY_PATH));
+                    capture_first_err(
+                        &mut first_err,
+                        delete_tree_checked(root.0, APP_REGISTRY_PATH),
+                    );
                 }
             }
         }
@@ -315,4 +341,111 @@ fn delete_tree_checked(root: HKEY, subkey: &str) -> Result<(), VnCoreError> {
             "RegDeleteTreeW failed (win32={rc})"
         )))
     }
+}
+
+/// Applies the per-process DirectX GPU preference.
+/// # Errors
+/// Returns a registry error or an invalid preference.
+pub fn set_gpu_preference(path: &str, preference: u32) -> Result<(), VnCoreError> {
+    if path.is_empty() || preference > 2 {
+        return Err(VnCoreError::InvalidArg("GPU preference"));
+    }
+    let key = create_subkey(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\DirectX\UserGpuPreferences",
+        KEY_SET_VALUE,
+    )?;
+    if preference != 0 {
+        return set_string_value(key.0, path, &format!("GpuPreference={preference};"));
+    }
+    let name = to_wide_null(path)?;
+    // SAFETY: Key is owned and name is NUL-terminated.
+    let result = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
+    if result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND {
+        return Err(VnCoreError::Failure(format!(
+            "GPU preference delete failed: {result}"
+        )));
+    }
+    Ok(())
+}
+
+fn open_named_key(name: &str, access: u32) -> Result<OwnedRegKey, VnCoreError> {
+    let (hive, path) = name.split_once('\\').unwrap_or((name, ""));
+    let root = match hive {
+        "HKEY_CURRENT_USER" => HKEY_CURRENT_USER,
+        "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
+        _ => return Err(VnCoreError::InvalidArg("registry hive")),
+    };
+    open_subkey(root, path, access)
+        .ok_or_else(|| VnCoreError::Failure("Registry key unavailable".to_owned()))
+}
+
+pub(crate) fn read_install_directories(root: &str) -> Result<Vec<Option<String>>, VnCoreError> {
+    let root = open_named_key(root, KEY_READ)?;
+    Ok([
+        (UNINSTALL_REGISTRY_PATH, "InstallLocation"),
+        (APP_REGISTRY_PATH, "InstallDir"),
+        (LEGACY_INNO_UNINSTALL_KEY, "InstallLocation"),
+        (LEGACY_INNO_UNINSTALL_KEY, "Inno Setup: App Path"),
+    ]
+    .iter()
+    .map(|(key, value)| {
+        open_subkey(root.0, key, KEY_READ).and_then(|k| query_string_value(k.0, value))
+    })
+    .collect())
+}
+
+pub(crate) fn initial_startup_preference(dir: &Path) -> bool {
+    !dir.join(vnotch_core::setup::APP_EXE_NAME).is_file()
+        || open_subkey(HKEY_CURRENT_USER, STARTUP_REGISTRY_PATH, KEY_READ)
+            .and_then(|k| query_string_value(k.0, APP_NAME))
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn configure_named_startup(
+    name: &str,
+    exe: &Path,
+    start: bool,
+) -> Result<(), VnCoreError> {
+    let key = open_named_key(name, KEY_SET_VALUE)?;
+    configure_startup_key(key.0, exe, start)
+}
+
+pub(crate) fn register_named_uninstall(
+    names: (&str, Option<&str>),
+    exe: &Path,
+    dir: &Path,
+    version: &str,
+) -> Result<(), VnCoreError> {
+    let key = open_named_key(names.0, KEY_SET_VALUE)?;
+    write_uninstall_key(key.0, exe, dir, version)?;
+    if let Some(name) = names.1 {
+        let key = open_named_key(name, KEY_SET_VALUE)?;
+        set_string_value(key.0, "InstallDir", &dir.to_string_lossy())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_named_registration(user: &str, machine: &str) -> Result<(), VnCoreError> {
+    let user = open_named_key(user, KEY_WRITE)?;
+    let machine = open_named_key(machine, KEY_WRITE)?;
+    let mut first_error = None;
+    for (root, path) in [
+        (user.0, UNINSTALL_REGISTRY_PATH),
+        (machine.0, UNINSTALL_REGISTRY_PATH),
+        (user.0, APP_REGISTRY_PATH),
+        (user.0, LEGACY_INNO_UNINSTALL_KEY),
+        (machine.0, LEGACY_INNO_UNINSTALL_KEY),
+    ] {
+        capture_first_err(&mut first_error, delete_tree_checked(root, path));
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+pub(crate) fn remove_named_startup(root: &str) -> Result<(), VnCoreError> {
+    let root = open_named_key(root, KEY_WRITE)?;
+    if let Some(key) = open_subkey(root.0, STARTUP_REGISTRY_PATH, KEY_SET_VALUE) {
+        configure_startup_key(key.0, Path::new(""), false)?;
+    }
+    Ok(())
 }

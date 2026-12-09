@@ -99,10 +99,34 @@ pub(crate) fn snapshot(host: &PowerBtMonitorHost) -> Vec<WirelessBattery> {
             batteries.push(battery);
         }
     }
+    add_connected_without_battery(&mut batteries);
     batteries
         .sort_by_cached_key(|battery| (battery.name.to_lowercase(), battery.controller_number));
     batteries.truncate(MAX_DEVICES);
     batteries
+}
+
+fn add_connected_without_battery(batteries: &mut Vec<WirelessBattery>) {
+    for name in super::bluetooth_menu::connected_names() {
+        if batteries.len() >= MAX_DEVICES { break; }
+        if name.trim().is_empty()
+            || batteries
+                .iter()
+                .any(|b| receiver::same_name(&b.name, &name))
+        {
+            continue;
+        }
+        batteries.push(WirelessBattery {
+            radio_id: 0,
+            kind: detect_bluetooth_device_type(&name),
+            name,
+            percentage: None,
+            level: None,
+            charging: false,
+            asleep: false,
+            controller_number: None,
+        });
+    }
 }
 
 fn merge_battery_hub(

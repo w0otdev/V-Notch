@@ -25,6 +25,7 @@ public partial class MainWindow
         if (toggledOff) return;
         CloseDisplayConfigMenu();
         CloseNetworkConfigMenu();
+        CloseBluetoothMenu();
 
         bool isSystemIndicator = ReferenceEquals(anchor, BatterySection);
         var menu = new ItemsControl

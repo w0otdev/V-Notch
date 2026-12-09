@@ -57,7 +57,7 @@ internal static unsafe partial class M08Native
         public uint CategoryLen;
         public int Offset;
         public int Count;
-        private int _pad1;
+        public int SearchFlags;
         public long NowUtcTicks;
     }
 

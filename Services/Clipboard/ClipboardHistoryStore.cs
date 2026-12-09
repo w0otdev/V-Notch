@@ -20,12 +20,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     public const int MaxImportItems = M08Native.DefaultMaxImportItems;
     public const long ApprovalThreshold = M08Native.DefaultApprovalThresholdBytes;
 
-    private static readonly string[] DefaultGroupNames = ["Work", "Ideas", "Email", "Shopping", "Receipts", "Important"];
-    private static readonly string[] DefaultCategoryOrder =
-    [
-        "All", "Pin", "Links", "Text", "Code", "Images", "Colors", "Files",
-        "Work", "Ideas", "Email", "Shopping", "Receipts", "Personal", "Important", "Archive"
-    ];
+    private static readonly ClipboardCategoriesNative.Metadata DefaultCategories = ClipboardCategoriesNative.Normalize([], []);
 
     private readonly string _root;
     private readonly Func<long>? _availableSpace;
@@ -35,8 +30,8 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     private readonly Dictionary<string, int> _categoryCounts = new(StringComparer.OrdinalIgnoreCase);
 
     private ClipboardStoreSafeHandle? _handle;
-    private ClipboardLabel[] _labels = CreateDefaultLabels();
-    private string[] _categoryOrder = [.. DefaultCategoryOrder];
+    private ClipboardLabel[] _labels = DefaultCategories.Labels;
+    private string[] _categoryOrder = DefaultCategories.Order;
     private bool _hasCustomCategoryOrder;
     private bool _personalUnlocked;
     private bool _disposed;
@@ -91,7 +86,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
     public bool IsPersonalUnlocked => Volatile.Read(ref _personalUnlocked);
 
-    public bool HasPersonalPasscode => File.Exists(Path.Combine(_root, "personal-key.json"));
+    public bool HasPersonalPasscode => VNotch.Interop.DesktopMaintenanceNative.FileExists(Path.Combine(_root, "personal-key.json"));
 
     public event Action? Changed;
 
@@ -101,8 +96,9 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         {
             var handle = EnsureOpen();
             var (customLabels, rawOrder) = handle.GetMetadata();
-            var labels = BuildLabels(customLabels);
-            var order = BuildCategoryOrder(rawOrder, labels);
+            var metadata = ClipboardCategoriesNative.Normalize(customLabels, rawOrder);
+            var labels = metadata.Labels;
+            var order = metadata.Order;
             lock (_stateGate) _hasCustomCategoryOrder = rawOrder.Length > 0;
             Volatile.Write(ref _labels, labels);
             Volatile.Write(ref _categoryOrder, order);
@@ -132,10 +128,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
     public ClipboardEntry? GetEntry(Guid id) => EnsureOpen().TryGetEntry(id);
 
-    public bool IsLabel(string? category)
-        => !string.IsNullOrEmpty(category) && (DefaultGroupNames.Contains(category, StringComparer.OrdinalIgnoreCase)
-            || Volatile.Read(ref _labels).Any(l => string.Equals(l.Id, category, StringComparison.OrdinalIgnoreCase))
-            || ClipboardLabel.IsCustomId(category));
+    public bool IsLabel(string? category) => ClipboardCategoriesNative.IsLabel(category);
 
     public Task<ClipboardImportResult> ImportAsync(ClipboardCapture capture, bool approved = false, CancellationToken cancellation = default)
         => ImportAsync(capture, approved, null, cancellation);
@@ -630,7 +623,8 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         string category,
         int offset,
         int count,
-        CancellationToken cancellation)
+        CancellationToken cancellation,
+        bool includeArchived = false)
     {
         const int MaxPreemptRetries = 32;
         for (int attempt = 0; attempt < MaxPreemptRetries; attempt++)
@@ -638,7 +632,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
             cancellation.ThrowIfCancellationRequested();
             try
             {
-                var (_, page) = handle.Search(query, category, offset, count, DateTime.UtcNow.Ticks);
+                var (_, page) = handle.Search(query, category, offset, count, DateTime.UtcNow.Ticks, includeArchived);
                 return page;
             }
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && attempt + 1 < MaxPreemptRetries)
@@ -648,7 +642,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         }
 
         cancellation.ThrowIfCancellationRequested();
-        return handle.Search(query, category, offset, count, DateTime.UtcNow.Ticks).Page;
+        return handle.Search(query, category, offset, count, DateTime.UtcNow.Ticks, includeArchived).Page;
     }
 
     private void NotifyStoreMutated()
@@ -667,51 +661,6 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
             _categoryCounts.Clear();
             foreach (var pair in counts) _categoryCounts[pair.Key] = pair.Value;
         }
-    }
-
-    private static ClipboardLabel[] CreateDefaultLabels()
-        => DefaultGroupNames.Select(name => new ClipboardLabel(name, name)).ToArray();
-
-    private static ClipboardLabel[] BuildLabels(ClipboardLabel[] customLabels)
-    {
-        var result = new List<ClipboardLabel>(CreateDefaultLabels());
-        var seen = new HashSet<string>(result.Select(l => l.Id), StringComparer.OrdinalIgnoreCase);
-        foreach (var label in customLabels)
-        {
-            if (ClipboardLabel.IsCustomId(label.Id) && !string.IsNullOrWhiteSpace(label.Name) && seen.Add(label.Id))
-            {
-                result.Add(label with { Name = label.Name.Trim() });
-            }
-        }
-        return [.. result];
-    }
-
-    private static string[] BuildCategoryOrder(string[] rawOrder, ClipboardLabel[] labels)
-    {
-        var valid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string id in DefaultCategoryOrder) valid[id] = id;
-        foreach (var label in labels) valid[label.Id] = label.Id;
-
-        var result = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string raw in rawOrder)
-        {
-            if (!string.IsNullOrEmpty(raw) && valid.TryGetValue(raw, out string? canonical) && seen.Add(canonical))
-            {
-                result.Add(canonical);
-            }
-        }
-
-        foreach (string id in DefaultCategoryOrder)
-        {
-            if (!string.Equals(id, "Archive", StringComparison.OrdinalIgnoreCase) && seen.Add(id)) result.Add(id);
-        }
-        foreach (var label in labels)
-        {
-            if (seen.Add(label.Id)) result.Add(label.Id);
-        }
-        if (seen.Add("Archive")) result.Add("Archive");
-        return [.. result];
     }
 
     private static BitmapSource? DecodePreviewBitmap(byte[]? png, CancellationToken cancellation)

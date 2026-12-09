@@ -121,7 +121,7 @@ internal sealed class TranslationModelStore
         await Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            Directory.CreateDirectory(Root);
+            VNotch.Interop.DesktopMaintenanceNative.EnsureDirectory(Root);
             using var _ = AppFileCleanupService.Protect(Root);
             string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
             string modelSelector = RustTranslationEngine.SupportsBuiltinDownload(Profile.Id)

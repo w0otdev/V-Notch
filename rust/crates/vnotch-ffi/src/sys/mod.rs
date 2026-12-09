@@ -5,6 +5,8 @@ pub mod app_file_cleanup;
 #[cfg(feature = "ffi-exports")]
 pub mod app_session;
 pub mod cli_instance;
+#[cfg(feature = "ffi-exports")]
+pub mod download;
 pub mod dpapi;
 pub mod fs;
 #[cfg(feature = "ffi-exports")]
@@ -34,3 +36,11 @@ pub mod setup_shell;
 pub mod uninstall_ui;
 #[cfg(feature = "ffi-exports")]
 pub mod webcam;
+
+#[cfg(feature = "ffi-exports")]
+pub(crate) mod desktop_maintenance;
+
+pub(crate) mod setup_launch;
+
+#[cfg(feature = "ffi-exports")]
+pub(crate) mod setup_cleanup_worker;

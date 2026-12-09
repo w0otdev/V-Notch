@@ -1375,4 +1375,23 @@
   "network.turnOffWifi": "关闭 Wi-Fi",
   "network.clickToEnable": "已关 · 点击启用",
   "network.clickToDisable": "已开 · 点击停用"
+,
+  "battery.wireless.title": "无线设备电量",
+  "battery.wireless.loading": "正在检查已连接的设备…",
+  "battery.wireless.empty": "没有已连接的设备报告电量。",
+  "battery.wireless.unavailable": "无法读取设备电量。",
+  "battery.wireless.settings": "电池设置…",
+  "battery.wireless.bluetoothSettings": "蓝牙设置…",
+  "battery.wireless.controller": "Xbox 手柄 {0}",
+  "battery.wireless.asleep": "休眠中",
+  "battery.wireless.level.empty": "已耗尽",
+  "battery.wireless.level.low": "低",
+  "battery.wireless.level.medium": "中",
+  "battery.wireless.level.full": "满电"
+,
+  "bluetooth.menu.devices": "Devices",
+  "bluetooth.menu.loading": "Checking…",
+  "bluetooth.menu.empty": "No connected wireless devices.",
+  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
+  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
 }

@@ -85,7 +85,7 @@ public sealed class MediaArtworkServiceTests : IDisposable
         };
 
         using var client = new HttpClient(handler);
-        using var service = new MediaArtworkService(client);
+        using var service = new MediaArtworkService(ArtworkTestDownload.FromClient(client));
 
         var result = await service.DownloadImageAsync("https://example.com/huge.png");
 
@@ -111,7 +111,7 @@ public sealed class MediaArtworkServiceTests : IDisposable
         };
 
         using var client = new HttpClient(handler);
-        using var service = new MediaArtworkService(client);
+        using var service = new MediaArtworkService(ArtworkTestDownload.FromClient(client));
 
         var result = await service.DownloadImageAsync("https://example.com/stream-huge.png");
 
@@ -132,7 +132,7 @@ public sealed class MediaArtworkServiceTests : IDisposable
         };
 
         using var client = new HttpClient(handler);
-        using var service = new MediaArtworkService(client);
+        using var service = new MediaArtworkService(ArtworkTestDownload.FromClient(client));
 
         var bitmap = await service.DownloadImageAsync("https://example.com/artwork.png");
 
@@ -156,7 +156,7 @@ public sealed class MediaArtworkServiceTests : IDisposable
             Handler = _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) }
         };
         using var client = new HttpClient(handler);
-        using var service = new MediaArtworkService(client);
+        using var service = new MediaArtworkService(ArtworkTestDownload.FromClient(client));
 
         var image = await service.DownloadImageAsync("https://example.com/portrait.png");
 
@@ -180,7 +180,7 @@ public sealed class MediaArtworkServiceTests : IDisposable
         };
 
         using var client = new HttpClient(handler);
-        using var service = new MediaArtworkService(client);
+        using var service = new MediaArtworkService(ArtworkTestDownload.FromClient(client));
 
         var bitmap = await service.DownloadImageAsync("https://example.com/corrupt.png");
 

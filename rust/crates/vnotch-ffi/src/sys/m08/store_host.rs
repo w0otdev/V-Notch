@@ -574,17 +574,17 @@ impl ClipboardStoreHost {
         Ok(deleted)
     }
 
-    /// Deletes entries (`mode == 0`) in one atomic writer batch or clears unpinned public entries (`mode == 1`).
+    /// Deletes explicit entries (0), clears public entries (1), or deletes selected unprotected entries (2).
     ///
     /// # Errors
     /// Returns [`VnCoreError`] on invalid mode or persistence error.
     pub fn delete_batch(&self, mode: u8, ids: Vec<EntryId>) -> Result<(), VnCoreError> {
         match mode {
-            0 => {
+            0 | 2 => {
                 if ids.is_empty() {
                     return Ok(());
                 }
-                let deleted = self.run_write(move |store| store.delete_entries(&ids))?;
+                let deleted = self.run_write(move |store| if mode == 2 { store.delete_unprotected_entries(&ids) } else { store.delete_entries(&ids) })?;
                 self.on_batch_deleted(&deleted);
                 Ok(())
             }
@@ -790,12 +790,9 @@ impl ClipboardStoreHost {
                 .map_err(|e| VnCoreError::Failure(e.to_string()));
         }
         if cmd.op == 13 {
-            let mut ids: Vec<EntryId> = postcard::from_bytes(&cmd.payload)
+            let ids: Vec<EntryId> = postcard::from_bytes(&cmd.payload)
                 .map_err(|_| VnCoreError::InvalidArg("invalid confirmed IDs"))?;
-            let deleted = self.run_write(move |store| {
-                ids.retain(|id| store.can_empty_tray_entry(*id));
-                store.delete_entries(&ids)
-            })?;
+            let deleted = self.run_write(move |store| store.delete_unprotected_entries(&ids))?;
             self.on_batch_deleted(&deleted);
             return Ok(vec![u8::from(!deleted.is_empty())]);
         }

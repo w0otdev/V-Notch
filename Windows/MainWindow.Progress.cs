@@ -86,9 +86,10 @@ public partial class MainWindow
         if (_clipboardHistory?.IsDragging == true ||
             _clipboardTrayView?.IsContextMenuOpen == true ||
             _clipboardTrayView?.ContainsMenuPoint(screenPt) == true ||
-            ContainsNetworkMenuPoint(screenPt) || ContainsDisplayMenuPoint(screenPt) || ContainsBatteryMenuPoint(screenPt)) return;
+            ContainsNetworkMenuPoint(screenPt) || ContainsDisplayMenuPoint(screenPt) || ContainsBatteryMenuPoint(screenPt) || ContainsBluetoothMenuPoint(screenPt)) return;
         if (_batteryPopup?.PlacementTarget is FrameworkElement batteryAnchor
             && !ContainsMenuVisualPoint(batteryAnchor, screenPt)) CloseBatteryMenu();
+        if (!ContainsMenuVisualPoint(BluetoothStatusButton, screenPt)) CloseBluetoothMenu();
         if (!ContainsMenuVisualPoint(DisplayStatusButton, screenPt)) CloseDisplayConfigMenu();
         // Clicks inside Spotlight window must not collapse MainWindow's hidden
         // state while Spotlight temporarily owns the notch surface.

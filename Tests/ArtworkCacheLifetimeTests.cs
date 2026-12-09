@@ -41,7 +41,7 @@ public sealed class ArtworkCacheLifetimeTests(ITestOutputHelper output)
         try
         {
             using var client = new HttpClient(new ArtworkHandler());
-            using var service = new MediaArtworkService(client);
+            using var service = new MediaArtworkService(ArtworkTestDownload.FromClient(client));
             var images = await CacheDecodes(service);
             Collect();
             int retained = CountAlive(images);
@@ -63,7 +63,7 @@ public sealed class ArtworkCacheLifetimeTests(ITestOutputHelper output)
         try
         {
             using var client = new HttpClient(new ArtworkHandler());
-            using var service = new MediaArtworkService(client);
+            using var service = new MediaArtworkService(ArtworkTestDownload.FromClient(client));
             var sources = new BitmapImage[4];
             var crops = new BitmapSource[4];
             for (int i = 0; i < sources.Length; i++)

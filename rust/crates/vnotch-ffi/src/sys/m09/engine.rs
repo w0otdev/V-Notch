@@ -16,9 +16,9 @@ use vnotch_core::seam::Clock as _;
 use vnotch_core::settings::normalize;
 use vnotch_core::spotlight::{
     AppSearchIndex, HistoryFilterContext, LocaleNumberFormat, PreparedSpotlightQuery,
-    SYSTEM_CATALOG_ENTRIES, SpotlightPreferencesModel, SpotlightResultKind,
-    SpotlightSearchItem, SpotlightUsageModel, VisibilityFlags, build_everything_query,
-    build_windows_scope, classify_everything_item_kind, compute_everything_final_score,
+    SYSTEM_CATALOG_ENTRIES, SpotlightPreferencesModel, SpotlightResultKind, SpotlightSearchItem,
+    SpotlightUsageModel, VisibilityFlags, build_everything_query, build_windows_scope,
+    classify_everything_item_kind, compute_everything_final_score,
     compute_everything_search_params, compute_preference_score, get_extension, get_file_name,
     is_explicit_path, is_unc_path, merge_provider_batches_with_cmp, normalize_wsearch_result_path,
     score_system_command_entry, should_include, should_search, try_evaluate_calculator,
@@ -62,6 +62,8 @@ pub struct EngineConfigDto {
     /// Optional inline preferences JSON object (`apps`, `excludedFolders`).
     #[serde(default)]
     pub preferences: Option<serde_json::Value>,
+    /// False skips persisted state when recovering from invalid saved data.
+    pub load_persisted_state: Option<bool>,
     /// Optional inline usage JSON object.
     #[serde(default)]
     pub usage: Option<serde_json::Value>,
@@ -149,7 +151,7 @@ impl SpotlightSearchEngine {
         prefs_json: &str,
     ) -> Result<Self, VnCoreError> {
         let everything = Arc::new(EverythingIpcClient::new()?);
-        let parsed = build_initial_state(prefs_json)?;
+        let parsed = build_initial_state(prefs_json, true)?;
         Ok(Self {
             queue,
             everything,
@@ -176,7 +178,7 @@ impl SpotlightSearchEngine {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] on malformed JSON.
     pub fn update_prefs(&self, prefs_json: &str) -> Result<(), VnCoreError> {
-        let parsed = build_initial_state(prefs_json)?;
+        let parsed = build_initial_state(prefs_json, false)?;
         let mut guard = self.state.write();
         guard.locale = parsed.state.locale;
         if parsed.state.prefs_path.is_some() {
@@ -215,7 +217,16 @@ impl SpotlightSearchEngine {
         match op {
             0 => {}
             1 => guard.usage.enabled = enabled,
-            2 => guard.usage.clear(),
+            2 => {
+                if let Some(path) = &guard.usage_path {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(VnCoreError::Failure(format!("clear usage: {e}"))),
+                    }
+                }
+                guard.usage.clear();
+            }
             3 => {
                 if let Some(path) = &guard.usage_path {
                     guard.usage.save_to_path(path, &Win32FileReplacer)?;
@@ -341,12 +352,17 @@ impl SpotlightSearchEngine {
             return;
         }
         let hidden = self.state.read().hidden_roots.clone();
-        let file_items = self.query_file_providers_progressive(&params, &hidden).await;
+        let file_items = self
+            .query_file_providers_progressive(&params, &hidden)
+            .await;
         if self.is_stale_deferred(&params) {
             return;
         }
-        let merged =
-            self.apply_boosts_and_merge(vec![params.immediate, file_items], &params.norm_query, params.cap);
+        let merged = self.apply_boosts_and_merge(
+            vec![params.immediate, file_items],
+            &params.norm_query,
+            params.cap,
+        );
         self.emit_update(params.generation, true, merged);
     }
 
@@ -384,7 +400,9 @@ impl SpotlightSearchEngine {
             is_explicit_path: is_explicit_path(query),
             fetch_limit: fetch,
         };
-        let wsearch_fut = self.wsearch.search(&ole_params, Arc::clone(&params.cancel_flag));
+        let wsearch_fut = self
+            .wsearch
+            .search(&ole_params, Arc::clone(&params.cancel_flag));
         tokio::pin!(wsearch_fut);
         let ev_res = self
             .everything
@@ -530,13 +548,28 @@ struct DeferredParams {
     watch_rx: watch::Receiver<bool>,
 }
 
-fn build_initial_state(prefs_json: &str) -> Result<ParsedEngineConfig, VnCoreError> {
-    let dto: EngineConfigDto = if prefs_json.trim().is_empty() {
+fn build_initial_state(
+    prefs_json: &str,
+    load_files: bool,
+) -> Result<ParsedEngineConfig, VnCoreError> {
+    let mut dto: EngineConfigDto = if prefs_json.trim().is_empty() {
         EngineConfigDto::default()
     } else {
         serde_json::from_str(prefs_json)
             .map_err(|_| VnCoreError::InvalidArg("malformed engine config JSON"))?
     };
+    if load_files && dto.load_persisted_state != Some(false) {
+        if dto.preferences.is_none() {
+            dto.preferences = read_config_file(dto.prefs_path.as_deref());
+        }
+        if dto.usage.is_none() {
+            dto.usage = read_config_file(dto.usage_path.as_deref());
+        }
+    }
+    state_from_config(dto)
+}
+
+fn state_from_config(dto: EngineConfigDto) -> Result<ParsedEngineConfig, VnCoreError> {
     let env_lookup = |k: &str| std::env::var(k).ok();
     let prefs = dto.preferences.as_ref().map_or_else(
         || Ok(SpotlightPreferencesModel::new()),
@@ -567,6 +600,20 @@ fn build_initial_state(prefs_json: &str) -> Result<ParsedEngineConfig, VnCoreErr
     })
 }
 
+fn read_config_file(path: Option<&str>) -> Option<serde_json::Value> {
+    use std::io::Read as _;
+    const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+    let file = std::fs::File::open(path?).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return None;
+    }
+    serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).ok()
+}
+
 fn merge_hidden_roots(extra_roots: Vec<String>) -> Vec<String> {
     let mut hidden_roots = default_hidden_roots();
     for extra in extra_roots {
@@ -579,15 +626,12 @@ fn merge_hidden_roots(extra_roots: Vec<String>) -> Vec<String> {
 }
 
 fn default_hidden_roots() -> Vec<String> {
-    let mut out = Vec::new();
-    for key in ["SystemRoot", "ProgramData"] {
-        if let Ok(val) = std::env::var(key)
-            && !val.trim().is_empty()
-        {
-            out.push(val);
-        }
-    }
-    out
+    let folders = crate::sys::setup_fs::query_known_setup_folders();
+    let mut seen = HashSet::new();
+    [folders.windows, folders.program_files, folders.program_files_x86, folders.program_data,
+        folders.local_app_data, folders.roaming_app_data].into_iter()
+        .map(|path| path.trim_end_matches(['\\', '/']).to_owned())
+        .filter(|path| !path.trim().is_empty() && seen.insert(path.to_lowercase())).collect()
 }
 
 fn resolve_system_targets() -> Vec<String> {

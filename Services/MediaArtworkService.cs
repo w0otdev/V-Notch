@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.IO;
-using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Windows;
@@ -36,19 +35,18 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
     // owned by a media session or transition remain reusable through weak entries.
     private static BitmapImage? _recentDecodedImage;
 
-    private static readonly HttpClient _httpClient = new(NetworkPrivacy.Handler(NetworkFeature.Artwork));
-    private readonly HttpClient _client;
+    private readonly Func<string, CancellationToken, Task<byte[]>> _download;
     private readonly SmartThumbnailCropService _smartCrop;
     private bool _smartCropAvailable;
     private bool _disposed;
 
-    public MediaArtworkService() : this(_httpClient)
+    public MediaArtworkService() : this(DownloadArtworkAsync)
     {
     }
 
-    internal MediaArtworkService(HttpClient client)
+    internal MediaArtworkService(Func<string, CancellationToken, Task<byte[]>> download)
     {
-        _client = client;
+        _download = download;
         _smartCrop = new SmartThumbnailCropService();
         _smartCropAvailable = false;
     }
@@ -94,76 +92,19 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         }
     }
 
-    static MediaArtworkService()
+    private static async Task<byte[]> DownloadArtworkAsync(string url, CancellationToken ct)
     {
-        if (_httpClient.DefaultRequestHeaders.UserAgent.Count == 0)
-        {
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-        }
+        using var permitted = CancellationTokenSource.CreateLinkedTokenSource(ct,
+            NetworkPrivacy.Current.Acquire(NetworkFeature.Artwork));
+        return await DownloadSafeHandle.DownloadAsync(url, 4000, (int)MaxArtworkDownloadSizeBytes, permitted.Token).ConfigureAwait(false);
     }
 
     public async Task<BitmapImage?> DownloadImageAsync(string url, CancellationToken ct = default)
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(url)) return null;
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(4000));
-
-            using var response = await _client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                return null;
-            }
-
-            if (response.Content.Headers.ContentLength is { } contentLength && contentLength > MaxArtworkDownloadSizeBytes)
-            {
-                RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync rejected {url}: Content-Length {contentLength} exceeds limit of {MaxArtworkDownloadSizeBytes} bytes");
-                return null;
-            }
-
-            using var contentStream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
-            int initialCap = response.Content.Headers.ContentLength is { } knownLen && knownLen > 0
-                ? (int)Math.Min(knownLen, MaxArtworkDownloadSizeBytes)
-                : 65536;
-            byte[] payload = ArrayPool<byte>.Shared.Rent(initialCap);
-            byte[] readBuf = ArrayPool<byte>.Shared.Rent(81920);
-            try
-            {
-                int totalRead = 0;
-                int bytesRead;
-                while ((bytesRead = await contentStream.ReadAsync(readBuf.AsMemory(0, 81920), timeoutCts.Token).ConfigureAwait(false)) > 0)
-                {
-                    long nextTotal = (long)totalRead + bytesRead;
-                    if (nextTotal > MaxArtworkDownloadSizeBytes)
-                    {
-                        RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync exceeded max allowed size ({MaxArtworkDownloadSizeBytes} bytes) for {url}");
-                        return null;
-                    }
-
-                    if (nextTotal > payload.Length)
-                    {
-                        int nextCap = (int)Math.Min(Math.Max((long)payload.Length * 2, nextTotal), MaxArtworkDownloadSizeBytes);
-                        byte[] grown = ArrayPool<byte>.Shared.Rent(nextCap);
-                        System.Buffer.BlockCopy(payload, 0, grown, 0, totalRead);
-                        ArrayPool<byte>.Shared.Return(payload);
-                        payload = grown;
-                    }
-
-                    System.Buffer.BlockCopy(readBuf, 0, payload, totalRead, bytesRead);
-                    totalRead += bytesRead;
-                }
-
-                return totalRead == 0
-                    ? null
-                    : await DecodeImageAsync(payload, timeoutCts.Token, totalRead).ConfigureAwait(false);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(readBuf);
-                ArrayPool<byte>.Shared.Return(payload);
-            }
+            byte[] bytes = await _download(url, ct).ConfigureAwait(false);
+            return await DecodeImageAsync(bytes, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -441,7 +382,9 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             try
             {
                 ct.ThrowIfCancellationRequested();
-                string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.AsSpan(0, length ?? bytes.Length)));
+                using var hasher = Sha256SafeHandle.Create();
+                hasher.Update(bytes.AsSpan(0, length ?? bytes.Length));
+                string key = hasher.FinishHex();
                 lock (DecodeCacheLock)
                 {
                     if (DecodedImages.TryGetValue(key, out var cached) && cached.TryGetTarget(out var decoded))

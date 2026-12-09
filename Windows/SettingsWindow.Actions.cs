@@ -213,80 +213,11 @@ public partial class SettingsWindow
         }
     }
 
-    internal static int DeleteCacheDirectories(string appData)
-    {
-        int count = 0;
-        var cacheDirs = new[]
-        {
-            Path.Combine(appData, "cache"),
-            Path.Combine(appData, "canvas_cache"),
-            Path.Combine(appData, "lyrics_cache"),
-            Path.Combine(appData, "thumbnails"),
-            Path.Combine(appData, "temp"),
-        };
+    internal static int DeleteCacheDirectories(string appData) =>
+        VNotch.Interop.DesktopMaintenanceNative.Execute<int>(new { operation = "clearCacheDirectories", path = appData });
 
-        foreach (var dir in cacheDirs)
-        {
-            try
-            {
-                if (!Directory.Exists(dir)) continue;
-
-                SafeFileDeletion.ValidatePath(dir);
-                var files = Directory.EnumerateFiles(dir, "*", new EnumerationOptions
-                {
-                    RecurseSubdirectories = true,
-                    AttributesToSkip = FileAttributes.ReparsePoint,
-                    IgnoreInaccessible = true
-                });
-                foreach (var f in files)
-                {
-                    try
-                    {
-                        SafeFileDeletion.DeleteFile(f);
-                        count++;
-                    }
-                    catch (Exception)
-                    {
-                        // In-use or locked cache files are safely ignored
-                    }
-                }
-            }
-            catch (Exception)
-            {
-                // Inaccessible directory is safely skipped
-            }
-        }
-
-        return count;
-    }
-
-    internal static int DeleteExplicitCacheFiles(string appData, string baseDir)
-    {
-        int count = 0;
-        var filesToDelete = new[]
-        {
-            Path.Combine(appData, "source_cache.json"),
-            Path.Combine(baseDir, "vnotch-debug.log.old"),
-        };
-
-        foreach (var file in filesToDelete)
-        {
-            try
-            {
-                if (File.Exists(file))
-                {
-                    SafeFileDeletion.DeleteFile(file);
-                    count++;
-                }
-            }
-            catch (Exception)
-            {
-                // In-use or locked file is safely ignored
-            }
-        }
-
-        return count;
-    }
+    internal static int DeleteExplicitCacheFiles(string appData, string baseDir) =>
+        VNotch.Interop.DesktopMaintenanceNative.Execute<int>(new { operation = "clearCacheFiles", path = appData, @base = baseDir });
 
     internal void Apply_Click(object sender, RoutedEventArgs e)
         => ApplyWithoutClosingAsync().SafeFireAndForget("SETTINGS-APPLY");

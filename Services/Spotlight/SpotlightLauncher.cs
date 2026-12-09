@@ -1,6 +1,3 @@
-using System.ComponentModel;
-using System.Diagnostics;
-using System.IO;
 using VNotch.Interop;
 using VNotch.Models;
 
@@ -8,8 +5,6 @@ namespace VNotch.Services.Spotlight;
 
 internal sealed class SpotlightLauncher : IDisposable
 {
-    private const int ErrorCancelledByUser = 1223;
-
     private readonly SpotlightSearchService? _sharedService;
     private SpotlightEngineHandle? _standaloneEngine;
     private bool _disposed;
@@ -78,80 +73,20 @@ internal sealed class SpotlightLauncher : IDisposable
         }
     }
 
-    public bool TryLaunchElevated(SpotlightSearchItem item, out bool cancelled)
-    {
-        cancelled = false;
-        if (!CanLaunchElevated(item))
-        {
-            return false;
-        }
-
-        try
-        {
-            using var process = Process.Start(new ProcessStartInfo(item.Target)
-            {
-                UseShellExecute = true,
-                Verb = "runas",
-            });
-            return true;
-        }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelledByUser)
-        {
-            cancelled = true;
-            return false;
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Error("SPOTLIGHT-LAUNCH", ex, $"Failed to elevate {item.Kind}: {item.Target}");
-            return false;
-        }
-    }
+    public bool TryLaunchElevated(SpotlightSearchItem item, out bool cancelled) =>
+        LauncherNative.TryElevate(item.Target, (int)item.Kind, out cancelled);
 
     internal static bool CanReveal(SpotlightSearchItem item) =>
-        IsValidTarget(item) && item.Kind switch
-        {
-            SpotlightResultKind.File or SpotlightResultKind.Folder => true,
-            SpotlightResultKind.Application => File.Exists(item.Target),
-            _ => false,
-        };
+        (LauncherNative.Capabilities(item.Target, (int)item.Kind) & 2) != 0;
 
     internal static bool CanLaunchElevated(SpotlightSearchItem item) =>
-        item.Kind is SpotlightResultKind.Application or SpotlightResultKind.File
-        && IsValidTarget(item)
-        && File.Exists(item.Target);
+        (LauncherNative.Capabilities(item.Target, (int)item.Kind) & 4) != 0;
 
-    internal static string? GetCopyableText(SpotlightSearchItem item)
-    {
-        if (item.Kind == SpotlightResultKind.Calculation)
-        {
-            return string.IsNullOrWhiteSpace(item.Target) ? null : item.Target;
-        }
+    internal static string? GetCopyableText(SpotlightSearchItem item) =>
+        (LauncherNative.Capabilities(item.Target, (int)item.Kind) & 8) != 0 ? item.Target : null;
 
-        return CanReveal(item) ? item.Target : null;
-    }
-
-    internal static bool IsValidTarget(SpotlightSearchItem item)
-    {
-        if (item.Target == null
-            || !M09Native.IsTargetStringSafe(item.Target)
-            || LocalPathPolicy.IsUncPath(item.Target))
-        {
-            return false;
-        }
-
-        return item.Kind switch
-        {
-            SpotlightResultKind.Settings or SpotlightResultKind.SystemAction =>
-                SpotlightSystemCatalog.IsKnownTarget(item),
-            SpotlightResultKind.Application =>
-                M09Native.IsAppsFolderTarget(item.Target)
-                || File.Exists(item.Target)
-                || Directory.Exists(item.Target),
-            SpotlightResultKind.File => File.Exists(item.Target),
-            SpotlightResultKind.Folder => Directory.Exists(item.Target),
-            _ => false,
-        };
-    }
+    internal static bool IsValidTarget(SpotlightSearchItem item) =>
+        (LauncherNative.Capabilities(item.Target, (int)item.Kind) & 1) != 0;
 
     public void Dispose()
     {

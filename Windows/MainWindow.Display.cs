@@ -85,6 +85,7 @@ public partial class MainWindow
         FinishClosingDisplayPopupImmediately();
         CloseBatteryMenu();
         CloseNetworkConfigMenu();
+        CloseBluetoothMenu();
         ++_displayBrightnessVersion;
         _displayBrightnessTarget = null;
         _nightLightEnabled = null;

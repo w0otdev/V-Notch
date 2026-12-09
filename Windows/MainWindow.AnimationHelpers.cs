@@ -769,6 +769,15 @@ public partial class MainWindow
         if (!showBattery) CloseBatteryMenu();
         if (!showNetwork) CloseNetworkConfigMenu();
         if (!showDisplay) CloseDisplayConfigMenu();
+        if (!showNetwork) CloseBluetoothMenu();
+        BluetoothStatusButton.IsHitTestVisible = showNetwork;
+        BluetoothStatusButton.Focusable = showNetwork;
+        if (showNetwork) BluetoothStatusButton.Visibility = Visibility.Visible;
+        RetargetChromeValue(BluetoothStatusButton, OpacityProperty, showNetwork ? 1 : 0, duration, animate, () =>
+        {
+            if (version == _statusBarRevealVersion && !showNetwork) BluetoothStatusButton.Visibility = Visibility.Collapsed;
+        });
+        RetargetChromeValue(BluetoothStatusTranslate, TranslateTransform.YProperty, showNetwork ? restY : -6, duration, animate);
 
         if (!show || !showUpdate)
         {

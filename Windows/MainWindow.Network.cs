@@ -458,6 +458,7 @@ public partial class MainWindow
         if (_cleanedUp || !_isExpanded || !_settings.ShowNetworkIndicator) return;
         CloseBatteryMenu();
         CloseDisplayConfigMenu();
+        CloseBluetoothMenu();
 
         if (_networkConfigPopup != null)
         {

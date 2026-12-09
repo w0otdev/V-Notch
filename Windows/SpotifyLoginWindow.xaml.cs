@@ -139,7 +139,7 @@ public partial class SpotifyLoginWindow : Window
                 "SpotifyWebView2",
                 Guid.NewGuid().ToString("N"));
             _profileCleanupLease = AppFileCleanupService.Protect(_userDataFolder);
-            Directory.CreateDirectory(_userDataFolder);
+            VNotch.Interop.DesktopMaintenanceNative.EnsureDirectory(_userDataFolder);
 
             CoreWebView2Environment environment =
                 await CoreWebView2Environment.CreateAsync(userDataFolder: _userDataFolder);
@@ -308,7 +308,7 @@ public partial class SpotifyLoginWindow : Window
             {
                 try
                 {
-                    if (Directory.Exists(userDataFolder))
+                    if (VNotch.Interop.DesktopMaintenanceNative.DirectoryExists(userDataFolder))
                         SafeFileDeletion.DeleteDirectory(userDataFolder);
                     return;
                 }

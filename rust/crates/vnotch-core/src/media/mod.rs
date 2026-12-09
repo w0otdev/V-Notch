@@ -2,6 +2,7 @@
 
 pub mod artwork;
 pub mod heuristics;
+pub mod identity;
 pub mod platform;
 pub mod policy;
 pub mod progress;

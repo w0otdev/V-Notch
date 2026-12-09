@@ -183,28 +183,10 @@ internal sealed class SpotlightChatStore : IChatRepository, IDisposable
             }
 
             int status = ChatRepoHandle.TryCreate(_channel.SessionId, _storeDir, _legacyPath, out ChatRepoHandle? created);
-            if (status != (int)NativeStatus.Ok && TryQuarantineCorruptLegacy())
-            {
-                status = ChatRepoHandle.TryCreate(_channel.SessionId, _storeDir, _legacyPath, out created);
-            }
-
             ThrowOnError(status, nameof(ChatRepoHandle.TryCreate));
             _repo = created!;
             return _repo;
         }
-    }
-
-    private bool TryQuarantineCorruptLegacy()
-    {
-        if (File.Exists(Path.Combine(_storeDir, "ready")) || !File.Exists(_legacyPath))
-        {
-            return false;
-        }
-
-        string corruptPath = $"{_legacyPath}.{DateTime.UtcNow:yyyyMMddHHmmssfff}.corrupt";
-        File.Move(_legacyPath, corruptPath);
-        RuntimeLog.Warn("SPOTLIGHT-CHAT", $"Quarantined corrupt legacy chat store to '{corruptPath}'.");
-        return true;
     }
 
     private void OnChannelEvent(string kind, JsonElement ev)
