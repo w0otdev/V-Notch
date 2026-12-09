@@ -58,7 +58,6 @@ public partial class MainWindow
     {
         if (DisplayStatusButton == null) return;
         AutomationProperties.SetName(DisplayStatusButton, Loc.Get("display.title"));
-        DisplayStatusButton.ToolTip = Loc.Get("display.title");
         CloseDisplayConfigMenu();
     }
 
@@ -98,10 +97,9 @@ public partial class MainWindow
             Style = (Style)FindResource("DisplayBrightnessSliderStyle"),
             Minimum = 0, Maximum = 100, SmallChange = 1, LargeChange = 10,
             IsSnapToTickEnabled = false, TickFrequency = 0.1, IsMoveToPointEnabled = true,
-            IsEnabled = false, Margin = new Thickness(0, 7, 0, 0), ToolTip = Loc.Get("display.brightness")
+            IsEnabled = false, Margin = new Thickness(0, 7, 0, 0)
         };
         AutomationProperties.SetName(slider, Loc.Get("display.brightness"));
-        ToolTipService.SetShowOnDisabled(slider, true);
         slider.ValueChanged += (_, e) =>
         {
             if (_displayBrightnessTarget is not { } target || !slider.IsEnabled) return;
@@ -187,8 +185,6 @@ public partial class MainWindow
         _displayBrightnessSlider!.Value = target?.Percent ?? 0;
         _displayBrightnessTarget = target;
         _displayBrightnessSlider.IsEnabled = target != null;
-        _displayBrightnessSlider.ToolTip = target == null ? Loc.Get("display.brightnessUnavailable")
-            : Loc.Get("display.brightness");
     }
 
     private async Task LoadDisplayAppearanceAsync(ItemsControl menu)
@@ -214,7 +210,6 @@ public partial class MainWindow
             if (!success && ReferenceEquals(menu, _displayConfigMenu) && version == _displayBrightnessVersion)
             {
                 _displayBrightnessSlider!.IsEnabled = false;
-                _displayBrightnessSlider.ToolTip = Loc.Get("display.brightnessUnavailable");
             }
         }
         finally { _displayBrightnessGate.Release(); }

@@ -143,11 +143,9 @@ public partial class SpotlightWindow
             IsChecked = selected,
             IsEnabled = configured,
             Tag = selected ? "Selected" : null,
-            ToolTip = configured ? model : Loc.Get("spotlight.ai.configure")
         };
         AutomationProperties.SetName(item, provider);
         AutomationProperties.SetHelpText(item, configured ? model : Loc.Get("spotlight.ai.configure"));
-        ToolTipService.SetShowOnDisabled(item, true);
         return item;
     }
 

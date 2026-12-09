@@ -26,9 +26,8 @@ public partial class TranslationWindow
     private void LocalizeSummaryAction()
     {
         SummarizeLabel.Text = Loc.Get("translation.summarize");
-        SummarizeButton.ToolTip = Loc.Get("translation.summaryHint");
         System.Windows.Automation.AutomationProperties.SetName(SummarizeButton, SummarizeLabel.Text);
-        System.Windows.Automation.AutomationProperties.SetHelpText(SummarizeButton, (string)SummarizeButton.ToolTip);
+        System.Windows.Automation.AutomationProperties.SetHelpText(SummarizeButton, Loc.Get("translation.summaryHint"));
         if (_result?.IsSummary == true) ShowSummaryStatus(_result);
     }
 

@@ -70,7 +70,6 @@
                     CornerRadius="20"
                     Cursor="Hand"
                     SnapsToDevicePixels="True"
-                    ToolTip="Reset"
                     MouseEnter="TimerControlButton_MouseEnter"
                     MouseLeave="TimerControlButton_MouseLeave"
                     Click="CountdownReset_Click">
@@ -118,7 +117,6 @@
                      CornerRadius="13"
                      BorderThickness="1"
                      Cursor="Hand"
-                     ToolTip="Click to type a custom time — 12:30, 90, or 1h 20m"
                      MouseLeftButtonDown="CountdownDisplayPanel_Click"
                      SizeChanged="CountdownDisplayPanel_SizeChanged">
                  <Border.BorderBrush>

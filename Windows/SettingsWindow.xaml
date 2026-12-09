@@ -534,7 +534,6 @@
                                 <TextBlock x:Name="PART_Label"
                                            Grid.Column="0"
                                            TextTrimming="CharacterEllipsis"
-                                           ToolTip="{Binding Label, RelativeSource={RelativeSource TemplatedParent}}"
                                            VerticalAlignment="Center"
                                            LineHeight="22" LineStackingStrategy="BlockLineHeight"
                                            FontSize="{StaticResource SettingsLabelFontSize}"
@@ -1182,7 +1181,6 @@
             <Setter Property="Foreground" Value="{StaticResource MutedText}"/>
             <Setter Property="Cursor" Value="SizeNS"/>
             <Setter Property="Background" Value="{StaticResource SurfaceBrush}"/>
-            <Setter Property="ToolTip" Value="{Binding Text, ElementName=ControlCenterReorderHint}"/>
             <Setter Property="Focusable" Value="True"/>
             <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <EventSetter Event="DragStarted" Handler="ControlCenterDrag_Started"/>
@@ -1493,7 +1491,7 @@
                                         <TextBlock x:Name="NavSearchingText" Text="Search mode" FontSize="13" FontWeight="Bold"
                                                    Foreground="{StaticResource SettingsTextBrush}" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
                                 <Border x:Name="NavAppearance" Style="{StaticResource NavButton}"
@@ -1505,7 +1503,7 @@
                                         <TextBlock x:Name="NavAppearanceText" Text="Appearance" FontSize="13" FontWeight="Bold"
                                                    Foreground="{StaticResource SettingsTextBrush}" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1518,7 +1516,7 @@
                                         <TextBlock x:Name="NavControlCenterText" Text="Control Center" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1531,7 +1529,7 @@
                                         <TextBlock x:Name="NavSkinsText" Text="Skins" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1544,7 +1542,7 @@
                                         <TextBlock x:Name="NavBehaviorText" Text="Behavior" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1557,7 +1555,7 @@
                                         <TextBlock x:Name="NavDevicesText" Text="Devices" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1570,7 +1568,7 @@
                                         <TextBlock x:Name="NavSystemText" Text="System" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1584,7 +1582,7 @@
                                         <TextBlock x:Name="NavPrivacyText" Text="Privacy" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1596,7 +1594,7 @@
                                         <TextBlock x:Name="NavSpotlightText" Text="Spotlight" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1607,7 +1605,7 @@
                                         </Viewbox>
                                         <TextBlock x:Name="NavAiUsageText" Text="AI Limits" FontSize="13" FontWeight="Bold" Foreground="#AAAAAA" VerticalAlignment="Center" FontFamily="{fonts:AppFont}"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1616,7 +1614,7 @@
                                         <TextBlock Text="&#xE8C1;" FontFamily="{StaticResource IconFont}" FontSize="14" Width="14" TextAlignment="Center" Foreground="#AAAAAA" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                         <TextBlock x:Name="NavTranslationText" Text="Live translation" FontSize="13" FontWeight="Bold" Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1627,7 +1625,7 @@
                                         </Viewbox>
                                         <TextBlock x:Name="NavFileTrayText" Text="File Tray" FontSize="13" FontWeight="Bold" Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1640,7 +1638,7 @@
                                         <TextBlock x:Name="NavAdvancedText" Text="Advanced" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1652,7 +1650,7 @@
                                         <TextBlock x:Name="NavPerformanceText" Text="Performance" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1664,7 +1662,7 @@
                                         <TextBlock x:Name="NavUpdatesText" Text="Updates" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1680,7 +1678,7 @@
                                         <TextBlock x:Name="NavDonatingText" Text="Donating" FontSize="13" FontWeight="Bold"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center"
                                                    MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
-                                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                     </StackPanel>
                                 </Border>
                                 </StackPanel>
@@ -1694,7 +1692,7 @@
                         <Button x:Name="SocialWebsite" Width="34" Height="34" MinWidth="0" Padding="0"
                                 BorderThickness="0" Background="Transparent"
                                 Cursor="Hand" Click="SocialLink_Website_Click"
-                                ToolTip="Website" Opacity="0"
+ Opacity="0"
                                 RenderTransformOrigin="0.5,0.5">
                             <Button.RenderTransform>
                                 <TranslateTransform x:Name="SocialWebsiteTranslate" Y="6"/>
@@ -1711,7 +1709,7 @@
                         <Button x:Name="SocialGitHub" Width="34" Height="34" MinWidth="0" Padding="0"
                                 BorderThickness="0" Background="Transparent"
                                 Cursor="Hand" Click="SocialLink_GitHub_Click"
-                                ToolTip="GitHub Repository" Opacity="0"
+ Opacity="0"
                                 RenderTransformOrigin="0.5,0.5">
                             <Button.RenderTransform>
                                 <TranslateTransform x:Name="SocialGitHubTranslate" Y="6"/>
@@ -1723,7 +1721,7 @@
                         <Button x:Name="SocialFacebook" Width="34" Height="34" MinWidth="0" Padding="0"
                                 BorderThickness="0" Background="Transparent"
                                 Cursor="Hand" Click="SocialLink_Facebook_Click"
-                                ToolTip="Facebook" Opacity="0"
+ Opacity="0"
                                 RenderTransformOrigin="0.5,0.5">
                             <Button.RenderTransform>
                                 <TranslateTransform x:Name="SocialFacebookTranslate" Y="6"/>
@@ -1735,7 +1733,7 @@
                         <Button x:Name="SocialDiscord" Width="34" Height="34" MinWidth="0" Padding="0"
                                 BorderThickness="0" Background="Transparent"
                                 Cursor="Hand" Click="SocialLink_Discord_Click"
-                                ToolTip="Discord" Opacity="0"
+ Opacity="0"
                                 RenderTransformOrigin="0.5,0.5">
                             <Button.RenderTransform>
                                 <TranslateTransform x:Name="SocialDiscordTranslate" Y="6"/>
@@ -1855,7 +1853,7 @@
                                             <TextBlock x:Name="SearchingEmptyQuery"
                                                        Margin="4,10,0,0" FontSize="14" FontWeight="Bold"
                                                        Foreground="#B0B0B0" TextTrimming="CharacterEllipsis"
-                                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                             <TextBlock x:Name="SearchingEmptyHint"
                                                        Text="Try a different keyword or a shorter search."
                                                        Margin="4,8,0,0" FontSize="13" FontWeight="Bold"
@@ -3822,7 +3820,7 @@
                                                                                     Width="26" Height="26" Margin="6,0,4,0"
                                                                                     Tag="{Binding}"
                                                                                     Click="SubtitlePriorityUp_Click"
-                                                                                    ToolTip="Move up">
+>
                                                                                 <Path Data="M 0,4 L 4,0 L 8,4" Stroke="#D8DEE5" StrokeThickness="1.6"
                                                                                       StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                                                                             </Button>
@@ -3830,7 +3828,7 @@
                                                                                     Width="26" Height="26"
                                                                                     Tag="{Binding}"
                                                                                     Click="SubtitlePriorityDown_Click"
-                                                                                    ToolTip="Move down">
+>
                                                                                 <Path Data="M 0,0 L 4,4 L 8,0" Stroke="#D8DEE5" StrokeThickness="1.6"
                                                                                       StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                                                                             </Button>
@@ -3885,7 +3883,7 @@
                                                                 VerticalAlignment="Center"
                                                                 HorizontalAlignment="Center"
                                                                 Click="ToggleKeyVisibility_Click"
-                                                                ToolTip="Show/Hide key">
+>
                                                             <Grid Width="20" Height="20">
                                                                 <Canvas x:Name="EyeOpenIcon" Width="20" Height="20" Opacity="1">
                                                                     <Path Fill="#CCCCCC" Data="M10 4C5.6 4 1.9 6.7 0.2 10.5C0.1 10.8 0.1 11.2 0.2 11.5C1.9 15.3 5.6 18 10 18C14.4 18 18.1 15.3 19.8 11.5C19.9 11.2 19.9 10.8 19.8 10.5C18.1 6.7 14.4 4 10 4ZM10 15.5C7.5 15.5 5.5 13.5 5.5 11C5.5 8.5 7.5 6.5 10 6.5C12.5 6.5 14.5 8.5 14.5 11C14.5 13.5 12.5 15.5 10 15.5ZM10 8.5C8.6 8.5 7.5 9.6 7.5 11C7.5 12.4 8.6 13.5 10 13.5C11.4 13.5 12.5 12.4 12.5 11C12.5 9.6 11.4 8.5 10 8.5Z"/>
@@ -4573,7 +4571,6 @@
                                                         Width="40"
                                                         Height="40"
                                                         Click="ReportBug_Click"
-                                                        ToolTip="Report Bug on GitHub"
                                                         Background="Transparent"
                                                         BorderThickness="0"
                                                         Cursor="Hand">
@@ -4605,7 +4602,6 @@
                                                         Width="40"
                                                         Height="40"
                                                         Click="RequestFeature_Click"
-                                                        ToolTip="Request Feature on GitHub"
                                                         Background="Transparent"
                                                         BorderThickness="0"
                                                         Cursor="Hand">
@@ -4637,7 +4633,6 @@
                                                         Width="40"
                                                         Height="40"
                                                         Click="Discussion_Click"
-                                                        ToolTip="Open GitHub Discussions"
                                                         Background="Transparent"
                                                         BorderThickness="0"
                                                         Cursor="Hand">
@@ -4669,7 +4664,6 @@
                                                         Width="40"
                                                         Height="40"
                                                         Click="ClearCache_Click"
-                                                        ToolTip="Clear Cache"
                                                         Background="Transparent"
                                                         BorderThickness="0"
                                                         Cursor="Hand">

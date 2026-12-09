@@ -108,7 +108,6 @@ public partial class MainWindow
             : battery?.IsPluggedIn == true ? "battery.menu.ac"
             : null;
         string help = powerStatus == null ? description : $"{description} · {Loc.Get(powerStatus)}";
-        BatterySection.ToolTip = help;
         System.Windows.Automation.AutomationProperties.SetHelpText(BatterySection, help);
     }
 

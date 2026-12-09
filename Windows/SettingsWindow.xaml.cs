@@ -401,94 +401,6 @@ public partial class SettingsWindow : Window
 
     private static string GetAppVersion() => AppVersion.Current;
 
-    private void ApplyTooltips()
-    {
-        // Header tooltips
-        TooltipHelper.SetLocalizedTooltip(SocialWebsite, "tooltip.website");
-        TooltipHelper.SetLocalizedTooltip(SocialGitHub, "tooltip.github");
-        TooltipHelper.SetLocalizedTooltip(SocialFacebook, "tooltip.facebook");
-        TooltipHelper.SetLocalizedTooltip(SocialDiscord, "tooltip.discord");
-
-        // Navigation tooltips
-        TooltipHelper.SetLocalizedTooltip(NavAppearance, "tooltip.nav.appearance");
-        TooltipHelper.SetLocalizedTooltip(NavControlCenter, "settings.controlCenter.hint");
-        TooltipHelper.SetLocalizedTooltip(NavSkins, "tooltip.nav.skins");
-        TooltipHelper.SetLocalizedTooltip(NavBehavior, "tooltip.nav.behavior");
-        TooltipHelper.SetLocalizedTooltip(NavDevices, "tooltip.nav.devices");
-        TooltipHelper.SetLocalizedTooltip(NavSystem, "tooltip.nav.system");
-        TooltipHelper.SetLocalizedTooltip(NavPrivacy, "tooltip.nav.privacy");
-        TooltipHelper.SetLocalizedTooltip(NavSpotlight, "tooltip.nav.spotlight");
-        TooltipHelper.SetLocalizedTooltip(NavAdvanced, "tooltip.nav.advanced");
-        TooltipHelper.SetLocalizedTooltip(NavPerformance, "tooltip.nav.performance");
-        TooltipHelper.SetLocalizedTooltip(NavUpdates, "tooltip.nav.updates");
-        TooltipHelper.SetLocalizedTooltip(NavDonating, "tooltip.nav.donating");
-
-        // Button tooltips
-        TooltipHelper.SetLocalizedTooltip(CheckUpdateButton, "tooltip.checkUpdates");
-        TooltipHelper.SetLocalizedTooltip(DownloadUpdateButton, "tooltip.downloadUpdate");
-        TooltipHelper.SetLocalizedTooltip(ViewChangelogButton, "tooltip.viewChangelog");
-        TooltipHelper.SetLocalizedTooltip(ChangelogBackButton, "setup.btn.back");
-        TooltipHelper.SetLocalizedTooltip(ReportBugButton, "tooltip.reportBug");
-        TooltipHelper.SetLocalizedTooltip(RequestFeatureButton, "tooltip.requestFeature");
-        TooltipHelper.SetLocalizedTooltip(DiscussionButton, "tooltip.discussions");
-        TooltipHelper.SetLocalizedTooltip(ClearCacheButton, "tooltip.clearCache");
-        TooltipHelper.SetLocalizedTooltip(ToggleKeyVisibilityButton, "tooltip.showHideKey");
-        TooltipHelper.SetLocalizedTooltip(CloseSettingsButton, "tooltip.close");
-        TooltipHelper.SetLocalizedTooltip(ResetButton, "tooltip.resetSettings");
-        TooltipHelper.SetLocalizedTooltip(ApplyButton, "tooltip.applySettings");
-        TooltipHelper.SetLocalizedTooltip(SaveButton, "tooltip.saveSettings");
-        TooltipHelper.SetLocalizedTooltip(ExportSettingsButton, "tooltip.exportSettings");
-        TooltipHelper.SetLocalizedTooltip(ImportSettingsButton, "tooltip.importSettings");
-
-        // Checkbox tooltips
-        TooltipHelper.SetLocalizedTooltip(AutoStartCheck, "tooltip.autoStart");
-        TooltipHelper.SetLocalizedTooltip(EnableBlurEffectsCheck, "tooltip.blurEffects");
-        TooltipHelper.SetLocalizedTooltip(MediaArtBackgroundCheck, "tooltip.mediaArtBackground");
-        TooltipHelper.SetLocalizedTooltip(EnableSubjectBlurCheck, "tooltip.subjectBlur");
-        TooltipHelper.SetLocalizedTooltip(EnableSmartCropCheck, "tooltip.smartCrop");
-        TooltipHelper.SetLocalizedTooltip(DynamicIslandModeCheck, "tooltip.dynamicIsland");
-        TooltipHelper.SetLocalizedTooltip(EnableShadowCheck, "tooltip.notchShadow");
-        TooltipHelper.SetLocalizedTooltip(HoverExpandCheck, "tooltip.hoverExpand");
-        TooltipHelper.SetLocalizedTooltip(DisableMouseLeaveAutoCloseCheck, "tooltip.disableAutoClose");
-        TooltipHelper.SetLocalizedTooltip(ReopenLastViewCheck, "tooltip.reopenLastView");
-        TooltipHelper.SetLocalizedTooltip(IdleAutoHideCheck, "tooltip.idleAutoHide");
-        TooltipHelper.SetLocalizedTooltip(EnableSpotifyLyricsCheck, "tooltip.spotifyLyrics");
-        TooltipHelper.SetLocalizedTooltip(EnableYouTubeSubtitlesCheck, "tooltip.youtubeSubtitles");
-        TooltipHelper.SetLocalizedTooltip(IgnoreYouTubeAutoSubtitlesCheck, "settings.ignoreYouTubeAutoSubtitles.hint");
-        TooltipHelper.SetLocalizedTooltip(YouTubeApiCheck, "tooltip.youtubeApi");
-        TooltipHelper.SetLocalizedTooltip(HideOnExclusiveFullscreenCheck, "tooltip.hideExclusiveFs");
-        TooltipHelper.SetLocalizedTooltip(HideOnWindowedFullscreenCheck, "tooltip.hideWindowedFs");
-        TooltipHelper.SetLocalizedTooltip(MusicNotifyCheck, "tooltip.musicNotify");
-        TooltipHelper.SetLocalizedTooltip(SystemNotifyCheck, "tooltip.systemNotify");
-        TooltipHelper.SetLocalizedTooltip(AutoDismissNotifyCheck, "tooltip.autoDismissNotify");
-        TooltipHelper.SetLocalizedTooltip(ShowBatteryCheck, "tooltip.showBattery");
-        TooltipHelper.SetLocalizedTooltip(HelloGreetingCheck, "tooltip.helloGreeting");
-        TooltipHelper.SetLocalizedTooltip(EnableSpotlightCheck, "settings.enableSpotlight.hint");
-        TooltipHelper.SetLocalizedTooltip(EnableWeatherCheck, "tooltip.enableWeather");
-        TooltipHelper.SetLocalizedTooltip(GpuRefractionCheck, "tooltip.gpuRefraction");
-        if (UltimateGpuCheck != null) TooltipHelper.SetLocalizedTooltip(UltimateGpuCheck, "tooltip.ultimateGpu");
-        TooltipHelper.SetLocalizedTooltip(EnableSpotifyCanvasCheck, "tooltip.spotifyCanvas");
-        TooltipHelper.SetLocalizedTooltip(LocalOnlyModeCheck, "tooltip.privacy.localOnly");
-        TooltipHelper.SetLocalizedTooltip(AutoCheckUpdatesCheck, "tooltip.privacy.autoUpdates");
-        TooltipHelper.SetLocalizedTooltip(EnableOnlineArtworkCheck, "tooltip.privacy.onlineArtwork");
-        TooltipHelper.SetLocalizedTooltip(EnableOnlineLyricsCheck, "tooltip.privacy.onlineLyrics");
-        TooltipHelper.SetLocalizedTooltip(EnablePrivacyIndicatorsCheck, "tooltip.privacy.indicators");
-        TooltipHelper.SetLocalizedTooltip(EnableBrowserUrlInspectionCheck, "tooltip.privacy.browserUrl");
-        TooltipHelper.SetLocalizedTooltip(EnableDiagnosticLoggingCheck, "tooltip.privacy.logging");
-        TooltipHelper.SetLocalizedTooltip(EnableSpotlightHistoryCheck, "tooltip.privacy.spotlightHistory");
-        TooltipHelper.SetLocalizedTooltip(ClearSpotlightHistoryButton, "tooltip.privacy.clearSpotlight");
-        TooltipHelper.SetLocalizedTooltip(ClearLogButton, "tooltip.privacy.clearLog");
-
-        // Combo box tooltips
-        TooltipHelper.SetLocalizedTooltip(WidgetCombo, "tooltip.widgetCombo");
-        TooltipHelper.SetLocalizedTooltip(MonitorCombo, "tooltip.monitorCombo");
-        TooltipHelper.SetLocalizedTooltip(CameraCombo, "tooltip.cameraCombo");
-        TooltipHelper.SetLocalizedTooltip(VisualizerAudioCombo, "tooltip.visualizerAudioCombo");
-        TooltipHelper.SetLocalizedTooltip(LanguageCombo, "tooltip.languageCombo");
-        TooltipHelper.SetLocalizedTooltip(SkinCombo, "tooltip.skinCombo");
-        TooltipHelper.SetLocalizedTooltip(GlassPresetCombo, "tooltip.glassPresetCombo");
-    }
-
     internal void ApplyLocalization() => ApplyLocalizationCore(fromLoad: false);
 
     private void ApplyLocalizationCore(bool fromLoad)
@@ -640,8 +552,6 @@ public partial class SettingsWindow : Window
         LyricsProviderTextPanel.Tag = Loc.Get("settings.lyrics.provider.qqmusic.desc");
         LyricsProviderPanel.Tag = Loc.Get("settings.lyrics.provider.lrcmux.desc");
         LyricsProviderList.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, LyricsProviderLabel.Text);
-        LyricsProviderUp.ToolTip = Loc.Get("settings.tab.moveUp");
-        LyricsProviderDown.ToolTip = Loc.Get("settings.tab.moveDown");
         LyricsProviderUp.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, Loc.Get("settings.tab.moveUp"));
         LyricsProviderDown.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, Loc.Get("settings.tab.moveDown"));
         BrightenDarkLyricsBackgroundCheck.Content = Loc.Get("settings.brightenDarkLyricsBackground");
@@ -1240,7 +1150,6 @@ public partial class SettingsWindow : Window
     private void ApplySupplementalLocalization(bool fromLoad)
     {
         Title = Loc.Get("settings.windowTitle");
-        ApplyTooltips();
 
         EnableWeatherCheck.Content = Loc.Get("settings.enableWeather");
         EnableWeatherHint.Text = Loc.Get("settings.enableWeather.hint");

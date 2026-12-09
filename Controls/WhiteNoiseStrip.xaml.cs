@@ -69,7 +69,6 @@ public partial class WhiteNoiseStrip : UserControl
         InitializeComponent();
         foreach (var sound in WhiteNoiseService.Catalog) AddChip(sound);
         BuildControls();
-        VolumeBar.ToolTip = Loc.Get("whitenoise.volume");
         VolumeBar.SizeChanged += (_, _) => UpdateVolumeFill(false);
         VolumeBar.MouseEnter += (_, _) => AnimateVolumeBarHover(true);
         VolumeBar.MouseLeave += (_, _) => { if (!_draggingVolume) AnimateVolumeBarHover(false); };
@@ -281,7 +280,7 @@ public partial class WhiteNoiseStrip : UserControl
         ChipHost.Children.Add(root);
     }
 
-    private (Border Button, Path Icon, ScaleTransform IconScale) MakeIconButton(IconSpec spec, int column, string toolTipKey, Action onClick)
+    private (Border Button, Path Icon, ScaleTransform IconScale) MakeIconButton(IconSpec spec, int column, string labelKey, Action onClick)
     {
         // Same treatment as the main media controls: bare glyph, no circle, scale feedback only.
         var scale = new ScaleTransform(1, 1);
@@ -307,9 +306,9 @@ public partial class WhiteNoiseStrip : UserControl
             Background = Brushes.Transparent,
             RenderTransformOrigin = new Point(0.5, 0.5),
             RenderTransform = scale,
-            ToolTip = Loc.Get(toolTipKey),
             Child = icon
         };
+        System.Windows.Automation.AutomationProperties.SetName(button, Loc.Get(labelKey));
         button.MouseEnter += (_, _) => AnimateScale(scale, 1.12, 140);
         button.MouseLeave += (_, _) => AnimateScale(scale, 1, 140);
         button.MouseLeftButtonDown += (_, _) => AnimateScale(scale, 0.88, 80);
@@ -368,7 +367,6 @@ public partial class WhiteNoiseStrip : UserControl
             Orientation = Orientation.Horizontal,
             Cursor = Cursors.Hand,
             Background = Brushes.Transparent,
-            ToolTip = Loc.Get("whitenoise.syncTip"),
             Children = { _toggleTrack, label }
         };
         host.MouseLeftButtonUp += (_, e) =>

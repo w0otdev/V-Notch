@@ -7,7 +7,6 @@
         <ResourceDictionary>
         <ResourceDictionary.MergedDictionaries>
             <ResourceDictionary Source="/V-Notch;component/Controls/AccentThemeResources.xaml"/>
-            <ResourceDictionary Source="/V-Notch;component/Controls/TooltipResources.xaml"/>
         </ResourceDictionary.MergedDictionaries>
         <!-- Keyboard feedback uses a soft surface instead of the system outline. -->
         <Style x:Key="{x:Static SystemParameters.FocusVisualStyleKey}" TargetType="Control">

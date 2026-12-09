@@ -174,7 +174,6 @@ public partial class SetupWindow : Window
         Title = Loc.Get(LocKeyWindowTitle);
         SetupAssistantText.Text = Loc.Get("setup.assistant");
         SetupTaglineText.Text = Loc.Get("setup.tagline");
-        TooltipHelper.SetLocalizedTooltip(CloseSetupButton, "tooltip.close");
         HeadlineText.Text = Loc.Get("setup.welcome.headline");
 
         var stepLabels = new[]

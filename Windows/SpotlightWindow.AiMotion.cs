@@ -86,7 +86,6 @@ public partial class SpotlightWindow
         var modelTitle = new TextBlock
         {
             Text = SpotlightAiModelName.Format(model, provider),
-            ToolTip = provider + " · " + model,
             TextTrimming = TextTrimming.CharacterEllipsis,
             TextWrapping = TextWrapping.NoWrap,
             FontFamily = sfPro,
@@ -103,7 +102,6 @@ public partial class SpotlightWindow
         var msgCopyBtn = new Button
         {
             Style = (Style)FindResource("AiToolbarStyle"),
-            ToolTip = Loc.Get("spotlight.ai.copy"),
             HorizontalAlignment = HorizontalAlignment.Right
         };
         SetAiToolLabel(msgCopyBtn, "spotlight.ai.copy");

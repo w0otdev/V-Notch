@@ -1302,7 +1302,6 @@ internal static partial class MarkdownWpfRenderer
         var link = inlineChild != null ? new Hyperlink(inlineChild) : new Hyperlink();
         link.NavigateUri = safeUri;
         link.Foreground = foreground;
-        link.ToolTip = safeUri.AbsoluteUri;
         if (!underline) link.TextDecorations = null;
         link.RequestNavigate += OnSafeHyperlinkNavigate;
         return link;

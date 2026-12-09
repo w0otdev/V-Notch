@@ -176,14 +176,12 @@ public partial class SpotlightWindow
         if (_aiMode)
         {
             EscBadgeText.Text = "TAB · " + Loc.Get("spotlight.searchMode");
-            EscBadge.ToolTip = Loc.Get("spotlight.ai.back");
             RefreshAiPanel();
             AnimateAiArrival(AiPanel, 8, 350);
         }
         else
         {
             EscBadgeText.Text = "TAB · AI";
-            EscBadge.ToolTip = null;
             StopAiActivity();
             _viewModel.SearchAsync(SearchBox.Text).SafeFireAndForget("SPOTLIGHT-SEARCH");
             AnimateAiArrival(ResultsList, 6, 240);
@@ -201,7 +199,7 @@ public partial class SpotlightWindow
         SetAiToolLabel(AiNewChatButton, "spotlight.ai.newChat");
         SetAiToolLabel(AiBackButton, "spotlight.ai.back");
         SetAiToolLabel(AiCopyButton, "spotlight.ai.copy");
-        AiHistoryButton.ToolTip = Loc.Get("spotlight.ai.history");
+        AiHistoryTitleText.Text = Loc.Get("spotlight.ai.history");
         System.Windows.Automation.AutomationProperties.SetName(AiHistoryButton, Loc.Get("spotlight.ai.history"));
         AiWelcomeTitle.Text = Loc.Get("spotlight.ai.newChat");
         AiHistoryCount.Text = _historyTotal.ToString(Loc.GetCulture());
@@ -212,7 +210,6 @@ public partial class SpotlightWindow
         AiWelcomeHint.Text = Loc.Get("spotlight.ai.welcomeHint");
         AiPromptOne.Content = Loc.Get("spotlight.ai.promptOne");
         AiPromptTwo.Content = Loc.Get("spotlight.ai.promptTwo");
-        AiStopButton.ToolTip = Loc.Get("spotlight.ai.stop");
         System.Windows.Automation.AutomationProperties.SetName(AiStopButton, Loc.Get("spotlight.ai.stop"));
         _aiThinkingLabel?.RefreshLocalization();
         AiActivityLabel.RefreshLocalization();

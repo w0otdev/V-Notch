@@ -28,7 +28,6 @@ public partial class BluetoothMenuView : UserControl
     {
         RadioToggle.IsChecked = snapshot.Enabled;
         RadioToggle.IsEnabled = snapshot.Supported && snapshot.CanChange;
-        RadioToggle.ToolTip = snapshot.Supported ? TitleText.Text : Loc.Get("bluetooth.menu.noAdapter");
     }
     internal void SetRadioBusy() => RadioToggle.IsEnabled = false;
     internal void ShowError(string key)

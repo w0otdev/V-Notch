@@ -88,8 +88,8 @@ public partial class SpotlightWindow
         // Preserve normal text editing commands alongside preference management.
         var menu = new ContextMenu { Style = (Style)FindResource("SpotlightContextMenuStyle"), PlacementTarget = SearchBox };
         AddMenuItem(menu, Loc.Get("spotlight.copy"), SearchBox.Copy);
-        AddMenuItem(menu, Loc.Get("tooltip.paste"), SearchBox.Paste);
-        AddMenuItem(menu, Loc.Get("tooltip.selectAll"), SearchBox.SelectAll);
+        AddMenuItem(menu, Loc.Get("spotlight.paste"), SearchBox.Paste);
+        AddMenuItem(menu, Loc.Get("spotlight.selectAll"), SearchBox.SelectAll);
         AddPersonalizationActions(menu, null);
         menu.IsOpen = true;
         e.Handled = true;

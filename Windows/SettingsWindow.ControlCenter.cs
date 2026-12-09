@@ -113,7 +113,6 @@ public partial class SettingsWindow
             foreach (var (button, key) in new[] { (buttons.Up, "settings.tab.moveUp"), (buttons.Down, "settings.tab.moveDown") })
             {
                 string label = $"{Loc.Get(key)} · {title}";
-                button.ToolTip = label;
                 AutomationProperties.SetName(button, label);
             }
         }

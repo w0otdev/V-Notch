@@ -156,7 +156,6 @@ public partial class SettingsWindow
         var navTabDefinitions = GetNavTabDefinitions();
         var orderTokens = ResolveFullNavTabOrder(_settings.NavTabOrder, navTabDefinitions.Keys);
         var valueTextStyle = (Style)FindResource("ValueText");
-        string dragTooltip = Loc.Get("settings.tab.drag");
 
         var visibleTokens = new HashSet<string>(
             ParseUniqueTabTokens(_settings.VisibleNavTabs),
@@ -245,7 +244,6 @@ public partial class SettingsWindow
                 Cursor = Cursors.SizeNS,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Right,
-                ToolTip = dragTooltip
             };
 
             var gripIcon = new Viewbox

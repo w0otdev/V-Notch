@@ -37,7 +37,7 @@
   <ScrollViewer MaxHeight="286" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
    <ItemsControl x:Name="DevicesList">
     <ItemsControl.ItemTemplate><DataTemplate>
-     <Border Padding="2,8" ToolTip="{Binding Description}" AutomationProperties.Name="{Binding Description}">
+     <Border Padding="2,8" AutomationProperties.Name="{Binding Description}">
       <Grid>
        <Grid.ColumnDefinitions><ColumnDefinition Width="36"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
        <Border Width="30" Height="30" CornerRadius="15" Background="#247F83" VerticalAlignment="Center">

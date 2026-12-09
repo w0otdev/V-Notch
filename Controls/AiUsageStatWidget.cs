@@ -517,42 +517,6 @@ public sealed partial class AiUsageStatWidget : UserControl
         return (percent.ToString("0.#", Loc.GetCulture()) + "%", fill, percent);
     }
 
-    private static string BuildToolTip(AiAccountUsage usage, AiQuotaWindow? shortWin, AiQuotaWindow? longWin,
-        ClaudeBridgeSetupStatus claudeSetup, DateTimeOffset now)
-    {
-        var appearance = AiUsageAppearance.Current;
-        string head = !appearance.ShowPlan || string.IsNullOrWhiteSpace(usage.Plan) ? usage.Provider : usage.Provider + " · " + AiUsageTypography.PlanName(usage.Plan);
-        if (appearance.ShowAccount && !string.IsNullOrWhiteSpace(usage.AccountLabel)) head += "\n" + usage.AccountLabel;
-        if (usage.State != AiUsageState.Ready)
-            return head + "\n" + AiUsageNotchView.ResolveStatusDisplay(usage, claudeSetup, out _);
-
-        var lines = new List<string> { head };
-        var culture = Loc.GetCulture();
-        AddWindow(shortWin);
-        if (appearance.ShowWeekly) AddWindow(longWin);
-        if (usage.UpdatedAt is { } updated)
-            lines.Add(Loc.Get("aiUsage.updated", updated.ToLocalTime().ToString("g", culture)));
-        if (usage.IsStale(now)) lines.Add(Loc.Get("aiUsage.stale"));
-        lines.Add(Loc.Get("aiUsage.details"));
-        return string.Join("\n", lines);
-
-        void AddWindow(AiQuotaWindow? window)
-        {
-            if (window == null) return;
-            string label = Loc.Get(window.DurationMinutes == 10080 ? "aiUsage.sevenDay" : window.LabelKey);
-            if (window.IsExpired(now))
-            {
-                lines.Add(label + ": " + Loc.Get("aiUsage.expired"));
-                return;
-            }
-            double percent = appearance.Percent(window);
-            lines.Add(label + ": " + appearance.PercentText(percent) + " (" +
-                Loc.Get(appearance.ShowUsed ? "aiUsage.left" : "aiUsage.used", (100 - percent).ToString("0.#", culture)) + ")");
-            if (appearance.ShowResets && window.ResetsAt is { } reset)
-                lines.Add(Loc.Get("aiUsage.resets", reset.ToLocalTime().ToString("g", culture)));
-        }
-    }
-
     private StackPanel CreateBlock(AiAccountUsage usage, AiQuotaWindow? window, AiQuotaWindow? longWindow,
         ClaudeBridgeSetupStatus claudeSetup, DateTimeOffset now, double bottom, bool singleAccount, bool isNewBlock, PreviewBuildContext? build)
     {
@@ -565,7 +529,6 @@ public sealed partial class AiUsageStatWidget : UserControl
             Name = usage.Provider + "Subscription",
             Orientation = Orientation.Vertical,
             Margin = new Thickness(0, 0, 0, bottom),
-            ToolTip = BuildToolTip(usage, window, longWindow, claudeSetup, now)
         };
         if (build != null)
         {

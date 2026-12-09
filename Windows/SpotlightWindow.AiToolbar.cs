@@ -11,7 +11,6 @@ public partial class SpotlightWindow
     private static void SetAiToolLabel(Button button, string key)
     {
         string label = Loc.Get(key);
-        button.ToolTip = label;
         System.Windows.Automation.AutomationProperties.SetName(button, label);
     }
     private void UpdateAiMetadata()

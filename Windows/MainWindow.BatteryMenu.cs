@@ -217,7 +217,6 @@ public partial class MainWindow
             label.TextWrapping = TextWrapping.NoWrap;
             label.TextTrimming = TextTrimming.CharacterEllipsis;
             var surface = new Border { Style = (Style)FindResource("DeviceMenuRowStyle"), Child = row };
-            surface.ToolTip = $"{label.Text}\n{WirelessBatteryDetails(reading)}";
             AutomationProperties.SetName(surface, $"{label.Text} · {WirelessBatteryDetails(reading)}");
             row.Children.Add(label);
             rows.Children.Add(surface);

@@ -95,7 +95,7 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
             OnPropertyChanged(nameof(BlurRadius));
             OnPropertyChanged(nameof(MaskedTextOpacity));
             OnPropertyChanged(nameof(RevealIconKind));
-            OnPropertyChanged(nameof(RevealTooltip));
+            OnPropertyChanged(nameof(RevealLabel));
         }
     }
 
@@ -119,7 +119,7 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
     public double MaskedPreviewHeight => IsMasked && !IsRevealed ? (_maskedPreviewSize ?? _estimatedMaskedPreviewSize)?.Height ?? double.NaN : double.NaN;
     public Visibility MaskActionVisibility => IsMasked ? Visibility.Visible : Visibility.Collapsed;
     public TrayIconKind RevealIconKind => IsRevealed ? TrayIconKind.Lock : TrayIconKind.Unlock;
-    public string RevealTooltip => IsRevealed ? Loc.Get("clipboard.hidePassword") : Loc.Get("clipboard.revealPassword");
+    public string RevealLabel => IsRevealed ? Loc.Get("clipboard.hidePassword") : Loc.Get("clipboard.revealPassword");
 
     public string Title
     {

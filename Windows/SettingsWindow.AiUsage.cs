@@ -44,7 +44,6 @@ public partial class SettingsWindow
         EnableAiUsageCheck.IsChecked = _settings.EnableAiUsageMonitoring;
         TrackCodexUsageCheck.IsChecked = _settings.TrackCodexUsage;
         TrackClaudeUsageCheck.IsChecked = _settings.TrackClaudeUsage;
-        AiUsageCodexBrowseButton.ToolTip = _settings.CodexUsageExecutable;
         LoadAiUsageCustomization(_settings);
         if (!_isLoadingSettings) UpdateAiUsageStatusSummary();
     }
@@ -170,7 +169,6 @@ public partial class SettingsWindow
         var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "Codex executable|codex.exe|Executable files|*.exe", CheckFileExists = true };
         if (dialog.ShowDialog(this) != true) return;
         _settings.CodexUsageExecutable = dialog.FileName;
-        AiUsageCodexBrowseButton.ToolTip = dialog.FileName;
         PushLivePreview();
         UpdateAiUsageStatusSummary();
     }
@@ -178,7 +176,6 @@ public partial class SettingsWindow
     internal void AiUsageCodexAuto_Click(object sender, RoutedEventArgs e)
     {
         _settings.CodexUsageExecutable = "";
-        AiUsageCodexBrowseButton.ToolTip = null;
         PushLivePreview();
         UpdateAiUsageStatusSummary();
     }

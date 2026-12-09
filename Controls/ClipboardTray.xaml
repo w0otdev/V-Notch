@@ -317,7 +317,6 @@
    <Setter Property="BorderThickness" Value="0"/>
    <Setter Property="Cursor" Value="Hand"/>
    <Setter Property="Focusable" Value="True"/>
-   <Setter Property="AutomationProperties.Name" Value="{Binding ToolTip, RelativeSource={RelativeSource Self}}"/>
    <Setter Property="Template">
     <Setter.Value>
      <ControlTemplate TargetType="Button">
@@ -412,7 +411,6 @@
    <Setter Property="Focusable" Value="True"/>
    <Setter Property="AutomationProperties.Name" Value="{Binding Label}"/>
    <Setter Property="AutomationProperties.HelpText" Value="{Binding ReorderHint}"/>
-   <Setter Property="ToolTip" Value="{Binding ReorderHint}"/>
    <EventSetter Event="PreviewKeyDown" Handler="CategoryReorder_KeyDown"/>
    <EventSetter Event="Click" Handler="Category_Click"/>
    <EventSetter Event="DragEnter" Handler="Category_DragEnter"/><EventSetter Event="DragOver" Handler="Category_DragOver"/>
@@ -599,7 +597,7 @@
        <TextBlock x:Name="FileTypeTagText" Text="{Binding FileTypeTag}" FontSize="11" FontWeight="Bold" FontFamily="{StaticResource SFProDisplay}" Foreground="{x:Static svc:UiPalette.PrimaryBrush}"/>
       </Border>
      </StackPanel>
-     <TextBlock x:Name="FileHeroName" Grid.Row="1" Text="{Binding Title}" ToolTip="{Binding Title}" FontFamily="{StaticResource SFProDisplay}" FontSize="11" LineHeight="14" Foreground="{x:Static svc:UiPalette.PrimaryBrush}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" TextAlignment="Center" VerticalAlignment="Center" MaxHeight="28" Margin="0,4,0,0"/>
+     <TextBlock x:Name="FileHeroName" Grid.Row="1" Text="{Binding Title}" FontFamily="{StaticResource SFProDisplay}" FontSize="11" LineHeight="14" Foreground="{x:Static svc:UiPalette.PrimaryBrush}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" TextAlignment="Center" VerticalAlignment="Center" MaxHeight="28" Margin="0,4,0,0"/>
     </Grid>
    </Border>
   </ControlTemplate>
@@ -986,9 +984,9 @@
            <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           
-          <Image FlowDirection="LeftToRight" Width="20" Height="20" Source="{Binding DisplaySourceIcon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" ToolTip="{Binding Source}"/>
+          <Image FlowDirection="LeftToRight" Width="20" Height="20" Source="{Binding DisplaySourceIcon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
 
-          <TextBlock x:Name="CardFooterSource" Grid.Column="1" Text="{Binding FooterSource}" ToolTip="{Binding Age}" FontFamily="{StaticResource SFProDisplay}" FontSize="11.5" FontWeight="SemiBold" Foreground="{x:Static svc:UiPalette.PrimaryBrush}" Margin="5,0,6,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          <TextBlock x:Name="CardFooterSource" Grid.Column="1" Text="{Binding FooterSource}" FontFamily="{StaticResource SFProDisplay}" FontSize="11.5" FontWeight="SemiBold" Foreground="{x:Static svc:UiPalette.PrimaryBrush}" Margin="5,0,6,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
           <flow:NumberFlowText x:Name="CardFooterSize" Grid.Column="2" Text="{Binding Size}" FontSize="11" FontFamily="{StaticResource SFProDisplay}" FontWeight="Medium" Foreground="{x:Static svc:UiPalette.SecondaryBrush}" VerticalAlignment="Center"><flow:NumberFlowText.Style><Style TargetType="TextBlock"><Style.Triggers><DataTrigger Binding="{Binding Size}" Value="0 bytes"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></flow:NumberFlowText.Style></flow:NumberFlowText>
          </Grid>
         </Border>
@@ -1013,10 +1011,10 @@
          </Border>
          <Border Background="#A6181818" CornerRadius="6" IsHitTestVisible="False"/>
         <StackPanel Orientation="Horizontal">
-         <Button Tag="pin" Style="{StaticResource PinActionButton}" ToolTip="{Binding PinLabel}" Click="CardAction_Click">
+         <Button Tag="pin" Style="{StaticResource PinActionButton}" AutomationProperties.Name="{Binding PinLabel}" Click="CardAction_Click">
           <local:TrayIcon Kind="Pin" Width="14.5" Height="14.5" VerticalAlignment="Center" HorizontalAlignment="Center"/>
          </Button>
-         <Button Tag="more" Style="{StaticResource MoreActionButton}" ToolTip="{Binding MoreLabel}" PreviewMouseDown="MoreActions_PointerDown" Click="MoreActions_Click">
+         <Button Tag="more" Style="{StaticResource MoreActionButton}" AutomationProperties.Name="{Binding MoreLabel}" PreviewMouseDown="MoreActions_PointerDown" Click="MoreActions_Click">
           <local:TrayIcon Kind="More" Width="13" Height="13" VerticalAlignment="Center" HorizontalAlignment="Center"/>
          </Button>
         </StackPanel>

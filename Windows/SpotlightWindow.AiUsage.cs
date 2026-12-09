@@ -56,10 +56,6 @@ public partial class SpotlightWindow
             }
             ScheduleContentResize();
         }
-        AiUsageText.ToolTip = Loc.Get("spotlight.ai.usage.scope") +
-            (usage?.Updated is { } updated ? $"\n{updated:HH:mm:ss} · {provider}" : "") +
-            (usage?.Reset is { } reset ? "\n" + Loc.Get("spotlight.ai.usage.reset", reset) : "") +
-            (identity == _balanceIdentity ? "\n" + Loc.Get("spotlight.ai.usage.balanceUpdated", _balanceUpdated.ToString("T", Loc.GetCulture())) : "");
         if (usage is { Remaining: long remainingTokens, Limit: > 0 and long limitTokens })
         {
             AiQuotaBar.Visibility = Visibility.Visible;
@@ -72,7 +68,6 @@ public partial class SpotlightWindow
         }
         AiUsageRefresh.Visibility = provider == "DeepSeek" ? Visibility.Visible : Visibility.Collapsed;
         AiUsageRefresh.IsEnabled = !_balanceLoading;
-        AiUsageRefresh.ToolTip = Loc.Get("spotlight.ai.usage.refresh");
     }
 
     private void AiUsageRefresh_Click(object sender, RoutedEventArgs e) =>

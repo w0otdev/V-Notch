@@ -15,7 +15,6 @@ public sealed partial class ClipboardTray
     private Point _categoryReorderStart;
     private Point _categoryReorderGrip;
     private double _categoryReorderSourceOpacity;
-    private bool _categoryReorderToolTipEnabled;
     private bool _categoryReordering;
     private bool _categoryReorderValid;
     private string? _categoryReorderBeforeId;
@@ -31,7 +30,6 @@ public sealed partial class ClipboardTray
         _categoryReorderStart = viewportPoint;
         _categoryReorderGrip = CategoryScroll.TranslatePoint(viewportPoint, button);
         _categoryReorderSourceOpacity = button.Opacity;
-        _categoryReorderToolTipEnabled = ToolTipService.GetIsEnabled(button);
         // Button keeps the press until the system drag threshold is crossed.
     }
 
@@ -144,7 +142,6 @@ public sealed partial class ClipboardTray
         if (_categoryReorderSource is { } source)
         {
             source.Opacity = _categoryReorderSourceOpacity;
-            ToolTipService.SetIsEnabled(source, _categoryReorderToolTipEnabled);
         }
         _categoryReorderSource = null;
         _categoryReorderValid = false;

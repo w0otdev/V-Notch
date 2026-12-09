@@ -142,8 +142,6 @@ public partial class TranslationWindow : Window
         CopyLabel.Text = Loc.Get("translation.copy");
         CancelLabel.Text = Loc.Get("translation.cancel");
         OriginalExpander.Header = Loc.Get("translation.original");
-        CloseButton.ToolTip = Loc.Get("translation.close");
-        SelectionChipCloseButton.ToolTip = Loc.Get("common.close");
         System.Windows.Automation.AutomationProperties.SetName(SelectionChipCloseButton, Loc.Get("common.close"));
         System.Windows.Automation.AutomationProperties.SetName(CloseButton, Loc.Get("translation.close"));
         System.Windows.Automation.AutomationProperties.SetName(SourceLanguageCombo, Loc.Get("translation.source"));

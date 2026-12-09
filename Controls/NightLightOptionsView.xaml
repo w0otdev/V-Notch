@@ -134,7 +134,7 @@
                             <Grid>
                                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
                                 <RadioButton x:Name="SolarMode" Style="{StaticResource ScheduleSegment}" GroupName="NightLightSchedule"
-                                             ToolTip="{Binding Text, ElementName=LocationHint}" ToolTipService.ShowOnDisabled="True" Checked="ModeChanged"/>
+ Checked="ModeChanged"/>
                                 <RadioButton x:Name="CustomMode" Grid.Column="1" Style="{StaticResource ScheduleSegment}"
                                              GroupName="NightLightSchedule" Checked="ModeChanged"/>
                             </Grid>

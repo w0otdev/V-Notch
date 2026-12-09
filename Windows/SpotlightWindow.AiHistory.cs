@@ -219,12 +219,10 @@ public partial class SpotlightWindow
             TextWrapping = TextWrapping.NoWrap,
             TextAlignment = TextAlignment.Left,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            ToolTip = chat.Title
         };
         var subtitleBlock = new TextBlock
         {
             Text = SpotlightAiModelName.Format(chat.Model, chat.Provider) + " · " + chat.UpdatedUtc.ToLocalTime().ToString("g", culture),
-            ToolTip = chat.Provider + " · " + chat.Model,
             FontFamily = sfProDisplay,
             FontSize = 11,
             FontWeight = FontWeights.Bold,
@@ -276,7 +274,6 @@ public partial class SpotlightWindow
             Style = toolbarStyle,
             Padding = new Thickness(0),
             Margin = new Thickness(6, 0, 0, 0),
-            ToolTip = deleteLabel,
             Opacity = 1,
             VerticalAlignment = VerticalAlignment.Center
         };

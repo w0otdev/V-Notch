@@ -16,9 +16,7 @@ namespace VNotch;
 
 public partial class MainWindow
 {
-    private const string LocKeyUpdateReady = "update.readyToUpdate";
     private const string LocKeyUpdateVersion = "update.version";
-    private const string LocKeyUpdateClickToInstall = "update.clickToInstall";
     private UiScheduledTimer? _updatePulseTimer;
     private DateTime _updatePulseStartedAtUtc;
 
@@ -119,9 +117,6 @@ public partial class MainWindow
         double iconRestY = _settings.EnableDynamicIslandMode ? 5 : 0;
 
         UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-");
-        SetUpdateInlineTooltipContent(
-            Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-"),
-            Loc.Get(LocKeyUpdateClickToInstall));
 
         // Do not reveal the status-bar update badge onto the collapsed pill or clipboard toolbar;
         // AnimateStatusBarReveal(true) will present it cleanly when an eligible expanded view opens.
@@ -211,7 +206,6 @@ public partial class MainWindow
     private void HideUpdateNotification()
     {
         int visibilityGeneration = ++_updateVisibilityGeneration;
-        HideUpdateInlineTooltip();
         StopUpdatePulseAnimation();
 
         if (UpdateNotificationButton.Visibility == Visibility.Collapsed)
@@ -313,8 +307,6 @@ public partial class MainWindow
         UpdateNotificationButton.Cursor = Cursors.Wait;
         UpdateNotificationButton.Opacity = 0.95;
         StopUpdatePulseAnimation();
-        SetUpdateInlineTooltipContent(Loc.Get("update.preparing"), Loc.Get("update.openingUpdater"));
-        ShowUpdateInlineTooltip();
 
         var updateProgressWindow = new UpdateDownloadWindow();
         updateProgressWindow.SetIndeterminate(Loc.Get("update.preparing"));
@@ -326,14 +318,12 @@ public partial class MainWindow
             {
                 updateProgressWindow.SetIndeterminate(Loc.Get("update.downloading"));
                 UpdateNotificationButton.Tag = Loc.Get("update.downloading");
-                SetUpdateInlineTooltipContent(Loc.Get("update.downloading"), Loc.Get("update.pleaseWait"));
                 return;
             }
 
             updateProgressWindow.SetStatus(Loc.Get("update.downloadingPercent", (int)p));
             updateProgressWindow.SetProgress(p);
             UpdateNotificationButton.Tag = Loc.Get("update.downloadingPercent", (int)p);
-            SetUpdateInlineTooltipContent(Loc.Get("update.downloadingPercent", (int)p), Loc.Get("update.pleaseWait"));
         });
 
         try
@@ -347,9 +337,6 @@ public partial class MainWindow
                 UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version);
                 UpdateNotificationButton.Cursor = Cursors.Hand;
                 UpdateNotificationButton.Opacity = 1.0;
-                SetUpdateInlineTooltipContent(
-                    Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version),
-                    Loc.Get(LocKeyUpdateClickToInstall));
                 StartUpdatePulseAnimation();
                 MessageBox.Show(
                     Loc.Get("error.updateFailed"),
@@ -366,9 +353,6 @@ public partial class MainWindow
             UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate?.Version?.ToString() ?? "-");
             UpdateNotificationButton.Cursor = Cursors.Hand;
             UpdateNotificationButton.Opacity = 1.0;
-            SetUpdateInlineTooltipContent(
-                Loc.Get(LocKeyUpdateVersion, _availableUpdate?.Version?.ToString() ?? "-"),
-                Loc.Get(LocKeyUpdateClickToInstall));
             StartUpdatePulseAnimation();
             MessageBox.Show(
                 Loc.Get("error.updateError"),
@@ -380,22 +364,16 @@ public partial class MainWindow
 
     private void UpdateNotification_MouseEnter(object sender, MouseEventArgs e)
     {
-        _suspendTopmostUntilUtc = DateTime.UtcNow.AddMilliseconds(1200);
         AnimateUpdateNotificationHover(true);
-        ShowUpdateInlineTooltip();
 
         if (_availableUpdate != null && !_isUpdateInstalling)
         {
             UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version);
-            SetUpdateInlineTooltipContent(
-                Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version),
-                Loc.Get(LocKeyUpdateClickToInstall));
         }
     }
 
     private void UpdateNotification_MouseLeave(object sender, MouseEventArgs e)
     {
-        HideUpdateInlineTooltip();
         AnimateUpdateNotificationHover(false);
     }
 
@@ -426,57 +404,5 @@ public partial class MainWindow
         Timeline.SetDesiredFrameRate(scaleAnim, fps);
         UpdateNotificationScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         UpdateNotificationScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
-    }
-
-    private void SetUpdateInlineTooltipContent(string status, string hint)
-    {
-        if (UpdateInlineTitleText != null) UpdateInlineTitleText.Text = Loc.Get(LocKeyUpdateReady);
-        UpdateInlineStatusText.Text = status;
-        UpdateInlineHintText.Text = hint;
-    }
-
-    private void ShowUpdateInlineTooltip()
-    {
-        if (!_isUpdateAvailable || UpdateNotificationButton.Visibility != Visibility.Visible)
-            return;
-
-        _isUpdateTooltipOpen = true;
-        _suspendTopmostUntilUtc = DateTime.UtcNow.AddMilliseconds(1200);
-        UpdateInlineTooltip.BeginAnimation(OpacityProperty, null);
-        UpdateInlineTooltip.Visibility = Visibility.Visible;
-
-        var fadeIn = new DoubleAnimation
-        {
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(140),
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-        };
-        System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(fadeIn, VNotch.Services.AnimationConfig.TargetFps);
-        UpdateInlineTooltip.BeginAnimation(OpacityProperty, fadeIn, HandoffBehavior.SnapshotAndReplace);
-    }
-
-    private void HideUpdateInlineTooltip()
-    {
-        _isUpdateTooltipOpen = false;
-        _suspendTopmostUntilUtc = DateTime.UtcNow.AddMilliseconds(220);
-
-        if (UpdateInlineTooltip.Visibility != Visibility.Visible) return;
-
-        UpdateInlineTooltip.BeginAnimation(OpacityProperty, null);
-        var fadeOut = new DoubleAnimation
-        {
-            To = 0.0,
-            Duration = TimeSpan.FromMilliseconds(120),
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
-        };
-
-        fadeOut.Completed += (_, _) =>
-        {
-            UpdateInlineTooltip.Visibility = Visibility.Collapsed;
-            UpdateInlineTooltip.Opacity = 0;
-        };
-
-        System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(fadeOut, VNotch.Services.AnimationConfig.TargetFps);
-        UpdateInlineTooltip.BeginAnimation(OpacityProperty, fadeOut, HandoffBehavior.SnapshotAndReplace);
     }
 }

@@ -692,7 +692,6 @@
 
         <tb:TaskbarIcon x:Name="TrayIcon"
                         Visibility="Collapsed"
-                        ToolTipText="V-Notch"
                         MenuActivation="RightClick">
             <tb:TaskbarIcon.ContextMenu>
                 <ContextMenu Style="{StaticResource TrayContextMenuStyle}"
@@ -1491,7 +1490,6 @@
                                     Background="Transparent"
                                     Cursor="Hand"
                                     Margin="4,0,0,0"
-                                    ToolTipService.IsEnabled="False"
                                     Click="UpdateNotification_Click"
                                     MouseEnter="UpdateNotification_MouseEnter"
                                     MouseLeave="UpdateNotification_MouseLeave"
@@ -1834,7 +1832,7 @@
                                     Background="#30D158"
                                     Margin="0,1,5,0"
                                     VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="2" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothDeviceName"
+                            <TextBlock Grid.Column="2" x:Name="BluetoothDeviceName"
                                        Text=""
                                        Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
                                        FontSize="11"
@@ -1843,7 +1841,7 @@
                                        VerticalAlignment="Center"
                                        Margin="0,2,0,0"
                                        TextTrimming="CharacterEllipsis"/>
-                            <TextBlock Grid.Column="3" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothStatusText"
+                            <TextBlock Grid.Column="3" TextTrimming="CharacterEllipsis" x:Name="BluetoothStatusText"
                                        Text=""
                                        Foreground="#B0FFFFFF"
                                        FontSize="11"
@@ -1891,7 +1889,7 @@
                                     Background="#FF453A"
                                     Margin="0,4,5,0"
                                     VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="2" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothDisconnectDeviceName"
+                            <TextBlock Grid.Column="2" x:Name="BluetoothDisconnectDeviceName"
                                        Text=""
                                        Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
                                        FontSize="11"
@@ -1900,7 +1898,7 @@
                                        VerticalAlignment="Center"
                                        Margin="0,2,0,0"
                                        TextTrimming="CharacterEllipsis"/>
-                            <TextBlock Grid.Column="3" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="BluetoothDisconnectStatusText"
+                            <TextBlock Grid.Column="3" TextTrimming="CharacterEllipsis" x:Name="BluetoothDisconnectStatusText"
                                        Text=""
                                        Foreground="#B0FFFFFF"
                                        FontSize="11"
@@ -1928,7 +1926,7 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <TextBlock TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="ChargingStatusText"
+                            <TextBlock TextTrimming="CharacterEllipsis" x:Name="ChargingStatusText"
                                        Grid.Column="0"
                                        Text="Charging"
                                        Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
@@ -2342,7 +2340,7 @@
                                   Fill="Transparent"/>
                         </Canvas>
 
-                        <TextBlock TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="ClipboardCopiedText"
+                        <TextBlock TextTrimming="CharacterEllipsis" x:Name="ClipboardCopiedText"
                                    Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="2"
                                    Text="Copied"
                                    Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
@@ -3117,7 +3115,7 @@
 
                                 <Border Grid.Column="0" Margin="0,0,5,0"/>
 
-                                <TextBlock TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="EventText"
+                                <TextBlock TextTrimming="CharacterEllipsis" x:Name="EventText"
                                            Grid.Column="1"
                                            Text="Enjoy your day!"
                                            Style="{StaticResource SmallText}"
@@ -3866,52 +3864,6 @@
                 </Grid>
             </Border>
         </Border>
-
-            <Border x:Name="UpdateInlineTooltip"
-                    FlowDirection="{Binding FlowDirection, RelativeSource={RelativeSource AncestorType=Window}}"
-                    Grid.Column="1"
-                    HorizontalAlignment="Right"
-                    VerticalAlignment="Top"
-                    Margin="0,34,10,0"
-                    Visibility="Collapsed"
-                    Opacity="0"
-                    IsHitTestVisible="False"
-                    Panel.ZIndex="3000">
-                <Border CornerRadius="{StaticResource TooltipCornerRadius}"
-                        Background="{StaticResource TooltipSurfaceBrush}"
-                        BorderBrush="{StaticResource TooltipBorderBrush}"
-                        BorderThickness="1"
-                        Padding="{StaticResource TooltipPadding}"
-                        MaxWidth="340">
-                    <StackPanel>
-                        <DockPanel LastChildFill="True">
-                            <Ellipse Width="7" Height="7" Fill="#30D158" Margin="0,0,7,0" VerticalAlignment="Center"/>
-                            <TextBlock x:Name="UpdateInlineTitleText"
-                                       Text="Ready To Update"
-                                       Foreground="{StaticResource TooltipForegroundBrush}"
-                                       FontSize="12"
-                                       FontWeight="SemiBold"
-                                       TextWrapping="Wrap"
-                                       FontFamily="{StaticResource MainSystemFont}"/>
-                        </DockPanel>
-                        <flow:NumberFlowText x:Name="UpdateInlineStatusText"
-                                   Text="Version v-"
-                                   Foreground="{StaticResource TooltipForegroundBrush}"
-                                   FontSize="12"
-                                   FontWeight="Medium"
-                                   Margin="0,6,0,0"
-                                   FontFamily="{StaticResource MainSystemFont}"/>
-                        <TextBlock x:Name="UpdateInlineHintText"
-                                   Text="Click to download &amp; install"
-                                   Foreground="{StaticResource TooltipSecondaryBrush}"
-                                   FontSize="11.5"
-                                   FontWeight="Normal"
-                                   TextWrapping="Wrap"
-                                   Margin="0,4,0,0"
-                                   FontFamily="{StaticResource MainSystemFont}"/>
-                    </StackPanel>
-                </Border>
-            </Border>
 
             <Path x:Name="RightEar"
                   Grid.Column="2"

@@ -773,7 +773,6 @@ public partial class MainWindow
 
         if (!show || !showUpdate)
         {
-            HideUpdateInlineTooltip();
         }
 
         if (!show)

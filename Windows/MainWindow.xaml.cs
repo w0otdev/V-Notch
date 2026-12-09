@@ -190,7 +190,6 @@ public partial class MainWindow : Window
     private bool _isUpdateInstalling = false;
     private int _updateCheckGeneration;
     private int _updateVisibilityGeneration;
-    private bool _isUpdateTooltipOpen = false;
     private DateTime _suspendTopmostUntilUtc
     {
         get => _shellState.SuspendTopmostUntilUtc;
@@ -349,7 +348,7 @@ public partial class MainWindow : Window
         };
         _updateCheckTimer.Tick += UpdateCheckTimer_Tick;
 
-        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || _isUpdateTooltipOpen || TooltipHelper.IsOpenFor(this) || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen || IsBluetoothMenuOpen ||
+        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen || IsBluetoothMenuOpen ||
             (_clipboardTrayView?.IsContextMenuOpen ?? false) || DateTime.UtcNow < _suspendTopmostUntilUtc;
         _zOrderManager = new ZOrderManager(
             getHwnd: () => _hwnd,
@@ -1682,7 +1681,7 @@ public partial class MainWindow : Window
         MenuInvisibleText.Text = Loc.Get(_settings.InvisibleMode ? "settings.privacy.invisible.disable" : "settings.privacy.invisible.enable");
         MenuRestartText.Text = Loc.Get("tray.restart");
         MenuExitText.Text = Loc.Get("tray.exit");
-        MenuOpenText.Text = Loc.Get("tooltip.expand");
+        MenuOpenText.Text = Loc.Get("tray.expand");
         _calendarPresenter?.RefreshLocale();
         _weatherModule.RefreshLocalization();
         RefreshNetworkAccessibleName();
@@ -1694,9 +1693,6 @@ public partial class MainWindow : Window
         if (_isUpdateAvailable && _availableUpdate != null)
         {
             UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-");
-            SetUpdateInlineTooltipContent(
-                Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-"),
-                Loc.Get(LocKeyUpdateClickToInstall));
         }
     }
 

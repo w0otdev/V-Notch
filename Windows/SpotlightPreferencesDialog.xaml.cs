@@ -26,8 +26,7 @@ public partial class SpotlightPreferencesDialog : Window
         Hint.Text = Loc.Get(item == null ? "spotlight.excludedFoldersHint" : "spotlight.aliasHint");
         CancelButton.Content = Loc.Get("dialog.cancel");
         SaveButton.Content = Loc.Get("settings.btn.save");
-        CloseButton.ToolTip = Loc.Get("tooltip.close");
-        AutomationProperties.SetName(CloseButton, Loc.Get("tooltip.close"));
+        AutomationProperties.SetName(CloseButton, Loc.Get("spotlight.close"));
         AutomationProperties.SetName(Editor, Title);
         AutomationProperties.SetHelpText(Editor, Hint.Text);
         Language = System.Windows.Markup.XmlLanguage.GetLanguage(Loc.GetCulture().IetfLanguageTag);
@@ -43,7 +42,6 @@ public partial class SpotlightPreferencesDialog : Window
         {
             AppCard.Visibility = Visibility.Visible;
             AppTitle.Text = new SpotlightResultPresentation(item).DisplayTitle;
-            AppTitle.ToolTip = item.Title;
             AppKind.Text = Loc.Get("spotlight.kind.application");
             AppIcon.Source = item.Icon;
             AppGlyph.Visibility = item.Icon == null ? Visibility.Visible : Visibility.Collapsed;

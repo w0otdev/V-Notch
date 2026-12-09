@@ -936,7 +936,7 @@
 
                             <DockPanel Margin="4,0,8,12" Visibility="{Binding Visibility, ElementName=AiHistoryPanel}">
                                 <TextBlock x:Name="AiHistoryCount" DockPanel.Dock="Right" FontSize="12" FontWeight="Bold" Foreground="{StaticResource AiSecondaryBrush}" VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding ToolTip, ElementName=AiHistoryButton}" FontSize="14" FontWeight="Bold" Foreground="{StaticResource AiPrimaryBrush}"/>
+                                <TextBlock x:Name="AiHistoryTitleText" FontSize="14" FontWeight="Bold" Foreground="{StaticResource AiPrimaryBrush}"/>
                             </DockPanel>
                             <Grid x:Name="AiHistoryPanel" Visibility="Collapsed" MaxHeight="310">
                                 <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -1106,7 +1106,6 @@
                                 <DataTemplate>
                                     <Grid MinHeight="38"
                                           AutomationProperties.Name="{Binding Converter={StaticResource ResultPresentation}, ConverterParameter=DisplayTitle}"
-                                          ToolTip="{Binding Target}"
                                           AutomationProperties.HelpText="{Binding Subtitle}">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="46"/>

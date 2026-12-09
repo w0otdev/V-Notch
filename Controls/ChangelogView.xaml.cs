@@ -69,7 +69,6 @@ public partial class ChangelogView : UserControl
             OlderVersionsButton.Visibility = Visibility.Collapsed;
             OlderVersionsButton.IsEnabled = true;
             OlderVersionsButton.Content = Loc.Get("changelog.olderVersions");
-            OlderVersionsButton.ToolTip = null;
             _rows.Clear();
             _updater?.Dispose();
             _updater = UpdaterSafeHandle.Create(updateService.CurrentVersion);
@@ -131,7 +130,6 @@ public partial class ChangelogView : UserControl
         _loadingOlder = true;
         OlderVersionsButton.IsEnabled = false;
         OlderVersionsButton.Content = Loc.Get("changelog.loading");
-        OlderVersionsButton.ToolTip = null;
         try
         {
             var page = await service.GetChangelogPageAsync(pageNumber, token);
@@ -142,7 +140,7 @@ public partial class ChangelogView : UserControl
         catch (Exception ex)
         {
             if (generation == _loadGeneration)
-                OlderVersionsButton.ToolTip = Loc.Get("changelog.loadError", ex.Message);
+                RuntimeLog.Warn("CHANGELOG", $"Loading older releases failed: {ex.Message}");
         }
         finally
         {

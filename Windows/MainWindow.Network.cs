@@ -248,7 +248,6 @@ public partial class MainWindow
             : $"{connectionName} ({stateLabel})";
 
         AutomationProperties.SetName(NetworkStatusButton, description);
-        NetworkStatusButton.ToolTip = description;
     }
 
     internal bool ContainsNetworkMenuPoint(Point screenPoint)
@@ -1020,7 +1019,6 @@ public partial class MainWindow
 
             if (!string.IsNullOrWhiteSpace(adapter.Description))
             {
-                item.ToolTip = adapter.Description;
             }
 
             root.Items.Add(item);

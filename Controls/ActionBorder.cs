@@ -117,8 +117,6 @@ public class ActionBorder : Border
     {
         protected override string GetClassNameCore() => nameof(ActionBorder);
         protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.Button;
-        protected override string GetNameCore() => string.IsNullOrWhiteSpace(base.GetNameCore())
-            ? owner.ToolTip as string ?? string.Empty : base.GetNameCore();
         public override object? GetPattern(PatternInterface patternInterface) => patternInterface == PatternInterface.Invoke
             ? this : base.GetPattern(patternInterface);
         public void Invoke()

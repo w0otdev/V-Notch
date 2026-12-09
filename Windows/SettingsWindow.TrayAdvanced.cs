@@ -29,7 +29,6 @@ public partial class SettingsWindow
         NavFileTrayText.Text = Loc.Get("settings.trayAdvanced");
         TrayAdvancedHint.Text = Loc.Get("settings.trayAdvanced.hint");
         TraySensitiveCheck.Content = Loc.Get("settings.trayDeleteSensitive");
-        TraySensitiveCheck.ToolTip = Loc.Get("settings.trayDeleteSensitive.hint");
         TrayTextLabel.Text = Loc.Get("settings.trayCaptureText");
         TrayImagesLabel.Text = Loc.Get("settings.trayCaptureImages");
         TrayFilesLabel.Text = Loc.Get("settings.trayCaptureFiles");
