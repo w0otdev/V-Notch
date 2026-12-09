@@ -8,8 +8,8 @@ using System.Windows.Media;
 
 namespace VNotch.Controls;
 
-// Preserve the existing border visuals while exposing button semantics to UIA.
-public class ActionBorder : Border
+// Share button chrome while exposing button semantics to UIA.
+public class ActionBorder : GlassButtonChrome
 {
     private bool _isPressed;
 
