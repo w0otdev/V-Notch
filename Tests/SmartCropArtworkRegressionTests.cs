@@ -11,14 +11,18 @@ namespace VNotch.Tests;
 public sealed class SmartCropArtworkRegressionTests
 {
     [Fact]
-    public void SmallYouTubeThumbnailCentersThePerformerOnTheRight() => SharedStaTestRunner.Run(() =>
+    public void SmallYouTubeThumbnailKeepsThePerformerOnTheRightWithoutExtraZoom() => SharedStaTestRunner.Run(() =>
     {
         var source = new BitmapImage(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Fixtures", "portrait-small-right.png")));
         source.Freeze();
         using var service = new SmartThumbnailCropService();
         var rect = service.GetSmartCropRect(source, 80, useObjectDetection: true);
         Assert.True(rect.HasValue);
-        Assert.InRange(rect.Value.X + rect.Value.Width / 2.0, 96, 116);
+        Assert.True(rect.Value.Width >= Math.Min(80, Math.Min(source.PixelWidth, source.PixelHeight)));
+        double halfCrop = rect.Value.Width / 2.0;
+        Assert.InRange(rect.Value.X + halfCrop,
+            Math.Clamp(96, halfCrop, source.PixelWidth - halfCrop),
+            Math.Clamp(116, halfCrop, source.PixelWidth - halfCrop));
         Assert.True(service.IsLoaded);
     });
 
@@ -31,7 +35,7 @@ public sealed class SmartCropArtworkRegressionTests
     [InlineData("portrait-clouds-right.png", 320, .77)]
     [InlineData("portrait-stage-right.png", 0, .71)]
     [InlineData("portrait-stage-right.png", 320, .71)]
-    public void SidePortraitIsTheCenterOfTheCropAndSpotlight(string fixture, int decodeWidth, double personCenter)
+    public void SidePortraitKeepsContextAndSpotlightOnTheSubject(string fixture, int decodeWidth, double personCenter)
         => SharedStaTestRunner.Run(() =>
     {
         var source = new BitmapImage();
@@ -47,14 +51,16 @@ public sealed class SmartCropArtworkRegressionTests
         var crop = service.GetSmartCropRect(source, source.PixelHeight, useObjectDetection: true);
         Assert.True(crop.HasValue);
         Assert.Equal(crop.Value.Width, crop.Value.Height);
+        Assert.Equal(source.PixelHeight, crop.Value.Width);
         double cropCenter = (crop.Value.X + crop.Value.Width / 2.0) / source.PixelWidth;
-        Assert.InRange(cropCenter, personCenter - .08, personCenter + .08);
 
         var spotlight = service.GetDominantSubjectBounds(source);
         Assert.NotNull(spotlight);
         Assert.Equal(0, spotlight.Value.ClassId);
         Assert.InRange(spotlight.Value.CenterX, personCenter - .08, personCenter + .08);
-        Assert.InRange(Math.Abs(cropCenter - spotlight.Value.CenterX), 0, 1.0 / source.PixelWidth);
+        double halfCrop = crop.Value.Width / (2.0 * source.PixelWidth);
+        double expectedCenter = Math.Clamp(spotlight.Value.CenterX, halfCrop, 1.0 - halfCrop);
+        Assert.InRange(Math.Abs(cropCenter - expectedCenter), 0, 1.0 / source.PixelWidth);
     });
 
     [Theory]
