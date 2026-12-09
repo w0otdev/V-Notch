@@ -866,6 +866,11 @@ impl PerfMonitorHost {
         self.core.lock().encode_logs_postcard(is_service)
     }
 
+    /// Reads the latest diagnostic alert without copying the log ring.
+    pub fn latest_health_alert(&self) -> u8 {
+        self.core.lock().latest_health_alert()
+    }
+
     /// Returns a cloned snapshot of logs.
     #[must_use]
     pub fn get_logs(&self, is_service: bool) -> Vec<DiagnosticLogEntry> {

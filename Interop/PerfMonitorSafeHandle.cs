@@ -243,6 +243,18 @@ internal sealed partial class PerfMonitorSafeHandle : VNotchSafeHandle
         }
     }
 
+    internal enum HealthAlert : byte { Fps, Ui, Gc, Ram, Cpu, System }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_perf_monitor_latest_health_alert(long perf, out HealthAlert alert);
+
+    internal HealthAlert LatestHealthAlert() => WithHandle(static handle =>
+    {
+        NativeResult.RequireSuccess(vn_perf_monitor_latest_health_alert(handle, out var alert),
+            nameof(vn_perf_monitor_latest_health_alert));
+        return alert;
+    });
+
     internal IReadOnlyList<DiagnosticLogEntry> GetLogs(uint logKind)
     {
         ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);

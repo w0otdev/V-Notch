@@ -261,58 +261,30 @@ public sealed class PerformanceDiagnosticService : IDisposable
             return;
         }
 
-        IReadOnlyList<DiagnosticLogEntry> logs = _perfMonitor.GetLogs(PerfMonitorSafeHandle.LogKindDiagnostic);
-        for (int i = logs.Count - 1; i >= 0; i--)
+        switch (_perfMonitor.LatestHealthAlert())
         {
-            if (TryResolveAlertSummary(logs[i].Category, snap, out string key, out object[] args))
-            {
-                SetHealthSummary(key, args);
-                return;
-            }
-        }
-
-        SetHealthSummary("debug.health.fps", snap.Fps, snap.FrameTimeMs);
-    }
-
-    private static bool TryResolveAlertSummary(
-        string category,
-        in PerfMonitorSafeHandle.VnPerfSnapshotPod snap,
-        out string key,
-        out object[] args)
-    {
-        switch (category)
-        {
-            case "BOTTLENECK-FPS":
-                key = "debug.health.fps";
-                args = [snap.Fps, snap.FrameTimeMs];
-                return true;
-            case "BOTTLENECK-UI":
-                key = "debug.health.ui";
-                args = [snap.DispatcherLatencyMs];
-                return true;
-            case "BOTTLENECK-GC":
-                key = "debug.health.gc";
-                args = [snap.ManagedHeapBytes / 1024.0 / 1024.0];
-                return true;
-            case "BOTTLENECK-RAM":
-                key = "debug.health.memory";
-                args = [snap.MemorySurgeMbPerSec, snap.ProcessPrivateBytes / 1024.0 / 1024.0, snap.ProcessWorkingSetBytes / 1024.0 / 1024.0];
-                return true;
-            case "BOTTLENECK-CPU":
-                key = "debug.health.cpu";
-                args = [snap.ProcessCpuPercent];
-                return true;
-            case "BOTTLENECK-SYS":
-                bool lowRam = snap.GlobalRamPercent > 94.0;
-                key = lowRam ? "debug.health.lowRam" : "debug.health.systemCpu";
-                args = lowRam
-                    ? [snap.GlobalRamAvailBytes / 1024.0 / 1024.0 / 1024.0, snap.GlobalRamPercent]
-                    : [snap.GlobalCpuPercent];
-                return true;
+            case PerfMonitorSafeHandle.HealthAlert.Ui:
+                SetHealthSummary("debug.health.ui", snap.DispatcherLatencyMs);
+                break;
+            case PerfMonitorSafeHandle.HealthAlert.Gc:
+                SetHealthSummary("debug.health.gc", snap.ManagedHeapBytes / 1024.0 / 1024.0);
+                break;
+            case PerfMonitorSafeHandle.HealthAlert.Ram:
+                SetHealthSummary("debug.health.memory", snap.MemorySurgeMbPerSec,
+                    snap.ProcessPrivateBytes / 1024.0 / 1024.0, snap.ProcessWorkingSetBytes / 1024.0 / 1024.0);
+                break;
+            case PerfMonitorSafeHandle.HealthAlert.Cpu:
+                SetHealthSummary("debug.health.cpu", snap.ProcessCpuPercent);
+                break;
+            case PerfMonitorSafeHandle.HealthAlert.System when snap.GlobalRamPercent > 94.0:
+                SetHealthSummary("debug.health.lowRam", snap.GlobalRamAvailBytes / 1024.0 / 1024.0 / 1024.0, snap.GlobalRamPercent);
+                break;
+            case PerfMonitorSafeHandle.HealthAlert.System:
+                SetHealthSummary("debug.health.systemCpu", snap.GlobalCpuPercent);
+                break;
             default:
-                key = string.Empty;
-                args = [];
-                return false;
+                SetHealthSummary("debug.health.fps", snap.Fps, snap.FrameTimeMs);
+                break;
         }
     }
 

@@ -440,6 +440,31 @@ impl ClipboardStore {
         Ok(())
     }
 
+    /// Current counts maintained by the clipboard index.
+    pub fn category_counts(&self) -> Vec<(String, i32)> {
+        self.index.category_counts()
+    }
+
+    /// Metadata in search index order, including archived public entries.
+    pub fn snapshot_entries(&self, personal: bool) -> Vec<&ClipboardEntry> {
+        if personal && !self.is_vault_unlocked() {
+            return Vec::new();
+        }
+        let limit = if personal { 100_000 } else { i32::MAX as usize };
+        self.index.iter_ordered()
+            .filter(|entry| entry.is_personal == personal)
+            .take(limit)
+            .collect()
+    }
+
+    /// Unprotected public IDs in the order presented by the confirmation dialog.
+    pub fn empty_tray_ids(&self) -> Vec<EntryId> {
+        self.index.iter_ordered()
+            .filter(|entry| !entry.is_personal && !entry.is_archived && !entry.is_pinned)
+            .map(|entry| entry.id)
+            .collect()
+    }
+
     /// Executes a filtered, tokenized, paginated search and returns precomputed presentation cards.
     pub fn search_page(&mut self, req: &SearchPageRequest) -> ClipboardSearchPage {
         let Ok((page, backfill)) = self.search_page_cancellable(req, || false) else {
@@ -1455,20 +1480,8 @@ impl ClipboardStore {
     /// # Errors
     /// Returns [`VnCoreError`] on deletion failure.
     pub fn clear_unpinned_public_ids(&mut self) -> Result<Vec<EntryId>, VnCoreError> {
-        let ids: Vec<EntryId> = self
-            .index
-            .snapshot(false)
-            .into_iter()
-            .filter(|e| !e.is_pinned && !e.is_archived)
-            .map(|e| e.id)
-            .collect();
-        let mut deleted = Vec::with_capacity(ids.len());
-        for id in ids {
-            if self.delete_entry(id)? {
-                deleted.push(id);
-            }
-        }
-        Ok(deleted)
+        let ids = self.empty_tray_ids();
+        self.delete_entries(&ids)
     }
 
     /// Moves a public entry into the unlocked Personal encrypted vault (`VNC1` + `image.png.enc`).

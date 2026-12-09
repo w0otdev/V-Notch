@@ -19,9 +19,7 @@ public sealed partial class ClipboardTray
 
     internal Task ConfirmEmptyTrayAsync()
     {
-        var ids = _controller?.Store.Snapshot()
-            .Where(entry => !entry.IsPinned && !entry.IsPersonal && !entry.IsArchived)
-            .Select(entry => entry.Id).ToArray() ?? [];
+        var ids = _controller?.Store.EmptyTrayIds() ?? [];
         return ConfirmDeletionAsync(ids, emptyTray: true);
     }
 

@@ -128,7 +128,7 @@ public sealed partial class LiquidGlassController : IDisposable
         return radii;
     }
 
-    private unsafe byte[] BlurCapturedSource(int w, int h, int[] passRadii)
+    private unsafe byte[]? BlurCapturedSource(int w, int h, int[] passRadii)
     {
         int pixels = checked(w * h);
         int bytes = checked(pixels * 4);
@@ -137,38 +137,13 @@ public sealed partial class LiquidGlassController : IDisposable
         if (_sourceBlurTmp.Length < bytes)
             _sourceBlurTmp = new byte[_sourceBlurBuffer.Length];
 
-        byte[] a = _sourceBlurBuffer, b = _sourceBlurTmp;
-        int maximumRadius = Math.Max(1, Math.Min(w, h) / 2);
-        bool blurred = false;
-
-        for (int pass = 0; pass < passRadii.Length; pass++)
+        fixed (byte* destination = _sourceBlurBuffer, scratch = _sourceBlurTmp)
+        fixed (int* radii = passRadii)
         {
-            int r = Math.Clamp(passRadii[pass], 0, maximumRadius);
-            if (r < 1) continue;
-
-            // src and dst must stay disjoint across every pass: (_dibBits/a) -> b -> a.
-            if (!blurred)
-            {
-                GlassBoxBlur.Horizontal(_dibBits, b, w, h, r);
-                blurred = true;
-            }
-            else
-            {
-                GlassBoxBlur.Horizontal(a, b, w, h, r);
-            }
-
-            GlassBoxBlur.Vertical(b, a, w, h, r);
+            int status = M12Native.BlurCapturedFrame(
+                (byte*)_dibBits, destination, scratch, w, h, radii, passRadii.Length);
+            return status == 0 ? _sourceBlurBuffer : null;
         }
-
-        if (!blurred)
-        {
-            fixed (byte* dst = a)
-            {
-                Buffer.MemoryCopy((void*)_dibBits, dst, a.Length, bytes);
-            }
-        }
-
-        return a;
     }
 
     internal readonly record struct MapDimensions(
