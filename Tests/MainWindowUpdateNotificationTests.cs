@@ -28,6 +28,7 @@ public sealed class MainWindowUpdateNotificationTests
             await using var fixture = CreateFixture(service);
             var window = fixture.Window;
             await ShowExpandedForPulseAsync(window, ct);
+            var restingColor = window.UpdateIconBrush.Color;
             Field<NotchSettings>(window, "_settings").AutoCheckUpdates = true;
             var check = (Task)Invoke(window, "CheckForUpdatesAsync")!;
             service.Requests[0].SetResult(NewRelease("9.5.1"));
@@ -40,6 +41,7 @@ public sealed class MainWindowUpdateNotificationTests
             Set(window, "_updatePulseStartedAtUtc", DateTime.UtcNow.AddMilliseconds(-1500));
             Invoke(window, "UpdatePulseTimer_Tick", null, EventArgs.Empty);
             Assert.InRange(window.UpdateIconBrush.Color.R, 250, 255);
+            Assert.InRange(window.UpdateIconBrush.Opacity, .50, .99);
             Invoke(window, "UpdateNotification_MouseEnter", window, new MouseEventArgs(Mouse.PrimaryDevice, 0));
             Assert.Null(window.UpdateNotificationButton.CacheMode);
             Assert.Null(window.UpdateNotificationButton.ToolTip);
@@ -54,7 +56,8 @@ public sealed class MainWindowUpdateNotificationTests
             Assert.False(window.UpdateNotificationButton.IsHitTestVisible);
             Invoke(window, "ShowUpdateNotification");
             Invoke(window, "UpdatePulseTimer_Tick", null, EventArgs.Empty);
-            Assert.Equal(Color.FromRgb(48, 209, 88), window.UpdateIconBrush.Color);
+            Assert.Equal(restingColor, window.UpdateIconBrush.Color);
+            Assert.Equal(1, window.UpdateIconBrush.Opacity);
             Assert.Equal(0, service.InstallCalls);
         }
         finally { AnimationConfig.SetReduceMotion(previous); }
@@ -298,5 +301,6 @@ public sealed class MainWindowUpdateNotificationTests
         window.Show();
         await WpfFrameWaiter.UntilAsync(() => window.IsLoaded, "window loaded", ct);
         ExpandForUpdateBadge(window);
+        Invoke(window, "AnimateStatusBarReveal", true);
     }
 }

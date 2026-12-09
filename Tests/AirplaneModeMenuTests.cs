@@ -38,7 +38,8 @@ public sealed class AirplaneModeMenuTests
         };
         object?[] arguments = [snapshot, null];
         var (_, menu) = ((Popup, ItemsControl))typeof(MainWindow).GetMethod("BuildNetworkPopup", flags)!.Invoke(window, arguments)!;
-        var row = Assert.IsType<MenuItem>(menu.Items[0]);
+        var row = Assert.IsType<MenuItem>(Assert.Single(menu.Items.OfType<MenuItem>(),
+            item => Equals(item.Header, Loc.Get("network.airplaneMode"))));
         Assert.Equal("Airplane Mode", row.Header);
         Assert.Equal(enabled == true, row.IsChecked);
         Assert.Equal(!changing, row.IsEnabled);
@@ -51,7 +52,7 @@ public sealed class AirplaneModeMenuTests
         Assert.True(new Rect(0, 0, 512, 512).Contains(icon.Bounds));
         Assert.InRange(icon.Bounds.Left + icon.Bounds.Width / 2, 248, 264);
         Assert.InRange(icon.Bounds.Top + icon.Bounds.Height / 2, 248, 264);
-        Assert.Contains(menu.Items.OfType<MenuItem>(), item => Equals(item.Header, Loc.Get("network.settings")));
+        Assert.Contains(menu.Items.OfType<MenuItem>(), item => Equals(item.Header, Loc.Get("network.settings") + "…"));
 
         if (enabled == false && !changing)
         {
