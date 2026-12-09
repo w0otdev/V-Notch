@@ -20,9 +20,8 @@ pub(crate) fn plan(exe: &str, directory: &str, mode: &str) -> Result<LaunchPlan,
         return Err(VnCoreError::InvalidArg("launch path"));
     }
     let arguments = match mode {
-        "app" => vec![],
         "update" => vec!["--update".to_owned()],
-        "uninstall" => vec![],
+        "app" | "uninstall" => vec![],
         "uninstallSilent" => vec!["/S".to_owned()],
         _ => return Err(VnCoreError::InvalidArg("launch mode")),
     };

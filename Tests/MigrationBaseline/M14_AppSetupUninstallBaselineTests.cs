@@ -393,8 +393,10 @@ public sealed class M14_AppSetupUninstallBaselineTests : IDisposable
             string decodedScript = Encoding.Unicode.GetString(Convert.FromBase64String(startInfo.ArgumentList[3]));
             Assert.Contains("$env:VNOTCH_CLEANUP_DIRECTORY", decodedScript, StringComparison.Ordinal);
             Assert.Contains("$env:VNOTCH_CLEANUP_OWNER", decodedScript, StringComparison.Ordinal);
-            Assert.Contains("installed-files.json", decodedScript, StringComparison.Ordinal);
-            Assert.Contains("DeleteIfUnchanged", decodedScript, StringComparison.Ordinal);
+            // The bootstrap delegates manifest validation and unchanged-file deletion to Rust.
+            Assert.Contains("vn_setup_cleanup_detached", decodedScript, StringComparison.Ordinal);
+            Assert.Contains("$env:VNOTCH_CLEANUP_LIBRARY", decodedScript, StringComparison.Ordinal);
+            Assert.True(File.Exists(startInfo.Environment["VNOTCH_CLEANUP_LIBRARY"]));
             Assert.DoesNotContain(dir, decodedScript, StringComparison.OrdinalIgnoreCase);
 
             Assert.Equal(dir, startInfo.Environment["VNOTCH_CLEANUP_DIRECTORY"]);
