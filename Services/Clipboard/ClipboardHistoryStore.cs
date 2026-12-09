@@ -669,7 +669,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         if (png == null || png.Length == 0) return null;
         try
         {
-            using var stream = new MemoryStream(png, writable: false);
+            using var stream = new ReleasingImageStream(png, png.Length);
             var image = new BitmapImage();
             image.BeginInit();
             image.CacheOption = BitmapCacheOption.OnLoad;

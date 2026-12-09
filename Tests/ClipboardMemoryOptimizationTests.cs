@@ -1,6 +1,7 @@
 using System.Collections;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -17,6 +18,41 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class ClipboardMemoryOptimizationTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DecodedPreviewDoesNotRetainEncodedBytes(bool storePreview) => SharedStaTestRunner.Run(() =>
+    {
+        var original = Image(317, 211);
+        var (preview, encoded) = DecodePreview(original, storePreview);
+        for (int i = 0; i < 2; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.False(encoded.TryGetTarget(out _));
+        Assert.True(preview.IsFrozen);
+        Assert.Equal(original.PixelWidth, preview.PixelWidth);
+        Assert.Equal(original.PixelHeight, preview.PixelHeight);
+        // PNG stores integer pixels per metre, so its DPI can round slightly.
+        Assert.InRange(Math.Abs(original.DpiX - preview.DpiX), 0, 0.02);
+        Assert.InRange(Math.Abs(original.DpiY - preview.DpiY), 0, 0.02);
+        Assert.Equal(Pixels(original), Pixels(preview));
+    });
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (BitmapSource Preview, WeakReference<byte[]> Encoded) DecodePreview(BitmapSource original, bool storePreview)
+    {
+        byte[] png = Png(original);
+        var preview = storePreview
+            ? (BitmapSource)typeof(ClipboardHistoryStore)
+                .GetMethod("DecodePreviewBitmap", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, [png, CancellationToken.None])!
+            : ClipboardTray.CreateBitmap(png);
+        return (preview, new(png));
+    }
+
     [Fact]
     public async Task SerializedEncodingPreservesOriginalPixelsDpiAlphaAndFingerprint()
     {

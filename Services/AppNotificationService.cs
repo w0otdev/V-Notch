@@ -1,4 +1,3 @@
-using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
@@ -163,7 +162,7 @@ public sealed partial class AppNotificationService : IDisposable
                 return null;
             }
 
-            using var ms = new MemoryStream(bytes, writable: false);
+            using var ms = new ReleasingImageStream(bytes, bytes.Length);
             var bmp = new BitmapImage();
             bmp.BeginInit();
             bmp.CacheOption = BitmapCacheOption.OnLoad;

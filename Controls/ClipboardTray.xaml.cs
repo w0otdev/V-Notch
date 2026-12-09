@@ -1464,7 +1464,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
                 if (bytes == null) return;
                 var image = await Task.Run(() =>
                 {
-                    using var stream = new MemoryStream(bytes);
+                    using var stream = new ReleasingImageStream(bytes, bytes.Length);
                     var bitmap = new BitmapImage();
                     bitmap.BeginInit();
                     bitmap.CacheOption = BitmapCacheOption.OnLoad;

@@ -251,7 +251,7 @@ public sealed partial class ClipboardTray
     internal static BitmapSource CreateBitmap(byte[] bytes)
     {
         const int MaxPreviewEdge = 420;
-        using var stream = new System.IO.MemoryStream(bytes, writable: false);
+        using var stream = new ReleasingImageStream(bytes, bytes.Length);
         var probe = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
         int decodeWidth = 0;
         int decodeHeight = 0;
