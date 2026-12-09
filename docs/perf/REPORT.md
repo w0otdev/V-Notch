@@ -1,3 +1,78 @@
+# Báo cáo sửa nền và push — 09/12/2026
+
+## Trạng thái hiện tại — tóm tắt 5 dòng
+
+1. Đã chia bản sửa nền thành 18 commit trên `perf/overnight-audit`; người dùng yêu cầu push ngay vào `development` trước lượt full C# cuối.
+2. Build Release C#/Rust, rustfmt và Clippy nghiêm ngặt xanh; không thêm/nâng dependency, tắt analyzer, hạ ngưỡng hay bỏ qua hook/CI.
+3. 998 test Rust, 23 test pipeline Python, 3.464 kiểm tra C++, 17 locale và 88 tình huống update compatibility đã qua.
+4. Sửa false crop ảnh và raw-mouse worker chạy nhầm desktop; 65 test input/UI qua cả với coverage, giữ nguyên assertion của các nhóm này.
+5. Chưa xác nhận toàn bộ C#/coverage/CI xanh tại commit push; không có tối ưu hiệu năng được chứng minh bằng benchmark trước/sau.
+
+## Số đo cập nhật
+
+| Chỉ số | Trước | Sau sửa gần nhất |
+| --- | --- | --- |
+| Rust Release build | 411,80 s, qua | 267,17 s, qua; cache/tải khác nhau, không coi là tăng tốc |
+| C# Release build | 51,37 s, lỗi xUnit2012 | 54,83 s, 0 warning/error; có PDB theo cấu hình CI |
+| Clippy | Đỏ | Xanh, 13,65 s; `-D warnings -W clippy::perf` |
+| rustfmt | Đỏ | Xanh |
+| Rust tests | Chưa chạy ở lượt nền | 998/998; 93,71 s gồm compilation |
+| Python / C++ / locale | Python 23 qua; phần còn lại chưa chạy | 23/23; 3.464 checks; 17 locale × 1.295 key |
+| Update compatibility | Probe beta thiếu 2 interop, 4 lỗi compile | 88 tình huống qua, dùng payload giả không được thực thi |
+| Full C# chia shard gần nhất | Không build được test | 3.918/3.929 qua, 11 lỗi trước sửa desktop; chưa chạy lại toàn bộ sau sửa |
+| Input/UI hồi quy sau sửa | 11 lỗi ở lượt shard | 65/65 xanh cả với coverage; 56 s test / 61,26 s wall |
+| Artwork/crop | False positive + 3 regression của bản thử | 52/52 xanh, giữ fixture mixed-contrast 320px |
+| Timing benchmark chạy riêng | Enumeration đỏ khi tranh CPU | 14/14 xanh ở lượt riêng; giữ nguyên thresholds/iterations |
+| Native DLL | 19.404.800 byte | 19.405.824 byte |
+| Uninstaller | 628.736 byte | 628.736 byte |
+
+Rust gồm core 492, golden 92, FFI 408, download loopback 3, uninstall 3. Startup/RAM đã đo ở lượt trước được giữ trong phần lịch sử phía dưới; chưa đo lại sau bản sửa cuối và không phải cold start ứng dụng thật.
+
+DLL Release và DLL trong test output có cùng SHA-256 `221D4C1A1942A25F4C3078835404E3F076B9A1B475F7A5AD960696FB7FD6D6FE`. Build C# cuối có chỉnh sửa giao diện song song trong working tree (`StatusMenuMorphTests`, `MainWindow.StatusMenuMotion`, `SettingsWindow.xaml`, `SettingsWindow.xaml.cs`); chúng không thuộc các commit sửa nền này. CI sau push cần kiểm chứng chính xác cây mã đã commit. Commit smart crop `afea381e` đã có trên remote và được fast-forward giữ nguyên lịch sử.
+
+## Bản sửa bổ sung và thử nghiệm
+
+- Heuristic 4 góc đồng nhất đã bỏ vì làm hỏng 3 fixture. Bản thay thế cho phép một góc nhiễu do resampling, giữ fixture và sửa letterbox đỏ→xanh.
+- Test native mới chứng minh worker chuột nằm trên `Default` dù luồng gọi thuộc desktop test riêng. Sửa worker gắn vào desktop của luồng gọi trước khi tạo HWND; 65 test liên quan xanh mà không đổi assertion. Các lỗi tóm tắt/media trong lượt shard cũng biến mất sau sửa này.
+- Bổ sung hai file interop có sẵn vào probe update compatibility; không dùng stub để vượt lỗi compile.
+- Coverage lượt đầu thiếu PDB ứng dụng do profile Release bỏ symbols. Đã build lại bằng `DebugType=portable`, `DebugSymbols=true` giống CI; report của lượt 65 test đã chứa ứng dụng. Chưa chạy đủ suite để kết luận cổng 70% đạt.
+- Restore probe offline ban đầu thiếu SDK reference; đã dùng nguồn package local có sẵn và cache trong repo, không tải/nâng dependency.
+
+## Commit sửa nền
+
+- `f44a48ce` — style(rust): restore rustfmt compliance (rustfmt clean)
+- `756f5441` — fix(test): use the equivalent xUnit collection assertion (build: 0 warnings)
+- `619ec9d0` — fix(lyrics): preserve whole-second timestamps and edition identity (998 native tests pass)
+- `3401fc99` — fix(imaging): reject open letterbox contours without losing inset covers (52 image tests pass)
+- `f3e467c5` — refactor(core): split layout and crop helpers for strict Clippy (Clippy: 0 warnings)
+- `00062489` — fix(files): keep atomic replacement working beyond MAX_PATH (long-path regression passes)
+- `7da9b9ac` — fix(setup): resolve the system directory and verify native cleanup bootstrap (998 native tests pass)
+- `1f1725ca` — fix(isolation): keep registry fixtures private and mouse workers on the caller desktop (65 input/UI tests pass)
+- `354e49bf` — refactor(native): split network and battery helpers for strict Clippy (Clippy: 0 warnings)
+- `71c8369e` — refactor(native): split lyric and HTTP helpers for strict Clippy (Clippy: 0 warnings)
+- `6c918180` — refactor(native): satisfy remaining FFI and storage analyzer checks (998 native tests pass)
+- `db01cae6` — fix(ui): retain resized blur snapshots outside the previous layout slot (pixel regressions pass)
+- `67a7be3c` — fix(spotlight): propagate history deletion failures as IO errors (deletion failure regression passes)
+- `27780f12` — fix(locales): remove duplicate keys without changing effective translations (17 locales x 1295 keys pass)
+- `d0a42d18` — test(ui): align fixtures with existing menu order and pulse state (UI regression tests pass)
+- `b68a5c04` — test(perf): run timing benchmarks in the existing isolated category (14 isolated timing tests pass)
+- `5bb31de5` — test(perf): add an isolated startup and memory measurement fixture (3 startup/RAM samples)
+- `ae6ac374` — fix(ci): include current setup interop in update compatibility probes (88 compatibility scenarios pass)
+
+## Việc chưa làm và cách chạy tiếp
+
+Người dùng yêu cầu push ngay nên không đợi full C#, Performance/ArchitectureScale và CI cuối. Giữ nguyên cổng coverage 70% và DesktopIntegration guard. Không ghi “all green” khi chưa có bằng chứng. Các ứng viên hiệu năng chưa đo vẫn ở [audit.md](audit.md).
+
+Lệnh tái chạy chi tiết và bằng chứng gốc nằm trong phần lịch sử dưới đây. Với coverage, bổ sung `-p:DebugType=portable -p:DebugSymbols=true` khi build C#. Chạy bốn shard bằng `Tools/Invoke-TestShard.ps1 -ShardIndex <0..3> -TotalShards 4 -CollectCoverage -ResultsDirectory <run>/shard-<n> -BaseFilter 'Category!=DesktopIntegration&Category!=Performance&Category!=ArchitectureScale'`, sau đó `Tools/Assert-Coverage.ps1 -ResultsDirectory <run> -MinimumLinePercent 70 -AllProductionAssemblies`. Khi không còn compilation/shard, chạy riêng filter `Category=Performance` và `Category=ArchitectureScale`.
+
+Bằng chứng mới ở `artifacts/perf-green-20261209` và các lượt `green-*` dưới `artifacts/perf-resume-20261209`; artifacts bị gitignore. Hook HKCU chỉ cô lập registry của process, không phải sandbox OS. Không dùng API đổi Known Folder. Sự cố ngoài repo ở lượt trước và việc khôi phục được giữ nguyên bên dưới.
+
+---
+
+## Lịch sử bàn giao trước khi tiếp tục sửa nền
+
+**Phần dưới là bản ghi cũ tại commit `281675b2`; các trạng thái “chưa commit”, “lỗi còn lại” và “không push” ở đây mô tả thời điểm đó, không thay thế trạng thái cập nhật phía trên.**
+
 # Báo cáo bàn giao — 09/12/2026
 
 ## Tóm tắt 5 dòng

@@ -100,3 +100,7 @@ Người dùng cho phép sửa lỗi nền trên `perf/overnight-audit`, giữ �
 - DLL Release/test output được build trước rollback ảnh, hiện không khớp mã Rust cuối; cần rebuild Release trước khi dùng hoặc kiểm chứng C# tiếp.
 
 Kiểm chứng cuối sau rollback đã qua: Rust core 490 + golden 92 + FFI 407 + download loopback 3 + uninstaller 3 = 995 case. Core runtime 21,39 s, FFI 34,49 s; thời gian không gồm compile. `wrap-native-tests.log` ghi đầy đủ; exit 0. Đây là trạng thái source cuối, không phải rebuild Release. Không có test cũ bị xóa trong rollback thử nghiệm ảnh.
+
+## Cập nhật khi yêu cầu push ngay
+
+Build/lint xanh; Rust 998/998, Python 23/23, C++ 3.464 checks, 17 locale, 88 tình huống compatibility và 65 hồi quy input/UI xanh. Chưa chạy lại full C# sau bản sửa desktop; xem [REPORT.md](REPORT.md) để biết số đo và giới hạn chính xác.

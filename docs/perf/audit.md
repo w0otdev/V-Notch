@@ -13,3 +13,7 @@ Nhánh `perf/overnight-audit`, từ `development` tại `d49bf8ea`. Ưu tiên đ
 | 7 | Pulse timer dừng khi ẩn/collapse; blur wave clip drawing theo snapshot | UI / phải giữ hình ảnh và animation | Sửa lỗi clip khi resize với pixel test; chưa giảm tần suất tùy tiện |
 
 Clippy perf toàn workspace/all-targets đã xanh, kể cả kiểm tra cuối sau rollback ảnh (23,94 s). Các mục phân tích tĩnh là ứng viên, chưa phải bottleneck runtime được profile. Người dùng yêu cầu chốt trước khi đạt toàn bộ nền xanh; không có tối ưu sản phẩm được giữ. Criterion chỉ được biên dịch dở, chưa có bộ số đo trước/sau; không khẳng định các ứng viên trên sẽ cải thiện >5%.
+
+## Cập nhật sửa nền
+
+Đã sửa false crop và giữ 52 fixture ảnh/crop; raw-mouse worker nay dùng desktop của luồng gọi, 65 hồi quy UI qua và toàn bộ Rust 998/998 xanh. Người dùng yêu cầu push trước full C#/coverage cuối. Không có tối ưu runtime được giữ bằng số đo >5%; trạng thái hiện tại ở [REPORT.md](REPORT.md).
