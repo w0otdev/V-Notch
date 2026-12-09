@@ -1405,7 +1405,9 @@ impl ProgressEngine {
         {
             start_pos = self.base_position_ticks;
         }
-        if !in_seek_debounce
+        // The first snapshot has no previous playback state to resume from.
+        if self.base_time_utc_ticks > 0
+            && !in_seek_debounce
             && self.duration_ticks > 0
             && snapshot.position_ticks < 5 * TICKS_PER_SECOND
             && start_pos > (self.duration_ticks * 8) / 10
@@ -1789,6 +1791,71 @@ mod tests {
         let frame = engine.ui_frame(t0 + TICKS_PER_SECOND);
         assert!(frame.position_ticks >= 30 * TICKS_PER_SECOND);
         assert_eq!(frame.state, ProgressState::Playing);
+    }
+
+    #[test]
+    fn initial_browser_snapshot_preserves_near_end_compensation() {
+        let now = 638_700_000_000_000_000_i64;
+        for (position, age, rate, playing, next_position) in [
+            (0, 260, 1.0, true, 261),
+            (2, 129, 2.0, true, 262),
+            (260, 260, 1.0, false, 260),
+        ] {
+            let mut engine = ProgressEngine::new();
+            let snapshot = ProgressSnapshot {
+                position_ticks: position * TICKS_PER_SECOND,
+                duration_ticks: 272 * TICKS_PER_SECOND,
+                is_playing: playing,
+                is_youtube: true,
+                playback_rate: rate,
+                is_seek_enabled: true,
+                is_indeterminate: false,
+                timestamp_utc_ticks: now - age * TICKS_PER_SECOND,
+                sequence_number: 0,
+            };
+            engine.on_media_snapshot(snapshot, now);
+            assert_eq!(engine.ui_frame(now).position_ticks, 260 * TICKS_PER_SECOND);
+
+            let later = now + TICKS_PER_SECOND;
+            engine.on_media_snapshot(snapshot, later);
+            assert_eq!(
+                engine.ui_frame(later).position_ticks,
+                next_position * TICKS_PER_SECOND
+            );
+        }
+    }
+
+    #[test]
+    fn resumed_browser_snapshot_rejects_stale_near_end_compensation() {
+        let mut engine = ProgressEngine::new();
+        let now = 638_700_000_000_000_000_i64;
+        let paused = ProgressSnapshot {
+            position_ticks: 0,
+            duration_ticks: 272 * TICKS_PER_SECOND,
+            is_playing: false,
+            is_youtube: true,
+            playback_rate: 1.0,
+            is_seek_enabled: true,
+            is_indeterminate: false,
+            timestamp_utc_ticks: now - 260 * TICKS_PER_SECOND,
+            sequence_number: 0,
+        };
+        engine.on_media_snapshot(paused, now);
+        let resumed_at = now + TICKS_PER_SECOND;
+        engine.on_media_snapshot(
+            ProgressSnapshot {
+                is_playing: true,
+                ..paused
+            },
+            resumed_at,
+        );
+        assert_eq!(engine.ui_frame(resumed_at).position_ticks, 0);
+        assert_eq!(
+            engine
+                .ui_frame(resumed_at + TICKS_PER_SECOND)
+                .position_ticks,
+            TICKS_PER_SECOND
+        );
     }
 
     #[test]
