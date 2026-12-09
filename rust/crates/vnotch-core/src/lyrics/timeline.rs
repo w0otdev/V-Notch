@@ -61,7 +61,9 @@ fn compute_next_wakeup_ms(
     let clamped = if rem_ms <= ARRIVAL_WINDOW_MS {
         rem_ms.clamp(MIN_WAKEUP_MS, FRAME_WAKEUP_MS)
     } else {
-        (rem_ms - ARRIVAL_LEAD_MS).min(cruise_ms).max(FRAME_WAKEUP_MS)
+        (rem_ms - ARRIVAL_LEAD_MS)
+            .min(cruise_ms)
+            .max(FRAME_WAKEUP_MS)
     };
     #[allow(clippy::cast_possible_truncation, reason = "clamped is in [12, 240]")]
     {

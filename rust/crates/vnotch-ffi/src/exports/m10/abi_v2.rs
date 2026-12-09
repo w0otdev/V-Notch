@@ -5,9 +5,7 @@
     reason = "Every ABI 2.2 export validates nullness, lengths, alignment, and UTF-8 inside ffi_guard"
 )]
 
-use vnotch_core::lyrics::{
-    LyricTimelineEval, eval_lyric_timeline, normalize_provider_order,
-};
+use vnotch_core::lyrics::{LyricTimelineEval, eval_lyric_timeline, normalize_provider_order};
 use vnotch_core::media::artwork::{
     ArtworkBoundsInput, detect_content_bounds_checked, detect_spotify_smtc_cover_bounds,
 };
@@ -489,7 +487,9 @@ pub extern "system" fn vn_media_engine_resolve_artwork_url(
         ensure_out_ptr(out_url)?;
         let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
         let payload = read_bytes(req_json, req_len)?;
-        let url = host.resolve_fallback_artwork_url(payload).map_err(to_status)?;
+        let url = host
+            .resolve_fallback_artwork_url(payload)
+            .map_err(to_status)?;
         write_owned_bytes(out_url, url.into_bytes())
     })
 }

@@ -282,11 +282,7 @@ impl MediaSessionStateStore {
         position_ticks: i64,
         now_utc_ticks: i64,
     ) -> TimelineAdvanceResult {
-        let mut st = self
-            .timelines
-            .get(session_key)
-            .copied()
-            .unwrap_or_default();
+        let mut st = self.timelines.get(session_key).copied().unwrap_or_default();
         let res = st.record_position(position_ticks, now_utc_ticks);
         self.timelines.insert(session_key.to_owned(), st);
         res
@@ -748,12 +744,18 @@ mod tests {
             session_id: "second",
             ..VolumeCandidateSession::default()
         };
-        assert_eq!(st.select_best_index(&[s_a, s_b], "fixture.exe", &[11]), Some(0));
+        assert_eq!(
+            st.select_best_index(&[s_a, s_b], "fixture.exe", &[11]),
+            Some(0)
+        );
         let swapped_peaks = [
             VolumeCandidateSession { peak: 0.0, ..s_a },
             VolumeCandidateSession { peak: 1.0, ..s_b },
         ];
-        assert_eq!(st.select_best_index(&swapped_peaks, "fixture.exe", &[11]), Some(0));
+        assert_eq!(
+            st.select_best_index(&swapped_peaks, "fixture.exe", &[11]),
+            Some(0)
+        );
         assert!(!MediaVolumeMatchState::should_unmute_on_write(0.001, true));
         assert!(MediaVolumeMatchState::should_unmute_on_write(0.002, true));
         assert!((MediaVolumeMatchState::clamp_volume(2.5) - 1.0).abs() < 1e-6);

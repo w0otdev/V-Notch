@@ -20,9 +20,9 @@ pub use m05_pods::{
     VnAiCardSummaryPod, VnAiCardSummaryRequest, VnAiWindowEntryPod, VnAiWindowVisualPod,
     VnAiWindowVisualRequest, VnBatterySnapshotPod, VnBtBatteryQueryRequest,
     VnBtNotifyCommandRequest, VnCalendarGeometryPod, VnCalendarScrollRequest,
-    VnCalendarScrollResultPod, VnCountdownSnapshotPod, VnNetworkHeaderPod,
-    VnNotifyActivateRequest, VnNtBatteryStatePod, VnSystemPowerStatusPod,
-    VnWeatherModuleDecisionPod, VnWeatherModuleRequest,
+    VnCalendarScrollResultPod, VnCountdownSnapshotPod, VnNetworkHeaderPod, VnNotifyActivateRequest,
+    VnNtBatteryStatePod, VnSystemPowerStatusPod, VnWeatherModuleDecisionPod,
+    VnWeatherModuleRequest,
 };
 pub use network_abi::*;
 pub use notify_abi::*;

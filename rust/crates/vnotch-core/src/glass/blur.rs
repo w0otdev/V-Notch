@@ -251,7 +251,9 @@ pub fn box_blur_horizontal_parallel(
         return Ok(());
     }
     #[cfg(not(miri))]
-    if rows >= HORIZ_PAR_THRESHOLD_ROWS && rows.saturating_mul(bounds.width) >= HORIZ_PAR_THRESHOLD_PIXELS {
+    if rows >= HORIZ_PAR_THRESHOLD_ROWS
+        && rows.saturating_mul(bounds.width) >= HORIZ_PAR_THRESHOLD_PIXELS
+    {
         let start_byte = bounds.y_start * bounds.row_bytes;
         let end_byte = bounds.y_end * bounds.row_bytes;
         let stripe_bytes = HORIZ_PAR_STRIPE_ROWS * bounds.row_bytes;
@@ -369,7 +371,8 @@ fn init_vert_col_sums(src: &[u8], b: &ValidVertBounds, col_sums: &mut [i32]) {
     }
     if rad >= b.height {
         let bottom_weight = i32::try_from(rad - (b.height - 1)).unwrap_or(MAX_RADIUS);
-        let last = &src[(b.height - 1) * b.stride + b.col_start..(b.height - 1) * b.stride + b.col_end];
+        let last =
+            &src[(b.height - 1) * b.stride + b.col_start..(b.height - 1) * b.stride + b.col_end];
         for (sum, &px) in col_sums.iter_mut().zip(last) {
             *sum += i32::from(px) * bottom_weight;
         }

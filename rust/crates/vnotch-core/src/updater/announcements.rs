@@ -174,7 +174,8 @@ pub fn merge_seen_announcement_ids(
 
 fn contains_id_ci(list: &[String], target: &str) -> bool {
     let needle = target.trim();
-    list.iter().any(|item| item.trim().eq_ignore_ascii_case(needle))
+    list.iter()
+        .any(|item| item.trim().eq_ignore_ascii_case(needle))
 }
 
 fn strip_github_origin(url: &str) -> Option<&str> {
@@ -206,7 +207,9 @@ fn parse_discussion_href(href: &str) -> Option<(String, u64)> {
     if !starts_with_ignore_ascii_case(after_repo, "discussions/") {
         return None;
     }
-    let rest = after_repo.get("discussions/".len()..)?.trim_end_matches('/');
+    let rest = after_repo
+        .get("discussions/".len()..)?
+        .trim_end_matches('/');
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -325,7 +328,10 @@ fn parse_next_anchor(slice: &str, from: usize) -> Option<(usize, Option<PinnedAn
     let Some((url, number)) = parse_discussion_href(href) else {
         return Some((span.next_cursor, None));
     };
-    let title = truncate_chars(&normalize_text(&strip_tags_and_decode(span.inner)), MAX_TITLE_CHARS);
+    let title = truncate_chars(
+        &normalize_text(&strip_tags_and_decode(span.inner)),
+        MAX_TITLE_CHARS,
+    );
     if is_ignored_link_title(&title) {
         return Some((span.next_cursor, None));
     }
@@ -347,7 +353,9 @@ fn parse_next_anchor(slice: &str, from: usize) -> Option<(usize, Option<PinnedAn
 
 fn is_ignored_link_title(title: &str) -> bool {
     title.len() < 2
-        || title.bytes().all(|b| b.is_ascii_digit() || b == b',' || b == b' ')
+        || title
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b',' || b == b' ')
         || title.eq_ignore_ascii_case("pinned")
 }
 
@@ -418,7 +426,9 @@ fn extract_attr_value<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
         let end = rest.find(char::from(first))?;
         rest.get(..end)
     } else {
-        let end = after.find(|c: char| c.is_ascii_whitespace() || c == '>').unwrap_or(after.len());
+        let end = after
+            .find(|c: char| c.is_ascii_whitespace() || c == '>')
+            .unwrap_or(after.len());
         after.get(..end)
     }
 }
@@ -544,7 +554,9 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
 }
 
 fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    haystack.to_ascii_lowercase().find(&needle.to_ascii_lowercase())
+    haystack
+        .to_ascii_lowercase()
+        .find(&needle.to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -587,7 +599,10 @@ mod tests {
             items[0].summary,
             "V-Notch now runs on pure Rust core with lower RAM & faster blur."
         );
-        assert_eq!(items[0].url, "https://github.com/w0otdev/V-Notch/discussions/42");
+        assert_eq!(
+            items[0].url,
+            "https://github.com/w0otdev/V-Notch/discussions/42"
+        );
         assert_eq!(items[1].id, "discussion:17");
         assert_eq!(items[1].title, "Community Roadmap '26");
         assert_eq!(items[1].summary, "General");

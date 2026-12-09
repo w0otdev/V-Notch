@@ -118,7 +118,10 @@ fn bench_progress_spring(
 
 fn bench_dust_180(group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>) {
     let mut particles = [DustParticle::default(); 180];
-    let mut rng_state = DustRngState { rng_state: 42, r2_sequence: 0 };
+    let mut rng_state = DustRngState {
+        rng_state: 42,
+        r2_sequence: 0,
+    };
     let active = dust_particles_init(&mut particles, 240.0, 40.0, &mut rng_state).unwrap_or(180);
     let input = DustStepInput {
         width: 240.0,

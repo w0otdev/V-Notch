@@ -1,8 +1,8 @@
 //! Procedural ambient white-noise player (`waveOut` 4-buffer worker + atomic `preferences.txt`).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use parking_lot::Mutex;

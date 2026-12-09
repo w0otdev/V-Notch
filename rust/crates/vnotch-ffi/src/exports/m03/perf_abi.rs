@@ -145,7 +145,10 @@ pub extern "system" fn vn_perf_monitor_get_logs(
 
 /// Returns the category code used for the localized health summary.
 #[unsafe(no_mangle)]
-#[allow(clippy::not_unsafe_ptr_arg_deref, reason = "checked byte output in ffi_guard")]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "checked byte output in ffi_guard"
+)]
 pub extern "system" fn vn_perf_monitor_latest_health_alert(perf: i64, out: *mut u8) -> i32 {
     ffi_guard(|| {
         if out.is_null() {

@@ -1,7 +1,7 @@
 //! Miscellaneous Win32 OS wrappers for M04 (`Win32Interop` & legacy parity).
 
-use std::ffi::c_void;
 use std::cell::Cell;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use parking_lot::{Condvar, Mutex, RwLock};

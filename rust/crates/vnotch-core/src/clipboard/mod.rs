@@ -1,8 +1,8 @@
 //! M08 Clipboard history, vault crypto, sensitive scan, SSRF drop, preview, archive & store.
 
 pub mod archive;
-pub mod categories;
 pub mod blob;
+pub mod categories;
 pub mod classifier;
 pub mod index;
 pub mod jwt;

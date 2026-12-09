@@ -124,8 +124,8 @@ fn validate_and_scope(scope: &str) -> Result<String, VnCoreError> {
 
 fn validate_scope_ident(ident: &mut String, paren_depth: i32) -> Result<(), VnCoreError> {
     const BLOCKED: &[&str] = &[
-        "UNION", "SELECT", "FROM", "WHERE", "HAVING", "GROUP", "ORDER", "DROP", "INSERT",
-        "UPDATE", "DELETE",
+        "UNION", "SELECT", "FROM", "WHERE", "HAVING", "GROUP", "ORDER", "DROP", "INSERT", "UPDATE",
+        "DELETE",
     ];
     if ident.is_empty() {
         return Ok(());

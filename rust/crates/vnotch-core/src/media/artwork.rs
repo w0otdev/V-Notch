@@ -310,7 +310,9 @@ const fn pct_dim(dim: i32, num: i32) -> i32 {
 fn rgb_at(pixels: &[u8], dims: ValidDims, x: i32, y: i32) -> Option<[u8; 3]> {
     let xu = usize::try_from(x).ok()?;
     let yu = usize::try_from(y).ok()?;
-    let off = yu.checked_mul(dims.stride)?.checked_add(xu * BYTES_PER_PIXEL)?;
+    let off = yu
+        .checked_mul(dims.stride)?
+        .checked_add(xu * BYTES_PER_PIXEL)?;
     let px = pixels.get(off..off + 3)?;
     Some([px[0], px[1], px[2]])
 }
@@ -355,8 +357,16 @@ fn region_luma_and_smoothness(
             }
         }
     }
-    let luma = if count > 0 { (luma_sum as f64) / (3.0 * count as f64) } else { 0.0 };
-    let adj = if adj_cnt > 0 { (adj_sum as f64) / (3.0 * adj_cnt as f64) } else { 0.0 };
+    let luma = if count > 0 {
+        (luma_sum as f64) / (3.0 * count as f64)
+    } else {
+        0.0
+    };
+    let adj = if adj_cnt > 0 {
+        (adj_sum as f64) / (3.0 * adj_cnt as f64)
+    } else {
+        0.0
+    };
     (luma, adj)
 }
 
@@ -390,7 +400,10 @@ fn bottom_logo_fractions(pixels: &[u8], dims: ValidDims, corner_mean_luma: f64) 
     if total <= 0 {
         return (0.0, 0.0);
     }
-    (f64::from(logo) / f64::from(total), f64::from(backdrop) / f64::from(total))
+    (
+        f64::from(logo) / f64::from(total),
+        f64::from(backdrop) / f64::from(total),
+    )
 }
 
 fn has_spotify_smtc_card_signature(pixels: &[u8], dims: ValidDims) -> bool {

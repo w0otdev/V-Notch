@@ -364,7 +364,11 @@ fn score_primary_adapter(adapter: &RawAdapterInput) -> i32 {
             score += 300 - clamped;
         }
     }
-    let kind = classify_adapter_kind(adapter.if_type, &adapter.friendly_name, &adapter.description);
+    let kind = classify_adapter_kind(
+        adapter.if_type,
+        &adapter.friendly_name,
+        &adapter.description,
+    );
     score += match kind {
         NETWORK_KIND_ETHERNET if adapter.if_type == IF_TYPE_ETHERNET => 80,
         NETWORK_KIND_WIFI => 50 + i32::from(!adapter.wifi_ssid.is_empty()) * 15,
@@ -606,12 +610,17 @@ fn populate_primary_details(
     primary: &RawAdapterInput,
     os_has_internet: Option<bool>,
 ) {
-    let kind = classify_adapter_kind(primary.if_type, &primary.friendly_name, &primary.description);
+    let kind = classify_adapter_kind(
+        primary.if_type,
+        &primary.friendly_name,
+        &primary.description,
+    );
     let fallback_inet = is_usable_ipv4(&primary.ipv4) && !primary.gateway.trim().is_empty();
     snap.kind = kind;
     snap.has_internet = os_has_internet.unwrap_or(fallback_inet);
     snap.if_index = primary.if_index;
-    snap.adapter_friendly_name.clone_from(&primary.friendly_name);
+    snap.adapter_friendly_name
+        .clone_from(&primary.friendly_name);
     snap.adapter_description.clone_from(&primary.description);
     snap.ssid.clone_from(&primary.wifi_ssid);
     snap.wifi_signal_percent = primary.wifi_signal_percent.min(100);

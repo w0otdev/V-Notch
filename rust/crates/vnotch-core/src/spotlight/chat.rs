@@ -438,8 +438,7 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         if offset < 0 || !(1..=100).contains(&count) {
             return Err(VnCoreError::InvalidArg("invalid list offset/count"));
         }
-        let mut summaries: Vec<&ChatSummary> =
-            self.chats.values().map(|m| &m.summary).collect();
+        let mut summaries: Vec<&ChatSummary> = self.chats.values().map(|m| &m.summary).collect();
         summaries.sort_by(|a, b| {
             b.updated_utc_ticks
                 .cmp(&a.updated_utc_ticks)

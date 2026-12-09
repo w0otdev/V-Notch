@@ -1085,8 +1085,7 @@ impl GpuGlass {
         }
         self.track.capture_interval_ticks = ticks;
         if let Some(ref session) = self.cap.capture_session {
-            let _ =
-                session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ticks });
+            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ticks });
         }
     }
 
@@ -3357,12 +3356,21 @@ mod tests {
     #[test]
     fn present_region_bounds_first_frame_shrink_and_oversized_requests() {
         let first = compute_present_region((340, 80), (0, 0), (384, 128));
-        assert_eq!((first.left, first.top, first.right, first.bottom), (0, 0, 340, 80));
+        assert_eq!(
+            (first.left, first.top, first.right, first.bottom),
+            (0, 0, 340, 80)
+        );
 
         let shrink = compute_present_region((340, 80), (680, 320), (768, 320));
-        assert_eq!((shrink.left, shrink.top, shrink.right, shrink.bottom), (0, 0, 680, 320));
+        assert_eq!(
+            (shrink.left, shrink.top, shrink.right, shrink.bottom),
+            (0, 0, 680, 320)
+        );
 
         let clamped = compute_present_region((900, 500), (0, 0), (384, 128));
-        assert_eq!((clamped.left, clamped.top, clamped.right, clamped.bottom), (0, 0, 384, 128));
+        assert_eq!(
+            (clamped.left, clamped.top, clamped.right, clamped.bottom),
+            (0, 0, 384, 128)
+        );
     }
 }

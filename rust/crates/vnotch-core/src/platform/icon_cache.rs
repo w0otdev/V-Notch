@@ -235,7 +235,11 @@ mod tests {
 
     #[test]
     fn safe_msc_xml_rejects_dtd_and_entities() {
-        assert!(is_safe_msc_xml_text("<Console><Icon Index=\"0\" File=\"mmc.exe\" /></Console>"));
-        assert!(!is_safe_msc_xml_text("<!DOCTYPE foo [<!ENTITY xxe \"bad\">]><Console />"));
+        assert!(is_safe_msc_xml_text(
+            "<Console><Icon Index=\"0\" File=\"mmc.exe\" /></Console>"
+        ));
+        assert!(!is_safe_msc_xml_text(
+            "<!DOCTYPE foo [<!ENTITY xxe \"bad\">]><Console />"
+        ));
     }
 }

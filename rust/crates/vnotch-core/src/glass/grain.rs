@@ -9,7 +9,10 @@ fn next_unit_f64(state: &mut u64) -> f64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    #[allow(clippy::cast_precision_loss, reason = "Upper 53 bits fit exactly in f64 mantissa")]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Upper 53 bits fit exactly in f64 mantissa"
+    )]
     let upper = (z >> 11) as f64;
     upper * INV_U53
 }

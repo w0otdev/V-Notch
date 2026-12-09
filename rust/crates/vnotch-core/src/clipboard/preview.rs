@@ -183,7 +183,10 @@ fn box_downsample_2x(img: &image::RgbaImage) -> image::RgbaImage {
             }
         }
     }
-    #[allow(clippy::cast_possible_truncation, reason = "out_w/out_h <= MAX_IMAGE_DIM")]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "out_w/out_h <= MAX_IMAGE_DIM"
+    )]
     image::RgbaImage::from_raw(out_w as u32, out_h as u32, out).unwrap_or_default()
 }
 
@@ -282,10 +285,7 @@ fn pack_pbgra_frame(img: &image::RgbaImage, dpi: (f64, f64)) -> Vec<u8> {
 ///
 /// # Errors
 /// Returns [`VnCoreError`] on corrupt image or dimensions exceeding `MAX_PREVIEW_PIXELS`.
-fn extract_rgb8_crop(
-    rgb: &image::RgbImage,
-    crop: (u32, u32, u32, u32),
-) -> image::RgbaImage {
+fn extract_rgb8_crop(rgb: &image::RgbImage, crop: (u32, u32, u32, u32)) -> image::RgbaImage {
     let (cx, cy, cw, ch) = crop;
     let src_stride = (rgb.width() as usize) * 3;
     let raw = rgb.as_raw();
@@ -353,8 +353,12 @@ pub fn decode_card_thumbnail_frame(
 ) -> Result<Vec<u8>, VnCoreError> {
     let (w, h) = probe_dimensions(encoded, MAX_PREVIEW_PIXELS)?;
     let dpi = extract_dpi_from_header(encoded);
-    let crop =
-        compute_uniform_to_fill_crop((w, h), (opts.target_width, opts.target_height), dpi.0, dpi.1);
+    let crop = compute_uniform_to_fill_crop(
+        (w, h),
+        (opts.target_width, opts.target_height),
+        dpi.0,
+        dpi.1,
+    );
     let cropped = decode_cropped_rgba(encoded, crop, opts.is_personal)?;
     let out_dims =
         compute_card_target_dims((crop.2, crop.3), (opts.target_width, opts.target_height));

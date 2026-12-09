@@ -628,10 +628,18 @@ fn merge_hidden_roots(extra_roots: Vec<String>) -> Vec<String> {
 fn default_hidden_roots() -> Vec<String> {
     let folders = crate::sys::setup_fs::query_known_setup_folders();
     let mut seen = HashSet::new();
-    [folders.windows, folders.program_files, folders.program_files_x86, folders.program_data,
-        folders.local_app_data, folders.roaming_app_data].into_iter()
-        .map(|path| path.trim_end_matches(['\\', '/']).to_owned())
-        .filter(|path| !path.trim().is_empty() && seen.insert(path.to_lowercase())).collect()
+    [
+        folders.windows,
+        folders.program_files,
+        folders.program_files_x86,
+        folders.program_data,
+        folders.local_app_data,
+        folders.roaming_app_data,
+    ]
+    .into_iter()
+    .map(|path| path.trim_end_matches(['\\', '/']).to_owned())
+    .filter(|path| !path.trim().is_empty() && seen.insert(path.to_lowercase()))
+    .collect()
 }
 
 fn resolve_system_targets() -> Vec<String> {

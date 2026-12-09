@@ -738,7 +738,10 @@ pub extern "system" fn vn_imaging_downscale_blur_v2(
             let r = read_aligned(req)?;
             let src_len = pos_usize(r.src_byte_len)?;
             let dst_len = pos_usize(r.dst_byte_len)?;
-            ensure_disjoint_slices(&[(r.src_pixels, src_len), (r.dst_pixels.cast_const(), dst_len)])?;
+            ensure_disjoint_slices(&[
+                (r.src_pixels, src_len),
+                (r.dst_pixels.cast_const(), dst_len),
+            ])?;
             let src = slice_from_raw(r.src_pixels, src_len)?;
             let dst = mut_slice_from_raw(r.dst_pixels, dst_len)?;
             let modified = run_downscale_blur_mode(&r, src, dst)?;

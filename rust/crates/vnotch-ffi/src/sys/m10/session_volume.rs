@@ -50,7 +50,11 @@ impl MediaSessionVolumeHost {
 
     /// Reads `(clamped_volume, is_muted)` for the best matching session of `source_app_id`.
     #[must_use]
-    pub fn try_get_volume(&self, source_app_id: &str, override_pids: &[u32]) -> Option<(f32, bool)> {
+    pub fn try_get_volume(
+        &self,
+        source_app_id: &str,
+        override_pids: &[u32],
+    ) -> Option<(f32, bool)> {
         if source_app_id.trim().is_empty() {
             return None;
         }

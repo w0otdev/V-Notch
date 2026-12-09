@@ -5,8 +5,8 @@ use std::mem::size_of;
 use std::ptr;
 
 use vnotch_core::network::{
-    AdapterStateFlags, IF_TYPE_ETHERNET, IF_TYPE_WIFI, RawAdapterInput, classify_adapter_kind,
-    is_physical_pnp_id, NETWORK_KIND_WIFI,
+    AdapterStateFlags, IF_TYPE_ETHERNET, IF_TYPE_WIFI, NETWORK_KIND_WIFI, RawAdapterInput,
+    classify_adapter_kind, is_physical_pnp_id,
 };
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_DevNode_Status, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW,
@@ -15,7 +15,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName, DEVPROP_TYPE_STRING,
 };
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME, DEVPROPKEY, NO_ERROR};
+use windows_sys::Win32::Foundation::{DEVPROPKEY, ERROR_SUCCESS, FILETIME, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
@@ -118,8 +118,13 @@ fn locate_present_devnode(pnp_instance: &str) -> Option<(u32, bool)> {
     let wide_pnp = to_wide_null(pnp_instance);
     let mut devinst = 0u32;
     // SAFETY: `CM_LOCATE_DEVNODE_NORMAL` succeeds only for currently present hardware/devices.
-    if unsafe { CM_Locate_DevNodeW(&raw mut devinst, wide_pnp.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
-        != CR_SUCCESS
+    if unsafe {
+        CM_Locate_DevNodeW(
+            &raw mut devinst,
+            wide_pnp.as_ptr(),
+            CM_LOCATE_DEVNODE_NORMAL,
+        )
+    } != CR_SUCCESS
     {
         return None;
     }
@@ -191,8 +196,15 @@ pub fn enumerate_pnp_net_connections() -> Vec<PnpNetConnection> {
     let wide_root = to_wide_null(NET_CLASS_CONNECTIONS_KEY);
     let mut root_key: HKEY = ptr::null_mut();
     // SAFETY: Read-only open of `Control\Network\{4D36E972-...}`.
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide_root.as_ptr(), 0, KEY_READ, &raw mut root_key) }
-        != ERROR_SUCCESS
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide_root.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut root_key,
+        )
+    } != ERROR_SUCCESS
     {
         return Vec::new();
     }

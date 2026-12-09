@@ -171,9 +171,9 @@ impl RewindTracker {
         (has_timeline, pos_ticks, start_ticks, end_ticks): (bool, i64, i64, i64),
         now: std::time::Instant,
     ) -> bool {
-        let elapsed = self
-            .last_at
-            .map_or(f64::INFINITY, |prev| now.saturating_duration_since(prev).as_secs_f64());
+        let elapsed = self.last_at.map_or(f64::INFINITY, |prev| {
+            now.saturating_duration_since(prev).as_secs_f64()
+        });
         let same_session =
             !session_id.is_empty() && session_id.eq_ignore_ascii_case(&self.last_session);
         #[allow(
@@ -212,10 +212,10 @@ mod winrt_impl {
         VK_MEDIA_PREV_TRACK, compute_seek_target,
     };
     use crate::sys::m04::win32_misc::send_extended_key_tap;
-    use vnotch_core::media::platform::is_browser_app;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use vnotch_core::VnCoreError;
+    use vnotch_core::media::platform::is_browser_app;
     use windows::Foundation::TypedEventHandler;
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession as SmtcSession,
@@ -351,9 +351,7 @@ mod winrt_impl {
                 TransportAction::TogglePlayPause => Self::dispatch_toggle(target.as_ref()).await,
                 TransportAction::Next => self.dispatch_next(target.as_ref()).await,
                 TransportAction::Previous => self.dispatch_previous(target.as_ref()).await,
-                TransportAction::Seek => {
-                    Self::dispatch_seek(target.as_ref(), position_ticks).await
-                }
+                TransportAction::Seek => Self::dispatch_seek(target.as_ref(), position_ticks).await,
             }
         }
 

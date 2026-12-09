@@ -143,8 +143,7 @@ use windows_sys::Win32::System::Registry::{
     REG_SZ, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    WaitForSingleObject,
+    CreateEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
@@ -942,12 +941,7 @@ struct ProcessScanAcc {
     capture_tool_pids: Vec<u32>,
 }
 
-fn inspect_process_entry(
-    exe: &str,
-    pid: u32,
-    mic_needles: &[String],
-    acc: &mut ProcessScanAcc,
-) {
+fn inspect_process_entry(exe: &str, pid: u32, mic_needles: &[String], acc: &mut ProcessScanAcc) {
     if exe.eq_ignore_ascii_case("obs64.exe") || exe.eq_ignore_ascii_case("obs32.exe") {
         acc.recorders[0] = true;
     } else if exe.eq_ignore_ascii_case("bdcam.exe") {
@@ -1395,11 +1389,9 @@ impl PrivacyInner {
         );
         append_recorder_names(&mut collected.screen_apps, rec);
 
-        let (mic_signal_active, _) = self.mic_probe.rebuild_and_sample(
-            &mic_pids,
-            now_ticks,
-            !collected.mic_apps.is_empty(),
-        );
+        let (mic_signal_active, _) =
+            self.mic_probe
+                .rebuild_and_sample(&mic_pids, now_ticks, !collected.mic_apps.is_empty());
         let screen_recording_active = !collected.screen_apps.is_empty() || rec.any_active();
         let location_in_use = !collected.location_apps.is_empty();
 

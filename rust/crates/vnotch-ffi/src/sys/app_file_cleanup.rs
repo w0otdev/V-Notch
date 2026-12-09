@@ -31,7 +31,9 @@ impl CleanupLease {
 }
 
 impl Drop for CleanupLease {
-    fn drop(&mut self) { let _ = manage_cleanup_lease(1, &self.0); }
+    fn drop(&mut self) {
+        let _ = manage_cleanup_lease(1, &self.0);
+    }
 }
 
 /// Resolves `raw` via Win32 `GetFullPathNameW` and trims trailing directory separators (except drive roots).
@@ -424,14 +426,13 @@ fn delete_candidate_entries(
     let mut deleted = 0i32;
     let mut reclaimed = 0i64;
     for file in &cand.files {
-        if !budget.available() || is_norm_protected(&cand.norm_path) || !is_file_unchanged(root, file)
+        if !budget.available()
+            || is_norm_protected(&cand.norm_path)
+            || !is_file_unchanged(root, file)
         {
             break;
         }
-        let probe = OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&file.path);
+        let probe = OpenOptions::new().read(true).share_mode(0).open(&file.path);
         if let Ok(lock_handle) = probe {
             drop(lock_handle);
             if fs::remove_file(&file.path).is_ok() {

@@ -433,8 +433,8 @@ pub extern "system" fn vn_ai_usage_file_op_v2(
         match op {
             0 => check_ai_usage_path(path).map_err(|e| map_core_err(&e)),
             1 => {
-                let text = read_ai_usage_file(path, max_bytes as usize)
-                    .map_err(|e| map_core_err(&e))?;
+                let text =
+                    read_ai_usage_file(path, max_bytes as usize).map_err(|e| map_core_err(&e))?;
                 // SAFETY: `write_owned_string` validates non-null and alignment.
                 unsafe { write_owned_string(out_utf8, text) }
             }
