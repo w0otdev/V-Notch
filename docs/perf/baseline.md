@@ -1,6 +1,6 @@
 # Đo nền hiệu năng — 09/12/2026
 
-Trạng thái: **dừng tại bước đo nền vì lệnh test nền thất bại**. Chưa sửa mã sản phẩm, test, dependency hoặc cấu hình build.
+Trạng thái lượt đầu: **dừng vì test nền thất bại**. Người dùng sau đó yêu cầu sửa nền trên cùng nhánh và tiếp tục. Các số đo đỏ ban đầu dưới đây được giữ để đối chiếu; kết quả tiếp tục nằm ở phần cuối.
 
 ## Mã nguồn và môi trường
 
@@ -76,3 +76,27 @@ Các file máy cục bộ nằm trong [artifacts/perf-overnight-20261209](../../
 - pipeline-tests.log, pipeline-tests-bundled-python.log.
 
 Số liệu chính và lỗi chặn đã được lưu trực tiếp trong tài liệu này để còn đọc được khi không có artifact cục bộ. Lệnh tái chạy nằm trong [REPORT.md](REPORT.md).
+
+## Tiếp tục theo yêu cầu sửa nền — 09/12/2026
+
+Người dùng cho phép sửa lỗi nền trên `perf/overnight-audit`, giữ ý nghĩa test và bật nguyên analyzer. Chưa giữ bản vá tối ưu nào.
+
+- Rust core: 491 unit test + 92 golden case xanh; FFI: 407 unit + 3 download loopback; uninstaller: 3 xanh.
+- Clippy `--workspace --all-targets -- -D warnings -W clippy::perf`: xanh, 36,55 s.
+- Rust Release rebuild: 368,9777913 s; DLL 19.402.240 byte, uninstaller 628.736 byte.
+- C# Release build: 0 warning/error. Bộ headless đầy đủ đang kiểm chứng.
+- Dữ liệu thô và TRX: `artifacts/perf-resume-20261209/`; mỗi lượt có log riêng.
+
+## Bàn giao theo yêu cầu chốt
+
+- Bản sửa heuristic ảnh gây 3 regression decode 320 px đã bị bỏ, cùng test Rust chỉ thêm cho thử nghiệm đó. Các test C# gốc không bị xóa; ca false positive letterbox gốc còn cần sửa.
+- Clippy cuối sau rollback: 23,94 s, exit 0; format check qua. Kết quả native cuối lưu ở `wrap-native-tests.log`.
+- Lượt C# chia 4 shard: 689 case (688 qua, 1 timing fail), 1.223 qua, 1.159 case (1.156 qua, 3 regression ảnh), 862 qua. Tổng 3.933 case: 3.929 qua / 4 fail / 0 skip. Nhóm Performance/ArchitectureScale 14 case chưa chạy riêng trong lượt này.
+- Có 1.223 + 862 case qua ở hai shard đầy đủ, cùng 53 case sửa riêng trước đó; không cộng các lượt chồng lặp thành coverage mới.
+- Build C++ bằng MSVC 14.44 có sẵn: 3.464 sentence/chunk checks qua.
+- Startup fixture gồm 3 mẫu: construction 545,4607 / 120,9946 / 66,5754 ms; loaded 1.070,1739 / 455,6951 / 407,6082 ms; allocation managed 9.128.960 / 4.739.264 / 4.528.608 byte.
+- Working set 231.837.696 / 144.244.736 / 158.810.112 byte; private memory 139.853.824 / 147.091.456 / 155.312.128 byte. Scope: process test host + cửa sổ WPF fixture, desktop riêng, media/audio giả, local-only; không phải cold start sản phẩm hay GPU/leak.
+- Criterion harness biên dịch dở và đã dừng theo yêu cầu; chưa có latency benchmark trước/sau. Không có tối ưu được giữ hoặc tuyên bố tăng tốc.
+- DLL Release/test output được build trước rollback ảnh, hiện không khớp mã Rust cuối; cần rebuild Release trước khi dùng hoặc kiểm chứng C# tiếp.
+
+Kiểm chứng cuối sau rollback đã qua: Rust core 490 + golden 92 + FFI 407 + download loopback 3 + uninstaller 3 = 995 case. Core runtime 21,39 s, FFI 34,49 s; thời gian không gồm compile. `wrap-native-tests.log` ghi đầy đủ; exit 0. Đây là trạng thái source cuối, không phải rebuild Release. Không có test cũ bị xóa trong rollback thử nghiệm ảnh.
