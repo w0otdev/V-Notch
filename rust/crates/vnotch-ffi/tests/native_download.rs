@@ -2,7 +2,7 @@
 #![cfg(all(windows, feature = "ffi-exports"))]
 #![allow(clippy::unwrap_used, reason = "Test assertions fail on fixture errors")]
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,16 +17,29 @@ fn config(url: String, max_bytes: usize) -> DownloadConfig {
     }
 }
 
+fn read_request_headers(stream: &mut TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut request = [0; 4096];
+    let mut read = 0;
+    // Wait for a complete request so Hyper never receives an unsolicited response.
+    while !request[..read].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+        let received = stream.read(&mut request[read..]).unwrap();
+        assert!(
+            received > 0,
+            "request headers must finish within 4096 bytes"
+        );
+        read += received;
+    }
+}
+
 fn response(raw: &'static [u8], max_bytes: usize) -> Result<Vec<u8>, VnCoreError> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/image", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut request = [0; 4096];
-        let _ = stream.read(&mut request);
+        read_request_headers(&mut stream);
         let _ = stream.write_all(raw);
     });
     let result = DownloadRequest::new(config(url, max_bytes)).unwrap().send();
@@ -88,6 +101,7 @@ fn cancels_a_pending_body_read_promptly() {
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
+        read_request_headers(&mut stream);
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
             .unwrap();
