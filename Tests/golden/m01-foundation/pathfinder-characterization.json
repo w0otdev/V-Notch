@@ -1,0 +1,802 @@
+[
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_match",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_match",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}},{\"item\":{\"data\":{\"uri\":\"spotify:track:1111111111111111111111\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_tie",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}},{\"item\":{\"data\":{\"uri\":\"spotify:track:1111111111111111111111\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_tie",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Wrong\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_wrong_title",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Wrong\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_wrong_title",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Other\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_wrong_artist",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Other\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_wrong_artist",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Episode\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_wrong_type",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Episode\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_wrong_type",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_missing_type",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_missing_type",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_missing_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_missing_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_empty_query",
+    "title": ""
+  },
+  {
+    "album": "Parachutes",
+    "artist": "",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_empty_query",
+    "title": ""
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 107,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow Live\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_partial_title",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow Live\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_partial_title",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Other\"}},{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_secondary_artist",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Other\"}},{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_secondary_artist",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 122,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"  Coldplay  \"}},{\"profile\":{\"name\":\"Guest\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_multiple_artists",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"  Coldplay  \"}},{\"profile\":{\"name\":\"Guest\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_multiple_artists",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"\"}},{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_empty_primary",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"\"}},{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_empty_primary",
+    "title": "Yellow"
+  },
+  {
+    "album": "Other",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_album_mismatch",
+    "title": "Yellow"
+  },
+  {
+    "album": "Other",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 95,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_album_mismatch",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Other\"}}}},{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_album_selects_later",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Other\"}}}},{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_album_selects_later",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "first",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"coverArt\":{\"sources\":[{\"url\":\"first\"},{\"url\":\"second\",\"width\":0}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_missing_cover_width",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "first",
+        "score": 115,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"coverArt\":{\"sources\":[{\"url\":\"first\"},{\"url\":\"second\",\"width\":0}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_missing_cover_width",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"coverArt\":{\"sources\":[{\"url\":\"\",\"width\":999},{\"url\":\"negative\",\"width\":-2},{\"width\":10}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_invalid_covers",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": 115,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"coverArt\":{\"sources\":[{\"url\":\"\",\"width\":999},{\"url\":\"negative\",\"width\":-2},{\"width\":10}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_invalid_covers",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":null}},{\"item\":{\"data\":3}},{\"item\":{\"data\":{}}},{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_invalid_track_entries",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":null}},{\"item\":{\"data\":3}},{\"item\":{\"data\":{}}},{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_invalid_track_entries",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}},\"TRACK_ID\":\"0VjIjW4GlUZAMYd2vXMi3b\"}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_id_alias",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}},\"TRACK_ID\":\"0VjIjW4GlUZAMYd2vXMi3b\"}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_id_alias",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "thumbnail",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}},\"thumbnail_url\":\"thumbnail\"}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_thumbnail",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"CODE\":200,\"DATA\":{\"SEARCHV2\":{\"TRACKSV2\":{\"ITEMS\":[{\"ITEM\":{\"DATA\":{\"URI\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"NAME\":\"Yellow\",\"__typename\":\"Track\",\"ARTISTS\":{\"ITEMS\":[{\"PROFILE\":{\"NAME\":\"Coldplay\"}}]},\"ALBUMOFTRACK\":{\"NAME\":\"Parachutes\",\"COVERART\":{\"SOURCES\":[{\"URL\":\"small\",\"WIDTH\":64},{\"URL\":\"large\",\"WIDTH\":640}]}}}}}]}}}}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "pathfinder_1_uppercase",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"__typename\":\"Track\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Coldplay\"}}]},\"albumOfTrack\":{\"name\":\"Parachutes\",\"coverArt\":{\"sources\":[{\"url\":\"small\",\"width\":64},{\"url\":\"large\",\"width\":640}]}}}}}]}}},\"thumbnail_url\":\"thumbnail\"}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_thumbnail",
+    "title": "Yellow"
+  },
+  {
+    "album": "Parachutes",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "large",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"CODE\":200,\"DATA\":{\"SEARCHV2\":{\"TRACKSV2\":{\"ITEMS\":[{\"ITEM\":{\"DATA\":{\"URI\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"NAME\":\"Yellow\",\"__typename\":\"Track\",\"ARTISTS\":{\"ITEMS\":[{\"PROFILE\":{\"NAME\":\"Coldplay\"}}]},\"ALBUMOFTRACK\":{\"NAME\":\"Parachutes\",\"COVERART\":{\"SOURCES\":[{\"URL\":\"small\",\"WIDTH\":64},{\"URL\":\"large\",\"WIDTH\":640}]}}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "pathfinder_7_uppercase",
+    "title": "Yellow"
+  }
+]

@@ -27,10 +27,20 @@ struct CatalogCase {
 
 #[test]
 fn catalog_matches_captured_selections_and_errors() {
+    assert_captured_cases("catalog-characterization.json", 188);
+}
+
+#[test]
+fn pathfinder_matches_captured_selections_and_errors() {
+    assert_captured_cases("pathfinder-characterization.json", 40);
+}
+
+fn assert_captured_cases(file: &str, count: usize) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../Tests/golden/m01-foundation/catalog-characterization.json");
+        .join("../../../Tests/golden/m01-foundation")
+        .join(file);
     let cases: Vec<CatalogCase> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(cases.len(), 188);
+    assert_eq!(cases.len(), count);
     for case in cases {
         let query = CatalogQuery {
             title: &case.title,
