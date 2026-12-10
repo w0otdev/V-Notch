@@ -783,6 +783,12 @@ internal static unsafe partial class PlatformShellNative
         out byte outObscured);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_desktop_edge_probe_notch_rect_obscured(
+        nint selfHwnd,
+        in Win32Interop.RECT notchRect,
+        out byte outObscured);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_win32_get_desktop_layer_insert_after(
         long window,
         out long outInsertAfter);

@@ -366,6 +366,20 @@ pub fn desktop_edge_probe_notch_obscured(self_hwnd: isize) -> bool {
     {
         return false;
     }
+    desktop_edge_probe_notch_rect_obscured(self_hwnd, notch_rect)
+}
+
+/// Probes the visible notch rectangle rather than the transparent host window padding.
+#[must_use]
+pub fn desktop_edge_probe_notch_rect_obscured(self_hwnd: isize, notch_rect: RECT) -> bool {
+    let notch_hwnd = self_hwnd as HWND;
+    // SAFETY: IsWindow accepts arbitrary HWND values without dereferencing them.
+    if unsafe { IsWindow(notch_hwnd) } == 0
+        || notch_rect.right <= notch_rect.left
+        || notch_rect.bottom <= notch_rect.top
+    {
+        return false;
+    }
     let mut my_pid = 0u32;
     // SAFETY: `my_pid` is a valid stack `u32`.
     unsafe {

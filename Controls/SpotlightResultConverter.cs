@@ -17,6 +17,7 @@ public sealed class SpotlightResultConverter : IValueConverter
             nameof(result.DisplayTitle) => result.DisplayTitle,
             nameof(result.DisplaySubtitle) => result.DisplaySubtitle,
             nameof(result.SolidIcon) => result.SolidIcon,
+            nameof(result.PreferSolidIcon) => result.PreferSolidIcon,
             nameof(result.Glyph) => result.Glyph,
             nameof(result.SectionTitle) => result.SectionTitle,
             _ => DependencyProperty.UnsetValue

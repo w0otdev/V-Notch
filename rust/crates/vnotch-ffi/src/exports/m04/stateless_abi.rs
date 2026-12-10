@@ -35,10 +35,10 @@ use vnotch_core::setup::cleanup::{
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::sys::m04::desktop_probe::{
-    desktop_edge_probe_notch_obscured, fullscreen_detect_type, fullscreen_get_window_monitor,
-    fullscreen_is_blocked_class, fullscreen_should_hide, get_desktop_layer_insert_after,
-    invalidate_desktop_host_cache, is_window_directly_above_desktop, monitor_get_device_id_utf8,
-    monitor_get_scale,
+    desktop_edge_probe_notch_obscured, desktop_edge_probe_notch_rect_obscured,
+    fullscreen_detect_type, fullscreen_get_window_monitor, fullscreen_is_blocked_class,
+    fullscreen_should_hide, get_desktop_layer_insert_after, invalidate_desktop_host_cache,
+    is_window_directly_above_desktop, monitor_get_device_id_utf8, monitor_get_scale,
 };
 use crate::sys::m04::process_startup::{
     capture_process_snapshot, resolve_process_name_and_exec_utf8, startup_is_enabled,
@@ -57,8 +57,8 @@ use super::pods::{
     VnScreenPosOut, VnScreenPosRequest, VnShellIconHeader, VnShellIconRequest,
     VnTextRenderingPolicyV2, VnTopEdgeZoneRequest, VnTranslationClampRequest,
     VnTwoUtf8SlicesRequest, VnViewportHeightRequest, VnVolumeWheelStateV2, VnVolumeWheelStepOut,
-    VnVolumeWheelStepRequest, VnZOrderThrottleRequest, ensure_out_ptr, ensure_out_u8, read_mut,
-    read_req, read_utf8, to_status, write_out, write_out_bool,
+    VnVolumeWheelStepRequest, VnWin32Rect, VnZOrderThrottleRequest, ensure_out_ptr, ensure_out_u8,
+    read_mut, read_req, read_utf8, to_status, write_out, write_out_bool,
 };
 
 // ---------------------------------------------------------------------------
@@ -783,6 +783,30 @@ pub extern "system" fn vn_desktop_edge_probe_notch_obscured(
     ffi_guard(|| {
         ensure_out_u8(out_obscured)?;
         let obscured = desktop_edge_probe_notch_obscured(self_hwnd);
+        write_out_bool(out_obscured, obscured)?;
+        Ok(())
+    })
+}
+
+/// Probes external windows against the notch's resting screen rectangle.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_desktop_edge_probe_notch_rect_obscured(
+    self_hwnd: isize,
+    notch_rect: *const VnWin32Rect,
+    out_obscured: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_u8(out_obscured)?;
+        let rect = read_req(notch_rect)?;
+        let obscured = desktop_edge_probe_notch_rect_obscured(
+            self_hwnd,
+            windows_sys::Win32::Foundation::RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            },
+        );
         write_out_bool(out_obscured, obscured)?;
         Ok(())
     })

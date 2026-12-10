@@ -813,6 +813,7 @@ internal static unsafe partial class Win32Interop
     public const int WM_HOTKEY = 0x0312;
     public const int HTTRANSPARENT = -1;
     public const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
+    public const int DWMWA_CLOAK = 13;
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_NOREPEAT = 0x4000;
     public const uint VK_SPACE = 0x20;

@@ -125,6 +125,9 @@ public sealed class UiSafeConversionsTests
     {
         Assert.False(MainWindow.ProbeNotchObscuredByAnyWindow(IntPtr.Zero));
         Assert.False(MainWindow.ProbeNotchObscuredByAnyWindow(new IntPtr(0x12345678)));
+        var bounds = new Rect(-32000, -32000, 120, 36);
+        Assert.False(MainWindow.ProbeNotchObscuredByAnyWindow(IntPtr.Zero, bounds));
+        Assert.False(MainWindow.ProbeNotchObscuredByAnyWindow(new IntPtr(0x12345678), bounds));
 
         var notch = new BackgroundWindow { Width = 120, Height = 36, Left = -32000, Top = -32000 };
         var sibling = new BackgroundWindow { Width = 200, Height = 100, Left = -32000, Top = -32000 };
@@ -136,6 +139,8 @@ public sealed class UiSafeConversionsTests
             Assert.NotEqual(IntPtr.Zero, notchHwnd);
             // Same-process windows and off-screen coordinates must not report false obscuration.
             Assert.False(MainWindow.ProbeNotchObscuredByAnyWindow(notchHwnd));
+            Assert.False(MainWindow.ProbeNotchObscuredByAnyWindow(notchHwnd, bounds));
+            Assert.False(MainWindow.ProbeNotchObscuredByAnyWindow(notchHwnd, Rect.Empty));
         }
         finally
         {

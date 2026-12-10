@@ -783,6 +783,7 @@ public partial class MainWindow : Window
         // No-op when the debug FPS overlay never subscribed.
         CompositionTarget.Rendering -= CompositionTarget_Rendering_DebugFps;
         DetachDesktopTransparentFrameHandler();
+        SetDesktopRevealCloaked(false);
         DisposeIdleAutoHide();
         _fullscreenController?.Dispose();
         DisposeCameraController();
@@ -1032,7 +1033,8 @@ public partial class MainWindow : Window
         bool shouldBeVisible = IsEffectivelyNotchVisible;
         _transitionCoordinator.SetEffectivelyVisible(shouldBeVisible, "ApplyNotchVisibilityState");
 
-        if (shouldBeVisible == _fullscreenSlideVisible && !_isFullscreenSlideAnimating) return;
+        // Repeated visibility notifications must not restart an in-flight reveal.
+        if (shouldBeVisible == _fullscreenSlideVisible) return;
 
         int gen = ++_fullscreenSlideGeneration;
         _fullscreenSlideVisible = shouldBeVisible;
@@ -1059,7 +1061,7 @@ public partial class MainWindow : Window
             AnimateNotchFade(toOpacity: 1, durationMs: NotchRevealFadeDurationMs, easeOut: true);
             AnimateNotchSlide(toY: 0, durationMs: NotchRevealSlideDurationMs, easeOut: true, onComplete: () =>
             {
-                if (gen != _fullscreenSlideGeneration) return;
+                if (gen != _fullscreenSlideGeneration || !_isFullscreenSlideAnimating) return;
                 _isFullscreenSlideAnimating = false;
             });
         }
@@ -1068,7 +1070,7 @@ public partial class MainWindow : Window
             AnimateNotchFade(toOpacity: 0, durationMs: NotchHideFadeDurationMs, easeOut: false);
             AnimateNotchSlide(toY: -slideDistance, durationMs: NotchHideSlideDurationMs, easeOut: false, onComplete: () =>
             {
-                if (gen != _fullscreenSlideGeneration) return;
+                if (gen != _fullscreenSlideGeneration || !_isFullscreenSlideAnimating) return;
                 _isFullscreenSlideAnimating = false;
                 if (!_fullscreenSlideVisible)
                 {

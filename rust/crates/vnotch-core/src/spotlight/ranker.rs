@@ -497,6 +497,55 @@ impl PreparedSpotlightQuery {
     pub fn score_item_with_presentation(&self, item: &SpotlightSearchItem) -> f64 {
         score_item_with_norm_query(item, &self.norm_query)
     }
+
+    /// Scores a filesystem name without matching parent paths or fuzzy spelling.
+    #[must_use]
+    pub fn score_file_name(&self, name: &str, kind: SpotlightResultKind) -> f64 {
+        let normalized = normalize(name, None);
+        self.score_normalized_file_name(name, &normalized, kind)
+    }
+
+    pub(crate) fn score_normalized_file_name(
+        &self,
+        name: &str,
+        normalized: &str,
+        kind: SpotlightResultKind,
+    ) -> f64 {
+        let query = self.norm_query.as_str();
+        if query.is_ascii()
+            && query.len() < 3
+            && !normalized.starts_with(query)
+            && match_word_boundaries(normalized, query) == 0.0
+        {
+            return 0.0;
+        }
+        let ctx = QueryContext {
+            norm_query: query,
+            words: &[],
+            allow_fuzzy: false,
+        };
+        let mut scratch = Vec::new();
+        let mut score = calculate_lexical_score_ctx(normalized, "", &ctx, &mut scratch);
+        if score <= 0.0 && query.contains(' ') {
+            let mut stack = [EMPTY_QUERY_WORD; 8];
+            let mut heap = Vec::new();
+            let words = prepare_query_words_into(query, &mut stack, &mut heap);
+            let ctx = QueryContext { words, ..ctx };
+            score = calculate_lexical_score_ctx(normalized, "", &ctx, &mut scratch);
+        }
+        if score <= 0.0 {
+            return 0.0;
+        }
+        if kind == SpotlightResultKind::Application {
+            score + f64::from(executable_bonus(name, ""))
+        } else if kind == SpotlightResultKind::Folder {
+            score + 50.0
+        } else if normalized != query && is_asset_junk(name, "") {
+            (score - 300.0).max(10.0)
+        } else {
+            score
+        }
+    }
 }
 
 /// Computes the Spotlight ranker score for an item and raw query (`SpotlightRanker.cpp`).
@@ -1055,12 +1104,9 @@ fn dedup_best_by_target(
     for group in batches {
         for item in group {
             let key = target_icase_key(&item.target);
-            match best_by_target.get_mut(&key) {
-                Some(existing) if item.score > existing.score => *existing = item,
-                None => {
-                    best_by_target.insert(key, item);
-                }
-                _ => {}
+            let existing = best_by_target.entry(key).or_insert(item);
+            if item.score > existing.score {
+                *existing = item;
             }
         }
     }
@@ -1080,6 +1126,51 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn file_name_ranking_prefers_exact_names_and_rejects_typos() {
+        let query = PreparedSpotlightQuery::new("budget").unwrap();
+        let kind = SpotlightResultKind::File;
+        assert!(
+            query.score_file_name("budget.pdf", kind)
+                > query.score_file_name("annual budget report.pdf", kind)
+        );
+        assert_eq!(query.score_file_name("readme.md", kind), 0.0);
+        assert_eq!(
+            PreparedSpotlightQuery::new("budegt")
+                .unwrap()
+                .score_file_name("budget.pdf", kind),
+            0.0
+        );
+        assert!(
+            PreparedSpotlightQuery::new("2026 budget")
+                .unwrap()
+                .score_file_name("budget final 2026.pdf", kind)
+                > 0.0
+        );
+    }
+
+    #[test]
+    fn short_file_queries_need_a_word_prefix_and_exact_assets_stay_findable() {
+        let query = PreparedSpotlightQuery::new("at").unwrap();
+        let kind = SpotlightResultKind::File;
+        assert_eq!(query.score_file_name("private.txt", kind), 0.0);
+        assert!(query.score_file_name("atlas.txt", kind) > 0.0);
+        let exact = PreparedSpotlightQuery::new("icon.png").unwrap();
+        assert_eq!(exact.score_file_name("icon.png", kind), 1000.0);
+        assert!(
+            PreparedSpotlightQuery::new("预算")
+                .unwrap()
+                .score_file_name("年度预算报告.pdf", kind)
+                > 0.0
+        );
+        assert!(
+            PreparedSpotlightQuery::new("báo cáo")
+                .unwrap()
+                .score_file_name("BÁO_CÁO_2026.pdf", kind)
+                > 0.0
+        );
+    }
 
     #[test]
     fn app_index_500_top10_matches_baseline() {
@@ -1135,6 +1226,24 @@ mod tests {
         assert_eq!(merged[0].id, "a:high");
         assert_eq!(merged[1].id, "b:1");
         assert_eq!(merge_provider_batches(&[vec![]], 0), Vec::new());
+    }
+
+    #[test]
+    fn merge_keeps_first_target_when_scores_tie() {
+        for (first_target, later_target) in [
+            (r"C:\x\alpha.txt", r"C:\X\ALPHA.TXT"),
+            (r"C:\x\Đèn.txt", r"c:\X\đÈN.TXT"),
+        ] {
+            let mut first =
+                SpotlightSearchItem::new("first", SpotlightResultKind::File, "Zulu", first_target);
+            first.score = 700.0;
+            let mut later =
+                SpotlightSearchItem::new("later", SpotlightResultKind::File, "Alpha", later_target);
+            later.score = first.score;
+
+            let merged = merge_provider_batches(&[vec![first.clone()], vec![later]], 10);
+            assert_eq!(merged, vec![first]);
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vnotch_core::VnCoreError;
 use vnotch_core::spotlight::{
     WSearchSqlRequest, build_wsearch_query_sql, normalize_wsearch_result_path,
@@ -223,6 +224,18 @@ impl Drop for OwnedWinEvent {
     }
 }
 
+struct CancelSearchOnDrop<'a>(&'a OwnedWinEvent);
+
+impl Drop for CancelSearchOnDrop<'_> {
+    fn drop(&mut self) {
+        let event = self.0;
+        // SAFETY: The borrowed event outlives this guard and the worker owns an Arc.
+        unsafe {
+            let _ = SetEvent(event.0);
+        }
+    }
+}
+
 /// Query parameters for [`WSearchClient::search`].
 #[derive(Debug, Clone, Copy)]
 pub struct WSearchQueryParams<'a> {
@@ -237,9 +250,19 @@ pub struct WSearchQueryParams<'a> {
 }
 
 /// Persistent Windows Search OLE DB coordinator tracking failure cooldowns and cancel handles.
-#[derive(Default)]
 pub struct WSearchClient {
     cooldown_until: Mutex<Option<Instant>>,
+    worker_slots: Arc<Semaphore>,
+}
+
+impl Default for WSearchClient {
+    fn default() -> Self {
+        Self {
+            cooldown_until: Mutex::new(None),
+            // A cancelled COM call can remain blocked until its command timeout.
+            worker_slots: Arc::new(Semaphore::new(2)),
+        }
+    }
 }
 
 impl WSearchClient {
@@ -258,6 +281,18 @@ impl WSearchClient {
         params: &WSearchQueryParams<'_>,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Vec<WSearchRawRow>, VnCoreError> {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(WSEARCH_EXECUTE_TIMEOUT_MS);
+        let slot =
+            tokio::time::timeout_at(deadline, Arc::clone(&self.worker_slots).acquire_owned())
+                .await
+                .map_err(|_| VnCoreError::TimedOut("windows search workers busy"))?
+                .map_err(|_| {
+                    VnCoreError::Failure("windows search worker gate closed".to_owned())
+                })?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(VnCoreError::Cancelled);
+        }
         if self.in_cooldown() {
             return Err(VnCoreError::Failure(
                 "windows search in cooldown".to_owned(),
@@ -271,21 +306,21 @@ impl WSearchClient {
         }
         let cancel_ev = Arc::new(OwnedWinEvent(raw_ev));
         let limit = usize::try_from(params.fetch_limit.max(1)).unwrap_or(1);
-        let task = spawn_wsearch_blocking(sql_wide, Arc::clone(&cancel_ev), cancelled, limit);
-        self.await_wsearch_task(task, &cancel_ev).await
+        let task =
+            spawn_wsearch_blocking(sql_wide, Arc::clone(&cancel_ev), cancelled, (limit, slot));
+        self.await_wsearch_task(task, &cancel_ev, deadline).await
     }
 
     async fn await_wsearch_task(
         &self,
         mut task: tokio::task::JoinHandle<Result<Vec<WSearchRawRow>, VnCoreError>>,
         cancel_ev: &OwnedWinEvent,
+        deadline: tokio::time::Instant,
     ) -> Result<Vec<WSearchRawRow>, VnCoreError> {
-        let timeout = Duration::from_millis(WSEARCH_EXECUTE_TIMEOUT_MS);
+        let _cancel_on_drop = CancelSearchOnDrop(cancel_ev);
         let outcome = tokio::select! {
             res = &mut task => res,
-            () = tokio::time::sleep(timeout) => {
-                // SAFETY: Signals the Win32 cancel event before returning timeout.
-                unsafe { let _ = SetEvent(cancel_ev.0); }
+            () = tokio::time::sleep_until(deadline) => {
                 self.arm_cooldown();
                 return Err(VnCoreError::TimedOut("windows search timed out"));
             }
@@ -346,9 +381,11 @@ fn spawn_wsearch_blocking(
     sql_wide: Vec<u16>,
     cancel_ev: Arc<OwnedWinEvent>,
     cancelled: Arc<AtomicBool>,
-    limit: usize,
+    (limit, slot): (usize, OwnedSemaphorePermit),
 ) -> tokio::task::JoinHandle<Result<Vec<WSearchRawRow>, VnCoreError>> {
     tokio::task::spawn_blocking(move || {
+        // Keep the slot until COM exits, even if its awaiting future is cancelled.
+        let _slot = slot;
         let mut rows = Vec::with_capacity(limit.min(64));
         if cancelled.load(Ordering::Acquire) {
             return Err(VnCoreError::Cancelled);
@@ -847,4 +884,38 @@ unsafe fn bstr_eq_icase(bstr: *const u16, expected_ascii: &str) -> bool {
         .iter()
         .zip(expected_ascii.bytes())
         .all(|(&u, b)| u8::try_from(u).is_ok_and(|ch| ch.eq_ignore_ascii_case(&b)))
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use std::future::{Future as _, pending, poll_fn};
+    use std::task::Poll;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_a_pending_search_signals_its_worker_cancel_event() {
+        // SAFETY: Creates an anonymous manual-reset event exclusively owned by this test.
+        let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
+        assert!(!raw.is_null());
+        let cancel_event = OwnedWinEvent(raw);
+        let client = WSearchClient::default();
+        let worker = tokio::spawn(pending::<Result<Vec<WSearchRawRow>, VnCoreError>>());
+        let abort_worker = worker.abort_handle();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(WSEARCH_EXECUTE_TIMEOUT_MS);
+        let mut search = Box::pin(client.await_wsearch_task(worker, &cancel_event, deadline));
+        poll_fn(|cx| {
+            assert!(search.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        drop(search);
+
+        // SAFETY: The event is still owned by `cancel_event`; this only polls its signal state.
+        let status = unsafe { WaitForSingleObject(cancel_event.0, 0) };
+        assert_eq!(status, WAIT_OBJECT_0);
+        abort_worker.abort();
+    }
 }

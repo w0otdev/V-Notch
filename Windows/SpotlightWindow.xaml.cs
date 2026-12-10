@@ -1287,10 +1287,11 @@ public partial class SpotlightWindow : Window
     private void BindQuickActionsHeader(SpotlightSearchItem item)
     {
         var presentation = new SpotlightResultPresentation(item);
+        bool useSolidIcon = presentation.SolidIcon != null && (item.Icon == null || presentation.PreferSolidIcon);
         QuickActionsTargetIcon.Source = item.Icon;
-        QuickActionsTargetIcon.Visibility = item.Icon != null ? Visibility.Visible : Visibility.Collapsed;
+        QuickActionsTargetIcon.Visibility = !useSolidIcon && item.Icon != null ? Visibility.Visible : Visibility.Collapsed;
         QuickActionsTargetSolidIcon.Data = presentation.SolidIcon;
-        QuickActionsTargetSolidBox.Visibility = item.Icon == null && QuickActionsTargetSolidIcon.Data != null ? Visibility.Visible : Visibility.Collapsed;
+        QuickActionsTargetSolidBox.Visibility = useSolidIcon ? Visibility.Visible : Visibility.Collapsed;
         QuickActionsTargetTitle.Text = presentation.DisplayTitle;
         QuickActionsTargetSubtitle.Text = presentation.DisplaySubtitle;
         QuickActionsTargetSubtitle.Visibility = string.IsNullOrWhiteSpace(QuickActionsTargetSubtitle.Text) ? Visibility.Collapsed : Visibility.Visible;
@@ -2001,8 +2002,8 @@ public partial class SpotlightWindow : Window
     private void RefreshStatus()
     {
         if (_aiMode) { RefreshAiPanel(); return; }
-        // Instant and deferred providers publish separately. Keep the current
-        // height until the query completes instead of shrinking to partial rows.
+        // Freeze the current height before measuring the replacement batch so
+        // the resize animation starts from the visible frame instead of Auto.
         if (_viewModel.IsSearching && _contentShown && !_entranceActive && !_searchHeightHeld)
         {
             double height = ContentRegion.ActualHeight;
@@ -2353,9 +2354,10 @@ public partial class SpotlightWindow : Window
             double oldHeight = ContentRegion.ActualHeight;
             double target = MeasureTargetContentHeight();
             if (!double.IsFinite(target)) return;
-            // Keep partial results steady, but size a waiting message to its
-            // own content instead of retaining an empty results viewport.
-            if (searchPending && StatusPanel.Visibility != Visibility.Visible && target <= oldHeight + 1) return;
+            // Hold an empty viewport during the status grace period. Published
+            // results must also be allowed to shrink while providers are pending.
+            if (searchPending && _viewModel.Results.Count == 0
+                && StatusPanel.Visibility != Visibility.Visible && target <= oldHeight + 1) return;
             if (Math.Abs(target - _contentHeightTarget) < 1)
             {
                 if (!searchPending && _searchHeightHeld)
@@ -2398,8 +2400,8 @@ public partial class SpotlightWindow : Window
         resize.Completed += (_, _) =>
         {
             if (generation != _contentSizeGeneration || version != _contentHeightAnimationVersion) return;
-            // Keep the fully revealed height until deferred providers finish;
-            // releasing to Auto earlier can shrink to a partial result batch.
+            // Keep the animation endpoint while providers are pending. Each
+            // published batch schedules its own resize to the new content.
             bool holdHeight = !_aiMode && (_viewModel.IsSearching || _searchInputPending);
             _searchHeightHeld = holdHeight;
             ContentRegion.BeginAnimation(HeightProperty, null);
@@ -2616,6 +2618,7 @@ public partial class SpotlightWindow : Window
     {
         double finalLeft = target.Left;
         double finalTop = target.Top;
+        AnimateMorphEars(0, 0, TimeSpan.Zero, TimeSpan.Zero);
         if (AnimationConfig.ReduceMotion)
         {
             AnimateGlassReadability(true, animate: false);
@@ -2715,13 +2718,6 @@ public partial class SpotlightWindow : Window
         {
             NotchMorphSnapshot.Visibility = Visibility.Collapsed;
             NotchMorphSnapshot.Opacity = 0;
-            if (ShellLeftEar != null) { ShellLeftEar.Opacity = 0; ShellLeftEar.Visibility = Visibility.Collapsed; }
-            if (ShellRightEar != null) { ShellRightEar.Opacity = 0; ShellRightEar.Visibility = Visibility.Collapsed; }
-        }
-        else
-        {
-            if (ShellLeftEar != null) ShellLeftEar.Visibility = Visibility.Visible;
-            if (ShellRightEar != null) ShellRightEar.Visibility = Visibility.Visible;
         }
         ShellContent.Opacity = 0;
         ContentTranslate.Y = 8;
@@ -2804,6 +2800,7 @@ public partial class SpotlightWindow : Window
     {
         PlaySpotlightClickSfx();
         int generation = ++_animationGeneration;
+        double currentEarOpacity = ShellLeftEar?.Opacity ?? 0;
         MorphSnapshot current = FreezeCurrentMorphState();
         var target = GetSpotlightTarget();
 
@@ -2860,7 +2857,6 @@ public partial class SpotlightWindow : Window
         ShellCornerRadius = current.CornerRadius;
         ShellTopCornerRadius = current.TopCornerRadius;
         ShellContent.Opacity = current.ContentOpacity;
-        double currentEarOpacity = ShellLeftEar?.Opacity ?? 0;
         AnimateMorphEars(currentEarOpacity, 0, TimeSpan.FromMilliseconds(200), TimeSpan.Zero);
         ContentTranslate.Y = current.ContentTranslateY;
         ShellContent.Width = Math.Max(1, finalSize.Width
@@ -3303,6 +3299,7 @@ public partial class SpotlightWindow : Window
 
     private void ClearMorphAnimations()
     {
+        AnimateMorphEars(0, 0, TimeSpan.Zero, TimeSpan.Zero);
         Shell.BeginAnimation(OpacityProperty, null);
         ShellScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
         ShellScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
@@ -3384,7 +3381,11 @@ public partial class SpotlightWindow : Window
     private void AnimateMorphEars(double fromOpacity, double toOpacity, TimeSpan duration, TimeSpan beginTime)
     {
         if (ShellLeftEar == null || ShellRightEar == null) return;
-        if (IsLiquidGlassEnabled)
+        // Retire the exit clocks before setting bases; their held endpoint can
+        // otherwise bring the notch ears back on the next opening frame.
+        ShellLeftEar.BeginAnimation(OpacityProperty, null);
+        ShellRightEar.BeginAnimation(OpacityProperty, null);
+        if (IsLiquidGlassEnabled || (fromOpacity == 0 && toOpacity == 0))
         {
             ShellLeftEar.Opacity = 0;
             ShellRightEar.Opacity = 0;
@@ -3395,8 +3396,6 @@ public partial class SpotlightWindow : Window
 
         ShellLeftEar.Visibility = Visibility.Visible;
         ShellRightEar.Visibility = Visibility.Visible;
-        ShellLeftEar.BeginAnimation(OpacityProperty, null);
-        ShellRightEar.BeginAnimation(OpacityProperty, null);
         ShellLeftEar.Opacity = fromOpacity;
         ShellRightEar.Opacity = fromOpacity;
 

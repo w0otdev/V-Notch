@@ -8,7 +8,7 @@ use std::time::Instant;
 use crate::settings::search::normalize;
 
 use super::catalog::SpotlightResultKind;
-use super::ranker::{RankerInput, SpotlightSearchItem, score_search_item};
+use super::ranker::{PreparedSpotlightQuery, RankerInput, SpotlightSearchItem, score_search_item};
 use super::visibility::{
     VisibilityFlags, get_extension, is_explicit_path, is_under_any_hidden_root, should_include,
     starts_with_icase,
@@ -284,7 +284,10 @@ pub fn scan_cached_entries(
     out_subdirs: &mut Vec<String>,
     out_matches: &mut Vec<SpotlightSearchItem>,
 ) -> bool {
-    let norm_q = normalize(ctx.query, None);
+    let prepared = PreparedSpotlightQuery::new(ctx.query);
+    let norm_q = prepared
+        .as_ref()
+        .map_or("", PreparedSpotlightQuery::norm_query);
     let explicit = is_explicit_path(ctx.query);
     if !explicit && norm_q.is_empty() {
         return true;
@@ -292,6 +295,8 @@ pub fn scan_cached_entries(
     let finder = (!explicit).then(|| memchr::memmem::Finder::new(norm_q.as_bytes()));
     let mut state = ScanAccum {
         finder: finder.as_ref(),
+        prepared: prepared.as_ref(),
+        multiword: norm_q.contains(' '),
         explicit,
         subdirs: out_subdirs,
         matches: out_matches,
@@ -307,6 +312,8 @@ pub fn scan_cached_entries(
 
 struct ScanAccum<'a> {
     finder: Option<&'a memchr::memmem::Finder<'a>>,
+    prepared: Option<&'a PreparedSpotlightQuery>,
+    multiword: bool,
     explicit: bool,
     subdirs: &'a mut Vec<String>,
     matches: &'a mut Vec<SpotlightSearchItem>,
@@ -321,37 +328,73 @@ fn scan_single_cached_entry(
         return;
     }
     let is_folder = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    let matches = accum
-        .finder
-        .is_some_and(|f| f.find(entry.normalized.as_bytes()).is_some());
-    if !accum.explicit && !is_folder && !matches {
+    let kind = classify_local_entry_kind(is_folder, &entry.name);
+    let name_score = cached_file_name_score(entry, kind, accum);
+    if !accum.explicit && !is_folder && name_score <= 0.0 {
         return;
     }
     let Some(full_path) = visible_entry_path(ctx, &entry.name, is_folder) else {
         return;
     };
-    let final_match = if accum.explicit {
-        starts_with_icase(&full_path, ctx.query)
+    let score = if accum.explicit && starts_with_icase(&full_path, ctx.query) {
+        score_explicit_cached_entry(ctx, entry, &full_path, kind)
     } else {
-        matches
+        name_score
     };
-    if final_match {
+    if score > 0.0 {
         if is_folder {
             accum.subdirs.push(full_path.clone());
         }
-        let kind = classify_local_entry_kind(is_folder, &entry.name);
         push_ranked_local_match(
             accum.matches,
             LocalMatchInfo {
                 full_path: &full_path,
                 name: &entry.name,
-                query: ctx.query,
+                score,
                 kind,
             },
         );
     } else if is_folder {
         accum.subdirs.push(full_path);
     }
+}
+
+fn cached_file_name_score(
+    entry: &CachedDirectoryEntry,
+    kind: SpotlightResultKind,
+    accum: &ScanAccum<'_>,
+) -> f64 {
+    if accum.explicit {
+        return 0.0;
+    }
+    let matches = accum
+        .finder
+        .is_some_and(|finder| finder.find(entry.normalized.as_bytes()).is_some());
+    if !matches && !accum.multiword {
+        return 0.0;
+    }
+    accum.prepared.map_or(0.0, |query| {
+        query.score_normalized_file_name(&entry.name, &entry.normalized, kind)
+    })
+}
+
+fn score_explicit_cached_entry(
+    ctx: &ScanDirContext<'_>,
+    entry: &CachedDirectoryEntry,
+    full_path: &str,
+    kind: SpotlightResultKind,
+) -> f64 {
+    score_search_item(
+        RankerInput {
+            display_title: &entry.name,
+            raw_title: &entry.name,
+            subtitle: full_path,
+            display_subtitle: full_path,
+            target: full_path,
+            kind,
+        },
+        ctx.query,
+    )
 }
 
 fn visible_entry_path(
@@ -381,22 +424,12 @@ const fn should_skip_entry(entry: &CachedDirectoryEntry, explicit: bool) -> bool
 struct LocalMatchInfo<'a> {
     full_path: &'a str,
     name: &'a str,
-    query: &'a str,
+    score: f64,
     kind: SpotlightResultKind,
 }
 
 fn push_ranked_local_match(out_matches: &mut Vec<SpotlightSearchItem>, info: LocalMatchInfo<'_>) {
-    let score = score_search_item(
-        RankerInput {
-            display_title: info.name,
-            raw_title: info.name,
-            subtitle: info.full_path,
-            display_subtitle: info.full_path,
-            target: info.full_path,
-            kind: info.kind,
-        },
-        info.query,
-    );
+    let score = info.score;
     if score <= 0.0 {
         return;
     }
@@ -440,6 +473,36 @@ fn join_dir_child(dir: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_file_search_matches_all_words_and_filters_short_substrings() {
+        let entries = vec![
+            CachedDirectoryEntry::new("budget final 2026.pdf", 0),
+            CachedDirectoryEntry::new("private.txt", 0),
+            CachedDirectoryEntry::new("atlas.txt", 0),
+        ];
+        for (query, expected) in [
+            ("2026 budget", "budget final 2026.pdf"),
+            ("at", "atlas.txt"),
+        ] {
+            let mut subdirs = Vec::new();
+            let mut matches = Vec::new();
+            assert!(scan_cached_entries(
+                ScanDirContext {
+                    directory: r"C:\Docs",
+                    entries: &entries,
+                    query,
+                    hidden_roots: &[],
+                    cancelled: None,
+                    deadline: None,
+                },
+                &mut subdirs,
+                &mut matches,
+            ));
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].title, expected);
+        }
+    }
 
     #[test]
     fn dir_cache_enforces_512_slot_cap_and_o1_lru_eviction() {

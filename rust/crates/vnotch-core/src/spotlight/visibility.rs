@@ -31,6 +31,14 @@ pub const HIDDEN_EXTENSIONS: &[&str] = &[
     ".ocx",
     ".pdb",
     ".obj",
+    ".lib",
+    ".exp",
+    ".ilk",
+    ".iobj",
+    ".ipdb",
+    ".pch",
+    ".tlog",
+    ".dmp",
     ".mui",
     ".cat",
     ".tmp",
@@ -306,6 +314,24 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn generated_build_artifacts_require_an_explicit_filename_or_path() {
+        let flags = VisibilityFlags::default();
+        for name in [
+            "budget.lib",
+            "budget.exp",
+            "budget.ilk",
+            "budget.ipdb",
+            "budget.pch",
+        ] {
+            let target = format!(r"C:\Work\{name}");
+            assert!(!should_include(&target, "budget", flags));
+            assert!(should_include(&target, name, flags));
+            assert!(should_include(&target, &target, flags));
+        }
+        assert!(should_include(r"C:\Photos\budget.png", "budget", flags));
+    }
 
     #[test]
     fn unc_and_hidden_rules_match_expectations() {

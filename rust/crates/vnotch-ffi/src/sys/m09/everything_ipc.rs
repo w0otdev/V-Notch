@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot};
 use vnotch_core::VnCoreError;
 use vnotch_core::spotlight::{
     EverythingIpcQueryHeader, EverythingReplyRow, pack_everything_ipc_query_vec,
@@ -107,7 +107,7 @@ pub struct EverythingIpcClient {
     class_utf16: Vec<u16>,
     thread: Mutex<Option<JoinHandle<()>>>,
     cooldown_until: Mutex<Option<Instant>>,
-    ipc_gate: AsyncMutex<()>,
+    ipc_gate: Arc<AsyncMutex<()>>,
     timeout_ms: u64,
 }
 
@@ -149,7 +149,7 @@ impl EverythingIpcClient {
             class_utf16,
             thread: Mutex::new(Some(handle)),
             cooldown_until: Mutex::new(None),
-            ipc_gate: AsyncMutex::new(()),
+            ipc_gate: Arc::new(AsyncMutex::new(())),
             timeout_ms,
         })
     }
@@ -192,12 +192,7 @@ impl EverythingIpcClient {
         &self,
         req: EverythingQueryReq<'_>,
     ) -> Result<Vec<EverythingReplyRow>, VnCoreError> {
-        let _gate = tokio::time::timeout(
-            Duration::from_millis(EVERYTHING_SEND_TIMEOUT_MS + self.timeout_ms),
-            self.ipc_gate.lock(),
-        )
-        .await
-        .map_err(|_| VnCoreError::TimedOut("everything ipc gate timed out"))?;
+        let gate = self.acquire_ipc_gate().await?;
         if self.in_cooldown() {
             return Err(VnCoreError::Failure(
                 "everything ipc in cooldown".to_owned(),
@@ -219,28 +214,46 @@ impl EverythingIpcClient {
             max_results: req.max_results,
         };
         let packet = pack_everything_ipc_query_vec(hdr, req.query)?;
-        let rx = self.dispatch_query_packet((target, reply_hwnd), nonce, &packet)?;
+        let (tx, rx) = oneshot::channel();
+        self.state.set_pending(nonce, tx);
         let _pending_guard = PendingClearGuard {
             state: &self.state,
             nonce,
         };
+        let _gate = self
+            .dispatch_query_packet((target, reply_hwnd), packet, gate)
+            .await?;
         self.await_reply(nonce, rx).await
     }
 
-    fn dispatch_query_packet(
+    async fn acquire_ipc_gate(&self) -> Result<OwnedMutexGuard<()>, VnCoreError> {
+        tokio::time::timeout(
+            Duration::from_millis(EVERYTHING_SEND_TIMEOUT_MS + self.timeout_ms),
+            Arc::clone(&self.ipc_gate).lock_owned(),
+        )
+        .await
+        .map_err(|_| VnCoreError::TimedOut("everything ipc gate timed out"))
+    }
+
+    async fn dispatch_query_packet(
         &self,
         (target, reply_hwnd): (isize, isize),
-        nonce: u32,
-        packet: &[u8],
-    ) -> Result<oneshot::Receiver<Vec<u8>>, VnCoreError> {
-        let (tx, rx) = oneshot::channel();
-        self.state.set_pending(nonce, tx);
-        if let Err(err) = send_copydata(target, reply_hwnd, packet) {
-            self.state.clear_pending(nonce);
+        packet: Vec<u8>,
+        gate: OwnedMutexGuard<()>,
+    ) -> Result<OwnedMutexGuard<()>, VnCoreError> {
+        // SendMessageTimeoutW can block; keep it off the async provider task.
+        // The worker retains serialization if the awaiting query is cancelled.
+        let (gate, result) = tokio::task::spawn_blocking(move || {
+            let result = send_copydata(target, reply_hwnd, &packet);
+            (gate, result)
+        })
+        .await
+        .map_err(|err| VnCoreError::Failure(format!("everything ipc send worker failed: {err}")))?;
+        if let Err(err) = result {
             self.arm_cooldown();
             return Err(err);
         }
-        Ok(rx)
+        Ok(gate)
     }
 
     async fn await_reply(

@@ -11,8 +11,9 @@ use std::ptr::{null, null_mut};
 use vnotch_core::VnCoreError;
 use vnotch_core::spotlight::{
     ShellTargetFlags, SpotlightResultKind, SpotlightSearchItem, SystemActionKind,
-    classify_system_action, is_apps_folder_target, is_known_system_target, is_target_string_safe,
-    is_unc_path, resolve_shell_target,
+    classify_system_action, get_extension, is_apps_folder_target, is_file_name_query,
+    is_known_system_target, is_launchable_system_file, is_target_string_safe, is_unc_path,
+    resolve_shell_target, score_system_file, trim_quotes,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -287,7 +288,16 @@ fn execute_non_reveal_target(target: &str) -> Result<SystemActionKind, VnCoreErr
 }
 
 pub(crate) fn shell_execute_open(target: &str) -> Result<(), VnCoreError> {
-    shell_execute_verb(target, "open").map(|_| ())
+    shell_execute_verb(target, open_verb(target)).map(|_| ())
+}
+
+fn open_verb(target: &str) -> &'static str {
+    // Control Panel applets register `cplopen`, not the regular `open` verb.
+    if get_extension(target).eq_ignore_ascii_case(".cpl") {
+        "cplopen"
+    } else {
+        "open"
+    }
 }
 
 pub(crate) fn target_capabilities(kind: SpotlightResultKind, target: &str) -> u32 {
@@ -598,6 +608,42 @@ pub fn build_app_catalog() -> Vec<SpotlightSearchItem> {
     apps.into_values().collect()
 }
 
+/// Finds an exact system tool filename without relying on an external file index.
+#[must_use]
+pub(crate) fn search_system_files(query: &str) -> Vec<SpotlightSearchItem> {
+    let requested = trim_quotes(query);
+    if !is_file_name_query(query)
+        || !is_target_string_safe(requested)
+        || !is_launchable_system_file(requested)
+    {
+        return Vec::new();
+    }
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let windows = Path::new(&windows);
+    for root in [
+        windows.join("System32"),
+        windows.join("SysWOW64"),
+        windows.to_path_buf(),
+    ] {
+        let path = root.join(requested);
+        if !path.is_file() {
+            continue;
+        }
+        let target = path.to_string_lossy().into_owned();
+        let mut item = SpotlightSearchItem::new(
+            format!("app:{target}"),
+            SpotlightResultKind::Application,
+            requested,
+            target.clone(),
+        )
+        .with_subtitle("spotlight.system.tools");
+        item.score = score_system_file(item.kind, &target, requested);
+        item.icon_path = Some(target);
+        return vec![item];
+    }
+    Vec::new()
+}
+
 fn collect_start_menu_utf8(root: &str, apps: &mut HashMap<String, SpotlightSearchItem>) {
     let root_u16: Vec<u16> = root.encode_utf16().collect();
     let Ok((needed, _)) = scan_start_menu_u16_pairs(&root_u16, None) else {
@@ -764,6 +810,19 @@ fn read_app_user_model_id(item: &IShellItem) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_panel_applets_use_their_registered_open_verb() {
+        assert_eq!(open_verb(r"C:\Windows\System32\ncpa.cpl"), "cplopen");
+        assert_eq!(open_verb(r"C:\Windows\SysWOW64\APPWIZ.CPL"), "cplopen");
+        for target in [
+            r"C:\Tools\tool.exe",
+            r"C:\Docs\notes.txt",
+            r"C:\Tools\fake.cpl.exe",
+        ] {
+            assert_eq!(open_verb(target), "open");
+        }
+    }
 
     #[test]
     fn compare_strings_linguistic_icase_handles_equal_stack_and_heap() {
