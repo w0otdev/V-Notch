@@ -13,10 +13,11 @@ use windows::{
             CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE,
             RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
         },
-        Variant::VARIANT,
+        Variant::{VARIANT, VT_BOOL},
         Wmi::{
-            IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
-            WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WbemLocator,
+            IWbemClassObject, IWbemLocator, IWbemServices, WBEM_E_NOT_FOUND,
+            WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
+            WbemLocator,
         },
     },
     core::{BSTR, PCWSTR, w},
@@ -300,10 +301,11 @@ fn wmi_brightness_input(
     let signature = signature.ok_or_else(unavailable)?;
     // SAFETY: Creates a parameter object from the method's own signature.
     let input = unsafe { signature.SpawnInstance(0) }.map_err(|error| win_error(&error))?;
+    // WMI represents CIM_UINT32 as VT_I4, not Rust u32's VT_UI4.
     // SAFETY: Fixed schema property names and correctly typed VARIANT values.
     unsafe {
         input
-            .Put(w!("Timeout"), 0, &VARIANT::from(0u32), 0)
+            .Put(w!("Timeout"), 0, &VARIANT::from(0i32), 0)
             .map_err(|error| win_error(&error))?;
         input
             .Put(w!("Brightness"), 0, &VARIANT::from(percent), 0)
@@ -337,12 +339,88 @@ fn set_wmi(instance: &str, percent: u8) -> Result<(), VnCoreError> {
         )
     }
     .map_err(|error| win_error(&error))?;
-    let output = output.ok_or_else(unavailable)?;
-    let status =
-        u32::try_from(&property(&output, w!("ReturnValue"))?).map_err(|error| win_error(&error))?;
-    if status == 0 {
-        Ok(())
+    wmi_brightness_output(output.as_ref())
+}
+
+fn wmi_brightness_output(output: Option<&IWbemClassObject>) -> Result<(), VnCoreError> {
+    // Windows also exposes WmiSetBrightness as void; ExecMethod's HRESULT is its result.
+    let Some(output) = output else { return Ok(()) };
+    let mut value = VARIANT::default();
+    // SAFETY: Live WMI output object and an owned, writable VARIANT.
+    match unsafe { output.Get(w!("ReturnValue"), 0, &raw mut value, None, None) } {
+        Ok(()) => wmi_brightness_result(&value),
+        Err(error) if error.code().0 == WBEM_E_NOT_FOUND.0 => Ok(()),
+        Err(error) => Err(win_error(&error)),
+    }
+}
+
+fn wmi_brightness_result(value: &VARIANT) -> Result<(), VnCoreError> {
+    // Boolean success and numeric status codes use different success values.
+    let success = if value.vt() == VT_BOOL {
+        bool::try_from(value).map_err(|error| win_error(&error))?
     } else {
-        Err(unavailable())
+        u32::try_from(value).map_err(|error| win_error(&error))? == 0
+    };
+    if success { Ok(()) } else { Err(unavailable()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Variant::{VT_I4, VT_UI1};
+
+    #[test]
+    fn brightness_output_accepts_void_method() -> Result<(), VnCoreError> {
+        assert!(wmi_brightness_output(None).is_ok());
+        let (_com, services) = wmi()?;
+        // Parameter objects without ReturnValue reproduce a void WMI response without writing hardware.
+        let parameters = wmi_brightness_input(&services, 50)?;
+        assert!(wmi_brightness_output(Some(&parameters)).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn brightness_result_accepts_boolean_success_and_zero_status() {
+        for value in [
+            VARIANT::from(true),
+            VARIANT::from(0i32),
+            VARIANT::from(0u32),
+        ] {
+            assert!(wmi_brightness_result(&value).is_ok());
+        }
+    }
+
+    #[test]
+    fn brightness_result_preserves_provider_failures() {
+        for value in [
+            VARIANT::from(false),
+            VARIANT::from(1i32),
+            VARIANT::from(5u32),
+            VARIANT::from("invalid result"),
+        ] {
+            assert!(wmi_brightness_result(&value).is_err());
+        }
+    }
+
+    #[test]
+    fn brightness_input_matches_wmi_method_schema() -> Result<(), VnCoreError> {
+        let (_com, services) = wmi()?;
+        for percent in [0u8, 1, 50, 100] {
+            // Construct parameters only; never invoke a hardware brightness change.
+            let input = wmi_brightness_input(&services, percent)?;
+            let timeout = property(&input, w!("Timeout"))?;
+            let brightness = property(&input, w!("Brightness"))?;
+            assert_eq!(timeout.vt(), VT_I4);
+            assert_eq!(brightness.vt(), VT_UI1);
+            assert_eq!(
+                u32::try_from(&timeout).map_err(|error| win_error(&error))?,
+                0
+            );
+            assert_eq!(
+                u32::try_from(&brightness).map_err(|error| win_error(&error))?,
+                u32::from(percent)
+            );
+        }
+        Ok(())
     }
 }

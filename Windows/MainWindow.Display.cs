@@ -207,10 +207,17 @@ public partial class MainWindow
         {
             if (_cleanedUp || version != _displayBrightnessVersion) return;
             bool success = await Task.Run(() => DisplayNative.SetBrightness(target, percent));
-            if (!success && ReferenceEquals(menu, _displayConfigMenu) && version == _displayBrightnessVersion)
+            if (success) target.Percent = percent;
+            if (_cleanedUp || !ReferenceEquals(menu, _displayConfigMenu) || version != _displayBrightnessVersion) return;
+            if (success)
             {
-                _displayBrightnessSlider!.IsEnabled = false;
+                _displayBrightnessSlider!.ToolTip = null;
+                return;
             }
+
+            // A provider may apply the change before returning an error; the cached value is not a readback.
+            RuntimeLog.Warn("DISPLAY-BRIGHTNESS", "Windows could not confirm the brightness change; the slider remains available for retry.");
+            _displayBrightnessSlider!.ToolTip = Loc.Get("display.brightnessUnavailable");
         }
         finally { _displayBrightnessGate.Release(); }
     }
