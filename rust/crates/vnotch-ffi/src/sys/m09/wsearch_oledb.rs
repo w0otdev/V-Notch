@@ -306,7 +306,8 @@ impl WSearchClient {
         }
         let cancel_ev = Arc::new(OwnedWinEvent(raw_ev));
         let limit = usize::try_from(params.fetch_limit.max(1)).unwrap_or(1);
-        let task = spawn_wsearch_blocking(sql_wide, Arc::clone(&cancel_ev), cancelled, limit, slot);
+        let task =
+            spawn_wsearch_blocking(sql_wide, Arc::clone(&cancel_ev), cancelled, (limit, slot));
         self.await_wsearch_task(task, &cancel_ev, deadline).await
     }
 
@@ -380,8 +381,7 @@ fn spawn_wsearch_blocking(
     sql_wide: Vec<u16>,
     cancel_ev: Arc<OwnedWinEvent>,
     cancelled: Arc<AtomicBool>,
-    limit: usize,
-    slot: OwnedSemaphorePermit,
+    (limit, slot): (usize, OwnedSemaphorePermit),
 ) -> tokio::task::JoinHandle<Result<Vec<WSearchRawRow>, VnCoreError>> {
     tokio::task::spawn_blocking(move || {
         // Keep the slot until COM exits, even if its awaiting future is cancelled.
@@ -914,10 +914,8 @@ mod tests {
         drop(search);
 
         // SAFETY: The event is still owned by `cancel_event`; this only polls its signal state.
-        assert_eq!(
-            unsafe { WaitForSingleObject(cancel_event.0, 0) },
-            WAIT_OBJECT_0
-        );
+        let status = unsafe { WaitForSingleObject(cancel_event.0, 0) };
+        assert_eq!(status, WAIT_OBJECT_0);
         abort_worker.abort();
     }
 }

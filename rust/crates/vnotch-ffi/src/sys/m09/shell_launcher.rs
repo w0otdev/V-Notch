@@ -11,8 +11,9 @@ use std::ptr::{null, null_mut};
 use vnotch_core::VnCoreError;
 use vnotch_core::spotlight::{
     ShellTargetFlags, SpotlightResultKind, SpotlightSearchItem, SystemActionKind,
-    classify_system_action, is_apps_folder_target, is_known_system_target, is_target_string_safe,
-    is_unc_path, resolve_shell_target,
+    classify_system_action, is_apps_folder_target, is_file_name_query, is_known_system_target,
+    is_launchable_system_file, is_target_string_safe, is_unc_path, resolve_shell_target,
+    score_system_file, trim_quotes,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -596,6 +597,42 @@ pub fn build_app_catalog() -> Vec<SpotlightSearchItem> {
     }
     collect_apps_folder_items(&mut apps);
     apps.into_values().collect()
+}
+
+/// Finds an exact system tool filename without relying on an external file index.
+#[must_use]
+pub(crate) fn search_system_files(query: &str) -> Vec<SpotlightSearchItem> {
+    let requested = trim_quotes(query);
+    if !is_file_name_query(query)
+        || !is_target_string_safe(requested)
+        || !is_launchable_system_file(requested)
+    {
+        return Vec::new();
+    }
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let windows = Path::new(&windows);
+    for root in [
+        windows.join("System32"),
+        windows.join("SysWOW64"),
+        windows.to_path_buf(),
+    ] {
+        let path = root.join(requested);
+        if !path.is_file() {
+            continue;
+        }
+        let target = path.to_string_lossy().into_owned();
+        let mut item = SpotlightSearchItem::new(
+            format!("app:{target}"),
+            SpotlightResultKind::Application,
+            requested,
+            target.clone(),
+        )
+        .with_subtitle("spotlight.kind.system");
+        item.score = score_system_file(item.kind, &target, requested);
+        item.icon_path = Some(target);
+        return vec![item];
+    }
+    Vec::new()
 }
 
 fn collect_start_menu_utf8(root: &str, apps: &mut HashMap<String, SpotlightSearchItem>) {

@@ -40,7 +40,7 @@ use super::everything_ipc::EverythingIpcClient;
 use super::shared_tokio_runtime;
 use super::shell_launcher::{
     build_app_catalog, compare_strings_linguistic_icase, execute_target,
-    is_allowed_launcher_target, resolve_start_menu_roots,
+    is_allowed_launcher_target, resolve_start_menu_roots, search_system_files,
 };
 use super::wsearch_oledb::WSearchClient;
 
@@ -149,15 +149,13 @@ struct FileQueryCache {
 impl FileQueryCache {
     fn get(
         &self,
-        query: &str,
-        cap: usize,
-        hidden_roots: &[String],
+        (query, cap, hidden_roots): (&str, usize, &[String]),
         now: Instant,
     ) -> Option<Vec<SpotlightSearchItem>> {
         self.entries
             .iter()
             .find(|entry| {
-                entry.query == query
+                entry.query.eq_ignore_ascii_case(query.trim())
                     && entry.cap == cap
                     && entry.hidden_roots == hidden_roots
                     && now.saturating_duration_since(entry.cached_at) < FILE_QUERY_CACHE_TTL
@@ -167,18 +165,18 @@ impl FileQueryCache {
 
     fn insert(
         &mut self,
-        query: &str,
-        cap: usize,
-        hidden_roots: &[String],
+        (query, cap, hidden_roots): (&str, usize, &[String]),
         items: Vec<SpotlightSearchItem>,
         now: Instant,
     ) {
         self.entries.retain(|entry| {
             now.saturating_duration_since(entry.cached_at) < FILE_QUERY_CACHE_TTL
-                && !(entry.query == query && entry.cap == cap && entry.hidden_roots == hidden_roots)
+                && !(entry.query.eq_ignore_ascii_case(query.trim())
+                    && entry.cap == cap
+                    && entry.hidden_roots == hidden_roots)
         });
         self.entries.push_back(CachedFileQuery {
-            query: query.to_owned(),
+            query: query.trim().to_owned(),
             cap,
             hidden_roots: hidden_roots.to_vec(),
             cached_at: now,
@@ -414,12 +412,16 @@ impl SpotlightSearchEngine {
             return;
         }
         let hidden = self.state.read().hidden_roots.clone();
-        let cached =
-            self.file_cache
-                .lock()
-                .get(&params.raw_query, params.cap, &hidden, Instant::now());
+        let cached = self
+            .file_cache
+            .lock()
+            .get((&params.raw_query, params.cap, &hidden), Instant::now());
         if let Some(items) = cached {
-            self.emit_partial_files(&params, &items);
+            if self.is_stale_deferred(&params) {
+                return;
+            }
+            self.emit_final_files(params, items);
+            return;
         }
         // Dropping obsolete provider futures releases Everything's IPC gate and
         // signals the Windows Search worker instead of waiting for its timeout.
@@ -432,23 +434,25 @@ impl SpotlightSearchEngine {
             return;
         }
         self.file_cache.lock().insert(
-            &params.raw_query,
-            params.cap,
-            &hidden,
+            (&params.raw_query, params.cap, &hidden),
             file_items.clone(),
             Instant::now(),
         );
-        let merged = self.apply_boosts_and_merge(
-            vec![params.immediate, file_items],
-            &params.norm_query,
-            params.cap,
-        );
-        self.emit_update(params.generation, true, merged);
+        self.emit_final_files(params, file_items);
     }
 
     fn is_stale_deferred(&self, params: &DeferredParams) -> bool {
         params.cancel_flag.load(Ordering::Acquire)
             || self.generation.load(Ordering::Acquire) != params.generation
+    }
+
+    fn emit_final_files(&self, params: DeferredParams, items: Vec<SpotlightSearchItem>) {
+        let merged = self.apply_boosts_and_merge(
+            vec![params.immediate, items],
+            &params.norm_query,
+            params.cap,
+        );
+        self.emit_update(params.generation, true, merged);
     }
 
     fn emit_partial_files(&self, params: &DeferredParams, items: &[SpotlightSearchItem]) {
@@ -472,14 +476,6 @@ impl SpotlightSearchEngine {
         let (max_results, search_flags) =
             compute_everything_search_params(query, i32::try_from(params.cap).unwrap_or(20));
         let ev_query = build_everything_query(query, hidden_roots);
-        let scope = build_windows_scope(query, hidden_roots);
-        let fetch = i32::try_from((params.cap * 4).clamp(20, 200)).unwrap_or(40);
-        let ole_params = super::wsearch_oledb::WSearchQueryParams {
-            query,
-            scope_clause: &scope,
-            is_explicit_path: is_explicit_path(query),
-            fetch_limit: fetch,
-        };
         let everything = async {
             let rows = self
                 .everything
@@ -489,22 +485,35 @@ impl SpotlightSearchEngine {
             collect_everything_items(rows, query, hidden_roots, &mut items);
             Ok(items)
         };
-        let wsearch = async {
-            let rows = self
-                .wsearch
-                .search(&ole_params, Arc::clone(&params.cancel_flag))
-                .await?;
-            let mut items = Vec::new();
-            collect_wsearch_items(rows, query, hidden_roots, &mut items);
-            Ok(items)
-        };
         collect_file_provider_results(
             everything,
-            wsearch,
+            self.query_windows_files(params, hidden_roots),
             run_local_walk_fallback(query, hidden_roots, params.cap, &params.cancel_flag),
             |items| self.emit_partial_files(params, items),
         )
         .await
+    }
+
+    async fn query_windows_files(
+        &self,
+        params: &DeferredParams,
+        hidden_roots: &[String],
+    ) -> Result<Vec<SpotlightSearchItem>, VnCoreError> {
+        let query = params.raw_query.as_str();
+        let scope = build_windows_scope(query, hidden_roots);
+        let ole_params = super::wsearch_oledb::WSearchQueryParams {
+            query,
+            scope_clause: &scope,
+            is_explicit_path: is_explicit_path(query),
+            fetch_limit: i32::try_from((params.cap * 4).clamp(20, 200)).unwrap_or(40),
+        };
+        let rows = self
+            .wsearch
+            .search(&ole_params, Arc::clone(&params.cancel_flag))
+            .await?;
+        let mut items = Vec::new();
+        collect_wsearch_items(rows, query, hidden_roots, &mut items);
+        Ok(items)
     }
 
     fn run_immediate_providers(
@@ -514,7 +523,7 @@ impl SpotlightSearchEngine {
         cap: usize,
     ) -> Vec<SpotlightSearchItem> {
         let state = self.state.read();
-        let mut batches = Vec::with_capacity(5);
+        let mut batches = Vec::with_capacity(6);
         if let Some(calc) = try_evaluate_calculator(raw_query, &state.locale) {
             let expr = raw_query.trim();
             let mut item = SpotlightSearchItem::new(
@@ -528,6 +537,7 @@ impl SpotlightSearchEngine {
             batches.push(vec![item]);
         }
         batches.push(score_system_commands(norm_query, &state.system_targets));
+        batches.push(search_system_files(raw_query));
         let index = self.app_index.read().clone();
         if let Some(idx) = index {
             batches.push(idx.search_with_cmp(raw_query, cap, compare_strings_linguistic_icase));
@@ -791,37 +801,35 @@ fn collect_everything_items(
     hidden_roots: &[String],
     out: &mut Vec<SpotlightSearchItem>,
 ) {
-    let prepared = PreparedSpotlightQuery::new(query);
+    let Some(prepared) = PreparedSpotlightQuery::new(query) else {
+        return;
+    };
+    let explicit = is_explicit_path(query);
     let mut seen = HashSet::new();
     for row in rows {
-        let target = if row.parent.is_empty() {
-            row.name.clone()
+        let kind = classify_everything_item_kind(row.is_folder, get_extension(&row.name));
+        let score = if explicit {
+            0.0
         } else {
-            format!("{}\\{}", row.parent.trim_end_matches(['\\', '/']), row.name)
+            prepared.score_file_name(&row.name, kind)
         };
+        if !explicit && score <= 0.0 {
+            continue;
+        }
+        let target = everything_row_target(&row);
         if !seen.insert(target.to_lowercase()) || is_unc_path(&target) {
             continue;
         }
-        let under_hidden = vnotch_core::spotlight::is_under_any_hidden_root(&target, hidden_roots);
-        if !should_include(
-            &target,
-            query,
-            VisibilityFlags {
-                is_folder: row.is_folder,
-                is_under_hidden_root: under_hidden,
-            },
-        ) {
+        if !is_visible_file_target(&target, query, row.is_folder, hidden_roots) {
             continue;
         }
-        let ext = get_extension(&row.name);
-        let kind = classify_everything_item_kind(row.is_folder, ext);
         let mut item = SpotlightSearchItem::new(format!("file:{target}"), kind, &row.name, &target)
             .with_subtitle(&row.parent);
-        let ranker_score = prepared
-            .as_ref()
-            .map_or(0.0, |p| p.score_item_with_presentation(&item));
-        let title_len = i32::try_from(row.name.len()).unwrap_or(i32::MAX);
-        item.score = compute_everything_final_score(ranker_score, title_len);
+        item.score = if explicit {
+            score_explicit_everything_item(&prepared, &item, row.name.len())
+        } else {
+            score
+        };
         if item.score > 0.0 {
             out.push(item);
         }
@@ -834,37 +842,75 @@ fn collect_wsearch_items(
     hidden_roots: &[String],
     out: &mut Vec<SpotlightSearchItem>,
 ) {
-    let prepared = PreparedSpotlightQuery::new(query);
+    let Some(prepared) = PreparedSpotlightQuery::new(query) else {
+        return;
+    };
+    let explicit = is_explicit_path(query);
     for row in rows {
         let target = normalize_wsearch_result_path(&row.path);
         if target.is_empty() || is_unc_path(&target) {
             continue;
         }
-        let under_hidden = vnotch_core::spotlight::is_under_any_hidden_root(&target, hidden_roots);
-        if !should_include(
-            &target,
-            query,
-            VisibilityFlags {
-                is_folder: row.is_folder,
-                is_under_hidden_root: under_hidden,
-            },
-        ) {
+        let kind = classify_everything_item_kind(row.is_folder, get_extension(&target));
+        let score = if explicit {
+            0.0
+        } else {
+            prepared.score_file_name(get_file_name(&target), kind)
+        };
+        if !explicit && score <= 0.0 {
             continue;
         }
-        let kind = if row.is_folder {
-            SpotlightResultKind::Folder
-        } else {
-            SpotlightResultKind::File
-        };
+        if !is_visible_file_target(&target, query, row.is_folder, hidden_roots) {
+            continue;
+        }
         let mut item = SpotlightSearchItem::new(format!("file:{target}"), kind, &row.name, &target)
             .with_subtitle(&target);
-        item.score = prepared
-            .as_ref()
-            .map_or(0.0, |p| p.score_item_with_presentation(&item));
+        item.score = if explicit {
+            prepared.score_item_with_presentation(&item)
+        } else {
+            score
+        };
         if item.score > 0.0 {
             out.push(item);
         }
     }
+}
+
+fn everything_row_target(row: &vnotch_core::spotlight::EverythingReplyRow) -> String {
+    if row.parent.is_empty() {
+        row.name.clone()
+    } else {
+        format!("{}\\{}", row.parent.trim_end_matches(['\\', '/']), row.name)
+    }
+}
+
+fn is_visible_file_target(
+    target: &str,
+    query: &str,
+    is_folder: bool,
+    hidden_roots: &[String],
+) -> bool {
+    let under_hidden = vnotch_core::spotlight::is_under_any_hidden_root(target, hidden_roots);
+    should_include(
+        target,
+        query,
+        VisibilityFlags {
+            is_folder,
+            is_under_hidden_root: under_hidden,
+        },
+    )
+}
+
+fn score_explicit_everything_item(
+    prepared: &PreparedSpotlightQuery,
+    item: &SpotlightSearchItem,
+    name_len: usize,
+) -> f64 {
+    // Visibility already checked the path prefix, even when the name does not match.
+    compute_everything_final_score(
+        prepared.score_item_with_presentation(item),
+        i32::try_from(name_len).unwrap_or(i32::MAX),
+    )
 }
 
 fn apply_prefs_op(state: &mut EngineState, op: u32, payload_json: &str) -> Result<(), VnCoreError> {
@@ -921,24 +967,125 @@ mod tests {
         item
     }
 
+    #[cfg(not(miri))]
+    #[test]
+    fn immediate_search_finds_control_panel_applets_without_a_file_index() {
+        let queue = Arc::new(EventQueue::new(16, 0, 0));
+        let engine = SpotlightSearchEngine::new(queue, "{}").unwrap();
+        let target = PathBuf::from(std::env::var("SystemRoot").unwrap())
+            .join("System32")
+            .join("ncpa.cpl");
+        assert!(target.is_file());
+        let target = target.to_string_lossy();
+        for query in ["ncpa.cpl", "NCPA.CPL", " \"ncpa.cpl\" "] {
+            let results = engine.run_immediate_providers(query, &normalize(query, None), 10);
+            assert!(results.iter().any(|item| {
+                item.kind == SpotlightResultKind::Application
+                    && item.target.eq_ignore_ascii_case(&target)
+                    && item.score > 0.0
+            }));
+        }
+    }
+
+    #[test]
+    fn indexed_file_results_do_not_match_only_a_parent_folder_or_score_floor() {
+        let mut results = Vec::new();
+        collect_everything_items(
+            vec![vnotch_core::spotlight::EverythingReplyRow {
+                name: "notes.txt".to_owned(),
+                parent: r"C:\Docs".to_owned(),
+                is_folder: false,
+            }],
+            "unrelated",
+            &[],
+            &mut results,
+        );
+        assert_eq!(results, Vec::<SpotlightSearchItem>::new());
+        collect_wsearch_items(
+            vec![super::super::wsearch_oledb::WSearchRawRow {
+                name: "readme.md".to_owned(),
+                path: r"C:\Budget\readme.md".to_owned(),
+                is_folder: false,
+            }],
+            "budget",
+            &[],
+            &mut results,
+        );
+        assert_eq!(results, Vec::<SpotlightSearchItem>::new());
+    }
+
+    #[test]
+    fn explicit_paths_remain_searchable_even_under_hidden_roots() {
+        let target = r"C:\Docs\notes.txt";
+        let hidden_roots = vec![r"C:\Docs".to_owned()];
+        let mut results = Vec::new();
+        collect_everything_items(
+            vec![vnotch_core::spotlight::EverythingReplyRow {
+                name: "notes.txt".to_owned(),
+                parent: r"C:\Docs".to_owned(),
+                is_folder: false,
+            }],
+            target,
+            &hidden_roots,
+            &mut results,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].target, target);
+        assert!(results[0].score > 0.0);
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn a_fresh_cached_query_finishes_with_cached_results() {
+        let queue = Arc::new(EventQueue::new(16, 0, 0));
+        let engine = SpotlightSearchEngine::new(Arc::clone(&queue), "{}").unwrap();
+        let query = "vnotch-cache-regression-9a7f";
+        let cached = file_item("cached-only-result");
+        let hidden_roots = engine.state.read().hidden_roots.clone();
+        engine.file_cache.lock().insert(
+            (query, 10, &hidden_roots),
+            vec![cached.clone()],
+            Instant::now(),
+        );
+        let (_watch_tx, watch_rx) = watch::channel(false);
+        engine
+            .execute_deferred_phase(DeferredParams {
+                generation: 0,
+                raw_query: query.to_owned(),
+                norm_query: normalize(query, None),
+                cap: 10,
+                immediate: Vec::new(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                watch_rx,
+            })
+            .await;
+        let mut events = Vec::new();
+        let _ = queue.drain_into(&mut events, 16);
+        assert!(events.iter().any(|event| matches!(event,
+            SpotlightEvent::SpotlightUpdate { is_final: true, items, .. }
+                if items.iter().any(|item| item.id == cached.id)
+        )));
+    }
+
     #[test]
     fn file_cache_expires_and_respects_query_limit_and_hidden_roots() {
         let now = Instant::now();
         let mut cache = FileQueryCache::default();
         let items = vec![file_item("report")];
-        cache.insert("report", 10, &[], items.clone(), now);
+        cache.insert(("report", 10, &[]), items.clone(), now);
 
-        assert_eq!(cache.get("report", 10, &[], now), Some(items));
-        assert!(cache.get("reports", 10, &[], now).is_none());
-        assert!(cache.get("report", 20, &[], now).is_none());
+        assert_eq!(cache.get(("report", 10, &[]), now), Some(items.clone()));
+        assert_eq!(cache.get((" REPORT ", 10, &[]), now), Some(items));
+        assert!(cache.get(("reports", 10, &[]), now).is_none());
+        assert!(cache.get(("report", 20, &[]), now).is_none());
         assert!(
             cache
-                .get("report", 10, &[r"C:\Docs".to_owned()], now)
+                .get(("report", 10, &[r"C:\Docs".to_owned()]), now)
                 .is_none()
         );
         assert!(
             cache
-                .get("report", 10, &[], now + FILE_QUERY_CACHE_TTL)
+                .get(("report", 10, &[]), now + FILE_QUERY_CACHE_TTL)
                 .is_none()
         );
     }
@@ -948,10 +1095,10 @@ mod tests {
         let now = Instant::now();
         let mut cache = FileQueryCache::default();
         for i in 0..=FILE_QUERY_CACHE_CAP {
-            cache.insert(&format!("query{i}"), 10, &[], vec![file_item("old")], now);
+            cache.insert((&format!("query{i}"), 10, &[]), vec![file_item("old")], now);
         }
         assert_eq!(cache.entries.len(), FILE_QUERY_CACHE_CAP);
-        assert!(cache.get("query0", 10, &[], now).is_none());
+        assert!(cache.get(("query0", 10, &[]), now).is_none());
 
         let latest = format!("query{FILE_QUERY_CACHE_CAP}");
         let mut best = file_item("best");
@@ -960,8 +1107,8 @@ mod tests {
             .map(|i| file_item(&format!("report{i}")))
             .collect();
         items.push(best.clone());
-        cache.insert(&latest, 10, &[], items, now);
-        let cached = cache.get(&latest, 10, &[], now).unwrap();
+        cache.insert((&latest, 10, &[]), items, now);
+        let cached = cache.get((&latest, 10, &[]), now).unwrap();
         assert_eq!(cache.entries.len(), FILE_QUERY_CACHE_CAP);
         assert_eq!(cached.len(), FILE_QUERY_CACHE_ITEM_CAP);
         assert_eq!(cached[0], best);
@@ -1046,7 +1193,7 @@ mod tests {
             |_| {},
         )
         .await;
-        assert!(combined.is_empty());
+        assert_eq!(combined, Vec::<SpotlightSearchItem>::new());
         assert!(!walk_started.get());
     }
 }

@@ -192,12 +192,7 @@ impl EverythingIpcClient {
         &self,
         req: EverythingQueryReq<'_>,
     ) -> Result<Vec<EverythingReplyRow>, VnCoreError> {
-        let gate = tokio::time::timeout(
-            Duration::from_millis(EVERYTHING_SEND_TIMEOUT_MS + self.timeout_ms),
-            Arc::clone(&self.ipc_gate).lock_owned(),
-        )
-        .await
-        .map_err(|_| VnCoreError::TimedOut("everything ipc gate timed out"))?;
+        let gate = self.acquire_ipc_gate().await?;
         if self.in_cooldown() {
             return Err(VnCoreError::Failure(
                 "everything ipc in cooldown".to_owned(),
@@ -229,6 +224,15 @@ impl EverythingIpcClient {
             .dispatch_query_packet((target, reply_hwnd), packet, gate)
             .await?;
         self.await_reply(nonce, rx).await
+    }
+
+    async fn acquire_ipc_gate(&self) -> Result<OwnedMutexGuard<()>, VnCoreError> {
+        tokio::time::timeout(
+            Duration::from_millis(EVERYTHING_SEND_TIMEOUT_MS + self.timeout_ms),
+            Arc::clone(&self.ipc_gate).lock_owned(),
+        )
+        .await
+        .map_err(|_| VnCoreError::TimedOut("everything ipc gate timed out"))
     }
 
     async fn dispatch_query_packet(
