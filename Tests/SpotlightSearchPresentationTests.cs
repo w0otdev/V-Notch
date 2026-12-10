@@ -210,17 +210,23 @@ public sealed class SpotlightSearchPresentationTests
             window.ShowSpotlight();
             await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_entranceActive"), "instant results entrance", ct);
             window.SearchBox.Text = "ba";
-            await WpfFrameWaiter.UntilAsync(() => vm.Results.Count == initialCount, "first instant results published", ct);
+            await WpfFrameWaiter.UntilAsync(() => vm.Results.Count == initialCount && deferred.Request != null,
+                "first instant results published", ct);
             await WpfFrameWaiter.NextAsync(ct);
-            await WpfFrameWaiter.UntilAsync(() => !window.ContentRegion.HasAnimatedProperties
+            // The reveal's stopped opacity clock can remain attached after the height has settled.
+            await WpfFrameWaiter.UntilAsync(() => !DependencyPropertyHelper.GetValueSource(window.ContentRegion, FrameworkElement.HeightProperty).IsAnimated
+                && !Field<bool>(window, "_statusRefreshQueued")
                 && !Field<bool>(window, "_contentResizeQueued")
                 && window.ContentRegion.ActualHeight + 1 >= window.ResultsList.DesiredSize.Height,
                 "first instant results resize settled", ct);
+            var previousRequest = deferred.Request;
             window.SearchBox.Text = "back";
             await WpfFrameWaiter.UntilAsync(() => vm.Results.Count == count && vm.Results[0].Title.StartsWith("back")
-                && deferred.Request != null, "replacement instant results published", ct);
-            var elapsed = System.Diagnostics.Stopwatch.StartNew();
-            await WpfFrameWaiter.UntilAsync(() => elapsed.ElapsedMilliseconds >= 600, "instant results resize settled", ct);
+                && deferred.Request != null && deferred.Request != previousRequest, "replacement instant results published", ct);
+            await WpfFrameWaiter.NextAsync(ct);
+            await WpfFrameWaiter.UntilAsync(() => !DependencyPropertyHelper.GetValueSource(window.ContentRegion, FrameworkElement.HeightProperty).IsAnimated
+                && !Field<bool>(window, "_statusRefreshQueued")
+                && !Field<bool>(window, "_contentResizeQueued"), "replacement instant results resize settled", ct);
             window.UpdateLayout();
             var row = Assert.IsAssignableFrom<FrameworkElement>(window.ResultsList.ItemContainerGenerator.ContainerFromIndex(0));
             var bounds = row.TransformToAncestor(window.ContentRegion).TransformBounds(new Rect(row.RenderSize));
