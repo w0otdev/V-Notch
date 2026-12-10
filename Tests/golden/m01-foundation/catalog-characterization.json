@@ -1,0 +1,3612 @@
+[
+  {
+    "album": "After Hours",
+    "artist": "The Weeknd",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"tracks\":{\"items\":[{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Blinding Lights\",\"duration_ms\":200040,\"artists\":[{\"name\":\"The Weeknd\"}]},{\"id\":\"1111111111111111111111\",\"name\":\"Blinding Lights (Remix)\",\"duration_ms\":210000,\"artists\":[{\"name\":\"Other\"}]}]}}",
+    "kind": 0,
+    "milliseconds": 200040,
+    "name": "kind0_spotify_generic",
+    "title": "Blinding Lights"
+  },
+  {
+    "album": "",
+    "artist": "Any",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "https://i.scdn.co/image/abc123",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"thumbnail_url\":\"https://i.scdn.co/image/abc123\"}",
+    "kind": 1,
+    "milliseconds": 0,
+    "name": "kind1_pathfinder_thumbnail",
+    "title": "Any"
+  },
+  {
+    "album": "Blonde",
+    "artist": "Frank Ocean",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg",
+        "score": 205,
+        "text": "Frank Ocean"
+      }
+    },
+    "json": "{\"results\":[{\"trackName\":\"Nights\",\"artistName\":\"Frank Ocean\",\"collectionName\":\"Blonde\",\"trackTimeMillis\":307151,\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg\"}]}",
+    "kind": 2,
+    "milliseconds": 307151,
+    "name": "kind2_itunes_artwork_upgrade",
+    "title": "Nights"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 123456,
+        "key": "",
+        "score": 12227,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"result\":{\"songs\":[{\"id\":123456,\"name\":\"Yellow\",\"dt\":266773,\"ar\":[{\"name\":\"Coldplay\"}]}]}}",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "kind3_netease_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "SECRETKEY123",
+        "score": 12227,
+        "text": "998877"
+      }
+    },
+    "json": "{\"candidates\":[{\"id\":\"998877\",\"accesskey\":\"SECRETKEY123\",\"song\":\"Yellow\",\"singer\":\"Coldplay\",\"duration\":266773}]}",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kind4_kugou_key",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 12000,
+        "text": "001AbCdEfG"
+      }
+    },
+    "json": "{\"code\":0,\"data\":{\"song\":{\"list\":[{\"songmid\":\"001AbCdEfG\",\"songname\":\"Yellow\",\"singer\":[{\"name\":\"Coldplay\"}],\"interval\":267}]}}}",
+    "kind": 5,
+    "milliseconds": 266773,
+    "name": "kind5_qq_songmid",
+    "title": "Yellow"
+  },
+  {
+    "album": "Blonde",
+    "artist": "Frank Ocean",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "https://cdn.deezer.com/xl.jpg",
+        "score": 205,
+        "text": "Frank Ocean"
+      }
+    },
+    "json": "{\"title\":\"Nights\",\"duration\":307,\"album\":{\"title\":\"Blonde\",\"cover_xl\":\"https://cdn.deezer.com/xl.jpg\"},\"contributors\":[{\"name\":\"Frank Ocean\"}]}",
+    "kind": 6,
+    "milliseconds": 307000,
+    "name": "kind6_deezer_artists",
+    "title": "Nights"
+  },
+  {
+    "album": "Blonde",
+    "artist": "Frank Ocean",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "https://i.scdn.co/large.jpg",
+        "score": 185,
+        "text": "Frank Ocean, Buddy Ross"
+      }
+    },
+    "json": "{\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":{\"__typename\":\"Track\",\"name\":\"Nights\",\"albumOfTrack\":{\"name\":\"Blonde\",\"coverArt\":{\"sources\":[{\"url\":\"https://i.scdn.co/small.jpg\",\"width\":64},{\"url\":\"https://i.scdn.co/large.jpg\",\"width\":640}]}},\"artists\":{\"items\":[{\"profile\":{\"name\":\"Frank Ocean\"}},{\"profile\":{\"name\":\"Buddy Ross\"}}]}}}}]}}}}",
+    "kind": 7,
+    "milliseconds": 0,
+    "name": "kind7_pathfinder_display",
+    "title": "Nights"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{broken json [[[",
+    "kind": 0,
+    "milliseconds": 0,
+    "name": "malformed_json_returns_empty",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"trackUri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_trackUri",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_trackUri",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACKURI\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_TRACKURI",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACKURI\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_TRACKURI",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"track_uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_track_uri",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"track_uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_track_uri",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACK_URI\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_TRACK_URI",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACK_URI\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_TRACK_URI",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_uri",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"uri\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_uri",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"URI\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_URI",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"URI\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_URI",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"url\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_url",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"url\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_url",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"URL\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_URL",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"URL\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_URL",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"externalUrl\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_externalUrl",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"externalUrl\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_externalUrl",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"EXTERNALURL\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_EXTERNALURL",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"EXTERNALURL\":\"spotify:track:0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_EXTERNALURL",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"track_spotify_id\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_track_spotify_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"track_spotify_id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_track_spotify_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACK_SPOTIFY_ID\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_TRACK_SPOTIFY_ID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACK_SPOTIFY_ID\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_TRACK_SPOTIFY_ID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"trackId\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_trackId",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"trackId\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_trackId",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACKID\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_TRACKID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACKID\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_TRACKID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"track_id\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_track_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"track_id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_track_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACK_ID\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_TRACK_ID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACK_ID\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_TRACK_ID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"spotifyId\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_spotifyId",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"spotifyId\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_spotifyId",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"SPOTIFYID\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_SPOTIFYID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"SPOTIFYID\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_SPOTIFYID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"spotify_id\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_spotify_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"spotify_id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_spotify_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"SPOTIFY_ID\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_SPOTIFY_ID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"SPOTIFY_ID\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_SPOTIFY_ID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_id",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"ID\":\"0VjIjW4GlUZAMYd2vXMi3b\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_ID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "1111111111111111111111"
+      }
+    },
+    "json": "{\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"ID\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"trackUri\":\"spotify:track:1111111111111111111111\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "id_precedence_ID",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"trackName\":\"Yellow\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_trackName",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"trackName\":\"Different\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_precedence_trackName",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACKNAME\":\"Yellow\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_TRACKNAME",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACKNAME\":\"Yellow\",\"trackName\":\"Different\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_precedence_TRACKNAME",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"track_name\":\"Yellow\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_track_name",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"track_name\":\"Yellow\",\"trackName\":\"Different\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_precedence_track_name",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACK_NAME\":\"Yellow\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_TRACK_NAME",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TRACK_NAME\":\"Yellow\",\"trackName\":\"Different\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_precedence_TRACK_NAME",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"title\":\"Yellow\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_title",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"title\":\"Yellow\",\"trackName\":\"Different\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_precedence_title",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TITLE\":\"Yellow\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_TITLE",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"TITLE\":\"Yellow\",\"trackName\":\"Different\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_precedence_TITLE",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"name\":\"Yellow\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_name",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"name\":\"Yellow\",\"trackName\":\"Different\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_precedence_name",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"NAME\":\"Yellow\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_NAME",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"artist\":\"Coldplay\",\"durationMs\":266773,\"NAME\":\"Yellow\",\"trackName\":\"Different\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "title_precedence_NAME",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artistName\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_artistName",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"ARTISTNAME\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_ARTISTNAME",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artist_name\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_artist_name",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"ARTIST_NAME\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_ARTIST_NAME",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"author\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_author",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"AUTHOR\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_AUTHOR",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"subtitle\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_subtitle",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"SUBTITLE\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_SUBTITLE",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artist\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_artist",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"ARTIST\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_ARTIST",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artists\":[{\"name\":\"Coldplay\"}]}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_artists",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"ARTISTS\":[{\"name\":\"Coldplay\"}]}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artist_ARTISTS",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_durationMs",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"DURATIONMS\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_DURATIONMS",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"duration_ms\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_duration_ms",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"DURATION_MS\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_DURATION_MS",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMillis\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_durationMillis",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"DURATIONMILLIS\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_DURATIONMILLIS",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"duration_millis\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_duration_millis",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"DURATION_MILLIS\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_DURATION_MILLIS",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"duration\":\"266.773\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_duration",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"DURATION\":\"266.773\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_DURATION",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationSeconds\":\"266.773\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_durationSeconds",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"DURATIONSECONDS\":\"266.773\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_DURATIONSECONDS",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"duration_seconds\":\"266.773\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_duration_seconds",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"DURATION_SECONDS\":\"266.773\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_DURATION_SECONDS",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":null}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":false}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_false",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":-1}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_-1",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":0}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_0",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":\"NaN\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_\"NaN\"",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":\"Infinity\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_\"Infinity\"",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":\"9e99\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_\"9e99\"",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":\"１２３\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_\"１２３\"",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":{}}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_{}",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":[]}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duration_edge_[]",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 112,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artists\":null}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artists_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 112,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artists\":[]}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artists_[]",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 112,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artists\":{}}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artists_{}",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 112,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artists\":\"\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artists_\"\"",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 112,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artists\":\" \"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artists_\" \"",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artists\":[\" \",\"Coldplay\"]}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artists_[\" \",\"Coldplay\"]",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artists\":[{\"name\":\"\"},{\"name\":\"Coldplay\"}]}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artists_[{\"name\":\"\"},{\"name\":\"Coldplay\"}]",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"durationMs\":266773,\"artists\":{\"x\":{\"name\":\"Coldplay\"}}}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "artists_{\"x\":{\"name\":\"Coldplay\"}}",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "depth_0",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"child\":{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "depth_1",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}}}}}}}}}}}}}}}}}}}}}}}}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "depth_23",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 112,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}}}}}}}}}}}}}}}}}}}}}}}}}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "depth_24",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}}}}}}}}}}}}}}}}}}}}}}}}}}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "depth_25",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"child\":{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "depth_26",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"id\":\"1111111111111111111111\",\"name\":\"Yellow\",\"artist\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "duplicate_id_first_wins",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 135,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"i\\u0064\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"na\\u006de\":\"Yel\\u006cow\",\"artist\":\"Coldplay\"}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "escaped_keys_and_values",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 201,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"code\":201,\"child\":{\"code\":404,\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "nested_code_ignored",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 202,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "{\"CODE\":202,\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "root_code_case",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 147,
+        "text": "0VjIjW4GlUZAMYd2vXMi3b"
+      }
+    },
+    "json": "[{\"id\":\"0VjIjW4GlUZAMYd2vXMi3b\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773},{\"id\":\"1111111111111111111111\",\"name\":\"Yellow\",\"artist\":\"Coldplay\",\"durationMs\":266773}]",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "equal_score_keeps_first",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "kind0_empty_object",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "null",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "kind0_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "[]",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "kind0_array",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{broken",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "kind0_malformed",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: trailing characters at line 1 column 4"
+    },
+    "json": "{} true",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "kind0_trailing",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "﻿{}",
+    "kind": 0,
+    "milliseconds": 266773,
+    "name": "kind0_bom",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "kind1_empty_object",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "null",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "kind1_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "[]",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "kind1_array",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{broken",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "kind1_malformed",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: trailing characters at line 1 column 4"
+    },
+    "json": "{} true",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "kind1_trailing",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "﻿{}",
+    "kind": 1,
+    "milliseconds": 266773,
+    "name": "kind1_bom",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 0,
+        "text": ""
+      }
+    },
+    "json": "{}",
+    "kind": 2,
+    "milliseconds": 266773,
+    "name": "kind2_empty_object",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: invalid type: null, expected struct ItunesRoot at line 1 column 4"
+    },
+    "json": "null",
+    "kind": 2,
+    "milliseconds": 266773,
+    "name": "kind2_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 0,
+        "text": ""
+      }
+    },
+    "json": "[]",
+    "kind": 2,
+    "milliseconds": 266773,
+    "name": "kind2_array",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{broken",
+    "kind": 2,
+    "milliseconds": 266773,
+    "name": "kind2_malformed",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: trailing characters at line 1 column 4"
+    },
+    "json": "{} true",
+    "kind": 2,
+    "milliseconds": 266773,
+    "name": "kind2_trailing",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 0,
+        "text": ""
+      }
+    },
+    "json": "﻿{}",
+    "kind": 2,
+    "milliseconds": 266773,
+    "name": "kind2_bom",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{}",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "kind3_empty_object",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: invalid type: null, expected struct NetEaseRoot at line 1 column 4"
+    },
+    "json": "null",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "kind3_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "[]",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "kind3_array",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{broken",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "kind3_malformed",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: trailing characters at line 1 column 4"
+    },
+    "json": "{} true",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "kind3_trailing",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "﻿{}",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "kind3_bom",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{}",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kind4_empty_object",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: invalid type: null, expected struct KugouRoot at line 1 column 4"
+    },
+    "json": "null",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kind4_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "[]",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kind4_array",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{broken",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kind4_malformed",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: trailing characters at line 1 column 4"
+    },
+    "json": "{} true",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kind4_trailing",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "﻿{}",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kind4_bom",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{}",
+    "kind": 5,
+    "milliseconds": 266773,
+    "name": "kind5_empty_object",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: invalid type: null, expected struct QqRoot at line 1 column 4"
+    },
+    "json": "null",
+    "kind": 5,
+    "milliseconds": 266773,
+    "name": "kind5_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "[]",
+    "kind": 5,
+    "milliseconds": 266773,
+    "name": "kind5_array",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{broken",
+    "kind": 5,
+    "milliseconds": 266773,
+    "name": "kind5_malformed",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: trailing characters at line 1 column 4"
+    },
+    "json": "{} true",
+    "kind": 5,
+    "milliseconds": 266773,
+    "name": "kind5_trailing",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "﻿{}",
+    "kind": 5,
+    "milliseconds": 266773,
+    "name": "kind5_bom",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 0,
+        "text": ""
+      }
+    },
+    "json": "{}",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "kind6_empty_object",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: invalid type: null, expected struct DeezerItem at line 1 column 4"
+    },
+    "json": "null",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "kind6_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 0,
+        "text": ""
+      }
+    },
+    "json": "[]",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "kind6_array",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{broken",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "kind6_malformed",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: trailing characters at line 1 column 4"
+    },
+    "json": "{} true",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "kind6_trailing",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 0,
+        "text": ""
+      }
+    },
+    "json": "﻿{}",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "kind6_bom",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "kind7_empty_object",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "null",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "kind7_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "[]",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "kind7_array",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{broken",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "kind7_malformed",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: trailing characters at line 1 column 4"
+    },
+    "json": "{} true",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "kind7_trailing",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "﻿{}",
+    "kind": 7,
+    "milliseconds": 266773,
+    "name": "kind7_bom",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 7,
+    "contextJson": "{\"data\":[{\"code\":200,\"title\":\"Yellow\",\"duration\":267,\"contributors\":[{\"name\":\"Coldplay\"}],\"album\":{\"cover_big\":\"https://example.test/context\"},\"id\":7}]}",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "https://example.test/context",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"code\":200,\"title\":\"Yellow\",\"duration\":267,\"contributors\":[{\"name\":\"Coldplay\"}],\"album\":{\"cover_xl\":\"https://example.test/xl\",\"cover\":\"https://example.test/small\"}}",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "deezer_context_match",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 7,
+    "contextJson": "{\"data\":[]}",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": 0,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"title\":\"Yellow\",\"duration\":267,\"contributors\":[{\"name\":\"Coldplay\"}],\"album\":{\"cover_xl\":\"https://example.test/xl\",\"cover\":\"https://example.test/small\"}}",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "deezer_context_missing",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 7,
+    "contextJson": "{\"data\":null}",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: invalid type: null, expected a sequence at line 1 column 12"
+    },
+    "json": "{\"code\":200,\"title\":\"Yellow\",\"duration\":267,\"contributors\":[{\"name\":\"Coldplay\"}],\"album\":{\"cover_xl\":\"https://example.test/xl\",\"cover\":\"https://example.test/small\"}}",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "deezer_context_wrong_type",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 7,
+    "contextJson": "﻿{\"data\":[]}",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": 0,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"title\":\"Yellow\",\"duration\":267,\"contributors\":[{\"name\":\"Coldplay\"}],\"album\":{\"cover_xl\":\"https://example.test/xl\",\"cover\":\"https://example.test/small\"}}",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "deezer_context_bom",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 7,
+    "contextJson": "{broken",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: key must be a string at line 1 column 2"
+    },
+    "json": "{\"code\":200,\"title\":\"Yellow\",\"duration\":267,\"contributors\":[{\"name\":\"Coldplay\"}],\"album\":{\"cover_xl\":\"https://example.test/xl\",\"cover\":\"https://example.test/small\"}}",
+    "kind": 6,
+    "milliseconds": 266773,
+    "name": "deezer_context_malformed",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"result\":{\"songs\":[{\"id\":42,\"name\":\"Yellow\",\"duration\":-1,\"artists\":[{\"name\":\"Alias\",\"alias\":[\"Coldplay\"]}]}]}}",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "netease_duration_-1",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"result\":{\"songs\":[{\"id\":42,\"name\":\"Yellow\",\"duration\":0,\"artists\":[{\"name\":\"Alias\",\"alias\":[\"Coldplay\"]}]}]}}",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "netease_duration_0",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 200,
+        "id": 42,
+        "key": "",
+        "score": 12227,
+        "text": ""
+      }
+    },
+    "json": "{\"code\":200,\"result\":{\"songs\":[{\"id\":42,\"name\":\"Yellow\",\"duration\":266773,\"artists\":[{\"name\":\"Alias\",\"alias\":[\"Coldplay\"]}]}]}}",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "netease_duration_266773",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "error": "operation failed: invalid catalog JSON: invalid type: string \"9223372036854775807\", expected i64 at line 1 column 88"
+    },
+    "json": "{\"code\":200,\"result\":{\"songs\":[{\"id\":42,\"name\":\"Yellow\",\"duration\":\"9223372036854775807\",\"artists\":[{\"name\":\"Alias\",\"alias\":[\"Coldplay\"]}]}]}}",
+    "kind": 3,
+    "milliseconds": 266773,
+    "name": "netease_duration_9223372036854775807",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"candidates\":[{\"id\":null,\"accesskey\":\"fixture-key\",\"song\":\"Yellow\",\"singer\":\"Coldplay/Other\",\"duration\":266773}]}",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kugou_id_null",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"candidates\":[{\"id\":false,\"accesskey\":\"fixture-key\",\"song\":\"Yellow\",\"singer\":\"Coldplay/Other\",\"duration\":266773}]}",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kugou_id_false",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "fixture-key",
+        "score": 12227,
+        "text": "12"
+      }
+    },
+    "json": "{\"candidates\":[{\"id\":12,\"accesskey\":\"fixture-key\",\"song\":\"Yellow\",\"singer\":\"Coldplay/Other\",\"duration\":266773}]}",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kugou_id_12",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "fixture-key",
+        "score": 12227,
+        "text": "12"
+      }
+    },
+    "json": "{\"candidates\":[{\"id\":\"12\",\"accesskey\":\"fixture-key\",\"song\":\"Yellow\",\"singer\":\"Coldplay/Other\",\"duration\":266773}]}",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kugou_id_\"12\"",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": -2147483648,
+        "text": ""
+      }
+    },
+    "json": "{\"candidates\":[{\"id\":\"\",\"accesskey\":\"fixture-key\",\"song\":\"Yellow\",\"singer\":\"Coldplay/Other\",\"duration\":266773}]}",
+    "kind": 4,
+    "milliseconds": 266773,
+    "name": "kugou_id_\"\"",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "",
+        "score": 12000,
+        "text": "fixture-song"
+      }
+    },
+    "json": "{\"data\":{\"song\":{\"list\":[{\"songmid\":\"fixture-song\",\"name\":\"Yellow\",\"singer\":[{\"name\":\"Coldplay\"}],\"interval\":267}]}}}",
+    "kind": 5,
+    "milliseconds": 266773,
+    "name": "qq_title_fallback",
+    "title": "Yellow"
+  },
+  {
+    "album": "",
+    "artist": "Coldplay",
+    "contextId": 0,
+    "contextJson": "",
+    "expected": {
+      "ok": {
+        "api_code": 0,
+        "id": 0,
+        "key": "https://example.test/1/600x600bb.jpg",
+        "score": 165,
+        "text": "Coldplay"
+      }
+    },
+    "json": "{\"results\":[{\"trackName\":\"Yellow\",\"artistName\":\"Coldplay\",\"trackTimeMillis\":266773,\"artworkUrl100\":\"https://example.test/1/100x100bb.jpg\"},{\"trackName\":\"Yellow\",\"artistName\":\"Coldplay\",\"trackTimeMillis\":266773,\"artworkUrl100\":\"https://example.test/2/100x100bb.jpg\"}]}",
+    "kind": 2,
+    "milliseconds": 266773,
+    "name": "itunes_tie_keeps_first",
+    "title": "Yellow"
+  }
+]
