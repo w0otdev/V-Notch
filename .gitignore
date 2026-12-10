@@ -177,3 +177,4 @@ skills-lock.json
 # Rust workspace build artifacts (keep rust/Cargo.lock)
 /rust/target/
 
+/target/criterion
