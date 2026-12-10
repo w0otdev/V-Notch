@@ -39,7 +39,7 @@ public sealed class MainWindowBatteryLayoutTests
     public void PercentageKeepsTheExistingBatteryRowGapFromTheGlyph(string text) => SharedStaTestRunner.RunAsync(async () =>
     {
         await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", false,
-            settings => settings.EnableLocalOnlyMode = true,
+            settings => { settings.EnableLocalOnlyMode = true; settings.ShowBatteryPercentage = true; },
             services => services.AddSingleton<IMediaDetectionService>(new FakeMediaDetectionService()));
         var window = fixture.Window;
         window.BatteryPercent.Text = text;

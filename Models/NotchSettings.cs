@@ -155,7 +155,7 @@ public partial class NotchSettings : IJsonOnDeserialized
     public bool AutoDismissNotifications { get; set; } = true;
 
     public bool ShowBatteryIndicator { get; set; } = true;
-    public bool ShowBatteryPercentage { get; set; } = true;
+    public bool ShowBatteryPercentage { get; set; } = false;
     public bool ShowNetworkIndicator { get; set; } = true;
     public bool ShowDisplayIndicator { get; set; } = true;
     public bool ShowSettingsButton { get; set; } = true;

@@ -553,7 +553,7 @@ public partial class SettingsWindow
         snapshot.AutoDismissNotifications = AutoDismissNotifyCheck.IsChecked ?? true;
         snapshot.NotificationDuration = Math.Clamp((int)Math.Round(NotificationDurationSlider.Value * 1000), 1500, 15000);
         snapshot.ShowBatteryIndicator = ShowBatteryCheck.IsChecked ?? true;
-        snapshot.ShowBatteryPercentage = ShowBatteryPercentageCheck.IsChecked ?? true;
+        snapshot.ShowBatteryPercentage = ShowBatteryPercentageCheck.IsChecked ?? false;
         snapshot.ControlCenterOrder = _controlCenterOrder;
         snapshot.ShowNetworkIndicator = ShowNetworkCheck.IsChecked ?? true;
         snapshot.ShowDisplayIndicator = ShowDisplayCheck.IsChecked ?? true;

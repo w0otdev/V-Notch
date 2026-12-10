@@ -8,6 +8,20 @@ namespace VNotch.Tests;
 public class SettingsMigratorTests
 {
     [Fact]
+    public void BatteryPercentageDefaultsToOffAndPreservesExplicitPreference()
+    {
+        Assert.False(new NotchSettings().ShowBatteryPercentage);
+        var (defaults, _) = SettingsMigrator.Migrate("{}");
+        Assert.False(defaults.ShowBatteryPercentage);
+        foreach (bool enabled in new[] { false, true })
+        {
+            var settings = new NotchSettings { ShowBatteryPercentage = enabled };
+            var (restored, _) = SettingsMigrator.Migrate(JsonSerializer.Serialize(settings));
+            Assert.Equal(enabled, restored.ShowBatteryPercentage);
+        }
+    }
+
+    [Fact]
     public void CanvasIsOffOnNewInstall()
     {
         var settings = new NotchSettings();

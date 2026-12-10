@@ -709,7 +709,7 @@ impl Default for NotchSettings {
             show_system_notifications: true,
             auto_dismiss_notifications: true,
             show_battery_indicator: true,
-            show_battery_percentage: true,
+            show_battery_percentage: false,
             show_network_indicator: true,
             show_display_indicator: true,
             show_settings_button: true,
@@ -1469,24 +1469,24 @@ mod tests {
     }
 
     #[test]
-    fn control_center_flags_default_to_visible_and_roundtrip_independently() {
+    fn control_center_flags_use_expected_defaults_and_roundtrip_independently() {
         let defaults = NotchSettings::from_plain_json_str("{}").unwrap();
         assert!(defaults.show_network_indicator);
         assert!(defaults.show_display_indicator);
         assert!(defaults.show_settings_button);
-        assert!(defaults.show_battery_percentage);
-        for field in [
-            "ShowNetworkIndicator",
-            "ShowDisplayIndicator",
-            "ShowSettingsButton",
-            "ShowBatteryPercentage",
+        assert!(!defaults.show_battery_percentage);
+        for (field, enabled) in [
+            ("ShowNetworkIndicator", false),
+            ("ShowDisplayIndicator", false),
+            ("ShowSettingsButton", false),
+            ("ShowBatteryPercentage", true),
         ] {
             let changed =
-                NotchSettings::from_plain_json_str(&format!(r#"{{"{field}":false}}"#)).unwrap();
+                NotchSettings::from_plain_json_str(&format!(r#"{{"{field}":{enabled}}}"#)).unwrap();
             assert!(!defaults.value_equals(&changed), "{field}");
             let json = serde_json::to_string(&changed).unwrap();
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            assert_eq!(value[field], false, "{field}");
+            assert_eq!(value[field], enabled, "{field}");
             let restored = NotchSettings::from_plain_json_str(&json).unwrap();
             assert!(changed.value_equals(&restored), "{field}");
         }
