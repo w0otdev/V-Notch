@@ -484,6 +484,7 @@
             <!-- Concave side ear curves for notch transition in standard notch mode -->
             <Grid FlowDirection="LeftToRight" IsHitTestVisible="False">
                 <Path x:Name="ShellLeftEar"
+                      Visibility="Collapsed"
                       Data="M 0,0 L 11,0 L 11,10 C 11,4.4 6.2,0 0,0 Z"
                       Fill="{StaticResource ShellBrush}"
                       Width="11" Height="10"
@@ -493,6 +494,7 @@
                       IsHitTestVisible="False"
                       Opacity="0"/>
                 <Path x:Name="ShellRightEar"
+                      Visibility="Collapsed"
                       Data="M 11,0 L 0,0 L 0,10 C 0,4.4 4.8,0 11,0 Z"
                       Fill="{StaticResource ShellBrush}"
                       Width="11" Height="10"

@@ -2618,6 +2618,7 @@ public partial class SpotlightWindow : Window
     {
         double finalLeft = target.Left;
         double finalTop = target.Top;
+        AnimateMorphEars(0, 0, TimeSpan.Zero, TimeSpan.Zero);
         if (AnimationConfig.ReduceMotion)
         {
             AnimateGlassReadability(true, animate: false);
@@ -2717,13 +2718,6 @@ public partial class SpotlightWindow : Window
         {
             NotchMorphSnapshot.Visibility = Visibility.Collapsed;
             NotchMorphSnapshot.Opacity = 0;
-            if (ShellLeftEar != null) { ShellLeftEar.Opacity = 0; ShellLeftEar.Visibility = Visibility.Collapsed; }
-            if (ShellRightEar != null) { ShellRightEar.Opacity = 0; ShellRightEar.Visibility = Visibility.Collapsed; }
-        }
-        else
-        {
-            if (ShellLeftEar != null) ShellLeftEar.Visibility = Visibility.Visible;
-            if (ShellRightEar != null) ShellRightEar.Visibility = Visibility.Visible;
         }
         ShellContent.Opacity = 0;
         ContentTranslate.Y = 8;
@@ -2806,6 +2800,7 @@ public partial class SpotlightWindow : Window
     {
         PlaySpotlightClickSfx();
         int generation = ++_animationGeneration;
+        double currentEarOpacity = ShellLeftEar?.Opacity ?? 0;
         MorphSnapshot current = FreezeCurrentMorphState();
         var target = GetSpotlightTarget();
 
@@ -2862,7 +2857,6 @@ public partial class SpotlightWindow : Window
         ShellCornerRadius = current.CornerRadius;
         ShellTopCornerRadius = current.TopCornerRadius;
         ShellContent.Opacity = current.ContentOpacity;
-        double currentEarOpacity = ShellLeftEar?.Opacity ?? 0;
         AnimateMorphEars(currentEarOpacity, 0, TimeSpan.FromMilliseconds(200), TimeSpan.Zero);
         ContentTranslate.Y = current.ContentTranslateY;
         ShellContent.Width = Math.Max(1, finalSize.Width
@@ -3305,6 +3299,7 @@ public partial class SpotlightWindow : Window
 
     private void ClearMorphAnimations()
     {
+        AnimateMorphEars(0, 0, TimeSpan.Zero, TimeSpan.Zero);
         Shell.BeginAnimation(OpacityProperty, null);
         ShellScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
         ShellScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
@@ -3386,7 +3381,11 @@ public partial class SpotlightWindow : Window
     private void AnimateMorphEars(double fromOpacity, double toOpacity, TimeSpan duration, TimeSpan beginTime)
     {
         if (ShellLeftEar == null || ShellRightEar == null) return;
-        if (IsLiquidGlassEnabled)
+        // Retire the exit clocks before setting bases; their held endpoint can
+        // otherwise bring the notch ears back on the next opening frame.
+        ShellLeftEar.BeginAnimation(OpacityProperty, null);
+        ShellRightEar.BeginAnimation(OpacityProperty, null);
+        if (IsLiquidGlassEnabled || (fromOpacity == 0 && toOpacity == 0))
         {
             ShellLeftEar.Opacity = 0;
             ShellRightEar.Opacity = 0;
@@ -3397,8 +3396,6 @@ public partial class SpotlightWindow : Window
 
         ShellLeftEar.Visibility = Visibility.Visible;
         ShellRightEar.Visibility = Visibility.Visible;
-        ShellLeftEar.BeginAnimation(OpacityProperty, null);
-        ShellRightEar.BeginAnimation(OpacityProperty, null);
         ShellLeftEar.Opacity = fromOpacity;
         ShellRightEar.Opacity = fromOpacity;
 

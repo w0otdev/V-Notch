@@ -299,6 +299,7 @@ public sealed class SpotlightPersonalizationAndMorphTests
             Assert.True(double.IsNaN(window.Shell.Width));
             Assert.True(double.IsNaN(window.ContentRegion.Width));
             Assert.False(window.ContentRegion.ClipToBounds);
+            AssertMorphEarsHidden(window);
             window.HideSpotlight();
             await WpfFrameWaiter.UntilAsync(() => !window.IsSpotlightOpen, "Spotlight exit handoff completed", ct);
             Assert.False(Field<bool>(window, "_isClosing"));
@@ -319,6 +320,37 @@ public sealed class SpotlightPersonalizationAndMorphTests
             Assert.False(window.IsSpotlightOpen);
             window.ShowSpotlight();
             Assert.Equal("", window.SearchBox.Text);
+        }
+        finally { AnimationConfig.SetReduceMotion(previous); }
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReopeningSpotlightDoesNotRestoreNotchEars(bool reducedMotion) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        bool previous = AnimationConfig.ReduceMotion;
+        AnimationConfig.SetReduceMotion(false);
+        try
+        {
+            using var fixture = new SpotlightWindowFixture(
+                new NotchSettings { EnableSpotlightHistory = false, AutoCheckUpdates = false },
+                searchBackend: new EmptySearchBackend());
+            var window = fixture.Window;
+            window.MorphHostOverride = new MorphHost(snapshot: true);
+            window.ShowSpotlight();
+            await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_entranceActive"), "initial entrance completed", ct);
+            window.HideSpotlight();
+            await WpfFrameWaiter.UntilAsync(() => window.ShellLeftEar.Opacity > 0.1,
+                "notch ears visible during return morph", ct);
+            await WpfFrameWaiter.UntilAsync(() => !window.IsSpotlightOpen, "return morph completed", ct);
+            AssertMorphEarsHidden(window);
+
+            AnimationConfig.SetReduceMotion(reducedMotion);
+            window.ShowSpotlight();
+            AssertMorphEarsHidden(window);
+            await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_entranceActive"), "reopened entrance completed", ct);
+            AssertMorphEarsHidden(window);
         }
         finally { AnimationConfig.SetReduceMotion(previous); }
     });
@@ -386,6 +418,16 @@ public sealed class SpotlightPersonalizationAndMorphTests
         }
         finally { AnimationConfig.SetReduceMotion(previous); }
     });
+
+    private static void AssertMorphEarsHidden(SpotlightWindow window)
+    {
+        foreach (var ear in new[] { window.ShellLeftEar, window.ShellRightEar })
+        {
+            Assert.Equal(Visibility.Collapsed, ear.Visibility);
+            Assert.Equal(0, ear.Opacity);
+            Assert.False(ear.HasAnimatedProperties);
+        }
+    }
 
     private static void AssertShellFits(SpotlightWindow window)
     {
