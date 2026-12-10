@@ -75,7 +75,8 @@ internal static class ServicePrewarmer
         {
             try
             {
-                await Task.Delay(250).ConfigureAwait(false);
+                // WPF releases closed-window composition resources on later frames.
+                await Task.Delay(2000).ConfigureAwait(false);
                 TrimWorkingSetIfRunningApp();
             }
             finally
@@ -94,9 +95,11 @@ internal static class ServicePrewarmer
 
         try
         {
+            // These lifecycle calls discard UI/cache graphs; Optimized may skip
+            // collection and leave them occupying old-generation heap regions.
             System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
                 System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: true);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: false, compacting: true);
             _ = VNotch.Interop.ImagingNative.TrimWorkingSet();
         }
         catch (Exception ex)

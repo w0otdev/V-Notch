@@ -38,13 +38,14 @@
     <!-- Native libraries are already deployed beside the app. Avoid extracting
          another per-version copy, and share runtime DLLs with the uninstaller. -->
     <IncludeNativeLibrariesForSelfExtract>false</IncludeNativeLibrariesForSelfExtract>
-    <!-- Reduce the installed single-file executable without trimming WPF,
-         reflection, COM interop or CPU/GPU translation backends. -->
-    <EnableCompressionInSingleFile Condition="'$(Configuration)' == 'Release' And '$(SelfContained)' == 'true'">true</EnableCompressionInSingleFile>
+    <!-- NSIS/7-Zip compresses the payload once. Inner assembly compression
+         worsens setup compression and requires private decompression buffers
+         instead of memory-mapping assemblies from the installed executable. -->
+    <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
     <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
-    <Version>2.6.0</Version>
-    <AssemblyVersion>2.6.0.0</AssemblyVersion>
-    <FileVersion>2.6.0.0</FileVersion>
+    <Version>2.6.1</Version>
+    <AssemblyVersion>2.6.1.0</AssemblyVersion>
+    <FileVersion>2.6.1.0</FileVersion>
     <Authors>w0otdev, viper1aa</Authors>
     <Company>V-Notch</Company>
     <Product>V-Notch</Product>

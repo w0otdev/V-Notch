@@ -111,6 +111,17 @@ public partial class SettingsWindow
         int matchCount = 0;
         if (rowCount > 0)
         {
+            Span<SettingsStoreSafeHandle.VnSettingsSearchRowSpan> searchableRows = rowCount <= 128
+                ? stackalloc SettingsStoreSafeHandle.VnSettingsSearchRowSpan[rowCount]
+                : new SettingsStoreSafeHandle.VnSettingsSearchRowSpan[rowCount];
+            _searchRowSpans.AsSpan(0, rowCount).CopyTo(searchableRows);
+            // Inactive settings must not suppress visible results in a weaker match tier.
+            for (int i = 0; i < rowCount; i++)
+            {
+                if (IsRowHiddenByInactiveAncestor(_searchRows[i]))
+                    searchableRows[i] = default;
+            }
+
             int maxQueryBytes = Encoding.UTF8.GetMaxByteCount(query.Length);
             byte[]? rentedQuery = maxQueryBytes > 512 ? ArrayPool<byte>.Shared.Rent(maxQueryBytes) : null;
             Span<byte> queryUtf8 = rentedQuery is null ? stackalloc byte[512] : rentedQuery;
@@ -119,7 +130,7 @@ public partial class SettingsWindow
                 int queryLen = Encoding.UTF8.GetBytes(query, queryUtf8);
                 SettingsSearchNative.EvalBatch(
                     _searchArenaUtf8.AsSpan(0, _searchArenaLen),
-                    _searchRowSpans.AsSpan(0, rowCount),
+                    searchableRows,
                     queryUtf8[..queryLen],
                     matchResults,
                     out matchCount);
@@ -304,6 +315,29 @@ public partial class SettingsWindow
     {
         var parts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         CollectPrimaryTitleText(root, parts);
+        var titleStyle = FindResource("SettingTitleText") as Style;
+        // Nested controls and choices identify the setting, just like the first heading.
+        foreach (var element in FindVisualChildren<FrameworkElement>(root))
+        {
+            switch (element)
+            {
+                case TextBlock textBlock when textBlock.Style == titleStyle:
+                    AddAllTranslations(textBlock.Text, parts);
+                    break;
+                case CheckBox checkBox when checkBox.Content is string checkText:
+                    AddAllTranslations(checkText, parts);
+                    break;
+                case ElasticSlider slider:
+                    AddAllTranslations(slider.Label, parts);
+                    break;
+                case ItemsControl itemsControl:
+                    foreach (object item in itemsControl.Items)
+                        AddSearchItemText(item, parts);
+                    if (ReferenceEquals(itemsControl, LanguageCombo))
+                        AddLanguageSearchTerms(parts);
+                    break;
+            }
+        }
         return string.Join(" ", parts);
     }
 

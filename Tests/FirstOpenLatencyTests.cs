@@ -111,6 +111,37 @@ public sealed class FirstOpenLatencyTests(ITestOutputHelper output)
     });
 
     [Fact]
+    public void ClosingSettingsDoesNotPrepareAnotherWindowUntilTargetedAgain() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = Create();
+        var window = fixture.Window;
+        window.Show();
+        await WpfFrameWaiter.UntilAsync(() => !Animating(window) && window.CoreModulesStarted,
+            "notch startup finishes", ct);
+
+        window.OpenAppSettings(false);
+        var settings = Assert.IsType<SettingsWindow>(window.SettingsPreparation.Active);
+        settings.Close();
+        Assert.False(window.SettingsPreparation.HasPendingPreparation);
+        await WpfFrameWaiter.UntilAsync(() => !Animating(window), "settings return settles", ct);
+        await window.Dispatcher.InvokeAsync(static () => { }, DispatcherPriority.ApplicationIdle, ct);
+
+        Assert.Null(window.SettingsPreparation.Active);
+        Assert.Null(window.SettingsPreparation.Prepared);
+        Assert.False(window.SettingsPreparation.HasSnapshot);
+        Assert.False(window.SettingsPreparation.HasExpiry);
+        Assert.Empty(Application.Current.Windows.OfType<SettingsWindow>());
+
+        window.SettingsPreparation.Schedule();
+        await WpfFrameWaiter.UntilAsync(() =>
+            window.SettingsPreparation.Prepared is SettingsWindow { IsLoaded: true, IsVisible: false },
+            "targeting settings still prepares the next open", ct);
+        Assert.NotSame(settings, window.SettingsPreparation.Prepared);
+        window.OpenAppSettings(false);
+        Assert.True(window.SettingsPreparation.Active?.IsVisible);
+    });
+
+    [Fact]
     public void ExpiredSettingsPreparationReleasesTheWindowAndCanBePreparedAgain() => SharedStaTestRunner.RunAsync(async ct =>
     {
         await using var fixture = Create();

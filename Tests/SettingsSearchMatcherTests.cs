@@ -196,6 +196,47 @@ public sealed class SettingsSearchMatcherTests
         Assert.True(titleMatch > descMatch);
     }
 
+    [Theory]
+    [InlineData("Microphone", "Microphone input", "Privacy microphone input", "camera", false)]
+    [InlineData("Height", "Adjust height", "Appearance adjust height", "appearance width", false)]
+    [InlineData("Weather", "Show current weather", "System show current weather", "sc", false)]
+    [InlineData("Mapping", "Configure mapping", "Behavior configure mapping", "pin", false)]
+    [InlineData("Opacity", "Adjust transparency", "Appearance adjust transparency", "transparency", true)]
+    [InlineData("Liquid Glass Blur", "Adjust blur", "Appearance adjust blur", "lgb", true)]
+    public void RowSearchUsesPreciseKeywordsAndAliases(string title, string content, string combined, string query, bool expected)
+    {
+        int score = SettingsSearchMatcher.GetRowMatchScore(
+            SettingsSearchMatcher.Normalize(title),
+            SettingsSearchMatcher.Normalize(content),
+            SettingsSearchMatcher.Normalize(combined),
+            SettingsSearchMatcher.Normalize(query));
+
+        Assert.Equal(expected, score > 0);
+    }
+
+    [Theory]
+    [InlineData("opacity", "adjust transparency", "appearance adjust transparency", "appearance opactiy", true, true)]
+    [InlineData("opacity", "adjust transparency", "appearance adjust transparency", "appearance opactiy", false, false)]
+    [InlineData("opacity", "adjust transparency", "appearance adjust transparency", "appearnace opactiy", true, false)]
+    [InlineData("width", "horizontal size", "appearance horizontal size", "appearance horizontal width", false, true)]
+    [InlineData("width", "horizontal size", "", "width horizontal", false, true)]
+    public void RowSearchCombinesFieldsWithoutDroppingQueryWords(
+        string title, string content, string combined, string query, bool allowFuzzy, bool expected)
+    {
+        int score = SettingsSearchMatcher.GetRowMatchScore(title, content, combined, query, allowFuzzy);
+
+        Assert.Equal(expected, score > 0);
+    }
+
+    [Fact]
+    public void ExactSettingNameOutranksPrefixWithMoreDescriptionMatches()
+    {
+        int exact = SettingsSearchMatcher.GetRowMatchScore("clock", "choose a style", "appearance choose a style", "clock");
+        int prefix = SettingsSearchMatcher.GetRowMatchScore("clockwise animation", "clockwise motion", "appearance clockwise motion", "clock");
+
+        Assert.True(exact > prefix);
+    }
+
     private static string FindRepositoryRoot()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);

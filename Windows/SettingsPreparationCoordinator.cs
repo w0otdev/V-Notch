@@ -15,6 +15,7 @@ internal sealed class SettingsPreparationCoordinator(Dispatcher dispatcher, Func
     private UiScheduledTimer? _settingsPreparationExpiry;
 
     internal SettingsWindow? Prepared => _preparedSettingsWindow;
+    internal bool HasPendingPreparation => _settingsPreparationScheduled && _preparedSettingsWindow == null;
     internal bool HasSnapshot => _preparedSettingsSnapshot != null;
     internal bool HasExpiry => _settingsPreparationExpiry != null;
 

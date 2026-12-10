@@ -2387,6 +2387,84 @@ public sealed class SettingsWindowControlTests
     });
 
     [Fact]
+    public void ExpandSearchExcludesUnrelatedSettingsMentioningExpandedNotch() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        window.ExecuteSearch("expand");
+
+        Assert.NotEmpty(window.SearchResultsStack.Children);
+        Assert.True(window.SearchResultsStack.IsAncestorOf(window.HoverExpandCheck));
+        Assert.True(window.SearchResultsStack.IsAncestorOf(window.ExpandedWidgetLabel));
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.BatterySourceRow));
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.EnableWeatherCheck));
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.SpotifyLyricsRow));
+
+        window.ExecuteSearch("clock");
+        Assert.True(window.SearchResultsStack.IsAncestorOf(window.WidgetCombo));
+        window.ExecuteSearch("expand");
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.EnableWeatherCheck));
+        window.ExitSearchMode();
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.HoverExpandCheck));
+    });
+
+    [Fact]
+    public void HiddenTitleMatchesDoNotSuppressVisibleDescriptionResults() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        var style = (Style)window.FindResource("SettingRowBorder");
+        var hidden = new StackPanel { Visibility = Visibility.Collapsed };
+        var titleMatch = new Border { Style = style, Child = new TextBlock { Text = "searchspecifictoken" } };
+        hidden.Children.Add(titleMatch);
+        var content = new StackPanel();
+        content.Children.Add(new TextBlock { Text = "Other setting" });
+        content.Children.Add(new TextBlock { Text = "Description searchspecifictoken" });
+        var visible = new Border { Style = style, Child = content };
+        window.PanelAppearance.Children.Add(hidden);
+        window.PanelAppearance.Children.Add(visible);
+
+        window.ExecuteSearch("searchspecifictoken");
+
+        Assert.Contains(visible, window.SearchResultsStack.Children.Cast<UIElement>());
+        Assert.DoesNotContain(titleMatch, window.SearchResultsStack.Children.Cast<UIElement>());
+        hidden.Visibility = Visibility.Visible;
+        window.ExecuteSearch("searchspecifictoken");
+        Assert.Contains(titleMatch, window.SearchResultsStack.Children.Cast<UIElement>());
+        Assert.DoesNotContain(visible, window.SearchResultsStack.Children.Cast<UIElement>());
+    });
+
+    [Theory]
+    [InlineData("label")]
+    [InlineData("toggle")]
+    [InlineData("slider")]
+    public void NestedSettingNamesRemainSearchableAlongsideTopLevelMatches(string kind) => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        var style = (Style)window.FindResource("SettingRowBorder");
+        FrameworkElement nested = kind switch
+        {
+            "label" => new TextBlock { Text = "nestedsearchlabel", Style = (Style)window.FindResource("SettingTitleText") },
+            "toggle" => new CheckBox { Content = "nestedsearchlabel" },
+            "slider" => new ElasticSlider { Label = "nestedsearchlabel" },
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+        var content = new StackPanel();
+        content.Children.Add(new TextBlock { Text = "Parent setting" });
+        content.Children.Add(nested);
+        var parentRow = new Border { Style = style, Child = content };
+        var directRow = new Border { Style = style, Child = new TextBlock { Text = "nestedsearchlabel" } };
+        window.PanelAppearance.Children.Add(parentRow);
+        window.PanelAppearance.Children.Add(directRow);
+
+        window.ExecuteSearch("nestedsearchlabel");
+
+        Assert.Contains(parentRow, window.SearchResultsStack.Children.Cast<UIElement>());
+        Assert.Contains(directRow, window.SearchResultsStack.Children.Cast<UIElement>());
+    });
+
+    [Fact]
     public void RepeatedSettingsQueriesReuseTextAndKeepUnchangedRowsAttached() => SharedStaTestRunner.Run(() =>
     {
         using var fixture = new Fixture();

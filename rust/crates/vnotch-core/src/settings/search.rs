@@ -9,6 +9,8 @@ use crate::seam::UnicodeNormalizer;
 pub const MAX_BATCH_MATCHES: usize = 512;
 const MAX_WORDS: usize = 512;
 const MAX_LEVENSHTEIN_WORD_LEN: usize = 62;
+// A field scores at most 912; description/context can only break ties between title scores.
+const TITLE_SCORE_WEIGHT: i32 = 1024;
 
 /// Pure-Rust compatibility + lowercase normalizer fallback used when no OS seam is supplied.
 #[derive(Debug, Default, Clone, Copy)]
@@ -208,7 +210,8 @@ pub fn is_match(source: &str, query: &str, normalizer: Option<&dyn UnicodeNormal
     get_normalized_score(&ns, &nq, true) > 0
 }
 
-/// Evaluates up to `512` matching rows in `arena`, retrying with fuzzy matching if pass 1 finds 0 hits.
+/// Prefers literal title matches, then broader exact matches, then fuzzy titles/content.
+/// Returns up to `512` rows from the strongest available match tier.
 #[must_use]
 pub fn evaluate_batch(
     arena: &str,
@@ -356,7 +359,9 @@ struct BatchEvalState<'a, 'q> {
     exact_ctx: QueryContext<'q>,
     fuzzy_ctx: QueryContext<'q>,
     scratch: Vec<&'a str>,
+    title_matches: Vec<SearchMatchResult>,
     exact_matches: Vec<SearchMatchResult>,
+    fuzzy_title_matches: Vec<SearchMatchResult>,
     fuzzy_matches: Vec<SearchMatchResult>,
 }
 
@@ -378,16 +383,22 @@ fn run_exact_then_fuzzy(
             ..exact_ctx
         },
         scratch: Vec::with_capacity(64),
+        title_matches: Vec::with_capacity(32),
         exact_matches: Vec::with_capacity(rows.len().min(MAX_BATCH_MATCHES)),
+        fuzzy_title_matches: Vec::with_capacity(32),
         fuzzy_matches: Vec::with_capacity(32),
     };
     for (idx, span) in rows.iter().enumerate() {
         eval_single_row(idx, span_row(arena, span), &mut st);
     }
-    let mut matches = if st.exact_matches.is_empty() {
-        st.fuzzy_matches
-    } else {
+    let mut matches = if !st.title_matches.is_empty() {
+        st.title_matches
+    } else if !st.exact_matches.is_empty() {
         st.exact_matches
+    } else if !st.fuzzy_title_matches.is_empty() {
+        st.fuzzy_title_matches
+    } else {
+        st.fuzzy_matches
     };
     matches.sort_unstable_by(|a, b| {
         b.score
@@ -423,6 +434,14 @@ pub(crate) struct QueryContext<'a> {
     pub(crate) allow_fuzzy: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchField {
+    // Spotlight also uses the general scorer and keeps its existing topic matching.
+    General,
+    Title,
+    Content,
+}
+
 fn eval_single_row<'a>(idx: usize, row: NormalizedRow<'a>, st: &mut BatchEvalState<'a, '_>) {
     st.scratch.clear();
     let t_end = push_split_spaces(row.title, &mut st.scratch);
@@ -432,7 +451,7 @@ fn eval_single_row<'a>(idx: usize, row: NormalizedRow<'a>, st: &mut BatchEvalSta
         (row.content, &st.scratch[t_end..c_end]),
         &st.exact_ctx,
     );
-    let m_end = if !row.combined.is_empty() && direct_exact < 9500 {
+    let m_end = if direct_exact < TITLE_SCORE_WEIGHT {
         push_split_spaces(row.combined, &mut st.scratch)
     } else {
         c_end
@@ -440,20 +459,44 @@ fn eval_single_row<'a>(idx: usize, row: NormalizedRow<'a>, st: &mut BatchEvalSta
     let exact_score = combine_with_combined(
         direct_exact,
         row.combined,
-        &st.scratch[c_end..m_end],
+        &st.scratch[..m_end],
         &st.exact_ctx,
     );
     if exact_score > 0 {
+        // A name match should not pull in every description mentioning the same UI surface.
+        if st
+            .exact_ctx
+            .words
+            .iter()
+            .all(|&word| best_direct_word_score(&st.scratch[..t_end], word, false) > 0)
+        {
+            push_match(&mut st.title_matches, idx, exact_score);
+        }
         push_match(&mut st.exact_matches, idx, exact_score);
         return;
     }
-    if st.exact_matches.is_empty() && st.fuzzy_matches.len() < MAX_BATCH_MATCHES {
-        let fuzzy_score = compute_direct_score(
+    if st.exact_matches.is_empty() {
+        let direct_fuzzy = compute_direct_score(
             (row.title, &st.scratch[..t_end]),
             (row.content, &st.scratch[t_end..c_end]),
             &st.fuzzy_ctx,
         );
+        let fuzzy_score = combine_with_combined(
+            direct_fuzzy,
+            row.combined,
+            &st.scratch[..m_end],
+            &st.fuzzy_ctx,
+        );
         if fuzzy_score > 0 {
+            if score_word_slice(
+                row.title,
+                &st.scratch[..t_end],
+                &st.fuzzy_ctx,
+                SearchField::Title,
+            ) > 0
+            {
+                push_match(&mut st.fuzzy_title_matches, idx, fuzzy_score);
+            }
             push_match(&mut st.fuzzy_matches, idx, fuzzy_score);
         }
     }
@@ -462,6 +505,16 @@ fn eval_single_row<'a>(idx: usize, row: NormalizedRow<'a>, st: &mut BatchEvalSta
 fn push_match(out: &mut Vec<SearchMatchResult>, row_index: usize, score: i32) {
     if out.len() < MAX_BATCH_MATCHES {
         out.push(SearchMatchResult { row_index, score });
+        return;
+    }
+    // The cap must not discard a better result just because its row was indexed later.
+    if let Some((worst_index, worst)) = out.iter().enumerate().min_by(|(_, a), (_, b)| {
+        a.score
+            .cmp(&b.score)
+            .then_with(|| b.row_index.cmp(&a.row_index))
+    }) && score > worst.score
+    {
+        out[worst_index] = SearchMatchResult { row_index, score };
     }
 }
 
@@ -483,15 +536,15 @@ fn compute_direct_score(
     let title_score = if title.1.is_empty() {
         0
     } else {
-        score_word_slice(title.0, title.1, q_ctx)
+        score_word_slice(title.0, title.1, q_ctx, SearchField::Title)
     };
     let content_score = if content.1.is_empty() {
         0
     } else {
-        score_word_slice(content.0, content.1, q_ctx)
+        score_word_slice(content.0, content.1, q_ctx, SearchField::Content)
     };
     if title_score > 0 || content_score > 0 {
-        title_score * 16 + content_score * 10 + 1
+        title_score * TITLE_SCORE_WEIGHT + content_score + 1
     } else {
         0
     }
@@ -503,15 +556,12 @@ fn combine_with_combined(
     combined_words: &[&str],
     q_ctx: &QueryContext<'_>,
 ) -> i32 {
-    if combined_words.is_empty() || direct >= 9500 {
+    if combined_words.is_empty() || direct >= TITLE_SCORE_WEIGHT {
         return direct;
     }
-    let no_fuzzy = QueryContext {
-        allow_fuzzy: false,
-        ..*q_ctx
-    };
-    let combined_score = score_word_slice(combined_str, combined_words, &no_fuzzy);
-    direct.max(combined_score * 10)
+    let combined_score =
+        score_word_slice(combined_str, combined_words, q_ctx, SearchField::Content);
+    direct.max(combined_score)
 }
 
 fn score_row_with_query_words<'a>(
@@ -527,11 +577,11 @@ fn score_row_with_query_words<'a>(
         (row.content, &scratch[t_end..c_end]),
         q_ctx,
     );
-    if row.combined.is_empty() || direct >= 9500 {
+    if direct >= TITLE_SCORE_WEIGHT {
         return direct;
     }
     let m_end = push_split_spaces(row.combined, scratch);
-    combine_with_combined(direct, row.combined, &scratch[c_end..m_end], q_ctx)
+    combine_with_combined(direct, row.combined, &scratch[..m_end], q_ctx)
 }
 
 pub(crate) fn score_with_query_words<'a>(
@@ -544,7 +594,7 @@ pub(crate) fn score_with_query_words<'a>(
     if source_words.is_empty() {
         return 0;
     }
-    score_word_slice(norm_source, source_words, q_ctx)
+    score_word_slice(norm_source, source_words, q_ctx, SearchField::General)
 }
 
 fn push_split_spaces<'a>(text: &'a str, out: &mut Vec<&'a str>) -> usize {
@@ -568,9 +618,15 @@ fn push_split_spaces<'a>(text: &'a str, out: &mut Vec<&'a str>) -> usize {
     out.len()
 }
 
-fn score_word_slice(norm_source: &str, source_words: &[&str], q_ctx: &QueryContext<'_>) -> i32 {
+fn score_word_slice(
+    norm_source: &str,
+    source_words: &[&str],
+    q_ctx: &QueryContext<'_>,
+    field: SearchField,
+) -> i32 {
     if q_ctx.words.len() == 1 {
-        let (word_score, _) = word_match_score(source_words, q_ctx.words[0], q_ctx.allow_fuzzy);
+        let (word_score, _) =
+            word_match_score(source_words, q_ctx.words[0], q_ctx.allow_fuzzy, field);
         if word_score == 0 {
             return 0;
         }
@@ -579,7 +635,7 @@ fn score_word_slice(norm_source: &str, source_words: &[&str], q_ctx: &QueryConte
     }
     let (mut weakest, mut total_score, mut exact_matches, mut fuzzy_matches) = (1000, 0, 0, 0);
     for &qw in q_ctx.words {
-        let (word_score, is_fuzzy) = word_match_score(source_words, qw, q_ctx.allow_fuzzy);
+        let (word_score, is_fuzzy) = word_match_score(source_words, qw, q_ctx.allow_fuzzy, field);
         if word_score == 0 || (is_fuzzy && fuzzy_matches >= 1) {
             return 0;
         }
@@ -601,15 +657,23 @@ fn word_match_score(
     source_words: &[&str],
     qw: PreparedQueryWord<'_>,
     allow_fuzzy: bool,
+    field: SearchField,
 ) -> (i32, bool) {
-    let best = best_direct_word_score(source_words, qw);
+    let best = best_direct_word_score(source_words, qw, field == SearchField::General);
     if best > 0 {
         return (best, false);
     }
-    if matches_acronym_initials(source_words, qw) {
+    if matches!(field, SearchField::General | SearchField::Title)
+        && matches_acronym_initials(source_words, qw)
+    {
         return (210, false);
     }
-    if matches_semantic_synonym(source_words, qw) {
+    let synonym_match = if field == SearchField::General {
+        matches_semantic_synonym(source_words, qw)
+    } else {
+        matches_settings_synonym(source_words, qw.word)
+    };
+    if synonym_match {
         return (185, false);
     }
     if allow_fuzzy {
@@ -646,10 +710,16 @@ fn word_contains_fast(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn best_direct_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> i32 {
+fn best_direct_word_score(
+    source_words: &[&str],
+    qw: PreparedQueryWord<'_>,
+    allow_short_substrings: bool,
+) -> i32 {
     let query_word = qw.word;
     let qw_bytes = query_word.len();
     let qw_len = qw.char_len;
+    // Keep compound-word searches while rejecting short fragments such as "pin" in "mapping".
+    let min_substring_len = if allow_short_substrings { 3 } else { 5 };
     let mut best = 0;
     for (idx, &sw) in source_words.iter().enumerate() {
         if sw.len() < qw_bytes {
@@ -669,7 +739,7 @@ fn best_direct_word_score(source_words: &[&str], qw: PreparedQueryWord<'_>) -> i
             let sw_len = char_len(sw).max(1);
             let cov = i32::try_from((qw_len * 70) / sw_len).unwrap_or(70);
             best = best.max(320 + cov + pos_bonus);
-        } else if qw_len >= 3 && word_contains_fast(sw, query_word) {
+        } else if qw_len >= min_substring_len && word_contains_fast(sw, query_word) {
             let sw_len = char_len(sw).max(1);
             let cov = i32::try_from((qw_len * 45) / sw_len).unwrap_or(45);
             best = best.max(230 + cov + (pos_bonus / 2));
@@ -868,6 +938,30 @@ fn matches_acronym_initials(source_words: &[&str], qw: PreparedQueryWord<'_>) ->
             .iter()
             .zip(qw.word.chars())
             .all(|(sw, qc)| sw.starts_with(qc))
+    })
+}
+
+// Equivalent setting names only: related features (camera/microphone, width/height) differ.
+const SETTINGS_SYNONYM_GROUPS: &[&[&str]] = &[
+    &["hotkey", "shortcut", "keybind"],
+    &["audio", "sound"],
+    &["microphone", "mic"],
+    &["camera", "webcam"],
+    &["theme", "skin"],
+    &["fps", "framerate"],
+    &["password", "passcode"],
+    &["startup", "autostart", "boot"],
+    &["translate", "translation"],
+    &["update", "upgrade"],
+    &["subtitle", "subtitles", "caption", "captions"],
+    &["opacity", "transparency"],
+    &["size", "dimension", "dimensions"],
+    &["lyric", "lyrics"],
+];
+
+fn matches_settings_synonym(source_words: &[&str], query_word: &str) -> bool {
+    SETTINGS_SYNONYM_GROUPS.iter().any(|group| {
+        group.contains(&query_word) && source_words.iter().any(|word| group.contains(word))
     })
 }
 
@@ -1103,6 +1197,235 @@ mod tests {
         assert_eq!(out.matches.len(), 512);
         assert_eq!(out.matches[0].row_index, 0);
         assert_eq!(out.matches[7].row_index, 7);
+    }
+
+    fn search_rows(rows: &[(&str, &str, &str)], query: &str) -> Vec<usize> {
+        let mut arena = String::new();
+        let mut spans = Vec::new();
+        for &(title, content, section) in rows {
+            let (text, mut span) = normalize_row(title, content, section, None);
+            let offset = arena.len();
+            span.title_offset += offset;
+            span.content_offset += offset;
+            span.combined_offset += offset;
+            arena.push_str(&text);
+            spans.push(span);
+        }
+        evaluate_batch(&arena, &spans, query, None)
+            .matches
+            .iter()
+            .map(|entry| entry.row_index)
+            .collect()
+    }
+
+    #[test]
+    fn expand_search_excludes_incidental_description_matches() {
+        let rows = [
+            (
+                "Battery source",
+                "Choose which battery appears in the expanded notch",
+                "Devices",
+            ),
+            (
+                "Enable weather",
+                "Show current weather in the expanded notch",
+                "System",
+            ),
+            (
+                "Show Spotify lyrics",
+                "Display synced lyrics inside the expanded notch",
+                "Advanced",
+            ),
+            (
+                "Expand on hover",
+                "Expand the notch automatically when hovering near it",
+                "Behavior",
+            ),
+            (
+                "Expand Delay",
+                "How long to wait before the notch expands",
+                "Behavior",
+            ),
+            (
+                "Reopen last view on expand",
+                "Restore the last opened view",
+                "Behavior",
+            ),
+            (
+                "Expanded widget",
+                "Choose which widget shows in the expanded notch",
+                "Appearance",
+            ),
+        ];
+        for query in ["expand", "expnad"] {
+            let mut matches = search_rows(&rows, query);
+            matches.sort_unstable();
+            assert_eq!(matches, [3, 4, 5, 6], "query={query}");
+        }
+    }
+
+    #[test]
+    fn literal_titles_take_priority_over_broad_synonyms_and_sections() {
+        let rows = [
+            ("Height", "Adjust the height", "Appearance"),
+            ("Width", "Adjust the width", "Appearance"),
+            ("Corner radius", "Round the corners", "Appearance"),
+        ];
+        assert_eq!(search_rows(&rows, "width"), [1]);
+        assert_eq!(search_rows(&rows, "height"), [0]);
+    }
+
+    #[test]
+    fn title_matches_survive_a_full_batch_of_description_matches() {
+        let mut rows = vec![
+            (
+                "Battery source",
+                "Show battery in the expanded notch",
+                "Devices"
+            );
+            MAX_BATCH_MATCHES
+        ];
+        rows.push(("Expand on hover", "Open the notch", "Behavior"));
+        for query in ["expand", "expnad"] {
+            assert_eq!(search_rows(&rows, query), [MAX_BATCH_MATCHES]);
+        }
+    }
+
+    #[test]
+    fn search_falls_back_to_descriptions_options_and_sections() {
+        let rows = [
+            (
+                "Expanded widget",
+                "Choose a widget Clock Calendar",
+                "Appearance",
+            ),
+            (
+                "Enable weather",
+                "Enter a city name for the forecast",
+                "System",
+            ),
+        ];
+        for query in ["clock", "appearance clock", "widget clock"] {
+            assert_eq!(search_rows(&rows, query), [0], "query={query}");
+        }
+        assert_eq!(search_rows(&rows, "forecast"), [1]);
+        assert!(search_rows(&rows, "widget battery").is_empty());
+    }
+
+    #[test]
+    fn localized_title_matches_still_ignore_diacritics_and_word_order() {
+        let rows = [
+            ("Thời tiết", "Hiển thị trong notch mở rộng", "Hệ thống"),
+            ("Mở rộng khi di chuột", "Tự động mở notch", "Hành vi"),
+            ("アニメーション速度", "ノッチの動作速度を設定します", "一般"),
+        ];
+        assert_eq!(search_rows(&rows, "rong mo"), [1]);
+        assert_eq!(search_rows(&rows, "速度"), [2]);
+    }
+
+    #[test]
+    fn settings_reject_related_topics_and_accidental_word_fragments() {
+        for (title, query) in [
+            ("Microphone", "camera"),
+            ("Height", "width"),
+            ("History", "clipboard"),
+            ("Language", "translate"),
+            ("Spotify", "lyrics"),
+            ("Password", "pin"),
+            ("Separate", "rate"),
+            ("Mapping", "pin"),
+            ("Update", "cap"),
+        ] {
+            assert!(
+                search_rows(&[(title, title, "Settings")], query).is_empty(),
+                "{title}: {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn section_qualified_queries_still_require_the_setting_keyword() {
+        let rows = [
+            ("Width", "Adjust the width", "Appearance"),
+            ("Height", "Adjust the height", "Appearance"),
+            ("Blur", "Change blur intensity", "Appearance"),
+        ];
+        for query in ["appearance width", "width appearance"] {
+            assert_eq!(search_rows(&rows, query), [0], "query={query}");
+        }
+        assert_eq!(search_rows(&rows, "appearance height"), [1]);
+        assert_eq!(search_rows(&rows, "appearance blur"), [2]);
+        assert!(search_rows(&rows, "appearance camera").is_empty());
+    }
+
+    #[test]
+    fn settings_keep_precise_aliases_and_title_acronyms() {
+        for (title, query) in [
+            ("Hotkey", "shortcut"),
+            ("Webcam", "camera"),
+            ("Opacity", "transparency"),
+            ("Subtitles", "captions"),
+            ("Hide on fullscreen", "screen"),
+            ("Liquid Glass Blur", "lgb"),
+        ] {
+            assert_eq!(
+                search_rows(&[(title, title, "Settings")], query),
+                [0],
+                "{title}: {query}"
+            );
+        }
+        assert!(search_rows(&[("Weather", "Show current weather", "System")], "sc").is_empty());
+    }
+
+    #[test]
+    fn general_search_keeps_its_existing_topic_and_substring_matching() {
+        assert!(get_normalized_score("microphone", "camera", false) > 0);
+        assert!(get_normalized_score("separate", "rate", false) > 0);
+    }
+
+    #[test]
+    fn multiword_queries_can_span_title_description_and_section_with_one_typo() {
+        let rows = [
+            ("Opacity", "Adjust transparency", "Appearance"),
+            ("Width", "Horizontal size", "Appearance"),
+            ("Microphone", "Input volume", "Privacy"),
+        ];
+        for query in [
+            "appearance opactiy",
+            "opactiy appearance",
+            "appearnace opacity",
+        ] {
+            assert_eq!(search_rows(&rows, query), [0], "query={query}");
+        }
+        for query in ["width horizontal", "appearance horizontal width"] {
+            assert_eq!(search_rows(&rows, query), [1], "query={query}");
+        }
+        for query in ["appearnace opactiy", "appearance unknown", "width opactiy"] {
+            assert!(search_rows(&rows, query).is_empty(), "query={query}");
+        }
+    }
+
+    #[test]
+    fn exact_title_ranks_above_prefix_despite_description_matches() {
+        let rows = [
+            ("Clockwise animation", "Clockwise motion", "Appearance"),
+            ("Clock", "Choose a style", "Appearance"),
+        ];
+        assert_eq!(search_rows(&rows, "clock"), [1, 0]);
+    }
+
+    #[test]
+    fn batch_limit_keeps_the_best_matches_and_preserves_tie_order() {
+        let mut rows =
+            vec![("Clockwise animation", "Clockwise motion", "Appearance"); MAX_BATCH_MATCHES];
+        rows.push(("Clock", "Choose a style", "Appearance"));
+        let matches = search_rows(&rows, "clock");
+        assert_eq!(matches.len(), MAX_BATCH_MATCHES);
+        assert_eq!(matches[0], MAX_BATCH_MATCHES);
+        assert_eq!(
+            &matches[1..],
+            (0..MAX_BATCH_MATCHES - 1).collect::<Vec<_>>()
+        );
     }
 
     fn miri_config() -> ProptestConfig {
