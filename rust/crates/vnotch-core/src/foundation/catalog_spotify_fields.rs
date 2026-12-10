@@ -189,6 +189,8 @@ pub(super) fn classify_spotify_key(key: &str, depth: usize) -> SpotifyKeyMatch {
     }
 }
 
+// Keep the relaxed fallback out of the common exact-key parser path.
+#[inline(never)]
 fn classify_spotify_key_short_relaxed(key: &str, depth: usize) -> SpotifyKeyMatch {
     match key.len() {
         2..=4 => classify_spotify_key_2_to_4(key, depth),
