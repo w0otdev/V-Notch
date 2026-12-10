@@ -202,7 +202,8 @@ public partial class SettingsWindow
         foreach (var kvp in _navButtons)
         {
             bool isSearching = kvp.Key == NavSectionSearching;
-            kvp.Value.Visibility = Visibility.Visible;
+            // The content header already identifies search; an extra sidebar row causes overflow.
+            kvp.Value.Visibility = isSearching ? Visibility.Collapsed : Visibility.Visible;
             kvp.Value.IsHitTestVisible = isSearching;
             kvp.Value.Opacity = isSearching ? 1.0 : 0.35;
             UpdateNavButtonVisual(kvp.Value, isSearching, animate: false);
@@ -237,7 +238,7 @@ public partial class SettingsWindow
             searchButton.Visibility = Visibility.Collapsed;
         }
 
-        // Resolve the active indicator's slot after removing the Searching row.
+        // Restore the active indicator when returning to the previous section.
         NavItemsStack.UpdateLayout();
         ShowAllNavItems();
 

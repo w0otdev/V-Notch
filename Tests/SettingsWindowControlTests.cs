@@ -2387,6 +2387,52 @@ public sealed class SettingsWindowControlTests
     });
 
     [Fact]
+    public void SearchModeKeepsSidebarHeightAndScrollExtentUnchanged() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        window.Show();
+        window.NavigateToSection("Privacy");
+        window.SyncNavIndicators(animate: false);
+        window.UpdateLayout();
+        var sidebarScroll = Assert.IsType<ScrollViewer>(window.NavItemsHost.Parent);
+        double originalHeight = window.NavItemsStack.ActualHeight;
+        double originalExtent = sidebarScroll.ExtentHeight;
+        var originalScrollbar = sidebarScroll.ComputedVerticalScrollBarVisibility;
+        var originalAppearanceSlot = LayoutInformation.GetLayoutSlot(window.NavAppearance);
+        int originalRowCount = window.NavItemsStack.Children.OfType<Border>()
+            .Count(row => row.Visibility == Visibility.Visible);
+
+        foreach (string query in new[] { "opacity", "zzzzzz-no-setting-12345" })
+        {
+            window.ExecuteSearch(query);
+            window.UpdateLayout();
+
+            Assert.Equal(Visibility.Collapsed, window.NavSearching.Visibility);
+            Assert.Equal(Visibility.Collapsed, window.NavActiveIndicator.Visibility);
+            Assert.False(window.SelectionMotion.IsMoving);
+            Assert.Equal(originalRowCount, window.NavItemsStack.Children.OfType<Border>()
+                .Count(row => row.Visibility == Visibility.Visible));
+            Assert.Equal(originalHeight, window.NavItemsStack.ActualHeight, 3);
+            Assert.Equal(originalExtent, sidebarScroll.ExtentHeight, 3);
+            Assert.Equal(originalScrollbar, sidebarScroll.ComputedVerticalScrollBarVisibility);
+            Assert.Equal(originalAppearanceSlot, LayoutInformation.GetLayoutSlot(window.NavAppearance));
+            Assert.Equal(window.NavSearchingText.Text, window.SectionHeroTitle.Text);
+        }
+
+        window.ExitSearchMode();
+        window.SyncNavIndicators(animate: false);
+        window.UpdateLayout();
+
+        Assert.Equal("Privacy", window.ActiveSection);
+        Assert.Equal(Visibility.Visible, window.NavActiveIndicator.Visibility);
+        Assert.Equal(Visibility.Collapsed, window.NavSearching.Visibility);
+        Assert.Equal(originalExtent, sidebarScroll.ExtentHeight, 3);
+        Assert.Equal(LayoutInformation.GetLayoutSlot(window.NavPrivacy).Y + window.NavPrivacy.Margin.Top,
+            window.NavActiveIndicatorTranslate.Y, 3);
+    });
+
+    [Fact]
     public void ExpandSearchExcludesUnrelatedSettingsMentioningExpandedNotch() => SharedStaTestRunner.Run(() =>
     {
         using var fixture = new Fixture();

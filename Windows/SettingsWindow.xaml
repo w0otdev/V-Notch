@@ -1457,7 +1457,7 @@
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
-                        <!-- Fit every navigation item cleanly without Viewbox shrinking when search mode appears. -->
+                        <!-- Keep navigation scrollable when the window cannot fit every section. -->
                         <ScrollViewer Grid.Row="0"
                                       VerticalScrollBarVisibility="Auto"
                                       HorizontalScrollBarVisibility="Disabled"

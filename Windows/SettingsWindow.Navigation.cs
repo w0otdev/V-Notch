@@ -159,7 +159,13 @@ public partial class SettingsWindow
         string targetKey = _isSearchMode ? NavSectionSearching : _activeNav;
         if (_navButtons.TryGetValue(targetKey, out var activeBtn) && activeBtn.Visibility == Visibility.Visible)
         {
+            NavActiveIndicator.Visibility = Visibility.Visible;
             AnimateNavActiveIndicator(activeBtn, animate);
+        }
+        else
+        {
+            _navPill.Settle();
+            NavActiveIndicator.Visibility = Visibility.Collapsed;
         }
     }
 

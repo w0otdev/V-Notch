@@ -265,7 +265,7 @@ public partial class SettingsWindow
 
         var easeIn = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 6 };
         var easeInStrong = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 7 };
-        int fps = Math.Min(60, VNotch.Services.AnimationConfig.TargetFps);
+        int fps = VNotch.Services.AnimationConfig.TargetFps;
 
         var totalDur = TimeSpan.FromMilliseconds(520);
 

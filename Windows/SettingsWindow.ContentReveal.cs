@@ -66,7 +66,7 @@ public partial class SettingsWindow
         CollectVisibleComponents(page, new Rect(SettingsScrollViewer.RenderSize));
         if (_visibleRevealBatch.Count == 0) return;
         ApplyProgressiveBlurCascade(_visibleRevealBatch, _firstBatchDelay, direction: -1, isMenuList: false,
-            Math.Min(60, AnimationConfig.TargetFps), appendComponents: true);
+            AnimationConfig.TargetFps, appendComponents: true);
         _firstBatchDelay = 0;
     }
 

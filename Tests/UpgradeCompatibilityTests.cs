@@ -80,6 +80,46 @@ public sealed class UpgradeCompatibilityTests : IDisposable
         Assert.False(loaded.EnableSpotlight);
     }
 
+    [Theory]
+    [InlineData(13, true)]
+    [InlineData(13, false)]
+    [InlineData(14, true)]
+    [InlineData(15, true)]
+    public void UpgradeAndVersionSavePreserveAcceptedCanvasPreference(int version, bool enabled)
+    {
+        var path = Path.Combine(_directory, "settings.json");
+        var original = new NotchSettings
+        {
+            SettingsVersion = version,
+            LastRunVersion = "1.9.3",
+            EnableSpotifyCanvas = enabled,
+            AllowOnlineCanvas = enabled,
+            SpotifyCanvasConsentVersion = SpotifyCanvasConsent.CurrentNoticeVersion,
+            SpotifyCanvasBrightness = 0.45
+        };
+        File.WriteAllText(path, JsonSerializer.Serialize(original));
+        var originalBytes = File.ReadAllBytes(path);
+
+        SetupOperations.InitializeSettingsFile(path, "en");
+        Assert.Equal(originalBytes, File.ReadAllBytes(path));
+        using (var service = new SettingsService(path))
+        {
+            var upgraded = service.Load();
+            Assert.Equal(enabled, upgraded.EnableSpotifyCanvas);
+            Assert.Equal(enabled, upgraded.AllowOnlineCanvas);
+            upgraded.LastRunVersion = AppVersion.Current;
+            service.Save(upgraded);
+        }
+
+        using var reopened = new SettingsService(path);
+        var restored = reopened.Load();
+        Assert.Equal(enabled, restored.EnableSpotifyCanvas);
+        Assert.Equal(enabled, restored.AllowOnlineCanvas);
+        Assert.True(SpotifyCanvasConsent.HasAccepted(restored));
+        Assert.Equal(0.45, restored.SpotifyCanvasBrightness);
+        Assert.Equal(AppVersion.Current, restored.LastRunVersion);
+    }
+
     [Fact]
     public void SetupPreserves193SettingsThenApplicationMigratesWithConsentRequired()
     {
